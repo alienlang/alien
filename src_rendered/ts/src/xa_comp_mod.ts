@@ -2468,7 +2468,7 @@ export function xaEmitInitTopcode(topcode: unknown, allowskip: unknown, mod: unk
   }
 }
 
-/** Compile the module initialization function (top-level exprs, lambdas, symbols, bignums, quotes) under label `initlbl`. */
+/** Compile module initialization under `initlbl`; for XAO units, split top-level exprs into `xa_top_<objid>` so the linker freezes all units' constants first. */
 export function xaCompileInitProgramAs(initlbl: unknown, mod: unknown): unknown {
   const fres = xaAnalyzeFnBodyWith(null, xaCmodXcmtops(mod));
   const boxed = head(fres);
@@ -2498,17 +2498,33 @@ export function xaCompileInitProgramAs(initlbl: unknown, mod: unknown): unknown 
     const smod1 = xaInitSymsLoop(reverse(xaCmodXcmsymord(smod0)), smod0);
     const smod2 = xaInitBigsLoop(reverse(xaCmodXcmbigord(smod1)), smod1);
     const symbigcode = reverse(xaCmodXcmcode(smod2));
-    const nslots = (3n + xaFnctxXfcmaxslot(ctx2));
+    const nslots0 = (3n + xaFnctxXfcmaxslot(ctx2));
+    const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
+    const splitXao = (al_bool((xaCmodSandboxP(smod2) === null)) && al_bool((!(al_equal(initlbl, "xa_init_program")))));
     const buf = xaAsm(savedcode2, label(initlbl));
     const buf_2 = xaEmitSandboxStackchk(smod2, nslots, buf);
     const buf_3 = xaRtProWith(nslots, 0n, buf_2);
     const buf_4 = xaRevPrepend(symbigcode, buf_3);
     const buf_5 = xaRevPrepend(quocode, buf_4);
-    const tpr = xaEmitInitTopcode(topcode, al_bool((xaCmodSandboxP(smod2) === null)), smod2, buf_5);
-    const smod2b = tail(tpr);
-    const buf_6 = xaRtEpiOnto(head(tpr));
-    const buf_7 = xaRevPrepend(topcold, buf_6);
-    return xaCmodUpd(smod2b, _code, buf_7);
+    if (al_truthy(splitXao)) {
+      const buf1 = xaRtEpiOnto(buf_5);
+      if ((topcode === null)) {
+        return xaCmodUpd(smod2, _code, buf1);
+      } else {
+        const toplbl = ("xa_top_" + xaCmodXcmobjpfx(smod2));
+        const buf2 = xaRtProWith(nslots, 0n, xaAsm(buf1, label(toplbl)));
+        const tpr = xaEmitInitTopcode(topcode, true, smod2, buf2);
+        const smod2b = tail(tpr);
+        const buf3 = xaRevPrepend(topcold, xaRtEpiOnto(head(tpr)));
+        return xaCmodUpd(smod2b, _code, buf3);
+      }
+    } else {
+      const buf1 = (((xaCmodSandboxP(smod2) === null) && al_equal(initlbl, "xa_init_program")) ? xaAsm(buf_5, call("rt_freeze_const_globals")) : buf_5);
+      const tpr = xaEmitInitTopcode(topcode, al_bool((xaCmodSandboxP(smod2) === null)), smod2, buf1);
+      const smod2b = tail(tpr);
+      const buf2 = xaRevPrepend(topcold, xaRtEpiOnto(head(tpr)));
+      return xaCmodUpd(smod2b, _code, buf2);
+    }
   }
 }
 
@@ -3404,7 +3420,8 @@ export function xaStreamCompileInitAs(initlbl: unknown, mod: unknown, vbase: unk
       const totw = nth(1n, pi);
       const wquos = nth(2n, pi);
       const smod2 = nth(3n, pi);
-      const nslots = (3n + maxs);
+      const nslots0 = (3n + maxs);
+      const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
       const objpfx = xaCmodXcmobjpfx(smod2);
       const pbuf0 = xaAsm(null, label(initlbl));
       const pbuf1 = xaRtProWith(nslots, 0n, pbuf0);
@@ -3413,7 +3430,8 @@ export function xaStreamCompileInitAs(initlbl: unknown, mod: unknown, vbase: unk
       const pbuf4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf3);
       const sst2 = xaStreamAddIr(xaPeepholeForMod(reverse(pbuf4), smod2), vbase, sst1);
       const sst3 = xaInitStreamParQuotes(wquos, totw, xaFnctxXfcslot(ctx1), xaCmodO2P(smod2), smod2, vbase, sst2);
-      const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, null);
+      const fbuf = (al_truthy(allowskip) ? xaAsm(null, call("rt_freeze_const_globals")) : null);
+      const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, fbuf);
       const smod2b = tail(tpr);
       const tbuf = xaRevPrepend(topcold, xaRtEpiOnto(head(tpr)));
       const sst4 = xaStreamAddIr(xaPeepholeForMod(reverse(tbuf), smod2b), vbase, sst3);
@@ -3426,7 +3444,8 @@ export function xaStreamCompileInitAs(initlbl: unknown, mod: unknown, vbase: unk
       const quocode = reverse(xaCmodXcmcode(qmod1));
       const smod2 = xaCmodUpd(qmod1, _code, null);
       const objpfx = xaCmodXcmobjpfx(smod2);
-      const nslots = (3n + xaFnctxXfcmaxslot(ctx2));
+      const nslots0 = (3n + xaFnctxXfcmaxslot(ctx2));
+      const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
       const buf = xaAsm(null, label(initlbl));
       const buf_2 = xaEmitSandboxStackchk(smod2, nslots, buf);
       const buf_3 = xaRtProWith(nslots, 0n, buf_2);
@@ -3434,11 +3453,12 @@ export function xaStreamCompileInitAs(initlbl: unknown, mod: unknown, vbase: unk
       const buf_5 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_4);
       const buf_6 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_5);
       const buf_7 = xaRevPrepend(quocode, buf_6);
-      const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, buf_7);
+      const buf_8 = (al_truthy(allowskip) ? xaAsm(buf_7, call("rt_freeze_const_globals")) : buf_7);
+      const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, buf_8);
       const smod2b = tail(tpr);
-      const buf_8 = xaRtEpiOnto(head(tpr));
-      const buf_9 = xaRevPrepend(topcold, buf_8);
-      const opt = xaPeepholeForMod(reverse(buf_9), smod2b);
+      const buf_9 = xaRtEpiOnto(head(tpr));
+      const buf_10 = xaRevPrepend(topcold, buf_9);
+      const opt = xaPeepholeForMod(reverse(buf_10), smod2b);
       const sst2 = xaStreamAddIr(opt, vbase, sst1);
       const smod3 = xaCmodUpd(smod2b, _code, null);
       return cons(smod3, sst2);
@@ -11363,19 +11383,21 @@ export function xaAirCompileInitProgram(cmod: unknown, topFn: unknown, sst: unkn
   const smod1 = xaInitSymsLoop(reverse(xaCmodXcmsymord(smod0)), smod0);
   const smod2 = xaInitBigsLoop(reverse(xaCmodXcmbigord(smod1)), smod1);
   const symbigcode = reverse(xaCmodXcmcode(smod2));
-  const nslots = (3n + xaFnctxXfcmaxslot(ctx2));
+  const nslots0 = (3n + xaFnctxXfcmaxslot(ctx2));
+  const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
   const buf = xaAsm(null, label("xa_init_program"));
   const buf_2 = xaEmitSandboxStackchk(smod2, nslots, buf);
   const buf_3 = xaRtProWith(nslots, 0n, buf_2);
   const buf_4 = xaEmitSbSortHook(smod2, xaEmitPureFlag("xa_init_program", 4194304n, smod2, buf_3));
   const buf_5 = xaRevPrepend(symbigcode, buf_4);
   const buf_6 = xaRevPrepend(quocode, buf_5);
-  const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
   const allowskip = al_bool((xaCmodSandboxP(smod2) === null));
-  const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, buf_6);
+  const buf_7 = (al_truthy(allowskip) ? xaAsm(buf_6, call("rt_freeze_const_globals")) : buf_6);
+  const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
+  const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, buf_7);
   const smod2b = tail(tpr);
-  const buf_7 = xaRtEpiOnto(head(tpr));
-  const opt = xaPeepholeForMod(reverse(buf_7), smod2b);
+  const buf_8 = xaRtEpiOnto(head(tpr));
+  const opt = xaPeepholeForMod(reverse(buf_8), smod2b);
   const sst2 = xaStreamAddIr(opt, 4194304n, sst);
   const smod3 = xaCmodUpd(smod2b, _code, null);
   return cons(smod3, sst2);
@@ -12274,8 +12296,9 @@ export function xaAirM4bCompileInitProgram(cmod: unknown, topFn: unknown, sst: u
     const pbuf3 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf2);
     const sst1 = xaStreamAddIr(xaPeepholeForMod(reverse(pbuf3), smod2), 4194304n, sst);
     const sst2 = xaInitStreamParQuotes(wquos, totw, 0n, xaCmodO2P(smod2), smod2, 4194304n, sst1);
+    const fbuf = xaAsm(null, call("rt_freeze_const_globals"));
     const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
-    const tpr = xaEmitInitTopcode(topcode, true, smod2, null);
+    const tpr = xaEmitInitTopcode(topcode, true, smod2, fbuf);
     const smod2b = tail(tpr);
     const tbuf = xaRtEpiOnto(head(tpr));
     const sst3 = xaStreamAddIr(xaPeepholeForMod(reverse(tbuf), smod2b), 4194304n, sst2);
@@ -12295,11 +12318,12 @@ export function xaAirM4bCompileInitProgram(cmod: unknown, topFn: unknown, sst: u
     const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2);
     const buf_4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3);
     const buf_5 = xaRevPrepend(quocode, buf_4);
+    const buf_6 = xaAsm(buf_5, call("rt_freeze_const_globals"));
     const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
-    const tpr = xaEmitInitTopcode(topcode, true, smod2, buf_5);
+    const tpr = xaEmitInitTopcode(topcode, true, smod2, buf_6);
     const smod2b = tail(tpr);
-    const buf_6 = xaRtEpiOnto(head(tpr));
-    const opt = xaPeepholeForMod(reverse(buf_6), smod2b);
+    const buf_7 = xaRtEpiOnto(head(tpr));
+    const opt = xaPeepholeForMod(reverse(buf_7), smod2b);
     const sst2 = xaStreamAddIr(opt, 4194304n, sst);
     const smod3 = xaCmodUpd(smod2b, _code, null);
     return cons(smod3, sst2);

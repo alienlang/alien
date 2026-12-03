@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 554 fns, 0 structs | 151 effectful]
+# [Alien pure view (python) | 556 fns, 0 structs | 151 effectful]
 # effects: sys-exec=23, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3024,12 +3024,27 @@ def xal_detect_arch_loop(objs: XalVecList, seen_x64: bool, seen_a64: bool):
 def xal_detect_arch(objs: XalVecList):
     return xal_detect_arch_loop(objs, None, None)
 
+# Collect matching `xa_top_<suffix>` symbols present in `sym-va` for each `xa_init_<suffix>` entry in object order.
+def xal_collect_top_syms(init_syms, sym_va, acc):
+    if (init_syms is None):
+        return reverse(acc)
+    else:
+        isym = head(init_syms)
+        n = al_len(isym)
+        if ((n >= 8) and al_truthy(string_eq_at(isym, 0, "xa_init_"))):
+            tsym = ("xa_top_" + al_sub(isym, 8, n))
+            return xal_collect_top_syms(tail(init_syms), sym_va, (cons(tsym, acc) if al_truthy(sym_va.get(tsym)) else acc))
+        else:
+            return xal_collect_top_syms(tail(init_syms), sym_va, acc)
+
 # Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
 def xal_p1_text(iobjs: list[XalIdxObjPair], cur_off: int, sym_va: XalIntMap, toffs_map: XalIdxIntMap, init_syms_rev: XalStrList, rt_rev: list[XalIdxObjPair], nonrt_rev: list[XalIdxObjPair], is_a64: bool, ven_counts) -> list[Any]:
     if (iobjs is None):
         pad = xal_align_pad(cur_off, 16)
         init_off = al_wrap((cur_off + pad))
-        init_syms = reverse(init_syms_rev)
+        base_init_syms = reverse(init_syms_rev)
+        top_syms = xal_collect_top_syms(base_init_syms, sym_va, None)
+        init_syms = (base_init_syms if (top_syms is None) else (append(base_init_syms, cons("rt_freeze_const_globals", top_syms)) if al_truthy(sym_va.get("rt_freeze_const_globals")) else append(base_init_syms, top_syms)))
         n_init = xal_list_len(init_syms)
         sym_va2 = map_put(sym_va, "xa_init_program", al_wrap((4194304 + init_off)))
         init_end = (al_wrap((init_off + al_wrap((28 + al_wrap((n_init * 4)))))) if al_truthy(is_a64) else al_wrap((init_off + al_wrap((10 + al_wrap((n_init * 5)))))))
@@ -8505,10 +8520,47 @@ def xal_st_a64_fwd_veneer_and_guards():
             else:
                 return None
 
-# Run all four AArch64 linker self-test suites in sequence.
+# Self-test verifying xa_init_* -> rt_freeze_const_globals -> xa_top_* startup ordering on x86-64 and AArch64.
+def xal_st_init_freeze_top_order():
+    x_rt = xal_build_obj("_runtime", None, True, xal_bytes_of([195, 195]), [cons("_start", 0), cons("rt_freeze_const_globals", 1)], None, "", None, "", None, "", None, None, None)
+    x_u1 = xal_build_obj("u1", "xa_init_u1", None, xal_bytes_of([195]), [cons("xa_init_u1", 0)], None, "", None, "", None, "", None, None, None)
+    x_u2 = xal_build_obj("u2", "xa_init_u2", None, xal_bytes_of([195, 195]), [cons("xa_init_u2", 0), cons("xa_top_u2", 1)], None, "", None, "", None, "", None, None, None)
+    x_u3 = xal_build_obj("u3", "xa_init_u3", None, xal_bytes_of([195, 195]), [cons("xa_init_u3", 0), cons("xa_top_u3", 1)], None, "", None, "", None, "", None, None, None)
+    a_ret = bytes_u32(3596551104)
+    a_ret2 = bytes_concat([a_ret, a_ret])
+    a_rt = xal_build_obj_arch("_runtime", None, True, a_ret2, [cons("_start", 0), cons("rt_freeze_const_globals", 4)], None, "", None, "", None, "", None, None, None, True)
+    a_u1 = xal_build_obj_arch("u1", "xa_init_u1", None, a_ret, [cons("xa_init_u1", 0)], None, "", None, "", None, "", None, None, None, True)
+    a_u2 = xal_build_obj_arch("u2", "xa_init_u2", None, a_ret2, [cons("xa_init_u2", 0), cons("xa_top_u2", 4)], None, "", None, "", None, "", None, None, None, True)
+    a_u3 = xal_build_obj_arch("u3", "xa_init_u3", None, a_ret2, [cons("xa_init_u3", 0), cons("xa_top_u3", 4)], None, "", None, "", None, "", None, None, None, True)
+    exp_full = ["xa_init_u1", "xa_init_u2", "xa_init_u3", "rt_freeze_const_globals", "xa_top_u2", "xa_top_u3"]
+    exp_notop = ["xa_init_u1"]
+    exp_nofreeze = ["xa_init_u2", "xa_top_u2"]
+    tx1 = xal_p1_layout_text(xal_idx_list([x_rt, x_u1, x_u2, x_u3], 0, None), None, 134217728)
+    tx2 = xal_p1_layout_text(xal_idx_list([x_rt, x_u1], 0, None), None, 134217728)
+    tx3 = xal_p1_layout_text(xal_idx_list([x_u2], 0, None), None, 134217728)
+    ta1 = xal_p1_layout_text(xal_idx_list([a_rt, a_u1, a_u2, a_u3], 0, None), True, 134217728)
+    ta2 = xal_p1_layout_text(xal_idx_list([a_rt, a_u1], 0, None), True, 134217728)
+    ta3 = xal_p1_layout_text(xal_idx_list([a_u2], 0, None), True, 134217728)
+    if (al_truthy(al_at(tx1, 12)) or (not al_equal(al_at(tx1, 1), exp_full))):
+        return "x64 init/freeze/top ordering mismatch"
+    elif (al_truthy(al_at(tx2, 12)) or (not al_equal(al_at(tx2, 1), exp_notop))):
+        return "x64 no-top init list mismatch"
+    elif (al_truthy(al_at(tx3, 12)) or (not al_equal(al_at(tx3, 1), exp_nofreeze))):
+        return "x64 no-freeze init/top list mismatch"
+    elif (al_truthy(al_at(ta1, 12)) or (not al_equal(al_at(ta1, 1), exp_full))):
+        return "a64 init/freeze/top ordering mismatch"
+    elif (al_truthy(al_at(ta2, 12)) or (not al_equal(al_at(ta2, 1), exp_notop))):
+        return "a64 no-top init list mismatch"
+    elif (al_truthy(al_at(ta3, 12)) or (not al_equal(al_at(ta3, 1), exp_nofreeze))):
+        return "a64 no-freeze init/top list mismatch"
+    else:
+        return None
+
+# Run all AArch64 and init-freeze-top linker self-test suites in sequence.
 # !caps: (!fs !exec !actors !try)
 def xal_st_a64_tests():
-    e1 = xal_st_a64_xao6_and_parse()
+    e0 = xal_st_init_freeze_top_order()
+    e1 = (e0 if al_truthy(e0) else xal_st_a64_xao6_and_parse())
     e2 = (e1 if al_truthy(e1) else xal_st_a64_link_and_relocs())
     e3 = (e2 if al_truthy(e2) else xal_st_a64_veneer_and_guards())
     if al_truthy(e3):

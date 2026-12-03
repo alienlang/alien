@@ -12042,8 +12042,8 @@ func xaBeA64InitQuotesLoop(quos any, maxSlot any, cmod any, acc any) any {
 	}
 }
 
-// Synthesize the `xa_init_program` function (counted GC frame, symbol/bigint/quote init, optional sandbox guard,
-// and invocation of `top-fn` unless skipped under `--sandbox-worker`).
+// Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
+// for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
 func xaBeA64InitProgramIrAs(initlbl any, allowskip any, cmod any, topFn any, fnLblMap any) any {
 	qr := xaBeA64InitQuotesLoop(reverse(xaCmodXcmquos(cmod)), 0, cmod, nil)
 	nq0 := nth(0, qr)
@@ -12082,12 +12082,43 @@ func xaBeA64InitProgramIrAs(initlbl any, allowskip any, cmod any, topFn any, fnL
 	return xaBeA64InitNilSlotsLoop(0, nslots, __th_7)
 }()
 	st2 := []any{xaRevPrepend(reverse(quocodeRev), xaRevPrepend(reverse(symbigRev), nth(0, st1))), nil, cmod1}
+	splitXao := alAnd(allowskip, func() any { return ((sbP == nil) && (!(alEqual(initlbl, "xa_init_program")))) })
 	hasTop := alOr((!(xaCmodXcmtops(cmod1) == nil)), func() any { return xaSbHasP(topFn, fnLblMap) })
 	skipLbl := func() any { if alEqual(alLen(xaCmodXcmobjpfx(cmod1)), 0) { return ".La_skip_top" }; return alCat(".La_skip_top_", xaCmodXcmobjpfx(cmod1)) }()
-	st3 := func() any {
+	st4 := func() any {
+	if alTruthy(splitXao) {
+		stEnd := func() any {
+	__th_1 := st2
+	__th_2 := xaBeA64Emit([]any{alSym("mov-rr"), 31, 29}, __th_1)
+	__th_3 := xaBeA64Emit([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_2)
+	return xaBeA64Emit([]any{alSym("ret")}, __th_3)
+}()
+		if alTruthy(hasTop) {
+			__th_1 := stEnd
+			__th_2 := xaBeA64Emit([]any{alSym("lbl"), alCat("xa_top_", xaCmodXcmobjpfx(cmod1))}, __th_1)
+			__th_3 := xaBeA64Emit([]any{alSym("stp-pre"), 29, 30, 31, -2}, __th_2)
+			__th_4 := xaBeA64Emit([]any{alSym("mov-rr"), 29, 31}, __th_3)
+			__th_5 := xaBeA64Emit([]any{alSym("sub-i"), 31, 31, 16}, __th_4)
+			__th_6 := xaBeA64Emit([]any{alSym("movz"), 16, 0, 0}, __th_5)
+			__th_7 := xaBeA64Emit([]any{alSym("stur-x"), 16, 29, -8}, __th_6)
+			__th_8 := xaBeA64Emit([]any{alSym("adr-lbl"), 16, "rt_opt_sbworker"}, __th_7)
+			__th_9 := xaBeA64Emit([]any{alSym("ldr-x"), 16, 16, 0}, __th_8)
+			__th_10 := xaBeA64Emit([]any{alSym("cmp-i"), 16, 0}, __th_9)
+			__th_11 := xaBeA64Emit([]any{alSym("bcond"), "ne", skipLbl}, __th_10)
+			__th_12 := xaBeA64Emit([]any{alSym("bl"), xaBeA64FnLbl(topFn, fnLblMap)}, __th_11)
+			__th_13 := xaBeA64Emit([]any{alSym("lbl"), skipLbl}, __th_12)
+			__th_14 := xaBeA64Emit([]any{alSym("mov-rr"), 31, 29}, __th_13)
+			__th_15 := xaBeA64Emit([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_14)
+			return xaBeA64Emit([]any{alSym("ret")}, __th_15)
+		} else {
+			return stEnd
+		}
+	} else {
+		st2b := func() any { if (alTruthy(allowskip) && (sbP == nil) && alEqual(initlbl, "xa_init_program")) { return xaBeA64Emit([]any{alSym("bl"), "rt_freeze_const_globals"}, st2) }; return st2 }()
+		st3 := func() any {
 	if alTruthy(hasTop) {
 		if (alTruthy(allowskip) && (sbP == nil)) {
-			__th_1 := st2
+			__th_1 := st2b
 			__th_2 := xaBeA64Emit([]any{alSym("adr-lbl"), 16, "rt_opt_sbworker"}, __th_1)
 			__th_3 := xaBeA64Emit([]any{alSym("ldr-x"), 16, 16, 0}, __th_2)
 			__th_4 := xaBeA64Emit([]any{alSym("cmp-i"), 16, 0}, __th_3)
@@ -12095,17 +12126,17 @@ func xaBeA64InitProgramIrAs(initlbl any, allowskip any, cmod any, topFn any, fnL
 			__th_6 := xaBeA64Emit([]any{alSym("bl"), xaBeA64FnLbl(topFn, fnLblMap)}, __th_5)
 			return xaBeA64Emit([]any{alSym("lbl"), skipLbl}, __th_6)
 		} else {
-			return xaBeA64Emit([]any{alSym("bl"), xaBeA64FnLbl(topFn, fnLblMap)}, st2)
+			return xaBeA64Emit([]any{alSym("bl"), xaBeA64FnLbl(topFn, fnLblMap)}, st2b)
 		}
 	} else {
-		return st2
+		return st2b
 	}
 }()
-	st4 := func() any {
-	__th_1 := st3
-	__th_2 := xaBeA64Emit([]any{alSym("mov-rr"), 31, 29}, __th_1)
-	__th_3 := xaBeA64Emit([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_2)
-	return xaBeA64Emit([]any{alSym("ret")}, __th_3)
+		__th_1 := st3
+		__th_2 := xaBeA64Emit([]any{alSym("mov-rr"), 31, 29}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_2)
+		return xaBeA64Emit([]any{alSym("ret")}, __th_3)
+	}
 }()
 	return alCons(cmod1, reverse(nth(0, st4)))
 }

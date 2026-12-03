@@ -2541,7 +2541,7 @@ xa_emit_init_topcode(Topcode, Allowskip, Mod, Buf) ->
         end
     end.
 
-%% Compile the module initialization function (top-level exprs, lambdas, symbols, bignums, quotes) under label `initlbl`.
+%% Compile module initialization under `initlbl`; for XAO units, split top-level exprs into `xa_top_<objid>` so the linker freezes all units' constants first.
 xa_compile_init_program_as(Initlbl, Mod) ->
     Fres = xa_analyze_fn_body_with(nil, xa_cmod_xcmtops(Mod)),
     Boxed = al_car(Fres),
@@ -2571,17 +2571,40 @@ xa_compile_init_program_as(Initlbl, Mod) ->
             Smod1 = xa_init_syms_loop(lists:reverse(xa_cmod_xcmsymord(Smod0)), Smod0),
             Smod2 = xa_init_bigs_loop(lists:reverse(xa_cmod_xcmbigord(Smod1)), Smod1),
             Symbigcode = lists:reverse(xa_cmod_xcmcode(Smod2)),
-            Nslots = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
+            Nslots0 = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
+            Nslots = case ((Nslots0 band 1) =:= 0) of
+                true -> al_wrap((Nslots0 + 1));
+                false -> Nslots0
+            end,
+            SplitXao = (al_null(xa_cmod_sandbox_p(Smod2)) andalso (not (Initlbl =:= "xa_init_program"))),
             Buf = xa_asm(Savedcode2, label(Initlbl)),
             Buf_1 = xa_emit_sandbox_stackchk(Smod2, Nslots, Buf),
             Buf_2 = xa_rt_pro_with(Nslots, 0, Buf_1),
             Buf_3 = xa_rev_prepend(Symbigcode, Buf_2),
             Buf_4 = xa_rev_prepend(Quocode, Buf_3),
-            Tpr = xa_emit_init_topcode(Topcode, al_null(xa_cmod_sandbox_p(Smod2)), Smod2, Buf_4),
-            Smod2b = al_cdr(Tpr),
-            Buf_5 = xa_rt_epi_onto(al_car(Tpr)),
-            Buf_6 = xa_rev_prepend(Topcold, Buf_5),
-            xa_cmod_upd(Smod2b, ':code', Buf_6)
+            case al_truthy(SplitXao) of
+                true ->
+                    Buf1 = xa_rt_epi_onto(Buf_4),
+                    case (Topcode =:= nil orelse Topcode =:= []) of
+                        true -> xa_cmod_upd(Smod2, ':code', Buf1);
+                        false ->
+                            Toplbl = ("xa_top_" ++ xa_cmod_xcmobjpfx(Smod2)),
+                            Buf2 = xa_rt_pro_with(Nslots, 0, xa_asm(Buf1, label(Toplbl))),
+                            Tpr = xa_emit_init_topcode(Topcode, true, Smod2, Buf2),
+                            Smod2b = al_cdr(Tpr),
+                            Buf3 = xa_rev_prepend(Topcold, xa_rt_epi_onto(al_car(Tpr))),
+                            xa_cmod_upd(Smod2b, ':code', Buf3)
+                    end;
+                false ->
+                    Buf1_1 = case (al_null(xa_cmod_sandbox_p(Smod2)) andalso (Initlbl =:= "xa_init_program")) of
+                        true -> xa_asm(Buf_4, call("rt_freeze_const_globals"));
+                        false -> Buf_4
+                    end,
+                    Tpr_1 = xa_emit_init_topcode(Topcode, al_null(xa_cmod_sandbox_p(Smod2)), Smod2, Buf1_1),
+                    Smod2b_1 = al_cdr(Tpr_1),
+                    Buf2_1 = xa_rev_prepend(Topcold, xa_rt_epi_onto(al_car(Tpr_1))),
+                    xa_cmod_upd(Smod2b_1, ':code', Buf2_1)
+            end
     end.
 
 %% Compile the standard standalone program entry initializer `xa_init_program`.
@@ -3421,7 +3444,11 @@ xa_stream_compile_init_as(Initlbl, Mod, Vbase, Sst) ->
                     Totw = al_nth(1, Pi),
                     Wquos = al_nth(2, Pi),
                     Smod2 = al_nth(3, Pi),
-                    Nslots = (3 + Maxs),
+                    Nslots0 = (3 + Maxs),
+                    Nslots = case ((Nslots0 band 1) =:= 0) of
+                        true -> al_wrap((Nslots0 + 1));
+                        false -> Nslots0
+                    end,
                     Objpfx = xa_cmod_xcmobjpfx(Smod2),
                     Pbuf0 = xa_asm(nil, label(Initlbl)),
                     Pbuf1 = xa_rt_pro_with(Nslots, 0, Pbuf0),
@@ -3430,7 +3457,11 @@ xa_stream_compile_init_as(Initlbl, Mod, Vbase, Sst) ->
                     Pbuf4 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2)), Objpfx, Pbuf3),
                     Sst2 = xa_stream_add_ir(xa_peephole_for_mod(lists:reverse(Pbuf4), Smod2), Vbase, Sst1),
                     Sst3 = xa_init_stream_par_quotes(Wquos, Totw, xa_fnctx_xfcslot(Ctx1), xa_cmod_o2_p(Smod2), Smod2, Vbase, Sst2),
-                    Tpr = xa_emit_init_topcode(Topcode, Allowskip, Smod2, nil),
+                    Fbuf = case al_truthy(Allowskip) of
+                        true -> xa_asm(nil, call("rt_freeze_const_globals"));
+                        false -> nil
+                    end,
+                    Tpr = xa_emit_init_topcode(Topcode, Allowskip, Smod2, Fbuf),
                     Smod2b = al_cdr(Tpr),
                     Tbuf = xa_rev_prepend(Topcold, xa_rt_epi_onto(al_car(Tpr))),
                     Sst4 = xa_stream_add_ir(xa_peephole_for_mod(lists:reverse(Tbuf), Smod2b), Vbase, Sst3),
@@ -3443,7 +3474,11 @@ xa_stream_compile_init_as(Initlbl, Mod, Vbase, Sst) ->
                     Quocode = lists:reverse(xa_cmod_xcmcode(Qmod1)),
                     Smod2_1 = xa_cmod_upd(Qmod1, ':code', nil),
                     Objpfx_1 = xa_cmod_xcmobjpfx(Smod2_1),
-                    Nslots_1 = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
+                    Nslots0_1 = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
+                    Nslots_1 = case ((Nslots0_1 band 1) =:= 0) of
+                        true -> al_wrap((Nslots0_1 + 1));
+                        false -> Nslots0_1
+                    end,
                     Buf = xa_asm(nil, label(Initlbl)),
                     Buf_1 = xa_emit_sandbox_stackchk(Smod2_1, Nslots_1, Buf),
                     Buf_2 = xa_rt_pro_with(Nslots_1, 0, Buf_1),
@@ -3451,11 +3486,15 @@ xa_stream_compile_init_as(Initlbl, Mod, Vbase, Sst) ->
                     Buf_4 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2_1)), Objpfx_1, Buf_3),
                     Buf_5 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2_1)), Objpfx_1, Buf_4),
                     Buf_6 = xa_rev_prepend(Quocode, Buf_5),
-                    Tpr_1 = xa_emit_init_topcode(Topcode, Allowskip, Smod2_1, Buf_6),
+                    Buf_7 = case al_truthy(Allowskip) of
+                        true -> xa_asm(Buf_6, call("rt_freeze_const_globals"));
+                        false -> Buf_6
+                    end,
+                    Tpr_1 = xa_emit_init_topcode(Topcode, Allowskip, Smod2_1, Buf_7),
                     Smod2b_1 = al_cdr(Tpr_1),
-                    Buf_7 = xa_rt_epi_onto(al_car(Tpr_1)),
-                    Buf_8 = xa_rev_prepend(Topcold, Buf_7),
-                    Opt = xa_peephole_for_mod(lists:reverse(Buf_8), Smod2b_1),
+                    Buf_8 = xa_rt_epi_onto(al_car(Tpr_1)),
+                    Buf_9 = xa_rev_prepend(Topcold, Buf_8),
+                    Opt = xa_peephole_for_mod(lists:reverse(Buf_9), Smod2b_1),
                     Sst2_1 = xa_stream_add_ir(Opt, Vbase, Sst1),
                     Smod3_1 = xa_cmod_upd(Smod2b_1, ':code', nil),
                     [Smod3_1 | Sst2_1]
@@ -11488,22 +11527,30 @@ xa_air_compile_init_program(Cmod, TopFn, Sst) ->
     Smod1 = xa_init_syms_loop(lists:reverse(xa_cmod_xcmsymord(Smod0)), Smod0),
     Smod2 = xa_init_bigs_loop(lists:reverse(xa_cmod_xcmbigord(Smod1)), Smod1),
     Symbigcode = lists:reverse(xa_cmod_xcmcode(Smod2)),
-    Nslots = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
+    Nslots0 = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
+    Nslots = case ((Nslots0 band 1) =:= 0) of
+        true -> al_wrap((Nslots0 + 1));
+        false -> Nslots0
+    end,
     Buf = xa_asm(nil, label("xa_init_program")),
     Buf_1 = xa_emit_sandbox_stackchk(Smod2, Nslots, Buf),
     Buf_2 = xa_rt_pro_with(Nslots, 0, Buf_1),
     Buf_3 = xa_emit_sb_sort_hook(Smod2, xa_emit_pure_flag("xa_init_program", 4194304, Smod2, Buf_2)),
     Buf_4 = xa_rev_prepend(Symbigcode, Buf_3),
     Buf_5 = xa_rev_prepend(Quocode, Buf_4),
+    Allowskip = al_null(xa_cmod_sandbox_p(Smod2)),
+    Buf_6 = case al_truthy(Allowskip) of
+        true -> xa_asm(Buf_5, call("rt_freeze_const_globals"));
+        false -> Buf_5
+    end,
     Topcode = case al_null(xa_cmod_xcmtops(Smod2)) of
         true -> nil;
         false -> xa_asm(nil, call(("xfn_" ++ TopFn)))
     end,
-    Allowskip = al_null(xa_cmod_sandbox_p(Smod2)),
-    Tpr = xa_emit_init_topcode(Topcode, Allowskip, Smod2, Buf_5),
+    Tpr = xa_emit_init_topcode(Topcode, Allowskip, Smod2, Buf_6),
     Smod2b = al_cdr(Tpr),
-    Buf_6 = xa_rt_epi_onto(al_car(Tpr)),
-    Opt = xa_peephole_for_mod(lists:reverse(Buf_6), Smod2b),
+    Buf_7 = xa_rt_epi_onto(al_car(Tpr)),
+    Opt = xa_peephole_for_mod(lists:reverse(Buf_7), Smod2b),
     Sst2 = xa_stream_add_ir(Opt, 4194304, Sst),
     Smod3 = xa_cmod_upd(Smod2b, ':code', nil),
     [Smod3 | Sst2].
@@ -12417,11 +12464,12 @@ xa_air_m4b_compile_init_program(Cmod, TopFn, Sst) ->
             Pbuf3 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2)), Objpfx, Pbuf2),
             Sst1 = xa_stream_add_ir(xa_peephole_for_mod(lists:reverse(Pbuf3), Smod2), 4194304, Sst),
             Sst2 = xa_init_stream_par_quotes(Wquos, Totw, 0, xa_cmod_o2_p(Smod2), Smod2, 4194304, Sst1),
+            Fbuf = xa_asm(nil, call("rt_freeze_const_globals")),
             Topcode = case al_null(xa_cmod_xcmtops(Smod2)) of
                 true -> nil;
                 false -> xa_asm(nil, call(("xfn_" ++ TopFn)))
             end,
-            Tpr = xa_emit_init_topcode(Topcode, true, Smod2, nil),
+            Tpr = xa_emit_init_topcode(Topcode, true, Smod2, Fbuf),
             Smod2b = al_cdr(Tpr),
             Tbuf = xa_rt_epi_onto(al_car(Tpr)),
             Sst3 = xa_stream_add_ir(xa_peephole_for_mod(lists:reverse(Tbuf), Smod2b), 4194304, Sst2),
@@ -12444,14 +12492,15 @@ xa_air_m4b_compile_init_program(Cmod, TopFn, Sst) ->
             Buf_2 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2_1)), Objpfx_1, Buf_1),
             Buf_3 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2_1)), Objpfx_1, Buf_2),
             Buf_4 = xa_rev_prepend(Quocode, Buf_3),
+            Buf_5 = xa_asm(Buf_4, call("rt_freeze_const_globals")),
             Topcode_1 = case al_null(xa_cmod_xcmtops(Smod2_1)) of
                 true -> nil;
                 false -> xa_asm(nil, call(("xfn_" ++ TopFn)))
             end,
-            Tpr_1 = xa_emit_init_topcode(Topcode_1, true, Smod2_1, Buf_4),
+            Tpr_1 = xa_emit_init_topcode(Topcode_1, true, Smod2_1, Buf_5),
             Smod2b_1 = al_cdr(Tpr_1),
-            Buf_5 = xa_rt_epi_onto(al_car(Tpr_1)),
-            Opt = xa_peephole_for_mod(lists:reverse(Buf_5), Smod2b_1),
+            Buf_6 = xa_rt_epi_onto(al_car(Tpr_1)),
+            Opt = xa_peephole_for_mod(lists:reverse(Buf_6), Smod2b_1),
             Sst2_1 = xa_stream_add_ir(Opt, 4194304, Sst),
             Smod3_1 = xa_cmod_upd(Smod2b_1, ':code', nil),
             [Smod3_1 | Sst2_1]

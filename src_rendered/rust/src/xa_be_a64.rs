@@ -11003,8 +11003,8 @@ pub fn xa_be_a64_init_quotes_loop(quos: Val, max_slot: Val, cmod: Val, acc: Val)
     }
 }
 
-/// Synthesize the `xa_init_program` function (counted GC frame, symbol/bigint/quote init, optional sandbox guard,
-/// and invocation of `top-fn` unless skipped under `--sandbox-worker`).
+/// Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
+/// for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
 pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
     let qr = xa_be_a64_init_quotes_loop(reverse(xa_cmod_xcmquos(cmod)), 0, cmod, None);
     let nq0 = nth(0, qr);
@@ -11039,23 +11039,52 @@ pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top
     xa_be_a64_init_nil_slots_loop(0, nslots, __th_7)
 };
     let st2 = vec![xa_rev_prepend(reverse(quocode_rev), xa_rev_prepend(reverse(symbig_rev), nth(0, st1))), None, cmod1];
+    let split_xao = (if al_truthy(allowskip) { (sb_p.is_none() && (!(initlbl == "xa_init_program"))) } else { None });
     let has_top = (if (!xa_cmod_xcmtops(cmod1).is_none()) { true } else { xa_sb_has_p(top_fn, fn_lbl_map) });
     let skip_lbl = (if (xa_cmod_xcmobjpfx(cmod1).len() == 0) { ".La_skip_top" } else { concat(".La_skip_top_", xa_cmod_xcmobjpfx(cmod1)) });
-    let st3 = (if al_truthy(has_top) { (if (al_truthy(allowskip) && sb_p.is_none()) { {
+    let st4 = (if al_truthy(split_xao) { {
+    let st_end = {
     let __th_1 = st2;
+    let __th_2 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 29], __th_1);
+    let __th_3 = xa_be_a64_emit(vec![sym("ldp-post"), 29, 30, 31, 2], __th_2);
+    xa_be_a64_emit(vec![sym("ret")], __th_3)
+};
+    if al_truthy(has_top) {
+        let __th_1 = st_end;
+        let __th_2 = xa_be_a64_emit(vec![sym("lbl"), concat("xa_top_", xa_cmod_xcmobjpfx(cmod1))], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("stp-pre"), 29, 30, 31, -2], __th_2);
+        let __th_4 = xa_be_a64_emit(vec![sym("mov-rr"), 29, 31], __th_3);
+        let __th_5 = xa_be_a64_emit(vec![sym("sub-i"), 31, 31, 16], __th_4);
+        let __th_6 = xa_be_a64_emit(vec![sym("movz"), 16, 0, 0], __th_5);
+        let __th_7 = xa_be_a64_emit(vec![sym("stur-x"), 16, 29, -8], __th_6);
+        let __th_8 = xa_be_a64_emit(vec![sym("adr-lbl"), 16, "rt_opt_sbworker"], __th_7);
+        let __th_9 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 16, 0], __th_8);
+        let __th_10 = xa_be_a64_emit(vec![sym("cmp-i"), 16, 0], __th_9);
+        let __th_11 = xa_be_a64_emit(vec![sym("bcond"), "ne", skip_lbl], __th_10);
+        let __th_12 = xa_be_a64_emit(vec![sym("bl"), xa_be_a64_fn_lbl(top_fn, fn_lbl_map)], __th_11);
+        let __th_13 = xa_be_a64_emit(vec![sym("lbl"), skip_lbl], __th_12);
+        let __th_14 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 29], __th_13);
+        let __th_15 = xa_be_a64_emit(vec![sym("ldp-post"), 29, 30, 31, 2], __th_14);
+        xa_be_a64_emit(vec![sym("ret")], __th_15)
+    } else {
+        st_end
+    }
+} } else { {
+    let st2b = (if (al_truthy(allowskip) && sb_p.is_none() && (initlbl == "xa_init_program")) { xa_be_a64_emit(vec![sym("bl"), "rt_freeze_const_globals"], st2) } else { st2 });
+    let st3 = (if al_truthy(has_top) { (if (al_truthy(allowskip) && sb_p.is_none()) { {
+    let __th_1 = st2b;
     let __th_2 = xa_be_a64_emit(vec![sym("adr-lbl"), 16, "rt_opt_sbworker"], __th_1);
     let __th_3 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 16, 0], __th_2);
     let __th_4 = xa_be_a64_emit(vec![sym("cmp-i"), 16, 0], __th_3);
     let __th_5 = xa_be_a64_emit(vec![sym("bcond"), "ne", skip_lbl], __th_4);
     let __th_6 = xa_be_a64_emit(vec![sym("bl"), xa_be_a64_fn_lbl(top_fn, fn_lbl_map)], __th_5);
     xa_be_a64_emit(vec![sym("lbl"), skip_lbl], __th_6)
-} } else { xa_be_a64_emit(vec![sym("bl"), xa_be_a64_fn_lbl(top_fn, fn_lbl_map)], st2) }) } else { st2 });
-    let st4 = {
+} } else { xa_be_a64_emit(vec![sym("bl"), xa_be_a64_fn_lbl(top_fn, fn_lbl_map)], st2b) }) } else { st2b });
     let __th_1 = st3;
     let __th_2 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 29], __th_1);
     let __th_3 = xa_be_a64_emit(vec![sym("ldp-post"), 29, 30, 31, 2], __th_2);
     xa_be_a64_emit(vec![sym("ret")], __th_3)
-};
+} });
     cons(cmod1, reverse(nth(0, st4)))
 }
 

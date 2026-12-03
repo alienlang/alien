@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 554 fns, 0 structs | 151 effectful]
+// [Alien pure view (ts) | 556 fns, 0 structs | 151 effectful]
 // effects: sys-exec=23, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3790,12 +3790,30 @@ export function xalDetectArch(objs: XalVecList): unknown {
   return xalDetectArchLoop(objs, null, null);
 }
 
+/** Collect matching `xa_top_<suffix>` symbols present in `sym-va` for each `xa_init_<suffix>` entry in object order. */
+export function xalCollectTopSyms(initSyms: unknown, symVa: unknown, acc: unknown): unknown {
+  if ((initSyms === null)) {
+    return reverse(acc);
+  } else {
+    const isym = head(initSyms);
+    const n = al_len(isym);
+    if (((n >= 8n) && al_truthy(stringEqAt(isym, 0n, "xa_init_")))) {
+      const tsym = ("xa_top_" + al_sub(isym, 8n, n));
+      return xalCollectTopSyms(tail(initSyms), symVa, (al_truthy(symVa.get(tsym)) ? cons(tsym, acc) : acc));
+    } else {
+      return xalCollectTopSyms(tail(initSyms), symVa, acc);
+    }
+  }
+}
+
 /** Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off */
 export function xalP1Text(iobjs: readonly XalIdxObjPair[], curOff: bigint, symVa: XalIntMap, toffsMap: XalIdxIntMap, initSymsRev: XalStrList, rtRev: readonly XalIdxObjPair[], nonrtRev: readonly XalIdxObjPair[], isA64: boolean, venCounts: unknown): readonly unknown[] {
   if ((iobjs === null)) {
     const pad = xalAlignPad(curOff, 16n);
     const initOff = al_wrap((curOff + pad));
-    const initSyms = reverse(initSymsRev);
+    const baseInitSyms = reverse(initSymsRev);
+    const topSyms = xalCollectTopSyms(baseInitSyms, symVa, null);
+    const initSyms = ((topSyms === null) ? baseInitSyms : (al_truthy(symVa.get("rt_freeze_const_globals")) ? append(baseInitSyms, cons("rt_freeze_const_globals", topSyms)) : append(baseInitSyms, topSyms)));
     const nInit = xalListLen(initSyms);
     const symVa2 = mapPut(symVa, "xa_init_program", al_wrap((4194304n + initOff)));
     const initEnd = (al_truthy(isA64) ? al_wrap((initOff + al_wrap((28n + al_wrap((nInit * 4n)))))) : al_wrap((initOff + al_wrap((10n + al_wrap((nInit * 5n)))))));
@@ -10514,10 +10532,49 @@ export function xalStA64FwdVeneerAndGuards(): unknown {
   }
 }
 
-/** Run all four AArch64 linker self-test suites in sequence. */
+/** Self-test verifying xa_init_* -> rt_freeze_const_globals -> xa_top_* startup ordering on x86-64 and AArch64. */
+export function xalStInitFreezeTopOrder(): unknown {
+  const xRt = xalBuildObj("_runtime", null, true, xalBytesOf([195n, 195n]), [cons("_start", 0n), cons("rt_freeze_const_globals", 1n)], null, "", null, "", null, "", null, null, null);
+  const xU1 = xalBuildObj("u1", "xa_init_u1", null, xalBytesOf([195n]), [cons("xa_init_u1", 0n)], null, "", null, "", null, "", null, null, null);
+  const xU2 = xalBuildObj("u2", "xa_init_u2", null, xalBytesOf([195n, 195n]), [cons("xa_init_u2", 0n), cons("xa_top_u2", 1n)], null, "", null, "", null, "", null, null, null);
+  const xU3 = xalBuildObj("u3", "xa_init_u3", null, xalBytesOf([195n, 195n]), [cons("xa_init_u3", 0n), cons("xa_top_u3", 1n)], null, "", null, "", null, "", null, null, null);
+  const aRet = bytesU32(3596551104n);
+  const aRet2 = bytesConcat([aRet, aRet]);
+  const aRt = xalBuildObjArch("_runtime", null, true, aRet2, [cons("_start", 0n), cons("rt_freeze_const_globals", 4n)], null, "", null, "", null, "", null, null, null, true);
+  const aU1 = xalBuildObjArch("u1", "xa_init_u1", null, aRet, [cons("xa_init_u1", 0n)], null, "", null, "", null, "", null, null, null, true);
+  const aU2 = xalBuildObjArch("u2", "xa_init_u2", null, aRet2, [cons("xa_init_u2", 0n), cons("xa_top_u2", 4n)], null, "", null, "", null, "", null, null, null, true);
+  const aU3 = xalBuildObjArch("u3", "xa_init_u3", null, aRet2, [cons("xa_init_u3", 0n), cons("xa_top_u3", 4n)], null, "", null, "", null, "", null, null, null, true);
+  const expFull = ["xa_init_u1", "xa_init_u2", "xa_init_u3", "rt_freeze_const_globals", "xa_top_u2", "xa_top_u3"];
+  const expNotop = ["xa_init_u1"];
+  const expNofreeze = ["xa_init_u2", "xa_top_u2"];
+  const tx1 = xalP1LayoutText(xalIdxList([xRt, xU1, xU2, xU3], 0n, null), null, 134217728n);
+  const tx2 = xalP1LayoutText(xalIdxList([xRt, xU1], 0n, null), null, 134217728n);
+  const tx3 = xalP1LayoutText(xalIdxList([xU2], 0n, null), null, 134217728n);
+  const ta1 = xalP1LayoutText(xalIdxList([aRt, aU1, aU2, aU3], 0n, null), true, 134217728n);
+  const ta2 = xalP1LayoutText(xalIdxList([aRt, aU1], 0n, null), true, 134217728n);
+  const ta3 = xalP1LayoutText(xalIdxList([aU2], 0n, null), true, 134217728n);
+  if ((al_truthy(al_at(tx1, 12n)) || (!(al_equal(al_at(tx1, 1n), expFull))))) {
+    return "x64 init/freeze/top ordering mismatch";
+  } else if ((al_truthy(al_at(tx2, 12n)) || (!(al_equal(al_at(tx2, 1n), expNotop))))) {
+    return "x64 no-top init list mismatch";
+  } else if ((al_truthy(al_at(tx3, 12n)) || (!(al_equal(al_at(tx3, 1n), expNofreeze))))) {
+    return "x64 no-freeze init/top list mismatch";
+  } else if ((al_truthy(al_at(ta1, 12n)) || (!(al_equal(al_at(ta1, 1n), expFull))))) {
+    return "a64 init/freeze/top ordering mismatch";
+  } else if ((al_truthy(al_at(ta2, 12n)) || (!(al_equal(al_at(ta2, 1n), expNotop))))) {
+    return "a64 no-top init list mismatch";
+  } else if ((al_truthy(al_at(ta3, 12n)) || (!(al_equal(al_at(ta3, 1n), expNofreeze))))) {
+    return "a64 no-freeze init/top list mismatch";
+  } else {
+    return null;
+  }
+}
+
+/** Run all AArch64 and init-freeze-top linker self-test suites in sequence. */
 /** @caps (!fs !exec !actors !try) */
 export function xalStA64Tests(): unknown {
-  const e1 = xalStA64Xao6AndParse();
+  const e0 = xalStInitFreezeTopOrder();
+  const e1 = (al_truthy(e0) ? e0 : xalStA64Xao6AndParse());
   const e2 = (al_truthy(e1) ? e1 : xalStA64LinkAndRelocs());
   const e3 = (al_truthy(e2) ? e2 : xalStA64VeneerAndGuards());
   if (al_truthy(e3)) {

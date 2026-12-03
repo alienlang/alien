@@ -1,12 +1,13 @@
-;;; lib/exp/sse.aln — Pure WHATWG SSE parser & OpenAI streaming accumulator
+;;; lib/exp/sse.aln -- Pure WHATWG SSE parser & OpenAI streaming accumulator
 ;;;
 ;;; 100% pure, --caps none compatible, depends on (import exp.json :as json).
 ;;; Provides incremental single-line SSE classification (parse-chunk-line),
-;;; full-stream WHATWG SSE event parsing (parse-events), and OpenAI Chat
-;;; Completions delta/tool-call accumulation (accumulate-openai-event,
+;;; incremental line- and byte-chunk WHATWG SSE state machines (sse-feed-line,
+;;; sse-feed-chunk), full-stream WHATWG SSE event parsing (parse-events), and
+;;; OpenAI Chat Completions delta/tool-call accumulation (accumulate-openai-event,
 ;;; parse-openai-stream).
 ;;;
-;;; Event map shape returned by parse-events / sse-feed-line:
+;;; Event map shape returned by parse-events / sse-feed-line / sse-feed-chunk:
 ;;;   (map "event" <str> "data" <str> "id" <str>)
 ;;;
 ;;; Tool-call map shape returned by openai-state-tool-calls / parse-openai-stream:
@@ -17,12 +18,19 @@
 (module exp.sse
   (export parse-chunk-line
           sse-state-init
+          sse-state-retry
           sse-feed-line
+          sse-feed-lf-line
           sse-flush
+          sse-chunk-state-init
+          sse-feed-chunk
+          sse-chunk-events
           parse-events
           openai-state-init
           openai-state-content
           openai-state-tool-calls
+          openai-state-choice
+          openai-state-choices
           openai-done-p
           openai-finish-reason
           accumulate-openai-event
@@ -30,7 +38,7 @@
   (import exp.json :as json)
 
   ;; ---------------------------------------------------------------------------
-  ;; Internal string, whitespace & numeric-sort helpers
+  ;; Internal string, whitespace, UTF-8 & numeric-sort helpers
   ;; ---------------------------------------------------------------------------
 
   ;; Checks whether an ASCII byte code is standard whitespace (space, tab, LF, CR).
@@ -76,39 +84,165 @@
       (sub s 3 (len s))
       s))
 
-  ;; Finds the nearest CR (13) or LF (10) byte at or after pos, or -1 if none remains.
-  (def- find-eol ((s str) (pos i64)) -> i64
-    (let ((lf (bytes-find-byte s pos 10))
-          (cr (bytes-find-byte s pos 13)))
-      (cond
-        ((and (fx< lf 0) (fx< cr 0)) -1)
-        ((fx< lf 0) cr)
-        ((fx< cr 0) lf)
-        ((fx< cr lf) cr)
-        (t lf))))
+  ;; Advances index i past valid UTF-8 sequences (using a 4-byte ASCII fast path), returning first invalid index or n.
+  (def- utf8-scan-valid ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((and (fx<= (fx+ i 4) n)
+            (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (utf8-scan-valid s (fx+ i 4) n))
+      (t
+       (let ((b0 (char-code-at s i)))
+         (cond
+           ((fx< b0 128)
+            (utf8-scan-valid s (fx+ i 1) n))
+           ((and (fx>= b0 194) (fx<= b0 223))
+            (if (and (fx< (fx+ i 1) n)
+                     (let ((b1 (char-code-at s (fx+ i 1))))
+                       (and (fx>= b1 128) (fx<= b1 191))))
+              (utf8-scan-valid s (fx+ i 2) n)
+              i))
+           ((and (fx>= b0 224) (fx<= b0 239))
+            (let ((lo (if (fx= b0 224) 160 128))
+                  (hi (if (fx= b0 237) 159 191)))
+              (if (and (fx< (fx+ i 2) n)
+                       (let ((b1 (char-code-at s (fx+ i 1)))
+                             (b2 (char-code-at s (fx+ i 2))))
+                         (and (fx>= b1 lo) (fx<= b1 hi)
+                              (fx>= b2 128) (fx<= b2 191))))
+                (utf8-scan-valid s (fx+ i 3) n)
+                i)))
+           ((and (fx>= b0 240) (fx<= b0 244))
+            (let ((lo (if (fx= b0 240) 144 128))
+                  (hi (if (fx= b0 244) 143 191)))
+              (if (and (fx< (fx+ i 3) n)
+                       (let ((b1 (char-code-at s (fx+ i 1)))
+                             (b2 (char-code-at s (fx+ i 2)))
+                             (b3 (char-code-at s (fx+ i 3))))
+                         (and (fx>= b1 lo) (fx<= b1 hi)
+                              (fx>= b2 128) (fx<= b2 191)
+                              (fx>= b3 128) (fx<= b3 191))))
+                (utf8-scan-valid s (fx+ i 4) n)
+                i)))
+           (t i))))))
 
-  ;; Splits raw SSE text into logical lines across CRLF, LF, and bare CR endings.
-  (def- split-sse-lines-loop ((s str) (pos i64) (n i64) (acc list)) -> list
-    (if (fx>= pos n)
-      (reverse acc)
-      (let ((eol (find-eol s pos)))
-        (if (fx< eol 0)
-          (reverse (cons (sub s pos n) acc))
-          (let* ((line (sub s pos eol))
-                 (b (char-code-at s eol))
-                 (next (if (and (fx= b 13)
-                                (fx< (fx+ eol 1) n)
-                                (fx= (char-code-at s (fx+ eol 1)) 10))
-                         (fx+ eol 2)
-                         (fx+ eol 1))))
-            (split-sse-lines-loop s next n (cons line acc)))))))
-
-  ;; Splits raw SSE payload text into a list of logical lines across CRLF, LF, and bare CR endings.
-  (def- split-sse-lines ((raw-text str)) -> list
-    (let ((n (len raw-text)))
-      (if (fx= n 0)
+  ;; Checks whether trailing bytes s[j..n) form a valid incomplete UTF-8 prefix that a subsequent chunk can complete.
+  (def- utf8-incomplete-prefix-p ((s str) (j i64) (n i64)) -> bool
+    (let ((rem (fx- n j)))
+      (if (or (fx<= rem 0) (fx>= rem 4))
         nil
-        (split-sse-lines-loop raw-text 0 n nil))))
+        (let ((b0 (char-code-at s j)))
+          (cond
+            ((fx= rem 1)
+             (and (fx>= b0 194) (fx<= b0 244)))
+            ((fx= rem 2)
+             (cond
+               ((and (fx>= b0 224) (fx<= b0 239))
+                (let ((lo (if (fx= b0 224) 160 128))
+                      (hi (if (fx= b0 237) 159 191))
+                      (b1 (char-code-at s (fx+ j 1))))
+                  (and (fx>= b1 lo) (fx<= b1 hi))))
+               ((and (fx>= b0 240) (fx<= b0 244))
+                (let ((lo (if (fx= b0 240) 144 128))
+                      (hi (if (fx= b0 244) 143 191))
+                      (b1 (char-code-at s (fx+ j 1))))
+                  (and (fx>= b1 lo) (fx<= b1 hi))))
+               (t nil)))
+            (t
+             (and (fx>= b0 240) (fx<= b0 244)
+                  (let ((lo (if (fx= b0 240) 144 128))
+                        (hi (if (fx= b0 244) 143 191))
+                        (b1 (char-code-at s (fx+ j 1)))
+                        (b2 (char-code-at s (fx+ j 2))))
+                    (and (fx>= b1 lo) (fx<= b1 hi)
+                         (fx>= b2 128) (fx<= b2 191))))))))))
+
+  ;; Computes the WHATWG maximal subpart byte length (1..3) for an ill-formed UTF-8 sequence starting at s[j].
+  (def- utf8-invalid-subpart-len ((s str) (j i64) (n i64)) -> i64
+    (let ((b0 (char-code-at s j)))
+      (cond
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (let ((lo (if (fx= b0 224) 160 128))
+               (hi (if (fx= b0 237) 159 191)))
+           (if (and (fx< (fx+ j 1) n)
+                    (let ((b1 (char-code-at s (fx+ j 1))))
+                      (and (fx>= b1 lo) (fx<= b1 hi))))
+             2
+             1)))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (let ((lo (if (fx= b0 240) 144 128))
+               (hi (if (fx= b0 244) 143 191)))
+           (if (and (fx< (fx+ j 1) n)
+                    (let ((b1 (char-code-at s (fx+ j 1))))
+                      (and (fx>= b1 lo) (fx<= b1 hi))))
+             (if (and (fx< (fx+ j 2) n)
+                      (let ((b2 (char-code-at s (fx+ j 2))))
+                        (and (fx>= b2 128) (fx<= b2 191))))
+               3
+               2)
+             1)))
+        (t 1))))
+
+  ;; Replaces ill-formed UTF-8 sequences in s[i..n) with U+FFFD, returning (cons decoded trailing-prefix).
+  (def- utf8-decode-loop ((s str) (i i64) (n i64) (fffd str) (hold-tail bool) (acc list))
+    (let ((j (utf8-scan-valid s i n)))
+      (if (fx>= j n)
+        (let* ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
+               (out (if (null acc1) "" (string-join (reverse acc1) ""))))
+          (cons out ""))
+        (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
+          (if (and hold-tail (utf8-incomplete-prefix-p s j n))
+            (let ((out (if (null acc1) "" (string-join (reverse acc1) ""))))
+              (cons out (sub s j n)))
+            (let ((skip (utf8-invalid-subpart-len s j n)))
+              (utf8-decode-loop s (fx+ j skip) n fffd hold-tail (cons fffd acc1))))))))
+
+  ;; Decodes raw bytes using WHATWG UTF-8 replacement semantics, returning s zero-copy when already valid.
+  (def- utf8-decode-replace ((s str)) -> str
+    (let* ((n (len s))
+           (j (utf8-scan-valid s 0 n)))
+      (if (fx>= j n)
+        s
+        (let ((fffd (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))))
+              (acc0 (if (fx> j 0) (list (sub s 0 j)) nil))
+              (skip (utf8-invalid-subpart-len s j n)))
+          (car (utf8-decode-loop s (fx+ j skip) n fffd nil (cons fffd acc0)))))))
+
+  ;; Decodes one byte chunk using WHATWG UTF-8 replacement, holding any valid incomplete trailing UTF-8 prefix.
+  (def- utf8-decode-chunk ((s str))
+    (let* ((n (len s))
+           (j (utf8-scan-valid s 0 n)))
+      (cond
+        ((fx>= j n) (cons s ""))
+        ((utf8-incomplete-prefix-p s j n)
+         (cons (if (fx> j 0) (sub s 0 j) "") (sub s j n)))
+        (t
+         (let ((fffd (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))))
+               (acc0 (if (fx> j 0) (list (sub s 0 j)) nil))
+               (skip (utf8-invalid-subpart-len s j n)))
+           (utf8-decode-loop s (fx+ j skip) n fffd t (cons fffd acc0)))))))
+
+  ;; Parses ASCII digits into a non-negative 61-bit fixnum, saturating at max fixnum without wrapping, or -1 on invalid byte.
+  (def- parse-retry-ms-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (char-code-at s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          -1
+          (let* ((d (fx- b 48))
+                 (next-acc
+                   (if (or (fx> acc 115292150460684697)
+                           (and (fx= acc 115292150460684697) (fx> d 5)))
+                     1152921504606846975
+                     (fx+ (fx* acc 10) d))))
+            (parse-retry-ms-loop s (fx+ i 1) n next-acc))))))
+
+  ;; Validates and parses a WHATWG retry field value (non-empty ASCII digits only), returning ms or -1 if invalid.
+  (def- parse-retry-ms ((val str)) -> i64
+    (let ((n (len val)))
+      (if (fx= n 0)
+        -1
+        (parse-retry-ms-loop val 0 n 0))))
 
   ;; Reverses a prefix list onto a tail list in O(1) stack space.
   (def- rev-append ((rev list) (tail list)) -> list
@@ -146,102 +280,316 @@
   ;; WHATWG Server-Sent Events (SSE) parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Classifies a single SSE line into a tagged pair for live incremental streaming loops.
-  ;; Returns (cons 'blank ""), (cons 'comment txt), (cons 'data val), (cons 'event val),
-  ;; (cons 'id val), or (cons 'other (cons field val)), stripping one space after ':'.
-  (def parse-chunk-line ((line str))
-    (let* ((s (strip-line-ending line))
-           (n (len s)))
-      (cond
-        ((fx= n 0) (cons 'blank ""))
-        ((fx= (char-code-at s 0) 58) (cons 'comment (sub s 1 n)))
-        (t
-         (let* ((colon (bytes-find-byte s 0 58))
-                (field (if (fx< colon 0) s (sub s 0 colon)))
-                (val (if (fx< colon 0)
-                       ""
-                       (let ((vstart (fx+ colon 1)))
-                         (if (and (fx< vstart n) (fx= (char-code-at s vstart) 32))
-                           (sub s (fx+ vstart 1) n)
-                           (sub s vstart n))))))
-           (cond
-             ((equal field "data") (cons 'data val))
-             ((equal field "event") (cons 'event val))
-             ((equal field "id") (cons 'id val))
-             (t (cons 'other (cons field val)))))))))
+  ;; Classifies a UTF-8-decoded, line-ending-stripped SSE slice s[pos..eol) into a tagged (kind . val) pair without copying the full line.
+  (def- parse-clean-slice ((s str) (pos i64) (eol i64))
+    (cond
+      ((fx>= pos eol) (cons 'blank ""))
+      ((fx= (char-code-at s pos) 58) (cons 'comment (sub s (fx+ pos 1) eol)))
+      (t
+       (let* ((raw-colon (bytes-find-byte s pos 58))
+              (has-colon (and (fx>= raw-colon 0) (fx< raw-colon eol)))
+              (field (if has-colon (sub s pos raw-colon) (sub s pos eol)))
+              (val (if has-colon
+                     (let ((vstart (fx+ raw-colon 1)))
+                       (if (and (fx< vstart eol) (fx= (char-code-at s vstart) 32))
+                         (sub s (fx+ vstart 1) eol)
+                         (sub s vstart eol)))
+                     "")))
+         (cond
+           ((equal field "data") (cons 'data val))
+           ((equal field "event") (cons 'event val))
+           ((equal field "id") (cons 'id val))
+           ((equal field "retry") (cons 'retry val))
+           (t (cons 'other (cons field val))))))))
 
-  ;; Creates an empty incremental SSE event parser state with default message event buffers.
+  ;; Classifies a UTF-8-decoded, line-ending-stripped SSE line into a tagged (kind . val) pair.
+  (def- parse-clean-line ((s str))
+    (parse-clean-slice s 0 (len s)))
+
+  ;; Decodes UTF-8 with replacement, strips trailing CR/LF, and classifies one SSE line into a tagged pair.
+  ;; Returns 'blank, 'comment, 'data, 'event, 'id, 'retry, or ('other . (field . val)).
+  (def parse-chunk-line ((line str))
+    (parse-clean-line (strip-line-ending (utf8-decode-replace line))))
+
+  ;; Creates an empty incremental SSE event parser state with default message event buffers and nil retry.
   (def sse-state-init ()
     (map "data-parts" nil
          "event-type" ""
          "last-id" ""
+         "retry" nil
          "seen-line" nil))
 
-  ;; Dispatches buffered data lines into an event map if any data: line was seen, resetting buffers.
-  (def sse-flush ((st map))
+  ;; Returns the last valid WHATWG retry interval in milliseconds from an SSE line or chunk state, or nil.
+  (def sse-state-retry ((st map))
+    (if (has st "sse")
+      (get (get st "sse") "retry")
+      (get st "retry")))
+
+  ;; Dispatches buffered data lines from a line-level SSE state, preserving last-id, retry, and seen-line.
+  (def- sse-flush-line-state ((st map))
     (let ((parts (get st "data-parts"))
           (last-id (get st "last-id"))
+          (retry (get st "retry"))
           (seen-line (get st "seen-line")))
       (if (null parts)
-        (cons (map "data-parts" nil "event-type" "" "last-id" last-id "seen-line" seen-line) nil)
+        (if (fx= (len (get st "event-type")) 0)
+          (cons st nil)
+          (cons (map "data-parts" nil "event-type" "" "last-id" last-id "retry" retry "seen-line" seen-line) nil))
         (let* ((ev-raw (get st "event-type"))
                (ev-type (if (fx= (len ev-raw) 0) "message" ev-raw))
-               (data-str (string-join (reverse parts) "\n"))
+               (data-str (if (null (cdr parts)) (car parts) (string-join (reverse parts) "\n")))
                (ev (map "event" ev-type "data" data-str "id" last-id))
-               (next-st (map "data-parts" nil "event-type" "" "last-id" last-id "seen-line" seen-line)))
+               (next-st (map "data-parts" nil "event-type" "" "last-id" last-id "retry" retry "seen-line" seen-line)))
           (cons next-st ev)))))
 
-  ;; Feeds one SSE line into parser state, returning (cons next-state event-or-nil).
-  ;; Strips one optional leading UTF-8 BOM on line 1; emits on blank lines; ignores comments and NUL ids.
-  (def sse-feed-line ((st map) (line str))
-    (let* ((first-line (not (get st "seen-line")))
-           (clean-line (if first-line (strip-utf8-bom line) line))
-           (st1 (if first-line (put st "seen-line" t) st))
-           (parsed (parse-chunk-line clean-line))
-           (kind (car parsed))
-           (val (cdr parsed)))
+  ;; Dispatches buffered data lines into an event map if any data: line was seen, preserving last-id, retry, and seen-line.
+  ;; Accepts both line state (sse-state-init) and byte-chunk state (sse-chunk-state-init).
+  (def sse-flush ((st map))
+    (if (has st "sse")
+      (let* ((flushed (sse-flush-line-state (get st "sse")))
+             (flushed-sse (car flushed))
+             (ev (cdr flushed))
+             (last-evs (if (null ev) nil (list ev))))
+        (cons (put (put st "sse" flushed-sse) "last-events" last-evs) ev))
+      (sse-flush-line-state st)))
+
+  ;; Applies one classified (kind . val) SSE field pair to line-level parser state.
+  (def- sse-apply-parsed ((st map) parsed)
+    (let ((kind (car parsed))
+          (val (cdr parsed)))
       (cond
-        ((eq kind 'blank) (sse-flush st1))
-        ((eq kind 'comment) (cons st1 nil))
+        ((eq kind 'blank) (sse-flush-line-state st))
+        ((eq kind 'comment) (cons st nil))
         ((eq kind 'data)
-         (cons (put st1 "data-parts" (cons val (get st1 "data-parts"))) nil))
+         (cons (put st "data-parts" (cons val (get st "data-parts"))) nil))
         ((eq kind 'event)
-         (cons (put st1 "event-type" val) nil))
+         (cons (put st "event-type" val) nil))
         ((eq kind 'id)
          ;; WHATWG SSE: ignore id fields containing U+0000 NULL
          (if (fx< (bytes-find-byte val 0 0) 0)
-           (cons (put st1 "last-id" val) nil)
-           (cons st1 nil)))
-        (t (cons st1 nil)))))
+           (cons (put st "last-id" val) nil)
+           (cons st nil)))
+        ((eq kind 'retry)
+         (let ((ms (parse-retry-ms val)))
+           (if (fx>= ms 0)
+             (cons (put st "retry" ms) nil)
+             (cons st nil))))
+        (t (cons st nil)))))
 
-  ;; Folds SSE lines sequentially through sse-feed-line and flushes any pending event at EOF.
-  (def- parse-events-loop ((lines list) (st map) (acc list)) -> list
-    (if (null lines)
-      (let* ((flushed (sse-flush st))
-             (ev (cdr flushed)))
-        (reverse (if (null ev) acc (cons ev acc))))
-      (let* ((step (sse-feed-line st (car lines)))
-             (next-st (car step))
-             (ev (cdr step))
-             (next-acc (if (null ev) acc (cons ev acc))))
-        (parse-events-loop (cdr lines) next-st next-acc))))
+  ;; Feeds one already UTF-8-decoded, BOM-handled, EOL-stripped slice s[pos..eol) into parser state.
+  (def- sse-feed-clean-slice ((st map) (s str) (pos i64) (eol i64))
+    (sse-apply-parsed st (parse-clean-slice s pos eol)))
 
-  ;; Parses raw WHATWG SSE text into a list of event maps, flushing on blank lines and EOF.
+  ;; Feeds one already UTF-8-decoded, BOM-handled, EOL-stripped line into parser state.
+  (def- sse-feed-clean-line ((st map) (s str))
+    (sse-apply-parsed st (parse-clean-line s)))
+
+  ;; Strips one trailing LF (and one immediately preceding CR if present), preserving bare trailing CRs.
+  (def- strip-lf-ending ((line str)) -> str
+    (let ((n0 (len line)))
+      (if (and (fx> n0 0) (fx= (char-code-at line (fx- n0 1)) 10))
+        (let* ((n1 (fx- n0 1))
+               (n2 (if (and (fx> n1 0) (fx= (char-code-at line (fx- n1 1)) 13))
+                     (fx- n1 1)
+                     n1)))
+          (sub line 0 n2))
+        line)))
+
+  ;; Splits a decoded string on every CR (13), feeding each segment into parser state and returning (cons st ev-rev).
+  (def- feed-cr-segments-loop ((s str) (pos i64) (n i64) (st map) (ev-rev list))
+    (let ((cr (if (fx< pos n) (bytes-find-byte s pos 13) -1)))
+      (if (fx< cr 0)
+        (let* ((seg (if (fx= pos 0) s (sub s pos n)))
+               (step (sse-feed-clean-line st seg))
+               (st1 (car step))
+               (ev (cdr step))
+               (ev-rev1 (if (null ev) ev-rev (cons ev ev-rev))))
+          (cons st1 ev-rev1))
+        (let* ((seg (sub s pos cr))
+               (step (sse-feed-clean-line st seg))
+               (st1 (car step))
+               (ev (cdr step))
+               (ev-rev1 (if (null ev) ev-rev (cons ev ev-rev))))
+          (feed-cr-segments-loop s (fx+ cr 1) n st1 ev-rev1)))))
+
+  ;; Feeds one raw SSE line into parser state, returning (cons next-state event-or-nil).
+  ;; Decodes UTF-8, strips line-1 BOM and one trailing CR/LF, and splits any remaining embedded CRs (use sse-feed-lf-line or sse-feed-chunk for multi-event lines).
+  (def sse-feed-line ((st map) (line str))
+    (let* ((decoded (utf8-decode-replace line))
+           (first-line (not (get st "seen-line")))
+           (clean-bom (if first-line (strip-utf8-bom decoded) decoded))
+           (st1 (if first-line (put st "seen-line" t) st))
+           (s (strip-line-ending clean-bom))
+           (n (len s)))
+      (if (or (fx= n 0) (fx< (bytes-find-byte s 0 13) 0))
+        (sse-feed-clean-line st1 s)
+        (let* ((res (feed-cr-segments-loop s 0 n st1 nil))
+               (ev-rev (cdr res)))
+          (cons (car res) (if (null ev-rev) nil (car ev-rev)))))))
+
+  ;; Feeds one pre-chomped line from an LF-based reader (e.g. proc-read-line or read-line, which strip \n / \r\n), returning (cons next-st events-list).
+  ;; Splits any remaining CR as a WHATWG CR terminator; use sse-feed-chunk on raw wire byte streams for exact WHATWG CRLF/CR/EOF semantics.
+  (def sse-feed-lf-line ((st map) (line str))
+    (let* ((decoded (utf8-decode-replace line))
+           (first-line (not (get st "seen-line")))
+           (clean-bom (if first-line (strip-utf8-bom decoded) decoded))
+           (st1 (if first-line (put st "seen-line" t) st))
+           (s (strip-lf-ending clean-bom))
+           (res (feed-cr-segments-loop s 0 (len s) st1 nil)))
+      (cons (car res) (reverse (cdr res)))))
+
+  ;; Scans decoded SSE text in O(N) via monotonic CR/LF cursors, dispatching only on blank lines and discarding EOF tails.
+  (def- parse-events-scan ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64) (st map) (acc list)) -> list
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos))
+                  (bytes-find-byte s pos 10)
+                  next-lf))
+            (cr (if (and (fx>= next-cr 0) (fx< next-cr pos))
+                  (bytes-find-byte s pos 13)
+                  next-cr)))
+        (if (and (fx< lf 0) (fx< cr 0))
+          ;; WHATWG SSE: discard unterminated final line and pending data at EOF
+          (reverse acc)
+          (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf))))
+                 (eol (if use-cr cr lf))
+                 (next-pos (if use-cr
+                             (if (fx= lf (fx+ cr 1)) (fx+ cr 2) (fx+ cr 1))
+                             (fx+ lf 1))))
+            (cond
+              ((fx= eol pos)
+               (let* ((flushed (sse-flush-line-state st))
+                      (next-st (car flushed))
+                      (ev (cdr flushed))
+                      (next-acc (if (null ev) acc (cons ev acc))))
+                 (parse-events-scan s next-pos n lf cr next-st next-acc)))
+              ((fx= (char-code-at s pos) 58)
+               (parse-events-scan s next-pos n lf cr st acc))
+              (t
+               (let* ((step (sse-feed-clean-slice st s pos eol))
+                      (next-st (car step))
+                      (ev (cdr step))
+                      (next-acc (if (null ev) acc (cons ev acc))))
+                 (parse-events-scan s next-pos n lf cr next-st next-acc)))))))))
+
+  ;; Parses raw WHATWG SSE bytes into a list of event maps, decoding UTF-8, stripping BOM, and discarding EOF tails.
   (def parse-events ((raw-text str)) -> list
-    (parse-events-loop (split-sse-lines raw-text) (sse-state-init) nil))
+    (if (fx= (len raw-text) 0)
+      nil
+      (let* ((decoded (utf8-decode-replace raw-text))
+             (clean (strip-utf8-bom decoded))
+             (n (len clean)))
+        (if (fx= n 0)
+          nil
+          (let ((init-lf (bytes-find-byte clean 0 10))
+                (init-cr (bytes-find-byte clean 0 13))
+                (st0 (put (sse-state-init) "seen-line" t)))
+            (parse-events-scan clean 0 n init-lf init-cr st0 nil))))))
+
+  ;; Creates an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF.
+  (def sse-chunk-state-init ()
+    (map "sse" (put (sse-state-init) "seen-line" t)
+         "utf8-pending" ""
+         "line-parts" nil
+         "pending-cr" nil
+         "bom-checked" nil
+         "last-events" nil))
+
+  ;; Returns the list of SSE event maps emitted by the most recent sse-feed-chunk (or sse-flush) call in stream order.
+  (def sse-chunk-events ((st map)) -> list
+    (get st "last-events"))
+
+  ;; Scans one decoded chunk slice with monotonic CR/LF cursors, returning (list sse-st line-parts pending-cr evs-rev).
+  (def- scan-chunk-loop ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64) (sse-st map) (line-parts list) (ev-rev list))
+    (if (fx>= pos n)
+      (list sse-st line-parts nil ev-rev)
+      (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos))
+                  (bytes-find-byte s pos 10)
+                  next-lf))
+            (cr (if (and (fx>= next-cr 0) (fx< next-cr pos))
+                  (bytes-find-byte s pos 13)
+                  next-cr)))
+        (if (and (fx< lf 0) (fx< cr 0))
+          (list sse-st (cons (sub s pos n) line-parts) nil ev-rev)
+          (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf))))
+                 (eol (if use-cr cr lf))
+                 (is-crlf (and use-cr (fx= lf (fx+ cr 1))))
+                 (next-pos (if use-cr
+                             (if is-crlf (fx+ cr 2) (fx+ cr 1))
+                             (fx+ lf 1)))
+                 (trail-cr (and use-cr (not is-crlf) (fx= next-pos n)))
+                 (step
+                   (if (null line-parts)
+                     (cond
+                       ((fx= eol pos) (sse-flush-line-state sse-st))
+                       ((fx= (char-code-at s pos) 58) (cons sse-st nil))
+                       (t (sse-feed-clean-slice sse-st s pos eol)))
+                     (let* ((parts1 (if (fx> eol pos) (cons (sub s pos eol) line-parts) line-parts))
+                            (full-line (string-join (reverse parts1) "")))
+                       (sse-feed-clean-line sse-st full-line))))
+                 (sse-st1 (car step))
+                 (ev (cdr step))
+                 (next-ev-rev (if (null ev) ev-rev (cons ev ev-rev))))
+            (if trail-cr
+              (list sse-st1 nil t next-ev-rev)
+              (scan-chunk-loop s next-pos n lf cr sse-st1 nil next-ev-rev)))))))
+
+  ;; Feeds one raw byte chunk into streaming SSE chunk state, returning (cons next-st emitted-events-list).
+  ;; Handles arbitrary splits across multi-byte UTF-8 sequences, leading UTF-8 BOM, and CRLF boundaries in O(1) retained event memory.
+  (def sse-feed-chunk ((st map) (chunk str))
+    (if (fx= (len chunk) 0)
+      (cons (if (null (get st "last-events")) st (put st "last-events" nil)) nil)
+      (let* ((pending0 (get st "utf8-pending"))
+             (raw (if (fx= (len pending0) 0) chunk (cat pending0 chunk)))
+             (dec-res (utf8-decode-chunk raw))
+             (decoded (car dec-res))
+             (next-utf8-pending (cdr dec-res)))
+        (if (fx= (len decoded) 0)
+          (cons (put (put st "utf8-pending" next-utf8-pending) "last-events" nil) nil)
+          (let* ((bom-checked0 (get st "bom-checked"))
+                 (s0 (if bom-checked0 decoded (strip-utf8-bom decoded)))
+                 (n0 (len s0)))
+            (if (fx= n0 0)
+              (cons (put (put (put st "utf8-pending" next-utf8-pending) "bom-checked" t) "last-events" nil) nil)
+              (let* ((pending-cr0 (get st "pending-cr"))
+                     (start-pos (if (and pending-cr0 (fx= (char-code-at s0 0) 10)) 1 0)))
+                (if (fx>= start-pos n0)
+                  (cons (put (put (put (put st "utf8-pending" next-utf8-pending) "bom-checked" t) "pending-cr" nil) "last-events" nil) nil)
+                  (let* ((init-lf (bytes-find-byte s0 start-pos 10))
+                         (init-cr (bytes-find-byte s0 start-pos 13))
+                         (scan-res (scan-chunk-loop s0 start-pos n0 init-lf init-cr (get st "sse") (get st "line-parts") nil))
+                         (sse-st1 (car scan-res))
+                         (next-parts (car (cdr scan-res)))
+                         (next-pending-cr (car (cdr (cdr scan-res))))
+                         (chunk-ev-rev (car (cdr (cdr (cdr scan-res)))))
+                         (chunk-events (reverse chunk-ev-rev))
+                         (next-st (map "sse" sse-st1
+                                       "utf8-pending" next-utf8-pending
+                                       "line-parts" next-parts
+                                       "pending-cr" next-pending-cr
+                                       "bom-checked" t
+                                       "last-events" chunk-events)))
+                    (cons next-st chunk-events))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; OpenAI Chat Completions streaming accumulator
   ;; ---------------------------------------------------------------------------
 
-  ;; Initializes an empty accumulator state for OpenAI SSE chat completion chunks.
+  ;; Initializes an empty accumulator state for OpenAI SSE chat completion chunks across one or more choices.
   (def openai-state-init ()
-    (map "content-parts" nil
+    (map "choices" (map)
+         "content-parts" nil
          "tool-calls" (map)
          "done" nil
          "finish-reason" ""))
 
-  ;; Joins all accumulated choices[0].delta.content fragments into the complete text string.
+  ;; Creates an empty per-choice accumulator slot for OpenAI n > 1 multi-choice streams.
+  (def- openai-empty-choice ()
+    (map "content-parts" nil
+         "tool-calls" (map)
+         "finish-reason" ""))
+
+  ;; Joins all accumulated choice 0 delta.content fragments into the complete text string.
   (def openai-state-content ((state map)) -> str
     (string-join (reverse (get state "content-parts")) ""))
 
@@ -249,7 +597,7 @@
   (def openai-done-p ((state map)) -> bool
     (if (get state "done") t nil))
 
-  ;; Returns the last non-empty choices[0].finish_reason observed, or "" if none yet.
+  ;; Returns the last non-empty choice 0 finish_reason observed, or "" if none yet.
   (def openai-finish-reason ((state map)) -> str
     (get state "finish-reason"))
 
@@ -269,11 +617,41 @@
                          "function" (map "name" name-str "arguments" args-str))))
         (finalize-tool-calls-loop tc-map (cdr indices) (cons entry acc)))))
 
-  ;; Returns accumulated tool calls sorted in ascending numeric index order.
+  ;; Returns accumulated choice 0 tool calls sorted in ascending numeric index order.
   (def openai-state-tool-calls ((state map)) -> list
     (let* ((tc-map (get state "tool-calls"))
            (sorted-idx (sort-int-keys (map-keys tc-map))))
       (finalize-tool-calls-loop tc-map sorted-idx nil)))
+
+  ;; Finalizes one per-choice accumulator slot into a map with content, tool-calls, and finish-reason.
+  (def- finalize-choice-slot ((slot map))
+    (let* ((tc-map (get slot "tool-calls"))
+           (sorted-idx (sort-int-keys (map-keys tc-map))))
+      (map "content" (string-join (reverse (get slot "content-parts")) "")
+           "tool-calls" (finalize-tool-calls-loop tc-map sorted-idx nil)
+           "finish-reason" (get slot "finish-reason"))))
+
+  ;; Returns the finalized choice map (content, tool-calls, finish-reason) for a given integer choice index.
+  (def openai-state-choice ((state map) (index i64))
+    (let ((choices-map (get state "choices")))
+      (if (has choices-map index)
+        (finalize-choice-slot (get choices-map index))
+        (map "content" "" "tool-calls" nil "finish-reason" ""))))
+
+  ;; Materializes per-choice accumulator slots into a list of (cons index finalized-choice-map) in index order.
+  (def- finalize-choices-loop ((choices-map map) (indices list) (acc list)) -> list
+    (if (null indices)
+      (reverse acc)
+      (let ((idx (car indices)))
+        (finalize-choices-loop choices-map
+                               (cdr indices)
+                               (cons (cons idx (finalize-choice-slot (get choices-map idx))) acc)))))
+
+  ;; Returns all observed OpenAI choices sorted by ascending integer index as (cons idx choice-map) pairs.
+  (def openai-state-choices ((state map)) -> list
+    (let* ((choices-map (get state "choices"))
+           (sorted-idx (sort-int-keys (map-keys choices-map))))
+      (finalize-choices-loop choices-map sorted-idx nil)))
 
   ;; Formats an in-stream OpenAI {"error": ...} payload into a readable error message string.
   (def- format-stream-error (err-val) -> str
@@ -336,7 +714,7 @@
           step
           (merge-tool-calls-loop tcs (fx+ i 1) n (cdr step))))))
 
-  ;; Applies a parsed OpenAI choices[0].delta object to state and returns (cons t (list state delta-str)).
+  ;; Applies a parsed OpenAI choice delta object to a choice slot and returns (cons t (list next-slot delta-str)).
   (def- apply-openai-delta ((state map) (delta map))
     (let* ((has-content (and (has delta "content") (not (json/json-null-p (get delta "content")))))
            (content-val (if has-content (get delta "content") "")))
@@ -356,8 +734,65 @@
                     merged
                     (cons t (list (put state1 "tool-calls" (cdr merged)) content-val)))))))))))
 
-  ;; Folds one SSE data payload into OpenAI streaming state, yielding (cons t (list next-state delta-str)).
-  ;; Ignores post-[DONE] events as no-ops; handles [DONE], errors, malformed JSON, and content/tool_calls.
+  ;; Applies one OpenAI choice object to its indexed slot in state, mirroring choice 0 into top-level fields.
+  (def- apply-one-openai-choice ((state map) choice)
+    (if (not (mapp choice))
+      (cons nil "SSE choices entry must be an object")
+      (let* ((has-idx (and (has choice "index") (not (json/json-null-p (get choice "index")))))
+             (idx-ok (if has-idx (nonneg-fixnum-p (get choice "index")) t)))
+        (if (not idx-ok)
+          (cons nil "SSE choice index must be a non-negative integer")
+          (let* ((cidx (if has-idx (get choice "index") 0))
+                 (choices-map (get state "choices"))
+                 (slot0 (if (has choices-map cidx) (get choices-map cidx) (openai-empty-choice)))
+                 (fr (json/get-str choice "finish_reason" ""))
+                 (slot1 (if (fx> (len fr) 0) (put slot0 "finish-reason" fr) slot0))
+                 (has-delta (and (has choice "delta") (not (json/json-null-p (get choice "delta"))))))
+            (if (not has-delta)
+              (let* ((next-choices (put choices-map cidx slot1))
+                     (st1 (put state "choices" next-choices))
+                     (st2 (if (fx= cidx 0)
+                            (put (put (put st1 "content-parts" (get slot1 "content-parts"))
+                                      "tool-calls" (get slot1 "tool-calls"))
+                                 "finish-reason" (get slot1 "finish-reason"))
+                            st1)))
+                (cons t (list st2 "")))
+              (let ((delta (get choice "delta")))
+                (if (not (mapp delta))
+                  (cons nil "SSE choice delta must be an object")
+                  (let ((applied (apply-openai-delta slot1 delta)))
+                    (if (null (car applied))
+                      applied
+                      (let* ((slot2 (car (cdr applied)))
+                             (delta-str (car (cdr (cdr applied))))
+                             (next-choices (put choices-map cidx slot2))
+                             (st1 (put state "choices" next-choices))
+                             (st2 (if (fx= cidx 0)
+                                    (put (put (put st1 "content-parts" (get slot2 "content-parts"))
+                                              "tool-calls" (get slot2 "tool-calls"))
+                                         "finish-reason" (get slot2 "finish-reason"))
+                                    st1))
+                             (c0-delta (if (fx= cidx 0) delta-str "")))
+                        (cons t (list st2 c0-delta)))))))))))))
+
+  ;; Iterates all entries in an OpenAI choices array, updating each indexed choice and returning choice 0 delta text.
+  (def- apply-openai-choices-loop ((choices vec) (i i64) (n i64) (state map) (c0-deltas-rev list))
+    (if (fx>= i n)
+      (let ((delta0 (cond
+                      ((null c0-deltas-rev) "")
+                      ((null (cdr c0-deltas-rev)) (car c0-deltas-rev))
+                      (t (string-join (reverse c0-deltas-rev) "")))))
+        (cons t (list state delta0)))
+      (let ((step (apply-one-openai-choice state (at choices i))))
+        (if (null (car step))
+          step
+          (let* ((next-st (car (cdr step)))
+                 (d0 (car (cdr (cdr step))))
+                 (next-deltas (if (fx> (len d0) 0) (cons d0 c0-deltas-rev) c0-deltas-rev)))
+            (apply-openai-choices-loop choices (fx+ i 1) n next-st next-deltas))))))
+
+  ;; Folds one SSE data payload into OpenAI streaming state, yielding (cons t (list next-state choice0-delta-str)).
+  ;; Tracks per-index choices for n > 1 streams; ignores post-[DONE] events; rejects errors and malformed JSON.
   (def accumulate-openai-event ((state map) (data-str str))
     (if (openai-done-p state)
       (cons t (list state ""))
@@ -385,18 +820,7 @@
                         (cons nil "SSE choices field must be an array"))
                        ((fx= (len choices) 0) (cons t (list state "")))
                        (t
-                        (let ((c0 (at choices 0)))
-                          (if (not (mapp c0))
-                            (cons nil "SSE choices[0] must be an object")
-                            (let* ((fr (json/get-str c0 "finish_reason" ""))
-                                   (state1 (if (fx> (len fr) 0) (put state "finish-reason" fr) state))
-                                   (has-delta (and (has c0 "delta") (not (json/json-null-p (get c0 "delta"))))))
-                              (if (not has-delta)
-                                (cons t (list state1 ""))
-                                (let ((delta (get c0 "delta")))
-                                  (if (not (mapp delta))
-                                    (cons nil "SSE choices[0].delta must be an object")
-                                    (apply-openai-delta state1 delta)))))))))))))))))))
+                        (apply-openai-choices-loop choices 0 (len choices) state nil)))))))))))))
 
   ;; Folds a list of parsed SSE events through accumulate-openai-event until completion or error.
   (def- fold-openai-events ((events list) (state map))

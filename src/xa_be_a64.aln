@@ -11588,8 +11588,8 @@
         (cons (list 'str-x 0 16 0))
         (xa-be-a64-init-quotes-loop (cdr quos) m1 cm1)))))
 
-;; Synthesize the `xa_init_program` function (counted GC frame, symbol/bigint/quote init, optional sandbox guard,
-;; and invocation of `top-fn` unless skipped under `--sandbox-worker`).
+;; Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
+;; for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
 (def xa-be-a64-init-program-ir-as (initlbl allowskip cmod top-fn fn-lbl-map)
   (let* ((qr (xa-be-a64-init-quotes-loop (reverse (xa-cmod-xcmquos cmod)) 0 cmod nil))
          (nq0 (nth 0 qr))
@@ -11624,26 +11624,53 @@
          (st2 (list (xa-rev-prepend (reverse quocode-rev)
                       (xa-rev-prepend (reverse symbig-rev) (nth 0 st1)))
                     nil cmod1))
+         (split-xao (and allowskip (null sb-p) (not (equal initlbl "xa_init_program"))))
          (has-top (or (not (null (xa-cmod-xcmtops cmod1)))
                       (xa-sb-has-p top-fn fn-lbl-map)))
          (skip-lbl (if (equal (len (xa-cmod-xcmobjpfx cmod1)) 0)
                      ".La_skip_top"
                      (cat ".La_skip_top_" (xa-cmod-xcmobjpfx cmod1))))
-         (st3 (if has-top
-                (if (and allowskip (null sb-p))
-                  (->> st2
-                    (xa-be-a64-emit (list 'adr-lbl 16 "rt_opt_sbworker"))
-                    (xa-be-a64-emit (list 'ldr-x 16 16 0))
-                    (xa-be-a64-emit (list 'cmp-i 16 0))
-                    (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
-                    (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
-                    (xa-be-a64-emit (list 'lbl skip-lbl)))
-                  (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)) st2))
-                st2))
-         (st4 (->> st3
-                (xa-be-a64-emit (list 'mov-rr 31 29))
-                (xa-be-a64-emit (list 'ldp-post 29 30 31 2))
-                (xa-be-a64-emit (list 'ret)))))
+         (st4 (if split-xao
+                (let ((st-end (->> st2
+                                (xa-be-a64-emit (list 'mov-rr 31 29))
+                                (xa-be-a64-emit (list 'ldp-post 29 30 31 2))
+                                (xa-be-a64-emit (list 'ret)))))
+                  (if has-top
+                    (->> st-end
+                      (xa-be-a64-emit (list 'lbl (cat "xa_top_" (xa-cmod-xcmobjpfx cmod1))))
+                      (xa-be-a64-emit (list 'stp-pre 29 30 31 -2))
+                      (xa-be-a64-emit (list 'mov-rr 29 31))
+                      (xa-be-a64-emit (list 'sub-i 31 31 16))
+                      (xa-be-a64-emit (list 'movz 16 0 0))
+                      (xa-be-a64-emit (list 'stur-x 16 29 -8))
+                      (xa-be-a64-emit (list 'adr-lbl 16 "rt_opt_sbworker"))
+                      (xa-be-a64-emit (list 'ldr-x 16 16 0))
+                      (xa-be-a64-emit (list 'cmp-i 16 0))
+                      (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
+                      (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
+                      (xa-be-a64-emit (list 'lbl skip-lbl))
+                      (xa-be-a64-emit (list 'mov-rr 31 29))
+                      (xa-be-a64-emit (list 'ldp-post 29 30 31 2))
+                      (xa-be-a64-emit (list 'ret)))
+                    st-end))
+                (let* ((st2b (if (and allowskip (null sb-p) (equal initlbl "xa_init_program"))
+                               (xa-be-a64-emit (list 'bl "rt_freeze_const_globals") st2)
+                               st2))
+                       (st3 (if has-top
+                              (if (and allowskip (null sb-p))
+                                (->> st2b
+                                  (xa-be-a64-emit (list 'adr-lbl 16 "rt_opt_sbworker"))
+                                  (xa-be-a64-emit (list 'ldr-x 16 16 0))
+                                  (xa-be-a64-emit (list 'cmp-i 16 0))
+                                  (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
+                                  (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
+                                  (xa-be-a64-emit (list 'lbl skip-lbl)))
+                                (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)) st2b))
+                              st2b)))
+                  (->> st3
+                    (xa-be-a64-emit (list 'mov-rr 31 29))
+                    (xa-be-a64-emit (list 'ldp-post 29 30 31 2))
+                    (xa-be-a64-emit (list 'ret)))))))
     (cons cmod1 (reverse (nth 0 st4)))))
 
 ;; Synthesize the standard `xa_init_program` initializer with sandbox-worker top-level skip enabled.

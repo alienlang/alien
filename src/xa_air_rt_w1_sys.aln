@@ -1757,8 +1757,10 @@
 
     ;; After the const-globals freeze, repoint every GC root that may still name a forwarded pre-freeze object: the
     ;; root set rt_w1s_gc_scan_all_roots scans minus the frozen constants (counted stack frames, TC MV roots, root stash,
-    ;; the parse-lisp reader-symbol cache at TC+69752.., JIT root tables, extra args, static roots such as rt_val_t,
-    ;; mutable globals and remembered-set slots). Top-level forms run before the freeze can populate any of them (R2-3).
+    ;; the parse-lisp reader-symbol cache at TC+69752.., JIT root tables, extra args, main-thread static roots such as
+    ;; rt_val_t, main-thread mutable globals, and remembered-set slots). Standalone xa_init_program freezes right after
+    ;; constant init so counted stack slots spilled during quote init and rt_val_t are redirected before top-level forms
+    ;; run; XAO-linked binaries still invoke the _start fallback after unit initializers (R2-3).
     (routine "rt_w1s_fwd_all_roots" () -> ()
       (attrs noguard)
       (let ((tc i64 (tc-load base))
@@ -1789,8 +1791,15 @@
         (let ((eargc i64 (tc-load extra-argc)))
           (if (> eargc 0)
             (call-void "rt_w1s_fwd_range" (+ tc 512) (+ tc (+ 512 (* eargc 8))))))
-        (call-void "rt_w1s_fwd_range" (sym-addr "rt_static_roots_start") (sym-addr "rt_static_roots_end"))
-        (call-void "rt_w1s_fwd_range" (sym-addr "xa_mut_globals_start") (sym-addr "xa_mut_globals_end"))
+        (if (== (tc-load non-main) 0)
+          (let ((sr_s i64 (sym-addr "rt_static_roots_start"))
+                (sr_e i64 (sym-addr "rt_static_roots_end"))
+                (mg_s i64 (sym-addr "xa_mut_globals_start"))
+                (mg_e i64 (sym-addr "xa_mut_globals_end")))
+            (if (u< sr_s sr_e)
+              (call-void "rt_w1s_fwd_range" sr_s sr_e))
+            (if (u< mg_s mg_e)
+              (call-void "rt_w1s_fwd_range" mg_s mg_e))))
         (let ((rcnt i64 (tc-load remset-count))
               (rbuf i64 (tc-load remset-buf))
               (ri i64 0))
@@ -1802,6 +1811,8 @@
 
     (routine "rt_freeze_const_globals" () -> ()
       (attrs noguard)
+      (if (!= (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0)
+        (ret))
       (let ((cur i64 (sym-addr "xa_const_globals_start"))
             (end i64 (sym-addr "xa_const_globals_end")))
         (while (u< cur end)
@@ -1809,10 +1820,10 @@
                  (fv i64 (call "rt_w1s_freeze_val" v)))
             (store i64 (i64->ptr cur) 0 fv))
           (set! cur (+ cur 8)))
-        ;; _start interned `t` into the nursery before xa_init_program: when a quoted constant such as '(t) froze it,
-        ;; rt_val_t (a static root) still named the forwarded nursery copy, so literal t and the constant's t were
-        ;; distinct symbols until the next GC (R2-3); top-level forms can leave other roots (e.g. the parse-lisp
-        ;; symbol cache) naming frozen objects the same way. Repoint every root at the frozen copies.
+        ;; _start interned `t` into the nursery before xa_init_program: when a quoted constant such as '(t) freezes it,
+        ;; rt_val_t (a static root) still names the forwarded nursery copy, so literal t and the constant's t would be
+        ;; distinct symbols until the next GC (R2-3). Redirect every live root (including counted init stack slots
+        ;; spilled during quote init and any roots populated by XAO unit initializers) to the frozen perm copies.
         (call-void "rt_w1s_fwd_all_roots")
         (let* ((tc i64 (tc-load base))
                (ns i64 (tc-load nursery-start))
