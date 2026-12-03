@@ -298,6 +298,8 @@ build/alien --file parallel.aln --caps none --run main
 
 For message-passing concurrency, spawn lean OS-thread actors with private heaps and selective `recv-match`. Like Erlang, strict immutability lets Alien unify local multicore concurrency and distributed multi-node messaging (`node-listen`, `node-connect`, `make-pid`) under the exact same `send` / `recv-match` paradigm. Languages like Go and Rust cannot provide this location-transparent model natively because of mutable shared memory and ownership constraints:
 
+**Alien (`actors.aln`):**
+
 ```lisp
 (data Msg
   (Result (id i64) (val i64)))
@@ -314,12 +316,46 @@ For message-passing concurrency, spawn lean OS-thread actors with private heaps 
       (+ a b))))
 ```
 
+**Rendered Erlang (`build/alien --file actors.aln --render erl`):**
+
+```erlang
+% [Alien pure view (erlang) | 2 fns, 1 structs | 2 effectful]
+% effects: spawn=2
+-module(alien_mod).
+-export([main/0]).
+
+%% -type msg() :: {result, integer(), integer()}.
+
+% local
+% !caps: !actors
+% -spec worker(pid(), integer(), integer()) -> any().
+worker(Parent, Id, N) ->
+    (Parent ! {result, Id, (N * N)}).
+
+% !caps: !actors
+main() ->
+    Me = self(),
+    _W1 = spawn(fun() -> worker(Me, 1, 12) end),
+    _W2 = spawn(fun() -> worker(Me, 2, 15) end),
+    A = receive
+        {result, _, V} -> V
+    after 2000 ->
+        0
+    end,
+    B = receive
+        {result, _, V_1} -> V_1
+    after 2000 ->
+        0
+    end,
+    (A + B).
+```
+
 ```bash
 build/alien --file actors.aln --run main
 # => 369
 ```
 
-See [`examples/`](examples/) for full runnable demos covering modules/arenas/SIMD ([`hello_pure.aln`](examples/hello_pure.aln)), hygienic macros ([`macros_demo.aln`](examples/macros_demo.aln)), zero-copy multicore actors ([`multicore_actors.aln`](examples/multicore_actors.aln)), authenticated TCP actors ([`tcp_actors.aln`](examples/tcp_actors.aln)), and sandboxed remote JIT ([`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
+See [`examples/`](examples/) for full runnable demos covering modules/arenas/SIMD ([`hello_pure.aln`](examples/hello_pure.aln)), hygienic macros ([`macros_demo.aln`](examples/macros_demo.aln)), zero-copy multicore actors ([`multicore_actors.aln`](examples/multicore_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/multicore_actors.erl)), authenticated TCP actors ([`tcp_actors.aln`](examples/tcp_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/tcp_actors.erl)), and sandboxed remote JIT ([`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
 
 ### 6. Fast Edit-Eval Loop & Hardened Sandboxes
 
