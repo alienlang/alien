@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 899 fns, 0 structs | 135 effectful]
+// [Alien pure view (rust) | 903 fns, 0 structs | 136 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4245,7 +4245,7 @@ pub fn xa_xao_enc_text(codeinsts: Val) -> Val {
     vec![nth(0, r), xa_chunks_to_hex_loop(nth(1, r), None), nth(2, r), nth(3, r)]
 }
 
-/// Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+/// Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 pub fn xa_xao_enc_text_bin(codeinsts: Val) -> Val {
     let r = xa_xao_enc_text_chs(codeinsts);
     vec![nth(0, r), xa_chunks_to_bytes(nth(1, r)), nth(2, r), nth(3, r)]
@@ -4292,7 +4292,7 @@ pub fn xa_xao_enc_data(datainsts: Val) -> Val {
     vec![nth(0, r), xa_chunks_to_hex_loop(nth(1, r), None), nth(2, r), nth(3, r)]
 }
 
-/// Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+/// Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 pub fn xa_xao_enc_data_bin(datainsts: Val) -> Val {
     let r = xa_xao_enc_data_chs(datainsts);
     vec![nth(0, r), xa_chunks_to_bytes(nth(1, r)), nth(2, r), nth(3, r)]
@@ -4705,7 +4705,7 @@ pub fn xa_xao_opt_hooks(mod_: Val, force_2: Val) -> Val {
     }
 }
 
-/// Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO6` payloads.
+/// Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads.
 pub fn xa_zero_bytes_loop(n: Val, acc: Val) -> Val {
     if (n <= 0) {
         acc
@@ -4768,7 +4768,7 @@ pub fn xa_xao6_hex_nib(c: Val) -> Val {
     } else if ((c >= 65) && (c <= 70)) {
         al_wrap((c - 55))
     } else {
-        panic!("{}", "Invalid hex digit in XAO6");
+        panic!("{}", "Invalid hex digit in XAO7");
     }
 }
 
@@ -4828,7 +4828,7 @@ pub fn xa_xao6_str_cmp_loop(a: Val, b: Val, i: Val, lim: Val) -> Val {
     }
 }
 
-/// Strict lexicographical `<` predicate on strings for deterministic `XAO6` table sorting.
+/// Strict lexicographical `<` predicate on strings for deterministic `XAO7` table sorting.
 pub fn xa_xao6_str_lt_(a: Val, b: Val) -> Val {
     let la = a.len();
     let lb = b.len();
@@ -4890,7 +4890,7 @@ pub fn xa_xao6_msort_str_runs(runs: Vec<XaCompStrList>) -> XaCompStrList {
     }
 }
 
-/// Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps.
+/// Deterministically sort a list of strings via natural merge sort for `XAO7` binary maps.
 pub fn xa_xao6_sort_str_list(xs: XaCompStrList) -> XaCompStrList {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
@@ -4968,7 +4968,7 @@ pub fn xa_xao6_has_start_def(defs: Val) -> Val {
     }
 }
 
-/// Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO6`.
+/// Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`.
 pub fn xa_xao6_obj_has_local_pfx(obj_id: Val) -> Val {
     let n = obj_id.len();
     ((n >= 3) && ((!(obj_id == "_runtime")) && ((al_at(obj_id, 0) == 111) && (al_at(obj_id, al_wrap((n - 1))) == 95))))
@@ -4979,7 +4979,7 @@ pub fn xa_xao6_is_private_sym(sym_2: Val, obj_id: Val, has_pfx: Val, is_text: Va
     al_or((if al_truthy(has_pfx) { string_eq_at(sym_2, 0, obj_id) } else { None }), || (if al_truthy(is_text) { string_eq_at(sym_2, 0, "xbody:") } else { None }))
 }
 
-/// Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO6`.
+/// Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
 pub fn xa_xao6_split_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, sec: Val, sec_len: Val, loc_map: Val, gacc: Val) -> Val {
     if defs.is_none() {
         cons((if gacc.is_none() { "" } else { bytes_concat(reverse(gacc)) }), loc_map)
@@ -5019,7 +5019,7 @@ pub fn xa_xao6_split_cdata_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, clen:
     }
 }
 
-/// Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO6` kind codes (0..3).
+/// Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO7` kind codes (0..3).
 pub fn xa_xao6_a64_rel_kind(tag: Val) -> Val {
     if (tag == "TEXT_REL_A64_CALL26") {
         0
@@ -5034,7 +5034,7 @@ pub fn xa_xao6_a64_rel_kind(tag: Val) -> Val {
     }
 }
 
-/// Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO6`.
+/// Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO7`.
 pub fn xa_xao6_pack_a64_trels(rels: Val, acc: Val) -> Val {
     if rels.is_none() {
         reverse(acc)
@@ -5046,12 +5046,12 @@ pub fn xa_xao6_pack_a64_trels(rels: Val, acc: Val) -> Val {
         if ((off >= 0) && (off < 536870912) && ((kind == 3) || ((off & 3) == 0))) {
             xa_xao6_pack_a64_trels(tail(rels), cons(cons((al_wrap((kind << 29)) | off), sym_2), acc))
         } else {
-            panic!("{}", concat("Malformed AArch64 XAO6 text reloc offset: ", off.to_string()));
+            panic!("{}", concat("Malformed AArch64 XAO7 text reloc offset: ", off.to_string()));
         }
     }
 }
 
-/// Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO6`.
+/// Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO7`.
 pub fn xa_xao6_intern_rels_loop(rels: Val, loc_map: Val, smap: Val, srev: Val, cnt: Val, out: Val) -> Val {
     if rels.is_none() {
         vec![reverse(out), smap, srev, cnt]
@@ -5083,7 +5083,7 @@ pub fn xa_xao6_pack_rel_pairs_loop(rps: Val, acc: Val) -> Val {
     }
 }
 
-/// Sort x86-64 relocations by offset and serialize them into `XAO6` binary format.
+/// Sort x86-64 relocations by offset and serialize them into `XAO7` binary format.
 pub fn xa_xao6_pack_rel_pairs(rps: Val) -> Val {
     if rps.is_none() {
         ""
@@ -5111,7 +5111,7 @@ pub fn xa_xao6_untag_rel_pairs(tagged: Val, acc: Val) -> Val {
     }
 }
 
-/// Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO6` binary format.
+/// Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO7` binary format.
 pub fn xa_xao6_pack_rel_pairs_a64(rps: Val) -> Val {
     if rps.is_none() {
         ""
@@ -5130,7 +5130,7 @@ pub fn xa_xao6_pack_syms_loop(syms: Val, acc: Val) -> Val {
     }
 }
 
-/// Serialize exported function records into `XAO6` binary format, replacing local closure/name refs with direct offsets when possible.
+/// Serialize exported function records into `XAO7` binary format, replacing local closure/name refs with direct offsets when possible.
 pub fn xa_xao6_pack_exports_loop(names: Val, mod_: Val, loc_map: Val, xclo_map: Val, acc: Val) -> Val {
     if names.is_none() {
         if acc.is_none() {
@@ -5172,7 +5172,7 @@ pub fn xa_xao6_pack_u64_map_loop(keys: XaCompStrList, mp: XaCompU64Map, acc: XaC
     }
 }
 
-/// Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections.
+/// Sort and serialize a string-to-u64 metadata map for `XAO7` uniqueness/capability sections.
 pub fn xa_xao6_pack_u64_map(mp: XaCompU64Map) -> String {
     let keys = map_keys(mp);
     if keys.is_none() {
@@ -5182,7 +5182,7 @@ pub fn xa_xao6_pack_u64_map(mp: XaCompU64Map) -> String {
     }
 }
 
-/// Collect exported functions' unique-parameter bitmasks into a map for `XAO6`.
+/// Collect exported functions' unique-parameter bitmasks into a map for `XAO7`.
 pub fn xa_xao6_collect_uexp(names: Val, utbl: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
@@ -5205,7 +5205,7 @@ pub fn xa_xao6_collect_uexp(names: Val, utbl: Val, acc: Val) -> Val {
     }
 }
 
-/// Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization.
+/// Convert `(name . mask)` pairs into a lowercased map for `XAO7` serialization.
 pub fn xa_xao6_pairs_to_map<V>(pairs: XaCompStrAlist<V>, mp: HashMap<String, V>) -> HashMap<String, V> {
     if pairs.is_none() {
         mp
@@ -5215,7 +5215,7 @@ pub fn xa_xao6_pairs_to_map<V>(pairs: XaCompStrAlist<V>, mp: HashMap<String, V>)
     }
 }
 
-/// Collect caller-checked extern uniqueness bitmasks into a map for `XAO6`.
+/// Collect caller-checked extern uniqueness bitmasks into a map for `XAO7`.
 pub fn xa_xao6_collect_uchk(mod_: Val) -> Val {
     let globs = xa_cmod_xcmglobs(mod_);
     if globs.is_none() {
@@ -5225,7 +5225,7 @@ pub fn xa_xao6_collect_uchk(mod_: Val) -> Val {
     }
 }
 
-/// Collect exported functions' required capability bitmasks into a map for `XAO6`.
+/// Collect exported functions' required capability bitmasks into a map for `XAO7`.
 pub fn xa_xao6_collect_cexp(names: Val, mod_: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
@@ -5242,7 +5242,7 @@ pub fn xa_xao6_collect_cexp(names: Val, mod_: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect caller-checked extern capability bitmasks into a map for `XAO6`.
+/// Collect caller-checked extern capability bitmasks into a map for `XAO7`.
 pub fn xa_xao6_collect_cchk(mod_: Val) -> Val {
     let globs = xa_cmod_xcmglobs(mod_);
     if globs.is_none() {
@@ -5923,7 +5923,7 @@ pub fn xa_air_xao_x64_flatten_irs(irs: Val, mod_: Val, acc: Val) -> Val {
 }
 
 /// Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
-/// accumulator, using M4b's buffer-based quote emitter so AIR XAO6 init never reaches the legacy code generator.
+/// accumulator, using M4b's buffer-based quote emitter so AIR XAO7 init never reaches the legacy code generator.
 pub fn xa_air_xao_x64_quotes_buf(wquos: Val, qenv: Val, acc: Val) -> Val {
     if wquos.is_none() {
         acc
@@ -12954,7 +12954,54 @@ pub fn xa_air_m4a_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
     cons(smod3, sst2)
 }
 
-/// Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime, honoring
+/// True if a relocation names a runtime symbol that the minimal M4a image does not define.
+pub fn xa_air_m4a_missing_rt_label_p(lbl: Val, tbl: Val) -> Val {
+    (stringp(lbl) && ((lbl.len() >= 3) && (((&lbl[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_") && (xa_lbl_get_val(lbl, tbl)).is_none())))
+}
+
+/// Scan the serial M4a code stream's deferred rel32/RIP-relative references.
+pub fn xa_air_m4a_missing_code_rt_p(rev_code: Val, tbl: Val) -> Val {
+    if rev_code.is_none() {
+        None
+    } else {
+        let chunk = head(rev_code);
+        if (pairp(chunk) && al_truthy(xa_air_m4a_missing_rt_label_p(head(chunk), tbl))) {
+            true
+        } else {
+            xa_air_m4a_missing_code_rt_p(tail(rev_code), tbl)
+        }
+    }
+}
+
+/// Include absolute runtime relocations in static closure and export data.
+pub fn xa_air_m4a_missing_data_rt_p(data: Val, tbl: Val) -> Val {
+    if data.is_none() {
+        None
+    } else {
+        let ins = head(data);
+        if ((head(ins) == 47) && al_truthy(xa_air_m4a_missing_rt_label_p(nth(1, ins), tbl))) {
+            true
+        } else {
+            xa_air_m4a_missing_data_rt_p(tail(data), tbl)
+        }
+    }
+}
+
+/// Keep the historical small runtime for core-only binaries; link the shared full runtime on demand.
+/// Inspect emitted relocations rather than maintaining a separate list of AIR-lowering dependencies.
+// !caps: (!jit !try)
+pub fn xa_air_m4a_finish_elf(sst: Val, rtdata: Val, udata: Val, cmod: Val, prof: Val) -> Val {
+    let rt = xa_norm_insts(rtdata);
+    let user = xa_norm_insts(udata);
+    let tbl = xa_air_m4b_collect_data_lbls(user, xa_air_m4b_collect_data_lbls(rt, nth(1, sst)));
+    if (al_truthy(xa_air_m4a_missing_code_rt_p(nth(2, sst), tbl)) || al_truthy(xa_air_m4a_missing_data_rt_p(rt, tbl)) || al_truthy(xa_air_m4a_missing_data_rt_p(user, tbl))) {
+        xa_compile_air_m4b_cmod_elf(cmod, prof)
+    } else {
+        xa_stream_finish_elf(sst, rt, user, 0)
+    }
+}
+
+/// Compile forms into a self-contained M4a x86-64 ELF64 binary, honoring
 /// `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 // !caps: (!jit !io !try)
 pub fn xa_compile_air_m4a_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
@@ -12993,7 +13040,7 @@ pub fn xa_compile_air_m4a_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
     let modf = head(ipr);
     let sstf = xa_air_stream_irs(tail(tpr), tail(ipr));
     let udata = xa_build_user_data(modf);
-    xa_stream_finish_elf(sstf, rtdata, udata, 0)
+    xa_air_m4a_finish_elf(sstf, rtdata, udata, cmod0, prof)
 }
 
 /// Default-option M4a build (no profiling, contracts, or tracing).

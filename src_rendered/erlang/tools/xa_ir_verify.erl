@@ -2343,7 +2343,7 @@ xav_static_data_tag_p(Lbl, Tag, CodeLbls) ->
             end
     end.
 
-%% Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants — not xg_* globals)
+%% Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals)
 xav_rrip_nonfx_lbl_p(Lbl) ->
     case is_list(Lbl) of true -> case (Lbl =:= "rt_val_t") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Lbl =:= "rt_val_empty_str") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case xav_str_starts_with_p(Lbl, "xsym_") of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case xav_str_starts_with_p(Lbl, "xbig_") of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> case xav_str_starts_with_p(Lbl, "xq_") of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> case xav_str_contains_p(Lbl, "_xsym_") of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> case xav_str_contains_p(Lbl, "_xbig_") of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> xav_str_contains_p(Lbl, "_xq_") end end end end end end end; false -> nil end.
 
@@ -3715,7 +3715,7 @@ xav_fmt_ir_loop(Insts, Acc) ->
         false -> xav_fmt_ir_loop(al_cdr(Insts), [xav_fmt_inst_args(al_car(Insts), nil) | Acc])
     end.
 
-%% Exhaustive generator helpers (all 139 opcodes, tricky REX/ModRM/SIB/VEX edge cases!)
+%% Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
 %% Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
 % -spec xav_gen_mov_rm_mr_disps(integer(), xai_int_list(), list()) -> list().
 xav_gen_mov_rm_mr_disps(Base, Disps, Acc) ->
@@ -3983,8 +3983,8 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th28 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th27),
     xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th28).
 
-%% Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
-%% plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
+%% Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+%% reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
 % -spec xav_build_enc_code_ir() -> list().
 xav_build_enc_code_ir() ->
     Ccs = ["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"],
@@ -4076,7 +4076,7 @@ xav_build_enc_code_ir() ->
     A_76 = xav_push_insts(A_75, (21)(), (0)(".Lfar")),
     lists:reverse(A_76).
 
-%% Build IR for xa-check-enc-sizes covering ALL 139 opcodes 0..138 (adds data pseudos 46..50!)
+%% Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
 % -spec xav_build_enc_all114_ir() -> list().
 xav_build_enc_all114_ir() ->
     Tail = [[50], [46, 123456789], [47, "_start"], [48, "hello_alien"], [49, 13], [50], [51]],
@@ -8299,7 +8299,7 @@ end)};
 %% Print CLI usage and option descriptions for alien-ir-verify.
 % !caps: !io
 xav_print_help() ->
-    print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 139+R5-Opcode Encoder Cross-Checker"),
+    print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker"),
     print(""),
     print("Usage: alien-ir-verify [options]"),
     print("  --file <aln>        Dump & verify live IR (-O1 & -O2; or AIR/MIR with --air) of a .aln file"),
@@ -8309,7 +8309,7 @@ xav_print_help() ->
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file"),
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file"),
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check"),
-    print("  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check"),
+    print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check"),
     print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)"),
     print("  --compiler <path>   Compiler binary (default: next to this executable)"),
     print("  --verbose, -v       Print per-target verification details"),

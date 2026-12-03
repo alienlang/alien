@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 899 fns, 0 structs | 135 effectful]
+// [Alien pure view (go) | 903 fns, 0 structs | 136 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -4425,7 +4425,7 @@ func xaXaoEncText(codeinsts any) any {
 	return []any{nth(0, r), xaChunksToHexLoop(nth(1, r), nil), nth(2, r), nth(3, r)}
 }
 
-// Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+// Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 func xaXaoEncTextBin(codeinsts any) any {
 	r := xaXaoEncTextChs(codeinsts)
 	return []any{nth(0, r), xaChunksToBytes(nth(1, r)), nth(2, r), nth(3, r)}
@@ -4472,7 +4472,7 @@ func xaXaoEncData(datainsts any) any {
 	return []any{nth(0, r), xaChunksToHexLoop(nth(1, r), nil), nth(2, r), nth(3, r)}
 }
 
-// Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+// Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 func xaXaoEncDataBin(datainsts any) any {
 	r := xaXaoEncDataChs(datainsts)
 	return []any{nth(0, r), xaChunksToBytes(nth(1, r)), nth(2, r), nth(3, r)}
@@ -4889,7 +4889,7 @@ func xaXaoOptHooks(mod any, force any) any {
 	}
 }
 
-// Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO6` payloads.
+// Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads.
 func xaZeroBytesLoop(n any, acc any) any {
 	if (n <= 0) {
 		return acc
@@ -4952,7 +4952,7 @@ func xaXao6HexNib(c any) any {
 	} else if ((c >= 65) && (c <= 70)) {
 		return alWrap((c - 55))
 	} else {
-		panic("Invalid hex digit in XAO6")
+		panic("Invalid hex digit in XAO7")
 	}
 }
 
@@ -5012,7 +5012,7 @@ func xaXao6StrCmpLoop(a any, b any, i any, lim any) any {
 	}
 }
 
-// Strict lexicographical `<` predicate on strings for deterministic `XAO6` table sorting.
+// Strict lexicographical `<` predicate on strings for deterministic `XAO7` table sorting.
 func xaXao6StrLt(a any, b any) any {
 	la := alLen(a)
 	lb := alLen(b)
@@ -5074,7 +5074,7 @@ func xaXao6MsortStrRuns(runs []XaCompStrList) XaCompStrList {
 	}
 }
 
-// Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps.
+// Deterministically sort a list of strings via natural merge sort for `XAO7` binary maps.
 func xaXao6SortStrList(xs XaCompStrList) XaCompStrList {
 	if ((xs == nil) || (alTail(xs) == nil)) {
 		return xs
@@ -5152,7 +5152,7 @@ func xaXao6HasStartDef(defs any) any {
 	}
 }
 
-// Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO6`.
+// Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`.
 func xaXao6ObjHasLocalPfx(objId any) any {
 	n := alLen(objId)
 	return ((n >= 3) && (!(alEqual(objId, "_runtime"))) && (alAt(objId, 0) == 111) && (alAt(objId, alWrap((n - 1))) == 95))
@@ -5163,7 +5163,7 @@ func xaXao6IsPrivateSym(sym any, objId any, hasPfx any, isText any) any {
 	return alOr(alAnd(hasPfx, func() any { return stringEqAt(sym, 0, objId) }), func() any { return alAnd(isText, func() any { return stringEqAt(sym, 0, "xbody:") }) })
 }
 
-// Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO6`.
+// Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
 func xaXao6SplitDefsLoop(defs any, objId any, hasPfx any, sec any, secLen any, locMap any, gacc any) any {
 	if (defs == nil) {
 		return alCons(func() any { if (gacc == nil) { return "" }; return bytesConcat(reverse(gacc)) }(), locMap)
@@ -5203,7 +5203,7 @@ func xaXao6SplitCdataDefsLoop(defs any, objId any, hasPfx any, clen any, locMap 
 	}
 }
 
-// Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO6` kind codes (0..3).
+// Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO7` kind codes (0..3).
 func xaXao6A64RelKind(tag any) any {
 	if alEqual(tag, "TEXT_REL_A64_CALL26") {
 		return 0
@@ -5218,7 +5218,7 @@ func xaXao6A64RelKind(tag any) any {
 	}
 }
 
-// Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO6`.
+// Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO7`.
 func xaXao6PackA64Trels(rels any, acc any) any {
 	if (rels == nil) {
 		return reverse(acc)
@@ -5230,12 +5230,12 @@ func xaXao6PackA64Trels(rels any, acc any) any {
 		if ((off >= 0) && (off < 536870912) && ((kind == 3) || ((off & 3) == 0))) {
 			return xaXao6PackA64Trels(alTail(rels), alCons(alCons((alWrap((kind << 29)) | off), sym), acc))
 		} else {
-			panic(alCat("Malformed AArch64 XAO6 text reloc offset: ", alStr(off)))
+			panic(alCat("Malformed AArch64 XAO7 text reloc offset: ", alStr(off)))
 		}
 	}
 }
 
-// Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO6`.
+// Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO7`.
 func xaXao6InternRelsLoop(rels any, locMap any, smap any, srev any, cnt any, out any) any {
 	if (rels == nil) {
 		return []any{reverse(out), smap, srev, cnt}
@@ -5267,7 +5267,7 @@ func xaXao6PackRelPairsLoop(rps any, acc any) any {
 	}
 }
 
-// Sort x86-64 relocations by offset and serialize them into `XAO6` binary format.
+// Sort x86-64 relocations by offset and serialize them into `XAO7` binary format.
 func xaXao6PackRelPairs(rps any) any {
 	if (rps == nil) {
 		return ""
@@ -5295,7 +5295,7 @@ func xaXao6UntagRelPairs(tagged any, acc any) any {
 	}
 }
 
-// Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO6` binary format.
+// Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO7` binary format.
 func xaXao6PackRelPairsA64(rps any) any {
 	if (rps == nil) {
 		return ""
@@ -5314,7 +5314,7 @@ func xaXao6PackSymsLoop(syms any, acc any) any {
 	}
 }
 
-// Serialize exported function records into `XAO6` binary format, replacing local closure/name refs with direct offsets when possible.
+// Serialize exported function records into `XAO7` binary format, replacing local closure/name refs with direct offsets when possible.
 func xaXao6PackExportsLoop(names any, mod any, locMap any, xcloMap any, acc any) any {
 	if (names == nil) {
 		if (acc == nil) {
@@ -5356,7 +5356,7 @@ func xaXao6PackU64MapLoop(keys XaCompStrList, mp XaCompU64Map, acc XaCompStrList
 	}
 }
 
-// Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections.
+// Sort and serialize a string-to-u64 metadata map for `XAO7` uniqueness/capability sections.
 func xaXao6PackU64Map(mp XaCompU64Map) string {
 	keys := mapKeys(mp)
 	if (keys == nil) {
@@ -5366,7 +5366,7 @@ func xaXao6PackU64Map(mp XaCompU64Map) string {
 	}
 }
 
-// Collect exported functions' unique-parameter bitmasks into a map for `XAO6`.
+// Collect exported functions' unique-parameter bitmasks into a map for `XAO7`.
 func xaXao6CollectUexp(names any, utbl any, acc any) any {
 	if (names == nil) {
 		return acc
@@ -5393,7 +5393,7 @@ func xaXao6CollectUexp(names any, utbl any, acc any) any {
 	}
 }
 
-// Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization.
+// Convert `(name . mask)` pairs into a lowercased map for `XAO7` serialization.
 func xaXao6PairsToMap[V any](pairs XaCompStrAlist[V], mp map[string]V) map[string]V {
 	if (pairs == nil) {
 		return mp
@@ -5403,7 +5403,7 @@ func xaXao6PairsToMap[V any](pairs XaCompStrAlist[V], mp map[string]V) map[strin
 	}
 }
 
-// Collect caller-checked extern uniqueness bitmasks into a map for `XAO6`.
+// Collect caller-checked extern uniqueness bitmasks into a map for `XAO7`.
 func xaXao6CollectUchk(mod any) any {
 	globs := xaCmodXcmglobs(mod)
 	if (globs == nil) {
@@ -5413,7 +5413,7 @@ func xaXao6CollectUchk(mod any) any {
 	}
 }
 
-// Collect exported functions' required capability bitmasks into a map for `XAO6`.
+// Collect exported functions' required capability bitmasks into a map for `XAO7`.
 func xaXao6CollectCexp(names any, mod any, acc any) any {
 	if (names == nil) {
 		return acc
@@ -5430,7 +5430,7 @@ func xaXao6CollectCexp(names any, mod any, acc any) any {
 	}
 }
 
-// Collect caller-checked extern capability bitmasks into a map for `XAO6`.
+// Collect caller-checked extern capability bitmasks into a map for `XAO7`.
 func xaXao6CollectCchk(mod any) any {
 	globs := xaCmodXcmglobs(mod)
 	if (globs == nil) {
@@ -6117,7 +6117,7 @@ func xaAirXaoX64FlattenIrs(irs any, mod any, acc any) any {
 }
 
 // Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
-// accumulator, using M4b's buffer-based quote emitter so AIR XAO6 init never reaches the legacy code generator.
+// accumulator, using M4b's buffer-based quote emitter so AIR XAO7 init never reaches the legacy code generator.
 func xaAirXaoX64QuotesBuf(wquos any, qenv any, acc any) any {
 	if (wquos == nil) {
 		return acc
@@ -13235,7 +13235,54 @@ func xaAirM4aCompileInitProgram(cmod any, topFn any, sst any) any {
 	return alCons(smod3, sst2)
 }
 
-// Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime, honoring
+// True if a relocation names a runtime symbol that the minimal M4a image does not define.
+func xaAirM4aMissingRtLabelP(lbl any, tbl any) any {
+	return (stringp(lbl) && (alLen(lbl) >= 3) && alEqual(alSub(lbl, 0, 3), "rt_") && (xaLblGetVal(lbl, tbl) == nil))
+}
+
+// Scan the serial M4a code stream's deferred rel32/RIP-relative references.
+func xaAirM4aMissingCodeRtP(revCode any, tbl any) any {
+	if (revCode == nil) {
+		return nil
+	} else {
+		chunk := alHead(revCode)
+		if (pairp(chunk) && alTruthy(xaAirM4aMissingRtLabelP(alHead(chunk), tbl))) {
+			return true
+		} else {
+			return xaAirM4aMissingCodeRtP(alTail(revCode), tbl)
+		}
+	}
+}
+
+// Include absolute runtime relocations in static closure and export data.
+func xaAirM4aMissingDataRtP(data any, tbl any) any {
+	if (data == nil) {
+		return nil
+	} else {
+		ins := alHead(data)
+		if (alEqual(alHead(ins), 47) && alTruthy(xaAirM4aMissingRtLabelP(nth(1, ins), tbl))) {
+			return true
+		} else {
+			return xaAirM4aMissingDataRtP(alTail(data), tbl)
+		}
+	}
+}
+
+// Keep the historical small runtime for core-only binaries; link the shared full runtime on demand.
+// Inspect emitted relocations rather than maintaining a separate list of AIR-lowering dependencies.
+// !caps: (!jit !try)
+func xaAirM4aFinishElf(sst any, rtdata any, udata any, cmod any, prof any) any {
+	rt := xaNormInsts(rtdata)
+	user := xaNormInsts(udata)
+	tbl := xaAirM4bCollectDataLbls(user, xaAirM4bCollectDataLbls(rt, nth(1, sst)))
+	if (alTruthy(xaAirM4aMissingCodeRtP(nth(2, sst), tbl)) || alTruthy(xaAirM4aMissingDataRtP(rt, tbl)) || alTruthy(xaAirM4aMissingDataRtP(user, tbl))) {
+		return xaCompileAirM4bCmodElf(cmod, prof)
+	} else {
+		return xaStreamFinishElf(sst, rt, user, 0)
+	}
+}
+
+// Compile forms into a self-contained M4a x86-64 ELF64 binary, honoring
 // `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 // !caps: (!jit !io !try)
 func xaCompileAirM4aElfFullProf(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any) any {
@@ -13274,7 +13321,7 @@ func xaCompileAirM4aElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 	modf := alHead(ipr)
 	sstf := xaAirStreamIrs(alTail(tpr), alTail(ipr))
 	udata := xaBuildUserData(modf)
-	return xaStreamFinishElf(sstf, rtdata, udata, 0)
+	return xaAirM4aFinishElf(sstf, rtdata, udata, cmod0, prof)
 }
 
 // Default-option M4a build (no profiling, contracts, or tracing).

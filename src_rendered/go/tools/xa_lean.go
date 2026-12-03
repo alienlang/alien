@@ -15409,6 +15409,7 @@ func xalStCallgraphCycles() any {
 	return xalStReport("callgraph-cycles", pass, func() any { if alTruthy(pass) { return "diamond, mutual and self recursion in both declaration orders" }; return "incorrect cycle membership" }())
 }
 
+// Regression suite covering R5 soundness fixes (match nil fallthrough, NaN equal/map guards, quoted #(...) vecs, and ->> parity).
 // !caps: !io
 func xalStR5Soundness() any {
 	src1 := "(def match-fall (x) (if (match x (1 10)) 100 200)) (def match-fall-null (x) (null (match x (1 10))))"

@@ -305,17 +305,24 @@
   ;; WHATWG Server-Sent Events (SSE) parser
   ;; ---------------------------------------------------------------------------
 
+  ;; Bounds the colon search to this field's line; scanning the rest of the stream for each bare field is quadratic.
+  (def- find-field-colon ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) -1)
+      ((fx= (char-code-at s i) 58) i)
+      (t (find-field-colon s (fx+ i 1) end))))
+
   ;; Classifies a UTF-8-decoded, line-ending-stripped SSE slice s[pos..eol) into a tagged (kind . val) pair without copying the full line.
   (def- parse-clean-slice ((s str) (pos i64) (eol i64))
     (cond
       ((fx>= pos eol) (cons 'blank ""))
       ((fx= (char-code-at s pos) 58) (cons 'comment (sub s (fx+ pos 1) eol)))
       (t
-       (let* ((raw-colon (bytes-find-byte s pos 58))
-              (has-colon (and (fx>= raw-colon 0) (fx< raw-colon eol)))
-              (field (if has-colon (sub s pos raw-colon) (sub s pos eol)))
+       (let* ((colon (find-field-colon s pos eol))
+              (has-colon (fx>= colon 0))
+              (field (sub s pos (if has-colon colon eol)))
               (val (if has-colon
-                     (let ((vstart (fx+ raw-colon 1)))
+                     (let ((vstart (fx+ colon 1)))
                        (if (and (fx< vstart eol) (fx= (char-code-at s vstart) 32))
                          (sub s (fx+ vstart 1) eol)
                          (sub s vstart eol)))

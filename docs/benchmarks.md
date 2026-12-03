@@ -40,7 +40,7 @@ Cold build latency across all 8 compiled arms for the full Mini-Alien core (`1,3
 
 ## 3. Pure Runtime: Steady-State Execution Only
 
-Excluding all compile time, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`), beats Go on `eval-symbolic` while matching Go on `parallel-batch`, and beats Erlang/BEAM and Python across every workload (Erlang and Python off-scale medians are listed in the chart footer and full table below so native bars remain uncompressed).
+Excluding all compile time, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`), beats Go on both `eval-symbolic` and `parallel-batch`, and beats Erlang/BEAM and Python across every workload (Erlang and Python off-scale medians are listed in the chart footer and full table below so native bars remain uncompressed).
 
 ![Pure Runtime: Steady-State Execution Only (Compile Time Excluded)](assets/bench-steady-state.svg)
 
@@ -195,7 +195,7 @@ make update-bench-docs    # Regenerate docs/assets/bench-*.svg + README.md + doc
 Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):
 
 ```bash
-./scripts/update-bench-docs.aln --check
+PATH="$PWD/build:$PATH" ./scripts/update-bench-docs.aln --check
 ```
 
 To run `./bench/run_bench.aln` or `./bench/verify/run_verify.aln` without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.

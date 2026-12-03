@@ -202,6 +202,12 @@
     (assert-equal "512 CR last" "ok" (get (at evs-cr 511) "data"))
     (assert-equal "512 CRLF last" "ok" (get (at evs-crlf 511) "data")))
 
+  ;; Many colonless fields before the next ':' must not trigger repeated scans over the remaining stream.
+  (let* ((raw (cat (repeat-str "unknown\r\ndata\n" 16384 "") "data: last\r\n\r\n"))
+         (expected (list (map "event" "message" "data" (cat (repeat-str "\n" 16384 "") "last") "id" ""))))
+    (assert-equal "colonless fields full stream" expected (sse/parse-events raw))
+    (assert-equal "colonless fields single chunk" expected (cdr (sse/sse-feed-chunk (sse/sse-chunk-state-init) raw))))
+
   ;; Mixed endings: CRLF, bare CR, LF, consecutive CR, CR+CRLF, LF+CR
   (let ((e-mix1 (sse/parse-events "data:a\r\ndata:b\rdata:c\ndata:d\r\n\n"))
         (e-mix2 (sse/parse-events "data:1\r\rdata:2\n\ndata:3\r\n\r\n"))

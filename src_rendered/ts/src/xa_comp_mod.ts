@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 899 fns, 0 structs | 135 effectful]
+// [Alien pure view (ts) | 903 fns, 0 structs | 136 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4345,7 +4345,7 @@ export function xaXaoEncText(codeinsts: unknown): unknown {
   return [nth(0n, r), xaChunksToHexLoop(nth(1n, r), null), nth(2n, r), nth(3n, r)];
 }
 
-/** Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects. */
+/** Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects. */
 export function xaXaoEncTextBin(codeinsts: unknown): unknown {
   const r = xaXaoEncTextChs(codeinsts);
   return [nth(0n, r), xaChunksToBytes(nth(1n, r)), nth(2n, r), nth(3n, r)];
@@ -4392,7 +4392,7 @@ export function xaXaoEncData(datainsts: unknown): unknown {
   return [nth(0n, r), xaChunksToHexLoop(nth(1n, r), null), nth(2n, r), nth(3n, r)];
 }
 
-/** Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects. */
+/** Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects. */
 export function xaXaoEncDataBin(datainsts: unknown): unknown {
   const r = xaXaoEncDataChs(datainsts);
   return [nth(0n, r), xaChunksToBytes(nth(1n, r)), nth(2n, r), nth(3n, r)];
@@ -4807,7 +4807,7 @@ export function xaXaoOptHooks(mod: unknown, force_2: unknown): unknown {
   }
 }
 
-/** Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO6` payloads. */
+/** Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads. */
 export function xaZeroBytesLoop(n: unknown, acc: unknown): unknown {
   if ((n <= 0n)) {
     return acc;
@@ -4870,7 +4870,7 @@ export function xaXao6HexNib(c: unknown): unknown {
   } else if (((c >= 65n) && (c <= 70n))) {
     return al_wrap((c - 55n));
   } else {
-    throw new Error("Invalid hex digit in XAO6");
+    throw new Error("Invalid hex digit in XAO7");
   }
 }
 
@@ -4930,7 +4930,7 @@ export function xaXao6StrCmpLoop(a: unknown, b: unknown, i: unknown, lim: unknow
   }
 }
 
-/** Strict lexicographical `<` predicate on strings for deterministic `XAO6` table sorting. */
+/** Strict lexicographical `<` predicate on strings for deterministic `XAO7` table sorting. */
 export function xaXao6StrLt(a: unknown, b: unknown): unknown {
   const la = al_len(a);
   const lb = al_len(b);
@@ -4992,7 +4992,7 @@ export function xaXao6MsortStrRuns(runs: readonly XaCompStrList[]): XaCompStrLis
   }
 }
 
-/** Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps. */
+/** Deterministically sort a list of strings via natural merge sort for `XAO7` binary maps. */
 export function xaXao6SortStrList(xs: XaCompStrList): XaCompStrList {
   if (((xs === null) || (tail(xs) === null))) {
     return xs;
@@ -5070,7 +5070,7 @@ export function xaXao6HasStartDef(defs: unknown): unknown {
   }
 }
 
-/** Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO6`. */
+/** Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`. */
 export function xaXao6ObjHasLocalPfx(objId: unknown): unknown {
   const n = al_len(objId);
   return (al_bool((n >= 3n)) && (al_bool((!(al_equal(objId, "_runtime")))) && (al_bool((al_at(objId, 0n) === 111n)) && al_bool((al_at(objId, al_wrap((n - 1n))) === 95n)))));
@@ -5081,7 +5081,7 @@ export function xaXao6IsPrivateSym(sym_2: unknown, objId: unknown, hasPfx: unkno
   return al_or((al_truthy(hasPfx) ? stringEqAt(sym_2, 0n, objId) : null), () => (al_truthy(isText) ? stringEqAt(sym_2, 0n, "xbody:") : null));
 }
 
-/** Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO6`. */
+/** Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`. */
 export function xaXao6SplitDefsLoop(defs: unknown, objId: unknown, hasPfx: unknown, sec: unknown, secLen: unknown, locMap: unknown, gacc: unknown): unknown {
   if ((defs === null)) {
     return cons(((gacc === null) ? "" : bytesConcat(reverse(gacc))), locMap);
@@ -5121,7 +5121,7 @@ export function xaXao6SplitCdataDefsLoop(defs: unknown, objId: unknown, hasPfx: 
   }
 }
 
-/** Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO6` kind codes (0..3). */
+/** Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO7` kind codes (0..3). */
 export function xaXao6A64RelKind(tag: unknown): unknown {
   if (al_equal(tag, "TEXT_REL_A64_CALL26")) {
     return 0n;
@@ -5136,7 +5136,7 @@ export function xaXao6A64RelKind(tag: unknown): unknown {
   }
 }
 
-/** Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO6`. */
+/** Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO7`. */
 export function xaXao6PackA64Trels(rels: unknown, acc: unknown): unknown {
   if ((rels === null)) {
     return reverse(acc);
@@ -5148,12 +5148,12 @@ export function xaXao6PackA64Trels(rels: unknown, acc: unknown): unknown {
     if (((off >= 0n) && (off < 536870912n) && ((kind === 3n) || ((off & 3n) === 0n)))) {
       return xaXao6PackA64Trels(tail(rels), cons(cons((al_wrap((kind << 29n)) | off), sym_2), acc));
     } else {
-      throw new Error(("Malformed AArch64 XAO6 text reloc offset: " + String(off)));
+      throw new Error(("Malformed AArch64 XAO7 text reloc offset: " + String(off)));
     }
   }
 }
 
-/** Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO6`. */
+/** Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO7`. */
 export function xaXao6InternRelsLoop(rels: unknown, locMap: unknown, smap: unknown, srev: unknown, cnt: unknown, out: unknown): unknown {
   if ((rels === null)) {
     return [reverse(out), smap, srev, cnt];
@@ -5185,7 +5185,7 @@ export function xaXao6PackRelPairsLoop(rps: unknown, acc: unknown): unknown {
   }
 }
 
-/** Sort x86-64 relocations by offset and serialize them into `XAO6` binary format. */
+/** Sort x86-64 relocations by offset and serialize them into `XAO7` binary format. */
 export function xaXao6PackRelPairs(rps: unknown): unknown {
   if ((rps === null)) {
     return "";
@@ -5213,7 +5213,7 @@ export function xaXao6UntagRelPairs(tagged: unknown, acc: unknown): unknown {
   }
 }
 
-/** Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO6` binary format. */
+/** Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO7` binary format. */
 export function xaXao6PackRelPairsA64(rps: unknown): unknown {
   if ((rps === null)) {
     return "";
@@ -5232,7 +5232,7 @@ export function xaXao6PackSymsLoop(syms: unknown, acc: unknown): unknown {
   }
 }
 
-/** Serialize exported function records into `XAO6` binary format, replacing local closure/name refs with direct offsets when possible. */
+/** Serialize exported function records into `XAO7` binary format, replacing local closure/name refs with direct offsets when possible. */
 export function xaXao6PackExportsLoop(names: unknown, mod: unknown, locMap: unknown, xcloMap: unknown, acc: unknown): unknown {
   if ((names === null)) {
     if ((acc === null)) {
@@ -5274,7 +5274,7 @@ export function xaXao6PackU64MapLoop(keys: XaCompStrList, mp: XaCompU64Map, acc:
   }
 }
 
-/** Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections. */
+/** Sort and serialize a string-to-u64 metadata map for `XAO7` uniqueness/capability sections. */
 export function xaXao6PackU64Map(mp: XaCompU64Map): string {
   const keys = mapKeys(mp);
   if ((keys === null)) {
@@ -5284,7 +5284,7 @@ export function xaXao6PackU64Map(mp: XaCompU64Map): string {
   }
 }
 
-/** Collect exported functions' unique-parameter bitmasks into a map for `XAO6`. */
+/** Collect exported functions' unique-parameter bitmasks into a map for `XAO7`. */
 export function xaXao6CollectUexp(names: unknown, utbl: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
@@ -5307,7 +5307,7 @@ export function xaXao6CollectUexp(names: unknown, utbl: unknown, acc: unknown): 
   }
 }
 
-/** Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization. */
+/** Convert `(name . mask)` pairs into a lowercased map for `XAO7` serialization. */
 export function xaXao6PairsToMap<V>(pairs: XaCompStrAlist<V>, mp: ReadonlyMap<string, V>): ReadonlyMap<string, V> {
   if ((pairs === null)) {
     return mp;
@@ -5317,7 +5317,7 @@ export function xaXao6PairsToMap<V>(pairs: XaCompStrAlist<V>, mp: ReadonlyMap<st
   }
 }
 
-/** Collect caller-checked extern uniqueness bitmasks into a map for `XAO6`. */
+/** Collect caller-checked extern uniqueness bitmasks into a map for `XAO7`. */
 export function xaXao6CollectUchk(mod: unknown): unknown {
   const globs = xaCmodXcmglobs(mod);
   if ((globs === null)) {
@@ -5327,7 +5327,7 @@ export function xaXao6CollectUchk(mod: unknown): unknown {
   }
 }
 
-/** Collect exported functions' required capability bitmasks into a map for `XAO6`. */
+/** Collect exported functions' required capability bitmasks into a map for `XAO7`. */
 export function xaXao6CollectCexp(names: unknown, mod: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
@@ -5344,7 +5344,7 @@ export function xaXao6CollectCexp(names: unknown, mod: unknown, acc: unknown): u
   }
 }
 
-/** Collect caller-checked extern capability bitmasks into a map for `XAO6`. */
+/** Collect caller-checked extern capability bitmasks into a map for `XAO7`. */
 export function xaXao6CollectCchk(mod: unknown): unknown {
   const globs = xaCmodXcmglobs(mod);
   if ((globs === null)) {
@@ -6030,7 +6030,7 @@ export function xaAirXaoX64FlattenIrs(irs: unknown, mod: unknown, acc: unknown):
 
 /**
  * Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
- * accumulator, using M4b's buffer-based quote emitter so AIR XAO6 init never reaches the legacy code generator.
+ * accumulator, using M4b's buffer-based quote emitter so AIR XAO7 init never reaches the legacy code generator.
  */
 export function xaAirXaoX64QuotesBuf(wquos: unknown, qenv: unknown, acc: unknown): unknown {
   if ((wquos === null)) {
@@ -13297,8 +13297,57 @@ export function xaAirM4aCompileInitProgram(cmod: unknown, topFn: unknown, sst: u
   return cons(smod3, sst2);
 }
 
+/** True if a relocation names a runtime symbol that the minimal M4a image does not define. */
+export function xaAirM4aMissingRtLabelP(lbl: unknown, tbl: unknown): unknown {
+  return (stringp(lbl) && (al_bool((al_len(lbl) >= 3n)) && (al_equal(al_sub(lbl, 0n, 3n), "rt_") && al_bool((xaLblGetVal(lbl, tbl) === null)))));
+}
+
+/** Scan the serial M4a code stream's deferred rel32/RIP-relative references. */
+export function xaAirM4aMissingCodeRtP(revCode: unknown, tbl: unknown): unknown {
+  if ((revCode === null)) {
+    return null;
+  } else {
+    const chunk = head(revCode);
+    if ((pairp(chunk) && al_truthy(xaAirM4aMissingRtLabelP(head(chunk), tbl)))) {
+      return true;
+    } else {
+      return xaAirM4aMissingCodeRtP(tail(revCode), tbl);
+    }
+  }
+}
+
+/** Include absolute runtime relocations in static closure and export data. */
+export function xaAirM4aMissingDataRtP(data: unknown, tbl: unknown): unknown {
+  if ((data === null)) {
+    return null;
+  } else {
+    const ins = head(data);
+    if ((al_equal(head(ins), 47n) && al_truthy(xaAirM4aMissingRtLabelP(nth(1n, ins), tbl)))) {
+      return true;
+    } else {
+      return xaAirM4aMissingDataRtP(tail(data), tbl);
+    }
+  }
+}
+
 /**
- * Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime, honoring
+ * Keep the historical small runtime for core-only binaries; link the shared full runtime on demand.
+ * Inspect emitted relocations rather than maintaining a separate list of AIR-lowering dependencies.
+ */
+/** @caps (!jit !try) */
+export function xaAirM4aFinishElf(sst: unknown, rtdata: unknown, udata: unknown, cmod: unknown, prof: unknown): unknown {
+  const rt = xaNormInsts(rtdata);
+  const user = xaNormInsts(udata);
+  const tbl = xaAirM4bCollectDataLbls(user, xaAirM4bCollectDataLbls(rt, nth(1n, sst)));
+  if ((al_truthy(xaAirM4aMissingCodeRtP(nth(2n, sst), tbl)) || al_truthy(xaAirM4aMissingDataRtP(rt, tbl)) || al_truthy(xaAirM4aMissingDataRtP(user, tbl)))) {
+    return xaCompileAirM4bCmodElf(cmod, prof);
+  } else {
+    return xaStreamFinishElf(sst, rt, user, 0n);
+  }
+}
+
+/**
+ * Compile forms into a self-contained M4a x86-64 ELF64 binary, honoring
  * `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
  */
 /** @caps (!jit !io !try) */
@@ -13338,7 +13387,7 @@ export function xaCompileAirM4aElfFullProf(forms: unknown, capsStr: unknown, shk
   const modf = head(ipr);
   const sstf = xaAirStreamIrs(tail(tpr), tail(ipr));
   const udata = xaBuildUserData(modf);
-  return xaStreamFinishElf(sstf, rtdata, udata, 0n);
+  return xaAirM4aFinishElf(sstf, rtdata, udata, cmod0, prof);
 }
 
 /** Default-option M4a build (no profiling, contracts, or tracing). */

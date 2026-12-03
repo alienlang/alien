@@ -329,6 +329,10 @@
   (assert-false "segs escape root .." (path/segs-safe-p (list "..") 0))
   (assert-true "segs safe from depth 1" (path/segs-safe-p (list "..") 1))
   (assert-false "segs escape from depth 1" (path/segs-safe-p (list ".." "..") 1))
+  (assert-false "negative initial depth rejects even an empty path" (path/segs-safe-p nil -1))
+  (assert-false "negative initial depth cannot be repaired by a child" (path/segs-safe-p (list "child") -1))
+  (assert-true "depth can exceed the fixnum range without wrapping"
+               (path/segs-safe-p (list "child" "..") 1152921504606846975))
   (assert-true "segs-safe-root-p ok" (path/segs-safe-root-p (list "a" "b")))
   (assert-false "segs-safe-root-p esc" (path/segs-safe-root-p (list ".."))))
 
@@ -528,6 +532,28 @@
     (assert-true "EXP-9b status ok" (car st9b))
     (assert-equal "EXP-9b tail keeps leading and trailing spaces" "  {\"msg\":\"a " tail9b)))
 
+;; Doubles a chunk repeatedly to build a large JSONL string fixture without quadratic copying.
+(def- double-jsonl-chunk ((chunk str) (steps i64)) -> str
+  (if (fx= steps 0) chunk (double-jsonl-chunk (cat chunk chunk) (fx- steps 1))))
+
+;; Checks CRLF, original byte offsets, and large UTF-8 records against both parsing modes.
+(def test-jsonl-byte-lines ()
+  (let* ((payload (double-jsonl-chunk "雪a" 16))
+         (raw (cat " \t1 \r\n\t\r\n  \"" payload "\"\t \r\n 2 "))
+         (parsed (jsonl/parse-lines raw)))
+    (assert-true "large CRLF records parse" (car parsed))
+    (assert-true "large UTF-8 record preserved" (equal (list 1 payload 2) (cdr parsed))))
+  (let* ((raw "1\r\n \t[\"雪\",?]\r\n")
+         (expected (cons nil "JSONL parse error at line 2: unexpected character at offset 7")))
+    (assert-equal "strict JSONL reports original line byte offset" expected (jsonl/parse-lines raw))
+    (bind (status tail) (jsonl/parse-lines-recover raw)
+      (assert-equal "recovery reports the same line byte offset" expected status)
+      (assert-equal "invalid LF-terminated record is not recoverable" nil tail)))
+  (let ((raw (cat "1\r\n\t\"" (bytes-byte 255) "\"\r\n")))
+    (assert-equal "non-UTF-8 JSONL identifies its line"
+                  (cons nil "JSONL parse error at line 2: invalid UTF-8 in JSON string")
+                  (jsonl/parse-lines raw))))
+
 ;; ---------------------------------------------------------------------------
 ;; Runner Entry Point
 ;; ---------------------------------------------------------------------------
@@ -567,6 +593,7 @@
     (test-jsonl-parse-and-encode)
     (test-jsonl-1based-line-errors)
     (test-jsonl-truncated-tail-recovery)
+    (test-jsonl-byte-lines)
     "ALL_TESTS_PASSED"))
 
 ;; Entry point for the experimental package test runner.

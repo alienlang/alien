@@ -20,7 +20,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 - **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with transitive capabilities (`!io`, `!net`, `!try`), preventing hidden side effects, shared-state bugs, and silent privilege escalation.
 - **Optional Strong Static Typing**: Gradual static typing (generic ADTs, parameterized collections, checked function types, and affine uniqueness `!T`) catches bugs early and unlocks unboxed native speed, zero-allocation in-place updates, and AVX2 SIMD, while staying optional and turnable off (`--no-typecheck`) for fast iteration and compilation ([Language Guide](docs/language-guide.md#data-types-generics-struct-data-and-match)).
 - **Explicit, Contained Error Handling**: Replaces unchecked exceptions with three clear layers (safe default lookups, pure `Option`/`Result` values, and isolated `!try` / Erlang-style actor supervision) so expected errors stay explicit and unexpected faults stay contained ([Error Handling Model](docs/language-guide.md#error-handling-model-rusterlang-3-layer-split)).
-- **Built-In Formal Verification (Beyond Rust-Style Safety)**: Write a function with an inline contract and get free mathematical guarantees against regressions across **every possible input**, not just tested cases or memory safety alone (`0` static hazards vs `145` in Rust; **13/13** auto-proved freebie theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) plus **504** kernel-checked Lean 4 theorems with `0 sorry`).
+- **Built-In Formal Verification (Beyond Rust-Style Safety)**: Write a function with an inline contract and get free mathematical guarantees against regressions across **every possible input**, not just tested cases or memory safety alone (`0` static hazards vs `145` in Rust; **13/13** auto-proved freebie theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) plus **512** kernel-checked Lean 4 theorems with `0 sorry`).
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed**: Compiles **7.8x–25.8x faster** than C `-O2` / Rust `-O` (~149 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **1.87x**, Go by up to **1.94x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
@@ -30,7 +30,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 - **Human Code Review Views**: Keep the repo 100% pure S-expressions for agents while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views on demand, in `git diff`, or under [`src_rendered/`](src_rendered/), so humans do not need to read Lisp to review code.
 - **Hardened Sandboxing**: Safely run untrusted or agent-generated code in-process with W^X, fuel, and memory limits, or inside an OS-isolated `seccomp-bpf` subprocess.
-- **Self-Hosted & Zero-Dependency**: The entire compiler and all 14 native tools are self-hosted in pure Alien with zero external runtime dependencies, verified to a byte-identical **Stage-2 == Stage-3** fixed point and 504 Lean 4 theorems.
+- **Self-Hosted & Zero-Dependency**: The entire compiler and all 14 native tools are self-hosted in pure Alien with zero external runtime dependencies, verified to a byte-identical **Stage-2 == Stage-3** fixed point and 512 Lean 4 theorems.
 
 ---
 
@@ -44,7 +44,7 @@ Alien spans the full latency-vs-assurance spectrum in **one language and runtime
 | **2. Warm daemon AOT** | `--fast` *(`-O1`/`-O2`, optional `--no-typecheck`)* | `~29 ms` warm RPC | Full static typing by default (or per-request `--no-typecheck`), emitting zero-fork static ELF64 |
 | **3. Default `-O1` AOT** | `alien --file app.aln` | `~149 ms` cold | Full static unification typing (parameterized containers, generic fns/ADTs, checked `(fn ...)`) + fast native code |
 | **4. Release `-O2` AOT** | `alien --file app.aln -O2` | `~240 ms` cold | Full static typing enabling unboxed `$f64` ABI, BCE/SRA, FBIP & 256-bit AVX2+FMA3 SIMD |
-| **5. Proof-carrying & verified** | `--opt` + `--verify-native` / `--verify` | `~3.3 ms` extract + prover | Always statically checked (rejects `--no-typecheck`); E-graph laws + `0 sorry` Lean 4 proofs |
+| **5. Proof-carrying & verified** | `--opt` + `--verify-native` / `--verify` | `~4–6 ms` extract + prover | Always statically checked (rejects `--no-typecheck`); E-graph laws + `0 sorry` Lean 4 proofs |
 
 ---
 
@@ -79,7 +79,7 @@ build/alien --file unwrap.aln --run demo
 
 # Zero-dependency native certifying verifier (no Lean or Python required)
 build/alien --file unwrap.aln --verify-native --json
-# => {"ok":true,"stage":"verify-native",...,"contracts":2,"specs":2,"vcs":20,"kernel_certs":14,...}
+# => {"ok":true,"stage":"verify-native",...,"contracts":2,"specs":2,"vcs":18,"kernel_certs":12,...}
 
 # Auto-extract to Lean 4 and prove every contract (0 sorry; requires lean4)
 build/alien --file unwrap.aln --lean --out unwrap.lean
@@ -148,7 +148,7 @@ build/alien --lib-dir lib --file scores.aln --caps none --run demo
 # => ((42 . "ok") 42 -1)
 ```
 
-If you are coming from TypeScript, the declarations above read directly as (`--render ts` produces this view live):
+If you are coming from TypeScript, the declarations above read directly as (run `build/alien --lib-dir lib --file scores.aln --render ts` to render the full module live):
 
 ```ts
 export type Scores = ReadonlyMap<string, bigint>;
@@ -479,7 +479,7 @@ For full 6-language steady-state, verification-surface, token, and binary-footpr
 
 ## Repository Layout
 
-- [`src/`](src/): 22 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend) + assembled `xa_compiler_all.aln`.
+- [`src/`](src/): 23 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend) + assembled `xa_compiler_all.aln`.
 - [`tools/`](tools/): 14 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`).
 - [`lib/`](lib/): Standard pure, hygienic libraries: [`macros.aln`](lib/macros.aln) (`16` macros: `when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`, `let-result`, `let-some`, `newtype`, `do-with`), pure [`result.aln`](lib/result.aln) (`Option`/`Result` + combinators & safe lookups), effectful [`result_io.aln`](lib/result_io.aln) (`!try`/`!fs`/`!exec` wrappers), and opt-in experimental modules under [`lib/exp/`](lib/exp/README.md) (JSON/path/JSONL/confinement/SSE/JSON-RPC plus scripting extensions `exp.{str,sjson,cli,sh,bench,testkit}`; see [`lib/exp/SCRIPTING.md`](lib/exp/SCRIPTING.md)).
 - [`examples/`](examples/): 5 runnable demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).

@@ -46,7 +46,7 @@ For user-facing documentation, see the [Docs Index](README.md), [Language Guide]
 
 ## Compiler Architecture & Self-Hosting
 
-Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux ELF64 executables, strict W^X in-process JIT machine code, and kernel-checked Lean 4 proofs. The entire compiler (`src/xa_compiler_all.aln`) and all 14 native tools in `tools/` (the CLI `xa_cli.aln`, parallel HMAC-SHA256-authenticated `XAO6`/`XSG7`/`XPL2`/`XIF1` linker `xa_xao_linker.aln`, proof-carrying parallel E-graph optimizer `xa_opt.aln`, Lean 4 extractor `xa_lean.aln`, native certifying formal verifier `xa_verify.aln`, comment-preserving formatter `xa_fmt.aln`, live CFG/GC-root IR verifier + encoder cross-checker `xa_ir_verify.aln`, human code-review & compact renderer `xa_render.aln`, reference interpreter `xa_eval_ext.aln`, AIR interpreter `xa_air_eval.aln`, differential fuzzer `xa_fuzz.aln`, 24-phase self-test harness `xa_self_test.aln`, executable script runner `xa_run.aln`, and parallel test/examples/verify runner `xa_run_tests.aln`) are written in pure-by-default Alien itself (zero mutable variables, dogfooding `!map`, `with-arena`, and `pmap-vec`).
+Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux ELF64 executables, strict W^X in-process JIT machine code, and kernel-checked Lean 4 proofs. The entire compiler (`src/xa_compiler_all.aln`) and all 14 native tools in `tools/` (the CLI `xa_cli.aln`, parallel HMAC-SHA256-authenticated `XAO7`/`XSG8`/`XPL2`/`XIF1` linker `xa_xao_linker.aln`, proof-carrying parallel E-graph optimizer `xa_opt.aln`, Lean 4 extractor `xa_lean.aln`, native certifying formal verifier `xa_verify.aln`, comment-preserving formatter `xa_fmt.aln`, live CFG/GC-root IR verifier + encoder cross-checker `xa_ir_verify.aln`, human code-review & compact renderer `xa_render.aln`, reference interpreter `xa_eval_ext.aln`, AIR interpreter `xa_air_eval.aln`, differential fuzzer `xa_fuzz.aln`, 24-phase self-test harness `xa_self_test.aln`, executable script runner `xa_run.aln`, and parallel test/examples/verify runner `xa_run_tests.aln`) are written in pure-by-default Alien itself (zero mutable variables, dogfooding `!map`, `with-arena`, and `pmap-vec`).
 
 Compiled Alien binaries and the compiler itself require **only the Linux kernel**. Day-to-day developer tooling (incremental XAO cache, script/test runners) additionally assumes a POSIX shell and standard coreutils/findutils. There are exactly two exceptions in the entire repo: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` (`./bench/verify/run_verify.aln`) needs only `lean` (zero `python3`; failing closed without `lean`). See [CLI & Tooling](cli-and-tooling.md) for the full dependency matrix.
 
@@ -56,31 +56,31 @@ The compiler source is organized into **23 modular `.aln` files** listed in `COM
 
 | Role | Module | Lines | Responsibility |
 |---|---|---:|---|
-| **Legacy x86-64 IR & Assembler** | `src/xa_ir_asm.aln` | 4,914 | x86-64 IR (`opcodes 0..150`), Alien-S milestone-1 frontend (`xa-sys-*`), 4-way radix trie, hash-AVL, GAS emitter, Direct ELF64 & W^X JIT streaming assembler |
-| **Legacy x86-64 Runtime** | `src/xa_rt_gc_io.aln` | 12,993 | Zero-libc Linux syscalls, `gs:` TLS, const-frozen 2-gen Cheney GC, weak-symbol GC, native parser, W^X JIT & REPL |
-| | `src/xa_rt_num.aln` | 2,602 | Exact 61-bit fixnum + base-2^32 BigInt engine + unchecked `fx*` & bitwise ops |
-| | `src/xa_rt_prims.aln` | 16,902 | Pairs, bulk lists/reverse, structural `equal`/hash, flat vectors, persistent 32-way HAMT maps, SSE2/L1-LUT byte scanners, zero-copy slices, packed vectors, builtin descriptors, and pre-lowered Alien-S region (`xa-sys-lowered-*`) |
-| | `src/xa_rt_actors.aln` | 9,674 | Native `clone` actors, lock-free MPSC mailboxes, `futex` blocking, binary codec, zero-copy `>= 4 KB` binaries & authenticated loopback TCP |
-| **Embedded Standard Library** | `src/xa_stdlib.aln` | 1,375 | 100% tail-recursive Lisp parser (`parse-lisp`), `format-sexp`, 88-column `format-program`, canonical `map-keys` sort (`xa-std-sort-keys` with tiny-list and undecorated 4-run string merge fast paths), persistent `pvec-*` |
-| | `src/xa_stdlib_embed.aln` | 375 | Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking (with `bytes-u32-at` 4-byte prefix skip in `xa-std-cmp-str-u32`) |
-| **Portable AIR Core & Lowering** | `src/xa_air.aln` | 8,125 | Target-neutral AIR-H / AIR-L data structures, op tables, verifier, parser & canonical printer |
-| | `src/xa_air_lower.aln` | 8,202 | AST -> AIR-H lowering (`xa-air-l-*` / `xa-air-lower-*`) |
-| **Portable AIR Runtime (Alien-S v2)** | `src/xa_air_rt.aln` | 5,897 | Alien-S v2 privileged IR compiler & core portable runtime (M4a) |
-| | `src/xa_air_rt_w1_num.aln` | 2,428 | M4b Wave 1 numerics: BigInt, IEEE-754 `f64`, Ryu shortest-decimal printer & Eisel-Lemire parser |
-| | `src/xa_air_rt_w1_data.aln` | 5,379 | M4b Wave 1 data structures, slices, packed vectors (incl. FMA/4-chunk `f64-vec` parity), bytes & SHA-256/HMAC-SHA256 |
-| | `src/xa_air_rt_w1_sys.aln` | 4,064 | M4b Wave 1 closures, HOFs, arenas, 2-gen/remset GC upgrades, OS/file/`AF_UNIX` syscalls & native S-exp parser/formatter |
-| | `src/xa_air_rt_w2_sb.aln` | 3,057 | M4b Wave 2 sandbox, fuel metering, `seccomp-bpf` & portable W^X JIT |
-| | `src/xa_air_rt_w2_par.aln` | 5,001 | M4b Wave 2 concurrency, work-stealing pool, futures, actors, monitors & distributed TCP |
-| | `src/xa_air_rt_x64_tmpl.aln` | 1,218 | Preassembled x86-64 templates of all portable runtime routines (one flat string table, with -O2 variants where the backend's -O2 pass changes a routine) that `air-m4b` x86-64 compiles link instead of lowering each routine; regenerated by `make air-m4b-templates` |
-| **Portable AIR Opt & Regalloc** | `src/xa_air_opt.aln` | 5,124 | Target-neutral AIR-H & AIR-L optimization passes (`xa-air-opt-*`) |
-| | `src/xa_air_ra.aln` | 4,815 | Shared AIR MIR register allocator, liveness analysis & parallel-copy resolver (`xa-air-ra-*`) |
-| **Target Backend Kits** | `src/xa_be_x64.aln` | 9,371 | x86-64 AIR-L backend kit (MIR builder, instruction selection, RA, frame, emitter, checker) |
-| | `src/xa_be_a64.aln` | 13,382 | AArch64 AIR-L backend kit (encoder, ELF64 emitter, MIR, instruction selection, frame, emitter, checker) |
-| **Frontend & Module Driver** | `src/xa_comp_analysis.aln` | 25,945 | Module/context structs, builtin table, `struct`/`data`/`match` expansion, free-var/purity/caps/uniqueness/leaf/inlining/shake/fixparam & `-O2` AST analyses |
-| | `src/xa_comp_expr.aln` | 13,297 | Legacy x86-64 expression codegen: `values`/`mv-let`, O(1) `case` jump tables, inline `fx*`/vec/map/pid, TCO & register-`let` |
-| | `src/xa_comp_mod.aln` | 12,015 | Function/module/XAO/streaming ELF64 & W^X JIT compiler entrypoints and AIR driver hooks |
+| **Legacy x86-64 IR & Assembler** | `src/xa_ir_asm.aln` | 5,771 | x86-64 IR (`opcodes 0..176`), Alien-S milestone-1 frontend (`xa-sys-*`), 4-way radix trie, hash-AVL, GAS emitter, Direct ELF64 & W^X JIT streaming assembler |
+| **Legacy x86-64 Runtime** | `src/xa_rt_gc_io.aln` | 13,872 | Zero-libc Linux syscalls, `gs:` TLS, const-frozen 2-gen Cheney GC, weak-symbol GC, 16K keyed-wymix symbol table, native parser, W^X JIT & REPL |
+| | `src/xa_rt_num.aln` | 2,733 | Exact 61-bit fixnum + base-2^32 BigInt engine + unchecked `fx*` & bitwise ops |
+| | `src/xa_rt_prims.aln` | 18,023 | Pairs, bulk lists/reverse, structural `equal`/hash, flat vectors, persistent 32-way HAMT maps, SSE2/L1-LUT byte scanners, zero-copy slices, packed vectors, builtin descriptors, and pre-lowered Alien-S region (`xa-sys-lowered-*`) |
+| | `src/xa_rt_actors.aln` | 10,442 | Native `clone` actors, lock-free MPSC mailboxes, `futex` blocking, binary codec, 5-class transfer pool, zero-copy `>= 4 KB` binaries & authenticated loopback TCP |
+| **Embedded Standard Library** | `src/xa_stdlib.aln` | 1,372 | 100% tail-recursive Lisp parser (`parse-lisp`), `format-sexp`, 88-column `format-program`, canonical `map-keys` sort (`xa-std-sort-keys` with tiny-list and undecorated 4-run string merge fast paths), persistent `pvec-*` |
+| | `src/xa_stdlib_embed.aln` | 386 | Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking (with `bytes-u32-at` 4-byte prefix skip in `xa-std-cmp-str-u32`) |
+| **Portable AIR Core & Lowering** | `src/xa_air.aln` | 8,265 | Target-neutral AIR-H / AIR-L data structures, op tables, verifier, parser & canonical printer |
+| | `src/xa_air_lower.aln` | 9,058 | AST -> AIR-H lowering (`xa-air-l-*` / `xa-air-lower-*`), including full `(pvec T)` runtime guards and `rt_tail_guard` TCO classification |
+| **Portable AIR Runtime (Alien-S v2)** | `src/xa_air_rt.aln` | 6,777 | Alien-S v2 privileged IR compiler, Typed Alien-S expander (`xa-air-rt-s-*`), shared `rt_tail_guard`, and core portable runtime (M4a) |
+| | `src/xa_air_rt_w1_num.aln` | 2,463 | M4b Wave 1 numerics: BigInt (incl. 2-limb u64 format & 18-digit chunk parse), IEEE-754 `f64`, Ryu shortest-decimal printer & Eisel-Lemire parser |
+| | `src/xa_air_rt_w1_data.aln` | 7,196 | M4b Wave 1 data structures, slices, packed vectors (AVX2/SSE2 x86-64 & 128-bit AArch64 NEON SIMD + FMA/4-chunk `f64-vec` parity), bytes & SHA-256/HMAC-SHA256 |
+| | `src/xa_air_rt_w1_sys.aln` | 4,985 | M4b Wave 1 closures, HOFs, arenas, 2-gen/remset GC upgrades, 16K keyed-wymix symbol table, OS/file/`AF_UNIX` syscalls (`statx -> newfstatat` fallback), CLI driver flags (`--aln-manifest`, REPL, `--profile*`, `--compile-daemon`), & native S-exp parser/formatter |
+| | `src/xa_air_rt_w2_sb.aln` | 3,137 | M4b Wave 2 sandbox, fuel metering, `seccomp-bpf` & portable W^X JIT |
+| | `src/xa_air_rt_w2_par.aln` | 5,649 | M4b Wave 2 concurrency, 5-class transfer pool, work-stealing pool, futures, actors, monitors & distributed TCP |
+| | `src/xa_air_rt_x64_tmpl.aln` | 1,238 | 100% (`835/835`) preassembled x86-64 templates of all portable runtime routines (one flat string table, incl. 15 AVX2/SSE2 SIMD routines, 36 data-carrying routines, and `-O2` GC-slot variants) that `air-m4b` x86-64 compiles link instead of lowering each routine; regenerated by `make air-m4b-templates` |
+| **Portable AIR Opt & Regalloc** | `src/xa_air_opt.aln` | 5,428 | Target-neutral AIR-H & AIR-L optimization passes (`xa-air-opt-*`) |
+| | `src/xa_air_ra.aln` | 5,062 | Shared AIR MIR register allocator, liveness analysis & parallel-copy resolver (`xa-air-ra-*`) |
+| **Target Backend Kits** | `src/xa_be_x64.aln` | 11,187 | x86-64 AIR-L backend kit (MIR builder, instruction selection, AVX2/SSE2 SIMD, RA, frame, x86-64 AIR W^X JIT + `PT_NOTE`, emitter, checker) |
+| | `src/xa_be_a64.aln` | 14,786 | AArch64 AIR-L backend kit (encoder, 128-bit NEON SIMD, `rt_tail_guard`, ELF64/`PT_NOTE` emitter, MIR, instruction selection, frame, emitter, checker) |
+| **Frontend & Module Driver** | `src/xa_comp_analysis.aln` | 29,173 | Module/context structs, builtin table, `struct`/`data`/`match` expansion, free-var/purity/caps/uniqueness/leaf/inlining/shake/fixparam & `-O2` AST analyses |
+| | `src/xa_comp_expr.aln` | 14,029 | Legacy x86-64 expression codegen: `values`/`mv-let`, O(1) `case` jump tables, inline `fx*`/vec/map/pid, TCO & register-`let` |
+| | `src/xa_comp_mod.aln` | 13,793 | Function/module/`XAO7`/streaming ELF64 & W^X JIT compiler entrypoints, portable daemon (`xa-unix-daemon-serve-air`), and AIR driver hooks |
 
-*(Assembled file: `src/xa_compiler_all.aln`, ~190.4k lines / ~8.86 MB. Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
+*(Assembled file: `src/xa_compiler_all.aln`, ~194.8k lines / ~9.10 MB. Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 
 ### Bootstrap & Stage-2 == Stage-3 Fixed Point
 
@@ -117,11 +117,14 @@ Alien's frontend (`src/xa_comp_analysis.aln`, `src/xa_comp_mod.aln`, `src/xa_air
 
 The legacy x86-64 backend emits machine code directly into ELF64 segments or W^X JIT buffers without invoking an external assembler or linker:
 
-- **IR Opcode Set (`0..139` + R5 `140..150`)**:
+- **IR Opcode Set (`0..176`)**:
   - Core & scalar opcodes `0..134`: GPR ALU/memory/control flow, `cmovcc`, `imul-rri`, `bsf`, SSE2 byte-scan (`pcmpeqb`/`por`/`pmovmskb`/`punpcklqdq`), full `xmm0..xmm15` scalar `f64`/`f32`, 128-bit SSE2 packed `movupd`/`addpd`/`mulpd`/`unpcklpd`/`unpckhpd`, and runtime **CPUID+XGETBV-gated 256-bit AVX2+FMA3** 4-wide `f64`, 8-wide `f32`/`i32`, and 32-wide `u8` SIMD (`vmovupd`/`vaddpd`/`vmulpd`/`vfmadd231pd`/`vmovups`/`vaddps`/`vmulps`/`vfmadd231ps`/`vmovdqu`/`vpaddd`/`vpmulld`/`vpcmpeqb`/`vpmovmskb`/`vpbroadcastb`/`vcvtps2pd`/`vzeroupper`).
   - SHA-256 / bit-ops `135..139`: `mov-rm32` (`135`), `mov-mr32` (`136`), `ror-ri32` (`137`), `bswap32` (`138`), `bsr-rr` (`139`).
-  - R5 backend extensions `140..150`: `setcc` (`140`), `movzx-rb` (`141`), `mov-mi64` (`142`), `movsx-rm16` (`143`), `mov-mr16` (`144`), `movsx-rr` (`145`), `lea-sib` (`148`), `mov-gsi64` (`150`).
-- **Encoding Verification**: **`0` `(bad)` opcodes** across emitted binaries, cross-checked against `objdump` (when installed) and size-verified by `alien-ir-verify`.
+  - R5 backend extensions `140..150` (slots `146, 147, 149` unused): `setcc` (`140`), `movzx-rb` (`141`), `mov-mi64` (`142`), `movsx-rm16` (`143`), `mov-mr16` (`144`), `movsx-rr` (`145`), `lea-sib` (`148`), `mov-gsi64` (`150`).
+  - SSE/SSSE3 & SHA-NI `151..160`: `movdqu-mx` (`151`), `movdqa-xx` (`152`), `punpckhqdq-xx` (`153`), `paddd-xx` (`154`), `pshufd-xxi` (`155`), `pshufb-xx` (`156`), `palignr-xxi` (`157`), `sha256rnds2-xx` (`158`), `sha256msg1-xx` (`159`), `sha256msg2-xx` (`160`).
+  - VEX.L=0 scalar FMA & 32-bit zeroing `161..163`: `vfmadd231sd-xxx` (`161`), `vfmadd231ss-xxx` (`162`), `xor-rr32` (`163`).
+  - AIR portable SIMD `164..176`: `vmovapd-yy` (`164`), `vbroadcastsd-yx` (`165`), `vbroadcastss-yx` (`166`), `vcvtps2pd-yx` (`167`), `pxor-xx` (`168`), `addps-xx` (`169`), `mulps-xx` (`170`), `vpmovsxdq-ym` (`171`), `vpaddq-yyy` (`172`), `vpmovsxdq-yx` (`173`), `vpor-yyy` (`174`), `vfmadd213pd-yyy` (`175`), `vfmadd213ps-yyy` (`176`).
+- **Encoding Verification**: **`0` `(bad)` opcodes** across emitted binaries, cross-checked against `objdump` (`9,541/9,541` exact ELF64 vs GAS matches when installed) and size-verified (`9,569` checks) by `alien-ir-verify --check-encoder`.
 
 ### Deterministic 4-Chunk Parallel Codegen
 
@@ -196,7 +199,7 @@ Each execution context owns a private `gs:` TLS heap (eliminating global stop-th
 
 ### 16K Lock-Free SWAR Symbol Table
 
-- Symbol interning (`rt_intern_buf`) uses a **lock-free read-only `16,384`-bucket** hash table with **8-byte SWAR ASCII-lowercase** hashing/comparison.
+- Symbol interning (`rt_intern_buf`) uses a **lock-free read-only `16,384`-bucket** hash table on both the legacy and portable runtimes with **8-byte SWAR ASCII-lowercase** comparison and per-process **keyed `wymix`** hashing (`rt_hash_seed` seeded from `getrandom` for HashDoS resistance).
 - Remote actor wire decoding enforces an **8 MiB remote-symbol quota** so untrusted or malformed peers cannot exhaust symbol table memory.
 
 ### Nestable `xa-try` Runtime Internals
@@ -373,22 +376,21 @@ Alien-S v2 ──►  AIR-L (portable machine words, explicit traps/safepoints/e
   - `--backend air`: AIR codegen linked with the legacy x86-64 runtime.
   - `--backend air-m4a` / `--backend air-m4b`: AIR codegen linked with the **portable Alien-S v2 runtime** (`src/xa_air_rt*.aln`, Wave 1 + Wave 2).
   - `--target aarch64-linux`: full AArch64 ELF64 cross-compilation using `src/xa_be_a64.aln` + the portable runtime (tested under `qemu-aarch64` when present).
-- **Separate compilation**: `XAO6` and caches (`XSG7`/`XIF1`/`XPL2`) carry an explicit target-architecture tag so x86-64 and AArch64 artifacts cannot be mixed.
-- **Self-test targets**: `make air-m2-selftest`, `make air-m3-selftest`, `make air-m4a-selftest`, `make air-m4b-selftest`, `make air-m5a-selftest`, `make air-m5b-selftest`, plus phase 23 of `alien-test` (`tests/regress/` across `air`, `air-o2`, `m4b`, `a64`).
+- **Separate compilation**: `XAO7` (carrying `BTBL` backtrace symbol tables) and caches (`XSG8`/`XIF1`/`XPL2`) carry an explicit target-architecture tag so x86-64 and AArch64 artifacts cannot be mixed, and `alien-link --backend air-m4b` (`--target x86_64-linux-air`) links x86-64 portable AIR objects.
+- **Self-test targets**: `make air-m2-selftest`, `make air-m3-selftest`, `make air-m4a-selftest`, `make air-m4b-selftest`, `make air-m4b-jit-selftest`, `make air-m4b-templates-check`, `make air-m5a-selftest`, `make air-m5b-selftest`, `make air-m6-selftest`, `make air-m6-selfhost`, `make legacy-callgraph-check`, plus phase 23 of `alien-test` (`tests/regress/` across `air`, `air-o2`, `m4b`, `a64`).
 
 ---
 
 ## Known Issues & Open Work
 
-Status verified against `main` after W1+W4+W8+P1+P2+P3+P4+W2 merges (2026-12-02). IDs refer to the 2026-12-02 adversarial review.
+Status verified against `main` through `d279d36` (2026-12-03). IDs refer to the 2026-12-02/03 adversarial reviews.
 
 [`../tests/regress/KNOWN_AIR_DIVERGENCES`](../tests/regress/KNOWN_AIR_DIVERGENCES) is the exact machine-checked list of regress divergences on the AIR/AArch64 modes (`alien-test` phase 23 reports listed entries as `[KNOWN]`, never `PASS`, and **fails** the phase with `[FIXED-KNOWN]` as soon as a listed case starts passing so the fixing commit must delete its entry). Only **2 entries** remain, both for `INTENTIONAL-futures-in-messages` (all 12 `BE-4/OPT-7` entries are resolved).
 
 ### Correctness & Parity (Open)
 
-- **Tail calls from functions with a declared return type**: inside a function declared `-> T` (including `-> any`), `funcall`/`apply` and calls to callees that may return multiple values are not tail calls (the result is truncated/checked after the call), so very deep recursion through them overflows the stack on every backend; a direct tail call to a callee that provably returns one value, or that shares the same declared return guard, remains a tail call. On the AIR backends, a mutually recursive pair returning a struct type is also not tail-called (pre-existing).
+- **Tail calls from `struct`/`data`/`pvec` (or multi-value) return-guarded functions to unverified callees**: `rt_tail_guard` (Port-W3 `7470df0`) gives O(1)-stack tail calls across all backends (`elf`, `air`, `air-m4b`, `aarch64-linux`) for all primitive return guards (`-> any`, `-> i64`, `-> f64`, `-> str`, `-> list`, `-> vec`, `-> map`, packed vectors, etc.), including dynamic `funcall`/`apply` and multi-value callees, and direct mutual `struct`/`data`/`pvec` tail recursion sharing the same guard also runs in O(1) stack. Only tail calls from a `struct`/`data`/`pvec` (or multi-value) return-guarded function to a callee that does not statically prove the same guard (for example, an opaque closure via `funcall`/`apply`) still check the return value after the call and grow the stack on every backend.
 - **Leaked futures on the default backend (legacy runtime)**: a `future` dropped without ever being forced retains its 4 KiB block and result message for the life of the process; errored futures and futures shared with another thread are also never freed (forced, unshared futures have been freed since 2026-12-02). The portable runtime reclaims all of them.
-- **Unbound variable reference wording on AIR backends**: an unbound variable *reference* on the AIR backends reports `air-lower: unbound variable X` instead of `Unbound variable: X` (unknown function calls already match).
 
 ### Intentional, Documented Divergences
 
@@ -399,8 +401,16 @@ Status verified against `main` after W1+W4+W8+P1+P2+P3+P4+W2 merges (2026-12-02)
 
 | Finding / Item | Resolution | Commits & Regression Tests |
 |---|---|---|
+| **Fix-NeonTypes-LinkerAndTypes + AIR `(pvec T)` guards** | Phase-2 `XIF1` refinement + `XSG8` signature cache for cross-unit type aliases and generic structs, full AIR `(pvec T)` parameter & return runtime guards (`KNOWN_AIR_DIVERGENCES` stays at 2), `vecp`/`pairp` narrowing, call-graph return-inference fixpoint, and `xa-try` thunk checking (+47 regress suites). | `d279d36` (`alien-link --self-test`, Phase 23 `592/592`) |
+| **AArch64 NEON SIMD + Verifier Soundness F1–F5** | Added 128-bit AArch64 NEON lowering for AIR `v.*` ops & vector/byte-scan kernels (`1.5x–7.0x` speedup, 94 LLVM-verified encodings, 100% byte-identical x86-64 output); fixed Lean guarded `or` lowering, `aUtdInt` unvalidated arithmetic, unvalidated struct patterns, and portable AIR list `length`/`nth` sandbox fuel (`179.7 s -> 0.92 s` DoS stop). | `6021014` (`tests/air_m5a_neon/neon_exec.aln`, `run_air_m5a_selftest`) |
+| **Compiler/GC/6-Arg Self-TCO/IO/Verifier Audit Wave** | 18 fixes (+37 regress suites): `-O2` 4–6 arg self-TCO register clobber, old-space trim after major GC, bounded major-GC to-space, `proc-wait` drain, exact-16 MiB `read-line`, nested `else` binding vs top-level catch-all, and asymmetric `or`-pattern fail-closed rejection. | `58cd664` (`Phases 0/15/17/23`) |
+| **`XAO7` `BTBL` Backtraces + AIR `statx` Fallbacks & Tool Soundness** | Upgraded XAO binary format to `XAO7` with `BTBL` backtrace symbol tables & non-user barriers across `elf`, `air-m4b`, and `aarch64-linux`; added all 11 portable AIR `statx -> newfstatat` fallbacks; fixed `alien-opt` dotted imports, `alien-ir-verify` `or`/MIR `h.catch-ret` checks, and `alien-air-eval` (`86/86`). | `e0bdc52` (`alien-link --self-test`, `alien-air-eval`, `alien-ir-verify`) |
+| **5-Class Transfer Pool, Keyed-Wymix Symtab, MV Contracts & Lean 512** | Added 5-class transfer pool, HashDoS-resistant keyed-`wymix` symbol interning (`df40a87`, `e6c37ab`), MV `--check-contracts` ensures, `fs_safe` `xa-try` stat probes (`!fs-ro !try`), and Lean 4 `-O2` `mov-mi64`/`mov-rm32` models reaching **512** kernel-checked theorems (`0 sorry`). | `df40a87`, `dd6d571`, `e6c37ab` (`make verify`, `test-exp`, `p5_neon_cgap_r3*`) |
+| **100% (`835/835`) M4b Templates, Portable SIMD & M4b User-Code Speedups** | Preassembled all `835/835` portable x86-64 runtime routines into `src/xa_air_rt_x64_tmpl.aln` (`-62%` `air-m4b` compile insns) + added `bytes-*` builtins to `stage0_vm.c` for exact legacy-free `air-m4b` Stage-1 == Stage-2 == Stage-3 cold bootstrap; added portable AVX2/SSE2 SIMD (`0.51x–0.85x` vs legacy, opcodes `164..176`) and inline AIR fast paths (`-47.5%` M4b compiler speed). | `30198ef`, `9512205`, `bc965f5` (`air-m4b-templates-check`, `p_simd_kernels`, `run_air_m4b_selftest`) |
+| **M6 Legacy-Free Self-Host, x86-64 AIR W^X JIT, Portable Features & Zero Legacy Call-Graph Edges** | Landed exact legacy-free `air-m4b` Stage-2 == Stage-3 fixed point (`air-m6-selfhost`), portable `--profile`/`--profile-json`/`--trace`/`--check-contracts`/`--aln-manifest`/REPL/`--compile-daemon`, x86-64 AIR W^X JIT + `PT_NOTE` + live AArch64 `--jit-aln` (`air-m4b-jit-selftest`), portable `--fast --backend air-m4b` daemon (`xa-unix-daemon-serve-air`), x86-64 AIR XAO linking, and zero references from portable/AIR code into legacy files (`legacy-callgraph-check --live`). | `8300add`, `f7b72c5`, `ffa71c6` (`air-m6-selftest`, `air-m6-selfhost`, `air-m4b-jit-selftest`, `legacy-callgraph-check`) |
+| **Port-W3: O(1)-Stack `rt_tail_guard`, Mutual Struct/ADT/pvec TCO & AIR Unbound-Var Parity** | Moved `rt_tail_guard` into portable `src/xa_air_rt.aln` (and AArch64 `src/xa_be_a64.aln`), enabled O(1)-stack mutual struct/ADT/pvec TCO and primitive `-> T` `funcall`/`apply`/MV tail calls across all backends, and aligned AIR compile-time unbound-variable (`Unbound variable: X`) & arity diagnostics with legacy `elf`. | `7470df0` (`w3_*` regress suites, `run_air_m4b_selftest`) |
 | **`P5` + `Codex-Perf`: AIR x64/A64 codegen peephole & frame trim + XAO/eval perf** | MIR-to-IR peephole, frame trimming, bool-join threading, 2-insn `test + jcc` fusion, SIB/register-offset addressing, and fast MIR emit across x86-64 & AArch64 (`-1.01 MiB` / `-8.2%` AIR compiler binary, `-15%`–`-27%` runtime cycles, `-13%` compile cycles, `0` bad opcodes); plus batched XAO alias checks (`-17.4%` warm link) and `alien-eval` fast paths (`-18.8%` `eval-symbolic`). | `f35fa03`, P5 merge (`xa-be-{x64,a64}-selftest`, `alien-ir-verify --self-test`) |
-| **`W5`: AIR compile-time, RSS & portable-runtime perf + `bench/air_perf_gate.aln`** | Persistent-LCA O(\|Δ\|) H-opt fact maps, compact shared RA clobber vectors, single-pass fused parallel `air-m4b`, 4096-bucket SWAR symbol table + `weak-sym-dirty` GC sweep, SWAR `parse-lisp`/`slice-to-symbol`, cutting `air-m4b` self-compile from `3.53× -> 1.45×` (`-1.75 GB` RSS) and `parse-audit` to `0.80–0.86×` vs legacy; added `bench/air_perf_gate.aln`. | W5 merge (`bench/air_perf_gate.aln`) |
+| **`W5`: AIR compile-time, RSS & portable-runtime perf + `bench/air_perf_gate.aln`** | Persistent-LCA O(\|Δ\|) H-opt fact maps, compact shared RA clobber vectors, single-pass fused parallel `air-m4b`, fast SWAR symbol table + `weak-sym-dirty` GC sweep, SWAR `parse-lisp`/`slice-to-symbol`, cutting `air-m4b` self-compile from `3.53× -> 1.45×` (`-1.75 GB` RSS) and `parse-audit` to `0.80–0.86×` vs legacy; added `bench/air_perf_gate.aln`. | W5 merge (`bench/air_perf_gate.aln`) |
 | **`BE-4`: Portable/AIR backtraces & sandbox fuel `< 0` parity (W2)** | Implemented portable `rt_print_backtrace`, in-bounds `[cur+8]` `BTBL` symbol table (incl. lifted lambda attribution), frameless cold trap frames on x86-64/AArch64, `parse-lisp` newline parity, `prev_fp` delta cap, and aligned `rt_sandbox_tick` to `< 0`. Cleared **all 12 `BE-4/OPT-7` entries** from `KNOWN_AIR_DIVERGENCES`. | W2 merge (`w2_air_backtraces`, `w2_air_inline_trap_bt`, `w2_air_bt_rev_fixes`, `w2_air_bt_jit_poison`, `w2_air_bt_fp_cap`, `w2_sandbox_fuel_boundary`) |
 | **P1–P4 Performance Wave** | `alien-verify` 28–91× faster, `alien-opt` 1.3–1.8×, `alien-lean` 1.6–3.2×, `alien-test` ~1.8× (Phase 23 176s → 66.6s w/ live `qemu-aarch64`), `alien-render` 3.4–3.9×, `alien-fmt` 2.0× macro discovery, frontend/assembler -27% self-compile wall, portable runtime 5.0× `parallel-batch` & 3.7× lock-free SWAR symbol interning (both beating legacy). | `02f2722`, `5a6b4be` |
 | **`DF-8`: `f64-vec-sum` / `f64-vec-dot` / `f64-vec-axpy` FMA & 4-chunk parity** | Added `l.fma` (`fma`/`f32-fma`) to AIR / Alien-S v2, runtime `rt_has_avx2_fma` feature detection on `air-m4b` (and `1` on AArch64), matching 4-chunk + 16-acc/4-lane FMA reduction kernels in `src/xa_air_rt_w1_data.aln`, and fused `f64-vec-axpy` delegation in `alien-eval`. | `c33ff61`, `8bd40c4` (`w4_f64vec_order`, `w4_f64vec_axpy_fma`) |
@@ -408,37 +418,25 @@ Status verified against `main` after W1+W4+W8+P1+P2+P3+P4+W2 merges (2026-12-02)
 | **`DF-11`: `--jit-aln` `(parse-lisp nil)`** | Switched `xa-std-parse-lisp` from `(len src)` to `(string-length src)` so non-string inputs consistently raise `Expected string` across AOT, `--jit-aln`, and `alien-eval`. | `e47e2e2` (`w1_df11_parse_lisp_nil`) |
 | **`alien-eval` error-message wording parity** | Aligned `tools/xa_eval_ext.aln` diagnostics with compiled code (apply limit, `string-append`/`cat`, arity messages, `-`/`fx-`, packed vector element & improper-list errors, `vec-len`/`pmap-vec`/`xa-try`). | `e47e2e2`, `8bd40c4` (`w1_eval_error_wording_parity`, `w1w4_rev_fixes`) |
 | **`alien-link` / `--xao-cache` output alias guard** | Added `xal-output-cache-alias` in `tools/xa_xao_linker.aln` rejecting `--out-elf` paths (existing or not yet created, including symlinks, dangling symlinks, and trailing slashes) that alias the XAO cache key file, plan file, cache directory, or private staging directory. | `e47e2e2`, `8bd40c4` (`xal-st-alias-expect-hit` self-tests) |
-| **W8: AIR/AArch64 TCP/actor coverage, `alien-ir-verify --air`, and deterministic symbol hash test** | Extended `act_tcp_check`, `act_auth_check`, `node_auth_check`, `act2_oom_check.aln`, and `build/alien-runner` (`tools/xa_run_tests.aln`) to `air-m4b` + live AArch64 (fixing 4 portable TCP/actor bugs in `src/xa_air_rt_w2_par.aln`), added AIR-H/AIR-L/MIR CFG verification (`alien-ir-verify --air` / `--air-file`, 34/34 negative AIR faults), and added deterministic `rt2_symbol_intern_hash_safety` across all 8 modes. | `dbcee75` (`rt2_symbol_intern_hash_safety`, `alien-ir-verify --self-test`) |
-| **`P4-AIR`: Portable AIR (`air-m4b`) & AArch64 compile-time and runtime optimizer** | Eliminated full CFG/idom recomputation in `xa-air-opt-l-tag-cse` (single-pred map + RPO reuse across `l-sr`/`prune`/`tag-cse`/`dce`), inlined 0/1-dst `valtbl` rebuild, added wrapping `i64` `l.add`/`l.sub` immediate reassociation; converted RA records (`vreg`/`opnd`/`minst`/`mblk`/`mfn`/`iv`/`ivinfo`/`ra-result`/`st`) and `a64-frame`/`ctx` to flat `vec` + pre-resolved `xloc-map` + hoisted targets + streaming AArch64 fused shaker refs (lowering fused threshold to 64); replaced `xa-sb-*` wrappers with direct `get`/`put`/`has`; added non-overlapping edge-copy coalescing hints, backward-`acc` + multi-label branch inversion, dead-move & cached-reload re-feeding, `mov+add/sub->lea`, consecutive `add/sub` folding, `mov 0->xor` across `align16`, and zero-spill `r11` SIB `l.loadx`/`l.storex` fast paths. | `p4-air` (`p4_air_add_sub_reassoc`, `p4_air_peep_branch_mov`, `p4_air_tag_cse_spred`) |
+| **W8: AIR/AArch64 TCP/actor coverage, `alien-ir-verify --air`, and deterministic symbol hash test** | Extended `act_tcp_check`, `act_auth_check`, `node_auth_check`, `act2_oom_check.aln`, and `build/alien-runner` (`tools/xa_run_tests.aln`) to `air-m4b` + live AArch64 (fixing 4 portable TCP/actor bugs in `src/xa_air_rt_w2_par.aln`), added AIR-H/AIR-L/MIR CFG verification (`alien-ir-verify --air` / `--air-file`, now 63+ negative AIR faults), and added deterministic `rt2_symbol_intern_hash_safety` across all 8 modes. | `dbcee75`, `e0bdc52` (`rt2_symbol_intern_hash_safety`, `alien-ir-verify --self-test`) |
+| **`P4-AIR`: Portable AIR (`air-m4b`) & AArch64 compile-time and runtime optimizer** | Eliminated full CFG/idom recomputation in `xa-air-opt-l-tag-cse` (single-pred map + RPO reuse across `l-sr`/`prune`/`tag-cse`/`dce`), inlined 0/1-dst `valtbl` rebuild, added wrapping `i64` `l.add`/`l.sub` immediate reassociation; converted RA records and `a64-frame`/`ctx` to flat `vec` + pre-resolved `xloc-map` + hoisted targets + streaming AArch64 fused shaker refs; added non-overlapping edge-copy coalescing hints, backward-`acc` + multi-label branch inversion, dead-move & cached-reload re-feeding, `mov+add/sub->lea`, consecutive `add/sub` folding, `mov 0->xor` across `align16`, and zero-spill `r11` SIB `l.loadx`/`l.storex` fast paths. | `f73a1c9` (`p4_air_add_sub_reassoc`, `p4_air_peep_branch_mov`, `p4_air_tag_cse_spred`) |
 
 ### Test-Coverage Gaps
 
-- The Lean "live IR" gate (`bench/verify/`) covers only the legacy code generator; AIR CFG/MIR is now machine-checked by `alien-ir-verify --air` (and `--self-test`), and AIR lowering / instruction selection is differentially tested but not formally proved.
-- No live x86-64 `air-m4b` JIT/sandbox run or `air-m4b` server JIT in `examples/remote_jit_tcp.aln` exists yet (it currently falls back to the legacy JIT; see below). `rt2_symbol_intern_hash_pattern` is skipped on AArch64 (timing-based self-check under `qemu`), while its deterministic companion `rt2_symbol_intern_hash_safety` runs on all 8 modes including `a64`.
+- The Lean "live IR" gate (`bench/verify/`) covers only the legacy code generator; AIR-H/AIR-L/MIR CFG, SSA, P1, and R1–R4 invariants are machine-checked by `alien-ir-verify --air` (and `--self-test`), and AIR lowering / instruction selection is differentially tested but not formally proved in Lean.
+- Live x86-64 `air-m4b` JIT, sandbox, and zero-legacy `defmacro` self-host runs are now gated by `make air-m4b-jit-selftest` (`tests/run_air_m4b_jit_selftest.aln`, 78 checks), while `examples/remote_jit_tcp.aln` in `make examples` still invokes the default `elf` backend. `rt2_symbol_intern_hash_pattern` is skipped on AArch64 (timing-based self-check under `qemu`), while its deterministic companion `rt2_symbol_intern_hash_safety` runs on all 8 modes including `a64`.
 
 ### AIR Retirement Plan (`AIR.md` Milestone M6)
 
-AIR is not yet Pareto-optimal against the legacy x86-64 backend, so the legacy backend has not been retired yet:
+All portable AIR feature parity, JIT, SIMD, template, decoupling, and legacy-free self-hosting prerequisites have landed on `main`; the remaining work is Phase C tool retargeting, flipping the default backend to `air-m4b`, and deleting the legacy x86-64 backend:
 
-- **Missing on AIR**:
-  - An **x86-64 AIR JIT**: on x86-64, `defmacro` expansion, `--jit-aln`, `--sandbox`/`--safe-jit`, remote JIT, the compile daemon, and `--eval-fast` still use the legacy code generator even when `--backend air*` is passed (`--backend air-m4b --jit-aln` silently uses the legacy JIT).
-  - x86-64 `--xao-cache` / `alien-link` / `make compiler-fast` via AIR.
-  - `--profile`, `--profile-json`, `--trace`, and `--check-contracts` on the portable runtime (currently rejected by the CLI for `air-m4a`/`air-m4b`/AArch64).
-  - `--aln-manifest`, REPL, and compile-daemon flags in binaries built on the portable runtime.
-  - `--jit-aln` for `--target aarch64-linux` at the CLI (the AArch64 binary itself already has a working JIT).
-- **No legacy-free self-host**:
-  - The AIR fixed-point check (`tests/run_air_m3_selftest.aln`) still links the legacy runtime.
-  - No script yet builds the compiler on the portable runtime.
-  - The AArch64 full-compiler test runs a one-hop self-compile only.
-  - `bootstrap/stage0_vm.c` is hard-wired to the legacy `xa-compile-to-elf-packed`.
-- **Speed & compile-time gate** (`AIR.md` M3 target: *"bench <= 5% slower, self-compile <= 1.5x"*):
-  - Automated gate added in `bench/air_perf_gate.aln` (W5).
-  - W5 + P3 + P4 reduced `air-m4b` single-stage self-compile from `3.53×` (`2.49 GB` RSS) to **`~1.45×` (`-1.75 GB` RSS)**, eliminated H-optimizer superlinear fact-map joins via persistent-LCA maps, and brought `parse-audit` (`0.80–0.86×` vs legacy) and `parallel-batch` ahead of legacy. Small-program cold AIR compile overhead (`1.8–4×`) remains under active optimization.
-- **Retirement roadmap (~10k new lines, then ~55k legacy lines deleted)**:
-  1. ~~Add automated performance and compile-time gates~~ (`bench/air_perf_gate.aln` landed in W5).
-  2. Move shared helpers out of the legacy `src/xa_rt_*.aln` / `src/xa_ir_asm.aln` modules.
-  3. Implement the x86-64 AIR JIT.
-  4. Close portable-runtime feature gaps (`--profile`, `--trace`, `--check-contracts`, `--aln-manifest`).
-  5. Wire x86-64 `XAO6` separate compilation through AIR.
-  6. Retarget the ~150 legacy compile call sites in `alien-test` and `tools/`.
-  7. Prove a full legacy-free AIR self-host including the C Stage-0 bootstrap (`bootstrap/stage0_vm.c`), then delete the legacy backend.
+- **Completed on `main`**:
+  1. **Automated performance & compile-time gate**: `bench/air_perf_gate.aln` (W5), plus 100% (`835/835`) preassembled x86-64 M4b runtime templates (`src/xa_air_rt_x64_tmpl.aln`, `-62%` compile insns), portable AVX2/SSE2 SIMD (`0.51x–0.85x` vs legacy), 128-bit AArch64 NEON SIMD (`1.5x–7.0x`), and inline AIR user-code fast paths (`-47.5%` M4b compiler speed).
+  2. **Zero legacy call-graph edges**: All shared helpers moved out of `src/xa_comp_expr.aln` and `src/xa_rt_*.aln`; gated statically and live by `make legacy-callgraph-check` (`tests/legacy_callgraph_check.aln --live`).
+  3. **x86-64 AIR W^X JIT & live AArch64 `--jit-aln`**: Implemented with register-free far veneers, ELF `PT_NOTE` capability markers (`M4B_X64_JIT_V01` / `A64_AIR_JIT_V01`), zero-legacy `defmacro` self-hosting, and `make air-m4b-jit-selftest` (78 checks).
+  4. **Portable-runtime feature parity**: `--profile`, `--profile-json`, `ALIEN_PROFILE_JSON=1`, `--trace`, `--check-contracts`, `--aln-manifest`, REPL, `--format-program`, `--compile-daemon`, and the portable warm daemon (`--backend air-m4b --daemon-start` / `--fast`, `xa-unix-daemon-serve-air`) all work across `air-m4b` and `aarch64-linux` (`make air-m6-selftest`).
+  5. **x86-64 AIR `XAO7` separate compilation**: `alien-link --backend air-m4b` (`--target x86_64-linux-air`) and `alien --xao-cache --backend air-m4b` emit and link `XAO7` objects with `BTBL` backtraces.
+  6. **Legacy-free AIR self-host & C Stage-0 bootstrap**: `make air-m6-selfhost` proves exact `air-m4b` Stage-2 == Stage-3 fixed point, and `bootstrap/stage0_vm.c --bootstrap-entry xa-compile-air-m4b-elf-packed` proves exact cold Stage-1 == Stage-2 == Stage-3 fixed point.
+- **Remaining before flipping default & deleting legacy (~55k legacy lines)**:
+  1. Retarget the Phase C tool call sites tracked in `declared-tool-legacy` inside [`../tests/legacy_callgraph_check.aln`](../tests/legacy_callgraph_check.aln) (`alien`, `alien-link`, `alien-fuzz`, `alien-opt`, `alien-ir-verify`, `alien-test`, and `Makefile` default build/bootstrap rules) to `air-m4b`.
+  2. Confirm final `bench/air_perf_gate.aln --check` parity, flip the default CLI/Makefile/Stage-0 bootstrap backend from `elf` to `air-m4b`, and delete `src/xa_comp_expr.aln`, `src/xa_rt_*.aln`, and legacy-only definitions in `src/xa_ir_asm.aln` and `src/xa_comp_{analysis,mod}.aln`.
