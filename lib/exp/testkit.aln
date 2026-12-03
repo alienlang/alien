@@ -8,32 +8,36 @@
           skip-scan skip-tools
           expect-eq expect-contains expect-rc)
 
+  (type StrList (list str))
+  (type CheckRes (vec any))
+  (type ReadResult (pair bool str))
+
   ;; -------------------------------------------------------------------------
   ;; Internal string, sorting, and filesystem helpers (standalone, zero imports)
   ;; -------------------------------------------------------------------------
 
   ;; Check whether a byte is horizontal/vertical ASCII whitespace (excluding LF).
-  (def- hws-byte-p (c)
+  (def- hws-byte-p ((c i64)) -> bool
     (or (fx= c 32) (fx= c 9) (fx= c 11) (fx= c 12) (fx= c 13)))
 
   ;; Check whether a byte is any ASCII whitespace including LF.
-  (def- ws-byte-p (c)
+  (def- ws-byte-p ((c i64)) -> bool
     (or (fx= c 10) (hws-byte-p c)))
 
   ;; Check whether a string contains a NUL byte.
-  (def- has-nul-p (s)
+  (def- has-nul-p ((s str)) -> bool
     (fx>= (bytes-find-byte s 0 0) 0))
 
   ;; Check that a value is a non-empty NUL-free string.
-  (def- valid-nonempty-str-p (s)
+  (def- valid-nonempty-str-p (s) -> bool
     (and (stringp s) (fx> (len s) 0) (not (has-nul-p s))))
 
   ;; Convert negative signal exit codes from sys-exec into POSIX 128+sig status codes.
-  (def- norm-rc (rc)
+  (def- norm-rc ((rc i64)) -> i64
     (if (fx< rc 0) (fx+ 128 (fx- 0 rc)) rc))
 
   ;; Join two path segments cleanly.
-  (def- path-join (a b)
+  (def- path-join (a b) -> str
     (cond
       ((or (null a) (fx= (len a) 0)) b)
       ((or (null b) (fx= (len b) 0)) a)
@@ -42,39 +46,39 @@
       (t (cat a "/" b))))
 
   ;; Advance index past leading ASCII whitespace.
-  (def- skip-ws (s i n)
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (ws-byte-p (at s i)))
       (skip-ws s (fx+ i 1) n)
       i))
 
   ;; Advance index past leading horizontal whitespace (spaces, tabs, CR/VT/FF).
-  (def- skip-hws (s i n)
+  (def- skip-hws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (hws-byte-p (at s i)))
       (skip-hws s (fx+ i 1) n)
       i))
 
   ;; Scan backwards past trailing ASCII whitespace.
-  (def- trim-right-idx (s i)
+  (def- trim-right-idx ((s str) (i i64)) -> i64
     (if (and (fx> i 0) (ws-byte-p (at s (fx- i 1))))
       (trim-right-idx s (fx- i 1))
       i))
 
   ;; Trim leading and trailing ASCII whitespace from s.
-  (def- trim-str (s)
+  (def- trim-str ((s str)) -> str
     (let* ((n (len s))
            (lo (skip-ws s 0 n))
            (hi (trim-right-idx s n)))
       (if (fx>= lo hi) "" (sub s lo hi))))
 
   ;; Strip a trailing CR byte if present on a single split line.
-  (def- strip-cr (s)
+  (def- strip-cr ((s str)) -> str
     (let ((n (len s)))
       (if (and (fx> n 0) (fx= (at s (fx- n 1)) 13))
         (sub s 0 (fx- n 1))
         s)))
 
   ;; Split s on LF bytes into a list of lines (preserving line order, stripping trailing CR).
-  (def- split-lines-loop (s pos n acc)
+  (def- split-lines-loop ((s str) (pos i64) (n i64) (acc StrList)) -> StrList
     (if (fx>= pos n)
       (reverse acc)
       (let ((nl (bytes-find-byte s pos 10)))
@@ -83,13 +87,13 @@
           (split-lines-loop s (fx+ nl 1) n (cons (strip-cr (sub s pos nl)) acc))))))
 
   ;; Advance past non-whitespace bytes to find the end of a whitespace-delimited token.
-  (def- scan-word-end (s i n)
+  (def- scan-word-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (not (ws-byte-p (at s i))))
       (scan-word-end s (fx+ i 1) n)
       i))
 
   ;; Split s on ASCII whitespace into non-empty words.
-  (def- split-words-loop (s i n acc)
+  (def- split-words-loop ((s str) (i i64) (n i64) (acc StrList)) -> StrList
     (let ((st (skip-ws s i n)))
       (if (fx>= st n)
         (reverse acc)
@@ -97,7 +101,7 @@
           (split-words-loop s ed n (cons (sub s st ed) acc))))))
 
   ;; Compare two strings byte-by-byte in ascending unsigned ASCII order (<=).
-  (def- str-le-loop (a b i na nb)
+  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
     (cond
       ((and (fx>= i na) (fx>= i nb)) t)
       ((fx>= i na) t)
@@ -111,17 +115,17 @@
            (t (str-le-loop a b (fx+ i 1) na nb)))))))
 
   ;; Return t iff string a is lexicographically <= string b by byte value.
-  (def- str-le-p (a b)
+  (def- str-le-p ((a str) (b str)) -> bool
     (str-le-loop a b 0 (len a) (len b)))
 
-  ;; Split a list into two halves by alternating elements for O(n log n) merge sort.
-  (def- split-alt (xs a b)
+  ;; Split a polymorphic list into two halves by alternating elements for O(n log n) merge sort.
+  (def- (split-alt a) ((xs (list a)) (a-acc (list a)) (b-acc (list a))) -> (pair (list a) (list a))
     (if (null xs)
-      (cons a b)
-      (split-alt (cdr xs) b (cons (car xs) a))))
+      (cons a-acc b-acc)
+      (split-alt (cdr xs) b-acc (cons (car xs) a-acc))))
 
   ;; Merge two ascending string lists tail-recursively.
-  (def- merge-strs (xs ys acc)
+  (def- merge-strs ((xs StrList) (ys StrList) (acc StrList)) -> StrList
     (cond
       ((null xs) (append (reverse acc) ys))
       ((null ys) (append (reverse acc) xs))
@@ -129,14 +133,14 @@
       (t (merge-strs xs (cdr ys) (cons (car ys) acc)))))
 
   ;; Sort a list of strings in ascending byte order via merge sort.
-  (def- sort-strs (xs)
+  (def- sort-strs ((xs StrList)) -> StrList
     (if (or (null xs) (null (cdr xs)))
       xs
       (let ((sp (split-alt xs nil nil)))
         (merge-strs (sort-strs (car sp)) (sort-strs (cdr sp)) nil))))
 
   ;; Deduplicate an already-sorted list of strings tail-recursively.
-  (def- dedup-sorted-loop (xs prev has-prev acc)
+  (def- dedup-sorted-loop ((xs StrList) (prev str) (has-prev bool) (acc StrList)) -> StrList
     (if (null xs)
       (reverse acc)
       (let ((cur (car xs)))
@@ -145,15 +149,15 @@
           (dedup-sorted-loop (cdr xs) cur t (cons cur acc))))))
 
   ;; Sort and deduplicate a list of strings in ascending ASCII byte order.
-  (def- sort-uniq-strs (xs)
+  (def- sort-uniq-strs ((xs StrList)) -> StrList
     (dedup-sorted-loop (sort-strs xs) "" nil nil))
 
   ;; Truncate s to at most max-n bytes with an ellipsis for concise assertion diagnostics.
-  (def- trunc-str (s max-n)
+  (def- trunc-str ((s str) (max-n i64)) -> str
     (if (fx<= (len s) max-n) s (cat (sub s 0 max-n) "...")))
 
   ;; Check via sys-stat that path is a readable regular file before invoking read-file.
-  (def- readable-file-p (path) !fs-ro
+  (def- readable-file-p (path) -> bool !fs-ro
     (if (not (valid-nonempty-str-p path))
       nil
       (let ((st (sys-stat path)))
@@ -163,7 +167,7 @@
              (not (fx= (fxand (nth 2 st) 292) 0))))))
 
   ;; Read path under xa-try so permission or transient I/O errors return (nil . err-msg) instead of crashing.
-  (def- try-read-file (path) (!fs-ro !try)
+  (def- try-read-file ((path str)) -> ReadResult (!fs-ro !try)
     (let ((tr (xa-try (lambda () (read-file path)))))
       (if (eq (at tr 0) 'ok)
         (cons t (at tr 1))
@@ -174,7 +178,7 @@
   ;; -------------------------------------------------------------------------
 
   ;; Find the byte offset of the first unescaped '#' in a Makefile line, or -1 if none.
-  (def- find-mk-comment-idx (s i n)
+  (def- find-mk-comment-idx ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)
       ((fx= (at s i) 92)
@@ -185,30 +189,30 @@
       (t (find-mk-comment-idx s (fx+ i 1) n))))
 
   ;; Strip from the first unescaped '#' to end-of-line on a Makefile line.
-  (def- strip-mk-comment (s)
+  (def- strip-mk-comment ((s str)) -> str
     (let ((idx (find-mk-comment-idx s 0 (len s))))
       (if (fx< idx 0) s (sub s 0 idx))))
 
   ;; Strip unescaped '#' comments from every Makefile line before continuation joining and variable scanning.
-  (def- strip-mk-comments-loop (lines acc)
+  (def- strip-mk-comments-loop ((lines StrList) (acc StrList)) -> StrList
     (if (null lines)
       (reverse acc)
       (strip-mk-comments-loop (cdr lines) (cons (strip-mk-comment (car lines)) acc))))
 
   ;; Check whether a Makefile line ends with a backslash line continuation.
-  (def- ends-with-backslash-p (s)
+  (def- ends-with-backslash-p ((s str)) -> bool
     (let ((n (len s)))
       (and (fx> n 0) (fx= (at s (fx- n 1)) 92))))
 
   ;; Accumulate Makefile continuation lines following a trailing backslash into one logical line.
-  (def- join-mk-continuations (cur rest)
+  (def- join-mk-continuations ((cur str) (rest StrList)) -> str
     (if (and (ends-with-backslash-p cur) (not (null rest)))
       (let ((base (sub cur 0 (fx- (len cur) 1))))
         (join-mk-continuations (cat base " " (car rest)) (cdr rest)))
       cur))
 
   ;; Locate the COMPILER_MODULES assignment line in Makefile lines and return its RHS value or nil.
-  (def- find-compiler-modules-rhs (lines)
+  (def- find-compiler-modules-rhs ((lines StrList))
     (if (null lines)
       nil
       (let* ((ln (car lines))
@@ -225,13 +229,13 @@
           (find-compiler-modules-rhs (cdr lines))))))
 
   ;; Prepend prefix to every word in xs in original order.
-  (def- map-prefix-loop (pfx xs acc)
+  (def- map-prefix-loop ((pfx str) (xs StrList) (acc StrList)) -> StrList
     (if (null xs)
       (reverse acc)
       (map-prefix-loop pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
 
   ;; Expand a COMPILER_MODULES RHS supporting both `$(addprefix pfx,words)` and plain whitespace lists.
-  (def- parse-compiler-modules (rhs)
+  (def- parse-compiler-modules ((rhs str)) -> StrList
     (if (and (fx>= (len rhs) 12) (string-eq-at rhs 0 "$(addprefix "))
       (let ((comma (bytes-find-byte rhs 12 44))
             (close (bytes-find-byte rhs 12 41)))
@@ -244,7 +248,7 @@
       (split-words-loop rhs 0 (len rhs) nil)))
 
   ;; Read each module file under repo-root with xa-try and build the newline-separated bytes-concat piece list.
-  (def- read-modules-loop (repo-root mods first-p acc) (!fs-ro !try)
+  (def- read-modules-loop ((repo-root str) (mods StrList) (first-p bool) (acc StrList)) -> (pair bool any) (!fs-ro !try)
     (if (null mods)
       (cons t (reverse acc))
       (let* ((rel (car mods))
@@ -258,7 +262,7 @@
                 (read-modules-loop repo-root (cdr mods) nil (cons (cdr rd) acc1)))))))))
 
   ;; Verify src/xa_compiler_all.aln equals the byte-exact concatenation of COMPILER_MODULES from Makefile (zero forks).
-  (def check-assembled (repo-root) (!fs-ro !try)
+  (def check-assembled (repo-root) -> (pair bool any) (!fs-ro !try)
     (if (not (valid-nonempty-str-p repo-root))
       (cons nil "check-assembled: invalid repo-root")
       (let ((mk-path (path-join repo-root "Makefile"))
@@ -317,7 +321,7 @@
       (t nil)))
 
   ;; Compile src-path to out-elf with the given compiler binary, backend, and -O2 flag, returning #(rc stdout stderr).
-  (def compile-aln (compiler backend o2-p src-path out-elf) !exec
+  (def compile-aln (compiler backend o2-p src-path out-elf) -> CheckRes !exec
     (let ((entry (backend-entry backend o2-p)))
       (cond
         ((null entry)
@@ -344,7 +348,7 @@
   ;; -------------------------------------------------------------------------
 
   ;; Scan past one `/tmp/<seg>/` prefix starting at pos+5, returning index after trailing '/' or -1.
-  (def- match-tmp-dir-end (s i n)
+  (def- match-tmp-dir-end ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)
       ((fx= (at s i) 32) -1)
@@ -352,7 +356,7 @@
       (t (match-tmp-dir-end s (fx+ i 1) n))))
 
   ;; Strip every `/tmp/[^ /]+/` scratch-directory prefix from a `[SKIP]` line for stable deduplication.
-  (def- strip-tmp-prefixes-loop (s pos n acc)
+  (def- strip-tmp-prefixes-loop ((s str) (pos i64) (n i64) (acc StrList)) -> str
     (let ((hit (string-find s "/tmp/" pos)))
       (if (fx< hit 0)
         (bytes-concat (reverse (cons (sub s pos n) acc)))
@@ -365,7 +369,7 @@
                 (strip-tmp-prefixes-loop s after n (cons (sub s pos hit) acc)))))))))
 
   ;; Collect normalized `[SKIP]` lines (leading whitespace trimmed and `/tmp/<dir>/` prefixes stripped).
-  (def- collect-explicit-skips (lines acc)
+  (def- collect-explicit-skips ((lines StrList) (acc StrList)) -> StrList
     (if (null lines)
       (reverse acc)
       (let* ((ln (car lines))
@@ -378,7 +382,7 @@
           (collect-explicit-skips (cdr lines) acc)))))
 
   ;; Synthesize `[SKIP] elf_vs_gas cross-check: ...` lines from `elf_vs_gas=SKIPPED(...)` occurrences.
-  (def- collect-gas-skips-loop (text pos n acc)
+  (def- collect-gas-skips-loop ((text str) (pos i64) (n i64) (acc StrList)) -> StrList
     (let ((hit (string-find text "elf_vs_gas=SKIPPED(" pos)))
       (if (fx< hit 0)
         (reverse acc)
@@ -390,7 +394,7 @@
               (collect-gas-skips-loop text (fx+ close 1) n (cons msg acc))))))))
 
   ;; Extract sorted, unique, normalized `[SKIP]` lines from test output, matching tools/run_tests.sh.
-  (def skip-scan (text)
+  (def skip-scan (text) -> StrList
     (if (not (stringp text))
       nil
       (let* ((lines (split-lines-loop text 0 (len text) nil))
@@ -400,20 +404,20 @@
           (sort-uniq-strs (collect-gas-skips-loop text 0 (len text) nil))))))
 
   ;; Test whether byte c belongs to the tool-name character class `[A-Za-z0-9_/.-]`.
-  (def- tool-char-p (c)
+  (def- tool-char-p ((c i64)) -> bool
     (or (and (fx>= c 65) (fx<= c 90))
         (and (fx>= c 97) (fx<= c 122))
         (and (fx>= c 48) (fx<= c 57))
         (fx= c 95) (fx= c 47) (fx= c 46) (fx= c 45)))
 
   ;; Walk backwards from idx over `[A-Za-z0-9_/.-]` bytes to find the start of a tool token.
-  (def- scan-tool-start (s idx)
+  (def- scan-tool-start ((s str) (idx i64)) -> i64
     (if (and (fx> idx 0) (tool-char-p (at s (fx- idx 1))))
       (scan-tool-start s (fx- idx 1))
       idx))
 
   ;; Scan left-to-right for all `" not found"` matches in s and retain the rightmost valid tool name.
-  (def- extract-tool-from-line-loop (s pos last-hit)
+  (def- extract-tool-from-line-loop ((s str) (pos i64) last-hit)
     (let ((hit (string-find s " not found" pos)))
       (if (fx< hit 0)
         last-hit
@@ -426,7 +430,7 @@
           (extract-tool-from-line-loop s (fx+ hit 10) next-hit)))))
 
   ;; Collect missing tool names from every `[SKIP]` line matching `[: ](<tool>) not found`.
-  (def- collect-skip-tools-loop (lines acc)
+  (def- collect-skip-tools-loop ((lines (list any)) (acc StrList)) -> StrList
     (if (null lines)
       acc
       (let* ((ln (car lines))
@@ -434,7 +438,7 @@
         (collect-skip-tools-loop (cdr lines) (if (null hit) acc (cons hit acc))))))
 
   ;; Extract sorted unique missing tool names matching `<tool> not found` joined by ", ".
-  (def skip-tools (skip-lines)
+  (def skip-tools ((skip-lines (list any))) -> str
     (if (null skip-lines)
       ""
       (let ((tools (sort-uniq-strs (collect-skip-tools-loop skip-lines nil))))
@@ -445,30 +449,30 @@
   ;; -------------------------------------------------------------------------
 
   ;; Assert deep equality (equal actual expected), returning #(t label "") or #(nil label diagnostic).
-  (def expect-eq (label actual expected)
+  (def expect-eq ((label str) actual expected) -> CheckRes
     (if (equal actual expected)
       (vec t label "")
       (vec nil label (cat label ": expected " (format-sexp expected) ", got " (format-sexp actual)))))
 
   ;; Assert haystack contains needle as a substring, returning #(t label "") or #(nil label diagnostic).
-  (def expect-contains (label haystack needle)
+  (def expect-contains ((label str) haystack needle) -> CheckRes
     (if (and (stringp haystack) (stringp needle) (fx>= (string-find haystack needle 0) 0))
       (vec t label "")
       (vec nil label (cat label ": expected output containing " (format-sexp needle)
                           ", got " (if (stringp haystack) (format-sexp (trunc-str haystack 160)) (format-sexp haystack))))))
 
   ;; Assert a process result vector #(rc out err ...), list (rc out err), or int rc equals expected-rc.
-  (def expect-rc (label res expected-rc)
+  (def expect-rc ((label str) res expected-rc) -> CheckRes
     (let* ((rc (cond
-                 ((vecp res) (if (fx> (vec-len res) 0) (at res 0) nil))
+                 ((vecp res) (vec-get-or res 0 nil))
                  ((pairp res) (car res))
                  (t res)))
            (out (cond
-                  ((and (vecp res) (fx> (vec-len res) 1)) (at res 1))
+                  ((vecp res) (vec-get-or res 1 ""))
                   ((and (pairp res) (pairp (cdr res))) (cadr res))
                   (t "")))
            (err (cond
-                  ((and (vecp res) (fx> (vec-len res) 2)) (at res 2))
+                  ((vecp res) (vec-get-or res 2 ""))
                   ((and (pairp res) (pairp (cdr res)) (pairp (cdr (cdr res)))) (nth 2 res))
                   (t ""))))
       (if (equal rc expected-rc)

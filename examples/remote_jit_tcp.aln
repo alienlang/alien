@@ -19,20 +19,25 @@
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
 ;;;        build/ex_remote_jit --call demo --args '("build/alien-compiler")'
 
+(type Port i64)
+(type AstWorkItem (pair any i64))
+(type AstWorkStack (list AstWorkItem))
+(type PayloadMap (map sym any))
+
 (data JitMsg
-  (JitReq (reply-pid pid) (reply-port i64) (code list) (fn-name str) (payload map))
+  (JitReq (reply-pid pid) (reply-port Port) (code (list any)) (fn-name str) (payload PayloadMap))
   (JitResp (tag sym) (worker pid) (ans any))
   (JitBye))
 
 ;; Pure 0-tag helpers
 ;; Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
-(def- ast-push-vec (v i n d stk)
+(def- ast-push-vec ((v vec) (i i64) (n i64) (d i64) (stk AstWorkStack)) -> AstWorkStack
   (if (fx>= i n)
     stk
     (ast-push-vec v (fx+ i 1) n d (cons (cons (at v i) d) stk))))
 
 ;; Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
-(def- ast-bounded-loop (stk rem max-depth)
+(def- ast-bounded-loop ((stk AstWorkStack) (rem i64) (max-depth i64)) -> bool
   (cond
     ((fx< rem 0) nil)
     ((null stk) t)
@@ -64,7 +69,7 @@
          (t (ast-bounded-loop rest (fx- rem 1) max-depth)))))))
 
 ;; Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
-(def- ast-bounded-p (form max-nodes max-depth)
+(def- ast-bounded-p (form (max-nodes i64) (max-depth i64)) -> bool
   (ast-bounded-loop (list (cons form 0)) max-nodes max-depth))
 
 ;; Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
@@ -90,7 +95,7 @@
         (sub s 0 end)))))
 
 ;; Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
-(def- parse-port-pair ((p1 i64) (p2-raw i64)) -> i64
+(def- parse-port-pair ((p1 Port) (p2-raw Port)) -> Port
   (if (fx= p2-raw p1) (if (fx< p1 31999) (fx+ p1 1) 20000) p2-raw))
 
 ;; Server & Client shell functions with explicit minimal effect tags
@@ -115,21 +120,21 @@
     ((:after 5000) 'timeout)))
 
 ;; Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
-(def run-server ((port i64)) (!actors !net !jit !try)
+(def run-server ((port Port)) (!actors !net !jit !try)
   (node-listen 1 port)
   (srv-loop))
 
 ;; Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
-(def run-client ((srv-port i64) (cli-port i64)) (!actors !net)
+(def run-client ((srv-port Port) (cli-port Port)) -> (list any) (!actors !net)
   (node-connect 1 "127.0.0.1" srv-port)
   (let* ((remote-main (make-pid 1 1))
          (code '((def agent-task (m)
                    (list (get m 'kind)
                          (* (get m 'n) 2)
                          (len (get m 'v))))))
-         (m (map 'kind 'shipped-ast
-                 'n 1000000000000000000000000000000
-                 'v #(10 20 30 40)))
+         ((m PayloadMap) (map 'kind 'shipped-ast
+                              'n 1000000000000000000000000000000
+                              'v #(10 20 30 40)))
          (_s (send remote-main (JitReq (self) cli-port code "agent-task" m)))
          (ans (recv-match
                 ((JitResp tag worker res) (list tag worker res))
@@ -138,7 +143,7 @@
     ans))
 
 ;; Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
-(def spawn-srv ((parent pid) (comp str) (srv-lp str) (port i64)) (!actors !exec)
+(def spawn-srv ((parent pid) (comp str) (srv-lp str) (port Port)) (!actors !exec)
   (send parent (sys-exec (list comp "--jit-aln" srv-lp "--call" "run-server"
                                "--args" (cat "(" (str port) ")")) "")))
 
@@ -155,7 +160,7 @@
       (error "failed to create private temp dir"))))
 
 ;; Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
-(def- random-port () -> i64 !exec
+(def- random-port () -> Port !exec
   (let* ((r (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))") ""))
          (out (rstrip-nl-loop (nth 1 r) (len (nth 1 r)))))
     (if (and (fx= (nth 0 r) 0) (fx> (len out) 0))
