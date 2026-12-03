@@ -1739,6 +1739,24 @@
          (if (fx= s1 s2)
            (values 0 0 0 (xav-bit d))
            (values 0 0 (fxor (xav-bit s1) (xav-bit s2)) (xav-bit d)))))
+      ;; AIR SIMD: 164..167 move/broadcast/widen (xmm src -> xmm dst), 168..170 2-address SSE, 171 VEX load,
+      ;; 172/174 yyy, 175/176 vfmadd213
+      ((164 165 166 167 173) (values 0 0 (xav-bit (nth 2 ins)) (xav-bit (nth 1 ins))))
+      (168
+       (let ((d (nth 1 ins)) (s (nth 2 ins)))
+         (if (fx= d s)
+           (values 0 0 0 (xav-bit d))
+           (values 0 0 (fxor (xav-bit d) (xav-bit s)) (xav-bit d)))))
+      ((169 170)
+       (let ((d (nth 1 ins)) (s (nth 2 ins)))
+         (values 0 0 (fxor (xav-bit d) (xav-bit s)) (xav-bit d))))
+      (171 (values (xav-bit (nth 2 ins)) 0 0 (xav-bit (nth 1 ins))))
+      ((172 174) (values 0 0 (fxor (xav-bit (nth 2 ins)) (xav-bit (nth 3 ins))) (xav-bit (nth 1 ins))))
+      ;; 175/176 vfmadd213pd/ps: ydst = y1 * ydst + y2 (reads all three)
+      ((175 176)
+       (values 0 0
+               (fxor (xav-bit (nth 1 ins)) (fxor (xav-bit (nth 2 ins)) (xav-bit (nth 3 ins))))
+               (xav-bit (nth 1 ins))))
       (else (values 0 0 0 0)))))
 
 ;; Find first set bit index in 16-bit mask (for diagnostic reporting)
@@ -1872,6 +1890,7 @@
       (114 (values 2 (nth 2 ins) (nth 3 ins) 4))
       (121 (values 2 (nth 2 ins) (nth 3 ins) 32))
       (134 (values 2 (nth 2 ins) (nth 3 ins) 16))
+      (171 (values 2 (nth 2 ins) (nth 3 ins) 16))
       (126 (values 2 (nth 2 ins) (nth 3 ins) 4))
       (127 (values 2 (nth 2 ins) (nth 3 ins) 32))
       (3   (values 3 (nth 1 ins) (nth 2 ins) 8))
@@ -3390,7 +3409,16 @@
       ;; Cross all REX/VEX extension boundaries independently for each operand.
       (xav-gen-cross 161 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-cross 162 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
-      (xav-gen-cross 163 (list regs16 regs16)))))
+      (xav-gen-cross 163 (list regs16 regs16))
+      ;; AIR SIMD opcodes 164..176 (VEX ymm moves/broadcasts/widening, SSE pxor/addps/mulps, vpmovsxdq, vpaddq, vpor,
+      ;; vfmadd213pd/ps)
+      (xav-gen-rr-ops (list 164 165 166 167 168 169 170 173)
+        (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0)))
+      (xav-gen-sse-mem 171 (list 0 7 8 12 15) (list 0 4 5 12 13) (list 0 16 -16 256))
+      (xav-gen-cross 172 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
+      (xav-gen-cross 174 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
+      (xav-gen-cross 175 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
+      (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15))))))
 
 ;; Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
 ;; plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
@@ -5276,15 +5304,25 @@
 ;;; Section 12: AIR-Lowered x86-64 MIR CFG & R1-R4 Frame/GC-Root Verifier
 ;;; ============================================================================
 
-;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
+;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
 (def xav-amir-check-inst-bounds (ins (fn-name str) (idx i64) (local-lbls xai-str-set) (fn-entries xai-str-set))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
       (cond
-        ((or (not (numberp op)) (< op 0) (> op 163) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..163: " (str op)))
+        ((or (not (numberp op)) (< op 0) (> op 176) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..176: " (str op)))
+        ;; AIR SIMD 164..170, 173: (op dst src) register forms; 172: (op ydst y1 y2); 171: (op ydst base disp)
+        ((or (and (fx>= op 164) (fx<= op 170)) (fx= op 173))
+         (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
+           nil (cat fn-name "@" (str idx) ": invalid SIMD reg-reg operand in op " (str op))))
+        ((fx= op 171)
+         (if (and (fx= alen 4) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)) (xav-i32-ok-p (nth 3 ins)))
+           nil (cat fn-name "@" (str idx) ": invalid vpmovsxdq-ym operand in op 171")))
+        ((or (fx= op 172) (fx= op 174) (fx= op 175) (fx= op 176))
+         (if (and (fx= alen 4) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)) (xav-reg-ok-p (nth 3 ins)))
+           nil (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
         ;; 40..45, 120: SIB ops with optional 5th i32 displacement operand!
         ((or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120))
          (cond

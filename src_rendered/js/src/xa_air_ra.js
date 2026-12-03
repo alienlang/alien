@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 396 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 401 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1558,8 +1558,95 @@ function xaAirRaRpoSplitSuccs(succs, coldV, hotAcc, coldAcc) {
   }
 }
 
+/**
+ * Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
+ * frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
+ */
+function xaAirRaRpoPathChild(frames, hd) {
+  if ((frames === null)) {
+    return null;
+  } else if ((head(head(frames)) === hd)) {
+    return hd;
+  } else if ((pairp(tail(frames)) && (head(head(tail(frames))) === hd))) {
+    return head(head(frames));
+  } else {
+    return xaAirRaRpoPathChild(tail(frames), hd);
+  }
+}
+
+/**
+ * Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
+ * header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+ */
+function xaAirRaRpoHeadsLoop(stk, blks, nblks, vis, onstk, heads) {
+  if ((stk === null)) {
+    return heads;
+  } else {
+    const top = head(stk);
+    const remStk = tail(stk);
+    const bid = head(top);
+    const remSuccs = tail(top);
+    if ((remSuccs === null)) {
+      return xaAirRaRpoHeadsLoop(remStk, blks, nblks, vis, mapPut(onstk, bid, null), heads);
+    } else {
+      const s = head(remSuccs);
+      const nstk = cons(cons(bid, tail(remSuccs)), remStk);
+      if (((s < 0n) || (s >= nblks))) {
+        return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads);
+      } else if ((!(onstk.get(s) === null))) {
+        const child = xaAirRaRpoPathChild(nstk, s);
+        const cur = heads.get(s);
+        return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, mapPut(heads, s, ((child === null) ? cur : cons(child, cur))));
+      } else if (vis.has(s)) {
+        return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads);
+      } else {
+        return xaAirRaRpoHeadsLoop(cons(cons(s, xaAirRaMblkSuccs(al_vec_ref(blks, s))), nstk), blks, nblks, mapPut(vis, s, true), mapPut(onstk, s, true), heads);
+      }
+    }
+  }
+}
+
+/** Membership test of a block id in a small id list. */
+function xaAirRaRpoMemP(x, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if ((head(xs) === x)) {
+    return true;
+  } else {
+    return xaAirRaRpoMemP(x, tail(xs));
+  }
+}
+
+/** Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children). */
+function xaAirRaRpoLoopSplit(succs, inl, outAcc, inAcc) {
+  if ((succs === null)) {
+    return xaAppendFast(reverse(outAcc), reverse(inAcc));
+  } else {
+    const s = head(succs);
+    if (al_truthy(xaAirRaRpoMemP(s, inl))) {
+      return xaAirRaRpoLoopSplit(tail(succs), inl, outAcc, cons(s, inAcc));
+    } else {
+      return xaAirRaRpoLoopSplit(tail(succs), inl, cons(s, outAcc), inAcc);
+    }
+  }
+}
+
+/**
+ * DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
+ * the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
+ * loop-carried values then cover only the loop, not the code after it).
+ */
+function xaAirRaRpoOrderSuccs(bid, blks, coldV, heads, nblks) {
+  const ss = xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(al_vec_ref(blks, bid)), coldV, null, null);
+  if ((pairp(ss) && pairp(tail(ss)) && heads.has(bid))) {
+    return xaAirRaRpoLoopSplit(ss, heads.get(bid), null, null);
+  } else {
+    return ss;
+  }
+}
+
 /** Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks. */
-function xaAirRaRpoDfsLoop(stk, blks, coldV, nblks, vis, rpo) {
+function xaAirRaRpoDfsLoop(stk, blks, coldV, heads, nblks, vis, rpo) {
   if ((stk === null)) {
     return cons(vis, rpo);
   } else {
@@ -1568,30 +1655,30 @@ function xaAirRaRpoDfsLoop(stk, blks, coldV, nblks, vis, rpo) {
     const bid = head(top);
     const remSuccs = tail(top);
     if ((remSuccs === null)) {
-      return xaAirRaRpoDfsLoop(remStk, blks, coldV, nblks, vis, cons(bid, rpo));
+      return xaAirRaRpoDfsLoop(remStk, blks, coldV, heads, nblks, vis, cons(bid, rpo));
     } else {
       const s = head(remSuccs);
       const nstk = cons(cons(bid, tail(remSuccs)), remStk);
       if (((s >= 0n) && (s < nblks) && (!vis.has(s)))) {
-        const ssuccs = xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(al_vec_ref(blks, s)), coldV, null, null);
-        return xaAirRaRpoDfsLoop(cons(cons(s, ssuccs), nstk), blks, coldV, nblks, mapPut(vis, s, true), rpo);
+        const ssuccs = xaAirRaRpoOrderSuccs(s, blks, coldV, heads, nblks);
+        return xaAirRaRpoDfsLoop(cons(cons(s, ssuccs), nstk), blks, coldV, heads, nblks, mapPut(vis, s, true), rpo);
       } else {
-        return xaAirRaRpoDfsLoop(nstk, blks, coldV, nblks, vis, rpo);
+        return xaAirRaRpoDfsLoop(nstk, blks, coldV, heads, nblks, vis, rpo);
       }
     }
   }
 }
 
 /** Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span. */
-function xaAirRaRpoUnreachedLoop(i, nblks, blks, coldV, vis, acc) {
+function xaAirRaRpoUnreachedLoop(i, nblks, blks, coldV, heads, vis, acc) {
   if ((i >= nblks)) {
     return acc;
   } else if ((!vis.has(i))) {
-    const ssuccs = xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(al_vec_ref(blks, i)), coldV, null, null);
-    const res = xaAirRaRpoDfsLoop([cons(i, ssuccs)], blks, coldV, nblks, mapPut(vis, i, true), null);
-    return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, head(res), xaAppendFast(acc, tail(res)));
+    const ssuccs = xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks);
+    const res = xaAirRaRpoDfsLoop([cons(i, ssuccs)], blks, coldV, heads, nblks, mapPut(vis, i, true), null);
+    return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, heads, head(res), xaAppendFast(acc, tail(res)));
   } else {
-    return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, vis, acc);
+    return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, heads, vis, acc);
   }
 }
 
@@ -1618,10 +1705,11 @@ function xaAirRaRpoOrder(mfn) {
     return null;
   } else {
     const coldV = xaAirRaRpoColdVecLoop(blks, 0n, nblks, null);
-    const s0 = xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(al_vec_ref(blks, 0n)), coldV, null, null);
-    const res0 = xaAirRaRpoDfsLoop([cons(0n, s0)], blks, coldV, nblks, mapPut(new Map(), 0n, true), null);
+    const heads = xaAirRaRpoHeadsLoop([cons(0n, xaAirRaMblkSuccs(al_vec_ref(blks, 0n)))], blks, nblks, mapPut(new Map(), 0n, true), mapPut(new Map(), 0n, true), new Map());
+    const s0 = xaAirRaRpoOrderSuccs(0n, blks, coldV, heads, nblks);
+    const res0 = xaAirRaRpoDfsLoop([cons(0n, s0)], blks, coldV, heads, nblks, mapPut(new Map(), 0n, true), null);
     const reachRpo = tail(res0);
-    const allRpo = xaAirRaRpoUnreachedLoop(1n, nblks, blks, coldV, head(res0), reachRpo);
+    const allRpo = xaAirRaRpoUnreachedLoop(1n, nblks, blks, coldV, heads, head(res0), reachRpo);
     return allRpo;
   }
 }
@@ -2624,58 +2712,54 @@ function xaAirRaIvRevBlks(rord, blks, liveIn, liveOut, blkSpans, starts, spans) 
   }
 }
 
-/** Extends back-edge copy destination parameter spans to the loop latch end so loop-carried params stay live across the back-edge. */
-function xaAirRaIvExtendEcDsts(pairs, endPos, spans) {
-  if ((pairs === null)) {
-    return spans;
+/**
+ * Drops a block's own parameters from its live-in list: liveness reports a parameter used in its block as
+ * live-in (no instruction defines it), but the parameter is born at the block start, not carried around the loop.
+ */
+function xaAirRaIvDropParams(vids, params, acc) {
+  if ((vids === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaAirRaInListP(head(vids), params))) {
+    return xaAirRaIvDropParams(tail(vids), params, acc);
   } else {
-    return xaAirRaIvExtendEcDsts(tail(pairs), endPos, xaAirRaIvExtendSpan(head(head(pairs)), endPos, spans));
+    return xaAirRaIvDropParams(tail(vids), params, cons(head(vids), acc));
   }
 }
 
-/** Handles edge-copy destinations on backward CFG edges (`succ-start <= src-end`) during loop lifetime extension. */
-function xaAirRaIvBackedgeEcs(ecs, srcEnd, blkSpans, spans) {
-  if ((ecs === null)) {
-    return spans;
-  } else {
-    const e = head(ecs);
-    const sbid = nth(0n, e);
-    const sh = blkSpans.get(sbid);
-    if ((sh === null)) {
-      return xaAirRaIvBackedgeEcs(tail(ecs), srcEnd, blkSpans, spans);
-    } else {
-      const sStart = head(sh);
-      if ((sStart <= srcEnd)) {
-        return xaAirRaIvBackedgeEcs(tail(ecs), srcEnd, blkSpans, xaAirRaIvExtendEcDsts(nth(1n, e), srcEnd, spans));
-      } else {
-        return xaAirRaIvBackedgeEcs(tail(ecs), srcEnd, blkSpans, spans);
-      }
-    }
-  }
-}
-
-/** Extends all vregs live-in to a loop header across the entire linear span `[header-start, latch-end]`. */
-function xaAirRaIvBackedgeSuccs(succs, srcEnd, blkSpans, liveIn, spans) {
+/**
+ * Extends all vregs live-in to a loop header (other than its own parameters) across the entire linear span
+ * `[header-start, latch-end]`.
+ */
+function xaAirRaIvBackedgeSuccs(succs, srcEnd, blks, blkSpans, liveIn, spans) {
   if ((succs === null)) {
     return spans;
   } else {
     const sbid = head(succs);
     const sh = blkSpans.get(sbid);
     if ((sh === null)) {
-      return xaAirRaIvBackedgeSuccs(tail(succs), srcEnd, blkSpans, liveIn, spans);
+      return xaAirRaIvBackedgeSuccs(tail(succs), srcEnd, blks, blkSpans, liveIn, spans);
     } else {
       const sStart = head(sh);
       if ((sStart <= srcEnd)) {
-        const sIn = al_vec_ref(liveIn, sbid);
-        return xaAirRaIvBackedgeSuccs(tail(succs), srcEnd, blkSpans, liveIn, xaAirRaIvExtendVidsRange(sIn, sStart, srcEnd, spans));
+        const sparams = xaAirRaMblkParams(al_vec_ref(blks, sbid));
+        const sIn0 = al_vec_ref(liveIn, sbid);
+        const sIn = ((sparams === null) ? sIn0 : xaAirRaIvDropParams(sIn0, sparams, null));
+        return xaAirRaIvBackedgeSuccs(tail(succs), srcEnd, blks, blkSpans, liveIn, xaAirRaIvExtendVidsRange(sIn, sStart, srcEnd, spans));
       } else {
-        return xaAirRaIvBackedgeSuccs(tail(succs), srcEnd, blkSpans, liveIn, spans);
+        return xaAirRaIvBackedgeSuccs(tail(succs), srcEnd, blks, blkSpans, liveIn, spans);
       }
     }
   }
 }
 
-/** Closes loop lifetime holes across all blocks in RPO order so linear scan never reuses a loop-live location. */
+/**
+ * Closes loop lifetime holes across all blocks in RPO order so linear scan never reuses a loop-live location.
+ * Only the header's live-ins are extended: a header parameter is dead from its last use until the back-edge
+ * parallel copy rewrites it, and both backends emit edge copies on the edge itself (after the conditional
+ * branch), where only the header's live-ins and the copy sources are live. Leaving the parameter's span short
+ * lets the loop-carried update (`i' = i + k`, `acc' = fma(a, b, acc)`) take the parameter's register (tied),
+ * so the back-edge copy is a self-move and the loop carries no register shuffles.
+ */
 function xaAirRaIvBackedgeLoop(ord, blks, blkSpans, liveIn, spans) {
   if ((ord === null)) {
     return spans;
@@ -2685,9 +2769,8 @@ function xaAirRaIvBackedgeLoop(ord, blks, blkSpans, liveIn, spans) {
     const bh = blkSpans.get(bid);
     const srcEnd = ((bh === null) ? 0n : tail(bh));
     const __th_1 = spans;
-    const __th_2 = xaAirRaIvBackedgeSuccs(xaAirRaMblkSuccs(blk), srcEnd, blkSpans, liveIn, __th_1);
-    const __th_3 = xaAirRaIvBackedgeEcs(xaAirRaMblkEdgeCopies(blk), srcEnd, blkSpans, __th_2);
-    return xaAirRaIvBackedgeLoop(tail(ord), blks, blkSpans, liveIn, __th_3);
+    const __th_2 = xaAirRaIvBackedgeSuccs(xaAirRaMblkSuccs(blk), srcEnd, blks, blkSpans, liveIn, __th_1);
+    return xaAirRaIvBackedgeLoop(tail(ord), blks, blkSpans, liveIn, __th_2);
   }
 }
 
@@ -2887,6 +2970,20 @@ function xaAirRaParcopyHasSimdP(copies) {
   }
 }
 
+/**
+ * Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
+ * must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
+ */
+function xaAirRaParcopyHasYmmP(copies) {
+  if ((copies === null)) {
+    return null;
+  } else if (((stringp(head(head(copies))) && al_truthy(xaAirRaParcopyStartsWithP(head(head(copies)), "ymm"))) || (stringp(tail(head(copies))) && al_truthy(xaAirRaParcopyStartsWithP(tail(head(copies)), "ymm"))))) {
+    return true;
+  } else {
+    return xaAirRaParcopyHasYmmP(tail(copies));
+  }
+}
+
 /** Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations. */
 function xaAirRaParcopySeed(copies, fpLocs, fpSimdAcc, gprAcc) {
   if ((copies === null)) {
@@ -3047,8 +3144,9 @@ function xaAirRaResolveParcopy(copies, tmpReg) {
       if ((pairp(rGpr) && al_eq(head(rGpr), sym("err")))) {
         return rGpr;
       } else {
+        const hasYmm = xaAirRaParcopyHasYmmP(fpSimdPart);
         const hasSimd = xaAirRaParcopyHasSimdP(fpSimdPart);
-        const fpCycleTmp = (al_truthy(hasSimd) ? [sym("simd-tmp")] : [sym("fp-tmp")]);
+        const fpCycleTmp = (al_truthy(hasYmm) ? [sym("ymm-tmp")] : (al_truthy(hasSimd) ? [sym("simd-tmp")] : [sym("fp-tmp")]));
         const fpMemTmp = (al_truthy(hasSimd) ? [sym("simd-tmp2")] : [sym("fp-tmp2")]);
         const rFpSimd = xaAirRaParcopyRunPart(fpSimdPart, fpCycleTmp, fpMemTmp, null);
         if ((pairp(rFpSimd) && al_eq(head(rFpSimd), sym("err")))) {

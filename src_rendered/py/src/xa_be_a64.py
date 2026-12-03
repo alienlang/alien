@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 559 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 567 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5722,6 +5722,95 @@ def xa_be_a64_pack_movemask_loop(idx, lanes, eb, rd, tmp0, st):
         st1 = (lambda __th_1: (lambda __th_2: xa_be_a64_emit([sym("ubfm"), 16, 16, 7, 7], __th_2))(xa_be_a64_emit_load_off(sym("b"), 16, 29, al_wrap((tmp0 + byte_off)), 17, __th_1)))(st)
         return xa_be_a64_pack_movemask_loop(al_wrap((idx + 1)), lanes, eb, rd, tmp0, (xa_be_a64_emit([sym("mov-rr"), rd, 16], st1) if al_num_eq(idx, 0) else (lambda __th_1: (lambda __th_2: xa_be_a64_emit([sym("orr-r"), rd, rd, 16], __th_2))(xa_be_a64_emit([sym("ubfm"), 16, 16, al_wrap((64 - idx)), al_wrap((63 - idx))], __th_1)))(st1)))
 
+# Fails closed on a vector wider than one 128-bit Q register (the x86-64-only AVX forms).
+def xa_be_a64_v_chk_width(vty, what):
+    if (nth(3, xa_be_a64_vec_info(vty)) > 16):
+        raise RuntimeError(("xa_be_a64: " + (what + " of a vector wider than 128 bits is x86-64 AVX only")))
+    else:
+        return True
+
+# Fails closed (raises) when a `v.*` instruction's result or any operand (variable or `imm-type`) is a vector wider
+# than 128 bits: the AArch64 lowering stages vectors through 16-byte temps. Returns t otherwise.
+def xa_be_a64_v_chk_inst(opstr, args, d0_ty, valtbl):
+    if (al_truthy(xa_be_a64_v_wide_ty_p(d0_ty)) or al_truthy(xa_be_a64_v_wide_ops_p(args, valtbl))):
+        raise RuntimeError(("xa_be_a64: " + (opstr + " of a vector wider than 128 bits is x86-64 AVX only")))
+    else:
+        return True
+
+# Whether an AIR type is a vector wider than 16 bytes.
+def xa_be_a64_v_wide_ty_p(ty):
+    return (pairp(ty) and (al_eq(head(ty), sym("vec")) and al_bool((nth(3, xa_be_a64_vec_info(ty)) > 16))))
+
+# Whether any operand is a vector wider than 16 bytes (an `imm-type` payload or a variable's declared type).
+def xa_be_a64_v_wide_ops_p(ops, valtbl):
+    if (not pairp(ops)):
+        return None
+    elif al_truthy((lambda op: (al_or((xa_be_a64_v_wide_ty_p(xa_air_v_op_arg1(op)) if al_eq(xa_air_v_op_tag(op), sym("imm-type")) else None), lambda: (xa_be_a64_v_wide_ty_p(xa_air_v_op_type(op, valtbl)) if al_eq(xa_air_v_op_tag(op), sym("var")) else None)) if pairp(op) else None))(head(ops))):
+        return True
+    else:
+        return xa_be_a64_v_wide_ops_p(tail(ops), valtbl)
+
+# Lower `v.or` as two 64-bit ORs over the operands staged in `tmp0`/`tmp1` (the live temp saved in `tmp3`).
+def xa_be_a64_emit_v_or(d0_xloc, vty, op_a, op_b, loc_map, vmap, fr, data_map, st):
+    chk = xa_be_a64_v_chk_width(vty, "v.or")
+    tmp0 = xa_be_a64_fr_tmp0(fr)
+    tmp1 = xa_be_a64_fr_tmp1(fr)
+    tmp3 = xa_be_a64_fr_tmp3(fr)
+    t0 = xa_be_a64_pick_gpr_temp(None)
+    s0 = (lambda __th_1: (lambda __th_2: (lambda __th_3: (lambda __th_4: (lambda __th_5: (lambda __th_6: (lambda __th_7: (lambda __th_8: (lambda __th_9: (lambda __th_10: (lambda __th_11: (lambda __th_12: (lambda __th_13: (lambda __th_14: xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp3, 17, __th_14))(xa_be_a64_emit_store_off(sym("x"), 16, 29, al_wrap((tmp0 + 8)), 17, __th_13)))(xa_be_a64_emit([sym("orr-r"), 16, 16, t0], __th_12)))(xa_be_a64_emit_load_off(sym("x"), t0, 29, al_wrap((tmp1 + 8)), 17, __th_11)))(xa_be_a64_emit_load_off(sym("x"), 16, 29, al_wrap((tmp0 + 8)), 17, __th_10)))(xa_be_a64_emit_store_off(sym("x"), 16, 29, tmp0, 17, __th_9)))(xa_be_a64_emit([sym("orr-r"), 16, 16, t0], __th_8)))(xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp1, 17, __th_7)))(xa_be_a64_emit_load_off(sym("x"), 16, 29, tmp0, 17, __th_6)))(xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp3, 17, __th_5)))(xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp1, 17, __th_4)))(xa_be_a64_load_op_fpr(op_b, 30, loc_map, vmap, fr, data_map, __th_3)))(xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp0, 17, __th_2)))(xa_be_a64_load_op_fpr(op_a, 30, loc_map, vmap, fr, data_map, __th_1)))(st)
+    dx = xa_be_a64_op_fpr_id(d0_xloc)
+    if (dx >= 0):
+        return xa_be_a64_emit_load_off(sym("q"), dx, 29, tmp0, 17, s0)
+    else:
+        return xa_be_a64_mov_xloc(d0_xloc, cons(sym("mem-simd"), tmp0), fr, s0)
+
+# Unroll `v.widen` lanes: lane i of the source in `tmp0` (f32 or sign-extended i32) widened into `tmp1`.
+def xa_be_a64_emit_v_widen_loop(idx, lanes, fl_p, tmp0, tmp1, st):
+    if (idx >= lanes):
+        return st
+    else:
+        return xa_be_a64_emit_v_widen_loop(al_wrap((idx + 1)), lanes, fl_p, tmp0, tmp1, ((lambda __th_1: (lambda __th_2: (lambda __th_3: xa_be_a64_emit_store_off(sym("d"), 30, 29, al_wrap((tmp1 + al_wrap((idx * 8)))), 17, __th_3))(xa_be_a64_emit([sym("fcvt-ds"), 30, 30], __th_2)))(xa_be_a64_emit_load_off(sym("s"), 30, 29, al_wrap((tmp0 + al_wrap((idx * 4)))), 17, __th_1)))(st) if al_truthy(fl_p) else (lambda __th_1: (lambda __th_2: xa_be_a64_emit_store_off(sym("x"), 16, 29, al_wrap((tmp1 + al_wrap((idx * 8)))), 17, __th_2))(xa_be_a64_emit_load_off(sym("sw"), 16, 29, al_wrap((tmp0 + al_wrap((idx * 4)))), 17, __th_1)))(st)))
+
+# Lower `v.widen` (low f32 lanes -> f64 exactly, low i32 lanes -> sign-extended i64) through `tmp0`/`tmp1`.
+def xa_be_a64_emit_v_widen(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st):
+    chk = xa_be_a64_v_chk_width(d0_ty, "v.widen")
+    vi = xa_be_a64_vec_info(d0_ty)
+    tmp0 = xa_be_a64_fr_tmp0(fr)
+    tmp1 = xa_be_a64_fr_tmp1(fr)
+    s0 = (lambda __th_1: (lambda __th_2: (lambda __th_3: xa_be_a64_emit_v_widen_loop(0, nth(1, vi), al_equal(nth(0, vi), "f64"), tmp0, tmp1, __th_3))(xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp0, 17, __th_2)))(xa_be_a64_load_op_fpr(src_op, 30, loc_map, vmap, fr, data_map, __th_1)))(st)
+    dx = xa_be_a64_op_fpr_id(d0_xloc)
+    if (dx >= 0):
+        return xa_be_a64_emit_load_off(sym("q"), dx, 29, tmp1, 17, s0)
+    else:
+        return xa_be_a64_mov_xloc(d0_xloc, cons(sym("mem-simd"), tmp1), fr, s0)
+
+# Lower `v.extract` (lane k to a scalar, or the k-th 8-byte half to a 64-bit vector) from the source in `tmp0`.
+def xa_be_a64_emit_v_extract(d0_xloc, d0_ty, src_op, k, valtbl, loc_map, vmap, fr, data_map, st):
+    sty = xa_air_v_op_type(src_op, valtbl)
+    chk = xa_be_a64_v_chk_width(sty, "v.extract")
+    svi = xa_be_a64_vec_info(sty)
+    ety = nth(0, svi)
+    eb = nth(2, svi)
+    tmp0 = xa_be_a64_fr_tmp0(fr)
+    vec_p = (pairp(d0_ty) and al_eq(head(d0_ty), sym("vec")))
+    db = (nth(3, xa_be_a64_vec_info(d0_ty)) if al_truthy(vec_p) else eb)
+    off = al_wrap((tmp0 + al_wrap((k * db))))
+    s0 = (lambda __th_1: (lambda __th_2: xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp0, 17, __th_2))(xa_be_a64_load_op_fpr(src_op, 30, loc_map, vmap, fr, data_map, __th_1)))(st)
+    if (al_truthy(vec_p) or al_equal(ety, "f64") or al_equal(ety, "f32")):
+        wk = (sym("q") if al_num_eq(db, 16) else (sym("d") if al_num_eq(db, 8) else (sym("s") if al_num_eq(db, 4) else raise_err(("xa_be_a64: v.extract of a " + (str(db) + "-byte part is unsupported"))))))
+        dx = xa_be_a64_op_fpr_id(d0_xloc)
+        if (dx >= 0):
+            return xa_be_a64_emit_load_off(wk, dx, 29, off, 17, s0)
+        else:
+            __th_1 = s0
+            __th_2 = xa_be_a64_emit_load_off(wk, 30, 29, off, 17, __th_1)
+            return xa_be_a64_store_fpr(d0_xloc, 30, fr, __th_2)
+    else:
+        wk = (sym("sb") if al_equal(ety, "i8") else (sym("sh") if al_equal(ety, "i16") else (sym("sw") if al_equal(ety, "i32") else sym("x"))))
+        __th_1 = s0
+        __th_2 = xa_be_a64_emit_load_off(wk, 16, 29, off, 17, __th_1)
+        return xa_be_a64_store_gpr(d0_xloc, 16, __th_2)
+
 # Lower `v.movemask` by spilling the vector to `tmp0` and packing per-lane sign bits into a GPR.
 def xa_be_a64_emit_v_movemask(d0_xloc, src_op, valtbl, loc_map, vmap, fr, data_map, st):
     vty = xa_air_v_op_type(src_op, valtbl)
@@ -6118,7 +6207,9 @@ def xa_be_a64_lower_inst(ins, ipos, air_fn, ctx, st):
         else:
             raise RuntimeError(("Unsupported AIR-L instruction in xa_be_a64: " + opstr))
     elif al_num_eq(c0, 118):
-        if al_equal(opstr, "v.load"):
+        if (not al_truthy(xa_be_a64_v_chk_inst(opstr, args, d0_ty, valtbl))):
+            return st
+        elif al_equal(opstr, "v.load"):
             has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
             rem = (tail(args) if al_truthy(has_ty) else args)
             return xa_be_a64_emit_v_load(d0_xloc, d0_ty, rem, loc_map, vmap, fr, data_map, st)
@@ -6148,6 +6239,18 @@ def xa_be_a64_lower_inst(ins, ipos, air_fn, ctx, st):
             return xa_be_a64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "v.reduce"):
             return xa_be_a64_emit_v_reduce(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "v.or"):
+            return xa_be_a64_emit_v_or(d0_xloc, xa_air_v_op_type(nth(0, args), valtbl), nth(0, args), nth(1, args), loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "v.widen"):
+            has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+            src_op = (nth(1, args) if al_truthy(has_ty) else head(args))
+            return xa_be_a64_emit_v_widen(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "v.extract"):
+            has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+            rem = (tail(args) if al_truthy(has_ty) else args)
+            return xa_be_a64_emit_v_extract(d0_xloc, d0_ty, nth(0, rem), xa_air_v_op_arg1(nth(1, rem)), valtbl, loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "v.zeroupper"):
+            return st
         else:
             raise RuntimeError(("Unsupported AIR-L instruction in xa_be_a64: " + opstr))
     elif al_equal(opstr, "l.load"):

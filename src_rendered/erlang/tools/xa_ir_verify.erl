@@ -1939,6 +1939,19 @@ xav_inst_rw_masks(Ins) ->
             true -> {values, 0, 0, 0, xav_bit(D_5)};
             false -> {values, 0, 0, (xav_bit(S1) bor xav_bit(S2)), xav_bit(D_5)}
         end;
+        AlCase_28 when AlCase_28 =:= 164; AlCase_28 =:= 165; AlCase_28 =:= 166; AlCase_28 =:= 167; AlCase_28 =:= 173 -> {values, 0, 0, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins))};
+        168 -> D_6 = al_nth(1, Ins),
+        S_5 = al_nth(2, Ins),
+        case (D_6 =:= S_5) of
+            true -> {values, 0, 0, 0, xav_bit(D_6)};
+            false -> {values, 0, 0, (xav_bit(D_6) bor xav_bit(S_5)), xav_bit(D_6)}
+        end;
+        AlCase_29 when AlCase_29 =:= 169; AlCase_29 =:= 170 -> D_7 = al_nth(1, Ins),
+        S_6 = al_nth(2, Ins),
+        {values, 0, 0, (xav_bit(D_7) bor xav_bit(S_6)), xav_bit(D_7)};
+        171 -> {values, xav_bit(al_nth(2, Ins)), 0, 0, xav_bit(al_nth(1, Ins))};
+        AlCase_30 when AlCase_30 =:= 172; AlCase_30 =:= 174 -> {values, 0, 0, (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins))), xav_bit(al_nth(1, Ins))};
+        AlCase_31 when AlCase_31 =:= 175; AlCase_31 =:= 176 -> {values, 0, 0, (xav_bit(al_nth(1, Ins)) bor (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins)))), xav_bit(al_nth(1, Ins))};
         _ -> {values, 0, 0, 0, 0}
     end.
 
@@ -2120,6 +2133,7 @@ xav_mem_access_info(Ins) ->
         114 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 4};
         121 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 32};
         134 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 16};
+        171 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 16};
         126 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 4};
         127 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 32};
         3 -> {values, 3, al_nth(1, Ins), al_nth(2, Ins), 8};
@@ -3837,7 +3851,13 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th20 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th19),
     _Th21 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th20),
     _Th22 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th21),
-    xav_gen_cross(163, [Regs16, Regs16], _Th22).
+    _Th23 = xav_gen_cross(163, [Regs16, Regs16], _Th22),
+    _Th24 = xav_gen_rr_ops([164, 165, 166, 167, 168, 169, 170, 173], [[0 | 1], [0 | 7], [7 | 8], [8 | 12], [12 | 15], [15 | 0]], _Th23),
+    _Th25 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th24),
+    _Th26 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th25),
+    _Th27 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th26),
+    _Th28 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th27),
+    xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th28).
 
 %% Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
 %% plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
@@ -5886,7 +5906,7 @@ xav_air_verify_mod(ModForm) ->
             end
     end.
 
-%% Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
+%% Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
 % -spec xav_amir_check_inst_bounds(any(), string(), integer(), xai_str_set(), xai_str_set()) -> any().
 xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
@@ -5894,93 +5914,111 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
         false ->
             Op = al_car(Ins),
             Alen = xav_list_len(Ins),
-            case ((not is_number(Op)) orelse (Op < 0) orelse (Op > 163) orelse (Op =:= 146) orelse (Op =:= 147) orelse (Op =:= 149)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..163: " ++ al_str(Op));
-                false -> case ((Op =:= 40) orelse (Op =:= 42) orelse (Op =:= 44) orelse (Op =:= 120)) of
-                    true -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins))) andalso ((Alen =:= 4) orelse al_truthy(xav_i32_ok_p(al_nth(4, Ins)))))) of
-                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SIB load operand in op " ++ al_str(Op));
-                        false -> case (al_nth(3, Ins) =:= 4) of
-                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden rsp (reg 4) as SIB index in op " ++ al_str(Op));
-                            false -> nil
-                        end
+            case ((not is_number(Op)) orelse (Op < 0) orelse (Op > 176) orelse (Op =:= 146) orelse (Op =:= 147) orelse (Op =:= 149)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..176: " ++ al_str(Op));
+                false -> case (((Op >= 164) andalso (Op =< 170)) orelse (Op =:= 173)) of
+                    true -> case ((Alen =:= 3) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
+                        true -> nil;
+                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SIMD reg-reg operand in op " ++ al_str(Op))
                     end;
-                    false -> case ((Op =:= 41) orelse (Op =:= 43) orelse (Op =:= 45)) of
-                        true -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins))) andalso ((Alen =:= 4) orelse al_truthy(xav_i32_ok_p(al_nth(4, Ins)))))) of
-                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SIB store operand in op " ++ al_str(Op));
-                            false -> case (al_nth(2, Ins) =:= 4) of
-                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden rsp (reg 4) as SIB index in op " ++ al_str(Op));
-                                false -> nil
-                            end
+                    false -> case (Op =:= 171) of
+                        true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(3, Ins)))) of
+                            true -> nil;
+                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid vpmovsxdq-ym operand in op 171")
                         end;
-                        false -> case (Op =:= 140) of
-                            true -> case ((Alen =:= 3) andalso al_truthy(xav_valid_cc_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
+                        false -> case ((Op =:= 172) orelse (Op =:= 174) orelse (Op =:= 175) orelse (Op =:= 176)) of
+                            true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
                                 true -> nil;
-                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid setcc operand in op 140")
+                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid VEX yyy operand in op " ++ al_str(Op))
                             end;
-                            false -> case (Op =:= 141) of
-                                true -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins)))) of
-                                    true -> nil;
-                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movzx-rb operand in op 141")
+                            false -> case ((Op =:= 40) orelse (Op =:= 42) orelse (Op =:= 44) orelse (Op =:= 120)) of
+                                true -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins))) andalso ((Alen =:= 4) orelse al_truthy(xav_i32_ok_p(al_nth(4, Ins)))))) of
+                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SIB load operand in op " ++ al_str(Op));
+                                    false -> case (al_nth(3, Ins) =:= 4) of
+                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden rsp (reg 4) as SIB index in op " ++ al_str(Op));
+                                        false -> nil
+                                    end
                                 end;
-                                false -> case (Op =:= 142) of
-                                    true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(3, Ins)))) of
-                                        true -> nil;
-                                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-mi64 operand in op 142")
+                                false -> case ((Op =:= 41) orelse (Op =:= 43) orelse (Op =:= 45)) of
+                                    true -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins))) andalso ((Alen =:= 4) orelse al_truthy(xav_i32_ok_p(al_nth(4, Ins)))))) of
+                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SIB store operand in op " ++ al_str(Op));
+                                        false -> case (al_nth(2, Ins) =:= 4) of
+                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden rsp (reg 4) as SIB index in op " ++ al_str(Op));
+                                            false -> nil
+                                        end
                                     end;
-                                    false -> case (Op =:= 143) of
-                                        true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(3, Ins)))) of
+                                    false -> case (Op =:= 140) of
+                                        true -> case ((Alen =:= 3) andalso al_truthy(xav_valid_cc_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
                                             true -> nil;
-                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movzx-rm16 operand in op 143")
+                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid setcc operand in op 140")
                                         end;
-                                        false -> case (Op =:= 144) of
-                                            true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
+                                        false -> case (Op =:= 141) of
+                                            true -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins)))) of
                                                 true -> nil;
-                                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-mr16 operand in op 144")
+                                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movzx-rb operand in op 141")
                                             end;
-                                            false -> case (Op =:= 145) of
-                                                true -> case ((Alen =:= 4) andalso is_number(al_nth(1, Ins)) andalso ((al_nth(1, Ins) =:= 8) orelse (al_nth(1, Ins) =:= 16) orelse (al_nth(1, Ins) =:= 32)) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
+                                            false -> case (Op =:= 142) of
+                                                true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(3, Ins)))) of
                                                     true -> nil;
-                                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movsx-rr operand in op 145")
+                                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-mi64 operand in op 142")
                                                 end;
-                                                false -> case (Op =:= 148) of
-                                                    true -> case (not ((Alen =:= 6) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins))) andalso is_number(al_nth(4, Ins)) andalso (al_nth(4, Ins) >= 0) andalso (al_nth(4, Ins) =< 3) andalso al_truthy(xav_i32_ok_p(al_nth(5, Ins))))) of
-                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid lea-sib operand in op 148");
-                                                        false -> case (al_nth(3, Ins) =:= 4) of
-                                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden rsp (reg 4) as lea-sib index in op 148");
-                                                            false -> nil
-                                                        end
+                                                false -> case (Op =:= 143) of
+                                                    true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(3, Ins)))) of
+                                                        true -> nil;
+                                                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movzx-rm16 operand in op 143")
                                                     end;
-                                                    false -> case (Op =:= 150) of
-                                                        true -> case ((Alen =:= 3) andalso al_truthy(xav_i32_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins)))) of
+                                                    false -> case (Op =:= 144) of
+                                                        true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
                                                             true -> nil;
-                                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-gsi64 operand in op 150")
+                                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-mr16 operand in op 144")
                                                         end;
-                                                        false -> case (Op =:= 151) of
-                                                            true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
+                                                        false -> case (Op =:= 145) of
+                                                            true -> case ((Alen =:= 4) andalso is_number(al_nth(1, Ins)) andalso ((al_nth(1, Ins) =:= 8) orelse (al_nth(1, Ins) =:= 16) orelse (al_nth(1, Ins) =:= 32)) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
                                                                 true -> nil;
-                                                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-mx operand in op 151")
+                                                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movsx-rr operand in op 145")
                                                             end;
-                                                            false -> case ((Op =:= 152) orelse (Op =:= 153) orelse (Op =:= 154) orelse (Op =:= 156) orelse (Op =:= 158) orelse (Op =:= 159) orelse (Op =:= 160)) of
-                                                                true -> case ((Alen =:= 3) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
-                                                                    true -> nil;
-                                                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SHA-NI reg-reg operand in op " ++ al_str(Op))
+                                                            false -> case (Op =:= 148) of
+                                                                true -> case (not ((Alen =:= 6) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins))) andalso is_number(al_nth(4, Ins)) andalso (al_nth(4, Ins) >= 0) andalso (al_nth(4, Ins) =< 3) andalso al_truthy(xav_i32_ok_p(al_nth(5, Ins))))) of
+                                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid lea-sib operand in op 148");
+                                                                    false -> case (al_nth(3, Ins) =:= 4) of
+                                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden rsp (reg 4) as lea-sib index in op 148");
+                                                                        false -> nil
+                                                                    end
                                                                 end;
-                                                                false -> case ((Op =:= 155) orelse (Op =:= 157)) of
-                                                                    true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) >= 0) andalso (al_nth(3, Ins) =< 255)) of
+                                                                false -> case (Op =:= 150) of
+                                                                    true -> case ((Alen =:= 3) andalso al_truthy(xav_i32_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins)))) of
                                                                         true -> nil;
-                                                                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SSSE3 xxi imm8 operand in op " ++ al_str(Op))
+                                                                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-gsi64 operand in op 150")
                                                                     end;
-                                                                    false -> case ((Op =:= 161) orelse (Op =:= 162)) of
-                                                                        true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
+                                                                    false -> case (Op =:= 151) of
+                                                                        true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
                                                                             true -> nil;
-                                                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid scalar FMA operands")
+                                                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-mx operand in op 151")
                                                                         end;
-                                                                        false -> case (Op =:= 163) of
+                                                                        false -> case ((Op =:= 152) orelse (Op =:= 153) orelse (Op =:= 154) orelse (Op =:= 156) orelse (Op =:= 158) orelse (Op =:= 159) orelse (Op =:= 160)) of
                                                                             true -> case ((Alen =:= 3) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
                                                                                 true -> nil;
-                                                                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid xor-rr32 operands")
+                                                                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SHA-NI reg-reg operand in op " ++ al_str(Op))
                                                                             end;
-                                                                            false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
+                                                                            false -> case ((Op =:= 155) orelse (Op =:= 157)) of
+                                                                                true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) >= 0) andalso (al_nth(3, Ins) =< 255)) of
+                                                                                    true -> nil;
+                                                                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SSSE3 xxi imm8 operand in op " ++ al_str(Op))
+                                                                                end;
+                                                                                false -> case ((Op =:= 161) orelse (Op =:= 162)) of
+                                                                                    true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
+                                                                                        true -> nil;
+                                                                                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid scalar FMA operands")
+                                                                                    end;
+                                                                                    false -> case (Op =:= 163) of
+                                                                                        true -> case ((Alen =:= 3) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
+                                                                                            true -> nil;
+                                                                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid xor-rr32 operands")
+                                                                                        end;
+                                                                                        false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
+                                                                                    end
+                                                                                end
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

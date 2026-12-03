@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 411 fns, 0 structs | 168 effectful]
+# [Alien pure view (python) | 433 fns, 0 structs | 169 effectful]
 # effects: sys-exec=60, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3906,7 +3906,7 @@ def xac_apply_imp_types(f: tuple[Any, Any], cur_mod: Any, tmap: XacStrIntMap, me
         else:
             return t1
 
-# Collect struct/data type arities and imported type bindings across top-level and module forms.
+# Collect struct/data/type-alias arities and imported type bindings across top-level and module forms.
 def xac_collect_tdecls_loop(forms: list[Any], cur_mod: Any, tmap: XacStrIntMap, mexps: XacOpts, mtyps: XacModTypeMap) -> XacStrIntMap:
     if (forms is None):
         return tmap
@@ -3921,7 +3921,7 @@ def xac_collect_tdecls_loop(forms: list[Any], cur_mod: Any, tmap: XacStrIntMap, 
                 mname = string_downcase(str(head(tail(f))))
                 in_tmap = xac_collect_tdecls_loop(tail(tail(f)), mname, tmap, mexps, mtyps)
                 return xac_collect_tdecls_loop(rem, cur_mod, in_tmap, mexps, mtyps)
-            elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")) and pairp(tail(f))):
+            elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data") or al_equal(hn, "type")) and pairp(tail(f))):
                 nm = xac_type_hdr_name(head(tail(f)))
                 if (nm is None):
                     return xac_collect_tdecls_loop(rem, cur_mod, tmap, mexps, mtyps)
@@ -3976,7 +3976,7 @@ def xac_type_expr_p(expr: Any, tmap: XacStrIntMap) -> bool:
         args = tail(expr)
         s = xac_unbang_str(hd)
         n = xac_proper_list_len_loop(args, 0)
-        if (al_equal(s, "list") or al_equal(s, "vec")):
+        if (al_equal(s, "list") or al_equal(s, "vec") or al_equal(s, "pvec")):
             return (xac_type_expr_p(head(args), tmap) if al_num_eq(n, 1) else None)
         elif (al_equal(s, "map") or al_equal(s, "pair")):
             return (xac_type_expr_list_p(args, tmap) if al_num_eq(n, 2) else None)
@@ -3993,18 +3993,73 @@ def xac_type_expr_p(expr: Any, tmap: XacStrIntMap) -> bool:
     else:
         return None
 
-# Detect whether a function's return type carries a refinement predicate rather than a plain parameterized type.
-def xac_ret_has_refinement_p(rawret: Any, tmap: XacStrIntMap) -> bool:
-    if (pairp(rawret) and al_num_eq(xac_proper_list_len_loop(rawret, 0), 2)):
-        p0 = head(tail(rawret))
-        if al_eq(p0, sym("result")):
-            return True
-        elif ((not pairp(p0)) or al_truthy(xac_type_expr_p(rawret, tmap))):
-            return None
+# Explicit-stack mirror of the compiler's xa-ret-mentions-result-loop: true when an unquoted `result`
+# symbol occurs anywhere in a form, call heads included (skips quote and __xa_vec_lit subforms).
+def xac_ret_mentions_result_loop(stk: list[Any]) -> bool:
+    if (stk is None):
+        return None
+    else:
+        e = head(stk)
+        rem = tail(stk)
+        if symbolp(e):
+            if al_equal(string_downcase(str(e)), "result"):
+                return True
+            else:
+                return xac_ret_mentions_result_loop(rem)
+        elif pairp(e):
+            hd = head(e)
+            if (symbolp(hd) and (al_equal(string_downcase(str(hd)), "quote") or al_equal(str(hd), "__xa_vec_lit"))):
+                return xac_ret_mentions_result_loop(rem)
+            else:
+                return xac_ret_mentions_result_loop(cons(head(e), cons(tail(e), rem)))
         else:
+            return xac_ret_mentions_result_loop(rem)
+
+# Mirror of the compiler's xa-ret-pred-head-p: does a return spec's second item start with a refinement predicate?
+def xac_ret_pred_head_p(p0: Any) -> bool:
+    return (((lambda s: (al_equal(s, "=") or (al_equal(s, "<") or (al_equal(s, ">") or (al_equal(s, "<=") or (al_equal(s, ">=") or (al_equal(s, "fx=") or (al_equal(s, "fx<") or (al_equal(s, "fx>") or (al_equal(s, "fx<=") or (al_equal(s, "fx>=") or (al_equal(s, "f64=") or (al_equal(s, "f64<") or (al_equal(s, "f64>") or (al_equal(s, "and") or (al_equal(s, "or") or (al_equal(s, "not") or (al_equal(s, "eq") or (al_equal(s, "equal") or (al_equal(s, "null") or (al_equal(s, "pairp") or (al_equal(s, "vecp") or (al_equal(s, "pvecp") or (al_equal(s, "mapp") or (al_equal(s, "numberp") or (al_equal(s, "stringp") or al_equal(s, "symbolp")))))))))))))))))))))))))))(string_downcase(str(head(p0)))) if symbolp(head(p0)) else None) if pairp(p0) else None)
+
+# Mirror the compiler's return splitter (xa-split-ret-refinement-tp): is a 2-element return spec `(T0 P0)` a
+# refinement (runtime ensures P0)? Keeps the anti-skip contract count >= the contracts the compiler emits.
+def xac_ret_has_refinement_p(rawret: Any, tmap: XacStrIntMap, res_is_tp: bool) -> bool:
+    if (pairp(rawret) and al_num_eq(xac_proper_list_len_loop(rawret, 0), 2)):
+        t0 = head(rawret)
+        p0 = head(tail(rawret))
+        ment = (xac_ret_mentions_result_loop([p0]) if (not al_truthy(res_is_tp)) else None)
+        if (not pairp(p0)):
+            return None
+        elif (not symbolp(t0)):
             return True
+        else:
+            ts = string_downcase(str(t0))
+            ar = al_map_get_or(tmap, ts, -1)
+            if (al_equal(ts, "values") or al_equal(ts, "fn") or al_equal(ts, "struct")):
+                return None
+            elif (ar > 0):
+                return ment
+            elif (al_equal(ts, "list") or al_equal(ts, "vec") or al_equal(ts, "pvec") or al_equal(ts, "!vec")):
+                return (ment if al_truthy(ment) else xac_ret_pred_head_p(p0))
+            else:
+                return True
     else:
         return None
+
+# Return true when a function header's type-parameter list declares a parameter named `result` (case-insensitive).
+def xac_hdr_result_tparam_p(hdr: Any) -> bool:
+    return (xac_sym_list_has_result_p(tail(hdr)) if pairp(hdr) else None)
+
+# Scan a (possibly improper) list for a symbol spelled `result` in any letter case.
+def xac_sym_list_has_result_p(xs: Any) -> bool:
+    if (not pairp(xs)):
+        return None
+    elif (symbolp(head(xs)) and al_equal(string_downcase(str(head(xs))), "result")):
+        return True
+    else:
+        return xac_sym_list_has_result_p(tail(xs))
+
+# Accept a plain `name` or polymorphic `(name tp ...)` function header (the compiler emits contracts for both).
+def xac_def_header_p(hdr: Any) -> bool:
+    return (symbolp(hdr) or (pairp(hdr) and symbolp(head(hdr))))
 
 # Scan leading requires/ensures/decreases contract clauses to check if any non-empty ensures clause is present.
 def xac_split_contracts_has_ens_p(forms: Any, has_ens: bool) -> bool:
@@ -4019,14 +4074,15 @@ def xac_split_contracts_has_ens_p(forms: Any, has_ens: bool) -> bool:
     else:
         return has_ens
 
-# Determine whether a top-level function definition declares a return refinement or ensures postcondition.
+# Determine whether a top-level function definition (plain or polymorphic header) declares a return refinement or ensures postcondition.
 def xac_defun_has_ensures_with(f: Any, tmap: XacStrIntMap) -> bool:
-    if (pairp(f) and (al_eq(head(f), sym("defun")) or al_eq(head(f), sym("defun-local")) or al_eq(head(f), sym("def")) or al_eq(head(f), sym("def-"))) and (xac_proper_list_len_loop(f, 0) >= 4) and symbolp(head(tail(f)))):
+    if (pairp(f) and (al_eq(head(f), sym("defun")) or al_eq(head(f), sym("defun-local")) or al_eq(head(f), sym("def")) or al_eq(head(f), sym("def-"))) and (xac_proper_list_len_loop(f, 0) >= 4) and al_truthy(xac_def_header_p(head(tail(f))))):
         after = tail(tail(tail(f)))
+        res_tp = xac_hdr_result_tparam_p(head(tail(f)))
         if (pairp(after) and al_truthy(xac_arrow_sym_p(head(after)))):
             if (xac_proper_list_len_loop(after, 0) >= 3):
                 rawret = head(tail(after))
-                if al_truthy(xac_ret_has_refinement_p(rawret, tmap)):
+                if al_truthy(xac_ret_has_refinement_p(rawret, tmap, res_tp)):
                     return True
                 else:
                     return xac_split_contracts_has_ens_p(xac_skip_cap_spec(tail(tail(after))), None)
@@ -4060,7 +4116,7 @@ def xac_count_contracts_loop(forms: list[Any], acc: int, cur_mod: Any, base_tmap
         else:
             return xac_count_contracts_loop(rem, ((acc + 1) if al_truthy(xac_defun_has_ensures_with(f, tmap)) else acc), cur_mod, base_tmap, tmap, mexps, mtyps)
 
-# Collect all declared struct/data type arities and per-module type sets across a parsed program.
+# Collect all declared struct/data/type-alias arities and per-module type sets across a parsed program.
 def xac_collect_mod_tdecls_state(forms: list[Any], cur_mod: Any, tmap: XacStrIntMap, mtyps: XacModTypeMap) -> tuple[XacStrIntMap, XacModTypeMap]:
     if (forms is None):
         return cons(tmap, mtyps)
@@ -4075,7 +4131,7 @@ def xac_collect_mod_tdecls_state(forms: list[Any], cur_mod: Any, tmap: XacStrInt
                 mname = string_downcase(str(head(tail(f))))
                 sub = xac_collect_mod_tdecls_state(tail(tail(f)), mname, tmap, mtyps)
                 return xac_collect_mod_tdecls_state(rem, cur_mod, head(sub), tail(sub))
-            elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")) and pairp(tail(f))):
+            elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data") or al_equal(hn, "type")) and pairp(tail(f))):
                 nm = xac_type_hdr_name(head(tail(f)))
                 if (nm is None):
                     return xac_collect_mod_tdecls_state(rem, cur_mod, tmap, mtyps)
@@ -4114,17 +4170,18 @@ def xac_split_contracts_has_any_p(forms: Any, has_c: bool) -> bool:
     else:
         return has_c
 
-# Determine whether a function definition carries any parameter/return refinement or contract clause.
+# Determine whether a function definition (plain or polymorphic header) carries any parameter/return refinement or contract clause.
 def xac_defun_has_any_contract_with(f: Any, tmap: XacStrIntMap) -> bool:
-    if (pairp(f) and (al_eq(head(f), sym("defun")) or al_eq(head(f), sym("defun-local")) or al_eq(head(f), sym("def")) or al_eq(head(f), sym("def-"))) and (xac_proper_list_len_loop(f, 0) >= 4) and symbolp(head(tail(f)))):
+    if (pairp(f) and (al_eq(head(f), sym("defun")) or al_eq(head(f), sym("defun-local")) or al_eq(head(f), sym("def")) or al_eq(head(f), sym("def-"))) and (xac_proper_list_len_loop(f, 0) >= 4) and al_truthy(xac_def_header_p(head(tail(f))))):
         params = nth(2, f)
         after = tail(tail(tail(f)))
+        res_tp = xac_hdr_result_tparam_p(head(tail(f)))
         if al_truthy(xac_params_have_refinement_p(params)):
             return True
         elif (pairp(after) and al_truthy(xac_arrow_sym_p(head(after)))):
             if (xac_proper_list_len_loop(after, 0) >= 3):
                 rawret = head(tail(after))
-                if al_truthy(xac_ret_has_refinement_p(rawret, tmap)):
+                if al_truthy(xac_ret_has_refinement_p(rawret, tmap, res_tp)):
                     return True
                 else:
                     return xac_split_contracts_has_any_p(xac_skip_cap_spec(tail(tail(after))), None)
@@ -4169,6 +4226,169 @@ def xac_verify_project_forms(forms: list[Any], acc: list[Any], laws: int, seen: 
             return xac_let_ok((projected(xac_verify_project_forms(tail(tail(f)), None, 0, {})))(), xac_verify_project_forms(rem, cons(cons(head(f), cons(head(tail(f)), head(projected))), acc), al_wrap((laws + tail(projected))), seen))
         else:
             return xac_verify_project_forms(rem, cons(f, acc), laws, seen)
+
+# Lowercased base name of a symbol after its last '/' module qualifier.
+def xac_sym_base_name(s: Any) -> str:
+    low = string_downcase(str(s))
+    i = xac_last_slash_idx(low, 0, -1)
+    if (i < 0):
+        return low
+    else:
+        return al_sub(low, al_wrap((i + 1)), al_len(low))
+
+# Push every element of a vector literal onto an explicit scan stack.
+def xac_push_vec_elems(v: Any, i: int, stk: list[Any]) -> list[Any]:
+    if (i < 0):
+        return stk
+    else:
+        return xac_push_vec_elems(v, al_wrap((i - 1)), cons(al_at(v, i), stk))
+
+# Add the base name of every symbol occurring in a form (quoted data included, conservatively) to a set.
+def xac_prune_scan_syms(stk: list[Any], acc: XacStrSet) -> XacStrSet:
+    if (stk is None):
+        return acc
+    else:
+        e = head(stk)
+        rem = tail(stk)
+        if symbolp(e):
+            return xac_prune_scan_syms(rem, map_put(acc, xac_sym_base_name(e), True))
+        elif pairp(e):
+            return xac_prune_scan_syms(cons(head(e), cons(tail(e), rem)), acc)
+        elif vecp(e):
+            return xac_prune_scan_syms(xac_push_vec_elems(e, al_wrap((al_len(e) - 1)), rem), acc)
+        else:
+            return xac_prune_scan_syms(rem, acc)
+
+# Base name of a def/def-/defun/defun-local form's (plain or polymorphic) header, or nil for other forms.
+def xac_prune_def_name(f: Any) -> Any:
+    if (pairp(f) and (al_eq(head(f), sym("def")) or al_eq(head(f), sym("def-")) or al_eq(head(f), sym("defun")) or al_eq(head(f), sym("defun-local"))) and (xac_proper_list_len_loop(f, 0) >= 4)):
+        hdr = head(tail(f))
+        if symbolp(hdr):
+            return xac_sym_base_name(hdr)
+        elif (pairp(hdr) and symbolp(head(hdr))):
+            return xac_sym_base_name(head(hdr))
+        else:
+            return None
+    else:
+        return None
+
+# Conservative syntactic test: could a def carry any contract (3-element param, 2-element return spec
+# with a compound second item, or a requires/ensures/decreases clause)? Such defs are never pruned.
+def xac_prune_maybe_contract_p(f: Any) -> bool:
+    after = tail(tail(tail(f)))
+    return al_or(xac_params_have_refinement_p(nth(2, f)), lambda: al_or(((((lambda rr: (pairp(rr) and (al_bool(al_num_eq(xac_proper_list_len_loop(rr, 0), 2)) and pairp(head(tail(rr))))))(head(tail(after))) if pairp(tail(after)) else None) if al_truthy(xac_arrow_sym_p(head(after))) else None) if pairp(after) else None), lambda: xac_split_contracts_has_any_p(xac_skip_cap_spec((tail(tail(after)) if (pairp(after) and al_truthy(xac_arrow_sym_p(head(after))) and pairp(tail(after))) else after)), None)))
+
+# Is a module-body form a prunable candidate (a contract-free def)?
+def xac_prune_candidate_p(f: Any) -> bool:
+    return (al_bool((not (xac_prune_def_name(f) is None))) and al_bool((not al_truthy(xac_prune_maybe_contract_p(f)))))
+
+# Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
+# (module ...) forms; roots are every other form (module export lists excluded).
+def xac_prune_split_loop(forms: list[Any], cands: list[Any], roots: list[Any]) -> tuple[list[Any], list[Any]]:
+    if (forms is None):
+        return cons(cands, roots)
+    else:
+        f = head(forms)
+        if (pairp(f) and al_eq(head(f), sym("module")) and pairp(tail(f))):
+            sub = xac_prune_split_body(tail(tail(f)), cands, roots)
+            return xac_prune_split_loop(tail(forms), head(sub), tail(sub))
+        else:
+            return xac_prune_split_loop(tail(forms), cands, cons(f, roots))
+
+# Classify the forms of one module body for xac-prune-split-loop.
+def xac_prune_split_body(body: Any, cands: list[Any], roots: list[Any]) -> tuple[list[Any], list[Any]]:
+    if (not pairp(body)):
+        return cons(cands, roots)
+    elif al_truthy(xac_prune_candidate_p(head(body))):
+        return xac_prune_split_body(tail(body), cons(head(body), cands), roots)
+    elif (pairp(head(body)) and al_eq(head(head(body)), sym("export"))):
+        return xac_prune_split_body(tail(body), cands, roots)
+    else:
+        return xac_prune_split_body(tail(body), cands, cons(head(body), roots))
+
+# One pass of the reachability fixpoint over indexed candidates: keep (and scan) every candidate whose base
+# name is referenced. Returns (changed kept-ids names).
+def xac_prune_pass(cands: list[Any], idx: int, kept_ids: dict[int, bool], names: XacStrSet, changed: bool) -> list[Any]:
+    if (cands is None):
+        return [changed, kept_ids, names]
+    else:
+        f = head(cands)
+        nm = xac_prune_def_name(f)
+        if ((idx in kept_ids) or (not (nm in names))):
+            return xac_prune_pass(tail(cands), al_wrap((idx + 1)), kept_ids, names, changed)
+        else:
+            return xac_prune_pass(tail(cands), al_wrap((idx + 1)), map_put(kept_ids, idx, True), xac_prune_scan_syms([f], names), True)
+
+# Iterate xac-prune-pass to a fixpoint; returns the final referenced-name set (kept candidates are exactly
+# those whose base name it contains).
+def xac_prune_fix(cands: list[Any], kept_ids: dict[int, bool], names: XacStrSet) -> XacStrSet:
+    r = xac_prune_pass(cands, 0, kept_ids, names, None)
+    if al_truthy(al_at(r, 0)):
+        return xac_prune_fix(cands, al_at(r, 1), al_at(r, 2))
+    else:
+        return al_at(r, 2)
+
+# Base names of all candidates (kept or not) for export-list filtering.
+def xac_prune_cand_names(cands: list[Any], acc: XacStrSet) -> XacStrSet:
+    if (cands is None):
+        return acc
+    else:
+        return xac_prune_cand_names(tail(cands), map_put(acc, xac_prune_def_name(head(cands)), True))
+
+# Drop exported names that only refer to pruned defs.
+def xac_prune_export_syms(xs: Any, dropped: XacStrSet, acc: list[Any]) -> list[Any]:
+    if (not pairp(xs)):
+        return reverse(acc)
+    elif (symbolp(head(xs)) and (xac_sym_base_name(head(xs)) in dropped)):
+        return xac_prune_export_syms(tail(xs), dropped, acc)
+    else:
+        return xac_prune_export_syms(tail(xs), dropped, cons(head(xs), acc))
+
+# Rewrite one module body, dropping pruned candidate defs and their export entries.
+def xac_prune_body(body: Any, kept: XacStrSet, dropped: XacStrSet, acc: list[Any]) -> list[Any]:
+    if (not pairp(body)):
+        return reverse(acc)
+    elif (al_truthy(xac_prune_candidate_p(head(body))) and (not (xac_prune_def_name(head(body)) in kept))):
+        return xac_prune_body(tail(body), kept, dropped, acc)
+    elif (pairp(head(body)) and al_eq(head(head(body)), sym("export"))):
+        return xac_prune_body(tail(body), kept, dropped, cons(cons(sym("export"), xac_prune_export_syms(tail(head(body)), dropped, None)), acc))
+    else:
+        return xac_prune_body(tail(body), kept, dropped, cons(head(body), acc))
+
+# Rewrite top-level forms with every module body pruned.
+def xac_prune_forms_loop(forms: list[Any], kept: XacStrSet, dropped: XacStrSet, acc: list[Any]) -> list[Any]:
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        return xac_prune_forms_loop(tail(forms), kept, dropped, cons((cons(sym("module"), cons(head(tail(f)), xac_prune_body(tail(tail(f)), kept, dropped, None))) if (pairp(f) and al_eq(head(f), sym("module")) and pairp(tail(f))) else f), acc))
+
+# Names of pruned (unreachable) candidates that no kept candidate shares a base name with.
+def xac_prune_dropped(names: list[str], kept: XacStrSet, acc: XacStrSet) -> XacStrSet:
+    if (names is None):
+        return acc
+    elif (head(names) in kept):
+        return xac_prune_dropped(tail(names), kept, acc)
+    else:
+        return xac_prune_dropped(tail(names), kept, map_put(acc, head(names), True))
+
+# Prune a parsed program: returns (cons pruned-forms dropped-count).
+def xac_prune_verify_forms(forms: list[Any]) -> tuple[list[Any], int]:
+    sp = xac_prune_split_loop(forms, None, None)
+    cands = head(sp)
+    names0 = xac_prune_scan_syms(tail(sp), {})
+    kept = xac_prune_fix(cands, {}, names0)
+    dropped = xac_prune_dropped(map_keys(xac_prune_cand_names(cands, {})), kept, {})
+    if (map_keys(dropped) is None):
+        return cons(forms, 0)
+    else:
+        return cons(xac_prune_forms_loop(forms, kept, dropped, None), al_len(map_keys(dropped)))
+
+# Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
+# failing closed unless the pruned program round-trips through the reader.
+# !caps: !fs
+def xac_prune_verify_file(src: str, dir: str, tag: str) -> XacResult[Any]:
+    return xac_let_ok_with(e(cons(None, ("parse error in " + src + ": " + e))), forms(xac_parse_lisp(read_file(src)))(), (lambda pr: (cons(True, src) if al_num_eq(tail(pr), 0) else (lambda text, dest: xac_let_ok(roundtrip(xac_parse_lisp(text))(), ((write_file(dest, text), cons(True, dest))[-1] if al_equal(roundtrip, head(pr)) else cons(None, "pruned verification source changed a kept form"))))(format_program(head(pr)), xac_path_join(dir, (tag + "_pruned.aln")))))(xac_prune_verify_forms(forms)))
 
 # Strip top-level proof law declarations into a verified round-trippable runtime source file for pure compilation.
 # !caps: !fs
@@ -4563,10 +4783,10 @@ def xac_emit_verify_ok(opts: XacOpts, path: str, source: str, contracts: int, th
             print(("[VERIFIED] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, Lean 4 kernel exit=0" + ", contracts=" + str(contracts) + ", theorems=" + str(theorems) + ((", opt_theorems=" + str(opt_thms)) if (opt_thms > 0) else "") + ", sorry=0 (" + str(lean_lines) + " lines) in " + ms + " ms"))
         return 0
 
-# Extract source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
+# Extract the (module-helper-pruned) source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
 # !caps: (!io !fs !exec)
 def xac_verify_lean_kernel(opts: XacOpts, file_p: str, lean_bin: str, lean_exe: str, work_src: str, contracts_cnt: int, laws_cnt: int, opt_thms: int, t0: int, emit_ok: bool) -> int:
-    return xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), lean_dir(xac_mktemp_dir("xa_ver_lean"))(), (lambda tmp_lean: (lambda ex_gen: (lambda rc_gen: (lambda out_gen: (lambda err_gen: ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", xac_pick_err_msg(out_gen, err_gen, "alien-lean failed"), (1 if al_num_eq(rc_gen, 0) else xac_norm_rc(rc_gen)), t0))[-1] if ((not al_num_eq(rc_gen, 0)) or (not al_truthy(xac_regular_file_p(tmp_lean)))) else (lambda lean_txt: (lambda toks: (lambda thm_names: (lambda theorems: (lambda spec_theorems: (lambda law_theorems: (lambda forb: (lambda mod_name: (lambda lean_lines: ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1, t0))[-1] if (not (forb is None)) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof count (" + str(spec_theorems) + ") < declared contracts (" + str(contracts_cnt) + ")"), 1, t0))[-1] if (spec_theorems < contracts_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean law proof count (" + str(law_theorems) + ") < declared laws (" + str(laws_cnt) + ")"), 1, t0))[-1] if (law_theorems < laws_cnt) else (((lambda ax_cmds: write_file(tmp_lean, (lean_txt + "\n" + ax_cmds)))(xac_build_print_axioms_loop(mod_name, thm_names, None)) if (not (thm_names is None)) else None), (lambda ex_k: (lambda rc_k: (lambda out_k: (lambda err_k: (xac_rm_temp_dir(lean_dir), (xac_err_opts(opts, "verify", xac_pick_err_msg(out_k, err_k, "Lean 4 kernel verification failed"), xac_norm_rc(rc_k), t0) if (not al_num_eq(rc_k, 0)) else (lambda bt_sorry, full_k: (xac_err_opts(opts, "verify", "Lean 4 verification output references sorryAx/sorry", 1, t0) if (al_truthy(xac_str_contains_p(full_k, "sorryAx")) or al_truthy(xac_str_contains_p(full_k, "uses 'sorry'")) or al_truthy(xac_str_contains_p(full_k, bt_sorry))) else (xac_err_opts(opts, "verify", xac_pick_err_msg(out_k, err_k, "Lean 4 verification emitted a warning"), 1, t0) if al_truthy(xac_has_lean_warning_p(full_k)) else xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), (_ax(xac_verify_axioms_output(full_k, mod_name, thm_names)))(), (xac_emit_verify_ok(opts, file_p, work_src, contracts_cnt, theorems, opt_thms, lean_lines, t0) if al_truthy(emit_ok) else 0)))))(("uses " + bytes_byte(96) + "sorry" + bytes_byte(96)), (out_k + "\n" + err_k))))[-1])(nth(2, ex_k)))(nth(1, ex_k)))(nth(0, ex_k)))(sys_exec([lean_exe, tmp_lean], "")))[-1]))))(xac_count_lines(lean_txt)))(al_at(toks, 3)))(al_at(toks, 2)))(xac_count_law_thms(thm_names, 0)))(xac_count_spec_thms(thm_names, 0)))(xac_count_user_thms(thm_names, 0)))(al_at(toks, 1)))(xac_lean_scan_tokens(lean_txt)))(read_file(tmp_lean))))(nth(2, ex_gen)))(nth(1, ex_gen)))(nth(0, ex_gen)))(sys_exec([lean_bin, "--file", work_src, "--out", tmp_lean, "--stats"], "")))(xac_path_join(lean_dir, "verify.lean")))
+    return xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), lean_dir(xac_mktemp_dir("xa_ver_lean"))(), (lambda tmp_lean: (lambda pr: (lambda ex_gen: (lambda rc_gen: (lambda out_gen: (lambda err_gen: ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", xac_pick_err_msg(out_gen, err_gen, "alien-lean failed"), (1 if al_num_eq(rc_gen, 0) else xac_norm_rc(rc_gen)), t0))[-1] if ((not al_num_eq(rc_gen, 0)) or (not al_truthy(xac_regular_file_p(tmp_lean)))) else (lambda lean_txt: (lambda toks: (lambda thm_names: (lambda theorems: (lambda spec_theorems: (lambda law_theorems: (lambda forb: (lambda mod_name: (lambda lean_lines: ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1, t0))[-1] if (not (forb is None)) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof count (" + str(spec_theorems) + ") < declared contracts (" + str(contracts_cnt) + ")"), 1, t0))[-1] if (spec_theorems < contracts_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean law proof count (" + str(law_theorems) + ") < declared laws (" + str(laws_cnt) + ")"), 1, t0))[-1] if (law_theorems < laws_cnt) else (((lambda ax_cmds: write_file(tmp_lean, (lean_txt + "\n" + ax_cmds)))(xac_build_print_axioms_loop(mod_name, thm_names, None)) if (not (thm_names is None)) else None), (lambda ex_k: (lambda rc_k: (lambda out_k: (lambda err_k: (xac_rm_temp_dir(lean_dir), (xac_err_opts(opts, "verify", xac_pick_err_msg(out_k, err_k, "Lean 4 kernel verification failed"), xac_norm_rc(rc_k), t0) if (not al_num_eq(rc_k, 0)) else (lambda bt_sorry, full_k: (xac_err_opts(opts, "verify", "Lean 4 verification output references sorryAx/sorry", 1, t0) if (al_truthy(xac_str_contains_p(full_k, "sorryAx")) or al_truthy(xac_str_contains_p(full_k, "uses 'sorry'")) or al_truthy(xac_str_contains_p(full_k, bt_sorry))) else (xac_err_opts(opts, "verify", xac_pick_err_msg(out_k, err_k, "Lean 4 verification emitted a warning"), 1, t0) if al_truthy(xac_has_lean_warning_p(full_k)) else xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), (_ax(xac_verify_axioms_output(full_k, mod_name, thm_names)))(), (xac_emit_verify_ok(opts, file_p, work_src, contracts_cnt, theorems, opt_thms, lean_lines, t0) if al_truthy(emit_ok) else 0)))))(("uses " + bytes_byte(96) + "sorry" + bytes_byte(96)), (out_k + "\n" + err_k))))[-1])(nth(2, ex_k)))(nth(1, ex_k)))(nth(0, ex_k)))(sys_exec([lean_exe, tmp_lean], "")))[-1]))))(xac_count_lines(lean_txt)))(al_at(toks, 3)))(al_at(toks, 2)))(xac_count_law_thms(thm_names, 0)))(xac_count_spec_thms(thm_names, 0)))(xac_count_user_thms(thm_names, 0)))(al_at(toks, 1)))(xac_lean_scan_tokens(lean_txt)))(read_file(tmp_lean))))(nth(2, ex_gen)))(nth(1, ex_gen)))(nth(0, ex_gen)))((sys_exec([lean_bin, "--file", tail(pr), "--out", tmp_lean, "--stats"], "") if al_truthy(head(pr)) else [1, "", tail(pr)])))(xac_prune_verify_file(work_src, lean_dir, "lean_input")))(xac_path_join(lean_dir, "verify.lean")))
 
 # Project out proof laws, pure-compile with --caps none, and run Lean 4 kernel verification on a snapshot.
 # !caps: (!io !fs !exec)
@@ -4604,10 +4824,10 @@ def xac_emit_verify_native_ok(opts: XacOpts, path: str, source: str, contracts: 
             print(("[VERIFIED-NATIVE] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, native kernel exit=0" + ", contracts=" + str(contracts) + ", specs=" + str(specs) + ", laws=" + str(laws) + ", vcs=" + str(vcs) + ", kernel_certs=" + str(certs) + ((", opt_verified=" + str(opt_rw)) if (opt_rw > 0) else "") + ((", opt_equiv_certs=" + str(opt_certs)) if al_truthy(opts.get("opt")) else "") + " in " + ms + " ms"))
         return 0
 
-# Pure-compile projected runtime source with --caps none and invoke alien-verify, checking spec/law/VC/cert counts.
+# Pure-compile projected runtime source with --caps none and invoke alien-verify on the module-helper-pruned source, checking spec/law/VC/cert counts.
 # !caps: (!io !fs !exec)
 def xac_verify_native_file(opts: XacOpts, compiler: str, verify_bin: str, source: str, label: str, dir: str, contracts_cnt: int, laws_cnt: int, opt_rw: int, opt_certs: int, t0: int, emit_ok: bool) -> int:
-    return xac_let_ok_with(e(xac_err_opts(opts, "verify-native", e, 1, t0)), (runtime_source(xac_verify_runtime_source(source, dir)))(), (lambda tmp_bin: (lambda opts_pure: (lambda _: (lambda ex: (lambda rc: (xac_err_opts(opts, "verify-native", xac_pick_err_msg(head(tail(ex)), nth(2, ex), "pure compilation failed"), (1 if al_num_eq(rc, 0) else xac_norm_rc(rc)), t0) if ((not al_num_eq(rc, 0)) or (not al_truthy(xac_regular_file_p(tmp_bin)))) else (lambda ex_v: (lambda rc_v: (lambda out_v: (lambda err_v: (xac_err_opts(opts, "verify-native", xac_pick_err_msg(out_v, err_v, "alien-verify failed"), xac_norm_rc(rc_v), t0) if (not al_num_eq(rc_v, 0)) else (lambda combined: (lambda specs: (lambda laws: (lambda vcs: (lambda certs: (xac_err_opts(opts, "verify-native", "alien-verify did not emit verifiable stats", 1, t0) if ((specs is None) or (laws is None) or (vcs is None) or (certs is None)) else (xac_err_opts(opts, "verify-native", ("native verifier spec count (" + str(specs) + ") < declared contracts (" + str(contracts_cnt) + ")"), 1, t0) if (specs < contracts_cnt) else (xac_err_opts(opts, "verify-native", ("native verifier law count (" + str(laws) + ") < declared laws (" + str(laws_cnt) + ")"), 1, t0) if (laws < laws_cnt) else (xac_emit_verify_native_ok(opts, label, source, contracts_cnt, specs, laws, vcs, certs, opt_rw, opt_certs, t0) if al_truthy(emit_ok) else 0)))))(xac_extract_stat_uint(combined, "kernel_certs=")))(xac_extract_stat_uint(combined, "vcs=")))(xac_extract_stat_uint(combined, "laws=")))(xac_extract_stat_uint(combined, "specs=")))((out_v + "\n" + err_v))))(nth(2, ex_v)))(nth(1, ex_v)))(nth(0, ex_v)))(sys_exec([verify_bin, "--file", source, "--stats"], ""))))(head(ex)))(xac_run_elf_compile(opts_pure, compiler, tmp_bin)))(xac_safe_unlink(tmp_bin)))(map_del(map_put(map_put(opts, "caps", "none"), "file", head(runtime_source)), "manifest")))(xac_path_join(dir, "verify_native_bin")))
+    return xac_let_ok_with(e(xac_err_opts(opts, "verify-native", e, 1, t0)), (runtime_source(xac_verify_runtime_source(source, dir)))(), (lambda tmp_bin: (lambda opts_pure: (lambda _: (lambda ex: (lambda rc: (xac_err_opts(opts, "verify-native", xac_pick_err_msg(head(tail(ex)), nth(2, ex), "pure compilation failed"), (1 if al_num_eq(rc, 0) else xac_norm_rc(rc)), t0) if ((not al_num_eq(rc, 0)) or (not al_truthy(xac_regular_file_p(tmp_bin)))) else (lambda pr: (lambda ex_v: (lambda rc_v: (lambda out_v: (lambda err_v: (xac_err_opts(opts, "verify-native", xac_pick_err_msg(out_v, err_v, "alien-verify failed"), xac_norm_rc(rc_v), t0) if (not al_num_eq(rc_v, 0)) else (lambda combined: (lambda specs: (lambda laws: (lambda vcs: (lambda certs: (xac_err_opts(opts, "verify-native", "alien-verify did not emit verifiable stats", 1, t0) if ((specs is None) or (laws is None) or (vcs is None) or (certs is None)) else (xac_err_opts(opts, "verify-native", ("native verifier spec count (" + str(specs) + ") < declared contracts (" + str(contracts_cnt) + ")"), 1, t0) if (specs < contracts_cnt) else (xac_err_opts(opts, "verify-native", ("native verifier law count (" + str(laws) + ") < declared laws (" + str(laws_cnt) + ")"), 1, t0) if (laws < laws_cnt) else (xac_emit_verify_native_ok(opts, label, source, contracts_cnt, specs, laws, vcs, certs, opt_rw, opt_certs, t0) if al_truthy(emit_ok) else 0)))))(xac_extract_stat_uint(combined, "kernel_certs=")))(xac_extract_stat_uint(combined, "vcs=")))(xac_extract_stat_uint(combined, "laws=")))(xac_extract_stat_uint(combined, "specs=")))((out_v + "\n" + err_v))))(nth(2, ex_v)))(nth(1, ex_v)))(nth(0, ex_v)))((sys_exec([verify_bin, "--file", tail(pr), "--stats"], "") if al_truthy(head(pr)) else [1, "", tail(pr)])))(xac_prune_verify_file(source, dir, "native_input"))))(head(ex)))(xac_run_elf_compile(opts_pure, compiler, tmp_bin)))(xac_safe_unlink(tmp_bin)))(map_del(map_put(map_put(opts, "caps", "none"), "file", head(runtime_source)), "manifest")))(xac_path_join(dir, "verify_native_bin")))
 
 # Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 # !caps: (!io !fs !exec)

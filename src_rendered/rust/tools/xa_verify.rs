@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 586 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 617 fns, 0 structs | 22 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2808,6 +2808,53 @@ pub fn xan_kind_compat_p(actual: Val, expected: Val) -> Val {
     }
 }
 
+/// True for an unvalidated (utd . K) kind.
+pub fn xan_utd_p(k: Val) -> Val {
+    (pairp(k) && al_eq(head(k), sym("utd")))
+}
+
+/// Strip a top-level unvalidated wrapper, leaving validated kinds unchanged.
+pub fn xan_strip_utd(k: Val) -> Val {
+    if al_truthy(xan_utd_p(k)) {
+        tail(k)
+    } else {
+        k
+    }
+}
+
+/// Kind of a value read from an unchecked position; opaque type parameters and 'any are left unchanged.
+pub fn xan_utd_kind(k: Val) -> Val {
+    if (k.is_none() || al_eq(k, sym("any")) || al_truthy(xan_utd_p(k))) {
+        k
+    } else if (pairp(k) && al_eq(head(k), sym("tparam"))) {
+        k
+    } else {
+        cons(sym("utd"), k)
+    }
+}
+
+/// True for an unvalidated int, which may hold a BigInt, a float, nil or any other value at runtime.
+pub fn xan_utd_int_p(k: Val) -> Val {
+    (if al_truthy(xan_utd_p(k)) { al_eq(tail(k), sym("int")) } else { None })
+}
+
+/// True for a canonical or unvalidated bool, usable only in truthiness positions.
+pub fn xan_boolish_kind_p(k: Val) -> Val {
+    (if al_eq(k, sym("bool")) { true } else { (if al_truthy(xan_utd_p(k)) { al_eq(tail(k), sym("bool")) } else { None }) })
+}
+
+/// Kind compatibility at a runtime-checked boundary (call arg, ctor/updater field, result): the guard re-validates
+/// the top-level shape, so (utd . K) passes where K is expected; an unchecked bool passes only with allow-bool.
+pub fn xan_kind_guard_compat_p(actual: Val, expected: Val, allow_bool: Val) -> Val {
+    if al_truthy(xan_kind_compat_p(actual, expected)) {
+        true
+    } else if (al_truthy(xan_utd_p(actual)) && (!al_truthy(xan_utd_p(expected)))) {
+        (if al_truthy((if al_truthy(allow_bool) { allow_bool } else { (!(al_eq(tail(actual), sym("bool")))) })) { xan_kind_compat_p(tail(actual), expected) } else { None })
+    } else {
+        None
+    }
+}
+
 /// First pass: collect type arities (tmap: sym -> arity) and raw type aliases (amap: sym -> (vec tparams target)),
 /// rejecting case-insensitive duplicate type names across struct, data, and type declarations.
 pub fn xan_collect_type_arities(forms: Val, tmap: Val, amap: Val, anames: Val, seen_low: Val) -> Val {
@@ -3318,6 +3365,71 @@ pub fn xan_parse_clauses(rest: Val, reqs: Val, ens: Val, decs: Val) -> Val {
     }
 }
 
+/// Explicit-stack mirror of the compiler's xa-ret-mentions-result-loop: does an unquoted `result` symbol occur
+/// anywhere in a form, call heads included (quote and __xa_vec_lit subforms skipped)?
+pub fn xan_cc_ret_mentions_result_loop(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if symbolp(e) {
+            if (string_downcase(e.to_string()) == "result") {
+                true
+            } else {
+                xan_cc_ret_mentions_result_loop(rem)
+            }
+        } else if pairp(e) {
+            let hd = head(e);
+            if (symbolp(hd) && ((string_downcase(hd.to_string()) == "quote") || (hd.to_string() == "__xa_vec_lit"))) {
+                xan_cc_ret_mentions_result_loop(rem)
+            } else {
+                xan_cc_ret_mentions_result_loop(cons(head(e), cons(tail(e), rem)))
+            }
+        } else {
+            xan_cc_ret_mentions_result_loop(rem)
+        }
+    }
+}
+
+/// Mirror of the compiler's xa-ret-pred-head-p (second return-spec item starts with a refinement predicate).
+pub fn xan_cc_ret_pred_head_p(p0: Val) -> Val {
+    (if pairp(p0) { (if symbolp(head(p0)) { {
+    let s = string_downcase(head(p0).to_string());
+    ((s == "=") || ((s == "<") || ((s == ">") || ((s == "<=") || ((s == ">=") || ((s == "fx=") || ((s == "fx<") || ((s == "fx>") || ((s == "fx<=") || ((s == "fx>=") || ((s == "f64=") || ((s == "f64<") || ((s == "f64>") || ((s == "and") || ((s == "or") || ((s == "not") || ((s == "eq") || ((s == "equal") || ((s == "null") || ((s == "pairp") || ((s == "vecp") || ((s == "pvecp") || ((s == "mapp") || ((s == "numberp") || ((s == "stringp") || (s == "symbolp"))))))))))))))))))))))))))
+} } else { None }) } else { None })
+}
+
+/// Decide exactly like the compiler's return splitter whether `(T0 P0)` is a refinement (type T0 plus runtime
+/// ensures P0), so no contract the compiler emits is dropped (e.g. `(list (fail result))`, V-03).
+pub fn xan_cc_ret_split_p(rawret: Val, tmap: Val, tp_set: Val) -> Val {
+    if (!(pairp(rawret) && (xan_proper_list_len(rawret) == 2) && pairp(head(tail(rawret))))) {
+        None
+    } else {
+        let t0 = head(rawret);
+        let p0 = head(tail(rawret));
+        let ment = (if (!tp_set.contains_key(sym("result"))) { xan_cc_ret_mentions_result_loop(vec![p0]) } else { None });
+        if (!symbolp(t0)) {
+            true
+        } else {
+            let ts = string_downcase(t0.to_string());
+            if ((ts == "values") || (ts == "fn") || (ts == "struct")) {
+                None
+            } else if ((!tmap.is_none()) && tmap.contains_key(t0)) {
+                if (tmap.get(t0) > 0) {
+                    ment
+                } else {
+                    true
+                }
+            } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec")) {
+                (if al_truthy(ment) { ment } else { xan_cc_ret_pred_head_p(p0) })
+            } else {
+                true
+            }
+        }
+    }
+}
+
 /// Parse a plain or polymorphic def/defun/def- form ->
 /// (cons t (vec nm pnames ptypes ret-ty cap-mode cap-spec reqs ens decs body fn-tparams))
 pub fn xan_parse_defun(f: Val, tmap: Val, norm_amap: Val) -> Val {
@@ -3343,10 +3455,10 @@ pub fn xan_parse_defun(f: Val, tmap: Val, norm_amap: Val) -> Val {
     let rest0 = tail(tail(tail(f)));
     let has_ret = (if pairp(rest0) { (if al_truthy(xan_arrow_sym_p(head(rest0))) { pairp(tail(rest0)) } else { None }) } else { None });
     let ret_spec = (if al_truthy(has_ret) { head(tail(rest0)) } else { None });
-    let ret_is_ref = (if al_truthy(has_ret) { ((!(al_truthy(xan_type_expr_p(ret_spec, tmap, tp_set)))) && (pairp(ret_spec) && ((xan_proper_list_len(ret_spec) == 2) && pairp(head(tail(ret_spec)))))) } else { None });
+    let ret_is_ref = (if al_truthy(has_ret) { xan_cc_ret_split_p(ret_spec, tmap, tp_set) } else { None });
     let raw_ret_ty = (if al_truthy(has_ret) { (if al_truthy(ret_is_ref) { head(ret_spec) } else { ret_spec }) } else { None });
     let iens = (if al_truthy(ret_is_ref) { vec![head(tail(ret_spec))] } else { None });
-    xan_let_ok((ret_ty((if al_truthy(has_ret) { xan_resolve_type_expr(raw_ret_ty, tmap, norm_amap, tp_set, concat("return type of ", nm.to_string())) } else { cons(true, None) })))(), {
+    xan_let_ok((_amb((if (al_truthy(ret_is_ref) && al_truthy(xan_type_expr_p(ret_spec, tmap, tp_set))) { cons(None, concat("Ambiguous return spec in ", nm.to_string(), ": the compiler treats it as a refinement because it mentions `result`", " (rename the `result`/`Result` type or alias)")) } else { cons(true, None) })))(ret_ty((if al_truthy(has_ret) { xan_resolve_type_expr(raw_ret_ty, tmap, norm_amap, tp_set, concat("return type of ", nm.to_string())) } else { cons(true, None) }))), {
     let rest1 = (if al_truthy(has_ret) { tail(tail(rest0)) } else { rest0 });
     let has_cap = (if pairp(rest1) { (if al_truthy(xan_cap_form_p(head(rest1))) { pairp(tail(rest1)) } else { None }) } else { None });
     let cinfo = (if al_truthy(has_cap) { xan_parse_fn_cap_spec(head(rest1)) } else { vec![sym("pure"), None, ""] });
@@ -7421,8 +7533,10 @@ pub fn xan_bind_tparams(tps: Val, ks: Val, m: Val) -> Val {
     }
 }
 
-/// Unify formal type expression against actual kind to infer polymorphic type parameters.
-pub fn xan_unify_one(fty: Val, ak: Val, tp_set: Val, bind: Val) -> Val {
+/// Unify formal type expression against actual kind to infer polymorphic type parameters (an unvalidated actual
+/// binds through its validated shape; trust is tracked on values, never inside type arguments).
+pub fn xan_unify_one(fty: Val, ak0: Val, tp_set: Val, bind: Val) -> Val {
+    let ak = xan_strip_utd(ak0);
     if (symbolp(fty) && tp_set.contains_key(fty)) {
         if bind.contains_key(fty) {
             let prev = bind.get(fty);
@@ -7698,7 +7812,7 @@ pub fn xan_vc_eval_cond(expr: Val, env: Val, st: Val, genv: Val) -> Val {
             let bk = env.get(expr);
             let vid = head(bk);
             let k = tail(bk);
-            if (!(al_eq(k, sym("bool")))) {
+            if (!al_truthy(xan_boolish_kind_p(k))) {
                 xan_err_cat("Non-bool variable used as condition: ", expr.to_string())
             } else {
                 xan_let_ok((t_pr(xan_vc_prune_states(vec![xan_st_add_tne(st, vid, xan_st_false_id())], None)))(f_pr(xan_vc_prune_states(vec![xan_st_add_teq(st, vid, xan_st_false_id())], None))), cons(true, cons(t_pr, f_pr)))
@@ -7811,11 +7925,29 @@ pub fn xan_vc_cond_from_bool_brs(brs: Val, tacc: Val, facc: Val) -> Val {
         let vid = al_at(b, 0);
         let k = al_at(b, 1);
         let st = al_at(b, 2);
-        if (!(al_eq(k, sym("bool")))) {
+        if (!al_truthy(xan_boolish_kind_p(k))) {
             xan_err_cat("Expected bool expression in condition, got ", k.to_string())
         } else {
             xan_vc_cond_from_bool_brs(tail(brs), cons(xan_st_add_tne(st, vid, xan_st_false_id()), tacc), cons(xan_st_add_teq(st, vid, xan_st_false_id()), facc))
         }
+    }
+}
+
+/// Admissible int operand kinds for a comparison (or a validated-result arithmetic op): both validated, or exactly
+/// one unvalidated and non-fx (the runtime traps on any non-integer operand there, so exact integer semantics hold).
+pub fn xan_int_operands_ok_p(ka: Val, kb: Val, is_fx: Val) -> Val {
+    (if (al_eq(ka, sym("int")) && al_eq(kb, sym("int"))) { true } else { (if (!al_truthy(is_fx)) { al_or((if al_eq(ka, sym("int")) { xan_utd_int_p(kb) } else { None }), || (if al_truthy(xan_utd_int_p(ka)) { al_eq(kb, sym("int")) } else { None })) } else { None }) })
+}
+
+/// Result kind of a non-fx int arithmetic op, or nil when inadmissible: two unvalidated operands give an unvalidated
+/// result (float + float does not trap), any validated operand gives a validated int (mixed operands trap).
+pub fn xan_arith_result_kind(ka: Val, kb: Val, is_fx: Val) -> Val {
+    if al_truthy(xan_int_operands_ok_p(ka, kb, is_fx)) {
+        sym("int")
+    } else if ((!al_truthy(is_fx)) && al_truthy(xan_utd_int_p(ka)) && al_truthy(xan_utd_int_p(kb))) {
+        cons(sym("utd"), sym("int"))
+    } else {
+        None
     }
 }
 
@@ -7830,7 +7962,7 @@ pub fn xan_vc_cond_cmp_brs(op: Val, is_fx: Val, brs: Val, tacc: Val, facc: Val) 
         let ka = nth(0, al_at(b, 1));
         let kb = nth(1, al_at(b, 1));
         let st0 = al_at(b, 2);
-        if (!(al_eq(ka, sym("int")) && al_eq(kb, sym("int")))) {
+        if (!(al_truthy(xan_int_operands_ok_p(ka, kb, is_fx)))) {
             cons(None, concat("Numeric comparison '", op.to_string(), "' requires int operands, got ", ka.to_string(), " and ", kb.to_string()))
         } else {
             xan_let_ok((sr((if al_truthy(is_fx) { xan_let_ok((r1(xan_vc_prove_range(st0, a, xan_fx_min(), xan_fx_max(), concat(op.to_string(), " lhs fixnum"))))(), xan_vc_prove_range(r1, v2, xan_fx_min(), xan_fx_max(), concat(op.to_string(), " rhs fixnum"))) } else { cons(true, st0) })))(), {
@@ -7914,6 +8046,12 @@ pub fn xan_kind_decidable_eq_p(k: Val, smap: Val, dmap: Val, seen: Val) -> Val {
     }
 }
 
+/// May runtime `equal` on validated values of kind k be modelled as term equality? Only for scalars: elements,
+/// fields and payloads are never checked (NaN, floats, forged slots), so structural equal can be non-reflexive.
+pub fn xan_kind_runtime_equal_p(k: Val) -> Val {
+    (al_eq(k, sym("int")) || (al_eq(k, sym("bool")) || (al_eq(k, sym("str")) || (al_eq(k, sym("sym")) || (al_eq(k, sym("empty-list")) || (al_eq(k, sym("i64vec")) || (al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec")))))))))
+}
+
 /// Split (equal a b) branches into equality and disequality states, failing closed on floats or mismatched types.
 pub fn xan_vc_cond_equal_brs(brs: Val, genv: Val, tacc: Val, facc: Val) -> Val {
     if brs.is_none() {
@@ -7925,10 +8063,12 @@ pub fn xan_vc_cond_equal_brs(brs: Val, genv: Val, tacc: Val, facc: Val) -> Val {
         let ka = nth(0, al_at(b, 1));
         let kb = nth(1, al_at(b, 1));
         let st = al_at(b, 2);
-        if (!(al_truthy(xan_kind_compat_p(ka, kb)) || al_truthy(xan_kind_compat_p(kb, ka)))) {
+        if (al_truthy(xan_utd_p(ka)) || al_truthy(xan_utd_p(kb))) {
+            cons(None, concat("equal is unmodeled on an unvalidated value (container element, ADT payload, generic field or bool): ", ka.to_string(), " / ", kb.to_string()))
+        } else if (!(al_truthy(xan_kind_compat_p(ka, kb)) || al_truthy(xan_kind_compat_p(kb, ka)))) {
             cons(None, concat("equal requires matching types, got ", ka.to_string(), " and ", kb.to_string()))
-        } else if (!(al_truthy(xan_kind_decidable_eq_p(ka, xan_ge_smap(genv), xan_ge_dmap(genv), HashMap::new())) && al_truthy(xan_kind_decidable_eq_p(kb, xan_ge_smap(genv), xan_ge_dmap(genv), HashMap::new())))) {
-            cons(None, concat("equal is unmodeled on float/opaque type: ", ka.to_string(), " / ", kb.to_string()))
+        } else if (!((al_eq(ka, sym("empty-list")) && al_truthy(xan_list_kind_p(kb))) || (al_eq(kb, sym("empty-list")) && al_truthy(xan_list_kind_p(ka))) || (al_truthy(xan_kind_runtime_equal_p(ka)) && al_truthy(xan_kind_runtime_equal_p(kb))))) {
+            cons(None, concat("equal is unmodeled on float/container/struct/ADT type: ", ka.to_string(), " / ", kb.to_string()))
         } else if al_eq(ka, sym("int")) {
             let d_ab = xan_lin_sub(xan_lin_var(a), xan_lin_var(v2));
             let d_ba = xan_lin_sub(xan_lin_var(v2), xan_lin_var(a));
@@ -7974,7 +8114,7 @@ pub fn xan_vc_cond_list_pred(op: Val, brs: Val, tacc: Val, facc: Val) -> Val {
         let vid = al_at(b, 0);
         let k = al_at(b, 1);
         let st = al_at(b, 2);
-        if (al_eq(op, sym("null")) && al_eq(k, sym("bool"))) {
+        if (al_eq(op, sym("null")) && al_truthy(xan_boolish_kind_p(k))) {
             xan_vc_cond_list_pred(op, tail(brs), cons(xan_st_add_teq(st, vid, xan_st_false_id()), tacc), cons(xan_st_add_tne(st, vid, xan_st_false_id()), facc))
         } else if al_truthy(xan_list_kind_p(k)) {
             let lr = xan_st_vlen(st, vid);
@@ -8119,6 +8259,26 @@ pub fn xan_vc_prove_int_args_range(aids: Val, ks: Val, lo: Val, hi: Val, st: Val
     }
 }
 
+/// Discharge the i64 range of int boundary args: prove it for validated actuals; assume it for unvalidated ones where
+/// the boundary has a runtime guard (per-arg flag in gs; the guard traps otherwise) and leave it open elsewhere.
+pub fn xan_vc_guard_int_args(aids: Val, aks: Val, ks: Val, gs: Val, lo: Val, hi: Val, st: Val, desc: Val) -> Val {
+    if aids.is_none() {
+        cons(true, st)
+    } else {
+        let aid = head(aids);
+        let ak = head(aks);
+        let k = head(ks);
+        let g = head(gs);
+        if (!(al_eq(k, sym("int")))) {
+            xan_vc_guard_int_args(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, st, desc)
+        } else if al_truthy(xan_utd_int_p(ak)) {
+            xan_vc_guard_int_args(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, (if al_truthy(g) { xan_st_assume_range(st, aid, lo, hi) } else { st }), desc)
+        } else {
+            xan_let_ok((r(xan_vc_prove_range(st, aid, lo, hi, desc)))(), xan_vc_guard_int_args(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, r, desc))
+        }
+    }
+}
+
 /// Symbolically evaluate exact and fixnum arithmetic (+, -, *, /, mod, fx*, fxshl), generating overflow and div!=0 VCs.
 pub fn xan_vc_eval_arith_op(op: Val, is_fx: Val, brs: Val, acc: Val) -> Val {
     if brs.is_none() {
@@ -8132,19 +8292,20 @@ pub fn xan_vc_eval_arith_op(op: Val, is_fx: Val, brs: Val, acc: Val) -> Val {
         let v2 = nth(1, ids);
         let ka = nth(0, ks);
         let kb = nth(1, ks);
-        if (!(al_eq(ka, sym("int")) && al_eq(kb, sym("int")))) {
+        let rk = xan_arith_result_kind(ka, kb, is_fx);
+        if rk.is_none() {
             cons(None, concat("Arithmetic op '", op.to_string(), "' requires int operands, got ", ka.to_string(), " and ", kb.to_string()))
         } else {
             xan_let_ok((st((if al_truthy(is_fx) { xan_let_ok((r1(xan_vc_prove_range(st0, a, xan_fx_min(), xan_fx_max(), concat(op.to_string(), " lhs fixnum"))))(), xan_vc_prove_range(r1, v2, xan_fx_min(), xan_fx_max(), concat(op.to_string(), " rhs fixnum"))) } else { cons(true, st0) })))(), (if (al_eq(op, sym("+")) || al_eq(op, sym("fx+"))) { {
     let ar = xan_st_alloc_fresh(st, vec![sym("var"), "__add", sym("int")]);
     let rid = head(ar);
     let s1 = xan_st_add_eq_int(tail(ar), xan_lin_sub(xan_lin_var(rid), xan_lin_add(xan_lin_var(a), xan_lin_var(v2))));
-    xan_let_ok((sr1((if al_truthy(is_fx) { xan_vc_prove_range(s1, rid, xan_fx_min(), xan_fx_max(), "fx+ result fixnum") } else { cons(true, s1) })))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, sym("int"), sr1], acc)))
+    xan_let_ok((sr1((if al_truthy(is_fx) { xan_vc_prove_range(s1, rid, xan_fx_min(), xan_fx_max(), "fx+ result fixnum") } else { cons(true, s1) })))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, rk, sr1], acc)))
 } } else { (if (al_eq(op, sym("-")) || al_eq(op, sym("fx-"))) { {
     let ar = xan_st_alloc_fresh(st, vec![sym("var"), "__sub", sym("int")]);
     let rid = head(ar);
     let s1 = xan_st_add_eq_int(tail(ar), xan_lin_sub(xan_lin_var(rid), xan_lin_sub(xan_lin_var(a), xan_lin_var(v2))));
-    xan_let_ok((sr1((if al_truthy(is_fx) { xan_vc_prove_range(s1, rid, xan_fx_min(), xan_fx_max(), "fx- result fixnum") } else { cons(true, s1) })))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, sym("int"), sr1], acc)))
+    xan_let_ok((sr1((if al_truthy(is_fx) { xan_vc_prove_range(s1, rid, xan_fx_min(), xan_fx_max(), "fx- result fixnum") } else { cons(true, s1) })))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, rk, sr1], acc)))
 } } else { (if (al_eq(op, sym("*")) || al_eq(op, sym("fx*"))) { {
     let ca = xan_vc_known_const(a, al_at(st, 3));
     let cb = xan_vc_known_const(v2, al_at(st, 3));
@@ -8164,7 +8325,7 @@ pub fn xan_vc_eval_arith_op(op: Val, is_fx: Val, brs: Val, acc: Val) -> Val {
 } }) });
     let rid = head(res_pair);
     let s1 = tail(res_pair);
-    xan_let_ok((sr1((if al_truthy(is_fx) { xan_vc_prove_range(s1, rid, xan_fx_min(), xan_fx_max(), "fx* result fixnum") } else { cons(true, s1) })))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, sym("int"), sr1], acc)))
+    xan_let_ok((sr1((if al_truthy(is_fx) { xan_vc_prove_range(s1, rid, xan_fx_min(), xan_fx_max(), "fx* result fixnum") } else { cons(true, s1) })))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, rk, sr1], acc)))
 } } else { (if (al_eq(op, sym("/")) || al_eq(op, sym("mod")) || al_eq(op, sym("fx/")) || al_eq(op, sym("fxmod"))) { xan_let_ok((s1(xan_vc_prove_nz(st, v2, concat(op.to_string(), " divisor != 0"))))(), {
     let cd = xan_vc_known_const(v2, al_at(s1, 3));
     let is_div = (al_eq(op, sym("/")) || al_eq(op, sym("fx/")));
@@ -8187,7 +8348,7 @@ pub fn xan_vc_eval_arith_op(op: Val, is_fx: Val, brs: Val, acc: Val) -> Val {
 } });
     let rid = head(pair);
     let s2 = tail(pair);
-    xan_let_ok((sr1((if al_truthy(is_fx) { xan_vc_prove_range(s2, rid, xan_fx_min(), xan_fx_max(), concat(op.to_string(), " result fixnum")) } else { cons(true, s2) })))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, sym("int"), sr1], acc)))
+    xan_let_ok((sr1((if al_truthy(is_fx) { xan_vc_prove_range(s2, rid, xan_fx_min(), xan_fx_max(), concat(op.to_string(), " result fixnum")) } else { cons(true, s2) })))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, rk, sr1], acc)))
 }) } else { (if al_eq(op, sym("fxshl")) { {
     let ck = xan_vc_known_const(v2, al_at(st, 3));
     if (ck.is_none() || (ck < 0) || (ck > 60)) {
@@ -8197,7 +8358,7 @@ pub fn xan_vc_eval_arith_op(op: Val, is_fx: Val, brs: Val, acc: Val) -> Val {
         let ar = xan_st_alloc_fresh(st, vec![sym("var"), "__fxshl", sym("int")]);
         let rid = head(ar);
         let s1 = xan_st_add_eq_int(tail(ar), xan_lin_sub(xan_lin_var(rid), xan_lin_var_c(a, mult)));
-        xan_let_ok((sr1(xan_vc_prove_range(s1, rid, xan_fx_min(), xan_fx_max(), "fxshl result fixnum")))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, sym("int"), sr1], acc)))
+        xan_let_ok((sr1(xan_vc_prove_range(s1, rid, xan_fx_min(), xan_fx_max(), "fxshl result fixnum")))(), xan_vc_eval_arith_op(op, is_fx, tail(brs), cons(vec![rid, rk, sr1], acc)))
     }
 } } else { cons(None, concat("Unsupported arithmetic op: ", op.to_string())) }) }) }) }) }))
         }
@@ -8506,8 +8667,8 @@ pub fn xan_vc_eval_vec_op(op: Val, brs: Val, acc: Val) -> Val {
     }
 }
 
-/// Symbolically evaluate safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp)
-/// strictly checking container/key/index/default types and fix61 default bounds, emitting opaque deterministic terms.
+/// Symbolically evaluate safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp),
+/// checking argument types and fix61 defaults; element results are opaque terms of unvalidated (utd) kind.
 pub fn xan_vc_eval_safe_stdlib(op: Val, brs: Val, acc: Val) -> Val {
     if brs.is_none() {
         cons(true, reverse(acc))
@@ -8535,8 +8696,7 @@ pub fn xan_vc_eval_safe_stdlib(op: Val, brs: Val, acc: Val) -> Val {
                         xan_let_ok((s1((if al_eq(exp_vk, sym("int")) { xan_vc_prove_range(st, nth(2, ids), xan_fx_min(), xan_fx_max(), concat(op.to_string(), " default fix61")) } else { cons(true, st) })))(), {
     let ar = xan_st_app(s1, "map-get-or", sym("map-get-or"), ids, exp_vk);
     let rid = head(ar);
-    let s2 = (if al_eq(exp_vk, sym("int")) { xan_st_assume_range(tail(ar), rid, xan_fx_min(), xan_fx_max()) } else { tail(ar) });
-    xan_vc_eval_safe_stdlib(op, tail(brs), cons(vec![rid, exp_vk, s2], acc))
+    xan_vc_eval_safe_stdlib(op, tail(brs), cons(vec![rid, xan_utd_kind(exp_vk), tail(ar)], acc))
 })
                     }
                 }
@@ -8558,8 +8718,7 @@ pub fn xan_vc_eval_safe_stdlib(op: Val, brs: Val, acc: Val) -> Val {
                         xan_let_ok((s1((if al_eq(ek, sym("int")) { xan_vc_prove_range(st, nth(2, ids), xan_fx_min(), xan_fx_max(), "vec-get-or default fix61") } else { cons(true, st) })))(), {
     let ar = xan_st_app(s1, "vec-get-or", sym("vec-get-or"), ids, ek);
     let rid = head(ar);
-    let s2 = (if al_eq(ek, sym("int")) { xan_st_assume_range(tail(ar), rid, xan_fx_min(), xan_fx_max()) } else { tail(ar) });
-    xan_vc_eval_safe_stdlib(op, tail(brs), cons(vec![rid, ek, s2], acc))
+    xan_vc_eval_safe_stdlib(op, tail(brs), cons(vec![rid, xan_utd_kind(ek), tail(ar)], acc))
 })
                     }
                 }
@@ -8581,8 +8740,7 @@ pub fn xan_vc_eval_safe_stdlib(op: Val, brs: Val, acc: Val) -> Val {
                         xan_let_ok((s1((if al_eq(ek, sym("int")) { xan_vc_prove_range(st, nth(2, ids), xan_fx_min(), xan_fx_max(), "pvec-get-or default fix61") } else { cons(true, st) })))(), {
     let ar = xan_st_app(s1, "pvec-get-or", sym("pvec-get-or"), ids, ek);
     let rid = head(ar);
-    let s2 = (if al_eq(ek, sym("int")) { xan_st_assume_range(tail(ar), rid, xan_fx_min(), xan_fx_max()) } else { tail(ar) });
-    xan_vc_eval_safe_stdlib(op, tail(brs), cons(vec![rid, ek, s2], acc))
+    xan_vc_eval_safe_stdlib(op, tail(brs), cons(vec![rid, xan_utd_kind(ek), tail(ar)], acc))
 })
                     }
                 }
@@ -8603,8 +8761,7 @@ pub fn xan_vc_eval_safe_stdlib(op: Val, brs: Val, acc: Val) -> Val {
                         xan_let_ok((s1((if al_eq(ek, sym("int")) { xan_vc_prove_range(st, nth(1, ids), xan_fx_min(), xan_fx_max(), "list-head-or default fix61") } else { cons(true, st) })))(), {
     let ar = xan_st_app(s1, "list-head-or", sym("list-head-or"), ids, ek);
     let rid = head(ar);
-    let s2 = (if al_eq(ek, sym("int")) { xan_st_assume_range(tail(ar), rid, xan_fx_min(), xan_fx_max()) } else { tail(ar) });
-    xan_vc_eval_safe_stdlib(op, tail(brs), cons(vec![rid, ek, s2], acc))
+    xan_vc_eval_safe_stdlib(op, tail(brs), cons(vec![rid, xan_utd_kind(ek), tail(ar)], acc))
 })
                     }
                 } else {
@@ -8669,10 +8826,40 @@ pub fn xan_vc_find_bound_ctor(sv: Val, st: Val) -> Val {
     }
 }
 
-/// Evaluate pattern match arm against scrutinee (sv, sk)
-/// Returns (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err)
-pub fn xan_vc_match_pat(pat: Val, sv: Val, sk: Val, env: Val, st: Val, genv: Val, from_or: Val, is_top: Val) -> Val {
-    if (al_eq(pat, sym("_")) || (al_eq(pat, sym("else")) && (!al_truthy(from_or)))) {
+/// Is a match pattern catch-all-like (_, else, t, a binding variable, or an (or ...) with such an alternative)?
+pub fn xan_pat_wild_like_p(pat: Val, vmap: Val) -> Val {
+    if (al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || al_eq(pat, true)) {
+        true
+    } else if (symbolp(pat) && (!pat.is_none())) {
+        (!(vmap.contains_key(pat) && (al_at(vmap.get(pat), 2)).is_none()))
+    } else if (pairp(pat) && al_eq(head(pat), sym("or"))) {
+        xan_pats_any_wild_like_p(tail(pat), vmap)
+    } else {
+        None
+    }
+}
+
+/// Does any pattern in a list look like a catch-all (see xan-pat-wild-like-p)?
+pub fn xan_pats_any_wild_like_p(ps: Val, vmap: Val) -> Val {
+    if (!pairp(ps)) {
+        None
+    } else if al_truthy(xan_pat_wild_like_p(head(ps), vmap)) {
+        true
+    } else {
+        xan_pats_any_wild_like_p(tail(ps), vmap)
+    }
+}
+
+/// Match an arm against scrutinee (sv, sk0) -> (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err); a utd
+/// scrutinee matches on its stripped kind, binders stay utd, and catch-all or t/nil arms on it fail closed.
+pub fn xan_vc_match_pat(pat: Val, sv: Val, sk0: Val, env: Val, st: Val, genv: Val, from_or: Val, is_top: Val) -> Val {
+    let u = xan_utd_p(sk0);
+    let sk = xan_strip_utd(sk0);
+    if (al_truthy(u) && al_truthy(is_top) && pairp(sk) && (al_eq(head(sk), sym("data")) || al_eq(head(sk), sym("struct"))) && al_truthy(xan_pat_wild_like_p(pat, xan_ge_vmap(genv)))) {
+        cons(None, concat("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: ", sk.to_string()))
+    } else if (al_truthy(u) && (al_eq(pat, true) || pat.is_none())) {
+        cons(None, concat("Pattern t/nil on an unvalidated value is unmodeled: ", sk.to_string()))
+    } else if (al_eq(pat, sym("_")) || (al_eq(pat, sym("else")) && (!al_truthy(from_or)))) {
         cons(true, vec![vec![cons(env, st)], None])
     } else if (al_eq(pat, sym("else")) && al_truthy(from_or)) {
         cons(None, "Pattern 'else' is not allowed inside (or ...)")
@@ -8699,7 +8886,7 @@ pub fn xan_vc_match_pat(pat: Val, sv: Val, sk: Val, env: Val, st: Val, genv: Val
                 }
             }
         } else {
-            cons(true, vec![vec![cons(map_put(env, pat, cons(sv, sk)), st)], None])
+            cons(true, vec![vec![cons(map_put(env, pat, cons(sv, sk0)), st)], None])
         }
     } else if al_eq(pat, true) {
         if al_eq(sk, sym("bool")) {
@@ -8741,7 +8928,7 @@ pub fn xan_vc_match_pat(pat: Val, sv: Val, sk: Val, env: Val, st: Val, genv: Val
     } else if (pairp(pat) && al_truthy(xan_proper_list_p(pat)) && symbolp(head(pat))) {
         let hd = head(pat);
         if al_eq(hd, sym("or")) {
-            xan_vc_match_or_alts(tail(pat), sv, sk, env, vec![st], genv, None)
+            xan_vc_match_or_alts(tail(pat), sv, sk0, env, vec![st], genv, None)
         } else if xan_ge_vmap(genv).contains_key(hd) {
             let vrec = xan_ge_vmap(genv).get(hd);
             let dname = al_at(vrec, 0);
@@ -8809,16 +8996,15 @@ pub fn xan_vc_field_kinds(fspecs: Val, smap: Val, dmap: Val, tp_bind: Val, acc: 
     }
 }
 
-/// Allocate fresh symbolic variables for unpacked ADT constructor fields, assuming fix61 bounds on i64 fields.
+/// Allocate fresh symbolic variables for unpacked ADT constructor fields. No range is assumed: payloads are never
+/// checked by `match` (a forged or generic payload may be a BigInt, float or any other value).
 pub fn xan_vc_alloc_adt_fields(pats: Val, fks: Val, st: Val, acc: Val) -> Val {
     if fks.is_none() {
         cons(reverse(acc), st)
     } else {
         let fk = head(fks);
         let ar = xan_st_alloc_fresh(st, vec![sym("var"), "__adt_f", fk]);
-        let fid = head(ar);
-        let s1 = (if al_eq(fk, sym("int")) { xan_st_assume_range(tail(ar), fid, xan_fx_min(), xan_fx_max()) } else { tail(ar) });
-        xan_vc_alloc_adt_fields(tail(pats), tail(fks), s1, cons(fid, acc))
+        xan_vc_alloc_adt_fields(tail(pats), tail(fks), tail(ar), cons(head(ar), acc))
     }
 }
 
@@ -8853,6 +9039,7 @@ pub fn xan_vc_match_subpats(pats: Val, fids: Val, fks: Val, ests: Val, fsts: Val
 }
 
 /// Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
+/// The field value is bound as unvalidated (utd): `match` never checks payload types.
 pub fn xan_vc_match_subpat_one(pat: Val, fid: Val, fk: Val, ests: Val, genv: Val, macc: Val, facc: Val) -> Val {
     if ests.is_none() {
         cons(true, vec![reverse(macc), facc])
@@ -8861,7 +9048,7 @@ pub fn xan_vc_match_subpat_one(pat: Val, fid: Val, fk: Val, ests: Val, genv: Val
         let env1 = head(es);
         let st1 = tail(es);
         let need_exp = (pairp(fk) && (al_eq(head(fk), sym("data")) && (!(al_truthy(xan_pat_irrefutable_p(pat, xan_ge_vmap(genv)))))));
-        xan_let_ok((er((if al_truthy(need_exp) { xan_vc_expand_adt_sts(fid, fk, vec![st1], genv, None) } else { cons(true, vec![st1]) })))(sr(xan_vc_match_arm_sts(pat, fid, fk, env1, er, genv, None, None, None))), xan_vc_match_subpat_one(pat, fid, fk, tail(ests), genv, xan_rev_append(al_at(sr, 0), macc), xan_rev_append(al_at(sr, 1), facc)))
+        xan_let_ok((er((if al_truthy(need_exp) { xan_vc_expand_adt_sts(fid, fk, vec![st1], genv, None) } else { cons(true, vec![st1]) })))(sr(xan_vc_match_arm_sts(pat, fid, xan_utd_kind(fk), env1, er, genv, None, None, None))), xan_vc_match_subpat_one(pat, fid, fk, tail(ests), genv, xan_rev_append(al_at(sr, 0), macc), xan_rev_append(al_at(sr, 1), facc)))
     }
 }
 
@@ -8926,9 +9113,133 @@ pub fn xan_vc_expand_adt_sts(sv: Val, sk: Val, sts: Val, genv: Val, acc: Val) ->
     }
 }
 
-/// Match arm dispatcher across all clauses (expands ADT scrutinee into exact disjoint variants!)
+/// Check if pattern `p` is a refutable ADT/struct constructor pattern (directly or inside `(or ...)`).
+pub fn xan_pat_is_ctor_refut_p(p: Val, vmap: Val, smap: Val) -> Val {
+    if (symbolp(p) && (!p.is_none()) && vmap.contains_key(p) && (al_at(vmap.get(p), 2)).is_none()) {
+        true
+    } else if (pairp(p) && al_eq(head(p), sym("or"))) {
+        xan_pats_any_ctor_refut_p(tail(p), vmap, smap)
+    } else if (pairp(p) && symbolp(head(p)) && (vmap.contains_key(head(p)) || smap.contains_key(head(p)))) {
+        true
+    } else {
+        None
+    }
+}
+
+/// True iff any pattern in `ps` is a refutable ADT/struct constructor pattern.
+pub fn xan_pats_any_ctor_refut_p(ps: Val, vmap: Val, smap: Val) -> Val {
+    if (!pairp(ps)) {
+        None
+    } else if al_truthy(xan_pat_is_ctor_refut_p(head(ps), vmap, smap)) {
+        true
+    } else {
+        xan_pats_any_ctor_refut_p(tail(ps), vmap, smap)
+    }
+}
+
+/// Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern.
+pub fn xan_pat_mark_nested_ctors(pat: Val, vmap: Val, smap: Val, marks: Val) -> Val {
+    if (pairp(pat) && al_eq(head(pat), sym("or"))) {
+        xan_pat_mark_nested_or(tail(pat), vmap, smap, marks)
+    } else if (pairp(pat) && symbolp(head(pat)) && (vmap.contains_key(head(pat)) || smap.contains_key(head(pat)))) {
+        xan_pat_mark_nested_args(head(pat).to_string(), tail(pat), 0, vmap, smap, marks)
+    } else {
+        marks
+    }
+}
+
+/// Fold `xan-pat-mark-nested-ctors` over `(or ...)` pattern alternatives.
+pub fn xan_pat_mark_nested_or(ps: Val, vmap: Val, smap: Val, marks: Val) -> Val {
+    if (!pairp(ps)) {
+        marks
+    } else {
+        xan_pat_mark_nested_or(tail(ps), vmap, smap, xan_pat_mark_nested_ctors(head(ps), vmap, smap, marks))
+    }
+}
+
+/// Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct.
+pub fn xan_pat_mark_nested_args(cname: Val, args: Val, idx: Val, vmap: Val, smap: Val, marks: Val) -> Val {
+    if (!pairp(args)) {
+        marks
+    } else {
+        let a = head(args);
+        let __th_1 = (if al_truthy(xan_pat_is_ctor_refut_p(a, vmap, smap)) { map_put(marks, concat(cname, concat(":", idx.to_string())), true) } else { marks });
+        let __th_2 = xan_pat_mark_nested_ctors(a, vmap, smap, __th_1);
+        xan_pat_mark_nested_args(cname, tail(args), al_wrap((idx + 1)), vmap, smap, __th_2)
+    }
+}
+
+/// Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position.
+pub fn xan_pat_hits_marked_wild_p(pat: Val, vmap: Val, smap: Val, marks: Val) -> Val {
+    if (pairp(pat) && al_eq(head(pat), sym("or"))) {
+        xan_pats_any_marked_wild_p(tail(pat), vmap, smap, marks)
+    } else if (pairp(pat) && symbolp(head(pat)) && (vmap.contains_key(head(pat)) || smap.contains_key(head(pat)))) {
+        xan_pat_args_marked_wild_p(head(pat).to_string(), tail(pat), 0, vmap, smap, marks)
+    } else {
+        None
+    }
+}
+
+/// True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position.
+pub fn xan_pats_any_marked_wild_p(ps: Val, vmap: Val, smap: Val, marks: Val) -> Val {
+    if (!pairp(ps)) {
+        None
+    } else if al_truthy(xan_pat_hits_marked_wild_p(head(ps), vmap, smap, marks)) {
+        true
+    } else {
+        xan_pats_any_marked_wild_p(tail(ps), vmap, smap, marks)
+    }
+}
+
+/// Walk constructor sub-patterns `args`, returning t if position `idx` is marked and `wild-like` (or recursively inside).
+pub fn xan_pat_args_marked_wild_p(cname: Val, args: Val, idx: Val, vmap: Val, smap: Val, marks: Val) -> Val {
+    if (!pairp(args)) {
+        None
+    } else {
+        let a = head(args);
+        let k = concat(cname, concat(":", idx.to_string()));
+        if (marks.contains_key(k) && al_truthy(xan_pat_wild_like_p(a, vmap))) {
+            true
+        } else if al_truthy(xan_pat_hits_marked_wild_p(a, vmap, smap, marks)) {
+            true
+        } else {
+            xan_pat_args_marked_wild_p(cname, tail(args), al_wrap((idx + 1)), vmap, smap, marks)
+        }
+    }
+}
+
+/// Pre-scan ALL clauses of a match before state-reduction short-circuiting so V-05 rejects:
+/// (1) any catch-all arm on an unvalidated ADT/struct scrutinee (even trailing after exhaustive constructors), and
+/// (2) any catch-all arm (outer or nested sub-pattern) following a refutable nested ADT/struct constructor pattern.
+pub fn xan_vc_prescan_match_utd(cls: Val, sk: Val, utd_adt_p: Val, vmap: Val, smap: Val, marks: Val) -> Val {
+    if cls.is_none() {
+        cons(true, None)
+    } else {
+        let sr = xan_split_match_clause(head(cls));
+        if (al_at(sr, 0)).is_none() {
+            cons(None, "Malformed match clause")
+        } else {
+            let pat = al_at(sr, 1);
+            let wild_p = xan_pat_wild_like_p(pat, vmap);
+            if (al_truthy(utd_adt_p) && al_truthy(wild_p)) {
+                cons(None, concat("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: ", sk.to_string()))
+            } else if ((marks.len() > 0) && al_truthy(wild_p)) {
+                cons(None, "Catch-all match arm after a nested ADT/struct payload pattern is unmodeled (forged payload fallthrough); match every constructor explicitly")
+            } else if ((marks.len() > 0) && al_truthy(xan_pat_hits_marked_wild_p(pat, vmap, smap, marks))) {
+                cons(None, "Nested catch-all sub-pattern on an unvalidated ADT/struct payload is unmodeled; match every constructor explicitly")
+            } else {
+                let marks2 = xan_pat_mark_nested_ctors(pat, vmap, smap, marks);
+                xan_vc_prescan_match_utd(tail(cls), sk, utd_adt_p, vmap, smap, marks2)
+            }
+        }
+    }
+}
+
+/// Match arm dispatcher across all clauses (pre-scans all arms for V-05 soundness, then expands ADT scrutinee!)
 pub fn xan_vc_eval_match_clauses(cls: Val, sv: Val, sk: Val, env: Val, sts: Val, cov_adts: Val, genv: Val, exp_k: Val, acc_brs: Val) -> Val {
-    xan_let_ok((er((if (pairp(sk) && al_eq(head(sk), sym("data"))) { xan_vc_expand_adt_sts(sv, sk, sts, genv, None) } else { cons(true, sts) })))(), xan_vc_eval_match_clauses_loop(cls, sv, sk, env, er, cov_adts, genv, exp_k, acc_brs))
+    let bk = xan_strip_utd(sk);
+    let utd_adt_p = (if al_truthy(xan_utd_p(sk)) { (pairp(bk) && (al_eq(head(bk), sym("data")) || al_eq(head(bk), sym("struct")))) } else { None });
+    xan_let_ok((_chk(xan_vc_prescan_match_utd(cls, bk, utd_adt_p, xan_ge_vmap(genv), xan_ge_smap(genv), HashMap::new())))(), xan_let_ok((er((if (pairp(bk) && al_eq(head(bk), sym("data"))) { xan_vc_expand_adt_sts(sv, bk, sts, genv, None) } else { cons(true, sts) })))(), xan_vc_eval_match_clauses_loop(cls, sv, sk, env, er, cov_adts, genv, exp_k, acc_brs)))
 }
 
 /// Walk match clauses, evaluating :when guards and bodies on matched states and failing on reachable fallthrough.
@@ -9025,6 +9336,26 @@ pub fn xan_vc_prove_all_nonneg(ids: Val, st: Val, desc: Val) -> Val {
     }
 }
 
+/// V-06: the compiled `decreases` check traps unless every int measure is >= 0 on entry, so prove that under the
+/// requires for recursive and non-recursive functions alike (list/vector lengths and ADT sizes are never negative).
+pub fn xan_vc_prove_entry_measures(decs: Val, env: Val, st: Val, genv: Val, nm: Val) -> Val {
+    if decs.is_none() {
+        cons(true, st)
+    } else {
+        xan_let_ok((er(xan_vc_eval(head(decs), env, st, genv, None)))(), (if (!(xan_proper_list_len(er) == 1)) { cons(None, "decreases measure must be deterministic (single branch)") } else { {
+    let b = head(er);
+    let id = al_at(b, 0);
+    let k = al_at(b, 1);
+    let s1 = al_at(b, 2);
+    if al_eq(k, sym("int")) {
+        xan_let_ok((s2(xan_vc_prove_le(s1, xan_lin_var_c(id, -1), concat("decreases measure >= 0 on entry to ", nm.to_string()))))(), xan_vc_prove_entry_measures(tail(decs), env, s2, genv, nm))
+    } else {
+        xan_vc_prove_entry_measures(tail(decs), env, s1, genv, nm)
+    }
+} }))
+    }
+}
+
 /// Preserve updated VC and certificate counters from a sub-proof without leaking temporary path hypotheses.
 pub fn xan_st_with_counts(st: Val, n_vc: Val, n_cert: Val) -> Val {
     vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4), al_at(st, 5), n_vc, n_cert]
@@ -9086,22 +9417,64 @@ pub fn xan_vc_prove_adt_dec(adt_ps: Val, arg_ids: Val, st: Val) -> Val {
     }
 }
 
-/// Bind function parameters to argument IDs/kinds
-pub fn xan_vc_bind_call_env(pnames: Val, aids: Val, aks: Val, env: Val) -> Val {
+/// Bind callee params to argument ids/kinds: a guarded non-bool param (gs flag) binds an unvalidated argument with
+/// the formal kind (its entry guard re-validated it); bare type-parameter and bool params keep the actual kind.
+pub fn xan_vc_bind_call_env(pnames: Val, aids: Val, aks: Val, pks: Val, gs: Val, env: Val) -> Val {
     if pnames.is_none() {
         env
     } else {
-        xan_vc_bind_call_env(tail(pnames), tail(aids), tail(aks), map_put(env, head(pnames), cons(head(aids), head(aks))))
+        let ak = head(aks);
+        let pk = head(pks);
+        let bk = (if (al_truthy(xan_utd_p(ak)) && al_truthy(head(gs)) && (!pk.is_none()) && (!(al_eq(pk, sym("bool"))))) { pk } else { ak });
+        xan_vc_bind_call_env(tail(pnames), tail(aids), tail(aks), tail(pks), tail(gs), map_put(env, head(pnames), cons(head(aids), bk)))
     }
 }
 
-/// Verify call argument count and strict semantic kind compatibility against a function or constructor signature.
+/// Per-parameter runtime-guard flags of a signature: a parameter whose declared type is a bare type parameter of the
+/// function is never checked at entry.
+pub fn xan_sig_param_guards(sig: Val) -> Val {
+    let tps = al_at(sig, 8);
+    let ptys = al_at(sig, 9);
+    if tps.is_none() {
+        xan_repeat_kind(xan_proper_list_len(al_at(sig, 0)), true, None)
+    } else {
+        xan_list_map((|pt| {
+    (!(symbolp(pt) && (!(member(pt, tps)).is_none())))
+}), ptys)
+    }
+}
+
+/// Does a signature declare a bare type-parameter return type (no runtime return guard; may return a payload)?
+pub fn xan_sig_ret_bare_tparam_p(sig: Val) -> Val {
+    let tps = al_at(sig, 8);
+    let rt = al_at(sig, 10);
+    ((!tps.is_none()) && (symbolp(rt) && (!(member(rt, tps)).is_none())))
+}
+
+/// Apply an inlined callee's runtime return guard to its result branches: an unvalidated result of the guarded
+/// declared kind is validated by the guard (an int result then lies in the fix61 range); unguarded results stay utd.
+pub fn xan_vc_guard_ret_brs(brs: Val, ret_k: Val, guarded: Val, acc: Val) -> Val {
+    if brs.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(brs);
+        let k = al_at(b, 1);
+        if (al_truthy(guarded) && al_truthy(xan_utd_p(k)) && (!(al_eq(ret_k, sym("bool")))) && al_truthy(xan_kind_compat_p(tail(k), ret_k))) {
+            xan_vc_guard_ret_brs(tail(brs), ret_k, guarded, cons(vec![al_at(b, 0), ret_k, (if al_eq(ret_k, sym("int")) { xan_st_assume_range(al_at(b, 2), al_at(b, 0), xan_fx_min(), xan_fx_max()) } else { al_at(b, 2) })], acc))
+        } else {
+            xan_vc_guard_ret_brs(tail(brs), ret_k, guarded, cons(b, acc))
+        }
+    }
+}
+
+/// Verify call argument count and kind compatibility against a function or constructor signature; the callee's
+/// or constructor's runtime guard re-validates an unvalidated (utd) argument's top-level shape.
 pub fn xan_vc_check_arg_kinds(aks: Val, pkinds: Val, fn_nm: Val) -> Val {
     if (aks.is_none() && pkinds.is_none()) {
         cons(true, None)
     } else if (aks.is_none() || pkinds.is_none()) {
         xan_err_cat("Arity mismatch in call to ", fn_nm.to_string())
-    } else if (!(al_truthy(xan_kind_compat_p(head(aks), head(pkinds))))) {
+    } else if (!(al_truthy(xan_kind_guard_compat_p(head(aks), head(pkinds), true)))) {
         cons(None, concat("Type mismatch in call to ", fn_nm.to_string(), ": expected ", head(pkinds).to_string(), ", got ", head(aks).to_string()))
     } else {
         xan_vc_check_arg_kinds(tail(aks), tail(pkinds), fn_nm)
@@ -9126,11 +9499,11 @@ pub fn xan_vc_eval_or_split_brs(brs: Val, tbr_acc: Val, fst_acc: Val) -> Val {
         let vid = al_at(b, 0);
         let k = al_at(b, 1);
         let s1 = al_at(b, 2);
-        if (!(al_eq(k, sym("bool")))) {
+        if (!al_truthy(xan_boolish_kind_p(k))) {
             xan_err_cat("Expected bool operand in value-position 'or', got ", k.to_string())
         } else {
             xan_let_ok((t_pr(xan_vc_prune_states(vec![xan_st_add_tne(s1, vid, xan_st_false_id())], None)))(f_pr(xan_vc_prune_states(vec![xan_st_add_teq(s1, vid, xan_st_false_id())], None))), {
-    let tbrs = xan_vc_sts_to_brs(t_pr, vid, sym("bool"), None);
+    let tbrs = xan_vc_sts_to_brs(t_pr, vid, k, None);
     xan_vc_eval_or_split_brs(tail(brs), xan_rev_append(tbrs, tbr_acc), xan_rev_append(f_pr, fst_acc))
 })
         }
@@ -9480,11 +9853,11 @@ pub fn xan_vc_eval_cons_brs(brs: Val, exp_k: Val, acc: Val) -> Val {
         let st = al_at(b, 2);
         if (!al_truthy(xan_list_kind_p(tk))) {
             xan_err_cat("cons tail must be a list in verified function, got ", tk.to_string())
-        } else if (pairp(tk) && al_eq(head(tk), sym("list")) && (!(al_truthy(xan_kind_compat_p(hk, tail(tk)))))) {
+        } else if (pairp(tk) && al_eq(head(tk), sym("list")) && (!(al_truthy(xan_kind_compat_p(xan_strip_utd(hk), tail(tk)))))) {
             cons(None, concat("cons element type mismatch: expected ", tail(tk).to_string(), ", got ", hk.to_string()))
         } else {
-            let lk = (if al_eq(tk, sym("empty-list")) { cons(sym("list"), hk) } else { (if al_eq(tk, sym("list")) { sym("list") } else { tk }) });
-            xan_let_ok((s0((if (pairp(lk) && al_eq(head(lk), sym("list")) && al_eq(tail(lk), sym("int"))) { xan_vc_prove_range(st, hid, xan_fx_min(), xan_fx_max(), "cons i64 element fix61") } else { cons(true, st) })))(), {
+            let lk = (if al_eq(tk, sym("empty-list")) { cons(sym("list"), xan_strip_utd(hk)) } else { (if al_eq(tk, sym("list")) { sym("list") } else { tk }) });
+            xan_let_ok((s0((if (pairp(lk) && al_eq(head(lk), sym("list")) && al_eq(tail(lk), sym("int")) && (!al_truthy(xan_utd_p(hk)))) { xan_vc_prove_range(st, hid, xan_fx_min(), xan_fx_max(), "cons i64 element fix61") } else { cons(true, st) })))(), {
     let ar = xan_st_app(s0, "cons", sym("cons"), vec![hid, tid], lk);
     let cid = head(ar);
     let l1 = xan_st_vlen(tail(ar), tid);
@@ -9530,12 +9903,14 @@ pub fn xan_vc_eval_adt_ctor(cname: Val, brs: Val, genv: Val, exp_k: Val, acc: Va
                     if (head(fkr).is_none() || (head(xan_vc_check_arg_kinds(aks, tail(fkr), cname))).is_none()) {
                         xan_err_cat("Field type mismatch in ADT constructor ", cname.to_string())
                     } else {
-                        xan_let_ok((brng(xan_vc_prove_int_args_range(aids, tail(fkr), xan_fx_min(), xan_fx_max(), st, concat("ADT ", cname.to_string(), " i64 field fix61"))))(), {
+                        xan_let_ok((brng(xan_vc_guard_int_args(aids, aks, tail(fkr), xan_repeat_kind(xan_proper_list_len(aids), tps.is_none(), None), xan_fx_min(), xan_fx_max(), st, concat("ADT ", cname.to_string(), " i64 field fix61"))))(), {
     let rk = cons(sym("data"), cons(dname, targs));
     let ar = xan_st_app(brng, concat("ctor:", cname.to_string()), cons(sym("ctor"), cname), aids, rk);
     let cid = head(ar);
     let sr = xan_st_sizeof(tail(ar), cid);
-    let s2 = xan_vc_add_adt_sizeof_eq(head(sr), aids, aks, tail(sr));
+    let s2 = xan_vc_add_adt_sizeof_eq(head(sr), aids, xan_list_map((|k| {
+    xan_strip_utd(k)
+}), aks), tail(sr));
     xan_vc_eval_adt_ctor(cname, tail(brs), genv, exp_k, cons(vec![cid, rk, s2], acc))
 })
                     }
@@ -9640,7 +10015,7 @@ pub fn xan_vc_eval_struct_op(sinfo: Val, brs: Val, genv: Val, exp_k: Val, acc: V
                         if (head(fkr).is_none() || (head(xan_vc_check_arg_kinds(aks, tail(fkr), sn))).is_none()) {
                             xan_err_cat("Field type mismatch in make-", sn.to_string())
                         } else {
-                            xan_let_ok((brng(xan_vc_prove_int_args_range(aids, tail(fkr), int_lo, int_hi, st, concat("make-", sn.to_string(), (if al_truthy(is_raw) { " i64 raw64" } else { " i64 fix61" })))))(), {
+                            xan_let_ok((brng(xan_vc_guard_int_args(aids, aks, tail(fkr), xan_repeat_kind(xan_proper_list_len(aids), tps.is_none(), None), int_lo, int_hi, st, concat("make-", sn.to_string(), (if al_truthy(is_raw) { " i64 raw64" } else { " i64 fix61" })))))(), {
     let rk = cons(sym("struct"), cons(sn, targs));
     let ar = xan_st_app(brng, concat("smake:", sn.to_string()), cons(sym("smake"), sn), aids, rk);
     xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, cons(vec![head(ar), rk, tail(ar)], acc))
@@ -9653,7 +10028,7 @@ pub fn xan_vc_eval_struct_op(sinfo: Val, brs: Val, genv: Val, exp_k: Val, acc: V
             if (!(xan_proper_list_len(aids) == 1)) {
                 xan_err_cat("Struct accessor expects 1 arg for ", sn.to_string())
             } else {
-                let sk = nth(0, aks);
+                let sk = xan_strip_utd(nth(0, aks));
                 let sid = nth(0, aids);
                 let fidx = al_at(sinfo, 3);
                 let fty = al_at(sinfo, 4);
@@ -9665,13 +10040,15 @@ pub fn xan_vc_eval_struct_op(sinfo: Val, brs: Val, genv: Val, exp_k: Val, acc: V
                     if fk.is_none() {
                         cons(None, "Could not resolve struct field type")
                     } else {
+                        let checked = (tps.is_none() && (!(al_eq(fk, sym("bool")))));
+                        let rk = (if al_truthy(checked) { fk } else { xan_utd_kind(fk) });
                         let ar = xan_st_app(st, concat("sget:", sn.to_string(), ":", fidx.to_string()), cons(sym("sget"), cons(sn, fidx)), vec![sid], fk);
                         let gid = head(ar);
                         let s1 = tail(ar);
-                        let s1b = (if al_eq(fk, sym("int")) { xan_st_assume_range(s1, gid, int_lo, int_hi) } else { s1 });
+                        let s1b = (if (al_truthy(checked) && al_eq(fk, sym("int"))) { xan_st_assume_range(s1, gid, int_lo, int_hi) } else { s1 });
                         let sd = (al_at(s1b, 1)).get(sid);
                         let s2 = (if (al_eq(al_at(sd, 0), sym("app")) && pairp(al_at(sd, 1)) && al_eq(head(al_at(sd, 1)), sym("smake")) && al_eq(tail(al_at(sd, 1)), sn)) { xan_st_add_teq(s1b, gid, nth(fidx, al_at(sd, 2))) } else { s1b });
-                        xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, cons(vec![gid, fk, s2], acc))
+                        xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, cons(vec![gid, rk, s2], acc))
                     }
                 }
             }
@@ -9679,7 +10056,7 @@ pub fn xan_vc_eval_struct_op(sinfo: Val, brs: Val, genv: Val, exp_k: Val, acc: V
             if (!(xan_proper_list_len(aids) == 2)) {
                 xan_err_cat("Struct updater expects 2 args for ", sn.to_string())
             } else {
-                let sk = nth(0, aks);
+                let sk = xan_strip_utd(nth(0, aks));
                 let sid = nth(0, aids);
                 let vid = nth(1, aids);
                 let vk = nth(1, aks);
@@ -9690,10 +10067,10 @@ pub fn xan_vc_eval_struct_op(sinfo: Val, brs: Val, genv: Val, exp_k: Val, acc: V
                 } else {
                     let tp_bind = xan_bind_tparams(tps, tail(tail(sk)), HashMap::new());
                     let fk = xan_type_kind(fty, xan_ge_smap(genv), xan_ge_dmap(genv), tp_bind);
-                    if (fk.is_none() || (!(al_truthy(xan_kind_compat_p(vk, fk))))) {
+                    if (fk.is_none() || (!(al_truthy(xan_kind_guard_compat_p(vk, fk, true))))) {
                         xan_err_cat("Struct updater value type mismatch for ", sn.to_string())
                     } else {
-                        xan_let_ok((brng((if al_eq(fk, sym("int")) { xan_vc_prove_range(st, vid, int_lo, int_hi, concat(sn.to_string(), "-with i64", (if al_truthy(is_raw) { " raw64" } else { " fix61" }))) } else { cons(true, st) })))(fr(xan_vc_build_updated_fields(sn, fspecs, tp_bind, sid, fidx, vid, 0, brng, genv, None))), {
+                        xan_let_ok((brng(xan_vc_guard_int_args(vec![vid], vec![vk], vec![fk], vec![tps.is_none()], int_lo, int_hi, st, concat(sn.to_string(), "-with i64", (if al_truthy(is_raw) { " raw64" } else { " fix61" })))))(fr(xan_vc_build_updated_fields(sn, fspecs, tp_bind, sid, fidx, vid, 0, brng, genv, None))), {
     let fids = head(fr);
     let s1 = tail(fr);
     let ar = xan_st_app(s1, concat("smake:", sn.to_string()), cons(sym("smake"), sn), fids, sk);
@@ -9779,8 +10156,10 @@ pub fn xan_vc_eval_fn_call(fname: Val, brs: Val, genv: Val, exp_k: Val, acc: Val
         xan_let_ok((inst(xan_vc_inst_fn_sig(sig, aks, exp_k, xan_ge_smap(genv), xan_ge_dmap(genv), fname)))(), {
     let pkinds = head(inst);
     let ret_k = tail(inst);
-    xan_let_ok((tchk(xan_vc_check_arg_kinds(aks, pkinds, fname)))(st_a(xan_vc_prove_int_args_range(aids, pkinds, xan_fx_min(), xan_fx_max(), st0, concat("call to ", fname.to_string(), " i64 arg fix61")))), {
-    let cenv = xan_vc_bind_call_env(pnames, aids, aks, HashMap::new());
+    let gs = xan_sig_param_guards(sig);
+    let res_k = (if al_truthy(xan_sig_ret_bare_tparam_p(sig)) { xan_utd_kind(ret_k) } else { ret_k });
+    xan_let_ok((tchk(xan_vc_check_arg_kinds(aks, pkinds, fname)))(st_a(xan_vc_guard_int_args(aids, aks, pkinds, gs, xan_fx_min(), xan_fx_max(), st0, concat("call to ", fname.to_string(), " i64 arg fix61")))), {
+    let cenv = xan_vc_bind_call_env(pnames, aids, aks, pkinds, gs, HashMap::new());
     xan_let_ok((st1(xan_vc_prove_preds_on_st(reqs, cenv, st_a, genv, concat("requires of ", fname.to_string()))))(), (if al_eq(fname, xan_ge_cur_fn(genv)) { xan_let_ok((s3((if (!xan_ge_cur_decs(genv).is_none()) { xan_let_ok((mr(xan_vc_eval_measures(decs, cenv, st1, genv, None)))(), {
     let arg_decs = head(mr);
     let s2 = tail(mr);
@@ -9790,27 +10169,27 @@ pub fn xan_vc_eval_fn_call(fname: Val, brs: Val, genv: Val, exp_k: Val, acc: Val
     let rid = head(ar);
     let s4a = tail(ar);
     let s4 = (if al_eq(formal_ret_k, sym("int")) { xan_st_assume_range(s4a, rid, xan_fx_min(), xan_fx_max()) } else { s4a });
-    let ih_env = map_put(cenv, sym("result"), cons(rid, ret_k));
-    xan_let_ok((ihr(xan_vc_assume_preds(ens, ih_env, vec![s4], genv)))(), xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(ihr, rid, ret_k, None), acc)))
+    let ih_env = map_put(cenv, sym("result"), cons(rid, res_k));
+    xan_let_ok((ihr(xan_vc_assume_preds(ens, ih_env, vec![s4], genv)))(), xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(ihr, rid, res_k, None), acc)))
 }) } else { (if ((!al_truthy(is_rec)) && (xan_ge_idepth(genv) < 4) && xan_ge_fnmap(genv).contains_key(fname)) { {
     let d = xan_ge_fnmap(genv).get(fname);
     let genv_in = xan_ge_with_idepth(genv, al_wrap((xan_ge_idepth(genv) + 1)));
-    xan_let_ok((ir(xan_vc_eval_progn(al_at(d, 9), cenv, st1, genv_in, ret_k)))(), xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(ir, acc)))
+    xan_let_ok((ir(xan_vc_eval_progn(al_at(d, 9), cenv, st1, genv_in, ret_k)))(), xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_guard_ret_brs(ir, ret_k, (!al_truthy(xan_sig_ret_bare_tparam_p(sig))), None), acc)))
 } } else { {
     let ar = xan_st_app(st1, concat("fn:", fname.to_string()), cons(sym("fn"), fname), aids, ret_k);
     let rid = head(ar);
     let s2a = tail(ar);
     let s2 = (if al_eq(formal_ret_k, sym("int")) { xan_st_assume_range(s2a, rid, xan_fx_min(), xan_fx_max()) } else { s2a });
-    let e_env = map_put(cenv, sym("result"), cons(rid, ret_k));
-    xan_let_ok((er(xan_vc_assume_preds(ens, e_env, vec![s2], genv)))(), xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(er, rid, ret_k, None), acc)))
+    let e_env = map_put(cenv, sym("result"), cons(rid, res_k));
+    xan_let_ok((er(xan_vc_assume_preds(ens, e_env, vec![s2], genv)))(), xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(er, rid, res_k, None), acc)))
 } }) }))
 })
 })
     }
 }
 
-/// Verify one typed pure defun!
-/// Allocate fresh symbolic variables for a function's parameters, optionally assuming fix61 bounds on i64 params.
+/// Allocate fresh symbolic variables for a function's parameters, optionally assuming fix61 bounds on i64 params;
+/// a `bool` parameter is never checked at entry, so it is bound as unvalidated (V-04).
 pub fn xan_vc_alloc_params(pnames: Val, pkinds: Val, idx: Val, st: Val, env: Val, pids: Val, adt_ps: Val, bound_i64_p: Val) -> Val {
     if pnames.is_none() {
         vec![st, env, reverse(pids), reverse(adt_ps)]
@@ -9821,11 +10200,12 @@ pub fn xan_vc_alloc_params(pnames: Val, pkinds: Val, idx: Val, st: Val, env: Val
         let vid = head(ar);
         let s1 = (if (al_truthy(bound_i64_p) && al_eq(pk, sym("int"))) { xan_st_assume_range(tail(ar), vid, xan_fx_min(), xan_fx_max()) } else { tail(ar) });
         let nadt = (if (pairp(pk) && al_eq(head(pk), sym("data"))) { cons(cons(idx, vid), adt_ps) } else { adt_ps });
-        xan_vc_alloc_params(tail(pnames), tail(pkinds), al_wrap((idx + 1)), s1, map_put(env, pn, cons(vid, pk)), cons(vid, pids), nadt, bound_i64_p)
+        xan_vc_alloc_params(tail(pnames), tail(pkinds), al_wrap((idx + 1)), s1, map_put(env, pn, cons(vid, (if al_eq(pk, sym("bool")) { xan_utd_kind(pk) } else { pk }))), cons(vid, pids), nadt, bound_i64_p)
     }
 }
 
-/// Check return type, fix61 return bounds, and all ensures postconditions on every symbolic exit branch.
+/// Check return type, fix61 return bounds and ensures on every exit branch; an unvalidated result of the declared
+/// kind passes (the return guard re-checks it, so an int lies in fix61), an unchecked bool result does not.
 pub fn xan_vc_check_ensures_on_brs(brs: Val, ret_k: Val, ens: Val, base_env: Val, genv: Val, nm: Val, vc_acc: Val, cert_acc: Val) -> Val {
     if brs.is_none() {
         cons(true, cons(vc_acc, cert_acc))
@@ -9834,10 +10214,10 @@ pub fn xan_vc_check_ensures_on_brs(brs: Val, ret_k: Val, ens: Val, base_env: Val
         let rid = al_at(b, 0);
         let rk = al_at(b, 1);
         let st = al_at(b, 2);
-        if (!(al_truthy(xan_kind_compat_p(rk, ret_k)))) {
+        if (!(al_truthy(xan_kind_guard_compat_p(rk, ret_k, None)))) {
             cons(None, concat("Return type mismatch in ", nm.to_string(), ": expected ", ret_k.to_string(), ", got ", rk.to_string()))
         } else {
-            xan_let_ok((st_r((if al_eq(ret_k, sym("int")) { xan_vc_prove_range(st, rid, xan_fx_min(), xan_fx_max(), concat("return i64 fix61 in ", nm.to_string())) } else { cons(true, st) })))(), {
+            xan_let_ok((st_r((if (!(al_eq(ret_k, sym("int")))) { cons(true, st) } else { (if al_truthy(xan_utd_p(rk)) { cons(true, xan_st_assume_range(st, rid, xan_fx_min(), xan_fx_max())) } else { xan_vc_prove_range(st, rid, xan_fx_min(), xan_fx_max(), concat("return i64 fix61 in ", nm.to_string())) }) })))(), {
     let eenv = map_put(base_env, sym("result"), cons(rid, ret_k));
     xan_let_ok((sf(xan_vc_prove_preds_on_st(ens, eenv, st_r, genv, concat("ensures in ", nm.to_string()))))(), xan_vc_check_ensures_on_brs(tail(brs), ret_k, ens, base_env, genv, nm, al_wrap((vc_acc + al_at(sf, 6))), al_wrap((cert_acc + al_at(sf, 7)))))
 })
@@ -9896,9 +10276,8 @@ pub fn xan_vc_verify_defun_on_req_sts(d: Val, sig: Val, env0: Val, req_sts: Val,
     } else {
         let nm = al_at(d, 0);
         let st = head(req_sts);
-        xan_let_ok((mr((if (!decs.is_none()) { xan_vc_eval_measures(decs, env0, st, g_ct, None) } else { cons(true, cons(None, st)) })))(), {
+        xan_let_ok((mr((if (!decs.is_none()) { xan_vc_eval_measures(decs, env0, st, g_ct, None) } else { cons(true, cons(None, st)) })))(st_m((if decs.is_none() { cons(true, tail(mr)) } else { xan_vc_prove_entry_measures(decs, env0, tail(mr), g_ct, nm) }))), {
     let cur_decs = head(mr);
-    let st_m = tail(mr);
     let g1 = vec![al_at(g0, 0), al_at(g0, 1), al_at(g0, 2), al_at(g0, 3), al_at(g0, 4), al_at(g0, 5), al_at(g0, 6), al_at(g0, 7), cur_decs, al_at(g0, 9), 0, al_at(g0, 11)];
     xan_let_ok((br(xan_vc_eval_progn(al_at(d, 9), env0, st_m, g1, ret_k)))(er(xan_vc_check_ensures_on_brs(br, ret_k, ens, env0, g_ct, nm, 0, 0))), xan_vc_verify_defun_on_req_sts(d, sig, env0, tail(req_sts), g0, g_ct, decs, ens, ret_k, al_wrap((vc_acc + head(er))), al_wrap((cert_acc + tail(er)))))
 })
@@ -10624,9 +11003,34 @@ pub fn xan_verify_all_laws(laws: Val, smap: Val, dmap: Val, vmap: Val, fnmap: Va
     }
 }
 
+/// Normalize one struct/defstruct form's parenthesized field list `(struct S ((f T) ...))` (as emitted by the
+/// `newtype` macro) into the flat `(struct S (f T) ...)` shape, mirroring the compiler's field-list reader.
+pub fn xan_norm_struct_form(f: Val) -> Val {
+    if (pairp(f) && (al_eq(head(f), sym("struct")) || al_eq(head(f), sym("defstruct"))) && pairp(tail(f)) && pairp(tail(tail(f))) && tail(tail(tail(f))).is_none()) {
+        let f0 = head(tail(tail(f)));
+        if (pairp(f0) && al_truthy(xan_proper_list_p(f0)) && pairp(head(f0))) {
+            cons(head(f), cons(head(tail(f)), f0))
+        } else {
+            f
+        }
+    } else {
+        f
+    }
+}
+
+/// Apply xan-norm-struct-form to every top-level form and to every form directly inside a module body.
+pub fn xan_norm_struct_forms(forms: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        xan_norm_struct_forms(tail(forms), cons((if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && al_truthy(xan_proper_list_p(f))) { cons(sym("module"), cons(head(tail(f)), xan_norm_struct_forms(tail(tail(f)), None))) } else { xan_norm_struct_form(f) }), acc))
+    }
+}
+
 /// Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion)) | (cons nil err)
 pub fn xan_prepare_forms(raw_forms: Val) -> Val {
-    xan_let_ok(flat(xan_flatten_modules(raw_forms))(forms(xan_expand_thread_forms(flat)), tav(xan_collect_type_arities(forms, HashMap::new(), HashMap::new(), None, HashMap::new())), norm_amap(xan_validate_and_norm_aliases(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1))), dv(xan_collect_decls(forms, al_at(tav, 0), norm_amap, HashMap::new(), None, HashMap::new(), HashMap::new(), None, HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new()))), {
+    xan_let_ok((flat(xan_flatten_modules(xan_norm_struct_forms(raw_forms, None))))(forms(xan_expand_thread_forms(flat)), tav(xan_collect_type_arities(forms, HashMap::new(), HashMap::new(), None, HashMap::new())), norm_amap(xan_validate_and_norm_aliases(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1))), dv(xan_collect_decls(forms, al_at(tav, 0), norm_amap, HashMap::new(), None, HashMap::new(), HashMap::new(), None, HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new()))), {
     let smap = al_at(dv, 0);
     let snames = al_at(dv, 1);
     let dmap = al_at(dv, 2);
@@ -10699,7 +11103,8 @@ pub fn xan_strip_fx_poly(expr: Val) -> Val {
     }
 }
 
-/// Verify each optimized exit branch matches an original exit branch's type, fix61 range, and certified value equality.
+/// Verify each optimized exit branch matches an original exit branch's type (an unvalidated result is re-checked by
+/// the return guard), fix61 range, and certified value equality.
 pub fn xan_vc_check_equiv_brs2(id1: Val, k1: Val, brs2: Val, ret_k: Val, smap: Val, dmap: Val, nm: Val, poly_ok: Val, vc_acc: Val, cert_acc: Val) -> Val {
     if brs2.is_none() {
         cons(true, cons(vc_acc, cert_acc))
@@ -10708,10 +11113,10 @@ pub fn xan_vc_check_equiv_brs2(id1: Val, k1: Val, brs2: Val, ret_k: Val, smap: V
         let id2 = al_at(b2, 0);
         let k2 = al_at(b2, 1);
         let st2 = al_at(b2, 2);
-        if (!(al_truthy(xan_kind_compat_p(k2, ret_k)) && (al_truthy(xan_kind_compat_p(k1, k2)) || al_truthy(xan_kind_compat_p(k2, k1))))) {
+        if (!(al_truthy(xan_kind_guard_compat_p(k2, ret_k, None)) && (al_truthy(xan_kind_compat_p(xan_strip_utd(k1), xan_strip_utd(k2))) || al_truthy(xan_kind_compat_p(xan_strip_utd(k2), xan_strip_utd(k1)))))) {
             cons(None, concat("Equivalence failed in ", nm.to_string(), ": optimized branch type mismatch"))
         } else {
-            xan_let_ok((st2b((if al_eq(ret_k, sym("int")) { xan_vc_prove_range(st2, id2, xan_fx_min(), xan_fx_max(), concat("opt return i64 fix61 in ", nm.to_string())) } else { cons(true, st2) })))(), (if al_eq(k1, sym("int")) { {
+            xan_let_ok((st2b((if (!(al_eq(ret_k, sym("int")))) { cons(true, st2) } else { (if al_truthy(xan_utd_p(k2)) { cons(true, xan_st_assume_range(st2, id2, xan_fx_min(), xan_fx_max())) } else { xan_vc_prove_range(st2, id2, xan_fx_min(), xan_fx_max(), concat("opt return i64 fix61 in ", nm.to_string())) }) })))(), (if al_eq(xan_strip_utd(k1), sym("int")) { {
     let eqr = xan_vc_prove_int_eq(st2b, id1, id2, concat("opt equivalence in ", nm.to_string()));
     if al_truthy(head(eqr)) {
         let sf = tail(eqr);
@@ -10721,7 +11126,7 @@ pub fn xan_vc_check_equiv_brs2(id1: Val, k1: Val, brs2: Val, ret_k: Val, smap: V
     } else {
         eqr
     }
-} } else { (if (id1 == id2) { xan_vc_check_equiv_brs2(id1, k1, tail(brs2), ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + al_wrap((al_at(st2b, 6) + 1)))), al_wrap((cert_acc + al_wrap((al_at(st2b, 7) + 1))))) } else { (if al_truthy(xan_kind_decidable_eq_p(k1, smap, dmap, HashMap::new())) { {
+} } else { (if (id1 == id2) { xan_vc_check_equiv_brs2(id1, k1, tail(brs2), ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + al_wrap((al_at(st2b, 6) + 1)))), al_wrap((cert_acc + al_wrap((al_at(st2b, 7) + 1))))) } else { (if al_truthy(xan_kind_decidable_eq_p(xan_strip_utd(k1), smap, dmap, HashMap::new())) { {
     let dr = xan_st_check_dead(xan_st_add_tne(st2b, id1, id2));
     if al_eq(head(dr), sym("dead")) {
         xan_vc_check_equiv_brs2(id1, k1, tail(brs2), ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + al_wrap((al_at(st2b, 6) + 1)))), al_wrap((cert_acc + al_wrap((al_at(st2b, 7) + 1)))))
@@ -10744,10 +11149,10 @@ pub fn xan_vc_check_equiv_brs1(brs1: Val, body2: Val, env0: Val, g_eq: Val, ret_
         let id1 = al_at(b1, 0);
         let k1 = al_at(b1, 1);
         let st1 = al_at(b1, 2);
-        if (!(al_truthy(xan_kind_compat_p(k1, ret_k)))) {
+        if (!(al_truthy(xan_kind_guard_compat_p(k1, ret_k, None)))) {
             cons(None, concat("Equivalence failed in ", nm.to_string(), ": original branch type mismatch"))
         } else {
-            xan_let_ok((rrng((if al_eq(ret_k, sym("int")) { xan_vc_prove_range(st1, id1, xan_fx_min(), xan_fx_max(), concat("orig return i64 fix61 in ", nm.to_string())) } else { cons(true, st1) })))(br2(xan_vc_eval_progn(body2, env0, rrng, g_eq, ret_k)), er(xan_vc_check_equiv_brs2(id1, k1, br2, ret_k, smap, dmap, nm, poly_ok, 0, 0))), xan_vc_check_equiv_brs1(tail(brs1), body2, env0, g_eq, ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + head(er))), al_wrap((cert_acc + tail(er)))))
+            xan_let_ok((rrng((if (!(al_eq(ret_k, sym("int")))) { cons(true, st1) } else { (if al_truthy(xan_utd_p(k1)) { cons(true, xan_st_assume_range(st1, id1, xan_fx_min(), xan_fx_max())) } else { xan_vc_prove_range(st1, id1, xan_fx_min(), xan_fx_max(), concat("orig return i64 fix61 in ", nm.to_string())) }) })))(br2(xan_vc_eval_progn(body2, env0, rrng, g_eq, ret_k)), er(xan_vc_check_equiv_brs2(id1, k1, br2, ret_k, smap, dmap, nm, poly_ok, 0, 0))), xan_vc_check_equiv_brs1(tail(brs1), body2, env0, g_eq, ret_k, smap, dmap, nm, poly_ok, al_wrap((vc_acc + head(er))), al_wrap((cert_acc + tail(er)))))
         }
     }
 }
@@ -10924,7 +11329,7 @@ pub fn xan_st_contracts() -> Val {
 /// Test 3: ADTs, Structural Induction, Recursive Decreases, Non-Linear McCormick & Lex Decreases
 // !caps: !io
 pub fn xan_st_rec_adt() -> Val {
-    let src = concat("(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))\n", "(def eval-expr ((e Expr)) -> i64\n", "  (ensures (and (>= result -1000000) (<= result 1000000)))\n", "  (match e\n", "    ((Lit n) (if (< n -1000000) -1000000 (if (> n 1000000) 1000000 n)))\n", "    ((Add a b) (let ((s (+ (eval-expr a) (eval-expr b))))\n", "                 (if (< s -1000000) -1000000 (if (> s 1000000) 1000000 s))))))\n", "(def size-expr ((e Expr)) -> i64\n", "  (ensures (and (>= result 1) (<= result 1000000)))\n", "  (match e\n", "    ((Lit _) 1)\n", "    ((Add a b) (let ((s (+ 1 (+ (size-expr a) (size-expr b)))))\n", "                 (if (> s 1000000) 1000000 s)))))\n", "(def is-lit ((e Expr)) -> i64\n", "  (match e ((Lit _) 1) (t 0)))\n", "(def is-add ((e Expr)) -> i64\n", "  (match e ((Add _ _) 1) (else 0)))\n", "(def sum-to ((n i64)) -> i64\n", "  (requires (and (>= n 0) (<= n 1000000)))\n", "  (decreases n)\n", "  (ensures (and (>= result 0) (<= result (* n 1000000))))\n", "  (if (= n 0) 0 (+ n (sum-to (- n 1)))))\n", "(def double-down ((n i64)) -> i64\n", "  (requires (and (>= n 0) (<= n 1000000000)))\n", "  (decreases n)\n", "  (ensures (= result (* 2 n)))\n", "  (if (<= n 0) 0 (+ 2 (double-down (- n 1)))))\n", "(def fact ((n i64)) -> i64\n", "  (requires (and (>= n 0) (<= n 20)))\n", "  (decreases n)\n", "  (ensures (and (>= result 1) (<= result 1000000000)))\n", "  (if (<= n 0) 1 (let ((p (* n (fact (- n 1))))) (if (> p 1000000000) 1000000000 p))))\n", "(def lex-down ((m i64) (n i64)) -> i64\n", "  (requires (and (>= m 0) (>= n 0)))\n", "  (decreases m n)\n", "  (ensures (>= result 0))\n", "  (if (= m 0)\n", "    (if (= n 0) 0 (lex-down 0 (- n 1)))\n", "    (if (= n 0) (lex-down (- m 1) 5) (lex-down m (- n 1)))))\n", "(def sq-nonneg ((x i64)) -> i64\n", "  (requires (and (>= x -100000000) (<= x 100000000)))\n", "  (ensures (>= result 0))\n", "  (* x x))\n", "(data Nat (Z) (S (n Nat)))\n", "(def nat-lex ((a Nat) (b Nat)) -> i64\n", "  (ensures (and (>= result 0) (<= result 1000000)))\n", "  (match a\n", "    (Z (match b (Z 0) ((S b1) (let ((r (+ 1 (nat-lex (Z) b1)))) (if (> r 1000000) 1000000 r)))))\n", "    ((S a1) (let ((r (+ 1 (nat-lex a1 (S b))))) (if (> r 1000000) 1000000 r)))))\n", "(data Wrap7 (WLeaf (v i64)) (W1 (x Wrap7)) (W2 (x Wrap7)) (W3 (x Wrap7))\n", "            (W4 (x Wrap7)) (W5 (x Wrap7)) (W6 (x Wrap7)) (W7 (x Wrap7)))\n", "(def deep-adt-congr ((a Wrap7) (b Wrap7)) -> i64\n", "  (requires (equal a b))\n", "  (ensures (equal (W7 (W6 (W5 (W4 (W3 (W2 (W1 a)))))))\n", "                  (W7 (W6 (W5 (W4 (W3 (W2 (W1 b)))))))))\n", "  0)\n", "(def nl-rsum14 ((v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)\n", "                (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)) -> i64\n", "  (requires (and (>= v1 0) (>= v2 0) (>= v3 0) (>= v4 0) (>= v5 0) (>= v6 0) (>= v7 0)\n", "                 (>= v8 0) (>= v9 0) (>= v10 0) (>= v11 0) (>= v12 0) (>= v13 0) (>= v14 0)\n", "                 (<= (+ v1 (+ v2 (+ v3 (+ v4 (+ v5 (+ v6 (+ v7 (+ v8 (+ v9 (+ v10 (+ v11 (+ v12 (+ v13 v14))))))))))))) 5)))\n", "  (ensures (<= (* v1 v2) 25))\n", "  (* v1 v2))\n");
+    let src = concat("(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))\n", "(def eval-expr ((e Expr)) -> i64\n", "  (ensures (and (>= result -1000000) (<= result 1000000)))\n", "  (match e\n", "    ((Lit n) (if (< n -1000000) -1000000 (if (> n 1000000) 1000000 n)))\n", "    ((Add a b) (let ((s (+ (eval-expr a) (eval-expr b))))\n", "                 (if (< s -1000000) -1000000 (if (> s 1000000) 1000000 s))))))\n", "(def size-expr ((e Expr)) -> i64\n", "  (ensures (and (>= result 1) (<= result 1000000)))\n", "  (match e\n", "    ((Lit _) 1)\n", "    ((Add a b) (let ((s (+ 1 (+ (size-expr a) (size-expr b)))))\n", "                 (if (> s 1000000) 1000000 s)))))\n", "(def is-lit ((e Expr)) -> i64\n", "  (match e ((Lit _) 1) (t 0)))\n", "(def is-add ((e Expr)) -> i64\n", "  (match e ((Add _ _) 1) (else 0)))\n", "(def sum-to ((n i64)) -> i64\n", "  (requires (and (>= n 0) (<= n 1000000)))\n", "  (decreases n)\n", "  (ensures (and (>= result 0) (<= result (* n 1000000))))\n", "  (if (= n 0) 0 (+ n (sum-to (- n 1)))))\n", "(def double-down ((n i64)) -> i64\n", "  (requires (and (>= n 0) (<= n 1000000000)))\n", "  (decreases n)\n", "  (ensures (= result (* 2 n)))\n", "  (if (<= n 0) 0 (+ 2 (double-down (- n 1)))))\n", "(def fact ((n i64)) -> i64\n", "  (requires (and (>= n 0) (<= n 20)))\n", "  (decreases n)\n", "  (ensures (and (>= result 1) (<= result 1000000000)))\n", "  (if (<= n 0) 1 (let ((p (* n (fact (- n 1))))) (if (> p 1000000000) 1000000000 p))))\n", "(def lex-down ((m i64) (n i64)) -> i64\n", "  (requires (and (>= m 0) (>= n 0)))\n", "  (decreases m n)\n", "  (ensures (>= result 0))\n", "  (if (= m 0)\n", "    (if (= n 0) 0 (lex-down 0 (- n 1)))\n", "    (if (= n 0) (lex-down (- m 1) 5) (lex-down m (- n 1)))))\n", "(def sq-nonneg ((x i64)) -> i64\n", "  (requires (and (>= x -100000000) (<= x 100000000)))\n", "  (ensures (>= result 0))\n", "  (* x x))\n", "(data Nat (Z) (S (n Nat)))\n", "(def nat-lex ((a Nat) (b Nat)) -> i64\n", "  (ensures (and (>= result 0) (<= result 1000000)))\n", "  (match a\n", "    (Z (match b (Z 0) ((S b1) (let ((r (+ 1 (nat-lex (Z) b1)))) (if (> r 1000000) 1000000 r)))))\n", "    ((S a1) (let ((r (+ 1 (nat-lex a1 (S b))))) (if (> r 1000000) 1000000 r)))))\n", "(def nl-rsum14 ((v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)\n", "                (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)) -> i64\n", "  (requires (and (>= v1 0) (>= v2 0) (>= v3 0) (>= v4 0) (>= v5 0) (>= v6 0) (>= v7 0)\n", "                 (>= v8 0) (>= v9 0) (>= v10 0) (>= v11 0) (>= v12 0) (>= v13 0) (>= v14 0)\n", "                 (<= (+ v1 (+ v2 (+ v3 (+ v4 (+ v5 (+ v6 (+ v7 (+ v8 (+ v9 (+ v10 (+ v11 (+ v12 (+ v13 v14))))))))))))) 5)))\n", "  (ensures (<= (* v1 v2) 25))\n", "  (* v1 v2))\n");
     let r = xan_verify_source(src);
     let bad_recs = vec!["(def buggy-rec ((n i64)) -> i64 (requires (>= n 0)) (decreases n) (ensures (>= result 0)) (if (= n 0) 0 (+ n (buggy-rec (- n 2)))))", "(def no-dec ((n i64)) -> i64 (requires (>= n 0)) (ensures (>= result 0)) (if (= n 0) 0 (no-dec (- n 1))))", "(def bad-lex ((m i64) (n i64)) -> i64 (requires (and (>= m 0) (>= n 0))) (decreases m n) (ensures (>= result 0)) (if (= m 0) 0 (bad-lex m (+ n 1))))", "(def mut-a ((n i64)) -> i64 (requires (>= n 0)) (ensures (>= result 0)) (if (= n 0) 0 (mut-b (- n 1)))) (def mut-b ((n i64)) -> i64 (requires (>= n 0)) (ensures (>= result 0)) (if (= n 0) 0 (mut-a (- n 1))))", "(def mut-nc-a ((n i64)) -> i64 (mut-nc-b n)) (def mut-nc-b ((n i64)) -> i64 (mut-nc-a n))", "(data PN (PZ) (PS (n PN))) (def ping-pong ((a PN) (b PN)) -> i64 (ensures (= result 0)) (match a ((PS a1) (ping-pong a1 (PS b))) (PZ (match b ((PS b1) (ping-pong (PS a) b1)) (PZ 0)))))", "(def lex-leak ((m i64) (n i64)) -> i64 (requires (and (>= m 0) (>= n 0))) (decreases m n) (ensures (= result 999)) (if (= m 0) 999 (progn (lex-leak (- m 1) 5) 0)))", "(def self-req ((n i64)) -> i64 (requires (= (self-req n) 999)) (decreases n) (ensures (= result 999)) (if (= n 0) 0 (self-req (- n 1))))", "(def self-ens ((n i64)) -> i64 (requires (>= n 0)) (decreases n) (ensures (and (>= result 0) (= (self-ens n) result))) (if (= n 0) 0 (self-ens (- n 1))))", "(def recf ((n i64)) -> i64 (requires (>= n 0)) (decreases n) (ensures (>= result 0)) (if (= n 0) 0 (recf (- n 1)))) (law recf (n) (recf n) 0)"];
     let br = xan_st_all_rejected(bad_recs, 0);
@@ -10944,7 +11349,7 @@ pub fn xan_st_call_graph() -> Val {
     let self_ = xan_verify_source("(def entry ((n i64)) -> i64 (decreases n) (ensures (= (entry n) result)) n)");
     let untyped = xan_verify_source("(def first (n) (second n)) (def second (n) (first n))");
     let direct = xan_verify_source("(def direct (n) (progn (next n) (direct n))) (def next (n) (leaf n)) (def leaf (n) n)");
-    let ok = (if al_truthy(head(diamond)) { (if (tail(diamond) == vec![4, 4, 0, 43, 30]) { (if (!al_truthy(head(mutual))) { (if al_truthy(xan_str_contains_p(tail(mutual), "in entry: mutually recursive typed function")) { (if (!al_truthy(head(self_))) { (if al_truthy(xan_str_contains_p(tail(self_), "inside requires/ensures/decreases")) { (if (!al_truthy(head(untyped))) { (if al_truthy(xan_str_contains_p(tail(untyped), "in first: recursive untyped pure function")) { (if (!al_truthy(head(direct))) { xan_str_contains_p(tail(direct), "in direct: recursive untyped pure function") } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let ok = (if al_truthy(head(diamond)) { (if (tail(diamond) == vec![4, 4, 0, 45, 32]) { (if (!al_truthy(head(mutual))) { (if al_truthy(xan_str_contains_p(tail(mutual), "in entry: mutually recursive typed function")) { (if (!al_truthy(head(self_))) { (if al_truthy(xan_str_contains_p(tail(self_), "inside requires/ensures/decreases")) { (if (!al_truthy(head(untyped))) { (if al_truthy(xan_str_contains_p(tail(untyped), "in first: recursive untyped pure function")) { (if (!al_truthy(head(direct))) { xan_str_contains_p(tail(direct), "in direct: recursive untyped pure function") } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     xan_st_report("call-graph-recursion", ok, (if al_truthy(ok) { "diamond certified and typed contract cycles and untyped cycles rejected" } else { concat("diamond=", diamond.to_string(), " mutual=", mutual.to_string(), " self=", self_.to_string(), " untyped=", untyped.to_string(), " direct=", direct.to_string()) }))
 }
 
@@ -11064,7 +11469,7 @@ pub fn xan_st_r5_or_hygiene() -> Val {
 /// Test 11: Wave 2 type aliases, polymorphic defs, parameterized/unique containers, and 6 safe stdlib helpers.
 // !caps: !io
 pub fn xan_st_w2_aliases_poly_containers() -> Val {
-    let ok_src = concat("(type PosInt i64)\n", "(type (BoxVec a) (vec a))\n", "(type ChainA ChainB)\n", "(type ChainB ChainC)\n", "(type ChainC i64)\n", "(type (PairOf a) (pair a a))\n", "(type (Unary a) (fn (a) a))\n", "(type Age PosInt)\n", "(struct Person (name str) (age Age))\n", "(data (Maybe a) (Nothing) (Just (v a)))\n", "(type MaybeInt (Maybe i64))\n", "(type a i64)\n", "(type (WrapA a) (vec a))\n", "(def inc ((x PosInt (and (> x 0) (< x 1000000)))) -> (PosInt (> result 1)) (+ x 1))\n", "(def use-chain ((x ChainA (and (> x 0) (< x 100)))) -> (ChainA (> result 1)) (+ x 1))\n", "(def bv-len ((v (BoxVec i64))) -> (i64 (>= result 0)) (len v))\n", "(def person-age-id ((p Person)) -> Age (Person-age p))\n", "(def maybe-or ((m MaybeInt)) -> i64 (match m (Nothing 0) ((Just n) n)))\n", "(def pair-id ((p (PairOf i64))) -> (PairOf i64) p)\n", "(def fn-id ((f (Unary i64))) -> (fn (i64) i64) f)\n", "(def fn0-id ((f (fn () i64))) -> (fn () i64) f)\n", "(def pv-id ((pv (pvec i64))) -> (pvec i64) pv)\n", "(def uv-len ((v (!vec i64))) -> (i64 (>= result 0)) (len v))\n", "(def um-id ((m (!map str i64))) -> (!map str i64) m)\n", "(def (id a) ((x a)) -> a x)\n", "(def (swap-first a b) ((x a) (y b)) -> a x)\n", "(def (inc-with a) ((x i64 (and (> x 0) (< x 1000))) (tag a)) -> (i64 (> result 1)) (+ x 1))\n", "(def (poly-wrap a) ((v (WrapA a))) -> (vec a) v)\n", "(def call-poly ((n i64 (and (> n 0) (< n 100)))) -> (i64 (= result (+ n 1))) (+ (id n) 1))\n", "(def call-swap ((n i64 (and (> n 0) (< n 100))) (s str)) -> (i64 (= result n)) (swap-first n s))\n", "(def s-mget ((m (map str i64)) (k str)) -> i64 (map-get-or m k 0))\n", "(def s-get ((m (!map str i64)) (k str)) -> i64 (get-or m k 0))\n", "(def s-vget ((v (vec i64)) (i i64)) -> i64 (vec-get-or v i 0))\n", "(def s-pvget ((pv (pvec i64)) (i i64)) -> i64 (pvec-get-or pv i 0))\n", "(def s-lhead ((xs (list i64))) -> i64 (list-head-or xs 0))\n", "(def s-lhead-nil () -> (i64 (= result 42)) (list-head-or nil 42))\n", "(def s-lhead-qnil () -> (i64 (= result 7)) (list-head-or '() 7))\n", "(def s-parse ((s str)) -> vec (try-parse-lisp s))\n", "(def (poly-vget a) ((v (vec a)) (i i64) (d a)) -> a (vec-get-or v i d))\n", "(def (poly-lhead a) ((xs (list a)) (d a)) -> a (list-head-or xs d))\n", "(module tal\n", "  (export PosM BoxM inc-m pid-m)\n", "  (type PosM i64)\n", "  (type (BoxM a) (vec a))\n", "  (def inc-m ((x PosM (and (> x 0) (< x 1000)))) -> (PosM (> result 1)) (+ x 1))\n", "  (def (pid-m a) ((x a)) -> a x))\n", "(import tal :as tm)\n", "(def call-m ((x tm/PosM (and (> x 0) (< x 1000)))) -> (tm/PosM (> result 1)) (tm/inc-m x))\n", "(def box-m-len ((v (tm/BoxM i64))) -> (i64 (>= result 0)) (len v))\n", "(def call-pid-m ((n i64 (and (> n 0) (< n 100)))) -> (i64 (= result n)) (tm/pid-m n))\n", "(struct NomA (lbl str) (x i64))\n", "(type MyNomA NomA)\n", "(def (ok-nom NomA) ((s MyNomA) (tag NomA)) -> i64 (NomA-x s))\n", "(type FBar (|FN| (PosInt) PosInt))\n", "(def use-fbar ((g FBar)) -> (fn (i64) i64) g)\n", "(def (mk-empty a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-empty (- n 1))))\n", "(def get-f64-list () -> (list f64) (mk-empty 0))\n", "(def get-i64-list () -> (list i64) (mk-empty 0))\n", "(def use-poly-inst () -> i64 (ensures (= result 1)) (let ((fa (get-f64-list)) (ib (get-i64-list))) (if (equal ib (get-i64-list)) 1 0)))\n", "(def get-none-f64 () -> (Maybe f64) (Nothing))\n", "(def get-none-i64 () -> (Maybe i64) (Nothing))\n", "(def use-none-inst () -> i64 (ensures (= result 1)) (let ((fa (get-none-f64)) (ib (get-none-i64))) (if (equal ib (get-none-i64)) 1 0)))\n", "(module m21 (export Pos21) (type Pos21 str))\n", "(import m21)\n", "(type Pos21 i64)\n", "(def use-m21 ((x Pos21 (and (> x 0) (< x 100)))) -> (Pos21 (> result 1)) (+ x 1))\n", "(module m22 (export Pos22) (type Pos22 i64) (def Pos22 ((x i64)) -> bool (> x 0)))\n", "(import m22)\n", "(def use-m22 ((x Pos22 (and (> x 0) (< x 100)))) -> (Pos22 (Pos22 result)) (+ x 1))\n");
+    let ok_src = concat("(type PosInt i64)\n", "(type (BoxVec a) (vec a))\n", "(type ChainA ChainB)\n", "(type ChainB ChainC)\n", "(type ChainC i64)\n", "(type (PairOf a) (pair a a))\n", "(type (Unary a) (fn (a) a))\n", "(type Age PosInt)\n", "(struct Person (name str) (age Age))\n", "(data (Maybe a) (Nothing) (Just (v a)))\n", "(type MaybeInt (Maybe i64))\n", "(type a i64)\n", "(type (WrapA a) (vec a))\n", "(def inc ((x PosInt (and (> x 0) (< x 1000000)))) -> (PosInt (> result 1)) (+ x 1))\n", "(def use-chain ((x ChainA (and (> x 0) (< x 100)))) -> (ChainA (> result 1)) (+ x 1))\n", "(def bv-len ((v (BoxVec i64))) -> (i64 (>= result 0)) (len v))\n", "(def person-age-id ((p Person)) -> Age (Person-age p))\n", "(def maybe-or ((m MaybeInt)) -> i64 (match m (Nothing 0) ((Just n) n)))\n", "(def pair-id ((p (PairOf i64))) -> (PairOf i64) p)\n", "(def fn-id ((f (Unary i64))) -> (fn (i64) i64) f)\n", "(def fn0-id ((f (fn () i64))) -> (fn () i64) f)\n", "(def pv-id ((pv (pvec i64))) -> (pvec i64) pv)\n", "(def uv-len ((v (!vec i64))) -> (i64 (>= result 0)) (len v))\n", "(def um-id ((m (!map str i64))) -> (!map str i64) m)\n", "(def (id a) ((x a)) -> a x)\n", "(def (swap-first a b) ((x a) (y b)) -> a x)\n", "(def (inc-with a) ((x i64 (and (> x 0) (< x 1000))) (tag a)) -> (i64 (> result 1)) (+ x 1))\n", "(def (poly-wrap a) ((v (WrapA a))) -> (vec a) v)\n", "(def call-poly ((n i64 (and (> n 0) (< n 100)))) -> (i64 (= result (+ n 1))) (+ (id n) 1))\n", "(def call-swap ((n i64 (and (> n 0) (< n 100))) (s str)) -> (i64 (= result n)) (swap-first n s))\n", "(def s-mget ((m (map str i64)) (k str)) -> i64 (map-get-or m k 0))\n", "(def s-get ((m (!map str i64)) (k str)) -> i64 (get-or m k 0))\n", "(def s-vget ((v (vec i64)) (i i64)) -> i64 (vec-get-or v i 0))\n", "(def s-pvget ((pv (pvec i64)) (i i64)) -> i64 (pvec-get-or pv i 0))\n", "(def s-lhead ((xs (list i64))) -> i64 (list-head-or xs 0))\n", "(def s-lhead-nil () -> (i64 (= result 42)) (list-head-or nil 42))\n", "(def s-lhead-qnil () -> (i64 (= result 7)) (list-head-or '() 7))\n", "(def s-parse ((s str)) -> vec (try-parse-lisp s))\n", "(def (poly-vget a) ((v (vec a)) (i i64) (d a)) -> a (vec-get-or v i d))\n", "(def (poly-lhead a) ((xs (list a)) (d a)) -> a (list-head-or xs d))\n", "(module tal\n", "  (export PosM BoxM inc-m pid-m)\n", "  (type PosM i64)\n", "  (type (BoxM a) (vec a))\n", "  (def inc-m ((x PosM (and (> x 0) (< x 1000)))) -> (PosM (> result 1)) (+ x 1))\n", "  (def (pid-m a) ((x a)) -> a x))\n", "(import tal :as tm)\n", "(def call-m ((x tm/PosM (and (> x 0) (< x 1000)))) -> (tm/PosM (> result 1)) (tm/inc-m x))\n", "(def box-m-len ((v (tm/BoxM i64))) -> (i64 (>= result 0)) (len v))\n", "(def call-pid-m ((n i64 (and (> n 0) (< n 100)))) -> (i64 (= result n)) (tm/pid-m n))\n", "(struct NomA (lbl str) (x i64))\n", "(type MyNomA NomA)\n", "(def (ok-nom NomA) ((s MyNomA) (tag NomA)) -> i64 (NomA-x s))\n", "(type FBar (|FN| (PosInt) PosInt))\n", "(def use-fbar ((g FBar)) -> (fn (i64) i64) g)\n", "(def (mk-empty a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-empty (- n 1))))\n", "(def get-f64-list () -> (list f64) (mk-empty 0))\n", "(def get-i64-list () -> (list i64) (mk-empty 0))\n", "(def use-poly-inst () -> i64 (ensures (>= result 0)) (let ((fa (get-f64-list)) (ib (get-i64-list))) (len ib)))\n", "(def get-none-f64 () -> (Maybe f64) (Nothing))\n", "(def get-none-i64 () -> (Maybe i64) (Nothing))\n", "(def use-none-inst () -> i64 (ensures (= result 1)) (let ((fa (get-none-f64)) (ib (get-none-i64))) (match ib ((Nothing) 1) ((Just _) 1))))\n", "(module m21 (export Pos21) (type Pos21 str))\n", "(import m21)\n", "(type Pos21 i64)\n", "(def use-m21 ((x Pos21 (and (> x 0) (< x 100)))) -> (Pos21 (> result 1)) (+ x 1))\n", "(module m22 (export Pos22) (type Pos22 i64) (def Pos22 ((x i64)) -> bool (> x 0)))\n", "(import m22)\n", "(def use-m22 ((x Pos22 (and (> x 0) (< x 100)))) -> (Pos22 (Pos22 result)) (+ x 1))\n");
     let ok_r = xan_verify_source(ok_src);
     let bad_srcs = vec!["(type A A)", "(type A B) (type B A)", "(type (A x) (B x)) (type (B y) (A y))", "(type A (list A))", "(type A (fn (i64) A))", "(type (K x) i64) (type C (K C))", "(type (BoxVec a) (vec a)) (def f ((v BoxVec)) -> i64 0)", "(type (BoxVec a) (vec a)) (def f ((v (BoxVec i64 i64))) -> i64 0)", "(type PosInt i64) (def f ((x (PosInt i64))) -> i64 0)", "(type (Empty) i64)", "(type i64 str)", "(type type i64)", "(type !vec i64)", "(type (T i64) i64)", "(type (T a a) (pair a a))", "(type T i64) (struct T (x i64))", "(data D (Mk)) (type D i64)", "(type T i64) (type T str)", "(type NodeRef Node) (struct Node (next NodeRef))", "(type Age64 i64) (struct RawAge (age Age64)) (def bad-raw-alias ((r RawAge)) -> Age64 (RawAge-age r))", "(type UV (!vec i64)) (def f ((x (list UV))) -> i64 0)", "(def bad-bare-type () type)", "(def (f) ((x i64)) -> i64 x)", "(def (f a a) ((x a)) -> a x)", "(def (f i64) ((x i64)) -> i64 x)", "(def (f !a) ((x i64)) -> i64 x)", "(def (f m/a) ((x i64)) -> i64 x)", "(def (bad-swap a b) ((x a) (y b)) -> a y)", "(def (bad-add a) ((x a)) -> a (+ x 1))", "(def (bad-eq a) ((x a)) -> bool (ensures result) (equal x x))", "(def (bad-untyped a) (x) x)", "(def (same a) ((x a) (y a)) -> a x) (def bad ((n i64) (s str)) -> i64 (same n s))", "(def (id a) ((x a)) -> a x) (def bad ((s str)) -> i64 (id s))", "(def bad ((x (!pvec i64))) -> i64 0)", "(def bad ((x (!list i64))) -> i64 0)", "(def bad ((x (!pair i64 str))) -> i64 0)", "(def bad ((x (!i64-vec i64))) -> i64 0)", "(def bad ((x (!vec))) -> i64 0)", "(def bad ((x (!vec i64 i64))) -> i64 0)", "(def bad ((x (!map i64))) -> i64 0)", "(def bad ((x (!map str i64 bool))) -> i64 0)", "(def bad ((x (pvec))) -> i64 0)", "(def bad ((x (pvec i64 str))) -> i64 0)", "(def bad ((x (vec !vec))) -> i64 0)", "(def bad ((x (list (!vec i64)))) -> i64 0)", "(def bad ((x (fn ((!vec i64)) i64))) -> i64 0)", "(def bad ((x (fn (i64) (!vec i64)))) -> i64 0)", "(def bad-pv-len ((pv (pvec i64))) -> i64 (len pv))", "(def bad-pv-as-vec ((pv (pvec i64))) -> (vec i64) pv)", "(def bad ((m (map str i64)) (k str)) -> i64 (ensures (= result 0)) (map-get-or m k 0))", "(def bad ((v (vec i64)) (i i64)) -> i64 (ensures (>= result 0)) (vec-get-or v i 0))", "(def bad ((pv (pvec i64)) (i i64)) -> i64 (ensures (= result 0)) (pvec-get-or pv i 0))", "(def bad ((xs (list i64))) -> i64 (ensures (= result 0)) (list-head-or xs 0))", "(def bad ((s str)) -> vec (ensures (= (len result) 2)) (try-parse-lisp s))", "(def bad ((m (vec i64)) (k str)) -> i64 (map-get-or m k 0))", "(def bad ((v (pvec i64)) (i i64)) -> i64 (vec-get-or v i 0))", "(def bad ((pv (vec i64)) (i i64)) -> i64 (pvec-get-or pv i 0))", "(def bad ((x i64)) -> i64 (list-head-or x 0))", "(def bad ((n i64)) -> vec (try-parse-lisp n))", "(def bad ((m (map str i64)) (k str)) -> i64 (map-get-or m k (+ 1152921504606846975 1)))", "(def bad () -> i64 (list-head-or (cons (+ 1152921504606846975 1) nil) 0))", "(def bad (m k d) (map-get-or m k d))", "(def bad (s) (try-parse-lisp s))", "(struct a (x i64)) (type MyA a) (type (VecA a) (vec MyA)) (def crash ((v (VecA i64))) -> i64 (fx+ (vec-get-or v 0 0) 0))", "(struct a (x i64)) (type MyA a) (struct (Box a) (val MyA) (item a)) (def crash ((b (Box i64))) -> i64 (fx+ (Box-val b) 0))", "(struct a (x i64)) (type MyA a) (def (forge a) ((s MyA)) -> a s)", "(struct a (x i64)) (def bad-nom ((s (__xan_nom a))) -> i64 0)", "(struct S (x i64)) (type (A B) (struct B)) (type B (A S)) (def f ((x B)) -> i64 (S-x x))", "(struct S (x i64)) (struct T (y str)) (type (Hack S) (struct S)) (def bad ((x (Hack T))) -> str (T-y x))", "(struct S (x i64)) (struct T (y str)) (type (Hack2 S) (|STRUCT| S)) (def bad ((x (Hack2 T))) -> str (T-y x))", "(struct a (x i64)) (type (Id a) (|FN| (a) a)) (def f ((g (Id i64))) -> (fn (a) i64) g)", "(type |Foo| i64) (type foo str) (def f ((x foo)) -> str x)", "(def (mk-e a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-e (- n 1)))) (def gf () -> (list f64) (mk-e 0)) (def gi () -> (list i64) (mk-e 0)) (def bad-m1 () -> i64 (let ((ib (gi)) (fa (gf))) (if (equal fa fa) 1 0)))", "(module m (export Pos) (type Pos i64)) (import m) (type Pos str) (def f ((x Pos)) -> i64 (+ x 1))", "(module m (export Pos) (type Pos i64) (def Pos ((x i64)) -> bool (> x 0))) (import m) (def bad ((x Pos)) -> (Pos (Pos result)) x)", "(def bad ((v (vec (list any)))) -> (vec (list any)) v)", "(def bad ((f (fn (any) i64))) -> (fn (any) i64) f)"];
     let bad_r = xan_st_all_rejected(bad_srcs, 0);
@@ -11075,7 +11480,22 @@ pub fn xan_st_w2_aliases_poly_containers() -> Val {
 } } else { (if head(ok_r).is_none() { concat("positive suite failed: ", tail(ok_r)) } else { tail(bad_r) }) }))
 }
 
-/// Execute all 11 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG, hygiene, W2).
+/// Test 12: Opus types audit V-01..V-06/V-08/V-10 regressions -- each false pass must fail closed, while the
+/// sound variants (validated-operand arithmetic, return/param guards, explicit-constructor matches) still verify.
+// !caps: !io
+pub fn xan_st_types_audit_soundness() -> Val {
+    let ok_src = concat("(data (Opt a) (ONone) (OSome (val a)))\n", "(struct (Bx a) (val a))\n", "(data Lst (Empty) (Link (h i64) (tl Lst)))\n", "(data Tk (TNum (n i64)) (TStr (s str)))\n", "(def vg-clamp ((v (vec i64))) -> (i64 (>= result 0)) (let ((u (vec-get-or v 0 0))) (if (> u 0) u 0)))\n", "(def vg-ret ((v (vec i64)) (i i64)) -> i64 (vec-get-or v i 0))\n", "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n", "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n", "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n", "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (bx-val b))) (if (< x 1) 1 x)))\n", "(def nil-test ((xs (list i64))) -> (i64 (>= result 0)) (if (equal xs '()) 0 1))\n", "(def b-truth ((b bool) (x i64)) -> (i64 (>= result 0)) (requires (>= x 0) (< x 1000)) (if b x (+ x 1)))\n", "(def b-canon ((b bool)) -> bool (if b t nil))\n", "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (let ((r (+ 1 (lst-len tl)))) (if (> r 1000000) 1000000 r)))))\n", "(def tk-lit ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))\n", "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n", "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n", "(def pv-of-v ((pv (pvec (vec i64)))) -> (pvec (vec i64)) pv)\n", "(type (Boxed a) (list a))\n", "(def boxed-id ((xs (Boxed (list i64)))) -> (Boxed (list i64)) xs)\n", "(struct Pt2 ((x i64) (y i64)))\n", "(def pt2-get-x ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0) (< (pt2-x p) 100)) (pt2-x p))\n", "(def (poly-pos a) ((x a) (n i64 (and (>= n 0) (< n 100)))) -> (i64 (>= result 0)) (+ n 1))\n");
+    let ok_r = xan_verify_source(ok_src);
+    let bad_srcs = vec!["(def f ((xs (list i64))) -> (i64 (= result 1)) (if (equal xs xs) 1 0))", "(type Nums (list i64)) (def f ((xs Nums)) -> (i64 (= result 1)) (if (equal xs xs) 1 0))", "(struct Holder (xs (list i64))) (def f ((h Holder)) -> (i64 (= result 1)) (if (equal h h) 1 0))", "(data Wrap (Mk (xs (list i64)))) (def f ((w Wrap)) -> (i64 (= result 1)) (if (equal w w) 1 0))", "(struct (Box a) (val a)) (def f ((b (Box i64))) -> (i64 (= result 1)) (if (equal (box-val b) (box-val b)) 1 0))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option i64))) -> (i64 (= result 1)) (match o ((None) 1) ((Some n) (if (equal n n) 1 0))))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (if (= (vec-get-or v 0 0) (vec-get-or v 0 0)) 1 0))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (if (= (- (+ a b) b) a) 1 0)))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (if (= (+ a b) (+ b a)) 1 0)))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (if (vec-get-or v 0 0) 1 0))", "(data (Option a) (None) (Some (val a))) (def (id a) ((x a)) -> a x) (def f ((o (Option i64))) -> (i64 (= result 1)) (match o ((Some n) (let ((m (id n))) (if (= m m) 1 0))) ((None) 1)))", "(data (Lst a) (Empty) (Link (h a) (tl (Lst a)))) (def (last-or a) ((xs (Lst a)) (d a)) -> a (match xs ((Empty) d) ((Link h tl) (match tl ((Empty) h) ((Link _ _) (last-or tl d)))))) (def g ((xs (Lst i64))) -> (i64 (= result 1)) (let ((r (last-or xs 0))) (if (= r r) 1 0)))", "(def (mk-e a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-e (- n 1)))) (def gi () -> (list i64) (mk-e 0)) (def f () -> i64 (ensures (= result 1)) (if (equal (gi) (gi)) 1 0))", "(data Wrap7 (WLeaf (v i64)) (W1 (x Wrap7)) (W2 (x Wrap7))) (def f ((a Wrap7) (b Wrap7)) -> i64 (requires (equal a b)) (ensures (equal (W2 (W1 a)) (W2 (W1 b)))) 0)", "(def f ((v (vec i64))) -> (i64 (= result 0)) (if (> (vec-get-or v 0 0) 1152921504606846975) 1 0))", "(def f ((m (map str i64))) -> (i64 (= result 0)) (if (> (map-get-or m \"k\" 0) 1152921504606846975) 1 0))", "(def f ((m (map str i64))) -> (i64 (= result 0)) (if (> (get-or m \"k\" 0) 1152921504606846975) 1 0))", "(def f ((pv (pvec i64))) -> (i64 (= result 0)) (if (> (pvec-get-or pv 0 0) 1152921504606846975) 1 0))", "(def f ((xs (list i64))) -> (i64 (= result 0)) (if (> (list-head-or xs 0) 1152921504606846975) 1 0))", "(struct (Box a) (val a)) (def f ((b (Box i64))) -> (i64 (= result 0)) (if (> (box-val b) 1152921504606846975) 1 0))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option i64))) -> (i64 (= result 0)) (match o ((None) 0) ((Some n) (if (> n 1152921504606846975) 1 0))))", "(def f ((v (vec i64))) -> i64 (fx+ (vec-get-or v 0 0) 1))", "(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)", "(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)", "(def f ((a bool) (b bool)) -> (i64 (= result 1)) (if (equal a b) (if (eq a b) 1 0) 1))", "(def f ((b bool)) -> (i64 (= result 1)) (if (equal b b) 1 0))", "(def f ((b bool)) -> (i64 (= result 1)) (if (eq b t) 1 (if b 0 1)))", "(def f ((b bool)) -> bool b)", "(def f ((b bool)) -> bool (or b nil))", "(struct M (n i64) (flag bool)) (def f ((m M)) -> (i64 (= result 1)) (if (eq (m-flag m) t) 1 (if (m-flag m) 0 1)))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option bool))) -> (i64 (= result 1)) (match o ((Some t) 1) ((Some _) 1) ((None) 1)))", "(struct Mixed (n i64) (tag str)) (def f ((m Mixed)) -> (i64 (= result 1)) (if (equal m m) 1 0))", "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 1)) (if (equal x x) 1 0))", "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))", "(data Tok2 (Num2 (n i64)) (Str2 (s str))) (def f ((x Tok2)) -> (i64 (= result 1)) (match x ((Num2 n) 1) ((Str2 s) (if (equal s s) 1 0))))", "(struct P2 (a i64) (b i64)) (def f ((p P2)) -> (i64 (= result 1)) (if (equal p p) 1 0))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) (_ (match tl ((Link a b) 1) (_ 0)))))))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) ((Link a b) 1) (_ 0)))))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h (Empty)) 1) ((Link h (Link a b)) 1) ((Link h _) 0)))", "(data Flag (FA) (FB)) (data Wrap (Mk (fl Flag))) (def f ((w Wrap)) -> (i64 (= result 1)) (match w ((Mk (FA)) :when (= 1 1) 1) ((Mk (FB)) 1) ((Mk _) 0)))", "(def f ((x i64)) -> (i64 (= result x)) (decreases -1) x)", "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))", "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"];
+    let bad_r = xan_st_all_rejected(bad_srcs, 0);
+    let ok = (if al_truthy(head(ok_r)) { head(bad_r) } else { None });
+    xan_st_report("types-audit-v01-v10-soundness", ok, (if al_truthy(ok) { {
+    let v = tail(ok_r);
+    concat("defuns=", (al_at(v, 0)).to_string(), " specs=", (al_at(v, 1)).to_string(), " vcs=", (al_at(v, 3)).to_string(), " rejected=", tail(bad_r).to_string(), "/", xan_proper_list_len(bad_srcs).to_string())
+} } else { (if head(ok_r).is_none() { concat("positive suite failed: ", tail(ok_r)) } else { tail(bad_r) }) }))
+}
+
+/// Execute all 12 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG, hygiene, W2, types-audit).
 // !caps: (!io !try)
 pub fn xan_run_self_test() -> Val {
     let t0 = sys_time_ns();
@@ -11090,7 +11510,8 @@ pub fn xan_run_self_test() -> Val {
     let p9 = xan_st_call_graph();
     let p10 = xan_st_r5_or_hygiene();
     let p11 = xan_st_w2_aliases_poly_containers();
-    let ok = (if al_truthy(p1) { (if al_truthy(p2) { (if al_truthy(p3) { (if al_truthy(p4) { (if al_truthy(p5) { (if al_truthy(p6) { (if al_truthy(p7) { (if al_truthy(p8) { (if al_truthy(p9) { (if al_truthy(p10) { p11 } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let p12 = xan_st_types_audit_soundness();
+    let ok = (if al_truthy(p1) { (if al_truthy(p2) { (if al_truthy(p3) { (if al_truthy(p4) { (if al_truthy(p5) { (if al_truthy(p6) { (if al_truthy(p7) { (if al_truthy(p8) { (if al_truthy(p9) { (if al_truthy(p10) { (if al_truthy(p11) { p12 } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let ms = xan_format_ms((sys_time_ns() - t0));
     print(concat((if al_truthy(ok) { "SELF-TEST ALL PASSED in " } else { "SELF-TEST FAILED in " }), ms, " ms"));
     if al_truthy(ok) {
