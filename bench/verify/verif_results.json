@@ -1,5 +1,5 @@
 {
-  "benchmark": "Workload 5: Formal Verifiability (Alien --pure vs Rust vs C vs Python)",
+  "benchmark": "Workload 5: Formal Verifiability (Alien --pure vs Rust vs C vs Go vs Erlang vs Python)",
   "static_verification_surface": {
     "alien": {
       "file": "mini_alien.aln",
@@ -20,6 +20,7 @@
       "int64_overflow_ub_sites": 0,
       "dynamic_exec_eval_sites": 0,
       "native_jit_sites": 1,
+      "gc_managed": true,
       "compiler_enforced_pure": true,
       "direct_lean4_extraction": true
     },
@@ -42,6 +43,7 @@
       "ffi_sites": 0,
       "int64_overflow_ub_sites": 0,
       "dynamic_exec_eval_sites": 1,
+      "gc_managed": true,
       "compiler_enforced_pure": false,
       "direct_lean4_extraction": false
     },
@@ -65,6 +67,7 @@
       "int64_t_decls": 67,
       "int64_overflow_ub_sites": 230,
       "dynamic_exec_eval_sites": 0,
+      "gc_managed": false,
       "compiler_enforced_pure": false,
       "direct_lean4_extraction": false
     },
@@ -86,6 +89,55 @@
       "ffi_sites": 9,
       "int64_overflow_ub_sites": 0,
       "dynamic_exec_eval_sites": 0,
+      "gc_managed": false,
+      "compiler_enforced_pure": false,
+      "direct_lean4_extraction": false
+    },
+    "go": {
+      "file": "mini_alien.go",
+      "language": "Go (go)",
+      "loc": 3178,
+      "nonblank_code_loc": 2952,
+      "bytes": 76006,
+      "functions": 73,
+      "top_level_forms": 116,
+      "mutable_globals": 6,
+      "mutating_assign_sites": 316,
+      "imperative_loops": 95,
+      "raw_ptr_derefs": 17,
+      "manual_alloc_free": 0,
+      "unsafe_blocks": 0,
+      "refcell_interior_mut": 0,
+      "ffi_sites": 1,
+      "int64_overflow_ub_sites": 0,
+      "dynamic_exec_eval_sites": 2,
+      "goroutine_sync_sites": 3,
+      "gc_managed": true,
+      "compiler_enforced_pure": false,
+      "direct_lean4_extraction": false
+    },
+    "erlang": {
+      "file": "mini_alien.erl",
+      "language": "Erlang/OTP (BEAM)",
+      "loc": 1630,
+      "nonblank_code_loc": 1470,
+      "bytes": 64282,
+      "functions": 83,
+      "function_clauses": 450,
+      "top_level_forms": 87,
+      "mutable_globals": 0,
+      "mutating_assign_sites": 0,
+      "imperative_loops": 0,
+      "raw_ptr_derefs": 0,
+      "manual_alloc_free": 0,
+      "unsafe_blocks": 0,
+      "refcell_interior_mut": 0,
+      "ffi_sites": 0,
+      "int64_overflow_ub_sites": 0,
+      "dynamic_exec_eval_sites": 2,
+      "spawn_process_sites": 1,
+      "hot_code_load_sites": 3,
+      "gc_managed": true,
       "compiler_enforced_pure": false,
       "direct_lean4_extraction": false
     }
@@ -94,12 +146,12 @@
     "lean_version": "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
     "verif_targets_aln_loc": 149,
     "alien": {
-      "extracted_lean_loc": 924,
-      "extracted_lean_code_loc": 880,
+      "extracted_lean_loc": 968,
+      "extracted_lean_code_loc": 923,
       "proofs_lean_loc": 101,
       "proofs_lean_code_loc": 76,
-      "total_lean_loc": 1025,
-      "total_lean_code_loc": 956,
+      "total_lean_loc": 1069,
+      "total_lean_code_loc": 999,
       "mechanical_extraction": true,
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
@@ -153,7 +205,7 @@
     "ratios": {
       "c_vs_alien_handwritten_loc": 5.09,
       "c_vs_alien_handwritten_code_loc": 5.57,
-      "c_vs_alien_total_lean_loc": 0.5,
+      "c_vs_alien_total_lean_loc": 0.48,
       "c_vs_alien_hypotheses": 53.0
     }
   },

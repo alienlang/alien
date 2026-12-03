@@ -1,6 +1,6 @@
-# Mini-Alien 4-Language Benchmark Specification
+# Mini-Alien 6-Language Benchmark Specification
 
-All 4 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_alien.rs`) MUST expose the exact same CLI and produce **100% bit-for-bit identical stdout** on all 4 workloads:
+All 6 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_alien.rs`, `mini_alien.go`, `mini_alien.erl`) MUST expose the exact same CLI and produce **100% bit-for-bit identical stdout** on all 4 workloads:
 
 ## CLI Interface
 ```
@@ -20,12 +20,12 @@ All 4 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_
   - Non-empty proper list `(e1 ... ek)`: `1 + sum(count_nodes(e_i))`
   - Improper dotted list `(e1 ... ek . tail)` (`tail != nil`): `1 + sum(count_nodes(e_i)) + count_nodes(tail)`
   - Vector `#(e1 ... ek)`: `1 + sum(count_nodes(e_i))`
-- Static audit across all top-level `(defun name (params...) body)` and `(defun-local name (params...) body)`:
+- Static audit across all top-level `(defun name (params...) body)`, `(defun-local name (params...) body)`, `(def name (params...) body)`, and `(def- name (params...) body)`:
   - Collect `arities[name] = len(params)` and top-level `(defvar name ...)` into `globals`.
-  - Builtins = all 113 Alien builtins:
-    `cons car cdr cadr cddr caar cdar list null not pairp symbolp stringp numberp functionp eq equal append reverse length nth elt assoc member + - * / mod < > <= >= = string-length string-ref substring string-append string-downcase char-code symbol-to-string string-to-symbol string-to-number number-to-string format-sexp parse-lisp format-program print print-err read-file write-file cli-args apply funcall error vec vec-ref vec-set vec-len vecp make-map map-get map-put map-del map-has map-len map-keys mapp bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-write-file bytes-u32-at bytes-u64-at char-code-at string-eq-at string-find string-join xa-jit-call fx+ fx- fx* fx/ fxmod fx< fx> fx<= fx>= fx= fxand fxor fxxor fxshl fxshr spawn self pidp send recv recv-timeout monitor node-listen node-connect make-pid sys-argv sys-stat sys-mkdir sys-rename sys-unlink sys-time-ns sys-readdir sys-exec`
-  - Special forms (20):
-    `quote if let let* and or cond case lambda progn setq while catch-return return-val values mv-let defun defun-local defvar export`
+  - Builtins = all 126 Alien builtins (the 113 original builtins plus 13 v2 1-token defaults `len at put str sym int cat sub byte get has del map`):
+    `cons car cdr cadr cddr caar cdar list null not pairp symbolp stringp numberp functionp eq equal append reverse length nth elt assoc member + - * / mod < > <= >= = string-length string-ref substring string-append string-downcase char-code symbol-to-string string-to-symbol string-to-number number-to-string format-sexp parse-lisp format-program print print-err read-file write-file cli-args apply funcall error vec vec-ref vec-set vec-len vecp make-map map-get map-put map-del map-has map-len map-keys mapp bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-write-file bytes-u32-at bytes-u64-at char-code-at string-eq-at string-find string-join xa-jit-call fx+ fx- fx* fx/ fxmod fx< fx> fx<= fx>= fx= fxand fxor fxxor fxshl fxshr spawn self pidp send recv recv-timeout monitor node-listen node-connect make-pid sys-argv sys-stat sys-mkdir sys-rename sys-unlink sys-time-ns sys-readdir sys-exec len at put str sym int cat sub byte get has del map`
+  - Special forms (24):
+    `quote if let let* and or cond case lambda progn setq while catch-return return-val values mv-let bind defun defun-local def def- defvar struct export`
   - Walk every defun body with lexical `bound` set (`let` parallel, `let*` sequential, `lambda` params, `mv-let` vars, `quote` skipped, `case` skips key datums and checks branch bodies):
     - Issue if bare symbol not in `bound | arities | globals | builtins | {t, nil}`.
     - Issue if head of call is in `bound` (call-local) or in `arities` with wrong arg count or unknown non-special/non-builtin.
@@ -41,7 +41,8 @@ All 4 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_
 ### 3. `parallel-batch <repo-root> <workers>`
 - Fixed 14-file list repeated 4 times (`56` jobs total):
   `src/xa_ir_asm.aln`, `src/xa_rt_gc_io.aln`, `src/xa_rt_num.aln`, `src/xa_rt_prims.aln`, `src/xa_rt_actors.aln`, `src/xa_stdlib.aln`, `src/xa_stdlib_embed.aln`, `src/xa_comp_analysis.aln`, `src/xa_comp_expr.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/xa_xao_linker.aln`, `tools/xa_eval_ext.aln`, `tools/xa_self_test.aln`.
-- Dispatch all 56 jobs across `<workers>` true OS-level parallel workers (Alien `spawn`, Python `ProcessPoolExecutor`, C `pthreads`, Rust `std::thread::scope`).
+- Dispatch all 56 jobs across `<workers>` true OS-level parallel workers (Alien `spawn`, Python `ProcessPoolExecutor`, C `pthreads`, Rust `std::thread::scope`, Go goroutines with `sync.WaitGroup` + `atomic.Int64`, Erlang BEAM `spawn_link` process pool).
+- **Erlang scheduler fairness (`+S 4:4`)**: The harness compiles (`ERL_AFLAGS="+S 4:4" erlc ...`) and runs (`erl +S 4:4 -noshell ...`) Erlang with 4 BEAM schedulers online so BEAM does not pay an artificial startup/coordination tax spawning 100+ idle schedulers on high-vCPU hosts, while matching the 4-worker concurrency of `parallel-batch`.
 - Each worker reads the file, parses all S-expressions, counts `(defuns, forms, nodes)` using the exact `count_nodes` rule above.
 - Sum across all 56 jobs and print exact line:
   `PAR files=56 defuns=<D> forms=<F> nodes=<N>`
@@ -60,5 +61,7 @@ All 4 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_
   - Python: `exec(src, ns)` + `ns[fn_name](n)`
   - C: emit C file -> `gcc -O2 -shared -fPIC` -> `dlopen`/`dlsym` -> call -> `dlclose` + unlink
   - Rust: emit `.rs` cdylib -> `rustc -O --crate-type cdylib` -> `dlopen`/`dlsym` (via tiny `extern "C"` FFI to `libc` `dlopen`) or standalone binary -> call -> unlink!
+  - Go: emit `.go` plugin source -> `go build -buildmode=plugin -o gen_k.so gen_k.go` -> `plugin.Open`/`Lookup` -> call -> unlink
+  - Erlang: emit Erlang module source -> in-process `erl_scan:string/1` + `erl_parse:parse_form/1` + `compile:forms/2` + `code:load_binary/3` -> call `Mod:gen_fn(iters)` -> `code:delete/1` + `code:purge/1`
 - Sum all `n-funcs` returned values into `checksum` and print exact line:
   `CODEGEN n=<n-funcs> checksum=<checksum>`
