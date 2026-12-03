@@ -4,6 +4,7 @@
 ;; XMM-clean rt_memcpy_fast & rt_eqb_str across lengths 0..256, 8B/4B FNV-1a + slice/str hash parity + HAMT nursery
 ;; constructors under GC64K, bytes-skip-ws EOF fast path, and -O2 reg-reg/fx-tree ALU & comparison codegen.
 
+;; Generate a deterministic byte string of length n with non-repeating byte values.
 (def- mk-seq-bytes ((n i64) (i i64) (acc list)) -> str
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -19,22 +20,25 @@
                                   (fx- (fxxor w 1549556828) 16843009))
                             (fxxor w 2155905152))
                      2155905152)))
-      (if (fx= m 0)
-        (swar-scan-plain (fx+ i 4) n s)
-        (cond
-          ((not (fx= (fxand m 128) 0)) i)
-          ((not (fx= (fxand m 32768) 0)) (fx+ i 1))
-          ((not (fx= (fxand m 8388608) 0)) (fx+ i 2))
-          (t (fx+ i 3)))))))
+      (cond
+        ((fx= m 0) (swar-scan-plain (fx+ i 4) n s))
+        ((not (fx= (fxand m 128) 0)) i)
+        ((not (fx= (fxand m 32768) 0)) (fx+ i 1))
+        ((not (fx= (fxand m 8388608) 0)) (fx+ i 2))
+        (t (fx+ i 3))))))
 
-;; Dynamic (untyped) wrappers to test runtime tag checks in -O2 inline bytes-*-at.
+;; Dynamic wrapper exercising runtime tag checks in -O2 inline bytes-u32-at.
 (def- dyn-u32-at (s off) (bytes-u32-at s off))
+;; Dynamic wrapper exercising runtime tag checks in -O2 inline bytes-u64-at.
 (def- dyn-u64-at (s off) (bytes-u64-at s off))
+;; Dynamic wrapper exercising runtime tag checks in -O2 inline bytes-i64-at.
 (def- dyn-i64-at (s off) (bytes-i64-at s off))
 
-;; Typed wrappers to test statically-typed -O2 inline bytes-*-at fast paths.
+;; Typed wrapper exercising statically-typed -O2 inline bytes-u32-at fast path.
 (def- typ-u32-at ((s str) (off i64)) -> i64 (bytes-u32-at s off))
+;; Typed wrapper exercising statically-typed -O2 inline bytes-u64-at fast path.
 (def- typ-u64-at ((s str) (off i64)) (bytes-u64-at s off))
+;; Typed wrapper exercising statically-typed -O2 inline bytes-i64-at fast path.
 (def- typ-i64-at ((s str) (off i64)) (bytes-i64-at s off))
 
 ;; Verify bytes-u32-at, bytes-u64-at, bytes-i64-at values, 61-bit fixnum vs BigInt thresholds, and OOB/type traps.
@@ -107,6 +111,7 @@
                       t))))
       (if ok (check-sub-lens s (cdr lens)) nil))))
 
+;; Exercise sub edge cases, string-join/bytes-concat fast paths and errors, and bytes-skip-ws boundaries.
 (def- test-sub-and-join () !try
   (let* ((big (mk-seq-bytes 260 0 nil))
          (sub-lens-ok (check-sub-lens big '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 200)))
@@ -172,6 +177,7 @@
            (m2 (map-put m1 k2 (fx* i 3))))
       (build-str-map (fx+ i 1) n m2))))
 
+;; Probe every inserted key both directly and via deforested (sub ...) range lookup.
 (def- verify-str-map ((i i64) (n i64) (m map)) -> bool
   (if (fx>= i n) t
     (let* ((k1 (cat "msg_prefix_0000_" (str i)))
@@ -221,6 +227,7 @@
          (v (map-get m s2)))
     (if (and eq1 (= v w)) (f64+ a b) -1.0)))
 
+;; Run all P4-RT regression checks and return their structured pass/value summary.
 (def main () !try
   (let* ((m (build-str-map 0 150 (map)))
          (map-ok (and (= (map-len m) 300) (verify-str-map 0 150 m)
