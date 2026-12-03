@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 808 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 817 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -568,7 +568,15 @@ def xa_env_has_xmm_p(env):
     else:
         return xa_env_has_xmm_p(tail(env))
 
-# Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` ops.
+# Match an `-O2` typed `(i64-vec-ref v i)` or `(at v i)` where `v` is proven `i64-vec` and `i` is a fixnum.
+def xa_o2_typed_i64vecref_p(expr, ctx, mod):
+    return ((((lambda hn, args: ((((xa_expr_fixnum_p(nth(1, args), ctx, mod) if al_equal(xa_expr_type(head(args), ctx, mod), "i64-vec") else None) if al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod)) else None) if al_equal(xa_list_len(args), 2) else None) if (al_equal(hn, "i64-vec-ref") or al_equal(hn, "at")) else None))(str(head(expr)), tail(expr)) if symbolp(head(expr)) else None) if pairp(expr) else None) if al_truthy(xa_cmod_o2_p(mod)) else None)
+
+# Match an `-O2` typed `u8-vec-ref`/`i32-vec-ref` or `(at v i)` on `u8-vec`/`i32-vec` with a fixnum index.
+def xa_o2_typed_pvecref_p(hn, args, argc, ctx, mod):
+    return (((xa_expr_fixnum_p(nth(1, args), ctx, mod) if al_truthy((True if (al_equal(hn, "u8-vec-ref") and al_equal(xa_expr_type(head(args), ctx, mod), "u8-vec")) else (True if (al_equal(hn, "i32-vec-ref") and al_equal(xa_expr_type(head(args), ctx, mod), "i32-vec")) else ((lambda vt: (al_equal(vt, "u8-vec") or al_equal(vt, "i32-vec")))(xa_expr_type(head(args), ctx, mod)) if al_equal(hn, "at") else None)))) else None) if al_equal(argc, 2) else None) if al_truthy(xa_cmod_o2_p(mod)) else None)
+
+# Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` or zero-call typed-load ops.
 def xa_cg_fx_tree_loop(wl, steps, ctx, mod):
     if (wl is None):
         return True
@@ -588,16 +596,30 @@ def xa_cg_fx_tree_loop(wl, steps, ctx, mod):
             if (xa_unshadowed_builtin_p(hn, ctx, mod) is None):
                 return None
             elif (al_equal(argc, 1) and al_equal(hn, "fx-")):
-                return xa_cg_fx_tree_loop(cons(head(args), rem), (steps - 1), ctx, mod)
+                a0 = head(args)
+                if al_truthy(xa_o2_typed_i64vecref_p(a0, ctx, mod)):
+                    return xa_cg_fx_tree_loop(cons(head(tail(a0)), cons(nth(1, tail(a0)), rem)), (steps - 1), ctx, mod)
+                else:
+                    return xa_cg_fx_tree_loop(cons(a0, rem), (steps - 1), ctx, mod)
             elif (al_equal(argc, 2) and (al_equal(hn, "fx+") or al_equal(hn, "fx-") or al_equal(hn, "fx*") or al_equal(hn, "fxand") or al_equal(hn, "fxor") or al_equal(hn, "fxxor") or al_equal(hn, "fxshl") or al_equal(hn, "fxshr"))):
+                a1 = head(args)
+                a2 = nth(1, args)
+                w1 = (cons(head(tail(a2)), cons(nth(1, tail(a2)), rem)) if al_truthy(xa_o2_typed_i64vecref_p(a2, ctx, mod)) else cons(a2, rem))
+                w2 = (cons(head(tail(a1)), cons(nth(1, tail(a1)), w1)) if (al_truthy(xa_atom_in_p(a2, ctx)) and al_truthy(xa_o2_typed_i64vecref_p(a1, ctx, mod))) else cons(a1, w1))
+                return xa_cg_fx_tree_loop(w2, (steps - 1), ctx, mod)
+            elif (al_truthy(xa_cmod_o2_p(mod)) and al_equal(argc, 2) and al_equal(hn, "bytes-u32-at")):
+                return xa_cg_fx_tree_loop(cons(head(args), cons(nth(1, args), rem)), (steps - 1), ctx, mod)
+            elif al_truthy(xa_o2_typed_pvecref_p(hn, args, argc, ctx, mod)):
                 return xa_cg_fx_tree_loop(cons(head(args), cons(nth(1, args), rem)), (steps - 1), ctx, mod)
             else:
                 return None
 
-# Test whether an expression is a bounded pure `fx*` tree safe to evaluate while holding a temporary in `r10`/`r9`/`r11`.
+# Test whether an expression is a bounded pure `fx*` tree (or direct typed `i64-vec` load) safe while holding a temporary in `r10`/`r9`/`r11`.
 def xa_cg_fx_tree_p(expr, ctx, mod):
     if ((pairp(expr) is None) or (symbolp(head(expr)) is None)):
         return None
+    elif al_truthy(xa_o2_typed_i64vecref_p(expr, ctx, mod)):
+        return xa_cg_fx_tree_loop([head(tail(expr)), nth(1, tail(expr))], 16, ctx, mod)
     else:
         return xa_cg_fx_tree_loop([expr], 16, ctx, mod)
 
@@ -612,7 +634,7 @@ def xa_cg_pick_alu_treg(env):
     else:
         return None
 
-# Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` ops without touching `r10`.
+# Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` or zero-call typed-load ops without touching `r10`.
 def xa_cg_r10_free_loop(wl, steps, ctx, mod):
     if (wl is None):
         return True
@@ -632,25 +654,121 @@ def xa_cg_r10_free_loop(wl, steps, ctx, mod):
             if (xa_unshadowed_builtin_p(hn, ctx, mod) is None):
                 return None
             elif (al_equal(argc, 1) and al_equal(hn, "fx-")):
-                return xa_cg_r10_free_loop(cons(head(args), rem), (steps - 1), ctx, mod)
+                a0 = head(args)
+                if al_truthy(xa_o2_typed_i64vecref_p(a0, ctx, mod)):
+                    return xa_cg_r10_free_loop(cons(head(tail(a0)), cons(nth(1, tail(a0)), rem)), (steps - 1), ctx, mod)
+                else:
+                    return xa_cg_r10_free_loop(cons(a0, rem), (steps - 1), ctx, mod)
             elif (al_equal(argc, 2) and (al_equal(hn, "fx+") or al_equal(hn, "fx-") or al_equal(hn, "fx*") or al_equal(hn, "fxand") or al_equal(hn, "fxor") or al_equal(hn, "fxxor") or al_equal(hn, "fxshl") or al_equal(hn, "fxshr"))):
                 a1 = head(args)
                 a2 = nth(1, args)
                 if al_truthy(xa_atom_in_p(a2, ctx)):
-                    return xa_cg_r10_free_loop(cons(a1, rem), (steps - 1), ctx, mod)
+                    if al_truthy(xa_o2_typed_i64vecref_p(a1, ctx, mod)):
+                        return xa_cg_r10_free_loop(cons(head(tail(a1)), cons(nth(1, tail(a1)), rem)), (steps - 1), ctx, mod)
+                    else:
+                        return xa_cg_r10_free_loop(cons(a1, rem), (steps - 1), ctx, mod)
                 elif (al_truthy(xa_atom_in_p(a1, ctx)) and al_truthy(xa_cg_atom_pure_p(a1, ctx))):
-                    return xa_cg_r10_free_loop(cons(a2, rem), (steps - 1), ctx, mod)
+                    if al_truthy(xa_o2_typed_i64vecref_p(a2, ctx, mod)):
+                        return xa_cg_r10_free_loop(cons(head(tail(a2)), cons(nth(1, tail(a2)), rem)), (steps - 1), ctx, mod)
+                    else:
+                        return xa_cg_r10_free_loop(cons(a2, rem), (steps - 1), ctx, mod)
                 else:
                     return None
+            elif (al_truthy(xa_cmod_o2_p(mod)) and al_equal(argc, 2) and al_equal(hn, "bytes-u32-at")):
+                return xa_cg_r10_free_loop(cons(head(args), cons(nth(1, args), rem)), (steps - 1), ctx, mod)
+            elif al_truthy(xa_o2_typed_pvecref_p(hn, args, argc, ctx, mod)):
+                return xa_cg_r10_free_loop(cons(head(args), cons(nth(1, args), rem)), (steps - 1), ctx, mod)
             else:
                 return None
 
-# Test whether an expression compiles via linear `fx*` ops (bounded depth) without clobbering `r10`.
+# Test whether an expression compiles via linear `fx*` or zero-call typed-load ops without clobbering `r10`.
 def xa_cg_r10_free_e2_p(expr, ctx, mod):
     if ((pairp(expr) is None) or (symbolp(head(expr)) is None)):
         return None
     else:
         return xa_cg_r10_free_loop([expr], 8, ctx, mod)
+
+# Evaluate an expression into rax, using zero-call direct-trap fixnum loading for `-O2` typed `i64-vec` indexing.
+def xa_cg_expr_fx(expr, ctx, mod):
+    if al_truthy(xa_o2_typed_i64vecref_p(expr, ctx, mod)):
+        return xa_cg_inline_i64vecref_fx_over(tail(expr), None, ctx, mod)
+    else:
+        return xa_cg_expr(expr, None, ctx, mod)
+
+# Evaluate a two-argument expression pair into rdi (7) and rsi (6) for fixnum-only ops, eliding BigInt boxing on terminal typed `i64-vec` loads.
+def xa_cg_pair_args_fx(e1, e2, ctx, mod):
+    if al_truthy(xa_atom_in_p(e2, ctx)):
+        if al_truthy(xa_atom_in_p(e1, ctx)):
+            __th_1 = mod
+            __th_2 = xa_emit_atom_into(e1, 7, ctx, __th_1)
+            __th_3 = xa_emit_atom_into(e2, 6, ctx, __th_2)
+            return cons(ctx, __th_3)
+        else:
+            saved = xa_fnctx_xfcslot(ctx)
+            r1 = xa_cg_expr_fx(e1, ctx, mod)
+            ctx1 = xa_ctx_restore_car(saved, r1)
+            __th_1 = xa_emit(tail(r1), mov_rr(7, 0))
+            __th_2 = xa_emit_atom_into(e2, 6, ctx1, __th_1)
+            return cons(ctx1, __th_2)
+    elif (al_truthy(xa_atom_in_p(e1, ctx)) and al_truthy(xa_cg_atom_pure_p(e1, ctx))):
+        saved = xa_fnctx_xfcslot(ctx)
+        r2 = xa_cg_expr_fx(e2, ctx, mod)
+        ctx1 = xa_ctx_restore_car(saved, r2)
+        __th_1 = xa_emit(tail(r2), mov_rr(6, 0))
+        __th_2 = xa_emit_atom_into(e1, 7, ctx1, __th_1)
+        return cons(ctx1, __th_2)
+    else:
+        saved = xa_fnctx_xfcslot(ctx)
+        sp = xa_ctx_alloc_slot(ctx)
+        s0 = head(sp)
+        ctx1 = tail(sp)
+        r1 = xa_cg_expr(e1, None, ctx1, mod)
+        ctx2 = xa_ctx_restore_car(xa_fnctx_xfcslot(ctx1), r1)
+        m1 = xa_emit(tail(r1), mov_mr(5, xa_slot_off(s0), 0))
+        r2 = xa_cg_expr_fx(e2, ctx2, m1)
+        ctx3 = xa_ctx_restore_car(saved, r2)
+        return cons(ctx3, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rm(7, 5, xa_slot_off(s0))))
+
+# Evaluate a two-argument pair into rax (0) and rsi (6) for binary fixnum ALU ops, eliding BigInt boxing on terminal typed `i64-vec` loads.
+def xa_cg_pair_args_alu_fx(e1, e2, ctx, mod):
+    if al_truthy(xa_atom_in_p(e2, ctx)):
+        if al_truthy(xa_atom_in_p(e1, ctx)):
+            __th_1 = mod
+            __th_2 = xa_emit_atom_into(e1, 0, ctx, __th_1)
+            __th_3 = xa_emit_atom_into(e2, 6, ctx, __th_2)
+            return cons(ctx, __th_3)
+        else:
+            saved = xa_fnctx_xfcslot(ctx)
+            r1 = xa_cg_expr_fx(e1, ctx, mod)
+            ctx1 = xa_ctx_restore_car(saved, r1)
+            m1 = xa_emit_atom_into(e2, 6, ctx1, tail(r1))
+            return cons(ctx1, m1)
+    elif (al_truthy(xa_atom_in_p(e1, ctx)) and al_truthy(xa_cg_atom_pure_p(e1, ctx))):
+        saved = xa_fnctx_xfcslot(ctx)
+        r2 = xa_cg_expr_fx(e2, ctx, mod)
+        ctx1 = xa_ctx_restore_car(saved, r2)
+        __th_1 = xa_emit(tail(r2), mov_rr(6, 0))
+        __th_2 = xa_emit_atom_into(e1, 0, ctx1, __th_1)
+        return cons(ctx1, __th_2)
+    elif (al_truthy(xa_cmod_o2_p(mod)) and (xa_fnctx_xfcleaf(ctx) is None) and (xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), 10) is None) and al_truthy((xa_cg_r10_free_loop([head(tail(e2)), nth(1, tail(e2))], 8, ctx, mod) if al_truthy(xa_o2_typed_i64vecref_p(e2, ctx, mod)) else xa_cg_r10_free_e2_p(e2, ctx, mod)))):
+        saved = xa_fnctx_xfcslot(ctx)
+        r1 = xa_cg_expr(e1, None, ctx, mod)
+        ctx1 = xa_ctx_restore_car(saved, r1)
+        m1 = xa_emit(tail(r1), mov_rr(10, 0))
+        r2 = xa_cg_expr_fx(e2, ctx1, m1)
+        ctx2 = xa_ctx_restore_car(saved, r2)
+        return cons(ctx2, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rr(0, 10)))
+    else:
+        saved = xa_fnctx_xfcslot(ctx)
+        sp = xa_ctx_alloc_slot(ctx)
+        s0 = head(sp)
+        ctx1 = tail(sp)
+        r1 = xa_cg_expr(e1, None, ctx1, mod)
+        ctx2 = xa_ctx_restore_car(xa_fnctx_xfcslot(ctx1), r1)
+        m1 = xa_emit(tail(r1), mov_mr(5, xa_slot_off(s0), 0))
+        r2 = xa_cg_expr_fx(e2, ctx2, m1)
+        ctx3 = xa_ctx_restore_car(saved, r2)
+        return cons(ctx3, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rm(0, 5, xa_slot_off(s0))))
 
 # Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 def xa_cg_pair_args_alu(e1, e2, ctx, mod):
@@ -2928,9 +3046,13 @@ def xa_o2_cf_ext_loop(wl, selffn, allowcca, mod, mode):
                             return None
                         else:
                             return xa_o2_cf_ext_loop(tail(pr), selffn, allowcca, mod, mode)
+                elif (al_equal(hname, "values") and al_equal(tail_2, True) and (xa_list_len(args) <= 8) and (xa_lex_lookup("values", xa_fnctx_xfcenv(ctx)) is None)):
+                    return xa_o2_cf_ext_loop(xa_o2_cf2_push_nontail(args, ctx, rem), selffn, allowcca, mod, mode)
                 else:
                     argc = xa_list_len(args)
-                    if ((al_len(selffn) > 0) and al_equal(hname, selffn) and al_truthy(tail_2) and (xa_lex_lookup(hname, xa_fnctx_xfcenv(ctx)) is None) and al_equal(argc, xa_list_len(xa_fnctx_xfcparams(ctx)))):
+                    if ((al_len(selffn) > 0) and al_equal(hname, selffn) and al_equal(tail_2, True) and (xa_lex_lookup(hname, xa_fnctx_xfcenv(ctx)) is None) and al_equal(argc, xa_list_len(xa_fnctx_xfcparams(ctx)))):
+                        return xa_o2_cf_ext_loop(xa_o2_cf2_push_nontail(args, ctx, rem), selffn, allowcca, mod, mode)
+                    elif (al_equal(tail_2, True) and al_equal(xa_fnctx_xfcinlinedepth(ctx), 0) and al_equal(xa_cg_arena_depth(ctx), 0) and (xa_cmod_xcmprof(mod) is None) and (xa_fnctx_xfcleaf(ctx) is None) and (xa_lex_lookup(hname, xa_fnctx_xfcenv(ctx)) is None) and al_truthy((lambda frec: (al_bool((not (frec is None))) and (al_equal(argc, nth(1, frec)) and (al_bool((xa_o2_fn_f64abi_p(hname, mod) is None)) and (al_equal(xa_cmod_declared_retcnt(hname, mod), 1) or al_bool((xa_sb_get(hname, xa_cmod_xcminline(mod)) is None)))))))(xa_sb_get_val(hname, xa_cmod_xcmfuns(mod))))):
                         return xa_o2_cf_ext_loop(xa_o2_cf2_push_nontail(args, ctx, rem), selffn, allowcca, mod, mode)
                     elif (xa_unshadowed_builtin_p(hname, ctx, mod) is None):
                         return None
@@ -3047,9 +3169,28 @@ def xa_o2_cf_fxop_p(hname, argc):
 def xa_o2_cf_pred_p(hname):
     return (al_equal(hname, "null") or (al_equal(hname, "not") or (al_equal(hname, "pairp") or (al_equal(hname, "symbolp") or (al_equal(hname, "stringp") or (al_equal(hname, "numberp") or (al_equal(hname, "vecp") or (al_equal(hname, "mapp") or (al_equal(hname, "slicep") or (al_equal(hname, "f64p") or (al_equal(hname, "f64-vecp") or (al_equal(hname, "i64-vecp") or (al_equal(hname, "f32-vecp") or (al_equal(hname, "i32-vecp") or al_equal(hname, "u8-vecp")))))))))))))))
 
+# Queue arguments of a fixnum builtin for call-free analysis, unwrapping zero-call terminal typed `i64-vec` loads.
+def xa_o2_cf_push_fxargs(args, argc, ctx, mod, wl):
+    if al_equal(argc, 1):
+        e1 = head(args)
+        if al_truthy(xa_o2_typed_i64vecref_p(e1, ctx, mod)):
+            return xa_o2_cf_push_list(tail(e1), ctx, wl)
+        else:
+            return cons(cons(e1, ctx), wl)
+    else:
+        e1 = head(args)
+        e2 = nth(1, args)
+        wl1 = (xa_o2_cf_push_list(tail(e2), ctx, wl) if al_truthy(xa_o2_typed_i64vecref_p(e2, ctx, mod)) else cons(cons(e2, ctx), wl))
+        if (al_truthy(xa_atom_in_p(e2, ctx)) and al_truthy(xa_o2_typed_i64vecref_p(e1, ctx, mod))):
+            return xa_o2_cf_push_list(tail(e1), ctx, wl1)
+        else:
+            return cons(cons(e1, ctx), wl1)
+
 # Check whether a builtin call compiles completely inline (call-free) under current inferred argument types.
 def xa_o2_cf_builtin_p(hname, args, argc, ctx, mod, wl):
     if al_truthy(xa_o2_cf_fxop_p(hname, argc)):
+        return cons(True, xa_o2_cf_push_fxargs(args, argc, ctx, mod, wl))
+    elif al_truthy(xa_o2_typed_pvecref_p(hname, args, argc, ctx, mod)):
         return cons(True, xa_o2_cf_push_list(args, ctx, wl))
     elif (al_equal(argc, 2) and al_equal(hname, "eq")):
         return cons(True, xa_o2_cf_push_list(args, ctx, wl))
@@ -3448,29 +3589,29 @@ def xa_o2_reg_live_in_env_p(env, r, remexprs, seen):
             else:
                 return xa_o2_reg_live_in_env_p(tail(env), r, remexprs, nseen)
 
-# Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`.
-def xa_o2_scratch_reg_free_p(r, ctx, savedenv, remexprs):
+# Report whether scratch register `r` is free or holds only bindings dead in `remexprs` (reclaiming dead `savedenv` regs in tail position).
+def xa_o2_scratch_reg_free_p(r, ctx, savedenv, remexprs, tailo2):
     if (xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), r) is None):
         return True
-    elif al_truthy(xa_env_uses_reg_p(savedenv, r)):
+    elif ((al_equal(tailo2, True) is None) and al_truthy(xa_env_uses_reg_p(savedenv, r))):
         return None
     else:
         return al_bool((xa_o2_reg_live_in_env_p(xa_fnctx_xfcenv(ctx), r, remexprs, None) is None))
 
-# Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan.
-def xa_pick_free_scratch_pair_dead(cands, ctx, savedenv, remexprs, first_free):
+# Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` and tail `savedenv` regs) in one scan.
+def xa_pick_free_scratch_pair_dead(cands, ctx, savedenv, remexprs, tailo2, first_free):
     if (cands is None):
         return cons(first_free, None)
     else:
         r = head(cands)
-        if al_truthy(xa_o2_scratch_reg_free_p(r, ctx, savedenv, remexprs)):
+        if al_truthy(xa_o2_scratch_reg_free_p(r, ctx, savedenv, remexprs, tailo2)):
             ff = (r if (first_free is None) else first_free)
             if (not al_equal(r, 8)):
                 return cons(ff, r)
             else:
-                return xa_pick_free_scratch_pair_dead(tail(cands), ctx, savedenv, remexprs, ff)
+                return xa_pick_free_scratch_pair_dead(tail(cands), ctx, savedenv, remexprs, tailo2, ff)
         else:
-            return xa_pick_free_scratch_pair_dead(tail(cands), ctx, savedenv, remexprs, first_free)
+            return xa_pick_free_scratch_pair_dead(tail(cands), ctx, savedenv, remexprs, tailo2, first_free)
 
 # Check whether a `let*` binding `vname` remains unshadowed through `rembnds` and is referenced in `body`.
 def xa_cg_letstar_live_to_body_p(vname, rembnds, body):
@@ -3556,9 +3697,9 @@ def xa_cg_letstar_scratch_ok_p(vname, isfix, sreg, rembnds, body, ctx, tailo2, m
         else:
             return True
 
-# Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range.
+# Select the first available caller-saved scratch register (including dead intra-`let*` and tail regs) proven call-free over `vname`'s live range.
 def xa_cg_letstar_pick_scratch(cands, vname, isfix, rembnds, body, ctx, savedenv, remexprs, tailo2, mod):
-    fp = xa_pick_free_scratch_pair_dead(cands, ctx, savedenv, remexprs, None)
+    fp = xa_pick_free_scratch_pair_dead(cands, ctx, savedenv, remexprs, tailo2, None)
     ff = head(fp)
     fn8 = tail(fp)
     if (ff is None):
@@ -6578,6 +6719,17 @@ def xa_cg_pvec_tag5_chk(ispv, sub, reg, lslow, mod):
     else:
         return xa_emit(mod, lea_rm(1, reg, -5), test_ri(1, 7), jcc("ne", lslow), mov_rm(1, reg, -5), and_ri(1, 248), cmp_ri(1, sub), jcc("ne", lslow))
 
+# Emit `-O2` zero-call inline `i32-vec-ref` / `u8-vec-ref` load for proven typed vector and fixnum index, handling negative wraparound in a cold stub.
+def xa_cg_inline_pvecref_body_o2(isi32, vreg, ireg, inb, intail, ctx, mod):
+    if al_truthy(inb):
+        return cons(ctx, xa_emit(mod, mov_rr(1, ireg), sar_ri(1, 3), lea_rm(2, vreg, 11), xa_cmod_emit([(120 if al_truthy(isi32) else 40), 0, 2, 1]), shl_ri(0, 3), xa_finish_tail(intail, ctx)))
+    else:
+        lp1 = xa_cmod_label(".Ln", mod)
+        lneg = head(lp1)
+        lp2 = xa_cmod_label(".Ll", tail(lp1))
+        lload = head(lp2)
+        return cons(ctx, xa_emit(tail(lp2), mov_rr(1, ireg), sar_ri(1, 3), mov_rm(2, vreg, 3), cmp_rr(1, 2), jcc("ae", lneg), label(lload), lea_rm(2, vreg, 11), xa_cmod_emit([(120 if al_truthy(isi32) else 40), 0, 2, 1]), shl_ri(0, 3), xa_cmod_emit_cold([0, lneg]), xa_cmod_emit_cold([10, 1, 0]), xa_cmod_emit_cold([5, "ge", "rt_prim_oob"]), xa_cmod_emit_cold([23, 1, 2]), xa_cmod_emit_cold([10, 1, 0]), xa_cmod_emit_cold([5, "l", "rt_prim_oob"]), xa_cmod_emit_cold([7, lload]), xa_finish_tail(intail, ctx)))
+
 # Emit inline `i32-vec-ref` / `u8-vec-ref` indexed element load, eliding tag and bounds checks when proven by static types and BCE.
 def xa_cg_inline_pvecref_over(ty, sub, isi32, slowlbl, args, intail, ctx, mod):
     vexpr = head(args)
@@ -6586,20 +6738,76 @@ def xa_cg_inline_pvecref_over(ty, sub, isi32, slowlbl, args, intail, ctx, mod):
     ispv = al_equal(vt, ty)
     ifix = xa_expr_fixnum_p(iexpr, ctx, mod)
     inb = xa_bce_inbounds_p(vexpr, iexpr, ctx, mod)
-    pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod)
-    ctx1 = head(pr)
-    if (al_truthy(ispv) and al_truthy(ifix) and al_truthy(inb)):
-        return cons(ctx1, xa_emit(xa_emit(tail(pr), mov_rr(1, 6)), sar_ri(1, 3), lea_rm(2, 7, 11), xa_cmod_emit([(120 if al_truthy(isi32) else 40), 0, 2, 1]), shl_ri(0, 3), xa_finish_tail(intail, ctx1)))
+    if (al_truthy(xa_cmod_o2_p(mod)) and al_truthy(ispv) and al_truthy(ifix)):
+        rv = xa_cg_reg_atom(vexpr, ctx)
+        ri = xa_cg_reg_atom(iexpr, ctx)
+        if ((not (rv is None)) and (not (ri is None))):
+            return xa_cg_inline_pvecref_body_o2(isi32, rv, ri, inb, intail, ctx, mod)
+        elif ((not (rv is None)) and al_truthy(xa_atom_in_p(iexpr, ctx))):
+            return xa_cg_inline_pvecref_body_o2(isi32, rv, 0, inb, intail, ctx, xa_emit_atom_into(iexpr, 0, ctx, mod))
+        elif ((not (rv is None)) and al_truthy(xa_cg_callee_saved_p(rv))):
+            saved = xa_fnctx_xfcslot(ctx)
+            r1 = xa_cg_expr(iexpr, None, ctx, mod)
+            ctx1 = xa_ctx_restore_car(saved, r1)
+            return xa_cg_inline_pvecref_body_o2(isi32, rv, 0, inb, intail, ctx1, tail(r1))
+        else:
+            pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod)
+            return xa_cg_inline_pvecref_body_o2(isi32, 7, 6, inb, intail, head(pr), tail(pr))
     else:
-        lp1 = xa_cmod_label(".Ls", tail(pr))
-        lslow = head(lp1)
-        lp2 = xa_cmod_label(".Ld", tail(lp1))
-        ldone = head(lp2)
-        m7 = xa_cg_pvec_tag5_chk(ispv, sub, 7, lslow, tail(lp2))
-        m8 = xa_cg_vecref_idx_tag(ifix, lslow, m7)
-        m9 = xa_emit(m8, mov_rr(1, 6))
-        m10 = xa_emit(m9, sar_ri(1, 3))
-        return cons(ctx1, xa_emit((m10 if al_truthy(inb) else xa_emit(m10, mov_rm(2, 7, 3), cmp_rr(1, 2), jcc("ae", lslow))), lea_rm(2, 7, 11), xa_cmod_emit([(120 if al_truthy(isi32) else 40), 0, 2, 1]), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([9, slowlbl]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
+        pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod)
+        ctx1 = head(pr)
+        if (al_truthy(ispv) and al_truthy(ifix) and al_truthy(inb)):
+            return cons(ctx1, xa_emit(xa_emit(tail(pr), mov_rr(1, 6)), sar_ri(1, 3), lea_rm(2, 7, 11), xa_cmod_emit([(120 if al_truthy(isi32) else 40), 0, 2, 1]), shl_ri(0, 3), xa_finish_tail(intail, ctx1)))
+        else:
+            lp1 = xa_cmod_label(".Ls", tail(pr))
+            lslow = head(lp1)
+            lp2 = xa_cmod_label(".Ld", tail(lp1))
+            ldone = head(lp2)
+            m7 = xa_cg_pvec_tag5_chk(ispv, sub, 7, lslow, tail(lp2))
+            m8 = xa_cg_vecref_idx_tag(ifix, lslow, m7)
+            m9 = xa_emit(m8, mov_rr(1, 6))
+            m10 = xa_emit(m9, sar_ri(1, 3))
+            return cons(ctx1, xa_emit((m10 if al_truthy(inb) else xa_emit(m10, mov_rm(2, 7, 3), cmp_rr(1, 2), jcc("ae", lslow))), lea_rm(2, 7, 11), xa_cmod_emit([(120 if al_truthy(isi32) else 40), 0, 2, 1]), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([9, slowlbl]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
+
+# Emit `-O2` typed `i64-vec` load with zero-call cold negative-index wraparound and either BigInt boxing or direct `rt_err_not_num` trap (`fxonly`).
+def xa_cg_inline_i64vecref_body_o2(vreg, ireg, inb, fxonly, intail, ctx, mod):
+    if al_truthy(inb):
+        m0 = xa_emit(mod, lea_rm(2, vreg, 11), add_rr(2, ireg), mov_rm(0, 2, 0))
+        if al_truthy(fxonly):
+            return cons(ctx, xa_emit(m0, imul_rri(0, 0, 8), jcc("o", "rt_err_not_num"), xa_finish_tail(intail, ctx)))
+        else:
+            lp = xa_cmod_label(".Ld", m0)
+            ldone = head(lp)
+            return cons(ctx, xa_emit(tail(lp), xa_cg_raw_i64_box_rax(ldone), xa_finish_tail(intail, ctx)))
+    else:
+        m0 = (mod if al_equal(ireg, 6) else xa_emit(mod, mov_rr(6, ireg)))
+        lp1 = xa_cmod_label(".Ln", m0)
+        lneg = head(lp1)
+        lp2 = xa_cmod_label(".Ll", tail(lp1))
+        lload = head(lp2)
+        m1 = xa_emit(tail(lp2), mov_rm(1, vreg, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lneg), label(lload), lea_rm(2, vreg, 11), add_rr(2, 6), mov_rm(0, 2, 0))
+        m2 = (xa_emit(m1, imul_rri(0, 0, 8), jcc("o", "rt_err_not_num")) if al_truthy(fxonly) else (lambda lp3: (lambda ldone: xa_cg_raw_i64_box_rax(ldone, tail(lp3)))(head(lp3)))(xa_cmod_label(".Ld", m1)))
+        return cons(ctx, xa_emit(m2, xa_cmod_emit_cold([0, lneg]), xa_cmod_emit_cold([10, 6, 0]), xa_cmod_emit_cold([5, "ge", "rt_prim_oob"]), xa_cmod_emit_cold([23, 6, 1]), xa_cmod_emit_cold([10, 6, 0]), xa_cmod_emit_cold([5, "l", "rt_prim_oob"]), xa_cmod_emit_cold([7, lload]), xa_finish_tail(intail, ctx)))
+
+# Emit an `-O2` typed `i64-vec` element load that traps directly to `rt_err_not_num` on 61-bit fixnum overflow for fixnum-only consumers.
+def xa_cg_inline_i64vecref_fx_over(args, intail, ctx, mod):
+    vexpr = head(args)
+    iexpr = nth(1, args)
+    inb = xa_bce_inbounds_p(vexpr, iexpr, ctx, mod)
+    rv = xa_cg_reg_atom(vexpr, ctx)
+    ri = xa_cg_reg_atom(iexpr, ctx)
+    if ((not (rv is None)) and (not (ri is None))):
+        return xa_cg_inline_i64vecref_body_o2(rv, ri, inb, True, intail, ctx, mod)
+    elif ((not (rv is None)) and al_truthy(xa_atom_in_p(iexpr, ctx))):
+        return xa_cg_inline_i64vecref_body_o2(rv, 6, inb, True, intail, ctx, xa_emit_atom_into(iexpr, 6, ctx, mod))
+    elif ((not (rv is None)) and al_truthy(xa_cg_callee_saved_p(rv))):
+        saved = xa_fnctx_xfcslot(ctx)
+        r1 = xa_cg_expr(iexpr, None, ctx, mod)
+        ctx1 = xa_ctx_restore_car(saved, r1)
+        return xa_cg_inline_i64vecref_body_o2(rv, 0, inb, True, intail, ctx1, tail(r1))
+    else:
+        pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod)
+        return xa_cg_inline_i64vecref_body_o2(7, 6, inb, True, intail, head(pr), tail(pr))
 
 # Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven.
 def xa_cg_inline_i64vecref_over(args, intail, ctx, mod):
@@ -6609,18 +6817,34 @@ def xa_cg_inline_i64vecref_over(args, intail, ctx, mod):
     isi64v = al_equal(vt, "i64-vec")
     ifix = xa_expr_fixnum_p(iexpr, ctx, mod)
     inb = xa_bce_inbounds_p(vexpr, iexpr, ctx, mod)
-    pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod)
-    ctx1 = head(pr)
-    lp = xa_cmod_label(".Ld", tail(pr))
-    ldone = head(lp)
-    if (al_truthy(isi64v) and al_truthy(ifix) and al_truthy(inb)):
-        return cons(ctx1, xa_emit(xa_emit(tail(lp), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_finish_tail(intail, ctx1)))
+    if (al_truthy(xa_cmod_o2_p(mod)) and al_truthy(isi64v) and al_truthy(ifix)):
+        rv = xa_cg_reg_atom(vexpr, ctx)
+        ri = xa_cg_reg_atom(iexpr, ctx)
+        if ((not (rv is None)) and (not (ri is None))):
+            return xa_cg_inline_i64vecref_body_o2(rv, ri, inb, None, intail, ctx, mod)
+        elif ((not (rv is None)) and al_truthy(xa_atom_in_p(iexpr, ctx))):
+            return xa_cg_inline_i64vecref_body_o2(rv, 6, inb, None, intail, ctx, xa_emit_atom_into(iexpr, 6, ctx, mod))
+        elif ((not (rv is None)) and al_truthy(xa_cg_callee_saved_p(rv))):
+            saved = xa_fnctx_xfcslot(ctx)
+            r1 = xa_cg_expr(iexpr, None, ctx, mod)
+            ctx1 = xa_ctx_restore_car(saved, r1)
+            return xa_cg_inline_i64vecref_body_o2(rv, 0, inb, None, intail, ctx1, tail(r1))
+        else:
+            pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod)
+            return xa_cg_inline_i64vecref_body_o2(7, 6, inb, None, intail, head(pr), tail(pr))
     else:
-        lp1 = xa_cmod_label(".Ls", tail(lp))
-        lslow = head(lp1)
-        m7 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp1))
-        m8 = xa_cg_vecref_idx_tag(ifix, lslow, m7)
-        return cons(ctx1, xa_emit((m8 if al_truthy(inb) else xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow))), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([9, "rt_b_i64_vec_ref"]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
+        pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod)
+        ctx1 = head(pr)
+        lp = xa_cmod_label(".Ld", tail(pr))
+        ldone = head(lp)
+        if (al_truthy(isi64v) and al_truthy(ifix) and al_truthy(inb)):
+            return cons(ctx1, xa_emit(xa_emit(tail(lp), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_finish_tail(intail, ctx1)))
+        else:
+            lp1 = xa_cmod_label(".Ls", tail(lp))
+            lslow = head(lp1)
+            m7 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp1))
+            m8 = xa_cg_vecref_idx_tag(ifix, lslow, m7)
+            return cons(ctx1, xa_emit((m8 if al_truthy(inb) else xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow))), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([9, "rt_b_i64_vec_ref"]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
 
 # Worklist verifier proving an integer subexpression compiles call-free without clobbering live XMM scratch registers.
 def xa_f64_safe_fixexpr_loop(wl, ctx, mod):
@@ -9700,8 +9924,18 @@ def xa_cg_inline_bytes_at_over(width, kind, args, intail, ctx, mod):
     isidx = xa_expr_fixnum_p(iexpr, ctx, mod)
     rs = (xa_cg_reg_atom(sexpr, ctx) if al_equal(kind, 0) else None)
     ri = (xa_cg_reg_atom(iexpr, ctx) if al_equal(kind, 0) else None)
-    if ((al_bool((rs is None)) is None) and (al_bool((ri is None)) is None)):
+    if (al_equal(kind, 0) and (not (rs is None)) and numberp(iexpr) and (iexpr >= 0) and al_truthy(xa_i32_fits((iexpr + 14)))):
+        m1 = (mod if al_truthy(isstr) else xa_emit(mod, lea_rm(1, rs, -2), test_ri(1, 7), jcc("ne", "rt_bytes_notstr")))
+        return cons(ctx, xa_emit(m1, mov_rm(2, rs, 6), cmp_ri(2, (iexpr + 4)), jcc("b", "rt_prim_oob"), mov_rm32(0, rs, (iexpr + 14)), shl_ri(0, 3), xa_finish_tail(intail, ctx)))
+    elif ((al_bool((rs is None)) is None) and (al_bool((ri is None)) is None)):
         return xa_cg_inline_bytes_at_body(width, kind, rs, ri, isstr, isidx, intail, ctx, mod)
+    elif (al_equal(kind, 0) and (not (rs is None)) and al_truthy(xa_atom_in_p(iexpr, ctx))):
+        return xa_cg_inline_bytes_at_body(width, kind, rs, 0, isstr, isidx, intail, ctx, xa_emit_atom_into(iexpr, 0, ctx, mod))
+    elif (al_equal(kind, 0) and (not (rs is None)) and al_truthy(xa_cg_callee_saved_p(rs))):
+        saved = xa_fnctx_xfcslot(ctx)
+        r1 = xa_cg_expr(iexpr, None, ctx, mod)
+        ctx1 = xa_ctx_restore_car(saved, r1)
+        return xa_cg_inline_bytes_at_body(width, kind, rs, 0, isstr, isidx, intail, ctx1, tail(r1))
     else:
         pr = xa_cg_pair_args(sexpr, iexpr, ctx, mod)
         ctx1 = head(pr)
@@ -9794,6 +10028,12 @@ def xa_cg_branch_fx_cmp(cc, e1, e2, wanttrue, lbl, ctx, mod):
     if al_truthy(xa_small_fix_imm_p(e2)):
         if al_truthy(xa_expr_fixnum_p(e1, ctx, mod)):
             return xa_cg_branch_cmp_imm_fast(jccuse, e1, e2, lbl, ctx, mod)
+        elif al_truthy(xa_o2_typed_i64vecref_p(e1, ctx, mod)):
+            saved = xa_fnctx_xfcslot(ctx)
+            r1 = xa_cg_expr_fx(e1, ctx, mod)
+            ctx1 = xa_ctx_restore_car(saved, r1)
+            k8 = (e2 * 8)
+            return cons(ctx1, xa_emit(tail(r1), cmp_ri(0, k8), jcc(jccuse, lbl)))
         else:
             saved = xa_fnctx_xfcslot(ctx)
             r1 = xa_cg_expr(e1, None, ctx, mod)
@@ -9802,12 +10042,14 @@ def xa_cg_branch_fx_cmp(cc, e1, e2, wanttrue, lbl, ctx, mod):
             k8 = (e2 * 8)
             return cons(ctx1, xa_emit(m0, cmp_ri(0, k8), jcc(jccuse, lbl)))
     else:
-        isf1 = xa_expr_fixnum_p(e1, ctx, mod)
-        isf2 = xa_expr_fixnum_p(e2, ctx, mod)
-        if (al_truthy(isf1) and al_truthy(isf2)):
+        usefx1 = (xa_o2_typed_i64vecref_p(e1, ctx, mod) if al_truthy(xa_atom_in_p(e2, ctx)) else None)
+        usefx2 = xa_o2_typed_i64vecref_p(e2, ctx, mod)
+        isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
+        isf2 = al_or(xa_expr_fixnum_p(e2, ctx, mod), lambda: usefx2)
+        if (al_truthy(isf1) and al_truthy(isf2) and (usefx1 is None) and (usefx2 is None)):
             return xa_cg_branch_cmp_fast(jccuse, e1, e2, lbl, ctx, mod)
         else:
-            pr = xa_cg_pair_args(e1, e2, ctx, mod)
+            pr = xa_cg_pair_args_fx(e1, e2, ctx, mod)
             return cons(head(pr), xa_emit(tail(pr), xa_cg_chk_fix2(isf1, isf2), cmp_rr(7, 6), jcc(jccuse, lbl)))
 
 # Compile value-producing `fx<`/`fx<=`/`fx>`/`fx>=`/`fx=` with inline tag checks and branchless `cmov`.
@@ -9817,6 +10059,12 @@ def xa_cg_inline_fxcmp(cc, args, intail, ctx, mod):
     if al_truthy(xa_small_fix_imm_p(e2)):
         if al_truthy(xa_expr_fixnum_p(e1, ctx, mod)):
             return xa_cg_inline_cmp_imm_fast(cc, e1, e2, intail, ctx, mod)
+        elif al_truthy(xa_o2_typed_i64vecref_p(e1, ctx, mod)):
+            saved = xa_fnctx_xfcslot(ctx)
+            r1 = xa_cg_expr_fx(e1, ctx, mod)
+            ctx1 = xa_ctx_restore_car(saved, r1)
+            k8 = (e2 * 8)
+            return cons(ctx1, xa_emit(tail(r1), cmp_ri(0, k8), xa_emit_bool_cmov(cc), xa_finish_tail(intail, ctx1)))
         else:
             saved = xa_fnctx_xfcslot(ctx)
             r1 = xa_cg_expr(e1, None, ctx, mod)
@@ -9825,12 +10073,14 @@ def xa_cg_inline_fxcmp(cc, args, intail, ctx, mod):
             k8 = (e2 * 8)
             return cons(ctx1, xa_emit(m0, cmp_ri(0, k8), xa_emit_bool_cmov(cc), xa_finish_tail(intail, ctx1)))
     else:
-        isf1 = xa_expr_fixnum_p(e1, ctx, mod)
-        isf2 = xa_expr_fixnum_p(e2, ctx, mod)
-        if (al_truthy(isf1) and al_truthy(isf2)):
+        usefx1 = (xa_o2_typed_i64vecref_p(e1, ctx, mod) if al_truthy(xa_atom_in_p(e2, ctx)) else None)
+        usefx2 = xa_o2_typed_i64vecref_p(e2, ctx, mod)
+        isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
+        isf2 = al_or(xa_expr_fixnum_p(e2, ctx, mod), lambda: usefx2)
+        if (al_truthy(isf1) and al_truthy(isf2) and (usefx1 is None) and (usefx2 is None)):
             return xa_cg_inline_cmp_fast(cc, e1, e2, intail, ctx, mod)
         else:
-            pr = xa_cg_pair_args(e1, e2, ctx, mod)
+            pr = xa_cg_pair_args_fx(e1, e2, ctx, mod)
             m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr))
             m1 = xa_emit(m0, cmp_rr(7, 6))
             m2 = xa_emit_bool_cmov(cc, m1)
@@ -9838,9 +10088,10 @@ def xa_cg_inline_fxcmp(cc, args, intail, ctx, mod):
 
 # Compile unary `(fx- x)` inline with a fixnum tag check and wrapping `neg rax`.
 def xa_cg_inline_fxneg_on(e1, intail, ctx, mod):
-    isf1 = xa_expr_fixnum_p(e1, ctx, mod)
+    usefx1 = xa_o2_typed_i64vecref_p(e1, ctx, mod)
+    isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
     saved = xa_fnctx_xfcslot(ctx)
-    r1 = xa_cg_expr(e1, None, ctx, mod)
+    r1 = xa_cg_expr_fx(e1, ctx, mod)
     ctx1 = xa_ctx_restore_car(saved, r1)
     __th_1 = r1
     __th_2 = tail(__th_1)
@@ -9851,12 +10102,15 @@ def xa_cg_inline_fxneg_on(e1, intail, ctx, mod):
 
 # Emit a binary fixnum ALU op (`add`/`sub`/`or`/`and`/`xor`) using direct reg-reg or reserved scratch-reg (`r10`/`r9`/`r11`) targeting when safe.
 def xa_cg_inline_fxbin_alu(rrop, comm, e1, e2, intail, ctx, mod):
-    isf1 = xa_expr_fixnum_p(e1, ctx, mod)
-    isf2 = xa_expr_fixnum_p(e2, ctx, mod)
+    usefx1 = (xa_o2_typed_i64vecref_p(e1, ctx, mod) if al_truthy(xa_atom_in_p(e2, ctx)) else None)
+    usefx2 = xa_o2_typed_i64vecref_p(e2, ctx, mod)
+    isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
+    isf2 = al_or(xa_expr_fixnum_p(e2, ctx, mod), lambda: usefx2)
+    r1 = (xa_cg_reg_atom(e1, ctx) if al_truthy(comm) else None)
     r2 = xa_cg_reg_atom(e2, ctx)
-    if ((al_bool((r2 is None)) is None) and (al_truthy(xa_atom_in_p(e1, ctx)) or al_truthy(xa_cg_callee_saved_p(r2)))):
+    if ((al_bool((r2 is None)) is None) and (al_truthy(xa_atom_in_p(e1, ctx)) or al_truthy(xa_cg_callee_saved_p(r2)) or (al_truthy(xa_cmod_o2_p(mod)) and al_truthy(xa_cg_fx_tree_p(e1, ctx, mod))))):
         saved = xa_fnctx_xfcslot(ctx)
-        ev = (cons(ctx, xa_emit_atom_into(e1, 0, ctx, mod)) if al_truthy(xa_atom_in_p(e1, ctx)) else (lambda rr: cons(xa_ctx_restore_car(saved, rr), tail(rr)))(xa_cg_expr(e1, None, ctx, mod)))
+        ev = (cons(ctx, xa_emit_atom_into(e1, 0, ctx, mod)) if al_truthy(xa_atom_in_p(e1, ctx)) else (lambda rr: cons(xa_ctx_restore_car(saved, rr), tail(rr)))(xa_cg_expr_fx(e1, ctx, mod)))
         ctx1 = head(ev)
         __th_1 = ev
         __th_2 = tail(__th_1)
@@ -9865,21 +10119,32 @@ def xa_cg_inline_fxbin_alu(rrop, comm, e1, e2, intail, ctx, mod):
         __th_5 = xa_cmod_emit([rrop, 0, r2], __th_4)
         __th_6 = xa_finish_tail(intail, ctx1, __th_5)
         return cons(ctx1, __th_6)
+    elif (al_truthy(comm) and (al_bool((r1 is None)) is None) and (al_truthy(xa_atom_in_p(e2, ctx)) or al_truthy(xa_cg_callee_saved_p(r1)) or (al_truthy(xa_cmod_o2_p(mod)) and al_truthy(xa_cg_fx_tree_p(e2, ctx, mod))))):
+        saved = xa_fnctx_xfcslot(ctx)
+        ev = (cons(ctx, xa_emit_atom_into(e2, 0, ctx, mod)) if al_truthy(xa_atom_in_p(e2, ctx)) else (lambda rr: cons(xa_ctx_restore_car(saved, rr), tail(rr)))(xa_cg_expr_fx(e2, ctx, mod)))
+        ctx1 = head(ev)
+        __th_1 = ev
+        __th_2 = tail(__th_1)
+        __th_3 = xa_cg_chk_fix_reg(0, isf2, __th_2)
+        __th_4 = xa_cg_chk_fix_reg(r1, isf1, __th_3)
+        __th_5 = xa_cmod_emit([rrop, 0, r1], __th_4)
+        __th_6 = xa_finish_tail(intail, ctx1, __th_5)
+        return cons(ctx1, __th_6)
     elif (al_truthy(xa_cmod_o2_p(mod)) and (xa_fnctx_xfcleaf(ctx) is None) and (xa_atom_in_p(e1, ctx) is None) and (xa_atom_in_p(e2, ctx) is None) and (not (xa_cg_pick_alu_treg(xa_fnctx_xfcenv(ctx)) is None)) and al_truthy(xa_cg_fx_tree_p(e2, ctx, mod))):
         treg = xa_cg_pick_alu_treg(xa_fnctx_xfcenv(ctx))
         saved = xa_fnctx_xfcslot(ctx)
-        r1 = xa_cg_expr(e1, None, ctx, mod)
-        ctx1 = xa_ctx_restore_car(saved, r1)
+        r1ev = xa_cg_expr(e1, None, ctx, mod)
+        ctx1 = xa_ctx_restore_car(saved, r1ev)
         oldenv = xa_fnctx_xfcenv(ctx1)
         resctx = xa_ctx_reserve_reg(ctx1, treg)
-        m1 = xa_emit(tail(r1), mov_rr(treg, 0))
-        r2ev = xa_cg_expr(e2, None, resctx, m1)
+        m1 = xa_emit(tail(r1ev), mov_rr(treg, 0))
+        r2ev = xa_cg_expr_fx(e2, resctx, m1)
         ctx2 = xa_ctx_with_env(xa_ctx_restore_car(saved, r2ev), oldenv)
-        m2 = xa_cg_chk_fix_reg(0, isf2, xa_cg_chk_fix_reg(treg, isf1, tail(r2ev)))
+        m2 = xa_cg_chk_fix_reg(0, isf2, xa_cg_chk_fix_reg(treg, xa_expr_fixnum_p(e1, ctx, mod), tail(r2ev)))
         m3 = (xa_cmod_emit([rrop, 0, treg], m2) if al_truthy(comm) else xa_cmod_emit([rrop, 0, 6], xa_emit(xa_emit(m2, mov_rr(6, 0)), mov_rr(0, treg))))
         return cons(ctx2, xa_finish_tail(intail, ctx2, m3))
     else:
-        pr = xa_cg_pair_args_alu(e1, e2, ctx, mod)
+        pr = xa_cg_pair_args_alu_fx(e1, e2, ctx, mod)
         m0 = xa_cg_chk_fix_alu(isf1, isf2, tail(pr))
         m1 = xa_cmod_emit([rrop, 0, 6], m0)
         return cons(head(pr), xa_finish_tail(intail, head(pr), m1))
@@ -9895,9 +10160,10 @@ def xa_cg_inline_fxaddsub(rrop, riop, e1, e2, intail, ctx, mod):
 
 # Emit an immediate fixnum arithmetic or bitwise instruction (`add`/`sub`/`and`/`or`/`xor` with `k * 8`), eliding no-op 0.
 def xa_cg_inline_fx_riop(riop, e1, k, intail, ctx, mod):
-    isf1 = xa_expr_fixnum_p(e1, ctx, mod)
+    usefx1 = xa_o2_typed_i64vecref_p(e1, ctx, mod)
+    isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
     saved = xa_fnctx_xfcslot(ctx)
-    r1 = xa_cg_expr(e1, None, ctx, mod)
+    r1 = xa_cg_expr_fx(e1, ctx, mod)
     ctx1 = xa_ctx_restore_car(saved, r1)
     m0 = xa_cg_chk_fix_reg(0, isf1, tail(r1))
     if (al_equal(k, 0) and (not al_equal(riop, 31))):
@@ -9923,9 +10189,11 @@ def xa_cg_inline_fxmul_on(e1, e2, intail, ctx, mod):
     elif al_truthy(xa_mul_const_ok_p(e1)):
         return xa_cg_inline_fxmul_const_on(e2, e1, intail, ctx, mod)
     else:
-        isf1 = xa_expr_fixnum_p(e1, ctx, mod)
-        isf2 = xa_expr_fixnum_p(e2, ctx, mod)
-        pr = xa_cg_pair_args_alu(e1, e2, ctx, mod)
+        usefx1 = (xa_o2_typed_i64vecref_p(e1, ctx, mod) if al_truthy(xa_atom_in_p(e2, ctx)) else None)
+        usefx2 = xa_o2_typed_i64vecref_p(e2, ctx, mod)
+        isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
+        isf2 = al_or(xa_expr_fixnum_p(e2, ctx, mod), lambda: usefx2)
+        pr = xa_cg_pair_args_alu_fx(e1, e2, ctx, mod)
         m0 = xa_cg_chk_fix_alu(isf1, isf2, tail(pr))
         m1 = xa_emit(m0, sar_ri(0, 3))
         m2 = xa_emit(m1, imul_rr(0, 6))
@@ -9933,9 +10201,10 @@ def xa_cg_inline_fxmul_on(e1, e2, intail, ctx, mod):
 
 # Compile wrapping `fx*` by a constant using `0`/`1`/`-1`, power-of-two `shl`, `imul-rri`, or 64-bit `imul-rr`.
 def xa_cg_inline_fxmul_const_on(e1, k, intail, ctx, mod):
-    isf1 = xa_expr_fixnum_p(e1, ctx, mod)
+    usefx1 = xa_o2_typed_i64vecref_p(e1, ctx, mod)
+    isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
     saved = xa_fnctx_xfcslot(ctx)
-    r1 = xa_cg_expr(e1, None, ctx, mod)
+    r1 = xa_cg_expr_fx(e1, ctx, mod)
     ctx1 = xa_ctx_restore_car(saved, r1)
     m0 = xa_cg_chk_fix_reg(0, isf1, tail(r1))
     if al_equal(k, 1):
@@ -9993,9 +10262,11 @@ def xa_cg_inline_fxshl_on(e1, e2, intail, ctx, cmod):
     if numberp(e2):
         return xa_cg_inline_fxshl_const_on(e1, (e2 % 64), intail, ctx, cmod)
     else:
-        isf1 = xa_expr_fixnum_p(e1, ctx, cmod)
-        isf2 = xa_expr_fixnum_p(e2, ctx, cmod)
-        pr = xa_cg_pair_args(e1, e2, ctx, cmod)
+        usefx1 = (xa_o2_typed_i64vecref_p(e1, ctx, cmod) if al_truthy(xa_atom_in_p(e2, ctx)) else None)
+        usefx2 = xa_o2_typed_i64vecref_p(e2, ctx, cmod)
+        isf1 = al_or(xa_expr_fixnum_p(e1, ctx, cmod), lambda: usefx1)
+        isf2 = al_or(xa_expr_fixnum_p(e2, ctx, cmod), lambda: usefx2)
+        pr = xa_cg_pair_args_fx(e1, e2, ctx, cmod)
         m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr))
         m1 = xa_emit(m0, mov_rr(1, 6))
         m2 = xa_emit(m1, sar_ri(1, 3))
@@ -10005,9 +10276,10 @@ def xa_cg_inline_fxshl_on(e1, e2, intail, ctx, cmod):
 
 # Emit a constant-shift `fxshl` on a tag-checked fixnum (no-op when shift is 0).
 def xa_cg_inline_fxshl_const_on(e1, sh, intail, ctx, mod):
-    isf1 = xa_expr_fixnum_p(e1, ctx, mod)
+    usefx1 = xa_o2_typed_i64vecref_p(e1, ctx, mod)
+    isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
     saved = xa_fnctx_xfcslot(ctx)
-    r1 = xa_cg_expr(e1, None, ctx, mod)
+    r1 = xa_cg_expr_fx(e1, ctx, mod)
     ctx1 = xa_ctx_restore_car(saved, r1)
     m0 = xa_cg_chk_fix_reg(0, isf1, tail(r1))
     if al_equal(sh, 0):
@@ -10021,9 +10293,11 @@ def xa_cg_inline_fxshr_on(e1, e2, intail, ctx, cmod):
     if numberp(e2):
         return xa_cg_inline_fxshr_const_on(e1, (e2 % 64), intail, ctx, cmod)
     else:
-        isf1 = xa_expr_fixnum_p(e1, ctx, cmod)
-        isf2 = xa_expr_fixnum_p(e2, ctx, cmod)
-        pr = xa_cg_pair_args(e1, e2, ctx, cmod)
+        usefx1 = (xa_o2_typed_i64vecref_p(e1, ctx, cmod) if al_truthy(xa_atom_in_p(e2, ctx)) else None)
+        usefx2 = xa_o2_typed_i64vecref_p(e2, ctx, cmod)
+        isf1 = al_or(xa_expr_fixnum_p(e1, ctx, cmod), lambda: usefx1)
+        isf2 = al_or(xa_expr_fixnum_p(e2, ctx, cmod), lambda: usefx2)
+        pr = xa_cg_pair_args_fx(e1, e2, ctx, cmod)
         m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr))
         m1 = xa_emit(m0, mov_rr(1, 6))
         m2 = xa_emit(m1, sar_ri(1, 3))
@@ -10035,9 +10309,10 @@ def xa_cg_inline_fxshr_on(e1, e2, intail, ctx, cmod):
 
 # Emit a constant arithmetic right shift on a fixnum using fast shift+mask when `sh <= 60`.
 def xa_cg_inline_fxshr_const_on(e1, sh, intail, ctx, mod):
-    isf1 = xa_expr_fixnum_p(e1, ctx, mod)
+    usefx1 = xa_o2_typed_i64vecref_p(e1, ctx, mod)
+    isf1 = al_or(xa_expr_fixnum_p(e1, ctx, mod), lambda: usefx1)
     saved = xa_fnctx_xfcslot(ctx)
-    r1 = xa_cg_expr(e1, None, ctx, mod)
+    r1 = xa_cg_expr_fx(e1, ctx, mod)
     ctx1 = xa_ctx_restore_car(saved, r1)
     m0 = xa_cg_chk_fix_reg(0, isf1, tail(r1))
     if al_equal(sh, 0):
