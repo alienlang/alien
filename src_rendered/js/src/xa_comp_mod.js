@@ -3277,14 +3277,14 @@ function xaParStreamFn(insts, sst, sdefs) {
   const pos = head(sst);
   const gtbl = nth(1n, sst);
   const acc = nth(2n, sst);
-  const p1 = xaStreamPass1AlignFn(insts, pos, 0n, 0n, 0n, null, 0n, null);
+  const p1 = xaStreamPass1AlignFn(insts, pos, 0n, null, 0n);
   if ((p1 === null)) {
     const out = xaStreamAddFnIr(insts, 0n, sst);
     return cons(out, xaParCollectStrDefs(insts, nth(1n, out), sdefs));
   } else {
     const nlbls = nth(3n, p1);
     if ((nlbls === 0n)) {
-      return cons([head(p1), gtbl, xaStreamFnPass2Loop(insts, pos, 0n, gtbl, null, null, acc)], sdefs);
+      return cons([head(p1), gtbl, xaStreamFnPass2Loop(insts, pos, gtbl, null, null, acc)], sdefs);
     } else {
       const evts = reverse(nth(2n, p1));
       const usemap = al_bool((nlbls > 8n));
@@ -3298,7 +3298,7 @@ function xaParStreamFn(insts, sst, sdefs) {
   return [head(p1), head(tp), tail(tp), null];
 })());
       const g1 = nth(1n, lay);
-      const a1 = xaStreamFnPass2Loop(insts, pos, 0n, g1, nth(2n, lay), nth(3n, lay), acc);
+      const a1 = xaStreamFnPass2Loop(insts, pos, g1, nth(2n, lay), nth(3n, lay), acc);
       return cons([head(lay), g1, a1], xaParAddEventDefs(evts, g1, sdefs));
     }
   }
@@ -3310,8 +3310,8 @@ function xaParAddEventDefs(evts, tbl, acc) {
     return acc;
   } else {
     const ev = head(evts);
-    if ((head(ev) === 0n)) {
-      const lbl = nth(4n, ev);
+    if ((pairp(ev) && ((head(ev) & 63n) === 0n))) {
+      const lbl = tail(tail(ev));
       if (stringp(lbl)) {
         return xaParAddEventDefs(tail(evts), tbl, cons(cons(lbl, tbl.get(lbl)), acc));
       } else {

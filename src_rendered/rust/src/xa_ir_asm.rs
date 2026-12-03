@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 540 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 544 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3422,34 +3422,80 @@ pub fn xa_ymm_name(r: i64) -> String {
 
 /// Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
 pub fn xa_cc_code(cc: String) -> i64 {
-    if (cc == "o") {
-        0
-    } else if (cc == "no") {
-        1
-    } else if (cc == "b") {
-        2
-    } else if (cc == "ae") {
-        3
-    } else if (cc == "e") {
-        4
-    } else if (cc == "ne") {
-        5
-    } else if (cc == "be") {
-        6
-    } else if (cc == "a") {
-        7
-    } else if (cc == "s") {
-        8
-    } else if (cc == "ns") {
-        9
-    } else if (cc == "l") {
-        12
-    } else if (cc == "ge") {
-        13
-    } else if (cc == "le") {
-        14
-    } else {
+    if (cc.len() == 0) {
         15
+    } else {
+        match al_at(cc, 0) {
+            110 => {
+                if (cc == "ne") {
+                    5
+                } else if (cc == "no") {
+                    1
+                } else if (cc == "ns") {
+                    9
+                } else {
+                    15
+                }
+            }
+            101 => {
+                if (cc == "e") {
+                    4
+                } else {
+                    15
+                }
+            }
+            108 => {
+                if (cc == "l") {
+                    12
+                } else if (cc == "le") {
+                    14
+                } else {
+                    15
+                }
+            }
+            103 => {
+                if (cc == "ge") {
+                    13
+                } else {
+                    15
+                }
+            }
+            97 => {
+                if (cc == "a") {
+                    7
+                } else if (cc == "ae") {
+                    3
+                } else {
+                    15
+                }
+            }
+            98 => {
+                if (cc == "b") {
+                    2
+                } else if (cc == "be") {
+                    6
+                } else {
+                    15
+                }
+            }
+            111 => {
+                if (cc == "o") {
+                    0
+                } else {
+                    15
+                }
+            }
+            115 => {
+                if (cc == "s") {
+                    8
+                } else {
+                    15
+                }
+            }
+            _ => {
+                15
+            }
+        }
     }
 }
 
@@ -3732,11 +3778,15 @@ pub fn xa_peep_emit(ins: Val, acc: Val) -> Val {
                 } else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
                     acc
                 } else {
-                    let fw = xa_peep_fwd_storeload2(ins, acc);
-                    if fw.is_none() {
-                        cons(ins, acc)
+                    if (nth(2, ins) == 5) {
+                        let fw = xa_peep_fwd_storeload2(ins, acc);
+                        if fw.is_none() {
+                            cons(ins, acc)
+                        } else {
+                            fw
+                        }
                     } else {
-                        fw
+                        cons(ins, acc)
                     }
                 }
             }
@@ -3847,7 +3897,7 @@ pub fn xa_peep_nop_p(ins: Val) -> Val {
     }
 }
 
-/// Tail-recursively drive the O1 peephole pass over a normalized IR instruction stream.
+/// Tail-recursively drive the O1 peephole pass over an IR stream; returns `'xa-need-norm` if symbolic opcodes appear.
 pub fn xa_peep_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
@@ -3867,23 +3917,31 @@ pub fn xa_peep_loop(xs: Val, acc: Val) -> Val {
                 }
             }
             11 | 12 | 32 | 33 => {
-                if al_truthy(xa_peep_dead_zero_alu_p(i1, xa_peep_next_real_ins(r1))) {
+                if ((nth(2, i1) == 0) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(r1)))) {
                     xa_peep_loop(r1, acc)
                 } else {
                     xa_peep_loop(r1, cons(i1, acc))
                 }
             }
             _ => {
-                xa_peep_loop(r1, cons(i1, acc))
+                if numberp(op) {
+                    xa_peep_loop(r1, cons(i1, acc))
+                } else {
+                    sym("xa-need-norm")
+                }
             }
         }
     }
 }
 
-/// Run the O1 peephole optimizer over an instruction list, normalizing opcodes first.
+/// Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand.
 pub fn xa_peephole(insts: Val) -> Val {
-    let n = xa_norm_insts(insts);
-    xa_peep_loop(n, None)
+    let res = xa_peep_loop(insts, None);
+    if al_eq(res, sym("xa-need-norm")) {
+        xa_peep_loop(xa_norm_insts_loop(insts, None), None)
+    } else {
+        res
+    }
 }
 
 /// Identify data/alignment pseudo-ops (opcodes 46..51) that must survive dead-code stripping at O2.
@@ -3924,46 +3982,73 @@ pub fn xa_o2_overwrites_reg_p(ins: Val, reg: Val) -> Val {
     }
 }
 
-/// Advance past consecutive label definitions to inspect the first real instruction at that address.
+/// Advance past consecutive numeric label definitions to inspect the first real instruction at that address.
 pub fn xa_o2_skip_labels(xs: Val) -> Val {
     if xs.is_none() {
         None
-    } else if (head(head(xs)) == 0) {
+    } else if al_eq(head(head(xs)), 0) {
         xa_o2_skip_labels(tail(xs))
     } else {
         xs
     }
 }
 
-/// Build the O2 jump-threading table mapping labels that land directly on jmp or ret to their targets.
-pub fn xa_o2_build_fwd_loop(xs: Val, tbl: Val) -> Val {
+/// Promote a small jump-threading alist to a hash map when more than 8 labels are recorded.
+pub fn xa_o2_fwd_alist_to_map(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let e = head(xs);
+        xa_o2_fwd_alist_to_map(tail(xs), map_put(m, head(e), tail(e)))
+    }
+}
+
+/// Insert a label -> forward-target entry into the O2 jump-threading table (alist for <=8 entries, hash map above).
+pub fn xa_o2_fwd_put(lbl: Val, val: Val, tbl: Val, cnt: Val) -> Val {
+    if (cnt < 8) {
+        cons(cons(lbl, val), tbl)
+    } else if (cnt == 8) {
+        map_put(xa_o2_fwd_alist_to_map(reverse(tbl), HashMap::new()), lbl, val)
+    } else {
+        map_put(tbl, lbl, val)
+    }
+}
+
+/// Build the O2 jump-threading table mapping labels that land directly on jmp or ret to their targets;
+/// returns `'xa-need-norm` if any symbolic (non-numeric) opcode is encountered.
+pub fn xa_o2_build_fwd_loop(xs: Val, tbl: Val, cnt: Val) -> Val {
     if xs.is_none() {
         tbl
     } else {
         let ins = head(xs);
-        if (head(ins) == 0) {
+        let op = head(ins);
+        if al_eq(op, 0) {
             let nxt = xa_o2_skip_labels(tail(xs));
             if nxt.is_none() {
-                xa_o2_build_fwd_loop(tail(xs), tbl)
+                xa_o2_build_fwd_loop(tail(xs), tbl, cnt)
             } else {
                 let lbl = nth(1, ins);
                 let ni = head(nxt);
                 let nop = head(ni);
-                if ((nop == 7) || (nop == 8)) {
+                if (!numberp(nop)) {
+                    sym("xa-need-norm")
+                } else if ((nop == 7) || (nop == 8)) {
                     let dst = nth(1, ni);
                     if (!(lbl == dst)) {
-                        xa_o2_build_fwd_loop(tail(xs), xa_lbl_put(lbl, cons(1, dst), tbl))
+                        xa_o2_build_fwd_loop(tail(xs), xa_o2_fwd_put(lbl, cons(1, dst), tbl, cnt), al_wrap((cnt + 1)))
                     } else {
-                        xa_o2_build_fwd_loop(tail(xs), tbl)
+                        xa_o2_build_fwd_loop(tail(xs), tbl, cnt)
                     }
                 } else if (nop == 21) {
-                    xa_o2_build_fwd_loop(tail(xs), xa_lbl_put(lbl, cons(2, true), tbl))
+                    xa_o2_build_fwd_loop(tail(xs), xa_o2_fwd_put(lbl, cons(2, true), tbl, cnt), al_wrap((cnt + 1)))
                 } else {
-                    xa_o2_build_fwd_loop(tail(xs), tbl)
+                    xa_o2_build_fwd_loop(tail(xs), tbl, cnt)
                 }
             }
+        } else if numberp(op) {
+            xa_o2_build_fwd_loop(tail(xs), tbl, cnt)
         } else {
-            xa_o2_build_fwd_loop(tail(xs), tbl)
+            sym("xa-need-norm")
         }
     }
 }
@@ -3973,7 +4058,7 @@ pub fn xa_o2_resolve_lbl(lbl: Val, ftbl: Val, hops: Val, isjmp: Val) -> Val {
     if (hops <= 0) {
         cons(1, lbl)
     } else {
-        let ent = xa_sb_get_val(lbl, ftbl);
+        let ent = xa_lbl_get_val(lbl, ftbl);
         if ent.is_none() {
             cons(1, lbl)
         } else if (head(ent) == 2) {
@@ -4039,10 +4124,10 @@ pub fn xa_peep_fwd_dst(x: Val) -> Val {
     }
 }
 
-/// Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
-/// [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
-/// conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
-/// slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+/// Walk back over at most `k` already-emitted instructions looking for a store `mov [rbp+off], S` or prior load
+/// `mov R, [rbp+off]` that a reload of [rbp+off] can be forwarded from; `wmask` accumulates registers written on the
+/// way. Only register-only ops, conditional branches (fall-through path), and 8-byte stores (`mov-mr`/`mov-mi64`) to
+/// OTHER, non-overlapping rbp slots may intervene; anything writing rbp is a blocker. Returns source reg, or nil.
 pub fn xa_peep_fwd_find(xs: Val, off: Val, k: Val, wmask: Val) -> Val {
     if (xs.is_none() || (k <= 0)) {
         None
@@ -4064,7 +4149,22 @@ pub fn xa_peep_fwd_find(xs: Val, off: Val, k: Val, wmask: Val) -> Val {
             } else {
                 None
             }
-        } else if (op == 5) {
+        } else if (op == 142) {
+            if ((nth(1, x) == 5) && ((al_wrap((nth(2, x) - off)) >= 8) || (al_wrap((off - nth(2, x))) >= 8))) {
+                xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), wmask)
+            } else {
+                None
+            }
+        } else if (op == 2) {
+            let xd = nth(1, x);
+            if (xd == 5) {
+                None
+            } else if ((nth(2, x) == 5) && (nth(3, x) == off) && (!(xd == 4)) && ((wmask & al_wrap((1 << (xd & 63)))) == 0)) {
+                xd
+            } else {
+                xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), (wmask | al_wrap((1 << (xd & 63)))))
+            }
+        } else if ((op == 5) || (op == 6)) {
             xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), wmask)
         } else {
             let xd = xa_peep_fwd_dst(x);
@@ -4081,14 +4181,14 @@ pub fn xa_peep_fwd_find(xs: Val, off: Val, k: Val, wmask: Val) -> Val {
     }
 }
 
-/// Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
-/// when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
-/// reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+/// Store/load-to-load forwarding: `mov [rbp+off], S` or `mov S, [rbp+off]` followed by `mov D, [rbp+off]` becomes
+/// `mov D, S` (or drops the reload when D = S) when intervening instructions leave S and the slot intact (no GC).
+/// Returns the new accumulator, or nil when the pattern does not apply.
 pub fn xa_peep_fwd_storeload2(ins: Val, acc: Val) -> Val {
     if (acc.is_none() || (!(nth(2, ins) == 5))) {
         None
     } else {
-        let sr = xa_peep_fwd_find(acc, nth(3, ins), 6, 0);
+        let sr = xa_peep_fwd_find(acc, nth(3, ins), 8, 0);
         if sr.is_none() {
             None
         } else if (sr == nth(1, ins)) {
@@ -4100,16 +4200,16 @@ pub fn xa_peep_fwd_storeload2(ins: Val, acc: Val) -> Val {
 }
 
 /// O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
-pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, next_ins: Val) -> Val {
+pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, rem: Val) -> Val {
     if (nth(1, prev) == nth(1, ins)) {
         if (op2 == 4) {
-            xa_peep_o2_emit(ins, tail(acc), next_ins)
+            xa_peep_o2_emit(ins, tail(acc), rem)
         } else if ((op2 == 1) && (!(nth(2, ins) == nth(1, ins)))) {
-            xa_peep_o2_emit(ins, tail(acc), next_ins)
+            xa_peep_o2_emit(ins, tail(acc), rem)
         } else if (((op2 == 2) || (op2 == 14)) && (nth(1, prev) == nth(2, ins))) {
             let sum_2 = (nth(3, prev) + nth(3, ins));
             if al_truthy(xa_i32_fits(sum_2)) {
-                xa_peep_o2_emit(vec![op2, nth(1, ins), nth(2, prev), sum_2], tail(acc), next_ins)
+                xa_peep_o2_emit(vec![op2, nth(1, ins), nth(2, prev), sum_2], tail(acc), rem)
             } else {
                 cons(ins, acc)
             }
@@ -4146,11 +4246,38 @@ pub fn xa_peep_eflags_safe_next_p(ins: Val) -> Val {
         None
     } else {
         match head(ins) {
-            9 | 10 | 11 | 12 | 13 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 | 33 | 59 => {
+            9 | 10 | 11 | 12 | 13 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 | 33 | 59 | 163 => {
                 true
             }
             _ => {
                 None
+            }
+        }
+    }
+}
+
+/// Test whether EFLAGS is provably dead across at most `depth` straight-line non-flag-reading instructions before
+/// reaching an instruction that unconditionally kills EFLAGS without reading them.
+pub fn xa_peep_eflags_dead_p(xs: Val, depth: Val) -> Val {
+    if (xs.is_none() || (depth <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if al_truthy(xa_peep_nop_p(ins)) {
+            xa_peep_eflags_dead_p(tail(xs), depth)
+        } else if ((op == 50) || (op == 51)) {
+            xa_peep_eflags_dead_p(tail(xs), depth)
+        } else if al_truthy(xa_peep_eflags_safe_next_p(ins)) {
+            true
+        } else {
+            match op {
+                1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 56 | 70 | 71 | 135 | 136 | 142 | 150 => {
+                    xa_peep_eflags_dead_p(tail(xs), al_wrap((depth - 1)))
+                }
+                _ => {
+                    None
+                }
             }
         }
     }
@@ -4171,7 +4298,7 @@ pub fn xa_peep_next_real_ins(xs: Val) -> Val {
         xa_peep_next_real_ins(tail(xs))
     } else if al_truthy({
     let op = head(head(xs));
-    ((op == 50) || (op == 51))
+    (al_eq(op, 50) || al_eq(op, 51))
 }) {
         xa_peep_next_real_ins(tail(xs))
     } else {
@@ -4179,27 +4306,69 @@ pub fn xa_peep_next_real_ins(xs: Val) -> Val {
     }
 }
 
+/// Drop a dead pure register producer `prev2` sitting immediately behind a non-reading `mov-mr`/`mov-mi64` store
+/// `prev` when `ins` unconditionally overwrites `prev2`'s destination register without reading it.
+pub fn xa_peep_o2_dead_before_store(prev: Val, ins: Val, acc: Val, rem: Val) -> Val {
+    if tail(acc).is_none() {
+        None
+    } else {
+        let prev2 = head(tail(acc));
+        let op2a = head(prev2);
+        if ((op2a == 1) || (op2a == 4) || (op2a == 14) || ((op2a == 2) && (nth(2, prev2) == 5))) {
+            let ra = nth(1, prev2);
+            let op1 = head(prev);
+            if (al_truthy(xa_o2_overwrites_reg_p(ins, ra)) && (!(nth(1, prev) == ra)) && ((op1 == 142) || (!(nth(3, prev) == ra)))) {
+                xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))), rem)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
 /// Process mov-rr against immediate previous instruction in O2 peephole pass.
-pub fn xa_peep_o2_emit_mov(prev: Val, ins: Val, acc: Val, next_ins: Val) -> Val {
+pub fn xa_peep_o2_emit_mov(prev: Val, ins: Val, acc: Val, rem: Val) -> Val {
     let op1 = head(prev);
     if (op1 == 1) {
-        xa_peep_o2_fold_movmov(prev, ins, acc, next_ins)
+        xa_peep_o2_fold_movmov(prev, ins, acc, rem)
     } else if (op1 == 14) {
-        xa_peep_o2_fold_lea(prev, ins, 1, acc, next_ins)
+        xa_peep_o2_fold_lea(prev, ins, 1, acc, rem)
     } else if ((op1 == 4) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
-        xa_peep_o2_emit(ins, tail(acc), next_ins)
+        xa_peep_o2_emit(ins, tail(acc), rem)
     } else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
-        xa_peep_o2_emit(ins, tail(acc), next_ins)
+        xa_peep_o2_emit(ins, tail(acc), rem)
+    } else if ((op1 == 3) || (op1 == 142)) {
+        let ds = xa_peep_o2_dead_before_store(prev, ins, acc, rem);
+        if ds.is_none() {
+            cons(ins, acc)
+        } else {
+            ds
+        }
+    } else {
+        cons(ins, acc)
+    }
+}
+
+/// Fold `mov r, 0` into the shorter zero-latency `xor r64, r64` (`27`) when EFLAGS is provably dead and
+/// the next instruction does not immediately overwrite or copy-fold `r`.
+pub fn xa_peep_o2_zero_ri(ins: Val, acc: Val, rem: Val) -> Val {
+    if ((nth(2, ins) == 0) && (!(pairp(rem) && (al_truthy(xa_o2_overwrites_reg_p(head(rem), nth(1, ins))) || ((head(head(rem)) == 1) && (nth(2, head(rem)) == nth(1, ins)))))) && al_truthy(xa_peep_eflags_dead_p(rem, 3))) {
+        cons(vec![27, nth(1, ins), nth(1, ins)], acc)
     } else {
         cons(ins, acc)
     }
 }
 
 /// Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
-/// EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
-pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
+/// EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) lazily inspect `rem` for a flag-killing next instruction.
+pub fn xa_peep_o2_emit(ins: Val, acc: Val, rem: Val) -> Val {
+    let op2 = head(ins);
     if acc.is_none() {
-        if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
+        if (op2 == 4) {
+            xa_peep_o2_zero_ri(ins, acc, rem)
+        } else if (((op2 == 11) || (op2 == 12) || (op2 == 32) || (op2 == 33)) && (nth(2, ins) == 0) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(rem)))) {
             acc
         } else {
             cons(ins, acc)
@@ -4207,10 +4376,9 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
     } else {
         let prev = head(acc);
         let op1 = head(prev);
-        let op2 = head(ins);
         match op2 {
             0 => {
-                xa_peep_o2_emit_lbl(ins, acc, next_ins)
+                xa_peep_o2_emit_lbl(ins, acc, rem)
             }
             1 => {
                 if (nth(1, ins) == nth(2, ins)) {
@@ -4224,69 +4392,85 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                     if ((((i1 == rb) && (i2 == ra)) || ((i1 == ra) && (i2 == rb))) && (xa_peep_op_modifies_reg_p(prev, ra)).is_none() && (xa_peep_op_modifies_reg_p(prev, rb)).is_none()) {
                         acc
                     } else {
-                        xa_peep_o2_emit_mov(prev, ins, acc, next_ins)
+                        xa_peep_o2_emit_mov(prev, ins, acc, rem)
                     }
                 } else {
-                    xa_peep_o2_emit_mov(prev, ins, acc, next_ins)
+                    xa_peep_o2_emit_mov(prev, ins, acc, rem)
                 }
             }
             2 => {
                 if (op1 == 1) {
                     if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
-                        xa_peep_o2_emit(vec![2, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc), next_ins)
+                        xa_peep_o2_emit(vec![2, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc), rem)
                     } else {
-                        xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+                        xa_peep_o2_emit_copy3(prev, ins, acc, rem)
                     }
                 } else if (op1 == 14) {
-                    xa_peep_o2_fold_lea(prev, ins, 2, acc, next_ins)
+                    xa_peep_o2_fold_lea(prev, ins, 2, acc, rem)
                 } else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(2, ins) == 5) && (nth(2, prev) == nth(3, ins))) {
-                    xa_peep_o2_fold_storeload(nth(3, prev), nth(1, ins), acc, next_ins)
+                    xa_peep_o2_fold_storeload(nth(3, prev), nth(1, ins), acc, rem)
                 } else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
                     acc
                 } else {
-                    let fw = xa_peep_fwd_storeload2(ins, acc);
-                    if fw.is_none() {
-                        cons(ins, acc)
+                    let ds = (if ((op1 == 3) || (op1 == 142)) { xa_peep_o2_dead_before_store(prev, ins, acc, rem) } else { None });
+                    if (!ds.is_none()) {
+                        ds
+                    } else if (nth(2, ins) == 5) {
+                        let fw = xa_peep_fwd_storeload2(ins, acc);
+                        if fw.is_none() {
+                            cons(ins, acc)
+                        } else {
+                            fw
+                        }
                     } else {
-                        fw
+                        cons(ins, acc)
                     }
                 }
             }
             3 => {
-                if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, ins) == 5) && (nth(1, prev) == nth(3, ins)) && (nth(3, prev) == nth(2, ins)) && (!(nth(1, prev) == 5))) {
+                if ((op1 == 1) && (nth(3, ins) == nth(1, prev)) && (!(nth(1, prev) == nth(2, prev)))) {
+                    cons(vec![3, nth(1, ins), nth(2, ins), nth(2, prev)], acc)
+                } else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, ins) == 5) && (nth(1, prev) == nth(3, ins)) && (nth(3, prev) == nth(2, ins)) && (!(nth(1, prev) == 5))) {
                     acc
                 } else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(1, ins) == 5) && (nth(2, prev) == nth(2, ins))) {
-                    xa_peep_o2_emit(ins, tail(acc), next_ins)
+                    xa_peep_o2_emit(ins, tail(acc), rem)
                 } else {
                     cons(ins, acc)
                 }
             }
             4 => {
                 if (op1 == 14) {
-                    xa_peep_o2_fold_lea(prev, ins, 4, acc, next_ins)
+                    xa_peep_o2_fold_lea(prev, ins, 4, acc, rem)
                 } else if ((op1 == 4) && (nth(1, prev) == nth(1, ins))) {
-                    xa_peep_o2_emit(ins, tail(acc), next_ins)
+                    xa_peep_o2_emit(ins, tail(acc), rem)
                 } else if (op1 == 1) {
                     if (nth(1, prev) == nth(1, ins)) {
-                        xa_peep_o2_emit(ins, tail(acc), next_ins)
+                        xa_peep_o2_emit(ins, tail(acc), rem)
                     } else {
-                        xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+                        xa_peep_o2_emit_copy3(prev, ins, acc, rem)
                     }
                 } else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins))) {
-                    xa_peep_o2_emit(ins, tail(acc), next_ins)
+                    xa_peep_o2_emit(ins, tail(acc), rem)
+                } else if ((op1 == 3) || (op1 == 142)) {
+                    let ds = xa_peep_o2_dead_before_store(prev, ins, acc, rem);
+                    if (!ds.is_none()) {
+                        ds
+                    } else {
+                        xa_peep_o2_zero_ri(ins, acc, rem)
+                    }
                 } else {
-                    cons(ins, acc)
+                    xa_peep_o2_zero_ri(ins, acc, rem)
                 }
             }
             11 => {
-                if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
+                if ((nth(2, ins) == 0) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(rem)))) {
                     acc
-                } else if ((op1 == 11) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                } else if ((op1 == 11) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(rem)))) {
                     let sum_2 = (nth(2, prev) + nth(2, ins));
                     if (sum_2 == 0) {
                         tail(acc)
                     } else if al_truthy(xa_i32_fits(sum_2)) {
-                        xa_peep_o2_emit(vec![11, nth(1, ins), sum_2], tail(acc), next_ins)
+                        xa_peep_o2_emit(vec![11, nth(1, ins), sum_2], tail(acc), rem)
                     } else {
                         cons(ins, acc)
                     }
@@ -4295,14 +4479,14 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                 }
             }
             12 => {
-                if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
+                if ((nth(2, ins) == 0) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(rem)))) {
                     acc
-                } else if ((op1 == 12) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                } else if ((op1 == 12) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(rem)))) {
                     let sum_2 = (nth(2, prev) + nth(2, ins));
                     if (sum_2 == 0) {
                         tail(acc)
                     } else if al_truthy(xa_i32_fits(sum_2)) {
-                        xa_peep_o2_emit(vec![12, nth(1, ins), sum_2], tail(acc), next_ins)
+                        xa_peep_o2_emit(vec![12, nth(1, ins), sum_2], tail(acc), rem)
                     } else {
                         cons(ins, acc)
                     }
@@ -4313,26 +4497,40 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             14 => {
                 if (op1 == 1) {
                     if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
-                        xa_peep_o2_emit(vec![14, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc), next_ins)
+                        xa_peep_o2_emit(vec![14, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc), rem)
                     } else {
-                        xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+                        xa_peep_o2_emit_copy3(prev, ins, acc, rem)
                     }
                 } else if (op1 == 14) {
-                    xa_peep_o2_fold_lea(prev, ins, 14, acc, next_ins)
+                    xa_peep_o2_fold_lea(prev, ins, 14, acc, rem)
+                } else if ((op1 == 3) || (op1 == 142)) {
+                    let ds = xa_peep_o2_dead_before_store(prev, ins, acc, rem);
+                    if ds.is_none() {
+                        cons(ins, acc)
+                    } else {
+                        ds
+                    }
                 } else {
                     cons(ins, acc)
                 }
             }
             16 => {
                 if (op1 == 1) {
-                    xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+                    xa_peep_o2_emit_copy3(prev, ins, acc, rem)
+                } else if ((op1 == 3) || (op1 == 142)) {
+                    let ds = xa_peep_o2_dead_before_store(prev, ins, acc, rem);
+                    if ds.is_none() {
+                        cons(ins, acc)
+                    } else {
+                        ds
+                    }
                 } else {
                     cons(ins, acc)
                 }
             }
             19 => {
                 if (op1 == 18) {
-                    xa_peep_o2_fold_pp(nth(1, prev), nth(1, ins), tail(acc), next_ins)
+                    xa_peep_o2_fold_pp(nth(1, prev), nth(1, ins), tail(acc), rem)
                 } else {
                     cons(ins, acc)
                 }
@@ -4340,7 +4538,7 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             31 => {
                 if ((op1 == 31) && (nth(1, prev) == nth(1, ins))) {
                     let k = (nth(2, prev) & nth(2, ins));
-                    xa_peep_o2_emit(vec![31, nth(1, ins), k], tail(acc), next_ins)
+                    xa_peep_o2_emit(vec![31, nth(1, ins), k], tail(acc), rem)
                 } else {
                     cons(ins, acc)
                 }
@@ -4348,12 +4546,12 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             34 => {
                 if (nth(2, ins) == 0) {
                     acc
-                } else if ((op1 == 34) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                } else if ((op1 == 34) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(rem)))) {
                     let k1 = nth(2, prev);
                     let k2 = nth(2, ins);
                     let sum_2 = (k1 + k2);
                     if ((k1 > 0) && (k1 < 64) && (k2 > 0) && (k2 < 64) && (sum_2 < 64)) {
-                        xa_peep_o2_emit(vec![34, nth(1, ins), sum_2], tail(acc), next_ins)
+                        xa_peep_o2_emit(vec![34, nth(1, ins), sum_2], tail(acc), rem)
                     } else {
                         cons(ins, acc)
                     }
@@ -4364,12 +4562,12 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             36 => {
                 if (nth(2, ins) == 0) {
                     acc
-                } else if ((op1 == 36) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                } else if ((op1 == 36) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(rem)))) {
                     let k1 = nth(2, prev);
                     let k2 = nth(2, ins);
                     let sum_2 = (k1 + k2);
                     if ((k1 > 0) && (k1 < 64) && (k2 > 0) && (k2 < 64) && (sum_2 < 64)) {
-                        xa_peep_o2_emit(vec![36, nth(1, ins), sum_2], tail(acc), next_ins)
+                        xa_peep_o2_emit(vec![36, nth(1, ins), sum_2], tail(acc), rem)
                     } else {
                         cons(ins, acc)
                     }
@@ -4385,7 +4583,7 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                 }
             }
             32 | 33 => {
-                if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
+                if ((nth(2, ins) == 0) && al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(rem)))) {
                     acc
                 } else {
                     cons(ins, acc)
@@ -4420,13 +4618,13 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
 }
 
 /// Drop redundant jumps/conditional branches immediately preceding their target label (even across align16).
-pub fn xa_peep_o2_emit_lbl(ins: Val, acc: Val, next_ins: Val) -> Val {
+pub fn xa_peep_o2_emit_lbl(ins: Val, acc: Val, rem: Val) -> Val {
     let lbl = nth(1, ins);
     let prev = head(acc);
     if al_truthy(xa_o2_branch_to_p(prev, lbl)) {
-        xa_peep_o2_emit(ins, tail(acc), next_ins)
+        xa_peep_o2_emit(ins, tail(acc), rem)
     } else if ((head(prev) == 51) && (!tail(acc).is_none()) && al_truthy(xa_o2_branch_to_p(head(tail(acc)), lbl))) {
-        xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))), next_ins)
+        xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))), rem)
     } else {
         cons(ins, acc)
     }
@@ -4447,17 +4645,30 @@ pub fn xa_peep_o2_copy3_rewrite(prev2: Val, rc: Val) -> Val {
     }
 }
 
-/// O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC.
-pub fn xa_peep_o2_emit_copy3(prev: Val, ins: Val, acc: Val, next_ins: Val) -> Val {
+/// Identify register-immediate ALU/shift opcodes eligible for O2 `mov rA,rB; op rA,imm; mov rB,rA; kill rA` folding.
+pub fn xa_peep_o2_alu_ri_p(op: Val) -> Val {
+    ((op == 11) || ((op == 12) || ((op == 31) || ((op == 32) || ((op == 33) || ((op == 34) || ((op == 35) || (op == 36))))))))
+}
+
+/// O2 3/4-instruction window collapsing `prod rB; mov rC, rB; kill rB` into `prod rC`, and collapsing
+/// `mov rA, rB; alu-ri rA, imm; mov rB, rA; kill rA` directly into `alu-ri rB, imm` (exact same EFLAGS).
+pub fn xa_peep_o2_emit_copy3(prev: Val, ins: Val, acc: Val, rem: Val) -> Val {
     if ((!tail(acc).is_none()) && (head(prev) == 1)) {
         let prev2 = head(tail(acc));
         let op2a = head(prev2);
         if (al_truthy(xa_peep_o2_copy3_src_p(op2a)) && (nth(2, prev) == nth(1, prev2)) && (!(nth(1, prev) == nth(2, prev))) && al_truthy(xa_o2_overwrites_reg_p(ins, nth(1, prev2)))) {
             let rc = nth(1, prev);
             if ((op2a == 1) && (rc == nth(2, prev2))) {
-                xa_peep_o2_emit(ins, tail(tail(acc)), next_ins)
+                xa_peep_o2_emit(ins, tail(tail(acc)), rem)
             } else {
-                xa_peep_o2_emit(ins, cons(xa_peep_o2_copy3_rewrite(prev2, rc), tail(tail(acc))), next_ins)
+                xa_peep_o2_emit(ins, cons(xa_peep_o2_copy3_rewrite(prev2, rc), tail(tail(acc))), rem)
+            }
+        } else if (al_truthy(xa_peep_o2_alu_ri_p(op2a)) && (nth(2, prev) == nth(1, prev2)) && (!(nth(1, prev) == nth(2, prev))) && (!tail(tail(acc)).is_none()) && al_truthy(xa_o2_overwrites_reg_p(ins, nth(1, prev2)))) {
+            let prev3 = head(tail(tail(acc)));
+            if ((head(prev3) == 1) && (nth(1, prev3) == nth(1, prev2)) && (nth(2, prev3) == nth(1, prev))) {
+                xa_peep_o2_emit(ins, cons(vec![op2a, nth(1, prev), nth(2, prev2)], tail(tail(tail(acc)))), rem)
+            } else {
+                cons(ins, acc)
             }
         } else {
             cons(ins, acc)
@@ -4468,7 +4679,7 @@ pub fn xa_peep_o2_emit_copy3(prev: Val, ins: Val, acc: Val, next_ins: Val) -> Va
 }
 
 /// O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
-pub fn xa_peep_o2_fold_movmov(prev: Val, ins: Val, acc: Val, next_ins: Val) -> Val {
+pub fn xa_peep_o2_fold_movmov(prev: Val, ins: Val, acc: Val, rem: Val) -> Val {
     let p1 = nth(1, prev);
     let p2 = nth(2, prev);
     let i1 = nth(1, ins);
@@ -4479,30 +4690,30 @@ pub fn xa_peep_o2_fold_movmov(prev: Val, ins: Val, acc: Val, next_ins: Val) -> V
         if (p2 == i2) {
             acc
         } else if (!(i2 == i1)) {
-            xa_peep_o2_emit(ins, tail(acc), next_ins)
+            xa_peep_o2_emit(ins, tail(acc), rem)
         } else {
             cons(ins, acc)
         }
     } else {
-        xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+        xa_peep_o2_emit_copy3(prev, ins, acc, rem)
     }
 }
 
 /// Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole.
-pub fn xa_peep_o2_fold_pp(src: Val, dst: Val, acc: Val, next_ins: Val) -> Val {
+pub fn xa_peep_o2_fold_pp(src: Val, dst: Val, acc: Val, rem: Val) -> Val {
     if (src == dst) {
         acc
     } else {
-        xa_peep_o2_emit(vec![1, dst, src], acc, next_ins)
+        xa_peep_o2_emit(vec![1, dst, src], acc, rem)
     }
 }
 
 /// Forward a stored rbp stack value directly into a subsequent reload during O2 peephole.
-pub fn xa_peep_o2_fold_storeload(sreg: Val, dreg: Val, acc: Val, next_ins: Val) -> Val {
+pub fn xa_peep_o2_fold_storeload(sreg: Val, dreg: Val, acc: Val, rem: Val) -> Val {
     if (sreg == dreg) {
         acc
     } else {
-        xa_peep_o2_emit(vec![1, dreg, sreg], acc, next_ins)
+        xa_peep_o2_emit(vec![1, dreg, sreg], acc, rem)
     }
 }
 
@@ -4521,36 +4732,94 @@ pub fn xa_peep_o2_loop(xs: Val, acc: Val, ftbl: Val, dead: Val, chg: Val) -> Val
         cons(reverse(acc), chg)
     } else {
         let orig = head(xs);
-        let i0 = xa_peep_o2_norm_lea(orig);
         let r1 = tail(xs);
-        let next_ins = xa_peep_next_real_ins(r1);
-        let op0 = head(i0);
+        let op0 = head(orig);
         if al_truthy(dead) {
             if (op0 == 0) {
-                let a1 = xa_peep_o2_emit(i0, acc, next_ins);
-                xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
-            } else if al_truthy(xa_o2_pseudo_p(op0)) {
-                let a1 = xa_peep_o2_emit(i0, acc, next_ins);
-                xa_peep_o2_loop(r1, a1, ftbl, true, (if al_truthy(chg) { chg } else { (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+                let a1 = xa_peep_o2_emit(orig, acc, r1);
+                xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+            } else if ((op0 >= 46) && (op0 <= 51)) {
+                xa_peep_o2_loop(r1, cons(orig, acc), ftbl, true, chg)
             } else {
                 xa_peep_o2_loop(r1, acc, ftbl, true, true)
             }
-        } else if al_truthy(xa_peep_nop_p(i0)) {
-            xa_peep_o2_loop(r1, acc, ftbl, None, true)
         } else {
-            let ti = (if ((!ftbl.is_none()) && ((op0 == 7) || (op0 == 8) || (op0 == 5) || (op0 == 6))) { xa_o2_thread_inst(i0, ftbl) } else { i0 });
-            let top = head(ti);
-            let a1 = xa_peep_o2_emit(ti, acc, next_ins);
-            let nchg = (if al_truthy(chg) { chg } else { (!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) });
-            xa_peep_o2_loop(r1, a1, ftbl, xa_o2_term_p(top), nchg)
+            match op0 {
+                0 | 2 | 3 | 4 | 11 | 12 | 16 | 19 | 31 | 32 | 33 | 79 | 80 => {
+                    let a1 = xa_peep_o2_emit(orig, acc, r1);
+                    xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+                }
+                1 => {
+                    if (nth(1, orig) == nth(2, orig)) {
+                        xa_peep_o2_loop(r1, acc, ftbl, None, true)
+                    } else {
+                        let a1 = xa_peep_o2_emit(orig, acc, r1);
+                        xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+                    }
+                }
+                14 => {
+                    let i0 = (if (nth(3, orig) == 0) { vec![1, nth(1, orig), nth(2, orig)] } else { orig });
+                    if ((head(i0) == 1) && (nth(1, i0) == nth(2, i0))) {
+                        xa_peep_o2_loop(r1, acc, ftbl, None, true)
+                    } else {
+                        let a1 = xa_peep_o2_emit(i0, acc, r1);
+                        xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+                    }
+                }
+                34 | 36 => {
+                    if (nth(2, orig) == 0) {
+                        xa_peep_o2_loop(r1, acc, ftbl, None, true)
+                    } else {
+                        let a1 = xa_peep_o2_emit(orig, acc, r1);
+                        xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+                    }
+                }
+                35 => {
+                    if (nth(2, orig) == 0) {
+                        xa_peep_o2_loop(r1, acc, ftbl, None, true)
+                    } else {
+                        xa_peep_o2_loop(r1, cons(orig, acc), ftbl, None, chg)
+                    }
+                }
+                94 => {
+                    if (nth(1, orig) == nth(2, orig)) {
+                        xa_peep_o2_loop(r1, acc, ftbl, None, true)
+                    } else {
+                        let a1 = xa_peep_o2_emit(orig, acc, r1);
+                        xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+                    }
+                }
+                7 | 8 => {
+                    let ti = (if ftbl.is_none() { orig } else { xa_o2_thread_inst(orig, ftbl) });
+                    let nchg = (if al_truthy(chg) { chg } else { (!(al_eq(ti, orig))) });
+                    xa_peep_o2_loop(r1, cons(ti, acc), ftbl, true, nchg)
+                }
+                5 | 6 => {
+                    let ti = (if ftbl.is_none() { orig } else { xa_o2_thread_inst(orig, ftbl) });
+                    let nchg = (if al_truthy(chg) { chg } else { (!(al_eq(ti, orig))) });
+                    xa_peep_o2_loop(r1, cons(ti, acc), ftbl, None, nchg)
+                }
+                21 | 60 => {
+                    xa_peep_o2_loop(r1, cons(orig, acc), ftbl, true, chg)
+                }
+                _ => {
+                    xa_peep_o2_loop(r1, cons(orig, acc), ftbl, None, chg)
+                }
+            }
         }
     }
 }
 
 /// Runs one `-O2` IR peephole/jump-threading/DCE pass and returns `(insts . changed-p)` so `xa-peephole-o2` skips redundant passes.
 pub fn xa_peep_o2_pass_chg(insts: Val) -> Val {
-    let ftbl = xa_o2_build_fwd_loop(insts, None);
-    xa_peep_o2_loop(insts, None, ftbl, None, None)
+    let ftbl = xa_o2_build_fwd_loop(insts, None, 0);
+    if al_eq(ftbl, sym("xa-need-norm")) {
+        let n = xa_norm_insts_loop(insts, None);
+        let ftbl2 = xa_o2_build_fwd_loop(n, None, 0);
+        xa_peep_o2_loop(n, None, ftbl2, None, None)
+    } else {
+        xa_peep_o2_loop(insts, None, ftbl, None, None)
+    }
 }
 
 /// Build the jump-threading table and execute one full O2 optimization pass over an IR stream.
@@ -4560,7 +4829,7 @@ pub fn xa_peep_o2_pass(insts: Val) -> Val {
 
 /// Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge.
 pub fn xa_peephole_o2(insts: Val) -> Val {
-    let p1 = xa_peep_o2_pass_chg(xa_norm_insts(insts));
+    let p1 = xa_peep_o2_pass_chg(insts);
     if al_truthy(tail(p1)) {
         xa_peep_o2_pass(head(p1))
     } else {
@@ -7200,7 +7469,7 @@ pub fn xa_enc_jccs_raw(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Va
 pub fn xa_enc_rel5_dst(opc: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
     let nxt = al_wrap((vaddr + 5));
     let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
-    cons(xa_pk1_u32(opc, rel), acc)
+    cons((360287970189639680 | (opc | al_wrap(((rel & 4294967295) << 8)))), acc)
 }
 
 /// Encode a 5-byte rel32 direct jmp (0xE9) or call (0xE8) relative to the next instruction vaddr.
@@ -7213,7 +7482,7 @@ pub fn xa_enc_jcc_dst(cc: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val 
     let ccnum = xa_cc_code(cc);
     let nxt = al_wrap((vaddr + 6));
     let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
-    cons(xa_pk2_u32(15, al_wrap((128 + ccnum)), rel), acc)
+    cons((432345564227567631 | (al_wrap((al_wrap((128 + ccnum)) << 8)) | al_wrap(((rel & 4294967295) << 16)))), acc)
 }
 
 /// Encode a 6-byte near conditional jump (0x0F 0x80+cc rel32) relative to the next instruction vaddr.
@@ -7609,7 +7878,7 @@ pub fn xa_enc_ripop_dst(opc: Val, r: Val, lbl: Val, dst: Val, vaddr: Val, acc: V
     let mrm = xa_modrm(0, xa_reg_lo(r), 5);
     let nxt = al_wrap((vaddr + 7));
     let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
-    cons(xa_pk3_u32(rex, opc, mrm, rel), acc)
+    cons((504403158265495552 | (rex | (al_wrap((opc << 8)) | (al_wrap((mrm << 16)) | al_wrap(((rel & 4294967295) << 24)))))), acc)
 }
 
 /// Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
@@ -8418,7 +8687,7 @@ pub fn xa_stream_enc_jcc(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> 
 pub fn xa_stream_push_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
     let rex = xa_rex_w1(xa_reg_hi(r), 0);
     let mrm = xa_modrm(0, xa_reg_lo(r), 5);
-    let pfx = xa_pk3(rex, opc, mrm);
+    let pfx = (216172782113783808 | (rex | (al_wrap((opc << 8)) | al_wrap((mrm << 16)))));
     let a1 = cons(pfx, acc);
     let nxt = al_wrap((vaddr + 7));
     let ref_ = cons(lbl, nxt);
@@ -8504,11 +8773,12 @@ pub fn xa_can_short_br_pos_p(lbl: Val, pos: Val, acnt: Val, tbl: Val) -> Val {
     }
 }
 
-/// Fused pass-1 scan over one function's numeric IR that sizes instructions and records label, relaxable-branch,
-/// and align events; returns `nil` if symbolic opcodes require normalization.
-pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, vbase: Val, acnt: Val, run: Val, evts: Val, nlbls: Val, hasbr: Val) -> Val {
+/// Fused pass-1 scan over one function's numeric IR that sizes instructions and records compact label,
+/// relaxable-branch, and align events in 5 registers (`meta` packs hasbr|acnt<<1|nlbls<<21); returns `nil`
+/// if symbolic opcodes require normalization.
+pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, run: Val, evts: Val, meta: Val) -> Val {
     if insts.is_none() {
-        vec![pos, run, evts, nlbls, hasbr]
+        vec![pos, run, evts, (meta >> 21), (!((meta & 1) == 0))]
     } else {
         let ins = head(insts);
         let rest = tail(insts);
@@ -8516,77 +8786,86 @@ pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, vbase: Val, acnt: Val, run
         match op {
             0 => {
                 let lbl = head(tail(ins));
-                xa_stream_pass1_align_fn(rest, pos, vbase, acnt, 0, cons(vec![0, run, pos, acnt, lbl], evts), al_wrap((nlbls + 1)), hasbr)
+                let pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575));
+                xa_stream_pass1_align_fn(rest, pos, 0, cons(cons(al_wrap((run << 6)), cons(pa, lbl)), evts), al_wrap((meta + 2097152)))
             }
             1 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), vbase, acnt, al_wrap((run + 3)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), al_wrap((run + 3)), evts, meta)
             }
             2 | 14 => {
                 let t1 = tail(ins);
                 let t2 = tail(t1);
-                let sz = al_wrap((2 + xa_mem_tail_len(head(t2), head(tail(t2)))));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+                let bl = (head(t2) & 7);
+                let disp = head(tail(t2));
+                let sib = (if (bl == 4) { 1 } else { 0 });
+                let sz = (if ((disp == 0) && (!(bl == 5))) { al_wrap((3 + sib)) } else { (if ((disp >= -128) && (disp <= 127)) { al_wrap((4 + sib)) } else { al_wrap((7 + sib)) }) });
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
             }
             3 | 39 => {
                 let t1 = tail(ins);
-                let sz = al_wrap((2 + xa_mem_tail_len(head(t1), head(tail(t1)))));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+                let bl = (head(t1) & 7);
+                let disp = head(tail(t1));
+                let sib = (if (bl == 4) { 1 } else { 0 });
+                let sz = (if ((disp == 0) && (!(bl == 5))) { al_wrap((3 + sib)) } else { (if ((disp >= -128) && (disp <= 127)) { al_wrap((4 + sib)) } else { al_wrap((7 + sib)) }) });
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
             }
             4 => {
                 let t1 = tail(ins);
                 let sz = xa_movri_size(head(t1), head(tail(t1)));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
             }
             5 => {
                 let lbl = head(tail(tail(ins)));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 6)), vbase, acnt, 0, cons(vec![5, run, pos, acnt, lbl], evts), nlbls, true)
+                let pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575));
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 6)), 0, cons(cons((al_wrap((run << 6)) | 5), cons(pa, lbl)), evts), (meta | 1))
             }
             6 | 8 | 52 | 53 | 54 | 68 | 75 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 2)), vbase, acnt, al_wrap((run + 2)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 2)), al_wrap((run + 2)), evts, meta)
             }
             7 => {
                 let lbl = head(tail(ins));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), vbase, acnt, 0, cons(vec![7, run, pos, acnt, lbl], evts), nlbls, true)
+                let pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575));
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), 0, cons(cons((al_wrap((run << 6)) | 7), cons(pa, lbl)), evts), (meta | 1))
             }
             9 | 69 | 79 | 80 | 92 | 93 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), vbase, acnt, al_wrap((run + 5)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), al_wrap((run + 5)), evts, meta)
             }
             10 | 11 | 12 | 31 | 32 | 33 => {
                 let imm = head(tail(tail(ins)));
                 let sz = (if ((imm >= -128) && (imm <= 127)) { 4 } else { 7 });
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
             }
             13 => {
                 let t1 = tail(ins);
                 let sz = xa_testri_size(head(t1), head(tail(t1)));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
             }
             15 | 16 | 17 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 7)), vbase, acnt, al_wrap((run + 7)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 7)), al_wrap((run + 7)), evts, meta)
             }
             18 | 19 => {
                 let sz = (if (head(tail(ins)) >= 8) { 2 } else { 1 });
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
             }
             21 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 1)), vbase, acnt, al_wrap((run + 1)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 1)), al_wrap((run + 1)), evts, meta)
             }
             22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), vbase, acnt, al_wrap((run + 3)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), al_wrap((run + 3)), evts, meta)
             }
             34 | 35 | 36 | 37 | 76 | 78 | 139 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 4)), vbase, acnt, al_wrap((run + 4)), evts, nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + 4)), al_wrap((run + 4)), evts, meta)
             }
             51 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align16_pad(pos))), vbase, al_wrap((acnt + 1)), 0, cons(vec![51, run], evts), nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align16_pad(pos))), 0, cons((al_wrap((run << 6)) | 51), evts), al_wrap((meta + 2)))
             }
             50 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align8_pad(pos))), vbase, al_wrap((acnt + 1)), 0, cons(vec![50, run], evts), nlbls, hasbr)
+                xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align8_pad(pos))), 0, cons((al_wrap((run << 6)) | 50), evts), al_wrap((meta + 2)))
             }
             _ => {
                 if numberp(op) {
                     let sz = xa_inst_size(ins, pos);
-                    xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+                    xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
                 } else {
                     None
                 }
@@ -8595,54 +8874,47 @@ pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, vbase: Val, acnt: Val, run
     }
 }
 
-/// Populates a hash map of label -> packed `(pos, acnt)` from pass-1 events for branch-relaxation lookup in functions with >8 labels.
+/// Populates a hash map of label -> packed `(pos, acnt)` from compact pass-1 events for branch-relaxation lookup (>8 labels).
 pub fn xa_build_tbla_map(fevts: Val, tbl: Val) -> Val {
     if fevts.is_none() {
         tbl
     } else {
         let ev = head(fevts);
-        if (head(ev) == 0) {
-            let r2 = tail(tail(ev));
-            let pos = head(r2);
-            let r3 = tail(r2);
-            let acnt = head(r3);
-            let lbl = head(tail(r3));
-            xa_build_tbla_map(tail(fevts), map_put(tbl, lbl, xa_pack_pos_acnt(pos, acnt)))
+        if (pairp(ev) && ((head(ev) & 63) == 0)) {
+            let pl = tail(ev);
+            xa_build_tbla_map(tail(fevts), map_put(tbl, tail(pl), head(pl)))
         } else {
             xa_build_tbla_map(tail(fevts), tbl)
         }
     }
 }
 
-/// Builds an alist of `(lbl . packed (pos, acnt))` from pass-1 events for allocation-light branch relaxation in functions with <=8 labels.
+/// Builds an alist of `(lbl . packed (pos, acnt))` from compact pass-1 events for branch relaxation (<=8 labels).
 pub fn xa_build_tbla_alist(fevts: Val, tbl: Val) -> Val {
     if fevts.is_none() {
         tbl
     } else {
         let ev = head(fevts);
-        if (head(ev) == 0) {
-            let r2 = tail(tail(ev));
-            let pos = head(r2);
-            let r3 = tail(r2);
-            let acnt = head(r3);
-            let lbl = head(tail(r3));
-            xa_build_tbla_alist(tail(fevts), cons(cons(lbl, xa_pack_pos_acnt(pos, acnt)), tbl))
+        if (pairp(ev) && ((head(ev) & 63) == 0)) {
+            let pl = tail(ev);
+            xa_build_tbla_alist(tail(fevts), cons(cons(tail(pl), head(pl)), tbl))
         } else {
             xa_build_tbla_alist(tail(fevts), tbl)
         }
     }
 }
 
-/// Commits final global and local label virtual addresses directly from pass-1 events when a function has no relaxable branches.
+/// Commits final global and local label virtual addresses directly from compact pass-1 events when a function has no relaxable branches.
 pub fn xa_apply_evts_nobr(fevts: Val, vbase: Val, usemap: Val, gtbl: Val, ltbl: Val) -> Val {
     if fevts.is_none() {
         cons(gtbl, ltbl)
     } else {
         let ev = head(fevts);
-        if (head(ev) == 0) {
-            let r2 = tail(tail(ev));
-            let pos = head(r2);
-            let lbl = head(tail(tail(r2)));
+        if (pairp(ev) && ((head(ev) & 63) == 0)) {
+            let pl = tail(ev);
+            let pa = head(pl);
+            let lbl = tail(pl);
+            let pos = (if pairp(pa) { head(pa) } else { (pa >> 20) });
             let addr = al_wrap((vbase + pos));
             if numberp(lbl) {
                 xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, (if al_truthy(usemap) { map_put(ltbl, lbl, addr) } else { cons(cons(lbl, addr), ltbl) }))
@@ -8660,7 +8932,7 @@ pub fn xa_stream_add_ir(insts: Val, vbase: Val, sst: Val) -> Val {
     xa_stream_add_fn_ir(insts, vbase, sst)
 }
 
-/// Walks pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
+/// Walks compact pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
 /// align padding and label addresses, and record per-branch short flags.
 pub fn xa_relax_fn_events(evts: Val, newp: Val, vbase: Val, tbla: Val, usemap: Val, gtbl: Val, ltbl: Val, brflags: Val) -> Val {
     if evts.is_none() {
@@ -8668,47 +8940,47 @@ pub fn xa_relax_fn_events(evts: Val, newp: Val, vbase: Val, tbla: Val, usemap: V
     } else {
         let ev = head(evts);
         let rest = tail(evts);
-        let op = head(ev);
-        let r1 = tail(ev);
-        let p0 = al_wrap((newp + head(r1)));
-        match op {
-            0 => {
-                let lbl = head(tail(tail(tail(r1))));
-                let addr = al_wrap((vbase + p0));
-                if numberp(lbl) {
-                    xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, (if al_truthy(usemap) { map_put(ltbl, lbl, addr) } else { cons(cons(lbl, addr), ltbl) }), brflags)
-                } else {
-                    xa_relax_fn_events(rest, p0, vbase, tbla, usemap, map_put((if gtbl.is_none() { HashMap::new() } else { gtbl }), lbl, addr), ltbl, brflags)
+        if pairp(ev) {
+            let hdr = head(ev);
+            let op = (hdr & 63);
+            let p0 = al_wrap((newp + (hdr >> 6)));
+            let pl = tail(ev);
+            let pa = head(pl);
+            let lbl = tail(pl);
+            match op {
+                0 => {
+                    let addr = al_wrap((vbase + p0));
+                    if numberp(lbl) {
+                        xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, (if al_truthy(usemap) { map_put(ltbl, lbl, addr) } else { cons(cons(lbl, addr), ltbl) }), brflags)
+                    } else {
+                        xa_relax_fn_events(rest, p0, vbase, tbla, usemap, map_put((if gtbl.is_none() { HashMap::new() } else { gtbl }), lbl, addr), ltbl, brflags)
+                    }
+                }
+                5 => {
+                    let oldp = (if pairp(pa) { head(pa) } else { (pa >> 20) });
+                    let acnt = (if pairp(pa) { tail(pa) } else { (pa & 1048575) });
+                    if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)) {
+                        xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags))
+                    } else {
+                        xa_relax_fn_events(rest, al_wrap((p0 + 6)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
+                    }
+                }
+                _ => {
+                    let oldp = (if pairp(pa) { head(pa) } else { (pa >> 20) });
+                    let acnt = (if pairp(pa) { tail(pa) } else { (pa & 1048575) });
+                    if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)) {
+                        xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags))
+                    } else {
+                        xa_relax_fn_events(rest, al_wrap((p0 + 5)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
+                    }
                 }
             }
-            5 => {
-                let r2 = tail(r1);
-                let oldp = head(r2);
-                let r3 = tail(r2);
-                let acnt = head(r3);
-                let lbl = head(tail(r3));
-                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)) {
-                    xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags))
-                } else {
-                    xa_relax_fn_events(rest, al_wrap((p0 + 6)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
-                }
-            }
-            7 => {
-                let r2 = tail(r1);
-                let oldp = head(r2);
-                let r3 = tail(r2);
-                let acnt = head(r3);
-                let lbl = head(tail(r3));
-                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)) {
-                    xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags))
-                } else {
-                    xa_relax_fn_events(rest, al_wrap((p0 + 5)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
-                }
-            }
-            51 => {
+        } else {
+            let op = (ev & 63);
+            let p0 = al_wrap((newp + (ev >> 6)));
+            if (op == 51) {
                 xa_relax_fn_events(rest, al_wrap((p0 + xa_align16_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
-            }
-            _ => {
+            } else {
                 xa_relax_fn_events(rest, al_wrap((p0 + xa_align8_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
             }
         }
@@ -8761,90 +9033,9 @@ pub fn xa_stream_fn_enc_inst(ins: Val, vaddr: Val, gtbl: Val, ltbl: Val, acc: Va
     }
 }
 
-/// Pass-2 fast-path encoder for `[base + disp]` memory ops (handling `rbp`/`r13` zero-disp and `rsp`/`r12` SIB
-/// rules) that tail-continues `xa-stream-fn-pass2-loop`.
-pub fn xa_stream_fn_p2_memop(w: Val, opc: Val, r: Val, base: Val, disp: Val, rest: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
-    let rex = xa_rex_rb(w, xa_reg_hi(r), xa_reg_hi(base));
-    let rl = xa_reg_lo(r);
-    let bl = xa_reg_lo(base);
-    let hassib = (bl == 4);
-    if ((disp == 0) && (!(bl == 5))) {
-        if al_truthy(hassib) {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(rex, opc, xa_modrm(0, rl, bl), 36), acc))
-        } else {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, cons(xa_pk3(rex, opc, xa_modrm(0, rl, bl)), acc))
-        }
-    } else if ((disp >= -128) && (disp <= 127)) {
-        if al_truthy(hassib) {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, cons(xa_pk5(rex, opc, xa_modrm(1, rl, bl), 36, disp), acc))
-        } else {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(rex, opc, xa_modrm(1, rl, bl), disp), acc))
-        }
-    } else {
-        let d32 = xa_chk_i32(disp, "mem32");
-        let mrm = xa_modrm(2, rl, bl);
-        if al_truthy(hassib) {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 8)), vbase, gtbl, ltbl, brflags, cons(xa_pk1_u32(36, d32), cons(xa_pk3(rex, opc, mrm), acc)))
-        } else {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, cons(xa_pk3_u32(rex, opc, mrm, d32), acc))
-        }
-    }
-}
-
-/// Pass-2 fast-path encoder for `mov reg, imm` choosing the shortest `u32`/`i32`/`u64` encoding and tail-continuing `xa-stream-fn-pass2-loop`.
-pub fn xa_stream_fn_p2_movri(dst: Val, imm: Val, rest: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
-    let hi = xa_reg_hi(dst);
-    let dlo = xa_reg_lo(dst);
-    if al_truthy(xa_u32_fits(imm)) {
-        let opb = al_wrap((184 + dlo));
-        if (hi == 1) {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, brflags, cons(xa_pk2_u32(65, opb, imm), acc))
-        } else {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, cons(xa_pk1_u32(opb, imm), acc))
-        }
-    } else {
-        let rex = xa_rex_b(hi);
-        if al_truthy(xa_i32_fits(imm)) {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, cons(xa_pk3_u32(rex, 199, xa_modrm(3, 0, dlo), imm), acc))
-        } else {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 10)), vbase, gtbl, ltbl, brflags, xa_push_u64_raw(imm, cons(xa_pk2(rex, al_wrap((184 + dlo))), acc)))
-        }
-    }
-}
-
-/// Pass-2 fast-path encoder for 64-bit register-immediate ALU ops (`0x83` `imm8` vs `0x81` `imm32`) that tail-continues `xa-stream-fn-pass2-loop`.
-pub fn xa_stream_fn_p2_aluri(op: Val, dst: Val, imm: Val, rest: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
-    let rex = xa_rex_b(xa_reg_hi(dst));
-    let mrm = xa_modrm(3, xa_alu_ri_ext(op), xa_reg_lo(dst));
-    if ((imm >= -128) && (imm <= 127)) {
-        xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(rex, 131, mrm, imm), acc))
-    } else {
-        xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, cons(xa_pk3_u32(rex, 129, mrm, xa_chk_i32(imm, "alu-ri")), acc))
-    }
-}
-
-/// Pass-2 fast-path encoder for `test reg, imm` using compact `0xA8`/`0xF6` forms for `[0,127]` or 7-byte `0xF7` `imm32`,
-/// tail-continuing `xa-stream-fn-pass2-loop`.
-pub fn xa_stream_fn_p2_testri(dst: Val, imm: Val, rest: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
-    if ((imm >= 0) && (imm <= 127)) {
-        if (dst == 0) {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, cons(xa_pk2(168, imm), acc))
-        } else if (dst <= 3) {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, cons(xa_pk3(246, xa_modrm(3, 0, dst), imm), acc))
-        } else if (dst <= 7) {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(64, 246, xa_modrm(3, 0, dst), imm), acc))
-        } else {
-            xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(dst)), imm), acc))
-        }
-    } else {
-        let rex = xa_rex_b(xa_reg_hi(dst));
-        let mrm = xa_modrm(3, 0, xa_reg_lo(dst));
-        xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, cons(xa_pk3_u32(rex, 247, mrm, xa_chk_i32(imm, "test-ri")), acc))
-    }
-}
-
-/// Tail-recursively encode one function's relaxed IR using separate global and function-local label maps.
-pub fn xa_stream_fn_pass2_loop(insts: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+/// 6-register direct self-TCO pass-2 encoder for one function's relaxed IR (valid whenever `vbase` is 16-byte aligned).
+/// Inlines the hot `memop`/`movri`/`aluri`/`testri` encoders to eliminate mutual tail-call frame churn.
+pub fn xa_stream_fn_pass2_loop(insts: Val, va: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
     if insts.is_none() {
         acc
     } else {
@@ -8853,25 +9044,108 @@ pub fn xa_stream_fn_pass2_loop(insts: Val, pos: Val, vbase: Val, gtbl: Val, ltbl
         let op = head(ins);
         match op {
             0 => {
-                xa_stream_fn_pass2_loop(rest, pos, vbase, gtbl, ltbl, brflags, acc)
+                xa_stream_fn_pass2_loop(rest, va, gtbl, ltbl, brflags, acc)
             }
             1 => {
                 let t1 = tail(ins);
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, xa_enc_movrr_raw(head(t1), head(tail(t1)), acc))
+                let dst = head(t1);
+                let src = head(tail(t1));
+                let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
+                let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons((216172782113818880 | (rex | al_wrap((mrm << 16)))), acc))
             }
-            2 => {
+            2 | 14 => {
                 let t1 = tail(ins);
                 let t2 = tail(t1);
-                xa_stream_fn_p2_memop(1, 139, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+                let r = head(t1);
+                let base = head(t2);
+                let disp = head(tail(t2));
+                let opc8 = (if (op == 2) { 35584 } else { 36096 });
+                let hdr = (xa_rex_w1(xa_reg_hi(r), xa_reg_hi(base)) | opc8);
+                let rl = xa_reg_lo(r);
+                let bl = xa_reg_lo(base);
+                let hassib = (bl == 4);
+                if ((disp == 0) && (!(bl == 5))) {
+                    let h3 = (hdr | al_wrap((xa_modrm(0, rl, bl) << 16)));
+                    if al_truthy(hassib) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376755691520 | h3), acc))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons((216172782113783808 | h3), acc))
+                    }
+                } else if ((disp >= -128) && (disp <= 127)) {
+                    let h3 = (hdr | al_wrap((xa_modrm(1, rl, bl) << 16)));
+                    if al_truthy(hassib) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 5)), gtbl, ltbl, brflags, cons((360287970793619456 | (h3 | al_wrap(((disp & 255) << 32)))), acc))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151711744 | (h3 | al_wrap(((disp & 255) << 24)))), acc))
+                    }
+                } else {
+                    let d32 = (xa_chk_i32(disp, "mem32") & 4294967295);
+                    let h3 = (hdr | al_wrap((xa_modrm(2, rl, bl) << 16)));
+                    if al_truthy(hassib) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 8)), gtbl, ltbl, brflags, cons((360287970189639716 | al_wrap((d32 << 8))), cons((216172782113783808 | h3), acc)))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, cons((504403158265495552 | (h3 | al_wrap((d32 << 24)))), acc))
+                    }
+                }
             }
-            3 => {
+            3 | 39 => {
                 let t1 = tail(ins);
                 let t2 = tail(t1);
-                xa_stream_fn_p2_memop(1, 137, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+                let base = head(t1);
+                let disp = head(t2);
+                let r = head(tail(t2));
+                let is3 = (op == 3);
+                let opc8 = (if al_truthy(is3) { 35072 } else { 34816 });
+                let hdr = (xa_rex_rb((if al_truthy(is3) { 1 } else { 0 }), xa_reg_hi(r), xa_reg_hi(base)) | opc8);
+                let rl = xa_reg_lo(r);
+                let bl = xa_reg_lo(base);
+                let hassib = (bl == 4);
+                if ((disp == 0) && (!(bl == 5))) {
+                    let h3 = (hdr | al_wrap((xa_modrm(0, rl, bl) << 16)));
+                    if al_truthy(hassib) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376755691520 | h3), acc))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons((216172782113783808 | h3), acc))
+                    }
+                } else if ((disp >= -128) && (disp <= 127)) {
+                    let h3 = (hdr | al_wrap((xa_modrm(1, rl, bl) << 16)));
+                    if al_truthy(hassib) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 5)), gtbl, ltbl, brflags, cons((360287970793619456 | (h3 | al_wrap(((disp & 255) << 32)))), acc))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151711744 | (h3 | al_wrap(((disp & 255) << 24)))), acc))
+                    }
+                } else {
+                    let d32 = (xa_chk_i32(disp, "mem32") & 4294967295);
+                    let h3 = (hdr | al_wrap((xa_modrm(2, rl, bl) << 16)));
+                    if al_truthy(hassib) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 8)), gtbl, ltbl, brflags, cons((360287970189639716 | al_wrap((d32 << 8))), cons((216172782113783808 | h3), acc)))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, cons((504403158265495552 | (h3 | al_wrap((d32 << 24)))), acc))
+                    }
+                }
             }
             4 => {
                 let t1 = tail(ins);
-                xa_stream_fn_p2_movri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+                let dst = head(t1);
+                let imm = head(tail(t1));
+                let hi = xa_reg_hi(dst);
+                let dlo = xa_reg_lo(dst);
+                if al_truthy(xa_u32_fits(imm)) {
+                    let opb = al_wrap((184 + dlo));
+                    if (hi == 1) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 6)), gtbl, ltbl, brflags, cons((432345564227567681 | (al_wrap((opb << 8)) | al_wrap((imm << 16)))), acc))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 5)), gtbl, ltbl, brflags, cons((360287970189639680 | (opb | al_wrap((imm << 8)))), acc))
+                    }
+                } else {
+                    let rex = xa_rex_b(hi);
+                    if al_truthy(xa_i32_fits(imm)) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, cons((504403158265546496 | (rex | (al_wrap((xa_modrm(3, 0, dlo) << 16)) | al_wrap(((imm & 4294967295) << 24))))), acc))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 10)), gtbl, ltbl, brflags, xa_push_u64_raw(imm, cons(xa_pk2(rex, al_wrap((184 + dlo))), acc)))
+                    }
+                }
             }
             5 => {
                 let t1 = tail(ins);
@@ -8880,107 +9154,205 @@ pub fn xa_stream_fn_pass2_loop(insts: Val, pos: Val, vbase: Val, gtbl: Val, ltbl
                 let issh = (if pairp(brflags) { head(brflags) } else { None });
                 let nbr = (if pairp(brflags) { tail(brflags) } else { None });
                 if al_truthy(issh) {
-                    xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jccs_raw(cc, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 2)), gtbl, ltbl, nbr, xa_enc_jccs_raw(cc, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
                 } else {
-                    xa_stream_fn_pass2_loop(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, nbr, xa_stream_enc_jcc(cc, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 6)), gtbl, ltbl, nbr, xa_stream_enc_jcc(cc, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
                 }
             }
             6 => {
                 let t1 = tail(ins);
                 let cc = head(t1);
                 let lbl = head(tail(t1));
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, xa_enc_jccs_raw(cc, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 2)), gtbl, ltbl, brflags, xa_enc_jccs_raw(cc, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
             }
             7 => {
                 let lbl = head(tail(ins));
                 let issh = (if pairp(brflags) { head(brflags) } else { None });
                 let nbr = (if pairp(brflags) { tail(brflags) } else { None });
                 if al_truthy(issh) {
-                    xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jmps_raw_to(lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 2)), gtbl, ltbl, nbr, xa_enc_jmps_raw_to(lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
                 } else {
-                    xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, nbr, xa_stream_enc_rel5(233, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 5)), gtbl, ltbl, nbr, xa_stream_enc_rel5(233, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
                 }
             }
             8 => {
                 let lbl = head(tail(ins));
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, xa_enc_jmps_raw_to(lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 2)), gtbl, ltbl, brflags, xa_enc_jmps_raw_to(lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
             }
             9 => {
                 let lbl = head(tail(ins));
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, xa_stream_enc_rel5(232, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 5)), gtbl, ltbl, brflags, xa_stream_enc_rel5(232, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
             }
             10 | 11 | 12 | 31 | 32 | 33 => {
                 let t1 = tail(ins);
-                xa_stream_fn_p2_aluri(op, head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+                let dst = head(t1);
+                let imm = head(tail(t1));
+                let rex = xa_rex_b(xa_reg_hi(dst));
+                let mrm = xa_modrm(3, xa_alu_ri_ext(op), xa_reg_lo(dst));
+                if ((imm >= -128) && (imm <= 127)) {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151745280 | (rex | (al_wrap((mrm << 16)) | al_wrap(((imm & 255) << 24))))), acc))
+                } else {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, cons((504403158265528576 | (rex | (al_wrap((mrm << 16)) | al_wrap(((xa_chk_i32(imm, "alu-ri") & 4294967295) << 24))))), acc))
+                }
             }
             13 => {
                 let t1 = tail(ins);
-                xa_stream_fn_p2_testri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            }
-            14 => {
-                let t1 = tail(ins);
-                let t2 = tail(t1);
-                xa_stream_fn_p2_memop(1, 141, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+                let dst = head(t1);
+                let imm = head(tail(t1));
+                if ((imm >= 0) && (imm <= 127)) {
+                    if (dst == 0) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 2)), gtbl, ltbl, brflags, cons(xa_pk2(168, imm), acc))
+                    } else if (dst <= 3) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons((216172782113784054 | (al_wrap((xa_modrm(3, 0, dst) << 8)) | al_wrap((imm << 16)))), acc))
+                    } else if (dst <= 7) {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151774784 | (al_wrap((xa_modrm(3, 0, dst) << 16)) | al_wrap((imm << 24)))), acc))
+                    } else {
+                        xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151774785 | (al_wrap((xa_modrm(3, 0, xa_reg_lo(dst)) << 16)) | al_wrap((imm << 24)))), acc))
+                    }
+                } else {
+                    let rex = xa_rex_b(xa_reg_hi(dst));
+                    let mrm = xa_modrm(3, 0, xa_reg_lo(dst));
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, cons((504403158265558784 | (rex | (al_wrap((mrm << 16)) | al_wrap(((xa_chk_i32(imm, "test-ri") & 4294967295) << 24))))), acc))
+                }
             }
             15 => {
                 let t1 = tail(ins);
                 let r = head(t1);
                 let lbl = head(tail(t1));
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(141, r, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, xa_stream_enc_ripop(141, r, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
             }
             16 => {
                 let t1 = tail(ins);
                 let r = head(t1);
                 let lbl = head(tail(t1));
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(139, r, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, xa_stream_enc_ripop(139, r, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
             }
             17 => {
                 let t1 = tail(ins);
                 let lbl = head(t1);
                 let r = head(tail(t1));
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(137, r, lbl, al_wrap((vbase + pos)), (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, xa_stream_enc_ripop(137, r, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
             }
             18 => {
                 let r = head(tail(ins));
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + al_wrap((1 + xa_reg_hi(r))))), vbase, gtbl, ltbl, brflags, xa_enc_pushpop_raw(80, r, acc))
+                let hi = xa_reg_hi(r);
+                let opb = al_wrap((80 + xa_reg_lo(r)));
+                if (hi == 1) {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 2)), gtbl, ltbl, brflags, cons(xa_pk2(65, opb), acc))
+                } else {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 1)), gtbl, ltbl, brflags, cons(xa_pk1(opb), acc))
+                }
             }
             19 => {
                 let r = head(tail(ins));
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + al_wrap((1 + xa_reg_hi(r))))), vbase, gtbl, ltbl, brflags, xa_enc_pushpop_raw(88, r, acc))
+                let hi = xa_reg_hi(r);
+                let opb = al_wrap((88 + xa_reg_lo(r)));
+                if (hi == 1) {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 2)), gtbl, ltbl, brflags, cons(xa_pk2(65, opb), acc))
+                } else {
+                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 1)), gtbl, ltbl, brflags, cons(xa_pk1(opb), acc))
+                }
             }
             21 => {
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 1)), vbase, gtbl, ltbl, brflags, cons(xa_pk1(195), acc))
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 1)), gtbl, ltbl, brflags, cons(xa_pk1(195), acc))
             }
             22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, xa_enc_alurr_raw(ins, op, acc))
+                let t1 = tail(ins);
+                let dst = head(t1);
+                let src = head(tail(t1));
+                let opc = xa_alu_rr_opcode(op);
+                let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
+                let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons((216172782113783808 | (rex | (al_wrap((opc << 8)) | al_wrap((mrm << 16))))), acc))
             }
             34 | 35 | 36 => {
                 let t1 = tail(ins);
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, xa_enc_shiftr_raw(op, head(t1), head(tail(t1)), acc))
+                let dst = head(t1);
+                let cnt = head(tail(t1));
+                let ext = {
+    match op {
+        34 => {
+            4
+        }
+        35 => {
+            5
+        }
+        _ => {
+            7
+        }
+    }
+};
+                let rex = xa_rex_b(xa_reg_hi(dst));
+                let mrm = xa_modrm(3, ext, xa_reg_lo(dst));
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151761152 | (rex | (al_wrap((mrm << 16)) | al_wrap(((cnt & 255) << 24))))), acc))
             }
             37 => {
                 let t1 = tail(ins);
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, xa_enc_imulrr_raw(head(t1), head(tail(t1)), acc))
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, xa_enc_imulrr_raw(head(t1), head(tail(t1)), acc))
             }
-            39 => {
+            _ => {
+                let sz = xa_inst_size(ins, va);
+                let nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc);
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + sz)), gtbl, ltbl, brflags, nacc)
+            }
+        }
+    }
+}
+
+/// Fallback pass-2 loop for rare unaligned `vbase` values where `align8`/`align16` padding depends on `pos` rather than `vbase + pos`.
+pub fn xa_stream_fn_pass2_unaligned(insts: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let rest = tail(insts);
+        let op = head(ins);
+        let va = al_wrap((vbase + pos));
+        match op {
+            5 => {
                 let t1 = tail(ins);
-                let t2 = tail(t1);
-                xa_stream_fn_p2_memop(0, 136, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+                let cc = head(t1);
+                let lbl = head(tail(t1));
+                let issh = (if pairp(brflags) { head(brflags) } else { None });
+                let nbr = (if pairp(brflags) { tail(brflags) } else { None });
+                if al_truthy(issh) {
+                    xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jccs_raw(cc, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                } else {
+                    xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, nbr, xa_stream_enc_jcc(cc, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                }
+            }
+            7 => {
+                let lbl = head(tail(ins));
+                let issh = (if pairp(brflags) { head(brflags) } else { None });
+                let nbr = (if pairp(brflags) { tail(brflags) } else { None });
+                if al_truthy(issh) {
+                    xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jmps_raw_to(lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                } else {
+                    xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, nbr, xa_stream_enc_rel5(233, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
+                }
             }
             _ => {
                 let sz = xa_inst_size(ins, pos);
-                let va = al_wrap((vbase + pos));
                 let nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc);
-                xa_stream_fn_pass2_loop(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc)
+                xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc)
             }
         }
+    }
+}
+
+/// Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback.
+pub fn xa_stream_fn_pass2(insts: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+    if ((vbase & 15) == 0) {
+        xa_stream_fn_pass2_loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc)
+    } else {
+        xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc)
     }
 }
 
 /// Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
 /// or relaxed label layout, and encodes pass-2 bytes.
 pub fn xa_stream_add_fn_ir_norm(ninsts: Val, pos: Val, vbase: Val, gtbl: Val, acc: Val) -> Val {
-    let p1 = xa_stream_pass1_align_fn(ninsts, pos, vbase, 0, 0, None, 0, None);
+    let p1 = xa_stream_pass1_align_fn(ninsts, pos, 0, None, 0);
     if p1.is_none() {
         xa_stream_add_fn_ir_norm(xa_norm_insts_loop(ninsts, None), pos, vbase, gtbl, acc)
     } else {
@@ -8990,14 +9362,14 @@ pub fn xa_stream_add_fn_ir_norm(ninsts: Val, pos: Val, vbase: Val, gtbl: Val, ac
         let nlbls = nth(3, p1);
         let hasbr = nth(4, p1);
         if (nlbls == 0) {
-            vec![endpos, gtbl, xa_stream_fn_pass2_loop(ninsts, pos, vbase, gtbl, None, None, acc)]
+            vec![endpos, gtbl, xa_stream_fn_pass2(ninsts, pos, vbase, gtbl, None, None, acc)]
         } else if hasbr.is_none() {
             let fevts = reverse(evts);
             let usemap = (nlbls > 8);
             let tp = xa_apply_evts_nobr(fevts, vbase, usemap, gtbl, (if al_truthy(usemap) { HashMap::new() } else { None }));
             let gtbl1 = head(tp);
             let ltbl1 = tail(tp);
-            let nacc = xa_stream_fn_pass2_loop(ninsts, pos, vbase, gtbl1, ltbl1, None, acc);
+            let nacc = xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, ltbl1, None, acc);
             vec![endpos, gtbl1, nacc]
         } else {
             let fevts = reverse(evts);
@@ -9008,7 +9380,7 @@ pub fn xa_stream_add_fn_ir_norm(ninsts: Val, pos: Val, vbase: Val, gtbl: Val, ac
             let gtbl1 = nth(1, rel);
             let ltbl1 = nth(2, rel);
             let brflags = nth(3, rel);
-            let nacc = xa_stream_fn_pass2_loop(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc);
+            let nacc = xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc);
             vec![newpos, gtbl1, nacc]
         }
     }

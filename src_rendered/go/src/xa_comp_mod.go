@@ -3364,14 +3364,14 @@ func xaParStreamFn(insts any, sst any, sdefs any) any {
 	pos := alHead(sst)
 	gtbl := nth(1, sst)
 	acc := nth(2, sst)
-	p1 := xaStreamPass1AlignFn(insts, pos, 0, 0, 0, nil, 0, nil)
+	p1 := xaStreamPass1AlignFn(insts, pos, 0, nil, 0)
 	if (p1 == nil) {
 		out := xaStreamAddFnIr(insts, 0, sst)
 		return alCons(out, xaParCollectStrDefs(insts, nth(1, out), sdefs))
 	} else {
 		nlbls := nth(3, p1)
 		if (nlbls == 0) {
-			return alCons([]any{alHead(p1), gtbl, xaStreamFnPass2Loop(insts, pos, 0, gtbl, nil, nil, acc)}, sdefs)
+			return alCons([]any{alHead(p1), gtbl, xaStreamFnPass2Loop(insts, pos, gtbl, nil, nil, acc)}, sdefs)
 		} else {
 			evts := reverse(nth(2, p1))
 			usemap := (nlbls > 8)
@@ -3387,7 +3387,7 @@ func xaParStreamFn(insts any, sst any, sdefs any) any {
 	}
 }()
 			g1 := nth(1, lay)
-			a1 := xaStreamFnPass2Loop(insts, pos, 0, g1, nth(2, lay), nth(3, lay), acc)
+			a1 := xaStreamFnPass2Loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc)
 			return alCons([]any{alHead(lay), g1, a1}, xaParAddEventDefs(evts, g1, sdefs))
 		}
 	}
@@ -3399,8 +3399,8 @@ func xaParAddEventDefs(evts any, tbl any, acc any) any {
 		return acc
 	} else {
 		ev := alHead(evts)
-		if (alHead(ev) == 0) {
-			lbl := nth(4, ev)
+		if (pairp(ev) && ((alHead(ev) & 63) == 0)) {
+			lbl := alTail(alTail(ev))
 			if stringp(lbl) {
 				return xaParAddEventDefs(alTail(evts), tbl, alCons(alCons(lbl, alGet(tbl, lbl)), acc))
 			} else {

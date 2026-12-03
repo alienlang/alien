@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 803 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 821 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1840,6 +1840,110 @@ func xaBcePushList[A any, B any](xs []A, wt B, wl XaCompExprPairList[A, B]) XaCo
 	}
 }
 
+// Record a flow-sensitive fact proving an immutable unboxed local variable is non-nil (`!= 7`).
+func xaBceAddNonnil(vname any, fix any, ctx any) any {
+	st := xaBceVarStamp(vname, ctx)
+	if (st == nil) {
+		return fix
+	} else {
+		return alCons(alCons(alCons(alSym("bce_nonnil"), vname), st), fix)
+	}
+}
+
+// Check whether an expression is a stamped local variable currently proven non-nil (`!= 7`).
+func xaBceNonnilP(expr any, ctx any) any {
+	fix := xaFnctxXfcfix(ctx)
+	if ((symbolp(expr) == nil) || (fix == nil)) {
+		return nil
+	} else {
+		vn := alStr(expr)
+		st := xaLexLookup(alCons(alSym("bce_nonnil"), vn), fix)
+		return alAnd((!(st == nil)), func() any { return xaBceStampOkP(vn, st, ctx) })
+	}
+}
+
+// Record a flow-sensitive fact proving an immutable unboxed local variable is a boxed vector (tag 5, subtag 104).
+func xaBceAddBvec(vname any, fix any, ctx any) any {
+	st := xaBceVarStamp(vname, ctx)
+	if (st == nil) {
+		return fix
+	} else {
+		return alCons(alCons(alCons(alSym("bce_bvec"), vname), st), fix)
+	}
+}
+
+// Check whether an expression is a stamped local variable proven to be a boxed vector (subtag 104) under `-O2`.
+func xaBceBvecP(expr any, ctx any, mod any) any {
+	if ((xaCmodO2P(mod) == nil) || (symbolp(expr) == nil)) {
+		return nil
+	} else {
+		fix := xaFnctxXfcfix(ctx)
+		if (fix == nil) {
+			return nil
+		} else {
+			vn := alStr(expr)
+			st := xaLexLookup(alCons(alSym("bce_bvec"), vn), fix)
+			return alAnd((!(st == nil)), func() any { return xaBceStampOkP(vn, st, ctx) })
+		}
+	}
+}
+
+// Check whether a builtin name is an unshadowed unary car/cdr accessor whose success on a non-nil value proves `pair`.
+func xaNarrowCarcdrP(hn any) any {
+	return (alEqual(hn, "car") || alEqual(hn, "cdr") || alEqual(hn, "caar") || alEqual(hn, "cadr") || alEqual(hn, "cdar") || alEqual(hn, "cddr"))
+}
+
+// Check whether a builtin name is a unary predicate/accessor whose argument evaluates unconditionally.
+func xaNarrowUncondUnaryP(hn any) any {
+	return (alEqual(hn, "not") || alEqual(hn, "null") || alEqual(hn, "pairp") || alEqual(hn, "symbolp") || alEqual(hn, "numberp") || alEqual(hn, "stringp") || alEqual(hn, "vecp") || alEqual(hn, "mapp"))
+}
+
+// Check whether a builtin name is a binary comparison/arithmetic op whose both operands evaluate unconditionally.
+func xaNarrowUncondBinP(hn any) any {
+	return (alEqual(hn, "eq") || alEqual(hn, "equal") || alEqual(hn, "=") || alEqual(hn, "<") || alEqual(hn, ">") || alEqual(hn, "<=") || alEqual(hn, ">=") || alEqual(hn, "fx=") || alEqual(hn, "fx<") || alEqual(hn, "fx>") || alEqual(hn, "fx<=") || alEqual(hn, "fx>=") || alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*"))
+}
+
+// Tail-recursively narrow non-nil locals to `pair` when a test unconditionally evaluates `(car/cdr v)` before branching.
+func xaNarrowMustCarcdrLoop(wl any, fix any, ctx any, mod any) any {
+	if (wl == nil) {
+		return fix
+	} else {
+		e := alHead(wl)
+		rem := alTail(wl)
+		if ((pairp(e) == nil) || (symbolp(alHead(e)) == nil)) {
+			return xaNarrowMustCarcdrLoop(rem, fix, ctx, mod)
+		} else {
+			hn := alStr(alHead(e))
+			args := alTail(e)
+			if (alTruthy(xaNarrowCarcdrP(hn)) && pairp(args) && (alTail(args) == nil) && alTruthy(xaUnshadowedBuiltinP(hn, ctx, mod))) {
+				a0 := alHead(args)
+				nfix := func() any {
+	if (symbolp(a0) && alTruthy(xaBceNonnilP(a0, ctx))) {
+		vn := alStr(a0)
+		cur := xaLexLookup(vn, fix)
+		if ((cur == nil) || alEqual(cur, 0)) {
+			return alCons(alCons(vn, "pair"), fix)
+		} else {
+			return fix
+		}
+	} else {
+		return fix
+	}
+}()
+				return xaNarrowMustCarcdrLoop(alCons(a0, rem), nfix, ctx, mod)
+			} else if ((alEqual(hn, "and") || alEqual(hn, "or")) && pairp(args)) {
+				return xaNarrowMustCarcdrLoop(alCons(alHead(args), rem), fix, ctx, mod)
+			} else if (alTruthy(xaNarrowUncondUnaryP(hn)) && pairp(args) && (alTail(args) == nil) && alTruthy(xaUnshadowedBuiltinP(hn, ctx, mod))) {
+				return xaNarrowMustCarcdrLoop(alCons(alHead(args), rem), fix, ctx, mod)
+			} else if (alTruthy(xaNarrowUncondBinP(hn)) && pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaUnshadowedBuiltinP(hn, ctx, mod))) {
+				return xaNarrowMustCarcdrLoop(alCons(alHead(args), alCons(nth(1, args), rem)), fix, ctx, mod)
+			} else {
+				return xaNarrowMustCarcdrLoop(rem, fix, ctx, mod)
+			}
+		}
+	}
+}
+
 // Worklist pass that decomposes `and`/`or`/`not`/`null`, type predicates, and comparisons to narrow types and BCE facts.
 func xaNarrowFixLoop(wl any, fix any, ctx any, mod any) any {
 	if (wl == nil) {
@@ -1849,7 +1953,12 @@ func xaNarrowFixLoop(wl any, fix any, ctx any, mod any) any {
 		rem := alTail(wl)
 		e := func() any { if pairp(item) { return alHead(item) }; return item }()
 		wt := func() any { if pairp(item) { return alTail(item) }; return true }()
-		if ((pairp(e) == nil) || (symbolp(alHead(e)) == nil)) {
+		if (alTruthy(wt) && symbolp(e) && (!(alEq(e, true))) && (!(e == nil))) {
+			vn := alStr(e)
+			cur := xaLexLookup(vn, fix)
+			nfix := func() any { if ((cur == nil) || alEqual(cur, 0)) { return xaBceAddNonnil(vn, fix, ctx) }; return fix }()
+			return xaNarrowFixLoop(rem, nfix, ctx, mod)
+		} else if ((pairp(e) == nil) || (symbolp(alHead(e)) == nil)) {
 			return xaNarrowFixLoop(rem, fix, ctx, mod)
 		} else {
 			hn := alStr(alHead(e))
@@ -1886,7 +1995,8 @@ func xaNarrowFixLoop(wl any, fix any, ctx any, mod any) any {
 // Derive a narrowed context carrying type and BCE facts implied when a branch test evaluates truthy.
 func xaNarrowCtxForTest(tst any, ctx any, mod any) any {
 	oldfix := xaFnctxXfcfix(ctx)
-	newfix := xaNarrowFixLoop([]any{alCons(tst, true)}, oldfix, ctx, mod)
+	fix1 := xaNarrowFixLoop([]any{alCons(tst, true)}, oldfix, ctx, mod)
+	newfix := func() any { if (pairp(tst) && (!(oldfix == nil))) { return xaNarrowMustCarcdrLoop([]any{tst}, fix1, ctx, mod) }; return fix1 }()
 	if alEq(newfix, oldfix) {
 		return ctx
 	} else {
@@ -1897,7 +2007,8 @@ func xaNarrowCtxForTest(tst any, ctx any, mod any) any {
 // Derive a narrowed context carrying BCE facts implied when a branch test evaluates falsy.
 func xaNarrowCtxForFalse(tst any, ctx any, mod any) any {
 	oldfix := xaFnctxXfcfix(ctx)
-	newfix := xaNarrowFixLoop([]any{alCons(tst, nil)}, oldfix, ctx, mod)
+	fix1 := xaNarrowFixLoop([]any{alCons(tst, nil)}, oldfix, ctx, mod)
+	newfix := func() any { if (pairp(tst) && (!(oldfix == nil))) { return xaNarrowMustCarcdrLoop([]any{tst}, fix1, ctx, mod) }; return fix1 }()
 	if alEq(newfix, oldfix) {
 		return ctx
 	} else {
@@ -2287,33 +2398,114 @@ func xaBceInboundsP(vexpr any, iexpr any, ctx any, mod any) any {
 	}
 }
 
+// Tail-recursively count AST pairs and `vec-len`/`vec-ref`/`at`/`len` uses of `vn` inside `thn` to gate `-O2` `vecp` splitting.
+func xaCgVecpSplitScan(wl any, vn any, pairs any, uses any) any {
+	if (pairs > 200) {
+		return nil
+	} else if (wl == nil) {
+		return (uses >= 2)
+	} else {
+		e := alHead(wl)
+		rem := alTail(wl)
+		if pairp(e) {
+			hd := alHead(e)
+			tl := alTail(e)
+			isvop := alAnd(symbolp(hd), func() any { return alAnd(pairp(tl), func() any { return alAnd(symbolp(alHead(tl)), func() any { return alAnd(alEqual(alStr(alHead(tl)), vn), func() any { return func() any {
+	hn := alStr(hd)
+	return (alEqual(hn, "vec-len") || alEqual(hn, "vec-ref") || alEqual(hn, "len") || alEqual(hn, "at"))
+}() }) }) }) })
+			return xaCgVecpSplitScan(alCons(hd, alCons(tl, rem)), vn, (pairs + 1), func() any { if alTruthy(isvop) { return (uses + 1) }; return uses }())
+		} else {
+			return xaCgVecpSplitScan(rem, vn, pairs, uses)
+		}
+	}
+}
+
+// Extract immutable unboxed local symbol `v` when `tst` is `(vecp v)` eligible for `-O2` subtag-104 fast-path splitting.
+func xaCgIfVecpSplitVar(tst any, thn any, ctx any, mod any) any {
+	if (alTruthy(xaCmodO2P(mod)) && (xaLexLookup(alSym("__vecp_nosplit"), xaFnctxXfcfix(ctx)) == nil) && pairp(tst) && symbolp(alHead(tst)) && alEqual(alStr(alHead(tst)), "vecp") && pairp(alTail(tst)) && (alTail(alTail(tst)) == nil) && symbolp(nth(1, tst)) && alTruthy(xaUnshadowedBuiltinP("vecp", ctx, mod))) {
+		v := nth(1, tst)
+		if (alTruthy(xaAtomInP(v, ctx)) && (xaStaticTag5pFold(104, v, ctx, mod) == nil) && (!(xaBceVarStamp(alStr(v), ctx) == nil)) && alTruthy(xaCgVecpSplitScan([]any{thn}, alStr(v), 0, 0))) {
+			return v
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Compile `(if (vecp v) thn els)` with a fall-through subtag-104 boxed-vector fast path and a forward-only 120/152 raw-struct path.
+func xaCgIfVecpSplit(v any, tst any, thn any, els any, intail any, ctx any, mod any) any {
+	saved := xaFnctxXfcslot(ctx)
+	lp1 := xaCmodLabel(".Le", mod)
+	lels := alHead(lp1)
+	lp2 := xaCmodLabel(".Lvr", alTail(lp1))
+	lraw := alHead(lp2)
+	lp3 := xaCmodLabel(".Lvt", alTail(lp2))
+	lrawthn := alHead(lp3)
+	m0 := xaEmitAtomInto(v, 0, ctx, alTail(lp3))
+	m1 := xaEmit(m0, leaRm(1, 0, -5), testRi(1, 7), jcc("ne", lels), movRm(1, 0, -5), andRi(1, 248), cmpRi(1, 104), jcc("ne", lraw))
+	ctxThn := xaNarrowCtxForTest(tst, ctx, m1)
+	fixNs := alCons(alCons(alSym("__vecp_nosplit"), true), xaFnctxXfcfix(ctxThn))
+	ctxBvec := xaCtxWithFix(ctxThn, xaBceAddBvec(alStr(v), fixNs, ctxThn))
+	rthn := xaCgExpr(thn, intail, ctxBvec, m1)
+	ctx2 := xaCtxWithFix(xaCtxRestoreCar(saved, rthn), xaFnctxXfcfix(ctx))
+	if alEqual(intail, true) {
+		mraw := xaEmit(alTail(rthn), label(lraw), cmpRi(1, 120), jcc("e", lrawthn), cmpRi(1, 152), jcc("ne", lels), label(lrawthn))
+		ctxRaw := xaCtxWithFix(ctx2, fixNs)
+		rraw := xaCgExpr(thn, intail, ctxRaw, mraw)
+		ctx3 := xaCtxWithFix(xaCtxRestoreCar(saved, rraw), xaFnctxXfcfix(ctx))
+		ctxEls := xaNarrowCtxForFalse(tst, ctx3, alTail(rraw))
+		rels := xaCgIfTailAlt(els, lels, ctxEls, alTail(rraw))
+		return alCons(xaCtxWithFix(alHead(rels), xaFnctxXfcfix(ctx)), alTail(rels))
+	} else {
+		ldp := xaCmodLabel(".Ld", alTail(rthn))
+		ldone := alHead(ldp)
+		mraw := xaEmit(alTail(ldp), jmp(ldone), label(lraw), cmpRi(1, 120), jcc("e", lrawthn), cmpRi(1, 152), jcc("ne", lels), label(lrawthn))
+		ctxRaw := xaCtxWithFix(ctx2, fixNs)
+		rraw := xaCgExpr(thn, intail, ctxRaw, mraw)
+		ctx3 := xaCtxWithFix(xaCtxRestoreCar(saved, rraw), xaFnctxXfcfix(ctx))
+		m2 := xaEmit(alTail(rraw), jmp(ldone), label(lels))
+		ctxEls := xaNarrowCtxForFalse(tst, ctx3, m2)
+		rels := xaCgExpr(els, intail, ctxEls, m2)
+		ctx4 := xaCtxWithFix(xaCtxRestoreCar(saved, rels), xaFnctxXfcfix(ctx))
+		return alCons(ctx4, xaEmit(alTail(rels), label(ldone)))
+	}
+}
+
 // Compile `(if ...)` with conditional jump, applying flow-sensitive type/BCE narrowing separately to then and else arms.
 func xaCgIfBranch(tst any, thn any, els any, intail any, ctx any, mod any) any {
-	saved := xaFnctxXfcslot(ctx)
-	lepair := xaCmodLabel(".Le", mod)
-	lels := alHead(lepair)
-	mod2 := alTail(lepair)
-	rtst := xaCgBranch(tst, nil, lels, ctx, mod2)
-	ctx1 := xaCtxRestoreCar(saved, rtst)
-	mod5 := alTail(rtst)
-	ctxThn := xaNarrowCtxForTest(tst, ctx1, mod5)
-	rthn := xaCgExpr(thn, intail, ctxThn, mod5)
-	ctx2 := xaCtxWithFix(xaCtxRestoreCar(saved, rthn), xaFnctxXfcfix(ctx1))
-	mod6 := alTail(rthn)
-	ctxEls := xaNarrowCtxForFalse(tst, ctx2, mod6)
-	if alEqual(intail, true) {
-		res := xaCgIfTailAlt(els, lels, ctxEls, mod6)
-		return alCons(xaCtxWithFix(alHead(res), xaFnctxXfcfix(ctx1)), alTail(res))
+	vsplit := xaCgIfVecpSplitVar(tst, thn, ctx, mod)
+	if (!(vsplit == nil)) {
+		return xaCgIfVecpSplit(vsplit, tst, thn, els, intail, ctx, mod)
 	} else {
-		ldpair := xaCmodLabel(".Ld", mod6)
-		ldone := alHead(ldpair)
-		mod7 := alTail(ldpair)
-		mod8 := xaEmit(mod7, jmp(ldone))
-		mod9 := xaEmit(mod8, label(lels))
-		rels := xaCgExpr(els, intail, ctxEls, mod9)
-		ctx3 := xaCtxWithFix(xaCtxRestoreCar(saved, rels), xaFnctxXfcfix(ctx1))
-		mod10 := xaEmit(alTail(rels), label(ldone))
-		return alCons(ctx3, mod10)
+		saved := xaFnctxXfcslot(ctx)
+		lepair := xaCmodLabel(".Le", mod)
+		lels := alHead(lepair)
+		mod2 := alTail(lepair)
+		rtst := xaCgBranch(tst, nil, lels, ctx, mod2)
+		ctx1 := xaCtxRestoreCar(saved, rtst)
+		mod5 := alTail(rtst)
+		ctxThn := xaNarrowCtxForTest(tst, ctx1, mod5)
+		rthn := xaCgExpr(thn, intail, ctxThn, mod5)
+		ctx2 := xaCtxWithFix(xaCtxRestoreCar(saved, rthn), xaFnctxXfcfix(ctx1))
+		mod6 := alTail(rthn)
+		ctxEls := xaNarrowCtxForFalse(tst, ctx2, mod6)
+		if alEqual(intail, true) {
+			res := xaCgIfTailAlt(els, lels, ctxEls, mod6)
+			return alCons(xaCtxWithFix(alHead(res), xaFnctxXfcfix(ctx1)), alTail(res))
+		} else {
+			ldpair := xaCmodLabel(".Ld", mod6)
+			ldone := alHead(ldpair)
+			mod7 := alTail(ldpair)
+			mod8 := xaEmit(mod7, jmp(ldone))
+			mod9 := xaEmit(mod8, label(lels))
+			rels := xaCgExpr(els, intail, ctxEls, mod9)
+			ctx3 := xaCtxWithFix(xaCtxRestoreCar(saved, rels), xaFnctxXfcfix(ctx1))
+			mod10 := xaEmit(alTail(rels), label(ldone))
+			return alCons(ctx3, mod10)
+		}
 	}
 }
 
@@ -4664,18 +4856,48 @@ func xaCgCondLoop(cls any, ldone any, intail any, ctx any, mod any) any {
 	}
 }
 
+// Compile a `cond` `(vecp v)` clause with a fall-through subtag-104 boxed-vector fast path and a forward-only 120/152 raw-struct path.
+func xaCgCondVecpSplit(v any, tst any, body any, remcls any, lnxt any, ldone any, intail any, ctx any, mod any) any {
+	saved := xaFnctxXfcslot(ctx)
+	lp1 := xaCmodLabel(".Lvr", mod)
+	lraw := alHead(lp1)
+	lp2 := xaCmodLabel(".Lvt", alTail(lp1))
+	lrawthn := alHead(lp2)
+	m0 := xaEmitAtomInto(v, 0, ctx, alTail(lp2))
+	m1 := xaEmit(m0, leaRm(1, 0, -5), testRi(1, 7), jcc("ne", lnxt), movRm(1, 0, -5), andRi(1, 248), cmpRi(1, 104), jcc("ne", lraw))
+	ctxThn := xaNarrowCtxForTest(tst, ctx, m1)
+	fixNs := alCons(alCons(alSym("__vecp_nosplit"), true), xaFnctxXfcfix(ctxThn))
+	ctxBvec := xaCtxWithFix(ctxThn, xaBceAddBvec(alStr(v), fixNs, ctxThn))
+	rb := xaCgSeq(body, intail, ctxBvec, m1)
+	ctx2 := xaCtxWithFix(xaCtxRestoreCar(saved, rb), xaFnctxXfcfix(ctx))
+	m2 := xaCgCondJmpdone(intail, ldone, alTail(rb))
+	mraw := xaEmit(m2, label(lraw), cmpRi(1, 120), jcc("e", lrawthn), cmpRi(1, 152), jcc("ne", lnxt), label(lrawthn))
+	ctxRaw := xaCtxWithFix(ctx2, fixNs)
+	rraw := xaCgSeq(body, intail, ctxRaw, mraw)
+	ctx3 := xaCtxWithFix(xaCtxRestoreCar(saved, rraw), xaFnctxXfcfix(ctx))
+	m3 := xaCgCondJmpdone(intail, ldone, alTail(rraw))
+	m4 := xaEmit(m3, label(lnxt))
+	ctxNx := xaNarrowCtxForFalse(tst, ctx3, m4)
+	return xaCgCondLoop(remcls, ldone, intail, ctxNx, m4)
+}
+
 // Compile a `cond` clause with a body by fusing its test directly into `xa-cg-branch` and narrowing both true and false paths.
 func xaCgCondFused(tst any, body any, remcls any, lnxt any, ldone any, intail any, ctx any, mod any) any {
-	saved := xaFnctxXfcslot(ctx)
-	rtst := xaCgBranch(tst, nil, lnxt, ctx, mod)
-	ctx1 := xaCtxRestoreCar(saved, rtst)
-	ctxThn := xaNarrowCtxForTest(tst, ctx1, alTail(rtst))
-	rb := xaCgSeq(body, intail, ctxThn, alTail(rtst))
-	ctx2 := xaCtxWithFix(xaCtxRestoreCar(saved, rb), xaFnctxXfcfix(ctx1))
-	mod6 := xaCgCondJmpdone(intail, ldone, alTail(rb))
-	mod7 := xaEmit(mod6, label(lnxt))
-	ctxNx := xaNarrowCtxForFalse(tst, ctx2, mod7)
-	return xaCgCondLoop(remcls, ldone, intail, ctxNx, mod7)
+	vsplit := xaCgIfVecpSplitVar(tst, body, ctx, mod)
+	if (!(vsplit == nil)) {
+		return xaCgCondVecpSplit(vsplit, tst, body, remcls, lnxt, ldone, intail, ctx, mod)
+	} else {
+		saved := xaFnctxXfcslot(ctx)
+		rtst := xaCgBranch(tst, nil, lnxt, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, rtst)
+		ctxThn := xaNarrowCtxForTest(tst, ctx1, alTail(rtst))
+		rb := xaCgSeq(body, intail, ctxThn, alTail(rtst))
+		ctx2 := xaCtxWithFix(xaCtxRestoreCar(saved, rb), xaFnctxXfcfix(ctx1))
+		mod6 := xaCgCondJmpdone(intail, ldone, alTail(rb))
+		mod7 := xaEmit(mod6, label(lnxt))
+		ctxNx := xaNarrowCtxForFalse(tst, ctx2, mod7)
+		return xaCgCondLoop(remcls, ldone, intail, ctxNx, mod7)
+	}
 }
 
 // Compile a catch-all `cond` clause, returning `rt_val_t` when the clause has no body expressions.
@@ -6104,17 +6326,81 @@ func xaCgDefunCall1(flbl any, arg0 any, intail any, ctx any, mod any) any {
 	}
 }
 
-// Fast-path direct 2-argument user function call when the second argument is atomic.
-func xaCgDefunCall2Atom(flbl any, a1 any, a2 any, intail any, ctx any, mod any) any {
-	pr := xaCgPairArgs(a1, a2, ctx, mod)
-	return xaCgDefunFinish(flbl, intail, alHead(pr), alTail(pr))
+// Check whether an atomic expression is a local variable living in a specific GPR `reg`.
+func xaCgAtomReadsRegP(expr any, reg any, ctx any) any {
+	if (symbolp(expr) == nil) {
+		return nil
+	} else {
+		loc := xaLexLookup(alStr(expr), xaFnctxXfcenv(ctx))
+		return ((!(loc == nil)) && alEqual(alHead(loc), 0) && alEqual(nth(1, loc), reg))
+	}
 }
 
-// Fast-path direct 3-argument user function call when the second and third arguments are atomic.
-func xaCgDefunCall3Atom(flbl any, a1 any, a2 any, a3 any, intail any, ctx any, mod any) any {
-	pr := xaCgPairArgs(a1, a2, ctx, mod)
-	m1 := xaEmitAtomInto(a3, 2, alHead(pr), alTail(pr))
-	return xaCgDefunFinish(flbl, intail, alHead(pr), m1)
+// Check whether an atomic expression is pure, immutable, and survives arbitrary subexpression evaluation without clobber.
+func xaCgAtomCallSafeP(expr any, ctx any) any {
+	if (alTruthy(xaAtomInP(expr, ctx)) && alTruthy(xaCgAtomPureP(expr, ctx))) {
+		if symbolp(expr) {
+			loc := xaLexLookup(alStr(expr), xaFnctxXfcenv(ctx))
+			if ((!(loc == nil)) && alEqual(alHead(loc), 0)) {
+				return xaCgCalleeSavedP(nth(1, loc))
+			} else {
+				return true
+			}
+		} else {
+			return true
+		}
+	} else {
+		return nil
+	}
+}
+
+// Scan call arguments returning `nil` if all are atomic, the sole non-atomic index `0..argc-1`, or `-1` if 2+ are non-atomic.
+func xaCgFindNonatomIdx(args any, idx any, nonidx any, ctx any) any {
+	if (args == nil) {
+		return nonidx
+	} else if alTruthy(xaAtomInP(alHead(args), ctx)) {
+		return xaCgFindNonatomIdx(alTail(args), (idx + 1), nonidx, ctx)
+	} else if (nonidx == nil) {
+		return xaCgFindNonatomIdx(alTail(args), (idx + 1), idx, ctx)
+	} else {
+		return -1
+	}
+}
+
+// Verify that every leading argument before index `k` is pure and call-safe so evaluating argument `k` first preserves semantics.
+func xaCgLeadingCallSafeP(args any, idx any, k any, ctx any) any {
+	if ((args == nil) || (idx >= k)) {
+		return true
+	} else if (xaCgAtomCallSafeP(alHead(args), ctx) == nil) {
+		return nil
+	} else {
+		return xaCgLeadingCallSafeP(alTail(args), (idx + 1), k, ctx)
+	}
+}
+
+// Load all atomic arguments (skipping index `skipidx` if non-nil) directly into System V argument registers `0..argc-1`.
+func xaCgLoadFastAtoms(args any, idx any, skipidx any, ctx any, mod any) any {
+	if (args == nil) {
+		return mod
+	} else if ((!(skipidx == nil)) && alEqual(idx, skipidx)) {
+		return xaCgLoadFastAtoms(alTail(args), (idx + 1), skipidx, ctx, mod)
+	} else {
+		return xaCgLoadFastAtoms(alTail(args), (idx + 1), skipidx, ctx, xaEmitAtomInto(alHead(args), xaArgReg(idx), ctx, mod))
+	}
+}
+
+// Zero-spill direct call fast path for `2..6` arguments when at most one argument (at index `0..3`) is non-atomic.
+func xaCgDefunCallFast(flbl any, args any, nonidx any, intail any, ctx any, mod any) any {
+	if (nonidx == nil) {
+		return xaCgDefunFinish(flbl, intail, ctx, xaCgLoadFastAtoms(args, 0, nil, ctx, mod))
+	} else {
+		saved := xaFnctxXfcslot(ctx)
+		rk := xaCgExpr(nth(nonidx, args), nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, rk)
+		__th_1 := xaEmit(alTail(rk), movRr(xaArgReg(nonidx), 0))
+		__th_2 := xaCgLoadFastAtoms(args, 0, nonidx, ctx1, __th_1)
+		return xaCgDefunFinish(flbl, intail, ctx1, __th_2)
+	}
 }
 
 // Evaluate arguments for an inlined callee, aliasing immutable local symbols directly and binding expressions to regs/slots.
@@ -6497,7 +6783,7 @@ func xaCgF64abiCallEmit(flbl any, ptypes any, args any, savecnt any, dstxmm any,
 	}
 }
 
-// Compile a direct non-inlined user call via self-TCO, `$f64` unboxed ABI, `$u` unchecked entry, fast 1-3 arg paths, or general spill.
+// Compile a direct non-inlined user call via self-TCO, `$f64` unboxed ABI, `$u` unchecked entry, fast 1-6 arg paths, or general spill.
 func xaCgDefunCallDirect(hname any, flbl any, argc any, args any, intail any, ctx any, mod any) any {
 	if alEqual(argc, 0) {
 		return xaCgDefunCall0(hname, flbl, intail, ctx, mod)
@@ -6512,10 +6798,23 @@ func xaCgDefunCallDirect(hname any, flbl any, argc any, args any, intail any, ct
 			tailMode := xaCgCallTailMode(hname, intail, ctx, mod)
 			if alEqual(argc, 1) {
 				return xaCgDefunCall1(tflbl, alHead(args), tailMode, ctx, mod)
-			} else if (alEqual(argc, 2) && alTruthy(xaAtomInP(nth(1, args), ctx))) {
-				return xaCgDefunCall2Atom(tflbl, alHead(args), nth(1, args), tailMode, ctx, mod)
-			} else if (alEqual(argc, 3) && alTruthy(xaAtomInP(nth(1, args), ctx)) && alTruthy(xaAtomInP(nth(2, args), ctx))) {
-				return xaCgDefunCall3Atom(tflbl, alHead(args), nth(1, args), nth(2, args), tailMode, ctx, mod)
+			} else if (argc <= 6) {
+				nonidx := xaCgFindNonatomIdx(args, 0, nil, ctx)
+				if ((!(alEqual(nonidx, -1))) && ((argc < 6) || (xaCgAtomReadsRegP(nth(5, args), 8, ctx) == nil)) && ((nonidx == nil) || alEqual(nonidx, 0) || ((nonidx <= 3) && alTruthy(xaCgLeadingCallSafeP(args, 0, nonidx, ctx))))) {
+					return xaCgDefunCallFast(tflbl, args, nonidx, tailMode, ctx, mod)
+				} else {
+					saved := xaFnctxXfcslot(ctx)
+					sp := xaCtxAllocSlots(argc, ctx)
+					base := alHead(sp)
+					ctx1 := alTail(sp)
+					ev := xaCgEvalArgsToSlots(args, base, ctx1, mod)
+					ctx2 := xaCtxRestoreCar(saved, ev)
+					__th_1 := ev
+					__th_2 := alTail(__th_1)
+					__th_3 := xaCgSetupExtraArgsFrom(base, argc, __th_2)
+					__th_4 := xaCgLoadCallRegsFrom(base, argc, 0, __th_3)
+					return xaCgDefunFinish(tflbl, tailMode, ctx2, __th_4)
+				}
 			} else {
 				saved := xaFnctxXfcslot(ctx)
 				sp := xaCtxAllocSlots(argc, ctx)
@@ -7135,7 +7434,7 @@ func xaCgBranchNumpTrueTo(lbl any, ctx any, mod any) any {
 	return alCons(ctx, xaEmit(mod, testRi(0, 7), jcc("e", lbl), leaRm(1, 0, -6), testRi(1, 7), jcc("e", lbl)))
 }
 
-// Emit a fused `(eq a b)` conditional branch using an immediate compare when either operand is a small literal.
+// Emit a fused `(eq a b)` conditional branch using immediate, register-direct, or single-load compares before falling back to `pair-args`.
 func xaCgBranchEq(e1 any, e2 any, wanttrue any, lbl any, ctx any, mod any) any {
 	imm2 := xaSmallEqImm(e2, ctx)
 	if ((imm2 == nil) == nil) {
@@ -7145,11 +7444,33 @@ func xaCgBranchEq(e1 any, e2 any, wanttrue any, lbl any, ctx any, mod any) any {
 		if ((imm1 == nil) == nil) {
 			return xaCgBranchEqImm(e2, alTail(imm1), wanttrue, lbl, ctx, mod)
 		} else {
-			pr := xaCgPairArgs(e1, e2, ctx, mod)
-			m1 := xaEmit(alTail(pr), cmpRr(7, 6))
+			r1 := xaCgRegAtom(e1, ctx)
+			r2 := xaCgRegAtom(e2, ctx)
 			cc := xaPickCc("e", wanttrue)
-			m2 := xaEmit(m1, jcc(cc, lbl))
-			return alCons(alHead(pr), m2)
+			if ((!(r1 == nil)) && (!(r2 == nil))) {
+				return alCons(ctx, xaEmit(mod, cmpRr(r1, r2), jcc(cc, lbl)))
+			} else if (!(r2 == nil)) {
+				saved := xaFnctxXfcslot(ctx)
+				res1 := xaCgExpr(e1, nil, ctx, mod)
+				ctx1 := xaCtxRestoreCar(saved, res1)
+				return alCons(ctx1, xaEmit(alTail(res1), cmpRr(0, r2), jcc(cc, lbl)))
+			} else if ((!(r1 == nil)) && alTruthy(xaCgCalleeSavedP(r1))) {
+				saved := xaFnctxXfcslot(ctx)
+				res2 := xaCgExpr(e2, nil, ctx, mod)
+				ctx1 := xaCtxRestoreCar(saved, res2)
+				return alCons(ctx1, xaEmit(alTail(res2), cmpRr(0, r1), jcc(cc, lbl)))
+			} else if alTruthy(xaAtomInP(e2, ctx)) {
+				saved := xaFnctxXfcslot(ctx)
+				res1 := xaCgExpr(e1, nil, ctx, mod)
+				ctx1 := xaCtxRestoreCar(saved, res1)
+				m1 := xaEmitAtomInto(e2, 1, ctx1, alTail(res1))
+				return alCons(ctx1, xaEmit(m1, cmpRr(0, 1), jcc(cc, lbl)))
+			} else {
+				pr := xaCgPairArgs(e1, e2, ctx, mod)
+				m1 := xaEmit(alTail(pr), cmpRr(7, 6))
+				m2 := xaEmit(m1, jcc(cc, lbl))
+				return alCons(alHead(pr), m2)
+			}
 		}
 	}
 }
@@ -7846,14 +8167,14 @@ func xaCgInlineMapGetHas(rawlbl any, args any, intail any, ctx any, mod any) any
 	return alCons(ctx1, xaFinishTail(intail, ctx1, mc7))
 }
 
-// Emit inline `vec-len`: constant-fold raw structs, load raw length directly on proven boxed vectors, or check tag-5 subtag 104.
+// Emit inline `vec-len`: constant-fold raw structs, load raw length directly on proven boxed vectors, skip tag-5 on `"vec"`, or check tag-5 subtag 104.
 func xaCgInlineVeclenOn(arg any, intail any, ctx any, mod any) any {
 	vt := xaExprType(arg, ctx, mod)
 	nf := func() any { if stringp(vt) { return xaTypStructNf(vt, mod) }; return nil }()
 	if (numberp(nf) && alTruthy(xaRawStructP(vt, mod)) && alTruthy(xaAtomInP(arg, ctx))) {
 		return alCons(ctx, xaFinishTail(intail, ctx, xaCgInt((nf + 1), mod)))
 	} else {
-		isvec := xaBoxedVecTypeP(vt, mod)
+		isvec := alOr(xaBoxedVecTypeP(vt, mod), func() any { return xaBceBvecP(arg, ctx, mod) })
 		if alTruthy(isvec) {
 			saved := xaFnctxXfcslot(ctx)
 			r1 := xaCgExpr(arg, nil, ctx, mod)
@@ -8818,23 +9139,50 @@ func xaCgCarcdrStep(off any, slowlbl any, mod any) any {
 	return xaEmit(xaEmit(alTail(lp2), cmpRi(0, 7)), jcc("e", ldone), leaRm(1, 0, -1), testRi(1, 7), jcc("ne", lslow), movRm(0, 0, off), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{9, slowlbl}), xaCmodEmitCold([]any{7, ldone}))
 }
 
-// Emit inline `car` or `cdr`, eliding tag checks when the operand is statically proven to be a `pair`.
+// Emit one inline `car`/`cdr` dereference step for a value already proven non-nil (omitting the `cmp rax, 7` guard).
+func xaCgCarcdrStepNonnil(off any, slowlbl any, mod any) any {
+	lp1 := xaCmodLabel(".Ld", mod)
+	ldone := alHead(lp1)
+	lp2 := xaCmodLabel(".Ls", alTail(lp1))
+	lslow := alHead(lp2)
+	return xaEmit(alTail(lp2), leaRm(1, 0, -1), testRi(1, 7), jcc("ne", lslow), movRm(0, 0, off), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{9, slowlbl}), xaCmodEmitCold([]any{7, ldone}))
+}
+
+// Emit inline `car` or `cdr`, eliding tag checks on proven `pair` and nil checks on proven non-nil locals.
 func xaCgInlineCarcdr(off any, slowlbl any, arg any, intail any, ctx any, mod any) any {
 	ispair := alEqual(xaExprType(arg, ctx, mod), "pair")
+	isnonnil := func() any { if alTruthy(ispair) { return nil }; return xaBceNonnilP(arg, ctx) }()
 	saved := xaFnctxXfcslot(ctx)
 	r1 := xaCgExpr(arg, nil, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
-	m1 := func() any { if alTruthy(ispair) { return xaEmit(alTail(r1), movRm(0, 0, off)) }; return xaCgCarcdrStep(off, slowlbl, alTail(r1)) }()
+	m1 := func() any {
+	if alTruthy(ispair) {
+		return xaEmit(alTail(r1), movRm(0, 0, off))
+	} else if alTruthy(isnonnil) {
+		return xaCgCarcdrStepNonnil(off, slowlbl, alTail(r1))
+	} else {
+		return xaCgCarcdrStep(off, slowlbl, alTail(r1))
+	}
+}()
 	return alCons(ctx1, xaFinishTail(intail, ctx1, m1))
 }
 
 // Emit fused two-step inline `caar`/`cadr`/`cdar`/`cddr` dereferences without intermediate function calls.
 func xaCgInlineCarcdr2(off1 any, slow1 any, off2 any, slow2 any, arg any, intail any, ctx any, mod any) any {
 	ispair := alEqual(xaExprType(arg, ctx, mod), "pair")
+	isnonnil := func() any { if alTruthy(ispair) { return nil }; return xaBceNonnilP(arg, ctx) }()
 	saved := xaFnctxXfcslot(ctx)
 	r1 := xaCgExpr(arg, nil, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
-	__th_1 := func() any { if alTruthy(ispair) { return xaEmit(alTail(r1), movRm(0, 0, off1)) }; return xaCgCarcdrStep(off1, slow1, alTail(r1)) }()
+	__th_1 := func() any {
+	if alTruthy(ispair) {
+		return xaEmit(alTail(r1), movRm(0, 0, off1))
+	} else if alTruthy(isnonnil) {
+		return xaCgCarcdrStepNonnil(off1, slow1, alTail(r1))
+	} else {
+		return xaCgCarcdrStep(off1, slow1, alTail(r1))
+	}
+}()
 	__th_2 := xaCgCarcdrStep(off2, slow2, __th_1)
 	__th_3 := xaFinishTail(intail, ctx1, __th_2)
 	return alCons(ctx1, __th_3)
@@ -9657,7 +10005,7 @@ func xaCgRawI64Ref(args any, intail any, ctx any, mod any) any {
 	}
 }
 
-// Compile `(eq a b)` inline via immediate compare when possible or register compare + `cmovcc` boolean materialization.
+// Compile `(eq a b)` inline via immediate, register-direct, or single-load compare + `cmovcc` boolean materialization.
 func xaCgInlineEqOver(args any, intail any, ctx any, mod any) any {
 	e1 := alHead(args)
 	e2 := nth(1, args)
@@ -9669,10 +10017,32 @@ func xaCgInlineEqOver(args any, intail any, ctx any, mod any) any {
 		if ((imm1 == nil) == nil) {
 			return xaCgInlineEqImm(e2, alTail(imm1), intail, ctx, mod)
 		} else {
-			pr := xaCgPairArgs(e1, e2, ctx, mod)
-			m3 := xaEmit(alTail(pr), cmpRr(7, 6))
-			m4 := xaEmitBoolCmov("e", m3)
-			return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m4))
+			r1 := xaCgRegAtom(e1, ctx)
+			r2 := xaCgRegAtom(e2, ctx)
+			if ((!(r1 == nil)) && (!(r2 == nil))) {
+				return alCons(ctx, xaFinishTail(intail, ctx, xaEmitBoolCmov("e", xaEmit(mod, cmpRr(r1, r2)))))
+			} else if (!(r2 == nil)) {
+				saved := xaFnctxXfcslot(ctx)
+				res1 := xaCgExpr(e1, nil, ctx, mod)
+				ctx1 := xaCtxRestoreCar(saved, res1)
+				return alCons(ctx1, xaFinishTail(intail, ctx1, xaEmitBoolCmov("e", xaEmit(alTail(res1), cmpRr(0, r2)))))
+			} else if ((!(r1 == nil)) && alTruthy(xaCgCalleeSavedP(r1))) {
+				saved := xaFnctxXfcslot(ctx)
+				res2 := xaCgExpr(e2, nil, ctx, mod)
+				ctx1 := xaCtxRestoreCar(saved, res2)
+				return alCons(ctx1, xaFinishTail(intail, ctx1, xaEmitBoolCmov("e", xaEmit(alTail(res2), cmpRr(0, r1)))))
+			} else if alTruthy(xaAtomInP(e2, ctx)) {
+				saved := xaFnctxXfcslot(ctx)
+				res1 := xaCgExpr(e1, nil, ctx, mod)
+				ctx1 := xaCtxRestoreCar(saved, res1)
+				m1 := xaEmitAtomInto(e2, 1, ctx1, alTail(res1))
+				return alCons(ctx1, xaFinishTail(intail, ctx1, xaEmitBoolCmov("e", xaEmit(m1, cmpRr(0, 1)))))
+			} else {
+				pr := xaCgPairArgs(e1, e2, ctx, mod)
+				m3 := xaEmit(alTail(pr), cmpRr(7, 6))
+				m4 := xaEmitBoolCmov("e", m3)
+				return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m4))
+			}
 		}
 	}
 }
@@ -10850,12 +11220,18 @@ func xaCaseScanSym(cls any, arm any, state any, arms any, defbody any) any {
 }
 
 // Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte,
-// `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`, defined for every name length).
+// `-3` second-to-last byte or `0` for 1-byte names, `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`).
 func xaSymcaseByteAt(s any, sel any) any {
 	if (sel >= 0) {
 		return alAt(s, sel)
 	} else if alEqual(sel, -1) {
 		return alAt(s, alWrap((alLen(s) - 1)))
+	} else if alEqual(sel, -3) {
+		if (alLen(s) < 2) {
+			return 0
+		} else {
+			return alAt(s, alWrap((alLen(s) - 2)))
+		}
 	} else if (sel <= -100) {
 		k := alWrap((-100 - sel))
 		lst := alWrap((alLen(s) - 1))
@@ -11013,12 +11389,17 @@ func xaSymcaseFindSels(syms any, minlen any, maxlen any) any {
 		if ((r12 == nil) == nil) {
 			return []any{alHead(r12), nth(1, r12), nil, nth(2, r12)}
 		} else {
-			r3 := xaSymcasePairKeys3(syms, 0, -2, -1, nil, nil)
-			if ((r3 == nil) == nil) {
-				return []any{0, -2, -1, r3}
+			r3a := func() any { if ((minlen >= 1) && (maxlen <= 255)) { return xaSymcasePairKeys3(syms, 0, -3, -1, nil, nil) }; return nil }()
+			if ((r3a == nil) == nil) {
+				return []any{0, -3, -1, r3a}
 			} else {
-				tc := xaSymcaseTake(cands, 12, nil)
-				return xaSymcaseFindSels3(syms, tc, alTail(tc), func() any { if pairp(alTail(tc)) { return alTail(alTail(tc)) }; return nil }())
+				r3 := xaSymcasePairKeys3(syms, 0, -2, -1, nil, nil)
+				if ((r3 == nil) == nil) {
+					return []any{0, -2, -1, r3}
+				} else {
+					tc := xaSymcaseTake(cands, 12, nil)
+					return xaSymcaseFindSels3(syms, tc, alTail(tc), func() any { if pairp(alTail(tc)) { return alTail(alTail(tc)) }; return nil }())
+				}
 			}
 		}
 	}
@@ -11152,6 +11533,9 @@ func xaSymcaseEmitLoadByte(sel any, mod any) any {
 	} else if alEqual(sel, -1) {
 		m1 := xaEmit(mod, leaRm(2, 1, 13))
 		return xaEmit(m1, movzxRx8(2, 6, 2))
+	} else if alEqual(sel, -3) {
+		m1 := xaEmit(mod, leaRm(2, 1, 12))
+		return xaEmit(m1, movzxRx8(2, 6, 2))
 	} else {
 		return xaEmit(mod, movRr(2, 1), shrRi(2, 1), addRi(2, 14), movzxRx8(2, 6, 2))
 	}
@@ -11213,6 +11597,7 @@ func xaCgCaseSymjtbl(keye any, minlen any, maxlen any, syms any, arms any, defbo
 	mult := nth(3, sol)
 	sh := nth(4, sol)
 	smap := nth(5, sol)
+	issym := alEqual(xaExprType(keye, ctx, mod), "sym")
 	saved := xaFnctxXfcslot(ctx)
 	sip := xaSymcaseInternAll(syms, nil, mod)
 	symmap := alHead(sip)
@@ -11226,10 +11611,7 @@ func xaCgCaseSymjtbl(keye any, minlen any, maxlen any, syms any, arms any, defbo
 	ldone := alHead(ldp)
 	rk := xaCgExpr(keye, nil, ctx, alTail(ldp))
 	ctx1 := xaCtxRestoreCar(saved, rk)
-	m1 := xaEmit(alTail(rk), movRr(10, 0))
-	m2 := xaEmit(m1, andRi(10, 7))
-	m3 := xaEmit(m2, cmpRi(10, 3))
-	m4 := xaEmit(m3, jcc("ne", dlbl))
+	m4 := func() any { if alTruthy(issym) { return alTail(rk) }; return xaEmit(alTail(rk), movRr(10, 0), andRi(10, 7), cmpRi(10, 3), jcc("ne", dlbl)) }()
 	m5 := xaEmit(m4, movRm(6, 0, 5))
 	m6 := xaEmit(m5, movRm(1, 6, 6))
 	m7 := func() any { if alEqual(minlen, maxlen) { return xaEmit(m6, cmpRi(1, minlen), jcc("ne", dlbl)) }; return xaEmit(m6, cmpRi(1, minlen), jcc("b", dlbl), cmpRi(1, maxlen), jcc("a", dlbl)) }()
@@ -11416,7 +11798,9 @@ func xaCgInlineTag5len(sub any, slowlbl any, arg any, intail any, ctx any, mod a
 
 // Emit an inline tag-5 length load from a caller-specified payload offset (e.g., `+19` for `slice-len`) with cold fallback.
 func xaCgInlineTag5lenOff(sub any, off any, slowlbl any, arg any, intail any, ctx any, mod any) any {
-	isslice := (alEqual(sub, 200) && alEqual(xaExprType(arg, ctx, mod), "slice"))
+	at := xaExprType(arg, ctx, mod)
+	isslice := (alEqual(sub, 200) && alEqual(at, "slice"))
+	istag5 := (alEqual(sub, 104) && alEqual(at, "vec"))
 	saved := xaFnctxXfcslot(ctx)
 	r1 := xaCgExpr(arg, nil, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
@@ -11427,7 +11811,8 @@ func xaCgInlineTag5lenOff(sub any, off any, slowlbl any, arg any, intail any, ct
 		lslow := alHead(lp1)
 		lp2 := xaCmodLabel(".Ld", alTail(lp1))
 		ldone := alHead(lp2)
-		return alCons(ctx1, xaEmit(xaEmit(alTail(lp2), leaRm(1, 0, -5)), testRi(1, 7), jcc("ne", lslow), movRm(1, 0, -5), andRi(1, 248), cmpRi(1, sub), jcc("ne", lslow), movRm(0, 0, off), shlRi(0, 3), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{9, slowlbl}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+		m0 := func() any { if alTruthy(istag5) { return alTail(lp2) }; return xaEmit(alTail(lp2), leaRm(1, 0, -5), testRi(1, 7), jcc("ne", lslow)) }()
+		return alCons(ctx1, xaEmit(m0, movRm(1, 0, -5), andRi(1, 248), cmpRi(1, sub), jcc("ne", lslow), movRm(0, 0, off), shlRi(0, 3), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{9, slowlbl}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
 	}
 }
 
@@ -11441,13 +11826,20 @@ func xaCgVecrefIdxTag(isfix any, lslow any, mod any) any {
 	}
 }
 
-// Emit a tag-5 + boxed-vector subtag (104) check on `reg` unless statically proven a boxed vector.
-func xaCgVecrefTag5Chk(isvec any, reg any, lslow any, mod any) any {
+// Emit a tag-5 + boxed-vector subtag (104) check on `reg`, skipping tag-5 when `istag5` (`"vec"`) or all checks when `isvec`.
+func xaCgVecrefTag5ChkEx(isvec any, istag5 any, reg any, lslow any, mod any) any {
 	if alTruthy(isvec) {
 		return mod
+	} else if alTruthy(istag5) {
+		return xaEmit(mod, movRm(1, reg, -5), andRi(1, 248), cmpRi(1, 104), jcc("ne", lslow))
 	} else {
 		return xaEmit(mod, leaRm(1, reg, -5), testRi(1, 7), jcc("ne", lslow), movRm(1, reg, -5), andRi(1, 248), cmpRi(1, 104), jcc("ne", lslow))
 	}
+}
+
+// Emit a tag-5 + boxed-vector subtag (104) check on `reg` unless statically proven a boxed vector.
+func xaCgVecrefTag5Chk(isvec any, reg any, lslow any, mod any) any {
+	return xaCgVecrefTag5ChkEx(isvec, nil, reg, lslow, mod)
 }
 
 // Compile `vec-ref` inline, specializing constant indices and eliding tag/bounds checks when proven by static types and BCE.
@@ -11458,7 +11850,8 @@ func xaCgInlineVecrefOver(args any, intail any, ctx any, mod any) any {
 		return xaCgInlineVecrefConst(vexpr, iexpr, intail, ctx, mod)
 	} else {
 		vt := xaExprType(vexpr, ctx, mod)
-		isvec := xaBoxedVecTypeP(vt, mod)
+		isvec := alOr(xaBoxedVecTypeP(vt, mod), func() any { return xaBceBvecP(vexpr, ctx, mod) })
+		istag5 := alEqual(vt, "vec")
 		ifix := xaExprFixnumP(iexpr, ctx, mod)
 		inb := xaBceInboundsP(vexpr, iexpr, ctx, mod)
 		pr := xaCgPairArgs(vexpr, iexpr, ctx, mod)
@@ -11470,7 +11863,7 @@ func xaCgInlineVecrefOver(args any, intail any, ctx any, mod any) any {
 			lslow := alHead(lp1)
 			lp2 := xaCmodLabel(".Ld", alTail(lp1))
 			ldone := alHead(lp2)
-			m7 := xaCgVecrefTag5Chk(isvec, 7, lslow, alTail(lp2))
+			m7 := xaCgVecrefTag5ChkEx(isvec, istag5, 7, lslow, alTail(lp2))
 			m8 := xaCgVecrefIdxTag(ifix, lslow, m7)
 			return alCons(ctx1, xaEmit(func() any { if alTruthy(inb) { return m8 }; return xaEmit(m8, movRm(1, 7, 3), shlRi(1, 3), cmpRr(6, 1), jcc("ae", lslow)) }(), leaRm(2, 7, 11), addRr(2, 6), movRm(0, 2, 0), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{9, "rt_b_vec_ref"}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
 		}
@@ -11518,7 +11911,8 @@ func xaCgInlineVecrefConst(vexpr any, idx any, intail any, ctx any, mod any) any
 			return alCons(ctx1, xaFinishTail(intail, ctx1, m1))
 		}
 	} else {
-		isvec := alAnd((israw == nil), func() any { return alAnd((isi64raw == nil), func() any { return alOr(xaAdtTypeP(vt, mod), func() any { return numberp(nf) }) }) })
+		isvec := alOr(xaBceBvecP(vexpr, ctx, mod), func() any { return alAnd((israw == nil), func() any { return alAnd((isi64raw == nil), func() any { return alOr(xaAdtTypeP(vt, mod), func() any { return numberp(nf) }) }) }) })
+		istag5 := alEqual(vt, "vec")
 		inb := xaBceInboundsP(vexpr, idx, ctx, mod)
 		saved := xaFnctxXfcslot(ctx)
 		r1 := xaCgExpr(vexpr, nil, ctx, mod)
@@ -11532,7 +11926,7 @@ func xaCgInlineVecrefConst(vexpr any, idx any, intail any, ctx any, mod any) any
 			lslow := alHead(lp1)
 			lp2 := xaCmodLabel(".Ld", alTail(lp1))
 			ldone := alHead(lp2)
-			m7 := xaCgVecrefTag5Chk(isvec, 0, lslow, alTail(lp2))
+			m7 := xaCgVecrefTag5ChkEx(isvec, istag5, 0, lslow, alTail(lp2))
 			return alCons(ctx1, xaEmit(func() any { if alTruthy(inb) { return m7 }; return xaEmit(m7, movRm(1, 0, 3), cmpRi(1, idx), jcc("be", lslow)) }(), movRm(0, 0, (11 + i8)), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{4, 6, i8}), xaCmodEmitCold([]any{9, "rt_b_vec_ref"}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
 		}
 	}
