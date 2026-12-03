@@ -11105,13 +11105,21 @@ pub fn xa_be_x64_jit_rw_ins(ins: Val, jc: Val, next_id: Val, ven_map: Val, ven_r
     }
 }
 
-/// Rewrite one normalized function IR's external references, returning (insts next-id ven-map ven-rev).
+/// Rewrite normalized function IR, threading veneer state only for opcodes with possible external references.
 pub fn xa_be_x64_jit_rw_loop(insts: Val, jc: Val, next_id: Val, ven_map: Val, ven_rev: Val, acc: Val) -> Val {
     if insts.is_none() {
         vec![reverse(acc), next_id, ven_map, ven_rev]
     } else {
-        let r = xa_be_x64_jit_rw_ins(head(insts), jc, next_id, ven_map, ven_rev, acc);
-        xa_be_x64_jit_rw_loop(tail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
+        let ins = head(insts);
+        match head(ins) {
+            5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 => {
+                let r = xa_be_x64_jit_rw_ins(ins, jc, next_id, ven_map, ven_rev, acc);
+                xa_be_x64_jit_rw_loop(tail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
+            }
+            _ => {
+                xa_be_x64_jit_rw_loop(tail(insts), jc, next_id, ven_map, ven_rev, cons(ins, acc))
+            }
+        }
     }
 }
 

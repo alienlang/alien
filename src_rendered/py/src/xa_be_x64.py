@@ -8382,13 +8382,18 @@ def xa_be_x64_jit_rw_ins(ins, jc, next_id, ven_map, ven_rev, acc):
     else:
         return [cons(ins, acc), next_id, ven_map, ven_rev]
 
-# Rewrite one normalized function IR's external references, returning (insts next-id ven-map ven-rev).
+# Rewrite normalized function IR, threading veneer state only for opcodes with possible external references.
 def xa_be_x64_jit_rw_loop(insts, jc, next_id, ven_map, ven_rev, acc):
     if (insts is None):
         return [reverse(acc), next_id, ven_map, ven_rev]
     else:
-        r = xa_be_x64_jit_rw_ins(head(insts), jc, next_id, ven_map, ven_rev, acc)
-        return xa_be_x64_jit_rw_loop(tail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
+        ins = head(insts)
+        __xar_case_k = head(ins)
+        if al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47):
+            r = xa_be_x64_jit_rw_ins(ins, jc, next_id, ven_map, ven_rev, acc)
+            return xa_be_x64_jit_rw_loop(tail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
+        else:
+            return xa_be_x64_jit_rw_loop(tail(insts), jc, next_id, ven_map, ven_rev, cons(ins, acc))
 
 # Resolve external `quad-label` words in JIT data to absolute host addresses (all data references are absolute).
 def xa_be_x64_jit_rewrite_data(dforms, local_lbls, ext_tbl, acc):

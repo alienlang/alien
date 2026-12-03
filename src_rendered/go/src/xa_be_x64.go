@@ -12064,13 +12064,20 @@ func xaBeX64JitRwIns(ins any, jc any, nextId any, venMap any, venRev any, acc an
 	}
 }
 
-// Rewrite one normalized function IR's external references, returning (insts next-id ven-map ven-rev).
+// Rewrite normalized function IR, threading veneer state only for opcodes with possible external references.
 func xaBeX64JitRwLoop(insts any, jc any, nextId any, venMap any, venRev any, acc any) any {
 	if (insts == nil) {
 		return []any{reverse(acc), nextId, venMap, venRev}
 	} else {
-		r := xaBeX64JitRwIns(alHead(insts), jc, nextId, venMap, venRev, acc)
-		return xaBeX64JitRwLoop(alTail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
+		ins := alHead(insts)
+		__xar_case_k := alHead(ins)
+		switch __xar_case_k {
+		case 5, 6, 7, 8, 9, 15, 16, 17, 47:
+			r := xaBeX64JitRwIns(ins, jc, nextId, venMap, venRev, acc)
+			return xaBeX64JitRwLoop(alTail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
+		default:
+			return xaBeX64JitRwLoop(alTail(insts), jc, nextId, venMap, venRev, alCons(ins, acc))
+		}
 	}
 }
 

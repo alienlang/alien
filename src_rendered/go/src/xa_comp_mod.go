@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 889 fns, 0 structs | 135 effectful]
+// [Alien pure view (go) | 899 fns, 0 structs | 135 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -3359,6 +3359,59 @@ func xaParCollectStrDefs(insts any, tbl any, acc any) any {
 	}
 }
 
+// Stream one numeric worker function and collect named definitions from its layout events, not a third IR walk.
+func xaParStreamFn(insts any, sst any, sdefs any) any {
+	pos := alHead(sst)
+	gtbl := nth(1, sst)
+	acc := nth(2, sst)
+	p1 := xaStreamPass1AlignFn(insts, pos, 0, 0, 0, nil, 0, nil)
+	if (p1 == nil) {
+		out := xaStreamAddFnIr(insts, 0, sst)
+		return alCons(out, xaParCollectStrDefs(insts, nth(1, out), sdefs))
+	} else {
+		nlbls := nth(3, p1)
+		if (nlbls == 0) {
+			return alCons([]any{alHead(p1), gtbl, xaStreamFnPass2Loop(insts, pos, 0, gtbl, nil, nil, acc)}, sdefs)
+		} else {
+			evts := reverse(nth(2, p1))
+			usemap := (nlbls > 8)
+			ltbl := func() any { if alTruthy(usemap) { return map[any]any{} }; return nil }()
+			lay := func() any {
+	if alTruthy(nth(4, p1)) {
+		tbla := func() any { if alTruthy(usemap) { return xaBuildTblaMap(evts, map[any]any{}) }; return xaBuildTblaAlist(evts, nil) }()
+		rel := xaRelaxFnEvents(evts, pos, 0, tbla, usemap, gtbl, ltbl, nil)
+		return alCons(alWrap((alHead(rel) + nth(1, p1))), alTail(rel))
+	} else {
+		tp := xaApplyEvtsNobr(evts, 0, usemap, gtbl, ltbl)
+		return []any{alHead(p1), alHead(tp), alTail(tp), nil}
+	}
+}()
+			g1 := nth(1, lay)
+			a1 := xaStreamFnPass2Loop(insts, pos, 0, g1, nth(2, lay), nth(3, lay), acc)
+			return alCons([]any{alHead(lay), g1, a1}, xaParAddEventDefs(evts, g1, sdefs))
+		}
+	}
+}
+
+// Export only named labels, in reverse definition order matching the worker's original IR walk.
+func xaParAddEventDefs(evts any, tbl any, acc any) any {
+	if (evts == nil) {
+		return acc
+	} else {
+		ev := alHead(evts)
+		if (alHead(ev) == 0) {
+			lbl := nth(4, ev)
+			if stringp(lbl) {
+				return xaParAddEventDefs(alTail(evts), tbl, alCons(alCons(lbl, alGet(tbl, lbl)), acc))
+			} else {
+				return xaParAddEventDefs(alTail(evts), tbl, acc)
+			}
+		} else {
+			return xaParAddEventDefs(alTail(evts), tbl, acc)
+		}
+	}
+}
+
 // Peephole-optimize and assemble one function into a parallel worker's chunk stream, recording exported string label offsets.
 func xaParFlushIr(mod any, sst any, sdefs any) any {
 	raw := xaCmodXcmcode(mod)
@@ -3558,53 +3611,75 @@ func xaParPreinternCaseCls(cls any, mod any, stk any) any {
 	}
 }
 
-// Iteratively scan function bodies to pre-intern strings, bignums, quoted symbols, and `case` keys so parallel workers share IDs.
+// Read a pair head only when its length could match a special literal form.
+func xaParPreinternHead(hd any) any {
+	if symbolp(hd) {
+		s := alStr(hd)
+		n := alLen(s)
+		if ((n == 4) || (n == 5)) {
+			return stringDowncase(s)
+		} else {
+			return ""
+		}
+	} else {
+		return ""
+	}
+}
+
+// Pre-intern one node; descend into its left child without consing it onto the traversal stack.
+func xaParPreinternNode(cur any, rem any, mod any) any {
+	if stringp(cur) {
+		return xaParPreinternLoop(rem, alTail(xaCmodInternStr(cur, mod)))
+	} else if numberp(cur) {
+		if alTruthy(xaFixnumFits(cur)) {
+			return xaParPreinternLoop(rem, mod)
+		} else {
+			return xaParPreinternLoop(rem, alTail(xaCmodInternBig(alStr(cur), mod)))
+		}
+	} else if pairp(cur) {
+		hd := alHead(cur)
+		tl := alTail(cur)
+		name := xaParPreinternHead(hd)
+		if alEqual(name, "quote") {
+			return xaParPreinternLoop(rem, func() any {
+	if pairp(tl) {
+		qv := alHead(tl)
+		if stringp(qv) {
+			return alTail(xaCmodInternStr(qv, mod))
+		} else if numberp(qv) {
+			if alTruthy(xaFixnumFits(qv)) {
+				return mod
+			} else {
+				return alTail(xaCmodInternBig(alStr(qv), mod))
+			}
+		} else if (symbolp(qv) && (!(qv == nil)) && (!(alEq(qv, true)))) {
+			return alTail(xaCmodInternSym(alStr(qv), mod))
+		} else {
+			return mod
+		}
+	} else {
+		return mod
+	}
+}())
+		} else if (alEqual(name, "case") && pairp(tl)) {
+			pr := xaParPreinternCaseCls(alTail(tl), mod, alCons(alHead(tl), rem))
+			return xaParPreinternLoop(alTail(pr), alHead(pr))
+		} else {
+			return xaParPreinternNode(hd, alCons(tl, rem), mod)
+		}
+	} else if vecp(cur) {
+		return xaParPreinternLoop(xaParPushVec(cur, (alLen(cur) - 1), rem), mod)
+	} else {
+		return xaParPreinternLoop(rem, mod)
+	}
+}
+
+// Visit literals in source order so parallel workers share the same pre-assigned IDs.
 func xaParPreinternLoop(stk any, mod any) any {
 	if (stk == nil) {
 		return mod
 	} else {
-		cur := alHead(stk)
-		rem := alTail(stk)
-		if stringp(cur) {
-			return xaParPreinternLoop(rem, alTail(xaCmodInternStr(cur, mod)))
-		} else if numberp(cur) {
-			if alTruthy(xaFixnumFits(cur)) {
-				return xaParPreinternLoop(rem, mod)
-			} else {
-				return xaParPreinternLoop(rem, alTail(xaCmodInternBig(alStr(cur), mod)))
-			}
-		} else if pairp(cur) {
-			hd := alHead(cur)
-			if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "quote")) {
-				if pairp(alTail(cur)) {
-					qv := alHead(alTail(cur))
-					if stringp(qv) {
-						return xaParPreinternLoop(rem, alTail(xaCmodInternStr(qv, mod)))
-					} else if numberp(qv) {
-						if alTruthy(xaFixnumFits(qv)) {
-							return xaParPreinternLoop(rem, mod)
-						} else {
-							return xaParPreinternLoop(rem, alTail(xaCmodInternBig(alStr(qv), mod)))
-						}
-					} else if (symbolp(qv) && (!(qv == nil)) && (!(alEq(qv, true)))) {
-						return xaParPreinternLoop(rem, alTail(xaCmodInternSym(alStr(qv), mod)))
-					} else {
-						return xaParPreinternLoop(rem, mod)
-					}
-				} else {
-					return xaParPreinternLoop(rem, mod)
-				}
-			} else if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "case") && pairp(alTail(cur))) {
-				pr := xaParPreinternCaseCls(alTail(alTail(cur)), mod, alCons(alHead(alTail(cur)), rem))
-				return xaParPreinternLoop(alTail(pr), alHead(pr))
-			} else {
-				return xaParPreinternLoop(alCons(hd, alCons(alTail(cur), rem)), mod)
-			}
-		} else if vecp(cur) {
-			return xaParPreinternLoop(xaParPushVec(cur, (alLen(cur) - 1), rem), mod)
-		} else {
-			return xaParPreinternLoop(rem, mod)
-		}
+		return xaParPreinternNode(alHead(stk), alTail(stk), mod)
 	}
 }
 
@@ -4038,17 +4113,39 @@ func xaCompileAirX64ToJitSandbox(forms0 any, symalist any, jitvbase any, caps an
 	return xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps)
 }
 
+// Find the two runtime architecture markers without building a throwaway assembler label map.
+// AArch64 takes precedence if both markers are present, just as in the legacy table lookup.
+func xaJitHostKind(symalist any, airX64P any) any {
+	if (symalist == nil) {
+		if alTruthy(airX64P) {
+			return alSym("air-x64")
+		} else {
+			return alSym("legacy")
+		}
+	} else {
+		nm := alHead(alHead(symalist))
+		if alEqual(nm, "__xa_arch_a64") {
+			return alSym("air-a64")
+		} else if alEqual(nm, "__xa_arch_x64_air") {
+			return xaJitHostKind(alTail(symalist), true)
+		} else {
+			return xaJitHostKind(alTail(symalist), airX64P)
+		}
+	}
+}
+
 // Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
-// `rt_jit_symtab` sentinel: `__xa_arch_a64` -> AIR AArch64, `__xa_arch_x64_air` (air-m4b hosts) -> AIR x86-64,
-// otherwise the legacy x86-64 codegen for legacy-runtime hosts.
+// `rt_jit_symtab` marker. Only the legacy path needs an assembler label map here.
 // !caps: (!jit !io !try)
 func xaJitCompile(forms any, symalist any, jitvbase any) any {
-	seedtbl := xaBuildSymTblLoop(symalist, nil)
-	if (!(xaSbGet("__xa_arch_a64", seedtbl) == nil)) {
+	__xar_case_k := xaJitHostKind(symalist, nil)
+	switch __xar_case_k {
+	case alSym("air-a64"):
 		return xaBeA64CompileJit(forms, symalist, jitvbase)
-	} else if (!(xaSbGet("__xa_arch_x64_air", seedtbl) == nil)) {
+	case alSym("air-x64"):
 		return xaBeX64CompileJit(forms, symalist, jitvbase)
-	} else {
+	default:
+		seedtbl := xaBuildSymTblLoop(symalist, nil)
 		uforms := xaExpandUserMacros(forms)
 		mforms := xaPrepFormsWith(uforms, xaFormsUseStdP([]any{uforms}))
 		noTc := xaCliNoTypecheckP()
@@ -4190,12 +4287,14 @@ func xaSbxCheckDepth(forms any) any {
 // no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
 // !caps: !io
 func xaJitCompileSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
-	seedtbl := xaBuildSymTblLoop(symalist, nil)
-	if (!(xaSbGet("__xa_arch_a64", seedtbl) == nil)) {
+	__xar_case_k := xaJitHostKind(symalist, nil)
+	switch __xar_case_k {
+	case alSym("air-a64"):
 		return xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps)
-	} else if (!(xaSbGet("__xa_arch_x64_air", seedtbl) == nil)) {
+	case alSym("air-x64"):
 		return xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps)
-	} else {
+	default:
+		seedtbl := xaBuildSymTblLoop(symalist, nil)
 		forms := xaNormVecLits(forms0)
 		_dchk := xaSbxCheckDepth(forms)
 		_chk := xaCheckNoInternalOps(forms)
@@ -9161,24 +9260,30 @@ func xaUmacReadySet(ready any, acc any) any {
 	}
 }
 
+// Scan one cdr spine for macro name mentions, queuing only nested pairs.
+func xaUmacMentionsSpine(x any, rem any, rset any) any {
+	if pairp(x) {
+		hd := alHead(x)
+		if pairp(hd) {
+			return xaUmacMentionsSpine(hd, alCons(alTail(x), rem), rset)
+		} else if (symbolp(hd) && alTruthy(xaSbHasP(stringDowncase(alStr(hd)), rset))) {
+			return true
+		} else {
+			return xaUmacMentionsSpine(alTail(x), rem, rset)
+		}
+	} else if (symbolp(x) && alTruthy(xaSbHasP(stringDowncase(alStr(x)), rset))) {
+		return true
+	} else {
+		return xaUmacMentionsAny(rem, rset)
+	}
+}
+
 // Fast pre-filter checking whether a top-level form mentions any macro name in `rset` before shipping it to the sandbox.
 func xaUmacMentionsAny(stk any, rset any) any {
 	if (stk == nil) {
 		return nil
 	} else {
-		x := alHead(stk)
-		rem := alTail(stk)
-		if symbolp(x) {
-			if alTruthy(xaSbHasP(stringDowncase(alStr(x)), rset)) {
-				return true
-			} else {
-				return xaUmacMentionsAny(rem, rset)
-			}
-		} else if pairp(x) {
-			return xaUmacMentionsAny(alCons(alHead(x), alCons(alTail(x), rem)), rset)
-		} else {
-			return xaUmacMentionsAny(rem, rset)
-		}
+		return xaUmacMentionsSpine(alHead(stk), alTail(stk), rset)
 	}
 }
 
@@ -11728,19 +11833,28 @@ func xaAirHookMaskSym(sn any, mask any) any {
 	}
 }
 
-// Scan expanded forms to compute the bitmask of stdlib hooks and persistent-vector routines required by the program.
-func xaAirHookMask(stk any, mask any) any {
-	if (stk == nil) {
+// Walk expanded forms only until all requested hooks are found. Keep the active subtree out of the worklist.
+func xaAirHookMaskWalk(x any, stk any, mask any, want any) any {
+	if ((mask & want) == want) {
 		return mask
+	} else if pairp(x) {
+		return xaAirHookMaskWalk(alHead(x), alCons(alTail(x), stk), mask, want)
 	} else {
-		x := alHead(stk)
-		if pairp(x) {
-			return xaAirHookMask(alCons(alHead(x), alCons(alTail(x), alTail(stk))), mask)
-		} else if symbolp(x) {
-			return xaAirHookMask(alTail(stk), xaAirHookMaskSym(stringDowncase(alStr(x)), mask))
+		next := func() any { if symbolp(x) { return xaAirHookMaskSym(stringDowncase(alStr(x)), mask) }; return mask }()
+		if (stk == nil) {
+			return next
 		} else {
-			return xaAirHookMask(alTail(stk), mask)
+			return xaAirHookMaskWalk(alHead(stk), alTail(stk), next, want)
 		}
+	}
+}
+
+// Scan just the hooks this backend can use; explicit stdlib definitions make the scan unnecessary.
+func xaAirNeededHookMask(forms any, noStdHooksP any, hasUserStd any) any {
+	if alTruthy(hasUserStd) {
+		return 0
+	} else {
+		return xaAirHookMaskWalk(forms, nil, 0, func() any { if alTruthy(noStdHooksP) { return 32 }; return 53 }())
 	}
 }
 
@@ -11758,10 +11872,48 @@ func xaAirStdRoots(noStdHooksP any, mask any, tfn any) any {
 	}
 }
 
+// Seed and visit public roots, stopping when every definition is already proven reachable.
+func xaAirShakeAllLoop(work any, funs any, vis any, remaining any) any {
+	if (alLen(vis) == remaining) {
+		return nil
+	} else if (work == nil) {
+		return vis
+	} else {
+		frec := xaSbGetVal(alHead(work), funs)
+		res := xaRefScanLoop(nth(3, frec), funs, vis, alTail(work))
+		return xaAirShakeAllLoop(alTail(res), funs, alHead(res), remaining)
+	}
+}
+
+// Use a saturated reachable set to retain the original function order without walking every public body.
+func xaAirShakeAllStd(mod any) any {
+	names := xaCmodXcmfunord(mod)
+	funs := xaCmodXcmfuns(mod)
+	pubs := xaShakeCollectPub(names, xaCmodXcmlocals(mod), nil)
+	stds := []any{"xa-std-parse-lisp", "xa-std-format-sexp", "xa-std-format-program", "xa-std-sort-keys", "xa-std-f64-parse"}
+	tfn := xaCmodTraceFn(mod)
+	roots := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return alCons("xa-std-json-str", stds) }; return stds }()
+	seeds := xaShakeSeedNames(roots, funs, map[any]any{}, nil)
+	r1 := xaShakeSeedNames(pubs, funs, alHead(seeds), alTail(seeds))
+	r2 := xaRefScanLoop(xaCmodXcmtops(mod), funs, alHead(r1), alTail(r1))
+	vis := xaAirShakeAllLoop(alTail(r2), funs, alHead(r2), alLen(funs))
+	if (vis == nil) {
+		return mod
+	} else {
+		kept := xaShakeFilterOrd(names, vis, nil)
+		v := alTail(alTail(alTail(mod)))
+		return xaCmodWithV(mod, alPut(v, 1, kept))
+	}
+}
+
 // Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required stdlib hook roots.
 func xaAirShakeMod(mod any, force any, stdRoots any, keepAllStdP any) any {
 	if alTruthy(keepAllStdP) {
-		return xaShakeModOpts(mod, force, true)
+		if (alTruthy(force) && (xaCmodXcmexports(mod) == nil) && (!(xaCmodXcmfuns(mod) == nil))) {
+			return xaAirShakeAllStd(mod)
+		} else {
+			return xaShakeModOpts(mod, force, true)
+		}
 	} else {
 		exps := xaCmodXcmexports(mod)
 		funs := xaCmodXcmfuns(mod)
@@ -11791,8 +11943,8 @@ func xaAirPrepCmodTc(forms any, capsStr any, shk any, prof any, pure any, o2 any
 	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil)) || (!(tfn == nil))) { return []any{contracts, cspec, nil, tfn} }; return nil }()
 	cflags := xaCflagsWithNoTc(cflags0, noTc)
 	uforms := func() any { if alTruthy(preP) { return forms }; return xaExpandUserMacros(forms) }()
-	hmask := xaAirHookMask([]any{uforms}, 0)
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
+	hmask := xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd)
 	needEmbed := alOr((noStdHooksP == nil), func() any { return alOr(hasUserStd, func() any { return ((!(tfn == nil)) || (!((hmask & 32) == 0))) }) })
 	pforms := xaPrepFormsWith(uforms, needEmbed)
 	stdRoots := xaAirStdRoots(noStdHooksP, hmask, tfn)
@@ -12238,8 +12390,9 @@ func xaAirParCompileChunkLoop(funcs any, fnLblMap any, dataMap any, mod any, fas
 			irList := nth(0, payload)
 			newMod := nth(1, payload)
 			opt := func() any { if alTruthy(xaCmodSandboxP(newMod)) { return xaPeepholeForMod(irList, newMod) }; return xaPeepholeO2(irList) }()
-			nsst := xaStreamAddFnIr(opt, 0, sst)
-			nsdefs := xaParCollectStrDefs(opt, nth(1, nsst), sdefs)
+			streamed := xaParStreamFn(opt, sst, sdefs)
+			nsst := alHead(streamed)
+			nsdefs := alTail(streamed)
 			return xaAirParCompileChunkLoop(alTail(funcs), fnLblMap, dataMap, xaParResetCode(newMod), fastRaP, nsst, nsdefs, target)
 		}
 	}
@@ -12550,8 +12703,9 @@ func xaAirParOptCompileChunkLoop(funcs any, fnLblMap any, dataMap any, vctx any,
 			irList := nth(0, payload)
 			newMod := nth(1, payload)
 			opt := func() any { if alTruthy(xaCmodSandboxP(newMod)) { return xaPeepholeForMod(irList, newMod) }; return xaPeepholeO2(irList) }()
-			nsst := xaStreamAddFnIr(opt, 0, sst)
-			nsdefs := xaParCollectStrDefs(opt, nth(1, nsst), sdefs)
+			streamed := xaParStreamFn(opt, sst, sdefs)
+			nsst := alHead(streamed)
+			nsdefs := alTail(streamed)
 			return xaAirParOptCompileChunkLoop(alTail(funcs), fnLblMap, dataMap, vctx, xaParResetCode(newMod), fastRaP, nsst, nsdefs, target)
 		}
 	}
@@ -12696,8 +12850,9 @@ func xaAirParFusedChunkLoop(hfuncs any, dataKinds any, funs any, topFn any, prof
 			irList := nth(0, payload)
 			newMod := nth(1, payload)
 			opt := func() any { if alTruthy(xaCmodSandboxP(newMod)) { return xaPeepholeForMod(irList, newMod) }; return xaPeepholeO2(irList) }()
-			nsst := xaStreamAddFnIr(opt, 0, sst)
-			nsdefs := xaParCollectStrDefs(opt, nth(1, nsst), sdefs)
+			streamed := xaParStreamFn(opt, sst, sdefs)
+			nsst := alHead(streamed)
+			nsdefs := alTail(streamed)
 			return xaAirParFusedChunkLoop(alTail(hfuncs), dataKinds, funs, topFn, prof, fnLblMap, dataMap, xaParResetCode(newMod), nsst, nsdefs, target)
 		}
 	}
@@ -13619,8 +13774,9 @@ func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap 
 			irList := nth(0, payload)
 			newMod := nth(1, payload)
 			opt := xaPeepholeO2(irList)
-			nsst := xaStreamAddFnIr(opt, 0, sst)
-			nsdefs := xaParCollectStrDefs(opt, nth(1, nsst), sdefs)
+			streamed := xaParStreamFn(opt, sst, sdefs)
+			nsst := alHead(streamed)
+			nsdefs := alTail(streamed)
 			return xaAirM4bParFusedChunkLoop(alTail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, jit1, nbSeen, nbAcc, alHead(rr), alTail(rr), pctx)
 		}
 	}
@@ -13631,7 +13787,13 @@ func xaAirM4bNoInlineP(cmod any, prof any) any {
 	return alOr(prof, func() any { return alOr(xaCmodTraceFn(cmod), func() any { return xaCmodContractsP(cmod) }) })
 }
 
-// Inline and specialize the user code in one parallel M4b worker's data namespace.
+// Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
+func xaAirM4bWorkerCmod(mod any, prof any) any {
+	return makeXaCmod(nil, nil, xaCmodXcmid(mod), func() any { if alTruthy(prof) { return xaCmodXcmfuns(mod) }; return nil }(), nil, nil, nil, nil, nil, xaCmodXcmsyms(mod), nil, xaCmodXcmstrs(mod), nil, xaCmodXcmbigs(mod), nil, nil, nil, nil, nil, nil, nil, xaCmodXcmprof(mod), xaCmodXcmobjpfx(mod), xaCmodXcmpure(mod), xaCmodO2P(mod))
+}
+
+// Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
+// registers lifted lambdas, and compiles each function into a packed x86-64 chunk.
 func xaAirM4bParFusedChunk(task any) any {
 	k := nth(0, task)
 	baseId := nth(1, task)
@@ -13850,8 +14012,16 @@ func xaAirM4bStage2Rt(lmod any, cmod0b any, usesJitP any, bcloRefs0 any) any {
 
 // True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
 // so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+// Get the named export's membership without rebuilding the full ordered exports list.
 func xaAirM4bJitNoteP(usesJitP any, cmod any) any {
-	return alAnd(usesJitP, func() any { return xaStrInListP("xa-jit-compile", xaExportNamesFor(cmod)) })
+	return alAnd(usesJitP, func() any { return alAnd(xaSbHasP("xa-jit-compile", xaCmodXcmfuns(cmod)), func() any { return alAnd(xaStrInListP("xa-jit-compile", xaCmodXcmfunord(cmod)), func() any { return func() any {
+	exports := xaCmodXcmexports(cmod)
+	if (exports == nil) {
+		return (xaSbGetVal("xa-jit-compile", xaCmodXcmlocals(cmod)) == nil)
+	} else {
+		return xaStrInListP("xa-jit-compile", exports)
+	}
+}() }) }) })
 }
 
 // M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
@@ -13898,7 +14068,7 @@ func xaCompileAirM4bCmodElf(cmod0 any, prof any) any {
 			preJitP := ((!(xaSbGet("xa-jit-compile", funs0) == nil)) || (!(xaSbGet("xa-jit-compile-sandbox", funs0) == nil)) || (!(xaSbGet("xa_jit_compile", funs0) == nil)) || (!(xaSbGet("xa_jit_compile_sandbox", funs0) == nil)))
 			nworkers := func() any { if (nF0 >= 160) { return 8 }; return 4 }()
 			cmodp := xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0))
-			cmodw := xaAirStripCmodWorker(cmodp, prof)
+			cmodw := xaAirM4bWorkerCmod(cmodp, prof)
 			wopts := []any{preJitP, prof, alAnd(xaCmodO2P(cmod0), func() any { return (noInl == nil) })}
 			id0 := xaCmodXcmid(cmodp)
 			tasks := xaAirSplitFusedChunksLoop(defs, 0, nworkers, 0, 0, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, nil)

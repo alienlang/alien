@@ -9702,12 +9702,16 @@
            (list (cons (list 46 (xa-be-x64-jit-lookup-ext ext ext-tbl)) acc) next-id ven-map ven-rev))))
       (t (list (cons ins acc) next-id ven-map ven-rev)))))
 
-;; Rewrite one normalized function IR's external references, returning (insts next-id ven-map ven-rev).
+;; Rewrite normalized function IR, threading veneer state only for opcodes with possible external references.
 (def xa-be-x64-jit-rw-loop (insts jc next-id ven-map ven-rev acc)
   (if (null insts)
     (list (reverse acc) next-id ven-map ven-rev)
-    (let ((r (xa-be-x64-jit-rw-ins (car insts) jc next-id ven-map ven-rev acc)))
-      (xa-be-x64-jit-rw-loop (cdr insts) jc (nth 1 r) (nth 2 r) (nth 3 r) (nth 0 r)))))
+    (let ((ins (car insts)))
+      (case (car ins)
+        ((5 6 7 8 9 15 16 17 47)
+         (let ((r (xa-be-x64-jit-rw-ins ins jc next-id ven-map ven-rev acc)))
+           (xa-be-x64-jit-rw-loop (cdr insts) jc (nth 1 r) (nth 2 r) (nth 3 r) (nth 0 r))))
+        (else (xa-be-x64-jit-rw-loop (cdr insts) jc next-id ven-map ven-rev (cons ins acc)))))))
 
 ;; Resolve external `quad-label` words in JIT data to absolute host addresses (all data references are absolute).
 (def xa-be-x64-jit-rewrite-data (dforms local-lbls ext-tbl acc)
