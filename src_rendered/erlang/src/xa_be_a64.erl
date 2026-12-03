@@ -22164,7 +22164,7 @@ xa_be_a64_selftest() ->
                                                                                                                         true ->
                                                                                                                             case al_truthy(xa_be_a64_ir_has_op_p(IrLeafOk, csel)) of
                                                                                                                                 true ->
-                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(IrLeafOk, [csel, 2, 16, 31, "ne"])) of
+                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(IrLeafOk, [csel, 0, 16, 31, "ne"])) of
                                                                                                                                         true ->
                                                                                                                                             case al_truthy(xa_be_a64_ir_has_op_p(IrMem, 'ldr-x')) of
                                                                                                                                                 true ->

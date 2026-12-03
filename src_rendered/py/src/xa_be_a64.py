@@ -18668,7 +18668,7 @@ def xa_be_a64_selftest():
                                                                             if al_truthy(xa_be_a64_ir_has_op_p(ir_mem, sym("ldr-x")))
                                                                             else None
                                                                         )
-                                                                        if al_truthy(xa_be_a64_ir_has_exact_op_p(ir_leaf_ok, [sym("csel"), 2, 16, 31, "ne"]))
+                                                                        if al_truthy(xa_be_a64_ir_has_exact_op_p(ir_leaf_ok, [sym("csel"), 0, 16, 31, "ne"]))
                                                                         else None
                                                                     )
                                                                     if al_truthy(xa_be_a64_ir_has_op_p(ir_leaf_ok, sym("csel")))
