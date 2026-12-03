@@ -3076,7 +3076,7 @@ xa_air_rt_shake_fn_refs_inst(Ins, Acc) ->
                                     true -> ["rt_call_clo" | Acc];
                                     false -> case ((Op =:= "l.alloc") orelse (Op =:= "l.alloc.fill")) of
                                         true -> ["rt_alloc" | ["rt_alloc_slow" | ["rt_rem_slot" | Acc]]];
-                                        false -> case (Op =:= "l.gc.wb") of
+                                        false -> case (Op =:= "l.store.wb") of
                                             true -> ["rt_rem_slot" | Acc];
                                             false -> case ((Op =:= "l.sdiv") orelse (Op =:= "l.udiv") orelse (Op =:= "l.srem") orelse (Op =:= "l.urem")) of
                                                 true -> ["rt_div_zero" | Acc];

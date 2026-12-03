@@ -57116,6 +57116,10 @@
                    (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr tr)))
                (xa-air-l-eval-seq body env in-tail want-mv
                  (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) st)))
+            ((and (not (null body)) (or (numberp tst) (stringp tst)))
+             ;; Unshadowable truthy literal test with a body: emit unconditional branch directly.
+             (xa-air-l-eval-seq body env in-tail want-mv
+               (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) st))
             ((null body)
              ;; 1-element cond clause: evaluate tst once, return if non-nil
              (xa-air-l-eval tst env nil 1
@@ -58635,7 +58639,8 @@
          (binds (append (if direct nil (list (list fsym f)))
                   (append (xa-air-l-ap-binds pnames ps nil) (list (list lv lexpr)))))
          (clauses (xa-air-l-ap-clauses fv pnames lv 0 (fx- 6 k) nil))
-         (fallback (list t
+         ;; Use unshadowable truthy literal 1 instead of bare `t` so lexical `t` bound to nil cannot skip fallback.
+         (fallback (list 1
                      (cons (string-to-symbol "__xa_b_apply") (cons fv (append pnames (list lv)))))))
     (list (string-to-symbol "let*") binds
       (cons (string-to-symbol "cond") (append clauses (list fallback))))))
@@ -60122,9 +60127,9 @@
              ((and (xa-typ-struct-all-i64-p pt cmod) (fx>= nf 1))
               (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
              (t
-              (list 'and (list 'vecp var-sym)
-                    (list 'fx= (list 'vec-len var-sym) (+ nf 1))
-                    (list 'eq (list 'vec-ref var-sym 0) (list 'quote tsym)))))))
+              (list 'and (list '__xa_b_vecp var-sym)
+                    (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) (+ nf 1))
+                    (list '__xa_b_eq (list '__xa_b_vec-ref var-sym 0) (list 'quote tsym)))))))
         ((or (not (null (xa-typ-data-rec pt cmod)))
              (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
          (let* ((dpt (if (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
@@ -60135,12 +60140,12 @@
              nil
              (let ((base (car drec))
                    (nvars (xa-list-len (nth 1 drec))))
-               (list 'and (list 'vecp var-sym)
-                     (list 'fx>= (list 'vec-len var-sym) 1)
-                     (list 'let (list (list '__air_tag (list 'vec-ref var-sym 0)))
-                       (list 'and (list 'numberp '__air_tag)
-                             (list '>= '__air_tag base)
-                             (list '< '__air_tag (+ base nvars)))))))))
+               (list 'and (list '__xa_b_vecp var-sym)
+                     (list '__xa_b_fx>= (list '__xa_b_vec-len var-sym) 1)
+                     (list 'let (list (list '__air_tag (list '__xa_b_vec-ref var-sym 0)))
+                       (list 'and (list '__xa_b_numberp '__air_tag)
+                             (list '__xa_b_>= '__air_tag base)
+                             (list '__xa_b_< '__air_tag (+ base nvars)))))))))
         (t nil)))))
 
 ;; Wrap a compiler-module function body in a `let` checking its struct/ADT return guard before returning.
@@ -60150,7 +60155,7 @@
       body
       (list
         (list 'let (list (list '__air_ret (xa-air-l-cmod-body-expr body)))
-          (list 'if g '__air_ret '(error "Runtime type error\n")))))))
+          (list 'if g '__air_ret '(__xa_b_error "Runtime type error\n")))))))
 
 ;; Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT
 ;; runtime guard.
@@ -60179,13 +60184,15 @@
            (g (xa-air-l-cmod-struct-guard-expr p pt cmod))
            (nbody (if (null g)
                     body
-                    (list (list 'if g (xa-air-l-cmod-body-expr body) '(error "Runtime type error\n"))))))
+                    (list (list 'if g (xa-air-l-cmod-body-expr body) '(__xa_b_error "Runtime type error\n"))))))
       (xa-air-l-cmod-wrap-param-guards-rev (cdr rparams) (cdr rptypes) nbody cmod))))
 
-;; The struct/ADT guards are emitted as source calls to these builtins/forms (and bind __air_ret/__air_tag).
-;; A user parameter with one of these names would capture them, so such params are alpha-renamed first.
+;; The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
+;; `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+;; are alpha-renamed first.
 (def xa-air-l-cmod-guard-reserved-names ()
-  (list "vecp" "vec-len" "vec-ref" "eq" "fx=" "fx>=" "numberp" ">=" "<" "and" "or" "if" "let" "quote" "error"
+  (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
+    "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_error" "and" "or" "if" "let" "quote"
     "__air_ret" "__air_tag" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
 
 ;; Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
@@ -67423,7 +67430,7 @@
       ((or (equal op "call.clo") (equal op "h.mv.call")) (cons "rt_call_clo" acc))
       ((or (equal op "l.alloc") (equal op "l.alloc.fill"))
        (cons "rt_alloc" (cons "rt_alloc_slow" (cons "rt_rem_slot" acc))))
-      ((equal op "l.gc.wb") (cons "rt_rem_slot" acc))
+      ((equal op "l.store.wb") (cons "rt_rem_slot" acc))
       ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem"))
        (cons "rt_div_zero" acc))
       (t acc))))
@@ -103533,10 +103540,6 @@
                   (xa-be-x64-emit (list 70 9 208))
                   (xa-be-x64-emit (list 10 9 0))
                   (xa-be-x64-emit (list 5 "e" "rt_unwind_return"))
-                  (xa-be-x64-emit (list 4 11 m))
-                  (xa-be-x64-emit (list 71 216 11))
-                  (xa-be-x64-emit (list 2 10 9 16))
-                  (xa-be-x64-emit (list 71 224 10))
                   (xa-be-x64-emit (list 70 0 65496))
                   (xa-be-x64-emit (list 10 0 0))
                   (xa-be-x64-emit (list 5 "e" lnoa))
@@ -103561,6 +103564,11 @@
                   (xa-be-x64-emit (list 19 2))
                   (xa-be-x64-emit (list 19 7))
                   (xa-be-x64-emit (list 0 lnoa))
+                  ;; Publish MV count/marker AFTER rt_arena_unwind_to (its 0-result epilogue clears gs:[224]).
+                  (xa-be-x64-emit (list 4 11 m))
+                  (xa-be-x64-emit (list 71 216 11))
+                  (xa-be-x64-emit (list 2 10 9 16))
+                  (xa-be-x64-emit (list 71 224 10))
                   (xa-be-x64-emit (list 2 10 9 0))
                   (xa-be-x64-emit (list 71 208 10))
                   (xa-be-x64-emit (list 2 5 9 8))
@@ -104681,6 +104689,13 @@
     ((equal (car ir) pat) t)
     (t (xa-be-x64-ir-has-exact-op-p (cdr ir) pat))))
 
+;; Selftest helper: return the 0-based index of the first IR instruction matching `pat`, or -1 if absent.
+(def xa-be-x64-ir-index-exact (ir pat idx)
+  (cond
+    ((null ir) -1)
+    ((equal (car ir) pat) idx)
+    (t (xa-be-x64-ir-index-exact (cdr ir) pat (fx+ idx 1)))))
+
 ;; Selftest helper: verify that an IR list copies closure-self out of entry register r10 (id 10).
 (def xa-be-x64-ir-has-r10-copy-p (ir)
   (cond
@@ -105529,13 +105544,30 @@
                 (attrs (effects read write alloc move hp trap div) (caps))
                 (block entry ((f f64))
                   (= (s val) (call.rt (sym rt_f64_to_str_raw) f))
-                  (ret s))))")
+                  (ret s)))
+              (func r5_cret ((a0 val) (a1 val)) -> (val)
+                (attrs (effects read write move hp trap noreturn) (caps))
+                (block entry ((a0 val) (a1 val))
+                  (h.catch-ret a0 a1))))")
          (r5-pr (xa-air-parse-str r5-src))
          (r5-mod (if (car r5-pr) (cdr r5-pr) nil))
          (r5-res (if (null r5-mod) (xa-air-err "r5 parse") (xa-be-x64-compile-mod r5-mod (map) cmod0 nil)))
          (r5-irs (if (xa-air-err-p r5-res) nil (nth 0 (cdr r5-res))))
          (r5-ops-ir (if (null r5-irs) nil (nth 0 r5-irs)))
          (r5-f64-ir (if (null r5-irs) nil (nth 1 r5-irs)))
+         (r5-cr-ir (if (null r5-irs) nil (nth 2 r5-irs)))
+         (tc-auw-idx (xa-be-x64-ir-index-exact r5-cr-ir (list 9 "rt_arena_unwind_to") 0))
+         (tc-mvc-idx (xa-be-x64-ir-index-exact r5-cr-ir (list 71 216 11) 0))
+         (tc-mvm-idx (xa-be-x64-ir-index-exact r5-cr-ir (list 71 224 10) 0))
+         (wb-only-pr
+           (xa-air-parse-str
+             "(air-module wb_only_x64
+                (func wb ((p val) (v val)) -> (val)
+                  (attrs (effects write) (caps))
+                  (block entry ((p val) (v val))
+                    (l.store.wb (type val) p (i 7) v)
+                    (ret p))))"))
+         (wb-only-refs (if (car wb-only-pr) (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs (cdr wb-only-pr)) nil) nil))
          (r5-cmp0 (reverse (nth 0 (xa-be-x64-emit-cmp-b1 "l" (cons 'gpr 0) (list 'var "b") (list 'imm-i 0) sx-lm sx-vm sh-fr (map) (list nil nil cmod0)))))
          (r5-ok
            (and (equal (nth 1 abi-f64str) 1)
@@ -105544,6 +105576,10 @@
                 (not (null r5-mod))
                 (not (xa-air-err-p r5-res))
                 (xa-be-x64-check-all-fns-ir r5-irs (xa-air-mod-funcs r5-mod))
+                (fx>= tc-auw-idx 0)
+                (fx< tc-auw-idx tc-mvc-idx)
+                (fx< tc-auw-idx tc-mvm-idx)
+                (xa-air-rt-in-list-p "rt_rem_slot" wb-only-refs)
                 (xa-be-x64-ir-has-exact-op-p r5-cmp0 (list 28 0 0))
                 (xa-be-x64-ir-has-exact-op-p r5-cmp0 (list 140 "s" 0))
                 (xa-be-x64-ir-has-exact-op-p r5-cmp0 (list 141 0))
@@ -110011,7 +110047,8 @@
                  (xa-be-a64-emit (list div-op 16 ra rb))
                  (xa-be-a64-emit (list 'msub r-d 16 rb ra)))
                (xa-be-a64-emit (list div-op r-d ra rb) s4)))
-         (s6 (xa-be-a64-wrap-reg-width r-d wty signed-p s5))
+         ;; Canonical sub-64-bit GPR convention: sign-extend result (matches xa_be_x64-emit-divrem).
+         (s6 (xa-be-a64-wrap-reg-width r-d wty t s5))
          (s7 (if (and save-t1 (not (fx= rb r-d))) (xa-be-a64-emit-load-off 'x rb 29 tmp1 17 s6) s6))
          (s8 (if (and save-t0 (not (fx= ra r-d))) (xa-be-a64-emit-load-off 'x ra 29 tmp0 17 s7) s7)))
     (xa-be-a64-store-gpr dst-xloc r-d s8)))
@@ -113863,10 +113900,6 @@
                   (xa-be-a64-emit (list 'ldr-x 9 28 208))
                   (xa-be-a64-emit (list 'cmp-i 9 0))
                   (xa-be-a64-emit (list 'bcond "eq" "rt_unwind_return"))
-                  (xa-be-a64-emit-imm64 16 m)
-                  (xa-be-a64-emit (list 'str-x 16 28 216))
-                  (xa-be-a64-emit (list 'ldr-x 16 9 8))
-                  (xa-be-a64-emit (list 'str-x 16 28 224))
                   (xa-be-a64-emit-load-off 'x 16 28 65496 17)
                   (xa-be-a64-emit (list 'cmp-i 16 0))
                   (xa-be-a64-emit (list 'bcond "eq" lnoa))
@@ -113884,6 +113917,11 @@
                   (xa-be-a64-emit (list 'ldp-post 2 3 31 2))
                   (xa-be-a64-emit (list 'ldp-post 0 1 31 2))
                   (xa-be-a64-emit (list 'lbl lnoa))
+                  ;; Publish MV count/marker AFTER rt_arena_unwind_to (its 0-result epilogue clears [x28+224]).
+                  (xa-be-a64-emit-imm64 16 m)
+                  (xa-be-a64-emit (list 'str-x 16 28 216))
+                  (xa-be-a64-emit (list 'ldr-x 16 9 8))
+                  (xa-be-a64-emit (list 'str-x 16 28 224))
                   (xa-be-a64-emit (list 'ldr-x 16 9 0))
                   (xa-be-a64-emit (list 'str-x 16 28 208))
                   (xa-be-a64-emit (list 'ldr-x 29 9 8))
@@ -117243,7 +117281,7 @@
       ((or (equal op "call.clo") (equal op "h.mv.call")) (cons "rt_call_clo" acc))
       ((or (equal op "l.alloc") (equal op "l.alloc.fill"))
        (cons "rt_alloc" (cons "rt_alloc_slow" (cons "rt_rem_slot" acc))))
-      ((equal op "l.gc.wb") (cons "rt_rem_slot" acc))
+      ((equal op "l.store.wb") (cons "rt_rem_slot" acc))
       ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem"))
        (cons "rt_div_zero" acc))
       (t acc))))
@@ -117970,6 +118008,20 @@
     ((null ir) nil)
     ((equal (car ir) pat) t)
     (t (xa-be-a64-ir-has-exact-op-p (cdr ir) pat))))
+
+;; Selftest helper: return the 0-based index of the first AArch64 IR instruction matching `pat`, or -1 if absent.
+(def xa-be-a64-ir-index-exact (ir pat idx)
+  (cond
+    ((null ir) -1)
+    ((equal (car ir) pat) idx)
+    (t (xa-be-a64-ir-index-exact (cdr ir) pat (fx+ idx 1)))))
+
+;; Selftest helper: return the 0-based index of the first AArch64 IR instruction with mnemonic `op`, or -1 if absent.
+(def xa-be-a64-ir-index-op (ir op idx)
+  (cond
+    ((null ir) -1)
+    ((and (pairp (car ir)) (eq (car (car ir)) op)) idx)
+    (t (xa-be-a64-ir-index-op (cdr ir) op (fx+ idx 1)))))
 
 ;; Selftest helper: count occurrences of a given mnemonic in an AArch64 IR list.
 (def xa-be-a64-ir-count-op-loop (ir op acc)
@@ -118786,6 +118838,64 @@
          (ir-r5-f64 (nth 3 r5-irs))
          (ir-r5-trap (nth 4 r5-irs))
          (shk-f64 (xa-be-a64-shake-rt-fns r5-mod (xa-air-rt-full-mod "aarch64") nil))
+         (r1-src
+           "(air-module a64_r1_fixes
+              (func r1_cret ((a0 val) (a1 val)) -> (val)
+                (attrs (effects read write move hp trap noreturn) (caps))
+                (block entry ((a0 val) (a1 val))
+                  (h.catch-ret a0 a1)))
+              (func r1_udiv8 ((a i8) (b i8)) -> (i8)
+                (attrs (effects trap) (caps))
+                (block entry ((a i8) (b i8))
+                  (= (q i8) (l.udiv a b))
+                  (ret q)))
+              (func r1_urem16 ((a i16) (b i16)) -> (i16)
+                (attrs (effects trap) (caps))
+                (block entry ((a i16) (b i16))
+                  (= (r i16) (l.urem a b))
+                  (ret r)))
+              (func r1_udiv32 ((a i32) (b i32)) -> (i32)
+                (attrs (effects trap) (caps))
+                (block entry ((a i32) (b i32))
+                  (= (q i32) (l.udiv a b))
+                  (ret q))))")
+         (r1-pr (xa-air-parse-str r1-src))
+         (r1-mod (if (car r1-pr) (cdr r1-pr) (error (cat "r1 parse: " (cdr r1-pr)))))
+         (r1-fmap (xa-sb-put "r1_cret" (list "xfn_r1_cret" "xclo_r1_cret" 2)
+                    (xa-sb-put "r1_udiv8" (list "xfn_r1_udiv8" "xclo_r1_udiv8" 2)
+                      (xa-sb-put "r1_urem16" (list "xfn_r1_urem16" "xclo_r1_urem16" 2)
+                        (xa-sb-put "r1_udiv32" (list "xfn_r1_udiv32" "xclo_r1_udiv32" 2) (map))))))
+         (r1-cr (xa-be-a64-compile-mod-opts r1-mod r1-fmap cmod0 nil t))
+         (_r1-chk (if (xa-air-err-p r1-cr) (error (cdr r1-cr)) nil))
+         (r1-irs (nth 0 (cdr r1-cr)))
+         (ir-r1-cr (nth 0 r1-irs))
+         (ir-r1-u8 (nth 1 r1-irs))
+         (ir-r1-r16 (nth 2 r1-irs))
+         (ir-r1-u32 (nth 3 r1-irs))
+         (r1-auw-idx (xa-be-a64-ir-index-exact ir-r1-cr (list 'bl "rt_arena_unwind_to") 0))
+         (r1-mvc-idx (xa-be-a64-ir-index-exact ir-r1-cr (list 'str-x 16 28 216) 0))
+         (r1-mvm-idx (xa-be-a64-ir-index-exact ir-r1-cr (list 'str-x 16 28 224) 0))
+         (wb-only-pr
+           (xa-air-parse-str
+             "(air-module wb_only_a64
+                (func wb ((p val) (v val)) -> (val)
+                  (attrs (effects write) (caps))
+                  (block entry ((p val) (v val))
+                    (l.store.wb (type val) p (i 7) v)
+                    (ret p))))"))
+         (wb-only-mod (if (car wb-only-pr) (cdr wb-only-pr) (error (cat "wb parse: " (cdr wb-only-pr)))))
+         (wb-only-refs (xa-be-a64-shake-scan-mod-fns (xa-air-mod-funcs wb-only-mod) nil))
+         (r1-ok
+           (and (fx>= r1-auw-idx 0)
+                (fx< r1-auw-idx r1-mvc-idx)
+                (fx< r1-auw-idx r1-mvm-idx)
+                (xa-be-a64-in-list-p "rt_rem_slot" wb-only-refs)
+                (fx>= (xa-be-a64-ir-index-op ir-r1-u8 'udiv 0) 0)
+                (fx< (xa-be-a64-ir-index-op ir-r1-u8 'udiv 0) (xa-be-a64-ir-index-op ir-r1-u8 'sbfm 0))
+                (fx>= (xa-be-a64-ir-index-op ir-r1-r16 'msub 0) 0)
+                (fx< (xa-be-a64-ir-index-op ir-r1-r16 'msub 0) (xa-be-a64-ir-index-op ir-r1-r16 'sbfm 0))
+                (fx>= (xa-be-a64-ir-index-op ir-r1-u32 'udiv 0) 0)
+                (fx< (xa-be-a64-ir-index-op ir-r1-u32 'udiv 0) (xa-be-a64-ir-index-op ir-r1-u32 'sbfm 0))))
          (btbl-a64 (xa-be-a64-x86data-to-a64-loop (list (list 0 "xa_exports_table") (list 46 0) (list 46 1112817986) (list 46 0)) nil))
          (pk-sst (xa-be-a64-stream-add-fn-ir
                    (list (list 'lbl "_start") (list 'lbl 1) (list 'adr-lbl 0 "msg")
@@ -118847,7 +118957,8 @@
                 (not (null (xa-air-rt-find-fn (xa-air-mod-funcs shk-f64) "rt_bt_scan_any")))
                 (not (null (xa-air-rt-find-fn (xa-air-mod-funcs shk-f64) "rt_bt_scan_tbl")))
                 (equal (nth 2 btbl-a64) (list 'u64 1112817986))
-                (> (car pk-elf) 65536)))
+                (> (car pk-elf) 65536)
+                r1-ok))
          ;; 11. Adversarial audit regressions (bjoin live-edge fusion, cmp-i 0 flag lookahead)
          (bj-pr (xa-air-parse-str
                   "(air-module bj_mod (attrs privileged)
@@ -163043,74 +163154,23 @@
 
 ;; Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
 (def xa-air-struct-guard-expr (var-sym pt cmod)
-  (if (not (stringp pt))
-    nil
-    (let ((nf (xa-typ-struct-nf pt cmod)))
-      (cond
-        ((numberp nf)
-         (let ((tsym (sym (xa-struct-tag-sym-name pt))))
-           (cond
-             ((and (xa-raw-f64-struct-p pt cmod) (>= nf 1))
-              (list '__xa_raw_f64_struct_p var-sym nf (list 'quote tsym)))
-             ((and (xa-raw-i64-struct-p pt cmod) (>= nf 1))
-              (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
-             (t
-              (list 'and (list 'vecp var-sym)
-                    (list 'fx= (list 'vec-len var-sym) (+ nf 1))
-                    (list 'eq (list 'vec-ref var-sym 0) (list 'quote tsym)))))))
-        ((or (xa-adt-type-p pt cmod)
-             (and (>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
-         (let* ((dpt (if (and (>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
-                       (cat "data:" (sub pt 4 (len pt)))
-                       pt))
-                (drec (xa-typ-data-rec dpt cmod)))
-           (if (null drec)
-             nil
-             (let ((base (car drec))
-                   (nvars (xa-list-len (nth 1 drec))))
-               (list 'and (list 'vecp var-sym)
-                     (list 'fx>= (list 'vec-len var-sym) 1)
-                     (list 'let (list (list '__air_tag (list 'vec-ref var-sym 0)))
-                       (list 'and (list 'numberp '__air_tag)
-                             (list '>= '__air_tag base)
-                             (list '< '__air_tag (+ base nvars)))))))))
-        (t nil)))))
+  (xa-air-l-cmod-struct-guard-expr var-sym pt cmod))
 
 ;; Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
 (def xa-air-body-expr (body)
-  (cond
-    ((null body) nil)
-    ((null (cdr body)) (car body))
-    (t (cons 'progn body))))
+  (xa-air-l-cmod-body-expr body))
 
 ;; Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
 (def xa-air-wrap-ret-guard (body rtype cmod)
-  (let ((g (xa-air-struct-guard-expr '__air_ret rtype cmod)))
-    (if (null g)
-      body
-      (list
-        (list 'let (list (list '__air_ret (xa-air-body-expr body)))
-          (list 'if g '__air_ret '(error "Runtime type error\n")))))))
+  (xa-air-l-cmod-wrap-ret-guard body rtype cmod))
 
 ;; Pair and reverse parameter names with their declared types for nested guard wrapping.
 (def xa-air-rev-param-types (params ptypes pacc tacc)
-  (if (null params)
-    (cons pacc tacc)
-    (let ((pt (if (pairp ptypes) (car ptypes) 0))
-          (npt (if (pairp ptypes) (cdr ptypes) nil)))
-      (xa-air-rev-param-types (cdr params) npt (cons (car params) pacc) (cons pt tacc)))))
+  (xa-air-l-cmod-rev-param-types params ptypes pacc tacc))
 
-;; Wrap a function body in nested `(if guard ... (error ...))` checks for struct/ADT parameter annotations in AIR.
+;; Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
 (def xa-air-wrap-param-guards-rev (rparams rptypes body cmod)
-  (if (or (null rparams) (null rptypes))
-    body
-    (let* ((p (car rparams))
-           (pt (car rptypes))
-           (g (xa-air-struct-guard-expr p pt cmod))
-           (nbody (if (null g)
-                    body
-                    (list (list 'if g (xa-air-body-expr body) '(error "Runtime type error\n"))))))
-      (xa-air-wrap-param-guards-rev (cdr rparams) (cdr rptypes) nbody cmod))))
+  (xa-air-l-cmod-wrap-param-guards-rev rparams rptypes body cmod))
 
 ;; Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
 (def xa-air-pick-top-fn (funs idx)
@@ -163145,26 +163205,35 @@
     ((equal fname "xa-std-rparen")
      (list 'def (sym fname) nil (xa-std-rparen)))
     (t
-     (let* ((params (nth 2 frec))
+     (let* ((oparams0 (nth 2 frec))
             (body0 (nth 3 frec))
-            (body1 (if (null body0) (list nil) body0))
+            (obody1 (if (null body0) (list nil) body0))
             (tt (xa-cmod-typtbl cmod))
             (ftypes (if (null tt) nil (car tt)))
             (fthit (if (null ftypes) nil (xa-sb-get fname ftypes)))
             (ptypes (if (null fthit) nil (car (cdr fthit))))
             (rtype (if (null fthit) 0 (cdr (cdr fthit))))
+            (guard-p (or (xa-air-l-cmod-has-struct-param-p ptypes cmod)
+                         (not (null (xa-air-struct-guard-expr '__air_ret rtype cmod)))))
+            (rename-p (and guard-p (xa-air-l-cmod-any-reserved-param-p oparams0)))
+            (params0 (if rename-p (xa-air-l-cmod-guard-fresh-params oparams0 0 nil) oparams0))
+            (body1 (if rename-p
+                     (list (cons 'let (cons (xa-trace-param-bnds oparams0 params0 nil) obody1)))
+                     obody1))
             (body2 (xa-air-wrap-ret-guard body1 rtype cmod))
             (tfn (xa-cmod-trace-fn cmod))
             (traced-p (xa-trace-matches-p tfn fname))
-            (tr (if traced-p (xa-maybe-trace-fn fname params body2 cmod) (cons params body2)))
+            (tr (if traced-p (xa-maybe-trace-fn fname params0 body2 cmod) (cons params0 body2)))
             (use-params (car tr))
             (body3 (cdr tr))
-            (rp (xa-air-rev-param-types use-params ptypes nil nil))
-            (body (xa-air-wrap-param-guards-rev (car rp) (cdr rp) body3 cmod))
-            (allowbig (xa-body-is-raw-i64-ctor-p fname body1 cmod))
+            (body (if (null (xa-air-l-cmod-has-struct-param-p ptypes cmod))
+                    body3
+                    (let ((rp (xa-air-rev-param-types use-params ptypes nil nil)))
+                      (xa-air-wrap-param-guards-rev (car rp) (cdr rp) body3 cmod))))
+            (allowbig (xa-body-is-raw-i64-ctor-p fname obody1 cmod))
             (tparams (xa-air-rebuild-params use-params ptypes allowbig nil))
             (rsym (cond
-                    ((and (equal rtype 1) (xa-body-is-raw-i64-ref-p body1)) nil)
+                    ((and (equal rtype 1) (xa-body-is-raw-i64-ref-p obody1)) nil)
                     ((and (equal rtype 0) (equal (xa-cmod-declared-retcnt fname cmod) 1)) 'any)
                     (t (xa-air-type-code-to-sym rtype))))
             (fncaps (xa-cmod-fncaps cmod))

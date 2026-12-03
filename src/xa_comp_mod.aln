@@ -7696,74 +7696,23 @@
 
 ;; Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
 (def xa-air-struct-guard-expr (var-sym pt cmod)
-  (if (not (stringp pt))
-    nil
-    (let ((nf (xa-typ-struct-nf pt cmod)))
-      (cond
-        ((numberp nf)
-         (let ((tsym (sym (xa-struct-tag-sym-name pt))))
-           (cond
-             ((and (xa-raw-f64-struct-p pt cmod) (>= nf 1))
-              (list '__xa_raw_f64_struct_p var-sym nf (list 'quote tsym)))
-             ((and (xa-raw-i64-struct-p pt cmod) (>= nf 1))
-              (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
-             (t
-              (list 'and (list 'vecp var-sym)
-                    (list 'fx= (list 'vec-len var-sym) (+ nf 1))
-                    (list 'eq (list 'vec-ref var-sym 0) (list 'quote tsym)))))))
-        ((or (xa-adt-type-p pt cmod)
-             (and (>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
-         (let* ((dpt (if (and (>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
-                       (cat "data:" (sub pt 4 (len pt)))
-                       pt))
-                (drec (xa-typ-data-rec dpt cmod)))
-           (if (null drec)
-             nil
-             (let ((base (car drec))
-                   (nvars (xa-list-len (nth 1 drec))))
-               (list 'and (list 'vecp var-sym)
-                     (list 'fx>= (list 'vec-len var-sym) 1)
-                     (list 'let (list (list '__air_tag (list 'vec-ref var-sym 0)))
-                       (list 'and (list 'numberp '__air_tag)
-                             (list '>= '__air_tag base)
-                             (list '< '__air_tag (+ base nvars)))))))))
-        (t nil)))))
+  (xa-air-l-cmod-struct-guard-expr var-sym pt cmod))
 
 ;; Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
 (def xa-air-body-expr (body)
-  (cond
-    ((null body) nil)
-    ((null (cdr body)) (car body))
-    (t (cons 'progn body))))
+  (xa-air-l-cmod-body-expr body))
 
 ;; Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
 (def xa-air-wrap-ret-guard (body rtype cmod)
-  (let ((g (xa-air-struct-guard-expr '__air_ret rtype cmod)))
-    (if (null g)
-      body
-      (list
-        (list 'let (list (list '__air_ret (xa-air-body-expr body)))
-          (list 'if g '__air_ret '(error "Runtime type error\n")))))))
+  (xa-air-l-cmod-wrap-ret-guard body rtype cmod))
 
 ;; Pair and reverse parameter names with their declared types for nested guard wrapping.
 (def xa-air-rev-param-types (params ptypes pacc tacc)
-  (if (null params)
-    (cons pacc tacc)
-    (let ((pt (if (pairp ptypes) (car ptypes) 0))
-          (npt (if (pairp ptypes) (cdr ptypes) nil)))
-      (xa-air-rev-param-types (cdr params) npt (cons (car params) pacc) (cons pt tacc)))))
+  (xa-air-l-cmod-rev-param-types params ptypes pacc tacc))
 
-;; Wrap a function body in nested `(if guard ... (error ...))` checks for struct/ADT parameter annotations in AIR.
+;; Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
 (def xa-air-wrap-param-guards-rev (rparams rptypes body cmod)
-  (if (or (null rparams) (null rptypes))
-    body
-    (let* ((p (car rparams))
-           (pt (car rptypes))
-           (g (xa-air-struct-guard-expr p pt cmod))
-           (nbody (if (null g)
-                    body
-                    (list (list 'if g (xa-air-body-expr body) '(error "Runtime type error\n"))))))
-      (xa-air-wrap-param-guards-rev (cdr rparams) (cdr rptypes) nbody cmod))))
+  (xa-air-l-cmod-wrap-param-guards-rev rparams rptypes body cmod))
 
 ;; Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
 (def xa-air-pick-top-fn (funs idx)
@@ -7798,26 +7747,35 @@
     ((equal fname "xa-std-rparen")
      (list 'def (sym fname) nil (xa-std-rparen)))
     (t
-     (let* ((params (nth 2 frec))
+     (let* ((oparams0 (nth 2 frec))
             (body0 (nth 3 frec))
-            (body1 (if (null body0) (list nil) body0))
+            (obody1 (if (null body0) (list nil) body0))
             (tt (xa-cmod-typtbl cmod))
             (ftypes (if (null tt) nil (car tt)))
             (fthit (if (null ftypes) nil (xa-sb-get fname ftypes)))
             (ptypes (if (null fthit) nil (car (cdr fthit))))
             (rtype (if (null fthit) 0 (cdr (cdr fthit))))
+            (guard-p (or (xa-air-l-cmod-has-struct-param-p ptypes cmod)
+                         (not (null (xa-air-struct-guard-expr '__air_ret rtype cmod)))))
+            (rename-p (and guard-p (xa-air-l-cmod-any-reserved-param-p oparams0)))
+            (params0 (if rename-p (xa-air-l-cmod-guard-fresh-params oparams0 0 nil) oparams0))
+            (body1 (if rename-p
+                     (list (cons 'let (cons (xa-trace-param-bnds oparams0 params0 nil) obody1)))
+                     obody1))
             (body2 (xa-air-wrap-ret-guard body1 rtype cmod))
             (tfn (xa-cmod-trace-fn cmod))
             (traced-p (xa-trace-matches-p tfn fname))
-            (tr (if traced-p (xa-maybe-trace-fn fname params body2 cmod) (cons params body2)))
+            (tr (if traced-p (xa-maybe-trace-fn fname params0 body2 cmod) (cons params0 body2)))
             (use-params (car tr))
             (body3 (cdr tr))
-            (rp (xa-air-rev-param-types use-params ptypes nil nil))
-            (body (xa-air-wrap-param-guards-rev (car rp) (cdr rp) body3 cmod))
-            (allowbig (xa-body-is-raw-i64-ctor-p fname body1 cmod))
+            (body (if (null (xa-air-l-cmod-has-struct-param-p ptypes cmod))
+                    body3
+                    (let ((rp (xa-air-rev-param-types use-params ptypes nil nil)))
+                      (xa-air-wrap-param-guards-rev (car rp) (cdr rp) body3 cmod))))
+            (allowbig (xa-body-is-raw-i64-ctor-p fname obody1 cmod))
             (tparams (xa-air-rebuild-params use-params ptypes allowbig nil))
             (rsym (cond
-                    ((and (equal rtype 1) (xa-body-is-raw-i64-ref-p body1)) nil)
+                    ((and (equal rtype 1) (xa-body-is-raw-i64-ref-p obody1)) nil)
                     ((and (equal rtype 0) (equal (xa-cmod-declared-retcnt fname cmod) 1)) 'any)
                     (t (xa-air-type-code-to-sym rtype))))
             (fncaps (xa-cmod-fncaps cmod))

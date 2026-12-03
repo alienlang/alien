@@ -2843,7 +2843,7 @@ pub fn xa_air_rt_shake_fn_refs_inst(ins: Val, acc: Val) -> Val {
         cons("rt_call_clo", acc)
     } else if ((op == "l.alloc") || (op == "l.alloc.fill")) {
         cons("rt_alloc", cons("rt_alloc_slow", cons("rt_rem_slot", acc)))
-    } else if (op == "l.gc.wb") {
+    } else if (op == "l.store.wb") {
         cons("rt_rem_slot", acc)
     } else if ((op == "l.sdiv") || (op == "l.udiv") || (op == "l.srem") || (op == "l.urem")) {
         cons("rt_div_zero", acc)
