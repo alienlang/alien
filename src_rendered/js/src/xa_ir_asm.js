@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 485 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 525 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4943,6 +4943,1204 @@ function xaPeepholeO2(insts) {
     return xaPeepO2Pass(head(p1));
   } else {
     return head(p1);
+  }
+}
+
+/** Bitmask with bits 0..k-1 set: the GC slots a running count of k scans. */
+function xaGcdLowmask(k) {
+  if ((k <= 0n)) {
+    return 0n;
+  } else {
+    return al_wrap((al_wrap((1n << (k & 63n))) - 1n));
+  }
+}
+
+/** Count of slots needed to cover a slot mask: one plus the index of its highest set bit (0 when empty). */
+function xaGcdHibit(m, i) {
+  if ((m === 0n)) {
+    return i;
+  } else {
+    return xaGcdHibit((m >> 1n), al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * Memory operand of an IR instruction as (base disp width kind): kind 0 load, 1 validating 8-byte store,
+ * 2 other store, 3 read-modify-write, 4 lea, 5 indexed (disp/width unknown); nil when it has none.
+ */
+function xaGcdMemop(ins) {
+  const op = head(ins);
+  switch (op) {
+    case 2n:
+    case 135n:
+    case 143n:
+    case 38n:
+    {
+      return [nth(2n, ins), nth(3n, ins), (() => {
+  switch (op) {
+    case 2n:
+    {
+      return 8n;
+    }
+    case 135n:
+    {
+      return 4n;
+    }
+    case 143n:
+    {
+      return 2n;
+    }
+    default:
+    {
+      return 1n;
+    }
+  }
+})(), 0n];
+    }
+    case 81n:
+    case 95n:
+    case 97n:
+    case 106n:
+    case 111n:
+    case 114n:
+    case 121n:
+    case 126n:
+    case 127n:
+    case 134n:
+    {
+      return [nth(2n, ins), nth(3n, ins), (() => {
+  switch (op) {
+    case 106n:
+    case 121n:
+    case 127n:
+    {
+      return 32n;
+    }
+    case 81n:
+    case 97n:
+    case 134n:
+    {
+      return 16n;
+    }
+    case 114n:
+    case 126n:
+    {
+      return 4n;
+    }
+    default:
+    {
+      return 8n;
+    }
+  }
+})(), 0n];
+    }
+    case 3n:
+    {
+      return [nth(1n, ins), nth(2n, ins), 8n, 1n];
+    }
+    case 142n:
+    {
+      return [nth(1n, ins), nth(2n, ins), 8n, ((al_equal(nth(3n, ins), 7n) || ((nth(3n, ins) & 7n) === 0n)) ? 1n : 2n)];
+    }
+    case 39n:
+    case 136n:
+    case 144n:
+    case 96n:
+    case 98n:
+    case 107n:
+    case 115n:
+    case 122n:
+    case 128n:
+    case 151n:
+    {
+      return [nth(1n, ins), nth(2n, ins), (() => {
+  switch (op) {
+    case 39n:
+    {
+      return 1n;
+    }
+    case 144n:
+    {
+      return 2n;
+    }
+    case 136n:
+    case 115n:
+    {
+      return 4n;
+    }
+    case 96n:
+    {
+      return 8n;
+    }
+    case 98n:
+    case 151n:
+    {
+      return 16n;
+    }
+    default:
+    {
+      return 32n;
+    }
+  }
+})(), 2n];
+    }
+    case 72n:
+    case 73n:
+    case 74n:
+    {
+      return [nth(1n, ins), nth(2n, ins), 8n, 3n];
+    }
+    case 14n:
+    {
+      return [nth(2n, ins), nth(3n, ins), 0n, 4n];
+    }
+    case 40n:
+    case 42n:
+    case 44n:
+    case 120n:
+    case 148n:
+    {
+      return [nth(2n, ins), null, null, 5n];
+    }
+    case 41n:
+    case 43n:
+    case 45n:
+    {
+      return [nth(1n, ins), null, null, 5n];
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model. */
+function xaGcdRegpos(op) {
+  switch (op) {
+    case 0n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 8n:
+    case 9n:
+    case 20n:
+    case 21n:
+    case 46n:
+    case 47n:
+    case 48n:
+    case 49n:
+    case 50n:
+    case 51n:
+    case 52n:
+    case 53n:
+    case 54n:
+    case 55n:
+    case 68n:
+    case 75n:
+    case 103n:
+    case 104n:
+    case 105n:
+    case 142n:
+    case 150n:
+    {
+      return null;
+    }
+    case 1n:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 30n:
+    case 37n:
+    case 56n:
+    case 69n:
+    case 77n:
+    case 78n:
+    case 139n:
+    case 163n:
+    {
+      return [1n, 2n];
+    }
+    case 4n:
+    case 10n:
+    case 11n:
+    case 12n:
+    case 13n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 15n:
+    case 16n:
+    case 18n:
+    case 19n:
+    case 57n:
+    case 58n:
+    case 59n:
+    case 60n:
+    case 61n:
+    case 62n:
+    case 63n:
+    case 64n:
+    case 65n:
+    case 66n:
+    case 67n:
+    case 70n:
+    case 80n:
+    case 84n:
+    case 93n:
+    case 132n:
+    case 137n:
+    case 138n:
+    case 141n:
+    {
+      return [1n];
+    }
+    case 2n:
+    case 14n:
+    case 38n:
+    case 135n:
+    case 143n:
+    {
+      return [1n];
+    }
+    case 3n:
+    case 39n:
+    case 136n:
+    case 144n:
+    case 72n:
+    case 73n:
+    case 74n:
+    {
+      return [3n];
+    }
+    case 17n:
+    case 71n:
+    case 79n:
+    case 92n:
+    case 140n:
+    {
+      return [2n];
+    }
+    case 40n:
+    case 42n:
+    case 44n:
+    case 120n:
+    case 148n:
+    {
+      return [1n, 3n];
+    }
+    case 41n:
+    case 43n:
+    case 45n:
+    {
+      return [2n, 3n];
+    }
+    case 76n:
+    case 145n:
+    {
+      return [2n, 3n];
+    }
+    case 81n:
+    case 82n:
+    case 83n:
+    case 85n:
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 91n:
+    case 94n:
+    case 95n:
+    case 96n:
+    case 97n:
+    case 98n:
+    case 99n:
+    case 100n:
+    case 101n:
+    case 102n:
+    case 106n:
+    case 107n:
+    case 108n:
+    case 109n:
+    case 110n:
+    case 111n:
+    case 112n:
+    case 113n:
+    case 114n:
+    case 115n:
+    case 116n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 121n:
+    case 122n:
+    case 123n:
+    case 124n:
+    case 125n:
+    case 126n:
+    case 127n:
+    case 128n:
+    case 129n:
+    case 130n:
+    case 131n:
+    case 133n:
+    case 134n:
+    case 151n:
+    case 152n:
+    case 153n:
+    case 154n:
+    case 155n:
+    case 156n:
+    case 157n:
+    case 158n:
+    case 159n:
+    case 160n:
+    case 161n:
+    case 162n:
+    {
+      return null;
+    }
+    default:
+    {
+      return sym("unk");
+    }
+  }
+}
+
+/** True when register r occupies one of the given operand positions of ins. */
+function xaGcdRegAtP(ins, poss, r) {
+  if ((poss === null)) {
+    return null;
+  } else if (al_equal(nth(head(poss), ins), r)) {
+    return true;
+  } else {
+    return xaGcdRegAtP(ins, tail(poss), r);
+  }
+}
+
+/**
+ * Slot mask of the rbp-relative byte range [lo, lo+w) inside the GC area of an n-slot frame, or -1 when the range
+ * touches the count header or straddles the GC area boundary (0 when it lies wholly outside the area).
+ */
+function xaGcdRangeMask(lo, w, n) {
+  const hi = al_wrap((lo + al_wrap((((w < 1n) ? 1n : w) - 1n))));
+  const gclo = al_wrap((-8n - al_wrap((8n * n))));
+  if ((lo >= 0n)) {
+    return 0n;
+  } else if ((hi < gclo)) {
+    return 0n;
+  } else if ((hi >= -8n)) {
+    return -1n;
+  } else if ((lo < gclo)) {
+    return -1n;
+  } else {
+    const ihi = (al_wrap((-9n - lo)) >> 3n);
+    const ilo = (al_wrap((-9n - hi)) >> 3n);
+    return (xaGcdLowmask(al_wrap((ihi + 1n))) & (xaGcdLowmask(ilo) ^ -1n));
+  }
+}
+
+/**
+ * True when ins may sit between a slot-address lea and the call that consumes it: a simple move/lea/store that
+ * neither reads nor overwrites any pending staged-pointer register.
+ */
+function xaGcdWindowOkP(ins, regs) {
+  const op = head(ins);
+  switch (op) {
+    case 4n:
+    case 15n:
+    case 16n:
+    case 70n:
+    {
+      return al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs)))));
+    }
+    case 1n:
+    {
+      return (al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) && al_bool((!(al_truthy(xaSysMemq(nth(2n, ins), regs))))));
+    }
+    case 2n:
+    case 14n:
+    {
+      return (al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) && al_bool((!(al_truthy(xaSysMemq(nth(2n, ins), regs))))));
+    }
+    case 3n:
+    {
+      return (al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) && al_bool((!(al_truthy(xaSysMemq(nth(3n, ins), regs))))));
+    }
+    case 142n:
+    {
+      return al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs)))));
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Caller-saved registers that may carry a staged-argument slot pointer into the call that consumes it. */
+function xaGcdScratchRegP(r) {
+  return xaSysMemq(r, [0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n, 11n]);
+}
+
+/** Jump tables emitted to the data section, as label -> list of target labels (data entries in forward order). */
+function xaGcdJtables(ds, cur, acc) {
+  if ((ds === null)) {
+    return acc;
+  } else if ((head(head(ds)) === 0n)) {
+    return xaGcdJtables(tail(ds), nth(1n, head(ds)), acc);
+  } else if (((head(head(ds)) === 47n) && (!(cur === null)))) {
+    return xaGcdJtables(tail(ds), cur, mapPut(acc, cur, cons(nth(1n, head(ds)), (acc.has(cur) ? acc.get(cur) : null))));
+  } else {
+    return xaGcdJtables(tail(ds), null, acc);
+  }
+}
+
+/** Data entries a function added to the module data accumulator: the prefix of CUR before OLD, in forward order. */
+function xaGcdNewData(cur, old, acc) {
+  if (((cur === null) || al_eq(cur, old))) {
+    return acc;
+  } else {
+    return xaGcdNewData(tail(cur), old, cons(head(cur), acc));
+  }
+}
+
+/**
+ * Label pre-pass over the instruction chunks: (ids leas jmpr-p count), IDS numbering the function's labels 0, 1,
+ * ... in order (map label -> id), LEAS the labels materialized by lea-rip, JMPR-P whether it has an indirect jump,
+ * COUNT the number of label definitions (more than the size of IDS only if a label is defined twice).
+ */
+function xaGcdLabelIds(xs, chunks, k, ids, leas, jr) {
+  if ((xs === null)) {
+    if ((chunks === null)) {
+      return [ids, leas, jr, k];
+    } else {
+      return xaGcdLabelIds(head(chunks), tail(chunks), k, ids, leas, jr);
+    }
+  } else if (al_eq(head(head(xs)), 0n)) {
+    return xaGcdLabelIds(tail(xs), chunks, al_wrap((k + 1n)), mapPut(ids, head(tail(head(xs))), k), leas, jr);
+  } else if (al_eq(head(head(xs)), 15n)) {
+    return xaGcdLabelIds(tail(xs), chunks, k, ids, cons(head(tail(tail(head(xs)))), leas), jr);
+  } else if (al_eq(head(head(xs)), 60n)) {
+    return xaGcdLabelIds(tail(xs), chunks, k, ids, leas, true);
+  } else {
+    return xaGcdLabelIds(tail(xs), chunks, k, ids, leas, jr);
+  }
+}
+
+/** Ids of the labels of a list that the function defines (address-taken code labels = possible landing pads). */
+function xaGcdLocalIds(ls, ids, acc) {
+  if ((ls === null)) {
+    return acc;
+  } else if ((ids.has(head(ls)) && (!(al_truthy(xaSysMemq(ids.get(head(ls)), acc)))))) {
+    return xaGcdLocalIds(tail(ls), ids, cons(ids.get(head(ls)), acc));
+  } else {
+    return xaGcdLocalIds(tail(ls), ids, acc);
+  }
+}
+
+/**
+ * True when ins may disturb a jump-table dispatch register rb between its table load and the jmp-r: control flow,
+ * an opcode the pass does not model, or any use of rb as a register operand or memory base.
+ */
+function xaGcdJtTouchP(ins, rb) {
+  const op = head(ins);
+  const rp = xaGcdRegpos(op);
+  const mo = xaGcdMemop(ins);
+  return al_or(xaSysMemq(op, [0n, 5n, 6n, 7n, 8n, 9n, 21n, 46n, 47n, 48n, 49n, 59n, 60n]), () => (al_eq(rp, sym("unk")) ? true : al_or(xaGcdRegAtP(ins, rp, rb), () => (al_bool((!(mo === null))) && al_equal(head(mo), rb)))));
+}
+
+/** True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb. */
+function xaGcdJtGapOkP(xs, jins, rb, k) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_eq(head(xs), jins)) {
+    return true;
+  } else if (((k <= 0n) || al_truthy(xaGcdJtTouchP(head(xs), rb)))) {
+    return null;
+  } else {
+    return xaGcdJtGapOkP(tail(xs), jins, rb, al_wrap((k - 1n)));
+  }
+}
+
+/**
+ * True when TAIL (the instruction list from a lea-rip of a jump table) is exactly a dispatch through it ending at the
+ * jmp-r JINS: lea-rip rA, table; mov rB, [rA + idx*8]; up to two instructions that leave rB alone; jmp-r rB.
+ */
+function xaGcdJtMatchP(tail_2, jins) {
+  const lea = head(tail_2);
+  const ld = (pairp(tail(tail_2)) ? head(tail(tail_2)) : null);
+  return (pairp(ld) ? (al_eq(head(lea), 15n) ? (al_eq(head(ld), 44n) ? (al_equal(nth(2n, ld), nth(1n, lea)) ? (al_equal(nth(1n, ld), nth(1n, jins)) ? xaGcdJtGapOkP(tail(tail(tail_2)), jins, nth(1n, jins), 2n) : null) : null) : null) : null) : null);
+}
+
+/** Ids of a jump table's targets, or 'all when a target is not a label of this function. */
+function xaGcdTableIds(ls, ids, acc) {
+  if ((ls === null)) {
+    return acc;
+  } else if (ids.has(head(ls))) {
+    return xaGcdTableIds(tail(ls), ids, cons(ids.get(head(ls)), acc));
+  } else {
+    return sym("all");
+  }
+}
+
+/** Copy the forward state with field k replaced. */
+function xaGcdSt(st, k, v) {
+  return mapPut(st, k, v);
+}
+
+/** Flush the pending GC slot effects as an event. */
+function xaGcdFlush(gen, kill, evs) {
+  if (((gen === 0n) && (kill === 0n))) {
+    return evs;
+  } else {
+    return cons([0n, gen, kill], evs);
+  }
+}
+
+/** Effect of an rbp-based memory operand (base disp width kind) or 'bail: (gen kill st). */
+function xaGcdFwdRbp(ins, i, mo, gen, kill, st) {
+  const m = xaGcdRangeMask(nth(1n, mo), nth(2n, mo), al_vec_ref(st, 2n));
+  const knd = nth(3n, mo);
+  const pregs = al_vec_ref(st, 5n);
+  if (al_truthy(al_vec_ref(st, 4n))) {
+    return sym("bail");
+  } else if ((knd === 5n)) {
+    return sym("bail");
+  } else if ((m < 0n)) {
+    return sym("bail");
+  } else if ((m === 0n)) {
+    return [gen, kill, st];
+  } else if (((!(pregs === null)) && (!(knd === 4n)))) {
+    return sym("bail");
+  } else if ((knd === 0n)) {
+    return [(gen | (m & (kill ^ -1n))), kill, st];
+  } else if (((knd === 1n) && ((nth(1n, mo) & 7n) === 0n) && (m === (m & al_wrap((0n - m)))))) {
+    return [gen, (kill | m), st];
+  } else if (((knd === 4n) && al_truthy(xaGcdScratchRegP(nth(1n, ins))) && (!(al_truthy(xaSysMemq(nth(1n, ins), pregs)))))) {
+    return [gen, kill, mapPut(mapPut(((pregs === null) ? mapPut(st, 11n, i) : st), 5n, cons(nth(1n, ins), pregs)), 6n, (al_vec_ref(st, 6n) | xaGcdLowmask(xaGcdHibit(m, 0n))))];
+  } else {
+    return sym("bail");
+  }
+}
+
+/** Effect of any other instruction (register operands, memory operands, lea-rip) or 'bail: (gen kill st). */
+function xaGcdFwdMem(ins, i, gen, kill, st) {
+  const rp = xaGcdRegpos(head(ins));
+  const pregs = al_vec_ref(st, 5n);
+  if (al_eq(rp, sym("unk"))) {
+    return sym("bail");
+  } else if (al_truthy(xaGcdRegAtP(ins, rp, 5n))) {
+    return sym("bail");
+  } else if (((!(pregs === null)) && (!(al_truthy(xaGcdWindowOkP(ins, pregs)))))) {
+    return sym("bail");
+  } else if (al_eq(head(ins), 15n)) {
+    return [gen, kill, mapPut(st, 7n, nth(2n, ins))];
+  } else {
+    const mo = xaGcdMemop(ins);
+    if ((mo === null)) {
+      return [gen, kill, st];
+    } else if (al_eq(head(mo), 4n)) {
+      if (((nth(3n, mo) === 4n) && al_truthy(al_vec_ref(st, 4n)))) {
+        return [gen, kill, st];
+      } else {
+        return sym("bail");
+      }
+    } else if (al_eq(head(mo), 5n)) {
+      return xaGcdFwdRbp(ins, i, mo, gen, kill, st);
+    } else {
+      return [gen, kill, st];
+    }
+  }
+}
+
+/** Generic forward step through xa-gcd-fwd-mem. */
+function xaGcdFwdGen(xs, i, gen, kill, evs, st) {
+  const r = xaGcdFwdMem(head(xs), i, gen, kill, st);
+  if (al_eq(r, sym("bail"))) {
+    return sym("bail");
+  } else if (al_eq(head(head(xs)), 15n)) {
+    return xaGcdFwd(tail(xs), al_wrap((i + 1n)), nth(0n, r), nth(1n, r), evs, mapPut(nth(2n, r), 8n, xs));
+  } else {
+    return xaGcdFwd(tail(xs), al_wrap((i + 1n)), nth(0n, r), nth(1n, r), evs, nth(2n, r));
+  }
+}
+
+/** Close a block at an exit: flush, emit the exit event and leave frame-dead mode (no staged pointer may be pending). */
+function xaGcdFwdExit(xs, i, gen, kill, evs, st) {
+  if ((!(al_vec_ref(st, 5n) === null))) {
+    return sym("bail");
+  } else {
+    return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([4n], xaGcdFlush(gen, kill, evs)), (al_truthy(al_vec_ref(st, 4n)) ? mapPut(st, 4n, null) : st));
+  }
+}
+
+/**
+ * Forward validation pass over the instruction chunks: checks every rbp use, records GC slot effects, labels,
+ * branches, calls and exits as reversed events. Returns (events . instruction-count) or 'bail. Code after the
+ * epilogue's mov rsp, rbp may only pop rbp, use non-rbp operands and leave the function.
+ */
+function xaGcdFwd(xs, i, gen, kill, evs, st) {
+  if ((xs === null)) {
+    const more = al_vec_ref(st, 9n);
+    if ((!(more === null))) {
+      return xaGcdFwd(head(more), i, gen, kill, evs, mapPut(st, 9n, tail(more)));
+    } else if (((!(al_vec_ref(st, 5n) === null)) || al_truthy(al_vec_ref(st, 4n)))) {
+      return sym("bail");
+    } else {
+      return cons(xaGcdFlush(gen, kill, evs), i);
+    }
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    switch (op) {
+      case 10n:
+      case 11n:
+      case 12n:
+      case 13n:
+      case 31n:
+      case 32n:
+      case 33n:
+      case 34n:
+      case 35n:
+      case 36n:
+      case 4n:
+      case 61n:
+      case 62n:
+      case 63n:
+      case 64n:
+      case 65n:
+      case 66n:
+      case 57n:
+      case 58n:
+      case 67n:
+      case 18n:
+      case 20n:
+      case 70n:
+      case 137n:
+      case 138n:
+      {
+        if ((al_eq(head(tail(ins)), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
+          return xaGcdFwdGen(xs, i, gen, kill, evs, st);
+        } else {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+        }
+      }
+      case 22n:
+      case 23n:
+      case 24n:
+      case 25n:
+      case 26n:
+      case 27n:
+      case 28n:
+      case 29n:
+      case 30n:
+      case 37n:
+      case 56n:
+      case 69n:
+      case 77n:
+      case 78n:
+      case 139n:
+      case 163n:
+      {
+        if ((al_eq(head(tail(ins)), 5n) || al_eq(head(tail(tail(ins))), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
+          return xaGcdFwdGen(xs, i, gen, kill, evs, st);
+        } else {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+        }
+      }
+      case 2n:
+      {
+        const b = head(tail(tail(ins)));
+        if ((al_eq(b, 5n) && (al_vec_ref(st, 5n) === null) && (!(al_truthy(al_vec_ref(st, 4n)))) && (!(al_eq(head(tail(ins)), 5n))))) {
+          const m = xaGcdRangeMask(nth(3n, ins), 8n, al_vec_ref(st, 2n));
+          if ((m === 0n)) {
+            return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+          } else if ((m > 0n)) {
+            return xaGcdFwd(tail(xs), al_wrap((i + 1n)), (gen | (m & (kill ^ -1n))), kill, evs, st);
+          } else {
+            return sym("bail");
+          }
+        } else if ((al_eq(b, 5n) || al_eq(b, 4n) || al_eq(head(tail(ins)), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
+          return xaGcdFwdGen(xs, i, gen, kill, evs, st);
+        } else {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+        }
+      }
+      case 3n:
+      {
+        const b = head(tail(ins));
+        if ((al_eq(b, 5n) && (al_vec_ref(st, 5n) === null) && (!(al_truthy(al_vec_ref(st, 4n)))) && (!(al_eq(nth(3n, ins), 5n))))) {
+          const m = xaGcdRangeMask(nth(2n, ins), 8n, al_vec_ref(st, 2n));
+          if ((m === 0n)) {
+            return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+          } else if (((m > 0n) && ((nth(2n, ins) & 7n) === 0n))) {
+            return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, (kill | m), evs, st);
+          } else {
+            return sym("bail");
+          }
+        } else if ((al_eq(b, 5n) || al_eq(b, 4n) || al_eq(nth(3n, ins), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
+          return xaGcdFwdGen(xs, i, gen, kill, evs, st);
+        } else {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+        }
+      }
+      case 0n:
+      {
+        if ((al_truthy(al_vec_ref(st, 4n)) || (!(al_vec_ref(st, 5n) === null)))) {
+          return sym("bail");
+        } else {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([1n, (al_vec_ref(st, 0n)).get(head(tail(ins))), i], xaGcdFlush(gen, kill, evs)), st);
+        }
+      }
+      case 5n:
+      case 6n:
+      {
+        const id = (al_vec_ref(st, 0n)).get(nth(2n, ins));
+        if ((al_truthy(al_vec_ref(st, 4n)) || (!(al_vec_ref(st, 5n) === null)))) {
+          return sym("bail");
+        } else if ((!(id === null))) {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([2n, id, i], xaGcdFlush(gen, kill, evs)), st);
+        } else if (al_truthy(al_vec_ref(st, 1n))) {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([7n, i, 0n], xaGcdFlush(gen, kill, evs)), st);
+        } else {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+        }
+      }
+      case 7n:
+      case 8n:
+      {
+        const id = (al_vec_ref(st, 0n)).get(head(tail(ins)));
+        if ((!(al_vec_ref(st, 5n) === null))) {
+          return sym("bail");
+        } else if ((!(id === null))) {
+          if (al_truthy(al_vec_ref(st, 4n))) {
+            return sym("bail");
+          } else {
+            return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([3n, id, i], xaGcdFlush(gen, kill, evs)), st);
+          }
+        } else if ((al_truthy(al_vec_ref(st, 1n)) && (!(al_truthy(al_vec_ref(st, 4n)))))) {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([4n], cons([7n, i, 1n], xaGcdFlush(gen, kill, evs))), st);
+        } else {
+          return xaGcdFwdExit(xs, i, gen, kill, evs, st);
+        }
+      }
+      case 60n:
+      {
+        if (((!(al_vec_ref(st, 5n) === null)) || al_eq(head(tail(ins)), 5n))) {
+          return sym("bail");
+        } else if (al_truthy(al_vec_ref(st, 4n))) {
+          return xaGcdFwdExit(xs, i, gen, kill, evs, st);
+        } else {
+          const tl = al_vec_ref(st, 7n);
+          const jt = al_vec_ref(st, 10n);
+          const tids = (((!(tl === null)) && pairp(al_vec_ref(st, 8n)) && jt.has(tl) && al_truthy(xaGcdJtMatchP(al_vec_ref(st, 8n), ins))) ? xaGcdTableIds(jt.get(tl), al_vec_ref(st, 0n), null) : sym("all"));
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([5n, tids, i], xaGcdFlush(gen, kill, evs)), st);
+        }
+      }
+      case 9n:
+      case 59n:
+      {
+        if (al_truthy(al_vec_ref(st, 4n))) {
+          return sym("bail");
+        } else if ((al_eq(op, 59n) && al_eq(head(tail(ins)), 5n))) {
+          return sym("bail");
+        } else {
+          const sp = ((al_eq(op, 9n) && (al_vec_ref(st, 3n)).has(head(tail(ins)))) ? 2n : 1n);
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([6n, i, al_vec_ref(st, 6n), sp, ((al_vec_ref(st, 5n) === null) ? i : al_vec_ref(st, 11n))], xaGcdFlush(gen, kill, evs)), ((al_vec_ref(st, 5n) === null) ? st : mapPut(mapPut(st, 5n, null), 6n, 0n)));
+        }
+      }
+      case 21n:
+      {
+        if (al_truthy(al_vec_ref(st, 4n))) {
+          return xaGcdFwdExit(xs, i, gen, kill, evs, st);
+        } else {
+          return sym("bail");
+        }
+      }
+      case 46n:
+      case 47n:
+      case 48n:
+      case 49n:
+      {
+        if (al_truthy(al_vec_ref(st, 4n))) {
+          return sym("bail");
+        } else {
+          return xaGcdFwdExit(xs, i, gen, kill, evs, st);
+        }
+      }
+      case 1n:
+      {
+        if ((al_eq(head(tail(ins)), 4n) && al_eq(head(tail(tail(ins))), 5n))) {
+          if ((al_truthy(al_vec_ref(st, 4n)) || (!(al_vec_ref(st, 5n) === null)))) {
+            return sym("bail");
+          } else {
+            return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([4n], xaGcdFlush(gen, kill, evs)), mapPut(st, 4n, true));
+          }
+        } else if ((al_eq(head(tail(ins)), 5n) || al_eq(head(tail(tail(ins))), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
+          return xaGcdFwdGen(xs, i, gen, kill, evs, st);
+        } else {
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+        }
+      }
+      case 19n:
+      {
+        if (al_eq(head(tail(ins)), 5n)) {
+          if (al_truthy(al_vec_ref(st, 4n))) {
+            return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+          } else {
+            return sym("bail");
+          }
+        } else {
+          return xaGcdFwdGen(xs, i, gen, kill, evs, st);
+        }
+      }
+      default:
+      {
+        return xaGcdFwdGen(xs, i, gen, kill, evs, st);
+      }
+    }
+  }
+}
+
+/**
+ * Live-in of label id t while walking backward: this pass's value when the label was already visited and is
+ * near (CUR lists the visited labels k, k+1, ... in order), else -1 - (the previous pass's value), flagging staleness.
+ */
+function xaGcdLv(t1, k, cur, old) {
+  const d = al_wrap((t1 - k));
+  if (((d >= 0n) && (d < 48n))) {
+    return nth(d, cur);
+  } else {
+    return al_wrap((-1n - al_vec_ref(old, t1)));
+  }
+}
+
+/** Union of the live-ins of a list of label ids as (mask . stale-p). */
+function xaGcdLvUnion(ts, k, cur, old, acc, stale) {
+  if ((ts === null)) {
+    return cons(acc, stale);
+  } else {
+    const v = xaGcdLv(head(ts), k, cur, old);
+    if ((v < 0n)) {
+      return xaGcdLvUnion(tail(ts), k, cur, old, (acc | al_wrap((-1n - v))), true);
+    } else {
+      return xaGcdLvUnion(tail(ts), k, cur, old, (acc | v), stale);
+    }
+  }
+}
+
+/** List of label ids 0..n-1. */
+function xaGcdIota(n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaGcdIota(al_wrap((n - 1n)), cons(al_wrap((n - 1n)), acc));
+  }
+}
+
+/**
+ * Backward state vector: 0 old (previous pass values), 1 handler ids, 2 n labels, 3 changed-p, 4 stale-p.
+ * One backward liveness pass over the reversed events. LIVE is the GC slot set live at the current point, K the id
+ * of the nearest following label (its block region), CUR this pass's label values. Records every GC safepoint as
+ * (vec idx live-after region ins) in program order, INS the index its count store goes before. Returns (vec cur entry-live records changed-p stale-p).
+ */
+function xaGcdBwd(evs, live, k, cur, recs, bs) {
+  if ((evs === null)) {
+    return [cur, live, recs, al_vec_ref(bs, 3n), al_vec_ref(bs, 4n)];
+  } else {
+    const e = head(evs);
+    const tag = al_vec_ref(e, 0n);
+    switch (tag) {
+      case 0n:
+      {
+        return xaGcdBwd(tail(evs), (al_vec_ref(e, 1n) | (live & (al_vec_ref(e, 2n) ^ -1n))), k, cur, recs, bs);
+      }
+      case 1n:
+      {
+        const id = al_vec_ref(e, 1n);
+        return xaGcdBwd(tail(evs), live, id, cons(live, cur), recs, ((al_truthy(al_vec_ref(bs, 3n)) || (live === al_vec_ref(al_vec_ref(bs, 0n), id))) ? bs : mapPut(bs, 3n, true)));
+      }
+      case 2n:
+      case 3n:
+      {
+        const v = xaGcdLv(al_vec_ref(e, 1n), k, cur, al_vec_ref(bs, 0n));
+        return xaGcdBwd(tail(evs), (((tag === 2n) ? live : 0n) | ((v < 0n) ? al_wrap((-1n - v)) : v)), k, cur, recs, (((v < 0n) && (!(al_truthy(al_vec_ref(bs, 4n))))) ? mapPut(bs, 4n, true) : bs));
+      }
+      case 4n:
+      {
+        return xaGcdBwd(tail(evs), 0n, k, cur, recs, bs);
+      }
+      case 5n:
+      {
+        const u = xaGcdLvUnion((al_eq(al_vec_ref(e, 1n), sym("all")) ? xaGcdIota(al_vec_ref(bs, 2n), null) : al_vec_ref(e, 1n)), k, cur, al_vec_ref(bs, 0n), 0n, null);
+        return xaGcdBwd(tail(evs), head(u), k, cur, recs, ((al_truthy(tail(u)) && (!(al_truthy(al_vec_ref(bs, 4n))))) ? mapPut(bs, 4n, true) : bs));
+      }
+      case 6n:
+      {
+        const hu = ((al_vec_ref(bs, 1n) === null) ? cons(0n, null) : xaGcdLvUnion(al_vec_ref(bs, 1n), k, cur, al_vec_ref(bs, 0n), 0n, null));
+        const la = ((live | al_vec_ref(e, 2n)) | head(hu));
+        const bs1 = ((al_truthy(tail(hu)) && (!(al_truthy(al_vec_ref(bs, 4n))))) ? mapPut(bs, 4n, true) : bs);
+        return xaGcdBwd(tail(evs), la, k, cur, (al_eq(al_vec_ref(e, 3n), 1n) ? cons([al_vec_ref(e, 1n), la, k, al_vec_ref(e, 4n)], recs) : recs), bs1);
+      }
+      case 7n:
+      {
+        const hu = xaGcdLvUnion(al_vec_ref(bs, 1n), k, cur, al_vec_ref(bs, 0n), 0n, null);
+        const la = ((al_eq(al_vec_ref(e, 2n), 0n) ? live : 0n) | head(hu));
+        const bs1 = ((al_truthy(tail(hu)) && (!(al_truthy(al_vec_ref(bs, 4n))))) ? mapPut(bs, 4n, true) : bs);
+        return xaGcdBwd(tail(evs), la, k, cur, cons([al_vec_ref(e, 1n), la, k, al_vec_ref(e, 1n)], recs), bs1);
+      }
+      default:
+      {
+        return xaGcdBwd(tail(evs), live, k, cur, recs, bs);
+      }
+    }
+  }
+}
+
+/** Iterate backward passes to a fixed point; returns (entry-live . records) or nil after 40 passes. */
+function xaGcdSolve(evs, nl, hids, old, n) {
+  if ((n > 40n)) {
+    return null;
+  } else {
+    const r = xaGcdBwd(evs, 0n, nl, null, null, [old, hids, nl, null, null]);
+    if ((al_truthy(al_vec_ref(r, 3n)) && al_truthy(al_vec_ref(r, 4n)))) {
+      return xaGcdSolve(evs, nl, hids, vec(...(al_vec_ref(r, 0n))), al_wrap((n + 1n)));
+    } else {
+      return cons(al_vec_ref(r, 1n), al_vec_ref(r, 2n));
+    }
+  }
+}
+
+/** List of k zeros. */
+function xaGcdZeros(k, acc) {
+  if ((k <= 0n)) {
+    return acc;
+  } else {
+    return xaGcdZeros(al_wrap((k - 1n)), cons(0n, acc));
+  }
+}
+
+/**
+ * Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
+ * count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
+ * count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
+ * safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
+ * every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+ */
+function xaGcdDecide(recs, l, rg, base, acc) {
+  if ((recs === null)) {
+    return reverse(acc);
+  } else {
+    const rc = head(recs);
+    const l1 = (al_eq(al_vec_ref(rc, 2n), rg) ? l : base);
+    const le = al_vec_ref(rc, 1n);
+    const h = xaGcdHibit(le, 0n);
+    const nd = ((h > base) ? h : base);
+    if ((l1 >= nd)) {
+      return xaGcdDecide(tail(recs), l1, al_vec_ref(rc, 2n), base, acc);
+    } else {
+      return xaGcdDecide(tail(recs), nd, al_vec_ref(rc, 2n), base, cons([al_vec_ref(rc, 3n), (xaGcdLowmask(nd) & ((le | xaGcdLowmask(base)) ^ -1n)), nd], acc));
+    }
+  }
+}
+
+/** Prepend nil stores for every slot in mask m (slot i lives at [rbp-16-8i]) onto a reversed accumulator. */
+function xaGcdEmitFills(m, i, acc) {
+  if ((m === 0n)) {
+    return acc;
+  } else if (((m & 1n) === 1n)) {
+    return xaGcdEmitFills((m >> 1n), al_wrap((i + 1n)), cons([142n, 5n, al_wrap((-16n - al_wrap((8n * i)))), 7n], acc));
+  } else {
+    return xaGcdEmitFills((m >> 1n), al_wrap((i + 1n)), acc);
+  }
+}
+
+/** Instruction indices of the labels, in id order (label events arrive in reverse program order, highest id first). */
+function xaGcdLabelPos(evs, acc) {
+  if ((evs === null)) {
+    return acc;
+  } else if (al_eq(al_vec_ref(head(evs), 0n), 1n)) {
+    return xaGcdLabelPos(tail(evs), cons(al_vec_ref(head(evs), 2n), acc));
+  } else {
+    return xaGcdLabelPos(tail(evs), acc);
+  }
+}
+
+/** Smallest index among label ids TS whose position is at or before instruction i, or -1. */
+function xaGcdMinBack(ts, pos, i, acc) {
+  if ((ts === null)) {
+    return acc;
+  } else {
+    const q = al_vec_ref(pos, head(ts));
+    return xaGcdMinBack(tail(ts), pos, i, (((q <= i) && ((acc < 0n) || (q < acc))) ? q : acc));
+  }
+}
+
+/**
+ * Back-edge intervals (start . end) of the event CFG: a local jump, jump-table jump (any label for 'all) or, with
+ * landing pads HIDS, a safepoint that may reach a label at or before it closes a possible cycle [start, end].
+ */
+function xaGcdBackEdges(evs, pos, hids, all, acc) {
+  if ((evs === null)) {
+    return acc;
+  } else {
+    const e = head(evs);
+    const tag = al_vec_ref(e, 0n);
+    const b = (() => {
+  switch (tag) {
+    case 2n:
+    case 3n:
+    {
+      if ((al_vec_ref(pos, al_vec_ref(e, 1n)) <= al_vec_ref(e, 2n))) {
+        return al_vec_ref(pos, al_vec_ref(e, 1n));
+      } else {
+        return -1n;
+      }
+    }
+    case 5n:
+    {
+      return xaGcdMinBack((al_eq(al_vec_ref(e, 1n), sym("all")) ? all : al_vec_ref(e, 1n)), pos, al_vec_ref(e, 2n), -1n);
+    }
+    case 6n:
+    case 7n:
+    {
+      if ((hids === null)) {
+        return -1n;
+      } else {
+        return xaGcdMinBack(hids, pos, al_vec_ref(e, 1n), -1n);
+      }
+    }
+    default:
+    {
+      return -1n;
+    }
+  }
+})();
+    return xaGcdBackEdges(tail(evs), pos, hids, all, ((b < 0n) ? acc : cons(cons(b, ((tag >= 6n) ? al_vec_ref(e, 1n) : al_vec_ref(e, 2n))), acc)));
+  }
+}
+
+/**
+ * True when position q starts a back-edge interval closed from hot code (before COLD): a loop head label. Jumps
+ * from the out-of-line slow paths back into the body are returns from rare paths, not loops.
+ */
+function xaGcdLoopHeadP(q, ivs, cold) {
+  if ((ivs === null)) {
+    return null;
+  } else if (((head(head(ivs)) === q) && (tail(head(ivs)) < cold))) {
+    return true;
+  } else {
+    return xaGcdLoopHeadP(q, tail(ivs), cold);
+  }
+}
+
+/**
+ * Largest count needed by a hot GC safepoint record (before instruction COLD) in a loop head's block region (the
+ * label opening its region is a back-edge target, so it runs on every iteration that passes the head), at least M.
+ * Those needs become the count floor set once by the prologue instead of count stores repeated per iteration;
+ * safepoints elsewhere in a loop (one arm of a dispatch, slow paths) keep count stores on their own paths.
+ */
+function xaGcdLoopFloor(recs, cold, ivs, pos, m) {
+  if ((recs === null)) {
+    return m;
+  } else {
+    const rc = head(recs);
+    const h = xaGcdHibit(al_vec_ref(rc, 1n), 0n);
+    const k = al_vec_ref(rc, 2n);
+    return xaGcdLoopFloor(tail(recs), cold, ivs, pos, (((h > m) && (al_vec_ref(rc, 0n) < cold) && (k > 0n) && al_truthy(xaGcdLoopHeadP(al_vec_ref(pos, al_wrap((k - 1n))), ivs, cold))) ? h : m));
+  }
+}
+
+/** True when some GC safepoint record needs more than M slots. */
+function xaGcdNeedsAboveP(recs, m) {
+  if ((recs === null)) {
+    return null;
+  } else if ((xaGcdHibit(al_vec_ref(head(recs), 1n), 0n) > m)) {
+    return true;
+  } else {
+    return xaGcdNeedsAboveP(tail(recs), m);
+  }
+}
+
+/**
+ * Push the instruction chunks onto the reversed accumulator ACC (the caller's code buffer), each planned
+ * safepoint preceded by its nil fills and its count store.
+ */
+function xaGcdRewrite(xs, chunks, i, plan, acc) {
+  if ((xs === null)) {
+    if ((chunks === null)) {
+      return acc;
+    } else {
+      return xaGcdRewrite(head(chunks), tail(chunks), i, plan, acc);
+    }
+  } else if ((plan === null)) {
+    return xaGcdRewrite(null, chunks, i, plan, xaRevPrepend(xs, acc));
+  } else if ((i === head(head(plan)))) {
+    const p = head(plan);
+    return xaGcdRewrite(tail(xs), chunks, al_wrap((i + 1n)), tail(plan), cons(head(xs), cons([142n, 5n, -8n, nth(2n, p)], xaGcdEmitFills(nth(1n, p), 0n, acc))));
+  } else {
+    return xaGcdRewrite(tail(xs), chunks, al_wrap((i + 1n)), plan, cons(head(xs), acc));
+  }
+}
+
+/** Push instruction chunks unchanged onto a reversed accumulator. */
+function xaGcdPushChunks(chunks, acc) {
+  if ((chunks === null)) {
+    return acc;
+  } else {
+    return xaGcdPushChunks(tail(chunks), xaRevPrepend(head(chunks), acc));
+  }
+}
+
+/**
+ * Entry point. CHUNKS: a counted function's instructions after its prologue, as a list of forward instruction lists
+ * (numeric opcodes; anything else makes the pass decline); NS: its GC slot count (slot i at [rbp-16-8i]); BASE:
+ * slots 0..BASE-1 the prologue always fills (saved callee roots); DNEW/DOLD: the module data accumulator after and
+ * before the function was compiled (its jump tables are the data entries in between, read only when it has an
+ * indirect jump); NOGC: call targets that can neither collect nor unwind (map label -> t, nil = none); COLD: index of the first
+ * instruction of the out-of-line cold code (slow paths), or a huge number. Returns (initmask plan count) for
+ * xa-gcd-rewrite, or nil when the pass does not apply (keep the full nil-filling prologue). COUNT, the count the
+ * prologue pushes, is the floor F: the largest need of the hot-code safepoints that may repeat inside a loop (BASE
+ * when none). INITMASK = every non-base slot below F plus the slots read before written; PLAN = the count stores
+ * raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
+ * materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
+ * enter every such label.
+ */
+function xaGcdRun(chunks, ns, base, dnew, dold, nogc, cold) {
+  if (((ns <= base) || (ns > 50n) || (chunks === null))) {
+    return null;
+  } else {
+    const lp = xaGcdLabelIds(head(chunks), tail(chunks), 0n, new Map(), null, null);
+    const ids = head(lp);
+    const hids = xaGcdLocalIds(nth(1n, lp), ids, null);
+    const jt = (al_truthy(nth(2n, lp)) ? xaGcdJtables(xaGcdNewData(dnew, dold, null), null, new Map()) : new Map());
+    const st0 = [ids, al_bool((!(hids === null))), ns, ((nogc === null) ? new Map() : nogc), null, null, 0n, null, null, tail(chunks), jt, 0n];
+    const fw = xaGcdFwd(head(chunks), 0n, 0n, 0n, null, st0);
+    if ((al_eq(fw, sym("bail")) || (!(nth(3n, lp) === al_len(ids))))) {
+      return null;
+    } else {
+      const nl = al_len(ids);
+      const sol = xaGcdSolve(head(fw), nl, hids, vec(...(xaGcdZeros(nl, null))), 0n);
+      const fl = ((sol === null) ? ns : ((!(al_truthy(xaGcdNeedsAboveP(tail(sol), base)))) ? base : (() => {
+  const pos = vec(...(xaGcdLabelPos(head(fw), null)));
+  return xaGcdLoopFloor(tail(sol), cold, xaGcdBackEdges(head(fw), pos, hids, xaGcdIota(nl, null), null), pos, base);
+})()));
+      if ((fl >= ns)) {
+        return null;
+      } else {
+        return [((xaGcdLowmask(fl) | head(sol)) & (xaGcdLowmask(base) ^ -1n)), xaGcdDecide(tail(sol), fl, -1n, fl, null), fl];
+      }
+    }
   }
 }
 

@@ -1242,6 +1242,36 @@
     (jcc "a" "rt_sandbox_mem_err")
     (label "rt_n2sb_sbok")))
 
+;; BigInt-to-string scratch (rsi = units*16 + 4096 bytes) on the stack below the frame instead of an mmap when it is
+;; <= 8192 bytes (<= 256 32-bit units), outside the sandbox (quota-charged mmap) and with rsp - size - 4096 above the
+;; stack floor TLS[504]; sets base/end/write pointers like the mmap path, marks [rbp-64] = 0 (no munmap) and jumps to
+;; the limb copy. Falls through to the mmap path otherwise. The buffer is raw (never GC-scanned).
+(def xa-rt-emit-n2sb-stk-onto (acc)
+  (xa-asm acc
+    (cmp-ri 6 8192)
+    (jcc "a" "rt_n2sb_mmap")
+    (mov-rgs 0 320)
+    (cmp-ri 0 2)
+    (jcc "e" "rt_n2sb_mmap")
+    (mov-rgs 0 504)
+    (cmp-ri 0 0)
+    (jcc "e" "rt_n2sb_mmap")
+    (mov-rr 2 4)
+    (sub-rr 2 6)
+    (sub-ri 2 4096)
+    (cmp-rr 2 0)
+    (jcc "be" "rt_n2sb_mmap")
+    (sub-rr 4 6)
+    (mov-rr 0 4)
+    (mov-mr 5 -56 0)
+    (add-rr 6 0)
+    (mov-mr 5 -80 6)
+    (mov-mr 5 -88 6)
+    (mov-ri 6 0)
+    (mov-mr 5 -64 6)
+    (jmp "rt_n2sb_cp0")
+    (label "rt_n2sb_mmap")))
+
 ;; Execute scratch mmap syscall and record base/size in TLS[88]/TLS[312] so sandbox unwinds cannot leak it.
 (def xa-rt-emit-n2sb-mmap-rec-onto (acc)
   (xa-asm acc
@@ -1289,6 +1319,7 @@
     (shl-ri 6 4)
     (add-ri 6 4096)
     (mov-mr 5 -64 6)
+    xa-rt-emit-n2sb-stk-onto
     xa-rt-emit-n2sb-sb-chk-onto
     (mov-ri 0 9)
     (mov-ri 7 0)
@@ -1302,6 +1333,7 @@
     (add-rr 6 0)
     (mov-mr 5 -80 6)
     (mov-mr 5 -88 6)
+    (label "rt_n2sb_cp0")
     (mov-rm 7 5 -40)
     (lea-rm 7 7 18)
     (mov-rm 1 5 -72)
@@ -1389,11 +1421,14 @@
     (sub-rr 6 8)
     (call "rt_str_from_buf")
     (mov-mr 5 -40 0)
+    (mov-rm 6 5 -64)
+    (cmp-ri 6 0)
+    (jcc "e" "rt_n2sb_nounmap")
     xa-rt-emit-n2sb-mmap-clr-onto
     (mov-ri 0 11)
     (mov-rm 7 5 -56)
-    (mov-rm 6 5 -64)
     (syscall)
+    (label "rt_n2sb_nounmap")
     (mov-rm 0 5 -40)
     xa-rt-epi-onto))
 
@@ -1518,6 +1553,7 @@
     (label "rt_s2n_big")
     (cmp-ri 8 67108864)
     (jcc "a" "rt_err_not_num")
+    xa-rt-emit-s2n-stk-onto
     (mov-rr 6 8)
     (add-ri 6 4096)
     xa-rt-emit-s2n-sb-chk-onto
@@ -1544,6 +1580,42 @@
     (mov-mr 5 -40 0)
     (mov-mr 5 -48 0)
     xa-rt-emit-str-to-num-bigloop-onto))
+
+;; Copy a short BigInt digit string (<= 2048 bytes, rdi+rcx = its start, r8 = its length) into a 16-byte-aligned
+;; scratch below the frame instead of an mmap, then start the chunk loop. Only outside the sandbox (whose scratch mmap
+;; is charged to its memory quota) and when rsp - 6144 stays above the thread's stack floor TLS[504] (which already
+;; sits a reserve above the true stack end); otherwise falls through to the mmap path. [rbp-80] = 0 marks the stack
+;; copy (no munmap); the buffer is never GC-scanned (below the frame's counted slots) and the epilogue frees it.
+(def xa-rt-emit-s2n-stk-onto (acc)
+  (xa-asm acc
+    (cmp-ri 8 2048)
+    (jcc "a" "rt_s2n_mmap")
+    (mov-rgs 0 320)
+    (cmp-ri 0 2)
+    (jcc "e" "rt_s2n_mmap")
+    (mov-rgs 0 504)
+    (cmp-ri 0 0)
+    (jcc "e" "rt_s2n_mmap")
+    (lea-rm 2 4 -6144)
+    (cmp-rr 2 0)
+    (jcc "be" "rt_s2n_mmap")
+    (mov-ri 0 0)
+    (mov-mr 5 -80 0)
+    (mov-mr 5 -64 8)
+    (add-rr 7 1)
+    (mov-rr 6 7)
+    (mov-rr 2 8)
+    (add-ri 2 15)
+    (and-ri 2 -16)
+    (sub-rr 4 2)
+    (mov-rr 7 4)
+    (mov-rr 1 8)
+    (rep-movsb)
+    (mov-mr 5 -56 4)
+    (mov-mr 5 -40 0)
+    (mov-mr 5 -48 0)
+    (jmp "rt_s2n_bloop")
+    (label "rt_s2n_mmap")))
 
 ;; Emit 9-digit chunk accumulation via rt_mul2/rt_add2, scratch munmap, and sign negation for large integer parsing.
 (def xa-rt-emit-str-to-num-bigloop-onto (acc)
@@ -1595,11 +1667,14 @@
     (mov-mr 5 -40 0)
     (jmp "rt_s2n_bloop")
     (label "rt_s2n_bdone")
+    (mov-rm 6 5 -80)
+    (cmp-ri 6 0)
+    (jcc "e" "rt_s2n_nounmap")
     xa-rt-emit-s2n-mmap-clr-onto
     (mov-ri 0 11)
     (mov-rm 7 5 -56)
-    (mov-rm 6 5 -80)
     (syscall)
+    (label "rt_s2n_nounmap")
     (mov-rm 0 5 -40)
     (mov-rm 9 5 -72)
     (cmp-ri 9 0)

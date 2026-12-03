@@ -408,6 +408,7 @@
     ((or (eq va t) (eq vb t)) t)
     ((and (eq va 'alloc) (eq vb 'alloc)) 'alloc)
     ((or (eq va 'alloc) (eq vb 'alloc)) t)
+    ((or (eq va 'uninit) (eq vb 'uninit)) 'uninit)
     ((or (eq va 'nfx) (eq vb 'nfx)) 'nfx)
     (t nil)))
 
@@ -983,8 +984,8 @@
     (cat fn-name "@" (str idx) ": instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 139))
-        (cat fn-name "@" (str idx) ": opcode out of range 0..139: " (str op))
+      (if (or (not (numberp op)) (< op 0) (and (> op 139) (not (fx= op 142))))
+        (cat fn-name "@" (str idx) ": opcode out of range 0..139 (or 142): " (str op))
         (case op
           ;; 0: (0 lbl) -- forbid rt_* definitions and foreign sublabels inside user/std IR!
           (0
@@ -1133,6 +1134,11 @@
               ((fx= (nth 2 ins) 4)
                (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
               (t nil)))
+          ;; 142: (142 base disp32 imm32) -- mov qword [base+disp], imm32 (running GC slot count / nil fills)
+          (142
+           (if (and (fx= alen 4) (xav-reg-ok-p (nth 1 ins)) (xav-i32-ok-p (nth 2 ins)) (xav-i32-ok-p (nth 3 ins)))
+             nil
+             (cat fn-name "@" (str idx) ": invalid mov-mi64 operand")))
           ;; 46: (46 qval)
           (46
            (if (and (fx= alen 2) (numberp (nth 1 ins)))
@@ -1568,9 +1574,9 @@
 (def xav-flag-set ((flags i64) (bit i64)) -> i64
   (fxor flags bit))
 
-;; Clear bit(s) in the 13-bit frame/provenance flags word.
+;; Clear bit(s) in the frame/provenance flags word (bits 0..12; bits 16.. carry the running-count HI, kept).
 (def xav-flag-clr ((flags i64) (bit i64)) -> i64
-  (fxand flags (fxxor bit 8191)))
+  (fxand flags (fxxor bit -1)))
 
 ;; Extract the 2-bit value-kind tag (uninit/tagged/raw/any) for a GPR from the packed 32-bit word.
 (def xav-vk-get ((vk i64) (r i64)) -> i64
@@ -1620,7 +1626,8 @@
        (xav-rslots-eq-p (nth 6 s1) (nth 6 s2))))
 
 ;; Merge two abstract states at a CFG join point.
-;; Structural frame bits (0..5, 9 = 575) and nslots MUST match EXACTLY across incoming edges!
+;; Structural frame bits (0..5, 9 = 575) MUST match EXACTLY across incoming edges; counted frames merge to the smaller
+;; running GC slot count (xa-gcd-run stores counts per path), while a noalloc (0) count must match exactly.
 ;; Returns (values ok-p merged-or-err)
 (def xav-state-merge ((old list) (new list) (fn-name str) (blk i64))
   (let ((rsp1 (nth 0 old)) (rsp2 (nth 0 new))
@@ -1634,7 +1641,7 @@
        (values nil (cat fn-name " blk#" (str blk)
                         ": frame structural state mismatch at merge ("
                         (str (fxand fl1 575)) " vs " (str (fxand fl2 575)) ")")))
-      ((and (xav-flag-p fl1 1) (not (fx= ns1 ns2)))
+      ((and (xav-flag-p fl1 1) (not (fx= ns1 ns2)) (or (fx< ns1 3) (fx< ns2 3)))
        (values nil (cat fn-name " blk#" (str blk)
                         ": frame nslots mismatch at merge (" (str ns1) " vs " (str ns2) ")")))
       (t
@@ -1643,7 +1650,8 @@
               (struct-fl (fxand fl1 575))
               (dirty-fl (fxand (fxor fl1 fl2) 448))
               (and-fl (fxand (fxand fl1 fl2) 7168))
-              (mfl (fxor struct-fl (fxor dirty-fl and-fl)))
+              (mfl (fxor (fxor struct-fl (fxor dirty-fl and-fl))
+                         (fxshl (if (fx> (xav-hi fl1) (xav-hi fl2)) (xav-hi fl1) (xav-hi fl2)) 16)))
               (mr12c (fxand (nth 3 old) (nth 3 new)))
               (mr12b (fxand (nth 4 old) (nth 4 new)))
               (mvk (xav-vk-join (nth 5 old) (nth 5 new)))
@@ -1651,7 +1659,7 @@
               (mgcl (fxor (nth 7 old) (nth 7 new)))
               (mxcl (fxor (nth 8 old) (nth 8 new)))
               (mnfx (fxor (nth 9 old) (nth 9 new))))
-         (values t (xav-mk-st rsp1 ns1 mfl mr12c mr12b mvk mrslots mgcl mxcl mnfx)))))))
+         (values t (xav-mk-st rsp1 (if (fx< ns2 ns1) ns2 ns1) mfl mr12c mr12b mvk mrslots mgcl mxcl mnfx)))))))
 
 ;; Return (values gpr-reads gpr-writes xmm-reads xmm-writes) bitmasks for instruction
 (def xav-inst-rw-masks (ins)
@@ -1662,6 +1670,7 @@
       (1 (values (xav-bit (nth 2 ins)) (xav-bit (nth 1 ins)) 0 0))
       ((2 14 38 135) (values (xav-bit (nth 2 ins)) (xav-bit (nth 1 ins)) 0 0))
       ((3 39 136) (values (fxor (xav-bit (nth 1 ins)) (xav-bit (nth 3 ins))) 0 0 0))
+      (142 (values (xav-bit (nth 1 ins)) 0 0 0))
       ((4 15 16 70) (values 0 (xav-bit (nth 1 ins)) 0 0))
       (9 (values 0 0 0 0)) ;; handled specially in call transfer
       ((10 13) (values (xav-bit (nth 1 ins)) 0 0 0))
@@ -1764,6 +1773,85 @@
             (s1 (xav-align-down-8 (fx- ahi 1))))
         (xav-taint-gc-loop s0 s1 rslots)))))
 
+;; Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
+;; slots already known to hold raw values stay raw.
+(def xav-uninit-range-loop (off end rslots keep-raw)
+  (if (fx< off end)
+    rslots
+    (xav-uninit-range-loop (fx- off 8) end
+      (if (and keep-raw (eq (get rslots off) t)) rslots (put rslots off 'uninit))
+      keep-raw)))
+
+;; Running GC slot counts (xa-gcd-run in the compiler): the slots of rbp-offset range [lo, hi) that lie below the
+;; active GC window and no deeper than -408 (slot 49, the deepest running-count slot) become 'uninit: freshly reserved
+;; by sub rsp, or left unscanned (possibly stale) across a GC-capable call. A later count store that brings such a
+;; slot into the window before it is rewritten is rejected (see xav-count-store).
+(def xav-uninit-below-window (lo hi nslots rslots keep-raw)
+  (let* ((top (if (fx> nslots 3) (fx* -8 (fx+ nslots 1)) -32))
+         (h (if (fx< hi top) hi top))
+         (l (if (fx> lo -408) lo -408)))
+    (if (fx>= l h)
+      rslots
+      (xav-uninit-range-loop (xav-align-down-8 (fx- h 1)) (fxand (fx+ l 7) -8) rslots keep-raw))))
+
+;; True when the rbp-offset byte range [lo, lo+w) overlaps a frame slot (at or below -40) marked 'uninit: never
+;; written since reserved, or left unscanned across a GC-capable call (see xav-uninit-below-window).
+(def xav-uninit-read-p (rslots lo w)
+  (let ((s (xav-align-down-8 lo)))
+    (cond
+      ((fx>= s (fx+ lo w)) nil)
+      ((and (fx<= s -40) (eq (get rslots s) 'uninit)) t)
+      (t (xav-uninit-read-p rslots (fx+ s 8) (fx- w (fx- (fx+ s 8) lo)))))))
+
+;; Running GC slot counts: bits 16.. of the frame flags word hold HI, the largest count any path into this point may
+;; have in [rbp-8], while nslots holds the smallest (xav-state-merge keeps both).
+(def xav-hi (flags) (fxshr flags 16))
+
+;; Replace HI in a frame flags word.
+(def xav-hi-set (flags h) (fxor (fxand flags 65535) (fxshl h 16)))
+
+;; GC-root window check at a GC call: a raw or nursery-pointer tagged slot below HI (scanned on some path), or an
+;; 'uninit slot below LO (scanned on every path), holds a value the GC must not see.
+(def xav-rslots-bad-loop (ks rslots framed lo hi)
+  (cond
+    ((null ks) nil)
+    ((let ((v (get rslots (car ks))))
+       (cond
+         ((eq v 'nfx) nil)
+         ((eq v 'uninit) (xav-is-gc-slot-p framed lo (car ks)))
+         (t (xav-is-gc-slot-p framed hi (car ks)))))
+     t)
+    (t (xav-rslots-bad-loop (cdr ks) rslots framed lo hi))))
+
+;; True when a GC call would scan a bad slot (see xav-rslots-bad-loop); HI below LO counts as LO.
+(def xav-rslots-bad-p (rslots framed lo hi)
+  (let ((h (if (fx> hi lo) hi lo)))
+    (if (or (not framed) (fx<= h 3) (fx= (map-len rslots) 0))
+      nil
+      (xav-rslots-bad-loop (map-keys rslots) rslots framed lo h))))
+
+;; Running GC slot count store (142 rbp -8 c) emitted by xa-gcd-run: only inside a counted frame after its prologue,
+;; never below the saved callee roots, within the reserved frame, and every slot it brings into the GC window must
+;; already hold a GC-safe value (written or nil-filled since it was last left unscanned).
+(def xav-count-store (ins st fn-name idx)
+  (let* ((c (nth 3 ins))
+         (rsp (nth 0 st))
+         (nslots (nth 1 st))
+         (flags (nth 2 st))
+         (framed (xav-flag-p flags 1)))
+    (cond
+      ((not (and framed (xav-flag-p flags 2) (fx>= nslots 3)))
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count store outside a counted frame body")))
+      ((fx< c 3)
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " below the saved callee roots")))
+      ((fx> c 50)
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " above the running-count limit 50")))
+      ((fx> rsp (fx* -8 (fx+ c 2)))
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " exceeds allocated stack rsp_delta=" (str rsp))))
+      ((xav-rslots-has-gc-p (nth 6 st) framed c)
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " covers a raw/uninit slot")))
+      (t (values t (xav-mk-st rsp c (xav-hi-set flags c) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st) (nth 9 st)) nil)))))
+
 ;; Classify memory access via [base+disp] or SIB, returning (values mkind base disp width):
 ;;   mkind: 0=none, 1=int-load, 2=flt-load, 3=int-store8 (mov-mr), 4=partial/atomic-store,
 ;;          5=flt/simd-store, 6=sib-load, 7=sib-store
@@ -1785,6 +1873,7 @@
       (126 (values 2 (nth 2 ins) (nth 3 ins) 4))
       (127 (values 2 (nth 2 ins) (nth 3 ins) 32))
       (3   (values 3 (nth 1 ins) (nth 2 ins) 8))
+      (142 (values 3 (nth 1 ins) (nth 2 ins) 8))
       (39  (values 4 (nth 1 ins) (nth 2 ins) 1))
       ((72 73 74) (values 4 (nth 1 ins) (nth 2 ins) 8))
       (96  (values 5 (nth 1 ins) (nth 2 ins) 8))
@@ -2100,6 +2189,7 @@
                     (xav-vk-set vk dst
                       (cond
                         ((eq rtag 'nfx) 1)
+                        ((eq rtag 'uninit) 3)
                         ((not (null rtag)) 2)
                         ((xav-is-gc-slot-p framed nslots roff) 1)
                         (t 3)))
@@ -2126,6 +2216,24 @@
                 ;; Unaligned write overlapping GC window taints all overlapped GC slots
                 ((fx> nslots 3)
                  (values vk (xav-taint-gc-range roff (fx+ roff 8) gc-lo rslots) nfx))
+                (t (values vk rslots nfx))))
+            (values vk rslots nfx))))
+      (142
+        ;; mov qword [base+disp], imm32 (running-count nil fills): nil -> 'nfx, fixnum -> clean, other -> raw
+        (let ((base (nth 1 ins))
+              (off (nth 2 ins))
+              (imm (nth 3 ins)))
+          (if (and framed (or (fx= base 5) (fx= base 4)))
+            (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+              (cond
+                ((and (fx= (fxand roff 7) 0) (fx<= roff -40))
+                 (values vk
+                   (cond
+                     ((equal imm 7) (put rslots roff 'nfx))
+                     ((fx= (fxand imm 7) 0) (if (has rslots roff) (del rslots roff) rslots))
+                     (t (put rslots roff t)))
+                   nfx))
+                ((fx> nslots 3) (values vk (xav-taint-gc-range roff (fx+ roff 8) gc-lo rslots) nfx))
                 (t (values vk rslots nfx))))
             (values vk rslots nfx))))
       ((39 136)
@@ -2318,6 +2426,8 @@
                    (cat fn-name "@" (str idx) ": read of caller-saved xmm"
                         (str (xav-first-bit-loop bad-xmm 0))
                         " clobbered by prior call")))
+          ((and (fx= op 142) (eq (nth 1 ins) 5) (eq (nth 2 ins) -8))
+           (xav-count-store ins st fn-name idx))
           (t
            ;; 2. Analysis 2 & 4a: width-aware memory bounds, SIB stores, [rsp+disp], protected frame & float-in-GC
            (bind (mkind base disp width) (xav-mem-access-info ins)
@@ -2327,7 +2437,9 @@
                     (is-bd (and (fx>= mkind 1) (fx<= mkind 5)))
                     (rbp-off (if (fx= base 5) disp (fx+ (fx+ rsp 8) disp)))
                     (rbp-end (fx+ rbp-off width))
-                    (gc-lo (fx* -8 (fx+ nslots 1))))
+                    (gc-lo (fx* -8 (fx+ nslots 1)))
+                    (nhi (if (fx> (xav-hi flags) nslots) (xav-hi flags) nslots))
+                    (gc-hi (fx* -8 (fx+ nhi 1))))
                (cond
                  ((and is-sib-wr (or (fx= base 5) (fx= base 4)))
                   (values nil st
@@ -2357,10 +2469,23 @@
                                "] (width=" (str width) ", rbp" (str rbp-off) ".." (str rbp-end)
                                ") overlaps protected frame slot [rbp-32..+inf)")))
                  ((and is-bd framed is-flt (or (fx= base 5) (fx= base 4))
-                       (fx> nslots 3) (fx< rbp-off -32) (fx> rbp-end gc-lo))
+                       (fx> nhi 3) (fx< rbp-off -32) (fx> rbp-end gc-hi))
                   (values nil st
                           (cat fn-name "@" (str idx) ": unboxed float/SIMD write [" (xav-reg-name base) "+"
                                (str disp) "] (width=" (str width) ") overlaps GC-root slots")))
+                 ;; An escaping frame-slot address (a staged-argument array for the next call) below the GC window
+                 ;; would let the callee read slots the GC does not scan.
+                 ((and framed (fx= op 14) (fx= (nth 2 ins) 5) (fx<= (nth 3 ins) -40) (fx< (nth 3 ins) gc-lo))
+                  (values nil st
+                          (cat fn-name "@" (str idx) ": address of frame slot [rbp" (str (nth 3 ins))
+                               "] escapes outside the counted GC window (nslots=" (str nslots) ")")))
+                 ;; A read of a frame slot never written since reserved or left unscanned across a GC call: with
+                 ;; running GC slot counts (xa-gcd-run) a live slot was not counted at that safepoint.
+                 ((and framed (or (fx= mkind 1) (fx= mkind 2)) (or (fx= base 5) (fx= base 4))
+                       (xav-uninit-read-p rslots rbp-off width))
+                  (values nil st
+                          (cat fn-name "@" (str idx) ": read [" (xav-reg-name base) "+" (str disp)
+                               "] of a frame slot never written or left unscanned across a GC call")))
                  (t
                   ;; 3. Analysis 3: check r13/r12/rbp/callee-saved register writes
                   (bind (w-ok fl-w r12c-w r12b-w w-err)
@@ -2431,7 +2556,7 @@
                                 (if (< imm 0)
                                   (values nil st (cat fn-name "@" (str idx) ": negative prologue nslots " (str imm)))
                                   (let ((nfl (if (fx= imm 0) (xav-flag-set fl-w 512) fl-w)))
-                                    (values t (xav-mk-st nrsp imm nfl r12c-w r12b-w vk rslots gcl1 xcl1 nfx) nil))))
+                                    (values t (xav-mk-st nrsp imm (xav-hi-set nfl imm) r12c-w r12b-w vk rslots gcl1 xcl1 nfx) nil))))
                                ((and framed (not pro-done))
                                 (values nil st
                                         (cat fn-name "@" (str idx)
@@ -2474,6 +2599,7 @@
                                               (xav-flag-set nfl0 2048)
                                               nfl0))
                                        (pop-vk (cond ((eq rtag 'nfx) 1)
+                                                     ((eq rtag 'uninit) 3)
                                                      ((not (null rtag)) 2)
                                                      (t 3)))
                                        (nnfx (xav-nfx-put nfx r (eq rtag 'nfx)))
@@ -2501,9 +2627,12 @@
                                 (values nil st (cat fn-name "@" (str idx) ": invalid sub rsp, " (str k))))
                                (t
                                 (let* ((nrsp (fx- rsp k))
-                                       (nrslots (if (and framed (fx> nslots 3))
-                                                  (xav-taint-gc-range (fx+ nrsp 8) (fx+ rsp 8) gc-lo rslots)
-                                                  rslots)))
+                                       (nrslots0 (if (and framed (fx> nslots 3))
+                                                   (xav-taint-gc-range (fx+ nrsp 8) (fx+ rsp 8) gc-lo rslots)
+                                                   rslots))
+                                       (nrslots (if framed
+                                                  (xav-uninit-below-window (fx+ nrsp 8) (fx+ rsp 8) nslots nrslots0 nil)
+                                                  nrslots0)))
                                   (values t (xav-mk-st nrsp nslots fl-w r12c-w r12b-w vk nrslots gcl1 xcl1 nfx) nil))))))
                           ;; add-ri rsp, k (11 4 k)
                           ((and (fx= op 11) (fx= (nth 1 ins) 4))
@@ -2543,7 +2672,7 @@
                                                   ": frame nslots=" (str nslots)
                                                   " exceeds allocated stack rsp_delta=" (str rsp)
                                                   " at GC call " (if (null tgt) "<indirect>" tgt))))
-                                    ((and is-gc-call framed (fx> nslots 0) (xav-rslots-has-gc-p rslots framed nslots))
+                                    ((and is-gc-call framed (fx> nslots 0) (xav-rslots-bad-p rslots framed nslots nhi))
                                      (values nil st
                                              (cat fn-name "@" (str idx)
                                                   ": raw/uninit value live in GC-root slot at GC call "
@@ -2580,7 +2709,10 @@
                                               ;; H3: GC-capable call may move nursery pointer r12 -> clear ALL r12c/r12b and 'alloc stack tags!
                                               (nr12c (if is-gc-call 4096 (fxor (fxand r12c-w 53256) 4096)))
                                               (nr12b (if is-gc-call 0 (fxand r12b-w 53256)))
-                                              (nrslots (if is-gc-call (xav-rslots-clear-alloc rslots) rslots))
+                                              (nrslots0 (if is-gc-call (xav-rslots-clear-alloc rslots) rslots))
+                                              (nrslots (if (and is-gc-call framed (fx>= nslots 3))
+                                                         (xav-uninit-below-window (fx+ rsp 8) -32 nslots nrslots0 t)
+                                                         nrslots0))
                                               (nnfx0 (fxand nfx (fxand (fxxor gset 65535) 65535)))
                                               (nnfx (xav-nfx-put nnfx0 0 (xav-rt-nonfx-ret-p tgt))))
                                          (values t (xav-mk-st rsp nslots nfl nr12c nr12b vk2 nrslots ngcl nxcl nnfx) nil))))))))))
@@ -2635,7 +2767,7 @@
                            (if (not (fx= (fxand wmask 16) 0))
                              (values nil st (cat fn-name "@" (str idx) ": unauthorized write to stack pointer rsp"))
                              (bind (nvk nrslots nnfx)
-                               (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots (xav-flag-p fl-w 2048) nfx code-lbls)
+                               (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nhi vk rslots (xav-flag-p fl-w 2048) nfx code-lbls)
                                (values t (xav-mk-st rsp nslots fl-w r12c-w r12b-w nvk nrslots gcl1 xcl1 nnfx) nil))))))))))))))))))
 
 ;; Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
@@ -3953,7 +4085,37 @@
     ;; 57. Rev-M2b: lea-rip on local .text label named xstr_local_code + add-ri 2 must be rejected
     (xav-neg-framed "neg-rev-m2-xstr-local-lbl" nil "xfn_rev_m2b" 4
       (list 20 7) (list 0 "xstr_local_code") (list 15 0 "xstr_local_code") (list 11 0 2)
-      (list 3 5 -40 0) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))))
+      (list 3 5 -40 0) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 58. Running GC slot count (xa-gcd-run): a count store must not cover a never-written reserved slot
+    (xav-neg-framed "neg-gcd-count-covers-uninit" nil "xfn_neggcd1" 3
+      (list 12 4 16) (list 142 5 -8 4) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 59. ... nor a slot left unscanned (possibly stale) across a GC-capable call
+    (xav-neg-framed "neg-gcd-count-covers-stale" nil "xfn_neggcd2" 3
+      (list 12 4 16) (list 4 0 8) (list 3 5 -40 0) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 142 5 -8 4) (list 9 "rt_b_cons"))
+    ;; 60. ... nor drop below the saved callee roots
+    (xav-neg-framed "neg-gcd-count-below-roots" nil "xfn_neggcd3" 3
+      (list 12 4 16) (list 142 5 -8 2))
+    ;; 61. ... nor exceed the reserved frame
+    (xav-neg-framed "neg-gcd-count-exceeds-frame" nil "xfn_neggcd4" 3
+      (list 142 5 -8 4))
+    ;; 62. ... and a slot live across a GC call must be counted (written at count 3, read back after the call)
+    (xav-neg-framed "neg-gcd-live-slot-uncounted" nil "xfn_neggcd5" 3
+      (list 12 4 16) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 3 5 -40 0)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 2 0 5 -40))
+    ;; 63. ... and a reserved slot is never read before it is written
+    (xav-neg-framed "neg-gcd-read-never-written" nil "xfn_neggcd6" 3
+      (list 12 4 16) (list 2 0 5 -40))
+    ;; 64. ... after a join of counts 3 and 4, slot 3 is still scanned on one path: no raw value may enter it
+    (xav-neg-framed "neg-gcd-merge-raw-in-scanned-slot" nil "xfn_neggcd7" 3
+      (list 12 4 16) (list 142 5 -40 7) (list 10 7 0) (list 5 "e" ".Lgcd7") (list 142 5 -8 4) (list 0 ".Lgcd7")
+      (list 4 0 1) (list 3 5 -40 0) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 65. ... a staged-argument array address must lie inside the counted window
+    (xav-neg-framed "neg-gcd-staged-outside-window" nil "xfn_neggcd8" 3
+      (list 12 4 16) (list 142 5 -40 7) (list 142 5 -48 7) (list 14 6 5 -48) (list 4 7 2) (list 9 "rt_b_list"))
+    ;; 66. ... and the running count never exceeds the pass limit of 50 slots
+    (xav-neg-framed "neg-gcd-count-above-limit" nil "xfn_neggcd9" 3
+      (list 12 4 512) (list 142 5 -8 55))))
 
 ;; Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
 (def xav-run-neg-cases ((tests xai-neg-case-list) (cnt i64) verbose (fail-pfx str) (check-fn xai-neg-checker)) !io
@@ -5152,7 +5314,8 @@
 ;;   0: rsp           (int <= 0, multiple of 8)
 ;;   1: nslots        (int >= 0 from prologue push-i)
 ;;   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
-;;                     6=rbx-dirty, 7=r14-dirty, 8=r15-dirty, 9=in-gc-pro)
+;;                     6=rbx-dirty, 7=r14-dirty, 8=r15-dirty, 9=in-gc-pro, 10=running-count frame: prologue
+;;                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd)
 ;;   3: alloc-mask    (16-bit mask of GPRs holding fresh heap ptrs from r12/rt_alloc or r12+8k)
 ;;   4: r12-bump      (16-bit mask of GPRs holding r12+8k / alloc+8k)
 ;;   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
@@ -5299,19 +5462,20 @@
     (cond
       ((not (fx= rsp1 rsp2))
        (values nil (cat fn-name " blk#" (str blk) ": MIR stack depth mismatch at merge (" (str rsp1) " vs " (str rsp2) ")")))
-      ((not (fx= (fxand fl1 63) (fxand fl2 63)))
+      ((not (fx= (fxand fl1 1087) (fxand fl2 1087)))
        (values nil (cat fn-name " blk#" (str blk) ": MIR frame state mismatch at merge ("
-                        (str (fxand fl1 63)) " vs " (str (fxand fl2 63)) ")")))
-      ((and (xav-flag-p fl1 2) (not (fx= ns1 ns2)))
+                        (str (fxand fl1 1087)) " vs " (str (fxand fl2 1087)) ")")))
+      ((and (xav-flag-p fl1 2) (not (fx= ns1 ns2)) (not (xav-flag-p fl1 1024)))
        (values nil (cat fn-name " blk#" (str blk) ": MIR nslots mismatch at merge (" (str ns1) " vs " (str ns2) ")")))
       ((not (xav-amir-soffs-eq-p (nth 7 old) (nth 7 new)))
        (values nil (cat fn-name " blk#" (str blk) ": MIR saved-root slot offsets mismatch at merge")))
       (t
-       (let* ((struct-fl (fxand fl1 63))
+       (let* ((struct-fl (fxand fl1 1087))
               (dirty-fl (fxand (fxor fl1 fl2) 448))
               (pro-fl (fxand (fxand fl1 fl2) 512))
-              (mfl (fxor struct-fl (fxor dirty-fl pro-fl))))
-         (values t (xav-amir-mk-st rsp1 ns1 mfl
+              (mfl (fxor (fxor struct-fl (fxor dirty-fl pro-fl))
+                         (fxshl (if (fx> (xav-hi fl1) (xav-hi fl2)) (xav-hi fl1) (xav-hi fl2)) 16))))
+         (values t (xav-amir-mk-st rsp1 (if (fx< ns2 ns1) ns2 ns1) mfl
                      (fxand (nth 3 old) (nth 3 new))
                      (fxand (nth 4 old) (nth 4 new))
                      (xav-vk-join (nth 5 old) (nth 5 new))
@@ -5319,6 +5483,69 @@
                      (nth 7 old)
                      (fxand (nth 8 old) (nth 8 new))
                      (fxor (nth 9 old) (nth 9 new)))))))))
+
+;; Running-count AIR frames (xa-be-x64-gcd, flag bit 1024): mark the slots of rbp-offset range [lo, hi) below the
+;; active GC window (slots start at -16) and no deeper than -408 as 'uninit, freshly reserved or left unscanned across
+;; a GC-capable call; with KEEP-RAW, slots known raw stay raw.
+(def xav-amir-uninit-below-window (lo hi nslots rslots keep-raw)
+  (let* ((top (if (fx> nslots 0) (fx* -8 (fx+ nslots 1)) -8))
+         (h (if (fx< hi top) hi top))
+         (l (if (fx> lo -408) lo -408)))
+    (if (fx>= l h)
+      rslots
+      (xav-uninit-range-loop (xav-align-down-8 (fx- h 1)) (fxand (fx+ l 7) -8) rslots keep-raw))))
+
+;; True when the rbp-offset byte range [lo, lo+w) overlaps a GC slot of an n-slot AIR frame (slot i at -16-8i)
+;; marked 'uninit: never written since reserved, or left unscanned across a GC-capable call.
+(def xav-amir-uninit-gc-read-p (rslots lo w n)
+  (let ((s (xav-align-down-8 lo)))
+    (cond
+      ((fx>= s (fx+ lo w)) nil)
+      ((and (fx<= s -16) (fx>= s (fx* -8 (fx+ n 1))) (eq (get rslots s) 'uninit)) t)
+      (t (xav-amir-uninit-gc-read-p rslots (fx+ s 8) (fx- w (fx- (fx+ s 8) lo)) n)))))
+
+;; AIR GC-root window check at a GC call: a raw-tagged slot below HI (scanned on some path) or an 'uninit slot below
+;; LO (scanned on every path) holds a value the GC must not see.
+(def xav-amir-rslots-bad-loop (ks rslots framed has-pushi lo hi)
+  (cond
+    ((null ks) nil)
+    ((let ((v (get rslots (car ks))))
+       (cond
+         ((eq v 'nfx) nil)
+         ((eq v 'uninit) (xav-amir-is-gc-slot-p framed has-pushi lo (car ks)))
+         (t (xav-amir-is-gc-slot-p framed has-pushi hi (car ks)))))
+     t)
+    (t (xav-amir-rslots-bad-loop (cdr ks) rslots framed has-pushi lo hi))))
+
+;; True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO.
+(def xav-amir-rslots-bad-p (rslots framed has-pushi lo hi)
+  (let ((h (if (fx> hi lo) hi lo)))
+    (if (or (not framed) (not has-pushi) (fx<= h 0) (fx= (map-len rslots) 0))
+      nil
+      (xav-amir-rslots-bad-loop (map-keys rslots) rslots framed has-pushi lo h))))
+
+;; AIR running GC slot count store (142 rbp -8 c): only in a running-count frame body (bit 1024, prologue done), never
+;; below its saved callee roots, within the allocated stack, and never covering a raw/uninit slot (all slots below the
+;; new count must hold GC-safe values).
+(def xav-amir-count-store (ins st fn-name idx)
+  (let* ((c (nth 3 ins))
+         (rsp (nth 0 st))
+         (flags (nth 2 st))
+         (soffs (nth 7 st))
+         (framed (xav-flag-p flags 1))
+         (has-pushi (xav-flag-p flags 2)))
+    (cond
+      ((not (and framed has-pushi (xav-flag-p flags 1024) (not (xav-flag-p flags 512))))
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count store outside a running-count frame body")))
+      ((fx< c (map-len soffs))
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " below the saved callee roots")))
+      ((fx> c 50)
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " above the running-count limit 50")))
+      ((fx> rsp (fx* -8 (fx+ c 2)))
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " exceeds allocated stack rsp=" (str rsp))))
+      ((xav-amir-rslots-has-gc-p (nth 6 st) framed has-pushi c)
+       (values nil st (cat fn-name "@" (str idx) ": GC slot count " (str c) " covers a raw/uninit slot")))
+      (t (values t (xav-amir-mk-st rsp c (xav-hi-set flags c) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) soffs (nth 8 st) (nth 9 st)) nil)))))
 
 ;; Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
 (def xav-amir-update-vkind ((ins list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (rsp i64) (framed bool) (has-pushi bool) (nslots i64) (amask i64) (aux i64) (vk i64) (rslots xai-rslots-map) (nfx i64) (code-lbls xai-str-set))
@@ -5410,6 +5637,7 @@
                  (values (xav-vk-set vk dst
                            (cond
                              ((eq rtag 'nfx) 1)
+                             ((eq rtag 'uninit) 3)
                              ((not (null rtag)) 2)
                              ((xav-amir-is-gc-slot-p framed has-pushi nslots roff) 1)
                              (t 3)))
@@ -5482,6 +5710,8 @@
                (rbp-off (if (fx= base 5) disp (fx+ (fx+ rsp 8) disp)))
                (rbp-end (fx+ rbp-off width))
                (gc-lo (fx* -8 (fx+ nslots 1)))
+               (nhi (if (fx> (xav-hi flags) nslots) (xav-hi flags) nslots))
+               (gc-hi (fx* -8 (fx+ nhi 1)))
                ;; Uncounted frame raw save of callee-saved root reg: (3 5 off reg) where reg in {3,14,15} & not yet saved/dirty
                (is-uncounted-cs-save
                  (and framed has-pushi (fx= nslots 0) (fx= op 3) (fx= base 5)
@@ -5489,6 +5719,19 @@
                       (not (xav-flag-p flags (xav-amir-cs-saved-bit (nth 3 ins))))
                       (not (xav-flag-p flags (xav-amir-cs-dirty-bit (nth 3 ins)))))))
           (cond
+            ((and (fx= op 142) (eq (nth 1 ins) 5) (eq (nth 2 ins) -8))
+             (xav-amir-count-store ins st fn-name idx))
+            ;; Running-count frames: a read of a GC slot that was never written or was left unscanned across a GC call
+            ;; means a live slot was not counted at that safepoint (or uninitialized memory would be read).
+            ((and (xav-flag-p flags 1024) framed (or (fx= mkind 1) (fx= mkind 2)) (or (fx= base 5) (fx= base 4))
+                  (fx> meta-ngc 0) (xav-amir-uninit-gc-read-p rslots rbp-off width meta-ngc))
+             (values nil st (cat fn-name "@" (str idx) ": read of a GC slot never written or left unscanned across a GC call")))
+            ;; Running-count frames: an escaping GC-slot address (a staged-argument array for the next call) must lie
+            ;; inside the counted window, or the callee reads slots the GC does not scan.
+            ((and (xav-flag-p flags 1024) framed (fx= op 14) (fx= (nth 2 ins) 5) (fx> meta-ngc 0)
+                  (fx<= (nth 3 ins) -16) (fx>= (nth 3 ins) (fx* -8 (fx+ meta-ngc 1))) (fx< (nth 3 ins) gc-lo))
+             (values nil st (cat fn-name "@" (str idx) ": address of GC slot [rbp" (str (nth 3 ins))
+                                 "] escapes outside the counted window (nslots=" (str nslots) ")")))
             ((and is-sib-wr (or (fx= base 5) (fx= base 4)))
              (values nil st (cat fn-name "@" (str idx) ": forbidden SIB store via " (xav-reg-name base))))
             ((and is-bd (not framed) (fx= base 4) (fx< disp 0))
@@ -5507,7 +5750,7 @@
                   (xav-amir-soffs-overlap-p (map-keys soffs) soffs rbp-off rbp-end))
              (values nil st (cat fn-name "@" (str idx) ": R3/R4 write overwrites saved callee-saved register slot")))
             ((and is-bd framed has-pushi is-flt (or (fx= base 5) (fx= base 4))
-                  (fx> nslots 0) (fx< rbp-off -8) (fx> rbp-end gc-lo))
+                  (fx> nhi 0) (fx< rbp-off -8) (fx> rbp-end gc-hi))
              (values nil st (cat fn-name "@" (str idx) ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")))
             ;; 2. Forbidden r13 write, unauthorized r12 write, unauthorized rbp write, unsaved callee-saved write
             ((not (fx= (fxand wmask 8192) 0))
@@ -5628,7 +5871,9 @@
                           ((and framed (not has-pushi) (fx= rsp -8))
                            (if (< imm 0)
                              (values nil st (cat fn-name "@" (str idx) ": negative prologue nslots " (str imm)))
-                             (values t (xav-amir-mk-st nrsp imm (xav-flag-set (xav-flag-set f4 2) 512) am1 b1 vk rslots soffs1 aux1 nfx) nil)))
+                             (let ((pfl (xav-hi-set (xav-flag-set (xav-flag-set f4 2) 512) imm)))
+                               (values t (xav-amir-mk-st nrsp imm (if (and (fx> meta-ngc 0) (< imm meta-ngc)) (xav-flag-set pfl 1024) pfl)
+                                           am1 b1 vk rslots soffs1 aux1 nfx) nil))))
                           ((and framed has-pushi
                                 (or (fx> poff -16)
                                     (xav-amir-soffs-overlap-p (map-keys soffs1) soffs1 poff (fx+ poff 8))))
@@ -5667,6 +5912,7 @@
                                   (nsoffs (if (fx= r 5) (map) soffs1))
                                   (nrslots (if (and framed (has rslots poff)) (del rslots poff) rslots))
                                   (pop-vk (cond ((eq rtag 'nfx) 1)
+                                                ((eq rtag 'uninit) 3)
                                                 ((not (null rtag)) 2)
                                                 (t 3)))
                                   (nnfx (xav-nfx-put nfx r (eq rtag 'nfx))))
@@ -5689,9 +5935,12 @@
                            (values nil st (cat fn-name "@" (str idx) ": invalid sub rsp, " (str k))))
                           (t
                            (let* ((nrsp (fx- rsp k))
-                                  (nrslots (if (and framed has-pushi (fx> nslots 0))
-                                             (xav-amir-taint-gc-range (fx+ nrsp 8) (fx+ rsp 8) gc-lo rslots)
-                                             rslots)))
+                                  (nrslots0 (if (and framed has-pushi (fx> nslots 0))
+                                              (xav-amir-taint-gc-range (fx+ nrsp 8) (fx+ rsp 8) gc-lo rslots)
+                                              rslots))
+                                  (nrslots (if (and framed (xav-flag-p f4 1024))
+                                             (xav-amir-uninit-below-window (fx+ nrsp 8) (fx+ rsp 8) nslots nrslots0 nil)
+                                             nrslots0)))
                              (values t (xav-amir-mk-st nrsp nslots (xav-flag-clr f4 512) am1 b1 vk nrslots soffs1 aux1 nfx) nil))))))
                      ;; add rsp, k (11 4 k)
                      ((and (fx= op 11) (fx= (nth 1 ins) 4))
@@ -5718,13 +5967,13 @@
                           ((and is-gc-call (not (and framed has-pushi)))
                            (values nil st (cat fn-name "@" (str idx) ": R4 violation: GC-capable call "
                                                (if (null tgt) "<indirect>" tgt) " without counted frame header")))
-                          ((and is-gc-call (fx> meta-ngc 0) (fx< nslots meta-ngc))
+                          ((and is-gc-call (fx> meta-ngc 0) (fx< nslots meta-ngc) (not (xav-flag-p f4 1024)))
                            (values nil st (cat fn-name "@" (str idx) ": R4 violation: push-i nslots=" (str nslots)
                                                " smaller than required GC slots " (str meta-ngc))))
                           ((and is-gc-call (fx> nslots 0) (fx> rsp (fx* -8 (fx+ nslots 2))))
                            (values nil st (cat fn-name "@" (str idx) ": R4 violation: nslots=" (str nslots)
                                                " exceeds allocated stack rsp=" (str rsp))))
-                          ((and is-gc-call (fx> nslots 0) (xav-amir-rslots-has-gc-p rslots framed has-pushi nslots))
+                          ((and is-gc-call (fx> nhi 0) (xav-amir-rslots-bad-p rslots framed has-pushi nslots nhi))
                            (values nil st (cat fn-name "@" (str idx) ": R1 violation: raw/uninit value live in GC-root slot at call "
                                                (if (null tgt) "<indirect>" tgt))))
                           ((and is-gc-call (fx> nslots 0)
@@ -5753,7 +6002,11 @@
                                     (naux (xav-amir-pack-aux 0 (fxand (fxshr aux1 16) 49160)))
                                     (nnfx0 (fxand nfx (fxand (fxxor gset 65535) 65535)))
                                     (nnfx (xav-nfx-put nnfx0 0 (xav-rt-nonfx-ret-p tgt))))
-                               (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) nam nb1 vk1 rslots soffs1 naux nnfx) nil)))))))
+                               (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) nam nb1 vk1
+                                           (if (and is-gc-call framed (xav-flag-p f4 1024))
+                                             (xav-amir-uninit-below-window (fx+ rsp 8) -8 nslots rslots t)
+                                             rslots)
+                                           soffs1 naux nnfx) nil)))))))
                      ;; ret (21): enforce R3!
                      ((fx= op 21)
                       (cond
@@ -5794,7 +6047,7 @@
                       (if (not (fx= (fxand wmask 16) 0))
                         (values nil st (cat fn-name "@" (str idx) ": unauthorized write to rsp"))
                         (bind (nvk nrslots nnfx)
-                          (xav-amir-update-vkind ins prev-ins prev-vk prev-aux prev-nfx rsp framed has-pushi nslots amask aux vk rslots nfx code-lbls)
+                          (xav-amir-update-vkind ins prev-ins prev-vk prev-aux prev-nfx rsp framed has-pushi nhi amask aux vk rslots nfx code-lbls)
                           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk nrslots soffs1 aux1 nnfx) nil)))))))))))))))
 
 ;; Set the value-kind of every GPR whose bit is set in `mask` to raw (`2`) after a call or exception clobber.
@@ -6114,6 +6367,17 @@
 ;; Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
 (def xav-verify-air-file ((air-path str)) (!fs-ro !try)
   (xav-verify-air-file-rt air-path (xav-make-rt-tables)))
+
+;; Dump `-O2` AIR-H/AIR-L/MIR (running GC slot counts, xa-be-x64-gcd) for one source and verify it with pre-built
+;; runtime tables, like xav-verify-lisp-air-rt.
+(def xav-verify-lisp-air-o2-rt ((comp str) (lisp-path str) (td str) (tag str) (rt-tbls list)) (!fs-ro !exec !try)
+  (let ((ap (xav-path-join td (cat tag ".airdump"))))
+    (bind (ok-d msg-d)
+      (xav-run-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" lisp-path "--arg" ap)
+                   (cat "dump-air-o2 " tag))
+      (if (null ok-d)
+        (values nil msg-d 0 0 0)
+        (xav-verify-air-file-rt ap rt-tbls)))))
 
 ;; Dump and verify a `.aln` source file under AIR or M4b using pre-built runtime tables.
 (def xav-verify-lisp-air-rt ((comp str) (lisp-path str) (td str) (tag str) (m4b-p bool) (rt-tbls list)) (!fs-ro !exec !try)
@@ -6440,7 +6704,58 @@
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 0 "xstr_mir_code") (list 15 0 "xstr_mir_code") (list 11 0 2) (list 3 5 -24 0)
       (list 9 "rt_b_cons")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 43. Running GC slot count (xa-be-x64-gcd): a count store covering a never-written reserved slot
+    (xav-amir-neg "air-mir-neg-gcd-count-covers-uninit" "xfn_aneg43" 4 t
+      (list 0 "xfn_aneg43")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 142 5 -8 4) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 44. ... or a slot left unscanned (possibly stale) across a GC-capable call
+    (xav-amir-neg "air-mir-neg-gcd-count-covers-stale" "xfn_aneg44" 4 t
+      (list 0 "xfn_aneg44")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 4 0 8) (list 3 5 -40 0) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 142 5 -8 4) (list 9 "rt_b_cons")
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 45. ... or below the saved callee roots
+    (xav-amir-neg "air-mir-neg-gcd-count-below-roots" "xfn_aneg45" 4 t
+      (list 0 "xfn_aneg45")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 142 5 -8 2)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 46. ... a slot live across a GC call but not counted (written at count 3, read back after the call)
+    (xav-amir-neg "air-mir-neg-gcd-live-slot-uncounted" "xfn_aneg46" 4 t
+      (list 0 "xfn_aneg46")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 3 5 -40 0)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 2 0 5 -40)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 47. ... or a read of a reserved GC slot that was never written
+    (xav-amir-neg "air-mir-neg-gcd-read-never-written" "xfn_aneg47" 4 t
+      (list 0 "xfn_aneg47")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 2 0 5 -40)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 48. ... a raw value stored after a join of counts 3 and 4 into slot 3, still scanned on one path
+    (xav-amir-neg "air-mir-neg-gcd-merge-raw-in-scanned-slot" "xfn_aneg48" 4 t
+      (list 0 "xfn_aneg48")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 142 5 -40 7) (list 10 7 0) (list 5 "e" 1) (list 142 5 -8 4) (list 0 1)
+      (list 4 0 1) (list 3 5 -40 0) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 49. ... a staged-argument array address outside the counted window
+    (xav-amir-neg "air-mir-neg-gcd-staged-outside-window" "xfn_aneg49" 4 t
+      (list 0 "xfn_aneg49")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 142 5 -40 7) (list 14 6 5 -40) (list 4 7 1) (list 9 "rt_b_list")
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 50. ... or a running count above the pass limit of 50 slots
+    (xav-amir-neg "air-mir-neg-gcd-count-above-limit" "xfn_aneg50" 60 t
+      (list 0 "xfn_aneg50")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 512)
+      (list 142 5 -8 55)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
 ;; Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
@@ -6474,13 +6789,14 @@
 ;; Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 (def xav-st-crash-res (kind (msg str))
   (cond
-    ((or (eq kind 'neg-leg) (eq kind 'neg-air))
+    ((or (eq kind 'neg-leg) (eq kind 'neg-air) (eq kind 'gcd))
      (vec nil 0 0 nil msg))
     ((eq kind 'enc)
      (vec nil msg nil))
     (t (vec nil msg 0 0 0))))
 
-;; Execute one parallel self-test work unit (`'leg`, `'air`, `'enc`, `'neg-leg`, or `'neg-air`) using shared runtime tables.
+;; Execute one parallel self-test work unit (`'leg`, `'air`, `'air-o2`, `'gcd`, `'enc`, `'neg-leg`, or `'neg-air`) using
+;; shared runtime tables.
 (def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
   (let ((kind (at job 0)))
     (cond
@@ -6500,6 +6816,17 @@
            (vec nil (cat "AIR self-test target missing: " path) 0 0 0)
            (bind (ok msg af mf mi) (xav-verify-lisp-air-rt comp path td tag m4b-p rt-tbls)
              (vec ok msg af mf mi)))))
+      ((eq kind 'air-o2)
+       (let ((path (at job 2))
+             (tag (at job 3)))
+         (if (not (xav-file-exists-p path))
+           (vec nil (cat "AIR -O2 self-test target missing: " path) 0 0 0)
+           (bind (ok msg af mf mi) (xav-verify-lisp-air-o2-rt comp path td tag rt-tbls)
+             (vec ok msg af mf mi)))))
+      ((eq kind 'gcd)
+       (let ((cases (xav-gcd-unit-cases)))
+         (bind (ok ncnt logs err) (xav-run-gcd-units-rt-loop cases comp 0 verbose nil)
+           (vec ok ncnt (xav-list-len cases) logs err))))
       ((eq kind 'enc)
        (bind (ok msg skip-msg) (xav-run-check-encoder-quiet comp td)
          (vec ok msg skip-msg)))
@@ -6682,6 +7009,49 @@
                  (fx+ tot-mi (fx+ (at r1 4) (at r2 4)))
                  verbose)))))))))
 
+;; The positive AIR targets whose `-O2` MIR (running GC slot counts) is within the verifier's model
+;; (bench/mini_alien.aln's `-O2` MIR has cross-function conditional tail jumps the MIR verifier does not model).
+(def xav-air-o2-self-test-targets () -> xai-str-pair-list
+  (list
+    (cons "hello_pure" "examples/hello_pure.aln")
+    (cons "multicore_actors" "examples/multicore_actors.aln")
+    (cons "verif_targets" "bench/verify/verif_targets.aln")))
+
+;; Collect the 4x2 positive AIR results (xav-collect-air-pos) plus the `-O2` AIR target results ("air:<tag>:o2"),
+;; totaling verified AIR and MIR counts.
+(def xav-collect-air-o2 ((targets xai-str-pair-list) rmap (tot-af i64) (tot-mf i64) (tot-mi i64) verbose) !io
+  (bind (ok-p af mf mi err-p) (xav-collect-air-pos (xav-air-self-test-targets) rmap tot-af tot-mf tot-mi verbose)
+    (if (null ok-p)
+      (values nil af mf mi err-p)
+      (xav-collect-air-o2-loop targets rmap af mf mi verbose))))
+
+;; Fold the `-O2` AIR target results into the running totals, failing on the first missing or failed result.
+(def xav-collect-air-o2-loop ((targets xai-str-pair-list) rmap (tot-af i64) (tot-mf i64) (tot-mi i64) verbose) !io
+  (if (null targets)
+    (values t tot-af tot-mf tot-mi nil)
+    (let* ((ent (car targets))
+           (r (get rmap (cat "air:" (car ent) ":o2"))))
+      (if (or (null r) (null (at r 0)))
+        (values nil tot-af tot-mf tot-mi (cat (cdr ent) " (--backend air -O2): " (if (null r) "missing worker result" (at r 1))))
+        (progn
+          (if verbose
+            (print (cat "  [OK] " (cdr ent) " --backend air -O2: air_fns=" (str (at r 2)) " mir_fns=" (str (at r 3)) " mir_insts=" (str (at r 4))))
+            nil)
+          (xav-collect-air-o2-loop (cdr targets) rmap
+            (fx+ tot-af (at r 2)) (fx+ tot-mf (at r 3)) (fx+ tot-mi (at r 4)) verbose))))))
+
+;; Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
+;; legacy part LEG, the gcd unit count and the AIR/encoder part REST.
+(def xav-st-gcd-summary (rg (leg str) (rest str)) !io
+  (cond
+    ((null rg) (values nil "xa-gcd-run unit checks: missing worker result"))
+    (t
+     (progn
+       (if (pairp (at rg 3)) (xav-print-lines (at rg 3)) nil)
+       (if (null (at rg 0))
+         (values nil (str (at rg 4)))
+         (values t (cat leg " gcd_units=" (str (at rg 1)) "/" (str (at rg 2)) " " rest)))))))
+
 ;; Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
 (def xav-run-air-suite-jobs ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
@@ -6694,9 +7064,12 @@
                      (vec 'air "air:hello_pure:m4b" "examples/hello_pure.aln" "hello_pure_m4b" t)
                      (vec 'air "air:multicore_actors:m4b" "examples/multicore_actors.aln" "multicore_actors_m4b" t)
                      (vec 'air "air:verif_targets:m4b" "bench/verify/verif_targets.aln" "verif_targets_m4b" t)
+                     (vec 'air-o2 "air:hello_pure:o2" "examples/hello_pure.aln" "hello_pure_air_o2")
+                     (vec 'air-o2 "air:multicore_actors:o2" "examples/multicore_actors.aln" "multicore_actors_air_o2")
+                     (vec 'air-o2 "air:verif_targets:o2" "bench/verify/verif_targets.aln" "verif_targets_air_o2")
                      (vec 'neg-air "neg:air")))
          (rmap (xav-st-run-pool air-jobs comp td rt-tbls verbose jobs)))
-    (bind (ok-p af mf mi err-p) (xav-collect-air-pos (xav-air-self-test-targets) rmap 0 0 0 verbose)
+    (bind (ok-p af mf mi err-p) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
       (if (null ok-p)
         (values nil err-p)
         (let ((rn (get rmap "neg:air")))
@@ -6706,16 +7079,74 @@
               (if (pairp (at rn 3)) (xav-print-lines (at rn 3)) nil)
               (if (null (at rn 0))
                 (values nil (str (at rn 4)))
-                (values t (cat "air_targets=4x2 air_fns=" (str af)
+                (values t (cat "air_targets=4x2+3xO2 air_fns=" (str af)
                                " air_mir_fns=" (str mf)
                                " air_mir_insts=" (str mi)
                                " air_faults=" (str (at rn 1)) "/" (str (at rn 2))))))))))))
 
-;; Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
+;; Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
+;; --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
+(def xav-gcd-unit-cases ()
+  (list
+    ;; a jmp-r that is not a dispatch through the table loaded nearby reaches every label: slot 3 read at L_b stays counted
+    (list "gcd-jt-unrelated-jmpr"
+      "((((3 5 -40 0) (9 \"rt_b_cons\") (15 10 \"jtbl\") (0 \"L_ind\") (60 11) (0 \"L_a\") (4 0 8) (7 \"L_end\") (0 \"L_b\") (2 0 5 -40) (0 \"L_end\") (2 15 5 -32) (1 4 5) (19 5) (21))) 5 3 ((0 \"jtbl\") (47 \"L_a\")) nil nil 1000)"
+      "(0 ((1 0 4)) 3)")
+    ;; an exact lea-rip / table load / jmp-r dispatch reaches exactly the table targets
+    (list "gcd-jt-exact"
+      "((((4 0 8) (9 \"rt_b_cons\") (15 1 \"jtbl\") (44 2 1 0) (60 2) (0 \"L_a\") (2 0 5 -40) (1 4 5) (19 5) (21) (0 \"L_b\") (3 5 -40 0) (9 \"rt_b_cons\") (2 0 5 -40) (1 4 5) (19 5) (21))) 5 3 ((0 \"jtbl\") (47 \"L_a\") (47 \"L_b\")) nil nil 1000)"
+      "(8 ((1 0 4) (12 0 4)) 3)")
+    ;; a 16-byte SIMD store reaching into the GC area makes the pass decline
+    (list "gcd-simd-store-width"
+      "((((98 5 -48 0) (9 \"rt_b_cons\") (1 4 5) (19 5) (21))) 4 3 nil nil nil 1000)"
+      "nil")
+    ;; a non-GC-safe immediate stored into a GC slot makes the pass decline
+    (list "gcd-raw-immediate-store"
+      "((((142 5 -40 1) (9 \"rt_b_cons\") (2 0 5 -40) (1 4 5) (19 5) (21))) 5 3 nil nil nil 1000)"
+      "nil")
+    ;; the count store for a call reading a staged-argument array goes before the array's address is taken
+    (list "gcd-staged-window"
+      "((((3 5 -48 0) (3 5 -40 0) (4 7 2) (14 6 5 -48) (9 \"rt_b_list\") (1 4 5) (19 5) (21))) 5 3 nil nil nil 1000)"
+      "(0 ((3 0 5)) 3)")
+    ;; a safepoint in a loop head's region becomes the prologue's count floor (no per-iteration store)
+    (list "gcd-loop-floor"
+      "((((0 \"L\") (3 5 -40 0) (9 \"rt_b_cons\") (2 0 5 -40) (5 \"ne\" \"L\") (1 4 5) (19 5) (21))) 5 3 nil nil nil 1000)"
+      "(8 nil 4)")
+    ;; a slow-path safepoint (at or after COLD) keeps its own count store
+    (list "gcd-cold-path-store"
+      "((((0 \"L\") (3 5 -40 0) (5 \"ne\" \"C\") (0 \"K\") (2 0 5 -40) (5 \"ne\" \"L\") (1 4 5) (19 5) (21) (0 \"C\") (9 \"rt_b_cons\") (7 \"K\"))) 5 3 nil nil nil 9)"
+      "(0 ((10 0 4)) 3)")
+    ;; GC-slot read or write inside a staged lea-to-call window makes the pass decline
+    (list "gcd-staged-window-gc-rw"
+      "((((3 5 -56 10) (14 7 5 -40) (2 9 5 -56) (3 5 -64 9) (9 \"rt_b_list\") (2 0 5 -64) (1 4 5) (19 5) (21))) 7 3 nil nil nil 1000)"
+      "nil")
+    ;; lea [rsp+disp] inside an active frame body makes the pass decline (only allowed in fdead epilogue)
+    (list "gcd-active-lea-rsp"
+      "((((3 5 -40 0) (14 6 4 8) (9 \"rt_b_cons\") (2 0 5 -40) (1 4 5) (19 5) (21))) 5 3 nil nil nil 1000)"
+      "nil")))
+
+;; Run every xa-gcd-run unit check against the compiler, collecting log lines instead of printing (worker-safe):
+;; (values ok-p passed logs err), failing on the first mismatch.
+(def xav-run-gcd-units-rt-loop (cases (comp str) (cnt i64) verbose logs-rev) !exec
+  (if (null cases)
+    (values t cnt (reverse logs-rev) nil)
+    (let* ((c (car cases))
+           (name (nth 0 c)))
+      (bind (ok out) (xav-run-cmd (list comp "--call" "xa-gcd-run" "--args" (nth 1 c)) name)
+        (cond
+          ((null ok) (values nil cnt (reverse logs-rev) (cat "gcd unit check " name ": " out)))
+          ((not (equal (xav-trim out) (nth 2 c)))
+           (values nil cnt (reverse logs-rev) (cat "gcd unit check " name ": expected " (nth 2 c) " got " (xav-trim out))))
+          (t (xav-run-gcd-units-rt-loop (cdr cases) comp (fx+ cnt 1) verbose
+               (if verbose (cons (cat "  [OK] " name " -> " (xav-trim out)) logs-rev) logs-rev))))))))
+
+;; Run the complete AIR+MIR verifier self-test suite (4x2 positive targets, 3 `-O2` targets with running GC slot counts,
+;; plus all fault-injection negative tests) and return a summary string.
 (def xav-run-air-suite ((comp str) (td str) verbose) (!io !fs !exec !actors !try)
   (xav-run-air-suite-jobs comp td verbose 8))
 
-;; Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, AIR/MIR suite, and encoder cross-check in parallel LPT order.
+;; Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, xa-gcd-run unit checks,
+;; AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
 (def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
          (ci-lp (xav-write-cmp-i-reg td))
@@ -6739,6 +7170,10 @@
                      (vec 'air "air:verif_targets:m4b" "bench/verify/verif_targets.aln" "verif_targets_m4b" t)
                      (vec 'leg "leg:reg_cmp_i:o2" ci-lp "reg_cmp_i_o2" t)
                      (vec 'leg "leg:reg_cmp_i:o1" ci-lp "reg_cmp_i_o1" nil)
+                     (vec 'air-o2 "air:hello_pure:o2" "examples/hello_pure.aln" "hello_pure_air_o2")
+                     (vec 'air-o2 "air:multicore_actors:o2" "examples/multicore_actors.aln" "multicore_actors_air_o2")
+                     (vec 'air-o2 "air:verif_targets:o2" "bench/verify/verif_targets.aln" "verif_targets_air_o2")
+                     (vec 'gcd "gcd")
                      (vec 'neg-leg "neg:leg")
                      (vec 'neg-air "neg:air")))
          (rmap (xav-st-run-pool all-jobs comp td rt-tbls verbose jobs)))
@@ -6762,7 +7197,7 @@
                    (if (pairp (at rn-leg 3)) (xav-print-lines (at rn-leg 3)) nil)
                    (if (null (at rn-leg 0))
                      (values nil (str (at rn-leg 4)))
-                     (bind (ok-ap af mf mi err-ap) (xav-collect-air-pos (xav-air-self-test-targets) rmap 0 0 0 verbose)
+                     (bind (ok-ap af mf mi err-ap) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
                        (if (null ok-ap)
                          (values nil (cat "AIR verification failed: " err-ap))
                          (let ((rn-air (get rmap "neg:air")))
@@ -6779,11 +7214,11 @@
                                        (if (stringp (at renc 2)) (print (at renc 2)) nil)
                                        (if (null (at renc 0))
                                          (values nil (cat "encoder cross-check failed: " (at renc 1)))
-                                         (values t
+                                         (xav-st-gcd-summary (get rmap "gcd")
                                            (cat "targets=4x2 fns=" (str tot-fns)
                                                 " insts=" (str tot-insts)
-                                                " neg_rejected=" (str (at rn-leg 1)) "/" (str (at rn-leg 2)) " "
-                                                "air_targets=4x2 air_fns=" (str af)
+                                                " neg_rejected=" (str (at rn-leg 1)) "/" (str (at rn-leg 2)))
+                                           (cat "air_targets=4x2+3xO2 air_fns=" (str af)
                                                 " air_mir_fns=" (str mf)
                                                 " air_mir_insts=" (str mi)
                                                 " air_faults=" (str (at rn-air 1)) "/" (str (at rn-air 2)) " "

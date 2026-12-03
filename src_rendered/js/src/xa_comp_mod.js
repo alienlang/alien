@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 800 fns, 0 structs | 108 effectful]
+// [Alien pure view (js) | 801 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1653,19 +1653,36 @@ function xaCompileFnBody(flbl, fname, bodylbl, params, body, islam, boxed, cset,
   const buf_2 = (al_truthy(hasu) ? xaAsm(xaEmitParamGuardsPass(ptypes, 0n, flbl, allowbig, bmod2, buf, arity), label((flbl + "$u"))) : buf);
   const buf_3 = ((swres === null) ? buf_2 : xaAsm(xaRevPrepend(reverse(xaCmodXcmcode(bmod2)), buf_2), label(head(swres))));
   const isnoalloc = (al_truthy(xaCmodO2P(bmod2)) ? ((xaCmodXcmprof(bmod2) === null) ? ((xaCmodSandboxP(bmod2) === null) ? ((islam === null) ? ((boxed === null) ? ((cset === null) ? ((xaParlocsHasKind3P(parlocs) === null) ? ((!(al_truthy(xaTraceMatchesP(xaCmodTraceFn(bmod2), fname)))) ? xaO2FnNoallocP(fname, bmod2) : null) : null) : null) : null) : null) : null) : null) : null);
-  const buf_4 = (al_truthy(isnoalloc) ? xaRtProNoalloc(nslots, buf_3) : xaRtProWith(nslots, profraw, xaEmitSandboxStackchk(bmod2, nslots, buf_3)));
-  const buf_5 = xaEmitPrologueStackGuard(bmod2, buf_4);
-  const buf_6 = xaEmitLamCloSave(islam, buf_5);
-  const buf_7 = (al_truthy(hasu) ? xaEmitParamEntry(parlocs, 0n, buf_6) : xaEmitParamEntryTyped(parlocs, ptypes, 0n, flbl, allowbig, bmod2, buf_6));
-  const buf_8 = xaEmitResetExtra(arity, buf_7);
-  const buf_9 = xaEmitProfEntry(fname, bmod2, buf_8);
-  const buf_10 = xaRevPrepend(licmcode, buf_9);
-  const buf_11 = xaEmitOptLabel(bodylbl, buf_10);
-  const buf_12 = xaEmitSandboxFuel(bmod2, buf_11);
-  const buf_13 = xaRevPrepend(bodycode, buf_12);
-  const buf_14 = xaRevPrepend(coldcode, buf_13);
-  const buf_15 = xaRevPrepend(licmcold, buf_14);
-  return xaCmodUpd(bmod2, _code, buf_15, _cold, savedcold, _o2, xaCmodXcmo2(mod));
+  const pfx = xaEmitPrologueStackGuard(bmod2, null);
+  const pfx_2 = xaEmitLamCloSave(islam, pfx);
+  const pfx_3 = (al_truthy(hasu) ? xaEmitParamEntry(parlocs, 0n, pfx_2) : xaEmitParamEntryTyped(parlocs, ptypes, 0n, flbl, allowbig, bmod2, pfx_2));
+  const pfx_4 = xaEmitResetExtra(arity, pfx_3);
+  const pfx_5 = xaEmitProfEntry(fname, bmod2, pfx_4);
+  const pfx_6 = xaRevPrepend(licmcode, pfx_5);
+  const pfx_7 = xaEmitOptLabel(bodylbl, pfx_6);
+  const pfx_8 = xaEmitSandboxFuel(bmod2, pfx_7);
+  const chunks = [reverse(pfx_8), bodycode, coldcode, licmcold];
+  const dyn = ((al_truthy(isnoalloc) || (!al_truthy(xaCmodO2P(bmod2)))) ? null : xaGcdRun(chunks, nslots, 3n, xaCmodXcmdata(bmod2), xaCmodXcmdata(mod), new Map(), al_wrap((al_len(head(chunks)) + al_len(bodycode)))));
+  const buf_4 = (al_truthy(isnoalloc) ? xaRtProNoalloc(nslots, buf_3) : ((dyn === null) ? xaRtProWith(nslots, profraw, xaEmitSandboxStackchk(bmod2, nslots, buf_3)) : xaRtProDyn(nslots, profraw, nth(2n, dyn), head(dyn), xaEmitSandboxStackchk(bmod2, nslots, buf_3))));
+  const buf_5 = ((dyn === null) ? xaGcdPushChunks(chunks, buf_4) : xaGcdRewrite(head(chunks), tail(chunks), 0n, nth(1n, dyn), buf_4));
+  return xaCmodUpd(bmod2, _code, buf_5, _cold, savedcold, _o2, xaCmodXcmo2(mod));
+}
+
+/**
+ * Emit the counted-frame prologue of xa-gcd-run: push rbp, the initial count (3 = rbx/r14/r15 in running mode, the
+ * largest needed count in static mode) and rbx/r14/r15, then reserve the other GC slots and raw scratch without
+ * nil-filling them, nil-filling only the slots in INITMASK.
+ */
+function xaRtProDyn(nslots, rawb, count, initmask, acc) {
+  const buf = xaAsm(acc, push(5n));
+  const buf_2 = xaAsm(buf, movRr(5n, 4n));
+  const buf_3 = xaAsm(buf_2, pushI(count));
+  const buf_4 = xaAsm(buf_3, push(3n));
+  const buf_5 = xaAsm(buf_4, push(14n));
+  const buf_6 = xaAsm(buf_5, push(15n));
+  const sub = ((8n * (nslots - 3n)) + rawb);
+  const buf_7 = ((sub > 0n) ? xaAsm(buf_6, subRi(4n, sub)) : buf_6);
+  return xaGcdEmitFills(initmask, 0n, buf_7);
 }
 
 /** Reserve 8 raw stack bytes for the entry RDTSC timestamp when profiling a named function. */

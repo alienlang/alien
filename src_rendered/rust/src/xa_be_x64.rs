@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 382 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 389 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -8840,6 +8840,18 @@ pub fn xa_be_x64_check_ir_opts(x86_ir_list: Val, counted_p: Val, n_gc_slots: Val
     }
 }
 
+/// Value of the first push-i of a function's IR (its counted-frame header), or nil. At -O2 a header below n-gc-slots
+/// is the xa-gcd-run prologue (running or floor count); the checker then only requires it to cover the saved roots.
+pub fn xa_be_x64_ir_first_pushi(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(head(xs)) == 20) {
+        nth(1, head(xs))
+    } else {
+        xa_be_x64_ir_first_pushi(tail(xs))
+    }
+}
+
 /// Run post-emission x86-64 IR verification with stack guard enforcement enabled.
 pub fn xa_be_x64_check_ir(x86_ir_list: Val, counted_p: Val, n_gc_slots: Val) -> Val {
     xa_be_x64_check_ir_opts(x86_ir_list, counted_p, n_gc_slots, None)
@@ -9473,8 +9485,139 @@ pub fn xa_be_x64_emit_fn_body_ex(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap:
     let ir_raw = xa_append_fast(reverse(nth(0, st3)), reverse(nth(1, st3)));
     let sf = xa_be_x64_fn_has_jtbl_or_fp_p(blks, 0, xa_air_v_nblks(blks), None, None);
     let ir_peep = xa_be_x64_peephole(ir_raw, fr, head(sf), tail(sf));
-    let ir_list = xa_be_x64_trim_frame(ir_peep, fr);
+    let ir_list = xa_be_x64_gcd(xa_be_x64_trim_frame(ir_peep, fr), fr, cmod1, nth(2, st3), xa_be_x64_gcd_last(nth(1, st3)));
     cons(ir_list, nth(2, st3))
+}
+
+/// Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
+/// mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional
+/// sub rsp. Returns (reversed-prefix-with-push-i-of-|ROOTS| raw-sub rest), or nil for any other shape.
+pub fn xa_be_x64_gcd_split(xs: Val, n_tot: Val, roots: Val, k: Val, phase: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        match phase {
+            0 => {
+                if (head(ins) == 0) {
+                    xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 0, cons(ins, acc))
+                } else if (ins == vec![70, 11, 504]) {
+                    xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 0, cons(ins, acc))
+                } else if (ins == vec![22, 4, 11]) {
+                    xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 0, cons(ins, acc))
+                } else if (ins == vec![5, "be", "rt_sb_stack_err"]) {
+                    xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 0, cons(ins, acc))
+                } else if (ins == vec![18, 5]) {
+                    xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 1, cons(ins, acc))
+                } else {
+                    None
+                }
+            }
+            1 => {
+                if (ins == vec![1, 5, 4]) {
+                    xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 2, cons(ins, acc))
+                } else {
+                    None
+                }
+            }
+            2 => {
+                if (ins == vec![20, n_tot]) {
+                    xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 3, cons(vec![20, k], acc))
+                } else {
+                    None
+                }
+            }
+            3 => {
+                if (!roots.is_none()) {
+                    if (ins == vec![18, xa_be_x64_gpr_id(head(roots))]) {
+                        xa_be_x64_gcd_split(tail(xs), n_tot, tail(roots), k, 3, cons(ins, acc))
+                    } else {
+                        None
+                    }
+                } else {
+                    xa_be_x64_gcd_skip_nils(xs, al_wrap((n_tot - k)), acc)
+                }
+            }
+            _ => {
+                None
+            }
+        }
+    }
+}
+
+/// Drop exactly n nil pushes (push-i 7) and an optional following sub rsp (see xa-be-x64-gcd-split).
+pub fn xa_be_x64_gcd_skip_nils(xs: Val, n: Val, acc: Val) -> Val {
+    if (n > 0) {
+        if ((!xs.is_none()) && (head(xs) == vec![20, 7])) {
+            xa_be_x64_gcd_skip_nils(tail(xs), al_wrap((n - 1)), acc)
+        } else {
+            None
+        }
+    } else if ((!xs.is_none()) && (head(head(xs)) == 12) && (nth(1, head(xs)) == 4) && numberp(nth(2, head(xs)))) {
+        vec![acc, nth(2, head(xs)), tail(xs)]
+    } else {
+        vec![acc, 0, xs]
+    }
+}
+
+/// Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+/// of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
+/// safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
+pub fn xa_be_x64_gcd(ir: Val, fr: Val, cmod_in: Val, cmod_out: Val, cold_first: Val) -> Val {
+    if ((!al_truthy(xa_be_x64_fr_counted_p(fr))) || al_truthy(xa_be_x64_fr_frameless_p(fr)) || (!al_truthy(xa_cmod_o2_p(cmod_out)))) {
+        ir
+    } else {
+        let n_tot = xa_be_x64_fr_n_tot(fr);
+        let roots = xa_be_x64_fr_saved_roots(fr);
+        let k = xa_list_len(roots);
+        let sp = (if (k < n_tot) { xa_be_x64_gcd_split(ir, n_tot, roots, k, 0, None) } else { None });
+        let dyn_ = (if sp.is_none() { None } else { xa_gcd_run(vec![nth(2, sp)], n_tot, k, xa_cmod_xcmdata(cmod_out), xa_cmod_xcmdata(cmod_in), HashMap::new(), xa_be_x64_gcd_cold_idx(nth(2, sp), cold_first, 0)) });
+        if dyn_.is_none() {
+            ir
+        } else {
+            let sub = al_wrap((al_wrap((8 * al_wrap((n_tot - k)))) + nth(1, sp)));
+            let pre = xa_be_x64_gcd_set_count(nth(0, sp), k, nth(2, dyn_), None);
+            let acc = (if (sub > 0) { cons(vec![12, 4, sub], pre) } else { pre });
+            reverse(xa_gcd_rewrite(nth(2, sp), None, 0, nth(1, dyn_), xa_gcd_emit_fills(head(dyn_), 0, acc)))
+        }
+    }
+}
+
+/// Last element of a list (the first instruction of a reversed cold-code accumulator), or nil.
+pub fn xa_be_x64_gcd_last(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if tail(xs).is_none() {
+        head(xs)
+    } else {
+        xa_be_x64_gcd_last(tail(xs))
+    }
+}
+
+/// Index in XS of the label instruction COLD-FIRST that starts the out-of-line cold code (xa-gcd-run treats safepoints
+/// from there on as slow paths), or a huge index when it is absent or not a label.
+pub fn xa_be_x64_gcd_cold_idx(xs: Val, cold_first: Val, i: Val) -> Val {
+    if (xs.is_none() || (!pairp(cold_first)) || (!(al_eq(head(cold_first), 0)))) {
+        1073741824
+    } else if (al_eq(head(head(xs)), 0) && (head(xs) == cold_first)) {
+        i
+    } else {
+        xa_be_x64_gcd_cold_idx(tail(xs), cold_first, al_wrap((i + 1)))
+    }
+}
+
+/// Replace the prologue header push-i of the split prefix (a reversed list holding exactly one (20 k)) by the count
+/// xa-gcd-run chose (k in running mode, the largest needed count in static mode).
+pub fn xa_be_x64_gcd_set_count(xs: Val, k: Val, c: Val, acc: Val) -> Val {
+    if (k == c) {
+        xs
+    } else if xs.is_none() {
+        reverse(acc)
+    } else if (head(xs) == vec![20, k]) {
+        xa_rev_prepend(acc, cons(vec![20, c], tail(xs)))
+    } else {
+        xa_be_x64_gcd_set_count(tail(xs), k, c, cons(head(xs), acc))
+    }
 }
 
 pub fn xa_be_x64_emit_fn_body(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, fn_lbl_map: Val, data_map: Val, fn_lbl: Val, entry_aliases: Val, noguard_p: Val, blk_lbl_map: Val, bmap: Val, use_cnt_m: Val, emit_ord: Val, target: Val, clo_self_vids: Val, cmod1: Val) -> Val {
@@ -9519,7 +9662,9 @@ pub fn xa_be_x64_compile_fn_with_tgt(air_l_fn: Val, fn_lbl_map: Val, data_map: V
         let n_vregs = xa_air_ra_mfn_vregs(mfn).len();
         let n_gc_slots = xa_be_x64_fr_n_tot(fr);
         let tot_bytes = xa_be_x64_fr_tot_bytes(fr);
-        let chk = (if al_truthy(check_p) { xa_be_x64_check_ir_opts(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_slots, noguard_p) } else { cons(true, None) });
+        let pushi0 = xa_be_x64_ir_first_pushi(ir_list);
+        let n_gc_min = (if (numberp(pushi0) && (pushi0 < n_gc_slots) && al_truthy(xa_cmod_o2_p(cmod1))) { xa_list_len(xa_be_x64_fr_saved_roots(fr)) } else { n_gc_slots });
+        let chk = (if al_truthy(check_p) { xa_be_x64_check_ir_opts(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p) } else { cons(true, None) });
         if head(chk).is_none() {
             xa_air_err(concat("Post-emission IR check failed in ", concat(fname, concat(": ", xa_be_x64_join_errs(tail(chk))))))
         } else {

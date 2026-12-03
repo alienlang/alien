@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 382 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 389 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6544,6 +6544,16 @@ def xa_be_x64_check_ir_opts(x86_ir_list, counted_p, n_gc_slots, noguard_p):
         final_errs = reverse(e3)
         return cons(al_bool((final_errs is None)), final_errs)
 
+# Value of the first push-i of a function's IR (its counted-frame header), or nil. At -O2 a header below n-gc-slots
+# is the xa-gcd-run prologue (running or floor count); the checker then only requires it to cover the saved roots.
+def xa_be_x64_ir_first_pushi(xs):
+    if (xs is None):
+        return None
+    elif al_num_eq(head(head(xs)), 20):
+        return nth(1, head(xs))
+    else:
+        return xa_be_x64_ir_first_pushi(tail(xs))
+
 # Run post-emission x86-64 IR verification with stack guard enforcement enabled.
 def xa_be_x64_check_ir(x86_ir_list, counted_p, n_gc_slots):
     return xa_be_x64_check_ir_opts(x86_ir_list, counted_p, n_gc_slots, None)
@@ -7041,8 +7051,114 @@ def xa_be_x64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, d
     ir_raw = xa_append_fast(reverse(nth(0, st3)), reverse(nth(1, st3)))
     sf = xa_be_x64_fn_has_jtbl_or_fp_p(blks, 0, xa_air_v_nblks(blks), None, None)
     ir_peep = xa_be_x64_peephole(ir_raw, fr, head(sf), tail(sf))
-    ir_list = xa_be_x64_trim_frame(ir_peep, fr)
+    ir_list = xa_be_x64_gcd(xa_be_x64_trim_frame(ir_peep, fr), fr, cmod1, nth(2, st3), xa_be_x64_gcd_last(nth(1, st3)))
     return cons(ir_list, nth(2, st3))
+
+# Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
+# mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional
+# sub rsp. Returns (reversed-prefix-with-push-i-of-|ROOTS| raw-sub rest), or nil for any other shape.
+def xa_be_x64_gcd_split(xs, n_tot, roots, k, phase, acc):
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        __xar_case_k = phase
+        if al_equal(__xar_case_k, 0):
+            if al_num_eq(head(ins), 0):
+                return xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 0, cons(ins, acc))
+            elif al_equal(ins, [70, 11, 504]):
+                return xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 0, cons(ins, acc))
+            elif al_equal(ins, [22, 4, 11]):
+                return xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 0, cons(ins, acc))
+            elif al_equal(ins, [5, "be", "rt_sb_stack_err"]):
+                return xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 0, cons(ins, acc))
+            elif al_equal(ins, [18, 5]):
+                return xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 1, cons(ins, acc))
+            else:
+                return None
+        elif al_equal(__xar_case_k, 1):
+            if al_equal(ins, [1, 5, 4]):
+                return xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 2, cons(ins, acc))
+            else:
+                return None
+        elif al_equal(__xar_case_k, 2):
+            if al_equal(ins, [20, n_tot]):
+                return xa_be_x64_gcd_split(tail(xs), n_tot, roots, k, 3, cons([20, k], acc))
+            else:
+                return None
+        elif al_equal(__xar_case_k, 3):
+            if (not (roots is None)):
+                if al_equal(ins, [18, xa_be_x64_gpr_id(head(roots))]):
+                    return xa_be_x64_gcd_split(tail(xs), n_tot, tail(roots), k, 3, cons(ins, acc))
+                else:
+                    return None
+            else:
+                return xa_be_x64_gcd_skip_nils(xs, al_wrap((n_tot - k)), acc)
+        else:
+            return None
+
+# Drop exactly n nil pushes (push-i 7) and an optional following sub rsp (see xa-be-x64-gcd-split).
+def xa_be_x64_gcd_skip_nils(xs, n, acc):
+    if (n > 0):
+        if ((not (xs is None)) and al_equal(head(xs), [20, 7])):
+            return xa_be_x64_gcd_skip_nils(tail(xs), al_wrap((n - 1)), acc)
+        else:
+            return None
+    elif ((not (xs is None)) and al_num_eq(head(head(xs)), 12) and al_equal(nth(1, head(xs)), 4) and numberp(nth(2, head(xs)))):
+        return [acc, nth(2, head(xs)), tail(xs)]
+    else:
+        return [acc, 0, xs]
+
+# Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+# of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
+# safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
+def xa_be_x64_gcd(ir, fr, cmod_in, cmod_out, cold_first):
+    if ((not al_truthy(xa_be_x64_fr_counted_p(fr))) or al_truthy(xa_be_x64_fr_frameless_p(fr)) or (not al_truthy(xa_cmod_o2_p(cmod_out)))):
+        return ir
+    else:
+        n_tot = xa_be_x64_fr_n_tot(fr)
+        roots = xa_be_x64_fr_saved_roots(fr)
+        k = xa_list_len(roots)
+        sp = (xa_be_x64_gcd_split(ir, n_tot, roots, k, 0, None) if (k < n_tot) else None)
+        dyn = (None if (sp is None) else xa_gcd_run([nth(2, sp)], n_tot, k, xa_cmod_xcmdata(cmod_out), xa_cmod_xcmdata(cmod_in), {}, xa_be_x64_gcd_cold_idx(nth(2, sp), cold_first, 0)))
+        if (dyn is None):
+            return ir
+        else:
+            sub = al_wrap((al_wrap((8 * al_wrap((n_tot - k)))) + nth(1, sp)))
+            pre = xa_be_x64_gcd_set_count(nth(0, sp), k, nth(2, dyn), None)
+            acc = (cons([12, 4, sub], pre) if (sub > 0) else pre)
+            return reverse(xa_gcd_rewrite(nth(2, sp), None, 0, nth(1, dyn), xa_gcd_emit_fills(head(dyn), 0, acc)))
+
+# Last element of a list (the first instruction of a reversed cold-code accumulator), or nil.
+def xa_be_x64_gcd_last(xs):
+    if (xs is None):
+        return None
+    elif (tail(xs) is None):
+        return head(xs)
+    else:
+        return xa_be_x64_gcd_last(tail(xs))
+
+# Index in XS of the label instruction COLD-FIRST that starts the out-of-line cold code (xa-gcd-run treats safepoints
+# from there on as slow paths), or a huge index when it is absent or not a label.
+def xa_be_x64_gcd_cold_idx(xs, cold_first, i):
+    if ((xs is None) or (not pairp(cold_first)) or (not al_eq(head(cold_first), 0))):
+        return 1073741824
+    elif (al_eq(head(head(xs)), 0) and al_equal(head(xs), cold_first)):
+        return i
+    else:
+        return xa_be_x64_gcd_cold_idx(tail(xs), cold_first, al_wrap((i + 1)))
+
+# Replace the prologue header push-i of the split prefix (a reversed list holding exactly one (20 k)) by the count
+# xa-gcd-run chose (k in running mode, the largest needed count in static mode).
+def xa_be_x64_gcd_set_count(xs, k, c, acc):
+    if al_num_eq(k, c):
+        return xs
+    elif (xs is None):
+        return reverse(acc)
+    elif al_equal(head(xs), [20, k]):
+        return xa_rev_prepend(acc, cons([20, c], tail(xs)))
+    else:
+        return xa_be_x64_gcd_set_count(tail(xs), k, c, cons(head(xs), acc))
 
 def xa_be_x64_emit_fn_body(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, emit_ord, target, clo_self_vids, cmod1):
     return xa_be_x64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, target, clo_self_vids, cmod1)
@@ -7085,7 +7201,9 @@ def xa_be_x64_compile_fn_with_tgt(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_
         n_vregs = al_len(xa_air_ra_mfn_vregs(mfn))
         n_gc_slots = xa_be_x64_fr_n_tot(fr)
         tot_bytes = xa_be_x64_fr_tot_bytes(fr)
-        chk = (xa_be_x64_check_ir_opts(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_slots, noguard_p) if al_truthy(check_p) else cons(True, None))
+        pushi0 = xa_be_x64_ir_first_pushi(ir_list)
+        n_gc_min = (xa_list_len(xa_be_x64_fr_saved_roots(fr)) if (numberp(pushi0) and (pushi0 < n_gc_slots) and al_truthy(xa_cmod_o2_p(cmod1))) else n_gc_slots)
+        chk = (xa_be_x64_check_ir_opts(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p) if al_truthy(check_p) else cons(True, None))
         if (head(chk) is None):
             return xa_air_err(("Post-emission IR check failed in " + (fname + (": " + xa_be_x64_join_errs(tail(chk))))))
         else:

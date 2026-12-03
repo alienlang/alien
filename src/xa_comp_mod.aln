@@ -1468,21 +1468,43 @@
              (null (xa-parlocs-has-kind3-p parlocs))
              (not (xa-trace-matches-p (xa-cmod-trace-fn bmod2) fname))
              (xa-o2-fn-noalloc-p fname bmod2)))
-         (buf (if isnoalloc (xa-rt-pro-noalloc nslots buf) (xa-rt-pro-with nslots profraw (xa-emit-sandbox-stackchk bmod2 nslots buf))))
-         (buf (xa-emit-prologue-stack-guard bmod2 buf))
-         (buf (xa-emit-lam-clo-save islam buf))
-         (buf (if hasu
-                (xa-emit-param-entry parlocs 0 buf)
-                (xa-emit-param-entry-typed parlocs ptypes 0 flbl allowbig bmod2 buf)))
-         (buf (xa-emit-reset-extra arity buf))
-         (buf (xa-emit-prof-entry fname bmod2 buf))
-         (buf (xa-rev-prepend licmcode buf))
-         (buf (xa-emit-opt-label bodylbl buf))
-         (buf (xa-emit-sandbox-fuel bmod2 buf))
-         (buf (xa-rev-prepend bodycode buf))
-         (buf (xa-rev-prepend coldcode buf))
-         (buf (xa-rev-prepend licmcold buf)))
+         (pfx (xa-emit-prologue-stack-guard bmod2 nil))
+         (pfx (xa-emit-lam-clo-save islam pfx))
+         (pfx (if hasu
+                (xa-emit-param-entry parlocs 0 pfx)
+                (xa-emit-param-entry-typed parlocs ptypes 0 flbl allowbig bmod2 pfx)))
+         (pfx (xa-emit-reset-extra arity pfx))
+         (pfx (xa-emit-prof-entry fname bmod2 pfx))
+         (pfx (xa-rev-prepend licmcode pfx))
+         (pfx (xa-emit-opt-label bodylbl pfx))
+         (pfx (xa-emit-sandbox-fuel bmod2 pfx))
+         (chunks (list (reverse pfx) bodycode coldcode licmcold))
+         (dyn (if (or isnoalloc (not (xa-cmod-o2-p bmod2)))
+                nil
+                (xa-gcd-run chunks nslots 3 (xa-cmod-xcmdata bmod2) (xa-cmod-xcmdata mod) (map)
+                  (fx+ (len (car chunks)) (len bodycode)))))
+         (buf (cond
+                (isnoalloc (xa-rt-pro-noalloc nslots buf))
+                ((null dyn) (xa-rt-pro-with nslots profraw (xa-emit-sandbox-stackchk bmod2 nslots buf)))
+                (t (xa-rt-pro-dyn nslots profraw (nth 2 dyn) (car dyn) (xa-emit-sandbox-stackchk bmod2 nslots buf)))))
+         (buf (if (null dyn)
+                (xa-gcd-push-chunks chunks buf)
+                (xa-gcd-rewrite (car chunks) (cdr chunks) 0 (nth 1 dyn) buf))))
     (xa-cmod-upd bmod2 :code buf :cold savedcold :o2 (xa-cmod-xcmo2 mod))))
+
+;; Emit the counted-frame prologue of xa-gcd-run: push rbp, the initial count (3 = rbx/r14/r15 in running mode, the
+;; largest needed count in static mode) and rbx/r14/r15, then reserve the other GC slots and raw scratch without
+;; nil-filling them, nil-filling only the slots in INITMASK.
+(def xa-rt-pro-dyn (nslots rawb count initmask acc)
+  (let* ((buf (xa-asm acc (push 5)))
+         (buf (xa-asm buf (mov-rr 5 4)))
+         (buf (xa-asm buf (push-i count)))
+         (buf (xa-asm buf (push 3)))
+         (buf (xa-asm buf (push 14)))
+         (buf (xa-asm buf (push 15)))
+         (sub (+ (* 8 (- nslots 3)) rawb))
+         (buf (if (> sub 0) (xa-asm buf (sub-ri 4 sub)) buf)))
+    (xa-gcd-emit-fills initmask 0 buf)))
 
 ;; Reserve 8 raw stack bytes for the entry RDTSC timestamp when profiling a named function.
 (def xa-prof-raw-bytes (fname mod)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 382 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 389 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9696,6 +9696,18 @@ func xaBeX64CheckIrOpts(x86IrList any, countedP any, nGcSlots any, noguardP any)
 	}
 }
 
+// Value of the first push-i of a function's IR (its counted-frame header), or nil. At -O2 a header below n-gc-slots
+// is the xa-gcd-run prologue (running or floor count); the checker then only requires it to cover the saved roots.
+func xaBeX64IrFirstPushi(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if (alHead(alHead(xs)) == 20) {
+		return nth(1, alHead(xs))
+	} else {
+		return xaBeX64IrFirstPushi(alTail(xs))
+	}
+}
+
 // Run post-emission x86-64 IR verification with stack guard enforcement enabled.
 func xaBeX64CheckIr(x86IrList any, countedP any, nGcSlots any) any {
 	return xaBeX64CheckIrOpts(x86IrList, countedP, nGcSlots, nil)
@@ -10323,8 +10335,135 @@ func xaBeX64EmitFnBodyEx(airLFn any, raRes any, locMap any, vmap any, fr any, fn
 	irRaw := xaAppendFast(reverse(nth(0, st3)), reverse(nth(1, st3)))
 	sf := xaBeX64FnHasJtblOrFpP(blks, 0, xaAirVNblks(blks), nil, nil)
 	irPeep := xaBeX64Peephole(irRaw, fr, alHead(sf), alTail(sf))
-	irList := xaBeX64TrimFrame(irPeep, fr)
+	irList := xaBeX64Gcd(xaBeX64TrimFrame(irPeep, fr), fr, cmod1, nth(2, st3), xaBeX64GcdLast(nth(1, st3)))
 	return alCons(irList, nth(2, st3))
+}
+
+// Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
+// mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional
+// sub rsp. Returns (reversed-prefix-with-push-i-of-|ROOTS| raw-sub rest), or nil for any other shape.
+func xaBeX64GcdSplit(xs any, nTot any, roots any, k any, phase any, acc any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		__xar_case_k := phase
+		switch __xar_case_k {
+		case 0:
+			if (alHead(ins) == 0) {
+				return xaBeX64GcdSplit(alTail(xs), nTot, roots, k, 0, alCons(ins, acc))
+			} else if alEqual(ins, []any{70, 11, 504}) {
+				return xaBeX64GcdSplit(alTail(xs), nTot, roots, k, 0, alCons(ins, acc))
+			} else if alEqual(ins, []any{22, 4, 11}) {
+				return xaBeX64GcdSplit(alTail(xs), nTot, roots, k, 0, alCons(ins, acc))
+			} else if alEqual(ins, []any{5, "be", "rt_sb_stack_err"}) {
+				return xaBeX64GcdSplit(alTail(xs), nTot, roots, k, 0, alCons(ins, acc))
+			} else if alEqual(ins, []any{18, 5}) {
+				return xaBeX64GcdSplit(alTail(xs), nTot, roots, k, 1, alCons(ins, acc))
+			} else {
+				return nil
+			}
+		case 1:
+			if alEqual(ins, []any{1, 5, 4}) {
+				return xaBeX64GcdSplit(alTail(xs), nTot, roots, k, 2, alCons(ins, acc))
+			} else {
+				return nil
+			}
+		case 2:
+			if alEqual(ins, []any{20, nTot}) {
+				return xaBeX64GcdSplit(alTail(xs), nTot, roots, k, 3, alCons([]any{20, k}, acc))
+			} else {
+				return nil
+			}
+		case 3:
+			if (!(roots == nil)) {
+				if alEqual(ins, []any{18, xaBeX64GprId(alHead(roots))}) {
+					return xaBeX64GcdSplit(alTail(xs), nTot, alTail(roots), k, 3, alCons(ins, acc))
+				} else {
+					return nil
+				}
+			} else {
+				return xaBeX64GcdSkipNils(xs, alWrap((nTot - k)), acc)
+			}
+		default:
+			return nil
+		}
+	}
+}
+
+// Drop exactly n nil pushes (push-i 7) and an optional following sub rsp (see xa-be-x64-gcd-split).
+func xaBeX64GcdSkipNils(xs any, n any, acc any) any {
+	if (n > 0) {
+		if ((!(xs == nil)) && alEqual(alHead(xs), []any{20, 7})) {
+			return xaBeX64GcdSkipNils(alTail(xs), alWrap((n - 1)), acc)
+		} else {
+			return nil
+		}
+	} else if ((!(xs == nil)) && (alHead(alHead(xs)) == 12) && alEqual(nth(1, alHead(xs)), 4) && numberp(nth(2, alHead(xs)))) {
+		return []any{acc, nth(2, alHead(xs)), alTail(xs)}
+	} else {
+		return []any{acc, 0, xs}
+	}
+}
+
+// Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+// of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
+// safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
+func xaBeX64Gcd(ir any, fr any, cmodIn any, cmodOut any, coldFirst any) any {
+	if ((!alTruthy(xaBeX64FrCountedP(fr))) || alTruthy(xaBeX64FrFramelessP(fr)) || (!alTruthy(xaCmodO2P(cmodOut)))) {
+		return ir
+	} else {
+		nTot := xaBeX64FrNTot(fr)
+		roots := xaBeX64FrSavedRoots(fr)
+		k := xaListLen(roots)
+		sp := func() any { if (k < nTot) { return xaBeX64GcdSplit(ir, nTot, roots, k, 0, nil) }; return nil }()
+		dyn := func() any { if (sp == nil) { return nil }; return xaGcdRun([]any{nth(2, sp)}, nTot, k, xaCmodXcmdata(cmodOut), xaCmodXcmdata(cmodIn), map[any]any{}, xaBeX64GcdColdIdx(nth(2, sp), coldFirst, 0)) }()
+		if (dyn == nil) {
+			return ir
+		} else {
+			sub := alWrap((alWrap((8 * alWrap((nTot - k)))) + nth(1, sp)))
+			pre := xaBeX64GcdSetCount(nth(0, sp), k, nth(2, dyn), nil)
+			acc := func() any { if (sub > 0) { return alCons([]any{12, 4, sub}, pre) }; return pre }()
+			return reverse(xaGcdRewrite(nth(2, sp), nil, 0, nth(1, dyn), xaGcdEmitFills(alHead(dyn), 0, acc)))
+		}
+	}
+}
+
+// Last element of a list (the first instruction of a reversed cold-code accumulator), or nil.
+func xaBeX64GcdLast(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if (alTail(xs) == nil) {
+		return alHead(xs)
+	} else {
+		return xaBeX64GcdLast(alTail(xs))
+	}
+}
+
+// Index in XS of the label instruction COLD-FIRST that starts the out-of-line cold code (xa-gcd-run treats safepoints
+// from there on as slow paths), or a huge index when it is absent or not a label.
+func xaBeX64GcdColdIdx(xs any, coldFirst any, i any) any {
+	if ((xs == nil) || (!pairp(coldFirst)) || (!(alEq(alHead(coldFirst), 0)))) {
+		return 1073741824
+	} else if (alEq(alHead(alHead(xs)), 0) && alEqual(alHead(xs), coldFirst)) {
+		return i
+	} else {
+		return xaBeX64GcdColdIdx(alTail(xs), coldFirst, alWrap((i + 1)))
+	}
+}
+
+// Replace the prologue header push-i of the split prefix (a reversed list holding exactly one (20 k)) by the count
+// xa-gcd-run chose (k in running mode, the largest needed count in static mode).
+func xaBeX64GcdSetCount(xs any, k any, c any, acc any) any {
+	if (k == c) {
+		return xs
+	} else if (xs == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(xs), []any{20, k}) {
+		return xaRevPrepend(acc, alCons([]any{20, c}, alTail(xs)))
+	} else {
+		return xaBeX64GcdSetCount(alTail(xs), k, c, alCons(alHead(xs), acc))
+	}
 }
 
 func xaBeX64EmitFnBody(airLFn any, raRes any, locMap any, vmap any, fr any, fnLblMap any, dataMap any, fnLbl any, entryAliases any, noguardP any, blkLblMap any, bmap any, useCntM any, emitOrd any, target any, cloSelfVids any, cmod1 any) any {
@@ -10369,7 +10508,9 @@ func xaBeX64CompileFnWithTgt(airLFn any, fnLblMap any, dataMap any, cmod any, fa
 		nVregs := alLen(xaAirRaMfnVregs(mfn))
 		nGcSlots := xaBeX64FrNTot(fr)
 		totBytes := xaBeX64FrTotBytes(fr)
-		chk := func() any { if alTruthy(checkP) { return xaBeX64CheckIrOpts(irList, xaBeX64FrCountedP(fr), nGcSlots, noguardP) }; return alCons(true, nil) }()
+		pushi0 := xaBeX64IrFirstPushi(irList)
+		nGcMin := func() any { if (numberp(pushi0) && (pushi0 < nGcSlots) && alTruthy(xaCmodO2P(cmod1))) { return xaListLen(xaBeX64FrSavedRoots(fr)) }; return nGcSlots }()
+		chk := func() any { if alTruthy(checkP) { return xaBeX64CheckIrOpts(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP) }; return alCons(true, nil) }()
 		if (alHead(chk) == nil) {
 			return xaAirErr(alCat("Post-emission IR check failed in ", alCat(fname, alCat(": ", xaBeX64JoinErrs(alTail(chk))))))
 		} else {

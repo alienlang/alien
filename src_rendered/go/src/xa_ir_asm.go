@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 485 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 525 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4411,6 +4411,816 @@ func xaPeepholeO2(insts any) any {
 		return xaPeepO2Pass(alHead(p1))
 	} else {
 		return alHead(p1)
+	}
+}
+
+// Bitmask with bits 0..k-1 set: the GC slots a running count of k scans.
+func xaGcdLowmask(k any) any {
+	if (k <= 0) {
+		return 0
+	} else {
+		return alWrap((alWrap((1 << k)) - 1))
+	}
+}
+
+// Count of slots needed to cover a slot mask: one plus the index of its highest set bit (0 when empty).
+func xaGcdHibit(m any, i any) any {
+	if (m == 0) {
+		return i
+	} else {
+		return xaGcdHibit((m >> 1), alWrap((i + 1)))
+	}
+}
+
+// Memory operand of an IR instruction as (base disp width kind): kind 0 load, 1 validating 8-byte store,
+// 2 other store, 3 read-modify-write, 4 lea, 5 indexed (disp/width unknown); nil when it has none.
+func xaGcdMemop(ins any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 2, 135, 143, 38:
+		return []any{nth(2, ins), nth(3, ins), func() any {
+	__xar_case_k_2 := op
+	switch __xar_case_k_2 {
+	case 2:
+		return 8
+	case 135:
+		return 4
+	case 143:
+		return 2
+	default:
+		return 1
+	}
+}(), 0}
+	case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134:
+		return []any{nth(2, ins), nth(3, ins), func() any {
+	__xar_case_k_2 := op
+	switch __xar_case_k_2 {
+	case 106, 121, 127:
+		return 32
+	case 81, 97, 134:
+		return 16
+	case 114, 126:
+		return 4
+	default:
+		return 8
+	}
+}(), 0}
+	case 3:
+		return []any{nth(1, ins), nth(2, ins), 8, 1}
+	case 142:
+		return []any{nth(1, ins), nth(2, ins), 8, func() any { if (alEqual(nth(3, ins), 7) || ((nth(3, ins) & 7) == 0)) { return 1 }; return 2 }()}
+	case 39, 136, 144, 96, 98, 107, 115, 122, 128, 151:
+		return []any{nth(1, ins), nth(2, ins), func() any {
+	__xar_case_k_2 := op
+	switch __xar_case_k_2 {
+	case 39:
+		return 1
+	case 144:
+		return 2
+	case 136, 115:
+		return 4
+	case 96:
+		return 8
+	case 98, 151:
+		return 16
+	default:
+		return 32
+	}
+}(), 2}
+	case 72, 73, 74:
+		return []any{nth(1, ins), nth(2, ins), 8, 3}
+	case 14:
+		return []any{nth(2, ins), nth(3, ins), 0, 4}
+	case 40, 42, 44, 120, 148:
+		return []any{nth(2, ins), nil, nil, 5}
+	case 41, 43, 45:
+		return []any{nth(1, ins), nil, nil, 5}
+	default:
+		return nil
+	}
+}
+
+// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
+func xaGcdRegpos(op any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150:
+		return nil
+	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163:
+		return []any{1, 2}
+	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 138, 141:
+		return []any{1}
+	case 2, 14, 38, 135, 143:
+		return []any{1}
+	case 3, 39, 136, 144, 72, 73, 74:
+		return []any{3}
+	case 17, 71, 79, 92, 140:
+		return []any{2}
+	case 40, 42, 44, 120, 148:
+		return []any{1, 3}
+	case 41, 43, 45:
+		return []any{2, 3}
+	case 76, 145:
+		return []any{2, 3}
+	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162:
+		return nil
+	default:
+		return alSym("unk")
+	}
+}
+
+// True when register r occupies one of the given operand positions of ins.
+func xaGcdRegAtP(ins any, poss any, r any) any {
+	if (poss == nil) {
+		return nil
+	} else if alEqual(nth(alHead(poss), ins), r) {
+		return true
+	} else {
+		return xaGcdRegAtP(ins, alTail(poss), r)
+	}
+}
+
+// Slot mask of the rbp-relative byte range [lo, lo+w) inside the GC area of an n-slot frame, or -1 when the range
+// touches the count header or straddles the GC area boundary (0 when it lies wholly outside the area).
+func xaGcdRangeMask(lo any, w any, n any) any {
+	hi := alWrap((lo + alWrap((func() any { if (w < 1) { return 1 }; return w }() - 1))))
+	gclo := alWrap((-8 - alWrap((8 * n))))
+	if (lo >= 0) {
+		return 0
+	} else if (hi < gclo) {
+		return 0
+	} else if (hi >= -8) {
+		return -1
+	} else if (lo < gclo) {
+		return -1
+	} else {
+		ihi := (alWrap((-9 - lo)) >> 3)
+		ilo := (alWrap((-9 - hi)) >> 3)
+		return (xaGcdLowmask(alWrap((ihi + 1))) & (xaGcdLowmask(ilo) ^ -1))
+	}
+}
+
+// True when ins may sit between a slot-address lea and the call that consumes it: a simple move/lea/store that
+// neither reads nor overwrites any pending staged-pointer register.
+func xaGcdWindowOkP(ins any, regs any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 4, 15, 16, 70:
+		return (!(alTruthy(xaSysMemq(nth(1, ins), regs))))
+	case 1:
+		return ((!(alTruthy(xaSysMemq(nth(1, ins), regs)))) && (!(alTruthy(xaSysMemq(nth(2, ins), regs)))))
+	case 2, 14:
+		return ((!(alTruthy(xaSysMemq(nth(1, ins), regs)))) && (!(alTruthy(xaSysMemq(nth(2, ins), regs)))))
+	case 3:
+		return ((!(alTruthy(xaSysMemq(nth(1, ins), regs)))) && (!(alTruthy(xaSysMemq(nth(3, ins), regs)))))
+	case 142:
+		return (!(alTruthy(xaSysMemq(nth(1, ins), regs))))
+	default:
+		return nil
+	}
+}
+
+// Caller-saved registers that may carry a staged-argument slot pointer into the call that consumes it.
+func xaGcdScratchRegP(r any) any {
+	return xaSysMemq(r, []any{0, 1, 2, 6, 7, 8, 9, 10, 11})
+}
+
+// Jump tables emitted to the data section, as label -> list of target labels (data entries in forward order).
+func xaGcdJtables(ds any, cur any, acc any) any {
+	if (ds == nil) {
+		return acc
+	} else if (alHead(alHead(ds)) == 0) {
+		return xaGcdJtables(alTail(ds), nth(1, alHead(ds)), acc)
+	} else if ((alHead(alHead(ds)) == 47) && (!(cur == nil))) {
+		return xaGcdJtables(alTail(ds), cur, alPut(acc, cur, alCons(nth(1, alHead(ds)), func() any { if alHas(acc, cur) { return alGet(acc, cur) }; return nil }())))
+	} else {
+		return xaGcdJtables(alTail(ds), nil, acc)
+	}
+}
+
+// Data entries a function added to the module data accumulator: the prefix of CUR before OLD, in forward order.
+func xaGcdNewData(cur any, old any, acc any) any {
+	if ((cur == nil) || alEq(cur, old)) {
+		return acc
+	} else {
+		return xaGcdNewData(alTail(cur), old, alCons(alHead(cur), acc))
+	}
+}
+
+// Label pre-pass over the instruction chunks: (ids leas jmpr-p count), IDS numbering the function's labels 0, 1,
+// ... in order (map label -> id), LEAS the labels materialized by lea-rip, JMPR-P whether it has an indirect jump,
+// COUNT the number of label definitions (more than the size of IDS only if a label is defined twice).
+func xaGcdLabelIds(xs any, chunks any, k any, ids any, leas any, jr any) any {
+	if (xs == nil) {
+		if (chunks == nil) {
+			return []any{ids, leas, jr, k}
+		} else {
+			return xaGcdLabelIds(alHead(chunks), alTail(chunks), k, ids, leas, jr)
+		}
+	} else if alEq(alHead(alHead(xs)), 0) {
+		return xaGcdLabelIds(alTail(xs), chunks, alWrap((k + 1)), alPut(ids, alHead(alTail(alHead(xs))), k), leas, jr)
+	} else if alEq(alHead(alHead(xs)), 15) {
+		return xaGcdLabelIds(alTail(xs), chunks, k, ids, alCons(alHead(alTail(alTail(alHead(xs)))), leas), jr)
+	} else if alEq(alHead(alHead(xs)), 60) {
+		return xaGcdLabelIds(alTail(xs), chunks, k, ids, leas, true)
+	} else {
+		return xaGcdLabelIds(alTail(xs), chunks, k, ids, leas, jr)
+	}
+}
+
+// Ids of the labels of a list that the function defines (address-taken code labels = possible landing pads).
+func xaGcdLocalIds(ls any, ids any, acc any) any {
+	if (ls == nil) {
+		return acc
+	} else if (alHas(ids, alHead(ls)) && (!(alTruthy(xaSysMemq(alGet(ids, alHead(ls)), acc))))) {
+		return xaGcdLocalIds(alTail(ls), ids, alCons(alGet(ids, alHead(ls)), acc))
+	} else {
+		return xaGcdLocalIds(alTail(ls), ids, acc)
+	}
+}
+
+// True when ins may disturb a jump-table dispatch register rb between its table load and the jmp-r: control flow,
+// an opcode the pass does not model, or any use of rb as a register operand or memory base.
+func xaGcdJtTouchP(ins any, rb any) any {
+	op := alHead(ins)
+	rp := xaGcdRegpos(op)
+	mo := xaGcdMemop(ins)
+	return alOr(xaSysMemq(op, []any{0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 59, 60}), func() any { return alOr(alEq(rp, alSym("unk")), func() any { return alOr(xaGcdRegAtP(ins, rp, rb), func() any { return ((!(mo == nil)) && alEqual(alHead(mo), rb)) }) }) })
+}
+
+// True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb.
+func xaGcdJtGapOkP(xs any, jins any, rb any, k any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEq(alHead(xs), jins) {
+		return true
+	} else if ((k <= 0) || alTruthy(xaGcdJtTouchP(alHead(xs), rb))) {
+		return nil
+	} else {
+		return xaGcdJtGapOkP(alTail(xs), jins, rb, alWrap((k - 1)))
+	}
+}
+
+// True when TAIL (the instruction list from a lea-rip of a jump table) is exactly a dispatch through it ending at the
+// jmp-r JINS: lea-rip rA, table; mov rB, [rA + idx*8]; up to two instructions that leave rB alone; jmp-r rB.
+func xaGcdJtMatchP(tail any, jins any) any {
+	lea := alHead(tail)
+	ld := func() any { if pairp(alTail(tail)) { return alHead(alTail(tail)) }; return nil }()
+	return alAnd(pairp(ld), func() any { return alAnd(alEq(alHead(lea), 15), func() any { return alAnd(alEq(alHead(ld), 44), func() any { return alAnd(alEqual(nth(2, ld), nth(1, lea)), func() any { return alAnd(alEqual(nth(1, ld), nth(1, jins)), func() any { return xaGcdJtGapOkP(alTail(alTail(tail)), jins, nth(1, jins), 2) }) }) }) }) })
+}
+
+// Ids of a jump table's targets, or 'all when a target is not a label of this function.
+func xaGcdTableIds(ls any, ids any, acc any) any {
+	if (ls == nil) {
+		return acc
+	} else if alHas(ids, alHead(ls)) {
+		return xaGcdTableIds(alTail(ls), ids, alCons(alGet(ids, alHead(ls)), acc))
+	} else {
+		return alSym("all")
+	}
+}
+
+// Copy the forward state with field k replaced.
+func xaGcdSt(st any, k any, v any) any {
+	return alPut(st, k, v)
+}
+
+// Flush the pending GC slot effects as an event.
+func xaGcdFlush(gen any, kill any, evs any) any {
+	if ((gen == 0) && (kill == 0)) {
+		return evs
+	} else {
+		return alCons([]any{0, gen, kill}, evs)
+	}
+}
+
+// Effect of an rbp-based memory operand (base disp width kind) or 'bail: (gen kill st).
+func xaGcdFwdRbp(ins any, i any, mo any, gen any, kill any, st any) any {
+	m := xaGcdRangeMask(nth(1, mo), nth(2, mo), alVecRef(st, 2))
+	knd := nth(3, mo)
+	pregs := alVecRef(st, 5)
+	if alTruthy(alVecRef(st, 4)) {
+		return alSym("bail")
+	} else if (knd == 5) {
+		return alSym("bail")
+	} else if (m < 0) {
+		return alSym("bail")
+	} else if (m == 0) {
+		return []any{gen, kill, st}
+	} else if ((!(pregs == nil)) && (!(knd == 4))) {
+		return alSym("bail")
+	} else if (knd == 0) {
+		return []any{(gen | (m & (kill ^ -1))), kill, st}
+	} else if ((knd == 1) && ((nth(1, mo) & 7) == 0) && (m == (m & alWrap((0 - m))))) {
+		return []any{gen, (kill | m), st}
+	} else if ((knd == 4) && alTruthy(xaGcdScratchRegP(nth(1, ins))) && (!(alTruthy(xaSysMemq(nth(1, ins), pregs))))) {
+		return []any{gen, kill, alPut(alPut(func() any { if (pregs == nil) { return alPut(st, 11, i) }; return st }(), 5, alCons(nth(1, ins), pregs)), 6, (alVecRef(st, 6) | xaGcdLowmask(xaGcdHibit(m, 0))))}
+	} else {
+		return alSym("bail")
+	}
+}
+
+// Effect of any other instruction (register operands, memory operands, lea-rip) or 'bail: (gen kill st).
+func xaGcdFwdMem(ins any, i any, gen any, kill any, st any) any {
+	rp := xaGcdRegpos(alHead(ins))
+	pregs := alVecRef(st, 5)
+	if alEq(rp, alSym("unk")) {
+		return alSym("bail")
+	} else if alTruthy(xaGcdRegAtP(ins, rp, 5)) {
+		return alSym("bail")
+	} else if ((!(pregs == nil)) && (!(alTruthy(xaGcdWindowOkP(ins, pregs))))) {
+		return alSym("bail")
+	} else if alEq(alHead(ins), 15) {
+		return []any{gen, kill, alPut(st, 7, nth(2, ins))}
+	} else {
+		mo := xaGcdMemop(ins)
+		if (mo == nil) {
+			return []any{gen, kill, st}
+		} else if alEq(alHead(mo), 4) {
+			if ((nth(3, mo) == 4) && alTruthy(alVecRef(st, 4))) {
+				return []any{gen, kill, st}
+			} else {
+				return alSym("bail")
+			}
+		} else if alEq(alHead(mo), 5) {
+			return xaGcdFwdRbp(ins, i, mo, gen, kill, st)
+		} else {
+			return []any{gen, kill, st}
+		}
+	}
+}
+
+// Generic forward step through xa-gcd-fwd-mem.
+func xaGcdFwdGen(xs any, i any, gen any, kill any, evs any, st any) any {
+	r := xaGcdFwdMem(alHead(xs), i, gen, kill, st)
+	if alEq(r, alSym("bail")) {
+		return alSym("bail")
+	} else if alEq(alHead(alHead(xs)), 15) {
+		return xaGcdFwd(alTail(xs), alWrap((i + 1)), nth(0, r), nth(1, r), evs, alPut(nth(2, r), 8, xs))
+	} else {
+		return xaGcdFwd(alTail(xs), alWrap((i + 1)), nth(0, r), nth(1, r), evs, nth(2, r))
+	}
+}
+
+// Close a block at an exit: flush, emit the exit event and leave frame-dead mode (no staged pointer may be pending).
+func xaGcdFwdExit(xs any, i any, gen any, kill any, evs any, st any) any {
+	if (!(alVecRef(st, 5) == nil)) {
+		return alSym("bail")
+	} else {
+		return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{4}, xaGcdFlush(gen, kill, evs)), func() any { if alTruthy(alVecRef(st, 4)) { return alPut(st, 4, nil) }; return st }())
+	}
+}
+
+// Forward validation pass over the instruction chunks: checks every rbp use, records GC slot effects, labels,
+// branches, calls and exits as reversed events. Returns (events . instruction-count) or 'bail. Code after the
+// epilogue's mov rsp, rbp may only pop rbp, use non-rbp operands and leave the function.
+func xaGcdFwd(xs any, i any, gen any, kill any, evs any, st any) any {
+	if (xs == nil) {
+		more := alVecRef(st, 9)
+		if (!(more == nil)) {
+			return xaGcdFwd(alHead(more), i, gen, kill, evs, alPut(st, 9, alTail(more)))
+		} else if ((!(alVecRef(st, 5) == nil)) || alTruthy(alVecRef(st, 4))) {
+			return alSym("bail")
+		} else {
+			return alCons(xaGcdFlush(gen, kill, evs), i)
+		}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 57, 58, 67, 18, 20, 70, 137, 138:
+			if (alEq(alHead(alTail(ins)), 5) || (!(alVecRef(st, 5) == nil))) {
+				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
+			} else {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+			}
+		case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163:
+			if (alEq(alHead(alTail(ins)), 5) || alEq(alHead(alTail(alTail(ins))), 5) || (!(alVecRef(st, 5) == nil))) {
+				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
+			} else {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+			}
+		case 2:
+			b := alHead(alTail(alTail(ins)))
+			if (alEq(b, 5) && (alVecRef(st, 5) == nil) && (!(alTruthy(alVecRef(st, 4)))) && (!(alEq(alHead(alTail(ins)), 5)))) {
+				m := xaGcdRangeMask(nth(3, ins), 8, alVecRef(st, 2))
+				if (m == 0) {
+					return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+				} else if (m > 0) {
+					return xaGcdFwd(alTail(xs), alWrap((i + 1)), (gen | (m & (kill ^ -1))), kill, evs, st)
+				} else {
+					return alSym("bail")
+				}
+			} else if (alEq(b, 5) || alEq(b, 4) || alEq(alHead(alTail(ins)), 5) || (!(alVecRef(st, 5) == nil))) {
+				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
+			} else {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+			}
+		case 3:
+			b := alHead(alTail(ins))
+			if (alEq(b, 5) && (alVecRef(st, 5) == nil) && (!(alTruthy(alVecRef(st, 4)))) && (!(alEq(nth(3, ins), 5)))) {
+				m := xaGcdRangeMask(nth(2, ins), 8, alVecRef(st, 2))
+				if (m == 0) {
+					return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+				} else if ((m > 0) && ((nth(2, ins) & 7) == 0)) {
+					return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, (kill | m), evs, st)
+				} else {
+					return alSym("bail")
+				}
+			} else if (alEq(b, 5) || alEq(b, 4) || alEq(nth(3, ins), 5) || (!(alVecRef(st, 5) == nil))) {
+				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
+			} else {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+			}
+		case 0:
+			if (alTruthy(alVecRef(st, 4)) || (!(alVecRef(st, 5) == nil))) {
+				return alSym("bail")
+			} else {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{1, alGet(alVecRef(st, 0), alHead(alTail(ins))), i}, xaGcdFlush(gen, kill, evs)), st)
+			}
+		case 5, 6:
+			id := alGet(alVecRef(st, 0), nth(2, ins))
+			if (alTruthy(alVecRef(st, 4)) || (!(alVecRef(st, 5) == nil))) {
+				return alSym("bail")
+			} else if (!(id == nil)) {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{2, id, i}, xaGcdFlush(gen, kill, evs)), st)
+			} else if alTruthy(alVecRef(st, 1)) {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{7, i, 0}, xaGcdFlush(gen, kill, evs)), st)
+			} else {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+			}
+		case 7, 8:
+			id := alGet(alVecRef(st, 0), alHead(alTail(ins)))
+			if (!(alVecRef(st, 5) == nil)) {
+				return alSym("bail")
+			} else if (!(id == nil)) {
+				if alTruthy(alVecRef(st, 4)) {
+					return alSym("bail")
+				} else {
+					return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{3, id, i}, xaGcdFlush(gen, kill, evs)), st)
+				}
+			} else if (alTruthy(alVecRef(st, 1)) && (!(alTruthy(alVecRef(st, 4))))) {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{4}, alCons([]any{7, i, 1}, xaGcdFlush(gen, kill, evs))), st)
+			} else {
+				return xaGcdFwdExit(xs, i, gen, kill, evs, st)
+			}
+		case 60:
+			if ((!(alVecRef(st, 5) == nil)) || alEq(alHead(alTail(ins)), 5)) {
+				return alSym("bail")
+			} else if alTruthy(alVecRef(st, 4)) {
+				return xaGcdFwdExit(xs, i, gen, kill, evs, st)
+			} else {
+				tl := alVecRef(st, 7)
+				jt := alVecRef(st, 10)
+				tids := func() any { if ((!(tl == nil)) && pairp(alVecRef(st, 8)) && alHas(jt, tl) && alTruthy(xaGcdJtMatchP(alVecRef(st, 8), ins))) { return xaGcdTableIds(alGet(jt, tl), alVecRef(st, 0), nil) }; return alSym("all") }()
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{5, tids, i}, xaGcdFlush(gen, kill, evs)), st)
+			}
+		case 9, 59:
+			if alTruthy(alVecRef(st, 4)) {
+				return alSym("bail")
+			} else if (alEq(op, 59) && alEq(alHead(alTail(ins)), 5)) {
+				return alSym("bail")
+			} else {
+				sp := func() any { if (alEq(op, 9) && alHas(alVecRef(st, 3), alHead(alTail(ins)))) { return 2 }; return 1 }()
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{6, i, alVecRef(st, 6), sp, func() any { if (alVecRef(st, 5) == nil) { return i }; return alVecRef(st, 11) }()}, xaGcdFlush(gen, kill, evs)), func() any { if (alVecRef(st, 5) == nil) { return st }; return alPut(alPut(st, 5, nil), 6, 0) }())
+			}
+		case 21:
+			if alTruthy(alVecRef(st, 4)) {
+				return xaGcdFwdExit(xs, i, gen, kill, evs, st)
+			} else {
+				return alSym("bail")
+			}
+		case 46, 47, 48, 49:
+			if alTruthy(alVecRef(st, 4)) {
+				return alSym("bail")
+			} else {
+				return xaGcdFwdExit(xs, i, gen, kill, evs, st)
+			}
+		case 1:
+			if (alEq(alHead(alTail(ins)), 4) && alEq(alHead(alTail(alTail(ins))), 5)) {
+				if (alTruthy(alVecRef(st, 4)) || (!(alVecRef(st, 5) == nil))) {
+					return alSym("bail")
+				} else {
+					return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{4}, xaGcdFlush(gen, kill, evs)), alPut(st, 4, true))
+				}
+			} else if (alEq(alHead(alTail(ins)), 5) || alEq(alHead(alTail(alTail(ins))), 5) || (!(alVecRef(st, 5) == nil))) {
+				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
+			} else {
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+			}
+		case 19:
+			if alEq(alHead(alTail(ins)), 5) {
+				if alTruthy(alVecRef(st, 4)) {
+					return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+				} else {
+					return alSym("bail")
+				}
+			} else {
+				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
+			}
+		default:
+			return xaGcdFwdGen(xs, i, gen, kill, evs, st)
+		}
+	}
+}
+
+// Live-in of label id t while walking backward: this pass's value when the label was already visited and is
+// near (CUR lists the visited labels k, k+1, ... in order), else -1 - (the previous pass's value), flagging staleness.
+func xaGcdLv(t1 any, k any, cur any, old any) any {
+	d := alWrap((t1 - k))
+	if ((d >= 0) && (d < 48)) {
+		return nth(d, cur)
+	} else {
+		return alWrap((-1 - alVecRef(old, t1)))
+	}
+}
+
+// Union of the live-ins of a list of label ids as (mask . stale-p).
+func xaGcdLvUnion(ts any, k any, cur any, old any, acc any, stale any) any {
+	if (ts == nil) {
+		return alCons(acc, stale)
+	} else {
+		v := xaGcdLv(alHead(ts), k, cur, old)
+		if (v < 0) {
+			return xaGcdLvUnion(alTail(ts), k, cur, old, (acc | alWrap((-1 - v))), true)
+		} else {
+			return xaGcdLvUnion(alTail(ts), k, cur, old, (acc | v), stale)
+		}
+	}
+}
+
+// List of label ids 0..n-1.
+func xaGcdIota(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaGcdIota(alWrap((n - 1)), alCons(alWrap((n - 1)), acc))
+	}
+}
+
+// Backward state vector: 0 old (previous pass values), 1 handler ids, 2 n labels, 3 changed-p, 4 stale-p.
+// One backward liveness pass over the reversed events. LIVE is the GC slot set live at the current point, K the id
+// of the nearest following label (its block region), CUR this pass's label values. Records every GC safepoint as
+// (vec idx live-after region ins) in program order, INS the index its count store goes before. Returns (vec cur entry-live records changed-p stale-p).
+func xaGcdBwd(evs any, live any, k any, cur any, recs any, bs any) any {
+	if (evs == nil) {
+		return []any{cur, live, recs, alVecRef(bs, 3), alVecRef(bs, 4)}
+	} else {
+		e := alHead(evs)
+		tag := alVecRef(e, 0)
+		__xar_case_k := tag
+		switch __xar_case_k {
+		case 0:
+			return xaGcdBwd(alTail(evs), (alVecRef(e, 1) | (live & (alVecRef(e, 2) ^ -1))), k, cur, recs, bs)
+		case 1:
+			id := alVecRef(e, 1)
+			return xaGcdBwd(alTail(evs), live, id, alCons(live, cur), recs, func() any { if (alTruthy(alVecRef(bs, 3)) || (live == alVecRef(alVecRef(bs, 0), id))) { return bs }; return alPut(bs, 3, true) }())
+		case 2, 3:
+			v := xaGcdLv(alVecRef(e, 1), k, cur, alVecRef(bs, 0))
+			return xaGcdBwd(alTail(evs), (func() any { if (tag == 2) { return live }; return 0 }() | func() any { if (v < 0) { return alWrap((-1 - v)) }; return v }()), k, cur, recs, func() any { if ((v < 0) && (!(alTruthy(alVecRef(bs, 4))))) { return alPut(bs, 4, true) }; return bs }())
+		case 4:
+			return xaGcdBwd(alTail(evs), 0, k, cur, recs, bs)
+		case 5:
+			u := xaGcdLvUnion(func() any { if alEq(alVecRef(e, 1), alSym("all")) { return xaGcdIota(alVecRef(bs, 2), nil) }; return alVecRef(e, 1) }(), k, cur, alVecRef(bs, 0), 0, nil)
+			return xaGcdBwd(alTail(evs), alHead(u), k, cur, recs, func() any { if (alTruthy(alTail(u)) && (!(alTruthy(alVecRef(bs, 4))))) { return alPut(bs, 4, true) }; return bs }())
+		case 6:
+			hu := func() any { if (alVecRef(bs, 1) == nil) { return alCons(0, nil) }; return xaGcdLvUnion(alVecRef(bs, 1), k, cur, alVecRef(bs, 0), 0, nil) }()
+			la := ((live | alVecRef(e, 2)) | alHead(hu))
+			bs1 := func() any { if (alTruthy(alTail(hu)) && (!(alTruthy(alVecRef(bs, 4))))) { return alPut(bs, 4, true) }; return bs }()
+			return xaGcdBwd(alTail(evs), la, k, cur, func() any { if alEq(alVecRef(e, 3), 1) { return alCons([]any{alVecRef(e, 1), la, k, alVecRef(e, 4)}, recs) }; return recs }(), bs1)
+		case 7:
+			hu := xaGcdLvUnion(alVecRef(bs, 1), k, cur, alVecRef(bs, 0), 0, nil)
+			la := (func() any { if alEq(alVecRef(e, 2), 0) { return live }; return 0 }() | alHead(hu))
+			bs1 := func() any { if (alTruthy(alTail(hu)) && (!(alTruthy(alVecRef(bs, 4))))) { return alPut(bs, 4, true) }; return bs }()
+			return xaGcdBwd(alTail(evs), la, k, cur, alCons([]any{alVecRef(e, 1), la, k, alVecRef(e, 1)}, recs), bs1)
+		default:
+			return xaGcdBwd(alTail(evs), live, k, cur, recs, bs)
+		}
+	}
+}
+
+// Iterate backward passes to a fixed point; returns (entry-live . records) or nil after 40 passes.
+func xaGcdSolve(evs any, nl any, hids any, old any, n any) any {
+	if (n > 40) {
+		return nil
+	} else {
+		r := xaGcdBwd(evs, 0, nl, nil, nil, []any{old, hids, nl, nil, nil})
+		if (alTruthy(alVecRef(r, 3)) && alTruthy(alVecRef(r, 4))) {
+			return xaGcdSolve(evs, nl, hids, alApply(vec, alVecRef(r, 0)), alWrap((n + 1)))
+		} else {
+			return alCons(alVecRef(r, 1), alVecRef(r, 2))
+		}
+	}
+}
+
+// List of k zeros.
+func xaGcdZeros(k any, acc any) any {
+	if (k <= 0) {
+		return acc
+	} else {
+		return xaGcdZeros(alWrap((k - 1)), alCons(0, acc))
+	}
+}
+
+// Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
+// count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
+// count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
+// safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
+// every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+func xaGcdDecide(recs any, l any, rg any, base any, acc any) any {
+	if (recs == nil) {
+		return reverse(acc)
+	} else {
+		rc := alHead(recs)
+		l1 := func() any { if alEq(alVecRef(rc, 2), rg) { return l }; return base }()
+		le := alVecRef(rc, 1)
+		h := xaGcdHibit(le, 0)
+		nd := func() any { if (h > base) { return h }; return base }()
+		if (l1 >= nd) {
+			return xaGcdDecide(alTail(recs), l1, alVecRef(rc, 2), base, acc)
+		} else {
+			return xaGcdDecide(alTail(recs), nd, alVecRef(rc, 2), base, alCons([]any{alVecRef(rc, 3), (xaGcdLowmask(nd) & ((le | xaGcdLowmask(base)) ^ -1)), nd}, acc))
+		}
+	}
+}
+
+// Prepend nil stores for every slot in mask m (slot i lives at [rbp-16-8i]) onto a reversed accumulator.
+func xaGcdEmitFills(m any, i any, acc any) any {
+	if (m == 0) {
+		return acc
+	} else if ((m & 1) == 1) {
+		return xaGcdEmitFills((m >> 1), alWrap((i + 1)), alCons([]any{142, 5, alWrap((-16 - alWrap((8 * i)))), 7}, acc))
+	} else {
+		return xaGcdEmitFills((m >> 1), alWrap((i + 1)), acc)
+	}
+}
+
+// Instruction indices of the labels, in id order (label events arrive in reverse program order, highest id first).
+func xaGcdLabelPos(evs any, acc any) any {
+	if (evs == nil) {
+		return acc
+	} else if alEq(alVecRef(alHead(evs), 0), 1) {
+		return xaGcdLabelPos(alTail(evs), alCons(alVecRef(alHead(evs), 2), acc))
+	} else {
+		return xaGcdLabelPos(alTail(evs), acc)
+	}
+}
+
+// Smallest index among label ids TS whose position is at or before instruction i, or -1.
+func xaGcdMinBack(ts any, pos any, i any, acc any) any {
+	if (ts == nil) {
+		return acc
+	} else {
+		q := alVecRef(pos, alHead(ts))
+		return xaGcdMinBack(alTail(ts), pos, i, func() any { if ((q <= i) && ((acc < 0) || (q < acc))) { return q }; return acc }())
+	}
+}
+
+// Back-edge intervals (start . end) of the event CFG: a local jump, jump-table jump (any label for 'all) or, with
+// landing pads HIDS, a safepoint that may reach a label at or before it closes a possible cycle [start, end].
+func xaGcdBackEdges(evs any, pos any, hids any, all any, acc any) any {
+	if (evs == nil) {
+		return acc
+	} else {
+		e := alHead(evs)
+		tag := alVecRef(e, 0)
+		b := func() any {
+	__xar_case_k := tag
+	switch __xar_case_k {
+	case 2, 3:
+		if (alVecRef(pos, alVecRef(e, 1)) <= alVecRef(e, 2)) {
+			return alVecRef(pos, alVecRef(e, 1))
+		} else {
+			return -1
+		}
+	case 5:
+		return xaGcdMinBack(func() any { if alEq(alVecRef(e, 1), alSym("all")) { return all }; return alVecRef(e, 1) }(), pos, alVecRef(e, 2), -1)
+	case 6, 7:
+		if (hids == nil) {
+			return -1
+		} else {
+			return xaGcdMinBack(hids, pos, alVecRef(e, 1), -1)
+		}
+	default:
+		return -1
+	}
+}()
+		return xaGcdBackEdges(alTail(evs), pos, hids, all, func() any { if (b < 0) { return acc }; return alCons(alCons(b, func() any { if (tag >= 6) { return alVecRef(e, 1) }; return alVecRef(e, 2) }()), acc) }())
+	}
+}
+
+// True when position q starts a back-edge interval closed from hot code (before COLD): a loop head label. Jumps
+// from the out-of-line slow paths back into the body are returns from rare paths, not loops.
+func xaGcdLoopHeadP(q any, ivs any, cold any) any {
+	if (ivs == nil) {
+		return nil
+	} else if ((alHead(alHead(ivs)) == q) && (alTail(alHead(ivs)) < cold)) {
+		return true
+	} else {
+		return xaGcdLoopHeadP(q, alTail(ivs), cold)
+	}
+}
+
+// Largest count needed by a hot GC safepoint record (before instruction COLD) in a loop head's block region (the
+// label opening its region is a back-edge target, so it runs on every iteration that passes the head), at least M.
+// Those needs become the count floor set once by the prologue instead of count stores repeated per iteration;
+// safepoints elsewhere in a loop (one arm of a dispatch, slow paths) keep count stores on their own paths.
+func xaGcdLoopFloor(recs any, cold any, ivs any, pos any, m any) any {
+	if (recs == nil) {
+		return m
+	} else {
+		rc := alHead(recs)
+		h := xaGcdHibit(alVecRef(rc, 1), 0)
+		k := alVecRef(rc, 2)
+		return xaGcdLoopFloor(alTail(recs), cold, ivs, pos, func() any { if ((h > m) && (alVecRef(rc, 0) < cold) && (k > 0) && alTruthy(xaGcdLoopHeadP(alVecRef(pos, alWrap((k - 1))), ivs, cold))) { return h }; return m }())
+	}
+}
+
+// True when some GC safepoint record needs more than M slots.
+func xaGcdNeedsAboveP(recs any, m any) any {
+	if (recs == nil) {
+		return nil
+	} else if (xaGcdHibit(alVecRef(alHead(recs), 1), 0) > m) {
+		return true
+	} else {
+		return xaGcdNeedsAboveP(alTail(recs), m)
+	}
+}
+
+// Push the instruction chunks onto the reversed accumulator ACC (the caller's code buffer), each planned
+// safepoint preceded by its nil fills and its count store.
+func xaGcdRewrite(xs any, chunks any, i any, plan any, acc any) any {
+	if (xs == nil) {
+		if (chunks == nil) {
+			return acc
+		} else {
+			return xaGcdRewrite(alHead(chunks), alTail(chunks), i, plan, acc)
+		}
+	} else if (plan == nil) {
+		return xaGcdRewrite(nil, chunks, i, plan, xaRevPrepend(xs, acc))
+	} else if (i == alHead(alHead(plan))) {
+		p := alHead(plan)
+		return xaGcdRewrite(alTail(xs), chunks, alWrap((i + 1)), alTail(plan), alCons(alHead(xs), alCons([]any{142, 5, -8, nth(2, p)}, xaGcdEmitFills(nth(1, p), 0, acc))))
+	} else {
+		return xaGcdRewrite(alTail(xs), chunks, alWrap((i + 1)), plan, alCons(alHead(xs), acc))
+	}
+}
+
+// Push instruction chunks unchanged onto a reversed accumulator.
+func xaGcdPushChunks(chunks any, acc any) any {
+	if (chunks == nil) {
+		return acc
+	} else {
+		return xaGcdPushChunks(alTail(chunks), xaRevPrepend(alHead(chunks), acc))
+	}
+}
+
+// Entry point. CHUNKS: a counted function's instructions after its prologue, as a list of forward instruction lists
+// (numeric opcodes; anything else makes the pass decline); NS: its GC slot count (slot i at [rbp-16-8i]); BASE:
+// slots 0..BASE-1 the prologue always fills (saved callee roots); DNEW/DOLD: the module data accumulator after and
+// before the function was compiled (its jump tables are the data entries in between, read only when it has an
+// indirect jump); NOGC: call targets that can neither collect nor unwind (map label -> t, nil = none); COLD: index of the first
+// instruction of the out-of-line cold code (slow paths), or a huge number. Returns (initmask plan count) for
+// xa-gcd-rewrite, or nil when the pass does not apply (keep the full nil-filling prologue). COUNT, the count the
+// prologue pushes, is the floor F: the largest need of the hot-code safepoints that may repeat inside a loop (BASE
+// when none). INITMASK = every non-base slot below F plus the slots read before written; PLAN = the count stores
+// raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
+// materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
+// enter every such label.
+func xaGcdRun(chunks any, ns any, base any, dnew any, dold any, nogc any, cold any) any {
+	if ((ns <= base) || (ns > 50) || (chunks == nil)) {
+		return nil
+	} else {
+		lp := xaGcdLabelIds(alHead(chunks), alTail(chunks), 0, map[any]any{}, nil, nil)
+		ids := alHead(lp)
+		hids := xaGcdLocalIds(nth(1, lp), ids, nil)
+		jt := func() any { if alTruthy(nth(2, lp)) { return xaGcdJtables(xaGcdNewData(dnew, dold, nil), nil, map[any]any{}) }; return map[any]any{} }()
+		st0 := []any{ids, (!(hids == nil)), ns, func() any { if (nogc == nil) { return map[any]any{} }; return nogc }(), nil, nil, 0, nil, nil, alTail(chunks), jt, 0}
+		fw := xaGcdFwd(alHead(chunks), 0, 0, 0, nil, st0)
+		if (alEq(fw, alSym("bail")) || (!(nth(3, lp) == alLen(ids)))) {
+			return nil
+		} else {
+			nl := alLen(ids)
+			sol := xaGcdSolve(alHead(fw), nl, hids, alApply(vec, xaGcdZeros(nl, nil)), 0)
+			fl := func() any {
+	if (sol == nil) {
+		return ns
+	} else if (!(alTruthy(xaGcdNeedsAboveP(alTail(sol), base)))) {
+		return base
+	} else {
+		pos := alApply(vec, xaGcdLabelPos(alHead(fw), nil))
+		return xaGcdLoopFloor(alTail(sol), cold, xaGcdBackEdges(alHead(fw), pos, hids, xaGcdIota(nl, nil), nil), pos, base)
+	}
+}()
+			if (fl >= ns) {
+				return nil
+			} else {
+				return []any{((xaGcdLowmask(fl) | alHead(sol)) & (xaGcdLowmask(base) ^ -1)), xaGcdDecide(alTail(sol), fl, -1, fl, nil), fl}
+			}
+		}
 	}
 }
 
