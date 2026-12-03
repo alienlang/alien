@@ -120,6 +120,9 @@
          (_27 (assert-eq "digits-hi" (s/digits-p ":") nil))
          (_28 (assert-eq "trim" (s/trim "  \t hello \r\n ") "hello"))
          (_29 (assert-eq "trim-empty" (s/trim "   \t\n") ""))
+         (_ws (let ((gap (cat "\t\r\n " (bytes-byte 11) (bytes-byte 12))))
+                (assert-eq "split all six whitespace bytes" (s/split-ws (cat gap "a" gap "b" gap)) '("a" "b"))
+                (assert-eq "trim all six whitespace bytes" (s/trim (cat gap "body" gap)) "body")))
          (_30 (assert-eq "trim-left" (s/trim-left "  hi  ") "hi  "))
          (_31 (assert-eq "trim-right" (s/trim-right "  hi  ") "  hi"))
          (_32 (assert-eq "rstrip-nl-1" (s/rstrip-nl "abc \r\n\n") "abc "))
@@ -557,6 +560,10 @@
          (_24 (assert-eq "fmt-table ragged header" (s/fmt-table (list "a") (list (list "x" "yy" "zzz"))) "a\n-  --  ---\nx  yy  zzz"))
          (_25 (assert-eq "fmt-table ragged rows" (s/fmt-table nil (list (list 1 2) (list 3))) "1  2\n3"))
          (_26 (assert-eq "fmt-table empty last cell" (s/fmt-table nil (list (list "x" "") (list "yy" "z"))) "x\nyy  z"))
+         (_26a (assert-eq "fmt-table header separator trims empty final columns"
+                  (s/fmt-table (list "a" "" "") (list (list "b" "" ""))) "a\n-\nb"))
+         (_26b (assert-eq "fmt-table header separator keeps empty interior columns"
+                  (s/fmt-table (list "a" "" "b") nil) "a    b\n-    -"))
          (d4300 (cat "9" (rep-str "0" 4299)))
          (_27 (assert-eq "M10 parse-uint 4300 digits" (s/parse-uint d4300) (string-to-number d4300)))
          (_28 (assert-eq "M10 parse-uint 4301 digits" (s/parse-uint (cat d4300 "0")) nil))
@@ -601,7 +608,13 @@
          (_25 (assert-eq "string int default parsed" (get (cdr (cli/parse-args nil (list (list "n" 'int nil "12")))) "n") 12))
          (_26 (assert-eq "int f64 default widened" (get (cdr (cli/parse-args nil (list (list "x" 'f64 nil 2)))) "x") 2.0))
          (_27 (assert-eq "multi default ok" (get (cdr (cli/parse-args nil (list (list "m" 'multi-str nil (list "a"))))) "m") (list "a")))
-         (_28 (assert-true "usage names --no-color" (s/contains (cli/format-usage "app" "" specs) "--no-color"))))
+         (_28 (assert-true "usage names --no-color" (s/contains (cli/format-usage "app" "" specs) "--no-color")))
+         (explicit (cons (list "no-color" 'flag nil nil "Use monochrome") specs))
+         (explicit-vals (cdr (cli/parse-args (list "--no-color") explicit)))
+         (_29 (assert-eq "explicit --no-color wins" (list (get explicit-vals "color") (get explicit-vals "no-color")) (list t t)))
+         (usage (cli/format-usage "app" "" explicit))
+         (_30 (assert-true "usage keeps the explicit option and default" (and (s/contains usage "--no-color") (s/contains usage "(default: true)"))))
+         (_31 (assert-eq "usage does not advertise a shadowed alias" (s/contains usage "--no-color disables") nil)))
     'wave1-cli-ok))
 
 ;; Entry point running all pure module tests under --caps none and returning a summary list.

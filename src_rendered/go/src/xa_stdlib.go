@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -112,12 +112,12 @@ func alApply(fn any, args any) any { _ = args; return fn }
 
 // Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
 func xaStdLparen() any {
-	return stringRef(formatSexp([]any{1}), 0)
+	return stringRef("()", 0)
 }
 
 // Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings.
 func xaStdRparen() any {
-	return stringRef(formatSexp([]any{1}), 2)
+	return stringRef("()", 1)
 }
 
 // Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
@@ -253,19 +253,17 @@ func xaStdCollectList(cur any, acc any) any {
 	}
 }
 
-// Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order.
+// Pushes formatter jobs in print order; tag 2 emits a leading space before its datum.
 func xaStdPushRevElems(relems any, stk any) any {
 	if (relems == nil) {
 		return stk
 	} else {
 		itm := alHead(relems)
 		nxt := alTail(relems)
-		s1 := alCons(alCons(1, itm), stk)
 		if (nxt == nil) {
-			return s1
+			return alCons(alCons(1, itm), stk)
 		} else {
-			s2 := alCons(alCons(0, " "), s1)
-			return xaStdPushRevElems(nxt, s2)
+			return xaStdPushRevElems(nxt, alCons(alCons(2, itm), stk))
 		}
 	}
 }
@@ -295,8 +293,8 @@ func xaStdFmtPairTail(tail any, stk any) any {
 	}
 }
 
-// Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
-// without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+// Iterative formatter worklist: raw text (0), datum (1), or space then datum (2).
+// Unknown runtime handles use builtin format-sexp.
 func xaStdFmtLoop(stk any, out any, lp any, rp any) any {
 	if (stk == nil) {
 		return xaStdJoinRev(out)
@@ -305,20 +303,21 @@ func xaStdFmtLoop(stk any, out any, lp any, rp any) any {
 		rem := alTail(stk)
 		tag := alHead(top)
 		item := alTail(top)
-		if alEqual(tag, 0) {
-			return xaStdFmtLoop(rem, alCons(item, out), lp, rp)
+		out1 := func() any { if (tag == 2) { return alCons(" ", out) }; return out }()
+		if (tag == 0) {
+			return xaStdFmtLoop(rem, alCons(item, out1), lp, rp)
 		} else if (item == nil) {
-			return xaStdFmtLoop(rem, alCons("nil", out), lp, rp)
+			return xaStdFmtLoop(rem, alCons("nil", out1), lp, rp)
 		} else if symbolp(item) {
-			return xaStdFmtLoop(rem, alCons(xaStdSymRepr(alStr(item)), out), lp, rp)
+			return xaStdFmtLoop(rem, alCons(xaStdSymRepr(alStr(item)), out1), lp, rp)
 		} else if numberp(item) {
-			return xaStdFmtLoop(rem, alCons(alStr(item), out), lp, rp)
+			return xaStdFmtLoop(rem, alCons(alStr(item), out1), lp, rp)
 		} else if stringp(item) {
-			return xaStdFmtLoop(rem, alCons(xaStdEscapeStr(item), out), lp, rp)
+			return xaStdFmtLoop(rem, alCons(xaStdEscapeStr(item), out1), lp, rp)
 		} else if pairp(item) {
-			return xaStdFmtPair(item, rem, out, lp, rp)
+			return xaStdFmtPair(item, rem, out1, lp, rp)
 		} else {
-			return xaStdFmtLoop(rem, alCons(formatSexp(item), out), lp, rp)
+			return xaStdFmtLoop(rem, alCons(formatSexp(item), out1), lp, rp)
 		}
 	}
 }
@@ -543,40 +542,28 @@ func xaStdIsWs(cc any) any {
 	return (alEqual(cc, 32) || alEqual(cc, 9) || alEqual(cc, 10) || alEqual(cc, 13))
 }
 
-// Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
+// Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
+// 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
 func xaStdIsDelim(cc any) any {
-	if alTruthy(xaStdIsWs(cc)) {
-		return true
-	} else {
-		return (alEqual(cc, 40) || alEqual(cc, 41) || alEqual(cc, 59) || alEqual(cc, 34) || alEqual(cc, 39) || alEqual(cc, 44) || alEqual(cc, 96))
-	}
+	return (((cc < 60) && (!(((576482214255011328 >> cc) & 1) == 0))) || (cc == 96))
 }
 
 // Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 func xaStdSkipComment(s any, idx any, n any) any {
-	if (idx >= n) {
-		return idx
+	end := stringFind(s, "\n", idx)
+	if (end < 0) {
+		return n
 	} else {
-		cc := charCode(stringRef(s, idx))
-		if alEqual(cc, 10) {
-			return idx
-		} else {
-			return xaStdSkipComment(s, (idx + 1), n)
-		}
+		return end
 	}
 }
 
-// Scans forward to the next delimiter or EOF to bound an unquoted atom token.
+// Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
 func xaStdScanAtom(s any, idx any, n any) any {
-	if (idx >= n) {
+	if ((idx >= n) || alTruthy(xaStdIsDelim(alAt(s, idx)))) {
 		return idx
 	} else {
-		cc := charCode(stringRef(s, idx))
-		if alTruthy(xaStdIsDelim(cc)) {
-			return idx
-		} else {
-			return xaStdScanAtom(s, (idx + 1), n)
-		}
+		return xaStdScanAtom(s, alWrap((idx + 1)), n)
 	}
 }
 
@@ -635,71 +622,69 @@ func xaStdScanStrEsc(s any, idx any, n any, acc any, term any) any {
 	return xaStdScanStr(s, (idx + 2), n, alCons(rep, acc), term)
 }
 
-// Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
-func xaStdTokLoop(s any, idx any, n any, acc any) any {
+// Slices one delimited token with no temporary chunk list on the common unescaped path.
+func xaStdReadDelimited(s any, idx any, n any, term any) any {
+	end := xaStdScanRun(s, idx, n, term)
+	if (end >= n) {
+		return xaStdUnclosedToken(term)
+	} else if (alAt(s, end) == term) {
+		return alCons(alWrap((end + 1)), alSub(s, idx, end))
+	} else if (alWrap((end + 1)) >= n) {
+		return xaStdUnclosedToken(term)
+	} else {
+		return xaStdScanStrEsc(s, end, n, func() any { if (end > idx) { return []any{alSub(s, idx, end)} }; return nil }(), term)
+	}
+}
+
+// Reads one string token, preserving its case and bytes.
+func xaStdTokStr(s any, idx any, n any) any {
+	return xaStdReadDelimited(s, idx, n, 34)
+}
+
+// Reads one bar symbol token; the caller interns the text after a successful read.
+func xaStdTokBar(s any, idx any, n any) any {
+	return xaStdReadDelimited(s, idx, n, 124)
+}
+
+// Advances from the start of a comment's body to EOF or the next line.
+func xaStdTokComment(s any, idx any, n any) any {
+	end := xaStdSkipComment(s, idx, n)
+	if (end < n) {
+		return alWrap((end + 1))
+	} else {
+		return n
+	}
+}
+
+// Selects the same diagnostic at EOF whether or not the token contained escapes.
+func xaStdUnclosedToken(term any) any {
+	return alCons(nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }())
+}
+
+// Checks the suffix for lexical errors, which take precedence over an earlier structural error.
+// Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
+func xaStdTokLoop(s any, idx any, n any, msg any) any {
 	if (idx >= n) {
-		return alCons(true, reverse(acc))
+		return []any{alSym("err"), msg}
 	} else {
-		cc := charCode(stringRef(s, idx))
-		if alTruthy(xaStdIsWs(cc)) {
-			return xaStdTokLoop(s, (idx + 1), n, acc)
-		} else if alEqual(cc, 59) {
-			return xaStdTokComment(s, (idx + 1), n, acc)
-		} else if (alEqual(cc, 35) && ((idx + 1) < n) && alEqual(charCode(stringRef(s, (idx + 1))), 40)) {
-			return xaStdTokLoop(s, (idx + 2), n, alCons(alCons(6, nil), acc))
-		} else if alEqual(cc, 40) {
-			return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(1, nil), acc))
-		} else if alEqual(cc, 41) {
-			return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(2, nil), acc))
-		} else if alEqual(cc, 39) {
-			return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(3, alSym("quote")), acc))
-		} else if alEqual(cc, 96) {
-			return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(3, alSym("quasiquote")), acc))
-		} else if alEqual(cc, 44) {
-			if (((idx + 1) < n) && alEqual(charCode(stringRef(s, (idx + 1))), 64)) {
-				return xaStdTokLoop(s, (idx + 2), n, alCons(alCons(3, alSym("unquote-splicing")), acc))
+		cc := alAt(s, idx)
+		next := alWrap((idx + 1))
+		if (cc == 59) {
+			return xaStdTokLoop(s, xaStdSkipComment(s, next, n), n, msg)
+		} else if ((cc == 34) || (cc == 124)) {
+			tok := xaStdReadDelimited(s, next, n, cc)
+			if (alHead(tok) == nil) {
+				return []any{alSym("err"), alTail(tok)}
 			} else {
-				return xaStdTokLoop(s, (idx + 1), n, alCons(alCons(3, alSym("unquote")), acc))
+				return xaStdTokLoop(s, alHead(tok), n, msg)
 			}
-		} else if alEqual(cc, 34) {
-			return xaStdTokStr(s, (idx + 1), n, acc)
-		} else if alEqual(cc, 124) {
-			return xaStdTokBar(s, (idx + 1), n, acc)
+		} else if ((cc == 44) && (next < n) && (alAt(s, next) == 64)) {
+			return xaStdTokLoop(s, alWrap((next + 1)), n, msg)
+		} else if alTruthy(xaStdIsDelim(cc)) {
+			return xaStdTokLoop(s, next, n, msg)
 		} else {
-			end := xaStdScanAtom(s, idx, n)
-			atm := alSub(s, idx, end)
-			return xaStdTokLoop(s, end, n, alCons(alCons(5, atm), acc))
+			return xaStdTokLoop(s, xaStdScanAtom(s, next, n), n, msg)
 		}
-	}
-}
-
-// Skips a ';' comment line and tail-calls back into the tokenizer loop.
-func xaStdTokComment(s any, idx any, n any, acc any) any {
-	endc := xaStdSkipComment(s, idx, n)
-	return xaStdTokLoop(s, endc, n, acc)
-}
-
-// Reads a double-quoted string literal into a kind-4 token and resumes tokenization.
-func xaStdTokStr(s any, idx any, n any, acc any) any {
-	res := xaStdScanStr(s, idx, n, nil, 34)
-	nidx := alHead(res)
-	sv := alTail(res)
-	if (nidx == nil) {
-		return alCons(nil, sv)
-	} else {
-		return xaStdTokLoop(s, nidx, n, alCons(alCons(4, sv), acc))
-	}
-}
-
-// |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
-func xaStdTokBar(s any, idx any, n any, acc any) any {
-	res := xaStdScanStr(s, idx, n, nil, 124)
-	nidx := alHead(res)
-	sv := alTail(res)
-	if (nidx == nil) {
-		return alCons(nil, sv)
-	} else {
-		return xaStdTokLoop(s, nidx, n, alCons(alCons(7, sv), acc))
 	}
 }
 
@@ -771,21 +756,28 @@ func xaStdFlLitP(s any) any {
 	}
 }
 
-// Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
-func xaStdParseAtom(s any) any {
-	low := stringDowncase(s)
-	if alEqual(low, "nil") {
-		return nil
-	} else if alEqual(low, "t") {
-		return true
-	} else if alTruthy(xaStdIsIntStr(s)) {
-		return alInt(s)
-	} else if alTruthy(xaStdFlLitP(s)) {
-		return xaStdF64Parse(s)
-	} else if alEqual(s, ".") {
+// Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+func xaStdParseAtom(s any, idx any, end any, cc any) any {
+	n := alWrap((end - idx))
+	if ((n == 1) && (cc == 46)) {
 		return xaStdDotMarker()
+	} else if ((n == 1) && ((cc == 116) || (cc == 84))) {
+		return true
 	} else {
-		return alSym(s)
+		text := alSub(s, idx, end)
+		if ((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))) {
+			if alTruthy(xaStdIsIntStr(text)) {
+				return alInt(text)
+			} else if alTruthy(xaStdFlLitP(text)) {
+				return xaStdF64Parse(text)
+			} else {
+				return alSym(text)
+			}
+		} else if ((n == 3) && ((cc == 110) || (cc == 78)) && alEqual(stringDowncase(text), "nil")) {
+			return nil
+		} else {
+			return alSym(text)
+		}
 	}
 }
 
@@ -855,110 +847,107 @@ func xaStdCloseList(ritems any) any {
 	}
 }
 
-// Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
-func xaStdCloseVec(ritems any) any {
-	if alTruthy(xaStdDotPenultP(ritems)) {
-		return alCons(nil, "Dotted pair syntax not allowed inside vector literal")
+// Closes a vector after the caller has rejected dotted-pair syntax.
+func xaStdCloseVec(items any) any {
+	return alApply(vec, xaStdFixDots(items, nil))
+}
+
+// Constructs the active frame's value after its delimiter and prefixes have been checked.
+func xaStdCloseFrame(kind any, items any) any {
+	if (kind == 2) {
+		return xaStdCloseVec(items)
 	} else {
-		return alCons(true, alApply(vec, xaStdFixDots(ritems, nil)))
+		return xaStdCloseList(items)
 	}
 }
 
-// Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
-func xaStdCloseFrame(fkind any, ritems any) any {
-	if alEqual(fkind, 2) {
-		return xaStdCloseVec(ritems)
-	} else {
-		return alCons(true, xaStdCloseList(ritems))
-	}
-}
-
-// Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
-func xaStdAttach(val any, stk any, kstk any, qstk any, toks any) any {
-	qc := alHead(qstk)
-	w := xaStdWrapQuotes(func() any { if (qc == nil) { return val }; return xaStdUndot(val) }(), qc)
-	nstk := alCons(alCons(w, alHead(stk)), alTail(stk))
-	nqstk := alCons(nil, alTail(qstk))
-	return xaStdParseLoop(toks, nstk, kstk, nqstk)
-}
-
-// Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
-func xaStdParseEnd(stk any, qstk any) any {
-	if (pairp(alTail(stk)) || (!(alHead(qstk) == nil))) {
+// Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
+func xaStdParseEnd(items any, pfx any, parents any) any {
+	if ((!(parents == nil)) || (!(pfx == nil))) {
 		return []any{alSym("err"), "Unclosed '(' or '#(' or dangling quote"}
 	} else {
-		return []any{alSym("ok"), xaStdFixDots(alHead(stk), nil)}
+		return []any{alSym("ok"), xaStdFixDots(items, nil)}
 	}
 }
 
-// Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
-func xaStdParseLoop(toks any, stk any, kstk any, qstk any) any {
-	if (toks == nil) {
-		return xaStdParseEnd(stk, qstk)
+// Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+func xaStdAttach(val any, s any, idx any, n any, items any, pfx any, kind any, parents any) any {
+	v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(xaStdUndot(val), pfx) }()
+	return xaStdParseLoop(s, idx, n, alCons(v, items), nil, kind, parents)
+}
+
+// Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+func xaStdParseRparen(s any, idx any, n any, items any, pfx any, kind any, parents any) any {
+	if (parents == nil) {
+		return xaStdTokLoop(s, idx, n, "Unexpected ')'")
+	} else if (!(pfx == nil)) {
+		return xaStdTokLoop(s, idx, n, "Dangling quote before ')'")
+	} else if ((kind == 2) && alTruthy(xaStdDotPenultP(items))) {
+		return xaStdTokLoop(s, idx, n, "Dotted pair syntax not allowed inside vector literal")
 	} else {
-		tok := alHead(toks)
-		rem := alTail(toks)
-		kind := alHead(tok)
-		val := alTail(tok)
-		if alEqual(kind, 3) {
-			return xaStdParseLoop(rem, stk, kstk, alCons(alCons(val, alHead(qstk)), alTail(qstk)))
-		} else if alEqual(kind, 1) {
-			return xaStdParseLoop(rem, alCons(nil, stk), alCons(1, kstk), alCons(nil, qstk))
-		} else if alEqual(kind, 6) {
-			return xaStdParseLoop(rem, alCons(nil, stk), alCons(2, kstk), alCons(nil, qstk))
-		} else if alEqual(kind, 2) {
-			return xaStdParseRparen(rem, stk, kstk, qstk)
-		} else if alEqual(kind, 4) {
-			return xaStdAttach(val, stk, kstk, qstk, rem)
-		} else if alEqual(kind, 7) {
-			return xaStdAttach(alSym(val), stk, kstk, qstk, rem)
+		val := xaStdCloseFrame(kind, items)
+		parent := alHead(parents)
+		head := alHead(parent)
+		return xaStdAttach(val, s, idx, n, alTail(head), alTail(parent), alHead(head), alTail(parents))
+	}
+}
+
+// Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+func xaStdParseDelimited(s any, idx any, n any, items any, pfx any, kind any, parents any, cc any) any {
+	tok := func() any { if (cc == 124) { return xaStdTokBar(s, idx, n) }; return xaStdTokStr(s, idx, n) }()
+	if (alHead(tok) == nil) {
+		return []any{alSym("err"), alTail(tok)}
+	} else {
+		return xaStdAttach(func() any { if (cc == 124) { return alSym(alTail(tok)) }; return alTail(tok) }(), s, alHead(tok), n, items, pfx, kind, parents)
+	}
+}
+
+// Reads directly into reversed frame elements instead of building and then walking a token list.
+func xaStdParseLoop(s any, idx any, n any, items any, pfx any, kind any, parents any) any {
+	if (idx >= n) {
+		return xaStdParseEnd(items, pfx, parents)
+	} else {
+		cc := alAt(s, idx)
+		next := alWrap((idx + 1))
+		if alTruthy(xaStdIsWs(cc)) {
+			return xaStdParseLoop(s, next, n, items, pfx, kind, parents)
+		} else if (cc == 40) {
+			return xaStdParseLoop(s, next, n, nil, nil, 1, alCons(alCons(alCons(kind, items), pfx), parents))
+		} else if (cc == 41) {
+			return xaStdParseRparen(s, next, n, items, pfx, kind, parents)
+		} else if (cc == 59) {
+			return xaStdParseLoop(s, xaStdSkipComment(s, next, n), n, items, pfx, kind, parents)
+		} else if ((cc == 35) && (next < n) && (alAt(s, next) == 40)) {
+			return xaStdParseLoop(s, alWrap((next + 1)), n, nil, nil, 2, alCons(alCons(alCons(kind, items), pfx), parents))
+		} else if (cc == 39) {
+			return xaStdParseLoop(s, next, n, items, alCons(alSym("quote"), pfx), kind, parents)
+		} else if (cc == 96) {
+			return xaStdParseLoop(s, next, n, items, alCons(alSym("quasiquote"), pfx), kind, parents)
+		} else if (cc == 44) {
+			if ((next < n) && (alAt(s, next) == 64)) {
+				return xaStdParseLoop(s, alWrap((next + 1)), n, items, alCons(alSym("unquote-splicing"), pfx), kind, parents)
+			} else {
+				return xaStdParseLoop(s, next, n, items, alCons(alSym("unquote"), pfx), kind, parents)
+			}
+		} else if ((cc == 34) || (cc == 124)) {
+			return xaStdParseDelimited(s, next, n, items, pfx, kind, parents, cc)
 		} else {
-			atom := xaStdParseAtom(val)
-			return xaStdAttach(atom, stk, kstk, qstk, rem)
+			end := xaStdScanAtom(s, next, n)
+			val := xaStdParseAtom(s, idx, end, cc)
+			v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(xaStdUndot(val), pfx) }()
+			return xaStdParseLoop(s, end, n, alCons(v, items), nil, kind, parents)
 		}
 	}
 }
 
-// Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
-func xaStdParseRparen(rem any, stk any, kstk any, qstk any) any {
-	if (alTail(stk) == nil) {
-		return []any{alSym("err"), "Unexpected ')'"}
-	} else if (!(alHead(qstk) == nil)) {
-		return []any{alSym("err"), "Dangling quote before ')'"}
-	} else {
-		closed := xaStdCloseFrame(alHead(kstk), alHead(stk))
-		if (alHead(closed) == nil) {
-			return []any{alSym("err"), alTail(closed)}
-		} else {
-			return xaStdAttach(alTail(closed), alTail(stk), alTail(kstk), alTail(qstk), rem)
-		}
-	}
-}
-
-// Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+// Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 func xaStdParseLispTry(src any) any {
 	n := alLen(src)
-	start := func() any {
-	if ((n >= 2) && alEqual(charCode(stringRef(src, 0)), 35) && alEqual(charCode(stringRef(src, 1)), 33)) {
-		nl := xaStdSkipComment(src, 2, n)
-		if (nl < n) {
-			return (nl + 1)
-		} else {
-			return n
-		}
-	} else {
-		return 0
-	}
-}()
-	tres := xaStdTokLoop(src, start, n, nil)
-	if (alHead(tres) == nil) {
-		return []any{alSym("err"), alTail(tres)}
-	} else {
-		return xaStdParseLoop(alTail(tres), []any{nil}, []any{0}, []any{nil})
-	}
+	start := func() any { if ((n >= 2) && alTruthy(stringEqAt(src, 0, "#!"))) { return xaStdTokComment(src, 2, n) }; return 0 }()
+	return xaStdParseLoop(src, start, n, nil, nil, 0, nil)
 }
 
-// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+// Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic.
 func xaStdParseLisp(src any) any {
 	r := xaStdParseLispTry(src)
 	if alEq(alVecRef(r, 0), alSym("ok")) {
@@ -972,9 +961,9 @@ func xaStdParseLisp(src any) any {
 // A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
 // starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
 // as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
-// Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+// Tests whether a byte requires bar quoting, using the same delimiter set as the reader.
 func xaStdSymBadChar(cc any) any {
-	return (alEqual(cc, 32) || alEqual(cc, 9) || alEqual(cc, 10) || alEqual(cc, 13) || alEqual(cc, 40) || alEqual(cc, 41) || alEqual(cc, 59) || alEqual(cc, 39) || alEqual(cc, 34) || alEqual(cc, 96) || alEqual(cc, 44) || alEqual(cc, 124) || alEqual(cc, 92))
+	return alOr(xaStdIsDelim(cc), func() any { return ((cc == 124) || (cc == 92)) })
 }
 
 // Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
@@ -988,24 +977,11 @@ func xaStdSymScan(s any, i any, n any) any {
 	}
 }
 
-// Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
+// Decides whether a symbol must print with bars to round-trip as a symbol.
 func xaStdSymNeedsBar(s any) any {
 	n := alLen(s)
-	if alEqual(n, 0) {
-		return true
-	} else if alEqual(s, "nil") {
-		return true
-	} else if alEqual(s, ".") {
-		return true
-	} else if alEqual(alAt(s, 0), 35) {
-		return true
-	} else if alTruthy(xaStdIsIntStr(s)) {
-		return true
-	} else if alTruthy(xaStdFlLitP(s)) {
-		return true
-	} else {
-		return xaStdSymScan(s, 0, n)
-	}
+	cc := func() any { if (n == 0) { return 0 }; return alAt(s, 0) }()
+	return alOr((n == 0), func() any { return alOr((cc == 35), func() any { return alOr(((cc == 46) && (n == 1)), func() any { return alOr(alEqual(s, "nil"), func() any { return alOr(alAnd(((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))), func() any { return alOr(xaStdIsIntStr(s), func() any { return xaStdFlLitP(s) }) }), func() any { return xaStdSymScan(s, 0, n) }) }) }) }) })
 }
 
 // Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.

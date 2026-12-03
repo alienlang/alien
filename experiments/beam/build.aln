@@ -1,0 +1,63 @@
+#!/usr/bin/env alien-run
+;;; Build and test the opt-in P0 compiler companion on Linux x86-64.
+;;; Run from the checkout root: build/alien-run --lib-dir lib experiments/beam/build.aln
+;;; Optional argument: the pinned stock compiler executable (default: build/alien-compiler).
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Run one checked subprocess and preserve its evidence without crediting failures.
+(def beam-expect (argv code output) (!io !exec)
+  (let* ((res (sh/exec-cmd argv ""))
+         (stdout (at res 1))
+         (stderr (at res 2)))
+    (if (and (fx= (at res 0) code) (or (null output) (equal stdout output)))
+      (progn (if (not (equal stdout "")) (print stdout)) t)
+      (error (cat "failed: " (format-sexp argv) " rc=" (str (at res 0))
+                  " stdout=" stdout " stderr=" stderr)))))
+
+;; Compile only the checkout's known P0 sources, never operator-supplied AIR.
+(def beam-build-and-test (compiler work) (!io !fs !exec)
+  (let* ((dir "experiments/beam/")
+         (agg (sh/path-join work "beam-aggregate.aln"))
+         (tool (sh/path-join work "beam-compiler"))
+         (probe (sh/path-join work "beam-integrated"))
+         (switch (sh/path-join work "beam-switch")))
+    (write-file agg (cat (read-file "src/xa_compiler_all.aln") "\n"
+                         (read-file (cat dir "driver.aln")) "\n"
+                         (read-file (cat dir "x64-switch.aln")) "\n"
+                         (read-file (cat dir "switch-probe.aln")) "\n"
+                         (read-file (cat dir "integrated-probe.aln")) "\n"))
+    (beam-expect (list compiler "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" agg "--out-elf" tool) 0 nil)
+    (let ((res (sh/exec-cmd (list tool "--call" "xa-beam-compile-bundle" "--args" "(nil nil)") "")))
+      (if (not (and (fx= (at res 0) 1) (s/contains (at res 2) "Unknown exported function")))
+        (error "generic manifest bundler must not be exported")))
+    (beam-expect (list tool "--call" "xa-beam-selftest-manifest") 0
+                 "\"beam-manifest-selftest ok (10/10 rejected)\"\n")
+    (beam-expect (list tool "--call" "xa-beam-selftest-asm-signature") 0
+                 "\"beam-asm-signature-selftest ok (wrong arity rejected)\"\n")
+    (beam-expect (list tool "--call" "xa-beam-build-integrated-probe" "--out-elf" probe) 0 nil)
+    (beam-expect (list probe) 0 "beam-p0-integrated: PASS relocations, trace=SASBSaSbS, returned to host\n")
+    (beam-expect (list tool "--call" "xa-beam-x64-build-switch-probe" "--out-elf" switch) 0 nil)
+    (beam-expect (list switch) 0 "beam-x64-switch-probe: PASS trace=SASBSaSbS\n")
+    (beam-expect (list switch "1") 125 "")
+    (beam-expect (list switch "2") 125 "")
+    (beam-expect (list switch "3") 125 "")
+    (beam-expect (list switch "4") 125 "")
+    (beam-expect (list switch "5") 124 "")
+    (beam-expect (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\" 6" "_" switch) 139 "")
+    (print (cat "P0 native checks passed. Temporary outputs: " work))))
+
+;; Require the host development utilities and a distinct writable scratch directory.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((args (cli-args))
+         (compiler (if (null args) "build/alien-compiler" (car args))))
+    (if (and (not (null args)) (not (null (cdr args))))
+      (error "usage: experiments/beam/build.aln [stock-compiler]"))
+    (if (not (sh/exec-p compiler))
+      (error (cat "stock compiler is missing or not executable: " compiler)))
+    (beam-expect (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; command -v mktemp >/dev/null && command -v chmod >/dev/null") 0 "")
+    (let ((work (sh/mktemp-dir "alien-beam-p0")))
+      (if (null work) (error "could not create private P0 scratch directory"))
+      (beam-build-and-test compiler work))))

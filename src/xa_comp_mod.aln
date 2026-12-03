@@ -2853,6 +2853,43 @@
             (xa-par-collect-str-defs (cdr insts) tbl acc)))
         (xa-par-collect-str-defs (cdr insts) tbl acc)))))
 
+;; Stream one numeric worker function and collect named definitions from its layout events, not a third IR walk.
+(def xa-par-stream-fn (insts sst sdefs)
+  (let* ((pos (car sst))
+         (gtbl (nth 1 sst))
+         (acc (nth 2 sst))
+         (p1 (xa-stream-pass1-align-fn insts pos 0 nil 0)))
+    (if (null p1)
+      (let ((out (xa-stream-add-fn-ir insts 0 sst)))
+        (cons out (xa-par-collect-str-defs insts (nth 1 out) sdefs)))
+      (let ((nlbls (nth 3 p1)))
+        (if (fx= nlbls 0)
+          (cons (list (car p1) gtbl (xa-stream-fn-pass2-loop insts pos gtbl nil nil acc)) sdefs)
+          (let* ((evts (reverse (nth 2 p1)))
+                 (usemap (fx> nlbls 8))
+                 (ltbl (if usemap (map) nil))
+                 (lay (if (nth 4 p1)
+                        (let* ((tbla (if usemap (xa-build-tbla-map evts (map)) (xa-build-tbla-alist evts nil)))
+                               (rel (xa-relax-fn-events evts pos 0 tbla usemap gtbl ltbl nil)))
+                          (cons (fx+ (car rel) (nth 1 p1)) (cdr rel)))
+                        (let ((tp (xa-apply-evts-nobr evts 0 usemap gtbl ltbl)))
+                          (list (car p1) (car tp) (cdr tp) nil))))
+                 (g1 (nth 1 lay))
+                 (a1 (xa-stream-fn-pass2-loop insts pos g1 (nth 2 lay) (nth 3 lay) acc)))
+            (cons (list (car lay) g1 a1) (xa-par-add-event-defs evts g1 sdefs))))))))
+
+;; Export only named labels, in reverse definition order matching the worker's original IR walk.
+(def xa-par-add-event-defs (evts tbl acc)
+  (if (null evts)
+    acc
+    (let ((ev (car evts)))
+      (if (and (pairp ev) (fx= (fxand (car ev) 63) 0))
+        (let ((lbl (cdr (cdr ev))))
+          (if (stringp lbl)
+            (xa-par-add-event-defs (cdr evts) tbl (cons (cons lbl (get tbl lbl)) acc))
+            (xa-par-add-event-defs (cdr evts) tbl acc)))
+        (xa-par-add-event-defs (cdr evts) tbl acc)))))
+
 ;; Peephole-optimize and assemble one function into a parallel worker's chunk stream, recording exported string label offsets.
 (def xa-par-flush-ir (mod sst sdefs)
   (let ((raw (xa-cmod-xcmcode mod)))
@@ -3015,45 +3052,52 @@
           (xa-par-preintern-case-cls (cdr cls) m1 (cons (cdr cl) stk)))
         (xa-par-preintern-case-cls (cdr cls) mod stk)))))
 
-;; Iteratively scan function bodies to pre-intern strings, bignums, quoted symbols, and `case` keys so parallel workers share IDs.
+;; Read a pair head only when its length could match a special literal form.
+(def xa-par-preintern-head (hd)
+  (if (symbolp hd)
+    (let* ((s (str hd))
+           (n (len s)))
+      (if (or (fx= n 4) (fx= n 5)) (string-downcase s) ""))
+    ""))
+
+;; Pre-intern one node; descend into its left child without consing it onto the traversal stack.
+(def xa-par-preintern-node (cur rem mod)
+  (cond
+    ((stringp cur)
+     (xa-par-preintern-loop rem (cdr (xa-cmod-intern-str cur mod))))
+    ((numberp cur)
+     (if (xa-fixnum-fits cur)
+       (xa-par-preintern-loop rem mod)
+       (xa-par-preintern-loop rem (cdr (xa-cmod-intern-big (str cur) mod)))))
+    ((pairp cur)
+     (let* ((hd (car cur))
+            (tl (cdr cur))
+            (name (xa-par-preintern-head hd)))
+       (cond
+         ((equal name "quote")
+          (xa-par-preintern-loop rem
+            (if (pairp tl)
+              (let ((qv (car tl)))
+                (cond
+                  ((stringp qv) (cdr (xa-cmod-intern-str qv mod)))
+                  ((numberp qv) (if (xa-fixnum-fits qv) mod (cdr (xa-cmod-intern-big (str qv) mod))))
+                  ((and (symbolp qv) (not (null qv)) (not (eq qv t)))
+                   (cdr (xa-cmod-intern-sym (str qv) mod)))
+                  (t mod)))
+              mod)))
+         ((and (equal name "case") (pairp tl))
+          (let ((pr (xa-par-preintern-case-cls (cdr tl) mod (cons (car tl) rem))))
+            (xa-par-preintern-loop (cdr pr) (car pr))))
+         (t (xa-par-preintern-node hd (cons tl rem) mod)))))
+    ((vecp cur)
+     (xa-par-preintern-loop (xa-par-push-vec cur (- (len cur) 1) rem) mod))
+    (t (xa-par-preintern-loop rem mod))))
+
+;; Visit literals in source order so parallel workers share the same pre-assigned IDs.
 (def xa-par-preintern-loop (stk mod)
   (if (null stk)
     mod
-    (let* ((cur (car stk))
-           (rem (cdr stk)))
-      (cond
-        ((stringp cur)
-         (xa-par-preintern-loop rem (cdr (xa-cmod-intern-str cur mod))))
-        ((numberp cur)
-         (if (xa-fixnum-fits cur)
-           (xa-par-preintern-loop rem mod)
-           (xa-par-preintern-loop rem (cdr (xa-cmod-intern-big (str cur) mod)))))
-        ((pairp cur)
-         (let ((hd (car cur)))
-           (cond
-             ((and (symbolp hd) (equal (string-downcase (str hd)) "quote"))
-              (if (pairp (cdr cur))
-                (let ((qv (cadr cur)))
-                  (cond
-                    ((stringp qv)
-                     (xa-par-preintern-loop rem (cdr (xa-cmod-intern-str qv mod))))
-                    ((numberp qv)
-                     (if (xa-fixnum-fits qv)
-                       (xa-par-preintern-loop rem mod)
-                       (xa-par-preintern-loop rem (cdr (xa-cmod-intern-big (str qv) mod)))))
-                    ((and (symbolp qv) (not (null qv)) (not (eq qv t)))
-                     (xa-par-preintern-loop rem (cdr (xa-cmod-intern-sym (str qv) mod))))
-                    (t (xa-par-preintern-loop rem mod))))
-                (xa-par-preintern-loop rem mod)))
-             ((and (symbolp hd)
-                (equal (string-downcase (str hd)) "case")
-                (pairp (cdr cur)))
-              (let ((pr (xa-par-preintern-case-cls (cdr (cdr cur)) mod (cons (cadr cur) rem))))
-                (xa-par-preintern-loop (cdr pr) (car pr))))
-             (t (xa-par-preintern-loop (cons hd (cons (cdr cur) rem)) mod)))))
-        ((vecp cur)
-         (xa-par-preintern-loop (xa-par-push-vec cur (- (len cur) 1) rem) mod))
-        (t (xa-par-preintern-loop rem mod))))))
+    (xa-par-preintern-node (car stk) (cdr stk) mod)))
 
 ;; Pre-intern literals across all module functions (including `--trace` wrappers) prior to 4-way parallel codegen.
 (def xa-par-preintern-defuns (names mod)
@@ -3412,35 +3456,43 @@
 (def xa-compile-air-x64-to-jit-sandbox (forms0 symalist jitvbase caps) !io
   (xa-be-x64-compile-jit-sandbox forms0 symalist jitvbase caps))
 
+;; Find the two runtime architecture markers without building a throwaway assembler label map.
+;; AArch64 takes precedence if both markers are present, just as in the legacy table lookup.
+(def xa-jit-host-kind (symalist air-x64-p)
+  (if (null symalist)
+    (if air-x64-p 'air-x64 'legacy)
+    (let ((nm (car (car symalist))))
+      (cond
+        ((equal nm "__xa_arch_a64") 'air-a64)
+        ((equal nm "__xa_arch_x64_air") (xa-jit-host-kind (cdr symalist) t))
+        (t (xa-jit-host-kind (cdr symalist) air-x64-p))))))
+
 ;; Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
-;; `rt_jit_symtab` sentinel: `__xa_arch_a64` -> AIR AArch64, `__xa_arch_x64_air` (air-m4b hosts) -> AIR x86-64,
-;; otherwise the legacy x86-64 codegen for legacy-runtime hosts.
+;; `rt_jit_symtab` marker. Only the legacy path needs an assembler label map here.
 (def xa-jit-compile (forms symalist jitvbase) (!jit !io !try)
-  (let ((seedtbl (xa-build-sym-tbl-loop symalist nil)))
-    (cond
-      ((not (null (xa-sb-get "__xa_arch_a64" seedtbl)))
-       (xa-be-a64-compile-jit forms symalist jitvbase))
-      ((not (null (xa-sb-get "__xa_arch_x64_air" seedtbl)))
-       (xa-be-x64-compile-jit forms symalist jitvbase))
-      (t
-       (let* ((uforms (xa-expand-user-macros forms))
-              (mforms (xa-prep-forms-with uforms (xa-forms-use-std-p (list uforms))))
-              (no-tc (xa-cli-no-typecheck-p))
-              (mod0a (xa-cmod-new))
-              (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
-              (mod1 (xa-scan-top-loop-pre mforms mod0))
-              (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
-              (mod1f (xa-infer-fixparams mod1s))
-              (mod1ty (xa-infer-types-mod mod1f))
-              (inltbl (xa-build-inline-tbl-mod mod1ty nil))
-              (mod1b (xa-cmod-upd mod1ty :inline inltbl))
-              (sst0 (xa-stream-new 0 seedtbl))
-              (dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))
-              (ipr (xa-stream-compile-init-as "xa_init_program" (car dpr) jitvbase (cdr dpr)))
-              (modf (car ipr))
-              (sstf (cdr ipr))
-              (udata (xa-build-user-data modf)))
-         (xa-stream-finish-jit sstf udata jitvbase))))))
+  (case (xa-jit-host-kind symalist nil)
+    (air-a64 (xa-be-a64-compile-jit forms symalist jitvbase))
+    (air-x64 (xa-be-x64-compile-jit forms symalist jitvbase))
+    (else
+      (let* ((seedtbl (xa-build-sym-tbl-loop symalist nil))
+             (uforms (xa-expand-user-macros forms))
+             (mforms (xa-prep-forms-with uforms (xa-forms-use-std-p (list uforms))))
+             (no-tc (xa-cli-no-typecheck-p))
+             (mod0a (xa-cmod-new))
+             (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+             (mod1 (xa-scan-top-loop-pre mforms mod0))
+             (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
+             (mod1f (xa-infer-fixparams mod1s))
+             (mod1ty (xa-infer-types-mod mod1f))
+             (inltbl (xa-build-inline-tbl-mod mod1ty nil))
+             (mod1b (xa-cmod-upd mod1ty :inline inltbl))
+             (sst0 (xa-stream-new 0 seedtbl))
+             (dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))
+             (ipr (xa-stream-compile-init-as "xa_init_program" (car dpr) jitvbase (cdr dpr)))
+             (modf (car ipr))
+             (sstf (cdr ipr))
+             (udata (xa-build-user-data modf)))
+        (xa-stream-finish-jit sstf udata jitvbase)))))
 
 ;; Sandbox source shape/cost guard. Compilation runs before fuel applies and the compiler recurses over the
 ;; source shape, so hostile sources could (a) overflow the native stack of the host/daemon (nested ~10^5
@@ -3525,46 +3577,44 @@
 ;; Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and
 ;; no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
 (def xa-jit-compile-sandbox (forms0 symalist jitvbase caps) !io
-  (let ((seedtbl (xa-build-sym-tbl-loop symalist nil)))
-    (cond
-      ((not (null (xa-sb-get "__xa_arch_a64" seedtbl)))
-       (xa-be-a64-compile-jit-sandbox forms0 symalist jitvbase caps))
-      ((not (null (xa-sb-get "__xa_arch_x64_air" seedtbl)))
-       (xa-be-x64-compile-jit-sandbox forms0 symalist jitvbase caps))
-      (t
-       (let* ((forms (xa-norm-vec-lits forms0))
-              (_dchk (xa-sbx-check-depth forms))
-              (_chk (xa-check-no-internal-ops forms))
-              (_pchk (xa-check-pure-syntax forms))
-              (_sbok (xa-sb-validate-ast forms))
-              (_nchk (xa-mod-chk-nested-modimp forms))
-              (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules forms) forms))
-              (_nomac (if (xa-umac-has-defmacro-p mforms)
-                        (error "defmacro is not supported inside xa-jit-sandbox; pre-expand macros first")
-                        t))
-              (expanded (xa-expand-macros-lim mforms 20000))
-              (_dchk2 (xa-sbx-check-depth expanded))
-              (_nstd (xa-sb-check-no-std-redef expanded))
-              (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
-              (cspec (xa-sandbox-caps-spec caps))
-              (cf (xa-cflags-with-no-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p)))
-              (mod0a (xa-cmod-new))
-              (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
-              (mod1 (xa-scan-top-loop pforms mod0))
-              (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
-              (mod1s (xa-shake-mod mod1u nil))
-              (mod1c (xa-check-caps-mod mod1s))
-              (mod1f (xa-infer-fixparams mod1c))
-              (mod1ty (xa-infer-types-mod mod1f))
-              (inltbl nil)
-              (mod1b (xa-cmod-upd mod1ty :inline inltbl))
-              (sst0 (xa-stream-new 0 seedtbl))
-              (dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))
-              (ipr (xa-stream-compile-init-as "xa_init_program" (car dpr) jitvbase (cdr dpr)))
-              (modf (car ipr))
-              (sstf (cdr ipr))
-              (udata (xa-build-user-data modf)))
-         (xa-stream-finish-jit sstf udata jitvbase))))))
+  (case (xa-jit-host-kind symalist nil)
+    (air-a64 (xa-be-a64-compile-jit-sandbox forms0 symalist jitvbase caps))
+    (air-x64 (xa-be-x64-compile-jit-sandbox forms0 symalist jitvbase caps))
+    (else
+      (let* ((seedtbl (xa-build-sym-tbl-loop symalist nil))
+             (forms (xa-norm-vec-lits forms0))
+             (_dchk (xa-sbx-check-depth forms))
+             (_chk (xa-check-no-internal-ops forms))
+             (_pchk (xa-check-pure-syntax forms))
+             (_sbok (xa-sb-validate-ast forms))
+             (_nchk (xa-mod-chk-nested-modimp forms))
+             (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules forms) forms))
+             (_nomac (if (xa-umac-has-defmacro-p mforms)
+                       (error "defmacro is not supported inside xa-jit-sandbox; pre-expand macros first")
+                       t))
+             (expanded (xa-expand-macros-lim mforms 20000))
+             (_dchk2 (xa-sbx-check-depth expanded))
+             (_nstd (xa-sb-check-no-std-redef expanded))
+             (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
+             (cspec (xa-sandbox-caps-spec caps))
+             (cf (xa-cflags-with-no-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p)))
+             (mod0a (xa-cmod-new))
+             (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
+             (mod1 (xa-scan-top-loop pforms mod0))
+             (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
+             (mod1s (xa-shake-mod mod1u nil))
+             (mod1c (xa-check-caps-mod mod1s))
+             (mod1f (xa-infer-fixparams mod1c))
+             (mod1ty (xa-infer-types-mod mod1f))
+             (inltbl nil)
+             (mod1b (xa-cmod-upd mod1ty :inline inltbl))
+             (sst0 (xa-stream-new 0 seedtbl))
+             (dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))
+             (ipr (xa-stream-compile-init-as "xa_init_program" (car dpr) jitvbase (cdr dpr)))
+             (modf (car ipr))
+             (sstf (cdr ipr))
+             (udata (xa-build-user-data modf)))
+        (xa-stream-finish-jit sstf udata jitvbase)))))
 
 ;; Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 (def xa-xao-text-rel5 (opc lbl pos rem tbl chs defs rels)
@@ -3642,7 +3692,7 @@
   (let ((r (xa-xao-enc-text-chs codeinsts)))
     (list (nth 0 r) (xa-chunks-to-hex-loop (nth 1 r) nil) (nth 2 r) (nth 3 r))))
 
-;; Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+;; Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 (def xa-xao-enc-text-bin (codeinsts)
   (let ((r (xa-xao-enc-text-chs codeinsts)))
     (list (nth 0 r) (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r))))
@@ -3678,7 +3728,7 @@
   (let ((r (xa-xao-enc-data-chs datainsts)))
     (list (nth 0 r) (xa-chunks-to-hex-loop (nth 1 r) nil) (nth 2 r) (nth 3 r))))
 
-;; Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+;; Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 (def xa-xao-enc-data-bin (datainsts)
   (let ((r (xa-xao-enc-data-chs datainsts)))
     (list (nth 0 r) (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r))))
@@ -3976,7 +4026,7 @@
         ((> (car (cdr hit)) 0) (xa-emit-stdlib-hooks-in mod))
         (t mod)))))
 
-;; Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO6` payloads.
+;; Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads.
 (def xa-zero-bytes-loop (n acc)
   (cond
     ((fx<= n 0) acc)
@@ -4019,7 +4069,7 @@
     ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
     ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
     ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    (t (error "Invalid hex digit in XAO6"))))
+    (t (error "Invalid hex digit in XAO7"))))
 
 ;; Decode the trailing `< 4` bytes of a hex string into raw bytes.
 (def xa-xao6-hex-dec-tail (s i end acc)
@@ -4056,7 +4106,7 @@
         ((fx< ca cb) -1)
         (t 1)))))
 
-;; Strict lexicographical `<` predicate on strings for deterministic `XAO6` table sorting.
+;; Strict lexicographical `<` predicate on strings for deterministic `XAO7` table sorting.
 (def xa-xao6-str< (a b)
   (let* ((la (len a))
          (lb (len b))
@@ -4099,7 +4149,7 @@
     ((null (cdr runs)) (car runs))
     (t (xa-xao6-msort-str-runs (xa-xao6-merge-str-pass runs nil)))))
 
-;; Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps.
+;; Deterministically sort a list of strings via natural merge sort for `XAO7` binary maps.
 (def xa-xao6-sort-str-list ((xs xa-comp-str-list)) -> xa-comp-str-list
   (if (or (null xs) (null (cdr xs)))
     xs
@@ -4153,7 +4203,7 @@
     ((equal (car (car defs)) "_start") t)
     (t (xa-xao6-has-start-def (cdr defs)))))
 
-;; Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO6`.
+;; Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`.
 (def xa-xao6-obj-has-local-pfx (obj-id)
   (let ((n (len obj-id)))
     (and (fx>= n 3)
@@ -4166,7 +4216,7 @@
   (or (and has-pfx (string-eq-at sym 0 obj-id))
       (and is-text (string-eq-at sym 0 "xbody:"))))
 
-;; Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO6`.
+;; Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
 (def xa-xao6-split-defs-loop (defs obj-id has-pfx sec sec-len loc-map gacc)
   (if (null defs)
     (cons (if (null gacc) "" (bytes-concat (reverse gacc))) loc-map)
@@ -4215,7 +4265,7 @@
            (cons sym (cons (bytes-u32 (len sym)) (cons (bytes-u32 off) gacc)))
            xacc))))))
 
-;; Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO6` kind codes (0..3).
+;; Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO7` kind codes (0..3).
 (def xa-xao6-a64-rel-kind (tag)
   (cond
     ((equal tag "TEXT_REL_A64_CALL26") 0)
@@ -4224,7 +4274,7 @@
     ((equal tag "TEXT_REL_A64_ABS64") 3)
     (t (error (cat "Unknown AArch64 reloc tag: " tag)))))
 
-;; Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO6`.
+;; Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO7`.
 (def xa-xao6-pack-a64-trels (rels acc)
   (if (null rels)
     (reverse acc)
@@ -4236,9 +4286,9 @@
                (fx< off 536870912)
                (or (fx= kind 3) (fx= (fxand off 3) 0)))
         (xa-xao6-pack-a64-trels (cdr rels) (cons (cons (fxor (fxshl kind 29) off) sym) acc))
-        (error (cat "Malformed AArch64 XAO6 text reloc offset: " (str off)))))))
+        (error (cat "Malformed AArch64 XAO7 text reloc offset: " (str off)))))))
 
-;; Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO6`.
+;; Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO7`.
 (def xa-xao6-intern-rels-loop (rels loc-map smap srev cnt out)
   (if (null rels)
     (list (reverse out) smap srev cnt)
@@ -4267,7 +4317,7 @@
         (cdr rps)
         (cons (bytes-u32 (cdr p)) (cons (bytes-u32 (car p)) acc))))))
 
-;; Sort x86-64 relocations by offset and serialize them into `XAO6` binary format.
+;; Sort x86-64 relocations by offset and serialize them into `XAO7` binary format.
 (def xa-xao6-pack-rel-pairs (rps)
   (if (null rps) "" (xa-xao6-pack-rel-pairs-loop (xa-xao6-sort-by-car-fx rps) nil)))
 
@@ -4284,7 +4334,7 @@
     (reverse acc)
     (xa-xao6-untag-rel-pairs (cdr tagged) (cons (cdr (car tagged)) acc))))
 
-;; Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO6` binary format.
+;; Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO7` binary format.
 (def xa-xao6-pack-rel-pairs-a64 (rps)
   (if (null rps)
     ""
@@ -4299,7 +4349,7 @@
         (cdr syms)
         (cons s (cons (bytes-u32 (len s)) acc))))))
 
-;; Serialize exported function records into `XAO6` binary format, replacing local closure/name refs with direct offsets when possible.
+;; Serialize exported function records into `XAO7` binary format, replacing local closure/name refs with direct offsets when possible.
 (def xa-xao6-pack-exports-loop (names mod loc-map xclo-map acc)
   (if (null names)
     (if (null acc) "" (bytes-concat (reverse acc)))
@@ -4334,12 +4384,12 @@
         (cdr keys) mp
         (cons (bytes-u64 (get mp k)) (cons k (cons (bytes-u32 (len k)) acc)))))))
 
-;; Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections.
+;; Sort and serialize a string-to-u64 metadata map for `XAO7` uniqueness/capability sections.
 (def xa-xao6-pack-u64-map ((mp xa-comp-u64-map)) -> str
   (let ((keys (map-keys mp)))
     (if (null keys) "" (xa-xao6-pack-u64-map-loop (xa-xao6-sort-str-list keys) mp nil))))
 
-;; Collect exported functions' unique-parameter bitmasks into a map for `XAO6`.
+;; Collect exported functions' unique-parameter bitmasks into a map for `XAO7`.
 (def xa-xao6-collect-uexp (names utbl acc)
   (if (null names)
     acc
@@ -4354,21 +4404,21 @@
           (xa-xao6-collect-uexp (cdr names) utbl
             (if (> umask 0) (put acc (string-downcase fname) umask) acc)))))))
 
-;; Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization.
+;; Convert `(name . mask)` pairs into a lowercased map for `XAO7` serialization.
 (def (xa-xao6-pairs-to-map v) ((pairs (xa-comp-str-alist v)) (mp (map str v))) -> (map str v)
   (if (null pairs)
     mp
     (let ((p (car pairs)))
       (xa-xao6-pairs-to-map (cdr pairs) (put mp (string-downcase (car p)) (cdr p))))))
 
-;; Collect caller-checked extern uniqueness bitmasks into a map for `XAO6`.
+;; Collect caller-checked extern uniqueness bitmasks into a map for `XAO7`.
 (def xa-xao6-collect-uchk (mod)
   (let ((globs (xa-cmod-xcmglobs mod)))
     (if (null globs)
       (map)
       (xa-xao6-pairs-to-map (xa-xao-collect-checked-uniq (map-keys globs) globs nil) (map)))))
 
-;; Collect exported functions' required capability bitmasks into a map for `XAO6`.
+;; Collect exported functions' required capability bitmasks into a map for `XAO7`.
 (def xa-xao6-collect-cexp (names mod acc)
   (if (null names)
     acc
@@ -4383,7 +4433,7 @@
       (xa-xao6-collect-cexp (cdr names) mod
         (if (> cmask 0) (put acc low cmask) acc)))))
 
-;; Collect caller-checked extern capability bitmasks into a map for `XAO6`.
+;; Collect caller-checked extern capability bitmasks into a map for `XAO7`.
 (def xa-xao6-collect-cchk (mod)
   (let ((globs (xa-cmod-xcmglobs mod)))
     (if (null globs)
@@ -5002,7 +5052,7 @@
     (xa-compile-xao7-a64-core forms objid (car u) nil (cdr u))))
 
 ;;; ---------------------------------------------------------------------------
-;;; x86-64 AIR XAO1 / XAO6 compilation (portable runtime + AIR x86-64 backend)
+;;; x86-64 AIR XAO1 / XAO7 compilation (portable runtime + AIR x86-64 backend)
 ;;; ---------------------------------------------------------------------------
 
 ;; Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
@@ -5026,7 +5076,7 @@
       (xa-air-xao-x64-flatten-irs (cdr irs) mod (xa-rev-prepend opt acc)))))
 
 ;; Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
-;; accumulator, using M4b's buffer-based quote emitter so AIR XAO6 init never reaches the legacy code generator.
+;; accumulator, using M4b's buffer-based quote emitter so AIR XAO7 init never reaches the legacy code generator.
 (def xa-air-xao-x64-quotes-buf (wquos qenv acc)
   (if (null wquos)
     acc
@@ -7457,20 +7507,21 @@
     (let ((mn (string-downcase (str (nth 1 (car ready))))))
       (xa-umac-ready-set (cdr ready) (xa-avl-put mn t acc)))))
 
+;; Scan one cdr spine for macro name mentions, queuing only nested pairs.
+(def xa-umac-mentions-spine (x rem rset)
+  (cond
+    ((pairp x)
+     (let ((hd (car x)))
+       (cond
+         ((pairp hd) (xa-umac-mentions-spine hd (cons (cdr x) rem) rset))
+         ((and (symbolp hd) (xa-sb-has-p (string-downcase (str hd)) rset)) t)
+         (t (xa-umac-mentions-spine (cdr x) rem rset)))))
+    ((and (symbolp x) (xa-sb-has-p (string-downcase (str x)) rset)) t)
+    (t (xa-umac-mentions-any rem rset))))
+
 ;; Fast pre-filter checking whether a top-level form mentions any macro name in `rset` before shipping it to the sandbox.
 (def xa-umac-mentions-any (stk rset)
-  (if (null stk)
-    nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((symbolp x)
-         (if (xa-sb-has-p (string-downcase (str x)) rset)
-           t
-           (xa-umac-mentions-any rem rset)))
-        ((pairp x)
-         (xa-umac-mentions-any (cons (car x) (cons (cdr x) rem)) rset))
-        (t (xa-umac-mentions-any rem rset))))))
+  (if (null stk) nil (xa-umac-mentions-spine (car stk) (cdr stk) rset)))
 
 ;; Partition program forms into untouched `(keep . form)` entries, dropped ready `defmacro`s, and `(idx . form)` sandbox work items.
 (def xa-umac-partition (forms rset idx skel work)
@@ -9437,17 +9488,23 @@
      (fxor mask 32))
     (t mask)))
 
-;; Scan expanded forms to compute the bitmask of stdlib hooks and persistent-vector routines required by the program.
-(def xa-air-hook-mask (stk mask)
-  (if (null stk)
-    mask
-    (let ((x (car stk)))
-      (cond
-        ((pairp x)
-         (xa-air-hook-mask (cons (car x) (cons (cdr x) (cdr stk))) mask))
-        ((symbolp x)
-         (xa-air-hook-mask (cdr stk) (xa-air-hook-mask-sym (string-downcase (str x)) mask)))
-        (t (xa-air-hook-mask (cdr stk) mask))))))
+;; Walk expanded forms only until all requested hooks are found. Keep the active subtree out of the worklist.
+(def xa-air-hook-mask-walk (x stk mask want)
+  (cond
+    ((fx= (fxand mask want) want) mask)
+    ((pairp x)
+     (xa-air-hook-mask-walk (car x) (cons (cdr x) stk) mask want))
+    (t
+     (let ((next (if (symbolp x) (xa-air-hook-mask-sym (string-downcase (str x)) mask) mask)))
+       (if (null stk)
+         next
+         (xa-air-hook-mask-walk (car stk) (cdr stk) next want))))))
+
+;; Scan just the hooks this backend can use; explicit stdlib definitions make the scan unnecessary.
+(def xa-air-needed-hook-mask (forms no-std-hooks-p has-user-std)
+  (if has-user-std
+    0
+    (xa-air-hook-mask-walk forms nil 0 (if no-std-hooks-p 32 53))))
 
 ;; Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
 (def xa-air-std-roots (no-std-hooks-p mask tfn)
@@ -9481,10 +9538,40 @@
                             (cons "try-parse-lisp" r4))))))))))))
       r4)))
 
+;; Seed and visit public roots, stopping when every definition is already proven reachable.
+(def xa-air-shake-all-loop (work funs vis remaining)
+  (cond
+    ((fx= (map-len vis) remaining) nil)
+    ((null work) vis)
+    (t
+     (let* ((frec (xa-sb-get-val (car work) funs))
+            (res (xa-ref-scan-loop (nth 3 frec) funs vis (cdr work))))
+       (xa-air-shake-all-loop (cdr res) funs (car res) remaining)))))
+
+;; Use a saturated reachable set to retain the original function order without walking every public body.
+(def xa-air-shake-all-std (mod)
+  (let* ((names (xa-cmod-xcmfunord mod))
+         (funs (xa-cmod-xcmfuns mod))
+         (pubs (xa-shake-collect-pub names (xa-cmod-xcmlocals mod) nil))
+         (stds (list "xa-std-parse-lisp" "xa-std-format-sexp" "xa-std-format-program" "xa-std-sort-keys" "xa-std-f64-parse"))
+         (tfn (xa-cmod-trace-fn mod))
+         (roots (if (and (not (null tfn)) (fx> (len tfn) 0)) (cons "xa-std-json-str" stds) stds))
+         (seeds (xa-shake-seed-names roots funs (map) nil))
+         (r1 (xa-shake-seed-names pubs funs (car seeds) (cdr seeds)))
+         (r2 (xa-ref-scan-loop (xa-cmod-xcmtops mod) funs (car r1) (cdr r1)))
+         (vis (xa-air-shake-all-loop (cdr r2) funs (car r2) (map-len funs))))
+    (if (null vis)
+      mod
+      (let ((kept (xa-shake-filter-ord names vis nil))
+            (v (cdr (cdr (cdr mod)))))
+        (xa-cmod-with-v mod (put v 1 kept))))))
+
 ;; Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required stdlib hook roots.
 (def xa-air-shake-mod (mod force std-roots keep-all-std-p)
   (if keep-all-std-p
-    (xa-shake-mod-opts mod force t)
+    (if (and force (null (xa-cmod-xcmexports mod)) (not (null (xa-cmod-xcmfuns mod))))
+      (xa-air-shake-all-std mod)
+      (xa-shake-mod-opts mod force t))
     (let* ((exps (xa-cmod-xcmexports mod))
            (funs (xa-cmod-xcmfuns mod))
            (r0 (xa-shake-seed-names std-roots funs nil nil)))
@@ -9509,8 +9596,8 @@
              nil))
          (cflags (xa-cflags-with-no-tc cflags0 no-tc))
          (uforms (if pre-p forms (xa-expand-user-macros forms)))
-         (hmask (xa-air-hook-mask (list uforms) 0))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
+         (hmask (xa-air-needed-hook-mask uforms no-std-hooks-p has-user-std))
          (need-embed (or (null no-std-hooks-p)
                          has-user-std
                          (not (null tfn))
@@ -9871,8 +9958,9 @@
                (ir-list (nth 0 payload))
                (new-mod (nth 1 payload))
                (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2 ir-list)))
-               (nsst (xa-stream-add-fn-ir opt 0 sst))
-               (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
+               (streamed (xa-par-stream-fn opt sst sdefs))
+               (nsst (car streamed))
+               (nsdefs (cdr streamed)))
           (xa-air-par-compile-chunk-loop (cdr funcs) fn-lbl-map data-map
             (xa-par-reset-code new-mod) fast-ra-p nsst nsdefs target))))))
 
@@ -10163,8 +10251,9 @@
                (ir-list (nth 0 payload))
                (new-mod (nth 1 payload))
                (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2 ir-list)))
-               (nsst (xa-stream-add-fn-ir opt 0 sst))
-               (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
+               (streamed (xa-par-stream-fn opt sst sdefs))
+               (nsst (car streamed))
+               (nsdefs (cdr streamed)))
           (xa-air-par-opt-compile-chunk-loop (cdr funcs) fn-lbl-map data-map vctx
             (xa-par-reset-code new-mod) fast-ra-p nsst nsdefs target))))))
 
@@ -10313,8 +10402,9 @@
                (ir-list (nth 0 payload))
                (new-mod (nth 1 payload))
                (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2 ir-list)))
-               (nsst (xa-stream-add-fn-ir opt 0 sst))
-               (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
+               (streamed (xa-par-stream-fn opt sst sdefs))
+               (nsst (car streamed))
+               (nsdefs (cdr streamed)))
           (xa-air-par-fused-chunk-loop (cdr hfuncs) data-kinds funs top-fn prof
             fn-lbl-map data-map (xa-par-reset-code new-mod) nsst nsdefs target))))))
 
@@ -10945,7 +11035,42 @@
          (smod3 (xa-cmod-upd smod2b :code nil)))
     (cons smod3 sst2)))
 
-;; Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime, honoring
+;; True if a relocation names a runtime symbol that the minimal M4a image does not define.
+(def xa-air-m4a-missing-rt-label-p (lbl tbl)
+  (and (stringp lbl) (fx>= (len lbl) 3) (equal (sub lbl 0 3) "rt_")
+       (null (xa-lbl-get-val lbl tbl))))
+
+;; Scan the serial M4a code stream's deferred rel32/RIP-relative references.
+(def xa-air-m4a-missing-code-rt-p (rev-code tbl)
+  (if (null rev-code)
+    nil
+    (let ((chunk (car rev-code)))
+      (if (and (pairp chunk) (xa-air-m4a-missing-rt-label-p (car chunk) tbl))
+        t
+        (xa-air-m4a-missing-code-rt-p (cdr rev-code) tbl)))))
+
+;; Include absolute runtime relocations in static closure and export data.
+(def xa-air-m4a-missing-data-rt-p (data tbl)
+  (if (null data)
+    nil
+    (let ((ins (car data)))
+      (if (and (equal (car ins) 47) (xa-air-m4a-missing-rt-label-p (nth 1 ins) tbl))
+        t
+        (xa-air-m4a-missing-data-rt-p (cdr data) tbl)))))
+
+;; Keep the historical small runtime for core-only binaries; link the shared full runtime on demand.
+;; Inspect emitted relocations rather than maintaining a separate list of AIR-lowering dependencies.
+(def xa-air-m4a-finish-elf (sst rtdata udata cmod prof) (!jit !try)
+  (let* ((rt (xa-norm-insts rtdata))
+         (user (xa-norm-insts udata))
+         (tbl (xa-air-m4b-collect-data-lbls user (xa-air-m4b-collect-data-lbls rt (nth 1 sst)))))
+    (if (or (xa-air-m4a-missing-code-rt-p (nth 2 sst) tbl)
+            (xa-air-m4a-missing-data-rt-p rt tbl)
+            (xa-air-m4a-missing-data-rt-p user tbl))
+      (xa-compile-air-m4b-cmod-elf cmod prof)
+      (xa-stream-finish-elf sst rt user 0))))
+
+;; Compile forms into a self-contained M4a x86-64 ELF64 binary, honoring
 ;; `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 (def xa-compile-air-m4a-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t))
@@ -10985,7 +11110,7 @@
          (modf (car ipr))
          (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr)))
          (udata (xa-build-user-data modf)))
-    (xa-stream-finish-elf sstf rtdata udata 0)))
+    (xa-air-m4a-finish-elf sstf rtdata udata cmod0 prof)))
 
 ;; Default-option M4a build (no profiling, contracts, or tracing).
 (def xa-compile-air-m4a-elf-full (forms caps-str shk pure o2) (!jit !io !try)
@@ -13422,8 +13547,9 @@
                (ir-list (nth 0 payload))
                (new-mod (nth 1 payload))
                (opt (xa-peephole-o2 ir-list))
-               (nsst (xa-stream-add-fn-ir opt 0 sst))
-               (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
+               (streamed (xa-par-stream-fn opt sst sdefs))
+               (nsst (car streamed))
+               (nsdefs (cdr streamed)))
           (xa-air-m4b-par-fused-chunk-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
             (xa-par-reset-code new-mod) nsst nsdefs target jit1 nb-seen nb-acc (car rr) (cdr rr) pctx))))))
 
@@ -13431,7 +13557,15 @@
 (def xa-air-m4b-no-inline-p (cmod prof)
   (or prof (xa-cmod-trace-fn cmod) (xa-cmod-contracts-p cmod)))
 
-;; Inline and specialize the user code in one parallel M4b worker's data namespace.
+;; Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
+(def xa-air-m4b-worker-cmod (mod prof)
+  (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
+    nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
+    nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
+    (xa-cmod-o2-p mod)))
+
+;; Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
+;; registers lifted lambdas, and compiles each function into a packed x86-64 chunk.
 (def xa-air-m4b-par-fused-chunk (task)
   (let* ((k (nth 0 task))
          (base-id (nth 1 task))
@@ -13640,8 +13774,15 @@
 
 ;; True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
 ;; so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+;; Get the named export's membership without rebuilding the full ordered exports list.
 (def xa-air-m4b-jit-note-p (uses-jit-p cmod)
-  (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for cmod))))
+  (and uses-jit-p
+       (xa-sb-has-p "xa-jit-compile" (xa-cmod-xcmfuns cmod))
+       (xa-str-in-list-p "xa-jit-compile" (xa-cmod-xcmfunord cmod))
+       (let ((exports (xa-cmod-xcmexports cmod)))
+         (if (null exports)
+           (null (xa-sb-get-val "xa-jit-compile" (xa-cmod-xcmlocals cmod)))
+           (xa-str-in-list-p "xa-jit-compile" exports)))))
 
 ;; M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
 (def xa-air-m4b-stage3-compile (lfuncs fn-lbl-map data-map cmod0d top-fn sst2)
@@ -13685,8 +13826,8 @@
                                 (not (null (xa-sb-get "xa_jit_compile_sandbox" funs0)))))
                  (nworkers (if (fx>= n-f0 160) 8 4))
                  (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
-                 ;; Workers keep `funs` under --profile so each function can be tagged with its profiler fid.
-                 (cmodw (xa-air-strip-cmod-worker cmodp prof))
+                 ;; Workers need `funs` only to tag profiler fids; the parent retains the full module.
+                 (cmodw (xa-air-m4b-worker-cmod cmodp prof))
                  (wopts (list pre-jit-p prof (and (xa-cmod-o2-p cmod0) (null no-inl))))
                  (id0 (xa-cmod-xcmid cmodp))
                  (tasks (xa-air-split-fused-chunks-loop defs 0 nworkers 0 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil))
