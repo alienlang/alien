@@ -4,15 +4,33 @@
 ;;; Namespace: xa-air-l-* (internal), xa-air-lower-* (public API).
 
 ;;; ============================================================================
-;;; 0. Small Tail-Recursive Helpers
+;;; 0. Type Aliases & Small Tail-Recursive Helpers
 ;;; ============================================================================
 
+;; List of SSA variable names, diagnostic messages, or reserved identifier strings.
+(type xa-air-l-str-list (list str))
+
+;; List of generated or parameter symbol names in AST lowering.
+(type xa-air-l-sym-list (list sym))
+
+;; Pair of AIR-H opcode strings for compound accessor expansions (`cadr`/`cddr`/etc.).
+(type xa-air-l-str-pair (pair str str))
+
+;; String-to-string lookup map used by lowering environments and kind maps.
+(type xa-air-l-str-map (map str str))
+
+;; String membership set used by Tarjan SCC and f64 box-elision analyses.
+(type xa-air-l-str-set (map str bool))
+
+;; Function-name to effect-bitmask map used by interprocedural effect summarization.
+(type xa-air-l-eff-map (map str i64))
+
 ;; Check whether an integer fits in the signed 61-bit tagged fixnum range ([-2^60, 2^60-1]).
-(def xa-air-l-fixnum-fits (n)
+(def xa-air-l-fixnum-fits (n) -> bool
   (and (>= n -1152921504606846976) (<= n 1152921504606846975)))
 
 ;; Test whether a value is a symbol whose print name equals the target string.
-(def xa-air-l-sym-eq (s target)
+(def xa-air-l-sym-eq (s (target str)) -> bool
   (and (symbolp s) (equal (symbol-to-string s) target)))
 
 ;; Extract the leading symbol name of a list form as a string, or nil for non-symbol heads.
@@ -22,7 +40,7 @@
     nil))
 
 ;; Concatenate verifier error entries into a single `; `-delimited diagnostic string.
-(def xa-air-l-join-errs (errs acc)
+(def xa-air-l-join-errs (errs (acc str)) -> str
   (cond
     ((null errs) acc)
     ((pairp errs)
@@ -35,30 +53,30 @@
        (if (equal acc "") s (xa-cat3 acc "; " s))))))
 
 ;; Build an AIR return-type list containing the requested count of `val` entries.
-(def xa-air-l-n-vals (n acc)
+(def xa-air-l-n-vals ((n i64) (acc xa-air-l-str-list)) -> xa-air-l-str-list
   (if (fx<= n 0) acc (xa-air-l-n-vals (fx- n 1) (cons "val" acc))))
 
 ;; Take the first N elements of a list, padding missing tail slots with nil.
-(def xa-air-l-take-n (xs n acc)
+(def xa-air-l-take-n ((xs list) (n i64) (acc list)) -> list
   (cond
     ((fx<= n 0) (reverse acc))
     ((null xs) (xa-air-l-take-n nil (fx- n 1) (cons nil acc)))
     (t (xa-air-l-take-n (cdr xs) (fx- n 1) (cons (car xs) acc)))))
 
 ;; Wrap SSA variable names into `(var <name>)` AIR instruction operands.
-(def xa-air-l-map-vars (vnames acc)
+(def xa-air-l-map-vars ((vnames xa-air-l-str-list) (acc list)) -> list
   (if (null vnames)
     (reverse acc)
     (xa-air-l-map-vars (cdr vnames) (cons (list 'var (car vnames)) acc))))
 
 ;; Recognize `!`-prefixed capability or annotation symbols (length > 1, leading `!`).
-(def xa-air-l-bang-sym-p (x)
+(def xa-air-l-bang-sym-p (x) -> bool
   (and (symbolp x)
        (let ((s (symbol-to-string x)))
          (and (fx> (len s) 1) (fx= (char-code-at s 0) 33)))))
 
 ;; Check that a syntactic keyword is not shadowed by a lexical binding or user function.
-(def xa-air-l-kw-free-p (nm env fn-sigs)
+(def xa-air-l-kw-free-p ((nm str) env fn-sigs) -> bool
   (and (null (xa-sb-has-p nm env))
        (null (xa-sb-has-p nm fn-sigs))))
 
@@ -1424,7 +1442,7 @@
     (t nil)))
 
 ;; Map a binary comparison builtin (generic, fixnum, `eq`, `equal`) to its AIR-H `b1`-producing opcode.
-(def xa-air-l-cmp-op (hn)
+(def xa-air-l-cmp-op ((hn str))
   (cond
     ((equal hn "<") "h.lt")
     ((equal hn "<=") "h.le")
@@ -1441,7 +1459,7 @@
     (t nil)))
 
 ;; Map a unary structural builtin (`car`, `cdr`, `vec-len`, `string-length`) to its AIR-H opcode.
-(def xa-air-l-unary-h-op (hn)
+(def xa-air-l-unary-h-op ((hn str))
   (cond
     ((equal hn "car") "h.car")
     ((equal hn "cdr") "h.cdr")
@@ -1450,7 +1468,7 @@
     (t nil)))
 
 ;; Expand 2-deep cons accessors (`cadr`, `cddr`, `caar`, `cdar`) into ordered pairs of `h.car`/`h.cdr` opcodes.
-(def xa-air-l-compound-pair-ops (hn)
+(def xa-air-l-compound-pair-ops ((hn str))
   (cond
     ((equal hn "cadr") (cons "h.cdr" "h.car"))
     ((equal hn "cddr") (cons "h.cdr" "h.cdr"))
@@ -1459,7 +1477,7 @@
     (t nil)))
 
 ;; Map a binary fixnum, pair, vector, string-byte, or map builtin to its AIR-H opcode.
-(def xa-air-l-binary-h-op (hn)
+(def xa-air-l-binary-h-op ((hn str))
   (cond
     ((equal hn "fx+") "h.fx.add")
     ((equal hn "fx*") "h.fx.mul")
@@ -4914,14 +4932,14 @@
         (xa-sb-put (nth 0 info) (nth 2 info) adj-m)))))
 
 ;; Linear membership test for a string in a callee list (used to detect direct self-recursion cycles).
-(def xa-air-l-has-str-p (xs target)
+(def xa-air-l-has-str-p ((xs xa-air-l-str-list) (target str)) -> bool
   (cond
     ((null xs) nil)
     ((equal (car xs) target) t)
     (t (xa-air-l-has-str-p (cdr xs) target))))
 
 ;; Pop nodes off Tarjan's SCC stack down to the component root and remove them from the on-stack set.
-(def xa-air-l-tarjan-pop-scc (scc-stk on-scc root scc-acc)
+(def xa-air-l-tarjan-pop-scc ((scc-stk xa-air-l-str-list) (on-scc xa-air-l-str-set) (root str) (scc-acc xa-air-l-str-list)) -> list
   (if (null scc-stk)
     (list scc-acc nil on-scc)
     (let* ((x (car scc-stk))
@@ -4933,7 +4951,7 @@
         (xa-air-l-tarjan-pop-scc rem-stk on1 root acc1)))))
 
 ;; Bitwise-OR the already-solved effect summaries of all outgoing callees from a node in an SCC.
-(def xa-air-l-scc-callees-eff (callees eff-m acc)
+(def xa-air-l-scc-callees-eff ((callees xa-air-l-str-list) (eff-m xa-air-l-eff-map) (acc i64)) -> i64
   (if (null callees)
     acc
     (let ((e (xa-sb-get-val (car callees) eff-m)))
@@ -5089,21 +5107,21 @@
   (xa-air-lower-mod-forms-ext mod-name forms top-fn-name pure-clo-verified nil))
 
 ;; Test whether a string appears in a list of strings (used for reserved-name and capability-list checks).
-(def xa-air-l-cmod-in-str-list-p (s xs)
+(def xa-air-l-cmod-in-str-list-p ((s str) (xs xa-air-l-str-list)) -> bool
   (cond
     ((null xs) nil)
     ((equal s (car xs)) t)
     (t (xa-air-l-cmod-in-str-list-p s (cdr xs)))))
 
 ;; Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
-(def xa-air-l-cmod-tag-sym-name (pt)
+(def xa-air-l-cmod-tag-sym-name ((pt str)) -> str
   (let ((low (string-downcase pt)))
     (if (and (fx>= (len low) 7) (equal (sub low 0 7) "struct:"))
       (cat "__struct_" (sub low 7 (len low)))
       (cat "__struct_" low))))
 
 ;; Collapse a function body expression list into a single expression (wrapping multi-form bodies in `progn`).
-(def xa-air-l-cmod-body-expr (body)
+(def xa-air-l-cmod-body-expr ((body list))
   (cond
     ((null body) nil)
     ((null (cdr body)) (car body))
@@ -5170,7 +5188,7 @@
         (xa-air-l-cmod-has-struct-param-p (cdr ptypes) cmod)))))
 
 ;; Zip parameter symbols with their declared types in reverse order for inside-out guard wrapping.
-(def xa-air-l-cmod-rev-param-types (params ptypes pacc tacc)
+(def xa-air-l-cmod-rev-param-types ((params list) (ptypes list) (pacc list) (tacc list)) -> (pair list list)
   (if (null params)
     (cons pacc tacc)
     (let ((pt (if (pairp ptypes) (car ptypes) 0))
@@ -5178,7 +5196,7 @@
       (xa-air-l-cmod-rev-param-types (cdr params) npt (cons (car params) pacc) (cons pt tacc)))))
 
 ;; Wrap a function body in nested `if` runtime struct/ADT parameter guards preserving left-to-right check order.
-(def xa-air-l-cmod-wrap-param-guards-rev (rparams rptypes body cmod)
+(def xa-air-l-cmod-wrap-param-guards-rev ((rparams list) (rptypes list) (body list) cmod) -> list
   (if (or (null rparams) (null rptypes))
     body
     (let* ((p (car rparams))
@@ -5192,14 +5210,14 @@
 ;; The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
 ;; `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
 ;; are alpha-renamed first.
-(def xa-air-l-cmod-guard-reserved-names ()
+(def xa-air-l-cmod-guard-reserved-names () -> xa-air-l-str-list
   (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
     "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_error" "and" "or" "if" "let" "quote"
     "__air_ret" "__air_tag" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
 
 ;; Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 ;; struct/ADT guards.
-(def xa-air-l-cmod-any-reserved-param-p (params)
+(def xa-air-l-cmod-any-reserved-param-p ((params list)) -> bool
   (cond
     ((null params) nil)
     ((and (symbolp (car params))
@@ -5209,14 +5227,14 @@
 
 ;; Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 ;; by user parameters.
-(def xa-air-l-cmod-guard-fresh-params (params idx acc)
+(def xa-air-l-cmod-guard-fresh-params ((params list) (idx i64) (acc xa-air-l-sym-list)) -> xa-air-l-sym-list
   (if (null params)
     (reverse acc)
     (xa-air-l-cmod-guard-fresh-params (cdr params) (+ idx 1) (cons (sym (cat "__xa_gp" (str idx))) acc))))
 
 ;; Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
 ;; skipping a fixnum-only return guard).
-(def xa-air-l-cmod-raw-i64-ref-p (body)
+(def xa-air-l-cmod-raw-i64-ref-p ((body list)) -> bool
   (if (and (pairp body) (null (cdr body)))
     (let ((e (car body)))
       (and (pairp e) (symbolp (car e)) (equal (str (car e)) "__xa_raw_i64_ref")))
@@ -6342,7 +6360,7 @@
          (and (not (null ve)) (equal (str (nth 5 ve)) "h.vec.new")))))
 
 ;; Repeatedly divide by 2 to find the exponent `k` (<= 59) of a power-of-two integer, or return -1.
-(def xa-air-h2l-pow2-exp-loop (n k)
+(def xa-air-h2l-pow2-exp-loop (n (k i64)) -> i64
   (cond
     ((> k 59) -1)
     ((= n 1) k)
@@ -6350,13 +6368,13 @@
     (t (xa-air-h2l-pow2-exp-loop (/ n 2) (fx+ k 1)))))
 
 ;; Return `k >= 1` when `n` is a positive integer power of two (`2^k`), or -1 otherwise.
-(def xa-air-h2l-pow2-exp (n)
+(def xa-air-h2l-pow2-exp (n) -> i64
   (if (or (not (numberp n)) (f64p n) (<= n 1))
     -1
     (xa-air-h2l-pow2-exp-loop n 0)))
 
 ;; Compute `2^k` iteratively for building power-of-two modulo bitmasks.
-(def xa-air-h2l-pow2-val-loop (k acc)
+(def xa-air-h2l-pow2-val-loop ((k i64) acc)
   (if (fx<= k 0)
     acc
     (xa-air-h2l-pow2-val-loop (fx- k 1) (* acc 2))))
@@ -8016,16 +8034,16 @@
       (xa-air-h2l-scan-f64-uses-blks blocks (fx+ b 1) nb valtbl subst def-blk kmap mb2))))
 
 ;; Subtract `must-box` variables from box-elision candidates to form the final `elide-box-set`.
-(def xa-air-h2l-build-elide-set (cands must-box acc)
+(def xa-air-h2l-build-elide-set ((cands xa-air-l-str-list) (must-box xa-air-l-str-set) (acc xa-air-l-str-set)) -> xa-air-l-str-set
   (if (null cands)
     acc
     (let ((v (car cands)))
       (xa-air-h2l-build-elide-set (cdr cands) must-box
-        (if (xa-sb-has-p v must-box) acc (xa-sb-put v t acc))))))
+        (if (has must-box v) acc (put acc v t))))))
 
 ;; Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers
 ;; so their heap boxing can be skipped.
-(def xa-air-h2l-f64-elide-set (blocks nb valtbl subst kmap)
+(def xa-air-h2l-f64-elide-set ((blocks vec) (nb i64) valtbl subst kmap) -> xa-air-l-str-set
   (let* ((dr (xa-air-h2l-scan-f64-defs-blks blocks 0 nb valtbl subst kmap (map) nil))
          (cands (cdr dr)))
     (if (null cands)
@@ -8061,7 +8079,7 @@
       (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl (xa-air-h2l-close-blk nterm st2)))))
 
 ;; Check whether a block contains any arena or catch region enter/exit instruction.
-(def xa-air-h2l-insts-has-region-p (insts i n)
+(def xa-air-h2l-insts-has-region-p ((insts vec) (i i64) (n i64)) -> bool
   (if (fx>= i n)
     nil
     (let ((op (str (xa-air-inst-op (vec-ref insts i)))))
@@ -8074,7 +8092,7 @@
 
 ;; Check whether a function contains any region or handler block (which disables shared trap blocks
 ;; across region boundaries).
-(def xa-air-h2l-fn-has-region-p (blocks b nb)
+(def xa-air-h2l-fn-has-region-p ((blocks vec) (b i64) (nb i64)) -> bool
   (if (fx>= b nb)
     nil
     (let* ((blk (vec-ref blocks b))
