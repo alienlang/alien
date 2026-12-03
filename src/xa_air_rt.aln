@@ -381,6 +381,10 @@
         (error "xa-air-rt: expected (routine name ...)")
         (list fname params rets attrs body)))))
 
+;; Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
+(def xa-air-rt-nogc-ext-p (fnm)
+  (equal fnm "rt_sha256_blocks_shani"))
+
 ;; Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 (def xa-air-rt-default-sigs ()
   (let* ((m (map))
@@ -392,6 +396,7 @@
          (m (xa-sb-put "rt_clone_thread" (list "i64") m))
          (m (xa-sb-put "rt_jit_invoke_tramp" (list "val") m))
          (m (xa-sb-put "rt_sb_longjmp" nil m))
+         (m (xa-sb-put "rt_sha256_blocks_shani" nil m))
          (m (xa-sb-put "rt_b_xa_try" (list "val") m))
          (m (xa-sb-put "rt_unwind_return" nil m)))
     m))
@@ -1282,9 +1287,13 @@
             (h (xa-sb-get fnm (xa-air-rt-st-sigs st)))
             (rets (if (null h) nil (cdr h)))
             (ops (xa-air-rt-collect-ops vals nil)))
-       (if (pairp rets)
-         (cdr (xa-air-rt-emit1 "cv_" (car rets) "call" (cons (list 'imm-sym fnm) ops) st))
-         (xa-air-rt-emit0 "call" (cons (list 'imm-sym fnm) ops) st))))
+       (cond
+         ((xa-air-rt-nogc-ext-p fnm)
+          (xa-air-rt-emit0-attrs "call.rt" (cons (list 'imm-sym fnm) ops)
+            (list (list "nogc" t) (list "eff" 3)) st))
+         ((pairp rets)
+          (cdr (xa-air-rt-emit1 "cv_" (car rets) "call" (cons (list 'imm-sym fnm) ops) st)))
+         (t (xa-air-rt-emit0 "call" (cons (list 'imm-sym fnm) ops) st)))))
     ((equal kind 'call-clo-void)
      (let ((ops (xa-air-rt-collect-ops vals nil)))
        (cdr (xa-air-rt-emit1 "cv_" "val" "call.clo" ops st))))
@@ -1293,9 +1302,15 @@
        (xa-air-mk-term "ret" (xa-air-rt-collect-ops vals nil) nil nil)
        st))
     ((equal kind 'tailcall)
-     (xa-air-rt-close-blk
-       (xa-air-mk-term "tailcall" (cons (list 'imm-sym extra) (xa-air-rt-collect-ops vals nil)) nil nil)
-       st))
+     (let ((ops (xa-air-rt-collect-ops vals nil)))
+       (if (xa-air-rt-nogc-ext-p extra)
+         (xa-air-rt-close-blk
+           (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym extra) ops) nil
+             (list (list "nogc" t) (list "eff" 3)))
+           st)
+         (xa-air-rt-close-blk
+           (xa-air-mk-term "tailcall" (cons (list 'imm-sym extra) ops) nil nil)
+           st))))
     ((equal kind 'tailcall-clo)
      (xa-air-rt-close-blk
        (xa-air-mk-term "tailcall.clo" (xa-air-rt-collect-ops vals nil) nil nil)
@@ -2173,7 +2188,7 @@
   (let* ((mn (xa-air-rt-lbl-str name))
          (sigs (xa-air-rt-scan-mod-sigs forms (xa-air-rt-default-sigs)))
          (df (xa-air-rt-lower-mod-items forms target sigs nil nil))
-         (fns (if fix-eff-p (xa-air-l-fix-effects (cdr df)) (cdr df))))
+         (fns (if fix-eff-p (xa-air-l-fix-effects-opts (cdr df) t) (cdr df))))
     (xa-air-mk-mod mn (car df) fns (list "privileged"))))
 
 ;; Public entry lowering an Alien-S v2 module with full effect inference enabled.
@@ -4215,7 +4230,8 @@
     (xa-sb-put "rt_unwind_return" (list "rt_unwind_return" nil 1))
     (xa-sb-put "rt_clone_thread" (list "rt_clone_thread" nil 4))
     (xa-sb-put "rt_jit_invoke_tramp" (list "rt_jit_invoke_tramp" nil 7))
-    (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))))
+    (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
+    (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
@@ -4748,7 +4764,7 @@
          (visited (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl))
          (kept-forms (xa-air-rt-raw-filter-forms forms visited nil))
          (df (xa-air-rt-lower-mod-items kept-forms target sigs nil nil))
-         (fns (if fix-eff-p (xa-air-l-fix-effects (cdr df)) (cdr df))))
+         (fns (if fix-eff-p (xa-air-l-fix-effects-opts (cdr df) t) (cdr df))))
     (cons (xa-air-mk-mod "xa_rt_full" (car df) fns (list "privileged")) lbl-map)))
 
 (def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
@@ -4780,6 +4796,7 @@
          (tramps (list "_start" "rt_gc_entry" "rt_call_clo" "rt_call_clo_vec"
                        "rt_b_xa_try" "rt_unwind_return" "rt_bad_ret" "rt_try_catch"
                        "rt_clone_thread" "rt_jit_invoke_tramp" "rt_sb_longjmp"
+                       "rt_sha256_blocks_shani"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
@@ -4806,7 +4823,7 @@
                         "rt_peer_buckets" "rt_listen_fd" "rt_listen_port"
                         "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next"
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
-                        "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_has_avx2_fma"))
+                        "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_has_avx2_fma" "rt_has_sha_ni"))
          (all (xa-append-fast (map-keys lmap)
                 (xa-append-fast tramps
                   (xa-append-fast globals (map-keys bclo))))))
@@ -4896,7 +4913,8 @@
              (xa-sb-put "rt_unwind_return" (list "rt_unwind_return" nil 1))
              (xa-sb-put "rt_clone_thread" (list "rt_clone_thread" nil 4))
              (xa-sb-put "rt_jit_invoke_tramp" (list "rt_jit_invoke_tramp" nil 7))
-             (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))))
+             (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
+             (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
          (e2 (if (and (equal lmap lowered-lmap)
                       (equal (cdr (xa-sb-get "rt_b_sha256" lmap)) (list "rt_b_sha256" nil 1))
                       (equal (cdr (xa-sb-get "rt_b_hmac_sha256" lmap)) (list "rt_b_hmac_sha256" nil 2))

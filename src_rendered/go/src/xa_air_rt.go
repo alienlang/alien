@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 205 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -592,6 +592,11 @@ func xaAirRtParseRoutineHdr(form any) any {
 	}
 }
 
+// Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
+func xaAirRtNogcExtP(fnm any) any {
+	return alEqual(fnm, "rt_sha256_blocks_shani")
+}
+
 // Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 func xaAirRtDefaultSigs() any {
 	m := map[any]any{}
@@ -603,9 +608,10 @@ func xaAirRtDefaultSigs() any {
 	m_7 := xaSbPut("rt_clone_thread", []any{"i64"}, m_6)
 	m_8 := xaSbPut("rt_jit_invoke_tramp", []any{"val"}, m_7)
 	m_9 := xaSbPut("rt_sb_longjmp", nil, m_8)
-	m_10 := xaSbPut("rt_b_xa_try", []any{"val"}, m_9)
-	m_11 := xaSbPut("rt_unwind_return", nil, m_10)
-	return m_11
+	m_10 := xaSbPut("rt_sha256_blocks_shani", nil, m_9)
+	m_11 := xaSbPut("rt_b_xa_try", []any{"val"}, m_10)
+	m_12 := xaSbPut("rt_unwind_return", nil, m_11)
+	return m_12
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -1638,7 +1644,9 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 		h := xaSbGet(fnm, xaAirRtStSigs(st))
 		rets := func() any { if (h == nil) { return nil }; return alTail(h) }()
 		ops := xaAirRtCollectOps(vals, nil)
-		if pairp(rets) {
+		if alTruthy(xaAirRtNogcExtP(fnm)) {
+			return xaAirRtEmit0Attrs("call.rt", alCons([]any{alSym("imm-sym"), fnm}, ops), []any{[]any{"nogc", true}, []any{"eff", 3}}, st)
+		} else if pairp(rets) {
 			return alTail(xaAirRtEmit1("cv_", alHead(rets), "call", alCons([]any{alSym("imm-sym"), fnm}, ops), st))
 		} else {
 			return xaAirRtEmit0("call", alCons([]any{alSym("imm-sym"), fnm}, ops), st)
@@ -1649,7 +1657,12 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 	} else if alEqual(kind, alSym("ret")) {
 		return xaAirRtCloseBlk(xaAirMkTerm("ret", xaAirRtCollectOps(vals, nil), nil, nil), st)
 	} else if alEqual(kind, alSym("tailcall")) {
-		return xaAirRtCloseBlk(xaAirMkTerm("tailcall", alCons([]any{alSym("imm-sym"), extra}, xaAirRtCollectOps(vals, nil)), nil, nil), st)
+		ops := xaAirRtCollectOps(vals, nil)
+		if alTruthy(xaAirRtNogcExtP(extra)) {
+			return xaAirRtCloseBlk(xaAirMkTerm("tailcall.rt", alCons([]any{alSym("imm-sym"), extra}, ops), nil, []any{[]any{"nogc", true}, []any{"eff", 3}}), st)
+		} else {
+			return xaAirRtCloseBlk(xaAirMkTerm("tailcall", alCons([]any{alSym("imm-sym"), extra}, ops), nil, nil), st)
+		}
 	} else if alEqual(kind, alSym("tailcall-clo")) {
 		return xaAirRtCloseBlk(xaAirMkTerm("tailcall.clo", xaAirRtCollectOps(vals, nil), nil, nil), st)
 	} else {
@@ -2480,7 +2493,7 @@ func xaAirRtLowerModOpts(name any, forms any, target any, fixEffP any) any {
 	mn := xaAirRtLblStr(name)
 	sigs := xaAirRtScanModSigs(forms, xaAirRtDefaultSigs())
 	df := xaAirRtLowerModItems(forms, target, sigs, nil, nil)
-	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffects(alTail(df)) }; return alTail(df) }()
+	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffectsOpts(alTail(df), true) }; return alTail(df) }()
 	return xaAirMkMod(mn, alHead(df), fns, []any{"privileged"})
 }
 
@@ -2713,7 +2726,8 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_6 := xaSbPut("rt_unwind_return", []any{"rt_unwind_return", nil, 1}, __th_5)
 	__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
 	__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
-	return xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+	__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+	return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_9)
 }
 
 // Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -3266,7 +3280,7 @@ func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP
 	visited := xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl)
 	keptForms := xaAirRtRawFilterForms(forms, visited, nil)
 	df := xaAirRtLowerModItems(keptForms, target, sigs, nil, nil)
-	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffects(alTail(df)) }; return alTail(df) }()
+	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffectsOpts(alTail(df), true) }; return alTail(df) }()
 	return alCons(xaAirMkMod("xa_rt_full", alHead(df), fns, []any{"privileged"}), lblMap)
 }
 
@@ -3302,8 +3316,8 @@ func xaAirRtJitSymsDedup(xs any, seen any, acc any) any {
 // Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 func xaAirRtJitSymsFrom(lmap any) any {
 	bclo := xaAirRtBcloTable()
-	tramps := []any{"_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"}
-	globals := []any{"xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma"}
+	tramps := []any{"_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_sha256_blocks_shani", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"}
+	globals := []any{"xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma", "rt_has_sha_ni"}
 	all := xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))))
 	return xaAirRtJitSymsDedup(all, map[any]any{}, nil)
 }
@@ -3402,7 +3416,8 @@ func xaAirRtM4bSelftest() any {
 	__th_6 := xaSbPut("rt_unwind_return", []any{"rt_unwind_return", nil, 1}, __th_5)
 	__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
 	__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
-	return xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+	__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+	return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_9)
 }()
 	e2 := func() any { if (alEqual(lmap, loweredLmap) && alEqual(alTail(xaSbGet("rt_b_sha256", lmap)), []any{"rt_b_sha256", nil, 1}) && alEqual(alTail(xaSbGet("rt_b_hmac_sha256", lmap)), []any{"rt_b_hmac_sha256", nil, 2}) && alEqual(alTail(xaSbGet("rt_b_funcall", lmap)), []any{"rt_b_funcall", nil, -1}) && alEqual(alTail(xaSbGet("rt_b_apply", lmap)), []any{"rt_b_apply", nil, -1}) && alEqual(alTail(xaSbGet("rt_b_xa_jit_sandbox", lmap)), []any{"rt_b_xa_jit_sandbox", nil, -1}) && alEqual(alTail(xaSbGet("rt_clone_thread", lmap)), []any{"rt_clone_thread", nil, 4}) && alEqual(alTail(xaSbGet("rt_jit_invoke_tramp", lmap)), []any{"rt_jit_invoke_tramp", nil, 7}) && alEqual(alTail(xaSbGet("rt_call_clo_vec", lmap)), []any{"rt_call_clo_vec", nil, 2})) { return e1 }; return alCons("full fn-lbl-map check failed", e1) }()
 	shkX64 := xaAirRtShakeMod(nil, mX64, nil)

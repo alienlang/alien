@@ -4749,8 +4749,9 @@
 ;;; ============================================================================
 
 ;; Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
-;; self-recursion divergence bit 64) and record intra-module callees.
-(def xa-air-l-op-local-eff (op args attrs fn-name fn-map acc-eff callees)
+;; self-recursion divergence bit 64) and record intra-module callees. Explicit `(eff ...)` overrides on
+;; `call.rt`/`tailcall.rt` are honored only when `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
+(def xa-air-l-op-local-eff (op args attrs fn-name fn-map priv-p acc-eff callees)
   (let* ((opstr (str op))
          (info (xa-air-op-info op))
          (op-eff (xa-air-v-op-eff info))
@@ -4767,35 +4768,37 @@
            (cons (fxor (fxor (fxor acc-eff attr-eff) call-trap) rec-div)
              (cons cname callees)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
-       (let ((call-trap (if (equal opstr "call.rt") 32 0)))
-         (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) call-trap) callees)))
+       (let* ((call-trap (if (equal opstr "call.rt") 32 0))
+              (ae (xa-air-v-attr-eff-mask attrs 0 nil))
+              (use-eff (if (and priv-p (car ae)) (cdr ae) (fxor op-eff (cdr ae)))))
+         (cons (fxor (fxor acc-eff use-eff) call-trap) callees)))
       ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
        (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) 32) callees))
       (t
        (cons (fxor (fxor acc-eff op-eff) attr-eff) callees)))))
 
 ;; Scan a block's instruction vector to aggregate local effects and intra-module call targets.
-(def xa-air-l-scan-insts-eff (insts i n fn-name fn-map eff callees)
+(def xa-air-l-scan-insts-eff (insts i n fn-name fn-map priv-p eff callees)
   (if (fx>= i n)
     (cons eff callees)
     (let* ((ins (vec-ref insts i))
            (r (xa-air-l-op-local-eff (xa-air-inst-op ins) (xa-air-inst-args ins)
-                (xa-air-inst-attrs ins) fn-name fn-map eff callees)))
-      (xa-air-l-scan-insts-eff insts (fx+ i 1) n fn-name fn-map (car r) (cdr r)))))
+                (xa-air-inst-attrs ins) fn-name fn-map priv-p eff callees)))
+      (xa-air-l-scan-insts-eff insts (fx+ i 1) n fn-name fn-map priv-p (car r) (cdr r)))))
 
 ;; Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list.
-(def xa-air-l-scan-blks-eff (blocks b nb fn-name fn-map eff callees)
+(def xa-air-l-scan-blks-eff (blocks b nb fn-name fn-map priv-p eff callees)
   (if (fx>= b nb)
     (cons eff callees)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
-           (r1 (xa-air-l-scan-insts-eff insts 0 (vec-len insts) fn-name fn-map eff callees))
+           (r1 (xa-air-l-scan-insts-eff insts 0 (vec-len insts) fn-name fn-map priv-p eff callees))
            (term (xa-air-blk-term blk))
            (r2 (if (null term)
                  r1
                  (xa-air-l-op-local-eff (xa-air-term-op term) (xa-air-term-args term)
-                   (xa-air-term-attrs term) fn-name fn-map (car r1) (cdr r1)))))
-      (xa-air-l-scan-blks-eff blocks (fx+ b 1) nb fn-name fn-map (car r2) (cdr r2)))))
+                   (xa-air-term-attrs term) fn-name fn-map priv-p (car r1) (cdr r1)))))
+      (xa-air-l-scan-blks-eff blocks (fx+ b 1) nb fn-name fn-map priv-p (car r2) (cdr r2)))))
 
 ;; Extract successor block indices referenced by `blk-ref` and `sw-arm` operands of a block terminator.
 (def xa-air-l-term-succs (args blkidx acc)
@@ -4875,12 +4878,12 @@
 
 ;; Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has
 ;; a back-edge.
-(def xa-air-l-fn-local-info (fn fn-map)
+(def xa-air-l-fn-local-info (fn fn-map priv-p)
   (let* ((fname (xa-air-fn-name fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
          (blkidx (xa-air-fn-blkidx fn))
-         (r (xa-air-l-scan-blks-eff blocks 0 nb fname fn-map 0 nil))
+         (r (xa-air-l-scan-blks-eff blocks 0 nb fname fn-map priv-p 0 nil))
          (leff0 (car r))
          (loop-div
            (cond
@@ -4897,11 +4900,11 @@
       (xa-air-l-build-fn-map (cdr fns) (xa-sb-put (xa-air-fn-name fn) fn m)))))
 
 ;; Compute local effect masks and callee lists for every function in the module.
-(def xa-air-l-collect-local-infos (fns fn-map info-acc)
+(def xa-air-l-collect-local-infos (fns fn-map priv-p info-acc)
   (if (null fns)
     (reverse info-acc)
-    (xa-air-l-collect-local-infos (cdr fns) fn-map
-      (cons (xa-air-l-fn-local-info (car fns) fn-map) info-acc))))
+    (xa-air-l-collect-local-infos (cdr fns) fn-map priv-p
+      (cons (xa-air-l-fn-local-info (car fns) fn-map priv-p) info-acc))))
 
 ;; Split per-function local info records into separate `name -> local-eff` and call-graph adjacency maps.
 (def xa-air-l-build-leff-adj (infos leff-m adj-m)
@@ -5043,13 +5046,17 @@
                   (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
       (xa-air-l-apply-effs (cdr fns) eff-m (cons nfn acc)))))
 
-;; Run the call-graph SCC effect summary fixpoint pass and attach exact effect masks to all module functions.
-(def xa-air-l-fix-effects (fns)
+;; Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
+(def xa-air-l-fix-effects-opts (fns priv-p)
   (let* ((fn-map (xa-air-l-build-fn-map fns (map)))
-         (infos (xa-air-l-collect-local-infos fns fn-map nil))
+         (infos (xa-air-l-collect-local-infos fns fn-map priv-p nil))
          (maps (xa-air-l-build-leff-adj infos (map) (map)))
          (eff-m (xa-air-l-tarjan-outer infos (car maps) (cdr maps) (map) (map) 0 nil (map) (map))))
     (xa-air-l-apply-effs fns eff-m nil)))
+
+;; Run the call-graph SCC effect summary fixpoint pass (unprivileged default) and attach effect masks to all functions.
+(def xa-air-l-fix-effects (fns)
+  (xa-air-l-fix-effects-opts fns nil))
 
 ;;; ============================================================================
 ;;; 7. Public Entry Points (AST -> AIR-H)
@@ -8130,7 +8137,8 @@
 (def xa-air-h2l-mod (hmod)
   (let* ((data-map (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map)))
          (fns1 (xa-air-h2l-fns-loop (xa-air-mod-funcs hmod) data-map nil))
-         (fns (xa-air-l-fix-effects fns1)))
+         (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "privileged"))
+         (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
     (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) fns (xa-air-mod-attrs hmod)))))
 
 ;; Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.

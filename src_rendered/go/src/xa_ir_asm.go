@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 471 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 476 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -367,12 +367,16 @@ func xaOpIdM2(op any) any {
 		return 145
 	} else if alEqual(op, "mov-gsi64") {
 		return 150
+	} else if alEqual(op, "movdqu-mx") {
+		return 151
+	} else if alEqual(op, "movdqa-xx") {
+		return 152
 	} else {
 		return xaOpIdBad(op)
 	}
 }
 
-// Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs.
+// Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 func xaOpIdP(op any) any {
 	if alEqual(op, "push") {
 		return 18
@@ -392,12 +396,22 @@ func xaOpIdP(op any) any {
 		return 84
 	} else if alEqual(op, "punpcklqdq-xx") {
 		return 85
+	} else if alEqual(op, "punpckhqdq-xx") {
+		return 153
+	} else if alEqual(op, "paddd-xx") {
+		return 154
+	} else if alEqual(op, "pshufd-xxi") {
+		return 155
+	} else if alEqual(op, "pshufb-xx") {
+		return 156
+	} else if alEqual(op, "palignr-xxi") {
+		return 157
 	} else {
 		return xaOpIdBad(op)
 	}
 }
 
-// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs.
+// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 func xaOpIdS(op any) any {
 	if alEqual(op, "sub-ri") {
 		return 12
@@ -425,6 +439,12 @@ func xaOpIdS(op any) any {
 		return 90
 	} else if alEqual(op, "setcc") {
 		return 140
+	} else if alEqual(op, "sha256rnds2-xx") {
+		return 158
+	} else if alEqual(op, "sha256msg1-xx") {
+		return 159
+	} else if alEqual(op, "sha256msg2-xx") {
+		return 160
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -490,7 +510,7 @@ func xaOpIdV2(op any) any {
 	}
 }
 
-// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..150.
+// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
 func xaOpId(op any) any {
 	if numberp(op) {
 		return op
@@ -4435,7 +4455,7 @@ func xaGasLbl(lbl any) any {
 	}
 }
 
-// Render one normalized x86-64 IR instruction (opcodes 0..150) as an Intel-syntax GAS assembly line.
+// Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
 func xaGasInst(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
@@ -4694,6 +4714,26 @@ func xaGasInst(ins any) any {
 		return xaCat5("  lea ", xaRegName(nth(1, ins)), ", ", xaGasIdxmemDisp(nth(2, ins), nth(3, ins), alWrap((1 << nth(4, ins))), nth(5, ins)), "\n")
 	case 150:
 		return xaCat5("  mov qword ptr gs:[", alStr(nth(1, ins)), "], ", alStr(nth(2, ins)), "\n")
+	case 151:
+		return xaGasMr("  movdqu xmmword ptr ", nth(1, ins), nth(2, ins), xaXmmName(nth(3, ins)))
+	case 152:
+		return xaGasXx("  movdqa ", nth(1, ins), nth(2, ins))
+	case 153:
+		return xaGasXx("  punpckhqdq ", nth(1, ins), nth(2, ins))
+	case 154:
+		return xaGasXx("  paddd ", nth(1, ins), nth(2, ins))
+	case 155:
+		return xaCat5("  pshufd ", xaXmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), xaCat3(", ", alStr(nth(3, ins)), "\n"))
+	case 156:
+		return xaGasXx("  pshufb ", nth(1, ins), nth(2, ins))
+	case 157:
+		return xaCat5("  palignr ", xaXmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), xaCat3(", ", alStr(nth(3, ins)), "\n"))
+	case 158:
+		return xaCat5("  sha256rnds2 ", xaXmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), ", xmm0\n")
+	case 159:
+		return xaGasXx("  sha256msg1 ", nth(1, ins), nth(2, ins))
+	case 160:
+		return xaGasXx("  sha256msg2 ", nth(1, ins), nth(2, ins))
 	default:
 		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
 	}
@@ -5028,6 +5068,31 @@ func xaInstSize(ins any, pos any) any {
 		return alWrap((2 + xaIdxDispTailLen(nth(2, ins), nth(5, ins))))
 	case 150:
 		return 13
+	case 151:
+		tl := xaMemTailLen(nth(1, ins), nth(2, ins))
+		if ((nth(1, ins) >= 8) || (nth(3, ins) >= 8)) {
+			return alWrap((4 + tl))
+		} else {
+			return alWrap((3 + tl))
+		}
+	case 152, 153, 154, 158, 159, 160:
+		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+			return 5
+		} else {
+			return 4
+		}
+	case 155, 156:
+		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+			return 6
+		} else {
+			return 5
+		}
+	case 157:
+		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+			return 7
+		} else {
+			return 6
+		}
 	default:
 		return 3
 	}
@@ -5259,7 +5324,7 @@ func xaEncMovrrRaw(dst any, src any, acc any) any {
 	return alCons(xaPk3(rex, 137, mrm), acc)
 }
 
-// Direct x86-64/SSE/AVX2 binary encoder emitting packed byte chunks for IR opcodes 0..150.
+// Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
 func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 	op := alHead(ins)
 	__xar_case_k := op
@@ -5518,6 +5583,26 @@ func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncIdxopDispRaw(1, 141, nth(1, ins), nth(2, ins), nth(3, ins), nth(4, ins), nth(5, ins), acc)
 	case 150:
 		return xaEncMovGsi64Raw(nth(1, ins), nth(2, ins), acc)
+	case 151:
+		return xaEncPfxXmemRaw(243, 127, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+	case 152:
+		return xaEncXxRaw(102, 111, nth(1, ins), nth(2, ins), acc)
+	case 153:
+		return xaEncXxRaw(102, 109, nth(1, ins), nth(2, ins), acc)
+	case 154:
+		return xaEncXxRaw(102, 254, nth(1, ins), nth(2, ins), acc)
+	case 155:
+		return xaEncXxiRaw(102, 112, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 156:
+		return xaEncPfx0f38XxRaw(102, 0, nth(1, ins), nth(2, ins), acc)
+	case 157:
+		return xaEncPfx0f3aXxiRaw(102, 15, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 158:
+		return xaEnc0f38XxRaw(203, nth(1, ins), nth(2, ins), acc)
+	case 159:
+		return xaEnc0f38XxRaw(204, nth(1, ins), nth(2, ins), acc)
+	case 160:
+		return xaEnc0f38XxRaw(205, nth(1, ins), nth(2, ins), acc)
 	default:
 		return xaEncUnaryRaw(op, nth(1, ins), acc)
 	}
@@ -5738,10 +5823,12 @@ func xaEncPfxRexwXrRaw(pfx any, opc2 any, xmm any, gpr any, acc any) any {
 
 // Encode prefixed 0x0F XMM memory load/store (movsd/movss/movupd/movdqu) with optional REX.
 func xaEncPfxXmemRaw(pfx any, opc2 any, xmm any, base any, disp any, acc any) any {
-	xhi := xaRegHi(xmm)
-	bhi := xaRegHi(base)
-	xlo := xaRegLo(xmm)
-	blo := xaRegLo(base)
+	x := xaChkReg16(xmm, "pfx-xmem")
+	b := xaChkReg16(base, "pfx-xmem")
+	xhi := xaRegHi(x)
+	bhi := xaRegHi(b)
+	xlo := xaRegLo(x)
+	blo := xaRegLo(b)
 	a1 := func() any { if ((xhi == 1) || (bhi == 1)) { return alCons(xaPk4(pfx, xaRex(0, xhi, 0, bhi), 15, opc2), acc) }; return alCons(xaPk3(pfx, 15, opc2), acc) }()
 	return xaEncMemTailRaw(xlo, blo, disp, a1)
 }
@@ -5753,13 +5840,82 @@ func xaEncMovdquxmRaw(xmm any, base any, disp any, acc any) any {
 
 // Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
 func xaEncXxRaw(pfx any, opc2 any, xdst any, xsrc any, acc any) any {
-	dhi := xaRegHi(xdst)
-	shi := xaRegHi(xsrc)
-	mrm := xaModrm(3, xaRegLo(xdst), xaRegLo(xsrc))
+	d := xaChkReg16(xdst, "xx")
+	s := xaChkReg16(xsrc, "xx")
+	dhi := xaRegHi(d)
+	shi := xaRegHi(s)
+	mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
 	if ((dhi == 1) || (shi == 1)) {
 		return alCons(xaPk5(pfx, xaRex(0, dhi, 0, shi), 15, opc2, mrm), acc)
 	} else {
 		return alCons(xaPk4(pfx, 15, opc2, mrm), acc)
+	}
+}
+
+// Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
+func xaChkU8(n any, what any) any {
+	if (numberp(n) && (n >= 0) && (n <= 255)) {
+		return n
+	} else {
+		panic(alCat("Invalid u8 immediate in ", what, ": ", alStr(n)))
+	}
+}
+
+// Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
+func xaEncXxiRaw(pfx any, opc2 any, xdst any, xsrc any, imm8 any, acc any) any {
+	d := xaChkReg16(xdst, "xxi")
+	s := xaChkReg16(xsrc, "xxi")
+	ib := xaChkU8(imm8, "xxi")
+	dhi := xaRegHi(d)
+	shi := xaRegHi(s)
+	mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+	if ((dhi == 1) || (shi == 1)) {
+		return alCons(xaPk6(pfx, xaRex(0, dhi, 0, shi), 15, opc2, mrm, ib), acc)
+	} else {
+		return alCons(xaPk5(pfx, 15, opc2, mrm, ib), acc)
+	}
+}
+
+// Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
+func xaEncPfx0f38XxRaw(pfx any, opc3 any, xdst any, xsrc any, acc any) any {
+	d := xaChkReg16(xdst, "pfx-0f38")
+	s := xaChkReg16(xsrc, "pfx-0f38")
+	dhi := xaRegHi(d)
+	shi := xaRegHi(s)
+	mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+	if ((dhi == 1) || (shi == 1)) {
+		return alCons(xaPk6(pfx, xaRex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
+	} else {
+		return alCons(xaPk5(pfx, 15, 56, opc3, mrm), acc)
+	}
+}
+
+// Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
+func xaEncPfx0f3aXxiRaw(pfx any, opc3 any, xdst any, xsrc any, imm8 any, acc any) any {
+	d := xaChkReg16(xdst, "pfx-0f3a")
+	s := xaChkReg16(xsrc, "pfx-0f3a")
+	ib := xaChkU8(imm8, "pfx-0f3a")
+	dhi := xaRegHi(d)
+	shi := xaRegHi(s)
+	mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+	if ((dhi == 1) || (shi == 1)) {
+		return alCons(xaPk1(ib), alCons(xaPk6(pfx, xaRex(0, dhi, 0, shi), 15, 58, opc3, mrm), acc))
+	} else {
+		return alCons(xaPk6(pfx, 15, 58, opc3, mrm, ib), acc)
+	}
+}
+
+// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+func xaEnc0f38XxRaw(opc3 any, xdst any, xsrc any, acc any) any {
+	d := xaChkReg16(xdst, "0f38-xx")
+	s := xaChkReg16(xsrc, "0f38-xx")
+	dhi := xaRegHi(d)
+	shi := xaRegHi(s)
+	mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+	if ((dhi == 1) || (shi == 1)) {
+		return alCons(xaPk5(xaRex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
+	} else {
+		return alCons(xaPk4(15, 56, opc3, mrm), acc)
 	}
 }
 

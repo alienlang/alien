@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 471 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 476 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -324,12 +324,16 @@ function xaOpIdM2(op) {
     return 145n;
   } else if (al_equal(op, "mov-gsi64")) {
     return 150n;
+  } else if (al_equal(op, "movdqu-mx")) {
+    return 151n;
+  } else if (al_equal(op, "movdqa-xx")) {
+    return 152n;
   } else {
     return xaOpIdBad(op);
   }
 }
 
-/** Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs. */
+/** Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs. */
 function xaOpIdP(op) {
   if (al_equal(op, "push")) {
     return 18n;
@@ -349,12 +353,22 @@ function xaOpIdP(op) {
     return 84n;
   } else if (al_equal(op, "punpcklqdq-xx")) {
     return 85n;
+  } else if (al_equal(op, "punpckhqdq-xx")) {
+    return 153n;
+  } else if (al_equal(op, "paddd-xx")) {
+    return 154n;
+  } else if (al_equal(op, "pshufd-xxi")) {
+    return 155n;
+  } else if (al_equal(op, "pshufb-xx")) {
+    return 156n;
+  } else if (al_equal(op, "palignr-xxi")) {
+    return 157n;
   } else {
     return xaOpIdBad(op);
   }
 }
 
-/** Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs. */
+/** Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs. */
 function xaOpIdS(op) {
   if (al_equal(op, "sub-ri")) {
     return 12n;
@@ -382,6 +396,12 @@ function xaOpIdS(op) {
     return 90n;
   } else if (al_equal(op, "setcc")) {
     return 140n;
+  } else if (al_equal(op, "sha256rnds2-xx")) {
+    return 158n;
+  } else if (al_equal(op, "sha256msg1-xx")) {
+    return 159n;
+  } else if (al_equal(op, "sha256msg2-xx")) {
+    return 160n;
   } else {
     return xaOpIdBad(op);
   }
@@ -447,7 +467,7 @@ function xaOpIdV2(op) {
   }
 }
 
-/** Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..150. */
+/** Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160. */
 function xaOpId(op) {
   if (numberp(op)) {
     return op;
@@ -4919,7 +4939,7 @@ function xaGasLbl(lbl) {
   }
 }
 
-/** Render one normalized x86-64 IR instruction (opcodes 0..150) as an Intel-syntax GAS assembly line. */
+/** Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line. */
 function xaGasInst(ins) {
   const op = head(ins);
   switch (op) {
@@ -5442,6 +5462,46 @@ function xaGasInst(ins) {
     {
       return xaCat5("  mov qword ptr gs:[", String(nth(1n, ins)), "], ", String(nth(2n, ins)), "\n");
     }
+    case 151n:
+    {
+      return xaGasMr("  movdqu xmmword ptr ", nth(1n, ins), nth(2n, ins), xaXmmName(nth(3n, ins)));
+    }
+    case 152n:
+    {
+      return xaGasXx("  movdqa ", nth(1n, ins), nth(2n, ins));
+    }
+    case 153n:
+    {
+      return xaGasXx("  punpckhqdq ", nth(1n, ins), nth(2n, ins));
+    }
+    case 154n:
+    {
+      return xaGasXx("  paddd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 155n:
+    {
+      return xaCat5("  pshufd ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", String(nth(3n, ins)), "\n"));
+    }
+    case 156n:
+    {
+      return xaGasXx("  pshufb ", nth(1n, ins), nth(2n, ins));
+    }
+    case 157n:
+    {
+      return xaCat5("  palignr ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", String(nth(3n, ins)), "\n"));
+    }
+    case 158n:
+    {
+      return xaCat5("  sha256rnds2 ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), ", xmm0\n");
+    }
+    case 159n:
+    {
+      return xaGasXx("  sha256msg1 ", nth(1n, ins), nth(2n, ins));
+    }
+    case 160n:
+    {
+      return xaGasXx("  sha256msg2 ", nth(1n, ins), nth(2n, ins));
+    }
     default:
     {
       return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
@@ -5961,6 +6021,45 @@ function xaInstSize(ins, pos) {
     {
       return 13n;
     }
+    case 151n:
+    {
+      const tl = xaMemTailLen(nth(1n, ins), nth(2n, ins));
+      if (((nth(1n, ins) >= 8n) || (nth(3n, ins) >= 8n))) {
+        return al_wrap((4n + tl));
+      } else {
+        return al_wrap((3n + tl));
+      }
+    }
+    case 152n:
+    case 153n:
+    case 154n:
+    case 158n:
+    case 159n:
+    case 160n:
+    {
+      if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 5n;
+      } else {
+        return 4n;
+      }
+    }
+    case 155n:
+    case 156n:
+    {
+      if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 6n;
+      } else {
+        return 5n;
+      }
+    }
+    case 157n:
+    {
+      if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 7n;
+      } else {
+        return 6n;
+      }
+    }
     default:
     {
       return 3n;
@@ -6240,7 +6339,7 @@ function xaEncMovrrRaw(dst, src, acc) {
   return cons(xaPk3(rex, 137n, mrm), acc);
 }
 
-/** Direct x86-64/SSE/AVX2 binary encoder emitting packed byte chunks for IR opcodes 0..150. */
+/** Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160. */
 function xaEncInstRaw(ins, vaddr, lbls, acc) {
   const op = head(ins);
   switch (op) {
@@ -6767,6 +6866,46 @@ function xaEncInstRaw(ins, vaddr, lbls, acc) {
     {
       return xaEncMovGsi64Raw(nth(1n, ins), nth(2n, ins), acc);
     }
+    case 151n:
+    {
+      return xaEncPfxXmemRaw(243n, 127n, nth(3n, ins), nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 152n:
+    {
+      return xaEncXxRaw(102n, 111n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 153n:
+    {
+      return xaEncXxRaw(102n, 109n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 154n:
+    {
+      return xaEncXxRaw(102n, 254n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 155n:
+    {
+      return xaEncXxiRaw(102n, 112n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 156n:
+    {
+      return xaEncPfx0f38XxRaw(102n, 0n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 157n:
+    {
+      return xaEncPfx0f3aXxiRaw(102n, 15n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 158n:
+    {
+      return xaEnc0f38XxRaw(203n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 159n:
+    {
+      return xaEnc0f38XxRaw(204n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 160n:
+    {
+      return xaEnc0f38XxRaw(205n, nth(1n, ins), nth(2n, ins), acc);
+    }
     default:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
@@ -6991,10 +7130,12 @@ function xaEncPfxRexwXrRaw(pfx, opc2, xmm, gpr, acc) {
 
 /** Encode prefixed 0x0F XMM memory load/store (movsd/movss/movupd/movdqu) with optional REX. */
 function xaEncPfxXmemRaw(pfx, opc2, xmm, base, disp, acc) {
-  const xhi = xaRegHi(xmm);
-  const bhi = xaRegHi(base);
-  const xlo = xaRegLo(xmm);
-  const blo = xaRegLo(base);
+  const x = xaChkReg16(xmm, "pfx-xmem");
+  const b = xaChkReg16(base, "pfx-xmem");
+  const xhi = xaRegHi(x);
+  const bhi = xaRegHi(b);
+  const xlo = xaRegLo(x);
+  const blo = xaRegLo(b);
   const a1 = (((xhi === 1n) || (bhi === 1n)) ? cons(xaPk4(pfx, xaRex(0n, xhi, 0n, bhi), 15n, opc2), acc) : cons(xaPk3(pfx, 15n, opc2), acc));
   return xaEncMemTailRaw(xlo, blo, disp, a1);
 }
@@ -7006,13 +7147,82 @@ function xaEncMovdquxmRaw(xmm, base, disp, acc) {
 
 /** Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX. */
 function xaEncXxRaw(pfx, opc2, xdst, xsrc, acc) {
-  const dhi = xaRegHi(xdst);
-  const shi = xaRegHi(xsrc);
-  const mrm = xaModrm(3n, xaRegLo(xdst), xaRegLo(xsrc));
+  const d = xaChkReg16(xdst, "xx");
+  const s = xaChkReg16(xsrc, "xx");
+  const dhi = xaRegHi(d);
+  const shi = xaRegHi(s);
+  const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
   if (((dhi === 1n) || (shi === 1n))) {
     return cons(xaPk5(pfx, xaRex(0n, dhi, 0n, shi), 15n, opc2, mrm), acc);
   } else {
     return cons(xaPk4(pfx, 15n, opc2, mrm), acc);
+  }
+}
+
+/** Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions. */
+function xaChkU8(n, what) {
+  if ((numberp(n) && (n >= 0n) && (n <= 255n))) {
+    return n;
+  } else {
+    throw new Error(("Invalid u8 immediate in " + what + ": " + String(n)));
+  }
+}
+
+/** Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8). */
+function xaEncXxiRaw(pfx, opc2, xdst, xsrc, imm8, acc) {
+  const d = xaChkReg16(xdst, "xxi");
+  const s = xaChkReg16(xsrc, "xxi");
+  const ib = xaChkU8(imm8, "xxi");
+  const dhi = xaRegHi(d);
+  const shi = xaRegHi(s);
+  const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+  if (((dhi === 1n) || (shi === 1n))) {
+    return cons(xaPk6(pfx, xaRex(0n, dhi, 0n, shi), 15n, opc2, mrm, ib), acc);
+  } else {
+    return cons(xaPk5(pfx, 15n, opc2, mrm, ib), acc);
+  }
+}
+
+/** Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM). */
+function xaEncPfx0f38XxRaw(pfx, opc3, xdst, xsrc, acc) {
+  const d = xaChkReg16(xdst, "pfx-0f38");
+  const s = xaChkReg16(xsrc, "pfx-0f38");
+  const dhi = xaRegHi(d);
+  const shi = xaRegHi(s);
+  const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+  if (((dhi === 1n) || (shi === 1n))) {
+    return cons(xaPk6(pfx, xaRex(0n, dhi, 0n, shi), 15n, 56n, opc3, mrm), acc);
+  } else {
+    return cons(xaPk5(pfx, 15n, 56n, opc3, mrm), acc);
+  }
+}
+
+/** Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8). */
+function xaEncPfx0f3aXxiRaw(pfx, opc3, xdst, xsrc, imm8, acc) {
+  const d = xaChkReg16(xdst, "pfx-0f3a");
+  const s = xaChkReg16(xsrc, "pfx-0f3a");
+  const ib = xaChkU8(imm8, "pfx-0f3a");
+  const dhi = xaRegHi(d);
+  const shi = xaRegHi(s);
+  const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+  if (((dhi === 1n) || (shi === 1n))) {
+    return cons(xaPk1(ib), cons(xaPk6(pfx, xaRex(0n, dhi, 0n, shi), 15n, 58n, opc3, mrm), acc));
+  } else {
+    return cons(xaPk6(pfx, 15n, 58n, opc3, mrm, ib), acc);
+  }
+}
+
+/** Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2). */
+function xaEnc0f38XxRaw(opc3, xdst, xsrc, acc) {
+  const d = xaChkReg16(xdst, "0f38-xx");
+  const s = xaChkReg16(xsrc, "0f38-xx");
+  const dhi = xaRegHi(d);
+  const shi = xaRegHi(s);
+  const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+  if (((dhi === 1n) || (shi === 1n))) {
+    return cons(xaPk5(xaRex(0n, dhi, 0n, shi), 15n, 56n, opc3, mrm), acc);
+  } else {
+    return cons(xaPk4(15n, 56n, opc3, mrm), acc);
   }
 }
 

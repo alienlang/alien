@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 461 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 462 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5444,9 +5444,10 @@ function xaAirLLowerDefsLoop(defs, st, acc) {
 
 /**
  * Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
- * self-recursion divergence bit 64) and record intra-module callees.
+ * self-recursion divergence bit 64) and record intra-module callees. Explicit `(eff ...)` overrides on
+ * `call.rt`/`tailcall.rt` are honored only when `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
  */
-function xaAirLOpLocalEff(op, args, attrs, fnName, fnMap, accEff, callees) {
+function xaAirLOpLocalEff(op, args, attrs, fnName, fnMap, privP, accEff, callees) {
   const opstr = String(op);
   const info = xaAirOpInfo(op);
   const opEff = xaAirVOpEff(info);
@@ -5464,7 +5465,9 @@ function xaAirLOpLocalEff(op, args, attrs, fnName, fnMap, accEff, callees) {
     }
   } else if ((al_equal(opstr, "call.rt") || al_equal(opstr, "tailcall.rt"))) {
     const callTrap = (al_equal(opstr, "call.rt") ? 32n : 0n);
-    return cons((((accEff | opEff) | attrEff) | callTrap), callees);
+    const ae = xaAirVAttrEffMask(attrs, 0n, null);
+    const useEff = ((al_truthy(privP) && al_truthy(head(ae))) ? tail(ae) : (opEff | tail(ae)));
+    return cons(((accEff | useEff) | callTrap), callees);
   } else if ((al_equal(opstr, "call.clo") || al_equal(opstr, "h.mv.call"))) {
     return cons((((accEff | opEff) | attrEff) | 32n), callees);
   } else {
@@ -5473,27 +5476,27 @@ function xaAirLOpLocalEff(op, args, attrs, fnName, fnMap, accEff, callees) {
 }
 
 /** Scan a block's instruction vector to aggregate local effects and intra-module call targets. */
-function xaAirLScanInstsEff(insts, i, n, fnName, fnMap, eff, callees) {
+function xaAirLScanInstsEff(insts, i, n, fnName, fnMap, privP, eff, callees) {
   if ((i >= n)) {
     return cons(eff, callees);
   } else {
     const ins = al_vec_ref(insts, i);
-    const r = xaAirLOpLocalEff(xaAirInstOp(ins), xaAirInstArgs(ins), xaAirInstAttrs(ins), fnName, fnMap, eff, callees);
-    return xaAirLScanInstsEff(insts, al_wrap((i + 1n)), n, fnName, fnMap, head(r), tail(r));
+    const r = xaAirLOpLocalEff(xaAirInstOp(ins), xaAirInstArgs(ins), xaAirInstAttrs(ins), fnName, fnMap, privP, eff, callees);
+    return xaAirLScanInstsEff(insts, al_wrap((i + 1n)), n, fnName, fnMap, privP, head(r), tail(r));
   }
 }
 
 /** Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list. */
-function xaAirLScanBlksEff(blocks, b, nb, fnName, fnMap, eff, callees) {
+function xaAirLScanBlksEff(blocks, b, nb, fnName, fnMap, privP, eff, callees) {
   if ((b >= nb)) {
     return cons(eff, callees);
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const r1 = xaAirLScanInstsEff(insts, 0n, al_len(insts), fnName, fnMap, eff, callees);
+    const r1 = xaAirLScanInstsEff(insts, 0n, al_len(insts), fnName, fnMap, privP, eff, callees);
     const term = xaAirBlkTerm(blk);
-    const r2 = ((term === null) ? r1 : xaAirLOpLocalEff(xaAirTermOp(term), xaAirTermArgs(term), xaAirTermAttrs(term), fnName, fnMap, head(r1), tail(r1)));
-    return xaAirLScanBlksEff(blocks, al_wrap((b + 1n)), nb, fnName, fnMap, head(r2), tail(r2));
+    const r2 = ((term === null) ? r1 : xaAirLOpLocalEff(xaAirTermOp(term), xaAirTermArgs(term), xaAirTermAttrs(term), fnName, fnMap, privP, head(r1), tail(r1)));
+    return xaAirLScanBlksEff(blocks, al_wrap((b + 1n)), nb, fnName, fnMap, privP, head(r2), tail(r2));
   }
 }
 
@@ -5591,12 +5594,12 @@ function xaAirLHasBackEdgeFastP(blocks, blkidx) {
  * Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has
  * a back-edge.
  */
-function xaAirLFnLocalInfo(fn, fnMap) {
+function xaAirLFnLocalInfo(fn, fnMap, privP) {
   const fname = xaAirFnName(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   const blkidx = xaAirFnBlkidx(fn);
-  const r = xaAirLScanBlksEff(blocks, 0n, nb, fname, fnMap, 0n, null);
+  const r = xaAirLScanBlksEff(blocks, 0n, nb, fname, fnMap, privP, 0n, null);
   const leff0 = head(r);
   const loopDiv = (((nb <= 0n) || (!((leff0 & 64n) === 0n))) ? 0n : (al_truthy(xaAirLHasBackEdgeFastP(blocks, blkidx)) ? 64n : 0n));
   return [fname, (leff0 | loopDiv), tail(r)];
@@ -5613,11 +5616,11 @@ function xaAirLBuildFnMap(fns, m) {
 }
 
 /** Compute local effect masks and callee lists for every function in the module. */
-function xaAirLCollectLocalInfos(fns, fnMap, infoAcc) {
+function xaAirLCollectLocalInfos(fns, fnMap, privP, infoAcc) {
   if ((fns === null)) {
     return reverse(infoAcc);
   } else {
-    return xaAirLCollectLocalInfos(tail(fns), fnMap, cons(xaAirLFnLocalInfo(head(fns), fnMap), infoAcc));
+    return xaAirLCollectLocalInfos(tail(fns), fnMap, privP, cons(xaAirLFnLocalInfo(head(fns), fnMap, privP), infoAcc));
   }
 }
 
@@ -5784,13 +5787,18 @@ function xaAirLApplyEffs(fns, effM, acc) {
   }
 }
 
-/** Run the call-graph SCC effect summary fixpoint pass and attach exact effect masks to all module functions. */
-function xaAirLFixEffects(fns) {
+/** Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`). */
+function xaAirLFixEffectsOpts(fns, privP) {
   const fnMap = xaAirLBuildFnMap(fns, new Map());
-  const infos = xaAirLCollectLocalInfos(fns, fnMap, null);
+  const infos = xaAirLCollectLocalInfos(fns, fnMap, privP, null);
   const maps = xaAirLBuildLeffAdj(infos, new Map(), new Map());
   const effM = xaAirLTarjanOuter(infos, head(maps), tail(maps), new Map(), new Map(), 0n, null, new Map(), new Map());
   return xaAirLApplyEffs(fns, effM, null);
+}
+
+/** Run the call-graph SCC effect summary fixpoint pass (unprivileged default) and attach effect masks to all functions. */
+function xaAirLFixEffects(fns) {
+  return xaAirLFixEffectsOpts(fns, null);
 }
 
 /**
@@ -9372,7 +9380,8 @@ function xaAirH2lFnsLoop(fns, dataMap, acc) {
 function xaAirH2lMod(hmod) {
   const dataMap = xaAirH2lBuildDataKinds(xaAirModData(hmod), new Map());
   const fns1 = xaAirH2lFnsLoop(xaAirModFuncs(hmod), dataMap, null);
-  const fns = xaAirLFixEffects(fns1);
+  const privP = xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged");
+  const fns = xaAirLFixEffectsOpts(fns1, privP);
   return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)));
 }
 

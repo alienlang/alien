@@ -44,20 +44,21 @@ function xaRtEmitExtraScalarsOnto(acc) {
   const __th_1 = acc;
   const __th_2 = xaRtDataQ("rt_hash_seed", 0n, __th_1);
   const __th_3 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_2);
-  const __th_4 = xaRtDataQ("rt_tcp_conn_cnt", 0n, __th_3);
-  const __th_5 = xaRtDataQ("rt_cpend_next", 0n, __th_4);
-  const __th_6 = xaRtDataQ("rt_hs_next", 0n, __th_5);
-  const __th_7 = xaOp1("label", "rt_hs_slots", __th_6);
-  const __th_8 = xaRtDataHsSlotsOnto(32n, __th_7);
-  const __th_9 = xaOp1("label", "rt_conn_pend", __th_8);
-  const __th_10 = xaRtDataHsSlotsOnto(256n, __th_9);
-  const __th_11 = xaRtDataQ("rt_mon_freelist", 0n, __th_10);
-  const __th_12 = xaRtDataQ("rt_mon_fl_lock", 0n, __th_11);
-  const __th_13 = xaRtDataQ("rt_ux_fd_lock", 0n, __th_12);
-  const __th_14 = xaRtDataQ("rt_ux_fd_generation", 0n, __th_13);
-  const __th_15 = xaRtDataQ("rt_flag_pure_binary", 0n, __th_14);
-  const __th_16 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_15);
-  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_16);
+  const __th_4 = xaRtDataQ("rt_has_sha_ni", 0n, __th_3);
+  const __th_5 = xaRtDataQ("rt_tcp_conn_cnt", 0n, __th_4);
+  const __th_6 = xaRtDataQ("rt_cpend_next", 0n, __th_5);
+  const __th_7 = xaRtDataQ("rt_hs_next", 0n, __th_6);
+  const __th_8 = xaOp1("label", "rt_hs_slots", __th_7);
+  const __th_9 = xaRtDataHsSlotsOnto(32n, __th_8);
+  const __th_10 = xaOp1("label", "rt_conn_pend", __th_9);
+  const __th_11 = xaRtDataHsSlotsOnto(256n, __th_10);
+  const __th_12 = xaRtDataQ("rt_mon_freelist", 0n, __th_11);
+  const __th_13 = xaRtDataQ("rt_mon_fl_lock", 0n, __th_12);
+  const __th_14 = xaRtDataQ("rt_ux_fd_lock", 0n, __th_13);
+  const __th_15 = xaRtDataQ("rt_ux_fd_generation", 0n, __th_14);
+  const __th_16 = xaRtDataQ("rt_flag_pure_binary", 0n, __th_15);
+  const __th_17 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_16);
+  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_17);
 }
 
 /** Emit core runtime .data globals, static GC root range, Unix fd table, and pre-allocated static empty map/strings/t symbol. */
@@ -183,7 +184,8 @@ function xaRtEmitDataMsgsOnto(acc) {
   const __th_114 = xaRtDataCstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_113);
   const __th_115 = xaRtDataCstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_114);
   const __th_116 = xaRtDataCstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_115);
-  return xaRtEmitSandboxDataOnto(__th_116);
+  const __th_117 = xaRtDataCstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_116);
+  return xaRtEmitSandboxDataOnto(__th_117);
 }
 
 /** Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data. */
@@ -230,9 +232,9 @@ function xaRtEmitSecHelpersOnto(acc) {
   return xaAsm(acc, label("rt_err_type"), leaRip(7n, "rt_msg_type"), jmp("rt_fatal"), label("rt_err_unbound"), leaRip(7n, "rt_msg_unbound"), jmp("rt_fatal"), label("rt_bad_ret"), leaRip(7n, "rt_msg_bad_ret"), jmp("rt_fatal"), label("rt_err_depth"), leaRip(7n, "rt_msg_depth"), jmp("rt_fatal"), label("rt_err_catch_depth"), leaRip(7n, "rt_msg_catch_depth"), jmp("rt_fatal"), label("rt_err_arena_depth"), leaRip(7n, "rt_msg_arena_depth"), jmp("rt_fatal"), label("rt_check_no_nul"), movRm(8n, 7n, 6n), leaRm(9n, 7n, 14n), movRi(1n, 0n), label("rt_cnul_loop"), cmpRr(1n, 8n), jcc("ae", "rt_cnul_ok"), movzxRx8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", "rt_io_err"), addRi(1n, 1n), jmp("rt_cnul_loop"), label("rt_cnul_ok"), ret());
 }
 
-/** Emit rt_detect_cpu_features: require CPUID POPCNT and gate AVX2+FMA via OSXSAVE/XGETBV(XMM+YMM) into rt_has_avx2_fma. */
+/** Emit rt_detect_cpu_features: require POPCNT, gate AVX2+FMA into rt_has_avx2_fma, and gate SSSE3+SSE4.1+SHA-NI (unless ALIEN_NO_SHA_NI=1) into rt_has_sha_ni. */
 function xaRtEmitCpuDetectOnto(acc) {
-  return xaAsm(acc, label("rt_detect_cpu_features"), push(3n), movRi(0n, 0n), movRipr("rt_has_avx2_fma", 0n), cpuid(), movRr(8n, 0n), cmpRi(8n, 1n), jcc("b", "rt_cpu_no_popcnt"), movRi(0n, 1n), cpuid(), testRi(1n, 8388608n), jcc("e", "rt_cpu_no_popcnt"), cmpRi(8n, 7n), jcc("b", "rt_cpu_no_avx2"), andRi(1n, 402657280n), cmpRi(1n, 402657280n), jcc("ne", "rt_cpu_no_avx2"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", "rt_cpu_no_avx2"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", "rt_cpu_no_avx2"), movRi(0n, 1n), movRipr("rt_has_avx2_fma", 0n), label("rt_cpu_no_avx2"), pop(3n), ret(), label("rt_cpu_no_popcnt"), pop(3n), leaRip(7n, "rt_msg_no_popcnt"), jmp("rt_fatal"));
+  return xaAsm(acc, label("rt_detect_cpu_features"), push(3n), movRi(0n, 0n), movRipr("rt_has_avx2_fma", 0n), movRipr("rt_has_sha_ni", 0n), cpuid(), movRr(8n, 0n), cmpRi(8n, 1n), jcc("b", "rt_cpu_no_popcnt"), movRi(0n, 1n), cpuid(), movRr(9n, 1n), testRi(9n, 8388608n), jcc("e", "rt_cpu_no_popcnt"), cmpRi(8n, 7n), jcc("b", "rt_cpu_done"), movRr(10n, 9n), andRi(10n, 402657280n), cmpRi(10n, 402657280n), jcc("ne", "rt_cpu_chk_shani"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", "rt_cpu_chk_shani"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", "rt_cpu_chk_shani"), movRi(0n, 1n), movRipr("rt_has_avx2_fma", 0n), label("rt_cpu_chk_shani"), movRr(10n, 9n), andRi(10n, 524800n), cmpRi(10n, 524800n), jcc("ne", "rt_cpu_done"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 536870912n), jcc("e", "rt_cpu_done"), leaRip(7n, "rt_env_no_shani"), movRi(6n, 16n), call("rt_nsec_env_get"), cmpRi(0n, 0n), jcc("e", "rt_cpu_set_shani"), cmpRi(2n, 1n), jcc("ne", "rt_cpu_set_shani"), movzxRm8(0n, 0n, 0n), cmpRi(0n, 49n), jcc("e", "rt_cpu_done"), label("rt_cpu_set_shani"), movRi(0n, 1n), movRipr("rt_has_sha_ni", 0n), label("rt_cpu_done"), pop(3n), ret(), label("rt_cpu_no_popcnt"), pop(3n), leaRip(7n, "rt_msg_no_popcnt"), jmp("rt_fatal"));
 }
 
 /** Short-circuit rt_write_all with status 0 once remaining byte count reaches <= 0. */

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 471 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 476 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -265,12 +265,16 @@ pub fn xa_op_id_m2(op: Val) -> Val {
         145
     } else if (op == "mov-gsi64") {
         150
+    } else if (op == "movdqu-mx") {
+        151
+    } else if (op == "movdqa-xx") {
+        152
     } else {
         xa_op_id_bad(op)
     }
 }
 
-/// Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs.
+/// Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 pub fn xa_op_id_p(op: Val) -> Val {
     if (op == "push") {
         18
@@ -290,12 +294,22 @@ pub fn xa_op_id_p(op: Val) -> Val {
         84
     } else if (op == "punpcklqdq-xx") {
         85
+    } else if (op == "punpckhqdq-xx") {
+        153
+    } else if (op == "paddd-xx") {
+        154
+    } else if (op == "pshufd-xxi") {
+        155
+    } else if (op == "pshufb-xx") {
+        156
+    } else if (op == "palignr-xxi") {
+        157
     } else {
         xa_op_id_bad(op)
     }
 }
 
-/// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs.
+/// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 pub fn xa_op_id_s(op: Val) -> Val {
     if (op == "sub-ri") {
         12
@@ -323,6 +337,12 @@ pub fn xa_op_id_s(op: Val) -> Val {
         90
     } else if (op == "setcc") {
         140
+    } else if (op == "sha256rnds2-xx") {
+        158
+    } else if (op == "sha256msg1-xx") {
+        159
+    } else if (op == "sha256msg2-xx") {
+        160
     } else {
         xa_op_id_bad(op)
     }
@@ -388,7 +408,7 @@ pub fn xa_op_id_v2(op: Val) -> Val {
     }
 }
 
-/// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..150.
+/// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
 pub fn xa_op_id(op: Val) -> Val {
     if numberp(op) {
         op
@@ -4455,7 +4475,7 @@ pub fn xa_gas_lbl(lbl: Val) -> Val {
     }
 }
 
-/// Render one normalized x86-64 IR instruction (opcodes 0..150) as an Intel-syntax GAS assembly line.
+/// Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
 pub fn xa_gas_inst(ins: Val) -> Val {
     let op = head(ins);
     match op {
@@ -4839,6 +4859,36 @@ pub fn xa_gas_inst(ins: Val) -> Val {
         }
         150 => {
             xa_cat5("  mov qword ptr gs:[", (nth(1, ins)).to_string(), "], ", (nth(2, ins)).to_string(), "\n")
+        }
+        151 => {
+            xa_gas_mr("  movdqu xmmword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
+        }
+        152 => {
+            xa_gas_xx("  movdqa ", nth(1, ins), nth(2, ins))
+        }
+        153 => {
+            xa_gas_xx("  punpckhqdq ", nth(1, ins), nth(2, ins))
+        }
+        154 => {
+            xa_gas_xx("  paddd ", nth(1, ins), nth(2, ins))
+        }
+        155 => {
+            xa_cat5("  pshufd ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), xa_cat3(", ", (nth(3, ins)).to_string(), "\n"))
+        }
+        156 => {
+            xa_gas_xx("  pshufb ", nth(1, ins), nth(2, ins))
+        }
+        157 => {
+            xa_cat5("  palignr ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), xa_cat3(", ", (nth(3, ins)).to_string(), "\n"))
+        }
+        158 => {
+            xa_cat5("  sha256rnds2 ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), ", xmm0\n")
+        }
+        159 => {
+            xa_gas_xx("  sha256msg1 ", nth(1, ins), nth(2, ins))
+        }
+        160 => {
+            xa_gas_xx("  sha256msg2 ", nth(1, ins), nth(2, ins))
         }
         _ => {
             xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
@@ -5228,6 +5278,35 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         150 => {
             13
         }
+        151 => {
+            let tl = xa_mem_tail_len(nth(1, ins), nth(2, ins));
+            if ((nth(1, ins) >= 8) || (nth(3, ins) >= 8)) {
+                al_wrap((4 + tl))
+            } else {
+                al_wrap((3 + tl))
+            }
+        }
+        152 | 153 | 154 | 158 | 159 | 160 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                5
+            } else {
+                4
+            }
+        }
+        155 | 156 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                6
+            } else {
+                5
+            }
+        }
+        157 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                7
+            } else {
+                6
+            }
+        }
         _ => {
             3
         }
@@ -5481,7 +5560,7 @@ pub fn xa_enc_movrr_raw(dst: Val, src: Val, acc: Val) -> Val {
     cons(xa_pk3(rex, 137, mrm), acc)
 }
 
-/// Direct x86-64/SSE/AVX2 binary encoder emitting packed byte chunks for IR opcodes 0..150.
+/// Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
 pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     let op = head(ins);
     match op {
@@ -5866,6 +5945,36 @@ pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         150 => {
             xa_enc_mov_gsi64_raw(nth(1, ins), nth(2, ins), acc)
         }
+        151 => {
+            xa_enc_pfx_xmem_raw(243, 127, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+        }
+        152 => {
+            xa_enc_xx_raw(102, 111, nth(1, ins), nth(2, ins), acc)
+        }
+        153 => {
+            xa_enc_xx_raw(102, 109, nth(1, ins), nth(2, ins), acc)
+        }
+        154 => {
+            xa_enc_xx_raw(102, 254, nth(1, ins), nth(2, ins), acc)
+        }
+        155 => {
+            xa_enc_xxi_raw(102, 112, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        156 => {
+            xa_enc_pfx_0f38_xx_raw(102, 0, nth(1, ins), nth(2, ins), acc)
+        }
+        157 => {
+            xa_enc_pfx_0f3a_xxi_raw(102, 15, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        158 => {
+            xa_enc_0f38_xx_raw(203, nth(1, ins), nth(2, ins), acc)
+        }
+        159 => {
+            xa_enc_0f38_xx_raw(204, nth(1, ins), nth(2, ins), acc)
+        }
+        160 => {
+            xa_enc_0f38_xx_raw(205, nth(1, ins), nth(2, ins), acc)
+        }
         _ => {
             xa_enc_unary_raw(op, nth(1, ins), acc)
         }
@@ -6087,10 +6196,12 @@ pub fn xa_enc_pfx_rexw_xr_raw(pfx: Val, opc2: Val, xmm: Val, gpr: Val, acc: Val)
 
 /// Encode prefixed 0x0F XMM memory load/store (movsd/movss/movupd/movdqu) with optional REX.
 pub fn xa_enc_pfx_xmem_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, disp: Val, acc: Val) -> Val {
-    let xhi = xa_reg_hi(xmm);
-    let bhi = xa_reg_hi(base);
-    let xlo = xa_reg_lo(xmm);
-    let blo = xa_reg_lo(base);
+    let x = xa_chk_reg16(xmm, "pfx-xmem");
+    let b = xa_chk_reg16(base, "pfx-xmem");
+    let xhi = xa_reg_hi(x);
+    let bhi = xa_reg_hi(b);
+    let xlo = xa_reg_lo(x);
+    let blo = xa_reg_lo(b);
     let a1 = (if ((xhi == 1) || (bhi == 1)) { cons(xa_pk4(pfx, xa_rex(0, xhi, 0, bhi), 15, opc2), acc) } else { cons(xa_pk3(pfx, 15, opc2), acc) });
     xa_enc_mem_tail_raw(xlo, blo, disp, a1)
 }
@@ -6102,13 +6213,82 @@ pub fn xa_enc_movdquxm_raw(xmm: Val, base: Val, disp: Val, acc: Val) -> Val {
 
 /// Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
 pub fn xa_enc_xx_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
-    let dhi = xa_reg_hi(xdst);
-    let shi = xa_reg_hi(xsrc);
-    let mrm = xa_modrm(3, xa_reg_lo(xdst), xa_reg_lo(xsrc));
+    let d = xa_chk_reg16(xdst, "xx");
+    let s = xa_chk_reg16(xsrc, "xx");
+    let dhi = xa_reg_hi(d);
+    let shi = xa_reg_hi(s);
+    let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
     if ((dhi == 1) || (shi == 1)) {
         cons(xa_pk5(pfx, xa_rex(0, dhi, 0, shi), 15, opc2, mrm), acc)
     } else {
         cons(xa_pk4(pfx, 15, opc2, mrm), acc)
+    }
+}
+
+/// Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
+pub fn xa_chk_u8(n: Val, what: Val) -> Val {
+    if (numberp(n) && (n >= 0) && (n <= 255)) {
+        n
+    } else {
+        panic!("{}", concat("Invalid u8 immediate in ", what, ": ", n.to_string()));
+    }
+}
+
+/// Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
+pub fn xa_enc_xxi_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(xdst, "xxi");
+    let s = xa_chk_reg16(xsrc, "xxi");
+    let ib = xa_chk_u8(imm8, "xxi");
+    let dhi = xa_reg_hi(d);
+    let shi = xa_reg_hi(s);
+    let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+    if ((dhi == 1) || (shi == 1)) {
+        cons(xa_pk6(pfx, xa_rex(0, dhi, 0, shi), 15, opc2, mrm, ib), acc)
+    } else {
+        cons(xa_pk5(pfx, 15, opc2, mrm, ib), acc)
+    }
+}
+
+/// Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
+pub fn xa_enc_pfx_0f38_xx_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(xdst, "pfx-0f38");
+    let s = xa_chk_reg16(xsrc, "pfx-0f38");
+    let dhi = xa_reg_hi(d);
+    let shi = xa_reg_hi(s);
+    let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+    if ((dhi == 1) || (shi == 1)) {
+        cons(xa_pk6(pfx, xa_rex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
+    } else {
+        cons(xa_pk5(pfx, 15, 56, opc3, mrm), acc)
+    }
+}
+
+/// Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
+pub fn xa_enc_pfx_0f3a_xxi_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(xdst, "pfx-0f3a");
+    let s = xa_chk_reg16(xsrc, "pfx-0f3a");
+    let ib = xa_chk_u8(imm8, "pfx-0f3a");
+    let dhi = xa_reg_hi(d);
+    let shi = xa_reg_hi(s);
+    let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+    if ((dhi == 1) || (shi == 1)) {
+        cons(xa_pk1(ib), cons(xa_pk6(pfx, xa_rex(0, dhi, 0, shi), 15, 58, opc3, mrm), acc))
+    } else {
+        cons(xa_pk6(pfx, 15, 58, opc3, mrm, ib), acc)
+    }
+}
+
+/// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+pub fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(xdst, "0f38-xx");
+    let s = xa_chk_reg16(xsrc, "0f38-xx");
+    let dhi = xa_reg_hi(d);
+    let shi = xa_reg_hi(s);
+    let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+    if ((dhi == 1) || (shi == 1)) {
+        cons(xa_pk5(xa_rex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
+    } else {
+        cons(xa_pk4(15, 56, opc3, mrm), acc)
     }
 }
 

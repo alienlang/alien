@@ -1164,6 +1164,12 @@ cat > "$W/r2_perf.aln" << 'EOF'
 EOF
 
 diff_file_dual "r2_perf" "$W/r2_perf.aln"
+ALIEN_NO_SHA_NI=1 "$W/r2_perf.elf" >"$W/r2_perf_elf_noshani.out"
+cmp -s "$W/r2_perf.elf.out" "$W/r2_perf_elf_noshani.out" || { echo "FAIL: r2_perf elf ALIEN_NO_SHA_NI=1"; exit 1; }
+PASS_CNT=$((PASS_CNT + 1))
+ALIEN_NO_SHA_NI=1 "$W/r2_perf.x64" >"$W/r2_perf_x64_noshani.out"
+cmp -s "$W/r2_perf.elf.out" "$W/r2_perf_x64_noshani.out" || { echo "FAIL: r2_perf x64 ALIEN_NO_SHA_NI=1"; exit 1; }
+PASS_CNT=$((PASS_CNT + 1))
 "$W/r2_perf.x64" --gc-size 65536 >"$W/r2_perf_x64_64k.out"
 cmp -s "$W/r2_perf.elf.out" "$W/r2_perf_x64_64k.out" || { echo "FAIL: r2_perf x64 GC64K"; exit 1; }
 PASS_CNT=$((PASS_CNT + 1))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 461 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 462 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5250,8 +5250,9 @@ pub fn xa_air_l_lower_defs_loop(defs: Val, st: Val, acc: Val) -> Val {
 }
 
 /// Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
-/// self-recursion divergence bit 64) and record intra-module callees.
-pub fn xa_air_l_op_local_eff(op: Val, args: Val, attrs: Val, fn_name: Val, fn_map: Val, acc_eff: Val, callees: Val) -> Val {
+/// self-recursion divergence bit 64) and record intra-module callees. Explicit `(eff ...)` overrides on
+/// `call.rt`/`tailcall.rt` are honored only when `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
+pub fn xa_air_l_op_local_eff(op: Val, args: Val, attrs: Val, fn_name: Val, fn_map: Val, priv_p: Val, acc_eff: Val, callees: Val) -> Val {
     let opstr = op.to_string();
     let info = xa_air_op_info(op);
     let op_eff = xa_air_v_op_eff(info);
@@ -5269,7 +5270,9 @@ pub fn xa_air_l_op_local_eff(op: Val, args: Val, attrs: Val, fn_name: Val, fn_ma
         }
     } else if ((opstr == "call.rt") || (opstr == "tailcall.rt")) {
         let call_trap = (if (opstr == "call.rt") { 32 } else { 0 });
-        cons((((acc_eff | op_eff) | attr_eff) | call_trap), callees)
+        let ae = xa_air_v_attr_eff_mask(attrs, 0, None);
+        let use_eff = (if (al_truthy(priv_p) && al_truthy(head(ae))) { tail(ae) } else { (op_eff | tail(ae)) });
+        cons(((acc_eff | use_eff) | call_trap), callees)
     } else if ((opstr == "call.clo") || (opstr == "h.mv.call")) {
         cons((((acc_eff | op_eff) | attr_eff) | 32), callees)
     } else {
@@ -5278,27 +5281,27 @@ pub fn xa_air_l_op_local_eff(op: Val, args: Val, attrs: Val, fn_name: Val, fn_ma
 }
 
 /// Scan a block's instruction vector to aggregate local effects and intra-module call targets.
-pub fn xa_air_l_scan_insts_eff(insts: Val, i: Val, n: Val, fn_name: Val, fn_map: Val, eff: Val, callees: Val) -> Val {
+pub fn xa_air_l_scan_insts_eff(insts: Val, i: Val, n: Val, fn_name: Val, fn_map: Val, priv_p: Val, eff: Val, callees: Val) -> Val {
     if (i >= n) {
         cons(eff, callees)
     } else {
         let ins = al_vec_ref(insts, i);
-        let r = xa_air_l_op_local_eff(xa_air_inst_op(ins), xa_air_inst_args(ins), xa_air_inst_attrs(ins), fn_name, fn_map, eff, callees);
-        xa_air_l_scan_insts_eff(insts, al_wrap((i + 1)), n, fn_name, fn_map, head(r), tail(r))
+        let r = xa_air_l_op_local_eff(xa_air_inst_op(ins), xa_air_inst_args(ins), xa_air_inst_attrs(ins), fn_name, fn_map, priv_p, eff, callees);
+        xa_air_l_scan_insts_eff(insts, al_wrap((i + 1)), n, fn_name, fn_map, priv_p, head(r), tail(r))
     }
 }
 
 /// Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list.
-pub fn xa_air_l_scan_blks_eff(blocks: Val, b: Val, nb: Val, fn_name: Val, fn_map: Val, eff: Val, callees: Val) -> Val {
+pub fn xa_air_l_scan_blks_eff(blocks: Val, b: Val, nb: Val, fn_name: Val, fn_map: Val, priv_p: Val, eff: Val, callees: Val) -> Val {
     if (b >= nb) {
         cons(eff, callees)
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let r1 = xa_air_l_scan_insts_eff(insts, 0, insts.len(), fn_name, fn_map, eff, callees);
+        let r1 = xa_air_l_scan_insts_eff(insts, 0, insts.len(), fn_name, fn_map, priv_p, eff, callees);
         let term = xa_air_blk_term(blk);
-        let r2 = (if term.is_none() { r1 } else { xa_air_l_op_local_eff(xa_air_term_op(term), xa_air_term_args(term), xa_air_term_attrs(term), fn_name, fn_map, head(r1), tail(r1)) });
-        xa_air_l_scan_blks_eff(blocks, al_wrap((b + 1)), nb, fn_name, fn_map, head(r2), tail(r2))
+        let r2 = (if term.is_none() { r1 } else { xa_air_l_op_local_eff(xa_air_term_op(term), xa_air_term_args(term), xa_air_term_attrs(term), fn_name, fn_map, priv_p, head(r1), tail(r1)) });
+        xa_air_l_scan_blks_eff(blocks, al_wrap((b + 1)), nb, fn_name, fn_map, priv_p, head(r2), tail(r2))
     }
 }
 
@@ -5394,12 +5397,12 @@ pub fn xa_air_l_has_back_edge_fast_p(blocks: Val, blkidx: Val) -> Val {
 
 /// Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has
 /// a back-edge.
-pub fn xa_air_l_fn_local_info(fn_: Val, fn_map: Val) -> Val {
+pub fn xa_air_l_fn_local_info(fn_: Val, fn_map: Val, priv_p: Val) -> Val {
     let fname = xa_air_fn_name(fn_);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let blkidx = xa_air_fn_blkidx(fn_);
-    let r = xa_air_l_scan_blks_eff(blocks, 0, nb, fname, fn_map, 0, None);
+    let r = xa_air_l_scan_blks_eff(blocks, 0, nb, fname, fn_map, priv_p, 0, None);
     let leff0 = head(r);
     let loop_div = (if ((nb <= 0) || (!((leff0 & 64) == 0))) { 0 } else { (if al_truthy(xa_air_l_has_back_edge_fast_p(blocks, blkidx)) { 64 } else { 0 }) });
     vec![fname, (leff0 | loop_div), tail(r)]
@@ -5416,11 +5419,11 @@ pub fn xa_air_l_build_fn_map(fns: Val, m: Val) -> Val {
 }
 
 /// Compute local effect masks and callee lists for every function in the module.
-pub fn xa_air_l_collect_local_infos(fns: Val, fn_map: Val, info_acc: Val) -> Val {
+pub fn xa_air_l_collect_local_infos(fns: Val, fn_map: Val, priv_p: Val, info_acc: Val) -> Val {
     if fns.is_none() {
         reverse(info_acc)
     } else {
-        xa_air_l_collect_local_infos(tail(fns), fn_map, cons(xa_air_l_fn_local_info(head(fns), fn_map), info_acc))
+        xa_air_l_collect_local_infos(tail(fns), fn_map, priv_p, cons(xa_air_l_fn_local_info(head(fns), fn_map, priv_p), info_acc))
     }
 }
 
@@ -5583,13 +5586,18 @@ pub fn xa_air_l_apply_effs(fns: Val, eff_m: Val, acc: Val) -> Val {
     }
 }
 
-/// Run the call-graph SCC effect summary fixpoint pass and attach exact effect masks to all module functions.
-pub fn xa_air_l_fix_effects(fns: Val) -> Val {
+/// Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
+pub fn xa_air_l_fix_effects_opts(fns: Val, priv_p: Val) -> Val {
     let fn_map = xa_air_l_build_fn_map(fns, HashMap::new());
-    let infos = xa_air_l_collect_local_infos(fns, fn_map, None);
+    let infos = xa_air_l_collect_local_infos(fns, fn_map, priv_p, None);
     let maps = xa_air_l_build_leff_adj(infos, HashMap::new(), HashMap::new());
     let eff_m = xa_air_l_tarjan_outer(infos, head(maps), tail(maps), HashMap::new(), HashMap::new(), 0, None, HashMap::new(), HashMap::new());
     xa_air_l_apply_effs(fns, eff_m, None)
+}
+
+/// Run the call-graph SCC effect summary fixpoint pass (unprivileged default) and attach effect masks to all functions.
+pub fn xa_air_l_fix_effects(fns: Val) -> Val {
+    xa_air_l_fix_effects_opts(fns, None)
 }
 
 /// Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
@@ -9005,7 +9013,8 @@ pub fn xa_air_h2l_fns_loop(fns: Val, data_map: Val, acc: Val) -> Val {
 pub fn xa_air_h2l_mod(hmod: Val) -> Val {
     let data_map = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
     let fns1 = xa_air_h2l_fns_loop(xa_air_mod_funcs(hmod), data_map, None);
-    let fns = xa_air_l_fix_effects(fns1);
+    let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod), "privileged");
+    let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
     xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)))
 }
 

@@ -39,20 +39,21 @@ def xa_rt_emit_extra_scalars_onto(acc):
     __th_1 = acc
     __th_2 = xa_rt_data_q("rt_hash_seed", 0, __th_1)
     __th_3 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_2)
-    __th_4 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_3)
-    __th_5 = xa_rt_data_q("rt_cpend_next", 0, __th_4)
-    __th_6 = xa_rt_data_q("rt_hs_next", 0, __th_5)
-    __th_7 = xa_op1("label", "rt_hs_slots", __th_6)
-    __th_8 = xa_rt_data_hs_slots_onto(32, __th_7)
-    __th_9 = xa_op1("label", "rt_conn_pend", __th_8)
-    __th_10 = xa_rt_data_hs_slots_onto(256, __th_9)
-    __th_11 = xa_rt_data_q("rt_mon_freelist", 0, __th_10)
-    __th_12 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_11)
-    __th_13 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_12)
-    __th_14 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_13)
-    __th_15 = xa_rt_data_q("rt_flag_pure_binary", 0, __th_14)
-    __th_16 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_15)
-    return xa_rt_data_q("rt_nur_rsv_end", 0, __th_16)
+    __th_4 = xa_rt_data_q("rt_has_sha_ni", 0, __th_3)
+    __th_5 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_4)
+    __th_6 = xa_rt_data_q("rt_cpend_next", 0, __th_5)
+    __th_7 = xa_rt_data_q("rt_hs_next", 0, __th_6)
+    __th_8 = xa_op1("label", "rt_hs_slots", __th_7)
+    __th_9 = xa_rt_data_hs_slots_onto(32, __th_8)
+    __th_10 = xa_op1("label", "rt_conn_pend", __th_9)
+    __th_11 = xa_rt_data_hs_slots_onto(256, __th_10)
+    __th_12 = xa_rt_data_q("rt_mon_freelist", 0, __th_11)
+    __th_13 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_12)
+    __th_14 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_13)
+    __th_15 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_14)
+    __th_16 = xa_rt_data_q("rt_flag_pure_binary", 0, __th_15)
+    __th_17 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_16)
+    return xa_rt_data_q("rt_nur_rsv_end", 0, __th_17)
 
 # Emit core runtime .data globals, static GC root range, Unix fd table, and pre-allocated static empty map/strings/t symbol.
 def xa_rt_emit_data_scalars_onto(acc):
@@ -176,7 +177,8 @@ def xa_rt_emit_data_msgs_onto(acc):
     __th_114 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_113)
     __th_115 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_114)
     __th_116 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_115)
-    return xa_rt_emit_sandbox_data_onto(__th_116)
+    __th_117 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_116)
+    return xa_rt_emit_sandbox_data_onto(__th_117)
 
 # Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data.
 def xa_rt_emit_sandbox_data_onto(acc):
@@ -220,9 +222,9 @@ def xa_rt_emit_sandbox_data_onto(acc):
 def xa_rt_emit_sec_helpers_onto(acc):
     return xa_asm(acc, label("rt_err_type"), lea_rip(7, "rt_msg_type"), jmp("rt_fatal"), label("rt_err_unbound"), lea_rip(7, "rt_msg_unbound"), jmp("rt_fatal"), label("rt_bad_ret"), lea_rip(7, "rt_msg_bad_ret"), jmp("rt_fatal"), label("rt_err_depth"), lea_rip(7, "rt_msg_depth"), jmp("rt_fatal"), label("rt_err_catch_depth"), lea_rip(7, "rt_msg_catch_depth"), jmp("rt_fatal"), label("rt_err_arena_depth"), lea_rip(7, "rt_msg_arena_depth"), jmp("rt_fatal"), label("rt_check_no_nul"), mov_rm(8, 7, 6), lea_rm(9, 7, 14), mov_ri(1, 0), label("rt_cnul_loop"), cmp_rr(1, 8), jcc("ae", "rt_cnul_ok"), movzx_rx8(0, 9, 1), cmp_ri(0, 0), jcc("e", "rt_io_err"), add_ri(1, 1), jmp("rt_cnul_loop"), label("rt_cnul_ok"), ret())
 
-# Emit rt_detect_cpu_features: require CPUID POPCNT and gate AVX2+FMA via OSXSAVE/XGETBV(XMM+YMM) into rt_has_avx2_fma.
+# Emit rt_detect_cpu_features: require POPCNT, gate AVX2+FMA into rt_has_avx2_fma, and gate SSSE3+SSE4.1+SHA-NI (unless ALIEN_NO_SHA_NI=1) into rt_has_sha_ni.
 def xa_rt_emit_cpu_detect_onto(acc):
-    return xa_asm(acc, label("rt_detect_cpu_features"), push(3), mov_ri(0, 0), mov_ripr("rt_has_avx2_fma", 0), cpuid(), mov_rr(8, 0), cmp_ri(8, 1), jcc("b", "rt_cpu_no_popcnt"), mov_ri(0, 1), cpuid(), test_ri(1, 8388608), jcc("e", "rt_cpu_no_popcnt"), cmp_ri(8, 7), jcc("b", "rt_cpu_no_avx2"), and_ri(1, 402657280), cmp_ri(1, 402657280), jcc("ne", "rt_cpu_no_avx2"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", "rt_cpu_no_avx2"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 32), jcc("e", "rt_cpu_no_avx2"), mov_ri(0, 1), mov_ripr("rt_has_avx2_fma", 0), label("rt_cpu_no_avx2"), pop(3), ret(), label("rt_cpu_no_popcnt"), pop(3), lea_rip(7, "rt_msg_no_popcnt"), jmp("rt_fatal"))
+    return xa_asm(acc, label("rt_detect_cpu_features"), push(3), mov_ri(0, 0), mov_ripr("rt_has_avx2_fma", 0), mov_ripr("rt_has_sha_ni", 0), cpuid(), mov_rr(8, 0), cmp_ri(8, 1), jcc("b", "rt_cpu_no_popcnt"), mov_ri(0, 1), cpuid(), mov_rr(9, 1), test_ri(9, 8388608), jcc("e", "rt_cpu_no_popcnt"), cmp_ri(8, 7), jcc("b", "rt_cpu_done"), mov_rr(10, 9), and_ri(10, 402657280), cmp_ri(10, 402657280), jcc("ne", "rt_cpu_chk_shani"), xor_rr(1, 1), xgetbv(), and_ri(0, 6), cmp_ri(0, 6), jcc("ne", "rt_cpu_chk_shani"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 32), jcc("e", "rt_cpu_chk_shani"), mov_ri(0, 1), mov_ripr("rt_has_avx2_fma", 0), label("rt_cpu_chk_shani"), mov_rr(10, 9), and_ri(10, 524800), cmp_ri(10, 524800), jcc("ne", "rt_cpu_done"), mov_ri(0, 7), xor_rr(1, 1), cpuid(), test_ri(3, 536870912), jcc("e", "rt_cpu_done"), lea_rip(7, "rt_env_no_shani"), mov_ri(6, 16), call("rt_nsec_env_get"), cmp_ri(0, 0), jcc("e", "rt_cpu_set_shani"), cmp_ri(2, 1), jcc("ne", "rt_cpu_set_shani"), movzx_rm8(0, 0, 0), cmp_ri(0, 49), jcc("e", "rt_cpu_done"), label("rt_cpu_set_shani"), mov_ri(0, 1), mov_ripr("rt_has_sha_ni", 0), label("rt_cpu_done"), pop(3), ret(), label("rt_cpu_no_popcnt"), pop(3), lea_rip(7, "rt_msg_no_popcnt"), jmp("rt_fatal"))
 
 # Short-circuit rt_write_all with status 0 once remaining byte count reaches <= 0.
 def xa_rt_emit_wall_ok_chk_onto(acc):

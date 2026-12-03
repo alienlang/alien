@@ -81,20 +81,21 @@ func xaRtEmitExtraScalarsOnto(acc any) any {
 	__th_1 := acc
 	__th_2 := xaRtDataQ("rt_hash_seed", 0, __th_1)
 	__th_3 := xaRtDataQ("rt_has_avx2_fma", 0, __th_2)
-	__th_4 := xaRtDataQ("rt_tcp_conn_cnt", 0, __th_3)
-	__th_5 := xaRtDataQ("rt_cpend_next", 0, __th_4)
-	__th_6 := xaRtDataQ("rt_hs_next", 0, __th_5)
-	__th_7 := xaOp1("label", "rt_hs_slots", __th_6)
-	__th_8 := xaRtDataHsSlotsOnto(32, __th_7)
-	__th_9 := xaOp1("label", "rt_conn_pend", __th_8)
-	__th_10 := xaRtDataHsSlotsOnto(256, __th_9)
-	__th_11 := xaRtDataQ("rt_mon_freelist", 0, __th_10)
-	__th_12 := xaRtDataQ("rt_mon_fl_lock", 0, __th_11)
-	__th_13 := xaRtDataQ("rt_ux_fd_lock", 0, __th_12)
-	__th_14 := xaRtDataQ("rt_ux_fd_generation", 0, __th_13)
-	__th_15 := xaRtDataQ("rt_flag_pure_binary", 0, __th_14)
-	__th_16 := xaRtDataQ("rt_nur_rsv_base", 0, __th_15)
-	return xaRtDataQ("rt_nur_rsv_end", 0, __th_16)
+	__th_4 := xaRtDataQ("rt_has_sha_ni", 0, __th_3)
+	__th_5 := xaRtDataQ("rt_tcp_conn_cnt", 0, __th_4)
+	__th_6 := xaRtDataQ("rt_cpend_next", 0, __th_5)
+	__th_7 := xaRtDataQ("rt_hs_next", 0, __th_6)
+	__th_8 := xaOp1("label", "rt_hs_slots", __th_7)
+	__th_9 := xaRtDataHsSlotsOnto(32, __th_8)
+	__th_10 := xaOp1("label", "rt_conn_pend", __th_9)
+	__th_11 := xaRtDataHsSlotsOnto(256, __th_10)
+	__th_12 := xaRtDataQ("rt_mon_freelist", 0, __th_11)
+	__th_13 := xaRtDataQ("rt_mon_fl_lock", 0, __th_12)
+	__th_14 := xaRtDataQ("rt_ux_fd_lock", 0, __th_13)
+	__th_15 := xaRtDataQ("rt_ux_fd_generation", 0, __th_14)
+	__th_16 := xaRtDataQ("rt_flag_pure_binary", 0, __th_15)
+	__th_17 := xaRtDataQ("rt_nur_rsv_base", 0, __th_16)
+	return xaRtDataQ("rt_nur_rsv_end", 0, __th_17)
 }
 
 // Emit core runtime .data globals, static GC root range, Unix fd table, and pre-allocated static empty map/strings/t symbol.
@@ -220,7 +221,8 @@ func xaRtEmitDataMsgsOnto(acc any) any {
 	__th_114 := xaRtDataCstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_113)
 	__th_115 := xaRtDataCstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_114)
 	__th_116 := xaRtDataCstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_115)
-	return xaRtEmitSandboxDataOnto(__th_116)
+	__th_117 := xaRtDataCstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_116)
+	return xaRtEmitSandboxDataOnto(__th_117)
 }
 
 // Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data.
@@ -267,9 +269,9 @@ func xaRtEmitSecHelpersOnto(acc any) any {
 	return xaAsm(acc, label("rt_err_type"), leaRip(7, "rt_msg_type"), jmp("rt_fatal"), label("rt_err_unbound"), leaRip(7, "rt_msg_unbound"), jmp("rt_fatal"), label("rt_bad_ret"), leaRip(7, "rt_msg_bad_ret"), jmp("rt_fatal"), label("rt_err_depth"), leaRip(7, "rt_msg_depth"), jmp("rt_fatal"), label("rt_err_catch_depth"), leaRip(7, "rt_msg_catch_depth"), jmp("rt_fatal"), label("rt_err_arena_depth"), leaRip(7, "rt_msg_arena_depth"), jmp("rt_fatal"), label("rt_check_no_nul"), movRm(8, 7, 6), leaRm(9, 7, 14), movRi(1, 0), label("rt_cnul_loop"), cmpRr(1, 8), jcc("ae", "rt_cnul_ok"), movzxRx8(0, 9, 1), cmpRi(0, 0), jcc("e", "rt_io_err"), addRi(1, 1), jmp("rt_cnul_loop"), label("rt_cnul_ok"), ret())
 }
 
-// Emit rt_detect_cpu_features: require CPUID POPCNT and gate AVX2+FMA via OSXSAVE/XGETBV(XMM+YMM) into rt_has_avx2_fma.
+// Emit rt_detect_cpu_features: require POPCNT, gate AVX2+FMA into rt_has_avx2_fma, and gate SSSE3+SSE4.1+SHA-NI (unless ALIEN_NO_SHA_NI=1) into rt_has_sha_ni.
 func xaRtEmitCpuDetectOnto(acc any) any {
-	return xaAsm(acc, label("rt_detect_cpu_features"), push(3), movRi(0, 0), movRipr("rt_has_avx2_fma", 0), cpuid(), movRr(8, 0), cmpRi(8, 1), jcc("b", "rt_cpu_no_popcnt"), movRi(0, 1), cpuid(), testRi(1, 8388608), jcc("e", "rt_cpu_no_popcnt"), cmpRi(8, 7), jcc("b", "rt_cpu_no_avx2"), andRi(1, 402657280), cmpRi(1, 402657280), jcc("ne", "rt_cpu_no_avx2"), xorRr(1, 1), xgetbv(), andRi(0, 6), cmpRi(0, 6), jcc("ne", "rt_cpu_no_avx2"), movRi(0, 7), xorRr(1, 1), cpuid(), testRi(3, 32), jcc("e", "rt_cpu_no_avx2"), movRi(0, 1), movRipr("rt_has_avx2_fma", 0), label("rt_cpu_no_avx2"), pop(3), ret(), label("rt_cpu_no_popcnt"), pop(3), leaRip(7, "rt_msg_no_popcnt"), jmp("rt_fatal"))
+	return xaAsm(acc, label("rt_detect_cpu_features"), push(3), movRi(0, 0), movRipr("rt_has_avx2_fma", 0), movRipr("rt_has_sha_ni", 0), cpuid(), movRr(8, 0), cmpRi(8, 1), jcc("b", "rt_cpu_no_popcnt"), movRi(0, 1), cpuid(), movRr(9, 1), testRi(9, 8388608), jcc("e", "rt_cpu_no_popcnt"), cmpRi(8, 7), jcc("b", "rt_cpu_done"), movRr(10, 9), andRi(10, 402657280), cmpRi(10, 402657280), jcc("ne", "rt_cpu_chk_shani"), xorRr(1, 1), xgetbv(), andRi(0, 6), cmpRi(0, 6), jcc("ne", "rt_cpu_chk_shani"), movRi(0, 7), xorRr(1, 1), cpuid(), testRi(3, 32), jcc("e", "rt_cpu_chk_shani"), movRi(0, 1), movRipr("rt_has_avx2_fma", 0), label("rt_cpu_chk_shani"), movRr(10, 9), andRi(10, 524800), cmpRi(10, 524800), jcc("ne", "rt_cpu_done"), movRi(0, 7), xorRr(1, 1), cpuid(), testRi(3, 536870912), jcc("e", "rt_cpu_done"), leaRip(7, "rt_env_no_shani"), movRi(6, 16), call("rt_nsec_env_get"), cmpRi(0, 0), jcc("e", "rt_cpu_set_shani"), cmpRi(2, 1), jcc("ne", "rt_cpu_set_shani"), movzxRm8(0, 0, 0), cmpRi(0, 49), jcc("e", "rt_cpu_done"), label("rt_cpu_set_shani"), movRi(0, 1), movRipr("rt_has_sha_ni", 0), label("rt_cpu_done"), pop(3), ret(), label("rt_cpu_no_popcnt"), pop(3), leaRip(7, "rt_msg_no_popcnt"), jmp("rt_fatal"))
 }
 
 // Short-circuit rt_write_all with status 0 once remaining byte count reaches <= 0.

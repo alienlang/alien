@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 461 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 462 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5431,8 +5431,9 @@ func xaAirLLowerDefsLoop(defs any, st any, acc any) any {
 }
 
 // Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
-// self-recursion divergence bit 64) and record intra-module callees.
-func xaAirLOpLocalEff(op any, args any, attrs any, fnName any, fnMap any, accEff any, callees any) any {
+// self-recursion divergence bit 64) and record intra-module callees. Explicit `(eff ...)` overrides on
+// `call.rt`/`tailcall.rt` are honored only when `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
+func xaAirLOpLocalEff(op any, args any, attrs any, fnName any, fnMap any, privP any, accEff any, callees any) any {
 	opstr := alStr(op)
 	info := xaAirOpInfo(op)
 	opEff := xaAirVOpEff(info)
@@ -5450,7 +5451,9 @@ func xaAirLOpLocalEff(op any, args any, attrs any, fnName any, fnMap any, accEff
 		}
 	} else if (alEqual(opstr, "call.rt") || alEqual(opstr, "tailcall.rt")) {
 		callTrap := func() any { if alEqual(opstr, "call.rt") { return 32 }; return 0 }()
-		return alCons((((accEff | opEff) | attrEff) | callTrap), callees)
+		ae := xaAirVAttrEffMask(attrs, 0, nil)
+		useEff := func() any { if (alTruthy(privP) && alTruthy(alHead(ae))) { return alTail(ae) }; return (opEff | alTail(ae)) }()
+		return alCons(((accEff | useEff) | callTrap), callees)
 	} else if (alEqual(opstr, "call.clo") || alEqual(opstr, "h.mv.call")) {
 		return alCons((((accEff | opEff) | attrEff) | 32), callees)
 	} else {
@@ -5459,27 +5462,27 @@ func xaAirLOpLocalEff(op any, args any, attrs any, fnName any, fnMap any, accEff
 }
 
 // Scan a block's instruction vector to aggregate local effects and intra-module call targets.
-func xaAirLScanInstsEff(insts any, i any, n any, fnName any, fnMap any, eff any, callees any) any {
+func xaAirLScanInstsEff(insts any, i any, n any, fnName any, fnMap any, privP any, eff any, callees any) any {
 	if (i >= n) {
 		return alCons(eff, callees)
 	} else {
 		ins := alVecRef(insts, i)
-		r := xaAirLOpLocalEff(xaAirInstOp(ins), xaAirInstArgs(ins), xaAirInstAttrs(ins), fnName, fnMap, eff, callees)
-		return xaAirLScanInstsEff(insts, alWrap((i + 1)), n, fnName, fnMap, alHead(r), alTail(r))
+		r := xaAirLOpLocalEff(xaAirInstOp(ins), xaAirInstArgs(ins), xaAirInstAttrs(ins), fnName, fnMap, privP, eff, callees)
+		return xaAirLScanInstsEff(insts, alWrap((i + 1)), n, fnName, fnMap, privP, alHead(r), alTail(r))
 	}
 }
 
 // Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list.
-func xaAirLScanBlksEff(blocks any, b any, nb any, fnName any, fnMap any, eff any, callees any) any {
+func xaAirLScanBlksEff(blocks any, b any, nb any, fnName any, fnMap any, privP any, eff any, callees any) any {
 	if (b >= nb) {
 		return alCons(eff, callees)
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
-		r1 := xaAirLScanInstsEff(insts, 0, alLen(insts), fnName, fnMap, eff, callees)
+		r1 := xaAirLScanInstsEff(insts, 0, alLen(insts), fnName, fnMap, privP, eff, callees)
 		term := xaAirBlkTerm(blk)
-		r2 := func() any { if (term == nil) { return r1 }; return xaAirLOpLocalEff(xaAirTermOp(term), xaAirTermArgs(term), xaAirTermAttrs(term), fnName, fnMap, alHead(r1), alTail(r1)) }()
-		return xaAirLScanBlksEff(blocks, alWrap((b + 1)), nb, fnName, fnMap, alHead(r2), alTail(r2))
+		r2 := func() any { if (term == nil) { return r1 }; return xaAirLOpLocalEff(xaAirTermOp(term), xaAirTermArgs(term), xaAirTermAttrs(term), fnName, fnMap, privP, alHead(r1), alTail(r1)) }()
+		return xaAirLScanBlksEff(blocks, alWrap((b + 1)), nb, fnName, fnMap, privP, alHead(r2), alTail(r2))
 	}
 }
 
@@ -5575,12 +5578,12 @@ func xaAirLHasBackEdgeFastP(blocks any, blkidx any) any {
 
 // Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has
 // a back-edge.
-func xaAirLFnLocalInfo(fn any, fnMap any) any {
+func xaAirLFnLocalInfo(fn any, fnMap any, privP any) any {
 	fname := xaAirFnName(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
 	blkidx := xaAirFnBlkidx(fn)
-	r := xaAirLScanBlksEff(blocks, 0, nb, fname, fnMap, 0, nil)
+	r := xaAirLScanBlksEff(blocks, 0, nb, fname, fnMap, privP, 0, nil)
 	leff0 := alHead(r)
 	loopDiv := func() any {
 	if ((nb <= 0) || (!((leff0 & 64) == 0))) {
@@ -5605,11 +5608,11 @@ func xaAirLBuildFnMap(fns any, m any) any {
 }
 
 // Compute local effect masks and callee lists for every function in the module.
-func xaAirLCollectLocalInfos(fns any, fnMap any, infoAcc any) any {
+func xaAirLCollectLocalInfos(fns any, fnMap any, privP any, infoAcc any) any {
 	if (fns == nil) {
 		return reverse(infoAcc)
 	} else {
-		return xaAirLCollectLocalInfos(alTail(fns), fnMap, alCons(xaAirLFnLocalInfo(alHead(fns), fnMap), infoAcc))
+		return xaAirLCollectLocalInfos(alTail(fns), fnMap, privP, alCons(xaAirLFnLocalInfo(alHead(fns), fnMap, privP), infoAcc))
 	}
 }
 
@@ -5776,13 +5779,18 @@ func xaAirLApplyEffs(fns any, effM any, acc any) any {
 	}
 }
 
-// Run the call-graph SCC effect summary fixpoint pass and attach exact effect masks to all module functions.
-func xaAirLFixEffects(fns any) any {
+// Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
+func xaAirLFixEffectsOpts(fns any, privP any) any {
 	fnMap := xaAirLBuildFnMap(fns, map[any]any{})
-	infos := xaAirLCollectLocalInfos(fns, fnMap, nil)
+	infos := xaAirLCollectLocalInfos(fns, fnMap, privP, nil)
 	maps := xaAirLBuildLeffAdj(infos, map[any]any{}, map[any]any{})
 	effM := xaAirLTarjanOuter(infos, alHead(maps), alTail(maps), map[any]any{}, map[any]any{}, 0, nil, map[any]any{}, map[any]any{})
 	return xaAirLApplyEffs(fns, effM, nil)
+}
+
+// Run the call-graph SCC effect summary fixpoint pass (unprivileged default) and attach effect masks to all functions.
+func xaAirLFixEffects(fns any) any {
+	return xaAirLFixEffectsOpts(fns, nil)
 }
 
 // Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
@@ -9368,7 +9376,8 @@ func xaAirH2lFnsLoop(fns any, dataMap any, acc any) any {
 func xaAirH2lMod(hmod any) any {
 	dataMap := xaAirH2lBuildDataKinds(xaAirModData(hmod), map[any]any{})
 	fns1 := xaAirH2lFnsLoop(xaAirModFuncs(hmod), dataMap, nil)
-	fns := xaAirLFixEffects(fns1)
+	privP := xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged")
+	fns := xaAirLFixEffectsOpts(fns1, privP)
 	return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)))
 }
 

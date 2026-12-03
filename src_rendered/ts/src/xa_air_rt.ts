@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 205 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -549,6 +549,11 @@ export function xaAirRtParseRoutineHdr(form: unknown): unknown {
   }
 }
 
+/** Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only). */
+export function xaAirRtNogcExtP(fnm: unknown): unknown {
+  return al_equal(fnm, "rt_sha256_blocks_shani");
+}
+
 /** Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries. */
 export function xaAirRtDefaultSigs(): unknown {
   const m = new Map();
@@ -560,9 +565,10 @@ export function xaAirRtDefaultSigs(): unknown {
   const m_7 = xaSbPut("rt_clone_thread", ["i64"], m_6);
   const m_8 = xaSbPut("rt_jit_invoke_tramp", ["val"], m_7);
   const m_9 = xaSbPut("rt_sb_longjmp", null, m_8);
-  const m_10 = xaSbPut("rt_b_xa_try", ["val"], m_9);
-  const m_11 = xaSbPut("rt_unwind_return", null, m_10);
-  return m_11;
+  const m_10 = xaSbPut("rt_sha256_blocks_shani", null, m_9);
+  const m_11 = xaSbPut("rt_b_xa_try", ["val"], m_10);
+  const m_12 = xaSbPut("rt_unwind_return", null, m_11);
+  return m_12;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
@@ -1601,7 +1607,9 @@ export function xaAirRtFinishStmtCall(kind: unknown, extra: unknown, vals: unkno
     const h = xaSbGet(fnm, xaAirRtStSigs(st));
     const rets = ((h === null) ? null : tail(h));
     const ops = xaAirRtCollectOps(vals, null);
-    if (pairp(rets)) {
+    if (al_truthy(xaAirRtNogcExtP(fnm))) {
+      return xaAirRtEmit0Attrs("call.rt", cons([sym("imm-sym"), fnm], ops), [["nogc", true], ["eff", 3n]], st);
+    } else if (pairp(rets)) {
       return tail(xaAirRtEmit1("cv_", head(rets), "call", cons([sym("imm-sym"), fnm], ops), st));
     } else {
       return xaAirRtEmit0("call", cons([sym("imm-sym"), fnm], ops), st);
@@ -1612,7 +1620,12 @@ export function xaAirRtFinishStmtCall(kind: unknown, extra: unknown, vals: unkno
   } else if (al_equal(kind, sym("ret"))) {
     return xaAirRtCloseBlk(xaAirMkTerm("ret", xaAirRtCollectOps(vals, null), null, null), st);
   } else if (al_equal(kind, sym("tailcall"))) {
-    return xaAirRtCloseBlk(xaAirMkTerm("tailcall", cons([sym("imm-sym"), extra], xaAirRtCollectOps(vals, null)), null, null), st);
+    const ops = xaAirRtCollectOps(vals, null);
+    if (al_truthy(xaAirRtNogcExtP(extra))) {
+      return xaAirRtCloseBlk(xaAirMkTerm("tailcall.rt", cons([sym("imm-sym"), extra], ops), null, [["nogc", true], ["eff", 3n]]), st);
+    } else {
+      return xaAirRtCloseBlk(xaAirMkTerm("tailcall", cons([sym("imm-sym"), extra], ops), null, null), st);
+    }
   } else if (al_equal(kind, sym("tailcall-clo"))) {
     return xaAirRtCloseBlk(xaAirMkTerm("tailcall.clo", xaAirRtCollectOps(vals, null), null, null), st);
   } else {
@@ -2443,7 +2456,7 @@ export function xaAirRtLowerModOpts(name: unknown, forms: unknown, target: unkno
   const mn = xaAirRtLblStr(name);
   const sigs = xaAirRtScanModSigs(forms, xaAirRtDefaultSigs());
   const df = xaAirRtLowerModItems(forms, target, sigs, null, null);
-  const fns = (al_truthy(fixEffP) ? xaAirLFixEffects(tail(df)) : tail(df));
+  const fns = (al_truthy(fixEffP) ? xaAirLFixEffectsOpts(tail(df), true) : tail(df));
   return xaAirMkMod(mn, head(df), fns, ["privileged"]);
 }
 
@@ -2676,7 +2689,8 @@ export function xaAirRtAddTrampLbls(m: unknown): unknown {
   const __th_6 = xaSbPut("rt_unwind_return", ["rt_unwind_return", null, 1n], __th_5);
   const __th_7 = xaSbPut("rt_clone_thread", ["rt_clone_thread", null, 4n], __th_6);
   const __th_8 = xaSbPut("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", null, 7n], __th_7);
-  return xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
+  const __th_9 = xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
+  return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_9);
 }
 
 /** Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target. */
@@ -3229,7 +3243,7 @@ export function xaAirRtShakenModFromRefsOpts(target: unknown, uRefs: unknown, ex
   const visited = xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl);
   const keptForms = xaAirRtRawFilterForms(forms, visited, null);
   const df = xaAirRtLowerModItems(keptForms, target, sigs, null, null);
-  const fns = (al_truthy(fixEffP) ? xaAirLFixEffects(tail(df)) : tail(df));
+  const fns = (al_truthy(fixEffP) ? xaAirLFixEffectsOpts(tail(df), true) : tail(df));
   return cons(xaAirMkMod("xa_rt_full", head(df), fns, ["privileged"]), lblMap);
 }
 
@@ -3265,8 +3279,8 @@ export function xaAirRtJitSymsDedup(xs: unknown, seen: unknown, acc: unknown): u
 /** Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures). */
 export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
   const bclo = xaAirRtBcloTable();
-  const tramps = ["_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"];
-  const globals = ["xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma"];
+  const tramps = ["_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_sha256_blocks_shani", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"];
+  const globals = ["xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma", "rt_has_sha_ni"];
   const all = xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))));
   return xaAirRtJitSymsDedup(all, new Map(), null);
 }
@@ -3365,7 +3379,8 @@ export function xaAirRtM4bSelftest(): unknown {
   const __th_6 = xaSbPut("rt_unwind_return", ["rt_unwind_return", null, 1n], __th_5);
   const __th_7 = xaSbPut("rt_clone_thread", ["rt_clone_thread", null, 4n], __th_6);
   const __th_8 = xaSbPut("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", null, 7n], __th_7);
-  return xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
+  const __th_9 = xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
+  return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_9);
 })();
   const e2 = ((al_equal(lmap, loweredLmap) && al_equal(tail(xaSbGet("rt_b_sha256", lmap)), ["rt_b_sha256", null, 1n]) && al_equal(tail(xaSbGet("rt_b_hmac_sha256", lmap)), ["rt_b_hmac_sha256", null, 2n]) && al_equal(tail(xaSbGet("rt_b_funcall", lmap)), ["rt_b_funcall", null, -1n]) && al_equal(tail(xaSbGet("rt_b_apply", lmap)), ["rt_b_apply", null, -1n]) && al_equal(tail(xaSbGet("rt_b_xa_jit_sandbox", lmap)), ["rt_b_xa_jit_sandbox", null, -1n]) && al_equal(tail(xaSbGet("rt_clone_thread", lmap)), ["rt_clone_thread", null, 4n]) && al_equal(tail(xaSbGet("rt_jit_invoke_tramp", lmap)), ["rt_jit_invoke_tramp", null, 7n]) && al_equal(tail(xaSbGet("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", null, 2n])) ? e1 : cons("full fn-lbl-map check failed", e1));
   const shkX64 = xaAirRtShakeMod(null, mX64, null);
