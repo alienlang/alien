@@ -13162,22 +13162,19 @@ xa_air_rt_w1d_crypto_routines() ->
                 ]
             ],
             ['if', ['<', fill, 56], [memset, ['i64->ptr', ['+', sbuf, fill]], [trunc, i8, 0], ['-', 56, fill]]],
-            [
-                'let',
-                [[bits, i64, [shl, tot, 3]]],
-                [store, i32, sptr, 56, [bswap32, [trunc, i32, [shr, bits, 32]]]],
-                [store, i32, sptr, 60, [bswap32, [trunc, i32, bits]]]
-            ],
+            [store, i64, sptr, 56, [bswap64, [shl, tot, 3]]],
             ['call-void', "rt_w1d_sha256_block", st, sbuf],
             [
                 'let',
-                [[op, ptr, ['i64->ptr', out32]], [j, i64, 0]],
-                [
-                    while,
-                    ['<', j, 8],
-                    [storex, i32, op, j, 4, 0, [bswap32, [loadx, i32, st, j, 4, 0]]],
-                    ['set!', j, ['+', j, 1]]
-                ]
+                [[op, ptr, ['i64->ptr', out32]]],
+                [store, i32, op, 0, [bswap32, [load, i32, st, 0]]],
+                [store, i32, op, 4, [bswap32, [load, i32, st, 4]]],
+                [store, i32, op, 8, [bswap32, [load, i32, st, 8]]],
+                [store, i32, op, 12, [bswap32, [load, i32, st, 12]]],
+                [store, i32, op, 16, [bswap32, [load, i32, st, 16]]],
+                [store, i32, op, 20, [bswap32, [load, i32, st, 20]]],
+                [store, i32, op, 24, [bswap32, [load, i32, st, 24]]],
+                [store, i32, op, 28, [bswap32, [load, i32, st, 28]]]
             ]
         ]
     ],
@@ -13189,11 +13186,100 @@ xa_air_rt_w1d_crypto_routines() ->
         nil,
         [attrs, noguard],
         [
-            'let',
-            [[st, ptr, [alloca, 112]]],
-            ['call-void', "rt_w1d_sha_init", st],
-            ['if', ['>', mlen, 0], ['call-void', "rt_w1d_sha_update", st, msg_ptr, mlen]],
-            ['call-void', "rt_w1d_sha_final", st, out32_ptr]
+            'let*',
+            [
+                [scratch, ptr, [alloca, 96]],
+                [st, ptr, scratch],
+                [blk, ptr, ['ptr+', scratch, 32]],
+                [h0p, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha_h0"]]]],
+                [shani, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0]],
+                [pos, i64, 0]
+            ],
+            [store, i64, st, 0, [load, i64, h0p, 0]],
+            [store, i64, st, 8, [load, i64, h0p, 8]],
+            [store, i64, st, 16, [load, i64, h0p, 16]],
+            [store, i64, st, 24, [load, i64, h0p, 24]],
+            [
+                'if',
+                ['>=', mlen, 64],
+                [
+                    'let',
+                    [[nblks, i64, [shr, mlen, 6]]],
+                    [
+                        'if',
+                        ['!=', shani, 0],
+                        [progn, ['call-void', "rt_sha256_blocks_shani", st, msg_ptr, nblks], ['set!', pos, [shl, nblks, 6]]],
+                        [
+                            'let',
+                            [[end_p, i64, [shl, nblks, 6]]],
+                            [
+                                while,
+                                ['<', pos, end_p],
+                                ['call-void', "rt_w1d_sha256_block_scalar", st, ['+', msg_ptr, pos]],
+                                ['set!', pos, ['+', pos, 64]]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                'let',
+                [['rem', i64, ['-', mlen, pos]], [mptr, ptr, ['i64->ptr', ['+', msg_ptr, pos]]], [i, i64, 0]],
+                [
+                    while,
+                    ['<=', ['+', i, 8], 'rem'],
+                    [store, i64, blk, i, [load, i64, mptr, i]],
+                    ['set!', i, ['+', i, 8]]
+                ],
+                [
+                    'if',
+                    ['>=', 'rem', 56],
+                    [
+                        progn,
+                        [store, i64, blk, 56, 0],
+                        [while, ['<', i, 'rem'], [store, i8, blk, i, [load, i8, mptr, i]], ['set!', i, ['+', i, 1]]],
+                        [store, i8, blk, 'rem', [trunc, i8, 128]],
+                        [
+                            'if',
+                            ['!=', shani, 0],
+                            ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', blk], 1],
+                            ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', blk]]
+                        ],
+                        [store, i64, blk, 0, 0],
+                        [store, i64, blk, 8, 0],
+                        [store, i64, blk, 16, 0],
+                        [store, i64, blk, 24, 0],
+                        [store, i64, blk, 32, 0],
+                        [store, i64, blk, 40, 0],
+                        [store, i64, blk, 48, 0]
+                    ],
+                    [
+                        progn,
+                        ['let', [[z, i64, i]], [while, ['<', z, 56], [store, i64, blk, z, 0], ['set!', z, ['+', z, 8]]]],
+                        [while, ['<', i, 'rem'], [store, i8, blk, i, [load, i8, mptr, i]], ['set!', i, ['+', i, 1]]],
+                        [store, i8, blk, 'rem', [trunc, i8, 128]]
+                    ]
+                ],
+                [store, i64, blk, 56, [bswap64, [shl, mlen, 3]]],
+                [
+                    'if',
+                    ['!=', shani, 0],
+                    ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', blk], 1],
+                    ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', blk]]
+                ]
+            ],
+            [
+                'let',
+                [[op, ptr, ['i64->ptr', out32_ptr]]],
+                [store, i32, op, 0, [bswap32, [load, i32, st, 0]]],
+                [store, i32, op, 4, [bswap32, [load, i32, st, 4]]],
+                [store, i32, op, 8, [bswap32, [load, i32, st, 8]]],
+                [store, i32, op, 12, [bswap32, [load, i32, st, 12]]],
+                [store, i32, op, 16, [bswap32, [load, i32, st, 16]]],
+                [store, i32, op, 20, [bswap32, [load, i32, st, 20]]],
+                [store, i32, op, 24, [bswap32, [load, i32, st, 24]]],
+                [store, i32, op, 28, [bswap32, [load, i32, st, 28]]]
+            ]
         ]
     ],
     [
@@ -13207,11 +13293,11 @@ xa_air_rt_w1d_crypto_routines() ->
             [[ws, i64, ['val->i64', s]]],
             ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
             [
-                'let',
-                [[slen0, i64, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]]],
+                'if',
+                ['==', ['tc-load', sandbox], 2],
                 [
-                    'if',
-                    ['==', ['tc-load', sandbox], 2],
+                    'let',
+                    [[slen0, i64, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]]],
                     ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, slen0, 6]]]
                 ]
             ],
@@ -13238,180 +13324,256 @@ xa_air_rt_w1d_crypto_routines() ->
         [
             'let*',
             [
-                [scratch, ptr, [alloca, 160]],
+                [scratch, ptr, [alloca, 288]],
                 [st, ptr, scratch],
-                [blk, ptr, ['ptr+', scratch, 32]],
-                [opad, ptr, ['ptr+', scratch, 96]],
-                [h0p, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha_h0"]]]]
+                [ipad, ptr, ['ptr+', scratch, 32]],
+                [mblk, ptr, ['ptr+', scratch, 96]],
+                [opad, ptr, ['ptr+', scratch, 160]],
+                [ob, ptr, ['ptr+', scratch, 224]],
+                [h0p, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha_h0"]]]],
+                [shani, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0]]
             ],
             [
                 'if',
-                ['>', klen, 64],
+                ['==', klen, 32],
                 [
-                    progn,
-                    ['call-void', "rt_sha256_raw", kp, klen, ['ptr->i64', blk]],
-                    [store, i64, blk, 32, 0],
-                    [store, i64, blk, 40, 0],
-                    [store, i64, blk, 48, 0],
-                    [store, i64, blk, 56, 0]
+                    'let*',
+                    [
+                        [kptr, ptr, ['i64->ptr', kp]],
+                        [k0, i64, [load, i64, kptr, 0]],
+                        [k1, i64, [load, i64, kptr, 8]],
+                        [k2, i64, [load, i64, kptr, 16]],
+                        [k3, i64, [load, i64, kptr, 24]]
+                    ],
+                    [store, i64, ipad, 0, ['xor', k0, 3906369333256140342]],
+                    [store, i64, ipad, 8, ['xor', k1, 3906369333256140342]],
+                    [store, i64, ipad, 16, ['xor', k2, 3906369333256140342]],
+                    [store, i64, ipad, 24, ['xor', k3, 3906369333256140342]],
+                    [store, i64, ipad, 32, 3906369333256140342],
+                    [store, i64, ipad, 40, 3906369333256140342],
+                    [store, i64, ipad, 48, 3906369333256140342],
+                    [store, i64, ipad, 56, 3906369333256140342],
+                    [store, i64, opad, 0, ['xor', k0, 6655295901103053916]],
+                    [store, i64, opad, 8, ['xor', k1, 6655295901103053916]],
+                    [store, i64, opad, 16, ['xor', k2, 6655295901103053916]],
+                    [store, i64, opad, 24, ['xor', k3, 6655295901103053916]],
+                    [store, i64, opad, 32, 6655295901103053916],
+                    [store, i64, opad, 40, 6655295901103053916],
+                    [store, i64, opad, 48, 6655295901103053916],
+                    [store, i64, opad, 56, 6655295901103053916]
                 ],
                 [
-                    'let',
-                    [[kptr, ptr, ['i64->ptr', kp]], [i, i64, 0]],
+                    'if',
+                    ['>', klen, 64],
                     [
-                        'if',
-                        ['>', klen, 0],
+                        progn,
+                        ['call-void', "rt_sha256_raw", kp, klen, ['ptr->i64', ipad]],
                         [
-                            progn,
+                            'let',
                             [
-                                while,
-                                ['<=', ['+', i, 8], klen],
-                                [store, i64, blk, i, [load, i64, kptr, i]],
-                                ['set!', i, ['+', i, 8]]
+                                [k0, i64, [load, i64, ipad, 0]],
+                                [k1, i64, [load, i64, ipad, 8]],
+                                [k2, i64, [load, i64, ipad, 16]],
+                                [k3, i64, [load, i64, ipad, 24]]
                             ],
-                            [while, ['<', i, klen], [store, i8, blk, i, [load, i8, kptr, i]], ['set!', i, ['+', i, 1]]]
+                            [store, i64, ipad, 0, ['xor', k0, 3906369333256140342]],
+                            [store, i64, ipad, 8, ['xor', k1, 3906369333256140342]],
+                            [store, i64, ipad, 16, ['xor', k2, 3906369333256140342]],
+                            [store, i64, ipad, 24, ['xor', k3, 3906369333256140342]],
+                            [store, i64, ipad, 32, 3906369333256140342],
+                            [store, i64, ipad, 40, 3906369333256140342],
+                            [store, i64, ipad, 48, 3906369333256140342],
+                            [store, i64, ipad, 56, 3906369333256140342],
+                            [store, i64, opad, 0, ['xor', k0, 6655295901103053916]],
+                            [store, i64, opad, 8, ['xor', k1, 6655295901103053916]],
+                            [store, i64, opad, 16, ['xor', k2, 6655295901103053916]],
+                            [store, i64, opad, 24, ['xor', k3, 6655295901103053916]],
+                            [store, i64, opad, 32, 6655295901103053916],
+                            [store, i64, opad, 40, 6655295901103053916],
+                            [store, i64, opad, 48, 6655295901103053916],
+                            [store, i64, opad, 56, 6655295901103053916]
                         ]
                     ],
                     [
-                        while,
-                        ['and', ['<', i, 64], ['!=', ['and', i, 7], 0]],
-                        [store, i8, blk, i, [trunc, i8, 0]],
-                        ['set!', i, ['+', i, 1]]
-                    ],
-                    [while, ['<', i, 64], [store, i64, blk, i, 0], ['set!', i, ['+', i, 8]]]
-                ]
-            ],
-            [
-                'let',
-                [[i, i64, 0]],
-                [
-                    while,
-                    ['<', i, 8],
-                    [
                         'let',
-                        [[kw, i64, [loadx, i64, blk, i, 8, 0]]],
-                        [storex, i64, blk, i, 8, 0, ['xor', kw, 3906369333256140342]],
-                        [storex, i64, opad, i, 8, 0, ['xor', kw, 6655295901103053916]]
-                    ],
-                    ['set!', i, ['+', i, 1]]
+                        [[kptr, ptr, ['i64->ptr', kp]], [i, i64, 0]],
+                        [
+                            while,
+                            ['<=', ['+', i, 8], klen],
+                            [store, i64, ipad, i, [load, i64, kptr, i]],
+                            ['set!', i, ['+', i, 8]]
+                        ],
+                        ['let', [[z, i64, i]], [while, ['<', z, 64], [store, i64, ipad, z, 0], ['set!', z, ['+', z, 8]]]],
+                        [while, ['<', i, klen], [store, i8, ipad, i, [load, i8, kptr, i]], ['set!', i, ['+', i, 1]]],
+                        [
+                            'let',
+                            [[j, i64, 0]],
+                            [
+                                while,
+                                ['<', j, 8],
+                                [
+                                    'let',
+                                    [[kw, i64, [loadx, i64, ipad, j, 8, 0]]],
+                                    [storex, i64, ipad, j, 8, 0, ['xor', kw, 3906369333256140342]],
+                                    [storex, i64, opad, j, 8, 0, ['xor', kw, 6655295901103053916]]
+                                ],
+                                ['set!', j, ['+', j, 1]]
+                            ]
+                        ]
+                    ]
                 ]
             ],
             [store, i64, st, 0, [load, i64, h0p, 0]],
             [store, i64, st, 8, [load, i64, h0p, 8]],
             [store, i64, st, 16, [load, i64, h0p, 16]],
             [store, i64, st, 24, [load, i64, h0p, 24]],
-            ['call-void', "rt_w1d_sha256_block", st, ['ptr->i64', blk]],
             [
-                'let',
-                [[pos, i64, 0]],
+                'if',
+                ['<', mlen, 56],
                 [
-                    'if',
-                    ['>=', mlen, 64],
+                    'let',
+                    [[mptr, ptr, ['i64->ptr', mp]], [i, i64, 0]],
                     [
-                        'let',
-                        [[nblks, i64, [shr, mlen, 6]]],
+                        while,
+                        ['<=', ['+', i, 8], mlen],
+                        [store, i64, mblk, i, [load, i64, mptr, i]],
+                        ['set!', i, ['+', i, 8]]
+                    ],
+                    ['let', [[z, i64, i]], [while, ['<', z, 56], [store, i64, mblk, z, 0], ['set!', z, ['+', z, 8]]]],
+                    [while, ['<', i, mlen], [store, i8, mblk, i, [load, i8, mptr, i]], ['set!', i, ['+', i, 1]]],
+                    [store, i8, mblk, mlen, [trunc, i8, 128]],
+                    [store, i64, mblk, 56, [bswap64, [shl, ['+', 64, mlen], 3]]],
+                    [
+                        'if',
+                        ['!=', shani, 0],
+                        ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', ipad], 2],
                         [
-                            'if',
-                            ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0], 0],
-                            [progn, ['call-void', "rt_sha256_blocks_shani", st, mp, nblks], ['set!', pos, [shl, nblks, 6]]],
-                            [
-                                while,
-                                ['<=', ['+', pos, 64], mlen],
-                                ['call-void', "rt_w1d_sha256_block_scalar", st, ['+', mp, pos]],
-                                ['set!', pos, ['+', pos, 64]]
-                            ]
+                            progn,
+                            ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', ipad]],
+                            ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', mblk]]
                         ]
                     ]
                 ],
                 [
-                    'let',
-                    [['rem', i64, ['-', mlen, pos]], [mptr, ptr, ['i64->ptr', ['+', mp, pos]]], [i, i64, 0]],
+                    progn,
                     [
                         'if',
-                        ['>', 'rem', 0],
-                        [
-                            progn,
-                            [
-                                while,
-                                ['<=', ['+', i, 8], 'rem'],
-                                [store, i64, blk, i, [load, i64, mptr, i]],
-                                ['set!', i, ['+', i, 8]]
-                            ],
-                            [while, ['<', i, 'rem'], [store, i8, blk, i, [load, i8, mptr, i]], ['set!', i, ['+', i, 1]]]
-                        ]
-                    ],
-                    [store, i8, blk, 'rem', [trunc, i8, 128]],
-                    ['set!', i, ['+', 'rem', 1]],
-                    [
-                        'if',
-                        ['>=', 'rem', 56],
-                        [
-                            progn,
-                            [
-                                while,
-                                ['and', ['<', i, 64], ['!=', ['and', i, 7], 0]],
-                                [store, i8, blk, i, [trunc, i8, 0]],
-                                ['set!', i, ['+', i, 1]]
-                            ],
-                            [while, ['<', i, 64], [store, i64, blk, i, 0], ['set!', i, ['+', i, 8]]],
-                            ['call-void', "rt_w1d_sha256_block", st, ['ptr->i64', blk]],
-                            [store, i64, blk, 0, 0],
-                            [store, i64, blk, 8, 0],
-                            [store, i64, blk, 16, 0],
-                            [store, i64, blk, 24, 0],
-                            [store, i64, blk, 32, 0],
-                            [store, i64, blk, 40, 0],
-                            [store, i64, blk, 48, 0]
-                        ],
-                        [
-                            progn,
-                            [
-                                while,
-                                ['and', ['<', i, 56], ['!=', ['and', i, 7], 0]],
-                                [store, i8, blk, i, [trunc, i8, 0]],
-                                ['set!', i, ['+', i, 1]]
-                            ],
-                            [while, ['<', i, 56], [store, i64, blk, i, 0], ['set!', i, ['+', i, 8]]]
-                        ]
+                        ['!=', shani, 0],
+                        ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', ipad], 1],
+                        ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', ipad]]
                     ],
                     [
                         'let',
-                        [[bits, i64, [shl, ['+', 64, mlen], 3]]],
-                        [store, i32, blk, 56, [bswap32, [trunc, i32, [shr, bits, 32]]]],
-                        [store, i32, blk, 60, [bswap32, [trunc, i32, bits]]]
-                    ],
-                    ['call-void', "rt_w1d_sha256_block", st, ['ptr->i64', blk]]
+                        [[pos, i64, 0]],
+                        [
+                            'if',
+                            ['>=', mlen, 64],
+                            [
+                                'let',
+                                [[nblks, i64, [shr, mlen, 6]]],
+                                [
+                                    'if',
+                                    ['!=', shani, 0],
+                                    [progn, ['call-void', "rt_sha256_blocks_shani", st, mp, nblks], ['set!', pos, [shl, nblks, 6]]],
+                                    [
+                                        'let',
+                                        [[end_p, i64, [shl, nblks, 6]]],
+                                        [
+                                            while,
+                                            ['<', pos, end_p],
+                                            ['call-void', "rt_w1d_sha256_block_scalar", st, ['+', mp, pos]],
+                                            ['set!', pos, ['+', pos, 64]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [['rem', i64, ['-', mlen, pos]], [mptr, ptr, ['i64->ptr', ['+', mp, pos]]], [i, i64, 0]],
+                            [
+                                while,
+                                ['<=', ['+', i, 8], 'rem'],
+                                [store, i64, mblk, i, [load, i64, mptr, i]],
+                                ['set!', i, ['+', i, 8]]
+                            ],
+                            [
+                                'if',
+                                ['>=', 'rem', 56],
+                                [
+                                    progn,
+                                    [store, i64, mblk, 56, 0],
+                                    [while, ['<', i, 'rem'], [store, i8, mblk, i, [load, i8, mptr, i]], ['set!', i, ['+', i, 1]]],
+                                    [store, i8, mblk, 'rem', [trunc, i8, 128]],
+                                    [
+                                        'if',
+                                        ['!=', shani, 0],
+                                        ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', mblk], 1],
+                                        ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', mblk]]
+                                    ],
+                                    [store, i64, mblk, 0, 0],
+                                    [store, i64, mblk, 8, 0],
+                                    [store, i64, mblk, 16, 0],
+                                    [store, i64, mblk, 24, 0],
+                                    [store, i64, mblk, 32, 0],
+                                    [store, i64, mblk, 40, 0],
+                                    [store, i64, mblk, 48, 0]
+                                ],
+                                [
+                                    progn,
+                                    ['let', [[z, i64, i]], [while, ['<', z, 56], [store, i64, mblk, z, 0], ['set!', z, ['+', z, 8]]]],
+                                    [while, ['<', i, 'rem'], [store, i8, mblk, i, [load, i8, mptr, i]], ['set!', i, ['+', i, 1]]],
+                                    [store, i8, mblk, 'rem', [trunc, i8, 128]]
+                                ]
+                            ],
+                            [store, i64, mblk, 56, [bswap64, [shl, ['+', 64, mlen], 3]]],
+                            [
+                                'if',
+                                ['!=', shani, 0],
+                                ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', mblk], 1],
+                                ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', mblk]]
+                            ]
+                        ]
+                    ]
                 ]
             ],
-            [
-                'let',
-                [[j, i64, 0]],
-                [
-                    while,
-                    ['<', j, 8],
-                    [storex, i32, blk, j, 4, 0, [bswap32, [loadx, i32, st, j, 4, 0]]],
-                    ['set!', j, ['+', j, 1]]
-                ]
-            ],
-            [store, i64, blk, 32, 128],
-            [store, i64, blk, 40, 0],
-            [store, i64, blk, 48, 0],
-            [store, i64, blk, 56, 844424930131968],
+            [store, i32, ob, 0, [bswap32, [load, i32, st, 0]]],
+            [store, i32, ob, 4, [bswap32, [load, i32, st, 4]]],
+            [store, i32, ob, 8, [bswap32, [load, i32, st, 8]]],
+            [store, i32, ob, 12, [bswap32, [load, i32, st, 12]]],
+            [store, i32, ob, 16, [bswap32, [load, i32, st, 16]]],
+            [store, i32, ob, 20, [bswap32, [load, i32, st, 20]]],
+            [store, i32, ob, 24, [bswap32, [load, i32, st, 24]]],
+            [store, i32, ob, 28, [bswap32, [load, i32, st, 28]]],
+            [store, i64, ob, 32, 128],
+            [store, i64, ob, 40, 0],
+            [store, i64, ob, 48, 0],
+            [store, i64, ob, 56, 844424930131968],
             [store, i64, st, 0, [load, i64, h0p, 0]],
             [store, i64, st, 8, [load, i64, h0p, 8]],
             [store, i64, st, 16, [load, i64, h0p, 16]],
             [store, i64, st, 24, [load, i64, h0p, 24]],
-            ['call-void', "rt_w1d_sha256_block", st, ['ptr->i64', opad]],
-            ['call-void', "rt_w1d_sha256_block", st, ['ptr->i64', blk]],
+            [
+                'if',
+                ['!=', shani, 0],
+                ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', opad], 2],
+                [
+                    progn,
+                    ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', opad]],
+                    ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', ob]]
+                ]
+            ],
             [
                 'let',
-                [[op, ptr, ['i64->ptr', outp]], [j, i64, 0]],
-                [
-                    while,
-                    ['<', j, 8],
-                    [storex, i32, op, j, 4, 0, [bswap32, [loadx, i32, st, j, 4, 0]]],
-                    ['set!', j, ['+', j, 1]]
-                ]
+                [[op, ptr, ['i64->ptr', outp]]],
+                [store, i32, op, 0, [bswap32, [load, i32, st, 0]]],
+                [store, i32, op, 4, [bswap32, [load, i32, st, 4]]],
+                [store, i32, op, 8, [bswap32, [load, i32, st, 8]]],
+                [store, i32, op, 12, [bswap32, [load, i32, st, 12]]],
+                [store, i32, op, 16, [bswap32, [load, i32, st, 16]]],
+                [store, i32, op, 20, [bswap32, [load, i32, st, 20]]],
+                [store, i32, op, 24, [bswap32, [load, i32, st, 24]]],
+                [store, i32, op, 28, [bswap32, [load, i32, st, 28]]]
             ]
         ]
     ],
@@ -13431,15 +13593,15 @@ xa_air_rt_w1d_crypto_routines() ->
                 [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
             ],
             [
-                'let*',
+                'if',
+                ['==', ['tc-load', sandbox], 2],
                 [
-                    [klen0, i64, [load, i64, ['i64->ptr', ['-', wk, 2]], 8]],
-                    [mlen0, i64, [load, i64, ['i64->ptr', ['-', wm, 2]], 8]],
-                    [kcost, i64, ['if', ['>', klen0, 64], klen0, 0]]
-                ],
-                [
-                    'if',
-                    ['==', ['tc-load', sandbox], 2],
+                    'let*',
+                    [
+                        [klen0, i64, [load, i64, ['i64->ptr', ['-', wk, 2]], 8]],
+                        [mlen0, i64, [load, i64, ['i64->ptr', ['-', wm, 2]], 8]],
+                        [kcost, i64, ['if', ['>', klen0, 64], klen0, 0]]
+                    ],
                     ['call-void', "rt_w1d_sb_charge", ['+', 2, [shr, ['+', kcost, mlen0], 6]]]
                 ]
             ],
