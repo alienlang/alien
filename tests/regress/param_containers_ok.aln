@@ -1,0 +1,129 @@
+;; regress: modes=o1,o2,gc64k
+;; Positive end-to-end test for static parameterized container types, pvec, !vec/!map,
+;; typed let/let*, nested generics, struct/data fields, and gradual interop.
+
+(def pre-helper ((x i64)) -> i64 (+ x 1))
+
+(data (Option a) None (Some (v a)))
+(data (Result ok err) (Ok (v ok)) (Err (e err)))
+
+(struct Bag (items (vec i64)) (pv (pvec str)))
+(data MyData (Nums (xs (list i64))) EmptyData)
+
+(def sum-vec ((v (vec i64))) -> i64
+  (+ (vec-ref v 0) (at v 1)))
+
+(def mk-empty-vec () -> (vec i64) (vec))
+
+(def update-vec ((v (vec i64))) -> (vec i64)
+  (let ((v2 (vec-set v 0 100)))
+    (put v2 1 200)))
+
+(def list-ops ((xs (list i64)) (ys (list i64))) -> i64
+  (let* ((zs (append xs ys))
+         (rz (reverse zs))
+         (c1 (cons 99 rz)))
+    (+ (car c1) (+ (cadr c1) (+ (nth 0 (cdr c1)) (elt zs 1))))))
+
+(def pair-ops ((p (pair i64 str))) -> i64
+  (+ (car p) (string-length (cdr p))))
+
+(def pvec-ops ((pv (pvec i64))) -> i64
+  (let* ((pv1 (pvec-push pv 10))
+         (pv2 (pvec-push pv1 20))
+         (pv3 (pvec-set pv2 0 15)))
+    (+ (pvec-len pv3) (+ (pvec-ref pv3 0) (pvec-ref pv3 1)))))
+
+(def pvec-bare ((pv pvec)) -> bool (pvecp pv))
+
+(def map-ops ((m (map str i64))) -> i64
+  (let* ((m1 (map-put m "a" 10))
+         (m2 (put m1 "b" 20))
+         (m3 (map-merge m2 (map "c" 30)))
+         (ks (map-keys m3))
+         (m4 (map-del m3 "b"))
+         (m5 (del m4 "missing"))
+         (va (map-get m5 "a"))
+         (hc (has m5 "c"))
+         (hb (map-has m5 "b")))
+    (+ (if (numberp va) va 0)
+       (+ (if hc 1 0)
+          (+ (if hb 100 0) (length ks))))))
+
+(def map-from-pairs-test () -> (map i64 str)
+  (map-from-pairs '((1 . "one") (2 . "two"))))
+
+(def uniq-vec-bump ((v (!vec i64))) -> (!vec i64)
+  (vec-set v 0 (+ (vec-ref v 0) 5)))
+
+(def uniq-map-add ((m (!map str i64))) -> (!map str i64)
+  (map-put m "k" 77))
+
+(def nested-opt () -> (Option (vec i64))
+  (Some (vec 3 4)))
+
+(def nested-res () -> (Result (map str i64) str)
+  (Ok (map "x" 9)))
+
+(def nested-vec-opt () -> (vec (Option i64))
+  (vec (Some 11) (None)))
+
+(def nested-map-list () -> (map str (list i64))
+  (map-put (make-map) "nums" '(1 2 3)))
+
+(def gradual-bare-vec ((v vec)) -> (vec i64) v)
+(def gradual-bare-list ((xs list)) -> (list i64) xs)
+(def gradual-bare-pair ((p pair)) -> (list i64) p)
+(def gradual-bare-map ((m map)) -> (map str i64) m)
+(def gradual-bare-pvec ((pv pvec)) -> (pvec i64) pv)
+(def gradual-any ((x any)) -> (vec i64) x)
+(def gradual-pair-any ((x any)) -> (list i64) (cons 1 x))
+(def hetero-vec () -> vec #(1 "a"))
+(def hetero-list () -> list (list 1 "a"))
+
+(def typed-let-test () -> i64
+  (let (((v (vec i64)) (vec 4 5))
+        ((m (!map str i64)) (map)))
+    (let* (((m2 (!map str i64)) (map-put m "z" 8))
+           ((pv (pvec i64)) (pvec-empty))
+           ((pv2 (pvec i64)) (pvec-push pv 6))
+           ((v2 (vec i64)) (mk-empty-vec)))
+      (+ (vec-ref v 0) (+ (vec-len v2) (+ (pvec-ref pv2 0) (let ((z (get m2 "z"))) (if (numberp z) z 0))))))))
+
+(def bag-and-data-test () -> i64
+  (let* ((b (make-bag #(7 8) (pvec-push (pvec-empty) "ok")))
+         (d (Nums '(10 20)))
+         (ds (match d ((Nums xs) (+ (car xs) (cadr xs))) (EmptyData 0))))
+    (+ (vec-ref (bag-items b) 0) (+ (string-length (pvec-ref (bag-pv b) 0)) ds))))
+
+(def main ()
+  (let* ((r1 (sum-vec #(10 20)))
+         (r2 (sum-vec (update-vec (vec 1 2))))
+         (r3 (list-ops '(1 2) (cons 3 nil)))
+         (r4 (pair-ops '(5 . "abc")))
+         (r5 (pvec-ops (pvec-empty)))
+         (r6 (pvec-bare (pvec-empty)))
+         (r7 (map-ops (make-map)))
+         (r8 (string-length (let ((s (get (map-from-pairs-test) 1))) (if (stringp s) s ""))))
+         (r9 (let (((uv (!vec i64)) (vec 10 20)))
+               (let (((uv2 (!vec i64)) (uniq-vec-bump uv)))
+                 (vec-ref uv2 0))))
+         (r10 (let (((um (!map str i64)) (map)))
+                (let (((um2 (!map str i64)) (uniq-map-add um)))
+                  (let ((v (get um2 "k"))) (if (numberp v) v 0)))))
+         (r11 (match (nested-opt) ((Some v) (sum-vec v)) (None 0)))
+         (r12 (match (nested-res) ((Ok m) (let ((v (get m "x"))) (if (numberp v) v 0))) ((Err _) 0)))
+         (r13 (match (vec-ref (nested-vec-opt) 0) ((Some n) n) (None 0)))
+         (r14 (let ((xs (get (nested-map-list) "nums"))) (if (pairp xs) (car xs) 0)))
+         (r15 (vec-ref (gradual-bare-vec (vec 42)) 0))
+         (r16 (car (gradual-bare-list '(9))))
+         (r17 (car (gradual-bare-pair '(8 9))))
+         (r18 (map-len (gradual-bare-map (make-map))))
+         (r19 (pvec-len (gradual-bare-pvec (pvec-empty))))
+         (r20 (vec-ref (gradual-any #(55)) 0))
+         (r21 (car (gradual-pair-any nil)))
+         (r22 (+ (vec-len (hetero-vec)) (length (hetero-list))))
+         (r23 (typed-let-test))
+         (r24 (bag-and-data-test))
+         (r25 (pre-helper 99)))
+    (list r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20 r21 r22 r23 r24 r25)))

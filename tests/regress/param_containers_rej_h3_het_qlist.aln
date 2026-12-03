@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k
+(def bad () -> (list i64) '(1 "a"))
+(def main () (bad))
