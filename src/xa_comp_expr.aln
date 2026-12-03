@@ -3763,7 +3763,8 @@
            (equal (nth 1 curloc) (nth 1 loc))
            (equal (nth 2 curloc) (nth 2 loc))))))))
 
-;; Emit in-place FBIP cons-car update on nursery pairs with a cold-path write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
+;; Emit in-place FBIP cons-car update on young pairs ([TLS[16], TLS[24]) above the arena mark) with a cold-path
+;; write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
 (def xa-cg-self-store-fbip (newcar loc ctx mod)
   (let* ((saved (xa-fnctx-xfcslot ctx))
          (rr (xa-cg-expr newcar nil ctx mod))
@@ -3778,10 +3779,10 @@
       (xa-emit (cdr lp3)
         (xa-emit-load-loc loc 9)
         (mov-rgs 10 16)
-        (mov-rr 11 9)
-        (sub-rr 11 10)
-        (mov-rgs 10 32)
-        (cmp-rr 11 10)
+        (cmp-rr 9 10)
+        (jcc "b" lold)
+        (mov-rgs 10 24)
+        (cmp-rr 9 10)
         (jcc "ae" lold)
         (mov-rgs 10 65488)
         (cmp-rr 9 10)
@@ -9123,11 +9124,16 @@
                  (nstate (xa-symcase-add-keys ks arm state)))
             (xa-case-scan-sym (cdr cls) (+ arm 1) nstate (cons (cons arm body) arms) defbody))))))))
 
-;; Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte).
+;; Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte,
+;; `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`, defined for every name length).
 (def xa-symcase-byte-at (s sel)
   (cond
     ((>= sel 0) (at s sel))
     ((equal sel -1) (at s (fx- (len s) 1)))
+    ((<= sel -100)
+     (let ((k (fx- -100 sel))
+           (lst (fx- (len s) 1)))
+       (at s (if (< k lst) k lst))))
     (t (at s (fxshr (len s) 1)))))
 
 ;; Pack symbol length and up to two discriminating bytes into a compact integer hash pre-key.
@@ -9142,6 +9148,33 @@
   (if (>= cur lim)
     (reverse (cons -2 (cons -1 acc)))
     (xa-symcase-cands-loop (+ cur 1) lim (cons cur acc))))
+
+;; Append clamped selectors (`-100 - k`) for offsets `k` in `cur..lim-1`, which only some (longer) names reach, so
+;; sets mixing short and long names (e.g. `+` with `map-get`/`map-put`) can still be told apart.
+(def xa-symcase-clamp-cands-loop (cur lim acc)
+  (if (>= cur lim)
+    (reverse acc)
+    (xa-symcase-clamp-cands-loop (+ cur 1) lim (cons (- -100 cur) acc))))
+
+;; Search selector triples `a < b < c` drawn in order from `cs` for a collision-free 3-byte pre-key; nil if none.
+(def xa-symcase-find-sels3 (syms c1 c2 c3)
+  (cond
+    ((null c1) nil)
+    ((or (null c2) (null (cdr c2)))
+     (if (null (cdr c1)) nil (xa-symcase-find-sels3 syms (cdr c1) (cddr c1) (if (pairp (cddr c1)) (cdr (cddr c1)) nil))))
+    ((null c3)
+     (xa-symcase-find-sels3 syms c1 (cdr c2) (cddr c2)))
+    (t
+     (let ((r (xa-symcase-pair-keys3 syms (car c1) (car c2) (car c3) nil nil)))
+       (if (null (null r))
+         (list (car c1) (car c2) (car c3) r)
+         (xa-symcase-find-sels3 syms c1 c2 (cdr c3)))))))
+
+;; Take at most `n` leading items of `xs` (bounds the selector-triple search).
+(def xa-symcase-take (xs n acc)
+  (if (or (null xs) (<= n 0))
+    (reverse acc)
+    (xa-symcase-take (cdr xs) (- n 1) (cons (car xs) acc))))
 
 ;; Test whether a 1- or 2-byte selector pair assigns a unique pre-key to every symbol in the `case`.
 (def xa-symcase-pair-keys (syms sel1 sel2 seen acc)
@@ -9197,20 +9230,23 @@
         nil
         (xa-symcase-pair-keys3 (cdr syms) sel1 sel2 sel3 (xa-sb-put kstr t seen) (cons (cons k it) acc))))))
 
-;; Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols.
-(def xa-symcase-find-sels (syms minlen)
+;; Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols: in-range
+;; offsets first, then clamped offsets (`xa-symcase-byte-at`) up to `min(maxlen, 16)`, then a bounded triple search.
+(def xa-symcase-find-sels (syms minlen maxlen)
   (let ((res0 (xa-symcase-pair-keys syms nil nil nil nil)))
     (if (null (null res0))
       (list nil nil nil res0)
       (let* ((lim (if (< minlen 16) minlen 16))
-             (cands (xa-symcase-cands-loop 0 lim nil))
+             (clim (if (< maxlen 16) maxlen 16))
+             (cands (append (xa-symcase-cands-loop 0 lim nil) (xa-symcase-clamp-cands-loop lim clim nil)))
              (r12 (xa-symcase-find-sels1 syms cands cands)))
         (if (null (null r12))
           (list (car r12) (nth 1 r12) nil (nth 2 r12))
           (let ((r3 (xa-symcase-pair-keys3 syms 0 -2 -1 nil nil)))
             (if (null (null r3))
               (list 0 -2 -1 r3)
-              nil)))))))
+              (let ((tc (xa-symcase-take cands 12 nil)))
+                (xa-symcase-find-sels3 syms tc (cdr tc) (if (pairp (cdr tc)) (cddr tc) nil))))))))))
 
 ;; Round a count up to the next power of two (minimum 4) for perfect-hash table sizing.
 (def xa-symcase-next-pow2 (n p)
@@ -9259,8 +9295,8 @@
         (xa-symcase-try-ms klist (cdr ms) mults shifts)))))
 
 ;; Solve an O(1) multiplicative perfect hash `(sel1, sel2, sel3, size, mult, shift, slotmap)` for a symbol `case`.
-(def xa-symcase-solve (syms cnt minlen)
-  (let ((sels (xa-symcase-find-sels syms minlen)))
+(def xa-symcase-solve (syms cnt minlen maxlen)
+  (let ((sels (xa-symcase-find-sels syms minlen maxlen)))
     (if (null sels)
       nil
       (let* ((sel1 (car sels))
@@ -9295,10 +9331,22 @@
            (slbl (xa-obj-sym "xsym_" (car pair) (cdr pair))))
       (xa-symcase-intern-all (cdr syms) (xa-sb-put low slbl map) (cdr pair)))))
 
-;; Emit machine code loading one discriminating byte from a symbol's name string into `rdx`.
+;; Emit machine code loading one discriminating byte from a symbol's name string (rsi, length rcx) into `rdx`.
 (def xa-symcase-emit-load-byte (sel mod)
   (cond
     ((>= sel 0) (xa-emit mod (movzx-rm8 2 6 (+ 14 sel))))
+    ((<= sel -100)
+     (let* ((k (- -100 sel))
+            (lp (xa-cmod-label ".Lcsk" mod))
+            (lok (car lp)))
+       (xa-emit (cdr lp)
+         (lea-rm 2 1 -1)
+         (cmp-ri 2 k)
+         (jcc "be" lok)
+         (mov-ri 2 k)
+         (label lok)
+         (add-ri 2 14)
+         (movzx-rx8 2 6 2))))
     ((equal sel -1)
      (let ((m1 (xa-emit mod (lea-rm 2 1 13))))
        (xa-emit m1 (movzx-rx8 2 6 2))))
@@ -9432,7 +9480,7 @@
          (cnt (nth 1 st)))
     (if (and ok (>= cnt 4) (<= cnt 128))
       (let* ((syms (reverse (nth 5 st)))
-             (sol (xa-symcase-solve syms cnt (nth 2 st))))
+             (sol (xa-symcase-solve syms cnt (nth 2 st) (nth 3 st))))
         (if (null sol)
           nil
           (xa-cg-case-symjtbl keye (nth 2 st) (nth 3 st) syms (nth 1 sc) (nth 2 sc) sol intail ctx mod)))

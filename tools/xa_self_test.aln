@@ -10964,6 +10964,11 @@
       "      (if (and (symbolp s1) (and (eq s1 s2) (equal (str s1) k)))"
       "        (p16-wsym-chk (fx+ i 1) n pfx)"
       "        nil))))"
+      "(def- p16-mklist ((n i64) (acc list)) -> list"
+      "  (if (fx<= n 0) acc (p16-mklist (fx- n 1) (cons n acc))))"
+      "(def p16b-grow-nested ()"
+      "  (let ((x (with-arena (with-arena (car (p16-mklist 8000 nil))))))"
+      "    (fx+ x (car (p16-mklist 6250 nil)))))"
       "(def p16b-bump-200 () (p16-scalar-loop 0 200 0))"
       "(def p16b-catch-ok () (p16-crec 1709))"
       "(def p16b-catch-trap () (p16-crec 1710))"
@@ -11031,6 +11036,17 @@
       "                                  (and (vecp sb-or-exp) (and (eq (at sb-or-exp 0) 'err) (and (stringp (at sb-or-exp 1)) (fx>= (string-find (at sb-or-exp 1) \"or-expansion limit exceeded\" 0) 0))))))))))))")
     "\n"))
 
+;; Phase 17B arena region growth: once a nested `with-arena` has grown the GC64K nursery and both scopes have exited,
+;; later allocation must collect again (the outermost exit shrinks the nursery back); nil or an error string.
+(def xat-p16b-grow-chk (bp label) !exec
+  (bind (e gc _ab out _err)
+    (xat-run-env-stats bp (list "--gc-size" "65536" "--call" "p16b-grow-nested") label)
+    (cond
+      ((not (null e)) e)
+      ((or (not (equal (xat-trim out) "2")) (fx<= gc 0))
+       (cat label " expected 2 with >0 GCs after the nested scopes exit, got out=" (xat-trim out) " gc=" (str gc)))
+      (t nil))))
+
 ;; Phase 17B: verify `with-arena` parity, 0-GC bump reset, depth/catch-return traps, weak-symbol survival, and sandbox limits.
 (def xat-check-p16b (comp td) (!io !fs !exec)
   (let ((exp-pure "(200 t 75 (91 1))")
@@ -11055,6 +11071,8 @@
                (t
                 (xat-first-err
                   (list
+                    (xat-p16b-grow-chk bp1 "Phase16B arena grow-shrink -O1")
+                    (xat-p16b-grow-chk bp2 "Phase16B arena grow-shrink -O2")
                     (xat-cmd-call-ok comp
                       "--jit-aln"
                       sb-lp

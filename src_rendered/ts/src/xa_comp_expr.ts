@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 782 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 785 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4662,7 +4662,10 @@ export function xaFbipConsCdrMatch(arg: unknown, pname: unknown, loc: unknown, c
   }
 }
 
-/** Emit in-place FBIP cons-car update on nursery pairs with a cold-path write-barrier (`rt_rem_slot`) and `nil`-allocation fallback. */
+/**
+ * Emit in-place FBIP cons-car update on young pairs ([TLS[16], TLS[24]) above the arena mark) with a cold-path
+ * write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
+ */
 export function xaCgSelfStoreFbip(newcar: unknown, loc: unknown, ctx: unknown, mod: unknown): unknown {
   const saved = xaFnctxXfcslot(ctx);
   const rr = xaCgExpr(newcar, null, ctx, mod);
@@ -4673,7 +4676,7 @@ export function xaCgSelfStoreFbip(newcar: unknown, loc: unknown, ctx: unknown, m
   const lnil = head(lp2);
   const lp3 = xaCmodLabel(".Lfbd", tail(lp2));
   const ldone = head(lp3);
-  return cons(ctx1, xaEmit(tail(lp3), xaEmitLoadLoc(loc, 9n), movRgs(10n, 16n), movRr(11n, 9n), subRr(11n, 10n), movRgs(10n, 32n), cmpRr(11n, 10n), jcc("ae", lold), movRgs(10n, 65488n), cmpRr(9n, 10n), jcc("b", lold), movMr(9n, 7n, 0n), label(ldone), xaCmodEmitCold([0n, lold]), xaCmodEmitCold([10n, 9n, 7n]), xaCmodEmitCold([5n, "e", lnil]), xaCmodEmitCold([14n, 7n, 9n, 7n]), xaCmodEmitCold([1n, 6n, 0n]), xaCmodEmitCold([9n, "rt_rem_slot"]), xaCmodEmitCold([7n, ldone]), xaCmodEmitCold([0n, lnil]), xaCmodEmitCold([1n, 7n, 0n]), xaCmodEmitCold([4n, 6n, 7n]), xaCmodEmitCold([9n, "rt_b_cons"]), xaEmitStoreLocCold(loc, 0n), xaCmodEmitCold([7n, ldone])));
+  return cons(ctx1, xaEmit(tail(lp3), xaEmitLoadLoc(loc, 9n), movRgs(10n, 16n), cmpRr(9n, 10n), jcc("b", lold), movRgs(10n, 24n), cmpRr(9n, 10n), jcc("ae", lold), movRgs(10n, 65488n), cmpRr(9n, 10n), jcc("b", lold), movMr(9n, 7n, 0n), label(ldone), xaCmodEmitCold([0n, lold]), xaCmodEmitCold([10n, 9n, 7n]), xaCmodEmitCold([5n, "e", lnil]), xaCmodEmitCold([14n, 7n, 9n, 7n]), xaCmodEmitCold([1n, 6n, 0n]), xaCmodEmitCold([9n, "rt_rem_slot"]), xaCmodEmitCold([7n, ldone]), xaCmodEmitCold([0n, lnil]), xaCmodEmitCold([1n, 7n, 0n]), xaCmodEmitCold([4n, 6n, 7n]), xaCmodEmitCold([9n, "rt_b_cons"]), xaEmitStoreLocCold(loc, 0n), xaCmodEmitCold([7n, ldone])));
 }
 
 /** Map a statically typed vector/struct parameter to its in-place FBIP vector-update runtime label for polymorphic `put`. */
@@ -10052,12 +10055,19 @@ export function xaCaseScanSym(cls: unknown, arm: unknown, state: unknown, arms: 
   }
 }
 
-/** Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte). */
+/**
+ * Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte,
+ * `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`, defined for every name length).
+ */
 export function xaSymcaseByteAt(s: unknown, sel: unknown): unknown {
   if ((sel >= 0n)) {
     return al_at(s, sel);
   } else if (al_equal(sel, -1n)) {
     return al_at(s, al_wrap((al_len(s) - 1n)));
+  } else if ((sel <= -100n)) {
+    const k = al_wrap((-100n - sel));
+    const lst = al_wrap((al_len(s) - 1n));
+    return al_at(s, ((k < lst) ? k : lst));
   } else {
     return al_at(s, (al_len(s) >> 1n));
   }
@@ -10077,6 +10087,49 @@ export function xaSymcaseCandsLoop(cur: unknown, lim: unknown, acc: unknown): un
     return reverse(cons(-2n, cons(-1n, acc)));
   } else {
     return xaSymcaseCandsLoop((cur + 1n), lim, cons(cur, acc));
+  }
+}
+
+/**
+ * Append clamped selectors (`-100 - k`) for offsets `k` in `cur..lim-1`, which only some (longer) names reach, so
+ * sets mixing short and long names (e.g. `+` with `map-get`/`map-put`) can still be told apart.
+ */
+export function xaSymcaseClampCandsLoop(cur: unknown, lim: unknown, acc: unknown): unknown {
+  if ((cur >= lim)) {
+    return reverse(acc);
+  } else {
+    return xaSymcaseClampCandsLoop((cur + 1n), lim, cons((-100n - cur), acc));
+  }
+}
+
+/** Search selector triples `a < b < c` drawn in order from `cs` for a collision-free 3-byte pre-key; nil if none. */
+export function xaSymcaseFindSels3(syms: unknown, c1: unknown, c2: unknown, c3: unknown): unknown {
+  if ((c1 === null)) {
+    return null;
+  } else if (((c2 === null) || (tail(c2) === null))) {
+    if ((tail(c1) === null)) {
+      return null;
+    } else {
+      return xaSymcaseFindSels3(syms, tail(c1), tail(tail(c1)), (pairp(tail(tail(c1))) ? tail(tail(tail(c1))) : null));
+    }
+  } else if ((c3 === null)) {
+    return xaSymcaseFindSels3(syms, c1, tail(c2), tail(tail(c2)));
+  } else {
+    const r = xaSymcasePairKeys3(syms, head(c1), head(c2), head(c3), null, null);
+    if ((al_bool((r === null)) === null)) {
+      return [head(c1), head(c2), head(c3), r];
+    } else {
+      return xaSymcaseFindSels3(syms, c1, c2, tail(c3));
+    }
+  }
+}
+
+/** Take at most `n` leading items of `xs` (bounds the selector-triple search). */
+export function xaSymcaseTake(xs: unknown, n: unknown, acc: unknown): unknown {
+  if (((xs === null) || (n <= 0n))) {
+    return reverse(acc);
+  } else {
+    return xaSymcaseTake(tail(xs), (n - 1n), cons(head(xs), acc));
   }
 }
 
@@ -10156,14 +10209,18 @@ export function xaSymcasePairKeys3(syms: unknown, sel1: unknown, sel2: unknown, 
   }
 }
 
-/** Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols. */
-export function xaSymcaseFindSels(syms: unknown, minlen: unknown): unknown {
+/**
+ * Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols: in-range
+ * offsets first, then clamped offsets (`xa-symcase-byte-at`) up to `min(maxlen, 16)`, then a bounded triple search.
+ */
+export function xaSymcaseFindSels(syms: unknown, minlen: unknown, maxlen: unknown): unknown {
   const res0 = xaSymcasePairKeys(syms, null, null, null, null);
   if ((al_bool((res0 === null)) === null)) {
     return [null, null, null, res0];
   } else {
     const lim = ((minlen < 16n) ? minlen : 16n);
-    const cands = xaSymcaseCandsLoop(0n, lim, null);
+    const clim = ((maxlen < 16n) ? maxlen : 16n);
+    const cands = append(xaSymcaseCandsLoop(0n, lim, null), xaSymcaseClampCandsLoop(lim, clim, null));
     const r12 = xaSymcaseFindSels1(syms, cands, cands);
     if ((al_bool((r12 === null)) === null)) {
       return [head(r12), nth(1n, r12), null, nth(2n, r12)];
@@ -10172,7 +10229,8 @@ export function xaSymcaseFindSels(syms: unknown, minlen: unknown): unknown {
       if ((al_bool((r3 === null)) === null)) {
         return [0n, -2n, -1n, r3];
       } else {
-        return null;
+        const tc = xaSymcaseTake(cands, 12n, null);
+        return xaSymcaseFindSels3(syms, tc, tail(tc), (pairp(tail(tc)) ? tail(tail(tc)) : null));
       }
     }
   }
@@ -10250,8 +10308,8 @@ export function xaSymcaseTryMs(klist: unknown, ms: unknown, mults: unknown, shif
 }
 
 /** Solve an O(1) multiplicative perfect hash `(sel1, sel2, sel3, size, mult, shift, slotmap)` for a symbol `case`. */
-export function xaSymcaseSolve(syms: unknown, cnt: unknown, minlen: unknown): unknown {
-  const sels = xaSymcaseFindSels(syms, minlen);
+export function xaSymcaseSolve(syms: unknown, cnt: unknown, minlen: unknown, maxlen: unknown): unknown {
+  const sels = xaSymcaseFindSels(syms, minlen, maxlen);
   if ((sels === null)) {
     return null;
   } else {
@@ -10286,10 +10344,15 @@ export function xaSymcaseInternAll(syms: unknown, map: unknown, mod: unknown): u
   }
 }
 
-/** Emit machine code loading one discriminating byte from a symbol's name string into `rdx`. */
+/** Emit machine code loading one discriminating byte from a symbol's name string (rsi, length rcx) into `rdx`. */
 export function xaSymcaseEmitLoadByte(sel: unknown, mod: unknown): unknown {
   if ((sel >= 0n)) {
     return xaEmit(mod, movzxRm8(2n, 6n, (14n + sel)));
+  } else if ((sel <= -100n)) {
+    const k = (-100n - sel);
+    const lp = xaCmodLabel(".Lcsk", mod);
+    const lok = head(lp);
+    return xaEmit(tail(lp), leaRm(2n, 1n, -1n), cmpRi(2n, k), jcc("be", lok), movRi(2n, k), label(lok), addRi(2n, 14n), movzxRx8(2n, 6n, 2n));
   } else if (al_equal(sel, -1n)) {
     const m1 = xaEmit(mod, leaRm(2n, 1n, 13n));
     return xaEmit(m1, movzxRx8(2n, 6n, 2n));
@@ -10414,7 +10477,7 @@ export function xaCgCaseTrySym(keye: unknown, cls: unknown, intail: unknown, ctx
   const cnt = nth(1n, st);
   if ((al_truthy(ok) && (cnt >= 4n) && (cnt <= 128n))) {
     const syms = reverse(nth(5n, st));
-    const sol = xaSymcaseSolve(syms, cnt, nth(2n, st));
+    const sol = xaSymcaseSolve(syms, cnt, nth(2n, st), nth(3n, st));
     if ((sol === null)) {
       return null;
     } else {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 782 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 785 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3926,7 +3926,8 @@ def xa_fbip_cons_cdr_match(arg, pname, loc, ctx, mod):
         else:
             return (al_equal(head(curloc), head(loc)) and (al_equal(nth(1, curloc), nth(1, loc)) and al_equal(nth(2, curloc), nth(2, loc))))
 
-# Emit in-place FBIP cons-car update on nursery pairs with a cold-path write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
+# Emit in-place FBIP cons-car update on young pairs ([TLS[16], TLS[24]) above the arena mark) with a cold-path
+# write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
 def xa_cg_self_store_fbip(newcar, loc, ctx, mod):
     saved = xa_fnctx_xfcslot(ctx)
     rr = xa_cg_expr(newcar, None, ctx, mod)
@@ -3937,7 +3938,7 @@ def xa_cg_self_store_fbip(newcar, loc, ctx, mod):
     lnil = head(lp2)
     lp3 = xa_cmod_label(".Lfbd", tail(lp2))
     ldone = head(lp3)
-    return cons(ctx1, xa_emit(tail(lp3), xa_emit_load_loc(loc, 9), mov_rgs(10, 16), mov_rr(11, 9), sub_rr(11, 10), mov_rgs(10, 32), cmp_rr(11, 10), jcc("ae", lold), mov_rgs(10, 65488), cmp_rr(9, 10), jcc("b", lold), mov_mr(9, 7, 0), label(ldone), xa_cmod_emit_cold([0, lold]), xa_cmod_emit_cold([10, 9, 7]), xa_cmod_emit_cold([5, "e", lnil]), xa_cmod_emit_cold([14, 7, 9, 7]), xa_cmod_emit_cold([1, 6, 0]), xa_cmod_emit_cold([9, "rt_rem_slot"]), xa_cmod_emit_cold([7, ldone]), xa_cmod_emit_cold([0, lnil]), xa_cmod_emit_cold([1, 7, 0]), xa_cmod_emit_cold([4, 6, 7]), xa_cmod_emit_cold([9, "rt_b_cons"]), xa_emit_store_loc_cold(loc, 0), xa_cmod_emit_cold([7, ldone])))
+    return cons(ctx1, xa_emit(tail(lp3), xa_emit_load_loc(loc, 9), mov_rgs(10, 16), cmp_rr(9, 10), jcc("b", lold), mov_rgs(10, 24), cmp_rr(9, 10), jcc("ae", lold), mov_rgs(10, 65488), cmp_rr(9, 10), jcc("b", lold), mov_mr(9, 7, 0), label(ldone), xa_cmod_emit_cold([0, lold]), xa_cmod_emit_cold([10, 9, 7]), xa_cmod_emit_cold([5, "e", lnil]), xa_cmod_emit_cold([14, 7, 9, 7]), xa_cmod_emit_cold([1, 6, 0]), xa_cmod_emit_cold([9, "rt_rem_slot"]), xa_cmod_emit_cold([7, ldone]), xa_cmod_emit_cold([0, lnil]), xa_cmod_emit_cold([1, 7, 0]), xa_cmod_emit_cold([4, 6, 7]), xa_cmod_emit_cold([9, "rt_b_cons"]), xa_emit_store_loc_cold(loc, 0), xa_cmod_emit_cold([7, ldone])))
 
 # Map a statically typed vector/struct parameter to its in-place FBIP vector-update runtime label for polymorphic `put`.
 def xa_o2_vlin_put_rtlbl(v, ctx, mod):
@@ -8590,12 +8591,17 @@ def xa_case_scan_sym(cls, arm, state, arms, defbody):
             nstate = xa_symcase_add_keys(ks, arm, state)
             return xa_case_scan_sym(tail(cls), (arm + 1), nstate, cons(cons(arm, body), arms), defbody)
 
-# Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte).
+# Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte,
+# `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`, defined for every name length).
 def xa_symcase_byte_at(s, sel):
     if (sel >= 0):
         return al_at(s, sel)
     elif al_equal(sel, -1):
         return al_at(s, al_wrap((al_len(s) - 1)))
+    elif (sel <= -100):
+        k = al_wrap((-100 - sel))
+        lst = al_wrap((al_len(s) - 1))
+        return al_at(s, (k if (k < lst) else lst))
     else:
         return al_at(s, (al_len(s) >> 1))
 
@@ -8612,6 +8618,39 @@ def xa_symcase_cands_loop(cur, lim, acc):
         return reverse(cons(-2, cons(-1, acc)))
     else:
         return xa_symcase_cands_loop((cur + 1), lim, cons(cur, acc))
+
+# Append clamped selectors (`-100 - k`) for offsets `k` in `cur..lim-1`, which only some (longer) names reach, so
+# sets mixing short and long names (e.g. `+` with `map-get`/`map-put`) can still be told apart.
+def xa_symcase_clamp_cands_loop(cur, lim, acc):
+    if (cur >= lim):
+        return reverse(acc)
+    else:
+        return xa_symcase_clamp_cands_loop((cur + 1), lim, cons((-100 - cur), acc))
+
+# Search selector triples `a < b < c` drawn in order from `cs` for a collision-free 3-byte pre-key; nil if none.
+def xa_symcase_find_sels3(syms, c1, c2, c3):
+    if (c1 is None):
+        return None
+    elif ((c2 is None) or (tail(c2) is None)):
+        if (tail(c1) is None):
+            return None
+        else:
+            return xa_symcase_find_sels3(syms, tail(c1), tail(tail(c1)), (tail(tail(tail(c1))) if pairp(tail(tail(c1))) else None))
+    elif (c3 is None):
+        return xa_symcase_find_sels3(syms, c1, tail(c2), tail(tail(c2)))
+    else:
+        r = xa_symcase_pair_keys3(syms, head(c1), head(c2), head(c3), None, None)
+        if (al_bool((r is None)) is None):
+            return [head(c1), head(c2), head(c3), r]
+        else:
+            return xa_symcase_find_sels3(syms, c1, c2, tail(c3))
+
+# Take at most `n` leading items of `xs` (bounds the selector-triple search).
+def xa_symcase_take(xs, n, acc):
+    if ((xs is None) or (n <= 0)):
+        return reverse(acc)
+    else:
+        return xa_symcase_take(tail(xs), (n - 1), cons(head(xs), acc))
 
 # Test whether a 1- or 2-byte selector pair assigns a unique pre-key to every symbol in the `case`.
 def xa_symcase_pair_keys(syms, sel1, sel2, seen, acc):
@@ -8675,14 +8714,16 @@ def xa_symcase_pair_keys3(syms, sel1, sel2, sel3, seen, acc):
         else:
             return xa_symcase_pair_keys3(tail(syms), sel1, sel2, sel3, xa_sb_put(kstr, True, seen), cons(cons(k, it), acc))
 
-# Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols.
-def xa_symcase_find_sels(syms, minlen):
+# Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols: in-range
+# offsets first, then clamped offsets (`xa-symcase-byte-at`) up to `min(maxlen, 16)`, then a bounded triple search.
+def xa_symcase_find_sels(syms, minlen, maxlen):
     res0 = xa_symcase_pair_keys(syms, None, None, None, None)
     if (al_bool((res0 is None)) is None):
         return [None, None, None, res0]
     else:
         lim = (minlen if (minlen < 16) else 16)
-        cands = xa_symcase_cands_loop(0, lim, None)
+        clim = (maxlen if (maxlen < 16) else 16)
+        cands = append(xa_symcase_cands_loop(0, lim, None), xa_symcase_clamp_cands_loop(lim, clim, None))
         r12 = xa_symcase_find_sels1(syms, cands, cands)
         if (al_bool((r12 is None)) is None):
             return [head(r12), nth(1, r12), None, nth(2, r12)]
@@ -8691,7 +8732,8 @@ def xa_symcase_find_sels(syms, minlen):
             if (al_bool((r3 is None)) is None):
                 return [0, -2, -1, r3]
             else:
-                return None
+                tc = xa_symcase_take(cands, 12, None)
+                return xa_symcase_find_sels3(syms, tc, tail(tc), (tail(tail(tc)) if pairp(tail(tc)) else None))
 
 # Round a count up to the next power of two (minimum 4) for perfect-hash table sizing.
 def xa_symcase_next_pow2(n, p):
@@ -8751,8 +8793,8 @@ def xa_symcase_try_ms(klist, ms, mults, shifts):
             return xa_symcase_try_ms(klist, tail(ms), mults, shifts)
 
 # Solve an O(1) multiplicative perfect hash `(sel1, sel2, sel3, size, mult, shift, slotmap)` for a symbol `case`.
-def xa_symcase_solve(syms, cnt, minlen):
-    sels = xa_symcase_find_sels(syms, minlen)
+def xa_symcase_solve(syms, cnt, minlen, maxlen):
+    sels = xa_symcase_find_sels(syms, minlen, maxlen)
     if (sels is None):
         return None
     else:
@@ -8782,10 +8824,15 @@ def xa_symcase_intern_all(syms, map, mod):
         slbl = xa_obj_sym("xsym_", head(pair), tail(pair))
         return xa_symcase_intern_all(tail(syms), xa_sb_put(low, slbl, map), tail(pair))
 
-# Emit machine code loading one discriminating byte from a symbol's name string into `rdx`.
+# Emit machine code loading one discriminating byte from a symbol's name string (rsi, length rcx) into `rdx`.
 def xa_symcase_emit_load_byte(sel, mod):
     if (sel >= 0):
         return xa_emit(mod, movzx_rm8(2, 6, (14 + sel)))
+    elif (sel <= -100):
+        k = (-100 - sel)
+        lp = xa_cmod_label(".Lcsk", mod)
+        lok = head(lp)
+        return xa_emit(tail(lp), lea_rm(2, 1, -1), cmp_ri(2, k), jcc("be", lok), mov_ri(2, k), label(lok), add_ri(2, 14), movzx_rx8(2, 6, 2))
     elif al_equal(sel, -1):
         m1 = xa_emit(mod, lea_rm(2, 1, 13))
         return xa_emit(m1, movzx_rx8(2, 6, 2))
@@ -8897,7 +8944,7 @@ def xa_cg_case_try_sym(keye, cls, intail, ctx, mod):
     cnt = nth(1, st)
     if (al_truthy(ok) and (cnt >= 4) and (cnt <= 128)):
         syms = reverse(nth(5, st))
-        sol = xa_symcase_solve(syms, cnt, nth(2, st))
+        sol = xa_symcase_solve(syms, cnt, nth(2, st), nth(3, st))
         if (sol is None):
             return None
         else:

@@ -5583,8 +5583,8 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
         37 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
-            let is_const_fx = (if (!prev_ins.is_none()) { (if (head(prev_ins) == 4) { al_or((if (nth(1, prev_ins) == s) { xav_amir_fx_has_p(aux, d) } else { None }), || (if (nth(1, prev_ins) == d) { xav_amir_fx_has_p(aux, s) } else { None })) } else { None }) } else { None });
-            if al_truthy(is_const_fx) {
+            let is_fx_prod = al_or(xav_amir_fx_has_p(aux, d), || xav_amir_fx_has_p(aux, s));
+            if al_truthy(is_fx_prod) {
                 (xav_vk_set(vk, d, 1), rslots, xav_nfx_clr(nfx, d))
             } else {
                 xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, rslots, None, nfx, code_lbls)

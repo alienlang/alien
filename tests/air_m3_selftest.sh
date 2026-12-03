@@ -845,5 +845,65 @@ if [ "$r3_fb_ok" != "(t nil)" ]; then
 fi
 PASS_CNT=$((PASS_CNT + 1))
 
+# 6k. C-gap optimization regressions:
+#   - bytes-u64-at / bytes-i64-at BigInt returns must not be assumed fixnum
+#   - tag-CSE must not reuse l.val.bits across moving-GC safepoints (h.clo.new / h.arena.exit)
+#   - -O2 vlin sibling reads must preserve -O1 == -O2 parity, and rlin/mlin must pass --emit-air verify
+#   - direct call return-type facts must not emit illegal (kind list)/(kind number)
+#   - inline rt_b_numberp must reject f64 (1.5) while accepting fixnum/bigint
+cat > "$W/cgap_reg.aln" <<'EOF'
+(def make8 () (bytes-patch-u32 "aaaaaaaa" 4 2147483648))
+(def test-u64 (s) (let ((u (bytes-u64-at s 0))) (list u (+ u 1))))
+(def test-i64 (s) (let ((v (bytes-i64-at s 0))) (list v (+ v 1) (< v 0))))
+(def force-gc-clo (x y n)
+  (if (pairp x)
+    (let ((c (lambda (z) (cons y (cons n z)))))
+      (if (eq x y) c 'broken-clo))
+    'not-pair))
+(def gc-loop (i live)
+  (if (fx>= i 4000) 'all-ok
+    (let* ((p (cons i live)) (r (force-gc-clo p p i)))
+      (if (eq r 'broken-clo) (list 'broken-clo-at i)
+        (gc-loop (fx+ i 1) (cons i live))))))
+(def- vlin-sib (v i)
+  (if (fx>= i 3) v (vlin-sib (vec-set v i 99) (fx+ i (vec-ref v i)))))
+(def- mlin-ok (m i)
+  (if (fx>= i 3) m (mlin-ok (map-put m i i) (fx+ i 1))))
+(def- rlin-ok (i acc)
+  (if (fx<= i 0) (reverse acc) (rlin-ok (fx- i 1) (cons i acc))))
+(def ret-list (x) -> list (cons x nil))
+(def ret-num (x) -> number x)
+(def main ()
+  (let ((s (make8)))
+    (list
+      (test-u64 s)
+      (test-i64 s)
+      (gc-loop 0 nil)
+      (vlin-sib (vec 1 2 3) 0)
+      (map-len (mlin-ok (map) 0))
+      (rlin-ok 3 nil)
+      (ret-list 7)
+      (ret-num 42)
+      (numberp 1.5)
+      (numberp 42)
+      (numberp (bytes-u64-at s 0)))))
+EOF
+"$ALIEN" --compiler "$COMP" --file "$W/cgap_reg.aln" -O2 --emit-air > "$W/cgap_reg.airh"
+"$ALIEN" --compiler "$COMP" --backend elf -O1 --file "$W/cgap_reg.aln" --out-elf "$W/cgap_elf_o1"
+"$ALIEN" --compiler "$COMP" --backend air -O1 --file "$W/cgap_reg.aln" --out-elf "$W/cgap_air_o1"
+"$ALIEN" --compiler "$COMP" --backend air -O2 --file "$W/cgap_reg.aln" --out-elf "$W/cgap_air_o2"
+cgap_ref=$("$W/cgap_elf_o1" --gc-size 65536 --call main)
+cgap_o1=$("$W/cgap_air_o1" --gc-size 65536 --call main)
+cgap_o2=$("$W/cgap_air_o2" --gc-size 65536 --call main)
+if [ "$cgap_ref" != "$cgap_o1" ] || [ "$cgap_ref" != "$cgap_o2" ]; then
+  echo "FAIL: cgap_reg mismatch:"
+  echo "  elf-O1: $cgap_ref"
+  echo "  air-O1: $cgap_o1"
+  echo "  air-O2: $cgap_o2"
+  exit 1
+fi
+echo "  [PASS] cgap-regressions (u64/i64 bigint, tag-cse moving-GC, vlin/mlin/rlin verify+parity, ret-list/num, numberp)"
+PASS_CNT=$((PASS_CNT + 1))
+
 echo "air m3 selftest ok (air-opt selftest + $PASS_CNT differential/fixed-point/bench/dos/audit checks)"
 exit 0

@@ -1,8 +1,9 @@
-// [Alien pure view (rust) | 353 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 367 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -1188,9 +1189,10 @@ pub fn xa_air_ra_bridge_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvi
         let ret_p = (tm_op == "ret");
         let br_p = (tm_op == "br");
         let cret_p = (tm_op == "h.catch-ret");
+        let user_trap_p = ((tm_op == "trap") && (pairp(tm_args) && (xa_air_v_op_arg1(head(tm_args)) == "user")));
         let x64_p = (xa_air_ra_tgt_name(target) == "x86-64");
         let tm_uses = xa_air_ra_bridge_build_uses_raw(tm_args, 0, vmap, vrep_m, tm_op, target, (if al_truthy(ret_p) { ret_p } else { tcall_p }), clo_tcall_p, x64_p, 0, 0, None);
-        let tm_flags = ((if al_truthy(br_p) { 8 } else { 0 }) | (if al_truthy(cret_p) { 1 } else { 0 }));
+        let tm_flags = ((if al_truthy(br_p) { 8 } else { 0 }) | (if (al_truthy(cret_p) || al_truthy(user_trap_p)) { 1 } else { 0 }));
         let tm_minst = xa_air_ra_mk_minst(tm_op, tm_uses, None, None, tm_flags);
         let minsts = xa_append_fast(minsts_body, vec![tm_minst]);
         let hcase_refs = xa_air_ra_bridge_hcase_refs_insts(insts, 0, xa_air_v_ninsts(insts), bmap, bpvids, vmap, None, None);
@@ -3041,6 +3043,178 @@ pub fn xa_air_ra_ls_evict_and_take(iv: Val, preg: Val, allow_gc_p: Val, st: Val)
     }
 }
 
+/// Builds a map from block ID to RPO position index for back-edge detection.
+pub fn xa_air_ra_ord_pos_loop(ord: Val, idx: Val, m: Val) -> Val {
+    if ord.is_none() {
+        m
+    } else {
+        xa_air_ra_ord_pos_loop(tail(ord), al_wrap((idx + 1)), xa_sb_put(head(ord), idx, m))
+    }
+}
+
+/// Appends backward CFG edges `(hdr-pos . latch-pos)` and marks loop-header block IDs for one block's successors.
+pub fn xa_air_ra_be_succs_loop(succs: Val, src_pos: Val, ord_pos: Val, be_acc: Val, hdr_m: Val) -> Val {
+    if succs.is_none() {
+        cons(be_acc, hdr_m)
+    } else {
+        let sbid = head(succs);
+        let spos = xa_sb_get_val(sbid, ord_pos);
+        if ((!spos.is_none()) && (spos <= src_pos)) {
+            xa_air_ra_be_succs_loop(tail(succs), src_pos, ord_pos, cons(cons(spos, src_pos), be_acc), xa_sb_put(sbid, true, hdr_m))
+        } else {
+            xa_air_ra_be_succs_loop(tail(succs), src_pos, ord_pos, be_acc, hdr_m)
+        }
+    }
+}
+
+/// Collects all backward RPO index ranges `(lo . hi)` and loop-header block IDs across `order`.
+pub fn xa_air_ra_collect_backedges(ord: Val, blks: Val, ord_pos: Val, be_acc: Val, hdr_m: Val) -> Val {
+    if ord.is_none() {
+        cons(be_acc, hdr_m)
+    } else {
+        let bid = head(ord);
+        let blk = al_vec_ref(blks, bid);
+        let src_pos = xa_sb_get_val(bid, ord_pos);
+        let sr = xa_air_ra_be_succs_loop(xa_air_ra_mblk_succs(blk), src_pos, ord_pos, be_acc, hdr_m);
+        xa_air_ra_collect_backedges(tail(ord), blks, ord_pos, head(sr), tail(sr))
+    }
+}
+
+/// Counts enclosing back-edge spans containing RPO index `pos` (clamped at depth 2).
+pub fn xa_air_ra_loop_depth(pos: Val, backedges: Val, depth: Val) -> Val {
+    if (backedges.is_none() || (depth >= 2)) {
+        depth
+    } else {
+        let be = head(backedges);
+        if ((head(be) <= pos) && (pos <= tail(be))) {
+            xa_air_ra_loop_depth(pos, tail(backedges), al_wrap((depth + 1)))
+        } else {
+            xa_air_ra_loop_depth(pos, tail(backedges), depth)
+        }
+    }
+}
+
+/// Adds `delta` to `vid`'s accumulated spill weight in `wm`.
+pub fn xa_air_ra_w_add(vid: Val, delta: Val, wm: Val) -> Val {
+    let cur = xa_sb_get_val(vid, wm);
+    xa_sb_put(vid, (if cur.is_none() { delta } else { al_wrap((cur + delta)) }), wm)
+}
+
+/// Adds `delta` spill weight for every operand vreg in `opnds`.
+pub fn xa_air_ra_w_opnds(opnds: Val, delta: Val, wm: Val) -> Val {
+    if opnds.is_none() {
+        wm
+    } else {
+        xa_air_ra_w_opnds(tail(opnds), delta, xa_air_ra_w_add(xa_air_ra_opnd_vid(head(opnds)), delta, wm))
+    }
+}
+
+/// Adds `delta` spill weight for every vreg ID in `vids`.
+pub fn xa_air_ra_w_vids(vids: Val, delta: Val, wm: Val) -> Val {
+    if vids.is_none() {
+        wm
+    } else {
+        xa_air_ra_w_vids(tail(vids), delta, xa_air_ra_w_add(head(vids), delta, wm))
+    }
+}
+
+/// Adds `delta` spill weight for source and destination vregs of edge-copy pairs.
+pub fn xa_air_ra_w_ec_pairs(pairs: Val, delta: Val, wm: Val) -> Val {
+    if pairs.is_none() {
+        wm
+    } else {
+        let p = head(pairs);
+        xa_air_ra_w_ec_pairs(tail(pairs), delta, xa_air_ra_w_add(head(p), delta, xa_air_ra_w_add(tail(p), delta, wm)))
+    }
+}
+
+/// Adds `delta` spill weight across all outgoing edge copies of a block.
+pub fn xa_air_ra_w_ecs(ecs: Val, delta: Val, wm: Val) -> Val {
+    if ecs.is_none() {
+        wm
+    } else {
+        xa_air_ra_w_ecs(tail(ecs), delta, xa_air_ra_w_ec_pairs(nth(1, head(ecs)), delta, wm))
+    }
+}
+
+/// Accumulates per-vreg spill weights across one block's MIR instructions.
+pub fn xa_air_ra_w_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Val) -> Val {
+    if (i >= n) {
+        wm
+    } else {
+        let mi = al_vec_ref(minsts, i);
+        let wm1 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, wm);
+        let wm2 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, wm1);
+        xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, wm2)
+    }
+}
+
+/// Accumulates loop-depth-weighted spill costs for all vregs across `order`.
+pub fn xa_air_ra_w_blks(ord: Val, blks: Val, ord_pos: Val, backedges: Val, hdr_m: Val, wm: Val) -> Val {
+    if ord.is_none() {
+        wm
+    } else {
+        let bid = head(ord);
+        let blk = al_vec_ref(blks, bid);
+        let pos = xa_sb_get_val(bid, ord_pos);
+        let bw = (if al_truthy(xa_air_ra_mblk_cold_p(blk)) { 1 } else { (if backedges.is_none() { 8 } else { {
+    let d = xa_air_ra_loop_depth(pos, backedges, 0);
+    if (d == 0) {
+        8
+    } else if (d == 1) {
+        128
+    } else {
+        2048
+    }
+} }) });
+        let params = xa_air_ra_mblk_params(blk);
+        let wm0 = (if (pairp(params) && al_truthy(xa_sb_has_p(bid, hdr_m))) { xa_air_ra_w_vids(params, al_wrap((2 * bw)), wm) } else { xa_air_ra_w_vids(params, bw, wm) });
+        let minsts = xa_air_ra_mblk_minsts(blk);
+        let wm1 = xa_air_ra_w_insts(minsts, 0, minsts.len(), bw, wm0);
+        let wm2 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, wm1);
+        xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, wm2)
+    }
+}
+
+/// Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction.
+pub fn xa_air_ra_compute_weights(order: Val, blks: Val) -> Val {
+    let ord_pos = xa_air_ra_ord_pos_loop(order, 0, HashMap::new());
+    let ber = xa_air_ra_collect_backedges(order, blks, ord_pos, None, HashMap::new());
+    xa_air_ra_w_blks(order, blks, ord_pos, head(ber), tail(ber), HashMap::new())
+}
+
+/// Reads the accumulated spill weight for `vid`, defaulting to 0 when no weight table is active.
+pub fn xa_air_ra_iv_weight(vid: Val, weight_m: Val) -> Val {
+    if weight_m.is_none() {
+        0
+    } else {
+        let w = xa_sb_get_val(vid, weight_m);
+        if w.is_none() {
+            0
+        } else {
+            w
+        }
+    }
+}
+
+/// Computes the smoothed spill-density `weight * 1024 / (16 + max(0, e - s))` (with block weights
+/// 1/8/128/2048 for cold/depth0/depth1/depth2+) for linear-scan eviction decisions.
+pub fn xa_air_ra_iv_density(iv: Val, weight_m: Val) -> Val {
+    if weight_m.is_none() {
+        0
+    } else {
+        let w = xa_air_ra_iv_weight(xa_air_ra_iv_vid(iv), weight_m);
+        if (w <= 0) {
+            0
+        } else {
+            let s = xa_air_ra_iv_start(iv);
+            let e = xa_air_ra_iv_end(iv);
+            let span = (if (e > s) { al_wrap((16 + al_wrap((e - s)))) } else { 16 });
+            al_wrap(al_div(al_wrap((w * 1024)), span))
+        }
+    }
+}
+
 /// Binds `iv` to physical register `preg` in `loc-map` and updates its active endpoint in `active-regs`.
 pub fn xa_air_ra_ls_assign_reg(iv: Val, preg: Val, st: Val) -> Val {
     let vid = xa_air_ra_iv_vid(iv);
@@ -3050,8 +3224,9 @@ pub fn xa_air_ra_ls_assign_reg(iv: Val, preg: Val, st: Val) -> Val {
     vec![lm1, ar1, nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st)]
 }
 
-/// Farthest-endpoint eviction heuristic picking the non-fixed, unclobbered active register ending farthest past `e`.
-pub fn xa_air_ra_ls_find_evict_cand(cands: Val, s: Val, e: Val, active_regs: Val, clob_map: Val, best_preg: Val, best_end: Val) -> Val {
+/// Spill-density eviction heuristic picking the lowest-density (farthest-end tie-break) non-fixed, unclobbered
+/// active register eligible when `(oend > e && ow <= iv-w)` or `2 * ow < iv-w`.
+pub fn xa_air_ra_ls_find_evict_cand(cands: Val, s: Val, e: Val, iv_w: Val, active_regs: Val, clob_map: Val, weight_m: Val, best_preg: Val, best_w: Val, best_end: Val) -> Val {
     if cands.is_none() {
         best_preg
     } else {
@@ -3060,21 +3235,23 @@ pub fn xa_air_ra_ls_find_evict_cand(cands: Val, s: Val, e: Val, active_regs: Val
         if ((!info.is_none()) && (!(al_truthy(xa_air_ra_reg_clobbered_p(r, s, e, clob_map))))) {
             let oend = head(info);
             let oiv = tail(info);
-            if (xa_air_ra_iv_fixed(oiv).is_none() && (oend > e) && (oend > best_end)) {
-                xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, r, oend)
+            let ow = xa_air_ra_iv_density(oiv, weight_m);
+            if (xa_air_ra_iv_fixed(oiv).is_none() && (((oend > e) && (ow <= iv_w)) || (al_wrap((ow * 2)) < iv_w)) && (best_preg.is_none() || (ow < best_w) || ((ow == best_w) && (oend > best_end)))) {
+                xa_air_ra_ls_find_evict_cand(tail(cands), s, e, iv_w, active_regs, clob_map, weight_m, r, ow, oend)
             } else {
-                xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, best_preg, best_end)
+                xa_air_ra_ls_find_evict_cand(tail(cands), s, e, iv_w, active_regs, clob_map, weight_m, best_preg, best_w, best_end)
             }
         } else {
-            xa_air_ra_ls_find_evict_cand(tail(cands), s, e, active_regs, clob_map, best_preg, best_end)
+            xa_air_ra_ls_find_evict_cand(tail(cands), s, e, iv_w, active_regs, clob_map, weight_m, best_preg, best_w, best_end)
         }
     }
 }
 
-/// Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and farthest-end eviction.
-pub fn xa_air_ra_ls_step(iv: Val, target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, st: Val) -> Val {
+/// Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction.
+pub fn xa_air_ra_ls_step(iv: Val, target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, weight_m: Val, st: Val) -> Val {
     let s = xa_air_ra_iv_start(iv);
     let e = xa_air_ra_iv_end(iv);
+    let iv_w = xa_air_ra_iv_density(iv, weight_m);
     let cands = xa_air_ra_cand_regs_opt(iv, target, allow_raw_root_p);
     let fixed = xa_air_ra_iv_fixed(iv);
     let tied = xa_air_ra_iv_tied(iv);
@@ -3093,9 +3270,21 @@ pub fn xa_air_ra_ls_step(iv: Val, target: Val, clob_map: Val, allow_gc_p: Val, a
             if (!alt.is_none()) {
                 xa_air_ra_ls_assign_reg(iv, alt, st)
             } else {
-                let ev = xa_air_ra_ls_evict_and_take(iv, fixed, allow_gc_p, st);
-                if (!ev.is_none()) {
-                    ev
+                let finfo = xa_sb_get_val(fixed, active_regs);
+                let can_ev_fixed = (if (!finfo.is_none()) { {
+    let foend = head(finfo);
+    let foiv = tail(finfo);
+    let fow = xa_air_ra_iv_density(foiv, weight_m);
+    (xa_air_ra_iv_fixed(foiv).is_none() && (((foend > e) && (fow <= iv_w)) || (al_wrap((fow * 2)) < iv_w)))
+} } else { None });
+                let ev_reg = (if al_truthy(can_ev_fixed) { fixed } else { xa_air_ra_ls_find_evict_cand(cands, s, e, iv_w, active_regs, clob_map, weight_m, None, 0, -1) });
+                if (!ev_reg.is_none()) {
+                    let ev = xa_air_ra_ls_evict_and_take(iv, ev_reg, allow_gc_p, st);
+                    if (!ev.is_none()) {
+                        ev
+                    } else {
+                        xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
+                    }
                 } else {
                     xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
                 }
@@ -3111,7 +3300,7 @@ pub fn xa_air_ra_ls_step(iv: Val, target: Val, clob_map: Val, allow_gc_p: Val, a
         if (!reg.is_none()) {
             xa_air_ra_ls_assign_reg(iv, reg, st)
         } else {
-            let ev_reg = xa_air_ra_ls_find_evict_cand(cands, s, e, active_regs, clob_map, None, -1);
+            let ev_reg = xa_air_ra_ls_find_evict_cand(cands, s, e, iv_w, active_regs, clob_map, weight_m, None, 0, -1);
             if (!ev_reg.is_none()) {
                 let ev = xa_air_ra_ls_evict_and_take(iv, ev_reg, allow_gc_p, st);
                 if (!ev.is_none()) {
@@ -3127,11 +3316,11 @@ pub fn xa_air_ra_ls_step(iv: Val, target: Val, clob_map: Val, allow_gc_p: Val, a
 }
 
 /// Drives the linear-scan allocator across all intervals sorted by start position.
-pub fn xa_air_ra_ls_loop(sorted_ivs: Val, target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, st: Val) -> Val {
+pub fn xa_air_ra_ls_loop(sorted_ivs: Val, target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, weight_m: Val, st: Val) -> Val {
     if sorted_ivs.is_none() {
         st
     } else {
-        xa_air_ra_ls_loop(tail(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, xa_air_ra_ls_step(head(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, st))
+        xa_air_ra_ls_loop(tail(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, xa_air_ra_ls_step(head(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, st))
     }
 }
 
@@ -3598,7 +3787,8 @@ pub fn xa_air_ra_insts_may_stage_p(minsts: Val, i: Val, n: Val) -> Val {
     } else {
         let mi = al_vec_ref(minsts, i);
         let op = xa_air_ra_minst_op(mi);
-        if ((op == "tailcall.clo") || (op == "tailcall.rt") || (op == "trap") || (op == "call.clo") || ((op == "call.rt") && al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi)))) || (op == "h.mv.call") || (op == "h.arena.exit") || (op == "h.clo.new") || (op == "l.alloc") || (op == "l.alloc.fill")) {
+        let fl = xa_air_ra_minst_flags(mi);
+        if ((op == "tailcall.clo") || ((op == "tailcall.rt") && ((!((fl & 1) == 0)) || al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi))))) || ((op == "trap") && (!((fl & 1) == 0))) || (op == "call.clo") || ((op == "call.rt") && al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi)))) || (op == "h.mv.call") || (op == "h.arena.exit") || (op == "h.clo.new") || (op == "l.alloc") || (op == "l.alloc.fill")) {
             true
         } else {
             xa_air_ra_insts_may_stage_p(minsts, al_wrap((i + 1)), n)
@@ -3638,7 +3828,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
         let allow_gc_p = ((!xa_air_ra_mfn_has_safepoint(mfn).is_none()) || (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()));
         let allow_raw_root_p = ((!al_truthy(allow_gc_p)) && (!al_truthy(xa_air_ra_mfn_may_stage_p(mfn))));
         let init_st = vec![HashMap::new(), HashMap::new(), None, None, 0, None, None, 0, HashMap::new()];
-        let st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, init_st);
+        let st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, None, init_st);
         xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0, st), nth(4, st), nth(7, st), nth(8, st), true, need_moves_p)
     } else {
         let order = xa_air_ra_rpo_order(mfn);
@@ -3654,8 +3844,9 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
             let clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo));
             let allow_gc_p = ((!xa_air_ra_mfn_has_safepoint(mfn).is_none()) || ((!xa_air_ra_mfn_has_catch(mfn).is_none()) || (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none())));
             let allow_raw_root_p = ((!al_truthy(allow_gc_p)) && (!al_truthy(xa_air_ra_mfn_may_stage_p(mfn))));
+            let weight_m = xa_air_ra_compute_weights(order, xa_air_ra_mfn_blks(mfn));
             let init_st = vec![HashMap::new(), HashMap::new(), None, None, 0, None, None, 0, HashMap::new()];
-            let st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, init_st);
+            let st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, init_st);
             xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0, st), nth(4, st), nth(7, st), nth(8, st), None, need_moves_p)
         }
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 782 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 785 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4600,7 +4600,8 @@ pub fn xa_fbip_cons_cdr_match(arg: Val, pname: Val, loc: Val, ctx: Val, mod_: Va
     }
 }
 
-/// Emit in-place FBIP cons-car update on nursery pairs with a cold-path write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
+/// Emit in-place FBIP cons-car update on young pairs ([TLS[16], TLS[24]) above the arena mark) with a cold-path
+/// write-barrier (`rt_rem_slot`) and `nil`-allocation fallback.
 pub fn xa_cg_self_store_fbip(newcar: Val, loc: Val, ctx: Val, mod_: Val) -> Val {
     let saved = xa_fnctx_xfcslot(ctx);
     let rr = xa_cg_expr(newcar, None, ctx, mod_);
@@ -4611,7 +4612,7 @@ pub fn xa_cg_self_store_fbip(newcar: Val, loc: Val, ctx: Val, mod_: Val) -> Val 
     let lnil = head(lp2);
     let lp3 = xa_cmod_label(".Lfbd", tail(lp2));
     let ldone = head(lp3);
-    cons(ctx1, xa_emit(tail(lp3), xa_emit_load_loc(loc, 9), mov_rgs(10, 16), mov_rr(11, 9), sub_rr(11, 10), mov_rgs(10, 32), cmp_rr(11, 10), jcc("ae", lold), mov_rgs(10, 65488), cmp_rr(9, 10), jcc("b", lold), mov_mr(9, 7, 0), label(ldone), xa_cmod_emit_cold(vec![0, lold]), xa_cmod_emit_cold(vec![10, 9, 7]), xa_cmod_emit_cold(vec![5, "e", lnil]), xa_cmod_emit_cold(vec![14, 7, 9, 7]), xa_cmod_emit_cold(vec![1, 6, 0]), xa_cmod_emit_cold(vec![9, "rt_rem_slot"]), xa_cmod_emit_cold(vec![7, ldone]), xa_cmod_emit_cold(vec![0, lnil]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![4, 6, 7]), xa_cmod_emit_cold(vec![9, "rt_b_cons"]), xa_emit_store_loc_cold(loc, 0), xa_cmod_emit_cold(vec![7, ldone])))
+    cons(ctx1, xa_emit(tail(lp3), xa_emit_load_loc(loc, 9), mov_rgs(10, 16), cmp_rr(9, 10), jcc("b", lold), mov_rgs(10, 24), cmp_rr(9, 10), jcc("ae", lold), mov_rgs(10, 65488), cmp_rr(9, 10), jcc("b", lold), mov_mr(9, 7, 0), label(ldone), xa_cmod_emit_cold(vec![0, lold]), xa_cmod_emit_cold(vec![10, 9, 7]), xa_cmod_emit_cold(vec![5, "e", lnil]), xa_cmod_emit_cold(vec![14, 7, 9, 7]), xa_cmod_emit_cold(vec![1, 6, 0]), xa_cmod_emit_cold(vec![9, "rt_rem_slot"]), xa_cmod_emit_cold(vec![7, ldone]), xa_cmod_emit_cold(vec![0, lnil]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![4, 6, 7]), xa_cmod_emit_cold(vec![9, "rt_b_cons"]), xa_emit_store_loc_cold(loc, 0), xa_cmod_emit_cold(vec![7, ldone])))
 }
 
 /// Map a statically typed vector/struct parameter to its in-place FBIP vector-update runtime label for polymorphic `put`.
@@ -9988,12 +9989,17 @@ pub fn xa_case_scan_sym(cls: Val, arm: Val, state: Val, arms: Val, defbody: Val)
     }
 }
 
-/// Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte).
+/// Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte,
+/// `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`, defined for every name length).
 pub fn xa_symcase_byte_at(s: Val, sel: Val) -> Val {
     if (sel >= 0) {
         al_at(s, sel)
     } else if (sel == -1) {
         al_at(s, al_wrap((s.len() - 1)))
+    } else if (sel <= -100) {
+        let k = al_wrap((-100 - sel));
+        let lst = al_wrap((s.len() - 1));
+        al_at(s, (if (k < lst) { k } else { lst }))
     } else {
         al_at(s, (s.len() >> 1))
     }
@@ -10013,6 +10019,47 @@ pub fn xa_symcase_cands_loop(cur: Val, lim: Val, acc: Val) -> Val {
         reverse(cons(-2, cons(-1, acc)))
     } else {
         xa_symcase_cands_loop((cur + 1), lim, cons(cur, acc))
+    }
+}
+
+/// Append clamped selectors (`-100 - k`) for offsets `k` in `cur..lim-1`, which only some (longer) names reach, so
+/// sets mixing short and long names (e.g. `+` with `map-get`/`map-put`) can still be told apart.
+pub fn xa_symcase_clamp_cands_loop(cur: Val, lim: Val, acc: Val) -> Val {
+    if (cur >= lim) {
+        reverse(acc)
+    } else {
+        xa_symcase_clamp_cands_loop((cur + 1), lim, cons((-100 - cur), acc))
+    }
+}
+
+/// Search selector triples `a < b < c` drawn in order from `cs` for a collision-free 3-byte pre-key; nil if none.
+pub fn xa_symcase_find_sels3(syms: Val, c1: Val, c2: Val, c3: Val) -> Val {
+    if c1.is_none() {
+        None
+    } else if (c2.is_none() || tail(c2).is_none()) {
+        if tail(c1).is_none() {
+            None
+        } else {
+            xa_symcase_find_sels3(syms, tail(c1), tail(tail(c1)), (if pairp(tail(tail(c1))) { tail(tail(tail(c1))) } else { None }))
+        }
+    } else if c3.is_none() {
+        xa_symcase_find_sels3(syms, c1, tail(c2), tail(tail(c2)))
+    } else {
+        let r = xa_symcase_pair_keys3(syms, head(c1), head(c2), head(c3), None, None);
+        if r.is_none().is_none() {
+            vec![head(c1), head(c2), head(c3), r]
+        } else {
+            xa_symcase_find_sels3(syms, c1, c2, tail(c3))
+        }
+    }
+}
+
+/// Take at most `n` leading items of `xs` (bounds the selector-triple search).
+pub fn xa_symcase_take(xs: Val, n: Val, acc: Val) -> Val {
+    if (xs.is_none() || (n <= 0)) {
+        reverse(acc)
+    } else {
+        xa_symcase_take(tail(xs), (n - 1), cons(head(xs), acc))
     }
 }
 
@@ -10092,14 +10139,16 @@ pub fn xa_symcase_pair_keys3(syms: Val, sel1: Val, sel2: Val, sel3: Val, seen: V
     }
 }
 
-/// Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols.
-pub fn xa_symcase_find_sels(syms: Val, minlen: Val) -> Val {
+/// Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols: in-range
+/// offsets first, then clamped offsets (`xa-symcase-byte-at`) up to `min(maxlen, 16)`, then a bounded triple search.
+pub fn xa_symcase_find_sels(syms: Val, minlen: Val, maxlen: Val) -> Val {
     let res0 = xa_symcase_pair_keys(syms, None, None, None, None);
     if res0.is_none().is_none() {
         vec![None, None, None, res0]
     } else {
         let lim = (if (minlen < 16) { minlen } else { 16 });
-        let cands = xa_symcase_cands_loop(0, lim, None);
+        let clim = (if (maxlen < 16) { maxlen } else { 16 });
+        let cands = append(xa_symcase_cands_loop(0, lim, None), xa_symcase_clamp_cands_loop(lim, clim, None));
         let r12 = xa_symcase_find_sels1(syms, cands, cands);
         if r12.is_none().is_none() {
             vec![head(r12), nth(1, r12), None, nth(2, r12)]
@@ -10108,7 +10157,8 @@ pub fn xa_symcase_find_sels(syms: Val, minlen: Val) -> Val {
             if r3.is_none().is_none() {
                 vec![0, -2, -1, r3]
             } else {
-                None
+                let tc = xa_symcase_take(cands, 12, None);
+                xa_symcase_find_sels3(syms, tc, tail(tc), (if pairp(tail(tc)) { tail(tail(tc)) } else { None }))
             }
         }
     }
@@ -10186,8 +10236,8 @@ pub fn xa_symcase_try_ms(klist: Val, ms: Val, mults: Val, shifts: Val) -> Val {
 }
 
 /// Solve an O(1) multiplicative perfect hash `(sel1, sel2, sel3, size, mult, shift, slotmap)` for a symbol `case`.
-pub fn xa_symcase_solve(syms: Val, cnt: Val, minlen: Val) -> Val {
-    let sels = xa_symcase_find_sels(syms, minlen);
+pub fn xa_symcase_solve(syms: Val, cnt: Val, minlen: Val, maxlen: Val) -> Val {
+    let sels = xa_symcase_find_sels(syms, minlen, maxlen);
     if sels.is_none() {
         None
     } else {
@@ -10222,10 +10272,15 @@ pub fn xa_symcase_intern_all(syms: Val, map: Val, mod_: Val) -> Val {
     }
 }
 
-/// Emit machine code loading one discriminating byte from a symbol's name string into `rdx`.
+/// Emit machine code loading one discriminating byte from a symbol's name string (rsi, length rcx) into `rdx`.
 pub fn xa_symcase_emit_load_byte(sel: Val, mod_: Val) -> Val {
     if (sel >= 0) {
         xa_emit(mod_, movzx_rm8(2, 6, (14 + sel)))
+    } else if (sel <= -100) {
+        let k = (-100 - sel);
+        let lp = xa_cmod_label(".Lcsk", mod_);
+        let lok = head(lp);
+        xa_emit(tail(lp), lea_rm(2, 1, -1), cmp_ri(2, k), jcc("be", lok), mov_ri(2, k), label(lok), add_ri(2, 14), movzx_rx8(2, 6, 2))
     } else if (sel == -1) {
         let m1 = xa_emit(mod_, lea_rm(2, 1, 13));
         xa_emit(m1, movzx_rx8(2, 6, 2))
@@ -10350,7 +10405,7 @@ pub fn xa_cg_case_try_sym(keye: Val, cls: Val, intail: Val, ctx: Val, mod_: Val)
     let cnt = nth(1, st);
     if (al_truthy(ok) && (cnt >= 4) && (cnt <= 128)) {
         let syms = reverse(nth(5, st));
-        let sol = xa_symcase_solve(syms, cnt, nth(2, st));
+        let sol = xa_symcase_solve(syms, cnt, nth(2, st), nth(3, st));
         if sol.is_none() {
             None
         } else {
