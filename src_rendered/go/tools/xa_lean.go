@@ -10756,7 +10756,9 @@ func xalModParseImpOpts(opts any, tname any, expmap any, alias any, onlyset any,
 		} else {
 			ks := stringDowncase(alStr(kw))
 			if alEqual(ks, ":as") {
-				if ((!(alias == nil)) || (!pairp(alTail(opts))) || (!symbolp(alHead(alTail(opts)))) || (alHead(alTail(opts)) == nil) || alEq(alHead(alTail(opts)), true)) {
+				if (!(alias == nil)) {
+					return alCons(nil, alCat("Module error: duplicate :as option in import of ", tname))
+				} else if ((!pairp(alTail(opts))) || (!symbolp(alHead(alTail(opts)))) || (alHead(alTail(opts)) == nil) || alEq(alHead(alTail(opts)), true)) {
 					return alCons(nil, alCat("Module error: invalid :as option in import of ", tname))
 				} else {
 					al := stringDowncase(alStr(alHead(alTail(opts))))

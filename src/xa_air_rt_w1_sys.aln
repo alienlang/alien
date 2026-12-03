@@ -51,6 +51,7 @@
     (data "rt_d_w1s_pl_dang" "string" "Dangling quote before ')'")
     (data "rt_d_w1s_pl_uncl" "string" "Unclosed '(' or '#(' or dangling quote")
     (data "rt_d_w1s_pl_vdot" "string" "Dotted pair syntax not allowed inside vector literal")
+    (data "rt_d_w1s_cli_args" "string" "invalid --args: expected exactly one proper list")
     (data "rt_d_w1s_fp_sp8" "string" "        ")
     (data "rt_d_w1s_fp_nl" "string" "\n")
     (data "rt_d_w1s_fp_nl2" "string" "\n\n")
@@ -3527,6 +3528,15 @@
         (while (== (and cur 7) 1)
           (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
         (ret (if (== cur 7) 1 0))))
+
+    ;; Returns one complete argument list or fails before CLI dispatch can consume a partial list.
+    (routine "rt_cli_args_list" ((forms val)) -> (val)
+      (if (== (val->i64 forms) 7) (ret (nil)))
+      (let ((args val (call "rt_b_car" forms))
+            (rest val (call "rt_b_cdr" forms)))
+        (if (or (!= (val->i64 rest) 7) (== (call "rt_w1s_proper_list_p" args) 0))
+          (progn (call-void "rt_fatal_str" (data "rt_d_w1s_cli_args")) (ret (nil))))
+        (ret args)))
 
     (routine "rt_w1s_fmt_prog_push_rev" ((items val) (ind i64) (sep val) (stk val)) -> (val)
       (let ((r val (call "rt_b_reverse" items))

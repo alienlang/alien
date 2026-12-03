@@ -10393,7 +10393,7 @@
     (mov-rr 7 0)
     (call "rt_b_parse_lisp")
     (mov-rr 7 0)
-    (call "rt_b_car")
+    (call "rt_cli_args_list")
     (mov-mr 5 -24 0)
     (label ".Lm4b_cfa_lp")
     (mov-rm 0 5 -24)
@@ -11546,7 +11546,7 @@
                     "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
                     "rt_write_cstr" "rt_write_all" "rt_b_string_to_number"
                     "rt_b_number_to_string" "rt_w1s_str_from_cstr" "rt_b_cons"
-                    "rt_b_reverse" "rt_b_parse_lisp" "rt_b_car" "rt_apply_list"
+                    "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_apply_list"
                     "rt_cstr_to_num" "rt_w2s_cstr_len" "rt_prim_oob"
                     "rt_sb_stack_err" "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
                     "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_emit_result"))

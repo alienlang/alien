@@ -284,13 +284,27 @@
 
     (routine "rt_val_to_i64" ((x val)) -> (i64)
       (attrs noguard)
+      (tailcall "rt_val_to_i64_checked" x 0))
+
+    (routine "rt_val_to_raw_i64" ((x val)) -> (i64)
+      (attrs noguard)
+      (tailcall "rt_val_to_i64_checked" x 1))
+
+    ;; The signed conversion reports the appropriate overflow for its caller.
+    (routine "rt_val_to_i64_overflow" ((raw i64)) -> ()
+      (attrs noguard)
+      (if (== raw 0) (tailcall "rt_prim_oob"))
+      (tailcall "rt_err_i64raw_ovf"))
+
+    (routine "rt_val_to_i64_checked" ((x val) (raw i64)) -> (i64)
+      (attrs noguard)
       (let* ((w i64 (val->i64 x))
              (tg i64 (and w 7)))
         (if (== tg 0) (ret (sar w 3)))
         (if (!= tg 6) (progn (call-void "rt_err_not_num") (ret 0)))
         (let* ((obj i64 (- w 6))
                (nl i64 (load i64 (i64->ptr obj) 16)))
-          (if (u> nl 2) (progn (call-void "rt_prim_oob") (ret 0)))
+          (if (u> nl 2) (progn (call-void "rt_val_to_i64_overflow" raw) (ret 0)))
           (let ((u i64 0))
             (if (> nl 0)
               (let ((lp ptr (i64->ptr (+ obj 24))))
@@ -301,11 +315,11 @@
               (if (>= sign 0)
                 (progn
                   (if (u>= u -9223372036854775808)
-                    (progn (call-void "rt_prim_oob") (ret 0)))
+                    (progn (call-void "rt_val_to_i64_overflow" raw) (ret 0)))
                   (ret u))
                 (progn
                   (if (u> u -9223372036854775808)
-                    (progn (call-void "rt_prim_oob") (ret 0)))
+                    (progn (call-void "rt_val_to_i64_overflow" raw) (ret 0)))
                   (ret (- 0 u)))))))))
 
     (routine "rt_big_cmp_abs" ((a val) (b val)) -> (i64)

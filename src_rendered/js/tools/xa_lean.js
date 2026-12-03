@@ -11333,7 +11333,9 @@ function xalModParseImpOpts(opts, tname, expmap, alias, onlyset, hasonly) {
     } else {
       const ks = stringDowncase(String(kw));
       if (al_equal(ks, ":as")) {
-        if (((!(alias === null)) || (!pairp(tail(opts))) || (!symbolp(head(tail(opts)))) || (head(tail(opts)) === null) || al_eq(head(tail(opts)), true))) {
+        if ((!(alias === null))) {
+          return cons(null, ("Module error: duplicate :as option in import of " + tname));
+        } else if (((!pairp(tail(opts))) || (!symbolp(head(tail(opts)))) || (head(tail(opts)) === null) || al_eq(head(tail(opts)), true))) {
           return cons(null, ("Module error: invalid :as option in import of " + tname));
         } else {
           const al = stringDowncase(String(head(tail(opts))));

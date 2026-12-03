@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 788 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 784 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -7504,7 +7504,7 @@ def xa_cg_raw_f64_ref(args, intail, ctx, mod):
             ctx1 = xa_ctx_restore_car(saved, r1)
             return xa_cg_raw_checked_ref(120, ci, intail, ctx1, tail(r1))
 
-# Unbox rax into a raw 64-bit integer field at `[r10+off]` via inline fixnum shift or cold `rt_val_to_i64` for bignums.
+# Unbox rax into a raw 64-bit integer field via inline fixnum shift or checked bignum conversion.
 def xa_cg_raw_i64_unbox_rax(isfix, off, mod):
     if al_truthy(isfix):
         m1 = xa_emit(mod, sar_ri(0, 3))
@@ -7514,7 +7514,7 @@ def xa_cg_raw_i64_unbox_rax(isfix, off, mod):
         lslow = head(lp1)
         lp2 = xa_cmod_label(".Li64s", tail(lp1))
         lstore = head(lp2)
-        return xa_emit(xa_emit(tail(lp2), test_ri(0, 7)), jcc("ne", lslow), sar_ri(0, 3), label(lstore), mov_mr(10, off, 0), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([1, 7, 0]), xa_cmod_emit_cold([18, 10]), xa_cmod_emit_cold([18, 10]), xa_cmod_emit_cold([9, "rt_val_to_i64"]), xa_cmod_emit_cold([19, 10]), xa_cmod_emit_cold([19, 10]), xa_cmod_emit_cold([7, lstore]))
+        return xa_emit(xa_emit(tail(lp2), test_ri(0, 7)), jcc("ne", lslow), sar_ri(0, 3), label(lstore), mov_mr(10, off, 0), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([1, 7, 0]), xa_cmod_emit_cold([18, 10]), xa_cmod_emit_cold([18, 10]), xa_cmod_emit_cold([9, "rt_val_to_raw_i64"]), xa_cmod_emit_cold([19, 10]), xa_cmod_emit_cold([19, 10]), xa_cmod_emit_cold([7, lstore]))
 
 # Unbox and store atomic field expressions directly into a freshly allocated raw `i64` struct.
 def xa_cg_raw_i64_store_atoms(fexprs, idx, ctx, mod):
@@ -9997,7 +9997,7 @@ def xa_licm_arg_inv_or_lit_p(a, invset, shad, ctx):
         return True
     elif (numberp(a) and al_truthy(xa_fixnum_fits(a))):
         return True
-    elif ((a is None) or al_eq(a, True) or stringp(a)):
+    elif ((a is None) or stringp(a)):
         return True
     elif symbolp(a):
         nm = str(a)
@@ -10096,8 +10096,8 @@ def xa_licm_call_args_match_ptypes_p(args, ptypes, shad, ctx, mod):
         else:
             return None
 
-# Determine if a pure, non-allocating user call with invariant/literal args is safe to hoist to a loop preheader, returning its type.
-def xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod, has_cfext, has_xmm, uncondok):
+# Return the type of a scalar, total, non-allocating call whose arguments are safe to hoist.
+def xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod, has_cfext, has_xmm):
     if (al_truthy(has_cfext) or al_truthy(has_xmm) or al_truthy(xa_cmod_sandbox_p(mod)) or (not (xa_cmod_xcmprof(mod) is None)) or al_truthy(xa_trace_active_p(mod))):
         return None
     elif (al_equal(hn, xa_fnctx_xfcfn(ctx)) or (not (xa_avl_get(hn, shad) is None)) or (not (xa_lex_lookup(hn, xa_fnctx_xfcenv(ctx)) is None))):
@@ -10114,7 +10114,7 @@ def xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod, has_cfext, has_xmm,
                 return None
             elif (xa_licm_args_inv_or_lit_p(args, invset, shad, ctx) is None):
                 return None
-            elif ((uncondok if al_truthy(uncondok) else (xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod), shad, ctx, mod) if al_truthy(xa_o2_fn_total_p(hn, mod)) else None)) is None):
+            elif ((xa_o2_fn_total_p(hn, mod) is None) or (xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod), shad, ctx, mod) is None) or (xa_o2_callee_single_ret_p(hn, mod) is None)):
                 return None
             elif al_truthy(xa_fn_returns_raw_i64_p(hn, mod)):
                 return None
@@ -10127,29 +10127,8 @@ def xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod, has_cfext, has_xmm,
                 else:
                     return rt
 
-# Determine if an unconditional container read (`map-get`, `vec-ref`, `i32/u8-vec-ref`, `at`) on invariant args is hoistable into a GPR.
-def xa_licm_pure_read_type(expr, hn, args, invset, shad, ctx, mod, has_cfext, has_xmm, uncondok):
-    if ((uncondok is None) or al_truthy(has_cfext) or al_truthy(has_xmm) or (not (xa_avl_get(hn, shad) is None)) or (xa_unshadowed_builtin_p(hn, ctx, mod) is None) or (not al_equal(xa_list_len(args), 2))):
-        return None
-    else:
-        a0 = head(args)
-        a1 = nth(1, args)
-        if (xa_licm_inv_param_p(a0, invset, shad, ctx) is None):
-            return None
-        else:
-            pt = xa_expr_type(a0, ctx, mod)
-            ok = ((xa_licm_arg_inv_or_lit_p(a1, invset, shad, ctx) if al_equal(pt, "map") else None) if (al_equal(hn, "map-get") or al_equal(hn, "get")) else ((True if (al_equal(hn, "i32-vec-ref") or al_equal(hn, "u8-vec-ref")) else (al_or(xa_boxed_vec_type_p(pt, mod), lambda: (al_bool((xa_o2_mod_has_raw_struct_p(mod) is None)) and (al_equal(pt, "vec") or al_equal(pt, 0)))) if al_equal(hn, "vec-ref") else (al_or(xa_boxed_vec_type_p(pt, mod), lambda: ((al_equal(pt, "vec") and al_bool((xa_o2_mod_has_raw_struct_p(mod) is None))) or (al_equal(pt, "i32-vec") or al_equal(pt, "u8-vec")))) if al_equal(hn, "at") else None))) if ((numberp(a1) and al_truthy(xa_fixnum_fits(a1))) or al_truthy(xa_licm_inv_param_p(a1, invset, shad, ctx))) else None))
-            if al_truthy(ok):
-                et = xa_expr_type(expr, ctx, mod)
-                if (et is None):
-                    return 0
-                else:
-                    return et
-            else:
-                return None
-
-# Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, pure call, or read).
-def xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod, has_cfext, has_xmm, uncondok):
+# Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, or pure call).
+def xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod, has_cfext, has_xmm):
     if ((pairp(expr) is None) or (symbolp(head(expr)) is None)):
         return None
     else:
@@ -10162,22 +10141,18 @@ def xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod, has_cfext, has_xmm, unco
         elif al_truthy(xa_licm_gpr_struct_ref_ok_p(hn, args, invset, shad, ctx, mod)):
             return xa_expr_type(expr, ctx, mod)
         else:
-            pct = xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod, has_cfext, has_xmm, uncondok)
-            if (not (pct is None)):
-                return pct
-            else:
-                return xa_licm_pure_read_type(expr, hn, args, invset, shad, ctx, mod, has_cfext, has_xmm, uncondok)
+            return xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod, has_cfext, has_xmm)
 
 # Push a reversed list of expressions onto the LICM collection worklist preserving left-to-right execution order.
-def xa_licm_push_seq_rev(rxs, shad, uncond, stk):
+def xa_licm_push_seq_rev(rxs, shad, stk):
     if (rxs is None):
         return stk
     else:
-        return xa_licm_push_seq_rev(tail(rxs), shad, uncond, cons([head(rxs), shad, uncond], stk))
+        return xa_licm_push_seq_rev(tail(rxs), shad, cons(cons(head(rxs), shad), stk))
 
-# Push a sequence of expressions onto the LICM worklist in evaluation order with shared shadow set and unconditionality flag.
-def xa_licm_push_seq(xs, shad, uncond, stk):
-    return xa_licm_push_seq_rev(reverse(xs), shad, uncond, stk)
+# Push a sequence of expressions onto the LICM worklist with shared lexical shadowing.
+def xa_licm_push_seq(xs, shad, stk):
+    return xa_licm_push_seq_rev(reverse(xs), shad, stk)
 
 # Collect parallel `let` RHS expressions in reverse order for pushing onto the LICM worklist.
 def xa_licm_let_rhss_rev(bnds, acc):
@@ -10203,197 +10178,95 @@ def xa_licm_letstar_rev(bnds, shad, acc):
         else:
             return xa_licm_letstar_rev(tail(bnds), shad, acc)
 
-# Push `(expr . shad)` pairs onto the LICM worklist with the given unconditionality flag.
-def xa_licm_push_pairs(ps, uncond, stk):
+# Push `(expr . shad)` pairs onto the LICM worklist in evaluation order.
+def xa_licm_push_pairs(ps, stk):
     if (ps is None):
         return stk
     else:
         p = head(ps)
-        return xa_licm_push_pairs(tail(ps), uncond, cons([head(p), tail(p), uncond], stk))
+        return xa_licm_push_pairs(tail(ps), cons(p, stk))
 
-# Push `case` clause bodies onto the LICM worklist marked conditional (`uncond = nil`).
+# Push `case` clause bodies onto the LICM worklist.
 def xa_licm_push_case_rev(rcls, shad, stk):
     if (rcls is None):
         return stk
     else:
         cl = head(rcls)
-        ns = (xa_licm_push_seq(tail(cl), shad, None, stk) if pairp(cl) else stk)
+        ns = (xa_licm_push_seq(tail(cl), shad, stk) if pairp(cl) else stk)
         return xa_licm_push_case_rev(tail(rcls), shad, ns)
 
-# Push `cond` clause expressions onto the LICM worklist marked conditional (`uncond = nil`).
+# Push `cond` clause expressions onto the LICM worklist.
 def xa_licm_push_cond_rev(rcls, shad, stk):
     if (rcls is None):
         return stk
     else:
         cl = head(rcls)
-        ns = (xa_licm_push_seq(cl, shad, None, stk) if pairp(cl) else stk)
+        ns = (xa_licm_push_seq(cl, shad, stk) if pairp(cl) else stk)
         return xa_licm_push_cond_rev(tail(rcls), shad, ns)
 
-# Verify all arguments in a list are verified fixnum literals or fixnum-typed unshadowed locals.
-def xa_licm_all_fixnum_args_p(args, shad, ctx, mod):
-    if (args is None):
-        return True
-    elif al_truthy(xa_licm_verified_fixnum_arg_p(head(args), shad, ctx)):
-        return xa_licm_all_fixnum_args_p(tail(args), shad, ctx, mod)
-    else:
-        return None
-
-# Recognize wrapping `fx*` arithmetic, comparison, and bitwise builtins that never trap once operands are fixnums.
-def xa_licm_trapfree_fxbi_p(hn, argc):
-    if (al_equal(argc, 1) and al_equal(hn, "fx-")):
-        return True
-    else:
-        return (al_equal(argc, 2) and (al_equal(hn, "fx+") or (al_equal(hn, "fx-") or (al_equal(hn, "fx*") or (al_equal(hn, "fx<") or (al_equal(hn, "fx>") or (al_equal(hn, "fx<=") or (al_equal(hn, "fx>=") or (al_equal(hn, "fx=") or (al_equal(hn, "fxand") or (al_equal(hn, "fxor") or al_equal(hn, "fxxor"))))))))))))
-
-# Check whether a call cannot trap or exit early so subsequent statements remain unconditionally executed for LICM.
-def xa_licm_trapfree_call_p(hn, args, shad, ctx, mod):
-    if (not (xa_avl_get(hn, shad) is None)):
-        return None
-    elif (not (xa_lex_lookup(hn, xa_fnctx_xfcenv(ctx)) is None)):
-        return None
-    else:
-        argc = xa_list_len(args)
-        if al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod)):
-            if ((al_equal(argc, 2) and (al_equal(hn, "eq") or al_equal(hn, "equal"))) or (al_equal(argc, 1) and (al_equal(hn, "null") or al_equal(hn, "not") or al_equal(hn, "pairp") or al_equal(hn, "symbolp") or al_equal(hn, "stringp") or al_equal(hn, "numberp") or al_equal(hn, "vecp") or al_equal(hn, "mapp") or al_equal(hn, "slicep") or al_equal(hn, "f64p") or al_equal(hn, "functionp") or al_equal(hn, "futurep")))):
-                return True
-            else:
-                return (xa_licm_all_fixnum_args_p(args, shad, ctx, mod) if al_truthy(xa_licm_trapfree_fxbi_p(hn, argc)) else None)
-        else:
-            frec = xa_sb_get_val(hn, xa_cmod_xcmfuns(mod))
-            if (frec is None):
-                return None
-            else:
-                return ((xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod), shad, ctx, mod) if al_truthy(xa_o2_fn_total_p(hn, mod)) else None) if al_equal(argc, nth(1, frec)) else None)
-
-# Push a `'barrier` sentinel onto the LICM worklist to clear `uncondok` after any potentially trapping or branching form.
-def xa_licm_push_barrier(uncondok, rem):
-    if al_truthy(uncondok):
-        return cons(sym("barrier"), rem)
-    else:
+# Descend through expression positions while preserving lexical scopes and excluding syntax data.
+def xa_licm_push_form(hn, args, shad, rem):
+    if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
         return rem
+    elif al_equal(hn, "let"):
+        bnds = head(args)
+        nshad = xa_sym_set_add_list(xa_let_bind_names(bnds, None), shad)
+        s1 = xa_licm_push_seq(tail(args), nshad, rem)
+        return xa_licm_push_seq_rev(xa_licm_let_rhss_rev(bnds, None), shad, s1)
+    elif al_equal(hn, "let*"):
+        res = xa_licm_letstar_rev(head(args), shad, None)
+        return xa_licm_push_pairs(tail(res), xa_licm_push_seq(tail(args), head(res), rem))
+    elif al_equal(hn, "mv-let"):
+        nshad = xa_sym_set_add_list(head(args), shad)
+        s1 = xa_licm_push_seq(tail(tail(args)), nshad, rem)
+        return cons(cons(nth(1, args), shad), s1)
+    elif al_equal(hn, "lambda"):
+        nshad = xa_sym_set_add_list(xa_param_names_list(head(args), None), shad)
+        return xa_licm_push_seq(tail(args), nshad, rem)
+    elif al_equal(hn, "case"):
+        return cons(cons(head(args), shad), xa_licm_push_case_rev(reverse(tail(args)), shad, rem))
+    elif al_equal(hn, "cond"):
+        return xa_licm_push_cond_rev(reverse(args), shad, rem)
+    elif (al_equal(hn, "__xa_uniq") or al_equal(hn, "__xa_setq")):
+        if pairp(tail(args)):
+            return cons(cons(nth(1, args), shad), rem)
+        else:
+            return rem
+    else:
+        return xa_licm_push_seq(args, shad, rem)
 
-# Traverse a self-TCO function body in execution order, harvesting up to 4 `f64` XMM and 6 GPR loop-invariant candidates.
-def xa_licm_collect_loop(stk, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands):
+# Collect trap-free, single-value expressions for the self-TCO preheader.
+def xa_licm_collect_loop(stk, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, cands):
     if ((stk is None) or (((has_xmm is None) or (nf64 >= 4)) and (ngpr >= 6))):
         return reverse(cands)
     else:
-        top = head(stk)
+        expr = head(head(stk))
+        shad = tail(head(stk))
         rem = tail(stk)
-        if al_eq(top, sym("barrier")):
-            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, None, cands)
-        else:
-            expr = nth(0, top)
-            shad = nth(1, top)
-            uncond = nth(2, top)
-            effun = (uncondok if al_truthy(uncond) else None)
-            if (pairp(expr) is None):
-                return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
+        if (pairp(expr) is None):
+            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, cands)
+        elif (symbolp(head(expr)) is None):
+            return xa_licm_collect_loop(xa_licm_push_seq(expr, shad, rem), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, cands)
+        elif (al_truthy(has_xmm) and (nf64 < 4) and al_truthy(xa_licm_hoistable_p(expr, invset, shad, ctx, mod))):
+            if al_truthy(xa_licm_cand_has_p(expr, cands)):
+                return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, cands)
             else:
-                hd = head(expr)
-                args = tail(expr)
-                if (symbolp(hd) is None):
-                    return xa_licm_collect_loop(xa_licm_push_seq(expr, shad, effun, xa_licm_push_barrier(uncondok, rem)), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                else:
-                    hn = str(hd)
-                    if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
-                        return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "let"):
-                        if (pairp(args) and pairp(tail(args))):
-                            bnds = head(args)
-                            nshad = xa_sym_set_add_list(xa_let_bind_names(bnds, None), shad)
-                            s1 = xa_licm_push_seq(tail(args), nshad, effun, rem)
-                            s2 = xa_licm_push_seq_rev(xa_licm_let_rhss_rev(bnds, None), shad, effun, s1)
-                            return xa_licm_collect_loop(s2, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "let*"):
-                        if (pairp(args) and pairp(tail(args))):
-                            res = xa_licm_letstar_rev(head(args), shad, None)
-                            s1 = xa_licm_push_seq(tail(args), head(res), effun, rem)
-                            return xa_licm_collect_loop(xa_licm_push_pairs(tail(res), effun, s1), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "mv-let"):
-                        if (pairp(args) and pairp(tail(args)) and pairp(tail(tail(args)))):
-                            nshad = xa_sym_set_add_list(head(args), shad)
-                            s1 = xa_licm_push_seq(tail(tail(args)), nshad, effun, rem)
-                            return xa_licm_collect_loop(cons([nth(1, args), shad, effun], s1), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "lambda"):
-                        if pairp(args):
-                            nshad = xa_sym_set_add_list(head(args), shad)
-                            return xa_licm_collect_loop(xa_licm_push_seq(tail(args), nshad, None, rem), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "if"):
-                        argc = xa_list_len(args)
-                        if ((argc < 2) or (argc > 3)):
-                            return xa_licm_collect_loop(xa_licm_push_barrier(uncondok, rem), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            s0 = xa_licm_push_barrier(uncondok, rem)
-                            s1 = (cons([nth(2, args), shad, None], s0) if al_equal(argc, 3) else s0)
-                            s2 = cons([nth(1, args), shad, None], s1)
-                            return xa_licm_collect_loop(cons([head(args), shad, effun], s2), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "case"):
-                        if pairp(args):
-                            s0 = xa_licm_push_case_rev(reverse(tail(args)), shad, xa_licm_push_barrier(uncondok, rem))
-                            return xa_licm_collect_loop(cons([head(args), shad, effun], s0), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "cond"):
-                        if (args is None):
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            cl0 = head(args)
-                            s0 = xa_licm_push_cond_rev(reverse(tail(args)), shad, xa_licm_push_barrier(uncondok, rem))
-                            s1 = (cons([head(cl0), shad, effun], xa_licm_push_seq(tail(cl0), shad, None, s0)) if pairp(cl0) else s0)
-                            return xa_licm_collect_loop(s1, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif (al_equal(hn, "and") or al_equal(hn, "or")):
-                        if (args is None):
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            s0 = xa_licm_push_seq(tail(args), shad, None, xa_licm_push_barrier(uncondok, rem))
-                            return xa_licm_collect_loop(cons([head(args), shad, effun], s0), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "progn"):
-                        return xa_licm_collect_loop(xa_licm_push_seq(args, shad, effun, rem), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "with-arena"):
-                        return xa_licm_collect_loop(xa_licm_push_seq(args, shad, None, xa_licm_push_barrier(uncondok, rem)), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "__xa_uniq"):
-                        return xa_licm_collect_loop((cons([nth(1, args), shad, effun], rem) if pairp(tail(args)) else rem), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif al_equal(hn, "__xa_setq"):
-                        if (pairp(args) and pairp(tail(args))):
-                            return xa_licm_collect_loop(cons([nth(1, args), shad, effun], rem), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif (al_equal(hn, "catch-return") or al_equal(hn, "__xa_while")):
-                        if (args is None):
-                            return xa_licm_collect_loop(xa_licm_push_barrier(uncondok, rem), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            s0 = xa_licm_push_seq(tail(args), shad, None, xa_licm_push_barrier(uncondok, rem))
-                            return xa_licm_collect_loop(cons([head(args), shad, effun], s0), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    elif (al_truthy(has_xmm) and (nf64 < 4) and al_truthy(xa_licm_hoistable_p(expr, invset, shad, ctx, mod))):
-                        if al_truthy(xa_licm_cand_has_p(expr, cands)):
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        else:
-                            return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, (nf64 + 1), ngpr, uncondok, cons([expr, 3, 0, "f64"], cands))
-                    else:
-                        gty = (xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod, has_cfext, has_xmm, effun) if (ngpr < 6) else None)
-                        if (al_bool((gty is None)) is None):
-                            if al_truthy(xa_licm_cand_has_p(expr, cands)):
-                                return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                            else:
-                                return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, (ngpr + 1), uncondok, cons([expr, 1, 0, gty], cands))
-                        else:
-                            rem1 = (rem if al_truthy(xa_licm_trapfree_call_p(hn, args, shad, ctx, mod)) else xa_licm_push_barrier(uncondok, rem))
-                            return xa_licm_collect_loop(xa_licm_push_seq(args, shad, effun, rem1), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
+                return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, (nf64 + 1), ngpr, cons([expr, 3, 0, "f64"], cands))
+        else:
+            gty = (xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod, has_cfext, has_xmm) if (ngpr < 6) else None)
+            if (gty is None):
+                return xa_licm_collect_loop(xa_licm_push_form(str(head(expr)), tail(expr), shad, rem), invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, cands)
+            elif al_truthy(xa_licm_cand_has_p(expr, cands)):
+                return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, ngpr, cands)
+            else:
+                return xa_licm_collect_loop(rem, invset, ctx, mod, has_xmm, has_cfext, nf64, (ngpr + 1), cons([expr, 1, 0, gty], cands))
 
 # Entry point collecting hoistable `f64` (XMM) and GPR loop-invariant expressions for a self-TCO function.
 def xa_licm_collect_cands(body, invset, ctx, mod):
     parlocs = xa_fnctx_xfcparlocs(ctx)
     has_xmm = xa_parlocs_has_kind3_p(parlocs)
     has_cfext = xa_parlocs_has_ext_nonleaf_p(parlocs, None, None)
-    return xa_licm_collect_loop(xa_licm_push_seq(body, None, True, None), invset, ctx, mod, has_xmm, has_cfext, 0, 0, True, None)
+    return xa_licm_collect_loop(xa_licm_push_seq(body, None, None), invset, ctx, mod, has_xmm, has_cfext, 0, 0, None)
 
 # Verify no symbol occurring inside a candidate expression is shadowed at a substitution site.
 def xa_licm_all_syms_unshad_loop(wl, shad):

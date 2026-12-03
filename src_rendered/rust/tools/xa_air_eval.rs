@@ -4722,20 +4722,20 @@ pub fn xaire_call_rt(rname: Val, vals: Val, st: Val) -> Val {
         } else {
             (None, vec![sym("trap"), "arity", "rt_f64_unbox expects 1 arg"])
         }
-    } else if (rname == "rt_val_to_i64") {
+    } else if ((rname == "rt_val_to_i64") || (rname == "rt_val_to_raw_i64")) {
         if (xaire_list_len(vals) == 1) {
             let (okd, dv) = xaire_deref(nth(0, vals), dgen);
             if okd.is_none() {
                 (None, dv)
             } else if (!numberp(dv)) {
-                (None, vec![sym("trap"), "type", "rt_val_to_i64 expects integer"])
+                (None, vec![sym("trap"), "type", concat(rname, " expects integer")])
             } else if ((dv < -9223372036854775808) || (dv > 9223372036854775807)) {
-                (None, vec![sym("trap"), "overflow", "rt_val_to_i64 integer out of i64 range"])
+                (None, vec![sym("trap"), "overflow", (if (rname == "rt_val_to_raw_i64") { "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)" } else { "rt_val_to_i64 integer out of i64 range" })])
             } else {
                 (true, vec![xaire_mk_i64(dv)])
             }
         } else {
-            (None, vec![sym("trap"), "arity", "rt_val_to_i64 expects 1 arg"])
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 1 arg")])
         }
     } else if (rname == "rt_i64_to_val") {
         if (xaire_list_len(vals) == 1) {
@@ -9499,16 +9499,10 @@ pub fn xaire_parse_cli_args_str(s: Val) -> Val {
             let fs = tail(pr);
             if fs.is_none() {
                 xaire_ok(None)
-            } else if (tail(fs).is_none() && (head(fs).is_none() || pairp(head(fs)))) {
-                if al_truthy(xaire_proper_list_p(head(fs))) {
-                    xaire_ok(head(fs))
-                } else {
-                    xaire_err("improper list in --args")
-                }
-            } else if al_truthy(xaire_proper_list_p(fs)) {
-                xaire_ok(fs)
+            } else if (tail(fs).is_none() && al_truthy(xaire_proper_list_p(head(fs)))) {
+                xaire_ok(head(fs))
             } else {
-                xaire_err("improper list in --args")
+                xaire_err("invalid --args: expected exactly one proper list")
             }
         }
     }

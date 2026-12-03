@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 368 fns, 0 structs | 146 effectful]
+// [Alien pure view (js) | 367 fns, 0 structs | 147 effectful]
 // effects: sys-exec=63, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1157,6 +1157,26 @@ function xacTakeStr(flag, rest, opts, key) {
   }
 }
 
+/** Validates one proper argument list, preserving its spelling and treating whitespace or comments as no arguments. */
+/** @caps !try */
+function xacValidateArgs(raw) {
+  if ((raw === null)) {
+    return cons(true, null);
+  } else {
+    const parsed = xacParseLisp(raw);
+    const forms = tail(parsed);
+    if ((head(parsed) === null)) {
+      return cons(null, ("invalid --args: " + forms));
+    } else if ((forms === null)) {
+      return cons(true, null);
+    } else if ((pairp(forms) && (tail(forms) === null) && (xacProperListLenLoop(head(forms), 0n) >= 0n))) {
+      return cons(true, raw);
+    } else {
+      return cons(null, "invalid --args: expected exactly one proper list");
+    }
+  }
+}
+
 /** Consume and validate a non-negative decimal integer flag argument and continue parsing. */
 function xacTakeUint(flag, rest, opts, key) {
   if ((rest === null)) {
@@ -2050,78 +2070,6 @@ function xacUnsupportedXaoFlagsErr(opts, mode) {
   }
 }
 
-/** State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form. */
-function xacScanSjitArgs(s, i, n, depth, inStr, esc, closed) {
-  if ((i >= n)) {
-    return ((!al_truthy(inStr)) ? ((!al_truthy(esc)) ? ((depth === 0n) ? closed : null) : null) : null);
-  } else {
-    const cc = al_at(s, i);
-    if (al_truthy(inStr)) {
-      if (al_truthy(esc)) {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, true, null, closed);
-      } else if ((cc === 92n)) {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, true, true, closed);
-      } else if ((cc === 34n)) {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, null, null, closed);
-      } else {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, true, null, closed);
-      }
-    } else if (((cc === 10n) || (cc === 13n))) {
-      return null;
-    } else if ((cc === 59n)) {
-      return ((depth === 0n) ? closed : null);
-    } else if ((cc === 34n)) {
-      if (al_truthy(closed)) {
-        return null;
-      } else {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, true, null, null);
-      }
-    } else if ((cc === 40n)) {
-      if (al_truthy(closed)) {
-        return null;
-      } else {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), null, null, null);
-      }
-    } else if ((cc === 41n)) {
-      if ((depth <= 0n)) {
-        return null;
-      } else {
-        const nd = al_wrap((depth - 1n));
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, nd, null, null, al_bool((nd === 0n)));
-      }
-    } else if (((cc === 32n) || (cc === 9n))) {
-      return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, null, null, closed);
-    } else {
-      if (al_truthy(closed)) {
-        return null;
-      } else {
-        return xacScanSjitArgs(s, al_wrap((i + 1n)), n, depth, null, null, null);
-      }
-    }
-  }
-}
-
-/** Validate and trim --args input before embedding it in a sandboxed JIT driver invocation. */
-function xacValidateSjitArgs(argsRaw) {
-  if ((argsRaw === null)) {
-    return cons(true, null);
-  } else {
-    const tr = xacTrim(argsRaw);
-    const n = al_len(tr);
-    if ((n === 0n)) {
-      return cons(true, null);
-    } else if ((al_truthy(xacStrContainsP(tr, "\n")) || al_truthy(xacStrContainsP(tr, "\r")))) {
-      return cons(null, "invalid --args: newlines are not allowed");
-    } else if ((!(al_at(tr, 0n) === 40n))) {
-      return cons(null, "invalid --args: expected parenthesized list starting with '('");
-    } else if (al_truthy(xacScanSjitArgs(tr, 0n, n, 0n, null, null, null))) {
-      return cons(true, tr);
-    } else {
-      return cons(null, "invalid --args: unbalanced parentheses, strings, comments, or trailing forms");
-    }
-  }
-}
-
 /** Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values. */
 function xacSjitArgsExpr(fargSnap, hasLfarg) {
   const e0 = "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))";
@@ -2147,11 +2095,18 @@ function xacSjitRunDriver(opts, compiler, jitPath, ioPack, fnName, capsStr, maxB
   const inputPath = xacPathJoin(tmpDir, "input.aln");
   const driverPath = xacPathJoin(tmpDir, "driver.aln");
   const src = nth(0n, ioPack);
-  const argsTrim = nth(1n, ioPack);
+  const argsSrc = nth(1n, ioPack);
+  const argsBody = (al_truthy(argsSrc) ? (() => {
+  const sb = xacSkipShebang(argsSrc, al_len(argsSrc));
+  if ((sb > 0n)) {
+    return al_sub(argsSrc, sb, al_len(argsSrc));
+  } else {
+    return argsSrc;
+  }
+})() : null);
   const fargData = nth(2n, ioPack);
   const lfargData = nth(3n, ioPack);
-  const hasArgs = (al_bool((!(argsTrim === null))) && al_bool((al_len(argsTrim) > 0n)));
-  const wrappedArgs = (al_truthy(hasArgs) ? ("((" + argsTrim + "\n))") : "((nil))");
+  const wrappedArgs = (al_truthy(argsBody) ? ("((" + argsBody + "\n))") : "((nil))");
   const hasFarg = al_bool((!(fargData === null)));
   const hasLfarg = al_bool((!(lfargData === null)));
   const fargSnap = (al_truthy(hasFarg) ? xacPathJoin(tmpDir, "file_arg.dat") : null);
@@ -2192,7 +2147,7 @@ function xacSjitRunDriver(opts, compiler, jitPath, ioPack, fnName, capsStr, maxB
 }
 
 /** Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver. */
-/** @caps (!io !fs !exec) */
+/** @caps (!io !fs !exec !try) */
 function xacDoJitSandboxed(opts, selfDir, safeJit, t0) {
   const capsRaw = opts.get("caps");
   const capsStr = ((capsRaw === null) ? "none" : capsRaw);
@@ -2206,7 +2161,6 @@ function xacDoJitSandboxed(opts, selfDir, safeJit, t0) {
   const fnName = ((runRaw === null) ? "main" : runRaw);
   const jitPath = opts.get("jit-aln");
   const argsRaw = opts.get("args");
-  const argsRes = xacValidateSjitArgs(argsRaw);
   const farg = opts.get("file-arg");
   const lfarg = opts.get("aln-file-arg");
   if (al_truthy(opts.get("check-contracts"))) {
@@ -2219,8 +2173,6 @@ function xacDoJitSandboxed(opts, selfDir, safeJit, t0) {
     return xacErrOpts(opts, "jit", "unsafe control character or empty function name in safe-jit input", 1n, t0);
   } else if (((!(argsRaw === null)) && (al_len(argsRaw) > 1048576n))) {
     return xacErrOpts(opts, "jit", "--args exceeds 1048576 byte limit", 1n, t0);
-  } else if ((head(argsRes) === null)) {
-    return xacErrOpts(opts, "jit", tail(argsRes), 1n, t0);
   } else if ((!al_truthy(xacRegularFileP(jitPath)))) {
     return xacErrOpts(opts, "jit", ("JIT input file not found: " + jitPath), 1n, t0);
   } else if ((xacFileSize(jitPath) > 1048576n)) {
@@ -2230,7 +2182,7 @@ function xacDoJitSandboxed(opts, selfDir, safeJit, t0) {
   } else if (((!(lfarg === null)) && ((!al_truthy(xacRegularFileP(lfarg))) || (xacFileSize(lfarg) > 1048576n)))) {
     return xacErrOpts(opts, "jit", ("--aln-file-arg missing or exceeds 1048576 byte limit: " + lfarg), 1n, t0);
   } else {
-    return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
+    return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1n, t0)), argsSrc(xacValidateArgs(argsRaw))(compiler(xacResolveCompiler(opts, selfDir))), (() => {
   const src = readFile(jitPath);
   const fargData = ((farg === null) ? null : readFile(farg));
   const lfargData = ((lfarg === null) ? null : readFile(lfarg));
@@ -2241,7 +2193,7 @@ function xacDoJitSandboxed(opts, selfDir, safeJit, t0) {
   } else if (((!(lfargData === null)) && (al_len(lfargData) > 1048576n))) {
     return xacErrOpts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1n, t0);
   } else {
-    return xacSjitRunDriver(opts, compiler, jitPath, [src, tail(argsRes), fargData, lfargData], fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0);
+    return xacSjitRunDriver(opts, compiler, jitPath, [src, argsSrc, fargData, lfargData], fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0);
   }
 })());
   }
@@ -6287,6 +6239,7 @@ function xacRcCorpusPath() {
 function xacReaderSelfTest() {
   const e1 = xacRcCheckAll(xacRcSnippets(), 0n);
   const impOk = (al_truthy(xacMayHaveImportP("(def a () '|\"|) (import m)")) ? (al_truthy(xacMayHaveImportP("(def a () '|;|) (IMPORT m)")) ? al_bool((!(al_truthy(xacMayHaveImportP("(def a () 1)"))))) : null) : null);
+  const argsOk = (al_truthy(head(xacValidateArgs(""))) ? (al_truthy(head(xacValidateArgs("  "))) ? (al_truthy(head(xacValidateArgs("; comment"))) ? (al_truthy(head(xacValidateArgs("()"))) ? (al_truthy(head(xacValidateArgs("(|a b| 2.5) ; comment"))) ? (al_bool((head(xacValidateArgs("(42) (43)")) === null)) && (al_bool((head(xacValidateArgs("(42) tail")) === null)) && al_bool((head(xacValidateArgs("(42 . 43)")) === null)))) : null) : null) : null) : null) : null);
   const cp = xacRcCorpusPath();
   const e2 = ((cp === null) ? null : xacRcCheck(readFile(cp)));
   const e3 = ((al_truthy(xacRcMustParseP()) && al_truthy(xacRcFormCountOkP())) ? null : "agreed reader syntax or whitespace bytes not accepted");
@@ -6310,7 +6263,8 @@ function xacReaderSelfTest() {
   print((((e3 === null) ? "[PASS] " : "[FAIL] ") + "reader-agreed-syntax" + ((e3 === null) ? "" : (": " + e3))));
   print(((al_truthy(impOk) ? "[PASS] " : "[FAIL] ") + "import-prescan sees import after |...| tokens"));
   print(((al_truthy(bOk) ? "[PASS] " : "[FAIL] ") + "bundle-concat strips per-file byte-0 shebangs safely"));
-  if (((e1 === null) && (e2 === null) && (e3 === null) && al_truthy(impOk) && al_truthy(bOk))) {
+  print(((al_truthy(argsOk) ? "[PASS] " : "[FAIL] ") + "--args accepts one proper list"));
+  if (((e1 === null) && (e2 === null) && (e3 === null) && al_truthy(impOk) && al_truthy(bOk) && al_truthy(argsOk))) {
     return 0n;
   } else {
     return 1n;
@@ -6335,7 +6289,7 @@ function xaCliMain() {
   } else if ((args === null)) {
     return xacErr("no arguments given (use --help for usage)");
   } else {
-    return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(), (() => {
+    return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(opts0.get("args")))), (() => {
   const preErr = (al_truthy(opts0.get("help")) ? null : ((al_truthy(opts0.get("native")) && (opts0.get("verify") === null) && (opts0.get("verify-native") === null)) ? cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") : ((al_truthy(opts0.get("verify-native")) || (al_truthy(opts0.get("verify")) && al_truthy(opts0.get("native")))) ? (() => {
   const ce = xacVerifyNativeConflictErr(opts0);
   if ((ce === null)) {

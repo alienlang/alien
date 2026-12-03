@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 368 fns, 0 structs | 146 effectful]
+// [Alien pure view (rust) | 367 fns, 0 structs | 147 effectful]
 // effects: sys-exec=63, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1087,6 +1087,26 @@ pub fn xac_take_str(flag: Val, rest: Val, opts: Val, key: Val) -> Val {
     }
 }
 
+/// Validates one proper argument list, preserving its spelling and treating whitespace or comments as no arguments.
+// !caps: !try
+pub fn xac_validate_args(raw: Val) -> Val {
+    if raw.is_none() {
+        cons(true, None)
+    } else {
+        let parsed = xac_parse_lisp(raw);
+        let forms = tail(parsed);
+        if head(parsed).is_none() {
+            cons(None, concat("invalid --args: ", forms))
+        } else if forms.is_none() {
+            cons(true, None)
+        } else if (pairp(forms) && tail(forms).is_none() && (xac_proper_list_len_loop(head(forms), 0) >= 0)) {
+            cons(true, raw)
+        } else {
+            cons(None, "invalid --args: expected exactly one proper list")
+        }
+    }
+}
+
 /// Consume and validate a non-negative decimal integer flag argument and continue parsing.
 pub fn xac_take_uint(flag: Val, rest: Val, opts: Val, key: Val) -> Val {
     if rest.is_none() {
@@ -1974,78 +1994,6 @@ pub fn xac_unsupported_xao_flags_err(opts: Val, mode: Val) -> Val {
     }
 }
 
-/// State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form.
-pub fn xac_scan_sjit_args(s: Val, i: Val, n: Val, depth: Val, in_str: Val, esc: Val, closed: Val) -> Val {
-    if (i >= n) {
-        (if (!al_truthy(in_str)) { (if (!al_truthy(esc)) { (if (depth == 0) { closed } else { None }) } else { None }) } else { None })
-    } else {
-        let cc = al_at(s, i);
-        if al_truthy(in_str) {
-            if al_truthy(esc) {
-                xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, true, None, closed)
-            } else if (cc == 92) {
-                xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, true, true, closed)
-            } else if (cc == 34) {
-                xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, None, None, closed)
-            } else {
-                xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, true, None, closed)
-            }
-        } else if ((cc == 10) || (cc == 13)) {
-            None
-        } else if (cc == 59) {
-            (if (depth == 0) { closed } else { None })
-        } else if (cc == 34) {
-            if al_truthy(closed) {
-                None
-            } else {
-                xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, true, None, None)
-            }
-        } else if (cc == 40) {
-            if al_truthy(closed) {
-                None
-            } else {
-                xac_scan_sjit_args(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, None, None)
-            }
-        } else if (cc == 41) {
-            if (depth <= 0) {
-                None
-            } else {
-                let nd = al_wrap((depth - 1));
-                xac_scan_sjit_args(s, al_wrap((i + 1)), n, nd, None, None, (nd == 0))
-            }
-        } else if ((cc == 32) || (cc == 9)) {
-            xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, None, None, closed)
-        } else {
-            if al_truthy(closed) {
-                None
-            } else {
-                xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, None, None, None)
-            }
-        }
-    }
-}
-
-/// Validate and trim --args input before embedding it in a sandboxed JIT driver invocation.
-pub fn xac_validate_sjit_args(args_raw: Val) -> Val {
-    if args_raw.is_none() {
-        cons(true, None)
-    } else {
-        let tr = xac_trim(args_raw);
-        let n = tr.len();
-        if (n == 0) {
-            cons(true, None)
-        } else if (al_truthy(xac_str_contains_p(tr, "\n")) || al_truthy(xac_str_contains_p(tr, "\r"))) {
-            cons(None, "invalid --args: newlines are not allowed")
-        } else if (!(al_at(tr, 0) == 40)) {
-            cons(None, "invalid --args: expected parenthesized list starting with '('")
-        } else if al_truthy(xac_scan_sjit_args(tr, 0, n, 0, None, None, None)) {
-            cons(true, tr)
-        } else {
-            cons(None, "invalid --args: unbalanced parentheses, strings, comments, or trailing forms")
-        }
-    }
-}
-
 /// Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
 pub fn xac_sjit_args_expr(farg_snap: Val, has_lfarg: Val) -> Val {
     let e0 = "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))";
@@ -2071,11 +2019,18 @@ pub fn xac_sjit_run_driver(opts: Val, compiler: Val, jit_path: Val, io_pack: Val
     let input_path = xac_path_join(tmp_dir, "input.aln");
     let driver_path = xac_path_join(tmp_dir, "driver.aln");
     let src = nth(0, io_pack);
-    let args_trim = nth(1, io_pack);
+    let args_src = nth(1, io_pack);
+    let args_body = (if al_truthy(args_src) { {
+    let sb = xac_skip_shebang(args_src, args_src.len());
+    if (sb > 0) {
+        (&args_src[sb..args_src.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        args_src
+    }
+} } else { None });
     let farg_data = nth(2, io_pack);
     let lfarg_data = nth(3, io_pack);
-    let has_args = ((!args_trim.is_none()) && (args_trim.len() > 0));
-    let wrapped_args = (if al_truthy(has_args) { concat("((", args_trim, "\n))") } else { "((nil))" });
+    let wrapped_args = (if al_truthy(args_body) { concat("((", args_body, "\n))") } else { "((nil))" });
     let has_farg = (!farg_data.is_none());
     let has_lfarg = (!lfarg_data.is_none());
     let farg_snap = (if al_truthy(has_farg) { xac_path_join(tmp_dir, "file_arg.dat") } else { None });
@@ -2116,7 +2071,7 @@ pub fn xac_sjit_run_driver(opts: Val, compiler: Val, jit_path: Val, io_pack: Val
 }
 
 /// Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_do_jit_sandboxed(opts: Val, self_dir: Val, safe_jit: Val, t0: Val) -> Val {
     let caps_raw = opts.get("caps");
     let caps_str = (if caps_raw.is_none() { "none" } else { caps_raw });
@@ -2130,7 +2085,6 @@ pub fn xac_do_jit_sandboxed(opts: Val, self_dir: Val, safe_jit: Val, t0: Val) ->
     let fn_name = (if run_raw.is_none() { "main" } else { run_raw });
     let jit_path = opts.get("jit-aln");
     let args_raw = opts.get("args");
-    let args_res = xac_validate_sjit_args(args_raw);
     let farg = opts.get("file-arg");
     let lfarg = opts.get("aln-file-arg");
     if al_truthy(opts.get("check-contracts")) {
@@ -2143,8 +2097,6 @@ pub fn xac_do_jit_sandboxed(opts: Val, self_dir: Val, safe_jit: Val, t0: Val) ->
         xac_err_opts(opts, "jit", "unsafe control character or empty function name in safe-jit input", 1, t0)
     } else if ((!args_raw.is_none()) && (args_raw.len() > 1048576)) {
         xac_err_opts(opts, "jit", "--args exceeds 1048576 byte limit", 1, t0)
-    } else if head(args_res).is_none() {
-        xac_err_opts(opts, "jit", tail(args_res), 1, t0)
     } else if (!al_truthy(xac_regular_file_p(jit_path))) {
         xac_err_opts(opts, "jit", concat("JIT input file not found: ", jit_path), 1, t0)
     } else if (xac_file_size(jit_path) > 1048576) {
@@ -2154,7 +2106,7 @@ pub fn xac_do_jit_sandboxed(opts: Val, self_dir: Val, safe_jit: Val, t0: Val) ->
     } else if ((!lfarg.is_none()) && ((!al_truthy(xac_regular_file_p(lfarg))) || (xac_file_size(lfarg) > 1048576))) {
         xac_err_opts(opts, "jit", concat("--aln-file-arg missing or exceeds 1048576 byte limit: ", lfarg), 1, t0)
     } else {
-        xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), (compiler(xac_resolve_compiler(opts, self_dir)))(), {
+        xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), args_src(xac_validate_args(args_raw))(compiler(xac_resolve_compiler(opts, self_dir))), {
     let src = read_file(jit_path);
     let farg_data = (if farg.is_none() { None } else { read_file(farg) });
     let lfarg_data = (if lfarg.is_none() { None } else { read_file(lfarg) });
@@ -2165,7 +2117,7 @@ pub fn xac_do_jit_sandboxed(opts: Val, self_dir: Val, safe_jit: Val, t0: Val) ->
     } else if ((!lfarg_data.is_none()) && (lfarg_data.len() > 1048576)) {
         xac_err_opts(opts, "jit", concat("--aln-file-arg exceeds 1048576 byte limit: ", lfarg), 1, t0)
     } else {
-        xac_sjit_run_driver(opts, compiler, jit_path, vec![src, tail(args_res), farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)
+        xac_sjit_run_driver(opts, compiler, jit_path, vec![src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)
     }
 })
     }
@@ -6186,6 +6138,7 @@ pub fn xac_rc_corpus_path() -> Val {
 pub fn xac_reader_self_test() -> Val {
     let e1 = xac_rc_check_all(xac_rc_snippets(), 0);
     let imp_ok = (if al_truthy(xac_may_have_import_p("(def a () '|\"|) (import m)")) { (if al_truthy(xac_may_have_import_p("(def a () '|;|) (IMPORT m)")) { (!(al_truthy(xac_may_have_import_p("(def a () 1)")))) } else { None }) } else { None });
+    let args_ok = (if al_truthy(head(xac_validate_args(""))) { (if al_truthy(head(xac_validate_args("  "))) { (if al_truthy(head(xac_validate_args("; comment"))) { (if al_truthy(head(xac_validate_args("()"))) { (if al_truthy(head(xac_validate_args("(|a b| 2.5) ; comment"))) { ((head(xac_validate_args("(42) (43)"))).is_none() && ((head(xac_validate_args("(42) tail"))).is_none() && (head(xac_validate_args("(42 . 43)"))).is_none())) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let cp = xac_rc_corpus_path();
     let e2 = (if cp.is_none() { None } else { xac_rc_check(read_file(cp)) });
     let e3 = (if (al_truthy(xac_rc_must_parse_p()) && al_truthy(xac_rc_form_count_ok_p())) { None } else { "agreed reader syntax or whitespace bytes not accepted" });
@@ -6209,7 +6162,8 @@ pub fn xac_reader_self_test() -> Val {
     print(concat((if e3.is_none() { "[PASS] " } else { "[FAIL] " }), "reader-agreed-syntax", (if e3.is_none() { "" } else { concat(": ", e3) })));
     print(concat((if al_truthy(imp_ok) { "[PASS] " } else { "[FAIL] " }), "import-prescan sees import after |...| tokens"));
     print(concat((if al_truthy(b_ok) { "[PASS] " } else { "[FAIL] " }), "bundle-concat strips per-file byte-0 shebangs safely"));
-    if (e1.is_none() && e2.is_none() && e3.is_none() && al_truthy(imp_ok) && al_truthy(b_ok)) {
+    print(concat((if al_truthy(args_ok) { "[PASS] " } else { "[FAIL] " }), "--args accepts one proper list"));
+    if (e1.is_none() && e2.is_none() && e3.is_none() && al_truthy(imp_ok) && al_truthy(b_ok) && al_truthy(args_ok)) {
         0
     } else {
         1
@@ -6234,7 +6188,7 @@ pub fn xa_cli_main() -> Val {
     } else if args.is_none() {
         xac_err("no arguments given (use --help for usage)")
     } else {
-        xac_let_ok_with(e((if al_truthy(xac_list_contains_p(args, "--json")) { xac_emit_json_err("cli", e, 1, t0) } else { xac_err(e) })), (opts0(xac_parse_args_loop(args, xac_default_opts())))(), {
+        xac_let_ok_with(e((if al_truthy(xac_list_contains_p(args, "--json")) { xac_emit_json_err("cli", e, 1, t0) } else { xac_err(e) })), (opts0(xac_parse_args_loop(args, xac_default_opts())))(_args(xac_validate_args(opts0.get("args")))), {
     let pre_err = (if al_truthy(opts0.get("help")) { None } else { (if (al_truthy(opts0.get("native")) && opts0.get("verify").is_none() && opts0.get("verify-native").is_none()) { cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") } else { (if (al_truthy(opts0.get("verify-native")) || (al_truthy(opts0.get("verify")) && al_truthy(opts0.get("native")))) { {
     let ce = xac_verify_native_conflict_err(opts0);
     if ce.is_none() {
