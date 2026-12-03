@@ -73,4 +73,15 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
 - **Rendered Source Views (`src_rendered/`)**:
   - Never hand-edit generated files under `src_rendered/`; regenerate changed sources incrementally via `make render-src` (`sh scripts/render-src.sh`) or `make all`.
 
+## Alien-First Scripting Rule (2026-12-02)
+
+- **Prefer Executable Alien (`.aln`) Over Bash/Python**: Write all new repository scripts, test harnesses, benchmarks, doc/chart generators, and developer tooling in Alien (`.aln`, `chmod +x`, line 1 `#!/usr/bin/env alien-run`, defining `(def xa-cli-main () ...)` and using the opt-in `lib/exp/{str,sjson,cli,sh,bench,testkit}` extensions via `--lib-dir lib` — see `lib/exp/SCRIPTING.md`). Do not add new `.sh` or `.py` scripts unless the task strongly benefits from running outside Alien.
+- **Stated Non-Alien Exceptions**: Keep or write non-Alien code only when it genuinely needs to run outside Alien:
+  - Cold bootstrap and fresh-host setup before `build/alien-compiler` exists (`bootstrap/stage0_vm.c`, `scripts/setup-deps.sh`, `tests/alien_s_gen_lowered.sh`).
+  - The top-level `Makefile` build facade.
+  - Multi-language comparison baselines (`bench/mini_alien.{c,py,rs,go,erl}`) and Lean 4 proof files (`bench/verify/*.lean`).
+  - Independent raw-socket adversarial wire-protocol tests (`tests/{act_auth,act_tcp,node_auth}_check.sh`).
+- **Experimental Extensions, Zero Core Bloat**: Add any missing non-core-system scripting APIs to opt-in modules under `lib/exp/` rather than enlarging the embedded standard library or compiler runtime. Keep every `.aln` script compliant with `alien-fmt --check` and docblock rules.
+
+
 
