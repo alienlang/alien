@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; H5: pfold checks combine on second-iteration accumulator type (str fed back into fx>).
+(def main ()
+  (pfold (lambda (x) (fx+ x 1)) (lambda (a b) (if (fx> a 0) "str" "str")) 0 (vec 1 2)))
