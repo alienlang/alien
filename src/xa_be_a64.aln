@@ -14525,7 +14525,8 @@
                 (or (xa-be-a64-ir-has-op-p ir-leaf-ok 'cbz) (xa-be-a64-ir-has-op-p ir-leaf-ok 'cbnz))
                 (xa-be-a64-ir-has-op-p ir-arith 'csel)
                 (xa-be-a64-ir-has-op-p ir-leaf-ok 'csel)
-                (xa-be-a64-ir-has-exact-op-p ir-leaf-ok (list 'csel 2 16 31 "ne"))
+                ;; `s` takes the return register: `x` (x0) is dead in block bf (lifetime hole), so no move before ret
+                (xa-be-a64-ir-has-exact-op-p ir-leaf-ok (list 'csel 0 16 31 "ne"))
                 (xa-be-a64-ir-has-op-p ir-mem 'ldr-x)
                 (xa-be-a64-ir-has-op-p ir-mem 'str-x)
                 (xa-be-a64-ir-has-op-p ir-mem 'cbz)

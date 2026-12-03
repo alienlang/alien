@@ -20989,7 +20989,7 @@ function xaBeA64Selftest() {
                                                               ? (
                                                                 al_truthy(xaBeA64IrHasOpP(irLeafOk, sym("csel")))
                                                                   ? (
-                                                                    al_truthy(xaBeA64IrHasExactOpP(irLeafOk, [sym("csel"), 2n, 16n, 31n, "ne"]))
+                                                                    al_truthy(xaBeA64IrHasExactOpP(irLeafOk, [sym("csel"), 0n, 16n, 31n, "ne"]))
                                                                       ? (
                                                                         al_truthy(xaBeA64IrHasOpP(irMem, sym("ldr-x")))
                                                                           ? (
