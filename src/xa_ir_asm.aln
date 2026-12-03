@@ -1,39 +1,57 @@
 ;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..150), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; List of string chunks, label names, or mnemonics used across IR and assembler passes.
+(type xa-ir-str-list (list str))
+
+;; List of fixnum integers used for register indices, opcodes, and packed byte chunks.
+(type xa-ir-int-list (list i64))
+
+;; Pair of strings for two-part assembler and label records.
+(type xa-ir-str-pair (pair str str))
+
+;; Pair of fixnum integers for offset/size and code/data records.
+(type xa-ir-int-pair (pair i64 i64))
+
+;; String-to-integer map alias for assembler label and symbol tables.
+(type xa-ir-id-map (map str i64))
+
+;; String membership set alias for assembler label and routine tables.
+(type xa-ir-str-set (map str bool))
+
 ;; Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
-(def make-xa-elfres (xaerhex xaerbytes xaercode xaerdata xaerlabels)
+(def make-xa-elfres ((xaerhex str) (xaerbytes i64) (xaercode i64) (xaerdata i64) xaerlabels) -> list
   (list xaerhex xaerbytes xaercode xaerdata xaerlabels))
 
 ;; Extract the hex-encoded ELF image string from an ELF emission result.
-(def xa-elfres-xaerhex (item) (nth 0 item))
+(def xa-elfres-xaerhex ((item list)) -> str (nth 0 item))
 
 ;; Extract the total ELF file byte length from an ELF emission result.
-(def xa-elfres-xaerbytes (item) (nth 1 item))
+(def xa-elfres-xaerbytes ((item list)) -> i64 (nth 1 item))
 
 ;; Extract the .text machine-code byte length from an ELF emission result.
-(def xa-elfres-xaercode (item) (nth 2 item))
+(def xa-elfres-xaercode ((item list)) -> i64 (nth 2 item))
 
 ;; Extract the .data section byte length from an ELF emission result.
-(def xa-elfres-xaerdata (item) (nth 3 item))
+(def xa-elfres-xaerdata ((item list)) -> i64 (nth 3 item))
 
 ;; Extract the final label-to-vaddr map from an ELF emission result.
-(def xa-elfres-xaerlabels (item) (nth 4 item))
+(def xa-elfres-xaerlabels ((item list)) (nth 4 item))
 
 ;; Concatenate two strings using Stage-0-safe fixed-arity cat.
-(def xa-cat2 (s1 s2) (cat s1 s2))
+(def xa-cat2 ((s1 str) (s2 str)) -> str (cat s1 s2))
 
 ;; Concatenate three strings using Stage-0-safe fixed-arity cat.
-(def xa-cat3 (s1 s2 s3) (cat s1 s2 s3))
+(def xa-cat3 ((s1 str) (s2 str) (s3 str)) -> str (cat s1 s2 s3))
 
 ;; Concatenate four strings without variadic cat overhead in Stage-0.
-(def xa-cat4 (s1 s2 s3 s4) (cat s1 (cat s2 s3 s4)))
+(def xa-cat4 ((s1 str) (s2 str) (s3 str) (s4 str)) -> str (cat s1 (cat s2 s3 s4)))
 
 ;; Concatenate five strings via nested fixed-arity cat calls for Stage-0 compatibility.
-(def xa-cat5 (s1 s2 s3 s4 s5) (cat s1 (xa-cat4 s2 s3 s4 s5)))
+(def xa-cat5 ((s1 str) (s2 str) (s3 str) (s4 str) (s5 str)) -> str (cat s1 (xa-cat4 s2 s3 s4 s5)))
 
 ;; Pairwise-merge adjacent strings in one O(n) pass so tree-joining avoids quadratic copying.
-(def xa-join-pass (xs acc)
+(def xa-join-pass ((xs xa-ir-str-list) (acc xa-ir-str-list)) -> xa-ir-str-list
   (cond
     ((null xs) (reverse acc))
     ((null (cdr xs)) (reverse (cons (car xs) acc)))
@@ -42,34 +60,34 @@
        (xa-join-pass (cdr (cdr xs)) (cons merged acc))))))
 
 ;; Concatenate a list of string chunks in O(n log n) via repeated pairwise merges.
-(def xa-join-chunks (xs)
+(def xa-join-chunks ((xs xa-ir-str-list)) -> str
   (cond
     ((null xs) "")
     ((null (cdr xs)) (car xs))
     (t (xa-join-chunks (xa-join-pass xs nil)))))
 
 ;; Reverse an accumulated string-chunk list and join it via balanced pairwise concatenation.
-(def xa-join-rev (revxs) (xa-join-chunks (reverse revxs)))
+(def xa-join-rev ((revxs xa-ir-str-list)) -> str (xa-join-chunks (reverse revxs)))
 
 ;; Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-(def xa-rev-prepend (xs acc)
+(def xa-rev-prepend ((xs list) (acc list)) -> list
   (if (null xs) acc (xa-rev-prepend (cdr xs) (cons (car xs) acc))))
 
 ;; Append two lists tail-recursively without non-tail recursion under Stage-0.
-(def xa-append-fast (xs ys) (xa-rev-prepend (reverse xs) ys))
+(def xa-append-fast ((xs list) (ys list)) -> list (xa-rev-prepend (reverse xs) ys))
 
 ;; Tail-recursive list-length counter used by IR and Alien-S validation.
-(def xa-list-len-loop (xs acc)
+(def xa-list-len-loop ((xs list) (acc i64)) -> i64
   (if (null xs) acc (xa-list-len-loop (cdr xs) (fx+ acc 1))))
 
 ;; Compute the length of a proper list in O(n) without risking Stage-0 stack overflow.
-(def xa-list-len (xs) (xa-list-len-loop xs 0))
+(def xa-list-len ((xs list)) -> i64 (xa-list-len-loop xs 0))
 
 ;; Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
-(def xa-op-id-bad (op) (error (cat "Unknown IR opcode: " op)))
+(def xa-op-id-bad ((op str)) -> i64 (error (cat "Unknown IR opcode: " op)))
 
 ;; Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
-(def xa-op-id-a (op)
+(def xa-op-id-a ((op str)) -> i64
   (cond
     ((equal op "add-ri") 11)
     ((equal op "add-rr") 23)
@@ -85,7 +103,7 @@
     (t (xa-op-id-bad op))))
 
 ;; Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
-(def xa-op-id-c (op)
+(def xa-op-id-c ((op str)) -> i64
   (cond
     ((equal op "cmp-ri") 10)
     ((equal op "cmp-rr") 22)
@@ -101,7 +119,7 @@
     (t (xa-op-id-bad op))))
 
 ;; Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
-(def xa-op-id-m (op)
+(def xa-op-id-m ((op str)) -> i64
   (cond
     ((equal op "mov-rr") 1)
     ((equal op "mov-rm") 2)
@@ -117,7 +135,7 @@
     (t (xa-op-id-m2 op))))
 
 ;; Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
-(def xa-op-id-m2 (op)
+(def xa-op-id-m2 ((op str)) -> i64
   (cond
     ((equal op "mov-xr32") 43)
     ((equal op "mov-rx64") 44)
@@ -151,7 +169,7 @@
     (t (xa-op-id-bad op))))
 
 ;; Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs.
-(def xa-op-id-p (op)
+(def xa-op-id-p ((op str)) -> i64
   (cond
     ((equal op "push") 18)
     ((equal op "pop") 19)
@@ -165,7 +183,7 @@
     (t (xa-op-id-bad op))))
 
 ;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs.
-(def xa-op-id-s (op)
+(def xa-op-id-s ((op str)) -> i64
   (cond
     ((equal op "sub-ri") 12)
     ((equal op "sub-rr") 24)
@@ -183,7 +201,7 @@
     (t (xa-op-id-bad op))))
 
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
-(def xa-op-id-v (op)
+(def xa-op-id-v ((op str)) -> i64
   (cond
     ((equal op "vzeroupper") 105)
     ((equal op "vmovupd-ym") 106)
@@ -197,7 +215,7 @@
     (t (xa-op-id-v2 op))))
 
 ;; Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
-(def xa-op-id-v2 (op)
+(def xa-op-id-v2 ((op str)) -> i64
   (cond
     ((equal op "vmovups-ym") 121)
     ((equal op "vmovups-my") 122)
@@ -216,7 +234,7 @@
     (t (xa-op-id-bad op))))
 
 ;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..150.
-(def xa-op-id (op)
+(def xa-op-id (op) -> i64
   (cond
     ((numberp op) op)
     ((fx= (len op) 0) (error "Empty IR opcode"))
@@ -546,36 +564,36 @@
   (and (numberp v) (not (f64p v)) (>= v (- 0 (* 2147483648 4294967296))) (< v (* 4294967296 4294967296))))
 
 ;; Test whether a string begins with a given prefix without allocating slices when too short.
-(def xa-sys-prefix-p (str1 pfx)
+(def xa-sys-prefix-p ((str1 str) (pfx str)) -> bool
   (and (>= (len str1) (len pfx)) (equal (sub str1 0 (len pfx)) pfx)))
 
 ;; Linear substring search used to classify Alien-S label names and allocator patterns.
-(def xa-sys-contains-loop (str1 pat i)
+(def xa-sys-contains-loop ((str1 str) (pat str) (i i64)) -> bool
   (cond
     ((> (+ i (len pat)) (len str1)) nil)
     ((equal (sub str1 i (+ i (len pat))) pat) t)
     (t (xa-sys-contains-loop str1 pat (+ i 1)))))
 
 ;; Verify that a label suffix consists solely of ASCII decimal digits (for NAME.L<n> reservation).
-(def xa-sys-digits-p (str1 i)
+(def xa-sys-digits-p ((str1 str) (i i64)) -> bool
   (cond
     ((>= i (len str1)) t)
     ((and (>= (at str1 i) 48) (<= (at str1 i) 57)) (xa-sys-digits-p str1 (+ i 1)))
     (t nil)))
 
 ;; Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
-(def xa-sys-gen-name-p (nm pfx)
+(def xa-sys-gen-name-p ((nm str) (pfx str)) -> bool
   (and (xa-sys-prefix-p nm (cat pfx ".L")) (> (len nm) (+ (len pfx) 2)) (xa-sys-digits-p nm (+ (len pfx) 2))))
 
 ;; Look up a local register alias in the Alien-S parameter/reg association list.
-(def xa-sys-env-find (env nm)
+(def xa-sys-env-find ((env list) (nm str))
   (cond
     ((null env) nil)
     ((equal (car (car env)) nm) (nth 1 (car env)))
     (t (xa-sys-env-find (cdr env) nm))))
 
 ;; Resolve an Alien-S register symbol through local aliases first, then hardware register names.
-(def xa-sys-reg-of (x env)
+(def xa-sys-reg-of (x (env list))
   (let ((nm (xa-sys-sym-name x)))
     (if (null nm)
       nil
@@ -583,14 +601,14 @@
         (if (null b) (xa-sys-reg-num nm) b)))))
 
 ;; Linear membership test over Alien-S keyword, ABI, register, and label lists.
-(def xa-sys-memq (x xs)
+(def (xa-sys-memq a) ((x a) (xs (list a))) -> bool
   (cond
     ((null xs) nil)
     ((equal (car xs) x) t)
     (t (xa-sys-memq x (cdr xs)))))
 
 ;; Tail-recursively reverse-append a prefix list onto a tail list for Alien-S state updates.
-(def xa-sys-revapp (acc tail)
+(def (xa-sys-revapp a) ((acc (list a)) (tail (list a))) -> (list a)
   (if (null acc) tail (xa-sys-revapp (cdr acc) (cons (car acc) tail))))
 
 ;; compile state: (steps ctr err env written may-gc loops used defined pro prefix clobbers externs epilogue
@@ -1852,7 +1870,7 @@
     (ret)))
 
 ;; Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
-(def xa-str-cmp-rev (s1 s2 idx)
+(def xa-str-cmp-rev ((s1 str) (s2 str) (idx i64)) -> i64
   (if (fx< idx 0)
     0
     (let* ((c1 (at s1 idx))
@@ -1863,7 +1881,7 @@
         (t (xa-str-cmp-rev s1 s2 (fx- idx 1)))))))
 
 ;; Fast length-first, reverse-byte string comparator providing a total order for AVL symbol trees.
-(def xa-str-cmp (s1 s2)
+(def xa-str-cmp ((s1 str) (s2 str)) -> i64
   (if (equal s1 s2)
     0
     (let* ((l1 (len s1))
@@ -1919,7 +1937,7 @@
   (put (if (null ltbl) (map) ltbl) lbl v))
 
 ;; Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
-(def xa-reg-name (r)
+(def xa-reg-name ((r i64)) -> str
   (case r
     (0 "rax")
     (1 "rcx")
@@ -1939,7 +1957,7 @@
     (else "r15")))
 
 ;; Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b).
-(def xa-reg8-name (r)
+(def xa-reg8-name ((r i64)) -> str
   (case r
     (0 "al")
     (1 "cl")
@@ -1959,7 +1977,7 @@
     (else "r15b")))
 
 ;; Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d).
-(def xa-reg32-name (r)
+(def xa-reg32-name ((r i64)) -> str
   (case r
     (0 "eax")
     (1 "ecx")
@@ -1979,7 +1997,7 @@
     (else "r15d")))
 
 ;; Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w).
-(def xa-reg16-name (r)
+(def xa-reg16-name ((r i64)) -> str
   (case r
     (0 "ax")
     (1 "cx")
@@ -1999,13 +2017,13 @@
     (else "r15w")))
 
 ;; Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15).
-(def xa-xmm-name (r) (cat "xmm" (str r)))
+(def xa-xmm-name ((r i64)) -> str (cat "xmm" (str r)))
 
 ;; Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15).
-(def xa-ymm-name (r) (cat "ymm" (str r)))
+(def xa-ymm-name ((r i64)) -> str (cat "ymm" (str r)))
 
 ;; Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
-(def xa-cc-code (cc)
+(def xa-cc-code ((cc str)) -> i64
   (cond
     ((equal cc "o") 0)
     ((equal cc "no") 1)
@@ -2023,27 +2041,27 @@
     (t 15)))
 
 ;; Format the low 8 bits of an integer as a two-character lowercase hex string via table slice.
-(def xa-hex-byte (b)
+(def xa-hex-byte ((b i64)) -> str
   (let* ((u (fxand b 255))
          (off (fxshl u 1)))
     (sub "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff" off (fx+ off 2))))
 
 ;; Format a 16-bit integer as four little-endian lowercase hex characters.
-(def xa-hex-u16 (n)
+(def xa-hex-u16 ((n i64)) -> str
   (let* ((u (fxand n 65535))
          (b0 (fxand u 255))
          (b1 (fxshr u 8)))
     (cat (xa-hex-byte b0) (xa-hex-byte b1))))
 
 ;; Format a 32-bit integer as eight little-endian lowercase hex characters.
-(def xa-hex-u32 (n)
+(def xa-hex-u32 ((n i64)) -> str
   (let* ((u (fxand n 4294967295))
          (lo (fxand u 65535))
          (hi (fxshr u 16)))
     (cat (xa-hex-u16 lo) (xa-hex-u16 hi))))
 
 ;; Format a 64-bit integer as sixteen little-endian lowercase hex characters.
-(def xa-hex-u64 (n)
+(def xa-hex-u64 (n) -> str
   (let* ((lo (mod n 4294967296))
          (diff (- n lo))
          (q (/ diff 4294967296))
@@ -2051,7 +2069,7 @@
     (cat (xa-hex-u32 lo) (xa-hex-u32 hi))))
 
 ;; Build a hex string of cnt zero bytes using 8-byte chunks for fast padding.
-(def xa-hex-zeros-loop (cnt acc)
+(def xa-hex-zeros-loop ((cnt i64) (acc xa-ir-str-list)) -> str
   (cond
     ((fx<= cnt 0) (xa-join-rev acc))
     ((fx>= cnt 8)
@@ -2059,30 +2077,30 @@
     (t (xa-hex-zeros-loop (fx- cnt 1) (cons "00" acc)))))
 
 ;; Tail-recursively hex-encode bytes of an ASCII/raw string slice into a chunk accumulator.
-(def xa-hex-str-loop (s idx lim acc)
+(def xa-hex-str-loop ((s str) (idx i64) (lim i64) (acc xa-ir-str-list)) -> str
   (if (fx>= idx lim)
     (xa-join-rev acc)
     (let ((cc (at s idx)))
       (xa-hex-str-loop s (fx+ idx 1) lim (cons (xa-hex-byte cc) acc)))))
 
 ;; Encode a raw byte string into lowercase hex for ELF hex output.
-(def xa-hex-ascii (s) (xa-hex-str-loop s 0 (len s) nil))
+(def xa-hex-ascii ((s str)) -> str (xa-hex-str-loop s 0 (len s) nil))
 
 ;; Pack 1 machine-code byte into a tagged fixnum chunk (byte count 1 in bits 56..63).
-(def xa-pk1 (b0) (fxor 72057594037927936 (fxand b0 255)))
+(def xa-pk1 ((b0 i64)) -> i64 (fxor 72057594037927936 (fxand b0 255)))
 
 ;; Pack 2 machine-code bytes little-endian into a single fixnum chunk (length 2 in high byte).
-(def xa-pk2 (b0 b1)
+(def xa-pk2 ((b0 i64) (b1 i64)) -> i64
   (fxor 144115188075855872 (fxor (fxand b0 255) (fxshl (fxand b1 255) 8))))
 
 ;; Pack 3 machine-code bytes little-endian into a single fixnum chunk (length 3 in high byte).
-(def xa-pk3 (b0 b1 b2)
+(def xa-pk3 ((b0 i64) (b1 i64) (b2 i64)) -> i64
   (fxor
     216172782113783808
     (fxor (fxand b0 255) (fxor (fxshl (fxand b1 255) 8) (fxshl (fxand b2 255) 16)))))
 
 ;; Pack 4 machine-code bytes little-endian into a single fixnum chunk (length 4 in high byte).
-(def xa-pk4 (b0 b1 b2 b3)
+(def xa-pk4 ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> i64
   (fxor
     288230376151711744
     (fxor
@@ -2092,7 +2110,7 @@
         (fxor (fxshl (fxand b2 255) 16) (fxshl (fxand b3 255) 24))))))
 
 ;; Pack 5 machine-code bytes little-endian into a single fixnum chunk (length 5 in high byte).
-(def xa-pk5 (b0 b1 b2 b3 b4)
+(def xa-pk5 ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> i64
   (fxor
     360287970189639680
     (fxor
@@ -2104,7 +2122,7 @@
           (fxor (fxshl (fxand b3 255) 24) (fxshl (fxand b4 255) 32)))))))
 
 ;; Pack 6 machine-code bytes little-endian into a single fixnum chunk (length 6 in high byte).
-(def xa-pk6 (b0 b1 b2 b3 b4 b5)
+(def xa-pk6 ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64)) -> i64
   (fxor
     432345564227567616
     (fxor
@@ -2118,20 +2136,20 @@
             (fxor (fxshl (fxand b4 255) 32) (fxshl (fxand b5 255) 40))))))))
 
 ;; Pack a little-endian 32-bit word into a 4-byte fixnum chunk (length 4 in bits 56..63).
-(def xa-pk-u32 (n) (fxor 288230376151711744 (fxand n 4294967295)))
+(def xa-pk-u32 ((n i64)) -> i64 (fxor 288230376151711744 (fxand n 4294967295)))
 
 ;; Pack 1 prefix/opcode byte followed by a little-endian 32-bit word into a 5-byte fixnum chunk.
-(def xa-pk1-u32 (b0 n)
+(def xa-pk1-u32 ((b0 i64) (n i64)) -> i64
   (fxor 360287970189639680 (fxor (fxand b0 255) (fxshl (fxand n 4294967295) 8))))
 
 ;; Pack 2 prefix/opcode bytes followed by a little-endian 32-bit word into a 6-byte fixnum chunk.
-(def xa-pk2-u32 (b0 b1 n)
+(def xa-pk2-u32 ((b0 i64) (b1 i64) (n i64)) -> i64
   (fxor
     432345564227567616
     (fxor (fxand b0 255) (fxor (fxshl (fxand b1 255) 8) (fxshl (fxand n 4294967295) 16)))))
 
 ;; Pack 3 prefix/opcode/ModRM bytes followed by a little-endian 32-bit word into a 7-byte fixnum chunk.
-(def xa-pk3-u32 (b0 b1 b2 n)
+(def xa-pk3-u32 ((b0 i64) (b1 i64) (b2 i64) (n i64)) -> i64
   (fxor
     504403158265495552
     (fxor
@@ -2186,31 +2204,31 @@
     (error (cat "32-bit immediate/disp/rel out of range: " (xa-gas-lbl lbl)))))
 
 ;; Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127].
-(def xa-i8-fits (n) (and (fx>= n -128) (fx<= n 127)))
+(def xa-i8-fits ((n i64)) -> bool (and (fx>= n -128) (fx<= n 127)))
 
 ;; Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding.
-(def xa-reg-hi (r) (if (fx>= r 8) 1 0))
+(def xa-reg-hi ((r i64)) -> i64 (if (fx>= r 8) 1 0))
 
 ;; Extract the low 3-bit hardware register encoding field (0..7).
-(def xa-reg-lo (r) (fxand r 7))
+(def xa-reg-lo ((r i64)) -> i64 (fxand r 7))
 
 ;; Compose an x86-64 REX prefix byte (0x40 | W<<3 | R<<2 | X<<1 | B).
-(def xa-rex (w r x b)
+(def xa-rex ((w i64) (r i64) (x i64) (b i64)) -> i64
   (fxor 64 (fxor (fxshl w 3) (fxor (fxshl r 2) (fxor (fxshl x 1) b)))))
 
 ;; Encodes a 64-bit x86-64 REX.W (`0x48`) prefix byte with `R` and `B` high-register bits and `X=0`.
-(def xa-rex-w1 (rhi bhi)
+(def xa-rex-w1 ((rhi i64) (bhi i64)) -> i64
   (fxor 72 (fxor (fxshl rhi 2) bhi)))
 
 ;; Encodes an x86-64 REX prefix byte with configurable `W`, `R`, and `B` bits and `X=0`.
-(def xa-rex-rb (w rhi bhi)
+(def xa-rex-rb ((w i64) (rhi i64) (bhi i64)) -> i64
   (fxor (fxor 64 (fxshl w 3)) (fxor (fxshl rhi 2) bhi)))
 
 ;; Encodes a 64-bit REX.W (`0x48`) prefix byte with only the `B` register-extension bit set.
-(def xa-rex-b (bhi) (fxor 72 bhi))
+(def xa-rex-b ((bhi i64)) -> i64 (fxor 72 bhi))
 
 ;; Compose an x86-64 ModR/M byte (mod<<6 | reg<<3 | rm).
-(def xa-modrm (m reg rm)
+(def xa-modrm ((m i64) (reg i64) (rm i64)) -> i64
   (fxor (fxshl m 6) (fxor (fxshl reg 3) rm)))
 
 ;; O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
@@ -2776,7 +2794,7 @@
     (if (cdr p1) (xa-peep-o2-pass (car p1)) (car p1))))
 
 ;; Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
-(def xa-gas-mem (base disp)
+(def xa-gas-mem ((base i64) (disp i64)) -> str
   (let ((bn (xa-reg-name base)))
     (cond
       ((equal disp 0) (xa-cat3 "[" bn "]"))
@@ -2784,7 +2802,7 @@
       (t (let ((negd (- 0 disp))) (xa-cat5 "[" bn " - " (str negd) "]"))))))
 
 ;; Format a scaled SIB [base + idx*scale +/- disp] memory operand in Intel-syntax GAS assembly.
-(def xa-gas-idxmem-disp (base idx scale disp)
+(def xa-gas-idxmem-disp ((base i64) (idx i64) (scale i64) (disp i64)) -> str
   (let* ((bn (xa-reg-name base))
          (iname (xa-reg-name idx))
          (idxpart (if (equal scale 1) iname (cat iname (cat "*" (str scale)))))
@@ -2795,10 +2813,10 @@
     (cat "[" (cat bn (cat " + " (cat idxpart (cat dpart "]")))))))
 
 ;; Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly.
-(def xa-gas-idxmem (base idx scale) (xa-gas-idxmem-disp base idx scale 0))
+(def xa-gas-idxmem ((base i64) (idx i64) (scale i64)) -> str (xa-gas-idxmem-disp base idx scale 0))
 
 ;; Format a raw string's bytes as a comma-separated decimal list for GAS .byte directives.
-(def xa-gas-bytes-loop (s idx lim acc)
+(def xa-gas-bytes-loop ((s str) (idx i64) (lim i64) (acc xa-ir-str-list)) -> str
   (if (fx>= idx lim)
     (xa-join-rev acc)
     (let* ((cc (at s idx))
@@ -2808,7 +2826,7 @@
         (xa-gas-bytes-loop s (fx+ idx 1) lim (cons piece (cons ", " acc)))))))
 
 ;; Map numeric ALU/shift/compare IR opcodes to their GAS Intel mnemonic strings.
-(def xa-gas-alu-op (op)
+(def xa-gas-alu-op ((op i64)) -> str
   (case op
     ((23 11) "add")
     ((24 12) "sub")
@@ -2825,7 +2843,7 @@
     (else "imul")))
 
 ;; Render a raw byte string as a GAS .byte directive line (or empty string if length 0).
-(def xa-gas-ascii (s)
+(def xa-gas-ascii ((s str)) -> str
   (if (fx= (len s) 0)
     ""
     (let ((body (xa-gas-bytes-loop s 0 (len s) nil)))
@@ -3038,19 +3056,19 @@
   (xa-cat5 pfx (xa-ymm-name ydst) ", " (xa-ymm-name ysrc1) (xa-cat3 ", " (xa-ymm-name ysrc2) "\n")))
 
 ;; Format a generic two-operand Intel-syntax GAS ALU instruction line.
-(def xa-gas-alu-line (pfx lhs rhs)
+(def xa-gas-alu-line ((pfx str) (lhs str) (rhs str)) -> str
   (let* ((head (cat pfx " "))
          (tail (cat ", " rhs)))
     (xa-cat4 head lhs tail "\n")))
 
 ;; Tail-recursively render an entire normalized IR list into Intel-syntax GAS text.
-(def xa-emit-gas-loop (insts acc)
+(def xa-emit-gas-loop ((insts list) (acc xa-ir-str-list)) -> str
   (if (null insts)
     (xa-join-rev acc)
     (xa-emit-gas-loop (cdr insts) (cons (xa-gas-inst (car insts)) acc))))
 
 ;; Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
-(def xa-emit-gas (codeinsts datainsts bsssize)
+(def xa-emit-gas ((codeinsts list) (datainsts list) (bsssize i64)) -> str
   (let* ((hdr ".intel_syntax noprefix\n.text\n.global _start\n")
          (ctxt (xa-emit-gas-loop (xa-norm-insts codeinsts) nil))
          (dhdr "\n.data\n.p2align 3\n")
@@ -3059,7 +3077,7 @@
     (xa-cat5 hdr ctxt dhdr dtxt btxt)))
 
 ;; Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
-(def xa-mem-tail-len (base disp)
+(def xa-mem-tail-len ((base i64) (disp i64)) -> i64
   (let* ((bl (fxand base 7))
          (sib (if (fx= bl 4) 1 0)))
     (cond
@@ -3068,12 +3086,12 @@
       (t (fx+ 5 sib)))))
 
 ;; Extract the optional 5th-element displacement from an indexed SIB IR instruction (default 0).
-(def xa-idx-disp (ins)
+(def xa-idx-disp ((ins list)) -> i64
   (let ((t4 (cdr (cdr (cdr (cdr ins))))))
     (if (pairp t4) (car t4) 0)))
 
 ;; Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
-(def xa-idx-disp-tail-len (base disp)
+(def xa-idx-disp-tail-len ((base i64) (disp i64)) -> i64
   (let ((bl (fxand base 7)))
     (cond
       ((and (fx= disp 0) (not (fx= bl 5))) 2)
@@ -3081,13 +3099,13 @@
       (t 6))))
 
 ;; Compute the zero-displacement indexed SIB ModR/M+SIB(+disp8 for rbp/r13) byte length.
-(def xa-idx-tail-len (base) (xa-idx-disp-tail-len base 0))
+(def xa-idx-tail-len ((base i64)) -> i64 (xa-idx-disp-tail-len base 0))
 
 ;; Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
-(def xa-align8-pad (n) (let ((rem (fxand n 7))) (if (fx= rem 0) 0 (fx- 8 rem))))
+(def xa-align8-pad ((n i64)) -> i64 (let ((rem (fxand n 7))) (if (fx= rem 0) 0 (fx- 8 rem))))
 
 ;; Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
-(def xa-align16-pad (n) (let ((rem (fxand n 15))) (if (fx= rem 0) 0 (fx- 16 rem))))
+(def xa-align16-pad ((n i64)) -> i64 (let ((rem (fxand n 15))) (if (fx= rem 0) 0 (fx- 16 rem))))
 
 ;; Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
 (def xa-inst-size (ins pos)
@@ -4757,7 +4775,7 @@
       chunks)))
 
 ;; Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
-(def xa-pk-hex-loop (val cnt acc)
+(def xa-pk-hex-loop ((val i64) (cnt i64) (acc xa-ir-str-list)) -> str
   (if (fx<= cnt 0)
     (xa-join-rev acc)
     (let* ((b (fxand val 255))
@@ -4765,7 +4783,7 @@
       (xa-pk-hex-loop nxt (fx- cnt 1) (cons (xa-hex-byte b) acc)))))
 
 ;; Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
-(def xa-pvec-chunk-hex-loop (pvec plen rvec rlen pi ri acc)
+(def xa-pvec-chunk-hex-loop ((pvec i64-vec) (plen i64) (rvec i64-vec) (rlen i64) (pi i64) (ri i64) (acc xa-ir-str-list)) -> str
   (if (fx>= pi plen)
     (xa-join-rev acc)
     (let* ((has-rel (and (fx< ri rlen) (fx= pi (i64-vec-ref rvec ri))))
@@ -4777,7 +4795,7 @@
       (xa-pvec-chunk-hex-loop pvec plen rvec rlen (fx+ pi 1) nri (cons h acc)))))
 
 ;; Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
-(def xa-chunk-to-hex (ch)
+(def xa-chunk-to-hex (ch) -> str
   (cond
     ((stringp ch) (xa-hex-ascii ch))
     ((vecp ch)
@@ -4788,7 +4806,7 @@
     (t (let ((cnt (fxshr ch 56))) (xa-pk-hex-loop ch cnt nil)))))
 
 ;; Tail-recursively convert an entire packed ELF chunk list into one hex string.
-(def xa-chunks-to-hex-loop (xs acc)
+(def xa-chunks-to-hex-loop ((xs list) (acc xa-ir-str-list)) -> str
   (if (null xs)
     (xa-join-rev acc)
     (xa-chunks-to-hex-loop (cdr xs) (cons (xa-chunk-to-hex (car xs)) acc))))
