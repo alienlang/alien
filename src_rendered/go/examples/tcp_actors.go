@@ -76,10 +76,13 @@ func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
+// TCP port number used for local loopback actor node communication.
 type Port = int64
 
+// Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = []int64
 
+// Message protocol ADT exchanged between the TCP server and client actor nodes.
 type TcpMsg interface {
 	isTcpMsg()
 }

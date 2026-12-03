@@ -41,11 +41,13 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Compiler-analysis type aliases (Wave 1+2 parameterized containers).
+# List of strings used in compiler-analysis symbol and binding passes.
 type XaCompAnaStrList = list[str]
 
+# Pair of strings used in compiler-analysis rename and alias maps.
 type XaCompAnaStrPair = tuple[str, str]
 
+# Generic list of `(a . b)` pairs for compiler-analysis association tables.
 type XaCompAnaPairList[A, B] = list[tuple[A, B]]
 
 # Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector).
@@ -12225,14 +12227,17 @@ def xa_prep_first_private_def(forms, priv):
     if (forms is None):
         return None
     else:
-        f = head(forms)
-        if (pairp(f) and
-            symbolp(head(f)) and
-            pairp(tail(f)) and
+        f0 = head(forms)
+        f = (
+            nth(2, f0)
+            if (pairp(f0) and al_equal(head(f0), sym("__xa_mod_top")) and pairp(tail(tail(f0))))
+            else f0
+        )
+        nm = (xa_def_hdr_name(nth(1, f)) if (pairp(f) and symbolp(head(f)) and pairp(tail(f))) else None)
+        if ((not (nm is None)) and
             al_truthy(xa_prep_def_head_p(string_downcase(str(head(f))))) and
-            (not (xa_def_hdr_name(nth(1, f)) is None)) and
-            (not (xa_sb_has_p(string_downcase(str(xa_def_hdr_name(nth(1, f)))), priv) is None))):
-            return str(xa_def_hdr_name(nth(1, f)))
+            (not (xa_sb_has_p(string_downcase(str(nm)), priv) is None))):
+            return str(nm)
         else:
             return xa_prep_first_private_def(tail(forms), priv)
 

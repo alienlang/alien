@@ -39,10 +39,13 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 
+/** TCP port number used for local loopback actor node communication. */
 /** @typedef {bigint} Port */
 
+/** Integer vector payload transmitted inside TCP actor request messages. */
 /** @typedef {readonly bigint[]} PayloadVec */
 
+/** Message protocol ADT exchanged between the TCP server and client actor nodes. */
 /** @typedef {{ _tag: "TcpReq", n: unknown, values: PayloadVec } | { _tag: "TcpOk", tag: string, doubled: unknown, count: bigint }} TcpMsg */
 /** @param {unknown} n @param {PayloadVec} values @returns {TcpMsg} */
 function TcpReq(n, values) { return { _tag: "TcpReq", n, values }; }

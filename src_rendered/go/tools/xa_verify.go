@@ -827,8 +827,6 @@ func xanSpecialHeadP(op any) any {
 		return true
 	case alSym("data"):
 		return true
-	case alSym("type"):
-		return true
 	case alSym("law"):
 		return true
 	case alSym("bidi-law"):
@@ -2665,7 +2663,6 @@ func xanThreadBadHeadP(hn any) any {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
-		alEqual(hn, "type") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||

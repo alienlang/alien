@@ -30,12 +30,14 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
 
 // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
+/** Optional value ADT representing either absence (`None`) or a present payload (`Some`). */
 /** @template A @typedef {{ tag: "Result__None" } | { tag: "Result__Some", val: A }} Result__Option */
 /** @template A @returns {Result__Option<A>} */
 function Result__None() { return { tag: "Result__None" }; }
 /** @param {A} val @template A @returns {Result__Option<A>} */
 function Result__Some(val) { return { tag: "Result__Some", val }; }
 
+/** Fallible outcome ADT representing either a success value (`Ok`) or an error payload (`Err`). */
 /** @template Ok, Err @typedef {{ tag: "Result__Ok", val: Ok } | { tag: "Result__Err", err: Err }} Result__Result */
 /** @param {Ok} val @template Ok, Err @returns {Result__Result<Ok, Err>} */
 function Result__Ok(val) { return { tag: "Result__Ok", val }; }

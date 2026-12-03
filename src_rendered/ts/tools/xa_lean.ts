@@ -16992,41 +16992,38 @@ export function xalThreadBadHeadP(hn: unknown): unknown {
                                               (
                                                 al_equal(hn, "data") ||
                                                 (
-                                                  al_equal(hn, "type") ||
+                                                  al_equal(hn, "module") ||
                                                   (
-                                                    al_equal(hn, "module") ||
+                                                    al_equal(hn, "import") ||
                                                     (
-                                                      al_equal(hn, "import") ||
+                                                      al_equal(hn, "export") ||
                                                       (
-                                                        al_equal(hn, "export") ||
+                                                        al_equal(hn, "setq") ||
                                                         (
-                                                          al_equal(hn, "setq") ||
+                                                          al_equal(hn, "defvar") ||
                                                           (
-                                                            al_equal(hn, "defvar") ||
+                                                            al_equal(hn, "while") ||
                                                             (
-                                                              al_equal(hn, "while") ||
+                                                              al_equal(hn, "with-arena") ||
                                                               (
-                                                                al_equal(hn, "with-arena") ||
+                                                                al_equal(hn, "catch-return") ||
                                                                 (
-                                                                  al_equal(hn, "catch-return") ||
+                                                                  al_equal(hn, "return-val") ||
                                                                   (
-                                                                    al_equal(hn, "return-val") ||
+                                                                    al_equal(hn, "values") ||
                                                                     (
-                                                                      al_equal(hn, "values") ||
+                                                                      al_equal(hn, "future") ||
                                                                       (
-                                                                        al_equal(hn, "future") ||
+                                                                        al_equal(hn, "map") ||
                                                                         (
-                                                                          al_equal(hn, "map") ||
+                                                                          al_equal(hn, "->>") ||
                                                                           (
-                                                                            al_equal(hn, "->>") ||
+                                                                            al_equal(hn, "quasiquote") ||
                                                                             (
-                                                                              al_equal(hn, "quasiquote") ||
+                                                                              al_equal(hn, "unquote") ||
                                                                               (
-                                                                                al_equal(hn, "unquote") ||
-                                                                                (
-                                                                                  al_equal(hn, "unquote-splicing") ||
-                                                                                  (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t")))
-                                                                                )
+                                                                                al_equal(hn, "unquote-splicing") ||
+                                                                                (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t")))
                                                                               )
                                                                             )
                                                                           )

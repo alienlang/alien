@@ -2314,8 +2314,8 @@ pub fn xa_air_rt_fold_mem(mty: Val, base_form: Val, off_form: Val) -> Val {
     }
 }
 
-/// Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
-/// and eliding constant-true tests—before falling back to value evaluation.
+/// Lowers boolean conditions directly into CFG branches (inverting `not`, short-circuiting `b1` `and`/`or`,
+/// and eliding constant-true tests) before falling back to value evaluation.
 pub fn xa_air_rt_step_cond(cond_e: Val, tb: Val, targs: Val, fb: Val, fargs: Val, kstk: Val, st: Val) -> Val {
     if al_truthy(xa_air_rt_const_true_p(cond_e)) {
         xa_air_rt_apply_k_unit(kstk, xa_air_rt_close_with_jump(tb, targs, st))
@@ -4945,17 +4945,15 @@ pub fn xa_air_rt_core_io_err_routines() -> Val {
         ],
         vec![
             sym("routine"),
-            "rt_clo_name",
-            vec![vec![sym("clo"), sym("val")]],
+            "rt_clo_name_in_table",
+            vec![vec![sym("w"), sym("i64")], vec![sym("tbl"), sym("i64")]],
             sym("->"),
-            vec![sym("val")],
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
             vec![
-                sym("let*"),
-                vec![
-                    vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("clo")]],
-                    vec![sym("cur"), sym("i64"), vec![sym("sym-addr"), "xa_exports_table"]],
-                    vec![sym("name"), sym("i64"), 0]
-                ],
+                sym("let"),
+                vec![vec![sym("cur"), sym("i64"), sym("tbl")]],
+                vec![sym("if"), vec![sym("=="), sym("cur"), 0], vec![sym("ret"), 0]],
                 vec![
                     sym("while"),
                     vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0], 0],
@@ -4966,13 +4964,75 @@ pub fn xa_air_rt_core_io_err_routines() -> Val {
                             vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 8], 4],
                             sym("w")
                         ],
-                        vec![
-                            sym("progn"),
-                            vec![sym("set!"), sym("name"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]],
-                            vec![sym("break")]
-                        ]
+                        vec![sym("ret"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]]
                     ],
                     vec![sym("set!"), sym("cur"), vec![sym("+"), sym("cur"), 24]]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_clo_name",
+            vec![vec![sym("clo"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("clo")]],
+                    vec![
+                        sym("name"),
+                        sym("i64"),
+                        vec![sym("call"), "rt_clo_name_in_table", sym("w"), vec![sym("sym-addr"), "xa_exports_table"]]
+                    ],
+                    vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("=="), sym("name"), 0], vec![sym("!="), sym("tc"), 0]],
+                    vec![
+                        sym("progn"),
+                        vec![
+                            sym("set!"),
+                            sym("name"),
+                            vec![
+                                sym("call"),
+                                "rt_clo_name_in_table",
+                                sym("w"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 296]], 0]
+                            ]
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("node"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]], 0]
+                                ]
+                            ],
+                            vec![
+                                sym("while"),
+                                vec![sym("and"), vec![sym("=="), sym("name"), 0], vec![sym("!="), sym("node"), 0]],
+                                vec![
+                                    sym("set!"),
+                                    sym("name"),
+                                    vec![
+                                        sym("call"),
+                                        "rt_clo_name_in_table",
+                                        sym("w"),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("node"), 33554376]], 0]
+                                    ]
+                                ],
+                                vec![
+                                    sym("set!"),
+                                    sym("node"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("node"), 33554424]], 0]
+                                ]
+                            ]
+                        ]
+                    ]
                 ],
                 vec![
                     sym("let"),
@@ -9028,7 +9088,12 @@ pub fn xa_air_rt_core_str_routines() -> Val {
                             vec![sym("!="), vec![sym("and"), sym("ws"), 7], 2],
                             vec![
                                 sym("progn"),
-                                vec![sym("call-void"), "rt_err_expects", vec![sym("data"), "rt_d_efs_sapp"], sym("ws")],
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">"), sym("argc"), 1030],
+                                    vec![sym("call-void"), "rt_err_expects", vec![sym("data"), "rt_d_efs_sapp"], sym("ws")],
+                                    vec![sym("call-void"), "rt_err_not_str"]
+                                ],
                                 vec![sym("ret"), vec![None]]
                             ]
                         ],
@@ -13159,6 +13224,7 @@ pub fn xa_air_rt_bclo_refs_from_fn_lists(fn_lists: Val, data: Val, cmod: Val, tb
     reverse(tail(r3))
 }
 
+/// Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
 pub fn xa_air_rt_shaken_mod_and_lbl_map_opts(target: Val, user_lmod: Val, extra_roots: Val, fix_eff_p: Val) -> Val {
     let u_refs = if user_lmod.is_none() {
         None

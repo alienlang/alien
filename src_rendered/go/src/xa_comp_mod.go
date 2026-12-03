@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 903 fns, 0 structs | 136 effectful]
+// [Alien pure view (go) | 904 fns, 0 structs | 136 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -109,19 +109,25 @@ func alPut(m any, k, v any) any {
 	return m
 }
 
-// Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates).
+// List of strings used across compiler-driver symbol, export, and path tables.
 type XaCompStrList = []string
 
+// Pair of strings used for compiler-driver name/label mappings.
 type XaCompStrPair = struct{ Head string; Tail string }
 
+// Map from string labels or symbols to 64-bit offsets or indices.
 type XaCompU64Map = map[string]int64
 
+// Generic association list mapping keys of type `k` to values of type `v`.
 type XaCompAlist[K any, V any] = []struct{ Head K; Tail V }
 
+// String-keyed association list alias for compiler-driver tables.
 type XaCompStrAlist[V any] = []struct{ Head string; Tail V }
 
+// Fixnum-keyed association list alias for compiler-driver tables.
 type XaCompFxAlist[V any] = []struct{ Head int64; Tail V }
 
+// Checked unary predicate function type used by compiler-driver filters.
 type XaCompPred[A any] = func(A) bool
 
 // Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
@@ -3583,6 +3589,7 @@ func xaEmitDataExportsBody(names any, mod any, acc any) any {
 	}
 }
 
+// Emit the function exports table entries followed by the three-qword zero terminator.
 func xaEmitDataExports(names any, mod any, acc any) any {
 	return xaEmitExportsTermOnto(xaEmitDataExportsBody(names, mod, acc))
 }
@@ -9166,8 +9173,10 @@ func xaUmacPushVec(v any, i any, n any, stk any) any {
 
 // Check whether a symbol name begins with the expander's reserved `__xam_` prefix.
 func xaUmacXamPfxP(s any) any {
-	low := stringDowncase(s)
-	return ((alLen(low) >= 6) && alEqual(alSub(low, 0, 6), "__xam_"))
+	return ((alLen(s) >= 6) &&
+		(alAt(s, 0) == 95) &&
+		(alAt(s, 1) == 95) &&
+		alEqual(alSub(stringDowncase(s), 0, 6), "__xam_"))
 }
 
 // Verify the digit-and-underscore suffix of a compiler-generated `__xam_p<digits>_<name>` hygienic macro parameter.
@@ -9304,6 +9313,7 @@ func xaUmacReservedP(hn any) any {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
+		alEqual(hn, "type") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
@@ -10619,30 +10629,44 @@ func xaUmacExecBatches(bundle any, work any, curId any, curTot any, amap any, fi
 	}
 }
 
+// Tail-recursive worklist loop checking top-level, `module`, and `progn` forms for forbidden `__xam_*` definitions.
+func xaUmacChkNoXamDefsLoop(stk any) any {
+	if (pairp(stk) == nil) {
+		return true
+	} else {
+		f := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alEqual(hn, "def") ||
+				alEqual(hn, "defun") ||
+				alEqual(hn, "def-") ||
+				alEqual(hn, "defun-local")) {
+				fn := xaDefHdrName(nth(1, f))
+				if ((!(fn == nil)) && alTruthy(xaUmacXamPfxP(alStr(fn)))) {
+					panic(alCat("Forbidden internal macro symbol in user code: ", alStr(fn)))
+				} else {
+					return xaUmacChkNoXamDefsLoop(rem)
+				}
+			} else if (alEqual(hn, "module") && pairp(alTail(alTail(f)))) {
+				return xaUmacChkNoXamDefsLoop(xaModPushAny(alTail(alTail(f)), rem))
+			} else if alEqual(hn, "progn") {
+				return xaUmacChkNoXamDefsLoop(xaModPushAny(alTail(f), rem))
+			} else if (alEqual(hn, "__xa_mod_top") && pairp(alTail(alTail(f)))) {
+				return xaUmacChkNoXamDefsLoop(alCons(nth(2, f), rem))
+			} else {
+				return xaUmacChkNoXamDefsLoop(rem)
+			}
+		} else {
+			return xaUmacChkNoXamDefsLoop(rem)
+		}
+	}
+}
+
 // A user program may not define names in the expander's reserved __xam_ namespace (they would shadow the
 // sandbox walker's helpers); matches alien-eval's "Forbidden internal macro symbol in user code".
 func xaUmacChkNoXamDefs(forms any) any {
-	if (forms == nil) {
-		return true
-	} else {
-		f := alHead(forms)
-		if (pairp(f) &&
-			symbolp(alHead(f)) &&
-			pairp(alTail(f)) &&
-			symbolp(nth(1, f)) &&
-			alTruthy(func() any {
-				hn := stringDowncase(alStr(alHead(f)))
-				return (alEqual(hn, "def") ||
-					alEqual(hn, "defun") ||
-					alEqual(hn, "def-") ||
-					alEqual(hn, "defun-local"))
-			}()) &&
-			alTruthy(xaUmacXamPfxP(alStr(nth(1, f))))) {
-			panic(alCat("Forbidden internal macro symbol in user code: ", alStr(nth(1, f))))
-		} else {
-			return xaUmacChkNoXamDefs(alTail(forms))
-		}
-	}
+	return xaUmacChkNoXamDefsLoop(forms)
 }
 
 // Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
@@ -10685,9 +10709,10 @@ func xaUmacChkFnMacroClash(forms any, mset any) any {
 		return true
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && symbolp(nth(1, f))) {
+		fn := func() any { if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		if (!(fn == nil)) {
 			hn := stringDowncase(alStr(alHead(f)))
-			nm := stringDowncase(alStr(nth(1, f)))
+			nm := stringDowncase(alStr(fn))
 			if ((alEqual(hn, "def") ||
 					alEqual(hn, "defun") ||
 					alEqual(hn, "def-") ||
@@ -10709,12 +10734,12 @@ func xaUmacPrivDefName(f any) any {
 	if (pairp(f) &&
 		symbolp(alHead(f)) &&
 		pairp(alTail(f)) &&
-		symbolp(nth(1, f)) &&
 		pairp(alTail(alTail(f))) &&
 		pairp(alTail(alTail(alTail(f))))) {
 		hd := stringDowncase(alStr(alHead(f)))
-		if (alEqual(hd, "def-") || alEqual(hd, "defun-local")) {
-			return stringDowncase(alStr(nth(1, f)))
+		fn := xaDefHdrName(nth(1, f))
+		if ((!(fn == nil)) && (alEqual(hd, "def-") || alEqual(hd, "defun-local"))) {
+			return stringDowncase(alStr(fn))
 		} else {
 			return nil
 		}
@@ -10725,13 +10750,15 @@ func xaUmacPrivDefName(f any) any {
 
 // Extract the lowercase defined name from any top-level `def`/`defun`/`def-`/`defun-local` form.
 func xaUmacAnyDefName(f any) any {
-	if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && symbolp(nth(1, f))) {
+	if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
 		hd := stringDowncase(alStr(alHead(f)))
-		if (alEqual(hd, "def") ||
-			alEqual(hd, "defun") ||
-			alEqual(hd, "def-") ||
-			alEqual(hd, "defun-local")) {
-			return stringDowncase(alStr(nth(1, f)))
+		fn := xaDefHdrName(nth(1, f))
+		if ((!(fn == nil)) &&
+			(alEqual(hd, "def") ||
+				alEqual(hd, "defun") ||
+				alEqual(hd, "def-") ||
+				alEqual(hd, "defun-local"))) {
+			return stringDowncase(alStr(fn))
 		} else {
 			return nil
 		}
@@ -11075,34 +11102,20 @@ func xaUmacRunPassTry(forms any, startId any, passNum any, left any) any {
 // macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 // from the expanded program so the run-time code is exactly the module's own definitions
 func xaMhCopyFormP(f any) any {
+	fn := func() any { if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) { return xaDefHdrName(nth(1, f)) }; return nil }()
 	return alAnd(
-		pairp(f),
+		(!(fn == nil)),
 		func() any {
 			return alAnd(
-				symbolp(alHead(f)),
 				func() any {
-					return alAnd(
-						pairp(alTail(f)),
-						func() any {
-							return alAnd(
-								symbolp(nth(1, f)),
-								func() any {
-									return alAnd(
-										func() any {
-											hn := stringDowncase(alStr(alHead(f)))
-											return (alEqual(hn, "def") ||
-												alEqual(hn, "defun") ||
-												alEqual(hn, "def-") ||
-												alEqual(hn, "defun-local"))
-										}(),
-										func() any {
-											return (stringFind(stringDowncase(alStr(nth(1, f))), "/__xa_mh_", 0) >= 0)
-										},
-									)
-								},
-							)
-						},
-					)
+					hn := stringDowncase(alStr(alHead(f)))
+					return (alEqual(hn, "def") ||
+						alEqual(hn, "defun") ||
+						alEqual(hn, "def-") ||
+						alEqual(hn, "defun-local"))
+				}(),
+				func() any {
+					return (stringFind(stringDowncase(alStr(fn)), "/__xa_mh_", 0) >= 0)
 				},
 			)
 		},
@@ -11130,6 +11143,7 @@ func xaMhStrip(forms any) any {
 // !caps: !jit
 func xaExpandUserMacrosSafeOpts(forms0 any, allowStash any) any {
 	if (xaUmacHasDefmacroP(forms0) == nil) {
+		_chkx := xaUmacChkNoXamDefs(forms0)
 		return alCons(true, forms0)
 	} else {
 		pr := xaUmacPrepOpts(forms0, allowStash)
@@ -11167,7 +11181,16 @@ func xaExpandUserMacrosTry(forms0 any) any {
 	if (!(alEqual(alAt(htry, 0), alSym("ok")))) {
 		return alCons(nil, func() any { if stringp(alAt(htry, 1)) { return alAt(htry, 1) }; return formatSexp(alAt(htry, 1)) }())
 	} else if (alAt(htry, 1) == nil) {
-		return alCons(true, forms0)
+		xtry := xaTry(
+			func() any {
+				return xaUmacChkNoXamDefs(forms0)
+			},
+		)
+		if alEqual(alAt(xtry, 0), alSym("ok")) {
+			return alCons(true, forms0)
+		} else {
+			return alCons(nil, func() any { if stringp(alAt(xtry, 1)) { return alAt(xtry, 1) }; return formatSexp(alAt(xtry, 1)) }())
+		}
 	} else {
 		ptry := xaTry(
 			func() any {
@@ -11208,6 +11231,7 @@ func xaExpandUserMacrosTry(forms0 any) any {
 // !caps: !jit
 func xaExpandUserMacrosOpts(forms0 any, allowStash any) any {
 	if (xaUmacHasDefmacroP(forms0) == nil) {
+		_chkx := xaUmacChkNoXamDefs(forms0)
 		return forms0
 	} else {
 		r := xaExpandUserMacrosSafeOpts(forms0, allowStash)
@@ -11233,6 +11257,7 @@ func xaExpandProgram(forms0 any) any {
 	} else {
 		forms := xaNormVecLits(forms0)
 		_chk := xaCheckNoInternalOps(forms)
+		_chkx := xaUmacChkNoXamDefs(forms)
 		_nchk := xaModChkNestedModimp(forms)
 		hasm := xaModHasFormsP(forms)
 		if alTruthy(hasm) {
@@ -11499,15 +11524,12 @@ func xaXaoCollectPrivRmap(forms any, uid any, rmap any) any {
 		return rmap
 	} else {
 		f := alHead(forms)
-		if (pairp(f) &&
-			alTruthy(xaProperListP(f)) &&
-			symbolp(alHead(f)) &&
-			(xaListLen(f) >= 4) &&
-			symbolp(nth(1, f))) {
+		fn := func() any { if (pairp(f) && alTruthy(xaProperListP(f)) && symbolp(alHead(f)) && (xaListLen(f) >= 4)) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		if (!(fn == nil)) {
 			hn := stringDowncase(alStr(alHead(f)))
 			if (alEqual(hn, "def-") || alEqual(hn, "defun-local")) {
 				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
-				nm := stringDowncase(alStr(nth(1, f)))
+				nm := stringDowncase(alStr(fn))
 				if alTruthy(nth(2, sig)) {
 					return xaXaoCollectPrivRmap(alTail(forms), uid, rmap)
 				} else {
@@ -11810,10 +11832,20 @@ func xaXaoArwDefForm(f any, rmap any) any {
 	if (rmap == nil) {
 		return f
 	} else {
-		nm := stringDowncase(alStr(nth(1, f)))
+		hdr := nth(1, f)
+		fn := xaDefHdrName(hdr)
+		nm := stringDowncase(alStr(fn))
 		hit := xaAvlGet(nm, rmap)
 		outHd := func() any { if (hit == nil) { return alHead(f) }; return alSym("def") }()
-		outNm := func() any { if (hit == nil) { return nth(1, f) }; return alTail(hit) }()
+		outHdr := func() any {
+			if (hit == nil) {
+				return hdr
+			} else if pairp(hdr) {
+				return alCons(alTail(hit), alTail(hdr))
+			} else {
+				return alTail(hit)
+			}
+		}()
 		ps := nth(2, f)
 		lex := xaUmacBindPsAvl(ps, nil)
 		nps := xaXaoArwParamsLoop(ps, rmap, lex, nil)
@@ -11822,7 +11854,7 @@ func xaXaoArwDefForm(f any, rmap any) any {
 		nbody := xaXaoArwExprs(nth(4, sig), rmap, lex, nil)
 		withcap := func() any { if alTruthy(nth(2, sig)) { return alCons(nth(3, sig), nbody) }; return nbody }()
 		nrest := func() any { if alTruthy(alHead(sig)) { return alCons(alSym("->"), alCons(nret, withcap)) }; return withcap }()
-		return alCons(outHd, alCons(outNm, alCons(nps, nrest)))
+		return alCons(outHd, alCons(outHdr, alCons(nps, nrest)))
 	}
 }
 
@@ -11855,15 +11887,12 @@ func xaXaoCollectPubRmap(forms any, uid any, rmap any) any {
 		return rmap
 	} else {
 		f := alHead(forms)
-		if (pairp(f) &&
-			alTruthy(xaProperListP(f)) &&
-			symbolp(alHead(f)) &&
-			(xaListLen(f) >= 4) &&
-			symbolp(nth(1, f))) {
+		fn := func() any { if (pairp(f) && alTruthy(xaProperListP(f)) && symbolp(alHead(f)) && (xaListLen(f) >= 4)) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		if (!(fn == nil)) {
 			hn := stringDowncase(alStr(alHead(f)))
 			if (alEqual(hn, "def") || alEqual(hn, "defun")) {
 				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
-				nm := stringDowncase(alStr(nth(1, f)))
+				nm := stringDowncase(alStr(fn))
 				if alTruthy(nth(2, sig)) {
 					return xaXaoCollectPubRmap(alTail(forms), uid, rmap)
 				} else {
@@ -12017,17 +12046,18 @@ func xaXaoIndexUnitHelpers(forms any, uid any, rmap any, hmap any, tmap any, pri
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun-local")) &&
 				(xaListLen(f) >= 4) &&
-				symbolp(nth(1, f))) {
+				(!(xaDefHdrName(nth(1, f)) == nil))) {
 				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
 				if alTruthy(nth(2, sig)) {
 					return xaXaoIndexUnitHelpers(alTail(forms), uid, rmap, hmap, tmap, privRaw, pubRaw)
 				} else {
-					origNm := stringDowncase(alStr(nth(1, f)))
+					origNm := stringDowncase(alStr(xaDefHdrName(nth(1, f))))
 					isPub := (alEqual(hn, "def") || alEqual(hn, "defun"))
 					isModPriv := ((isPub == nil) && (stringFind(origNm, "/", 0) >= 0))
 					nf := xaXaoArwDefForm(f, rmap)
-					nm := stringDowncase(alStr(nth(1, nf)))
-					entry := []any{uid, origNm, nth(2, f), nth(1, nf)}
+					nfn := xaDefHdrName(nth(1, nf))
+					nm := stringDowncase(alStr(nfn))
+					entry := []any{uid, origNm, nth(2, f), nfn}
 					pr1 := func() any { if (alTruthy(isPub) || alTruthy(isModPriv)) { return privRaw }; return xaAvlPut(alCat(alStr(uid), alCat(":", origNm)), entry, privRaw) }()
 					pu1 := func() any { if alTruthy(isPub) { return xaAvlPut(origNm, entry, pubRaw) }; return pubRaw }()
 					return xaXaoIndexUnitHelpers(alTail(forms), uid, rmap, xaAvlPut(nm, alCons(uid, nf), hmap), tmap, pr1, pu1)
@@ -12571,7 +12601,7 @@ func xaXaoCollectPubAliases(helpers any, pubRaw any, seen any, acc any) any {
 		it := alHead(helpers)
 		hf := alTail(it)
 		if alTruthy(xaXaoIsMangledHelperP(hf)) {
-			onm := xaXaoMangledOrigName(alStr(nth(1, hf)))
+			onm := xaXaoMangledOrigName(alStr(xaDefHdrName(nth(1, hf))))
 			if ((onm == nil) || (!(xaAvlGet(onm, seen) == nil))) {
 				return xaXaoCollectPubAliases(alTail(helpers), pubRaw, seen, acc)
 			} else {
@@ -12747,8 +12777,8 @@ func xaXaoUnitFnNames(forms any, acc any) any {
 					alEqual(hn, "defun") ||
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun-local")) &&
-				symbolp(nth(1, f))) {
-				return xaXaoUnitFnNames(alTail(forms), xaAvlPut(stringDowncase(alStr(nth(1, f))), true, acc))
+				(!(xaDefHdrName(nth(1, f)) == nil))) {
+				return xaXaoUnitFnNames(alTail(forms), xaAvlPut(stringDowncase(alStr(xaDefHdrName(nth(1, f)))), true, acc))
 			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct")) &&
 				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
@@ -12778,32 +12808,17 @@ func xaXaoUnitFnNames(forms any, acc any) any {
 
 // Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition.
 func xaXaoIsMangledHelperP(f any) any {
-	return alAnd(
-		pairp(f),
-		func() any {
-			return alAnd(
-				symbolp(alHead(f)),
-				func() any {
-					return alAnd(
-						pairp(alTail(f)),
-						func() any {
-							return alAnd(
-								symbolp(nth(1, f)),
-								func() any {
-									return alAnd(
-										alEqual(stringDowncase(alStr(alHead(f))), "def"),
-										func() any {
-											return xaUmacXamPreP(alStr(nth(1, f)))
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	fn := func() any {
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			pairp(alTail(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "def")) {
+			return xaDefHdrName(nth(1, f))
+		} else {
+			return nil
+		}
+	}()
+	return alAnd((!(fn == nil)), func() any { return xaUmacXamPreP(alStr(fn)) })
 }
 
 // Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases.
@@ -13906,6 +13921,7 @@ func xaAirRrDealLoop(items any, k any, nworkers any, bmap any) any {
 	}
 }
 
+// Pack round-robin dealt worker buckets into a vector of parallel compile tasks with disjoint label-ID ranges.
 func xaAirRrBuildChunksLoop(bmap any, k any, nworkers any, id0 any, idStep any, a1 any, a2 any, a3 any, a4 any, a5 any, acc any) any {
 	if (k >= nworkers) {
 		return xaAirListToVec(reverse(acc))
@@ -13915,6 +13931,7 @@ func xaAirRrBuildChunksLoop(bmap any, k any, nworkers any, id0 any, idStep any, 
 	}
 }
 
+// Split a worklist round-robin across `nworkers` parallel compile tasks with non-overlapping label-ID blocks.
 func xaAirSplitChunksRr(items any, nworkers any, id0 any, idStep any, a1 any, a2 any, a3 any, a4 any, a5 any) any {
 	bmap := xaAirRrDealLoop(items, 0, nworkers, map[any]any{})
 	return xaAirRrBuildChunksLoop(bmap, 0, nworkers, id0, idStep, a1, a2, a3, a4, a5, nil)
@@ -15493,7 +15510,7 @@ func xaAirM4bRtDataCstrs(acc any) any {
 	__th_33 := xaRtDataCstr("m4b_fl_tsep", "--turn-sep", __th_32)
 	__th_34 := xaRtDataCstr("m4b_fl_sfile", "--script-file", __th_33)
 	__th_35 := xaRtDataCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_34)
-	__th_36 := xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a function\n", __th_35)
+	__th_36 := xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_35)
 	__th_37 := xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_36)
 	__th_38 := xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_37)
 	__th_39 := xaAirM4bDataTstr("m4b_msg_bad_call", "Unknown exported function\n", __th_38)
@@ -17744,6 +17761,7 @@ func xaAirM4bJitCompatIr() any {
 	)
 }
 
+// Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.
 func xaAirM4bDedupRefsLoop(xs any, seen any, acc any) any {
 	if (xs == nil) {
 		return alCons(seen, acc)
@@ -17934,6 +17952,7 @@ func xaAirM4bParFusedChunk(task any) any {
 	}
 }
 
+// Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs.
 func xaAirM4bUnpackFusedLoop(rawVec any, idx any, n any, chunksRev any, jitP any, bseen any, bacc any, rseen any, racc any, hasQuosP any) any {
 	if (idx >= n) {
 		return []any{xaAirListToVec(reverse(chunksRev)), jitP, reverse(bacc), racc, hasQuosP}

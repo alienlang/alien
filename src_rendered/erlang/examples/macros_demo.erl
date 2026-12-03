@@ -3,6 +3,7 @@
 -export([demo/0, al_toplevel/0]).
 -export_type([scoremap/0]).
 
+%% Map associating string keys with 64-bit integer scores for lookup demos.
 -type scoremap() :: #{string() => integer()}.
 
 %% Increments a number by 1; used as a bare-symbol step in some-> demos.

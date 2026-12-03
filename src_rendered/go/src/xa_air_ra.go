@@ -4176,6 +4176,7 @@ func xaAirRaClobFilterSps(sps any, explicitPosM any, acc any) any {
 	}
 }
 
+// Checks whether an integer list is already strictly ascending after `prev`.
 func xaAirRaStrictAscLoop(xs any, prev any) any {
 	if (xs == nil) {
 		return true
@@ -4186,6 +4187,7 @@ func xaAirRaStrictAscLoop(xs any, prev any) any {
 	}
 }
 
+// Normalizes an integer list into a strictly ascending sorted set, returning it unchanged when already canonical.
 func xaAirRaEnsureIset(xs any) any {
 	if (xs == nil) {
 		return nil
@@ -5484,6 +5486,7 @@ func xaAirRaResolveAllParcopies(ord any, blks any, locMap any, vrepM any, tmpReg
 	}
 }
 
+// Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
 func xaAirRaOffsetGcLocOnly(vregs any, i any, n any, k any, locMap any) any {
 	if (i >= n) {
 		return locMap
@@ -5498,6 +5501,7 @@ func xaAirRaOffsetGcLocOnly(vregs any, i any, n any, k any, locMap any) any {
 	}
 }
 
+// Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
 func xaAirRaBuildSimdVrepMap(vregs any, i any, n any, m any) any {
 	if (i >= n) {
 		return m
@@ -5512,6 +5516,7 @@ func xaAirRaBuildSimdVrepMap(vregs any, i any, n any, m any) any {
 	}
 }
 
+// Returns true if any block in `ord` carries parallel edge copies requiring resolution.
 func xaAirRaHasAnyEcsP(ord any, blks any) any {
 	if (ord == nil) {
 		return nil
@@ -5731,6 +5736,7 @@ func xaAirRaFinalizeFrameAndResOpts(mode any, mfn any, target any, order any, iv
 	}
 }
 
+// Finalizes frame layout and RA result with optional parcopy skipping while always building move lists.
 func xaAirRaFinalizeFrameAndResOpt(mode any, mfn any, target any, order any, ivinfo any, ivs any, locMap any, gcNext any, rawNext any, rawSizes any, skipParcopyP any) any {
 	return xaAirRaFinalizeFrameAndResOpts(mode, mfn, target, order, ivinfo, ivs, locMap, gcNext, rawNext, rawSizes, skipParcopyP, true)
 }
@@ -6115,6 +6121,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 	}
 }
 
+// Full linear-scan register allocator entry point with move-list generation enabled.
 func xaAirRaAllocate(mfn any, target any) any {
 	return xaAirRaAllocateOpts(mfn, target, true)
 }
@@ -6431,6 +6438,7 @@ func xaAirRaAllocateFastOpts(mfn any, target any, needMovesP any) any {
 	return xaAirRaFinalizeFrameAndResOpts(alSym("fast"), mfn, target, order, ivinfo, ivs, nth(0, ares), nth(1, ares), nth(2, ares), nth(3, ares), nil, needMovesP)
 }
 
+// Fast O(N) sandbox register allocator entry point with move-list generation enabled.
 func xaAirRaAllocateFast(mfn any, target any) any {
 	return xaAirRaAllocateFastOpts(mfn, target, true)
 }

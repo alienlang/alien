@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 132 fns, 0 structs | 74 effectful]
+// [Alien pure view (js) | 133 fns, 0 structs | 75 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1508,14 +1508,15 @@ function xrtTempCmd(repoRoot, needCd, pfx, argvPrefix, envPairs) {
 
 /** Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie. */
 /** @caps (!fs-ro !exec) */
-function xrtExRemoteJit(repoRoot, needCd, scriptPath) {
+function xrtExRemoteJit(repoRoot, needCd, scriptPath, work) {
+  const bin = sh.pathJoin(work, "ex_remote_jit");
   const env0 = [cons("PATH", scriptPath)];
-  const r1 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", "build/ex_remote_jit"]);
+  const r1 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin]);
   if ((!(al_at(r1, 0n) === 0n))) {
     return r1;
   } else {
     const ck = sh.randHex(24n);
-    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", ck)], ["build/ex_remote_jit", "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", ck)], [bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
     return [
       al_at(r2, 0n),
       xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)),
@@ -1526,22 +1527,15 @@ function xrtExRemoteJit(repoRoot, needCd, scriptPath) {
 
 /** Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check. */
 /** @caps (!fs-ro !exec) */
-function xrtExRemoteJitM4b(repoRoot, needCd, scriptPath) {
+function xrtExRemoteJitM4b(repoRoot, needCd, scriptPath, work) {
   const want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))";
+  const bin = sh.pathJoin(work, "ex_remote_jit_m4b");
   const env0 = [cons("PATH", scriptPath)];
-  const r1 = xrtExecInRepo(repoRoot, needCd, env0, [
-    "build/alien",
-    "--backend",
-    "air-m4b",
-    "--file",
-    "examples/remote_jit_tcp.aln",
-    "--out-elf",
-    "build/ex_remote_jit_m4b"
-  ]);
+  const r1 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--backend", "air-m4b", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin]);
   if ((!(al_at(r1, 0n) === 0n))) {
     return r1;
   } else {
-    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], ["build/ex_remote_jit_m4b", "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], [bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
     const out2 = s.rstripNl(al_at(r2, 1n));
     const baseOut = xrtCombineOutput(al_at(r1, 1n), (out2 + "\n"));
     const baseErr = xrtCombineOutput(al_at(r1, 2n), al_at(r2, 2n));
@@ -1573,7 +1567,7 @@ function xrtExRemoteJitM4b(repoRoot, needCd, scriptPath) {
             sh.rmRf(rjd);
             return [al_at(r3, 0n), xrtCombineOutput(baseOut, al_at(r3, 1n)), xrtCombineOutput(baseErr, al_at(r3, 2n))];
           } else {
-            const r4 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], ["build/ex_remote_jit_m4b", "--call", "demo", "--args", ("(\"" + m4bComp + "\")")]);
+            const r4 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], [bin, "--call", "demo", "--args", formatSexp([m4bComp])]);
             const out4 = s.rstripNl(al_at(r4, 1n));
             const err4 = xrtCombineOutput(xrtCombineOutput(baseErr, al_at(r3, 2n)), al_at(r4, 2n));
             sh.rmRf(rjd);
@@ -1593,13 +1587,14 @@ function xrtExRemoteJitM4b(repoRoot, needCd, scriptPath) {
 
 /** Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie. */
 /** @caps (!fs-ro !exec) */
-function xrtExTcpActors(repoRoot, needCd, scriptPath) {
+function xrtExTcpActors(repoRoot, needCd, scriptPath, work) {
+  const bin = sh.pathJoin(work, "ex_tcp_actors");
   const env0 = [cons("PATH", scriptPath)];
-  const r1 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", "build/ex_tcp_actors"]);
+  const r1 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", bin]);
   if ((!(al_at(r1, 0n) === 0n))) {
     return r1;
   } else {
-    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], ["build/ex_tcp_actors", "--call", "demo"]);
+    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], [bin, "--call", "demo"]);
     return [
       al_at(r2, 0n),
       xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)),
@@ -1648,7 +1643,7 @@ function xrtExecJob(job) {
       );
       return sh.execTimeout(tsecs, envp, shArgv, "");
     }
-  })() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("ex-remote-jit-m4b")) ? xrtExRemoteJitM4b(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : [1n, "", ("alien-runner: unknown job kind: " + String(kind))]))))))))))));
+  })() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("ex-remote-jit-m4b")) ? xrtExRemoteJitM4b(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : [1n, "", ("alien-runner: unknown job kind: " + String(kind))]))))))))))));
   const t1 = sysTimeNs();
   const ms = ((t1 > t0) ? al_div((t1 - t0), 1000000n) : 0n);
   return [al_at(res, 0n), al_at(res, 1n), al_at(res, 2n), ms];
@@ -1982,6 +1977,7 @@ function xrtFmtCheckFiles(repoRoot) {
   ];
   const scriptFs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"];
   const testFs = [
+    "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
     "tests/act2_oom_check.aln",
     "tests/rt3_tls_check.aln",
@@ -2089,6 +2085,7 @@ function xrtWave1Jobs(cfg, irvLog) {
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-s-lowered-native-vs-vm", "", xrtShScript("tests/alien_s_gen_lowered.sh", ["--check"]), envS, wd, null),
+    xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
     xrtCmdJob("alien-s-gen-fresh-after-one-run", "", xrtAlnScript(repo, "tests/alien_s_gen_fresh.aln", null), envS, wd, null),
     xrtMkJob(sym("temp-cmd"), "node-auth-negative", "", [
       repo,
@@ -2174,9 +2171,9 @@ function xrtDoTestBody(st, cfg, jobs, leanLog, irvLog) {
   }
 }
 
-/** Run all six showcase examples serially, returning updated runner state. */
+/** Build and execute the six showcase jobs inside a caller-owned private run directory. */
 /** @caps (!io !fs !exec !try) */
-function xrtDoExamplesBody(st, cfg) {
+function xrtRunExamplesWork(st, cfg, work) {
   const repo = cfg.get("repo");
   const needCd = cfg.get("need-cd");
   const wd = (al_truthy(needCd) ? repo : null);
@@ -2186,11 +2183,27 @@ function xrtDoExamplesBody(st, cfg) {
     xrtCmdJob("example: hello_pure.aln", "", ["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], envS, wd, null),
     xrtCmdJob("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], envS, wd, null),
     xrtCmdJob("example: multicore_actors.aln", "", ["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], envS, wd, null),
-    xrtMkJob(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, needCd, scriptPath]),
-    xrtMkJob(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", [repo, needCd, scriptPath]),
-    xrtMkJob(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, needCd, scriptPath])
+    xrtMkJob(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, needCd, scriptPath, work]),
+    xrtMkJob(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", [repo, needCd, scriptPath, work]),
+    xrtMkJob(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, needCd, scriptPath, work])
   ];
   return xrtRunSerialList(st, jobs);
+}
+
+/** Clean example binaries on both passing and failing steps, keeping concurrent runs independent. */
+/** @caps (!io !fs !exec !try) */
+function xrtDoExamplesBody(st, cfg) {
+  const work = sh.mktempDir("alien-examples");
+  if ((work === null)) {
+    return xrtRecordStep(st, "examples workspace", "failed to create temp dir", 1n, "", "");
+  } else {
+    const out = xrtRunExamplesWork(st, cfg, work);
+    if (al_truthy(sh.rmRf(work))) {
+      return out;
+    } else {
+      return xrtRecordStep(out, "examples workspace", ("could not clean " + work), 1n, "", "");
+    }
+  }
 }
 
 /** Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$. */

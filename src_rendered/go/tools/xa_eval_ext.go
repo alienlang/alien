@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 775 fns, 0 structs | 138 effectful]
+// [Alien pure view (go) | 782 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -3994,8 +3994,6 @@ func xaeValidateExprTypes(expr any, smap any, tpset any) any {
 				}
 			} else if alEqual(hn, "recv-match") {
 				return xaeValidateMatchTypes(args, true, smap, tpset)
-			} else if alEqual(hn, "type") {
-				return xaeRaise("Type error: type alias declaration must be at top level or inside a module")
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
 				alEqual(hn, "defun") ||
@@ -5875,8 +5873,6 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeEvalDefstruct(args, genv)
 	case alSym("data"):
 		return xaeEvalData(args, genv)
-	case alSym("type"):
-		return xaeEvalType(args, genv)
 	case alSym("match"):
 		if (!pairp(args)) {
 			return xaeRaise("match requires a scrutinee expression")
@@ -6150,7 +6146,6 @@ func xaeThreadBadHeadP(hn any) any {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
-		alEqual(hn, "type") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
@@ -6250,10 +6245,30 @@ func xaeEvalRaw(expr any, lenv any, genv any) any {
 	return xaeEvalRawD(expr, lenv, genv, xaeGenvDepth(genv))
 }
 
-// Top-level single-value expression evaluator in an empty lexical environment.
+// Evaluates a top-level progn body sequentially, dispatching nested top-level type declarations via xae-eval.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalTopProgn(forms any, genv any, last any) (any, any) {
+	if (forms == nil) {
+		return last, genv
+	} else {
+		v, ng := xaeEval(alHead(forms), genv)
+		return xaeEvalTopProgn(alTail(forms), ng, v)
+	}
+}
+
+// Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEval(expr any, genv any) any {
-	return xaeEvalNt(expr, nil, genv)
+	if (pairp(expr) && symbolp(alHead(expr)) && alEq(alHead(expr), alSym("type"))) {
+		return xaeEvalType(alTail(expr), genv)
+	} else if (pairp(expr) &&
+		symbolp(alHead(expr)) &&
+		alEq(alHead(expr), alSym("progn")) &&
+		alTruthy(xaeProperListP(expr))) {
+		return xaeEvalTopProgn(alTail(expr), genv, nil)
+	} else {
+		return xaeEvalNt(expr, nil, genv)
+	}
 }
 
 // Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
@@ -7077,21 +7092,15 @@ func xaeBBytesConcat(args any, genv any) any {
 	return bytesConcat(xs)
 }
 
-// Builtin handler for bytes-patch-u32 checking 4-byte bounds and masking BigInt values mod 2^32.
+// Check byte offsets before inspecting the patch value, matching native type and bounds errors.
 func xaeBBytesPatchU32(args any, genv any) any {
 	xaeArity3(args, "bytes-patch-u32")
 	s := xaeExpectStr(alHead(args), "bytes-patch-u32")
-	off := xaeExpectInt(alHead(alTail(args)), "bytes-patch-u32")
-	u32 := xaeExpectInt(nth(2, args), "bytes-patch-u32")
-	n := alLen(s)
-	if ((off < 0) || ((off + 4) > n)) {
+	off := alHead(alTail(args))
+	if ((!(numberp(off) && alTruthy(xaeFix61p(off)))) || (off < 0) || ((off + 4) > alLen(s))) {
 		return xaeRaise("Index out of bounds")
 	} else {
-		return bytesPatchU32(
-			s,
-			off,
-			func() any { if alTruthy(xaeFix61p(u32)) { return u32 }; return alMod(u32, 4294967296) }(),
-		)
+		return bytesPatchU32(s, off, alMod(xaeExpectInt(nth(2, args), "bytes-patch-u32"), 4294967296))
 	}
 }
 
@@ -9469,8 +9478,6 @@ func xaeModRwExpr(expr any, lex any, env any) any {
 				return xaeRaise("Module error: module must be at top level")
 			} else if alEqual(hn, "import") {
 				return xaeRaise("Module error: import must be at top level")
-			} else if alEqual(hn, "type") {
-				return xaeRaise("Type error: type alias declaration must be at top level or inside a module")
 			} else if (alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*")) {
 				br := xaeModRwLetBnds(alHead(args), lex, lex, alEqual(hn, "let*"), env, nil)
 				rbnds := alHead(br)
@@ -10428,7 +10435,6 @@ func xaePvShapeSpecialP(hn any) any {
 		"defun",
 		"def-",
 		"defun-local",
-		"type",
 		"return-val",
 		"progn",
 		"and",
@@ -10558,13 +10564,6 @@ func xaePvShapeFormB(hn any, args any, n any) any {
 		} else {
 			_h := xaeParseFnHdr(alHead(args))
 			return xaePvShapeParams(nth(1, args))
-		}
-	} else if alEqual(hn, "type") {
-		if (!(alEqual(n, 2))) {
-			return xaeRaise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
-		} else {
-			_h := xaeParseTypeAliasHdr(alHead(args))
-			return true
 		}
 	} else if alEqual(hn, "return-val") {
 		if (n > 1) {
@@ -10911,14 +10910,16 @@ func xaePvFormB(hn any, args any, istop any) any {
 			alEqual(hn, "def-") ||
 			alEqual(hn, "defun-local"))) {
 		return xaePvDefForm(args)
-	} else if (alTruthy(istop) &&
-		(alEqual(hn, "defstruct") ||
-			alEqual(hn, "struct") ||
-			alEqual(hn, "data") ||
-			alEqual(hn, "type"))) {
+	} else if (alTruthy(istop) && (alEqual(hn, "defstruct") || alEqual(hn, "struct") || alEqual(hn, "data"))) {
 		return xaePvDeclList(args)
-	} else if ((!alTruthy(istop)) && alEqual(hn, "type")) {
-		return xaeRaise("Type error: type alias declaration must be at top level or inside a module")
+	} else if (alTruthy(istop) && alEqual(hn, "type")) {
+		n := xaePvPlen(args, 0)
+		if (!(alEqual(n, 2))) {
+			return xaeRaise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+		} else {
+			_h := xaeParseTypeAliasHdr(alHead(args))
+			return xaePvDeclList(args)
+		}
 	} else if (alTruthy(istop) && alEqual(hn, "export")) {
 		return xaePvSymsOrExprs(args, nil)
 	} else if (alTruthy(istop) && alEqual(hn, "module")) {
@@ -11407,8 +11408,6 @@ func xaePviExpr(e any) any {
 			} else {
 				return xaePviList(func() any { if pairp(tl) { return alTail(tl) }; return tl }())
 			}
-		} else if alEqual(hn, "type") {
-			return xaePvDeclList(tl)
 		} else {
 			return xaePviList(tl)
 		}
@@ -11417,9 +11416,40 @@ func xaePviExpr(e any) any {
 	}
 }
 
+// Pre-macro internal-op scan for one top-level form, treating only top-level/module/progn `(type ...)` as declarations.
+func xaePviTop(e any) any {
+	if (pairp(e) && symbolp(alHead(e))) {
+		hn := stringDowncase(alStr(alHead(e)))
+		tl := alTail(e)
+		if alEqual(hn, "type") {
+			return xaePvDeclList(tl)
+		} else if alEqual(hn, "progn") {
+			return xaePviTopList(tl)
+		} else if (alEqual(hn, "module") && pairp(tl)) {
+			return xaePviTopList(alTail(tl))
+		} else {
+			return xaePviExpr(e)
+		}
+	} else {
+		return xaePviExpr(e)
+	}
+}
+
+// Runs the top-level pre-macro internal-op scan across a sequence of top-level forms.
+func xaePviTopList(xs any) any {
+	if pairp(xs) {
+		_a := xaePviTop(alHead(xs))
+		return xaePviTopList(alTail(xs))
+	} else if (xs == nil) {
+		return true
+	} else {
+		return xaePviExpr(xs)
+	}
+}
+
 // Entry point running the pre-macro internal-op scan over a raw program before defmacro expansion.
 func xaePviForms(forms any) any {
-	return xaePviList(forms)
+	return xaePviTopList(forms)
 }
 
 // Evaluates a sequence of top-level forms in order, threading genv and returning the final form's value.
@@ -13361,16 +13391,39 @@ func xaeBPfold(args any, genv any) any {
 	}
 }
 
-func init() {
-	xaeDefB(xaeBBytesSkipWs, "bytes-skip-ws", bytesSkipWs, str, idx)
+// Scan only after native-style fixnum checks (scanner positions are clamped, not bounds-checked).
+func xaeBByteScan(args any, name any, op any) any {
+	xaeArity2(args, name)
+	s := xaeExpectStr(alHead(args), name)
+	i := alHead(alTail(args))
+	if (numberp(i) && alTruthy(xaeFix61p(i))) {
+		return op(s, i)
+	} else {
+		return xaeRaise("Index out of bounds")
+	}
 }
 
-func init() {
-	xaeDefB(xaeBBytesScanAtom, "bytes-scan-atom", bytesScanAtom, str, idx)
+// Dispatch the ASCII-whitespace scanner with native offset errors.
+func xaeBBytesSkipWs(args any, genv any) any {
+	return xaeBByteScan(args, "bytes-skip-ws", bytesSkipWs)
 }
 
-func init() {
-	xaeDefB(xaeBBytesFindByte, "bytes-find-byte", bytesFindByte, str, idx, idx)
+// Dispatch the atom-delimiter scanner with native offset errors.
+func xaeBBytesScanAtom(args any, genv any) any {
+	return xaeBByteScan(args, "bytes-scan-atom", bytesScanAtom)
+}
+
+// Check both fixnum arguments before searching; a valid fixnum needle is masked to a byte.
+func xaeBBytesFindByte(args any, genv any) any {
+	xaeArity3(args, "bytes-find-byte")
+	s := xaeExpectStr(alHead(args), "bytes-find-byte")
+	i := alHead(alTail(args))
+	b := nth(2, args)
+	if (numberp(i) && alTruthy(xaeFix61p(i)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+		return bytesFindByte(s, i, b)
+	} else {
+		return xaeRaise("Index out of bounds")
+	}
 }
 
 func init() {
@@ -17122,39 +17175,49 @@ func xaeParityWave2Typing() any {
 																																																																																																																																														xaeAssertErr("w2-m1-ret-map-refinement-enforced", "(def f () -> (map (> (len result) 0)) (map)) (f)", xaeMakeEnvCt()),
 																																																																																																																																														func() any {
 																																																																																																																																															return alAnd(
-																																																																																																																																																xaeAssertErrMsg("w2-m2-nontop-type-in-def", "(def f () (type Bad i64) 1) (f)", "Type error:", xaeMakeEnv()),
+																																																																																																																																																xaeAssertErrMsg("w2-m2-nontop-type-in-def", "(def f () (type Bad i64) 1) (f)", "Unbound symbol: type", xaeMakeEnv()),
 																																																																																																																																																func() any {
 																																																																																																																																																	return alAnd(
-																																																																																																																																																		xaeAssertErrMsg("w2-m2-nontop-type-in-let", "(let ((x 1)) (type Bad i64) x)", "Type error:", xaeMakeEnv()),
+																																																																																																																																																		xaeAssertErrMsg("w2-m2-nontop-type-in-let", "(let ((x 1)) (type Bad i64) x)", "Unbound symbol: type", xaeMakeEnv()),
 																																																																																																																																																		func() any {
 																																																																																																																																																			return alAnd(
-																																																																																																																																																				xaeAssertErrMsg("w2-m2-nontop-type-in-mod-def", "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)", "Type error:", xaeMakeEnv()),
+																																																																																																																																																				xaeAssertErrMsg("w2-m2-nontop-type-in-mod-def", "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)", "Unbound symbol: type", xaeMakeEnv()),
 																																																																																																																																																				func() any {
 																																																																																																																																																					return alAnd(
-																																																																																																																																																						xaeAssertErrMsg("w2-m2-progn-struct-type-collision", "(progn (struct Foo (x i64)) (type Foo str)) 1", "Type error:", xaeMakeEnv()),
+																																																																																																																																																						xaeAssertRun("w2-m2-def-and-shadow-type-ok", "(type Score i64)\n       (def type ((x Score)) -> Score (+ x 1))\n       (def f () -> (list i64)\n         (list (type 10)\n               (->> 10 type)\n               (let ((type (lambda (a b) (+ a b)))) (type 10 20))))\n       (f)", []any{11, 11, 30}, xaeMakeEnv()),
 																																																																																																																																																						func() any {
 																																																																																																																																																							return alAnd(
-																																																																																																																																																								xaeAssertRun("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42, xaeMakeEnv()),
+																																																																																																																																																								xaeAssertRun("w2-m2-mod-def-type-ok", "(module M\n         (export type call-t)\n         (def type ((x i64)) -> i64 (+ x 1))\n         (def call-t () -> i64 (type 10)))\n       (import M)\n       (+ (M/call-t) (M/type 20))", 32, xaeMakeEnv()),
 																																																																																																																																																								func() any {
 																																																																																																																																																									return alAnd(
-																																																																																																																																																										xaeAssertErrMsg("w2-m3-cond-def-clause-type", "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))", "Type error:", xaeMakeEnv()),
+																																																																																																																																																										xaeAssertErrMsg("w2-m2-progn-struct-type-collision", "(progn (struct Foo (x i64)) (type Foo str)) 1", "Type error:", xaeMakeEnv()),
 																																																																																																																																																										func() any {
 																																																																																																																																																											return alAnd(
-																																																																																																																																																												xaeAssertErrMsg("w2-m3-qq-vec-unquote-type", "`#(,(let (((y UnknownType) 1)) y))", "Type error:", xaeMakeEnv()),
+																																																																																																																																																												xaeAssertRun("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42, xaeMakeEnv()),
 																																																																																																																																																												func() any {
 																																																																																																																																																													return alAnd(
-																																																																																																																																																														xaeAssertRun("w2-m3-qq-vec-generic-tparam-ok", "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)", []any{7}, xaeMakeEnv()),
+																																																																																																																																																														xaeAssertErrMsg("w2-m3-cond-def-clause-type", "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))", "Type error:", xaeMakeEnv()),
 																																																																																																																																																														func() any {
 																																																																																																																																																															return alAnd(
-																																																																																																																																																																xaeAssertRun("w2-l1-ret-pred-f64-le-ge", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))", []any{1, 2}, xaeMakeEnvCt()),
+																																																																																																																																																																xaeAssertErrMsg("w2-m3-qq-vec-unquote-type", "`#(,(let (((y UnknownType) 1)) y))", "Type error:", xaeMakeEnv()),
 																																																																																																																																																																func() any {
 																																																																																																																																																																	return alAnd(
-																																																																																																																																																																		xaeAssertErr("w2-l1-ret-pred-f64-le-enforced", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)", xaeMakeEnvCt()),
+																																																																																																																																																																		xaeAssertRun("w2-m3-qq-vec-generic-tparam-ok", "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)", []any{7}, xaeMakeEnv()),
 																																																																																																																																																																		func() any {
 																																																																																																																																																																			return alAnd(
-																																																																																																																																																																				xaeAssertErrMsg("w2-alias-exp-blowup-budget", "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1", "Type error: type alias expansion limit exceeded", xaeMakeEnv()),
+																																																																																																																																																																				xaeAssertRun("w2-l1-ret-pred-f64-le-ge", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))", []any{1, 2}, xaeMakeEnvCt()),
 																																																																																																																																																																				func() any {
-																																																																																																																																																																					return xaeAssertRun("thread-compound-head-macro-parity", "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))", []any{23, 15}, xaeMakeEnv())
+																																																																																																																																																																					return alAnd(
+																																																																																																																																																																						xaeAssertErr("w2-l1-ret-pred-f64-le-enforced", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)", xaeMakeEnvCt()),
+																																																																																																																																																																						func() any {
+																																																																																																																																																																							return alAnd(
+																																																																																																																																																																								xaeAssertErrMsg("w2-alias-exp-blowup-budget", "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1", "Type error: type alias expansion limit exceeded", xaeMakeEnv()),
+																																																																																																																																																																								func() any {
+																																																																																																																																																																									return xaeAssertRun("thread-compound-head-macro-parity", "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))", []any{23, 15}, xaeMakeEnv())
+																																																																																																																																																																								},
+																																																																																																																																																																							)
+																																																																																																																																																																						},
+																																																																																																																																																																					)
 																																																																																																																																																																				},
 																																																																																																																																																																			)
 																																																																																																																																																																		},

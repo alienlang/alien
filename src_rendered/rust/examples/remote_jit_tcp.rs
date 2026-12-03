@@ -7,14 +7,19 @@
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// TCP port number used for local loopback actor node communication.
 pub type Port = i64;
 
+/// Iterative AST-validator worklist item pairing a subexpression with its nesting depth.
 pub type AstWorkItem = (Val, i64);
 
+/// Explicit stack of pending `AstWorkItem` nodes for bounded AST validation.
 pub type AstWorkStack = Vec<AstWorkItem>;
 
+/// Symbol-keyed map holding untrusted remote request arguments.
 pub type PayloadMap = HashMap<Symbol, Val>;
 
+/// Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JitMsg {
     JitReq(Pid, Port, Vec<Val>, String, PayloadMap),

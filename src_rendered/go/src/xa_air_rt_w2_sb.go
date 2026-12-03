@@ -7514,6 +7514,18 @@ func xaAirRtW2sSbRoutines() any {
 					[]any{
 						alSym("store"),
 						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("jit_buf"), 33554376}},
+						0,
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 296}},
+							0,
+						},
+					},
+					[]any{
+						alSym("store"),
+						alSym("i64"),
 						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("jit_buf"), 33554408}},
 						0,
 						0,
@@ -7655,7 +7667,7 @@ func xaAirRtW2sSbRoutines() any {
 										alSym("or"),
 										[]any{alSym("<="), alSym("code_len"), 0},
 										[]any{alSym("u>"), alSym("code_len"), 33488896},
-										[]any{alSym("u>"), alSym("tot_sz"), 33554408},
+										[]any{alSym("u>"), alSym("tot_sz"), 33554352},
 										[]any{alSym("u>"), alSym("code_len"), alSym("tot_sz")},
 										[]any{
 											alSym("!="),
@@ -7664,7 +7676,7 @@ func xaAirRtW2sSbRoutines() any {
 												"rt_w2s_unpack_chunks",
 												alSym("jit_buf"),
 												alSym("chunks"),
-												[]any{alSym("+"), alSym("jit_buf"), 33554408},
+												[]any{alSym("+"), alSym("jit_buf"), 33554352},
 											},
 											0,
 										},

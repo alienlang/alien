@@ -867,6 +867,7 @@ def xa_air_opt_prune_unreachable_with_rpo(blocks, blkidx, rr_opt):
             nrpo = xa_air_opt_remap_rpo(rpo, nth(2, pr), None)
             return [nth(0, pr), nth(1, pr), True, nrpo]
 
+# Prunes unreachable blocks without a precomputed RPO, returning `(blocks blkidx changed-p)`.
 def xa_air_opt_prune_unreachable_core(blocks, blkidx):
     pr = xa_air_opt_prune_unreachable_with_rpo(blocks, blkidx, None)
     return [nth(0, pr), nth(1, pr), nth(2, pr)]
@@ -2653,6 +2654,7 @@ def xa_air_opt_h_facts_with_rpo(blocks, blkidx):
             )
             return [blks1, True, rpo_pair]
 
+# Runs AIR-H fact propagation over raw block arrays and returns `(blocks . changed-p)`.
 def xa_air_opt_h_facts_core(blocks, blkidx):
     r = xa_air_opt_h_facts_with_rpo(blocks, blkidx)
     return cons(nth(0, r), nth(1, r))
@@ -2891,6 +2893,7 @@ def xa_air_opt_h_cfold_with_rpo(blocks, blkidx, rpo_opt):
         else:
             return cons(xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None), True)
 
+# Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`.
 def xa_air_opt_h_cfold_core(blocks, blkidx):
     return xa_air_opt_h_cfold_with_rpo(blocks, blkidx, None)
 
@@ -2943,6 +2946,7 @@ def xa_air_opt_dce_with_rpo(blocks, blkidx, rpo_opt):
         else:
             return cons(head(dr), True)
 
+# Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
 def xa_air_opt_dce_core(blocks, blkidx):
     return xa_air_opt_dce_with_rpo(blocks, blkidx, None)
 
@@ -5623,6 +5627,7 @@ def xa_air_opt_l_sr_with_rpo(blocks, valtbl, blkidx):
     nb = al_len(blocks)
     return xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, (None if (nb <= 1) else xa_air_opt_has_handler_p(blocks, 0, nb)))
 
+# Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 def xa_air_opt_l_sr_core(blocks, valtbl, blkidx):
     sr = xa_air_opt_l_sr_with_rpo(blocks, valtbl, blkidx)
     return cons(nth(0, sr), nth(1, sr))

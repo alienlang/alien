@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 903 fns, 0 structs | 136 effectful]
+// [Alien pure view (rust) | 904 fns, 0 structs | 136 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9,19 +9,25 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates).
+/// List of strings used across compiler-driver symbol, export, and path tables.
 pub type XaCompStrList = Vec<String>;
 
+/// Pair of strings used for compiler-driver name/label mappings.
 pub type XaCompStrPair = (String, String);
 
+/// Map from string labels or symbols to 64-bit offsets or indices.
 pub type XaCompU64Map = HashMap<String, i64>;
 
+/// Generic association list mapping keys of type `k` to values of type `v`.
 pub type XaCompAlist<K, V> = Vec<(K, V)>;
 
+/// String-keyed association list alias for compiler-driver tables.
 pub type XaCompStrAlist<V> = Vec<(String, V)>;
 
+/// Fixnum-keyed association list alias for compiler-driver tables.
 pub type XaCompFxAlist<V> = Vec<(i64, V)>;
 
+/// Checked unary predicate function type used by compiler-driver filters.
 pub type XaCompPred<A> = Box<dyn Fn(A) -> bool>;
 
 /// Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
@@ -3475,6 +3481,7 @@ pub fn xa_emit_data_exports_body(names: Val, mod_: Val, acc: Val) -> Val {
     }
 }
 
+/// Emit the function exports table entries followed by the three-qword zero terminator.
 pub fn xa_emit_data_exports(names: Val, mod_: Val, acc: Val) -> Val {
     xa_emit_exports_term_onto(xa_emit_data_exports_body(names, mod_, acc))
 }
@@ -9244,10 +9251,15 @@ pub fn xa_umac_push_vec(v: Val, i: Val, n: Val, stk: Val) -> Val {
 
 /// Check whether a symbol name begins with the expander's reserved `__xam_` prefix.
 pub fn xa_umac_xam_pfx_p(s: Val) -> Val {
-    let low = string_downcase(s);
     (
-        (low.len() >= 6) &&
-        ((&low[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+        (s.len() >= 6) &&
+        (
+            (al_at(s, 0) == 95) &&
+            (
+                (al_at(s, 1) == 95) &&
+                ((&string_downcase(s)[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+            )
+        )
     )
 }
 
@@ -9411,56 +9423,59 @@ pub fn xa_umac_reserved_p(hn: Val) -> Val {
                                                                                                                 (
                                                                                                                     (hn == "data") ||
                                                                                                                     (
-                                                                                                                        (hn == "module") ||
+                                                                                                                        (hn == "type") ||
                                                                                                                         (
-                                                                                                                            (hn == "import") ||
+                                                                                                                            (hn == "module") ||
                                                                                                                             (
-                                                                                                                                (hn == "export") ||
+                                                                                                                                (hn == "import") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "law") ||
+                                                                                                                                    (hn == "export") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "bidi-law") ||
+                                                                                                                                        (hn == "law") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "verify-theorem") ||
+                                                                                                                                            (hn == "bidi-law") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "requires") ||
+                                                                                                                                                (hn == "verify-theorem") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "ensures") ||
+                                                                                                                                                    (hn == "requires") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "decreases") ||
+                                                                                                                                                        (hn == "ensures") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "setq") ||
+                                                                                                                                                            (hn == "decreases") ||
                                                                                                                                                             (
-                                                                                                                                                                (hn == "defvar") ||
+                                                                                                                                                                (hn == "setq") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (hn == "while") ||
+                                                                                                                                                                    (hn == "defvar") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (hn == "with-arena") ||
+                                                                                                                                                                        (hn == "while") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (hn == "catch-return") ||
+                                                                                                                                                                            (hn == "with-arena") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (hn == "return-val") ||
+                                                                                                                                                                                (hn == "catch-return") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (hn == "values") ||
+                                                                                                                                                                                    (hn == "return-val") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (hn == "future") ||
+                                                                                                                                                                                        (hn == "values") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (hn == "map") ||
+                                                                                                                                                                                            (hn == "future") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (hn == "->>") ||
+                                                                                                                                                                                                (hn == "map") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        (hn.len() >= 5) &&
-                                                                                                                                                                                                        ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
-                                                                                                                                                                                                    ) ||
+                                                                                                                                                                                                    (hn == "->>") ||
                                                                                                                                                                                                     (
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            (hn.len() >= 6) &&
-                                                                                                                                                                                                            ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+                                                                                                                                                                                                            (hn.len() >= 5) &&
+                                                                                                                                                                                                            ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
                                                                                                                                                                                                         ) ||
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            (hn.len() >= 7) &&
-                                                                                                                                                                                                            ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (hn.len() >= 6) &&
+                                                                                                                                                                                                                ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+                                                                                                                                                                                                            ) ||
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (hn.len() >= 7) &&
+                                                                                                                                                                                                                ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                            )
                                                                                                                                                                                                         )
                                                                                                                                                                                                     )
                                                                                                                                                                                                 )
@@ -10937,27 +10952,41 @@ pub fn xa_umac_exec_batches(bundle: Val, work: Val, cur_id: Val, cur_tot: Val, a
     }
 }
 
+/// Tail-recursive worklist loop checking top-level, `module`, and `progn` forms for forbidden `__xam_*` definitions.
+pub fn xa_umac_chk_no_xam_defs_loop(stk: Val) -> Val {
+    if pairp(stk).is_none() {
+        true
+    } else {
+        let f = head(stk);
+        let rem = tail(stk);
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
+                let fn_ = xa_def_hdr_name(nth(1, f));
+                if ((!fn_.is_none()) && al_truthy(xa_umac_xam_pfx_p(fn_.to_string()))) {
+                    panic!("{}", concat("Forbidden internal macro symbol in user code: ", fn_.to_string()));
+                } else {
+                    xa_umac_chk_no_xam_defs_loop(rem)
+                }
+            } else if ((hn == "module") && pairp(tail(tail(f)))) {
+                xa_umac_chk_no_xam_defs_loop(xa_mod_push_any(tail(tail(f)), rem))
+            } else if (hn == "progn") {
+                xa_umac_chk_no_xam_defs_loop(xa_mod_push_any(tail(f), rem))
+            } else if ((hn == "__xa_mod_top") && pairp(tail(tail(f)))) {
+                xa_umac_chk_no_xam_defs_loop(cons(nth(2, f), rem))
+            } else {
+                xa_umac_chk_no_xam_defs_loop(rem)
+            }
+        } else {
+            xa_umac_chk_no_xam_defs_loop(rem)
+        }
+    }
+}
+
 /// A user program may not define names in the expander's reserved __xam_ namespace (they would shadow the
 /// sandbox walker's helpers); matches alien-eval's "Forbidden internal macro symbol in user code".
 pub fn xa_umac_chk_no_xam_defs(forms: Val) -> Val {
-    if forms.is_none() {
-        true
-    } else {
-        let f = head(forms);
-        if (pairp(f) &&
-            symbolp(head(f)) &&
-            pairp(tail(f)) &&
-            symbolp(nth(1, f)) &&
-            al_truthy({
-                let hn = string_downcase(head(f).to_string());
-                ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
-            }) &&
-            al_truthy(xa_umac_xam_pfx_p((nth(1, f)).to_string()))) {
-            panic!("{}", concat("Forbidden internal macro symbol in user code: ", (nth(1, f)).to_string()));
-        } else {
-            xa_umac_chk_no_xam_defs(tail(forms))
-        }
-    }
+    xa_umac_chk_no_xam_defs_loop(forms)
 }
 
 /// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
@@ -11000,9 +11029,14 @@ pub fn xa_umac_chk_fn_macro_clash(forms: Val, mset: Val) -> Val {
         true
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1, f))) {
+        let fn_ = if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            xa_def_hdr_name(nth(1, f))
+        } else {
+            None
+        };
+        if (!fn_.is_none()) {
             let hn = string_downcase(head(f).to_string());
-            let nm = string_downcase((nth(1, f)).to_string());
+            let nm = string_downcase(fn_.to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                 (!(xa_avl_get(nm, mset)).is_none())) {
                 panic!("{}", concat("Name defined as both a function and a macro: ", nm));
@@ -11021,12 +11055,12 @@ pub fn xa_umac_priv_def_name(f: Val) -> Val {
     if (pairp(f) &&
         symbolp(head(f)) &&
         pairp(tail(f)) &&
-        symbolp(nth(1, f)) &&
         pairp(tail(tail(f))) &&
         pairp(tail(tail(tail(f))))) {
         let hd = string_downcase(head(f).to_string());
-        if ((hd == "def-") || (hd == "defun-local")) {
-            string_downcase((nth(1, f)).to_string())
+        let fn_ = xa_def_hdr_name(nth(1, f));
+        if ((!fn_.is_none()) && ((hd == "def-") || (hd == "defun-local"))) {
+            string_downcase(fn_.to_string())
         } else {
             None
         }
@@ -11037,10 +11071,12 @@ pub fn xa_umac_priv_def_name(f: Val) -> Val {
 
 /// Extract the lowercase defined name from any top-level `def`/`defun`/`def-`/`defun-local` form.
 pub fn xa_umac_any_def_name(f: Val) -> Val {
-    if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1, f))) {
+    if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
         let hd = string_downcase(head(f).to_string());
-        if ((hd == "def") || (hd == "defun") || (hd == "def-") || (hd == "defun-local")) {
-            string_downcase((nth(1, f)).to_string())
+        let fn_ = xa_def_hdr_name(nth(1, f));
+        if ((!fn_.is_none()) &&
+            ((hd == "def") || (hd == "defun") || (hd == "def-") || (hd == "defun-local"))) {
+            string_downcase(fn_.to_string())
         } else {
             None
         }
@@ -11379,24 +11415,17 @@ pub fn xa_umac_run_pass_try(forms: Val, start_id: Val, pass_num: Val, left: Val)
 /// macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 /// from the expanded program so the run-time code is exactly the module's own definitions
 pub fn xa_mh_copy_form_p(f: Val) -> Val {
-    if pairp(f) {
-        if symbolp(head(f)) {
-            if pairp(tail(f)) {
-                if symbolp(nth(1, f)) {
-                    if al_truthy({
-                            let hn = string_downcase(head(f).to_string());
-                            ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
-                        }) {
-                        (string_find(string_downcase((nth(1, f)).to_string()), "/__xa_mh_", 0) >= 0)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+    let fn_ = if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+        xa_def_hdr_name(nth(1, f))
+    } else {
+        None
+    };
+    if (!fn_.is_none()) {
+        if al_truthy({
+                let hn = string_downcase(head(f).to_string());
+                ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
+            }) {
+            (string_find(string_downcase(fn_.to_string()), "/__xa_mh_", 0) >= 0)
         } else {
             None
         }
@@ -11426,6 +11455,7 @@ pub fn xa_mh_strip(forms: Val) -> Val {
 // !caps: !jit
 pub fn xa_expand_user_macros_safe_opts(forms0: Val, allow_stash: Val) -> Val {
     if xa_umac_has_defmacro_p(forms0).is_none() {
+        let _chkx = xa_umac_chk_no_xam_defs(forms0);
         cons(true, forms0)
     } else {
         let pr = xa_umac_prep_opts(forms0, allow_stash);
@@ -11463,7 +11493,16 @@ pub fn xa_expand_user_macros_try(forms0: Val) -> Val {
     if (!(al_at(htry, 0) == sym("ok"))) {
         cons(None, (if stringp(al_at(htry, 1)) { al_at(htry, 1) } else { format_sexp(al_at(htry, 1)) }))
     } else if (al_at(htry, 1)).is_none() {
-        cons(true, forms0)
+        let xtry = xa_try(
+            (|| {
+                xa_umac_chk_no_xam_defs(forms0)
+            })
+        );
+        if (al_at(xtry, 0) == sym("ok")) {
+            cons(true, forms0)
+        } else {
+            cons(None, (if stringp(al_at(xtry, 1)) { al_at(xtry, 1) } else { format_sexp(al_at(xtry, 1)) }))
+        }
     } else {
         let ptry = xa_try(
             (|| {
@@ -11504,6 +11543,7 @@ pub fn xa_expand_user_macros_try(forms0: Val) -> Val {
 // !caps: !jit
 pub fn xa_expand_user_macros_opts(forms0: Val, allow_stash: Val) -> Val {
     if xa_umac_has_defmacro_p(forms0).is_none() {
+        let _chkx = xa_umac_chk_no_xam_defs(forms0);
         forms0
     } else {
         let r = xa_expand_user_macros_safe_opts(forms0, allow_stash);
@@ -11529,6 +11569,7 @@ pub fn xa_expand_program(forms0: Val) -> Val {
     } else {
         let forms = xa_norm_vec_lits(forms0);
         let _chk = xa_check_no_internal_ops(forms);
+        let _chkx = xa_umac_chk_no_xam_defs(forms);
         let _nchk = xa_mod_chk_nested_modimp(forms);
         let hasm = xa_mod_has_forms_p(forms);
         if al_truthy(hasm) {
@@ -11794,15 +11835,16 @@ pub fn xa_xao_collect_priv_rmap(forms: Val, uid: Val, rmap: Val) -> Val {
         rmap
     } else {
         let f = head(forms);
-        if (pairp(f) &&
-            al_truthy(xa_proper_list_p(f)) &&
-            symbolp(head(f)) &&
-            (xa_list_len(f) >= 4) &&
-            symbolp(nth(1, f))) {
+        let fn_ = if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && (xa_list_len(f) >= 4)) {
+            xa_def_hdr_name(nth(1, f))
+        } else {
+            None
+        };
+        if (!fn_.is_none()) {
             let hn = string_downcase(head(f).to_string());
             if ((hn == "def-") || (hn == "defun-local")) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
-                let nm = string_downcase((nth(1, f)).to_string());
+                let nm = string_downcase(fn_.to_string());
                 if al_truthy(nth(2, sig)) {
                     xa_xao_collect_priv_rmap(tail(forms), uid, rmap)
                 } else {
@@ -12100,10 +12142,12 @@ pub fn xa_xao_arw_def_form(f: Val, rmap: Val) -> Val {
     if rmap.is_none() {
         f
     } else {
-        let nm = string_downcase((nth(1, f)).to_string());
+        let hdr = nth(1, f);
+        let fn_ = xa_def_hdr_name(hdr);
+        let nm = string_downcase(fn_.to_string());
         let hit = xa_avl_get(nm, rmap);
         let out_hd = (if hit.is_none() { head(f) } else { sym("def") });
-        let out_nm = (if hit.is_none() { nth(1, f) } else { tail(hit) });
+        let out_hdr = (if hit.is_none() { hdr } else { (if pairp(hdr) { cons(tail(hit), tail(hdr)) } else { tail(hit) }) });
         let ps = nth(2, f);
         let lex = xa_umac_bind_ps_avl(ps, None);
         let nps = xa_xao_arw_params_loop(ps, rmap, lex, None);
@@ -12112,7 +12156,7 @@ pub fn xa_xao_arw_def_form(f: Val, rmap: Val) -> Val {
         let nbody = xa_xao_arw_exprs(nth(4, sig), rmap, lex, None);
         let withcap = (if al_truthy(nth(2, sig)) { cons(nth(3, sig), nbody) } else { nbody });
         let nrest = (if al_truthy(head(sig)) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
-        cons(out_hd, cons(out_nm, cons(nps, nrest)))
+        cons(out_hd, cons(out_hdr, cons(nps, nrest)))
     }
 }
 
@@ -12145,15 +12189,16 @@ pub fn xa_xao_collect_pub_rmap(forms: Val, uid: Val, rmap: Val) -> Val {
         rmap
     } else {
         let f = head(forms);
-        if (pairp(f) &&
-            al_truthy(xa_proper_list_p(f)) &&
-            symbolp(head(f)) &&
-            (xa_list_len(f) >= 4) &&
-            symbolp(nth(1, f))) {
+        let fn_ = if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && (xa_list_len(f) >= 4)) {
+            xa_def_hdr_name(nth(1, f))
+        } else {
+            None
+        };
+        if (!fn_.is_none()) {
             let hn = string_downcase(head(f).to_string());
             if ((hn == "def") || (hn == "defun")) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
-                let nm = string_downcase((nth(1, f)).to_string());
+                let nm = string_downcase(fn_.to_string());
                 if al_truthy(nth(2, sig)) {
                     xa_xao_collect_pub_rmap(tail(forms), uid, rmap)
                 } else {
@@ -12307,17 +12352,18 @@ pub fn xa_xao_index_unit_helpers(forms: Val, uid: Val, rmap: Val, hmap: Val, tma
             let hn = string_downcase(head(f).to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                 (xa_list_len(f) >= 4) &&
-                symbolp(nth(1, f))) {
+                (!(xa_def_hdr_name(nth(1, f))).is_none())) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
                 if al_truthy(nth(2, sig)) {
                     xa_xao_index_unit_helpers(tail(forms), uid, rmap, hmap, tmap, priv_raw, pub_raw)
                 } else {
-                    let orig_nm = string_downcase((nth(1, f)).to_string());
+                    let orig_nm = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
                     let is_pub = ((hn == "def") || (hn == "defun"));
                     let is_mod_priv = (is_pub.is_none() && (string_find(orig_nm, "/", 0) >= 0));
                     let nf = xa_xao_arw_def_form(f, rmap);
-                    let nm = string_downcase((nth(1, nf)).to_string());
-                    let entry = vec![uid, orig_nm, nth(2, f), nth(1, nf)];
+                    let nfn = xa_def_hdr_name(nth(1, nf));
+                    let nm = string_downcase(nfn.to_string());
+                    let entry = vec![uid, orig_nm, nth(2, f), nfn];
                     let pr1 = if (al_truthy(is_pub) || al_truthy(is_mod_priv)) {
                         priv_raw
                     } else {
@@ -12876,7 +12922,7 @@ pub fn xa_xao_collect_pub_aliases(helpers: Val, pub_raw: Val, seen: Val, acc: Va
         let it = head(helpers);
         let hf = tail(it);
         if al_truthy(xa_xao_is_mangled_helper_p(hf)) {
-            let onm = xa_xao_mangled_orig_name((nth(1, hf)).to_string());
+            let onm = xa_xao_mangled_orig_name((xa_def_hdr_name(nth(1, hf))).to_string());
             if (onm.is_none() || (!(xa_avl_get(onm, seen)).is_none())) {
                 xa_xao_collect_pub_aliases(tail(helpers), pub_raw, seen, acc)
             } else {
@@ -13049,8 +13095,8 @@ pub fn xa_xao_unit_fn_names(forms: Val, acc: Val) -> Val {
         if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
-                symbolp(nth(1, f))) {
-                xa_xao_unit_fn_names(tail(forms), xa_avl_put(string_downcase((nth(1, f)).to_string()), true, acc))
+                (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+                xa_xao_unit_fn_names(tail(forms), xa_avl_put(string_downcase((xa_def_hdr_name(nth(1, f))).to_string()), true, acc))
             } else if (((hn == "struct") || (hn == "defstruct")) &&
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
@@ -13080,27 +13126,15 @@ pub fn xa_xao_unit_fn_names(forms: Val, acc: Val) -> Val {
 
 /// Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition.
 pub fn xa_xao_is_mangled_helper_p(f: Val) -> Val {
-    if pairp(f) {
-        if symbolp(head(f)) {
-            if pairp(tail(f)) {
-                if symbolp(nth(1, f)) {
-                    if (string_downcase(head(f).to_string()) == "def") {
-                        xa_umac_xam_pre_p((nth(1, f)).to_string())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    let fn_ = if (pairp(f) &&
+            symbolp(head(f)) &&
+            pairp(tail(f)) &&
+            (string_downcase(head(f).to_string()) == "def")) {
+        xa_def_hdr_name(nth(1, f))
     } else {
         None
-    }
+    };
+    (if (!fn_.is_none()) { xa_umac_xam_pre_p(fn_.to_string()) } else { None })
 }
 
 /// Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases.
@@ -14272,6 +14306,7 @@ pub fn xa_air_rr_deal_loop(items: Val, k: Val, nworkers: Val, bmap: Val) -> Val 
     }
 }
 
+/// Pack round-robin dealt worker buckets into a vector of parallel compile tasks with disjoint label-ID ranges.
 pub fn xa_air_rr_build_chunks_loop(bmap: Val, k: Val, nworkers: Val, id0: Val, id_step: Val, a1: Val, a2: Val, a3: Val, a4: Val, a5: Val, acc: Val) -> Val {
     if (k >= nworkers) {
         xa_air_list_to_vec(reverse(acc))
@@ -14281,6 +14316,7 @@ pub fn xa_air_rr_build_chunks_loop(bmap: Val, k: Val, nworkers: Val, id0: Val, i
     }
 }
 
+/// Split a worklist round-robin across `nworkers` parallel compile tasks with non-overlapping label-ID blocks.
 pub fn xa_air_split_chunks_rr(items: Val, nworkers: Val, id0: Val, id_step: Val, a1: Val, a2: Val, a3: Val, a4: Val, a5: Val) -> Val {
     let bmap = xa_air_rr_deal_loop(items, 0, nworkers, HashMap::new());
     xa_air_rr_build_chunks_loop(bmap, 0, nworkers, id0, id_step, a1, a2, a3, a4, a5, None)
@@ -15893,7 +15929,7 @@ pub fn xa_air_m4b_rt_data_cstrs(acc: Val) -> Val {
     let __th_33 = xa_rt_data_cstr("m4b_fl_tsep", "--turn-sep", __th_32);
     let __th_34 = xa_rt_data_cstr("m4b_fl_sfile", "--script-file", __th_33);
     let __th_35 = xa_rt_data_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_34);
-    let __th_36 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a function\n", __th_35);
+    let __th_36 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_35);
     let __th_37 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_36);
     let __th_38 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_37);
     let __th_39 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_38);
@@ -18172,6 +18208,7 @@ pub fn xa_air_m4b_jit_compat_ir() -> Val {
     )
 }
 
+/// Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.
 pub fn xa_air_m4b_dedup_refs_loop(xs: Val, seen: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(seen, acc)
@@ -18378,6 +18415,7 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
     }
 }
 
+/// Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs.
 pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: Val, jit_p: Val, bseen: Val, bacc: Val, rseen: Val, racc: Val, has_quos_p: Val) -> Val {
     if (idx >= n) {
         vec![xa_air_list_to_vec(reverse(chunks_rev)), jit_p, reverse(bacc), racc, has_quos_p]

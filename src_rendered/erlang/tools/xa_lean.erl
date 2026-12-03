@@ -17965,7 +17965,6 @@ xal_thread_bad_head_p(Hn) ->
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
         (Hn =:= "data") orelse
-        (Hn =:= "type") orelse
         (Hn =:= "module") orelse
         (Hn =:= "import") orelse
         (Hn =:= "export") orelse

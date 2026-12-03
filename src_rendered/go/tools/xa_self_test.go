@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 647 fns, 0 structs | 311 effectful]
+// [Alien pure view (go) | 648 fns, 0 structs | 311 effectful]
 // effects: sys-exec=112, spawn=14, io=2
 package alien
 
@@ -1176,6 +1176,10 @@ func xatStage0VmNames() any {
 		"string-eq-at",
 		"string-find",
 		"string-join",
+		"bytes-byte",
+		"bytes-u32",
+		"bytes-u64",
+		"bytes-concat",
 		"len",
 		"at",
 		"put",
@@ -1233,10 +1237,6 @@ func xatStage0NativeOnlyNames() any {
 	return []any{
 		"xa-jit-sandbox-isolated",
 		"xa-write-elf-raw",
-		"bytes-byte",
-		"bytes-u32",
-		"bytes-u64",
-		"bytes-concat",
 		"unix-listen",
 		"unix-accept",
 		"unix-connect",
@@ -19577,11 +19577,14 @@ func xatRgPrepareLoop(files any, dir any, kmap any, qemu any, specsRev any, bkts
 // !caps: (!fs !exec)
 func xatRgPrepare(cfg any, td any) any {
 	dir := alGet(cfg, "regress-dir")
-	if (sysStat(dir) == nil) {
+	st := sysStat(dir)
+	if (st == nil) {
 		return []any{
 			alSym("err"),
 			alCat("Regress: corpus directory '", dir, "' missing (required in-repo test input)"),
 		}
+	} else if (!((nth(2, st) & 61440) == 16384)) {
+		return []any{alSym("err"), alCat("Regress: '", dir, "' is not a corpus directory")}
 	} else {
 		qemu := xatWhich("qemu-aarch64")
 		knownAll := xatRgKnownAll(dir)
@@ -20128,12 +20131,34 @@ func xatParsePhases(cfg any, v any) any {
 
 // Parse all CLI flags (`--dir`, `--compiler`, `--eval`, `--linker`, `--cli`, `--only`, `--phases`, `--jobs`, `--worker`, etc.).
 func xatParseArgsLoop(args any, cfg any) any {
-	if (args == nil) {
+	if ((args == nil) || alTruthy(alGet(cfg, "bad-arg"))) {
 		return cfg
 	} else {
 		a := alHead(args)
 		rem := alTail(args)
-		if (alEqual(a, "--dir") && pairp(rem)) {
+		if (alTruthy(member(
+				a,
+				[]any{
+					"--dir",
+					"--compiler",
+					"--eval",
+					"--linker",
+					"--cli",
+					"--only",
+					"--phases",
+					"--jobs",
+					"--skip-out",
+					"--summary-out",
+					"--work-dir",
+					"--regress-dir",
+				},
+			)) &&
+			((rem == nil) ||
+				alEqual(alHead(rem), "") ||
+				alTruthy(xatStartswith(alHead(rem), "--")) ||
+				alEqual(alHead(rem), "-h"))) {
+			return alPut(cfg, "bad-arg", alCat("missing value for ", a))
+		} else if (alEqual(a, "--dir") && pairp(rem)) {
 			return xatParseArgsLoop(alTail(rem), alPut(cfg, "dir", alHead(rem)))
 		} else if (alEqual(a, "--compiler") && pairp(rem)) {
 			return xatParseArgsLoop(alTail(rem), alPut(cfg, "compiler", alHead(rem)))
@@ -20179,14 +20204,16 @@ func xatParseArgs(args any) any {
 	}
 }
 
-// Create a private 0700 temporary scratch directory (`xa_self_test.XXXXXXXX`) via `mktemp -d`.
+// Create a private 0700 run directory under the requested parent or the system temp root.
 // !caps: !exec
-func xatMktempDir() any {
+func xatMktempDir(parent any) any {
 	ex := sysExec(
 		[]any{
 			"/bin/sh",
 			"-c",
-			"PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_self_test.XXXXXXXX\"",
+			alCat("PATH=/usr/bin:/bin; umask 077; d=$1; ", "if [ -n \"$d\" ]; then mkdir -p -- \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; ", "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d -- \"$d/xa_self_test.XXXXXXXX\""),
+			"sh",
+			parent,
 		},
 		"",
 	)
@@ -20270,12 +20297,29 @@ func xatAllPhaseNums() any {
 	return []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}
 }
 
+// Ensure phase 1 produces its parity data before phase 3 when both are requested.
+func xatOrderPhaseDeps(phases any, defer3 any) any {
+	if (phases == nil) {
+		return nil
+	} else if (alHead(phases) == 1) {
+		if alTruthy(defer3) {
+			return alCons(1, alCons(3, alTail(phases)))
+		} else {
+			return phases
+		}
+	} else if ((alHead(phases) == 3) && alTruthy(xatIntInList(1, alTail(phases)))) {
+		return xatOrderPhaseDeps(alTail(phases), true)
+	} else {
+		return alCons(alHead(phases), xatOrderPhaseDeps(alTail(phases), defer3))
+	}
+}
+
 // Determine the phase list to run from `--only`, `--phases`, or all 24 phases by default.
 func xatSelectedPhases(cfg any) any {
 	if (alGet(cfg, "only") >= 0) {
 		return []any{alGet(cfg, "only")}
 	} else if (!(alGet(cfg, "phases") == nil)) {
-		return alGet(cfg, "phases")
+		return xatOrderPhaseDeps(alGet(cfg, "phases"), nil)
 	} else {
 		return xatAllPhaseNums()
 	}
@@ -20916,7 +20960,7 @@ func xatRunParallelPhases(cfg any, td any) any {
 
 // Return the CLI usage and environment help text for `alien-test`.
 func xatUsageLine() any {
-	return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test"
+	return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test"
 }
 
 // Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish.
@@ -20932,15 +20976,7 @@ func xatMainRun(t0 any, cfg any) any {
 		print(xatUsageLine())
 		return 2
 	} else {
-		tdRes := func() any {
-			if alEqual(alGet(cfg, "work-dir"), "") {
-				return xatMktempDir()
-			} else if alTruthy(sysMkdir(alGet(cfg, "work-dir"))) {
-				return alCons(true, alGet(cfg, "work-dir"))
-			} else {
-				return alCons(nil, alCat("Could not create --work-dir ", alGet(cfg, "work-dir")))
-			}
-		}()
+		tdRes := xatMktempDir(alGet(cfg, "work-dir"))
 		if (alHead(tdRes) == nil) {
 			print(alCat("[FAIL] ", alTail(tdRes)))
 			return 1

@@ -44,14 +44,17 @@ function al_vec_get_or(v: any, i: any, d: any): any { // negative i counts from 
 export namespace adt.core {
   // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-msg, box, make-box, box-p, box-val, box-with-val, unwrap-or, score-result
 
+  /** Optional value ADT representing either absence (`None`) or a present payload (`Some`). */
   export type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
   export function None<A>(): Option<A> { return { tag: "None" }; }
   export function Some<A>(val: A): Option<A> { return { tag: "Some", val }; }
 
+  /** Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`). */
   export type Result<Ok, Err> = { tag: "Ok"; val: Ok } | { tag: "Err"; msg: Err };
   export function Ok<Ok, Err>(val: Ok): Result<Ok, Err> { return { tag: "Ok", val }; }
   export function Err<Ok, Err>(msg: Err): Result<Ok, Err> { return { tag: "Err", msg }; }
 
+  /** Generic single-field immutable wrapper struct. */
   export interface Box<A> {
     readonly val: A;
   }
@@ -108,10 +111,13 @@ export namespace adt.core {
 
 import adt = adt.core;
 
+/** Fixed-element integer vector representing one agent's `(index, index^2)` entry. */
 export type EntryVec = readonly bigint[];
 
+/** Map associating string keys with 64-bit integer scores. */
 export type ScoreMap = ReadonlyMap<string, bigint>;
 
+/** Map indexing agent name strings to their `EntryVec` pairs. */
 export type EntryIndex = ReadonlyMap<string, EntryVec>;
 
 /** Generic polymorphic pair swap demonstrating explicit function-level type parameters. */

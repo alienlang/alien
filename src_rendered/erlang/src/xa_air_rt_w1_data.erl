@@ -968,7 +968,7 @@ xa_air_rt_w1d_helper_routines() ->
         ],
         [
             routine,
-            "rt_w1d_val_to_u64",
+            "rt_w1d_val_to_low_u64",
             [[x, val]],
             '->',
             [i64],
@@ -976,16 +976,7 @@ xa_air_rt_w1d_helper_routines() ->
             [
                 'let*',
                 [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
-                [
-                    'if',
-                    ['==', tg, 0],
-                    [
-                        'let',
-                        [[v, i64, [sar, w, 3]]],
-                        ['if', ['<', v, 0], [progn, ['call-void', "rt_prim_oob"], [ret, 0]]],
-                        [ret, v]
-                    ]
-                ],
+                ['if', ['==', tg, 0], [ret, [sar, w, 3]]],
                 ['if', ['!=', tg, 6], [progn, ['call-void', "rt_err_not_num"], [ret, 0]]],
                 [
                     'let*',
@@ -994,13 +985,12 @@ xa_air_rt_w1d_helper_routines() ->
                         [sign, i64, [load, i64, op, 8]],
                         [nl, i64, [load, i64, op, 16]]
                     ],
-                    ['if', ['or', ['<', sign, 0], ['u>', nl, 2]], [progn, ['call-void', "rt_prim_oob"], [ret, 0]]],
                     ['if', ['<=', nl, 0], [ret, 0]],
                     [
                         'let',
                         [[mag, i64, [zext, i64, [load, i32, op, 24]]]],
                         ['if', ['>', nl, 1], ['set!', mag, ['or', mag, [shl, [zext, i64, [load, i32, op, 28]], 32]]]],
-                        [ret, mag]
+                        [ret, ['if', ['<', sign, 0], ['-', 0, mag], mag]]
                     ]
                 ]
             ]
@@ -1030,7 +1020,15 @@ xa_air_rt_w1d_helper_routines() ->
             [
                 'let',
                 [[w, i64, ['val->i64', x]]],
-                ['if', ['!=', ['and', w, 7], 0], [progn, ['call-void', "rt_err_i32_rng"], [ret, 0]]],
+                [
+                    'if',
+                    ['!=', ['and', w, 7], 0],
+                    [
+                        progn,
+                        ['if', ['==', ['and', w, 7], 6], ['call-void', "rt_err_i32_rng"], ['call-void', "rt_err_not_num"]],
+                        [ret, 0]
+                    ]
+                ],
                 [
                     'let',
                     [[v, i64, [sar, w, 3]]],
@@ -1053,7 +1051,15 @@ xa_air_rt_w1d_helper_routines() ->
             [
                 'let',
                 [[w, i64, ['val->i64', x]]],
-                ['if', ['!=', ['and', w, 7], 0], [progn, ['call-void', "rt_err_u8_rng"], [ret, 0]]],
+                [
+                    'if',
+                    ['!=', ['and', w, 7], 0],
+                    [
+                        progn,
+                        ['if', ['==', ['and', w, 7], 6], ['call-void', "rt_err_u8_rng"], ['call-void', "rt_err_not_num"]],
+                        [ret, 0]
+                    ]
+                ],
                 [
                     'let',
                     [[v, i64, [sar, w, 3]]],
@@ -1395,7 +1401,7 @@ xa_air_rt_w1d_helper_routines() ->
                         ]
                     ]
                 ],
-                ['call-void', "rt_err_not_f64", w],
+                ['call-void', "rt_err_not_num"],
                 [ret, [trunc, i32, 0]]
             ]
         ],
@@ -1591,6 +1597,24 @@ xa_air_rt_w1d_map_routines() ->
                 [i64],
                 [attrs, noguard],
                 [
+                    'if',
+                    ['==', ['tc-load', sandbox], 2],
+                    [
+                        'if',
+                        [
+                            '==',
+                            [
+                                call,
+                                "rt_w1d_sb_try_charge",
+                                ['tc-load', base],
+                                ['+', [shr, ['-', [shr, [load, i64, ['i64->ptr', ['-', ['val->i64', hn], 5]], 0], 8], 16], 3], 1]
+                            ],
+                            0
+                        ],
+                        [ret, 0]
+                    ]
+                ],
+                [
                     'let*',
                     [
                         [op, ptr, ['i64->ptr', ['-', ['val->i64', hn], 5]]],
@@ -1633,6 +1657,15 @@ xa_air_rt_w1d_map_routines() ->
                 '->',
                 [i64],
                 [attrs, noguard],
+                [
+                    'if',
+                    ['==', ['tc-load', sandbox], 2],
+                    [
+                        'if',
+                        ['==', [call, "rt_w1d_sb_try_charge", ['tc-load', base], ['+', [shr, slen, 6], 1]], 0],
+                        [ret, 0]
+                    ]
+                ],
                 [
                     'let*',
                     [
@@ -1700,11 +1733,61 @@ xa_air_rt_w1d_map_routines() ->
             ],
             [
                 routine,
+                "rt_w1d_hash_cost",
+                [[w, i64], [d, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[tg, i64, ['and', w, 7]]],
+                    ['if', ['==', tg, 1], [ret, ['if', ['<=', d, 0], 0, 1]]],
+                    ['if', ['==', tg, 6], [ret, ['+', [shr, [load, i64, ['i64->ptr', ['-', w, 6]], 16], 6], 1]]],
+                    [
+                        'if',
+                        ['and', ['==', tg, 5], ['>', d, 0]],
+                        [
+                            'let*',
+                            [[hdr, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 0]], [sub, i64, ['and', hdr, 248]]],
+                            [
+                                'if',
+                                ['==', sub, 104],
+                                [
+                                    'let',
+                                    [[n, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 8]]],
+                                    [ret, ['+', ['if', ['<', n, 32], n, 32], 1]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['or', ['==', sub, 120], ['==', sub, 152]],
+                                ['let', [[n, i64, [shr, ['-', [shr, hdr, 8], 8], 3]]], [ret, ['+', ['if', ['<', n, 32], n, 32], 1]]]
+                            ]
+                        ]
+                    ],
+                    [ret, 0]
+                ]
+            ],
+            [
+                routine,
                 "rt_w1d_hash_d",
                 [[x, val], [d, i64]],
                 '->',
                 [i64],
                 [attrs, noguard],
+                [
+                    'if',
+                    ['==', ['tc-load', sandbox], 2],
+                    [
+                        'let',
+                        [[cost, i64, [call, "rt_w1d_hash_cost", ['val->i64', x], d]]],
+                        [
+                            'if',
+                            ['>', cost, 0],
+                            ['if', ['==', [call, "rt_w1d_sb_try_charge", ['tc-load', base], cost], 0], [ret, 0]]
+                        ]
+                    ]
+                ],
                 [
                     'let*',
                     [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
@@ -1990,6 +2073,27 @@ xa_air_rt_w1d_map_routines() ->
             ],
             [
                 routine,
+                "rt_w1d_sb_fuel_chk",
+                nil,
+                '->',
+                nil,
+                [attrs, noguard],
+                [
+                    'let',
+                    [[tc, i64, ['tc-load', base]]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['==', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 2],
+                            ['<', [load, i64, ['i64->ptr', ['+', tc, 328]], 0], 0]
+                        ],
+                        ['call-void', "rt_sandbox_fuel_err"]
+                    ]
+                ]
+            ],
+            [
+                routine,
                 "rt_val_hash",
                 [[x, val]],
                 '->',
@@ -2019,11 +2123,21 @@ xa_air_rt_w1d_map_routines() ->
                         [
                             'let',
                             [[os, i64, ['-', w, 2]]],
+                            [
+                                'if',
+                                ['==', ['tc-load', sandbox], 2],
+                                [
+                                    'let',
+                                    [[h, i64, [call, "rt_w1d_hash_bytes", ['+', os, 16], [load, i64, ['i64->ptr', os], 8]]]],
+                                    ['call-void', "rt_w1d_sb_fuel_chk"],
+                                    [ret, h]
+                                ]
+                            ],
                             [tailcall, "rt_w1d_hash_bytes", ['+', os, 16], [load, i64, ['i64->ptr', os], 8]]
                         ]
                     ],
                     ['if', ['==', tg, 4], [tailcall, "rt_w1d_mix_i64", [load, i64, ['i64->ptr', ['-', w, 4]], 8]]],
-                    [tailcall, "rt_w1d_hash_d", x, 16]
+                    ['let', [[h, i64, [call, "rt_w1d_hash_d", x, 16]]], ['call-void', "rt_w1d_sb_fuel_chk"], [ret, h]]
                 ]
             ],
             [
@@ -2918,6 +3032,7 @@ xa_air_rt_w1d_map_routines() ->
                 '->',
                 [val],
                 [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_map_find_slow", root, k, 1]],
                 [
                     'let*',
                     [
@@ -3015,6 +3130,7 @@ xa_air_rt_w1d_map_routines() ->
                 '->',
                 [val],
                 [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_map_find_slow", root, k, 2]],
                 [
                     'let*',
                     [
@@ -3108,6 +3224,7 @@ xa_air_rt_w1d_map_routines() ->
                 '->',
                 [val],
                 [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_map_find_slow", root, k, 0]],
                 [
                     'let*',
                     [
@@ -4517,6 +4634,7 @@ xa_air_rt_w1d_map_routines() ->
                 '->',
                 [val],
                 [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_map_put_slow", m, k, v]],
                 [
                     'let*',
                     [
@@ -5163,6 +5281,7 @@ xa_air_rt_w1d_map_routines() ->
                 '->',
                 [val],
                 [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_fbip_map_put_slow", m, k, v]],
                 [
                     'let*',
                     [
@@ -6977,6 +7096,7 @@ xa_air_rt_w1d_map_routines() ->
                                         [rlen, i64, ['-', sj, si]],
                                         [h, i64, [call, "rt_w1d_hash_bytes", rptr, rlen]]
                                     ],
+                                    ['call-void', "rt_w1d_sb_fuel_chk"],
                                     [
                                         while,
                                         ['==', 1, 1],
@@ -11183,7 +11303,16 @@ xa_air_rt_w1d_pvec_routines() ->
                         [
                             'let',
                             [[wv, i64, ['val->i64', val_v]]],
-                            ['if', ['!=', ['and', wv, 7], 0], [tailcall, "rt_w1d_err_i32_rng_val"]],
+                            [
+                                'if',
+                                ['!=', ['and', wv, 7], 0],
+                                [
+                                    'if',
+                                    ['==', ['and', wv, 7], 6],
+                                    [tailcall, "rt_w1d_err_i32_rng_val"],
+                                    [tailcall, "rt_w1d_err_not_num_val"]
+                                ]
+                            ],
                             [
                                 'let',
                                 [[iv, i64, [sar, wv, 3]]],
@@ -11805,7 +11934,16 @@ xa_air_rt_w1d_pvec_routines() ->
                         [
                             'let',
                             [[wv, i64, ['val->i64', val_v]]],
-                            ['if', ['!=', ['and', wv, 7], 0], [tailcall, "rt_w1d_err_u8_rng_val"]],
+                            [
+                                'if',
+                                ['!=', ['and', wv, 7], 0],
+                                [
+                                    'if',
+                                    ['==', ['and', wv, 7], 6],
+                                    [tailcall, "rt_w1d_err_u8_rng_val"],
+                                    [tailcall, "rt_w1d_err_not_num_val"]
+                                ]
+                            ],
                             [
                                 'let',
                                 [[bv, i64, [sar, wv, 3]]],
@@ -12076,7 +12214,7 @@ xa_air_rt_w1d_bytes_routines() ->
                 'let*',
                 [
                     [w, i64, ['val->i64', x]],
-                    [n, i64, ['if', ['==', ['and', w, 7], 0], [sar, w, 3], [call, "rt_w1d_val_to_u64", x]]],
+                    [n, i64, ['if', ['==', ['and', w, 7], 0], [sar, w, 3], [call, "rt_w1d_val_to_low_u64", x]]],
                     [b, i64, ['and', n, 255]],
                     [tbl, i64, ['val->i64', [data, "rt_d_byte_strs"]]]
                 ],
@@ -12093,7 +12231,7 @@ xa_air_rt_w1d_bytes_routines() ->
                 'let*',
                 [
                     [w, i64, ['val->i64', x]],
-                    [v, i64, ['if', ['==', ['and', w, 7], 0], [sar, w, 3], [call, "rt_w1d_val_to_u64", x]]],
+                    [v, i64, ['if', ['==', ['and', w, 7], 0], [sar, w, 3], [call, "rt_w1d_val_to_low_u64", x]]],
                     [p, i64, [call, "rt_alloc", 24]],
                     [pp, ptr, ['i64->ptr', p]]
                 ],
@@ -12113,7 +12251,7 @@ xa_air_rt_w1d_bytes_routines() ->
                 'let*',
                 [
                     [w, i64, ['val->i64', x]],
-                    [v, i64, ['if', ['==', ['and', w, 7], 0], [sar, w, 3], [call, "rt_w1d_val_to_u64", x]]],
+                    [v, i64, ['if', ['==', ['and', w, 7], 0], [sar, w, 3], [call, "rt_w1d_val_to_low_u64", x]]],
                     [p, i64, [call, "rt_alloc", 32]],
                     [pp, ptr, ['i64->ptr', p]]
                 ],
@@ -12238,7 +12376,7 @@ xa_air_rt_w1d_bytes_routines() ->
                         'let*',
                         [
                             [wv, i64, ['val->i64', val_v]],
-                            [uv, i64, ['if', ['==', ['and', wv, 7], 0], [sar, wv, 3], [call, "rt_w1d_val_to_u64", val_v]]],
+                            [uv, i64, ['if', ['==', ['and', wv, 7], 0], [sar, wv, 3], [call, "rt_w1d_val_to_low_u64", val_v]]],
                             [out, val, [call, "rt_str_alloc", slen]],
                             [oo, i64, ['-', ['val->i64', out], 2]],
                             [os, i64, ['-', ['val->i64', s], 2]]
@@ -14588,6 +14726,7 @@ xa_air_rt_w1d_poly_routines() ->
                                             ],
                                             ['if', ['!=', ca_cnt, cb_cnt], [ret, 0]],
                                             ['if', ['==', ca_cnt, 0], [ret, 1]],
+                                            ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', ca_cnt, 1]]],
                                             [tailcall, "rt_w1d_hnode_subset", [load, val, ['i64->ptr', pa_i], 16], cb]
                                         ]
                                     ],

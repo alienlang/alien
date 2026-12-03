@@ -2427,8 +2427,8 @@ func xaAirRtFoldMem(mty any, baseForm any, offForm any) any {
 	}
 }
 
-// Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
-// and eliding constant-true tests—before falling back to value evaluation.
+// Lowers boolean conditions directly into CFG branches (inverting `not`, short-circuiting `b1` `and`/`or`,
+// and eliding constant-true tests) before falling back to value evaluation.
 func xaAirRtStepCond(condE any, tb any, targs any, fb any, fargs any, kstk any, st any) any {
 	if alTruthy(xaAirRtConstTrueP(condE)) {
 		return xaAirRtApplyKUnit(kstk, xaAirRtCloseWithJump(tb, targs, st))
@@ -5194,17 +5194,15 @@ func xaAirRtCoreIoErrRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
-			"rt_clo_name",
-			[]any{[]any{alSym("clo"), alSym("val")}},
+			"rt_clo_name_in_table",
+			[]any{[]any{alSym("w"), alSym("i64")}, []any{alSym("tbl"), alSym("i64")}},
 			alSym("->"),
-			[]any{alSym("val")},
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
-				alSym("let*"),
-				[]any{
-					[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("clo")}},
-					[]any{alSym("cur"), alSym("i64"), []any{alSym("sym-addr"), "xa_exports_table"}},
-					[]any{alSym("name"), alSym("i64"), 0},
-				},
+				alSym("let"),
+				[]any{[]any{alSym("cur"), alSym("i64"), alSym("tbl")}},
+				[]any{alSym("if"), []any{alSym("=="), alSym("cur"), 0}, []any{alSym("ret"), 0}},
 				[]any{
 					alSym("while"),
 					[]any{
@@ -5224,16 +5222,102 @@ func xaAirRtCoreIoErrRoutines() any {
 							alSym("w"),
 						},
 						[]any{
-							alSym("progn"),
-							[]any{
-								alSym("set!"),
-								alSym("name"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0},
-							},
-							[]any{alSym("break")},
+							alSym("ret"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0},
 						},
 					},
 					[]any{alSym("set!"), alSym("cur"), []any{alSym("+"), alSym("cur"), 24}},
+				},
+				[]any{alSym("ret"), 0},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_clo_name",
+			[]any{[]any{alSym("clo"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("clo")}},
+					[]any{
+						alSym("name"),
+						alSym("i64"),
+						[]any{
+							alSym("call"),
+							"rt_clo_name_in_table",
+							alSym("w"),
+							[]any{alSym("sym-addr"), "xa_exports_table"},
+						},
+					},
+					[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("and"), []any{alSym("=="), alSym("name"), 0}, []any{alSym("!="), alSym("tc"), 0}},
+					[]any{
+						alSym("progn"),
+						[]any{
+							alSym("set!"),
+							alSym("name"),
+							[]any{
+								alSym("call"),
+								"rt_clo_name_in_table",
+								alSym("w"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 296}},
+									0,
+								},
+							},
+						},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("node"),
+									alSym("i64"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 400}},
+										0,
+									},
+								},
+							},
+							[]any{
+								alSym("while"),
+								[]any{alSym("and"), []any{alSym("=="), alSym("name"), 0}, []any{alSym("!="), alSym("node"), 0}},
+								[]any{
+									alSym("set!"),
+									alSym("name"),
+									[]any{
+										alSym("call"),
+										"rt_clo_name_in_table",
+										alSym("w"),
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("node"), 33554376}},
+											0,
+										},
+									},
+								},
+								[]any{
+									alSym("set!"),
+									alSym("node"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("node"), 33554424}},
+										0,
+									},
+								},
+							},
+						},
+					},
 				},
 				[]any{
 					alSym("let"),
@@ -10114,7 +10198,12 @@ func xaAirRtCoreStrRoutines() any {
 							[]any{alSym("!="), []any{alSym("and"), alSym("ws"), 7}, 2},
 							[]any{
 								alSym("progn"),
-								[]any{alSym("call-void"), "rt_err_expects", []any{alSym("data"), "rt_d_efs_sapp"}, alSym("ws")},
+								[]any{
+									alSym("if"),
+									[]any{alSym(">"), alSym("argc"), 1030},
+									[]any{alSym("call-void"), "rt_err_expects", []any{alSym("data"), "rt_d_efs_sapp"}, alSym("ws")},
+									[]any{alSym("call-void"), "rt_err_not_str"},
+								},
 								[]any{alSym("ret"), []any{nil}},
 							},
 						},
@@ -14790,6 +14879,7 @@ func xaAirRtBcloRefsFromFnLists(fnLists any, data any, cmod any, tbl any) any {
 	return reverse(alTail(r3))
 }
 
+// Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
 func xaAirRtShakenModAndLblMapOpts(target any, userLmod any, extraRoots any, fixEffP any) any {
 	uRefs := func() any { if (userLmod == nil) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(userLmod), nil) }()
 	return xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP)

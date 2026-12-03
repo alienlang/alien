@@ -3,16 +3,22 @@
 -export([adt_core__unwrap_or/2, adt_core__score_result/1, swap/1, apply_twice/2, demo/0]).
 -export_type([entryvec/0, scoremap/0, entryindex/0]).
 
+%% Generic single-field immutable wrapper struct.
 -record(adt_core__box, {val}).
 
+%% Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 %% -type adt_core__option(A) :: {none} | {some, A}.
 
+%% Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`).
 %% -type adt_core__result(Ok, Err) :: {ok, Ok} | {err, Err}.
 
+%% Fixed-element integer vector representing one agent's `(index, index^2)` entry.
 -type entryvec() :: list(integer()).
 
+%% Map associating string keys with 64-bit integer scores.
 -type scoremap() :: #{string() => integer()}.
 
+%% Map indexing agent name strings to their `EntryVec` pairs.
 -type entryindex() :: #{string() => entryvec()}.
 
 % module adt.core

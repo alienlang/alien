@@ -31,10 +31,13 @@ def al_list_head_or(xs, d):  # head of list or default when empty
     if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
     return d if len(xs) == 0 else xs[0]
 
+# TCP port number used for local loopback actor node communication.
 type Port = int
 
+# Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = list[int]
 
+# Message protocol ADT exchanged between the TCP server and client actor nodes.
 @dataclass(frozen=True)
 class TcpReq:
     n: Any

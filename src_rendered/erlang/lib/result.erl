@@ -2,8 +2,10 @@
 -module(result).
 -export([option_unwrap_or/2, option_map/2, option_and_then/2, option_or/2, result_unwrap_or/2, result_map/2, result_map_err/2, result_and_then/2, result_to_option/1, option_to_result/2, map_get_opt/2, vec_get_opt/2, pvec_get_opt/2, list_head_opt/1, from_try/1, parse_lisp_result/1]).
 
+%% Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 %% -type option(A) :: {none} | {some, A}.
 
+%% Fallible outcome ADT representing either a success value (`Ok`) or an error payload (`Err`).
 %% -type result(Ok, Err) :: {ok, Ok} | {err, Err}.
 
 % module result

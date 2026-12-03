@@ -4477,6 +4477,7 @@ function xaAirVTypeIsP(ty, name) {
   return (al_bool((!(ty === null))) && al_equal(String(ty), name));
 }
 
+/** Checks whether a static data kind represents a tagged heap `val` constant. */
 function xaAirVDataKindValP(kind) {
   return (
     al_equal(kind, "string") ||
@@ -4502,6 +4503,7 @@ function xaAirVDataKindValP(kind) {
   );
 }
 
+/** Checks whether an operand evaluates to a tagged `val`, resolving `imm-data` via the module data-kind map. */
 function xaAirVOpIsValP(op, valtbl, dataMap) {
   if (al_eq(xaAirVOpTag(op), sym("imm-data"))) {
     const kind = xaSbGetVal(xaAirVOpArg1(op), dataMap);
@@ -5594,7 +5596,10 @@ function xaAirVCheckTcIdx(idxOp, opstr, sname, qwords, privP, valtbl, fnName, bl
   }
 }
 
-/** Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds. */
+/**
+ * Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
+ * Sandboxed builtin fast paths may read the sandbox mode, but only privileged code can write it.
+ */
 function xaAirVCheckTcOp(opstr, args, dsts, valtbl, privP, fnName, blkName, src, errs) {
   if ((!(al_equal(opstr, "l.tc.load") || al_equal(opstr, "l.tc.store")))) {
     return errs;
@@ -5611,8 +5616,17 @@ function xaAirVCheckTcOp(opstr, args, dsts, valtbl, privP, fnName, blkName, src,
       const scannedP = nth(1n, sinfo);
       const qwords = xaAirTcSlotQwords(sname);
       const nrem = xaListLen(rem);
+      const readSandboxP = (
+        al_equal(sname, "sandbox")
+          ? (
+            al_equal(opstr, "l.tc.load")
+              ? ((nrem === 1n) ? (pairp(dsts) ? xaAirVTypeIsP(xaAirVDstType(head(dsts)), "i64") : null) : null)
+              : null
+          )
+          : null
+      );
       const ep = (
-        ((privP === null) && (xaAirTcSlotPublicP(sname) === null))
+        ((privP === null) && (xaAirTcSlotPublicP(sname) === null) && (readSandboxP === null))
           ? xaAirVPushErr(errs, fnName, blkName, src, ("l.tc.load/store on privileged TC slot requires privileged module: " + sname))
           : errs
       );
@@ -9915,6 +9929,7 @@ function xaAirVHdrKindValidP(kind) {
   );
 }
 
+/** Identifies heap object header kinds that contain at least one GC-traced `val` field. */
 function xaAirVHdrKindHasValP(kind) {
   return (
     al_bool((kind === 8n)) ||
@@ -9943,6 +9958,7 @@ function xaAirVHdrKindHasValP(kind) {
   );
 }
 
+/** Validates that an allocation byte size satisfies the exact or minimum size rule for a heap header kind. */
 function xaAirVHdrKindSizeOkP(kind, sz) {
   if ((kind === 8n)) {
     return al_bool((sz === 24n));
@@ -9972,6 +9988,7 @@ function xaAirVHdrKindSizeOkP(kind, sz) {
   }
 }
 
+/** Identifies internal runtime header kinds whose allocation is restricted to privileged modules. */
 function xaAirVHdrKindPrivAllocP(kind) {
   return (
     al_bool((kind === 24n)) ||
@@ -9985,6 +10002,7 @@ function xaAirVHdrKindPrivAllocP(kind) {
   );
 }
 
+/** Identifies header kinds with non-`val` payload fields that cannot be initialized solely via `l.alloc.fill`. */
 function xaAirVHdrKindNoFillP(kind) {
   return al_or(
     xaAirVHdrKindPrivAllocP(kind),
@@ -9992,6 +10010,7 @@ function xaAirVHdrKindNoFillP(kind) {
   );
 }
 
+/** Checks whether a byte range `[off, off + width)` overlaps any GC-traced `val` field for a header kind and size. */
 function xaAirVHdrRangeHitsValP(kind, hsz, off, width) {
   const end = (off + width);
   if ((kind === 8n)) {
@@ -10014,6 +10033,7 @@ function xaAirVHdrRangeHitsValP(kind, hsz, off, width) {
   }
 }
 
+/** Extracts the destination base-pointer operand from bulk, indexed, vector, or atomic write ops, or nil. */
 function xaAirVWriteBaseOp(opstr, args) {
   if ((al_equal(opstr, "l.memset") || al_equal(opstr, "l.memcpy"))) {
     if (pairp(args)) {
@@ -10256,6 +10276,7 @@ function xaAirVCheckUntaggedStore(opstr, args, st, valtbl, dataMap, privP, fnNam
   }
 }
 
+/** Steps through one block tracking untagged `l.alloc` pointers and checking pre-`l.tag` init and safepoint safety. */
 function xaAirVStepAllocInsts(insts, i, n, rstk, untagged, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, errs) {
   if ((i >= n)) {
     return [rstk, untagged, errs];
@@ -11381,6 +11402,7 @@ function xaAirVBuildDataMapOpts(dataList, dataMap, privP, errs) {
   }
 }
 
+/** Builds the module static-data kind map with privileged data kinds enabled by default. */
 function xaAirVBuildDataMap(dataList, dataMap, errs) {
   return xaAirVBuildDataMapOpts(dataList, dataMap, true, errs);
 }
@@ -11566,6 +11588,7 @@ function xaAirM4aCheckRejectAll(cases, privOpt, errs) {
   }
 }
 
+/** Self-test helper asserting that every positive AIR test case parses and passes verification cleanly. */
 function xaAirM4aCheckPassAll(cases, privOpt, errs) {
   if ((cases === null)) {
     return errs;
@@ -11709,6 +11732,14 @@ function xaAirM4aSelftest() {
     [
       "unpriv-tc-caps-mask",
       "(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store caps-mask n) (ret n))))"
+    ],
+    [
+      "unpriv-tc-sandbox-store",
+      "(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store sandbox n) (ret n))))"
+    ],
+    [
+      "unpriv-tc-sandbox-index",
+      "(air-module m (func f ((n i64)) -> (i64) (attrs (effects read) (caps)) (block entry ((n i64)) (= (r i64) (l.tc.load sandbox n)) (ret r))))"
     ],
     [
       "unpriv-tc-neg-idx",

@@ -4895,6 +4895,7 @@ xa_air_ra_clob_filter_sps(Sps, ExplicitPosM, Acc) ->
             end
     end.
 
+%% Checks whether an integer list is already strictly ascending after `prev`.
 xa_air_ra_strict_asc_loop(Xs, Prev) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -4904,6 +4905,7 @@ xa_air_ra_strict_asc_loop(Xs, Prev) ->
         end
     end.
 
+%% Normalizes an integer list into a strictly ascending sorted set, returning it unchanged when already canonical.
 xa_air_ra_ensure_iset(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -6341,6 +6343,7 @@ xa_air_ra_resolve_all_parcopies(Ord, Blks, LocMap, VrepM, TmpReg, Acc) ->
             xa_air_ra_resolve_all_parcopies(al_cdr(Ord), Blks, LocMap, VrepM, TmpReg, Acc1)
     end.
 
+%% Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
 xa_air_ra_offset_gc_loc_only(Vregs, I, N, K, LocMap) ->
     case (I >= N) of
         true -> LocMap;
@@ -6360,6 +6363,7 @@ xa_air_ra_offset_gc_loc_only(Vregs, I, N, K, LocMap) ->
             end
     end.
 
+%% Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
 xa_air_ra_build_simd_vrep_map(Vregs, I, N, M) ->
     case (I >= N) of
         true -> M;
@@ -6372,6 +6376,7 @@ xa_air_ra_build_simd_vrep_map(Vregs, I, N, M) ->
             end
     end.
 
+%% Returns true if any block in `ord` carries parallel edge copies requiring resolution.
 xa_air_ra_has_any_ecs_p(Ord, Blks) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> nil;
@@ -6688,6 +6693,7 @@ end + al_wrap((xa_list_len(SavedRawsave) + xa_list_len(SavedFpsave))))))),
         al_nth(0, Splan)
     ]).
 
+%% Finalizes frame layout and RA result with optional parcopy skipping while always building move lists.
 xa_air_ra_finalize_frame_and_res_opt(Mode, Mfn, Target, Order, Ivinfo, Ivs, LocMap, GcNext, RawNext, RawSizes, SkipParcopyP) ->
     xa_air_ra_finalize_frame_and_res_opts(
         Mode,
@@ -7152,6 +7158,7 @@ xa_air_ra_allocate_opts(Mfn, Target, NeedMovesP) ->
             end
     end.
 
+%% Full linear-scan register allocator entry point with move-list generation enabled.
 xa_air_ra_allocate(Mfn, Target) ->
     xa_air_ra_allocate_opts(Mfn, Target, true).
 
@@ -7910,6 +7917,7 @@ xa_air_ra_allocate_fast_opts(Mfn, Target, NeedMovesP) ->
         NeedMovesP
     ).
 
+%% Fast O(N) sandbox register allocator entry point with move-list generation enabled.
 xa_air_ra_allocate_fast(Mfn, Target) ->
     xa_air_ra_allocate_fast_opts(Mfn, Target, true).
 
