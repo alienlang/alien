@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 466 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 468 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4067,16 +4067,16 @@ function xaO2ThreadInst(ins, ftbl) {
 }
 
 /** O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32. */
-function xaPeepO2FoldLea(prev, ins, op2, acc) {
+function xaPeepO2FoldLea(prev, ins, op2, acc, nextIns) {
   if ((nth(1n, prev) === nth(1n, ins))) {
     if ((op2 === 4n)) {
-      return xaPeepO2Emit(ins, tail(acc));
+      return xaPeepO2Emit(ins, tail(acc), nextIns);
     } else if (((op2 === 1n) && (!(nth(2n, ins) === nth(1n, ins))))) {
-      return xaPeepO2Emit(ins, tail(acc));
+      return xaPeepO2Emit(ins, tail(acc), nextIns);
     } else if ((((op2 === 2n) || (op2 === 14n)) && (nth(1n, prev) === nth(2n, ins)))) {
       const sum_2 = (nth(3n, prev) + nth(3n, ins));
       if (al_truthy(xaI32Fits(sum_2))) {
-        return xaPeepO2Emit([op2, nth(1n, ins), nth(2n, prev), sum_2], tail(acc));
+        return xaPeepO2Emit([op2, nth(1n, ins), nth(2n, prev), sum_2], tail(acc), nextIns);
       } else {
         return cons(ins, acc);
       }
@@ -4091,33 +4091,217 @@ function xaPeepO2FoldLea(prev, ins, op2, acc) {
 /** Test whether an instruction writes a register or imposes a barrier to cross-instruction peephole copy tracking. */
 function xaPeepOpModifiesRegP(ins, reg) {
   const op = head(ins);
-  if (((op === 0n) || (op === 5n) || (op === 6n) || (op === 7n) || (op === 8n) || (op === 9n) || (op === 18n) || (op === 19n) || (op === 21n) || (op === 50n) || (op === 60n) || (op === 62n) || (op === 63n))) {
-    return true;
-  } else if (((op === 1n) || (op === 2n) || (op === 4n) || (op === 14n) || (op === 16n) || (op === 38n) || (op === 40n) || (op === 42n) || (op === 44n) || (op === 70n) || (op === 80n) || (op === 94n) || (op === 11n) || (op === 12n) || (op === 23n) || (op === 24n) || (op === 25n) || (op === 26n) || (op === 27n) || (op === 31n) || (op === 32n) || (op === 33n) || (op === 34n) || (op === 35n) || (op === 36n))) {
-    return al_bool((nth(1n, ins) === reg));
-  } else {
+  switch (op) {
+    case 3n:
+    case 10n:
+    case 13n:
+    case 17n:
+    case 22n:
+    case 28n:
+    case 39n:
+    case 41n:
+    case 43n:
+    case 45n:
+    case 71n:
+    case 75n:
+    case 136n:
+    case 142n:
+    case 144n:
+    case 150n:
+    case 79n:
+    case 81n:
+    case 82n:
+    case 83n:
+    case 85n:
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 91n:
+    case 92n:
+    case 94n:
+    case 95n:
+    case 96n:
+    case 97n:
+    case 98n:
+    case 99n:
+    case 100n:
+    case 101n:
+    case 102n:
+    case 105n:
+    case 106n:
+    case 107n:
+    case 108n:
+    case 109n:
+    case 110n:
+    case 111n:
+    case 112n:
+    case 113n:
+    case 114n:
+    case 115n:
+    case 116n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 121n:
+    case 122n:
+    case 123n:
+    case 124n:
+    case 125n:
+    case 126n:
+    case 127n:
+    case 128n:
+    case 129n:
+    case 130n:
+    case 131n:
+    case 133n:
+    case 134n:
+    {
+      return null;
+    }
+    case 1n:
+    case 2n:
+    case 4n:
+    case 11n:
+    case 12n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 29n:
+    case 30n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 37n:
+    case 38n:
+    case 40n:
+    case 42n:
+    case 44n:
+    case 56n:
+    case 57n:
+    case 58n:
+    case 61n:
+    case 62n:
+    case 67n:
+    case 69n:
+    case 70n:
+    case 77n:
+    case 78n:
+    case 80n:
+    case 84n:
+    case 93n:
+    case 120n:
+    case 132n:
+    case 135n:
+    case 137n:
+    case 138n:
+    case 139n:
+    case 141n:
+    case 143n:
+    case 145n:
+    case 148n:
+    {
+      return al_bool((nth(1n, ins) === reg));
+    }
+    case 76n:
+    case 140n:
+    {
+      return al_bool((nth(2n, ins) === reg));
+    }
+    default:
+    {
+      return true;
+    }
+  }
+}
+
+/** Test whether a lookahead instruction is statically proven to clobber or not read EFLAGS. */
+function xaPeepEflagsSafeNextP(ins) {
+  if ((pairp(ins) === null)) {
     return null;
+  } else {
+    const op = head(ins);
+    switch (op) {
+      case 1n:
+      case 2n:
+      case 3n:
+      case 4n:
+      case 7n:
+      case 8n:
+      case 9n:
+      case 10n:
+      case 11n:
+      case 12n:
+      case 13n:
+      case 16n:
+      case 17n:
+      case 21n:
+      case 22n:
+      case 23n:
+      case 24n:
+      case 25n:
+      case 26n:
+      case 27n:
+      case 28n:
+      case 31n:
+      case 32n:
+      case 33n:
+      case 59n:
+      case 60n:
+      {
+        return true;
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** Scan lookahead instruction stream skipping nops and align directives to find the next real instruction. */
+function xaPeepNextRealIns(xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(xaPeepNopP(head(xs)))) {
+    return xaPeepNextRealIns(tail(xs));
+  } else if (al_truthy((() => {
+  const op = head(head(xs));
+  return (al_bool((op === 50n)) || al_bool((op === 51n)));
+})())) {
+    return xaPeepNextRealIns(tail(xs));
+  } else {
+    return head(xs);
   }
 }
 
 /** Process mov-rr against immediate previous instruction in O2 peephole pass. */
-function xaPeepO2EmitMov(prev, ins, acc) {
+function xaPeepO2EmitMov(prev, ins, acc, nextIns) {
   const op1 = head(prev);
   if ((op1 === 1n)) {
-    return xaPeepO2FoldMovmov(prev, ins, acc);
+    return xaPeepO2FoldMovmov(prev, ins, acc, nextIns);
   } else if ((op1 === 14n)) {
-    return xaPeepO2FoldLea(prev, ins, 1n, acc);
+    return xaPeepO2FoldLea(prev, ins, 1n, acc, nextIns);
   } else if (((op1 === 4n) && (nth(1n, prev) === nth(1n, ins)) && (!(nth(2n, ins) === nth(1n, ins))))) {
-    return xaPeepO2Emit(ins, tail(acc));
+    return xaPeepO2Emit(ins, tail(acc), nextIns);
   } else if (((op1 === 2n) && (nth(2n, prev) === 5n) && (nth(1n, prev) === nth(1n, ins)) && (!(nth(2n, ins) === nth(1n, ins))))) {
-    return xaPeepO2Emit(ins, tail(acc));
+    return xaPeepO2Emit(ins, tail(acc), nextIns);
   } else {
     return cons(ins, acc);
   }
 }
 
 /** Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding. */
-function xaPeepO2Emit(ins, acc) {
+function xaPeepO2Emit(ins, acc, nextIns) {
   if ((acc === null)) {
     return cons(ins, acc);
   } else {
@@ -4127,7 +4311,7 @@ function xaPeepO2Emit(ins, acc) {
     switch (op2) {
       case 0n:
       {
-        return xaPeepO2EmitLbl(ins, acc);
+        return xaPeepO2EmitLbl(ins, acc, nextIns);
       }
       case 1n:
       {
@@ -4142,24 +4326,24 @@ function xaPeepO2Emit(ins, acc) {
           if (((((i1 === rb) && (i2 === ra)) || ((i1 === ra) && (i2 === rb))) && (xaPeepOpModifiesRegP(prev, ra) === null) && (xaPeepOpModifiesRegP(prev, rb) === null))) {
             return acc;
           } else {
-            return xaPeepO2EmitMov(prev, ins, acc);
+            return xaPeepO2EmitMov(prev, ins, acc, nextIns);
           }
         } else {
-          return xaPeepO2EmitMov(prev, ins, acc);
+          return xaPeepO2EmitMov(prev, ins, acc, nextIns);
         }
       }
       case 2n:
       {
         if ((op1 === 1n)) {
           if (((nth(1n, prev) === nth(1n, ins)) && (nth(1n, prev) === nth(2n, ins)))) {
-            return xaPeepO2Emit([2n, nth(1n, ins), nth(2n, prev), nth(3n, ins)], tail(acc));
+            return xaPeepO2Emit([2n, nth(1n, ins), nth(2n, prev), nth(3n, ins)], tail(acc), nextIns);
           } else {
-            return xaPeepO2EmitCopy3(prev, ins, acc);
+            return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
           }
         } else if ((op1 === 14n)) {
-          return xaPeepO2FoldLea(prev, ins, 2n, acc);
+          return xaPeepO2FoldLea(prev, ins, 2n, acc, nextIns);
         } else if (((op1 === 3n) && (nth(1n, prev) === 5n) && (nth(2n, ins) === 5n) && (nth(2n, prev) === nth(3n, ins)))) {
-          return xaPeepO2FoldStoreload(nth(3n, prev), nth(1n, ins), acc);
+          return xaPeepO2FoldStoreload(nth(3n, prev), nth(1n, ins), acc, nextIns);
         } else if (((op1 === 2n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)) && (nth(3n, prev) === nth(3n, ins)) && (!(nth(1n, prev) === nth(2n, prev))))) {
           return acc;
         } else {
@@ -4171,7 +4355,7 @@ function xaPeepO2Emit(ins, acc) {
         if (((op1 === 2n) && (nth(2n, prev) === 5n) && (nth(1n, ins) === 5n) && (nth(1n, prev) === nth(3n, ins)) && (nth(3n, prev) === nth(2n, ins)) && (!(nth(1n, prev) === 5n)))) {
           return acc;
         } else if (((op1 === 3n) && (nth(1n, prev) === 5n) && (nth(1n, ins) === 5n) && (nth(2n, prev) === nth(2n, ins)))) {
-          return xaPeepO2Emit(ins, tail(acc));
+          return xaPeepO2Emit(ins, tail(acc), nextIns);
         } else {
           return cons(ins, acc);
         }
@@ -4179,31 +4363,31 @@ function xaPeepO2Emit(ins, acc) {
       case 4n:
       {
         if ((op1 === 14n)) {
-          return xaPeepO2FoldLea(prev, ins, 4n, acc);
+          return xaPeepO2FoldLea(prev, ins, 4n, acc, nextIns);
         } else if (((op1 === 4n) && (nth(1n, prev) === nth(1n, ins)))) {
-          return xaPeepO2Emit(ins, tail(acc));
+          return xaPeepO2Emit(ins, tail(acc), nextIns);
         } else if ((op1 === 1n)) {
           if ((nth(1n, prev) === nth(1n, ins))) {
-            return xaPeepO2Emit(ins, tail(acc));
+            return xaPeepO2Emit(ins, tail(acc), nextIns);
           } else {
-            return xaPeepO2EmitCopy3(prev, ins, acc);
+            return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
           }
         } else if (((op1 === 2n) && (nth(2n, prev) === 5n) && (nth(1n, prev) === nth(1n, ins)))) {
-          return xaPeepO2Emit(ins, tail(acc));
+          return xaPeepO2Emit(ins, tail(acc), nextIns);
         } else {
           return cons(ins, acc);
         }
       }
       case 11n:
       {
-        if (al_equal(nth(2n, ins), 0n)) {
+        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           return acc;
-        } else if (((op1 === 11n) && (nth(1n, prev) === nth(1n, ins)))) {
+        } else if (((op1 === 11n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const sum_2 = (nth(2n, prev) + nth(2n, ins));
           if (al_equal(sum_2, 0n)) {
             return tail(acc);
           } else if (al_truthy(xaI32Fits(sum_2))) {
-            return xaPeepO2Emit([11n, nth(1n, ins), sum_2], tail(acc));
+            return xaPeepO2Emit([11n, nth(1n, ins), sum_2], tail(acc), nextIns);
           } else {
             return cons(ins, acc);
           }
@@ -4213,14 +4397,14 @@ function xaPeepO2Emit(ins, acc) {
       }
       case 12n:
       {
-        if (al_equal(nth(2n, ins), 0n)) {
+        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           return acc;
-        } else if (((op1 === 12n) && (nth(1n, prev) === nth(1n, ins)))) {
+        } else if (((op1 === 12n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const sum_2 = (nth(2n, prev) + nth(2n, ins));
           if (al_equal(sum_2, 0n)) {
             return tail(acc);
           } else if (al_truthy(xaI32Fits(sum_2))) {
-            return xaPeepO2Emit([12n, nth(1n, ins), sum_2], tail(acc));
+            return xaPeepO2Emit([12n, nth(1n, ins), sum_2], tail(acc), nextIns);
           } else {
             return cons(ins, acc);
           }
@@ -4232,12 +4416,12 @@ function xaPeepO2Emit(ins, acc) {
       {
         if ((op1 === 1n)) {
           if (((nth(1n, prev) === nth(1n, ins)) && (nth(1n, prev) === nth(2n, ins)))) {
-            return xaPeepO2Emit([14n, nth(1n, ins), nth(2n, prev), nth(3n, ins)], tail(acc));
+            return xaPeepO2Emit([14n, nth(1n, ins), nth(2n, prev), nth(3n, ins)], tail(acc), nextIns);
           } else {
-            return xaPeepO2EmitCopy3(prev, ins, acc);
+            return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
           }
         } else if ((op1 === 14n)) {
-          return xaPeepO2FoldLea(prev, ins, 14n, acc);
+          return xaPeepO2FoldLea(prev, ins, 14n, acc, nextIns);
         } else {
           return cons(ins, acc);
         }
@@ -4245,7 +4429,7 @@ function xaPeepO2Emit(ins, acc) {
       case 16n:
       {
         if ((op1 === 1n)) {
-          return xaPeepO2EmitCopy3(prev, ins, acc);
+          return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
         } else {
           return cons(ins, acc);
         }
@@ -4253,7 +4437,7 @@ function xaPeepO2Emit(ins, acc) {
       case 19n:
       {
         if ((op1 === 18n)) {
-          return xaPeepO2FoldPp(nth(1n, prev), nth(1n, ins), tail(acc));
+          return xaPeepO2FoldPp(nth(1n, prev), nth(1n, ins), tail(acc), nextIns);
         } else {
           return cons(ins, acc);
         }
@@ -4262,7 +4446,7 @@ function xaPeepO2Emit(ins, acc) {
       {
         if (((op1 === 31n) && (nth(1n, prev) === nth(1n, ins)))) {
           const k = (nth(2n, prev) & nth(2n, ins));
-          return xaPeepO2Emit([31n, nth(1n, ins), k], tail(acc));
+          return xaPeepO2Emit([31n, nth(1n, ins), k], tail(acc), nextIns);
         } else {
           return cons(ins, acc);
         }
@@ -4272,9 +4456,11 @@ function xaPeepO2Emit(ins, acc) {
         if (al_equal(nth(2n, ins), 0n)) {
           return acc;
         } else if (((op1 === 34n) && (nth(1n, prev) === nth(1n, ins)))) {
-          const sum_2 = (nth(2n, prev) + nth(2n, ins));
-          if ((sum_2 < 64n)) {
-            return xaPeepO2Emit([34n, nth(1n, ins), sum_2], tail(acc));
+          const k1 = nth(2n, prev);
+          const k2 = nth(2n, ins);
+          const sum_2 = (k1 + k2);
+          if (((k1 > 0n) && (k1 < 64n) && (k2 > 0n) && (k2 < 64n) && (sum_2 < 64n))) {
+            return xaPeepO2Emit([34n, nth(1n, ins), sum_2], tail(acc), nextIns);
           } else {
             return cons(ins, acc);
           }
@@ -4287,9 +4473,11 @@ function xaPeepO2Emit(ins, acc) {
         if (al_equal(nth(2n, ins), 0n)) {
           return acc;
         } else if (((op1 === 36n) && (nth(1n, prev) === nth(1n, ins)))) {
-          const sum_2 = (nth(2n, prev) + nth(2n, ins));
-          if ((sum_2 < 64n)) {
-            return xaPeepO2Emit([36n, nth(1n, ins), sum_2], tail(acc));
+          const k1 = nth(2n, prev);
+          const k2 = nth(2n, ins);
+          const sum_2 = (k1 + k2);
+          if (((k1 > 0n) && (k1 < 64n) && (k2 > 0n) && (k2 < 64n) && (sum_2 < 64n))) {
+            return xaPeepO2Emit([36n, nth(1n, ins), sum_2], tail(acc), nextIns);
           } else {
             return cons(ins, acc);
           }
@@ -4340,13 +4528,13 @@ function xaPeepO2Emit(ins, acc) {
 }
 
 /** Drop redundant jumps/conditional branches immediately preceding their target label (even across align16). */
-function xaPeepO2EmitLbl(ins, acc) {
+function xaPeepO2EmitLbl(ins, acc, nextIns) {
   const lbl = nth(1n, ins);
   const prev = head(acc);
   if (al_truthy(xaO2BranchToP(prev, lbl))) {
-    return xaPeepO2Emit(ins, tail(acc));
+    return xaPeepO2Emit(ins, tail(acc), nextIns);
   } else if (((head(prev) === 51n) && (!(tail(acc) === null)) && al_truthy(xaO2BranchToP(head(tail(acc)), lbl)))) {
-    return xaPeepO2Emit(ins, cons(prev, tail(tail(acc))));
+    return xaPeepO2Emit(ins, cons(prev, tail(tail(acc))), nextIns);
   } else {
     return cons(ins, acc);
   }
@@ -4368,16 +4556,16 @@ function xaPeepO2Copy3Rewrite(prev2, rc) {
 }
 
 /** O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC. */
-function xaPeepO2EmitCopy3(prev, ins, acc) {
+function xaPeepO2EmitCopy3(prev, ins, acc, nextIns) {
   if (((!(tail(acc) === null)) && (head(prev) === 1n))) {
     const prev2 = head(tail(acc));
     const op2a = head(prev2);
     if ((al_truthy(xaPeepO2Copy3SrcP(op2a)) && (nth(2n, prev) === nth(1n, prev2)) && (!(nth(1n, prev) === nth(2n, prev))) && al_truthy(xaO2OverwritesRegP(ins, nth(1n, prev2))))) {
       const rc = nth(1n, prev);
       if (((op2a === 1n) && (rc === nth(2n, prev2)))) {
-        return xaPeepO2Emit(ins, tail(tail(acc)));
+        return xaPeepO2Emit(ins, tail(tail(acc)), nextIns);
       } else {
-        return xaPeepO2Emit(ins, cons(xaPeepO2Copy3Rewrite(prev2, rc), tail(tail(acc))));
+        return xaPeepO2Emit(ins, cons(xaPeepO2Copy3Rewrite(prev2, rc), tail(tail(acc))), nextIns);
       }
     } else {
       return cons(ins, acc);
@@ -4388,7 +4576,7 @@ function xaPeepO2EmitCopy3(prev, ins, acc) {
 }
 
 /** O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding. */
-function xaPeepO2FoldMovmov(prev, ins, acc) {
+function xaPeepO2FoldMovmov(prev, ins, acc, nextIns) {
   const p1 = nth(1n, prev);
   const p2 = nth(2n, prev);
   const i1 = nth(1n, ins);
@@ -4399,30 +4587,30 @@ function xaPeepO2FoldMovmov(prev, ins, acc) {
     if ((p2 === i2)) {
       return acc;
     } else if ((!(i2 === i1))) {
-      return xaPeepO2Emit(ins, tail(acc));
+      return xaPeepO2Emit(ins, tail(acc), nextIns);
     } else {
       return cons(ins, acc);
     }
   } else {
-    return xaPeepO2EmitCopy3(prev, ins, acc);
+    return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
   }
 }
 
 /** Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole. */
-function xaPeepO2FoldPp(src, dst, acc) {
+function xaPeepO2FoldPp(src, dst, acc, nextIns) {
   if ((src === dst)) {
     return acc;
   } else {
-    return xaPeepO2Emit([1n, dst, src], acc);
+    return xaPeepO2Emit([1n, dst, src], acc, nextIns);
   }
 }
 
 /** Forward a stored rbp stack value directly into a subsequent reload during O2 peephole. */
-function xaPeepO2FoldStoreload(sreg, dreg, acc) {
+function xaPeepO2FoldStoreload(sreg, dreg, acc, nextIns) {
   if ((sreg === dreg)) {
     return acc;
   } else {
-    return xaPeepO2Emit([1n, dreg, sreg], acc);
+    return xaPeepO2Emit([1n, dreg, sreg], acc, nextIns);
   }
 }
 
@@ -4443,13 +4631,14 @@ function xaPeepO2Loop(xs, acc, ftbl, dead, chg) {
     const orig = head(xs);
     const i0 = xaPeepO2NormLea(orig);
     const r1 = tail(xs);
+    const nextIns = xaPeepNextRealIns(r1);
     const op0 = head(i0);
     if (al_truthy(dead)) {
       if ((op0 === 0n)) {
-        const a1 = xaPeepO2Emit(i0, acc);
+        const a1 = xaPeepO2Emit(i0, acc, nextIns);
         return xaPeepO2Loop(r1, a1, ftbl, null, (al_truthy(chg) ? chg : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))));
       } else if (al_truthy(xaO2PseudoP(op0))) {
-        const a1 = xaPeepO2Emit(i0, acc);
+        const a1 = xaPeepO2Emit(i0, acc, nextIns);
         return xaPeepO2Loop(r1, a1, ftbl, true, (al_truthy(chg) ? chg : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))));
       } else {
         return xaPeepO2Loop(r1, acc, ftbl, true, true);
@@ -4459,7 +4648,7 @@ function xaPeepO2Loop(xs, acc, ftbl, dead, chg) {
     } else {
       const ti = (((!(ftbl === null)) && ((op0 === 7n) || (op0 === 8n) || (op0 === 5n) || (op0 === 6n))) ? xaO2ThreadInst(i0, ftbl) : i0);
       const top = head(ti);
-      const a1 = xaPeepO2Emit(ti, acc);
+      const a1 = xaPeepO2Emit(ti, acc, nextIns);
       const nchg = (al_truthy(chg) ? chg : al_bool((!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))));
       return xaPeepO2Loop(r1, a1, ftbl, xaO2TermP(top), nchg);
     }

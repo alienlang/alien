@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 779 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 782 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -437,10 +437,33 @@ def xa_emit_atom_into(expr, reg, ctx, mod):
         else:
             return xa_cg_quote_into(nth(1, expr), reg, mod)
 
-# Evaluate a two-argument expression pair into rdi (7) and rsi (6), spilling the first only when the second is non-atomic.
+# Test whether an atomic expression is pure and immutable across subexpression evaluation.
+def xa_cg_atom_pure_p(expr, ctx):
+    if (expr is None):
+        return True
+    elif numberp(expr):
+        return True
+    elif stringp(expr):
+        return True
+    elif symbolp(expr):
+        sname = str(expr)
+        return (al_bool((xa_avl_get(sname, xa_fnctx_xfcmut(ctx)) is None)) and al_bool((xa_avl_get(sname, xa_fnctx_xfcboxed(ctx)) is None)))
+    elif (pairp(expr) and symbolp(head(expr)) and al_equal(str(head(expr)), "quote")):
+        return True
+    else:
+        return None
+
+# Evaluate a two-argument expression pair into rdi (7) and rsi (6), spilling the first only when both operands are non-atomic.
 def xa_cg_pair_args(e1, e2, ctx, mod):
     if al_truthy(xa_atom_in_p(e2, ctx)):
         return xa_cg_pair_args_atom(e1, e2, ctx, mod)
+    elif (al_truthy(xa_atom_in_p(e1, ctx)) and al_truthy(xa_cg_atom_pure_p(e1, ctx))):
+        saved = xa_fnctx_xfcslot(ctx)
+        r2 = xa_cg_expr(e2, None, ctx, mod)
+        ctx1 = xa_ctx_restore_car(saved, r2)
+        __th_1 = xa_emit(tail(r2), mov_rr(6, 0))
+        __th_2 = xa_emit_atom_into(e1, 7, ctx1, __th_1)
+        return cons(ctx1, __th_2)
     else:
         saved = xa_fnctx_xfcslot(ctx)
         sp = xa_ctx_alloc_slot(ctx)
@@ -452,6 +475,39 @@ def xa_cg_pair_args(e1, e2, ctx, mod):
         r2 = xa_cg_expr(e2, None, ctx2, m1)
         ctx3 = xa_ctx_restore_car(saved, r2)
         return cons(ctx3, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rm(7, 5, xa_slot_off(s0))))
+
+# Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
+def xa_cg_pair_args_alu(e1, e2, ctx, mod):
+    if al_truthy(xa_atom_in_p(e2, ctx)):
+        if al_truthy(xa_atom_in_p(e1, ctx)):
+            __th_1 = mod
+            __th_2 = xa_emit_atom_into(e1, 0, ctx, __th_1)
+            __th_3 = xa_emit_atom_into(e2, 6, ctx, __th_2)
+            return cons(ctx, __th_3)
+        else:
+            saved = xa_fnctx_xfcslot(ctx)
+            r1 = xa_cg_expr(e1, None, ctx, mod)
+            ctx1 = xa_ctx_restore_car(saved, r1)
+            m1 = xa_emit_atom_into(e2, 6, ctx1, tail(r1))
+            return cons(ctx1, m1)
+    elif (al_truthy(xa_atom_in_p(e1, ctx)) and al_truthy(xa_cg_atom_pure_p(e1, ctx))):
+        saved = xa_fnctx_xfcslot(ctx)
+        r2 = xa_cg_expr(e2, None, ctx, mod)
+        ctx1 = xa_ctx_restore_car(saved, r2)
+        __th_1 = xa_emit(tail(r2), mov_rr(6, 0))
+        __th_2 = xa_emit_atom_into(e1, 0, ctx1, __th_1)
+        return cons(ctx1, __th_2)
+    else:
+        saved = xa_fnctx_xfcslot(ctx)
+        sp = xa_ctx_alloc_slot(ctx)
+        s0 = head(sp)
+        ctx1 = tail(sp)
+        r1 = xa_cg_expr(e1, None, ctx1, mod)
+        ctx2 = xa_ctx_restore_car(xa_fnctx_xfcslot(ctx1), r1)
+        m1 = xa_emit(tail(r1), mov_mr(5, xa_slot_off(s0), 0))
+        r2 = xa_cg_expr(e2, None, ctx2, m1)
+        ctx3 = xa_ctx_restore_car(saved, r2)
+        return cons(ctx3, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rm(0, 5, xa_slot_off(s0))))
 
 # Fast path for evaluating a binary argument pair into rdi/rsi when the second operand is atomic.
 def xa_cg_pair_args_atom(e1, e2, ctx, mod):
@@ -5990,6 +6046,10 @@ def xa_cg_builtin_checked(hname, binfo, args, argc, intail, ctx, mod):
         return xa_cg_inline_sliceref_over(args, intail, ctx, mod)
     elif (al_equal(argc, 2) and al_equal(hname, "char-code-at")):
         return xa_cg_inline_cca_over(args, intail, ctx, mod)
+    elif (al_equal(argc, 3) and al_equal(hname, "string-eq-at")):
+        return xa_cg_fixed3("rt_b_string_eq_at", args, intail, ctx, mod)
+    elif (al_equal(argc, 2) and al_equal(hname, "slice-eq")):
+        return xa_cg_fixed2("rt_b_slice_eq", args, intail, ctx, mod)
     elif (al_equal(hname, "fx+") and al_equal(argc, 2)):
         return xa_cg_inline_fxaddsub(23, 11, head(args), nth(1, args), intail, ctx, mod)
     elif (al_equal(hname, "fx-") and al_equal(argc, 1)):
@@ -8961,14 +9021,18 @@ def xa_cg_inline_tag5len(sub, slowlbl, arg, intail, ctx, mod):
 
 # Emit an inline tag-5 length load from a caller-specified payload offset (e.g., `+19` for `slice-len`) with cold fallback.
 def xa_cg_inline_tag5len_off(sub, off, slowlbl, arg, intail, ctx, mod):
+    isslice = (al_equal(sub, 200) and al_equal(xa_expr_type(arg, ctx, mod), "slice"))
     saved = xa_fnctx_xfcslot(ctx)
     r1 = xa_cg_expr(arg, None, ctx, mod)
     ctx1 = xa_ctx_restore_car(saved, r1)
-    lp1 = xa_cmod_label(".Ls", tail(r1))
-    lslow = head(lp1)
-    lp2 = xa_cmod_label(".Ld", tail(lp1))
-    ldone = head(lp2)
-    return cons(ctx1, xa_emit(xa_emit(tail(lp2), lea_rm(1, 0, -5)), test_ri(1, 7), jcc("ne", lslow), mov_rm(1, 0, -5), and_ri(1, 248), cmp_ri(1, sub), jcc("ne", lslow), mov_rm(0, 0, off), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([1, 7, 0]), xa_cmod_emit_cold([9, slowlbl]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
+    if al_truthy(isslice):
+        return cons(ctx1, xa_emit(xa_emit(tail(r1), mov_rm(0, 0, off)), shl_ri(0, 3), xa_finish_tail(intail, ctx1)))
+    else:
+        lp1 = xa_cmod_label(".Ls", tail(r1))
+        lslow = head(lp1)
+        lp2 = xa_cmod_label(".Ld", tail(lp1))
+        ldone = head(lp2)
+        return cons(ctx1, xa_emit(xa_emit(tail(lp2), lea_rm(1, 0, -5)), test_ri(1, 7), jcc("ne", lslow), mov_rm(1, 0, -5), and_ri(1, 248), cmp_ri(1, sub), jcc("ne", lslow), mov_rm(0, 0, off), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([1, 7, 0]), xa_cmod_emit_cold([9, slowlbl]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
 
 # Emit a fixnum tag check on index register `rsi` unless statically proven a fixnum.
 def xa_cg_vecref_idx_tag(isfix, lslow, mod):
@@ -9213,6 +9277,17 @@ def xa_cg_chk_fix2(isf1, isf2, mod):
     else:
         return xa_emit(mod, mov_rr(0, 7), or_rr(0, 6), test_ri(0, 7), jcc("ne", "rt_err_not_num"))
 
+# Emit fixnum tag checks for binary ALU operands residing in `rax` (0) and `rsi` (6).
+def xa_cg_chk_fix_alu(isf1, isf2, mod):
+    if (al_truthy(isf1) and al_truthy(isf2)):
+        return mod
+    elif al_truthy(isf1):
+        return xa_cg_chk_fix_reg(6, None, mod)
+    elif al_truthy(isf2):
+        return xa_cg_chk_fix_reg(0, None, mod)
+    else:
+        return xa_emit(mod, xa_cg_chk_fix_reg(0, None), xa_cg_chk_fix_reg(6, None))
+
 # Emit a fused branch for `fx<`/`fx<=`/`fx>`/`fx>=`/`fx=` with inline fixnum tag guards (erroring on non-fixnums).
 def xa_cg_branch_fx_cmp(cc, e1, e2, wanttrue, lbl, ctx, mod):
     jccuse = xa_pick_cc(cc, wanttrue)
@@ -9283,11 +9358,10 @@ def xa_cg_inline_fxaddsub(rrop, riop, e1, e2, intail, ctx, mod):
     else:
         isf1 = xa_expr_fixnum_p(e1, ctx, mod)
         isf2 = xa_expr_fixnum_p(e2, ctx, mod)
-        pr = xa_cg_pair_args(e1, e2, ctx, mod)
-        m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr))
-        m1 = xa_emit(m0, mov_rr(0, 7))
-        m2 = xa_cmod_emit([rrop, 0, 6], m1)
-        return cons(head(pr), xa_finish_tail(intail, head(pr), m2))
+        pr = xa_cg_pair_args_alu(e1, e2, ctx, mod)
+        m0 = xa_cg_chk_fix_alu(isf1, isf2, tail(pr))
+        m1 = xa_cmod_emit([rrop, 0, 6], m0)
+        return cons(head(pr), xa_finish_tail(intail, head(pr), m1))
 
 # Emit an immediate fixnum arithmetic or bitwise instruction (`add`/`sub`/`and`/`or`/`xor` with `k * 8`), eliding no-op 0.
 def xa_cg_inline_fx_riop(riop, e1, k, intail, ctx, mod):
@@ -9312,11 +9386,10 @@ def xa_cg_inline_fxbit(rrop, riop, e1, e2, intail, ctx, mod):
     else:
         isf1 = xa_expr_fixnum_p(e1, ctx, mod)
         isf2 = xa_expr_fixnum_p(e2, ctx, mod)
-        pr = xa_cg_pair_args(e1, e2, ctx, mod)
-        m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr))
-        m1 = xa_emit(m0, mov_rr(0, 7))
-        m2 = xa_cmod_emit([rrop, 0, 6], m1)
-        return cons(head(pr), xa_finish_tail(intail, head(pr), m2))
+        pr = xa_cg_pair_args_alu(e1, e2, ctx, mod)
+        m0 = xa_cg_chk_fix_alu(isf1, isf2, tail(pr))
+        m1 = xa_cmod_emit([rrop, 0, 6], m0)
+        return cons(head(pr), xa_finish_tail(intail, head(pr), m1))
 
 # Compile wrapping fixnum `fx*` inline, specializing constant factors or untagging one operand before `imul`.
 def xa_cg_inline_fxmul_on(e1, e2, intail, ctx, mod):
@@ -9327,12 +9400,11 @@ def xa_cg_inline_fxmul_on(e1, e2, intail, ctx, mod):
     else:
         isf1 = xa_expr_fixnum_p(e1, ctx, mod)
         isf2 = xa_expr_fixnum_p(e2, ctx, mod)
-        pr = xa_cg_pair_args(e1, e2, ctx, mod)
-        m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr))
-        m1 = xa_emit(m0, mov_rr(0, 7))
-        m2 = xa_emit(m1, sar_ri(0, 3))
-        m3 = xa_emit(m2, imul_rr(0, 6))
-        return cons(head(pr), xa_finish_tail(intail, head(pr), m3))
+        pr = xa_cg_pair_args_alu(e1, e2, ctx, mod)
+        m0 = xa_cg_chk_fix_alu(isf1, isf2, tail(pr))
+        m1 = xa_emit(m0, sar_ri(0, 3))
+        m2 = xa_emit(m1, imul_rr(0, 6))
+        return cons(head(pr), xa_finish_tail(intail, head(pr), m2))
 
 # Compile wrapping `fx*` by a constant using `0`/`1`/`-1`, power-of-two `shl`, `imul-rri`, or 64-bit `imul-rr`.
 def xa_cg_inline_fxmul_const_on(e1, k, intail, ctx, mod):

@@ -578,7 +578,8 @@ func xaCgAtomPureP(expr any, ctx any) any {
 	} else if stringp(expr) {
 		return true
 	} else if symbolp(expr) {
-		return (xaAvlGet(alStr(expr), xaFnctxXfcmut(ctx)) == nil)
+		sname := alStr(expr)
+		return ((xaAvlGet(sname, xaFnctxXfcmut(ctx)) == nil) && (xaAvlGet(sname, xaFnctxXfcboxed(ctx)) == nil))
 	} else if (pairp(expr) && symbolp(alHead(expr)) && alEqual(alStr(alHead(expr)), "quote")) {
 		return true
 	} else {
@@ -614,7 +615,7 @@ func xaCgPairArgs(e1 any, e2 any, ctx any, mod any) any {
 // Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 func xaCgPairArgsAlu(e1 any, e2 any, ctx any, mod any) any {
 	if alTruthy(xaAtomInP(e2, ctx)) {
-		if alTruthy(xaAtomP(e1)) {
+		if alTruthy(xaAtomInP(e1, ctx)) {
 			__th_1 := mod
 			__th_2 := xaEmitAtomInto(e1, 0, ctx, __th_1)
 			__th_3 := xaEmitAtomInto(e2, 6, ctx, __th_2)
