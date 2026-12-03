@@ -46,15 +46,15 @@ Excluding all compile time, Alien `-O2` beats `rustc -O` on both AST-heavy workl
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `parse-audit` (`1,036,471` nodes) | **342.64 ms** | 550.65 ms | 189.88 ms | 134.00 ms | 481.20 ms | 929.13 ms | 2,151.03 ms | 330.7 / 1,163.7 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **33.89 ms** | 34.25 ms | 27.53 ms | 44.97 ms | 30.72 ms | 327.88 ms | 860.72 ms | 40.2 / 109.7 ms |
-| `parallel-batch` (`56` files, `2,872,480` nodes, 4c) | **99.48 ms** | 157.24 ms | 75.71 ms | 97.47 ms | 201.38 ms | 874.16 ms | 1,824.59 ms | 198.8 / 559.6 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **41.59 ms** *(1-shot 81.91)* | 2,486.72 ms | 27,154.05 ms | 9,976.71 ms | 707.44 ms | 695.15 ms | 2,069.8 / 9,678.6 ms |
+| `parse-audit` (`1,048,869` nodes) | **296.24 ms** | 393.77 ms | 190.56 ms | 219.96 ms | 440.77 ms | 1,306.67 ms | 3,160.32 ms | 384.7 / 1,407.1 ms |
+| `eval-symbolic` (`50k` TCO + HAMT) | **38.64 ms** | 54.44 ms | 38.72 ms | 75.02 ms | 36.59 ms | 430.00 ms | 959.41 ms | 52.2 / 127.1 ms |
+| `parallel-batch` (`56` files, `2,885,820` nodes, 4c) | **110.94 ms** | 153.43 ms | 84.16 ms | 158.99 ms | 207.06 ms | 879.09 ms | 1,765.42 ms | 242.8 / 705.2 ms |
+| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **61.61 ms** *(1-shot 108.45)* | 2,140.64 ms | 21,266.60 ms | 5,313.31 ms | 757.54 ms | 385.33 ms | 2,117.4 / 7,422.8 ms |
 
 Verified bit-for-bit identical stdout across all 9 execution arms (6 languages):
-- `parse-audit`: `AUDIT defuns=7188 forms=7206 nodes=1036471 issues=38285`
+- `parse-audit`: `AUDIT defuns=7247 forms=7265 nodes=1048869 issues=38557`
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
-- `parallel-batch`: `PAR files=56 defuns=26512 forms=27164 nodes=2872480`
+- `parallel-batch`: `PAR files=56 defuns=26552 forms=27220 nodes=2885820`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
 <!-- BENCH:STEADY_TABLE:END -->
 
@@ -69,17 +69,17 @@ For AI agents iterating in tight edit -> compile -> run -> verify loops on small
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
 |---|---:|---:|---:|---:|---:|---:|
-| Cold Compile | **322.9 / 721.4 ms** | 629.2 / 2,858.1 ms | 1,986.6 / 4,912.4 ms | 895.3 ms | 2,501.7 ms | n/a |
-| `parse-audit` (`1.04M` nodes) | **873.5 / 1,064.1 ms** | 960.0 / 3,048.0 ms | 3,150.3 / 5,393.6 ms | 1,029.3 ms | 3,430.8 ms | 2,151.0 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **357.1 / 755.3 ms** | 669.5 / 2,885.7 ms | 2,096.3 / 4,943.1 ms | 940.3 ms | 2,829.6 ms | 860.7 ms |
-| `parallel-batch` (`56` files, `2.87M` nodes) | **480.1 / 820.9 ms** | 828.1 / 2,933.8 ms | 2,546.2 / 5,113.8 ms | 992.8 ms | 3,375.8 ms | 1,824.6 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **81.9 ms** *(41.6 s/s)* | 2,699.0 / 5,344.9 ms | 11,665.2 / 14,889.1 ms | 28,049.4 ms | 3,209.1 ms | 695.1 ms |
+| Cold Compile | **148.8 / 239.8 ms** | 430.3 / 1,882.0 ms | 1,357.5 / 3,845.9 ms | 178.3 ms | 3,186.3 ms | n/a |
+| `parse-audit` (`1.05M` nodes) | **542.6 / 536.0 ms** | 815.0 / 2,072.5 ms | 2,764.6 / 4,286.6 ms | 398.3 ms | 4,493.0 ms | 3,160.3 ms |
+| `eval-symbolic` (`50k` TCO + HAMT) | **203.2 / 278.4 ms** | 482.6 / 1,920.7 ms | 1,484.5 / 3,882.5 ms | 253.3 ms | 3,616.3 ms | 959.4 ms |
+| `parallel-batch` (`56` files, `2.89M` nodes) | **302.2 / 350.7 ms** | 673.1 / 1,966.1 ms | 2,062.7 / 4,052.9 ms | 337.3 ms | 4,065.4 ms | 1,765.4 ms |
+| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **108.5 ms** *(61.6 s/s)* | 2,547.7 / 4,022.6 ms | 8,780.3 / 9,159.2 ms | 21,444.9 ms | 3,943.8 ms | 385.3 ms |
 | Lean 4 Verify (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 342 | no verifier / 2 | no verifier / 106 |
-| Code Tokens / LOC / Binary | **11.9k tok / 1,172 LOC / 404–462 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,321 LOC / 10.78 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
+| Code Tokens / LOC / Binary | **11.9k tok / 1,172 LOC / 405–462 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,321 LOC / 4.82 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In pure steady-state runtime (compile time excluded) on the `1.04M`-node corpus, Alien `-O2` beats `rustc -O` by **1.40x** on `parse-audit` (`342.6` vs `481.2 ms`) and **2.02x** on `parallel-batch` (`99.5` vs `201.4 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.33x** on `eval-symbolic` (`33.9` vs `45.0 ms`) (matching Go on `parallel-batch` at `99.5` vs `97.5 ms`, while Go leads `parse-audit` at `134.0 ms`), beats Erlang/BEAM by **2.7x–9.7x** and Python by **6.3x–25.4x**, and trails `gcc -O2` (`189.9` / `75.7 ms`), while compiling **4.0x–15.2x faster** than C `-O2` / Rust `-O`, **1.2x–2.8x** faster than Go, and **3.5x–7.7x** faster than Erlang `erlc`.
+In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` methodology note: `live-codegen` is not a like-for-like compiler comparison. Alien runs an in-process W^X JIT (host binary compile time excluded from steady-state; `1-shot` is the single `--jit-aln` invocation), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Python uses `exec`, and C, Rust, and Go fork `cc`/`rustc`/`go build -buildmode=plugin` + `dlopen` to compile the 20 generated functions. The ratio measures dynamic-codegen latency rather than general compiler throughput. Python has no separate compile step (`n/a`).*
@@ -156,14 +156,14 @@ Total source size and compiled binary/bytecode footprint across all 6 languages.
 <!-- BENCH:CODE_TABLE:START -->
 | Arm | Compile (med) | Compile (min) | Binary / Bytecode | Deps / Runtime | Source LOC | Source Bytes | Est. LLM Tokens |
 |---|---:|---:|---:|---|---:|---:|---:|
-| **Alien (`-O1`)** | **322.88 ms** | 272.28 ms | **404.5 KB** | **static (0 libc)** | **1,313** | **51.8 KB** | **~12,952** |
-| **Alien (`-O2`)** | **721.44 ms** | 452.00 ms | **461.8 KB** | **static (0 libc)** | **1,313** | **51.8 KB** | **~12,952** |
-| Go (`go1.27.3`) | 895.34 ms | 316.65 ms | 5.65 MB | dynamic (1 libs) | 3,178 | 76.0 KB | ~19,002 |
-| Erlang (`erlc`, BEAM OTP 26) | 2,501.69 ms | 2,272.70 ms | 38.0 KB | BEAM OTP 26 | 1,630 | 64.3 KB | ~16,070 |
-| C11 (`gcc -O0`) | 629.24 ms | 576.37 ms | 71.9 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,502 |
-| C11 (`gcc -O2`) | 2,858.13 ms | 2,673.09 ms | 65.7 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,502 |
-| Rust (`rustc -O0`) | 1,986.60 ms | 1,671.58 ms | 11.22 MB | dynamic (2 libs) | 2,452 | 90.1 KB | ~22,536 |
-| Rust (`rustc -O`) | 4,912.40 ms | 4,499.58 ms | 10.78 MB | dynamic (2 libs) | 2,452 | 90.1 KB | ~22,536 |
+| **Alien (`-O1`)** | **148.80 ms** | 146.33 ms | **404.9 KB** | **static (0 libc)** | **1,313** | **51.8 KB** | **~12,952** |
+| **Alien (`-O2`)** | **239.75 ms** | 229.29 ms | **462.3 KB** | **static (0 libc)** | **1,313** | **51.8 KB** | **~12,952** |
+| Go (`go1.27.3`) | 178.30 ms | 166.02 ms | 5.65 MB | dynamic (1 libs) | 3,178 | 76.0 KB | ~19,002 |
+| Erlang (`erlc`, BEAM OTP 26) | 3,186.29 ms | 2,902.89 ms | 38.0 KB | BEAM OTP 26 | 1,630 | 64.3 KB | ~16,070 |
+| C11 (`gcc -O0`) | 430.31 ms | 386.01 ms | 71.9 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,502 |
+| C11 (`gcc -O2`) | 1,881.95 ms | 1,485.22 ms | 65.7 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,502 |
+| Rust (`rustc -O0`) | 1,357.48 ms | 949.96 ms | 5.27 MB | dynamic (2 libs) | 2,452 | 90.1 KB | ~22,536 |
+| Rust (`rustc -O`) | 3,845.88 ms | 3,728.80 ms | 4.82 MB | dynamic (2 libs) | 2,452 | 90.1 KB | ~22,536 |
 | Python (CPython 3.12.16) | n/a | n/a | n/a | CPython 3.12.16 | 1,637 | 52.7 KB | ~13,171 |
 <!-- BENCH:CODE_TABLE:END -->
 
