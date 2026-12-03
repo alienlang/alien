@@ -1,0 +1,1386 @@
+;;; lib/exp/ml/ptx_interp.aln -- Pure deterministic lockstep PTX interpreter.
+;;;
+;;; 100% pure (--caps none). Executes parsed PTX programs with synthetic 64-bit
+;;; global addresses, per-block flat shared memory, lockstep warp/block execution,
+;;; exact M0 IEEE-754 and wrapping integer arithmetic, and barrier/shuffle sync.
+
+(module exp.ml.ptx_interp
+  (import exp.ml.num :as num)
+  (import exp.ml.bin_codec :as bc)
+  (import exp.ml.math_pure :as mp)
+  (import exp.ml.gpu_ir :as ir)
+  (import exp.ml.simt_sim :as sim)
+  (import exp.ml.ptx_parse :as pp)
+  (export ptx-parse ptx-launch ptx-launch-for-kernel)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public parse delegation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses a PTX source string into a PtxProg using exp.ml.ptx_parse.
+  (def ptx-parse ((ptx-str str)) -> (pair sym any)
+    (pp/ptx-parse ptx-str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal structs for global memory and per-lane execution state
+  ;; ---------------------------------------------------------------------------
+
+  (struct GMemBuf
+    (id i64)
+    (orig-id i64)
+    (elem-ty sym)
+    (n-elems i64)
+    (bytes any))
+
+  (struct Lane
+    (pc i64)
+    (done-p bool)
+    (wait-bar-p bool)
+    (wait-shfl-p bool)
+    (regs any))
+
+  (struct BlockCtx
+    (prog any)
+    (gx i64)
+    (gy i64)
+    (gz i64)
+    (nx i64)
+    (ny i64)
+    (nz i64)
+    (bx i64)
+    (by i64)
+    (bz i64)
+    (param-map any))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small vector, string, and byte-packing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pushes n copies of val onto persistent vector pv.
+  (def- pvec-fill ((n i64) (val any) (pv any)) -> any
+    (if (fx<= n 0)
+      pv
+      (pvec-fill (fx- n 1) val (pvec-push pv val))))
+
+  ;; Replaces dashes with underscores to match PTX identifier sanitization.
+  (def- ptx-ident-local ((s str)) -> str
+    (let* ((n (len s)))
+      (ptx-ident-loop s 0 n "")))
+
+  ;; Helper loop for ptx-ident-local.
+  (def- ptx-ident-loop ((s str) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n)
+      acc
+      (let* ((ch (byte s i))
+             (piece (if (fx= ch 45) "_" (sub s i (fx+ i 1)))))
+        (ptx-ident-loop s (fx+ i 1) n (cat acc piece)))))
+
+  ;; Returns t if s starts with prefix.
+  (def- str-starts-with ((s str) (prefix str)) -> bool
+    (let* ((ns (len s))
+           (np (len prefix)))
+      (and (fx>= ns np) (equal (sub s 0 np) prefix))))
+
+  ;; Returns t if s ends with suffix.
+  (def- str-ends-with ((s str) (suffix str)) -> bool
+    (let* ((ns (len s))
+           (np (len suffix)))
+      (and (fx>= ns np) (equal (sub s (fx- ns np) ns) suffix))))
+
+  ;; Extracts base param name from "p_<name>_ptr".
+  (def- strip-ptr-param-name ((name str)) -> str
+    (let* ((s1 (if (str-starts-with name "p_") (sub name 2 (len name)) name)))
+      (if (str-ends-with s1 "_ptr")
+        (sub s1 0 (fx- (len s1) 4))
+        s1)))
+
+  ;; Returns byte width of a GPU IR or PTX scalar type symbol.
+  (def- ty-byte-width ((ty sym)) -> i64
+    (cond
+      ((or (eq ty 'u8) (eq ty 'b8) (eq ty 'bool)) 1)
+      ((or (eq ty 'f64) (eq ty 'i64) (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) 8)
+      (t 4)))
+
+  ;; Appends 4 little-endian bytes of a u32 value to byte vector pv.
+  (def- push-u32-le ((pv any) (u i64)) -> any
+    (let* ((v (num/u32-mask u))
+           (b0 (fxand v 255))
+           (b1 (fxand (fxshr v 8) 255))
+           (b2 (fxand (fxshr v 16) 255))
+           (b3 (fxand (fxshr v 24) 255)))
+      (pvec-push (pvec-push (pvec-push (pvec-push pv b0) b1) b2) b3)))
+
+  ;; Appends 8 little-endian bytes of a U64 pair to byte vector pv.
+  (def- push-u64-le ((pv any) (u any)) -> any
+    (push-u32-le (push-u32-le pv (num/u64-lo u)) (num/u64-hi u)))
+
+  ;; Reads a little-endian u32 at byte offset off from byte vector pv.
+  (def- read-u32-le ((pv any) (off i64)) -> i64
+    (let* ((b0 (pvec-ref pv off))
+           (b1 (pvec-ref pv (fx+ off 1)))
+           (b2 (pvec-ref pv (fx+ off 2)))
+           (b3 (pvec-ref pv (fx+ off 3))))
+      (num/u32-mask (fxor (fxor b0 (fxshl b1 8))
+                          (fxor (fxshl b2 16) (fxshl b3 24))))))
+
+  ;; Reads a little-endian U64 pair at byte offset off from byte vector pv.
+  (def- read-u64-le ((pv any) (off i64)) -> (pair i64 i64)
+    (num/u64-make (read-u32-le pv off) (read-u32-le pv (fx+ off 4))))
+
+  ;; Writes a little-endian u32 at byte offset off in byte vector pv.
+  (def- write-u32-le ((pv any) (off i64) (u i64)) -> any
+    (let* ((v (num/u32-mask u))
+           (p0 (pvec-set pv off (fxand v 255)))
+           (p1 (pvec-set p0 (fx+ off 1) (fxand (fxshr v 8) 255)))
+           (p2 (pvec-set p1 (fx+ off 2) (fxand (fxshr v 16) 255))))
+      (pvec-set p2 (fx+ off 3) (fxand (fxshr v 24) 255))))
+
+  ;; Writes a little-endian U64 pair at byte offset off in byte vector pv.
+  (def- write-u64-le ((pv any) (off i64) (u any)) -> any
+    (write-u32-le (write-u32-le pv off (num/u64-lo u))
+                  (fx+ off 4)
+                  (num/u64-hi u)))
+
+  ;; Packs a SimBuf into a flat little-endian byte persistent vector.
+  (def- simbuf-to-bytes ((buf any)) -> any
+    (let* ((ety (sim/simbuf-elem-ty buf))
+           (data (sim/simbuf-data buf))
+           (n (pvec-len data)))
+      (simbuf-to-bytes-loop ety data 0 n (pvec-empty))))
+
+  ;; Helper loop for simbuf-to-bytes.
+  (def- simbuf-to-bytes-loop ((ety sym) (data any) (i i64) (n i64) (pv any)) -> any
+    (if (fx>= i n)
+      pv
+      (let* ((v (pvec-ref data i))
+             (pv1
+               (cond
+                 ((eq ety 'bool)
+                  (pvec-push pv (if (or (null v) (and (numberp v) (fx= v 0))) 0 1)))
+                 ((eq ety 'f32) (push-u32-le pv (bc/f32-to-bits v)))
+                 ((eq ety 'f64) (push-u64-le pv (bc/f64-to-bits v)))
+                 ((or (eq ety 'i32) (eq ety 'u32))
+                  (push-u32-le pv (num/u32-mask v)))
+                 (t (push-u64-le pv (if (pairp v) v (num/u64-from-fixnum v)))))))
+        (simbuf-to-bytes-loop ety data (fx+ i 1) n pv1))))
+
+  ;; Unpacks a GMemBuf back into a SimBuf with its original elem-ty and id.
+  (def- gmembuf-to-simbuf ((gb any)) -> any
+    (let* ((ety (gmembuf-elem-ty gb))
+           (n (gmembuf-n-elems gb))
+           (bytes (gmembuf-bytes gb))
+           (data (bytes-to-simbuf-data ety bytes 0 n (pvec-empty))))
+      (sim/make-simbuf (gmembuf-orig-id gb) ety data)))
+
+  ;; Helper loop for gmembuf-to-simbuf.
+  (def- bytes-to-simbuf-data ((ety sym) (bytes any) (i i64) (n i64) (pv any)) -> any
+    (if (fx>= i n)
+      pv
+      (let* ((w (ty-byte-width ety))
+             (off (fx* i w))
+             (v
+               (cond
+                 ((eq ety 'bool) (if (fx= (pvec-ref bytes off) 0) 0 1))
+                 ((eq ety 'f32) (bc/bits-to-f32 (read-u32-le bytes off)))
+                 ((eq ety 'f64) (bc/bits-to-f64 (read-u64-le bytes off)))
+                 ((eq ety 'i32) (num/u32-to-i32 (read-u32-le bytes off)))
+                 ((eq ety 'u32) (read-u32-le bytes off))
+                 (t (read-u64-le bytes off)))))
+        (bytes-to-simbuf-data ety bytes (fx+ i 1) n (pvec-push pv v)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parameter binding and global memory initialization
+  ;; ---------------------------------------------------------------------------
+
+  ;; Normalizes a scalar launch argument to the PTX register representation.
+  (def- norm-scalar-param ((pty sym) (arg-ty sym) (val any)) -> any
+    (cond
+      ((eq pty 'f32) (num/f32-round (if (numberp val) (f64 val) val)))
+      ((eq pty 'f64) (if (numberp val) (f64 val) val))
+      ((eq pty 's32) (num/u32-to-i32 val))
+      ((or (eq pty 'u32) (eq pty 'b32))
+       (if (eq arg-ty 'bool) (if val 1 0) (num/u32-mask val)))
+      ((pairp val) (num/u64-make (car val) (cdr val)))
+      (t (num/u64-from-fixnum val))))
+
+  ;; Binds PTX kernel params against positional sim-arg-slice / sim-arg-scalar args.
+  ;; Uses sparse buffer IDs (stride 0x100000) to prevent cross-buffer pointer carry/borrow,
+  ;; and aliases slice arguments sharing the same non-negative SimBuf id.
+  (def- bind-params ((params (list any)) (args (list any)) (next-id i64)
+                     (pmap any) (gmem any) (alias-map any)
+                     (slice-names (list any)) (err-id i64)) -> (pair sym any)
+    (if (null params)
+      (if (null args)
+        (cons 'ok (list pmap gmem slice-names err-id))
+        (cons 'err "PTX launch: too many arguments"))
+      (let* ((p (car params))
+             (pname (pp/ptxparam-name p))
+             (pty (pp/ptxparam-ty p)))
+        (cond
+          ((equal pname "p__err_flag")
+           (let* ((eid (fx* next-id 1048576))
+                  (ebuf (make-gmembuf eid -1 'u32 1 (pvec-fill 4 0 (pvec-empty))))
+                  (pmap1 (put pmap pname (num/u64-make 0 eid)))
+                  (gmem1 (put gmem eid ebuf)))
+             (bind-params (cdr params) args (fx+ next-id 1) pmap1 gmem1 alias-map slice-names eid)))
+          ((null args) (cons 'err "PTX launch: too few arguments"))
+          (t
+           (let* ((arg (car args))
+                  (tag (car arg)))
+             (cond
+               ((eq tag 'sim-slice)
+                (if (null (cdr params))
+                  (cons 'err "PTX launch: missing slice length param")
+                  (let* ((p-len (cadr params))
+                         (buf (nth 2 arg))
+                         (orig-id (sim/simbuf-id buf))
+                         (ety (sim/simbuf-elem-ty buf))
+                         (n (pvec-len (sim/simbuf-data buf)))
+                         (base-name (strip-ptr-param-name pname)))
+                    (if (and (fx>= orig-id 0) (has alias-map orig-id))
+                      (let* ((bid (get alias-map orig-id))
+                             (gb (get gmem bid)))
+                        (if (or (not (eq (gmembuf-elem-ty gb) ety))
+                                (not (fx= (gmembuf-n-elems gb) n)))
+                          (cons 'err "PTX launch: aliased SimBuf elem-ty or length mismatch")
+                          (let* ((pmap1 (put (put pmap pname (num/u64-make 0 bid))
+                                             (pp/ptxparam-name p-len)
+                                             (num/u64-from-fixnum n))))
+                            (bind-params (cddr params) (cdr args) next-id
+                                         pmap1 gmem alias-map
+                                         (cons (cons base-name bid) slice-names)
+                                         err-id))))
+                      (let* ((bid (fx* next-id 1048576))
+                             (gbuf (make-gmembuf bid orig-id ety n (simbuf-to-bytes buf)))
+                             (pmap1 (put (put pmap pname (num/u64-make 0 bid))
+                                         (pp/ptxparam-name p-len)
+                                         (num/u64-from-fixnum n)))
+                             (gmem1 (put gmem bid gbuf))
+                             (alias1 (if (fx>= orig-id 0) (put alias-map orig-id bid) alias-map)))
+                        (bind-params (cddr params) (cdr args) (fx+ next-id 1)
+                                     pmap1 gmem1 alias1
+                                     (cons (cons base-name bid) slice-names)
+                                     err-id))))))
+               ((eq tag 'sim-scalar)
+                (let* ((val (norm-scalar-param pty (cadr arg) (nth 2 arg)))
+                       (pmap1 (put pmap pname val)))
+                  (bind-params (cdr params) (cdr args) next-id
+                               pmap1 gmem alias-map slice-names err-id)))
+               (t (cons 'err "PTX launch: invalid argument tag")))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Register initialization and operand evaluation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the default zero value for a PTX register type.
+  (def- reg-zero-val ((ty sym)) -> any
+    (cond
+      ((eq ty 'pred) nil)
+      ((or (eq ty 'f32) (eq ty 'f64)) 0.0)
+      ((or (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) (cons 0 0))
+      (t 0)))
+
+  ;; Builds an initial zero-filled register vector for a lane.
+  (def- init-regs-loop ((reg-tys any) (i i64) (n i64) (pv any)) -> any
+    (if (fx>= i n)
+      pv
+      (init-regs-loop reg-tys (fx+ i 1) n
+                      (pvec-push pv (reg-zero-val (vec-ref reg-tys i))))))
+
+  ;; Builds initial Lane states for all bdim threads in a block.
+  (def- init-lanes-loop ((reg-tys any) (nregs i64) (i i64) (bdim i64) (pv any)) -> any
+    (if (fx>= i bdim)
+      pv
+      (let* ((regs (init-regs-loop reg-tys 0 nregs (pvec-empty)))
+             (lane (make-lane 0 nil nil nil regs)))
+        (init-lanes-loop reg-tys nregs (fx+ i 1) bdim (pvec-push pv lane)))))
+
+  ;; Evaluates a PTX special register for a given lane and block context.
+  (def- eval-sreg ((ctx any) (tid i64) (sreg sym)) -> i64
+    (let* ((bx (blockctx-bx ctx))
+           (by (blockctx-by ctx))
+           (tx (fxmod tid bx))
+           (ty (fxmod (fx/ tid bx) by))
+           (tz (fx/ tid (fx* bx by))))
+      (cond
+        ((eq sreg 'tid-x) tx)
+        ((eq sreg 'tid-y) ty)
+        ((eq sreg 'tid-z) tz)
+        ((eq sreg 'ctaid-x) (blockctx-gx ctx))
+        ((eq sreg 'ctaid-y) (blockctx-gy ctx))
+        ((eq sreg 'ctaid-z) (blockctx-gz ctx))
+        ((eq sreg 'ntid-x) bx)
+        ((eq sreg 'ntid-y) by)
+        ((eq sreg 'ntid-z) (blockctx-bz ctx))
+        ((eq sreg 'nctaid-x) (blockctx-nx ctx))
+        ((eq sreg 'nctaid-y) (blockctx-ny ctx))
+        ((eq sreg 'nctaid-z) (blockctx-nz ctx))
+        (t (fxand tid 31)))))
+
+  ;; Evaluates a PTX source operand to a value coerced to expected type ty.
+  (def- eval-op ((ctx any) (tid i64) (regs any) (op any) (ty sym)) -> any
+    (let* ((tag (car op)))
+      (cond
+        ((eq tag 'reg) (pvec-ref regs (cadr op)))
+        ((eq tag 'imm-f32) (cadr op))
+        ((eq tag 'imm-f64) (cadr op))
+        ((eq tag 'imm-int)
+         (let* ((u64v (cadr op)))
+           (cond
+             ((eq ty 'f32) (num/f32-round (u64-to-f64 u64v t)))
+             ((eq ty 'f64) (u64-to-f64 u64v t))
+             ((or (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) u64v)
+             ((eq ty 's32) (num/u32-to-i32 (num/u64-lo u64v)))
+             ((or (eq ty 'u8) (eq ty 'b8)) (fxand (num/u64-lo u64v) 255))
+             ((eq ty 'pred) (not (fx= (num/u64-lo u64v) 0)))
+             (t (num/u64-lo u64v)))))
+        ((eq tag 'sreg) (num/u32-mask (eval-sreg ctx tid (cadr op))))
+        ((eq tag 'smem)
+         (if (or (eq ty 's64) (eq ty 'u64) (eq ty 'b64))
+           (num/u64-from-fixnum (cadr op))
+           (num/u32-mask (cadr op))))
+        (t 0))))
+
+  ;; Extracts raw 32-bit unsigned bit pattern from an operand value.
+  (def- op-to-b32 ((ctx any) (tid i64) (regs any) (op any)) -> i64
+    (let* ((tag (car op)))
+      (cond
+        ((eq tag 'reg)
+         (let* ((v (pvec-ref regs (cadr op)))
+                (rty (nth 2 op)))
+           (if (eq rty 'f32)
+             (bc/f32-to-bits v)
+             (num/u32-mask v))))
+        ((eq tag 'imm-f32) (bc/f32-to-bits (cadr op)))
+        (t (num/u32-mask (eval-op ctx tid regs op 'u32))))))
+
+  ;; Converts raw 32-bit unsigned bits to the representation of register type rty.
+  (def- b32-to-reg ((bits i64) (rty sym)) -> any
+    (cond
+      ((eq rty 'f32) (bc/bits-to-f32 bits))
+      ((eq rty 's32) (num/u32-to-i32 bits))
+      (t (num/u32-mask bits))))
+
+  ;; Extracts raw 64-bit U64 bit pattern from an operand value.
+  (def- op-to-b64 ((ctx any) (tid i64) (regs any) (op any)) -> (pair i64 i64)
+    (let* ((tag (car op)))
+      (cond
+        ((eq tag 'reg)
+         (let* ((v (pvec-ref regs (cadr op)))
+                (rty (nth 2 op)))
+           (if (eq rty 'f64)
+             (bc/f64-to-bits v)
+             v)))
+        ((eq tag 'imm-f64) (bc/f64-to-bits (cadr op)))
+        (t (eval-op ctx tid regs op 'u64)))))
+
+  ;; Converts raw 64-bit U64 bits to the representation of register type rty.
+  (def- b64-to-reg ((bits any) (rty sym)) -> any
+    (if (eq rty 'f64)
+      (bc/bits-to-f64 bits)
+      bits))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Memory load, store, and atomic helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads a typed value from a byte vector at byte offset off.
+  (def- mem-read-ty ((bytes any) (off i64) (ty sym)) -> any
+    (cond
+      ((or (eq ty 'u8) (eq ty 'b8)) (pvec-ref bytes off))
+      ((eq ty 'f32) (bc/bits-to-f32 (read-u32-le bytes off)))
+      ((eq ty 'f64) (bc/bits-to-f64 (read-u64-le bytes off)))
+      ((eq ty 's32) (num/u32-to-i32 (read-u32-le bytes off)))
+      ((or (eq ty 'u32) (eq ty 'b32)) (read-u32-le bytes off))
+      (t (read-u64-le bytes off))))
+
+  ;; Writes a typed value to a byte vector at byte offset off.
+  (def- mem-write-ty ((bytes any) (off i64) (ty sym) (val any)) -> any
+    (cond
+      ((or (eq ty 'u8) (eq ty 'b8))
+       (pvec-set bytes off (fxand (num/u32-mask val) 255)))
+      ((eq ty 'f32) (write-u32-le bytes off (bc/f32-to-bits val)))
+      ((eq ty 'f64) (write-u64-le bytes off (bc/f64-to-bits val)))
+      ((or (eq ty 's32) (eq ty 'u32) (eq ty 'b32))
+       (write-u32-le bytes off (num/u32-mask val)))
+      (t (write-u64-le bytes off val))))
+
+  ;; Loads a typed value from global memory at synthetic 64-bit address addr.
+  (def- gmem-load ((gmem any) (addr any) (ty sym)) -> (pair sym any)
+    (if (not (pairp addr))
+      (cons 'err "PTX global load: address must be 64-bit")
+      (let* ((bid (num/u64-hi addr))
+             (off (num/u64-lo addr))
+             (w (ty-byte-width ty)))
+        (if (not (has gmem bid))
+          (cons 'err "PTX global load: invalid buffer address")
+          (let* ((gb (get gmem bid))
+                 (bytes (gmembuf-bytes gb)))
+            (cond
+              ((not (fx= (fxand off (fx- w 1)) 0))
+               (cons 'err "PTX global load: misaligned address"))
+              ((or (fx< off 0) (fx> (fx+ off w) (pvec-len bytes)))
+               (cons 'err "PTX global load: out of bounds"))
+              (t (cons 'ok (mem-read-ty bytes off ty)))))))))
+
+  ;; Stores a typed value to global memory at synthetic 64-bit address addr.
+  (def- gmem-store ((gmem any) (addr any) (ty sym) (val any)) -> (pair sym any)
+    (if (not (pairp addr))
+      (cons 'err "PTX global store: address must be 64-bit")
+      (let* ((bid (num/u64-hi addr))
+             (off (num/u64-lo addr))
+             (w (ty-byte-width ty)))
+        (if (not (has gmem bid))
+          (cons 'err "PTX global store: invalid buffer address")
+          (let* ((gb (get gmem bid))
+                 (bytes (gmembuf-bytes gb)))
+            (cond
+              ((not (fx= (fxand off (fx- w 1)) 0))
+               (cons 'err "PTX global store: misaligned address"))
+              ((or (fx< off 0) (fx> (fx+ off w) (pvec-len bytes)))
+               (cons 'err "PTX global store: out of bounds"))
+              (t
+               (let* ((bytes1 (mem-write-ty bytes off ty val))
+                      (gb1 (gmembuf-with-bytes gb bytes1)))
+                 (cons 'ok (put gmem bid gb1))))))))))
+
+  ;; Loads a typed value from shared memory at byte offset off.
+  (def- smem-load ((smem any) (off i64) (ty sym)) -> (pair sym any)
+    (let* ((w (ty-byte-width ty)))
+      (cond
+        ((not (fx= (fxand off (fx- w 1)) 0))
+         (cons 'err "PTX shared load: misaligned address"))
+        ((or (fx< off 0) (fx> (fx+ off w) (pvec-len smem)))
+         (cons 'err "PTX shared load: out of bounds"))
+        (t (cons 'ok (mem-read-ty smem off ty))))))
+
+  ;; Stores a typed value to shared memory at byte offset off.
+  (def- smem-store ((smem any) (off i64) (ty sym) (val any)) -> (pair sym any)
+    (let* ((w (ty-byte-width ty)))
+      (cond
+        ((not (fx= (fxand off (fx- w 1)) 0))
+         (cons 'err "PTX shared store: misaligned address"))
+        ((or (fx< off 0) (fx> (fx+ off w) (pvec-len smem)))
+         (cons 'err "PTX shared store: out of bounds"))
+        (t (cons 'ok (mem-write-ty smem off ty val))))))
+
+  ;; Extracts byte offset from a shared memory address register (32-bit or 64-bit).
+  (def- smem-addr-off ((regs any) (slot i64)) -> i64
+    (let* ((v (pvec-ref regs slot)))
+      (if (pairp v) (num/u64-lo v) (num/u32-mask v))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Numeric conversions (cvt.*)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Converts an f64 value to a saturating s32 by truncation toward zero (PTX ISA).
+  (def- f64-to-s32-sat ((x f64)) -> i64
+    (cond
+      ((num/f64-nan-p x) 0)
+      ((num/f64-le x -2147483648.0) -2147483648)
+      ((num/f64-ge x 2147483647.0) 2147483647)
+      (t (num/u32-to-i32 (f64->int (num/f64-trunc x))))))
+
+  ;; Converts an f64 value to a saturating u32 by truncation toward zero (PTX ISA).
+  (def- f64-to-u32-sat ((x f64)) -> i64
+    (cond
+      ((num/f64-nan-p x) 0)
+      ((num/f64-le x 0.0) 0)
+      ((num/f64-ge x 4294967295.0) 4294967295)
+      (t (num/u32-mask (f64->int (num/f64-trunc x))))))
+
+  ;; Converts an f64 value to a saturating U64 pair by truncation toward zero (PTX ISA).
+  (def- f64-to-u64-trunc ((x f64) (signed-p bool)) -> (pair i64 i64)
+    (cond
+      ((num/f64-nan-p x) (cons 0 0))
+      ((and signed-p (num/f64-le x -9223372036854775808.0))
+       (num/u64-make 0 2147483648))
+      ((and signed-p (num/f64-ge x 9223372036854775808.0))
+       (num/u64-make 4294967295 2147483647))
+      ((and (not signed-p) (num/f64-le x 0.0)) (cons 0 0))
+      ((and (not signed-p) (num/f64-ge x 18446744073709551616.0))
+       (num/u64-make 4294967295 4294967295))
+      (t
+       (let* ((tval (num/f64-trunc x))
+              (neg-p (f64< tval 0.0))
+              (mag (if neg-p (f64- 0.0 tval) tval))
+              (two32 4294967296.0)
+              (hi-f (num/f64-floor (f64/ mag two32)))
+              (lo-f (f64- mag (f64* hi-f two32)))
+              (u (num/u64-make (num/u32-mask (f64->int lo-f))
+                               (num/u32-mask (f64->int hi-f)))))
+         (if neg-p (num/u64-neg u) u)))))
+
+  ;; Converts a U64 pair to f64 (signed or unsigned).
+  (def- u64-to-f64 ((u any) (signed-p bool)) -> f64
+    (let* ((two32 4294967296.0))
+      (if (and signed-p (fx>= (num/u64-hi u) 2147483648))
+        (let* ((mag (num/u64-neg u)))
+          (f64- 0.0 (f64+ (f64* (f64 (num/u64-hi mag)) two32)
+                          (f64 (num/u64-lo mag)))))
+        (f64+ (f64* (f64 (num/u64-hi u)) two32)
+              (f64 (num/u64-lo u))))))
+
+  ;; Executes a PTX cvt.* instruction given opcode string and source operand.
+  (def- eval-cvt ((op str) (ctx any) (tid i64) (regs any) (src any)) -> (pair sym any)
+    (cond
+      ((equal op "cvt.rzi.f32.f32")
+       (cons 'ok (num/f32-round (num/f64-trunc (eval-op ctx tid regs src 'f32)))))
+      ((equal op "cvt.rzi.f64.f64")
+       (cons 'ok (num/f64-trunc (eval-op ctx tid regs src 'f64))))
+      ((or (equal op "cvt.f64.f32") (equal op "cvt.rn.f64.f32"))
+       (cons 'ok (eval-op ctx tid regs src 'f32)))
+      ((or (equal op "cvt.rn.f32.f64") (equal op "cvt.f32.f64"))
+       (cons 'ok (num/f32-round (eval-op ctx tid regs src 'f64))))
+      ((equal op "cvt.rn.f32.s32")
+       (cons 'ok (num/f32-round (f64 (eval-op ctx tid regs src 's32)))))
+      ((equal op "cvt.rn.f32.u32")
+       (cons 'ok (num/f32-round (f64 (eval-op ctx tid regs src 'u32)))))
+      ((equal op "cvt.rn.f32.s64")
+       (cons 'ok (num/f32-round (u64-to-f64 (eval-op ctx tid regs src 's64) t))))
+      ((equal op "cvt.rn.f32.u64")
+       (cons 'ok (num/f32-round (u64-to-f64 (eval-op ctx tid regs src 'u64) nil))))
+      ((equal op "cvt.rn.f64.s32")
+       (cons 'ok (f64 (eval-op ctx tid regs src 's32))))
+      ((equal op "cvt.rn.f64.u32")
+       (cons 'ok (f64 (eval-op ctx tid regs src 'u32))))
+      ((equal op "cvt.rn.f64.s64")
+       (cons 'ok (u64-to-f64 (eval-op ctx tid regs src 's64) t)))
+      ((equal op "cvt.rn.f64.u64")
+       (cons 'ok (u64-to-f64 (eval-op ctx tid regs src 'u64) nil)))
+      (t (eval-cvt-to-int op ctx tid regs src))))
+
+  ;; Executes PTX cvt.* instructions targeting integer types.
+  (def- eval-cvt-to-int ((op str) (ctx any) (tid i64) (regs any) (src any)) -> (pair sym any)
+    (cond
+      ((or (equal op "cvt.rzi.s32.f32") (equal op "cvt.rzi.s32.f64"))
+       (cons 'ok (f64-to-s32-sat (eval-op ctx tid regs src 'f64))))
+      ((or (equal op "cvt.rzi.u32.f32") (equal op "cvt.rzi.u32.f64"))
+       (cons 'ok (f64-to-u32-sat (eval-op ctx tid regs src 'f64))))
+      ((or (equal op "cvt.rzi.s64.f32") (equal op "cvt.rzi.s64.f64"))
+       (cons 'ok (f64-to-u64-trunc (eval-op ctx tid regs src 'f64) t)))
+      ((or (equal op "cvt.rzi.u64.f32") (equal op "cvt.rzi.u64.f64"))
+       (cons 'ok (f64-to-u64-trunc (eval-op ctx tid regs src 'f64) nil)))
+      ((or (equal op "cvt.s64.s32") (equal op "cvt.u64.s32"))
+       (let* ((v (eval-op ctx tid regs src 's32))
+              (lo (num/i32-to-u32 v))
+              (hi (if (fx< v 0) 4294967295 0)))
+         (cons 'ok (num/u64-make lo hi))))
+      ((or (equal op "cvt.u64.u32") (equal op "cvt.s64.u32"))
+       (cons 'ok (num/u64-make (num/u32-mask (eval-op ctx tid regs src 'u32)) 0)))
+      ((or (equal op "cvt.s32.s64") (equal op "cvt.s32.u64"))
+       (cons 'ok (num/u32-to-i32 (num/u64-lo (eval-op ctx tid regs src 'u64)))))
+      ((or (equal op "cvt.u32.u64") (equal op "cvt.u32.s64"))
+       (cons 'ok (num/u32-mask (num/u64-lo (eval-op ctx tid regs src 'u64)))))
+      ((or (equal op "cvt.u32.s32") (equal op "cvt.u32.u32"))
+       (cons 'ok (num/u32-mask (eval-op ctx tid regs src 's32))))
+      ((or (equal op "cvt.s32.u32") (equal op "cvt.s32.s32"))
+       (cons 'ok (num/u32-to-i32 (eval-op ctx tid regs src 'u32))))
+      ((or (equal op "cvt.u64.s64") (equal op "cvt.s64.u64")
+           (equal op "cvt.u64.u64") (equal op "cvt.s64.s64"))
+       (cons 'ok (eval-op ctx tid regs src 'u64)))
+      (t (cons 'err (cat "PTX unsupported cvt: " op)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Comparison (setp.*) helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates a floating-point setp comparison predicate.
+  (def- eval-setp-float ((cmp str) (a f64) (b f64)) -> (pair sym any)
+    (cond
+      ((equal cmp "eq") (cons 'ok (f64= a b)))
+      ((equal cmp "ne")
+       (cons 'ok (and (not (num/f64-nan-p a)) (not (num/f64-nan-p b)) (not (f64= a b)))))
+      ((equal cmp "neu") (cons 'ok (num/f64-ne a b)))
+      ((equal cmp "lt") (cons 'ok (f64< a b)))
+      ((equal cmp "le") (cons 'ok (num/f64-le a b)))
+      ((equal cmp "gt") (cons 'ok (f64> a b)))
+      ((equal cmp "ge") (cons 'ok (num/f64-ge a b)))
+      ((equal cmp "nan") (cons 'ok (or (num/f64-nan-p a) (num/f64-nan-p b))))
+      ((equal cmp "num")
+       (cons 'ok (and (not (num/f64-nan-p a)) (not (num/f64-nan-p b)))))
+      (t (cons 'err (cat "PTX unsupported float setp: " cmp)))))
+
+  ;; Evaluates an integer setp comparison predicate.
+  (def- eval-setp-int ((cmp str) (ty str) (a any) (b any)) -> (pair sym any)
+    (cond
+      ((equal ty "s32")
+       (cond
+         ((equal cmp "eq") (cons 'ok (fx= a b)))
+         ((equal cmp "ne") (cons 'ok (not (fx= a b))))
+         ((equal cmp "lt") (cons 'ok (fx< a b)))
+         ((equal cmp "le") (cons 'ok (fx<= a b)))
+         ((equal cmp "gt") (cons 'ok (fx> a b)))
+         ((equal cmp "ge") (cons 'ok (fx>= a b)))
+         (t (cons 'err (cat "PTX unsupported s32 setp: " cmp)))))
+      ((equal ty "u32")
+       (cond
+         ((equal cmp "eq") (cons 'ok (fx= a b)))
+         ((equal cmp "ne") (cons 'ok (not (fx= a b))))
+         ((equal cmp "lt") (cons 'ok (num/u32-lt a b)))
+         ((equal cmp "le") (cons 'ok (num/u32-le a b)))
+         ((equal cmp "gt") (cons 'ok (num/u32-lt b a)))
+         ((equal cmp "ge") (cons 'ok (num/u32-le b a)))
+         (t (cons 'err (cat "PTX unsupported u32 setp: " cmp)))))
+      ((equal ty "s64")
+       (cond
+         ((equal cmp "eq") (cons 'ok (num/u64-eq a b)))
+         ((equal cmp "ne") (cons 'ok (not (num/u64-eq a b))))
+         ((equal cmp "lt") (cons 'ok (num/i64-lt a b)))
+         ((equal cmp "le") (cons 'ok (num/i64-le a b)))
+         ((equal cmp "gt") (cons 'ok (num/i64-lt b a)))
+         ((equal cmp "ge") (cons 'ok (num/i64-le b a)))
+         (t (cons 'err (cat "PTX unsupported s64 setp: " cmp)))))
+      ((equal cmp "eq") (cons 'ok (num/u64-eq a b)))
+      ((equal cmp "ne") (cons 'ok (not (num/u64-eq a b))))
+      ((equal cmp "lt") (cons 'ok (num/u64-lt a b)))
+      ((equal cmp "le") (cons 'ok (num/u64-le a b)))
+      ((equal cmp "gt") (cons 'ok (num/u64-lt b a)))
+      ((equal cmp "ge") (cons 'ok (num/u64-le b a)))
+      (t (cons 'err (cat "PTX unsupported u64 setp: " cmp)))))
+
+  ;; Finds the last '.' index in string s, or -1 if none.
+  (def- str-last-dot ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 46) i)
+      (t (str-last-dot s (fx- i 1)))))
+
+  ;; Dispatches a setp.<cmp>.<ty> instruction.
+  (def- eval-setp ((op str) (ctx any) (tid i64) (regs any) (a-op any) (b-op any)) -> (pair sym any)
+    (let* ((dot2 (str-last-dot op (fx- (len op) 1)))
+           (ty-str (sub op (fx+ dot2 1) (len op)))
+           (cmp (sub op 5 dot2)))
+      (if (or (equal ty-str "f32") (equal ty-str "f64"))
+        (eval-setp-float cmp
+                         (eval-op ctx tid regs a-op (if (equal ty-str "f32") 'f32 'f64))
+                         (eval-op ctx tid regs b-op (if (equal ty-str "f32") 'f32 'f64)))
+        (let* ((ty-sym
+                 (cond
+                   ((equal ty-str "s32") 's32)
+                   ((equal ty-str "u32") 'u32)
+                   ((equal ty-str "s64") 's64)
+                   (t 'u64))))
+          (eval-setp-int cmp ty-str
+                         (eval-op ctx tid regs a-op ty-sym)
+                         (eval-op ctx tid regs b-op ty-sym))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-instruction execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses a PTX type suffix string into a symbol.
+  (def- parse-ty-suffix ((s str)) -> sym
+    (cond
+      ((equal s "f32") 'f32)
+      ((equal s "f64") 'f64)
+      ((equal s "s32") 's32)
+      ((equal s "u8") 'u8)
+      ((equal s "b8") 'b8)
+      ((equal s "u32") 'u32)
+      ((equal s "s64") 's64)
+      ((equal s "u64") 'u64)
+      ((equal s "b32") 'b32)
+      ((equal s "b64") 'b64)
+      ((equal s "pred") 'pred)
+      (t 'invalid)))
+
+  ;; Executes floating-point and math instructions.
+  (def- exec-float-op ((op str) (ctx any) (tid i64) (regs any) (args (list any))) -> (pair sym any)
+    (let* ((a (cadr args)))
+      (cond
+        ((equal op "add.rn.f32")
+         (cons 'ok (num/f32-round (f64+ (eval-op ctx tid regs a 'f32)
+                                        (eval-op ctx tid regs (nth 2 args) 'f32)))))
+        ((equal op "sub.rn.f32")
+         (cons 'ok (num/f32-round (f64- (eval-op ctx tid regs a 'f32)
+                                        (eval-op ctx tid regs (nth 2 args) 'f32)))))
+        ((equal op "mul.rn.f32")
+         (cons 'ok (num/f32-round (f64* (eval-op ctx tid regs a 'f32)
+                                        (eval-op ctx tid regs (nth 2 args) 'f32)))))
+        ((equal op "div.rn.f32")
+         (cons 'ok (num/f32-round (f64/ (eval-op ctx tid regs a 'f32)
+                                        (eval-op ctx tid regs (nth 2 args) 'f32)))))
+        ((equal op "sqrt.rn.f32")
+         (cons 'ok (num/f32-round (f64sqrt (eval-op ctx tid regs a 'f32)))))
+        ((equal op "fma.rn.f32")
+         (cons 'ok (bc/f32-fma (eval-op ctx tid regs a 'f32)
+                               (eval-op ctx tid regs (nth 2 args) 'f32)
+                               (eval-op ctx tid regs (nth 3 args) 'f32))))
+        ((equal op "ex2.approx.f32")
+         (cons 'ok (num/f32-round (mp/exp2 (eval-op ctx tid regs a 'f32)))))
+        ((equal op "lg2.approx.f32")
+         (cons 'ok (num/f32-round (mp/log2 (eval-op ctx tid regs a 'f32)))))
+        ((equal op "rsqrt.approx.f32")
+         (cons 'ok (num/f32-round (mp/rsqrt (eval-op ctx tid regs a 'f32)))))
+        ((equal op "max.NaN.f32")
+         (cons 'ok (num/f32-round (num/f64-max-nan (eval-op ctx tid regs a 'f32)
+                                                   (eval-op ctx tid regs (nth 2 args) 'f32)))))
+        ((equal op "min.NaN.f32")
+         (cons 'ok (num/f32-round (num/f64-min-nan (eval-op ctx tid regs a 'f32)
+                                                   (eval-op ctx tid regs (nth 2 args) 'f32)))))
+        ((equal op "abs.f32")
+         (cons 'ok (num/f32-round (num/f64-abs (eval-op ctx tid regs a 'f32)))))
+        ((equal op "neg.f32")
+         (cons 'ok (num/f32-round (num/f64-neg (eval-op ctx tid regs a 'f32)))))
+        (t (exec-f64-op op ctx tid regs args)))))
+
+  ;; Executes f64 arithmetic instructions.
+  (def- exec-f64-op ((op str) (ctx any) (tid i64) (regs any) (args (list any))) -> (pair sym any)
+    (let* ((a (cadr args)))
+      (cond
+        ((equal op "add.rn.f64")
+         (cons 'ok (f64+ (eval-op ctx tid regs a 'f64) (eval-op ctx tid regs (nth 2 args) 'f64))))
+        ((equal op "sub.rn.f64")
+         (cons 'ok (f64- (eval-op ctx tid regs a 'f64) (eval-op ctx tid regs (nth 2 args) 'f64))))
+        ((equal op "mul.rn.f64")
+         (cons 'ok (f64* (eval-op ctx tid regs a 'f64) (eval-op ctx tid regs (nth 2 args) 'f64))))
+        ((equal op "div.rn.f64")
+         (cons 'ok (f64/ (eval-op ctx tid regs a 'f64) (eval-op ctx tid regs (nth 2 args) 'f64))))
+        ((equal op "sqrt.rn.f64")
+         (cons 'ok (f64sqrt (eval-op ctx tid regs a 'f64))))
+        ((equal op "fma.rn.f64")
+         (cons 'ok (f64+ (f64* (eval-op ctx tid regs a 'f64)
+                               (eval-op ctx tid regs (nth 2 args) 'f64))
+                         (eval-op ctx tid regs (nth 3 args) 'f64))))
+        ((equal op "max.NaN.f64")
+         (cons 'ok (num/f64-max-nan (eval-op ctx tid regs a 'f64)
+                                    (eval-op ctx tid regs (nth 2 args) 'f64))))
+        ((equal op "min.NaN.f64")
+         (cons 'ok (num/f64-min-nan (eval-op ctx tid regs a 'f64)
+                                    (eval-op ctx tid regs (nth 2 args) 'f64))))
+        ((equal op "abs.f64")
+         (cons 'ok (num/f64-abs (eval-op ctx tid regs a 'f64))))
+        ((equal op "neg.f64")
+         (cons 'ok (num/f64-neg (eval-op ctx tid regs a 'f64))))
+        (t (cons 'err (cat "PTX unsupported op: " op))))))
+
+  ;; Executes 32-bit integer arithmetic and bitwise instructions.
+  (def- exec-int32-op ((op str) (ctx any) (tid i64) (regs any) (args (list any))) -> (pair sym any)
+    (let* ((a (cadr args)))
+      (cond
+        ((equal op "add.s32")
+         (cons 'ok (num/i32-add (eval-op ctx tid regs a 's32) (eval-op ctx tid regs (nth 2 args) 's32))))
+        ((equal op "sub.s32")
+         (cons 'ok (num/i32-sub (eval-op ctx tid regs a 's32) (eval-op ctx tid regs (nth 2 args) 's32))))
+        ((equal op "mul.lo.s32")
+         (cons 'ok (num/i32-mul (eval-op ctx tid regs a 's32) (eval-op ctx tid regs (nth 2 args) 's32))))
+        ((equal op "div.s32")
+         (cons 'ok (num/i32-div-trunc (eval-op ctx tid regs a 's32) (eval-op ctx tid regs (nth 2 args) 's32))))
+        ((equal op "rem.s32")
+         (cons 'ok (num/i32-mod-trunc (eval-op ctx tid regs a 's32) (eval-op ctx tid regs (nth 2 args) 's32))))
+        ((equal op "min.s32")
+         (let* ((x (eval-op ctx tid regs a 's32))
+                (y (eval-op ctx tid regs (nth 2 args) 's32)))
+           (cons 'ok (if (fx< x y) x y))))
+        ((equal op "max.s32")
+         (let* ((x (eval-op ctx tid regs a 's32))
+                (y (eval-op ctx tid regs (nth 2 args) 's32)))
+           (cons 'ok (if (fx> x y) x y))))
+        ((equal op "abs.s32")
+         (cons 'ok (num/i32-abs (eval-op ctx tid regs a 's32))))
+        ((equal op "neg.s32")
+         (cons 'ok (num/i32-neg (eval-op ctx tid regs a 's32))))
+        ((equal op "shr.s32")
+         (let* ((v (eval-op ctx tid regs a 's32))
+                (sh (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (cons 'ok (if (fx>= sh 32) (if (fx< v 0) -1 0) (num/i32-sar v sh)))))
+        (t (exec-u32-op op ctx tid regs args)))))
+
+  ;; Executes unsigned 32-bit integer and b32/pred bitwise instructions.
+  (def- exec-u32-op ((op str) (ctx any) (tid i64) (regs any) (args (list any))) -> (pair sym any)
+    (let* ((a (cadr args)))
+      (cond
+        ((equal op "add.u32")
+         (cons 'ok (num/u32-add (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs (nth 2 args) 'u32))))
+        ((equal op "sub.u32")
+         (cons 'ok (num/u32-sub (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs (nth 2 args) 'u32))))
+        ((equal op "mul.lo.u32")
+         (cons 'ok (num/u32-mul (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs (nth 2 args) 'u32))))
+        ((equal op "div.u32")
+         (cons 'ok (num/u32-div (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs (nth 2 args) 'u32))))
+        ((equal op "rem.u32")
+         (cons 'ok (num/u32-mod (eval-op ctx tid regs a 'u32) (eval-op ctx tid regs (nth 2 args) 'u32))))
+        ((equal op "min.u32")
+         (let* ((x (eval-op ctx tid regs a 'u32))
+                (y (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (cons 'ok (if (num/u32-lt x y) x y))))
+        ((equal op "max.u32")
+         (let* ((x (eval-op ctx tid regs a 'u32))
+                (y (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (cons 'ok (if (num/u32-lt y x) x y))))
+        ((equal op "shr.u32")
+         (let* ((v (eval-op ctx tid regs a 'u32))
+                (sh (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (cons 'ok (if (fx>= sh 32) 0 (num/u32-shr v sh)))))
+        ((equal op "shl.b32")
+         (let* ((v (op-to-b32 ctx tid regs a))
+                (sh (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (cons 'ok (if (fx>= sh 32) 0 (num/u32-shl v sh)))))
+        ((equal op "and.b32")
+         (cons 'ok (num/u32-and (op-to-b32 ctx tid regs a)
+                                (op-to-b32 ctx tid regs (nth 2 args)))))
+        ((equal op "or.b32")
+         (cons 'ok (num/u32-or (op-to-b32 ctx tid regs a)
+                               (op-to-b32 ctx tid regs (nth 2 args)))))
+        ((equal op "xor.b32")
+         (cons 'ok (num/u32-xor (op-to-b32 ctx tid regs a)
+                                (op-to-b32 ctx tid regs (nth 2 args)))))
+        ((equal op "not.b32")
+         (cons 'ok (num/u32-not (op-to-b32 ctx tid regs a))))
+        ((equal op "and.pred")
+         (cons 'ok (and (eval-op ctx tid regs a 'pred)
+                        (eval-op ctx tid regs (nth 2 args) 'pred))))
+        ((equal op "or.pred")
+         (cons 'ok (or (eval-op ctx tid regs a 'pred)
+                       (eval-op ctx tid regs (nth 2 args) 'pred))))
+        ((equal op "xor.pred")
+         (let* ((pa (eval-op ctx tid regs a 'pred))
+                (pb (eval-op ctx tid regs (nth 2 args) 'pred)))
+           (cons 'ok (if pa (not pb) pb))))
+        ((equal op "not.pred")
+         (cons 'ok (not (eval-op ctx tid regs a 'pred))))
+        (t (exec-int64-op op ctx tid regs args)))))
+
+  ;; Executes 64-bit integer and b64 bitwise instructions.
+  (def- exec-int64-op ((op str) (ctx any) (tid i64) (regs any) (args (list any))) -> (pair sym any)
+    (let* ((a (cadr args)))
+      (cond
+        ((or (equal op "add.s64") (equal op "add.u64"))
+         (cons 'ok (num/u64-add (eval-op ctx tid regs a 'u64) (eval-op ctx tid regs (nth 2 args) 'u64))))
+        ((or (equal op "sub.s64") (equal op "sub.u64"))
+         (cons 'ok (num/u64-sub (eval-op ctx tid regs a 'u64) (eval-op ctx tid regs (nth 2 args) 'u64))))
+        ((or (equal op "mul.lo.s64") (equal op "mul.lo.u64"))
+         (cons 'ok (num/u64-mul (eval-op ctx tid regs a 'u64) (eval-op ctx tid regs (nth 2 args) 'u64))))
+        ((equal op "div.s64")
+         (cons 'ok (car (num/i64-divmod (eval-op ctx tid regs a 's64)
+                                        (eval-op ctx tid regs (nth 2 args) 's64)))))
+        ((equal op "rem.s64")
+         (cons 'ok (cdr (num/i64-divmod (eval-op ctx tid regs a 's64)
+                                        (eval-op ctx tid regs (nth 2 args) 's64)))))
+        ((equal op "div.u64")
+         (cons 'ok (car (num/u64-divmod (eval-op ctx tid regs a 'u64)
+                                        (eval-op ctx tid regs (nth 2 args) 'u64)))))
+        ((equal op "rem.u64")
+         (cons 'ok (cdr (num/u64-divmod (eval-op ctx tid regs a 'u64)
+                                        (eval-op ctx tid regs (nth 2 args) 'u64)))))
+        ((equal op "min.s64")
+         (let* ((x (eval-op ctx tid regs a 's64))
+                (y (eval-op ctx tid regs (nth 2 args) 's64)))
+           (cons 'ok (if (num/i64-lt x y) x y))))
+        ((equal op "max.s64")
+         (let* ((x (eval-op ctx tid regs a 's64))
+                (y (eval-op ctx tid regs (nth 2 args) 's64)))
+           (cons 'ok (if (num/i64-lt y x) x y))))
+        ((equal op "min.u64")
+         (let* ((x (eval-op ctx tid regs a 'u64))
+                (y (eval-op ctx tid regs (nth 2 args) 'u64)))
+           (cons 'ok (if (num/u64-lt x y) x y))))
+        ((equal op "max.u64")
+         (let* ((x (eval-op ctx tid regs a 'u64))
+                (y (eval-op ctx tid regs (nth 2 args) 'u64)))
+           (cons 'ok (if (num/u64-lt y x) x y))))
+        ((equal op "neg.s64")
+         (cons 'ok (num/u64-neg (eval-op ctx tid regs a 's64))))
+        ((equal op "abs.s64")
+         (let* ((x (eval-op ctx tid regs a 's64)))
+           (cons 'ok (if (fx>= (num/u64-hi x) 2147483648) (num/u64-neg x) x))))
+        ((equal op "shl.b64")
+         (let* ((v (op-to-b64 ctx tid regs a))
+                (sh (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (cons 'ok (if (fx>= sh 64) (num/u64-make 0 0) (num/u64-shl v sh)))))
+        ((equal op "shr.u64")
+         (let* ((v (eval-op ctx tid regs a 'u64))
+                (sh (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (cons 'ok (if (fx>= sh 64) (num/u64-make 0 0) (num/u64-shr v sh)))))
+        ((equal op "shr.s64")
+         (let* ((v (eval-op ctx tid regs a 's64))
+                (sh (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (cons 'ok (if (fx>= sh 64)
+                       (if (fx>= (num/u64-hi v) 2147483648)
+                         (num/u64-make 4294967295 4294967295)
+                         (num/u64-make 0 0))
+                       (num/i64-sar v sh)))))
+        ((equal op "and.b64")
+         (cons 'ok (num/u64-and (op-to-b64 ctx tid regs a)
+                                (op-to-b64 ctx tid regs (nth 2 args)))))
+        ((equal op "or.b64")
+         (cons 'ok (num/u64-or (op-to-b64 ctx tid regs a)
+                               (op-to-b64 ctx tid regs (nth 2 args)))))
+        ((equal op "xor.b64")
+         (cons 'ok (num/u64-xor (op-to-b64 ctx tid regs a)
+                                (op-to-b64 ctx tid regs (nth 2 args)))))
+        ((equal op "not.b64")
+         (cons 'ok (num/u64-not (op-to-b64 ctx tid regs a))))
+        (t (exec-float-op op ctx tid regs args)))))
+
+;; Executes an atomic global memory instruction (atom.global.add.{f32,s32,u32,u64} / atom.global.or.b32).
+(def- exec-atom-global ((op str) (ctx any) (tid i64) (regs any)
+                        (args (list any)) (gmem any)) -> (pair sym any)
+  (if (not (fx= (length args) 3))
+    (cons 'err (cat "PTX atomic expects 3 operands: " op))
+    (let* ((ty (cond
+                 ((equal op "atom.global.add.f32") 'f32)
+                 ((equal op "atom.global.add.s32") 's32)
+                 ((equal op "atom.global.add.u32") 'u32)
+                 ((equal op "atom.global.add.u64") 'u64)
+                 ((equal op "atom.global.or.b32") 'u32)
+                 (t nil))))
+      (if (null ty)
+        (cons 'err (cat "PTX unsupported atomic op: " op))
+        (let* ((dst (car args))
+               (mem-op (cadr args))
+               (val-op (nth 2 args)))
+          (if (or (not (eq (car dst) 'reg)) (not (eq (car mem-op) 'mem)))
+            (cons 'err (cat "PTX malformed atomic operands: " op))
+            (let* ((addr (pvec-ref regs (cadr mem-op)))
+                   (ld-res (gmem-load gmem addr ty)))
+              (if (eq (car ld-res) 'err)
+                ld-res
+                (let* ((old-val (cdr ld-res))
+                       (rhs (eval-op ctx tid regs val-op ty))
+                       (new-val (cond
+                                  ((equal op "atom.global.add.f32")
+                                   (num/f32-round (f64+ old-val rhs)))
+                                  ((equal op "atom.global.add.s32") (num/i32-add old-val rhs))
+                                  ((equal op "atom.global.add.u32") (num/u32-add old-val rhs))
+                                  ((equal op "atom.global.add.u64") (num/u64-add old-val rhs))
+                                  (t (num/u32-or old-val rhs))))
+                       (st-res (gmem-store gmem addr ty new-val)))
+                  (if (eq (car st-res) 'err)
+                    st-res
+                    (let* ((regs1 (pvec-set regs (cadr dst) old-val)))
+                      (cons 'ok (list regs1 (cdr st-res))))))))))))))
+
+;; Executes a destination-free global reduction instruction (red.global.or.b32).
+(def- exec-red-global ((op str) (ctx any) (tid i64) (regs any)
+                       (args (list any)) (gmem any)) -> (pair sym any)
+  (cond
+    ((not (equal op "red.global.or.b32"))
+     (cons 'err (cat "PTX unsupported reduction op: " op)))
+    ((or (not (fx= (length args) 2)) (not (eq (car (car args)) 'mem)))
+     (cons 'err (cat "PTX malformed red.global.or.b32 operands")))
+    (t
+     (let* ((addr (pvec-ref regs (cadr (car args))))
+            (ld-res (gmem-load gmem addr 'u32)))
+       (if (eq (car ld-res) 'err)
+         ld-res
+         (let* ((rhs (eval-op ctx tid regs (cadr args) 'u32))
+                (nv (num/u32-or (cdr ld-res) rhs)))
+           (gmem-store gmem addr 'u32 nv)))))))
+
+;; Executes a single active non-sync instruction for one lane.
+(def- exec-inst ((ctx any) (tid i64) (lane any) (inst any) (smem any) (gmem any)) -> (pair sym any)
+  (let* ((op (pp/ptxinst-op inst))
+         (args (pp/ptxinst-args inst))
+         (pc (lane-pc lane))
+         (regs (lane-regs lane)))
+    (cond
+      ((equal op "ret")
+       (cons 'ok (list (lane-with-done-p lane t) smem gmem)))
+      ((equal op "bra")
+       (let* ((target (cadr (car args))))
+         (cons 'ok (list (lane-with-pc lane target) smem gmem))))
+      ((str-starts-with op "ld.param.")
+       (let* ((dst (car args))
+              (pname (cadr (cadr args)))
+              (pmap (blockctx-param-map ctx)))
+         (if (not (has pmap pname))
+           (cons 'err (cat "PTX unknown param: " pname))
+           (let* ((regs1 (pvec-set regs (cadr dst) (get pmap pname))))
+             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))))
+      ((equal op "cvta.to.global.u64")
+       (let* ((dst (car args))
+              (val (eval-op ctx tid regs (cadr args) 'u64))
+              (regs1 (pvec-set regs (cadr dst) val)))
+         (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))
+      ((equal op "mov.b32")
+       (let* ((dst (car args))
+              (bits (op-to-b32 ctx tid regs (cadr args)))
+              (regs1 (pvec-set regs (cadr dst) (b32-to-reg bits (nth 2 dst)))))
+         (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))
+      ((equal op "mov.b64")
+       (let* ((dst (car args))
+              (bits (op-to-b64 ctx tid regs (cadr args)))
+              (regs1 (pvec-set regs (cadr dst) (b64-to-reg bits (nth 2 dst)))))
+         (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))
+      ((str-starts-with op "mov.")
+       (let* ((dst (car args))
+              (ty (parse-ty-suffix (sub op 4 (len op))))
+              (val (eval-op ctx tid regs (cadr args) ty))
+              (regs1 (pvec-set regs (cadr dst) val)))
+         (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))
+      ((str-starts-with op "ld.global.")
+       (let* ((dst (car args))
+              (ty (parse-ty-suffix (sub op 10 (len op))))
+              (addr (pvec-ref regs (cadr (cadr args))))
+              (res (gmem-load gmem addr ty)))
+         (if (eq (car res) 'err)
+           res
+           (let* ((regs1 (pvec-set regs (cadr dst) (cdr res))))
+             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))))
+      ((str-starts-with op "st.global.")
+       (let* ((ty (parse-ty-suffix (sub op 10 (len op))))
+              (addr (pvec-ref regs (cadr (car args))))
+              (val (eval-op ctx tid regs (cadr args) ty))
+              (res (gmem-store gmem addr ty val)))
+         (if (eq (car res) 'err)
+           res
+           (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem (cdr res))))))
+      ((str-starts-with op "ld.shared.")
+       (let* ((dst (car args))
+              (ty (parse-ty-suffix (sub op 10 (len op))))
+              (off (smem-addr-off regs (cadr (cadr args))))
+              (res (smem-load smem off ty)))
+         (if (eq (car res) 'err)
+           res
+           (let* ((regs1 (pvec-set regs (cadr dst) (cdr res))))
+             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))))
+      ((str-starts-with op "st.shared.")
+       (let* ((ty (parse-ty-suffix (sub op 10 (len op))))
+              (off (smem-addr-off regs (cadr (car args))))
+              (val (eval-op ctx tid regs (cadr args) ty))
+              (res (smem-store smem off ty val)))
+         (if (eq (car res) 'err)
+           res
+           (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) (cdr res) gmem)))))
+      ((str-starts-with op "atom.global.")
+       (let* ((res (exec-atom-global op ctx tid regs args gmem)))
+         (if (eq (car res) 'err)
+           res
+           (let* ((regs1 (car (cdr res)))
+                  (gmem1 (cadr (cdr res))))
+             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem1))))))
+      ((str-starts-with op "red.global.")
+       (let* ((res (exec-red-global op ctx tid regs args gmem)))
+         (if (eq (car res) 'err)
+           res
+           (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem (cdr res))))))
+      ((str-starts-with op "setp.")
+       (let* ((dst (car args))
+              (res (eval-setp op ctx tid regs (cadr args) (nth 2 args))))
+         (if (eq (car res) 'err)
+           res
+           (let* ((regs1 (pvec-set regs (cadr dst) (cdr res))))
+             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))))
+      ((str-starts-with op "selp.")
+       (let* ((dst (car args))
+              (ty (parse-ty-suffix (sub op 5 (len op))))
+              (p (eval-op ctx tid regs (nth 3 args) 'pred))
+              (src-op (if p (cadr args) (nth 2 args)))
+              (val (cond
+                     ((eq ty 'b32) (b32-to-reg (op-to-b32 ctx tid regs src-op) (nth 2 dst)))
+                     ((eq ty 'b64) (b64-to-reg (op-to-b64 ctx tid regs src-op) (nth 2 dst)))
+                     (t (eval-op ctx tid regs src-op ty))))
+              (regs1 (pvec-set regs (cadr dst) val)))
+         (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))
+      ((str-starts-with op "cvt.")
+       (let* ((dst (car args))
+              (res (eval-cvt op ctx tid regs (cadr args))))
+         (if (eq (car res) 'err)
+           res
+           (let* ((regs1 (pvec-set regs (cadr dst) (cdr res))))
+             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))))
+      (t
+       (let* ((dst (car args))
+              (res (exec-int32-op op ctx tid regs args)))
+         (if (eq (car res) 'err)
+           res
+           (let* ((regs1 (pvec-set regs (cadr dst) (cdr res))))
+             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lockstep block execution with warp shuffle and barrier synchronization
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t if all lanes in lanes[0..bdim-1] have done-p = t.
+  (def- all-lanes-done-p ((lanes any) (i i64) (bdim i64)) -> bool
+    (cond
+      ((fx>= i bdim) t)
+      ((lane-done-p (pvec-ref lanes i))
+       (all-lanes-done-p lanes (fx+ i 1) bdim))
+      (t nil)))
+
+  ;; Returns t if any lane in lanes[0..bdim-1] is currently runnable.
+  (def- any-lane-runnable-p ((lanes any) (i i64) (bdim i64)) -> bool
+    (if (fx>= i bdim)
+      nil
+      (let* ((l (pvec-ref lanes i)))
+        (if (and (not (lane-done-p l))
+                 (not (lane-wait-bar-p l))
+                 (not (lane-wait-shfl-p l)))
+          t
+          (any-lane-runnable-p lanes (fx+ i 1) bdim)))))
+
+  ;; Returns t if all lanes in lanes[0..bdim-1] are waiting at a barrier.
+  (def- all-lanes-bar-p ((lanes any) (i i64) (bdim i64)) -> bool
+    (cond
+      ((fx>= i bdim) t)
+      ((lane-wait-bar-p (pvec-ref lanes i))
+       (all-lanes-bar-p lanes (fx+ i 1) bdim))
+      (t nil)))
+
+  ;; Returns t if all lanes in lanes[0..bdim-1] have the same PC as target-pc.
+  (def- all-lanes-same-pc-p ((lanes any) (i i64) (bdim i64) (target-pc i64)) -> bool
+    (cond
+      ((fx>= i bdim) t)
+      ((fx= (lane-pc (pvec-ref lanes i)) target-pc)
+       (all-lanes-same-pc-p lanes (fx+ i 1) bdim target-pc))
+      (t nil)))
+
+  ;; Releases all lanes from bar.sync by clearing wait-bar-p and advancing pc.
+  (def- release-bar-lanes ((lanes any) (i i64) (bdim i64)) -> any
+    (if (fx>= i bdim)
+      lanes
+      (let* ((l (pvec-ref lanes i))
+             (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil (lane-regs l))))
+        (release-bar-lanes (pvec-set lanes i l1) (fx+ i 1) bdim))))
+
+  ;; Returns t if all lanes in [wstart..wend-1] are waiting at shfl with same pc.
+  (def- warp-ready-shfl-p ((lanes any) (i i64) (wend i64) (target-pc i64)) -> bool
+    (if (fx>= i wend)
+      t
+      (let* ((l (pvec-ref lanes i)))
+        (if (and (lane-wait-shfl-p l) (fx= (lane-pc l) target-pc))
+          (warp-ready-shfl-p lanes (fx+ i 1) wend target-pc)
+          nil))))
+
+  ;; Snapshots source b32 bits for all lanes in a warp [wstart..wend-1].
+  (def- snapshot-warp-bits ((ctx any) (lanes any) (src-op any) (i i64) (wend i64) (pv any)) -> any
+    (if (fx>= i wend)
+      pv
+      (let* ((l (pvec-ref lanes i))
+             (bits (op-to-b32 ctx i (lane-regs l) src-op)))
+        (snapshot-warp-bits ctx lanes src-op (fx+ i 1) wend (pvec-push pv bits)))))
+
+  ;; Applies a warp shuffle (down or bfly) to all lanes in [wstart..wend-1].
+  (def- apply-warp-shfl ((ctx any) (lanes any) (inst any) (snap any)
+                          (wstart i64) (i i64) (wend i64)) -> any
+    (if (fx>= i wend)
+      lanes
+      (let* ((op (pp/ptxinst-op inst))
+             (args (pp/ptxinst-args inst))
+             (dst (car args))
+             (delta-op (nth 2 args))
+             (l (pvec-ref lanes i))
+             (regs (lane-regs l))
+             (lid (fx- i wstart))
+             (wlen (fx- wend wstart))
+             (d (fxand (eval-op ctx i regs delta-op 'u32) 31))
+             (src-lid (if (equal op "shfl.sync.down.b32")
+                        (let* ((t-lid (fx+ lid d)))
+                          (if (or (fx>= t-lid 32) (fx>= t-lid wlen)) lid t-lid))
+                        (let* ((t-lid (fxxor lid d)))
+                          (if (fx>= t-lid wlen) lid t-lid))))
+             (bits (pvec-ref snap src-lid))
+             (regs1 (pvec-set regs (cadr dst) (b32-to-reg bits (nth 2 dst))))
+             (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
+        (apply-warp-shfl ctx (pvec-set lanes i l1) inst snap wstart (fx+ i 1) wend))))
+
+  ;; Checks and resolves any ready warp shuffles across all warps in the block.
+  (def- resolve-warp-shfls ((ctx any) (insts any) (lanes any) (wstart i64) (bdim i64)) -> any
+    (if (fx>= wstart bdim)
+      lanes
+      (let* ((wend (let* ((e (fx+ wstart 32))) (if (fx< e bdim) e bdim)))
+             (l0 (pvec-ref lanes wstart))
+             (lanes1 (if (and (lane-wait-shfl-p l0)
+                              (warp-ready-shfl-p lanes wstart wend (lane-pc l0)))
+                       (let* ((inst (vec-ref insts (lane-pc l0)))
+                              (src-op (cadr (pp/ptxinst-args inst)))
+                              (snap (snapshot-warp-bits ctx lanes src-op wstart wend (pvec-empty))))
+                         (apply-warp-shfl ctx lanes inst snap wstart wstart wend))
+                       lanes)))
+        (resolve-warp-shfls ctx insts lanes1 (fx+ wstart 32) bdim))))
+
+  ;; Steps all runnable lanes in tid = 0..bdim-1 order by one instruction.
+  (def- step-lanes-loop ((ctx any) (insts any) (ninsts i64) (lanes any)
+                         (i i64) (bdim i64) (smem any) (gmem any)) -> (pair sym any)
+    (if (fx>= i bdim)
+      (cons 'ok (list lanes smem gmem))
+      (let* ((l (pvec-ref lanes i)))
+        (if (or (lane-done-p l) (lane-wait-bar-p l) (lane-wait-shfl-p l))
+          (step-lanes-loop ctx insts ninsts lanes (fx+ i 1) bdim smem gmem)
+          (let* ((pc (lane-pc l)))
+            (if (fx>= pc ninsts)
+              (step-lanes-loop ctx insts ninsts
+                               (pvec-set lanes i (lane-with-done-p l t))
+                               (fx+ i 1) bdim smem gmem)
+              (let* ((inst (vec-ref insts pc))
+                     (pred (pp/ptxinst-pred inst))
+                     (pneg (pp/ptxinst-pred-neg inst))
+                     (active-p (if (fx< pred 0)
+                                 t
+                                 (let* ((pv (pvec-ref (lane-regs l) pred)))
+                                   (if pneg (not pv) pv)))))
+                (if (not active-p)
+                  (step-lanes-loop ctx insts ninsts
+                                   (pvec-set lanes i (lane-with-pc l (fx+ pc 1)))
+                                   (fx+ i 1) bdim smem gmem)
+                  (let* ((op (pp/ptxinst-op inst)))
+                    (cond
+                      ((equal op "bar.sync")
+                       (step-lanes-loop ctx insts ninsts
+                                        (pvec-set lanes i (lane-with-wait-bar-p l t))
+                                        (fx+ i 1) bdim smem gmem))
+                      ((or (equal op "shfl.sync.down.b32")
+                           (equal op "shfl.sync.bfly.b32"))
+                       (step-lanes-loop ctx insts ninsts
+                                        (pvec-set lanes i (lane-with-wait-shfl-p l t))
+                                        (fx+ i 1) bdim smem gmem))
+                      (t
+                       (let* ((res (exec-inst ctx i l inst smem gmem)))
+                         (if (eq (car res) 'err)
+                           res
+                           (let* ((l1 (car (cdr res)))
+                                  (smem1 (cadr (cdr res)))
+                                  (gmem1 (nth 2 (cdr res))))
+                             (step-lanes-loop ctx insts ninsts
+                                              (pvec-set lanes i l1)
+                                              (fx+ i 1) bdim smem1 gmem1)))))))))))))))
+
+  ;; Returns t if any lane in lanes[0..bdim-1] is waiting on a barrier.
+  (def- any-lane-bar-p ((lanes any) (i i64) (bdim i64)) -> bool
+    (cond
+      ((fx>= i bdim) nil)
+      ((lane-wait-bar-p (pvec-ref lanes i)) t)
+      (t (any-lane-bar-p lanes (fx+ i 1) bdim))))
+
+  ;; Executes one block in lockstep until all lanes finish or an error occurs.
+  (def- run-block-loop ((ctx any) (insts any) (ninsts i64) (lanes any) (bdim i64)
+                        (smem any) (gmem any) (budget i64)) -> (pair sym any)
+    (cond
+      ((all-lanes-done-p lanes 0 bdim) (cons 'ok gmem))
+      ((fx<= budget 0) (cons 'err "PTX step budget exceeded"))
+      (t
+       (let* ((step-res (step-lanes-loop ctx insts ninsts lanes 0 bdim smem gmem)))
+         (if (eq (car step-res) 'err)
+           step-res
+           (let* ((lanes1 (car (cdr step-res)))
+                  (smem1 (cadr (cdr step-res)))
+                  (gmem1 (nth 2 (cdr step-res)))
+                  (lanes2 (resolve-warp-shfls ctx insts lanes1 0 bdim)))
+             (cond
+               ((all-lanes-bar-p lanes2 0 bdim)
+                (let* ((pc0 (lane-pc (pvec-ref lanes2 0))))
+                  (if (not (all-lanes-same-pc-p lanes2 1 bdim pc0))
+                    (cons 'err "PTX barrier divergence")
+                    (run-block-loop ctx insts ninsts
+                                    (release-bar-lanes lanes2 0 bdim)
+                                    bdim smem1 gmem1 (fx- budget 1)))))
+               ((and (not (all-lanes-done-p lanes2 0 bdim))
+                     (not (any-lane-runnable-p lanes2 0 bdim)))
+                (if (any-lane-bar-p lanes2 0 bdim)
+                  (cons 'err "PTX barrier divergence")
+                  (cons 'err "PTX warp shuffle divergence")))
+               (t
+                (run-block-loop ctx insts ninsts lanes2 bdim smem1 gmem1 (fx- budget 1))))))))))
+
+  ;; Executes all blocks in grid order (gz, gy, gx).
+  (def- run-grid-loop ((prog any) (pmap any) (nx i64) (ny i64) (nz i64)
+                       (bx i64) (by i64) (bz i64) (gx i64) (gy i64) (gz i64)
+                       (gmem any) (budget i64)) -> (pair sym any)
+    (cond
+      ((fx>= gz nz) (cons 'ok gmem))
+      ((fx>= gy ny)
+       (run-grid-loop prog pmap nx ny nz bx by bz 0 0 (fx+ gz 1) gmem budget))
+      ((fx>= gx nx)
+       (run-grid-loop prog pmap nx ny nz bx by bz 0 (fx+ gy 1) gz gmem budget))
+      (t
+       (let* ((bdim (fx* (fx* bx by) bz))
+              (ctx (make-blockctx prog gx gy gz nx ny nz bx by bz pmap))
+              (lanes (init-lanes-loop (pp/ptxprog-reg-tys prog)
+                                      (pp/ptxprog-nregs prog)
+                                      0 bdim (pvec-empty)))
+              (smem (pvec-fill (pp/ptxprog-smem-total prog) 0 (pvec-empty)))
+              (insts (pp/ptxprog-insts prog))
+              (res (run-block-loop ctx insts (vec-len insts) lanes bdim smem gmem budget)))
+         (if (eq (car res) 'err)
+           res
+           (run-grid-loop prog pmap nx ny nz bx by bz
+                          (fx+ gx 1) gy gz (cdr res) budget))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Output map construction and public launch entrypoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds the output SimBuf map keyed by PTX base parameter names.
+  (def- build-out-bufs ((slice-names (list any)) (gmem any) (acc any)) -> any
+    (if (null slice-names)
+      acc
+      (let* ((entry (car slice-names))
+             (name (car entry))
+             (bid (cdr entry))
+             (sb (gmembuf-to-simbuf (get gmem bid))))
+        (build-out-bufs (cdr slice-names) gmem (put acc name sb)))))
+
+  ;; Launches a PTX program string with explicit grid/block dims and positional args.
+  (def ptx-launch ((ptx-str str) (grid-dims (list i64)) (block-dims (list i64))
+                   (args (list any)) (step-budget i64)) -> (pair sym any)
+    (if (or (not (fx= (length grid-dims) 3)) (not (fx= (length block-dims) 3)))
+      (cons 'err "PTX launch: grid-dims and block-dims must be 3-element lists")
+      (let* ((nx (car grid-dims))
+             (ny (cadr grid-dims))
+             (nz (nth 2 grid-dims))
+             (bx (car block-dims))
+             (by (cadr block-dims))
+             (bz (nth 2 block-dims)))
+        (if (or (fx<= nx 0) (fx<= ny 0) (fx<= nz 0) (fx<= bx 0) (fx<= by 0) (fx<= bz 0))
+          (cons 'err "PTX launch: grid and block dimensions must be positive")
+          (let* ((parse-res (pp/ptx-parse ptx-str)))
+            (if (eq (car parse-res) 'err)
+              parse-res
+              (let* ((prog (cdr parse-res))
+                     (mx (pp/ptxprog-bx prog))
+                     (my (pp/ptxprog-by prog))
+                     (mz (pp/ptxprog-bz prog)))
+                (if (or (fx> bx mx) (fx> by my) (fx> bz mz)
+                        (fx> (fx* (fx* bx by) bz) (fx* (fx* mx my) mz)))
+                  (cons 'err "PTX launch: block dimensions exceed declared .maxntid")
+                  (let* ((bind-res (bind-params (pp/ptxprog-params prog) args 1
+                                                (make-map) (make-map) (make-map) nil -1)))
+                    (if (eq (car bind-res) 'err)
+                      bind-res
+                      (let* ((pmap (car (cdr bind-res)))
+                             (gmem0 (cadr (cdr bind-res)))
+                             (slice-names (nth 2 (cdr bind-res)))
+                             (err-id (nth 3 (cdr bind-res)))
+                             (run-res (run-grid-loop prog pmap nx ny nz bx by bz
+                                                     0 0 0 gmem0 step-budget)))
+                        (if (eq (car run-res) 'err)
+                          run-res
+                          (let* ((gmem1 (cdr run-res))
+                                 (err-flag (if (fx< err-id 0)
+                                             0
+                                             (read-u32-le (gmembuf-bytes (get gmem1 err-id)) 0)))
+                                 (out-bufs (build-out-bufs slice-names gmem1 (make-map))))
+                            (cons 'ok (list err-flag out-bufs)))))))))))))))
+
+  ;; Re-keys an output buffer map from sanitized PTX names to GirParam names.
+  (def- rekey-out-bufs ((params (list any)) (raw-bufs any) (acc any)) -> any
+    (if (null params)
+      acc
+      (let* ((p (car params))
+             (kind (ir/girparam-kind p)))
+        (if (or (eq kind 'slice-ro) (eq kind 'slice-mut))
+          (let* ((orig (ir/girparam-name p))
+                 (san (ptx-ident-local orig))
+                 (acc1 (if (has raw-bufs san)
+                         (put acc orig (get raw-bufs san))
+                         acc)))
+            (rekey-out-bufs (cdr params) raw-bufs acc1))
+          (rekey-out-bufs (cdr params) raw-bufs acc)))))
+
+  ;; Launches PTX for a GirKernel using its block dims and original param names.
+  (def ptx-launch-for-kernel ((ptx-str str) (gir-kernel any) (grid-dims (list i64))
+                              (args (list any)) (step-budget i64)) -> (pair sym any)
+    (let* ((block-dims (list (ir/girkernel-bx gir-kernel)
+                             (ir/girkernel-by gir-kernel)
+                             (ir/girkernel-bz gir-kernel)))
+           (res (ptx-launch ptx-str grid-dims block-dims args step-budget)))
+      (if (eq (car res) 'err)
+        res
+        (let* ((err-flag (car (cdr res)))
+               (raw-bufs (cadr (cdr res)))
+               (rekeyed (rekey-out-bufs (ir/girkernel-params gir-kernel)
+                                        raw-bufs (make-map))))
+          (cons 'ok (list err-flag rekeyed)))))))
