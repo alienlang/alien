@@ -669,7 +669,7 @@
         "bytes-byte" "bytes-u32" "bytes-u64" "bytes-concat"
         "unix-listen" "unix-accept" "unix-connect"
         "unix-read-line" "unix-read-line-bounded" "unix-write" "unix-write-bounded" "unix-close"
-        "sys-stat" "sys-unlink" "sys-exec"))
+        "sys-argv" "sys-stat" "sys-unlink" "sys-exec"))
 
 ;; Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins.
 (def xat-stage0-builtins-map ()
@@ -7668,11 +7668,11 @@
       "      (sec-err r-nest \"Capability error in f: declared !jit not allowed by module --caps\")"
       "      (sec-err r-argcall \"xa-jit-call is not allowed inside a sandbox\")"
       "      (sec-err r-argsb \"xa-jit-sandbox cannot be nested inside a sandbox or xa-try\")"
-      "      (sec-err r-argtry \"xa-try is not available inside a sandbox or another xa-try\")"
+      "      (sec-err r-argtry \"xa-try is not available inside a sandbox\")"
       "      (sec-err r-nest2 \"Capability error in f: declared !jit not allowed by module --caps\")"
       "      (sec-err r-try-jit \"Capability error in f: declared !try not allowed by module --caps\")"
-      "      (sec-err r-try \"xa-try is not available inside a sandbox or another xa-try\")"
-      "      (sec-err r-try-all \"xa-try is not available inside a sandbox or another xa-try\")"
+      "      (sec-err r-try \"xa-try is not available inside a sandbox\")"
+      "      (sec-err r-try-all \"xa-try is not available inside a sandbox\")"
       "      (equal h-jit 42)"
       "      (and (vecp h-try) (eq (at h-try 0) 'ok))"
       "      (sec-err r-rec \"Sandbox stack limit exceeded\")"

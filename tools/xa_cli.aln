@@ -4718,6 +4718,7 @@
 (def xac-prelude-thm-p (tname)
   (or (equal tname "aTruth_aBool")
     (equal tname "aMapGetList_remove_ne")
+    (equal tname "aMapGetOrList_remove_ne")
     (equal tname "aMapHasList_put_eq")
     (equal tname "aMapHasList_put_ne")
     (equal tname "aMapHasList_remove_eq")
