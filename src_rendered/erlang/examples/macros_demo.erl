@@ -42,8 +42,8 @@ safe_half(N) ->
 % -spec parse_positive(integer()) -> any().
 parse_positive(N) ->
     case (N > 0) of
-        true -> [ok | N];
-        false -> [err | "non-positive"]
+        true -> al_cons(ok, N);
+        false -> al_cons(err, "non-positive")
     end.
 
 %% Wraps positive integers in result/Ok and non-positive ones in result/Err for let-result demos.
@@ -74,7 +74,7 @@ demo() ->
     D = when_let(v(lookup_pos(Scores, "alpha")), (v + 5)),
     E = a__to_(3, 4, fun dbl/1),
     F = doto([1, 2], car(), cdr()),
-    G = let_ok((x(parse_positive(7)))(y(parse_positive((x + 3)))), [ok | (y * 2)]),
+    G = let_ok((x(parse_positive(7)))(y(parse_positive((x + 3)))), al_cons(ok, (y * 2))),
     H = cond_let(
         v(lookup_pos(Scores, "beta"), (v + 100)),
         v(lookup_pos(Scores, "alpha"), (v + 5)),
@@ -137,4 +137,7 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 

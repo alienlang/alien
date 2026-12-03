@@ -78,7 +78,7 @@ seq_body(Body) ->
         true -> nil;
         false -> case al_null(al_cdr(Body)) of
             true -> al_car(Body);
-            false -> [progn | Body]
+            false -> al_cons(progn, Body)
         end
     end.
 
@@ -109,7 +109,7 @@ thread_step(Acc, Step, Who) ->
         false -> case ((is_list(Step) andalso Step =/= []) andalso al_truthy(proper_list_p(Step))) of
             true -> Hd = al_car(Step),
             case ((is_list(Hd) andalso Hd =/= []) orelse al_truthy(valid_step_head_sym_p(Hd))) of
-                true -> [Hd | [Acc | al_cdr(Step)]];
+                true -> [Hd | al_cons(Acc, al_cdr(Step))];
                 false -> error((Who ++ (": invalid step head in " ++ format_sexp(Step))))
             end;
             false -> error((Who ++ (": invalid step " ++ format_sexp(Step))))
@@ -129,7 +129,7 @@ thread_first_loop(Acc, Steps) ->
 doto_body(Rev, Tail) ->
     case (Rev =:= nil orelse Rev =:= []) of
         true -> Tail;
-        false -> doto_body(al_cdr(Rev), [al_car(Rev) | Tail])
+        false -> doto_body(al_cdr(Rev), al_cons(al_car(Rev), Tail))
     end.
 
 %% Rewrites each doto step in source order, then builds the body ending in the shared target.
@@ -137,7 +137,7 @@ doto_body(Rev, Tail) ->
 doto_steps(Vsym, Steps, Acc) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> doto_body(Acc, [Vsym]);
-        false -> doto_steps(Vsym, al_cdr(Steps), [thread_step(Vsym, al_car(Steps), "doto") | Acc])
+        false -> doto_steps(Vsym, al_cdr(Steps), al_cons(thread_step(Vsym, al_car(Steps), "doto"), Acc))
     end.
 
 %% Classifies each legacy result once, preserving the original error and evaluating each initializer once.
@@ -223,7 +223,7 @@ expand_some_thread(X, Forms, Sgs, Idx) ->
 as_thread_bindings(Name, Forms) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> nil;
-        false -> [[Name, al_car(Forms)] | as_thread_bindings(Name, al_cdr(Forms))]
+        false -> al_cons([Name, al_car(Forms)], as_thread_bindings(Name, al_cdr(Forms)))
     end.
 
 %% Expands cond-> test/step pairs into sequential conditional updates, rejecting odd clause counts.
@@ -403,7 +403,7 @@ check_newtype_tparams(Ps, Seen) ->
             end,
             case al_truthy(member(Low, Seen)) of
                 true -> error(("newtype: duplicate type parameter " ++ format_sexp(Tp)));
-                false -> check_newtype_tparams(al_cdr(Ps), [Low | Seen])
+                false -> check_newtype_tparams(al_cdr(Ps), al_cons(Low, Seen))
             end
     end.
 
@@ -536,7 +536,7 @@ doto(Expr, Steps) ->
         false ->
             Vs = 'v#',
             Forms = doto_steps(Vs, Steps, nil),
-            ['let' | [[[Vs, Expr]] | Forms]]
+            ['let' | al_cons([[Vs, Expr]], Forms)]
     end.
 
 %% Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values.
@@ -711,6 +711,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

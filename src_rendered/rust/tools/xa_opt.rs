@@ -4068,32 +4068,6 @@ pub fn xao_builtin_law_suite(bindings: Val, laws: Val) -> Val {
     vec![sym("progn"), vec![sym("def"), sym("xao-builtin-law-names"), None, vec![sym("xao-law-suite-names"), unquote_splicing(laws)]], vec![sym("def"), sym("xao-builtin-laws"), None, vec![sym("let"), bindings, vec![sym("list"), unquote_splicing(laws)]]]]
 }
 
-xao_builtin_law_suite((rx_fix(vec![cons(sym("x"), sym("fix"))]))(
-    rx_tint(vec![cons(sym("x"), sym("total-int"))]),
-    rx_tfix(vec![cons(sym("x"), sym("total-fix"))]),
-    rxy_fix_int(vec![cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-int"))]),
-    rxy_tint(vec![cons(sym("x"), sym("total-int")), cons(sym("y"), sym("total-int"))]),
-    rxy_fix(vec![cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-fix"))]),
-    rxy_tfix(vec![cons(sym("x"), sym("total-fix")), cons(sym("y"), sym("total-fix"))]),
-    rxyz_tint(
-        vec![
-            cons(sym("x"), sym("total-int")),
-            cons(sym("y"), sym("total-int")),
-            cons(sym("z"), sym("total-int"))
-        ]
-    ),
-    rxyz_tfix(
-        vec![
-            cons(sym("x"), sym("total-fix")),
-            cons(sym("y"), sym("total-fix")),
-            cons(sym("z"), sym("total-fix"))
-        ]
-    ),
-    rc_total(vec![cons(sym("c"), sym("total"))]),
-    rxs_total(vec![cons(sym("xs"), sym("total"))]),
-    rab_total(vec![cons(sym("a"), sym("total")), cons(sym("b"), sym("total"))])
-), xao_def_law(add_zero_r, None, x(), (x + 0), x, None, None, rx_fix), xao_def_law(add_zero_l, None, x(), (0 + x), x, None, None, rx_fix), xao_def_law(sub_zero_r, None, x(), (x - 0), x, None, None, rx_fix), xao_def_law(sub_self, None, x(), (x - x), 0, x(), None, rx_tint), xao_def_law(mul_one_r, None, x(), (x * 1), x, None, None, rx_fix), xao_def_law(mul_one_l, None, x(), (1 * x), x, None, None, rx_fix), xao_def_law(mul_zero_r, None, x(), (x * 0), 0, x(), None, rx_tint), xao_def_law(mul_zero_l, None, x(), (0 * x), 0, x(), None, rx_tint), xao_def_law(add_sub_cancel, None, x(y), ((x - y) + y), x, y(), None, rxy_fix_int), xao_def_law(sub_add_cancel, None, x(y), ((x + y) - y), x, y(), None, rxy_fix_int), xao_def_law(fxadd_zero_r, None, x(), al_wrap((x + 0)), x, None, None, rx_fix), xao_def_law(fxadd_zero_l, None, x(), al_wrap((0 + x)), x, None, None, rx_fix), xao_def_law(fxsub_zero_r, None, x(), al_wrap((x - 0)), x, None, None, rx_fix), xao_def_law(fxsub_self, None, x(), al_wrap((x - x)), 0, x(), None, rx_tfix), xao_def_law(fxadd_sub_cancel, None, x(y), al_wrap((al_wrap((x - y)) + y)), x, y(), None, rxy_fix), xao_def_law(fxsub_add_cancel, None, x(y), al_wrap((al_wrap((x + y)) - y)), x, y(), None, rxy_fix), xao_def_law(fxmul_one_r, None, x(), al_wrap((x * 1)), x, None, None, rx_fix), xao_def_law(fxmul_one_l, None, x(), al_wrap((1 * x)), x, None, None, rx_fix), xao_def_law(fxmul_zero_r, None, x(), al_wrap((x * 0)), 0, x(), None, rx_tfix), xao_def_law(fxmul_zero_l, None, x(), al_wrap((0 * x)), 0, x(), None, rx_tfix), xao_def_law(fxmul_2_r, None, x(), al_wrap((x * 2)), al_wrap((x << 1))), xao_def_law(fxmul_4_r, None, x(), al_wrap((x * 4)), al_wrap((x << 2))), xao_def_law(fxmul_8_r, None, x(), al_wrap((x * 8)), al_wrap((x << 3))), xao_def_law(fxmul_2_l, None, x(), al_wrap((2 * x)), al_wrap((x << 1))), xao_def_law(fxmul_4_l, None, x(), al_wrap((4 * x)), al_wrap((x << 2))), xao_def_law(fxmul_8_l, None, x(), al_wrap((8 * x)), al_wrap((x << 3))), xao_def_law(fxand_zero_r, None, x(), (x & 0), 0, x(), None, rx_tfix), xao_def_law(fxand_zero_l, None, x(), (0 & x), 0, x(), None, rx_tfix), xao_def_law(fxor_zero_r, None, x(), (x | 0), x, None, None, rx_fix), xao_def_law(fxor_zero_l, None, x(), (0 | x), x, None, None, rx_fix), xao_def_law(fxxor_zero_r, None, x(), (x ^ 0), x, None, None, rx_fix), xao_def_law(fxxor_zero_l, None, x(), (0 ^ x), x, None, None, rx_fix), xao_def_law(fxxor_self, None, x(), (x ^ x), 0, x(), None, rx_tfix), xao_def_law(fxshl_zero, None, x(), al_wrap((x << 0)), x, None, None, rx_fix), xao_def_law(fxshr_zero, None, x(), (x >> 0), x, None, None, rx_fix), xao_def_law(add_comm, true, x(y), (x + y), (y + x), x(y), x(y), rxy_tint, rxy_tint), xao_def_law(add_assoc, true, x(y, z), ((x + y) + z), (x + (y + z)), x(y, z), x(y, z), rxyz_tint, rxyz_tint), xao_def_law(mul_comm, true, x(y), (x * y), (y * x), x(y), x(y), rxy_tint, rxy_tint), xao_def_law(mul_distrib, true, x(y, z), (x * (y + z)), ((x * y) + (x * z)), x(y, z), x(y, z), rxyz_tint, rxyz_tint), xao_def_law(fxadd_comm, true, x(y), al_wrap((x + y)), al_wrap((y + x)), x(y), x(y), rxy_tfix, rxy_tfix), xao_def_law(fxadd_assoc, true, x(y, z), al_wrap((al_wrap((x + y)) + z)), al_wrap((x + al_wrap((y + z)))), x(y, z), x(y, z), rxyz_tfix, rxyz_tfix), xao_def_law(fxmul_comm, true, x(y), al_wrap((x * y)), al_wrap((y * x)), x(y), x(y), rxy_tfix, rxy_tfix), xao_def_law(fxmul_distrib, true, x(y, z), al_wrap((x * al_wrap((y + z)))), al_wrap((al_wrap((x * y)) + al_wrap((x * z)))), x(y, z), x(y, z), rxyz_tfix, rxyz_tfix), xao_def_law(if_true, None, a(b), (if true { a } else { b }), a), xao_def_law(if_false, None, a(b), (if al_truthy(None) { a } else { b }), b), xao_def_law(if_same, None, c(a), (if al_truthy(c) { a } else { a }), a, c(a), None, rc_total), xao_def_law(and_true, None, x(), (if true { x } else { None }), x), xao_def_law(and_false, None, x(), (if al_truthy(None) { x } else { None }), None), xao_def_law(or_false, None, x(), (if al_truthy(None) { None } else { x }), x), xao_def_law(or_true, None, x(), (if true { true } else { x }), true), xao_def_law(append_nil_l, None, xs(), append(None, xs), xs, None, None, rxs_total), xao_def_law(car_cons, None, a(b), head(cons(a, b)), a, b(), None, rab_total), xao_def_law(cdr_cons, None, a(b), tail(cons(a, b)), b, a(), None, rab_total));
-
 /// Return true if an operator supports constant folding in the e-graph and proof verifier: fixnum ops only, since the
 /// compiler types generic + - * results as `any` and a folded i64 literal could expose a static type error.
 pub fn xao_const_fold_op_p(op: Val) -> Val {
@@ -4128,7 +4102,7 @@ pub fn xao_eval_const_fold(op: Val, a: Val, b: Val) -> Val {
         if __xar_case_k == sym("fx+") {
             xao_fold_fx_bin(_plus_, a, b)
         } else if __xar_case_k == sym("fx-") {
-            xao_fold_fx_bin(_, a, b)
+            xao_fold_fx_bin(_wild, a, b)
         } else if __xar_case_k == sym("fx*") {
             xao_fold_fx_bin(_star_, a, b)
         } else {
@@ -15218,5 +15192,33 @@ pub fn xa_cli_main() -> Val {
     } else {
         xao_let_ok_or(xao_err, (opts(xao_parse_args_loop(args, xao_default_opts())))(), (if al_truthy(opts.get("help")) { xao_print_help() } else { (if al_truthy(opts.get("list-builtin-law-definitions")) { xao_list_builtin_laws(true) } else { (if al_truthy(opts.get("list-builtin-laws")) { xao_list_builtin_laws(None) } else { (if al_truthy(opts.get("self-test-in")) { xao_run_self_test_in_guarded(opts.get("self-test-in")) } else { (if al_truthy(opts.get("self-test")) { xao_run_self_test() } else { xao_run_optimize_file(opts) }) }) }) }) }))
     }
+}
+
+pub fn al_toplevel() {
+    xao_builtin_law_suite((rx_fix(vec![cons(sym("x"), sym("fix"))]))(
+        rx_tint(vec![cons(sym("x"), sym("total-int"))]),
+        rx_tfix(vec![cons(sym("x"), sym("total-fix"))]),
+        rxy_fix_int(vec![cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-int"))]),
+        rxy_tint(vec![cons(sym("x"), sym("total-int")), cons(sym("y"), sym("total-int"))]),
+        rxy_fix(vec![cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-fix"))]),
+        rxy_tfix(vec![cons(sym("x"), sym("total-fix")), cons(sym("y"), sym("total-fix"))]),
+        rxyz_tint(
+            vec![
+                cons(sym("x"), sym("total-int")),
+                cons(sym("y"), sym("total-int")),
+                cons(sym("z"), sym("total-int"))
+            ]
+        ),
+        rxyz_tfix(
+            vec![
+                cons(sym("x"), sym("total-fix")),
+                cons(sym("y"), sym("total-fix")),
+                cons(sym("z"), sym("total-fix"))
+            ]
+        ),
+        rc_total(vec![cons(sym("c"), sym("total"))]),
+        rxs_total(vec![cons(sym("xs"), sym("total"))]),
+        rab_total(vec![cons(sym("a"), sym("total")), cons(sym("b"), sym("total"))])
+    ), xao_def_law(add_zero_r, None, x(), (x + 0), x, None, None, rx_fix), xao_def_law(add_zero_l, None, x(), (0 + x), x, None, None, rx_fix), xao_def_law(sub_zero_r, None, x(), (x - 0), x, None, None, rx_fix), xao_def_law(sub_self, None, x(), (x - x), 0, x(), None, rx_tint), xao_def_law(mul_one_r, None, x(), (x * 1), x, None, None, rx_fix), xao_def_law(mul_one_l, None, x(), (1 * x), x, None, None, rx_fix), xao_def_law(mul_zero_r, None, x(), (x * 0), 0, x(), None, rx_tint), xao_def_law(mul_zero_l, None, x(), (0 * x), 0, x(), None, rx_tint), xao_def_law(add_sub_cancel, None, x(y), ((x - y) + y), x, y(), None, rxy_fix_int), xao_def_law(sub_add_cancel, None, x(y), ((x + y) - y), x, y(), None, rxy_fix_int), xao_def_law(fxadd_zero_r, None, x(), al_wrap((x + 0)), x, None, None, rx_fix), xao_def_law(fxadd_zero_l, None, x(), al_wrap((0 + x)), x, None, None, rx_fix), xao_def_law(fxsub_zero_r, None, x(), al_wrap((x - 0)), x, None, None, rx_fix), xao_def_law(fxsub_self, None, x(), al_wrap((x - x)), 0, x(), None, rx_tfix), xao_def_law(fxadd_sub_cancel, None, x(y), al_wrap((al_wrap((x - y)) + y)), x, y(), None, rxy_fix), xao_def_law(fxsub_add_cancel, None, x(y), al_wrap((al_wrap((x + y)) - y)), x, y(), None, rxy_fix), xao_def_law(fxmul_one_r, None, x(), al_wrap((x * 1)), x, None, None, rx_fix), xao_def_law(fxmul_one_l, None, x(), al_wrap((1 * x)), x, None, None, rx_fix), xao_def_law(fxmul_zero_r, None, x(), al_wrap((x * 0)), 0, x(), None, rx_tfix), xao_def_law(fxmul_zero_l, None, x(), al_wrap((0 * x)), 0, x(), None, rx_tfix), xao_def_law(fxmul_2_r, None, x(), al_wrap((x * 2)), al_wrap((x << 1))), xao_def_law(fxmul_4_r, None, x(), al_wrap((x * 4)), al_wrap((x << 2))), xao_def_law(fxmul_8_r, None, x(), al_wrap((x * 8)), al_wrap((x << 3))), xao_def_law(fxmul_2_l, None, x(), al_wrap((2 * x)), al_wrap((x << 1))), xao_def_law(fxmul_4_l, None, x(), al_wrap((4 * x)), al_wrap((x << 2))), xao_def_law(fxmul_8_l, None, x(), al_wrap((8 * x)), al_wrap((x << 3))), xao_def_law(fxand_zero_r, None, x(), (x & 0), 0, x(), None, rx_tfix), xao_def_law(fxand_zero_l, None, x(), (0 & x), 0, x(), None, rx_tfix), xao_def_law(fxor_zero_r, None, x(), (x | 0), x, None, None, rx_fix), xao_def_law(fxor_zero_l, None, x(), (0 | x), x, None, None, rx_fix), xao_def_law(fxxor_zero_r, None, x(), (x ^ 0), x, None, None, rx_fix), xao_def_law(fxxor_zero_l, None, x(), (0 ^ x), x, None, None, rx_fix), xao_def_law(fxxor_self, None, x(), (x ^ x), 0, x(), None, rx_tfix), xao_def_law(fxshl_zero, None, x(), al_wrap((x << 0)), x, None, None, rx_fix), xao_def_law(fxshr_zero, None, x(), (x >> 0), x, None, None, rx_fix), xao_def_law(add_comm, true, x(y), (x + y), (y + x), x(y), x(y), rxy_tint, rxy_tint), xao_def_law(add_assoc, true, x(y, z), ((x + y) + z), (x + (y + z)), x(y, z), x(y, z), rxyz_tint, rxyz_tint), xao_def_law(mul_comm, true, x(y), (x * y), (y * x), x(y), x(y), rxy_tint, rxy_tint), xao_def_law(mul_distrib, true, x(y, z), (x * (y + z)), ((x * y) + (x * z)), x(y, z), x(y, z), rxyz_tint, rxyz_tint), xao_def_law(fxadd_comm, true, x(y), al_wrap((x + y)), al_wrap((y + x)), x(y), x(y), rxy_tfix, rxy_tfix), xao_def_law(fxadd_assoc, true, x(y, z), al_wrap((al_wrap((x + y)) + z)), al_wrap((x + al_wrap((y + z)))), x(y, z), x(y, z), rxyz_tfix, rxyz_tfix), xao_def_law(fxmul_comm, true, x(y), al_wrap((x * y)), al_wrap((y * x)), x(y), x(y), rxy_tfix, rxy_tfix), xao_def_law(fxmul_distrib, true, x(y, z), al_wrap((x * al_wrap((y + z)))), al_wrap((al_wrap((x * y)) + al_wrap((x * z)))), x(y, z), x(y, z), rxyz_tfix, rxyz_tfix), xao_def_law(if_true, None, a(b), (if true { a } else { b }), a), xao_def_law(if_false, None, a(b), (if al_truthy(None) { a } else { b }), b), xao_def_law(if_same, None, c(a), (if al_truthy(c) { a } else { a }), a, c(a), None, rc_total), xao_def_law(and_true, None, x(), (if true { x } else { None }), x), xao_def_law(and_false, None, x(), (if al_truthy(None) { x } else { None }), None), xao_def_law(or_false, None, x(), (if al_truthy(None) { None } else { x }), x), xao_def_law(or_true, None, x(), (if true { true } else { x }), true), xao_def_law(append_nil_l, None, xs(), append(None, xs), xs, None, None, rxs_total), xao_def_law(car_cons, None, a(b), head(cons(a, b)), a, b(), None, rab_total), xao_def_law(cdr_cons, None, a(b), tail(cons(a, b)), b, a(), None, rab_total));
 }
 

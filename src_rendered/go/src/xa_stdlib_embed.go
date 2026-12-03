@@ -15,6 +15,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case []any:
 		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
 	default:
@@ -54,9 +64,27 @@ func xaStdExpandLoop(raw any, idx any, lim any, lp any, rp any, left any, right 
 	} else {
 		next := alWrap((pos + 1))
 		if alTruthy(open) {
-			return xaStdExpandLoop(raw, next, lim, lp, rp, xaStdFindSpecial(raw, "`", next, lim), right, alCons(lp, out))
+			return xaStdExpandLoop(
+				raw,
+				next,
+				lim,
+				lp,
+				rp,
+				xaStdFindSpecial(raw, "`", next, lim),
+				right,
+				alCons(lp, out),
+			)
 		} else {
-			return xaStdExpandLoop(raw, next, lim, lp, rp, left, xaStdFindSpecial(raw, "$", next, lim), alCons(rp, out))
+			return xaStdExpandLoop(
+				raw,
+				next,
+				lim,
+				lp,
+				rp,
+				left,
+				xaStdFindSpecial(raw, "$", next, lim),
+				alCons(rp, out),
+			)
 		}
 	}
 }
@@ -258,7 +286,16 @@ func xaStdEmbeddedText() any {
 	lp := xaStdLparen()
 	rp := xaStdRparen()
 	lim := alLen(raw)
-	return xaStdExpandLoop(raw, 0, lim, lp, rp, xaStdFindSpecial(raw, "`", 0, lim), xaStdFindSpecial(raw, "$", 0, lim), nil)
+	return xaStdExpandLoop(
+		raw,
+		0,
+		lim,
+		lp,
+		rp,
+		xaStdFindSpecial(raw, "`", 0, lim),
+		xaStdFindSpecial(raw, "$", 0, lim),
+		nil,
+	)
 }
 
 // Parses the expanded embedded stdlib source into S-expressions for standalone ELF64/XAO linking.

@@ -1641,8 +1641,8 @@ function xaStdFvLoop(r, a, b, i, n) {
   if ((i >= n)) {
     return 0n;
   } else {
-    const va = ((r === 11n) ? f64VecRef(a, i) : al_at(a, i));
-    const vb = ((r === 11n) ? f64VecRef(b, i) : al_at(b, i));
+    const va = ((r === 11n) ? al_vec_ref(a, i) : al_at(a, i));
+    const vb = ((r === 11n) ? al_vec_ref(b, i) : al_at(b, i));
     const c = xaStdCmpF64(va, vb);
     if ((c === 0n)) {
       return xaStdFvLoop(r, a, b, al_wrap((i + 1n)), n);
@@ -1654,8 +1654,8 @@ function xaStdFvLoop(r, a, b, i, n) {
 
 /** Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64. */
 function xaStdFvCmp(r, a, b) {
-  const la = ((r === 11n) ? f64VecLen(a) : al_len(a));
-  const lb = ((r === 11n) ? f64VecLen(b) : al_len(b));
+  const la = ((r === 11n) ? al_len(a) : al_len(a));
+  const lb = ((r === 11n) ? al_len(b) : al_len(b));
   if ((la < lb)) {
     return -1n;
   } else if ((la > lb)) {

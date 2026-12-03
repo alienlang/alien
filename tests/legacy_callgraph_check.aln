@@ -80,6 +80,7 @@
     "xa-compile-to-elf-packed" "xa-compile-to-elf-o2" "xa-compile-to-elf-full" "xa-compile-to-elf-full-prof"
     "xa-compile-to-elf-profiled" "xa-compile-to-elf-shaken" "xa-compile-to-elf-shaken-o2"
     "xa-compile-to-elf-shaken-profiled" "xa-compile-to-elf-hex-str" "xa-compile-to-gas"
+    "xa-compile-to-elf-contracts" "xa-compile-to-elf-contracts-o2"
     ;; --backend air (AIR codegen on the legacy runtime) and the superseded --backend air-m4a
     "xa-compile-air-to-elf-packed" "xa-compile-air-to-elf-full" "xa-compile-air-to-elf-full-prof"
     "xa-compile-air-m4a-elf-packed" "xa-compile-air-m4a-elf-full-prof"

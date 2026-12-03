@@ -13003,15 +13003,18 @@ func xaAirRtW2sIsoRoutines() any {
 
 // Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly.
 func xaAirRtW2sRoutines() any {
-	return xaAirRtW2sConcatRev(reverse(
-		[]any{
-			xaAirRtW2sGuardRoutines(),
-			xaAirRtW2sJitHelpers(),
-			xaAirRtW2sJevRoutines(),
-			xaAirRtW2sSbRoutines(),
-			xaAirRtW2sIsoCodecRoutines(),
-			xaAirRtW2sIsoRoutines(),
-		},
-	), nil)
+	return xaAirRtW2sConcatRev(
+		reverse(
+			[]any{
+				xaAirRtW2sGuardRoutines(),
+				xaAirRtW2sJitHelpers(),
+				xaAirRtW2sJevRoutines(),
+				xaAirRtW2sSbRoutines(),
+				xaAirRtW2sIsoCodecRoutines(),
+				xaAirRtW2sIsoRoutines(),
+			},
+		),
+		nil,
+	)
 }
 

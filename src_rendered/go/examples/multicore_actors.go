@@ -33,8 +33,102 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
+	}
+}
+func alVecFromList(xs any) []any {
+	if s, ok := xs.([]any); ok {
+		out := make([]any, len(s))
+		copy(out, s)
+		return out
+	}
+	var out []any
+	for p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {
+		out = append(out, p.Head)
+		xs = p.Tail
+	}
+	return out
+}
+func alVecSum(v any) any {
+	switch xs := v.(type) {
+	case []float64:
+		var s float64
+		for _, x := range xs {
+			s += x
+		}
+		return s
+	case []float32:
+		var s float64
+		for _, x := range xs {
+			s += float64(x)
+		}
+		return s
+	case []int64:
+		var s int64
+		for _, x := range xs {
+			s += x
+		}
+		return s
+	case []int32:
+		var s int64
+		for _, x := range xs {
+			s += int64(x)
+		}
+		return s
+	case []uint8:
+		var s int64
+		for _, x := range xs {
+			s += int64(x)
+		}
+		return s
+	case []any:
+		var sf float64
+		var si int64
+		isF := false
+		for _, e := range xs {
+			switch n := e.(type) {
+			case float64:
+				if !isF {
+					sf = float64(si)
+					isF = true
+				}
+				sf += n
+			case int64:
+				if isF {
+					sf += float64(n)
+				} else {
+					si += n
+				}
+			case int:
+				if isF {
+					sf += float64(n)
+				} else {
+					si += int64(n)
+				}
+			}
+		}
+		if isF {
+			return sf
+		}
+		return si
+	default:
+		return int64(0)
 	}
 }
 func alLen(v any) int64 {
@@ -42,6 +136,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -130,7 +234,12 @@ func spawnFibWorkers(parent AlPid, ids []WorkerId, n int64, acc WorkerPids) Work
 	if (ids == nil) {
 		return reverse(acc)
 	} else {
-		return spawnFibWorkers(parent, alTail(ids), n, alCons(spawn(worker, []any{parent, alHead(ids), n}), acc))
+		return spawnFibWorkers(
+			parent,
+			alTail(ids),
+			n,
+			alCons(spawn(worker, []any{parent, alHead(ids), n}), acc),
+		)
 	}
 }
 
@@ -148,12 +257,14 @@ func collectResults(k int64, acc int64) int64 {
 			__xar_m := alAt(__xar_msg, 1)
 			if __xar_v, ok := __xar_m.(WorkResult); ok {
 				id := __xar_v.Id
+				_ = id
 				val := __xar_v.Val
+				_ = val
 				if (id > 0) {
 					return collectResults((k - 1), (acc + val))
 				}
 			}
-			return nil
+			panic("non-exhaustive")
 		}
 	}
 }
@@ -169,8 +280,11 @@ func echoBin(parent AlPid) any {
 		__xar_m := alAt(__xar_msg, 1)
 		if __xar_v, ok := __xar_m.(BinBatch); ok {
 			b := __xar_v.Buf
+			_ = b
 			fv := __xar_v.F32s
+			_ = fv
 			uv := __xar_v.U8s
+			_ = uv
 			return send(parent, EchoReply{Nbytes: alLen(b), B0: alAt(b, 0), Buf: b, F32s: fv, U8s: uv})
 		}
 		return nil
@@ -188,15 +302,20 @@ func recvEcho() EchoTuple {
 		__xar_m := alAt(__xar_msg, 1)
 		if __xar_v, ok := __xar_m.(EchoReply); ok {
 			nb := __xar_v.Nbytes
+			_ = nb
 			b0 := __xar_v.B0
+			_ = b0
 			buf := __xar_v.Buf
+			_ = buf
 			fv := __xar_v.F32s
+			_ = fv
 			uv := __xar_v.U8s
+			_ = uv
 			if (nb > 0) {
 				return []any{nb, b0, buf, fv, uv}
 			}
 		}
-		return nil
+		panic("non-exhaustive")
 	}
 }
 
@@ -209,8 +328,8 @@ func demo() any {
 	big := dblStr("ALIEN001", 17)
 	_p := send(me, big)
 	sb := recv()
-	fv := f32VecFromList([]any{f64(1), f64(2), f64(3), f64(4)})
-	uv := u8VecFromList([]any{65, 76, 73, 69, 78})
+	fv := alVecFromList([]any{f64(1), f64(2), f64(3), f64(4)})
+	uv := alVecFromList([]any{65, 76, 73, 69, 78})
 	w1 := spawn(echoBin, []any{me})
 	w2 := spawn(echoBin, []any{me})
 	send(w1, BinBatch{Buf: sb, F32s: fv, U8s: uv})
@@ -232,9 +351,9 @@ func demo() any {
 			alSym("ptr-eq-2"),
 			alEq(b1, b2),
 			alSym("f32-sum"),
-			f64ToInt(f32VecSum(fv1)),
+			f64ToInt(alVecSum(fv1)),
 			alSym("u8-sum"),
-			u8VecSum(uv1),
+			alVecSum(uv1),
 		},
 	}
 }

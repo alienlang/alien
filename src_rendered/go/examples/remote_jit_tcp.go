@@ -36,6 +36,21 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
 	}
@@ -45,6 +60,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -146,7 +171,11 @@ func astBoundedLoop(stk AstWorkStack, rem int64, maxDepth int64) bool {
 		if (d > maxDepth) {
 			return nil
 		} else if pairp(node) {
-			return astBoundedLoop(alCons(alCons(alHead(node), alWrap((d + 1))), alCons(alCons(alTail(node), d), rest)), alWrap((rem - 1)), maxDepth)
+			return astBoundedLoop(
+				alCons(alCons(alHead(node), alWrap((d + 1))), alCons(alCons(alTail(node), d), rest)),
+				alWrap((rem - 1)),
+				maxDepth,
+			)
 		} else if vecp(node) {
 			n := alLen(node)
 			if (n > rem) {
@@ -253,10 +282,15 @@ func srvLoop() any {
 		}
 		if __xar_v, ok := __xar_m.(JitReq); ok {
 			replyPid := __xar_v.ReplyPid
+			_ = replyPid
 			replyPort := __xar_v.ReplyPort
+			_ = replyPort
 			code := __xar_v.Code
+			_ = code
 			fnName := __xar_v.FnName
+			_ = fnName
 			payload := __xar_v.Payload
+			_ = payload
 			if alTruthy(validReqFieldsP(replyPid, replyPort, code, fnName)) {
 				sbRes := xaJitSandbox(code, fnName, []any{payload}, "none", 1048576, 100000)
 				jitAns := func() any { if (vecp(sbRes) && alEq(alAt(sbRes, 0), alSym("ok"))) { return alAt(sbRes, 1) }; return []any{alSym("sandbox-err"), sbRes} }()
@@ -315,8 +349,11 @@ func runClient(srvPort Port, cliPort Port) []any {
 			__xar_m := alAt(__xar_msg, 1)
 			if __xar_v, ok := __xar_m.(JitResp); ok {
 				tag := __xar_v.Tag
+				_ = tag
 				worker := __xar_v.Worker
+				_ = worker
 				res := __xar_v.Ans
+				_ = res
 				return []any{tag, worker, res}
 			}
 			return nil
@@ -402,8 +439,11 @@ func demo(compilerBin string) any {
 				(alIsPair(alTail(__xar_m)) &&
 					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 				_rc := alHead(__xar_m)
+				_ = _rc
 				_out := alHead(alTail(__xar_m))
+				_ = _out
 				_err := alHead(alTail(alTail(__xar_m)))
+				_ = _err
 				return true
 			}
 			return nil

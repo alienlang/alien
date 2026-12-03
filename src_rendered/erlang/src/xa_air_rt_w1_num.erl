@@ -6,7 +6,7 @@
 xa_air_rt_w1n_u64_bytes(V, K, Acc) ->
     case (K =< 0) of
         true -> lists:reverse(Acc);
-        false -> xa_air_rt_w1n_u64_bytes(al_div(V, 256), (K - 1), [al_mod(V, 256) | Acc])
+        false -> xa_air_rt_w1n_u64_bytes(al_div(V, 256), (K - 1), al_cons(al_mod(V, 256), Acc))
     end.
 
 %% Flattens a list of 64-bit unsigned table entries into contiguous little-endian raw bytes.
@@ -120,7 +120,7 @@ xa_air_rt_w1n_ryu_cinv_list() ->
 xa_air_rt_w1n_p5_list_loop(N, Cur, Acc) ->
     case (N =< 0) of
         true -> lists:reverse(Acc);
-        false -> xa_air_rt_w1n_p5_list_loop((N - 1), (Cur * 5), [Cur | Acc])
+        false -> xa_air_rt_w1n_p5_list_loop((N - 1), (Cur * 5), al_cons(Cur, Acc))
     end.
 
 %% Cache the first 64 exact Ryu factors per direction. e is the leading power of two in 5^q.
@@ -144,7 +144,7 @@ xa_air_rt_w1n_ryu_hot(Q, P, E, Inv, Acc) ->
                     false -> E4
                 end,
                 Inv,
-                [al_div(V, U) | [al_mod(V, U) | Acc]]
+                [al_div(V, U) | al_cons(al_mod(V, U), Acc)]
             )
     end.
 
@@ -418,7 +418,7 @@ xa_air_rt_w1n_f64_binops() ->
 %% Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
 %% fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
 xa_air_rt_w1n_routines() ->
-    (xa_air_rt_w1n_f64_binops() ++ [xa_air_rt_w1n_parse_fixnum_fast_routine() | [xa_air_rt_w1n_scan_dec_exp_routine() | [
+    (xa_air_rt_w1n_f64_binops() ++ [xa_air_rt_w1n_parse_fixnum_fast_routine() | al_cons(xa_air_rt_w1n_scan_dec_exp_routine(), [
     [
         routine,
         "rt_err_f64_int",
@@ -5226,7 +5226,7 @@ xa_air_rt_w1n_routines() ->
             ]
         ]
     ]
-]]]).
+])]).
 
 %% Alien semantics helpers
 
@@ -5249,6 +5249,9 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
         true -> M + B;
         false -> M
     end.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

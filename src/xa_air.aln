@@ -173,9 +173,10 @@
 ;; Extracts the function-level attribute list from an air-fn record.
 (def xa-air-fn-attrs (f) (nth 10 f))
 
-;; Block: (list 'air-blk id name params insts term attrs)
+;; Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
 (def xa-air-mk-blk (id name params insts term attrs)
-  (list 'air-blk id name params insts term attrs))
+  (cons 'air-blk (cons id (cons name (cons params (cons insts (cons term
+    (if (null attrs) '(nil) (list attrs)))))))))
 
 ;; Extracts the numeric block index from an air-blk record.
 (def xa-air-blk-id (b) (nth 1 b))
@@ -195,9 +196,14 @@
 ;; Extracts the block-level attribute list from an air-blk record.
 (def xa-air-blk-attrs (b) (nth 6 b))
 
-;; Inst: (list 'air-inst dsts op args facts src attrs)
+;; Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
 (def xa-air-mk-inst (dsts op args facts src attrs)
-  (list 'air-inst dsts op args facts src attrs))
+  (let ((tail (cond
+                ((not (null attrs)) (list facts src attrs))
+                ((not (null src)) (cons facts (cons src '(nil))))
+                ((not (null facts)) (cons facts '(nil nil)))
+                (t '(nil nil nil)))))
+    (cons 'air-inst (cons dsts (cons op (cons args tail))))))
 
 ;; Extracts the list of (name type) SSA destinations defined by an instruction.
 (def xa-air-inst-dsts (ins) (nth 1 ins))
@@ -217,9 +223,13 @@
 ;; Extracts the trailing (key value) attribute alist from an air-inst record.
 (def xa-air-inst-attrs (ins) (nth 6 ins))
 
-;; Term: (list 'air-term op args src attrs)
+;; Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
 (def xa-air-mk-term (op args src attrs)
-  (list 'air-term op args src attrs))
+  (let ((tail (cond
+                ((not (null attrs)) (list src attrs))
+                ((not (null src)) (cons src '(nil)))
+                (t '(nil nil)))))
+    (cons 'air-term (cons op (cons args tail)))))
 
 ;; Extracts the terminator mnemonic string from an air-term record.
 (def xa-air-term-op (tm) (nth 1 tm))
@@ -2496,17 +2506,23 @@
 (def xa-air-v-nblks (blocks) -> i64
   (if (vecp blocks) (vec-len blocks) (xa-list-len blocks)))
 
-;; Indexes the i-th basic block from either a vector or a list representation.
+;; Indexes the i-th basic block in the compiler's vector representation or in a list fixture.
 (def xa-air-v-blk-at (blocks (i i64))
-  (if (vecp blocks) (vec-ref blocks i) (nth i blocks)))
+  (cond
+    ((pairp blocks) (nth i blocks))
+    ((null blocks) nil)
+    (t (vec-ref blocks i))))
 
 ;; Returns the instruction count of a block whether stored as a vector or a list.
 (def xa-air-v-ninsts (insts) -> i64
   (if (vecp insts) (vec-len insts) (xa-list-len insts)))
 
-;; Indexes the i-th instruction from either a vector or a list representation.
+;; Indexes the i-th instruction in the compiler's vector representation or in a list fixture.
 (def xa-air-v-inst-at (insts (i i64))
-  (if (vecp insts) (vec-ref insts i) (nth i insts)))
+  (cond
+    ((pairp insts) (nth i insts))
+    ((null insts) nil)
+    (t (vec-ref insts i))))
 
 ;; Safely extracts the SSA name from a (name type [facts]) parameter entry.
 (def xa-air-v-param-name (p)
@@ -2560,23 +2576,28 @@
 (def xa-air-v-dedup-ints ((xs xa-air-int-list)) -> xa-air-int-list
   (xa-air-v-dedup-ints-loop xs nil nil))
 
-;; Checks whether an attribute or fact list contains a bare or pair-headed entry matching a key.
+;; Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
 (def xa-air-v-has-tag-p ((items list) (key str)) -> bool
   (if (null items)
     nil
     (let ((it (car items)))
       (cond
-        ((equal (str it) key) t)
-        ((and (pairp it) (equal (str (car it)) key)) t)
+        ((if (pairp it)
+           (or (equal (str (car it)) key)
+               (and (or (string-eq-at key 0 "(") (string-eq-at key 0 "'"))
+                    (equal (str it) key)))
+           (equal (str it) key))
+         t)
         (t (xa-air-v-has-tag-p (cdr items) key))))))
 
 ;; Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil.
 (def xa-air-v-get-tag-val ((items list) (key str))
   (if (null items)
     nil
-    (let ((it (car items)))
-      (if (and (pairp it) (equal (str (car it)) key) (pairp (cdr it)))
-        (cons t (nth 1 it))
+    (let* ((it (car items))
+           (tail (if (pairp it) (cdr it) nil)))
+      (if (and (pairp tail) (equal (str (car it)) key))
+        (cons t (car tail))
         (xa-air-v-get-tag-val (cdr items) key)))))
 
 ;; Counts how many (key ...) pair entries in a list match a given tag name.
@@ -2764,15 +2785,13 @@
 (def xa-air-v-val-entry (vname valtbl)
   (xa-sb-get-val vname valtbl))
 
-;; Looks up an SSA variable's declared AIR type from valtbl.
+;; Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
 (def xa-air-v-val-type (vname valtbl)
-  (let ((e (xa-air-v-val-entry vname valtbl)))
-    (if (null e) nil (nth 1 e))))
+  (nth 1 (xa-air-v-val-entry vname valtbl)))
 
 ;; Looks up an SSA variable's declared refinement facts from valtbl.
 (def xa-air-v-val-facts (vname valtbl)
-  (let ((e (xa-air-v-val-entry vname valtbl)))
-    (if (null e) nil (nth 2 e))))
+  (nth 2 (xa-air-v-val-entry vname valtbl)))
 
 ;; Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
 (def xa-air-v-op-type (op valtbl)
@@ -3012,58 +3031,52 @@
             (xa-air-v-attr-eff-mask (cdr attrs) acc found-p)))
         (xa-air-v-attr-eff-mask (cdr attrs) acc found-p)))))
 
+;; Shares the safepoint rules with callers that have already decoded the opcode flags.
+(def xa-air-v-safepoint-op-p (inst opstr flags fn-map priv-p)
+  (cond
+    ((or (equal opstr "call") (equal opstr "call.u"))
+     (let* ((cname (xa-air-v-callee-name (xa-air-inst-args inst)))
+            (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
+       (if (null callee)
+         t
+         (let ((ceff (xa-air-fn-effects callee)))
+           (and (not (null ceff))
+                (or (not (fx= (fxand ceff 28) 0))
+                    (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "safepoint")))))))
+    ((or (equal opstr "call.clo") (equal opstr "h.mv.call")) t)
+    ((equal opstr "call.rt")
+     (if (null priv-p)
+       t
+       (let* ((attrs (xa-air-inst-attrs inst))
+              (ng (xa-air-v-get-attr attrs "nogc")))
+         (not (and (not (null ng)) (not (null (cdr ng)))
+                   (fx= (fxand (cdr (xa-air-v-attr-eff-mask attrs 0 nil)) 28) 0)
+                   (null (xa-air-v-has-attr-p attrs "safepoint")))))))
+    ((or (equal opstr "l.alloc") (equal opstr "l.alloc.fill")) t)
+    (t (or (not (fx= (fxand flags 65) 0))
+           (equal opstr "h.arena.exit")))))
+
 ;; Determines whether an instruction can trigger GC, honoring callee effects and privileged nogc attrs.
 (def xa-air-v-is-safepoint-p (inst fn-map priv-p)
-  (let* ((op (xa-air-inst-op inst))
-         (opstr (str op))
-         (info (xa-air-op-info op))
-         (flags (xa-air-v-op-flags info))
-         (attrs (xa-air-inst-attrs inst)))
-    (cond
-      ((or (equal opstr "call") (equal opstr "call.u"))
-       (let ((cname (xa-air-v-callee-name (xa-air-inst-args inst))))
-         (if (null cname)
-           t
-           (let ((callee (xa-sb-get-val cname fn-map)))
-             (if (null callee)
-               t
-               (let ((ceff (xa-air-fn-effects callee)))
-                 (if (null ceff)
-                   nil
-                   (or (not (fx= (fxand ceff 28) 0))
-                       (xa-air-v-has-attr-p attrs "safepoint")))))))))
-      ((or (equal opstr "call.clo") (equal opstr "h.mv.call")) t)
-      ((equal opstr "call.rt")
-       (let* ((ng (xa-air-v-get-attr attrs "nogc"))
-              (aeres (xa-air-v-attr-eff-mask attrs 0 nil))
-              (aeff (cdr aeres)))
-         (if (and priv-p
-                  (not (null ng)) (not (null (cdr ng)))
-                  (fx= (fxand aeff 28) 0)
-                  (null (xa-air-v-has-attr-p attrs "safepoint")))
-           nil
-           t)))
-      ((or (equal opstr "l.alloc") (equal opstr "l.alloc.fill")) t)
-      (t
-       (or (not (fx= (fxand flags 1) 0))
-           (not (fx= (fxand flags 64) 0))
-           (equal opstr "h.arena.exit"))))))
+  (let ((op (xa-air-inst-op inst)))
+    (xa-air-v-safepoint-op-p inst (str op) (xa-air-v-op-flags (xa-air-op-info op)) fn-map priv-p)))
+
+;; Determines whether the opcode or its attributes consume a unique operand in place.
+(def xa-air-v-consuming-op-p (opstr flags attrs)
+  (or (not (fx= (fxand flags 2) 0))
+      (equal opstr "h.vec.set.reuse")
+      (equal opstr "h.map.put.reuse")
+      (equal opstr "h.rev.reuse")
+      (and (not (null attrs))
+           (let ((rattr (xa-air-v-get-attr attrs "reuse")))
+             (or (and (not (null rattr)) (not (null (cdr rattr))))
+                 (xa-air-v-in-list-p "reuse" attrs)
+                 (xa-air-v-in-list-p 'reuse attrs))))))
 
 ;; Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr).
 (def xa-air-v-is-consuming-p (inst)
-  (let* ((op (xa-air-inst-op inst))
-         (opstr (str op))
-         (info (xa-air-op-info op))
-         (flags (xa-air-v-op-flags info))
-         (attrs (xa-air-inst-attrs inst))
-         (rattr (xa-air-v-get-attr attrs "reuse")))
-    (or (not (fx= (fxand flags 2) 0))
-        (equal opstr "h.vec.set.reuse")
-        (equal opstr "h.map.put.reuse")
-        (equal opstr "h.rev.reuse")
-        (and (not (null rattr)) (not (null (cdr rattr))))
-        (xa-air-v-in-list-p "reuse" attrs)
-        (xa-air-v-in-list-p 'reuse attrs))))
+  (let ((op (xa-air-inst-op inst)))
+    (xa-air-v-consuming-op-p (str op) (xa-air-v-op-flags (xa-air-op-info op)) (xa-air-inst-attrs inst))))
 
 ;; For an SSA value defined by h.refine, returns (parent-var . refined-fact) for refinement-chain walks.
 (def xa-air-v-refine-info (vname valtbl blocks)
@@ -4800,10 +4813,12 @@
                        (xa-air-v-has-fact-p facts "young")
                        (and (equal opstr "h.refine") (xa-air-v-args-have-young-fact-p args)))
                  4 0))
-           (b8 (if (xa-air-v-is-consuming-p inst) 8 0))
-           (b16 (if (xa-air-v-has-fact-p facts "unique") 16 0))
+           (b8 (if (xa-air-v-consuming-op-p opstr flags attrs) 8 0))
+           (unique-fact-p (xa-air-v-has-fact-p facts "unique"))
+           (b16 (if unique-fact-p 16 0))
            (nmask (fxor fmask1 (fxor (fxor b1 b2) (fxor (fxor b4 b8) b16))))
-           (e4a (xa-air-v-check-facts-list facts fn-name blk-name src (cat "inst " opstr) e3))
+           (e4a (if (null facts) e3
+                  (xa-air-v-check-facts-list facts fn-name blk-name src (cat "inst " opstr) e3)))
            (e4 (if (null (xa-air-v-get-attr attrs "ret-guard"))
                  e4a
                  (xa-air-v-push-err e4a fn-name blk-name src
@@ -4816,13 +4831,13 @@
                       (and (xa-air-v-has-imm-data-arg-p args)
                            (or (equal opstr "l.addr") (equal opstr "l.tag") (equal opstr "l.copy"))))
                   (let ((ea (xa-air-v-check-unique-const-dsts dsts valtbl fn-name blk-name src e5)))
-                    (if (xa-air-v-has-fact-p facts "unique")
+                    (if unique-fact-p
                       (xa-air-v-push-err ea fn-name blk-name src
                         (cat "Illegal unique fact on " opstr))
                       ea)))
                  ((not (xa-air-v-unique-alloc-inst-p opstr args attrs))
                   (let ((ea (xa-air-v-check-unique-nonalloc-dsts dsts opstr valtbl fn-name blk-name src e5)))
-                    (if (xa-air-v-has-fact-p facts "unique")
+                    (if unique-fact-p
                       (xa-air-v-push-err ea fn-name blk-name src
                         (cat "Illegal unique fact on non-allocating op " opstr))
                       ea)))
@@ -5124,11 +5139,16 @@
             (xa-rev-prepend hes acc) ntm))
         (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx acc targets-m)))))
 
-;; Projects an edge list down to a deduplicated list of successor block IDs.
+;; Projects an edge list to unique successors in first-seen order, without a map for ordinary branches.
 (def xa-air-v-edges-to-succs (edges acc)
-  (if (null edges)
-    (xa-air-v-dedup-ints (reverse acc))
-    (xa-air-v-edges-to-succs (cdr edges) (cons (car (car edges)) acc))))
+  (cond
+    ((null edges) (xa-air-v-dedup-ints (reverse acc)))
+    ((and (null acc) (null (cdr edges))) (list (car (car edges))))
+    ((and (null acc) (null (cddr edges)))
+     (let ((first (car (car edges)))
+           (second (car (cadr edges))))
+       (if (fx= first second) (list first) (list first second))))
+    (t (xa-air-v-edges-to-succs (cdr edges) (cons (car (car edges)) acc)))))
 
 ;; Records a source block as a predecessor of each target block in the CFG predecessor map.
 (def xa-air-v-add-preds (from-b tos preds-map)
@@ -6046,9 +6066,8 @@
            (src (xa-air-inst-src inst))
            (flags (xa-air-v-op-flags (xa-air-op-info op)))
            (e1 (if priv-p errs (xa-air-v-check-wb-inst inst valtbl hptrs yset emit-p fn-name blk-name errs)))
-           (kills-y (or (xa-air-v-is-safepoint-p inst fn-map priv-p)
-                        (not (fx= (fxand flags 32) 0))
-                        (not (fx= (fxand flags 64) 0))
+           (kills-y (or (xa-air-v-safepoint-op-p inst opstr flags fn-map priv-p)
+                        (not (fx= (fxand flags 96) 0))
                         (equal opstr "h.arena.enter")
                         (equal opstr "h.arena.exit")))
            (y1 (if kills-y (map) yset))

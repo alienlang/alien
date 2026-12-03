@@ -74,7 +74,7 @@ xa_cg_emit_type_guard(Pt, Reg, Scr, Scr2, Allowbig, Mod) ->
             Lok = al_car(Lp),
             Mod1 = al_cdr(Lp),
             Nc = xa_emit_type_guard_core(Pt, Reg, Scr, Scr2, Lok, Allowbig, Mod1, xa_cmod_xcmcode(Mod1)),
-            [Nc | al_cdr(Mod1)]
+            al_cons(Nc, al_cdr(Mod1))
     end.
 
 %% Check whether the current function is declared to return exactly one value (scalar return contract).
@@ -282,7 +282,7 @@ xa_cg_quote(Qval, Intail, Ctx, Mod) ->
     _Th2 = xa_clear_mv_if2(Intail, _Th1),
     _Th3 = xa_cg_quote_into(Qval, 0, _Th2),
     _Th4 = xa_finish_tail(Intail, Ctx, _Th3),
-    [Ctx | _Th4].
+    al_cons(Ctx, _Th4).
 
 %% Load a variable reference into a target register, resolving locals, `__xa_b_` builtin aliases, `t`/`nil`, functions, and builtins.
 xa_cg_var_into(Vname, Reg, Ctx, Mod) ->
@@ -322,7 +322,7 @@ xa_cg_arity_guard_fn(Hname, Frec, Args, Mod) ->
     case (Ar < 0) of
         true -> Mod;
         false ->
-            Ok = xa_arity_check(Hname, [Ar | Ar], xa_list_len(Args)),
+            Ok = xa_arity_check(Hname, al_cons(Ar, Ar), xa_list_len(Args)),
             Mod
     end.
 
@@ -362,7 +362,7 @@ xa_cg_var(Vname, Intail, Ctx, Mod) ->
     _Th2 = xa_clear_mv_if2(Intail, _Th1),
     _Th3 = xa_cg_var_into(Vname, 0, Ctx, _Th2),
     _Th4 = xa_finish_tail(Intail, Ctx, _Th3),
-    [Ctx | _Th4].
+    al_cons(Ctx, _Th4).
 
 %% Predicate for side-effect-free atomic expressions (literals, symbols, quotes, vector literals) evaluable without clobbering temporaries.
 xa_atom_p(Expr) ->
@@ -490,7 +490,7 @@ xa_cg_pair_args(E1, E2, Ctx, Mod) ->
             Ctx1 = xa_ctx_restore_car(Saved, R2),
             _Th1 = xa_emit(al_cdr(R2), mov_rr(6, 0)),
             _Th2 = xa_emit_atom_into(E1, 7, Ctx1, _Th1),
-            [Ctx1 | _Th2];
+            al_cons(Ctx1, _Th2);
             false -> Saved_1 = xa_fnctx_xfcslot(Ctx),
             Sp = xa_ctx_alloc_slot(Ctx),
             S0 = al_car(Sp),
@@ -500,7 +500,7 @@ xa_cg_pair_args(E1, E2, Ctx, Mod) ->
             M1 = xa_emit(al_cdr(R1), mov_mr(5, xa_slot_off(S0), 0)),
             R2_1 = xa_cg_expr(E2, nil, Ctx2, M1),
             Ctx3 = xa_ctx_restore_car(Saved_1, R2_1),
-            [Ctx3 | xa_emit(xa_emit(al_cdr(R2_1), mov_rr(6, 0)), mov_rm(7, 5, xa_slot_off(S0)))]
+            al_cons(Ctx3, xa_emit(xa_emit(al_cdr(R2_1), mov_rr(6, 0)), mov_rm(7, 5, xa_slot_off(S0))))
         end
     end.
 
@@ -592,8 +592,14 @@ xa_cg_fx_tree_loop(Wl, Steps, Ctx, Mod) ->
                         false -> case ((Argc =:= 1) andalso (Hn =:= "fx-")) of
                             true -> A0 = al_car(Args),
                             case al_truthy(xa_o2_typed_i64vecref_p(A0, Ctx, Mod)) of
-                                true -> xa_cg_fx_tree_loop([al_car(al_cdr(A0)) | [al_nth(1, al_cdr(A0)) | Rem]], (Steps - 1), Ctx, Mod);
-                                false -> xa_cg_fx_tree_loop([A0 | Rem], (Steps - 1), Ctx, Mod)
+                                true ->
+                                    xa_cg_fx_tree_loop(
+                                        [al_car(al_cdr(A0)) | al_cons(al_nth(1, al_cdr(A0)), Rem)],
+                                        (Steps - 1),
+                                        Ctx,
+                                        Mod
+                                    );
+                                false -> xa_cg_fx_tree_loop(al_cons(A0, Rem), (Steps - 1), Ctx, Mod)
                             end;
                             false -> case ((Argc =:= 2) andalso
                                 ((Hn =:= "fx+") orelse
@@ -607,18 +613,18 @@ xa_cg_fx_tree_loop(Wl, Steps, Ctx, Mod) ->
                                 true -> A1 = al_car(Args),
                                 A2 = al_nth(1, Args),
                                 W1 = case al_truthy(xa_o2_typed_i64vecref_p(A2, Ctx, Mod)) of
-                                    true -> [al_car(al_cdr(A2)) | [al_nth(1, al_cdr(A2)) | Rem]];
-                                    false -> [A2 | Rem]
+                                    true -> [al_car(al_cdr(A2)) | al_cons(al_nth(1, al_cdr(A2)), Rem)];
+                                    false -> al_cons(A2, Rem)
                                 end,
                                 W2 = case (al_truthy(xa_atom_in_p(A2, Ctx)) andalso al_truthy(xa_o2_typed_i64vecref_p(A1, Ctx, Mod))) of
-                                    true -> [al_car(al_cdr(A1)) | [al_nth(1, al_cdr(A1)) | W1]];
-                                    false -> [A1 | W1]
+                                    true -> [al_car(al_cdr(A1)) | al_cons(al_nth(1, al_cdr(A1)), W1)];
+                                    false -> al_cons(A1, W1)
                                 end,
                                 xa_cg_fx_tree_loop(W2, (Steps - 1), Ctx, Mod);
                                 false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso (Argc =:= 2) andalso (Hn =:= "bytes-u32-at")) of
-                                    true -> xa_cg_fx_tree_loop([al_car(Args) | [al_nth(1, Args) | Rem]], (Steps - 1), Ctx, Mod);
+                                    true -> xa_cg_fx_tree_loop([al_car(Args) | al_cons(al_nth(1, Args), Rem)], (Steps - 1), Ctx, Mod);
                                     false -> case al_truthy(xa_o2_typed_pvecref_p(Hn, Args, Argc, Ctx, Mod)) of
-                                        true -> xa_cg_fx_tree_loop([al_car(Args) | [al_nth(1, Args) | Rem]], (Steps - 1), Ctx, Mod);
+                                        true -> xa_cg_fx_tree_loop([al_car(Args) | al_cons(al_nth(1, Args), Rem)], (Steps - 1), Ctx, Mod);
                                         false -> nil
                                     end
                                 end
@@ -673,8 +679,14 @@ xa_cg_r10_free_loop(Wl, Steps, Ctx, Mod) ->
                         false -> case ((Argc =:= 1) andalso (Hn =:= "fx-")) of
                             true -> A0 = al_car(Args),
                             case al_truthy(xa_o2_typed_i64vecref_p(A0, Ctx, Mod)) of
-                                true -> xa_cg_r10_free_loop([al_car(al_cdr(A0)) | [al_nth(1, al_cdr(A0)) | Rem]], (Steps - 1), Ctx, Mod);
-                                false -> xa_cg_r10_free_loop([A0 | Rem], (Steps - 1), Ctx, Mod)
+                                true ->
+                                    xa_cg_r10_free_loop(
+                                        [al_car(al_cdr(A0)) | al_cons(al_nth(1, al_cdr(A0)), Rem)],
+                                        (Steps - 1),
+                                        Ctx,
+                                        Mod
+                                    );
+                                false -> xa_cg_r10_free_loop(al_cons(A0, Rem), (Steps - 1), Ctx, Mod)
                             end;
                             false -> case ((Argc =:= 2) andalso
                                 ((Hn =:= "fx+") orelse
@@ -689,21 +701,33 @@ xa_cg_r10_free_loop(Wl, Steps, Ctx, Mod) ->
                                 A2 = al_nth(1, Args),
                                 case al_truthy(xa_atom_in_p(A2, Ctx)) of
                                     true -> case al_truthy(xa_o2_typed_i64vecref_p(A1, Ctx, Mod)) of
-                                        true -> xa_cg_r10_free_loop([al_car(al_cdr(A1)) | [al_nth(1, al_cdr(A1)) | Rem]], (Steps - 1), Ctx, Mod);
-                                        false -> xa_cg_r10_free_loop([A1 | Rem], (Steps - 1), Ctx, Mod)
+                                        true ->
+                                            xa_cg_r10_free_loop(
+                                                [al_car(al_cdr(A1)) | al_cons(al_nth(1, al_cdr(A1)), Rem)],
+                                                (Steps - 1),
+                                                Ctx,
+                                                Mod
+                                            );
+                                        false -> xa_cg_r10_free_loop(al_cons(A1, Rem), (Steps - 1), Ctx, Mod)
                                     end;
                                     false -> case (al_truthy(xa_atom_in_p(A1, Ctx)) andalso al_truthy(xa_cg_atom_pure_p(A1, Ctx))) of
                                         true -> case al_truthy(xa_o2_typed_i64vecref_p(A2, Ctx, Mod)) of
-                                            true -> xa_cg_r10_free_loop([al_car(al_cdr(A2)) | [al_nth(1, al_cdr(A2)) | Rem]], (Steps - 1), Ctx, Mod);
-                                            false -> xa_cg_r10_free_loop([A2 | Rem], (Steps - 1), Ctx, Mod)
+                                            true ->
+                                                xa_cg_r10_free_loop(
+                                                    [al_car(al_cdr(A2)) | al_cons(al_nth(1, al_cdr(A2)), Rem)],
+                                                    (Steps - 1),
+                                                    Ctx,
+                                                    Mod
+                                                );
+                                            false -> xa_cg_r10_free_loop(al_cons(A2, Rem), (Steps - 1), Ctx, Mod)
                                         end;
                                         false -> nil
                                     end
                                 end;
                                 false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso (Argc =:= 2) andalso (Hn =:= "bytes-u32-at")) of
-                                    true -> xa_cg_r10_free_loop([al_car(Args) | [al_nth(1, Args) | Rem]], (Steps - 1), Ctx, Mod);
+                                    true -> xa_cg_r10_free_loop([al_car(Args) | al_cons(al_nth(1, Args), Rem)], (Steps - 1), Ctx, Mod);
                                     false -> case al_truthy(xa_o2_typed_pvecref_p(Hn, Args, Argc, Ctx, Mod)) of
-                                        true -> xa_cg_r10_free_loop([al_car(Args) | [al_nth(1, Args) | Rem]], (Steps - 1), Ctx, Mod);
+                                        true -> xa_cg_r10_free_loop([al_car(Args) | al_cons(al_nth(1, Args), Rem)], (Steps - 1), Ctx, Mod);
                                         false -> nil
                                     end
                                 end
@@ -737,14 +761,14 @@ xa_cg_pair_args_fx(E1, E2, Ctx, Mod) ->
                 _Th1 = Mod,
                 _Th2 = xa_emit_atom_into(E1, 7, Ctx, _Th1),
                 _Th3 = xa_emit_atom_into(E2, 6, Ctx, _Th2),
-                [Ctx | _Th3];
+                al_cons(Ctx, _Th3);
             false ->
                 Saved = xa_fnctx_xfcslot(Ctx),
                 R1 = xa_cg_expr_fx(E1, Ctx, Mod),
                 Ctx1 = xa_ctx_restore_car(Saved, R1),
                 _Th1_1 = xa_emit(al_cdr(R1), mov_rr(7, 0)),
                 _Th2_1 = xa_emit_atom_into(E2, 6, Ctx1, _Th1_1),
-                [Ctx1 | _Th2_1]
+                al_cons(Ctx1, _Th2_1)
         end;
         false -> case (al_truthy(xa_atom_in_p(E1, Ctx)) andalso al_truthy(xa_cg_atom_pure_p(E1, Ctx))) of
             true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
@@ -752,7 +776,7 @@ xa_cg_pair_args_fx(E1, E2, Ctx, Mod) ->
             Ctx1_1 = xa_ctx_restore_car(Saved_1, R2),
             _Th1_2 = xa_emit(al_cdr(R2), mov_rr(6, 0)),
             _Th2_2 = xa_emit_atom_into(E1, 7, Ctx1_1, _Th1_2),
-            [Ctx1_1 | _Th2_2];
+            al_cons(Ctx1_1, _Th2_2);
             false -> Saved_2 = xa_fnctx_xfcslot(Ctx),
             Sp = xa_ctx_alloc_slot(Ctx),
             S0 = al_car(Sp),
@@ -762,7 +786,7 @@ xa_cg_pair_args_fx(E1, E2, Ctx, Mod) ->
             M1 = xa_emit(al_cdr(R1_1), mov_mr(5, xa_slot_off(S0), 0)),
             R2_1 = xa_cg_expr_fx(E2, Ctx2, M1),
             Ctx3 = xa_ctx_restore_car(Saved_2, R2_1),
-            [Ctx3 | xa_emit(xa_emit(al_cdr(R2_1), mov_rr(6, 0)), mov_rm(7, 5, xa_slot_off(S0)))]
+            al_cons(Ctx3, xa_emit(xa_emit(al_cdr(R2_1), mov_rr(6, 0)), mov_rm(7, 5, xa_slot_off(S0))))
         end
     end.
 
@@ -774,13 +798,13 @@ xa_cg_pair_args_alu_fx(E1, E2, Ctx, Mod) ->
                 _Th1 = Mod,
                 _Th2 = xa_emit_atom_into(E1, 0, Ctx, _Th1),
                 _Th3 = xa_emit_atom_into(E2, 6, Ctx, _Th2),
-                [Ctx | _Th3];
+                al_cons(Ctx, _Th3);
             false ->
                 Saved = xa_fnctx_xfcslot(Ctx),
                 R1 = xa_cg_expr_fx(E1, Ctx, Mod),
                 Ctx1 = xa_ctx_restore_car(Saved, R1),
                 M1 = xa_emit_atom_into(E2, 6, Ctx1, al_cdr(R1)),
-                [Ctx1 | M1]
+                al_cons(Ctx1, M1)
         end;
         false -> case (al_truthy(xa_atom_in_p(E1, Ctx)) andalso al_truthy(xa_cg_atom_pure_p(E1, Ctx))) of
             true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
@@ -788,7 +812,7 @@ xa_cg_pair_args_alu_fx(E1, E2, Ctx, Mod) ->
             Ctx1_1 = xa_ctx_restore_car(Saved_1, R2),
             _Th1_1 = xa_emit(al_cdr(R2), mov_rr(6, 0)),
             _Th2_1 = xa_emit_atom_into(E1, 0, Ctx1_1, _Th1_1),
-            [Ctx1_1 | _Th2_1];
+            al_cons(Ctx1_1, _Th2_1);
             false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso
                 al_null(xa_fnctx_xfcleaf(Ctx)) andalso
                 al_null(xa_env_uses_reg_p(xa_fnctx_xfcenv(Ctx), 10)) andalso
@@ -802,7 +826,7 @@ xa_cg_pair_args_alu_fx(E1, E2, Ctx, Mod) ->
                 M1_1 = xa_emit(al_cdr(R1_1), mov_rr(10, 0)),
                 R2_1 = xa_cg_expr_fx(E2, Ctx1_2, M1_1),
                 Ctx2 = xa_ctx_restore_car(Saved_2, R2_1),
-                [Ctx2 | xa_emit(xa_emit(al_cdr(R2_1), mov_rr(6, 0)), mov_rr(0, 10))];
+                al_cons(Ctx2, xa_emit(xa_emit(al_cdr(R2_1), mov_rr(6, 0)), mov_rr(0, 10)));
                 false -> Saved_3 = xa_fnctx_xfcslot(Ctx),
                 Sp = xa_ctx_alloc_slot(Ctx),
                 S0 = al_car(Sp),
@@ -812,7 +836,7 @@ xa_cg_pair_args_alu_fx(E1, E2, Ctx, Mod) ->
                 M1_2 = xa_emit(al_cdr(R1_2), mov_mr(5, xa_slot_off(S0), 0)),
                 R2_2 = xa_cg_expr_fx(E2, Ctx2_1, M1_2),
                 Ctx3 = xa_ctx_restore_car(Saved_3, R2_2),
-                [Ctx3 | xa_emit(xa_emit(al_cdr(R2_2), mov_rr(6, 0)), mov_rm(0, 5, xa_slot_off(S0)))]
+                al_cons(Ctx3, xa_emit(xa_emit(al_cdr(R2_2), mov_rr(6, 0)), mov_rm(0, 5, xa_slot_off(S0))))
             end
         end
     end.
@@ -825,13 +849,13 @@ xa_cg_pair_args_alu(E1, E2, Ctx, Mod) ->
                 _Th1 = Mod,
                 _Th2 = xa_emit_atom_into(E1, 0, Ctx, _Th1),
                 _Th3 = xa_emit_atom_into(E2, 6, Ctx, _Th2),
-                [Ctx | _Th3];
+                al_cons(Ctx, _Th3);
             false ->
                 Saved = xa_fnctx_xfcslot(Ctx),
                 R1 = xa_cg_expr(E1, nil, Ctx, Mod),
                 Ctx1 = xa_ctx_restore_car(Saved, R1),
                 M1 = xa_emit_atom_into(E2, 6, Ctx1, al_cdr(R1)),
-                [Ctx1 | M1]
+                al_cons(Ctx1, M1)
         end;
         false -> case (al_truthy(xa_atom_in_p(E1, Ctx)) andalso al_truthy(xa_cg_atom_pure_p(E1, Ctx))) of
             true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
@@ -839,7 +863,7 @@ xa_cg_pair_args_alu(E1, E2, Ctx, Mod) ->
             Ctx1_1 = xa_ctx_restore_car(Saved_1, R2),
             _Th1_1 = xa_emit(al_cdr(R2), mov_rr(6, 0)),
             _Th2_1 = xa_emit_atom_into(E1, 0, Ctx1_1, _Th1_1),
-            [Ctx1_1 | _Th2_1];
+            al_cons(Ctx1_1, _Th2_1);
             false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso
                 al_null(xa_fnctx_xfcleaf(Ctx)) andalso
                 al_null(xa_env_uses_reg_p(xa_fnctx_xfcenv(Ctx), 10)) andalso
@@ -850,7 +874,7 @@ xa_cg_pair_args_alu(E1, E2, Ctx, Mod) ->
                 M1_1 = xa_emit(al_cdr(R1_1), mov_rr(10, 0)),
                 R2_1 = xa_cg_expr(E2, nil, Ctx1_2, M1_1),
                 Ctx2 = xa_ctx_restore_car(Saved_2, R2_1),
-                [Ctx2 | xa_emit(xa_emit(al_cdr(R2_1), mov_rr(6, 0)), mov_rr(0, 10))];
+                al_cons(Ctx2, xa_emit(xa_emit(al_cdr(R2_1), mov_rr(6, 0)), mov_rr(0, 10)));
                 false -> Saved_3 = xa_fnctx_xfcslot(Ctx),
                 Sp = xa_ctx_alloc_slot(Ctx),
                 S0 = al_car(Sp),
@@ -860,7 +884,7 @@ xa_cg_pair_args_alu(E1, E2, Ctx, Mod) ->
                 M1_2 = xa_emit(al_cdr(R1_2), mov_mr(5, xa_slot_off(S0), 0)),
                 R2_2 = xa_cg_expr(E2, nil, Ctx2_1, M1_2),
                 Ctx3 = xa_ctx_restore_car(Saved_3, R2_2),
-                [Ctx3 | xa_emit(xa_emit(al_cdr(R2_2), mov_rr(6, 0)), mov_rm(0, 5, xa_slot_off(S0)))]
+                al_cons(Ctx3, xa_emit(xa_emit(al_cdr(R2_2), mov_rr(6, 0)), mov_rm(0, 5, xa_slot_off(S0))))
             end
         end
     end.
@@ -875,7 +899,7 @@ xa_cg_pair_args_atom(E1, E2, Ctx, Mod) ->
             Ctx1 = xa_ctx_restore_car(Saved, R1),
             _Th1 = xa_emit(al_cdr(R1), mov_rr(7, 0)),
             _Th2 = xa_emit_atom_into(E2, 6, Ctx1, _Th1),
-            [Ctx1 | _Th2]
+            al_cons(Ctx1, _Th2)
     end.
 
 %% Fast path that loads two atomic operands directly into rdi and rsi without temporaries.
@@ -883,7 +907,7 @@ xa_cg_pair_args_bothatom(E1, E2, Ctx, Mod) ->
     _Th1 = Mod,
     _Th2 = xa_emit_atom_into(E1, 7, Ctx, _Th1),
     _Th3 = xa_emit_atom_into(E2, 6, Ctx, _Th2),
-    [Ctx | _Th3].
+    al_cons(Ctx, _Th3).
 
 %% Read the current lexical `with-arena` nesting depth tracked in the fixnum/type environment.
 xa_cg_arena_depth(Ctx) ->
@@ -897,10 +921,10 @@ xa_cg_arena_depth(Ctx) ->
 xa_uq_fix_extend(Vn, Rhs, Adepth, Fix) ->
     K = ("__u:" ++ Vn),
     case al_truthy(xa_uq_wrap_p(Rhs)) of
-        true -> [[K | [al_car(al_cdr(Rhs)) | Adepth]] | Fix];
+        true -> al_cons([K | al_cons(al_car(al_cdr(Rhs)), Adepth)], Fix);
         false -> case al_null(xa_lex_lookup(K, Fix)) of
             true -> Fix;
-            false -> [[K] | Fix]
+            false -> al_cons([K], Fix)
         end
     end.
 
@@ -909,7 +933,7 @@ xa_uq_shadow_fix1(Vn, Fix) ->
     K = ("__u:" ++ Vn),
     case al_null(xa_lex_lookup(K, Fix)) of
         true -> Fix;
-        false -> [[K] | Fix]
+        false -> al_cons([K], Fix)
     end.
 
 %% Invalidate outer FBIP unique-ownership entries for a list of newly bound parameter or pattern names.
@@ -1143,7 +1167,7 @@ xa_arena_mv_kind_loop(Stk, Kind) ->
                         false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
                             true -> case (Eargs =:= nil orelse Eargs =:= []) of
                                 true -> xa_arena_mv_kind_loop(Rem, xa_arena_mv_join(single, Kind));
-                                false -> xa_arena_mv_kind_loop([xa_arena_last_form(Eargs) | Rem], Kind)
+                                false -> xa_arena_mv_kind_loop(al_cons(xa_arena_last_form(Eargs), Rem), Kind)
                             end;
                             false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
                                 true -> Body = case (is_list(Eargs) andalso Eargs =/= []) of
@@ -1152,7 +1176,7 @@ xa_arena_mv_kind_loop(Stk, Kind) ->
                                 end,
                                 case (Body =:= nil orelse Body =:= []) of
                                     true -> xa_arena_mv_kind_loop(Rem, xa_arena_mv_join(single, Kind));
-                                    false -> xa_arena_mv_kind_loop([xa_arena_last_form(Body) | Rem], Kind)
+                                    false -> xa_arena_mv_kind_loop(al_cons(xa_arena_last_form(Body), Rem), Kind)
                                 end;
                                 false -> case (Hn =:= "mv-let") of
                                     true -> Body_1 = case ((is_list(Eargs) andalso Eargs =/= []) andalso al_pairp(al_cdr(Eargs))) of
@@ -1161,14 +1185,14 @@ xa_arena_mv_kind_loop(Stk, Kind) ->
                                     end,
                                     case (Body_1 =:= nil orelse Body_1 =:= []) of
                                         true -> xa_arena_mv_kind_loop(Rem, xa_arena_mv_join(single, Kind));
-                                        false -> xa_arena_mv_kind_loop([xa_arena_last_form(Body_1) | Rem], Kind)
+                                        false -> xa_arena_mv_kind_loop(al_cons(xa_arena_last_form(Body_1), Rem), Kind)
                                     end;
                                     false -> case (Hn =:= "__xa_uniq") of
                                         true -> Inner = case al_pairp(al_cdr(Eargs)) of
                                             true -> al_nth(1, Eargs);
                                             false -> nil
                                         end,
-                                        xa_arena_mv_kind_loop([Inner | Rem], Kind);
+                                        xa_arena_mv_kind_loop(al_cons(Inner, Rem), Kind);
                                         false -> case (Hn =:= "if") of
                                             true -> Thn = case al_pairp(al_cdr(Eargs)) of
                                                 true -> al_nth(1, Eargs);
@@ -1178,7 +1202,7 @@ xa_arena_mv_kind_loop(Stk, Kind) ->
                                                 true -> al_nth(2, Eargs);
                                                 false -> nil
                                             end,
-                                            xa_arena_mv_kind_loop([Thn | [Els | Rem]], Kind);
+                                            xa_arena_mv_kind_loop([Thn | al_cons(Els, Rem)], Kind);
                                             false -> case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit") orelse (Hn =:= "lambda")) of
                                                 true -> xa_arena_mv_kind_loop(Rem, xa_arena_mv_join(single, Kind));
                                                 false -> dyn
@@ -1214,7 +1238,7 @@ xa_cg_with_arena(Args, Intail, Ctx, Mod) ->
     Subt = xa_catch_sub_tail(Intail),
     Ekind = xa_arena_exit_kind(Args, Intail),
     M0 = xa_clear_mv_if2(Subt, xa_emit(Mod, call("rt_arena_enter"))),
-    Actx = xa_ctx_with_fix(Ctx, [["__xa_arena_depth" | (xa_cg_arena_depth(Ctx) + 1)] | Savedfix]),
+    Actx = xa_ctx_with_fix(Ctx, al_cons(al_cons("__xa_arena_depth", (xa_cg_arena_depth(Ctx) + 1)), Savedfix)),
     Rb = xa_cg_seq(Args, Subt, Actx, M0),
     Ctx1 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rb), Savedfix),
     M1 = xa_emit(al_cdr(Rb), mov_rr(7, 0)),
@@ -1271,15 +1295,15 @@ xa_cg_arena_clear_regs(Regs, Mod) ->
 %% Main expression codegen dispatcher handling literals, variables, special forms, purity rejections, and function/builtin calls.
 xa_cg_expr(Expr, Intail, Ctx, Mod) ->
     case (Expr =:= nil orelse Expr =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(xa_clear_mv_if2(Intail, Mod), mov_ri(0, 7)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(xa_clear_mv_if2(Intail, Mod), mov_ri(0, 7))));
         false -> case is_number(Expr) of
-            true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_cg_int(Expr, xa_clear_mv_if2(Intail, Mod)))];
+            true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_cg_int(Expr, xa_clear_mv_if2(Intail, Mod))));
             false -> case is_list(Expr) of
-                true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_cg_str(Expr, xa_clear_mv_if2(Intail, Mod)))];
+                true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_cg_str(Expr, xa_clear_mv_if2(Intail, Mod))));
                 false -> case is_atom(Expr) of
                     true -> xa_cg_var(al_str(Expr), Intail, Ctx, Mod);
                     false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
-                        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(xa_clear_mv_if2(Intail, Mod), mov_ri(0, 7)))];
+                        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(xa_clear_mv_if2(Intail, Mod), mov_ri(0, 7))));
                         false -> Hd = al_car(Expr),
                         Args = al_cdr(Expr),
                         case al_null(is_atom(Hd)) of
@@ -1389,7 +1413,7 @@ xa_cg_expr(Expr, Intail, Ctx, Mod) ->
 %% Compile an implicit `progn` sequence, discarding intermediate values and forwarding tail mode only to the last form.
 xa_cg_seq(Forms, Intail, Ctx, Mod) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7))));
         false -> case al_null(al_cdr(Forms)) of
             true -> xa_cg_expr(al_car(Forms), Intail, Ctx, Mod);
             false -> Saved = xa_fnctx_xfcslot(Ctx),
@@ -1521,7 +1545,7 @@ xa_bce_add_ge0(Vname, Fix, Ctx) ->
     St = xa_bce_var_stamp(Vname, Ctx),
     case (St =:= nil orelse St =:= []) of
         true -> Fix;
-        false -> [[[bce_ge0 | Vname] | St] | Fix]
+        false -> al_cons(al_cons(al_cons(bce_ge0, Vname), St), Fix)
     end.
 
 %% Record a BCE fact proving index variable `i < (len v)` for a stamped pair of immutable locals.
@@ -1530,7 +1554,7 @@ xa_bce_add_ltlen(Iname, Vname, Fix, Ctx) ->
     Vst = xa_bce_var_stamp(Vname, Ctx),
     case ((Ist =:= nil orelse Ist =:= []) orelse (Vst =:= nil orelse Vst =:= [])) of
         true -> Fix;
-        false -> [[[bce_ltlen | [Iname | Vname]] | [Ist | Vst]] | Fix]
+        false -> al_cons([[bce_ltlen | al_cons(Iname, Vname)] | al_cons(Ist, Vst)], Fix)
     end.
 
 %% Record a relational BCE fact proving `i < n` between two stamped immutable locals.
@@ -1539,7 +1563,7 @@ xa_bce_add_ltvar(Iname, Nname, Fix, Ctx) ->
     Nst = xa_bce_var_stamp(Nname, Ctx),
     case ((Ist =:= nil orelse Ist =:= []) orelse (Nst =:= nil orelse Nst =:= [])) of
         true -> Fix;
-        false -> [[[bce_ltvar | [Iname | Nname]] | [Ist | Nst]] | Fix]
+        false -> al_cons([[bce_ltvar | al_cons(Iname, Nname)] | al_cons(Ist, Nst)], Fix)
     end.
 
 %% Compare two BCE variable stamps for identical lexical location and shadowing depth.
@@ -1567,7 +1591,7 @@ xa_bce_add_minlen(Vname, K, Fix, Ctx) ->
             case (Vst =:= nil orelse Vst =:= []) of
                 true -> Fix;
                 false ->
-                    Key = [bce_minlen | Vname],
+                    Key = al_cons(bce_minlen, Vname),
                     Old = xa_lex_lookup(Key, Fix),
                     Nk = case ((not (Old =:= nil orelse Old =:= [])) andalso
                         al_truthy(xa_bce_stamp_ok_p(Vname, al_car(Old), Ctx)) andalso
@@ -1575,7 +1599,7 @@ xa_bce_add_minlen(Vname, K, Fix, Ctx) ->
                         true -> al_cdr(Old);
                         false -> K
                     end,
-                    [[Key | [Vst | Nk]] | Fix]
+                    al_cons([Key | al_cons(Vst, Nk)], Fix)
             end
     end.
 
@@ -1611,7 +1635,7 @@ xa_bce_add_geconst(Nname, K, Fix, Ctx) ->
             case (Nst =:= nil orelse Nst =:= []) of
                 true -> Fix;
                 false ->
-                    Key = [bce_geconst | Nname],
+                    Key = al_cons(bce_geconst, Nname),
                     Old = xa_lex_lookup(Key, Fix),
                     Nk = case ((not (Old =:= nil orelse Old =:= [])) andalso
                         al_truthy(xa_bce_stamp_ok_p(Nname, al_car(Old), Ctx)) andalso
@@ -1619,14 +1643,14 @@ xa_bce_add_geconst(Nname, K, Fix, Ctx) ->
                         true -> al_cdr(Old);
                         false -> K
                     end,
-                    F1 = [[Key | [Nst | Nk]] | Fix],
+                    F1 = al_cons([Key | al_cons(Nst, Nk)], Fix),
                     xa_bce_minlen_for_n_loop(Nname, Nk, F1, F1, Ctx)
             end
     end.
 
 %% Apply any existing `n >= k` fact to derive a minimum-length bound when linking `n` to a container's length.
 xa_bce_apply_n_geconst(Nname, Nst, Vname, Fix, Ctx) ->
-    Gc = xa_lex_lookup([bce_geconst | Nname], Fix),
+    Gc = xa_lex_lookup(al_cons(bce_geconst, Nname), Fix),
     case ((not (Gc =:= nil orelse Gc =:= [])) andalso al_truthy(xa_bce_stamp_eq_p(al_car(Gc), Nst))) of
         true -> xa_bce_add_minlen(Vname, al_cdr(Gc), Fix, Ctx);
         false -> Fix
@@ -1638,7 +1662,7 @@ xa_bce_add_le_pair(Tag, Nname, Vname, Nst, Fix, Ctx) ->
     case ((Nst =:= nil orelse Nst =:= []) orelse (Vst =:= nil orelse Vst =:= [])) of
         true -> Fix;
         false ->
-            F1 = [[[Tag | Nname] | [Nst, Vname, Vst]] | Fix],
+            F1 = al_cons([al_cons(Tag, Nname) | [Nst, Vname, Vst]], Fix),
             xa_bce_apply_n_geconst(Nname, Nst, Vname, F1, Ctx)
     end.
 
@@ -1658,7 +1682,7 @@ xa_bce_add_ltconst(Iname, K, Fix, Ctx) ->
             Ist = xa_bce_var_stamp(Iname, Ctx),
             case (Ist =:= nil orelse Ist =:= []) of
                 true -> Fix;
-                false -> [[[bce_ltconst | Iname] | [Ist | K]] | Fix]
+                false -> al_cons([al_cons(bce_ltconst, Iname) | al_cons(Ist, K)], Fix)
             end
     end.
 
@@ -1715,7 +1739,7 @@ xa_bce_add_offltlen(Iname, Vname, K, Isfx, Fix, Ctx) ->
     Vst = xa_bce_var_stamp(Vname, Ctx),
     case ((Ist =:= nil orelse Ist =:= []) orelse (Vst =:= nil orelse Vst =:= [])) of
         true -> Fix;
-        false -> [[[bce_offltlen | [Iname, Vname, K]] | [Ist, Vst, Isfx]] | Fix]
+        false -> al_cons([[bce_offltlen | [Iname, Vname, K]] | [Ist, Vst, Isfx]], Fix)
     end.
 
 %% Record a relational offset BCE fact proving `i + k < n`.
@@ -1724,7 +1748,7 @@ xa_bce_add_offltvar(Iname, Nname, K, Isfx, Fix, Ctx) ->
     Nst = xa_bce_var_stamp(Nname, Ctx),
     case ((Ist =:= nil orelse Ist =:= []) orelse (Nst =:= nil orelse Nst =:= [])) of
         true -> Fix;
-        false -> [[[bce_offltvar | [Iname, Nname, K]] | [Ist, Nst, Isfx]] | Fix]
+        false -> al_cons([[bce_offltvar | [Iname, Nname, K]] | [Ist, Nst, Isfx]], Fix)
     end.
 
 %% Match `(- (len v) k)` or `(- n k)` on the RHS of a comparison so `<` / `<=` still proves in-bounds access.
@@ -1742,9 +1766,9 @@ xa_bce_rhs_len_minus_k(Expr, Fix, Ctx, Mod) ->
                         true ->
                             Lv = xa_bce_len_arg(A0, Ctx, Mod),
                             case (not (Lv =:= nil orelse Lv =:= [])) of
-                                true -> [len | Lv];
+                                true -> al_cons(len, Lv);
                                 false -> case (is_atom(A0) andalso al_truthy(xa_bce_ge0_p(al_str(A0), Fix, Ctx))) of
-                                    true -> [var | al_str(A0)];
+                                    true -> al_cons(var, al_str(A0));
                                     false -> nil
                                 end
                             end;
@@ -1961,7 +1985,7 @@ xa_bce_apply_cmp(Hn, Args, Wt, Fix, Ctx, Mod) ->
 xa_bce_push_list(Xs, Wt, Wl) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Wl;
-        false -> xa_bce_push_list(al_cdr(Xs), Wt, [[al_car(Xs) | Wt] | Wl])
+        false -> xa_bce_push_list(al_cdr(Xs), Wt, al_cons(al_cons(al_car(Xs), Wt), Wl))
     end.
 
 %% Record a flow-sensitive fact proving an immutable unboxed local variable is non-nil (`!= 7`).
@@ -1969,7 +1993,7 @@ xa_bce_add_nonnil(Vname, Fix, Ctx) ->
     St = xa_bce_var_stamp(Vname, Ctx),
     case (St =:= nil orelse St =:= []) of
         true -> Fix;
-        false -> [[[bce_nonnil | Vname] | St] | Fix]
+        false -> al_cons(al_cons(al_cons(bce_nonnil, Vname), St), Fix)
     end.
 
 %% Check whether an expression is a stamped local variable currently proven non-nil (`!= 7`).
@@ -1979,7 +2003,7 @@ xa_bce_nonnil_p(Expr, Ctx) ->
         true -> nil;
         false ->
             Vn = al_str(Expr),
-            St = xa_lex_lookup([bce_nonnil | Vn], Fix),
+            St = xa_lex_lookup(al_cons(bce_nonnil, Vn), Fix),
             case (not (St =:= nil orelse St =:= [])) of
                 true ->
                     xa_bce_stamp_ok_p(Vn, St, Ctx);
@@ -1992,7 +2016,7 @@ xa_bce_add_bvec(Vname, Fix, Ctx) ->
     St = xa_bce_var_stamp(Vname, Ctx),
     case (St =:= nil orelse St =:= []) of
         true -> Fix;
-        false -> [[[bce_bvec | Vname] | St] | Fix]
+        false -> al_cons(al_cons(al_cons(bce_bvec, Vname), St), Fix)
     end.
 
 %% Check whether an expression is a stamped local variable proven to be a boxed vector (subtag 104) under `-O2`.
@@ -2005,7 +2029,7 @@ xa_bce_bvec_p(Expr, Ctx, Mod) ->
                 true -> nil;
                 false ->
                     Vn = al_str(Expr),
-                    St = xa_lex_lookup([bce_bvec | Vn], Fix),
+                    St = xa_lex_lookup(al_cons(bce_bvec, Vn), Fix),
                     case (not (St =:= nil orelse St =:= [])) of
                         true ->
                             xa_bce_stamp_ok_p(Vn, St, Ctx);
@@ -2077,25 +2101,25 @@ xa_narrow_must_carcdr_loop(Wl, Fix, Ctx, Mod) ->
                                 Vn = al_str(A0),
                                 Cur = xa_lex_lookup(Vn, Fix),
                                 case ((Cur =:= nil orelse Cur =:= []) orelse (Cur =:= 0)) of
-                                    true -> [[Vn | "pair"] | Fix];
+                                    true -> al_cons(al_cons(Vn, "pair"), Fix);
                                     false -> Fix
                                 end;
                             false -> Fix
                         end,
-                        xa_narrow_must_carcdr_loop([A0 | Rem], Nfix, Ctx, Mod);
+                        xa_narrow_must_carcdr_loop(al_cons(A0, Rem), Nfix, Ctx, Mod);
                         false -> case (((Hn =:= "and") orelse (Hn =:= "or")) andalso (is_list(Args) andalso Args =/= [])) of
-                            true -> xa_narrow_must_carcdr_loop([al_car(Args) | Rem], Fix, Ctx, Mod);
+                            true -> xa_narrow_must_carcdr_loop(al_cons(al_car(Args), Rem), Fix, Ctx, Mod);
                             false -> case (al_truthy(xa_narrow_uncond_unary_p(Hn)) andalso
                                 (is_list(Args) andalso Args =/= []) andalso
                                 al_null(al_cdr(Args)) andalso
                                 al_truthy(xa_unshadowed_builtin_p(Hn, Ctx, Mod))) of
-                                true -> xa_narrow_must_carcdr_loop([al_car(Args) | Rem], Fix, Ctx, Mod);
+                                true -> xa_narrow_must_carcdr_loop(al_cons(al_car(Args), Rem), Fix, Ctx, Mod);
                                 false -> case (al_truthy(xa_narrow_uncond_bin_p(Hn)) andalso
                                     (is_list(Args) andalso Args =/= []) andalso
                                     al_pairp(al_cdr(Args)) andalso
                                     al_null(al_cdr(al_cdr(Args))) andalso
                                     al_truthy(xa_unshadowed_builtin_p(Hn, Ctx, Mod))) of
-                                    true -> xa_narrow_must_carcdr_loop([al_car(Args) | [al_nth(1, Args) | Rem]], Fix, Ctx, Mod);
+                                    true -> xa_narrow_must_carcdr_loop([al_car(Args) | al_cons(al_nth(1, Args), Rem)], Fix, Ctx, Mod);
                                     false -> xa_narrow_must_carcdr_loop(Rem, Fix, Ctx, Mod)
                                 end
                             end
@@ -2142,7 +2166,12 @@ xa_narrow_fix_loop(Wl, Fix, Ctx, Mod) ->
                                 (is_list(Args) andalso Args =/= []) andalso
                                 al_null(al_cdr(Args)) andalso
                                 al_truthy(xa_unshadowed_builtin_p(Hn, Ctx, Mod))) of
-                                true -> xa_narrow_fix_loop([[al_car(Args) | (Wt =:= nil orelse Wt =:= [])] | Rem], Fix, Ctx, Mod);
+                                true -> xa_narrow_fix_loop(
+                                    al_cons(al_cons(al_car(Args), (Wt =:= nil orelse Wt =:= [])), Rem),
+                                    Fix,
+                                    Ctx,
+                                    Mod
+                                );
                                 false -> Nt = case (al_truthy(Wt) andalso
                                     (is_list(Args) andalso Args =/= []) andalso
                                     al_null(al_cdr(Args)) andalso
@@ -2159,7 +2188,7 @@ xa_narrow_fix_loop(Wl, Fix, Ctx, Mod) ->
                                                 Cur_1 = xa_lex_lookup(Vn_1, Fix),
                                                 ((Cur_1 =:= nil orelse Cur_1 =:= []) orelse (Cur_1 =:= 0))
                                             end)) of
-                                            true -> [[Vn_1 | Nt] | Fix];
+                                            true -> al_cons(al_cons(Vn_1, Nt), Fix);
                                             false -> Fix
                                         end,
                                         xa_narrow_fix_loop(Rem, Nfix_1, Ctx, Mod);
@@ -2175,7 +2204,7 @@ xa_narrow_fix_loop(Wl, Fix, Ctx, Mod) ->
 %% Derive a narrowed context carrying type and BCE facts implied when a branch test evaluates truthy.
 xa_narrow_ctx_for_test(Tst, Ctx, Mod) ->
     Oldfix = xa_fnctx_xfcfix(Ctx),
-    Fix1 = xa_narrow_fix_loop([[Tst | true]], Oldfix, Ctx, Mod),
+    Fix1 = xa_narrow_fix_loop([al_cons(Tst, true)], Oldfix, Ctx, Mod),
     Newfix = case ((is_list(Tst) andalso Tst =/= []) andalso (not (Oldfix =:= nil orelse Oldfix =:= []))) of
         true -> xa_narrow_must_carcdr_loop([Tst], Fix1, Ctx, Mod);
         false -> Fix1
@@ -2243,7 +2272,7 @@ xa_bce_add_bnd_read_pair(Urhs, Ctx, Mod) ->
                             (Hn =:= "f32-vec-ref") orelse
                             (Hn =:= "i32-vec-ref") orelse
                             (Hn =:= "u8-vec-ref")) of
-                            true -> [al_str(A1) | al_str(A0)];
+                            true -> al_cons(al_str(A1), al_str(A0));
                             false -> case (Hn =:= "at") of
                                 true -> T0 = xa_expr_type(A0, Ctx, Mod),
                                 case ((T0 =:= "str") orelse
@@ -2254,7 +2283,7 @@ xa_bce_add_bnd_read_pair(Urhs, Ctx, Mod) ->
                                     (T0 =:= "i32-vec") orelse
                                     (T0 =:= "u8-vec") orelse
                                     al_truthy(xa_boxed_vec_type_p(T0, Mod))) of
-                                    true -> [al_str(A1) | al_str(A0)];
+                                    true -> al_cons(al_str(A1), al_str(A0));
                                     false -> nil
                                 end;
                                 false -> nil
@@ -2284,7 +2313,7 @@ xa_bce_inherit_off_loop(Vname, Vst, Iname, K, Scan, Fix, CtxRhs) ->
                             al_truthy(xa_bce_stamp_ok_p(al_nth(1, Kd), al_nth(1, Val), CtxRhs)) andalso
                             (al_null(al_nth(2, Val)) orelse
                                 al_truthy(xa_bce_var_bounded_p(Iname, xa_fnctx_xfcfix(CtxRhs), CtxRhs)))) of
-                            true -> [[[bce_lelen | Vname] | [Vst, al_nth(1, Kd), al_nth(1, Val)]] | [[[bce_ltlen | [Vname | al_nth(1, Kd)]] | [Vst | al_nth(1, Val)]] | Fix]];
+                            true -> [[al_cons(bce_lelen, Vname) | [Vst, al_nth(1, Kd), al_nth(1, Val)]] | al_cons([[bce_ltlen | al_cons(Vname, al_nth(1, Kd))] | al_cons(Vst, al_nth(1, Val))], Fix)];
                             false -> Fix
                         end,
                         xa_bce_inherit_off_loop(Vname, Vst, Iname, K, al_cdr(Scan), Nf, CtxRhs);
@@ -2299,7 +2328,7 @@ xa_bce_inherit_off_loop(Vname, Vst, Iname, K, Scan, Fix, CtxRhs) ->
                                 al_truthy(xa_bce_stamp_ok_p(al_nth(1, Kd_1), al_nth(1, Val_1), CtxRhs)) andalso
                                 (al_null(al_nth(2, Val_1)) orelse
                                     al_truthy(xa_bce_var_bounded_p(Iname, xa_fnctx_xfcfix(CtxRhs), CtxRhs)))) of
-                                true -> [[[bce_ltvar | [Vname | al_nth(1, Kd_1)]] | [Vst | al_nth(1, Val_1)]] | Fix];
+                                true -> al_cons([[bce_ltvar | al_cons(Vname, al_nth(1, Kd_1))] | al_cons(Vst, al_nth(1, Val_1))], Fix);
                                 false -> Fix
                             end,
                             xa_bce_inherit_off_loop(Vname, Vst, Iname, K, al_cdr(Scan), Nf_1, CtxRhs);
@@ -2322,11 +2351,11 @@ xa_bce_add_bnd_chk(Vname, Loc, Rhs, CtxRhs, CurEnv, CurFix, Shadp, Mod) ->
     case (Vst =:= nil orelse Vst =:= []) of
         true -> Fix0;
         false -> case (is_number(Urhs) andalso (Urhs >= 0) andalso al_truthy(xa_fixnum_fits(Urhs))) of
-            true -> [[[bce_ge0 | Vname] | Vst] | Fix0];
+            true -> al_cons(al_cons(al_cons(bce_ge0, Vname), Vst), Fix0);
             false -> Lv = xa_bce_len_arg(Urhs, CtxRhs, Mod),
             case (not (Lv =:= nil orelse Lv =:= [])) of
                 true ->
-                    F1 = [[[bce_ge0 | Vname] | Vst] | Fix0],
+                    F1 = al_cons(al_cons(al_cons(bce_ge0, Vname), Vst), Fix0),
                     case al_truthy(Shadp) of
                         true -> F1;
                         false -> xa_bce_add_leneq(Vname, Lv, Vst, F1, CtxRhs)
@@ -2347,7 +2376,7 @@ xa_bce_add_bnd_chk(Vname, Loc, Rhs, CtxRhs, CurEnv, CurFix, Shadp, Mod) ->
                                         al_truthy(xa_bce_ge0_p(Inm, Rfix, CtxRhs)) andalso
                                         (al_null(al_nth(0, Okp)) orelse al_truthy(xa_bce_var_bounded_p(Inm, Rfix, CtxRhs)))) of
                                         true ->
-                                            F1_1 = [[[bce_ge0 | Vname] | Vst] | Fix0],
+                                            F1_1 = al_cons(al_cons(al_cons(bce_ge0, Vname), Vst), Fix0),
                                             xa_bce_inherit_off_loop(Vname, Vst, Inm, K, Rfix, F1_1, CtxRhs);
                                         false -> Fix0
                                     end
@@ -2398,7 +2427,7 @@ xa_bce_narrow_let(Bnds, Origctx, Origfix, Ctx, Mod) ->
 
 %% Query whether a local variable has a valid unshadowed BCE proof of non-negativity (`>= 0`).
 xa_bce_ge0_p(Iname, Fix, Ctx) ->
-    St = xa_lex_lookup([bce_ge0 | Iname], Fix),
+    St = xa_lex_lookup(al_cons(bce_ge0, Iname), Fix),
     xa_bce_stamp_ok_p(Iname, St, Ctx).
 
 %% Check whether variable `n` is proven to satisfy `n == len v` or `n <= len v` for target container `v`.
@@ -2586,7 +2615,7 @@ xa_bce_inbounds_p(Vexpr, Iexpr, Ctx, Mod) ->
                 false ->
                     Fix = xa_fnctx_xfcfix(Ctx),
                     case (is_number(Iexpr) andalso (Iexpr >= 0) andalso (Iexpr =< 1000000)) of
-                        true -> Ml = xa_lex_lookup([bce_minlen | Vname], Fix),
+                        true -> Ml = xa_lex_lookup(al_cons(bce_minlen, Vname), Fix),
                         case (not (Ml =:= nil orelse Ml =:= [])) of
                             true ->
                                 case al_truthy(xa_bce_stamp_ok_p(Vname, al_car(Ml), Ctx)) of
@@ -2604,7 +2633,7 @@ xa_bce_inbounds_p(Vexpr, Iexpr, Ctx, Mod) ->
                                     case al_null(xa_bce_ge0_p(Iname, Fix, Ctx)) of
                                         true -> nil;
                                         false ->
-                                            Lt = xa_lex_lookup([bce_ltlen | [Iname | Vname]], Fix),
+                                            Lt = xa_lex_lookup([bce_ltlen | al_cons(Iname, Vname)], Fix),
                                             case ((not (Lt =:= nil orelse Lt =:= [])) andalso
                                                 al_truthy(xa_bce_stamp_ok_p(Iname, al_car(Lt), Ctx)) andalso
                                                 al_truthy(xa_bce_stamp_ok_p(Vname, al_cdr(Lt), Ctx))) of
@@ -2666,7 +2695,7 @@ xa_cg_vecp_split_scan(Wl, Vn, Pairs, Uses) ->
                         false -> nil
                     end,
                     xa_cg_vecp_split_scan(
-                        [Hd | [Tl | Rem]],
+                        [Hd | al_cons(Tl, Rem)],
                         Vn,
                         (Pairs + 1),
                         case al_truthy(Isvop) of
@@ -2723,7 +2752,7 @@ xa_cg_if_vecp_split(V, Tst, Thn, Els, Intail, Ctx, Mod) ->
         jcc("ne", Lraw)
     ),
     CtxThn = xa_narrow_ctx_for_test(Tst, Ctx, M1),
-    FixNs = [['__vecp_nosplit' | true] | xa_fnctx_xfcfix(CtxThn)],
+    FixNs = al_cons(al_cons('__vecp_nosplit', true), xa_fnctx_xfcfix(CtxThn)),
     CtxBvec = xa_ctx_with_fix(CtxThn, xa_bce_add_bvec(al_str(V), FixNs, CtxThn)),
     Rthn = xa_cg_expr(Thn, Intail, CtxBvec, M1),
     Ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rthn), xa_fnctx_xfcfix(Ctx)),
@@ -2743,7 +2772,7 @@ xa_cg_if_vecp_split(V, Tst, Thn, Els, Intail, Ctx, Mod) ->
             Ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rraw), xa_fnctx_xfcfix(Ctx)),
             CtxEls = xa_narrow_ctx_for_false(Tst, Ctx3, al_cdr(Rraw)),
             Rels = xa_cg_if_tail_alt(Els, Lels, CtxEls, al_cdr(Rraw)),
-            [xa_ctx_with_fix(al_car(Rels), xa_fnctx_xfcfix(Ctx)) | al_cdr(Rels)];
+            al_cons(xa_ctx_with_fix(al_car(Rels), xa_fnctx_xfcfix(Ctx)), al_cdr(Rels));
         false ->
             Ldp = xa_cmod_label(".Ld", al_cdr(Rthn)),
             Ldone = al_car(Ldp),
@@ -2764,7 +2793,7 @@ xa_cg_if_vecp_split(V, Tst, Thn, Els, Intail, Ctx, Mod) ->
             CtxEls_1 = xa_narrow_ctx_for_false(Tst, Ctx3_1, M2),
             Rels_1 = xa_cg_expr(Els, Intail, CtxEls_1, M2),
             Ctx4 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rels_1), xa_fnctx_xfcfix(Ctx)),
-            [Ctx4 | xa_emit(al_cdr(Rels_1), label(Ldone))]
+            al_cons(Ctx4, xa_emit(al_cdr(Rels_1), label(Ldone)))
     end.
 
 %% Compile `(if ...)` with conditional jump, applying flow-sensitive type/BCE narrowing separately to then and else arms.
@@ -2788,7 +2817,7 @@ xa_cg_if_branch(Tst, Thn, Els, Intail, Ctx, Mod) ->
             case (Intail =:= true) of
                 true ->
                     Res = xa_cg_if_tail_alt(Els, Lels, CtxEls, Mod6),
-                    [xa_ctx_with_fix(al_car(Res), xa_fnctx_xfcfix(Ctx1)) | al_cdr(Res)];
+                    al_cons(xa_ctx_with_fix(al_car(Res), xa_fnctx_xfcfix(Ctx1)), al_cdr(Res));
                 false ->
                     Ldpair = xa_cmod_label(".Ld", Mod6),
                     Ldone = al_car(Ldpair),
@@ -2798,7 +2827,7 @@ xa_cg_if_branch(Tst, Thn, Els, Intail, Ctx, Mod) ->
                     Rels = xa_cg_expr(Els, Intail, CtxEls, Mod9),
                     Ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rels), xa_fnctx_xfcfix(Ctx1)),
                     Mod10 = xa_emit(al_cdr(Rels), label(Ldone)),
-                    [Ctx3 | Mod10]
+                    al_cons(Ctx3, Mod10)
             end
     end.
 
@@ -2816,14 +2845,14 @@ xa_cg_if_cmov_imm(Expr, Imm, Cc, Thn, Els, Intail, Ctx, Mod) ->
 
 %% Emit the atomic-arm loads, `cmp reg, imm`, and `cmovcc` sequence for immediate-tested branchless `if`.
 xa_cg_if_cmov_imm_finish(M1, Imm, Cc, Thn, Els, Intail, Ctx) ->
-    [Ctx | xa_emit(
+    al_cons(Ctx, xa_emit(
     M1,
     xa_emit_atom_into(Els, 0, Ctx),
     xa_emit_atom_into(Thn, 1, Ctx),
     cmp_ri(7, Imm),
     cmovcc(Cc, 0, 1),
     xa_finish_tail(Intail, Ctx)
-)].
+)).
 
 %% Emit branchless CMOV selection comparing two evaluated operands in rdi/rsi.
 xa_cg_if_cmov_pair(Cc, E1, E2, Thn, Els, Intail, Ctx, Mod) ->
@@ -2836,7 +2865,7 @@ xa_cg_if_cmov_pair(Cc, E1, E2, Thn, Els, Intail, Ctx, Mod) ->
     _Th5 = xa_cmod_emit([22, 7, 6], _Th4),
     _Th6 = xa_cmod_emit([76, Cc, 0, 1], _Th5),
     _Th7 = xa_finish_tail(Intail, Ctx1, _Th6),
-    [Ctx1 | _Th7].
+    al_cons(Ctx1, _Th7).
 
 %% Emit branchless CMOV selection testing a 3-bit low runtime value tag on an expression.
 xa_cg_if_cmov_tagp(Tag, Expr, Thn, Els, Intail, Ctx, Mod) ->
@@ -2852,7 +2881,7 @@ xa_cg_if_cmov_tagp(Tag, Expr, Thn, Els, Intail, Ctx, Mod) ->
 
 %% Emit the low-tag subtraction/test and `cmovcc` sequence for tag-predicate branchless `if`.
 xa_cg_if_cmov_tagp_finish(Tag, M1, Thn, Els, Intail, Ctx) ->
-    [Ctx | xa_emit(
+    al_cons(Ctx, xa_emit(
     M1,
     lea_rm(7, 7, (0 - Tag)),
     xa_emit_atom_into(Els, 0, Ctx),
@@ -2860,7 +2889,7 @@ xa_cg_if_cmov_tagp_finish(Tag, M1, Thn, Els, Intail, Ctx) ->
     test_ri(7, 7),
     cmovcc("e", 0, 1),
     xa_finish_tail(Intail, Ctx)
-)].
+)).
 
 %% Compile branchless CMOV for `(eq a b)`, folding small immediate operands to avoid register-register comparisons.
 xa_cg_if_cmov_eq(E1, E2, Thn, Els, Intail, Ctx, Mod) ->
@@ -3007,8 +3036,8 @@ xa_expr_type_bind_let(Bnds, Origctx, Env, Fix, Mod) ->
                         true -> 0;
                         false -> xa_expr_type(al_nth(1, B), Origctx, Mod)
                     end,
-                    Nenv = [[Vn | [0, 0, 0]] | Env],
-                    Nfix = [[Vn | Vt] | Fix],
+                    Nenv = al_cons([Vn | [0, 0, 0]], Env),
+                    Nfix = al_cons(al_cons(Vn, Vt), Fix),
                     xa_expr_type_bind_let(al_cdr(Bnds), Origctx, Nenv, Nfix, Mod)
             end
     end.
@@ -3028,8 +3057,8 @@ xa_expr_type_bind_letstar(Bnds, Ctx, Mod) ->
                         true -> 0;
                         false -> xa_expr_type(al_nth(1, B), Ctx, Mod)
                     end,
-                    Nenv = [[Vn | [0, 0, 0]] | xa_fnctx_xfcenv(Ctx)],
-                    Nfix = [[Vn | Vt] | xa_fnctx_xfcfix(Ctx)],
+                    Nenv = al_cons([Vn | [0, 0, 0]], xa_fnctx_xfcenv(Ctx)),
+                    Nfix = al_cons(al_cons(Vn, Vt), xa_fnctx_xfcfix(Ctx)),
                     Nctx = xa_fnctx_upd(Ctx, ':env', Nenv, ':fix', Nfix),
                     xa_expr_type_bind_letstar(al_cdr(Bnds), Nctx, Mod)
             end
@@ -3733,7 +3762,7 @@ xa_o2_add_dead_regs(Cands, Mask, Freeregs, Acc) ->
             R = al_car(Cands),
             Bit = xa_o2_reg_bit(R),
             case (((Mask band Bit) =:= 0) andalso al_null(xa_int_in_list_p(R, Freeregs))) of
-                true -> xa_o2_add_dead_regs(al_cdr(Cands), Mask, Freeregs, [R | Acc]);
+                true -> xa_o2_add_dead_regs(al_cdr(Cands), Mask, Freeregs, al_cons(R, Acc));
                 false -> xa_o2_add_dead_regs(al_cdr(Cands), Mask, Freeregs, Acc)
             end
     end.
@@ -3766,7 +3795,7 @@ xa_o2_acc_reg_mask(Acc, Mask) ->
 xa_bnds_rhss(Bnds, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_bnds_rhss(al_cdr(Bnds), [al_nth(1, al_car(Bnds)) | Acc])
+        false -> xa_bnds_rhss(al_cdr(Bnds), al_cons(al_nth(1, al_car(Bnds)), Acc))
     end.
 
 %% Return a copy of the function context with an updated free callee-saved register list.
@@ -3901,14 +3930,14 @@ xa_o2_cf_wrap_nontail(Items, Rem) ->
         true -> Rem;
         false ->
             It = al_car(Items),
-            xa_o2_cf_wrap_nontail(al_cdr(Items), [[al_car(It), al_cdr(It), nil] | Rem])
+            xa_o2_cf_wrap_nontail(al_cdr(Items), al_cons([al_car(It), al_cdr(It), nil], Rem))
     end.
 
 %% Push a list of non-tail expressions onto the extended call-free analysis worklist.
 xa_o2_cf2_push_nontail(Es, Ctx, Wl) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> Wl;
-        false -> xa_o2_cf2_push_nontail(al_cdr(Es), Ctx, [[al_car(Es), Ctx, nil] | Wl])
+        false -> xa_o2_cf2_push_nontail(al_cdr(Es), Ctx, al_cons([al_car(Es), Ctx, nil], Wl))
     end.
 
 %% Push an expression sequence onto the extended call-free worklist, preserving tail flag only on the final expression.
@@ -3916,29 +3945,29 @@ xa_o2_cf2_push_seq(Es, Ctx, Tail, Wl) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> Wl;
         false -> case al_null(al_cdr(Es)) of
-            true -> [[al_car(Es), Ctx, Tail] | Wl];
-            false -> xa_o2_cf2_push_seq(al_cdr(Es), Ctx, Tail, [[al_car(Es), Ctx, nil] | Wl])
+            true -> al_cons([al_car(Es), Ctx, Tail], Wl);
+            false -> xa_o2_cf2_push_seq(al_cdr(Es), Ctx, Tail, al_cons([al_car(Es), Ctx, nil], Wl))
         end
     end.
 
 %% Push parallel `let` binding RHS expressions as non-tail items onto the extended call-free worklist.
 xa_o2_cf2_push_bnds(Bnds, Ctx, Wl) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [true | Wl];
+        true -> al_cons(true, Wl);
         false ->
             B = al_car(Bnds),
             case (al_null((is_list(B) andalso B =/= [])) orelse
                 al_null(is_atom(al_car(B))) orelse
                 al_null(al_pairp(al_cdr(B)))) of
                 true -> nil;
-                false -> xa_o2_cf2_push_bnds(al_cdr(Bnds), Ctx, [[al_nth(1, B), Ctx, nil] | Wl])
+                false -> xa_o2_cf2_push_bnds(al_cdr(Bnds), Ctx, al_cons([al_nth(1, B), Ctx, nil], Wl))
             end
     end.
 
 %% Walk `let*` bindings for extended call-free analysis, threading inferred types while queuing each RHS.
 xa_o2_cf2_letstar_step(Bnds, Curctx, Mod, Wl) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [Curctx | Wl];
+        true -> al_cons(Curctx, Wl);
         false ->
             B = al_car(Bnds),
             case (al_null((is_list(B) andalso B =/= [])) orelse
@@ -3952,17 +3981,17 @@ xa_o2_cf2_letstar_step(Bnds, Curctx, Mod, Wl) ->
                         true -> 0;
                         false -> xa_expr_type(al_nth(1, B), Curctx, Mod)
                     end,
-                    Nenv = [[Vn | [0, 0, 0]] | xa_fnctx_xfcenv(Curctx)],
-                    Nfix = [[Vn | Vt] | xa_fnctx_xfcfix(Curctx)],
+                    Nenv = al_cons([Vn | [0, 0, 0]], xa_fnctx_xfcenv(Curctx)),
+                    Nfix = al_cons(al_cons(Vn, Vt), xa_fnctx_xfcfix(Curctx)),
                     Nctx = xa_ctx_with_fix(xa_ctx_with_env(Curctx, Nenv), Nfix),
-                    xa_o2_cf2_letstar_step(al_cdr(Bnds), Nctx, Mod, [[al_nth(1, B), Curctx, nil] | Wl])
+                    xa_o2_cf2_letstar_step(al_cdr(Bnds), Nctx, Mod, al_cons([al_nth(1, B), Curctx, nil], Wl))
             end
     end.
 
 %% Queue all tests and clause bodies of a `cond` expression onto the extended call-free worklist.
 xa_o2_cf2_cond_loop(Cls, Ctx, Tail, Wl) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [true | Wl];
+        true -> al_cons(true, Wl);
         false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
             true -> nil;
             false -> Cl = al_car(Cls),
@@ -3973,7 +4002,7 @@ xa_o2_cf2_cond_loop(Cls, Ctx, Tail, Wl) ->
                     Isdef = xa_cond_is_default_p(Tst, xa_lex_lookup("t", xa_fnctx_xfcenv(Ctx))),
                     Wl1 = case al_truthy(Isdef) of
                         true -> Wl;
-                        false -> [[Tst, Ctx, nil] | Wl]
+                        false -> al_cons([Tst, Ctx, nil], Wl)
                     end,
                     xa_o2_cf2_cond_loop(al_cdr(Cls), Ctx, Tail, xa_o2_cf2_push_seq(al_cdr(Cl), Ctx, Tail, Wl1))
             end
@@ -3983,7 +4012,7 @@ xa_o2_cf2_cond_loop(Cls, Ctx, Tail, Wl) ->
 %% Validate that a `case` form uses only immediate/symbol datums and queue its clause bodies for extended call-free analysis.
 xa_o2_cf2_case_loop(Cls, Ctx, Tail, Wl) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [true | Wl];
+        true -> al_cons(true, Wl);
         false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
             true -> nil;
             false -> Cl = al_car(Cls),
@@ -4006,7 +4035,7 @@ xa_o2_cf2_case_loop(Cls, Ctx, Tail, Wl) ->
 xa_o2_cf2_builtin(Hname, Args, Argc, Ctx, Mod, Allowcca, Mode, Rem) ->
     Br = xa_o2_cf_builtin_p(Hname, Args, Argc, Ctx, Mod, nil),
     case al_null((Br =:= nil orelse Br =:= [])) of
-        true -> [Mode | xa_o2_cf_wrap_nontail(al_cdr(Br), Rem)];
+        true -> al_cons(Mode, xa_o2_cf_wrap_nontail(al_cdr(Br), Rem));
         false -> case (al_truthy(Allowcca) andalso
             (Argc =:= 2) andalso
             ((Hname =:= "byte") orelse (Hname =:= "char-code-at") orelse (Hname =:= "at")) andalso
@@ -4016,7 +4045,7 @@ xa_o2_cf2_builtin(Hname, Args, Argc, Ctx, Mod, Allowcca, Mode, Rem) ->
                 true -> Mode;
                 false -> 'dyn-cca'
             end,
-            [Nmode | [[al_car(Args), Ctx, nil] | [[al_nth(1, Args), Ctx, nil] | Rem]]];
+            [Nmode | [[al_car(Args), Ctx, nil] | al_cons([al_nth(1, Args), Ctx, nil], Rem)]];
             false -> nil
         end
     end.
@@ -4079,7 +4108,7 @@ xa_o2_cf_ext_loop(Wl, Selffn, Allowcca, Mod, Mode) ->
                                     false -> case (Hname =:= "__xa_uniq") of
                                         true -> xa_o2_cf_ext_loop(
                                             case al_pairp(al_cdr(Args)) of
-                                                true -> [[al_nth(1, Args), Ctx, Tail] | Rem];
+                                                true -> al_cons([al_nth(1, Args), Ctx, Tail], Rem);
                                                 false -> Rem
                                             end,
                                             Selffn,
@@ -4095,9 +4124,9 @@ xa_o2_cf_ext_loop(Wl, Selffn, Allowcca, Mod, Mode) ->
                                                     true -> nil;
                                                     false ->
                                                         CtxThn = xa_narrow_ctx_for_test(al_car(Args), Ctx, Mod),
-                                                        Wl1 = [[al_car(Args), Ctx, nil] | [[al_nth(1, Args), CtxThn, Tail] | Rem]],
+                                                        Wl1 = [[al_car(Args), Ctx, nil] | al_cons([al_nth(1, Args), CtxThn, Tail], Rem)],
                                                         Wl2 = case (Argc =:= 3) of
-                                                            true -> [[al_nth(2, Args), Ctx, Tail] | Wl1];
+                                                            true -> al_cons([al_nth(2, Args), Ctx, Tail], Wl1);
                                                             false -> Wl1
                                                         end,
                                                         xa_o2_cf_ext_loop(Wl2, Selffn, Allowcca, Mod, Mode)
@@ -4151,7 +4180,7 @@ xa_o2_cf_ext_loop(Wl, Selffn, Allowcca, Mod, Mode) ->
                                                                 true -> case al_null((is_list(Args) andalso Args =/= [])) of
                                                                     true -> nil;
                                                                     false ->
-                                                                        Pr_3 = xa_o2_cf2_case_loop(al_cdr(Args), Ctx, Tail, [[al_car(Args), Ctx, nil] | Rem]),
+                                                                        Pr_3 = xa_o2_cf2_case_loop(al_cdr(Args), Ctx, Tail, al_cons([al_car(Args), Ctx, nil], Rem)),
                                                                         case (Pr_3 =:= nil orelse Pr_3 =:= []) of
                                                                             true -> nil;
                                                                             false -> xa_o2_cf_ext_loop(al_cdr(Pr_3), Selffn, Allowcca, Mod, Mode)
@@ -4225,27 +4254,27 @@ xa_o2_cf_loop_ext_regs(Fname, Body, Ctx, Mod) ->
 xa_o2_cf_push_list(Es, Ctx, Wl) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> Wl;
-        false -> xa_o2_cf_push_list(al_cdr(Es), Ctx, [[al_car(Es) | Ctx] | Wl])
+        false -> xa_o2_cf_push_list(al_cdr(Es), Ctx, al_cons(al_cons(al_car(Es), Ctx), Wl))
     end.
 
 %% Push `let` binding RHS expressions onto the basic call-free analysis worklist.
 xa_o2_cf_push_bnds(Bnds, Ctx, Wl) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [true | Wl];
+        true -> al_cons(true, Wl);
         false ->
             B = al_car(Bnds),
             case (al_null((is_list(B) andalso B =/= [])) orelse
                 al_null(is_atom(al_car(B))) orelse
                 al_null(al_pairp(al_cdr(B)))) of
                 true -> nil;
-                false -> xa_o2_cf_push_bnds(al_cdr(Bnds), Ctx, [[al_nth(1, B) | Ctx] | Wl])
+                false -> xa_o2_cf_push_bnds(al_cdr(Bnds), Ctx, al_cons(al_cons(al_nth(1, B), Ctx), Wl))
             end
     end.
 
 %% Thread static types through `let*` bindings while queuing RHS forms for basic call-free analysis.
 xa_o2_cf_letstar_step(Bnds, Curctx, Mod, Wl) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [Curctx | Wl];
+        true -> al_cons(Curctx, Wl);
         false ->
             B = al_car(Bnds),
             case (al_null((is_list(B) andalso B =/= [])) orelse
@@ -4259,17 +4288,17 @@ xa_o2_cf_letstar_step(Bnds, Curctx, Mod, Wl) ->
                         true -> 0;
                         false -> xa_expr_type(al_nth(1, B), Curctx, Mod)
                     end,
-                    Nenv = [[Vn | [0, 0, 0]] | xa_fnctx_xfcenv(Curctx)],
-                    Nfix = [[Vn | Vt] | xa_fnctx_xfcfix(Curctx)],
+                    Nenv = al_cons([Vn | [0, 0, 0]], xa_fnctx_xfcenv(Curctx)),
+                    Nfix = al_cons(al_cons(Vn, Vt), xa_fnctx_xfcfix(Curctx)),
                     Nctx = xa_ctx_with_fix(xa_ctx_with_env(Curctx, Nenv), Nfix),
-                    xa_o2_cf_letstar_step(al_cdr(Bnds), Nctx, Mod, [[al_nth(1, B) | Curctx] | Wl])
+                    xa_o2_cf_letstar_step(al_cdr(Bnds), Nctx, Mod, al_cons(al_cons(al_nth(1, B), Curctx), Wl))
             end
     end.
 
 %% Queue non-default `cond` tests and clause bodies onto the basic call-free analysis worklist.
 xa_o2_cf_cond_loop(Cls, Ctx, Wl) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [true | Wl];
+        true -> al_cons(true, Wl);
         false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
             true -> nil;
             false -> Cl = al_car(Cls),
@@ -4280,7 +4309,7 @@ xa_o2_cf_cond_loop(Cls, Ctx, Wl) ->
                     Isdef = xa_cond_is_default_p(Tst, xa_lex_lookup("t", xa_fnctx_xfcenv(Ctx))),
                     Wl1 = case al_truthy(Isdef) of
                         true -> Wl;
-                        false -> [[Tst | Ctx] | Wl]
+                        false -> al_cons(al_cons(Tst, Ctx), Wl)
                     end,
                     xa_o2_cf_cond_loop(al_cdr(Cls), Ctx, xa_o2_cf_push_list(al_cdr(Cl), Ctx, Wl1))
             end
@@ -4306,7 +4335,7 @@ xa_o2_cf_case_datums_p(Ds) ->
 %% Validate `case` datums and queue clause bodies for basic call-free analysis.
 xa_o2_cf_case_loop(Cls, Ctx, Wl) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [true | Wl];
+        true -> al_cons(true, Wl);
         false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
             true -> nil;
             false -> Cl = al_car(Cls),
@@ -4371,60 +4400,60 @@ xa_o2_cf_push_fxargs(Args, Argc, Ctx, Mod, Wl) ->
             E1 = al_car(Args),
             case al_truthy(xa_o2_typed_i64vecref_p(E1, Ctx, Mod)) of
                 true -> xa_o2_cf_push_list(al_cdr(E1), Ctx, Wl);
-                false -> [[E1 | Ctx] | Wl]
+                false -> al_cons(al_cons(E1, Ctx), Wl)
             end;
         false ->
             E1_1 = al_car(Args),
             E2 = al_nth(1, Args),
             Wl1 = case al_truthy(xa_o2_typed_i64vecref_p(E2, Ctx, Mod)) of
                 true -> xa_o2_cf_push_list(al_cdr(E2), Ctx, Wl);
-                false -> [[E2 | Ctx] | Wl]
+                false -> al_cons(al_cons(E2, Ctx), Wl)
             end,
             case (al_truthy(xa_atom_in_p(E2, Ctx)) andalso al_truthy(xa_o2_typed_i64vecref_p(E1_1, Ctx, Mod))) of
                 true -> xa_o2_cf_push_list(al_cdr(E1_1), Ctx, Wl1);
-                false -> [[E1_1 | Ctx] | Wl1]
+                false -> al_cons(al_cons(E1_1, Ctx), Wl1)
             end
     end.
 
 %% Check whether a builtin call compiles completely inline (call-free) under current inferred argument types.
 xa_o2_cf_builtin_p(Hname, Args, Argc, Ctx, Mod, Wl) ->
     case al_truthy(xa_o2_cf_fxop_p(Hname, Argc)) of
-        true -> [true | xa_o2_cf_push_fxargs(Args, Argc, Ctx, Mod, Wl)];
+        true -> al_cons(true, xa_o2_cf_push_fxargs(Args, Argc, Ctx, Mod, Wl));
         false -> case al_truthy(xa_o2_typed_pvecref_p(Hname, Args, Argc, Ctx, Mod)) of
-            true -> [true | xa_o2_cf_push_list(Args, Ctx, Wl)];
+            true -> al_cons(true, xa_o2_cf_push_list(Args, Ctx, Wl));
             false -> case ((Argc =:= 2) andalso (Hname =:= "eq")) of
-                true -> [true | xa_o2_cf_push_list(Args, Ctx, Wl)];
+                true -> al_cons(true, xa_o2_cf_push_list(Args, Ctx, Wl));
                 false -> case ((Argc =:= 1) andalso al_truthy(xa_o2_cf_pred_p(Hname))) of
-                    true -> [true | xa_o2_cf_push_list(Args, Ctx, Wl)];
+                    true -> al_cons(true, xa_o2_cf_push_list(Args, Ctx, Wl));
                     false -> case ((Argc =:= 1) andalso (Hname =:= "string-length")) of
                         true -> case (xa_expr_type(al_car(Args), Ctx, Mod) =:= "str") of
-                            true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                            true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                             false -> nil
                         end;
                         false -> case ((Argc =:= 1) andalso (Hname =:= "vec-len")) of
                             true -> Vt = xa_expr_type(al_car(Args), Ctx, Mod),
                             case al_truthy(xa_boxed_vec_type_p(Vt, Mod)) of
-                                true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                                true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                                 false -> nil
                             end;
                             false -> case ((Argc =:= 1) andalso (Hname =:= "i64-vec-len")) of
                                 true -> case (xa_expr_type(al_car(Args), Ctx, Mod) =:= "i64-vec") of
-                                    true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                                    true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                                     false -> nil
                                 end;
                                 false -> case ((Argc =:= 1) andalso (Hname =:= "f32-vec-len")) of
                                     true -> case (xa_expr_type(al_car(Args), Ctx, Mod) =:= "f32-vec") of
-                                        true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                                        true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                                         false -> nil
                                     end;
                                     false -> case ((Argc =:= 1) andalso (Hname =:= "i32-vec-len")) of
                                         true -> case (xa_expr_type(al_car(Args), Ctx, Mod) =:= "i32-vec") of
-                                            true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                                            true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                                             false -> nil
                                         end;
                                         false -> case ((Argc =:= 1) andalso (Hname =:= "u8-vec-len")) of
                                             true -> case (xa_expr_type(al_car(Args), Ctx, Mod) =:= "u8-vec") of
-                                                true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                                                true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                                                 false -> nil
                                             end;
                                             false -> case ((Argc =:= 1) andalso (Hname =:= "len")) of
@@ -4435,12 +4464,12 @@ xa_o2_cf_builtin_p(Hname, Args, Argc, Ctx, Mod, Wl) ->
                                                     (Xt =:= "i32-vec") orelse
                                                     (Xt =:= "u8-vec") orelse
                                                     al_truthy(xa_boxed_vec_type_p(Xt, Mod))) of
-                                                    true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                                                    true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                                                     false -> nil
                                                 end;
                                                 false -> case ((Argc =:= 1) andalso ((Hname =:= "car") orelse (Hname =:= "cdr"))) of
                                                     true -> case (xa_expr_type(al_car(Args), Ctx, Mod) =:= "pair") of
-                                                        true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                                                        true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                                                         false -> nil
                                                     end;
                                                     false -> case ((Argc =:= 2) andalso ((Hname =:= "vec-ref") orelse (Hname =:= "at"))) of
@@ -4455,11 +4484,11 @@ xa_o2_cf_builtin_p(Hname, Args, Argc, Ctx, Mod, Wl) ->
                                                                 (al_nth(1, Args) >= 0) andalso
                                                                 (al_nth(1, Args) =< Nf)) orelse
                                                             (al_truthy(xa_adt_type_p(Vt_1, Mod)) andalso (al_nth(1, Args) =:= 0))) of
-                                                            true -> [true | [[al_car(Args) | Ctx] | Wl]];
+                                                            true -> [true | al_cons(al_cons(al_car(Args), Ctx), Wl)];
                                                             false -> nil
                                                         end;
                                                         false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso (Argc =:= 2) andalso (Hname =:= "bytes-u32-at")) of
-                                                            true -> [true | xa_o2_cf_push_list(Args, Ctx, Wl)];
+                                                            true -> al_cons(true, xa_o2_cf_push_list(Args, Ctx, Wl));
                                                             false -> case ((Argc =:= 2) andalso
                                                                 ((Hname =:= "<") orelse
                                                                     (Hname =:= "<=") orelse
@@ -4468,7 +4497,7 @@ xa_o2_cf_builtin_p(Hname, Args, Argc, Ctx, Mod, Wl) ->
                                                                     (Hname =:= "=")) andalso
                                                                 al_truthy(xa_expr_fixnum_p(al_car(Args), Ctx, Mod)) andalso
                                                                 al_truthy(xa_expr_fixnum_p(al_nth(1, Args), Ctx, Mod))) of
-                                                                true -> [true | xa_o2_cf_push_list(Args, Ctx, Wl)];
+                                                                true -> al_cons(true, xa_o2_cf_push_list(Args, Ctx, Wl));
                                                                 false -> nil
                                                             end
                                                         end
@@ -4516,7 +4545,7 @@ xa_o2_callfree_loop(Wl, Mod) ->
                                     false -> case (Hname =:= "__xa_uniq") of
                                         true -> xa_o2_callfree_loop(
                                             case al_pairp(al_cdr(Args)) of
-                                                true -> [[al_nth(1, Args) | Ctx] | Rem];
+                                                true -> al_cons(al_cons(al_nth(1, Args), Ctx), Rem);
                                                 false -> Rem
                                             end,
                                             Mod
@@ -4529,9 +4558,9 @@ xa_o2_callfree_loop(Wl, Mod) ->
                                                     true -> nil;
                                                     false ->
                                                         CtxThn = xa_narrow_ctx_for_test(al_car(Args), Ctx, Mod),
-                                                        Wl1 = [[al_car(Args) | Ctx] | [[al_nth(1, Args) | CtxThn] | Rem]],
+                                                        Wl1 = [al_cons(al_car(Args), Ctx) | al_cons(al_cons(al_nth(1, Args), CtxThn), Rem)],
                                                         Wl2 = case (Argc =:= 3) of
-                                                            true -> [[al_nth(2, Args) | Ctx] | Wl1];
+                                                            true -> al_cons(al_cons(al_nth(2, Args), Ctx), Wl1);
                                                             false -> Wl1
                                                         end,
                                                         xa_o2_callfree_loop(Wl2, Mod)
@@ -4572,7 +4601,7 @@ xa_o2_callfree_loop(Wl, Mod) ->
                                                                 true -> case al_null((is_list(Args) andalso Args =/= [])) of
                                                                     true -> nil;
                                                                     false ->
-                                                                        Pr_3 = xa_o2_cf_case_loop(al_cdr(Args), Ctx, [[al_car(Args) | Ctx] | Rem]),
+                                                                        Pr_3 = xa_o2_cf_case_loop(al_cdr(Args), Ctx, al_cons(al_cons(al_car(Args), Ctx), Rem)),
                                                                         case (Pr_3 =:= nil orelse Pr_3 =:= []) of
                                                                             true -> nil;
                                                                             false -> xa_o2_callfree_loop(al_cdr(Pr_3), Mod)
@@ -4607,23 +4636,23 @@ xa_o2_callfree_exprs_p(Exprs, Ctx, Mod) ->
 %% Add already-evaluated `let` sibling names as opaque entries so scratch-register call-free checks respect shadowing.
 xa_env_add_acc_sibs(Acc, Env, Fix) ->
     case (Acc =:= nil orelse Acc =:= []) of
-        true -> [Env | Fix];
+        true -> al_cons(Env, Fix);
         false ->
             Aname = al_car(al_car(Acc)),
-            xa_env_add_acc_sibs(al_cdr(Acc), [[Aname | [0, 0, 0]] | Env], [[Aname | 0] | Fix])
+            xa_env_add_acc_sibs(al_cdr(Acc), al_cons([Aname | [0, 0, 0]], Env), al_cons(al_cons(Aname, 0), Fix))
     end.
 
 %% Add remaining `let` binding names as opaque entries to preserve shadowing during call-free analysis.
 xa_env_add_bnd_sibs(Bnds, Env, Fix) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [Env | Fix];
+        true -> al_cons(Env, Fix);
         false ->
             B = al_car(Bnds),
             case (al_null((is_list(B) andalso B =/= [])) orelse al_null(is_atom(al_car(B)))) of
                 true -> xa_env_add_bnd_sibs(al_cdr(Bnds), Env, Fix);
                 false ->
                     Bn = al_str(al_car(B)),
-                    xa_env_add_bnd_sibs(al_cdr(Bnds), [[Bn | [0, 0, 0]] | Env], [[Bn | 0] | Fix])
+                    xa_env_add_bnd_sibs(al_cdr(Bnds), al_cons([Bn | [0, 0, 0]], Env), al_cons(al_cons(Bn, 0), Fix))
             end
     end.
 
@@ -4640,7 +4669,7 @@ xa_pick_free_scratch_pair(Cands, Env, FirstFree) ->
                         false -> FirstFree
                     end,
                     case (not (R =:= 8)) of
-                        true -> [Ff | R];
+                        true -> al_cons(Ff, R);
                         false -> xa_pick_free_scratch_pair(al_cdr(Cands), Env, Ff)
                     end;
                 false -> xa_pick_free_scratch_pair(al_cdr(Cands), Env, FirstFree)
@@ -4657,8 +4686,8 @@ xa_cg_let_scratch_res(Vname, Isfix, Sreg, Acc, Rembnds, Body, Outerctx, Tailo2, 
         false ->
             Wl1 = xa_o2_cf2_push_nontail(xa_bnds_rhss(Rembnds, nil), Outerctx, nil),
             P1 = xa_env_add_acc_sibs(lists:reverse(Acc), xa_fnctx_xfcenv(Outerctx), xa_fnctx_xfcfix(Outerctx)),
-            Nenv1 = [[Vname | [0, Sreg, 0]] | al_car(P1)],
-            Nfix1 = [[Vname | Isfix] | al_cdr(P1)],
+            Nenv1 = al_cons([Vname | [0, Sreg, 0]], al_car(P1)),
+            Nfix1 = al_cons(al_cons(Vname, Isfix), al_cdr(P1)),
             P2 = xa_env_add_bnd_sibs(Rembnds, Nenv1, Nfix1),
             Chkctx = xa_ctx_with_fix(xa_ctx_with_env(Outerctx, al_car(P2)), al_cdr(P2)),
             Wl2 = xa_o2_cf2_push_seq(Body, Chkctx, Tailo2, Wl1),
@@ -4777,7 +4806,7 @@ xa_cg_let_eval(Bnds, Outerctx, Ctx, Mod, Acc, Tailo2, Allowscr, Body) ->
                             Mod2 = xa_emit(al_cdr(Rr), mov_mr(5, xa_slot_off(Sl), 0)),
                             Loc = [1, Sl, 0],
                             Ent = [Vname, Loc, Isfix],
-                            xa_cg_let_eval(al_cdr(Bnds), Outerctx, Ctx2, Mod2, [Ent | Acc], Tailo2, Allowscr, Body)
+                            xa_cg_let_eval(al_cdr(Bnds), Outerctx, Ctx2, Mod2, al_cons(Ent, Acc), Tailo2, Allowscr, Body)
                     end
                 end
             end
@@ -4785,7 +4814,7 @@ xa_cg_let_eval(Bnds, Outerctx, Ctx, Mod, Acc, Tailo2, Allowscr, Body) ->
 
 %% Insert an unforgeable non-string placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
 xa_ctx_reserve_reg(Ctx, Reg) ->
-    xa_ctx_with_env(Ctx, [['__xa_reg_rsv' | [0, Reg, 0]] | xa_fnctx_xfcenv(Ctx)]).
+    xa_ctx_with_env(Ctx, al_cons(['__xa_reg_rsv' | [0, Reg, 0]], xa_fnctx_xfcenv(Ctx))).
 
 %% Evaluate a `let` binding RHS directly into a proven-safe caller-saved scratch register and reserve it in outerctx.
 xa_cg_let_eval_scratch(Vname, Rhs, Isfix, Sreg, Rembnds, Outerctx, Ctx, Mod, Acc, Tailo2, Allowscr, Body) ->
@@ -4799,15 +4828,15 @@ xa_cg_let_eval_scratch(Vname, Rhs, Isfix, Sreg, Rembnds, Outerctx, Ctx, Mod, Acc
         xa_fnctx_xfcfreeregs(Ctx)
     ),
     Ev = case al_truthy(xa_atom_p(Rhs)) of
-        true -> [xa_fnctx_xfcmaxslot(Ctx) | xa_emit_atom_into(Rhs, Sreg, Evctx, Mod)];
+        true -> al_cons(xa_fnctx_xfcmaxslot(Ctx), xa_emit_atom_into(Rhs, Sreg, Evctx, Mod));
         false ->
             Rr = xa_cg_expr(Rhs, nil, Evctx, Mod),
-            [xa_fnctx_xfcmaxslot(al_car(Rr)) | xa_emit(al_cdr(Rr), mov_rr(Sreg, 0))]
+            al_cons(xa_fnctx_xfcmaxslot(al_car(Rr)), xa_emit(al_cdr(Rr), mov_rr(Sreg, 0)))
     end,
     Ctx2 = xa_fnctx_upd(Ctx, ':maxslot', al_car(Ev)),
     Outerctx2 = xa_ctx_reserve_reg(Outerctx, Sreg),
     Ent = [Vname, [0, Sreg, 0], Isfix],
-    xa_cg_let_eval(Rembnds, Outerctx2, Ctx2, al_cdr(Ev), [Ent | Acc], Tailo2, Allowscr, Body).
+    xa_cg_let_eval(Rembnds, Outerctx2, Ctx2, al_cdr(Ev), al_cons(Ent, Acc), Tailo2, Allowscr, Body).
 
 %% Evaluate a tail-position `-O2` `let` binding and place it into a reclaimed dead callee-saved register, scratch register, or stack slot.
 xa_cg_let_eval_reclaim(Vname, Rhs, Rembnds, Outerctx, Ctx, Mod, Acc, Allowscr, Body) ->
@@ -4822,10 +4851,10 @@ xa_cg_let_eval_reclaim(Vname, Rhs, Rembnds, Outerctx, Ctx, Mod, Acc, Allowscr, B
         xa_fnctx_xfcfreeregs(Ctx)
     ),
     Ev = case al_truthy(xa_atom_p(Rhs)) of
-        true -> [xa_fnctx_xfcmaxslot(Ctx) | xa_emit_atom_into(Rhs, 0, Evctx, Mod)];
+        true -> al_cons(xa_fnctx_xfcmaxslot(Ctx), xa_emit_atom_into(Rhs, 0, Evctx, Mod));
         false ->
             Rr = xa_cg_expr(Rhs, nil, Evctx, Mod),
-            [xa_fnctx_xfcmaxslot(al_car(Rr)) | al_cdr(Rr)]
+            al_cons(xa_fnctx_xfcmaxslot(al_car(Rr)), al_cdr(Rr))
     end,
     Mx = al_car(Ev),
     Mod1 = al_cdr(Ev),
@@ -4839,7 +4868,7 @@ xa_cg_let_eval_reclaim(Vname, Rhs, Rembnds, Outerctx, Ctx, Mod, Acc, Allowscr, B
             Outerctx2 = xa_ctx_reserve_reg(Outerctx, Reg),
             Mod2 = xa_emit(Mod1, mov_rr(Reg, 0)),
             Ent = [Vname, [0, Reg, 0], Isfix],
-            xa_cg_let_eval(Rembnds, Outerctx2, Ctx2, Mod2, [Ent | Acc], true, Allowscr, Body);
+            xa_cg_let_eval(Rembnds, Outerctx2, Ctx2, Mod2, al_cons(Ent, Acc), true, Allowscr, Body);
         false ->
             Iscapt = al_null(al_null(xa_avl_get(Vname, xa_fnctx_xfccapt(Ctx)))),
             Sreg = case (al_truthy(Allowscr) andalso (Iscapt =:= nil orelse Iscapt =:= [])) of
@@ -4852,7 +4881,7 @@ xa_cg_let_eval_reclaim(Vname, Rhs, Rembnds, Outerctx, Ctx, Mod, Acc, Allowscr, B
                     Outerctx2_1 = xa_ctx_reserve_reg(Outerctx, Sreg),
                     Mod2_1 = xa_emit(Mod1, mov_rr(Sreg, 0)),
                     Ent_1 = [Vname, [0, Sreg, 0], Isfix],
-                    xa_cg_let_eval(Rembnds, Outerctx2_1, Ctx2_1, Mod2_1, [Ent_1 | Acc], true, Allowscr, Body);
+                    xa_cg_let_eval(Rembnds, Outerctx2_1, Ctx2_1, Mod2_1, al_cons(Ent_1, Acc), true, Allowscr, Body);
                 false ->
                     Ctxm = xa_fnctx_upd(Ctx, ':maxslot', Mx, ':freeregs', nil),
                     Sp = xa_ctx_alloc_slot(Ctxm),
@@ -4860,7 +4889,7 @@ xa_cg_let_eval_reclaim(Vname, Rhs, Rembnds, Outerctx, Ctx, Mod, Acc, Allowscr, B
                     Ctx2_2 = al_cdr(Sp),
                     Mod2_2 = xa_emit(Mod1, mov_mr(5, xa_slot_off(Sl), 0)),
                     Ent_2 = [Vname, [1, Sl, 0], Isfix],
-                    xa_cg_let_eval(Rembnds, Outerctx, Ctx2_2, Mod2_2, [Ent_2 | Acc], true, Allowscr, Body)
+                    xa_cg_let_eval(Rembnds, Outerctx, Ctx2_2, Mod2_2, al_cons(Ent_2, Acc), true, Allowscr, Body)
             end
     end.
 
@@ -4900,7 +4929,7 @@ xa_cg_let_eval_reg(Vname, Rhs, Reg, Remregs, Rembnds, Outerctx, Ctx, Mod, Acc, T
             Mod2 = xa_emit(al_cdr(Rr), mov_rr(Reg, 0)),
             Loc = [0, Reg, 0],
             Ent = [Vname, Loc, Isfix],
-            xa_cg_let_eval(Rembnds, Outerctx2, Ctx2, Mod2, [Ent | Acc], Tailo2, Allowscr, Body)
+            xa_cg_let_eval(Rembnds, Outerctx2, Ctx2, Mod2, al_cons(Ent, Acc), Tailo2, Allowscr, Body)
     end.
 
 %% Fast path that loads an atomic `let` binding RHS directly into a free callee-saved register without using rax.
@@ -4911,12 +4940,12 @@ xa_cg_let_eval_reg_atom(Vname, Rhs, Reg, Remregs, Rembnds, Outerctx, Ctx, Evctx,
     Outerctx2 = xa_ctx_reserve_reg(Outerctx, Reg),
     Loc = [0, Reg, 0],
     Ent = [Vname, Loc, Isfix],
-    xa_cg_let_eval(Rembnds, Outerctx2, Ctx2, Mod2, [Ent | Acc], Tailo2, Allowscr, Body).
+    xa_cg_let_eval(Rembnds, Outerctx2, Ctx2, Mod2, al_cons(Ent, Acc), Tailo2, Allowscr, Body).
 
 %% Install evaluated parallel `let` binding locations and static type flags into the body context.
 xa_cg_let_bind(Pairs, Ctx, Mod) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             P = al_car(Pairs),
             Vname = al_car(P),
@@ -4927,8 +4956,8 @@ xa_cg_let_bind(Pairs, Ctx, Mod) ->
 
 %% Bind one evaluated `let` variable into the lexical environment and static type table before continuing.
 xa_cg_let_bind_direct(Vname, Loc, Isfix, Rem, Ctx, Mod) ->
-    Nenv = [[Vname | Loc] | xa_fnctx_xfcenv(Ctx)],
-    Nfix = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx)],
+    Nenv = al_cons(al_cons(Vname, Loc), xa_fnctx_xfcenv(Ctx)),
+    Nfix = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx)),
     Ctx2 = xa_fnctx_upd(Ctx, ':env', Nenv, ':fix', Nfix),
     xa_cg_let_bind(Rem, Ctx2, Mod).
 
@@ -4970,7 +4999,7 @@ xa_cg_let(Args, Intail, Ctx, Mod) ->
         _Rec = al_car(Rb),
         xa_fnctx_upd(_Rec, ':env', Savedenv, ':slot', Savedslot, ':freeregs', Savedregs, ':fix', Savedfix)
     end,
-    [Ctx3 | al_cdr(Rb)].
+    al_cons(Ctx3, al_cdr(Rb)).
 
 %% Check whether any active (unshadowed) binding in `env` currently occupying register `r` is referenced in `remexprs`.
 xa_o2_reg_live_in_env_p(Env, R, Remexprs, Seen) ->
@@ -5021,7 +5050,7 @@ xa_pick_free_scratch_pair_dead(Cands, Ctx, Savedenv, Remexprs, Tailo2, FirstFree
                         false -> FirstFree
                     end,
                     case (not (R =:= 8)) of
-                        true -> [Ff | R];
+                        true -> al_cons(Ff, R);
                         false -> xa_pick_free_scratch_pair_dead(al_cdr(Cands), Ctx, Savedenv, Remexprs, Tailo2, Ff)
                     end;
                 false -> xa_pick_free_scratch_pair_dead(al_cdr(Cands), Ctx, Savedenv, Remexprs, Tailo2, FirstFree)
@@ -5051,7 +5080,7 @@ xa_cg_letstar_live_prefix_loop(Vname, Rembnds, Cur, Best) ->
                 al_null(al_pairp(al_cdr(B)))) of
                 true -> lists:reverse(Best);
                 false ->
-                    Ncur = [B | Cur],
+                    Ncur = al_cons(B, Cur),
                     Nbest = case al_truthy(xa_exprs_use_var_p([al_nth(1, B)], Vname)) of
                         true -> Ncur;
                         false -> Best
@@ -5095,8 +5124,8 @@ xa_cg_atomic_call_rhs_p(Rhs, Ctx, Mod) ->
 %% Split a non-empty list into `(init . last)` via tail-recursive accumulation.
 xa_list_init_last(Xs, Acc) ->
     case al_null(al_cdr(Xs)) of
-        true -> [lists:reverse(Acc) | al_car(Xs)];
-        false -> xa_list_init_last(al_cdr(Xs), [al_car(Xs) | Acc])
+        true -> al_cons(lists:reverse(Acc), al_car(Xs));
+        false -> xa_list_init_last(al_cdr(Xs), al_cons(al_car(Xs), Acc))
     end.
 
 %% Run call-free analysis once over a `let*` binding's live range (full scope or live prefix), returning `nil`, `'dyn-cca`, or `'safe`.
@@ -5105,13 +5134,13 @@ xa_cg_letstar_scratch_res(Vname, Isfix, Sreg, Rembnds, Body, Ctx, Tailo2, Mod) -
     case ((not al_null(xa_avl_get(Vname, Boxed))) orelse al_truthy(xa_bnds_any_boxed_p(Rembnds, Boxed))) of
         true -> nil;
         false ->
-            Nenv = [[Vname | [0, Sreg, 0]] | xa_fnctx_xfcenv(Ctx)],
-            Nfix = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx)],
+            Nenv = al_cons([Vname | [0, Sreg, 0]], xa_fnctx_xfcenv(Ctx)),
+            Nfix = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx)),
             Chkctx = xa_ctx_with_fix(xa_ctx_with_env(Ctx, Nenv), Nfix),
             ToBody = xa_cg_letstar_live_to_body_p(Vname, Rembnds, Body),
             case al_truthy(ToBody) of
                 true ->
-                    Wexpr = ['let*', Rembnds, [progn | Body]],
+                    Wexpr = ['let*', Rembnds, al_cons(progn, Body)],
                     Selffn = case (al_truthy(Tailo2) andalso (al_len(xa_fnctx_xfcbodylbl(Ctx)) > 0)) of
                         true -> xa_fnctx_xfcfn(Ctx);
                         false -> ""
@@ -5179,7 +5208,7 @@ xa_cg_letstar_pick_scratch(Cands, Vname, Isfix, Rembnds, Body, Ctx, Savedenv, Re
 %% Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts.
 xa_cg_letstar_loop(Bnds, Tailo2, Allowscr, Body, Savedenv, Ctx, Mod) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             B = al_car(Bnds),
             Vname = al_str(al_car(B)),
@@ -5213,7 +5242,7 @@ xa_cg_letstar_loop(Bnds, Tailo2, Allowscr, Body, Savedenv, Ctx, Mod) ->
                         (Isbox =:= nil orelse Isbox =:= []) andalso
                         (Ismut =:= nil orelse Ismut =:= []) andalso
                         (Iscapt =:= nil orelse Iscapt =:= [])) of
-                        true -> [Rhs | xa_append_fast(xa_bnds_rhss(al_cdr(Bnds), nil), Body)];
+                        true -> al_cons(Rhs, xa_append_fast(xa_bnds_rhss(al_cdr(Bnds), nil), Body));
                         false -> nil
                     end,
                     Sreg = case (al_truthy(Allowscr) andalso
@@ -5259,8 +5288,8 @@ xa_cg_letstar_loop(Bnds, Tailo2, Allowscr, Body, Savedenv, Ctx, Mod) ->
                             Mod2 = al_cdr(Rr),
                             Mod3 = xa_emit(Mod2, mov_mr(5, xa_slot_off(Sl), 0)),
                             Loc = [1, Sl, 0],
-                            Nenv = [[Vname | Loc] | xa_fnctx_xfcenv(Ctx2)],
-                            Nfix0 = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx2)],
+                            Nenv = al_cons(al_cons(Vname, Loc), xa_fnctx_xfcenv(Ctx2)),
+                            Nfix0 = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx2)),
                             Nfix = xa_bce_add_bnd(Vname, Loc, Rhs, Ctx, Nenv, Nfix0, Mod2),
                             Ctx3 = xa_fnctx_upd(Ctx2, ':env', Nenv, ':fix', Nfix),
                             xa_cg_letstar_loop(al_cdr(Bnds), Tailo2, Allowscr, Body, Savedenv, Ctx3, Mod3)
@@ -5273,15 +5302,15 @@ xa_cg_letstar_loop(Bnds, Tailo2, Allowscr, Body, Savedenv, Ctx, Mod) ->
 xa_cg_letstar_scratch(Vname, Rhs, Isfix, Sreg, Rembnds, Tailo2, Allowscr, Body, Savedenv, Ctx, Mod) ->
     Saved = xa_fnctx_xfcslot(Ctx),
     Ev = case al_truthy(xa_atom_p(Rhs)) of
-        true -> [Ctx | xa_emit_atom_into(Rhs, Sreg, Ctx, Mod)];
+        true -> al_cons(Ctx, xa_emit_atom_into(Rhs, Sreg, Ctx, Mod));
         false ->
             Rr = xa_cg_expr(Rhs, nil, Ctx, Mod),
-            [xa_ctx_restore_car(Saved, Rr) | xa_emit(al_cdr(Rr), mov_rr(Sreg, 0))]
+            al_cons(xa_ctx_restore_car(Saved, Rr), xa_emit(al_cdr(Rr), mov_rr(Sreg, 0)))
     end,
     Ctx1 = al_car(Ev),
     Loc = [0, Sreg, 0],
-    Nenv = [[Vname | Loc] | xa_fnctx_xfcenv(Ctx1)],
-    Nfix0 = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx1)],
+    Nenv = al_cons(al_cons(Vname, Loc), xa_fnctx_xfcenv(Ctx1)),
+    Nfix0 = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx1)),
     Nfix = xa_bce_add_bnd(Vname, Loc, Rhs, Ctx, Nenv, Nfix0, al_cdr(Ev)),
     Ctx2 = xa_ctx_with_fix(xa_ctx_with_env(Ctx1, Nenv), Nfix),
     xa_cg_letstar_loop(Rembnds, Tailo2, Allowscr, Body, Savedenv, Ctx2, al_cdr(Ev)).
@@ -5291,10 +5320,10 @@ xa_cg_letstar_reclaim(Vname, Rhs, Rembnds, Allowscr, Body, Savedenv, Ctx, Mod) -
     Isfix = xa_fix_flag(nil, nil, Rhs, Ctx, Mod),
     Saved = xa_fnctx_xfcslot(Ctx),
     Ev = case al_truthy(xa_atom_p(Rhs)) of
-        true -> [Ctx | xa_emit_atom_into(Rhs, 0, Ctx, Mod)];
+        true -> al_cons(Ctx, xa_emit_atom_into(Rhs, 0, Ctx, Mod));
         false ->
             Rr = xa_cg_expr(Rhs, nil, Ctx, Mod),
-            [xa_ctx_restore_car(Saved, Rr) | al_cdr(Rr)]
+            al_cons(xa_ctx_restore_car(Saved, Rr), al_cdr(Rr))
     end,
     Ctx1 = al_car(Ev),
     Mod1 = al_cdr(Ev),
@@ -5305,8 +5334,8 @@ xa_cg_letstar_reclaim(Vname, Rhs, Rembnds, Allowscr, Body, Savedenv, Ctx, Mod) -
             Reg = al_car(Nfregs),
             Mod2 = xa_emit(Mod1, mov_rr(Reg, 0)),
             Loc = [0, Reg, 0],
-            Nenv = [[Vname | Loc] | xa_fnctx_xfcenv(Ctx1)],
-            Nfix0 = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx1)],
+            Nenv = al_cons(al_cons(Vname, Loc), xa_fnctx_xfcenv(Ctx1)),
+            Nfix0 = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx1)),
             Nfix = xa_bce_add_bnd(Vname, Loc, Rhs, Ctx, Nenv, Nfix0, Mod2),
             Ctx2 = xa_fnctx_upd(Ctx1, ':env', Nenv, ':freeregs', al_cdr(Nfregs), ':fix', Nfix),
             xa_cg_letstar_loop(Rembnds, true, Allowscr, Body, Savedenv, Ctx2, Mod2);
@@ -5332,8 +5361,8 @@ xa_cg_letstar_reclaim(Vname, Rhs, Rembnds, Allowscr, Body, Savedenv, Ctx, Mod) -
                 true ->
                     Mod2_1 = xa_emit(Mod1, mov_rr(Sreg, 0)),
                     Loc_1 = [0, Sreg, 0],
-                    Nenv_1 = [[Vname | Loc_1] | xa_fnctx_xfcenv(Ctx1)],
-                    Nfix0_1 = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx1)],
+                    Nenv_1 = al_cons(al_cons(Vname, Loc_1), xa_fnctx_xfcenv(Ctx1)),
+                    Nfix0_1 = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx1)),
                     Nfix_1 = xa_bce_add_bnd(Vname, Loc_1, Rhs, Ctx, Nenv_1, Nfix0_1, Mod2_1),
                     Ctx2_1 = xa_ctx_with_fix(xa_ctx_with_env(Ctx1, Nenv_1), Nfix_1),
                     xa_cg_letstar_loop(Rembnds, true, Allowscr, Body, Savedenv, Ctx2_1, Mod2_1);
@@ -5343,8 +5372,8 @@ xa_cg_letstar_reclaim(Vname, Rhs, Rembnds, Allowscr, Body, Savedenv, Ctx, Mod) -
                     Ctx2_2 = al_cdr(Sp),
                     Mod2_2 = xa_emit(Mod1, mov_mr(5, xa_slot_off(Sl), 0)),
                     Loc_2 = [1, Sl, 0],
-                    Nenv_2 = [[Vname | Loc_2] | xa_fnctx_xfcenv(Ctx2_2)],
-                    Nfix0_2 = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx2_2)],
+                    Nenv_2 = al_cons(al_cons(Vname, Loc_2), xa_fnctx_xfcenv(Ctx2_2)),
+                    Nfix0_2 = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx2_2)),
                     Nfix_2 = xa_bce_add_bnd(Vname, Loc_2, Rhs, Ctx, Nenv_2, Nfix0_2, Mod2_2),
                     Ctx3 = xa_fnctx_upd(Ctx2_2, ':env', Nenv_2, ':freeregs', nil, ':fix', Nfix_2),
                     xa_cg_letstar_loop(Rembnds, true, Allowscr, Body, Savedenv, Ctx3, Mod2_2)
@@ -5375,8 +5404,8 @@ xa_cg_letstar_reg(Vname, Rhs, Reg, Remregs, Rembnds, Tailo2, Allowscr, Body, Sav
             Ctx1 = xa_ctx_restore_car(Saved, Rr),
             Mod2 = xa_emit(al_cdr(Rr), mov_rr(Reg, 0)),
             Loc = [0, Reg, 0],
-            Nenv = [[Vname | Loc] | xa_fnctx_xfcenv(Ctx1)],
-            Nfix0 = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx1)],
+            Nenv = al_cons(al_cons(Vname, Loc), xa_fnctx_xfcenv(Ctx1)),
+            Nfix0 = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx1)),
             Nfix = xa_bce_add_bnd(Vname, Loc, Rhs, Ctx, Nenv, Nfix0, Mod2),
             Ctx2 = xa_fnctx_upd(Ctx1, ':env', Nenv, ':freeregs', Remregs, ':fix', Nfix),
             xa_cg_letstar_loop(Rembnds, Tailo2, Allowscr, Body, Savedenv, Ctx2, Mod2)
@@ -5387,8 +5416,8 @@ xa_cg_letstar_reg_atom(Vname, Rhs, Reg, Remregs, Rembnds, Tailo2, Allowscr, Body
     Isfix = xa_fix_flag(nil, nil, Rhs, Ctx, Mod),
     Mod2 = xa_emit_atom_into(Rhs, Reg, Ctx, Mod),
     Loc = [0, Reg, 0],
-    Nenv = [[Vname | Loc] | xa_fnctx_xfcenv(Ctx)],
-    Nfix0 = [[Vname | Isfix] | xa_fnctx_xfcfix(Ctx)],
+    Nenv = al_cons(al_cons(Vname, Loc), xa_fnctx_xfcenv(Ctx)),
+    Nfix0 = al_cons(al_cons(Vname, Isfix), xa_fnctx_xfcfix(Ctx)),
     Nfix = xa_bce_add_bnd(Vname, Loc, Rhs, Ctx, Nenv, Nfix0, Mod2),
     Ctx2 = xa_fnctx_upd(Ctx, ':env', Nenv, ':freeregs', Remregs, ':fix', Nfix),
     xa_cg_letstar_loop(Rembnds, Tailo2, Allowscr, Body, Savedenv, Ctx2, Mod2).
@@ -5427,12 +5456,12 @@ xa_cg_letstar(Args, Intail, Ctx, Mod) ->
         _Rec = al_car(Rb),
         xa_fnctx_upd(_Rec, ':env', Savedenv, ':slot', Savedslot, ':freeregs', Savedregs, ':fix', Savedfix)
     end,
-    [Ctx2 | al_cdr(Rb)].
+    al_cons(Ctx2, al_cdr(Rb)).
 
 %% Compile short-circuiting `(and ...)` with flow-sensitive narrowing across successive operands.
 xa_cg_and(Args, Intail, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_t")))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_t"))));
         false -> case al_null(al_cdr(Args)) of
             true -> xa_cg_expr(al_car(Args), Intail, Ctx, Mod);
             false -> Savedfix = xa_fnctx_xfcfix(Ctx),
@@ -5441,7 +5470,7 @@ xa_cg_and(Args, Intail, Ctx, Mod) ->
             Mod2 = al_cdr(Lp),
             Sp = case (Intail =:= 2) of
                 true -> xa_cmod_label(".Land_s_", Mod2);
-                false -> [Ldone | Mod2]
+                false -> al_cons(Ldone, Mod2)
             end,
             Lshort = al_car(Sp),
             Mod2s = al_cdr(Sp),
@@ -5454,7 +5483,7 @@ xa_cg_and(Args, Intail, Ctx, Mod) ->
 %% Emit the shared short-circuit exit label and tail epilogue for tail-position `and`/`or` expressions.
 xa_cg_and_tail_end(Ldone, Ctx, Mod) ->
     Mod2 = xa_emit(Mod, label(Ldone)),
-    [Ctx | xa_finish_tail(true, Ctx, Mod2)].
+    al_cons(Ctx, xa_finish_tail(true, Ctx, Mod2)).
 
 %% Emit the short-circuit exit for `and`/`or`, clearing stale MV state on non-final short-circuits when `intail` is 2.
 xa_cg_short_end(Ldone, Lshort, Intail, Ctx, Mod) ->
@@ -5463,8 +5492,8 @@ xa_cg_short_end(Ldone, Lshort, Intail, Ctx, Mod) ->
         false -> case (Intail =:= 2) of
             true -> M1 = xa_emit(Mod, jmp(Ldone), label(Lshort)),
             M2 = xa_clear_mv_if2(2, M1),
-            [Ctx | xa_emit(M2, label(Ldone))];
-            false -> [Ctx | xa_emit(Mod, label(Ldone))]
+            al_cons(Ctx, xa_emit(M2, label(Ldone)));
+            false -> al_cons(Ctx, xa_emit(Mod, label(Ldone)))
         end
     end.
 
@@ -5485,7 +5514,7 @@ xa_cg_and_loop(Args, Ldone, Intail, Ctx, Mod) ->
 %% Compile short-circuiting `(or ...)`, returning the first truthy operand and narrowing false branches as it advances.
 xa_cg_or(Args, Intail, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(xa_clear_mv_if2(Intail, Mod), mov_ri(0, 7)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(xa_clear_mv_if2(Intail, Mod), mov_ri(0, 7))));
         false -> case al_null(al_cdr(Args)) of
             true -> xa_cg_expr(al_car(Args), Intail, Ctx, Mod);
             false -> Savedfix = xa_fnctx_xfcfix(Ctx),
@@ -5494,7 +5523,7 @@ xa_cg_or(Args, Intail, Ctx, Mod) ->
             Mod2 = al_cdr(Lp),
             Sp = case (Intail =:= 2) of
                 true -> xa_cmod_label(".Lor_s_", Mod2);
-                false -> [Ldone | Mod2]
+                false -> al_cons(Ldone, Mod2)
             end,
             Lshort = al_car(Sp),
             Mod2s = al_cdr(Sp),
@@ -5521,7 +5550,7 @@ xa_cg_or_loop(Args, Ldone, Intail, Ctx, Mod) ->
 %% Compile `(cond (test body ...) ...)` with short-circuit branch fusion and flow-sensitive false-branch narrowing.
 xa_cg_cond(Cls, Intail, Ctx, Mod) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(xa_clear_mv_if2(Intail, Mod), mov_ri(0, 7)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(xa_clear_mv_if2(Intail, Mod), mov_ri(0, 7))));
         false ->
             Savedfix = xa_fnctx_xfcfix(Ctx),
             Lp = xa_cmod_label(".Lcond_d_", Mod),
@@ -5530,10 +5559,10 @@ xa_cg_cond(Cls, Intail, Ctx, Mod) ->
             Res = xa_cg_cond_loop(Cls, Ldone, Intail, Ctx, Mod2),
             Ctxf = xa_ctx_with_fix(al_car(Res), Savedfix),
             case (Intail =:= true) of
-                true -> [Ctxf | al_cdr(Res)];
+                true -> al_cons(Ctxf, al_cdr(Res));
                 false ->
                     Mod3 = xa_emit(al_cdr(Res), label(Ldone)),
-                    [Ctxf | Mod3]
+                    al_cons(Ctxf, Mod3)
             end
     end.
 
@@ -5546,7 +5575,7 @@ xa_cg_kw_free_p(Nm, Ctx, Mod) ->
 %% Emit `cond` clauses in order, handling catch-all `t`/`else`/`otherwise`, test-only clauses, and fused-branch clauses.
 xa_cg_cond_loop(Cls, Ldone, Intail, Ctx, Mod) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7))));
         false ->
             Cl = al_car(Cls),
             Tst = al_car(Cl),
@@ -5595,7 +5624,7 @@ xa_cg_cond_vecp_split(V, Tst, Body, Remcls, Lnxt, Ldone, Intail, Ctx, Mod) ->
         jcc("ne", Lraw)
     ),
     CtxThn = xa_narrow_ctx_for_test(Tst, Ctx, M1),
-    FixNs = [['__vecp_nosplit' | true] | xa_fnctx_xfcfix(CtxThn)],
+    FixNs = al_cons(al_cons('__vecp_nosplit', true), xa_fnctx_xfcfix(CtxThn)),
     CtxBvec = xa_ctx_with_fix(CtxThn, xa_bce_add_bvec(al_str(V), FixNs, CtxThn)),
     Rb = xa_cg_seq(Body, Intail, CtxBvec, M1),
     Ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rb), xa_fnctx_xfcfix(Ctx)),
@@ -5638,14 +5667,14 @@ xa_cg_cond_fused(Tst, Body, Remcls, Lnxt, Ldone, Intail, Ctx, Mod) ->
 %% Compile a catch-all `cond` clause, returning `rt_val_t` when the clause has no body expressions.
 xa_cg_cond_tclause(Body, Intail, Ctx, Mod) ->
     case (Body =:= nil orelse Body =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_t")))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_t"))));
         false -> xa_cg_seq(Body, Intail, Ctx, Mod)
     end.
 
 %% Compile a `cond` clause body sequence, defaulting to `rt_val_t` when empty.
 xa_cg_cond_body(Body, Intail, Ctx, Mod) ->
     case (Body =:= nil orelse Body =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_t")))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_t"))));
         false -> xa_cg_seq(Body, Intail, Ctx, Mod)
     end.
 
@@ -5669,7 +5698,7 @@ xa_cg_setq(Args, Intail, Ctx, Mod) ->
         true -> error(("Pure error: __xa_setq requires unboxed local slot: " ++ Vname));
         false ->
             Mod2 = xa_emit_store_loc(Loc, 0, xa_clear_mv_if2(Intail, Mod1)),
-            [Ctx1 | xa_finish_tail(Intail, Ctx1, Mod2)]
+            al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, Mod2))
     end.
 
 %% Emit per-iteration sandbox fuel decrement and stack-limit guard checks inside loops when compiling for sandbox execution.
@@ -5707,7 +5736,7 @@ xa_cg_while(Args, Intail, Ctx, Mod) ->
     CtxB = xa_narrow_ctx_for_test(Cond, Ctx1, al_cdr(Rc)),
     Rb = xa_cg_seq(Body, nil, CtxB, al_cdr(Rc)),
     Ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rb), Savedfix),
-    [Ctx2 | xa_emit(xa_emit(al_cdr(Rb), jmp(Ltop)), label(Ldone), mov_ri(0, 7), xa_finish_tail(Intail, Ctx2))].
+    al_cons(Ctx2, xa_emit(xa_emit(al_cdr(Rb), jmp(Ltop)), label(Ldone), mov_ri(0, 7), xa_finish_tail(Intail, Ctx2))).
 
 %% Compile `(catch-return ...)`, pushing a frame onto the thread-local unwind stack (`gs:[208]`) and saving callee-saved regs.
 xa_cg_catch(Args, Intail, Ctx, Mod) ->
@@ -5776,9 +5805,9 @@ xa_catch_sub_tail(Intail) ->
 %% Finalize a `catch-return` or `with-arena` block in tail position, relocating the thread-local MV marker (`gs:[224]`) before epilogue.
 xa_cg_catch_finish(Intail, Ctx, Mod) ->
     case (not (Intail =:= true)) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false -> case al_truthy(xa_cg_scalar_return_p(Ctx, Mod)) of
-            true -> [Ctx | xa_finish_tail(true, Ctx, Mod)];
+            true -> al_cons(Ctx, xa_finish_tail(true, Ctx, Mod));
             false -> Rg = xa_cmod_retguard(Mod),
             Mg = case (Rg =:= nil orelse Rg =:= []) of
                 true -> Mod;
@@ -5794,7 +5823,7 @@ xa_cg_catch_finish(Intail, Ctx, Mod) ->
             M5 = xa_emit(M4, mov_gsr(224, 9)),
             M6 = xa_emit(M5, label(Lskip)),
             Nc = xa_rt_epi_onto(xa_cmod_xcmcode(M6)),
-            [Ctx | xa_cmod_upd(M6, ':code', Nc)]
+            al_cons(Ctx, xa_cmod_upd(M6, ':code', Nc))
         end
     end.
 
@@ -5819,12 +5848,12 @@ xa_cg_returnval(Args, Ctx, Mod) ->
             _Th11 = xa_cmod_emit([0, Lskip], _Th10),
             _Th12 = xa_cmod_emit([1, 7, 0], _Th11),
             _Th13 = xa_cmod_emit([7, "rt_unwind_return"], _Th12),
-            [al_car(Rr) | _Th13]
+            al_cons(al_car(Rr), _Th13)
     end.
 
 %% Fast path for 0-argument `(return-val)` that unwinds directly with `nil` (7).
 xa_cg_returnval_nil_in(Ctx, Mod) ->
-    [Ctx | xa_emit(Mod, mov_ri(7, 7), jmp("rt_unwind_return"))].
+    al_cons(Ctx, xa_emit(Mod, mov_ri(7, 7), jmp("rt_unwind_return"))).
 
 %% Pair each lambda free-variable name with its boxed flag from the enclosing lexical environment.
 xa_make_fvar_specs(Fvars, Lexenv, Acc) ->
@@ -5834,8 +5863,8 @@ xa_make_fvar_specs(Fvars, Lexenv, Acc) ->
             Nm = al_car(Fvars),
             Loc = xa_lex_lookup(Nm, Lexenv),
             Box = al_nth(2, Loc),
-            Spec = [Nm | Box],
-            xa_make_fvar_specs(al_cdr(Fvars), Lexenv, [Spec | Acc])
+            Spec = al_cons(Nm, Box),
+            xa_make_fvar_specs(al_cdr(Fvars), Lexenv, al_cons(Spec, Acc))
     end.
 
 %% Compile `(lambda params body ...)` by registering its lifted body and emitting `rt_alloc_clo` plus environment capture stores.
@@ -5848,11 +5877,11 @@ xa_cg_lambda(Args, Intail, Ctx, Mod) ->
     Lid = al_car(Idp),
     M1 = al_cdr(Idp),
     Lrec = [Lid, Ps, Body, Fspecs],
-    M2 = xa_cmod_upd(M1, ':lams', [Lrec | xa_cmod_xcmlams(M1)]),
+    M2 = xa_cmod_upd(M1, ':lams', al_cons(Lrec, xa_cmod_xcmlams(M1))),
     Llbl = xa_obj_sym("xlam_", Lid, M2),
     Arity = xa_list_len(Ps),
     Nenv = xa_list_len(Fvars),
-    [Ctx | xa_emit(
+    al_cons(Ctx, xa_emit(
     M2,
     lea_rip(7, Llbl),
     mov_ri(6, Arity),
@@ -5861,7 +5890,7 @@ xa_cg_lambda(Args, Intail, Ctx, Mod) ->
     call("rt_alloc_clo"),
     xa_cg_fill_cloenv(Fvars, 0, Ctx),
     xa_finish_tail(Intail, Ctx)
-)].
+)).
 
 %% Populate a freshly allocated closure's environment slots via write-barriered `rt_rem_slot` calls.
 xa_cg_fill_cloenv(Fvars, Idx, Ctx, Mod) ->
@@ -5986,12 +6015,12 @@ xa_cg_bi_alias_call(Bn, Args, Intail, Ctx, Mod) ->
 
 %% Load a pre-initialized singleton character string (`xa-std-lparen`/`xa-std-rparen`) from its fixed offset in `xa_bss_base`.
 xa_cg_charstr(Bssoff, Intail, Ctx, Mod) ->
-    [Ctx | xa_emit(Mod, lea_rip(0, "xa_bss_base"), mov_rm(0, 0, Bssoff), xa_finish_tail(Intail, Ctx))].
+    al_cons(Ctx, xa_emit(Mod, lea_rip(0, "xa_bss_base"), mov_rm(0, 0, Bssoff), xa_finish_tail(Intail, Ctx))).
 
 %% Evaluate call arguments left-to-right and spill each result into consecutive stack frame slots.
 xa_cg_eval_args_to_slots(Args, Curslot, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             Rr = xa_cg_expr(al_car(Args), nil, Ctx, Mod),
@@ -6003,7 +6032,7 @@ xa_cg_eval_args_to_slots(Args, Curslot, Ctx, Mod) ->
 %% Evaluate indirect-call arguments left-to-right into descending stack slots matching `rt_call_clo`'s reverse-order argv layout.
 xa_cg_eval_args_rev_slots(Args, Topslot, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             Rr = xa_cg_expr(al_car(Args), nil, Ctx, Mod),
@@ -6133,7 +6162,7 @@ xa_self_collect_changed(Args, Pnames, Parlocs, Ctx, Acc) ->
                 true -> xa_self_collect_changed(al_cdr(Args), al_cdr(Pnames), al_cdr(Parlocs), Ctx, Acc);
                 false ->
                     Item = [Arg, Pname, Loc],
-                    xa_self_collect_changed(al_cdr(Args), al_cdr(Pnames), al_cdr(Parlocs), Ctx, [Item | Acc])
+                    xa_self_collect_changed(al_cdr(Args), al_cdr(Pnames), al_cdr(Parlocs), Ctx, al_cons(Item, Acc))
             end
     end.
 
@@ -6219,7 +6248,7 @@ xa_cg_self_store_fbip(Newcar, Loc, Ctx, Mod) ->
     Lnil = al_car(Lp2),
     Lp3 = xa_cmod_label(".Lfbd", al_cdr(Lp2)),
     Ldone = al_car(Lp3),
-    [Ctx1 | xa_emit(
+    al_cons(Ctx1, xa_emit(
     al_cdr(Lp3),
     xa_emit_load_loc(Loc, 9),
     mov_rgs(10, 16),
@@ -6246,7 +6275,7 @@ xa_cg_self_store_fbip(Newcar, Loc, Ctx, Mod) ->
     xa_cmod_emit_cold([9, "rt_b_cons"]),
     xa_emit_store_loc_cold(Loc, 0),
     xa_cmod_emit_cold([7, Ldone])
-)].
+)).
 
 %% Map a statically typed vector/struct parameter to its in-place FBIP vector-update runtime label for polymorphic `put`.
 xa_o2_vlin_put_rtlbl(V, Ctx, Mod) ->
@@ -6293,28 +6322,28 @@ xa_o2_vlin_match(Arg, Pname, Loc, Ctx, Mod) ->
                                     true -> nil;
                                     false -> case (Op =:= "f64-vec-axpy") of
                                         true -> case al_truthy(xa_o2_is_var_p(al_nth(2, Args), Pname)) of
-                                            true -> ["rt_fbip_f64_vec_axpy" | Args];
+                                            true -> al_cons("rt_fbip_f64_vec_axpy", Args);
                                             false -> nil
                                         end;
                                         false -> case (not al_truthy(xa_o2_is_var_p(al_car(Args), Pname))) of
                                             true -> nil;
                                             false -> case (Op =:= "i64-vec-set") of
-                                                true -> ["rt_fbip_i64_vec_set" | Args];
+                                                true -> al_cons("rt_fbip_i64_vec_set", Args);
                                                 false -> case (Op =:= "vec-set") of
-                                                    true -> ["rt_fbip_vec_set" | Args];
+                                                    true -> al_cons("rt_fbip_vec_set", Args);
                                                     false -> case (Op =:= "f64-vec-set") of
-                                                        true -> ["rt_fbip_f64_vec_set" | Args];
+                                                        true -> al_cons("rt_fbip_f64_vec_set", Args);
                                                         false -> case (Op =:= "f32-vec-set") of
-                                                            true -> ["rt_fbip_f32_vec_set" | Args];
+                                                            true -> al_cons("rt_fbip_f32_vec_set", Args);
                                                             false -> case (Op =:= "i32-vec-set") of
-                                                                true -> ["rt_fbip_i32_vec_set" | Args];
+                                                                true -> al_cons("rt_fbip_i32_vec_set", Args);
                                                                 false -> case (Op =:= "u8-vec-set") of
-                                                                    true -> ["rt_fbip_u8_vec_set" | Args];
+                                                                    true -> al_cons("rt_fbip_u8_vec_set", Args);
                                                                     false -> case (Op =:= "put") of
                                                                         true -> Rlbl = xa_o2_vlin_put_rtlbl(al_car(Args), Ctx, Mod),
                                                                         case (Rlbl =:= nil orelse Rlbl =:= []) of
                                                                             true -> nil;
-                                                                            false -> [Rlbl | Args]
+                                                                            false -> al_cons(Rlbl, Args)
                                                                         end;
                                                                         false -> nil
                                                                     end
@@ -6356,7 +6385,7 @@ xa_o2_mlin_match(Arg, Pname, Loc, Ctx, Mod) ->
                                     true -> nil;
                                     false -> case (((Op =:= "map-put") orelse (Op =:= "put")) andalso
                                         al_truthy(xa_o2_is_var_p(al_car(Args), Pname))) of
-                                        true -> ["rt_fbip_map_put" | Args];
+                                        true -> al_cons("rt_fbip_map_put", Args);
                                         false -> nil
                                     end
                                 end
@@ -6378,7 +6407,7 @@ xa_o2_lin_match_any(Arg, Pname, Loc, Ctx, Mod) ->
 %% Emit an in-place FBIP 3-argument runtime call and store its returned container handle back into the parameter home.
 xa_cg_self_store_vlin(Vmatch, Loc, Ctx, Mod) ->
     Rr = xa_cg_fixed3(al_car(Vmatch), al_cdr(Vmatch), nil, Ctx, Mod),
-    [al_car(Rr) | xa_emit_store_loc(Loc, 0, al_cdr(Rr))].
+    al_cons(al_car(Rr), xa_emit_store_loc(Loc, 0, al_cdr(Rr))).
 
 %% Emit one self-TCO parameter update, selecting cons FBIP, vector/map linear FBIP, or general expression evaluation.
 %% The written register leaves `:freeregs` (see `xa-self-claim-param-reg`) before any later update is generated.
@@ -6405,10 +6434,10 @@ xa_self_claim_param_reg(Loc, R) ->
             C = al_car(R),
             case al_truthy(xa_int_in_list_p(Reg, xa_fnctx_xfcfreeregs(C))) of
                 true ->
-                    [xa_ctx_reserve_reg(
+                    al_cons(xa_ctx_reserve_reg(
     xa_ctx_with_freeregs(C, xa_o2_unroll_drop_reg(xa_fnctx_xfcfreeregs(C), Reg, nil)),
     Reg
-) | al_cdr(R)];
+), al_cdr(R));
                 false -> R
             end;
         false -> R
@@ -6419,13 +6448,13 @@ xa_cg_self_store_expr(Arg, Loc, Ctx, Mod) ->
     Kind = al_car(Loc),
     Lidx = al_nth(1, Loc),
     case ((Kind =:= 0) andalso al_truthy(xa_atom_p(Arg))) of
-        true -> [Ctx | xa_emit_atom_into(Arg, Lidx, Ctx, Mod)];
+        true -> al_cons(Ctx, xa_emit_atom_into(Arg, Lidx, Ctx, Mod));
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             Rr = xa_cg_expr(Arg, nil, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, Rr),
             M1 = xa_emit_store_loc(Loc, 0, al_cdr(Rr)),
-            [Ctx1 | M1]
+            al_cons(Ctx1, M1)
     end.
 
 %% Check whether any parameter of the current function lives unboxed in an XMM register (location kind 3).
@@ -6441,12 +6470,12 @@ xa_parlocs_has_kind3_p(Parlocs) ->
 %% Partition changed self-TCO parameter updates into unboxed XMM (`kind 3`) updates and GPR/slot updates.
 xa_self_split_k3(Chg, K3acc, Gpracc) ->
     case (Chg =:= nil orelse Chg =:= []) of
-        true -> [lists:reverse(K3acc) | lists:reverse(Gpracc)];
+        true -> al_cons(lists:reverse(K3acc), lists:reverse(Gpracc));
         false ->
             It = al_car(Chg),
             case (al_car(al_nth(2, It)) =:= 3) of
-                true -> xa_self_split_k3(al_cdr(Chg), [It | K3acc], Gpracc);
-                false -> xa_self_split_k3(al_cdr(Chg), K3acc, [It | Gpracc])
+                true -> xa_self_split_k3(al_cdr(Chg), al_cons(It, K3acc), Gpracc);
+                false -> xa_self_split_k3(al_cdr(Chg), K3acc, al_cons(It, Gpracc))
             end
     end.
 
@@ -6463,7 +6492,7 @@ xa_self_k3_all_unboxable_p(K3s, Idx, Ctx, Mod) ->
 %% Evaluate unboxed f64 self-TCO arguments sequentially into scratch registers `xmm0..xmmN`.
 xa_cg_self_k3_eval_xmm(K3s, Idx, Ctx, Mod) ->
     case (K3s =:= nil orelse K3s =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_f64_unboxed(al_car(al_car(K3s)), Idx, Ctx, Mod),
@@ -6514,7 +6543,7 @@ xa_self_collect_guards(Args, Pnames, Parlocs, Ptypes, Ctx, Mod, Acc) ->
                             Rpt,
                             Ctx,
                             Mod,
-                            [[Pt | Loc] | Acc]
+                            al_cons(al_cons(Pt, Loc), Acc)
                         )
                     end
                 end
@@ -6599,7 +6628,7 @@ xa_cg_self_tco_k3_fallback(Chg, Guards, Ctx, Mod) ->
             Ev = xa_cg_self_push_args(Cargs, Ctx, Mod),
             M1 = xa_cg_self_pop_k3_or_gpr(lists:reverse(Clocs), al_cdr(Ev)),
             M2 = xa_cg_emit_self_guards(Guards, M1),
-            [al_car(Ev) | xa_emit(M2, jmp(xa_fnctx_xfcbodylbl(al_car(Ev))))];
+            al_cons(al_car(Ev), xa_emit(M2, jmp(xa_fnctx_xfcbodylbl(al_car(Ev)))));
         false ->
             Cnt = xa_list_len(Chg),
             Saved = xa_fnctx_xfcslot(Ctx),
@@ -6616,7 +6645,7 @@ xa_cg_self_tco_k3_fallback(Chg, Guards, Ctx, Mod) ->
             _Th3 = xa_cg_self_move_k3_or_gpr(Clocs, Base, 0, _Th2),
             _Th4 = xa_cg_emit_self_guards(Guards, _Th3),
             _Th5 = xa_cmod_emit([7, xa_fnctx_xfcbodylbl(Ctx2)], _Th4),
-            [Ctx2 | _Th5]
+            al_cons(Ctx2, _Th5)
     end.
 
 %% Compile self-TCO jumps for functions with unboxed XMM f64 parameters, avoiding heap boxing when GPR updates are call-free.
@@ -6627,7 +6656,7 @@ xa_cg_self_tco_k3(Chg, Guards, Ctx, Mod) ->
     case (K3s =:= nil orelse K3s =:= []) of
         true -> R1 = xa_cg_self_tco_gpr_body(Gprs, Ctx, Mod),
         M1 = xa_cg_emit_self_guards(Guards, al_cdr(R1)),
-        [al_car(R1) | xa_emit(M1, jmp(xa_fnctx_xfcbodylbl(al_car(R1))))];
+        al_cons(al_car(R1), xa_emit(M1, jmp(xa_fnctx_xfcbodylbl(al_car(R1)))));
         false -> case ((xa_list_len(K3s) =< 4) andalso
             al_truthy(xa_self_k3_all_unboxable_p(K3s, 0, Ctx, Mod)) andalso
             al_truthy(xa_o2_callfree_exprs_p(xa_self_extract_args(Gprs, nil), Ctx, Mod))) of
@@ -6638,7 +6667,7 @@ xa_cg_self_tco_k3(Chg, Guards, Ctx, Mod) ->
             end,
             M1_1 = xa_cg_self_k3_copy_xmm(K3s, 0, al_cdr(Rg)),
             M2 = xa_cg_emit_self_guards(Guards, M1_1),
-            [al_car(Rg) | xa_emit(M2, jmp(xa_fnctx_xfcbodylbl(al_car(Rg))))];
+            al_cons(al_car(Rg), xa_emit(M2, jmp(xa_fnctx_xfcbodylbl(al_car(Rg)))));
             false -> xa_cg_self_tco_k3_fallback(Chg, Guards, Ctx, Mod)
         end
     end.
@@ -6658,7 +6687,7 @@ xa_cg_self_tco_gpr_body(Chg, Ctx, Mod) ->
 xa_cg_self_tco_smart(Args, Ctx, Mod) ->
     Chg = xa_self_collect_changed(Args, xa_fnctx_xfcparams(Ctx), xa_fnctx_xfcparlocs(Ctx), Ctx, nil),
     case (Chg =:= nil orelse Chg =:= []) of
-        true -> [Ctx | xa_emit(Mod, jmp(xa_fnctx_xfcbodylbl(Ctx)))];
+        true -> al_cons(Ctx, xa_emit(Mod, jmp(xa_fnctx_xfcbodylbl(Ctx))));
         false ->
             Ptypes = xa_typ_fn_params(xa_fnctx_xfcfn(Ctx), Mod),
             Guards = case (Ptypes =:= nil orelse Ptypes =:= []) of
@@ -6679,7 +6708,7 @@ xa_cg_self_tco_smart(Args, Ctx, Mod) ->
                 false ->
                     R1 = xa_cg_self_tco_gpr_body(Chg, Ctx, Mod),
                     M1 = xa_cg_emit_self_guards(Guards, al_cdr(R1)),
-                    [al_car(R1) | xa_emit(M1, jmp(xa_fnctx_xfcbodylbl(al_car(R1))))]
+                    al_cons(al_car(R1), xa_emit(M1, jmp(xa_fnctx_xfcbodylbl(al_car(R1)))))
             end
     end.
 
@@ -6700,7 +6729,7 @@ xa_env_vars_at_loc(Env, Kind, Lidx, Seen, Acc) ->
                     Nseen = xa_avl_put(Vname, true, Seen),
                     Vloc = al_cdr(Ent),
                     case ((al_car(Vloc) =:= Kind) andalso (al_nth(1, Vloc) =:= Lidx)) of
-                        true -> xa_env_vars_at_loc(al_cdr(Env), Kind, Lidx, Nseen, [Vname | Acc]);
+                        true -> xa_env_vars_at_loc(al_cdr(Env), Kind, Lidx, Nseen, al_cons(Vname, Acc));
                         false -> xa_env_vars_at_loc(al_cdr(Env), Kind, Lidx, Nseen, Acc)
                     end
             end
@@ -6719,7 +6748,7 @@ xa_expr_uses_any_var_p(Expr, Vnames) ->
 %% Determine whether evaluating an expression reads the parameter or any lexical alias sharing its target location.
 xa_expr_conflicts_loc_p(Expr, Pname, Loc, Ctx) ->
     Aliases = xa_env_vars_at_loc(xa_fnctx_xfcenv(Ctx), al_car(Loc), al_nth(1, Loc), nil, nil),
-    xa_expr_uses_any_var_p(Expr, [Pname | Aliases]).
+    xa_expr_uses_any_var_p(Expr, al_cons(Pname, Aliases)).
 
 %% Emit two changed self-TCO updates without spilling whenever one order avoids location clobbering (reordering pure expressions).
 xa_cg_self_tco2_body(C1, C2, Ctx, Mod) ->
@@ -6748,14 +6777,14 @@ xa_cg_self_tco2_seq_body(E1, P1, L1, E2, P2, L2, Ctx, Mod) ->
 xa_self_extract_args(Chg, Acc) ->
     case (Chg =:= nil orelse Chg =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_self_extract_args(al_cdr(Chg), [al_car(al_car(Chg)) | Acc])
+        false -> xa_self_extract_args(al_cdr(Chg), al_cons(al_car(al_car(Chg)), Acc))
     end.
 
 %% Project the destination locations out of a list of changed self-TCO `(arg pname loc)` items.
 xa_self_extract_locs(Chg, Acc) ->
     case (Chg =:= nil orelse Chg =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_self_extract_locs(al_cdr(Chg), [al_nth(2, al_car(Chg)) | Acc])
+        false -> xa_self_extract_locs(al_cdr(Chg), al_cons(al_nth(2, al_car(Chg)), Acc))
     end.
 
 %% Check whether any remaining self-TCO update expression depends on a location about to be overwritten.
@@ -6780,9 +6809,9 @@ xa_self_pick_peel(Rem, Prev, Ctx, Mod) ->
             Loc = al_nth(2, It),
             case (Prev =:= nil orelse Prev =:= []) of
                 true -> case al_null(xa_self_items_conflict_loc_p(Tail, Pname, Loc, Ctx)) of
-                    true -> [It | Tail];
+                    true -> al_cons(It, Tail);
                     false -> case al_truthy(xa_pure_expr_p(Arg, Ctx, Mod)) of
-                        true -> xa_self_pick_peel(Tail, [It | Prev], Ctx, Mod);
+                        true -> xa_self_pick_peel(Tail, al_cons(It, Prev), Ctx, Mod);
                         false -> nil
                     end
                 end;
@@ -6790,8 +6819,8 @@ xa_self_pick_peel(Rem, Prev, Ctx, Mod) ->
                     true -> nil;
                     false -> case (al_null(xa_self_items_conflict_loc_p(Prev, Pname, Loc, Ctx)) andalso
                         al_null(xa_self_items_conflict_loc_p(Tail, Pname, Loc, Ctx))) of
-                        true -> [It | xa_rev_prepend(Prev, Tail)];
-                        false -> xa_self_pick_peel(Tail, [It | Prev], Ctx, Mod)
+                        true -> al_cons(It, xa_rev_prepend(Prev, Tail));
+                        false -> xa_self_pick_peel(Tail, al_cons(It, Prev), Ctx, Mod)
                     end
                 end
             end
@@ -6800,7 +6829,7 @@ xa_self_pick_peel(Rem, Prev, Ctx, Mod) ->
 %% Repeatedly peel conflict-free self-TCO updates in place and spill only the remaining cyclic/conflicting subset.
 xa_cg_self_tco_multi_body(Chg, Ctx, Mod) ->
     case (Chg =:= nil orelse Chg =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false -> case al_null(al_cdr(Chg)) of
             true -> xa_cg_self_tco1_body(al_car(Chg), Ctx, Mod);
             false -> Pick = xa_self_pick_peel(Chg, nil, Ctx, Mod),
@@ -6818,7 +6847,7 @@ xa_cg_self_tco_multi_body(Chg, Ctx, Mod) ->
 %% Evaluate leaf-function self-TCO arguments and push them onto the hardware stack to resolve cycles without frame slots.
 xa_cg_self_push_args(Cargs, Ctx, Mod) ->
     case (Cargs =:= nil orelse Cargs =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             Rr = xa_cg_expr(al_car(Cargs), nil, Ctx, Mod),
@@ -7038,7 +7067,7 @@ xa_o2_spill_safe_loop(Stk, Mod) ->
                                     false -> case (Hname =:= "__xa_uniq") of
                                         true -> xa_o2_spill_safe_loop(
                                             case al_pairp(al_cdr(Args)) of
-                                                true -> [[al_nth(1, Args) | Ctx] | Rem];
+                                                true -> al_cons(al_cons(al_nth(1, Args), Ctx), Rem);
                                                 false -> Rem
                                             end,
                                             Mod
@@ -7051,9 +7080,9 @@ xa_o2_spill_safe_loop(Stk, Mod) ->
                                                     true -> nil;
                                                     false ->
                                                         CtxThn = xa_narrow_ctx_for_test(al_car(Args), Ctx, Mod),
-                                                        Wl1 = [[al_car(Args) | Ctx] | [[al_nth(1, Args) | CtxThn] | Rem]],
+                                                        Wl1 = [al_cons(al_car(Args), Ctx) | al_cons(al_cons(al_nth(1, Args), CtxThn), Rem)],
                                                         Wl2 = case (Argc =:= 3) of
-                                                            true -> [[al_nth(2, Args) | Ctx] | Wl1];
+                                                            true -> al_cons(al_cons(al_nth(2, Args), Ctx), Wl1);
                                                             false -> Wl1
                                                         end,
                                                         xa_o2_spill_safe_loop(Wl2, Mod)
@@ -7103,7 +7132,7 @@ xa_o2_spill_safe_exprs_p(Exprs, Ctx, Mod) ->
 
 %% Check that a single expression is pure and error-free for safe reordering.
 xa_o2_spill_safe_expr_p(Expr, Ctx, Mod) ->
-    xa_o2_spill_safe_loop([[Expr | Ctx]], Mod).
+    xa_o2_spill_safe_loop([al_cons(Expr, Ctx)], Mod).
 
 %% Alias for `xa-o2-spill-safe-exprs-p` proving total purity across a list of expressions.
 xa_o2_truly_pure_exprs_p(Exprs, Ctx, Mod) ->
@@ -7138,13 +7167,13 @@ xa_vlin_spill_reorder_ok_p(Vp, Nvs, Ctx, Mod) ->
 %% Partition changed self-TCO updates into ordinary updates and linear vector/map FBIP updates.
 xa_self_split_vlin(Chg, Ctx, Mod, Nvacc, Vacc) ->
     case (Chg =:= nil orelse Chg =:= []) of
-        true -> [lists:reverse(Nvacc) | lists:reverse(Vacc)];
+        true -> al_cons(lists:reverse(Nvacc), lists:reverse(Vacc));
         false ->
             It = al_car(Chg),
             Vm = xa_o2_lin_match_any(al_car(It), al_nth(1, It), al_nth(2, It), Ctx, Mod),
             case (Vm =:= nil orelse Vm =:= []) of
-                true -> xa_self_split_vlin(al_cdr(Chg), Ctx, Mod, [It | Nvacc], Vacc);
-                false -> xa_self_split_vlin(al_cdr(Chg), Ctx, Mod, Nvacc, [[Vm | al_nth(2, It)] | Vacc])
+                true -> xa_self_split_vlin(al_cdr(Chg), Ctx, Mod, al_cons(It, Nvacc), Vacc);
+                false -> xa_self_split_vlin(al_cdr(Chg), Ctx, Mod, Nvacc, al_cons(al_cons(Vm, al_nth(2, It)), Vacc))
             end
     end.
 
@@ -7175,7 +7204,7 @@ xa_self_vp_conflicts_after_p(Vloc, Chg, Ctx) ->
 %% Evaluate spilled self-TCO updates into temp slots, firing linear FBIP in place once no later argument reads that location.
 xa_cg_self_eval_chg_to_slots(Chg, Curslot, GuardSlot, Ctx, Mod) ->
     case (Chg =:= nil orelse Chg =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             It = al_car(Chg),
             Rest = al_cdr(Chg),
@@ -7209,7 +7238,7 @@ xa_cg_self_tco_spill_std(Cargs, Clocs, Chg, Ctx, Mod) ->
     end,
     Ctx2 = xa_ctx_restore_car(Saved, Ev),
     M1 = xa_cg_self_move_direct(Clocs, Base, 0, al_cdr(Ev)),
-    [Ctx2 | M1].
+    al_cons(Ctx2, M1).
 
 %% Handle cyclic or conflicting self-TCO updates via leaf push/pop, reordered linear-FBIP spill, or standard temp-slot spill.
 xa_cg_self_tco_spill_body(Chg, Ctx, Mod) ->
@@ -7219,7 +7248,7 @@ xa_cg_self_tco_spill_body(Chg, Ctx, Mod) ->
         true ->
             Ev = xa_cg_self_push_args(Cargs, Ctx, Mod),
             M1 = xa_cg_self_pop_locs(lists:reverse(Clocs), al_cdr(Ev)),
-            [al_car(Ev) | M1];
+            al_cons(al_car(Ev), M1);
         false ->
             Spv = case al_truthy(xa_cmod_o2_p(Mod)) of
                 true -> xa_self_split_vlin(Chg, Ctx, Mod, nil, nil);
@@ -7245,7 +7274,7 @@ xa_cg_self_tco_spill_body(Chg, Ctx, Mod) ->
                             Vr = xa_cg_self_store_vlin(al_car(Vp), al_cdr(Vp), Ctx2, al_cdr(Ev_1)),
                             Ctx3 = xa_ctx_restore_car(Saved, Vr),
                             M1_1 = xa_cg_self_move_direct(xa_self_extract_locs(Nvs, nil), Base, 0, al_cdr(Vr)),
-                            [Ctx3 | M1_1];
+                            al_cons(Ctx3, M1_1);
                             false -> xa_cg_self_tco_spill_std(Cargs, Clocs, Chg, Ctx, Mod)
                         end
                     end;
@@ -7270,15 +7299,15 @@ xa_emit_tail_guard_jmp_to(Flbl, Tg, Mod) ->
 %% Emit the final call or tail-call jump (restoring callee-saved frame) to a direct user function label.
 xa_cg_defun_finish(Flbl, Intail, Ctx, Mod) ->
     case ((Intail =:= 'tail-jmp') orelse ((Intail =:= true) andalso al_null(xa_cmod_retguard(Mod)))) of
-        true -> [Ctx | xa_emit_tail_jmp_to(Flbl, xa_emit_prof_exit_in(Ctx, Mod))];
+        true -> al_cons(Ctx, xa_emit_tail_jmp_to(Flbl, xa_emit_prof_exit_in(Ctx, Mod)));
         false -> case ((Intail =:= true) orelse (Intail =:= 'scalar-tail')) of
             true -> Tg = xa_cg_tail_guard_code(xa_cmod_retguard(Mod), xa_cg_scalar_return_p(Ctx, Mod)),
             case (is_number(Tg) andalso al_null(xa_fnctx_xfcleaf(Ctx))) of
-                true -> [Ctx | xa_emit_tail_guard_jmp_to(Flbl, Tg, xa_emit_prof_exit_in(Ctx, Mod))];
-                false -> [Ctx | xa_finish_tail(true, Ctx, xa_emit(Mod, call(Flbl)))]
+                true -> al_cons(Ctx, xa_emit_tail_guard_jmp_to(Flbl, Tg, xa_emit_prof_exit_in(Ctx, Mod)));
+                false -> al_cons(Ctx, xa_finish_tail(true, Ctx, xa_emit(Mod, call(Flbl))))
             end;
             false -> M0 = xa_clear_mv_if2(Intail, Mod),
-            [Ctx | xa_emit(M0, call(Flbl))]
+            al_cons(Ctx, xa_emit(M0, call(Flbl)))
         end
     end.
 
@@ -7395,7 +7424,7 @@ xa_cg_inline_arg_sym(Pname, Arg, Remp, Rema, Outerctx, Curctx, Ienv, Mod) ->
     case (al_null((Aloc =:= nil orelse Aloc =:= [])) andalso
         (Isbox =:= nil orelse Isbox =:= []) andalso
         (Ismut =:= nil orelse Ismut =:= [])) of
-        true -> xa_cg_inline_eval_args(Remp, Rema, Outerctx, Curctx, [[Pname | Aloc] | Ienv], Mod);
+        true -> xa_cg_inline_eval_args(Remp, Rema, Outerctx, Curctx, al_cons(al_cons(Pname, Aloc), Ienv), Mod);
         false -> xa_cg_inline_arg_expr(Pname, Arg, Remp, Rema, Outerctx, Curctx, Ienv, Mod)
     end.
 
@@ -7432,7 +7461,7 @@ xa_cg_inline_arg_expr(Pname, Arg, Remp, Rema, Outerctx, Curctx, Ienv, Mod) ->
             Rr = xa_cg_expr(Arg, nil, Evctx, Mod),
             Ctx2 = xa_fnctx_upd(Ctx1, ':maxslot', xa_fnctx_xfcmaxslot(al_car(Rr))),
             Mod2 = xa_emit(al_cdr(Rr), mov_mr(5, xa_slot_off(Sl), 0)),
-            Nenv = [[Pname | [1, Sl, 0]] | Ienv],
+            Nenv = al_cons([Pname | [1, Sl, 0]], Ienv),
             xa_cg_inline_eval_args(Remp, Rema, Outerctx, Ctx2, Nenv, Mod2)
     end.
 
@@ -7454,7 +7483,7 @@ xa_cg_inline_arg_reg(Pname, Arg, Reg, Remregs, Remp, Rema, Outerctx, Curctx, Ien
             Ctx2 = xa_fnctx_upd(Curctx, ':maxslot', xa_fnctx_xfcmaxslot(al_car(Rr)), ':freeregs', Remregs),
             Outerctx2 = xa_ctx_reserve_reg(Outerctx, Reg),
             Mod2 = xa_emit(al_cdr(Rr), mov_rr(Reg, 0)),
-            Nenv = [[Pname | [0, Reg, 0]] | Ienv],
+            Nenv = al_cons([Pname | [0, Reg, 0]], Ienv),
             xa_cg_inline_eval_args(Remp, Rema, Outerctx2, Ctx2, Nenv, Mod2)
     end.
 
@@ -7463,7 +7492,7 @@ xa_cg_inline_arg_reg_atom(Pname, Arg, Reg, Remregs, Remp, Rema, Outerctx, Curctx
     Mod2 = xa_emit_atom_into(Arg, Reg, Evctx, Mod),
     Ctx2 = xa_fnctx_upd(Curctx, ':freeregs', Remregs),
     Outerctx2 = xa_ctx_reserve_reg(Outerctx, Reg),
-    Nenv = [[Pname | [0, Reg, 0]] | Ienv],
+    Nenv = al_cons([Pname | [0, Reg, 0]], Ienv),
     xa_cg_inline_eval_args(Remp, Rema, Outerctx2, Ctx2, Nenv, Mod2).
 
 %% Seed the inlined callee's static type and FBIP unique-ownership table from the caller's argument expressions.
@@ -7482,10 +7511,10 @@ xa_inline_fix_env(Params, Args, Pu, Ctx, Mod, Acc) ->
                 true -> nil;
                 false -> al_cdr(Pu)
             end,
-            Acc1 = [[Pname | Flg] | Acc],
+            Acc1 = al_cons(al_cons(Pname, Flg), Acc),
             Acc2 = case ((not (Pt =:= nil orelse Pt =:= [])) andalso
                 (not al_null(xa_cg_unique_expr_base(Arg, Ctx, Mod)))) of
-                true -> [[("__u:" ++ Pname) | [Pt | xa_cg_arena_depth(Ctx)]] | Acc1];
+                true -> al_cons([("__u:" ++ Pname) | al_cons(Pt, xa_cg_arena_depth(Ctx))], Acc1);
                 false -> Acc1
             end,
             xa_inline_fix_env(al_cdr(Params), al_cdr(Args), Rpu, Ctx, Mod, Acc2)
@@ -7507,7 +7536,7 @@ xa_cg_inline_call_expr(Hname, Irec, Args, Intail, Ctx, Mod) ->
     end,
     Initfix = case (Ad =:= 0) of
         true -> nil;
-        false -> [["__xa_arena_depth" | Ad]]
+        false -> [al_cons("__xa_arena_depth", Ad)]
     end,
     Ifix = xa_inline_fix_env(Params, Args, Pu, Ctx, Mod, Initfix),
     Ev = xa_cg_inline_eval_args(Params, Args, Ctx, Ctx, nil, Mod),
@@ -7536,7 +7565,7 @@ xa_cg_inline_call_expr(Hname, Irec, Args, Intail, Ctx, Mod) ->
     ),
     Rb = xa_cg_expr(Bexpr, Intail, Ictx, Mod1),
     Ctxf = xa_fnctx_upd(Ctx, ':maxslot', xa_fnctx_xfcmaxslot(al_car(Rb))),
-    [Ctxf | al_cdr(Rb)].
+    al_cons(Ctxf, al_cdr(Rb)).
 
 %% Inline a small user predicate directly into branch-context (`xa-cg-branch`) to eliminate intermediate boolean materialization.
 xa_cg_inline_call_branch(Hname, Irec, Args, Wanttrue, Lbl, Ctx, Mod) ->
@@ -7554,7 +7583,7 @@ xa_cg_inline_call_branch(Hname, Irec, Args, Wanttrue, Lbl, Ctx, Mod) ->
     end,
     Initfix = case (Ad =:= 0) of
         true -> nil;
-        false -> [["__xa_arena_depth" | Ad]]
+        false -> [al_cons("__xa_arena_depth", Ad)]
     end,
     Ifix = xa_inline_fix_env(Params, Args, Pu, Ctx, Mod, Initfix),
     Ev = xa_cg_inline_eval_args(Params, Args, Ctx, Ctx, nil, Mod),
@@ -7583,7 +7612,7 @@ xa_cg_inline_call_branch(Hname, Irec, Args, Wanttrue, Lbl, Ctx, Mod) ->
     ),
     Rb = xa_cg_branch(Bexpr, Wanttrue, Lbl, Ictx, Mod1),
     Ctxf = xa_fnctx_upd(Ctx, ':maxslot', xa_fnctx_xfcmaxslot(al_car(Rb))),
-    [Ctxf | al_cdr(Rb)].
+    al_cons(Ctxf, al_cdr(Rb)).
 
 %% Compile a direct user function call, enforcing arity and choosing between inlining and direct/tail invocation.
 xa_cg_defun_call(Hname, Frec, Args, Intail, Ctx, Mod) ->
@@ -7591,7 +7620,7 @@ xa_cg_defun_call(Hname, Frec, Args, Intail, Ctx, Mod) ->
     Expected = al_nth(1, Frec),
     Argc = xa_list_len(Args),
     case (not (Argc =:= Expected)) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, call("rt_err_arity")))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, call("rt_err_arity"))));
         false ->
             Flbl = xa_fn_lbl_of(Fid, Hname, Mod),
             Maxd = case al_truthy(xa_cmod_o2_p(Mod)) of
@@ -7738,7 +7767,7 @@ xa_cg_defun_try_inline(Hname, Flbl, Argc, Args, Intail, Ctx, Mod) ->
 %% Count how many parameters of a typed function pass in GPRs versus unboxed XMM registers under the `$f64` ABI.
 xa_f64abi_count_parts(Ptypes, Ng, Nf) ->
     case (Ptypes =:= nil orelse Ptypes =:= []) of
-        true -> [Ng | Nf];
+        true -> al_cons(Ng, Nf);
         false -> case (al_car(Ptypes) =:= "f64") of
             true -> xa_f64abi_count_parts(al_cdr(Ptypes), Ng, (Nf + 1));
             false -> xa_f64abi_count_parts(al_cdr(Ptypes), (Ng + 1), Nf)
@@ -7804,7 +7833,7 @@ xa_cg_load_gpr_rbp_loop(Base, Idx, Cnt, Mod) ->
 %% Evaluate mixed GPR and unboxed `f64` arguments left-to-right into their respective staging slots for a `$f64` ABI call.
 xa_cg_f64abi_eval_call_args(Ptypes, Args, Savecnt, Fi, Gprbase, Gi, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Pt = al_car(Ptypes),
             Arg = al_car(Args),
@@ -7815,7 +7844,7 @@ xa_cg_f64abi_eval_call_args(Ptypes, Args, Savecnt, Fi, Gprbase, Gi, Ctx, Mod) ->
                         true -> xa_cg_f64_unboxed(Arg, 0, Ctx, Mod);
                         false ->
                             Er = xa_cg_expr(Arg, nil, Ctx, Mod),
-                            [al_car(Er) | xa_emit(al_cdr(Er), movsd_xm(0, 0, 3))]
+                            al_cons(al_car(Er), xa_emit(al_cdr(Er), movsd_xm(0, 0, 3)))
                     end,
                     Ctx1 = xa_ctx_restore_car(Saved, Rr),
                     M1 = xa_emit(al_cdr(Rr), movsd_mx(4, ((Savecnt + Fi) * 8), 0)),
@@ -7851,7 +7880,7 @@ xa_cg_f64abi_call_emit(Flbl, Ptypes, Args, Savecnt, Dstxmm, Intail, Isboxed, Ctx
     Saved = xa_fnctx_xfcslot(Ctx),
     Sp = case (Ngpr > 0) of
         true -> xa_ctx_alloc_slots(Ngpr, Ctx);
-        false -> [Saved | Ctx]
+        false -> al_cons(Saved, Ctx)
     end,
     Gprbase = al_car(Sp),
     Ctx1 = al_cdr(Sp),
@@ -7876,7 +7905,7 @@ xa_cg_f64abi_call_emit(Flbl, Ptypes, Args, Savecnt, Dstxmm, Intail, Isboxed, Ctx
     case al_truthy(Isboxed) of
         true ->
             M7 = xa_cg_f64_box_xmm0(M6),
-            [Ctx2 | xa_finish_tail(Intail, Ctx2, M7)];
+            al_cons(Ctx2, xa_finish_tail(Intail, Ctx2, M7));
         false ->
             M7_1 = case (Dstxmm > 0) of
                 true -> xa_emit(M6, movsd_xx(Dstxmm, 0));
@@ -7887,7 +7916,7 @@ xa_cg_f64abi_call_emit(Flbl, Ptypes, Args, Savecnt, Dstxmm, Intail, Isboxed, Ctx
                 true -> xa_emit(M8, add_ri(4, Stackbytes));
                 false -> M8
             end,
-            [Ctx2 | M9]
+            al_cons(Ctx2, M9)
     end.
 
 %% Compile a direct non-inlined user call via self-TCO, `$f64` unboxed ABI, `$u` unchecked entry, fast 1-6 arg paths, or general spill.
@@ -7956,7 +7985,7 @@ xa_cg_defun_call0(Hname, Flbl, Intail, Ctx, Mod) ->
         (Hname =:= xa_fnctx_xfcfn(Ctx)) andalso
         (al_len(xa_fnctx_xfcbodylbl(Ctx)) > 0)),
     case al_truthy(Isself) of
-        true -> [Ctx | xa_emit(Mod, jmp(xa_fnctx_xfcbodylbl(Ctx)))];
+        true -> al_cons(Ctx, xa_emit(Mod, jmp(xa_fnctx_xfcbodylbl(Ctx))));
         false -> xa_cg_defun_finish(Flbl, xa_cg_call_tail_mode(Hname, Intail, Ctx, Mod), Ctx, Mod)
     end.
 
@@ -8022,9 +8051,9 @@ xa_cg_indirect_call(Fnexpr, Args, Intail, Ctx, Mod) ->
                         true -> xa_cg_indirect_tail(Argc, Fnslot, Tg, Ctx3, M5);
                         false ->
                             M6 = xa_emit(M5, call("rt_call_clo")),
-                            [Ctx3 | xa_finish_tail(true, Ctx3, M6)]
+                            al_cons(Ctx3, xa_finish_tail(true, Ctx3, M6))
                     end;
-                false -> [Ctx3 | xa_emit(M5, xa_clear_mv_if2(Intail), call("rt_call_clo"))]
+                false -> al_cons(Ctx3, xa_emit(M5, xa_clear_mv_if2(Intail), call("rt_call_clo")))
             end
     end.
 
@@ -8064,7 +8093,7 @@ xa_cg_indirect_tail(Argc, Fnslot, Tg, Ctx, Mod) ->
     _Th2_2 = xa_cmod_emit([0, Lvar], _Th1_2),
     _Th3_1 = xa_cmod_emit([9, "rt_call_clo"], _Th2_2),
     _Th4_1 = xa_finish_tail(true, Ctx, _Th3_1),
-    [Ctx | _Th4_1].
+    al_cons(Ctx, _Th4_1).
 
 %% Stage arguments beyond index 5 into `gs:[512+]` for an indirect fixed-arity tail jump.
 xa_cg_ind_tail_extra(Argc, Fnslot, Mod) ->
@@ -8156,13 +8185,13 @@ xa_eq_only_qval_p(Qv) ->
 %% Extract a 32-bit immediate representation (`7` for nil or `n*8` for small fixnums) for `cmp reg, imm` equality tests.
 xa_small_eq_imm(Expr, Ctx) ->
     case (Expr =:= nil orelse Expr =:= []) of
-        true -> [true | 7];
+        true -> al_cons(true, 7);
         false -> case (is_atom(Expr) andalso
             (al_str(Expr) =:= "nil") andalso
             al_null(xa_lex_lookup("nil", xa_fnctx_xfcenv(Ctx)))) of
-            true -> [true | 7];
+            true -> al_cons(true, 7);
             false -> case al_truthy(xa_small_fix_imm_p(Expr)) of
-                true -> [true | (Expr * 8)];
+                true -> al_cons(true, (Expr * 8));
                 false -> case ((is_list(Expr) andalso Expr =/= []) andalso
                     is_atom(al_car(Expr)) andalso
                     (al_str(al_car(Expr)) =:= "quote")) of
@@ -8176,9 +8205,9 @@ xa_small_eq_imm(Expr, Ctx) ->
 %% Extract a 32-bit immediate encoding for a quoted `nil` or small fixnum.
 xa_small_eq_qimm(Qv) ->
     case (Qv =:= nil orelse Qv =:= []) of
-        true -> [true | 7];
+        true -> al_cons(true, 7);
         false -> case al_truthy(xa_small_fix_imm_p(Qv)) of
-            true -> [true | (Qv * 8)];
+            true -> al_cons(true, (Qv * 8));
             false -> nil
         end
     end.
@@ -8401,23 +8430,23 @@ xa_cg_branch_f64_cmp(Expr, Hname, E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
                     true -> "a";
                     false -> "be"
                 end,
-                [Ctx2 | xa_emit(M1, jcc(Cc, Lbl))];
+                al_cons(Ctx2, xa_emit(M1, jcc(Cc, Lbl)));
                 false -> case (Hname =:= "f64>") of
                     true -> M1_1 = xa_emit(M0, ucomisd_xx(0, 1)),
                     Cc_1 = case al_truthy(Wanttrue) of
                         true -> "a";
                         false -> "be"
                     end,
-                    [Ctx2 | xa_emit(M1_1, jcc(Cc_1, Lbl))];
+                    al_cons(Ctx2, xa_emit(M1_1, jcc(Cc_1, Lbl)));
                     false -> M1_2 = xa_emit(M0, ucomisd_xx(0, 1)),
                     case al_truthy(Wanttrue) of
                         true ->
                             Lp = xa_cmod_label(".Lfe", M1_2),
                             Lskip = al_car(Lp),
-                            [Ctx2 | xa_emit(xa_emit(al_cdr(Lp), jcc("b", Lskip)), jcc("e", Lbl), label(Lskip))];
+                            al_cons(Ctx2, xa_emit(xa_emit(al_cdr(Lp), jcc("b", Lskip)), jcc("e", Lbl), label(Lskip)));
                         false ->
                             M2 = xa_emit(M1_2, jcc("b", Lbl)),
-                            [Ctx2 | xa_emit(M2, jcc("ne", Lbl))]
+                            al_cons(Ctx2, xa_emit(M2, jcc("ne", Lbl)))
                     end
                 end
             end;
@@ -8464,8 +8493,8 @@ xa_cg_branch_flip(Arg, Wanttrue, Lbl, Ctx, Mod) ->
 xa_cg_branch_const(Val, Wanttrue, Lbl, Ctx, Mod) ->
     Truthy = al_null((Val =:= nil orelse Val =:= [])),
     case al_null((Truthy =:= Wanttrue)) of
-        true -> [Ctx | Mod];
-        false -> [Ctx | xa_emit(Mod, jmp(Lbl))]
+        true -> al_cons(Ctx, Mod);
+        false -> al_cons(Ctx, xa_emit(Mod, jmp(Lbl)))
     end.
 
 %% Fold unshadowed `t`/`nil` symbols in branch context and delegate bound variables to the general branch test.
@@ -8487,7 +8516,7 @@ xa_cg_branch_fallback(Expr, Wanttrue, Lbl, Ctx, Mod) ->
     M1 = xa_emit(al_cdr(Rr), cmp_ri(0, 7)),
     Cc = xa_pick_cc("ne", Wanttrue),
     M2 = xa_emit(M1, jcc(Cc, Lbl)),
-    [Ctx1 | M2].
+    al_cons(Ctx1, M2).
 
 %% Short-circuit `(and ...)` directly in branch context while propagating narrowed facts across conjuncts.
 xa_cg_branch_and(Args, Wanttrue, Lbl, Ctx, Mod) ->
@@ -8499,13 +8528,13 @@ xa_cg_branch_and(Args, Wanttrue, Lbl, Ctx, Mod) ->
             case (Wanttrue =:= nil orelse Wanttrue =:= []) of
                 true ->
                     R1 = xa_cg_branch_and_false_loop(Args, Lbl, Ctx, Mod),
-                    [xa_ctx_with_fix(al_car(R1), Savedfix) | al_cdr(R1)];
+                    al_cons(xa_ctx_with_fix(al_car(R1), Savedfix), al_cdr(R1));
                 false ->
                     Lp = xa_cmod_label(".Ls", Mod),
                     Lskip = al_car(Lp),
                     R1_1 = xa_cg_branch_and_true_loop(Args, Lbl, Lskip, Ctx, al_cdr(Lp)),
                     M2 = xa_emit(al_cdr(R1_1), label(Lskip)),
-                    [xa_ctx_with_fix(al_car(R1_1), Savedfix) | M2]
+                    al_cons(xa_ctx_with_fix(al_car(R1_1), Savedfix), M2)
             end
         end
     end.
@@ -8513,7 +8542,7 @@ xa_cg_branch_and(Args, Wanttrue, Lbl, Ctx, Mod) ->
 %% Emit jump-on-false short-circuit tests for `(and ...)`, narrowing each subsequent conjunct on the fallthrough path.
 xa_cg_branch_and_false_loop(Args, Lbl, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_branch(al_car(Args), nil, Lbl, Ctx, Mod),
@@ -8542,13 +8571,13 @@ xa_cg_branch_or(Args, Wanttrue, Lbl, Ctx, Mod) ->
             case al_truthy(Wanttrue) of
                 true ->
                     R1 = xa_cg_branch_or_true_loop(Args, Lbl, Ctx, Mod),
-                    [xa_ctx_with_fix(al_car(R1), Savedfix) | al_cdr(R1)];
+                    al_cons(xa_ctx_with_fix(al_car(R1), Savedfix), al_cdr(R1));
                 false ->
                     Lp = xa_cmod_label(".Ls", Mod),
                     Lskip = al_car(Lp),
                     R1_1 = xa_cg_branch_or_false_loop(Args, Lbl, Lskip, Ctx, al_cdr(Lp)),
                     M2 = xa_emit(al_cdr(R1_1), label(Lskip)),
-                    [xa_ctx_with_fix(al_car(R1_1), Savedfix) | M2]
+                    al_cons(xa_ctx_with_fix(al_car(R1_1), Savedfix), M2)
             end
         end
     end.
@@ -8556,7 +8585,7 @@ xa_cg_branch_or(Args, Wanttrue, Lbl, Ctx, Mod) ->
 %% Emit jump-on-true short-circuit tests for `(or ...)`, narrowing falsy facts for each remaining disjunct.
 xa_cg_branch_or_true_loop(Args, Lbl, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_branch(al_car(Args), true, Lbl, Ctx, Mod),
@@ -8588,7 +8617,7 @@ xa_cg_branch_tagp(Tag, Arg, Wanttrue, Lbl, Ctx, Mod) ->
             M2 = xa_emit(M1, test_ri(1, 7)),
             Cc = xa_pick_cc("e", Wanttrue),
             M3 = xa_emit(M2, jcc(Cc, Lbl)),
-            [Ctx1 | M3]
+            al_cons(Ctx1, M3)
     end.
 
 %% Emit a branch check for `numberp` (fixnum low tag 0 or bignum low tag 6), folding statically when type is known.
@@ -8606,20 +8635,20 @@ xa_cg_branch_nump_on(Arg, Wanttrue, Lbl, Ctx, Mod) ->
                 false ->
                     Lp = xa_cmod_label(".Ln", M0),
                     Lok = al_car(Lp),
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp), test_ri(0, 7)),
     jcc("e", Lok),
     lea_rm(1, 0, -6),
     test_ri(1, 7),
     jcc("ne", Lbl),
     label(Lok)
-)]
+))
             end
     end.
 
 %% Emit the jump-on-true sequence for `numberp` testing both fixnum (tag 0) and bignum (tag 6).
 xa_cg_branch_nump_true_to(Lbl, Ctx, Mod) ->
-    [Ctx | xa_emit(Mod, test_ri(0, 7), jcc("e", Lbl), lea_rm(1, 0, -6), test_ri(1, 7), jcc("e", Lbl))].
+    al_cons(Ctx, xa_emit(Mod, test_ri(0, 7), jcc("e", Lbl), lea_rm(1, 0, -6), test_ri(1, 7), jcc("e", Lbl))).
 
 %% Emit a fused `(eq a b)` conditional branch using immediate, register-direct, or single-load compares before falling back to `pair-args`.
 xa_cg_branch_eq(E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
@@ -8635,27 +8664,27 @@ xa_cg_branch_eq(E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
                     R2 = xa_cg_reg_atom(E2, Ctx),
                     Cc = xa_pick_cc("e", Wanttrue),
                     case ((not (R1 =:= nil orelse R1 =:= [])) andalso (not (R2 =:= nil orelse R2 =:= []))) of
-                        true -> [Ctx | xa_emit(Mod, cmp_rr(R1, R2), jcc(Cc, Lbl))];
+                        true -> al_cons(Ctx, xa_emit(Mod, cmp_rr(R1, R2), jcc(Cc, Lbl)));
                         false -> case (not (R2 =:= nil orelse R2 =:= [])) of
                             true -> Saved = xa_fnctx_xfcslot(Ctx),
                             Res1 = xa_cg_expr(E1, nil, Ctx, Mod),
                             Ctx1 = xa_ctx_restore_car(Saved, Res1),
-                            [Ctx1 | xa_emit(al_cdr(Res1), cmp_rr(0, R2), jcc(Cc, Lbl))];
+                            al_cons(Ctx1, xa_emit(al_cdr(Res1), cmp_rr(0, R2), jcc(Cc, Lbl)));
                             false -> case ((not (R1 =:= nil orelse R1 =:= [])) andalso al_truthy(xa_cg_callee_saved_p(R1))) of
                                 true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
                                 Res2 = xa_cg_expr(E2, nil, Ctx, Mod),
                                 Ctx1_1 = xa_ctx_restore_car(Saved_1, Res2),
-                                [Ctx1_1 | xa_emit(al_cdr(Res2), cmp_rr(0, R1), jcc(Cc, Lbl))];
+                                al_cons(Ctx1_1, xa_emit(al_cdr(Res2), cmp_rr(0, R1), jcc(Cc, Lbl)));
                                 false -> case al_truthy(xa_atom_in_p(E2, Ctx)) of
                                     true -> Saved_2 = xa_fnctx_xfcslot(Ctx),
                                     Res1_1 = xa_cg_expr(E1, nil, Ctx, Mod),
                                     Ctx1_2 = xa_ctx_restore_car(Saved_2, Res1_1),
                                     M1 = xa_emit_atom_into(E2, 1, Ctx1_2, al_cdr(Res1_1)),
-                                    [Ctx1_2 | xa_emit(M1, cmp_rr(0, 1), jcc(Cc, Lbl))];
+                                    al_cons(Ctx1_2, xa_emit(M1, cmp_rr(0, 1), jcc(Cc, Lbl)));
                                     false -> Pr = xa_cg_pair_args(E1, E2, Ctx, Mod),
                                     M1_1 = xa_emit(al_cdr(Pr), cmp_rr(7, 6)),
                                     M2 = xa_emit(M1_1, jcc(Cc, Lbl)),
-                                    [al_car(Pr) | M2]
+                                    al_cons(al_car(Pr), M2)
                                 end
                             end
                         end
@@ -8671,7 +8700,7 @@ xa_cg_branch_eq_imm(Expr, Imm, Wanttrue, Lbl, Ctx, Mod) ->
     M1 = xa_emit(al_cdr(R1), cmp_ri(0, Imm)),
     Cc = xa_pick_cc("e", Wanttrue),
     M2 = xa_emit(M1, jcc(Cc, Lbl)),
-    [Ctx1 | M2].
+    al_cons(Ctx1, M2).
 
 %% Emit a fused `(equal a b)` branch, specializing for `eq`-only literals, empty/1-char/constant strings, or `rt_equal_bool`.
 xa_cg_branch_equal(E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
@@ -8690,7 +8719,7 @@ xa_cg_branch_equal(E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
                             false -> case is_list(E1) of
                                 true -> xa_cg_branch_eq_cstr(E2, E1, Wanttrue, Lbl, Ctx, Mod);
                                 false -> Pr = xa_cg_pair_args(E1, E2, Ctx, Mod),
-                                [al_car(Pr) | xa_emit(al_cdr(Pr), call("rt_equal_bool"), cmp_ri(0, 0), jcc(xa_pick_cc("ne", Wanttrue), Lbl))]
+                                al_cons(al_car(Pr), xa_emit(al_cdr(Pr), call("rt_equal_bool"), cmp_ri(0, 0), jcc(xa_pick_cc("ne", Wanttrue), Lbl)))
                             end
                         end
                     end
@@ -8710,7 +8739,7 @@ xa_cg_branch_eq_str0(Expr, Wanttrue, Lbl, Ctx, Mod) ->
         false ->
             Lp = xa_cmod_label(".Lf", M0),
             Lfail = al_car(Lp),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp), lea_rm(1, 0, -2)),
     test_ri(1, 7),
     jcc("ne", Lfail),
@@ -8718,12 +8747,12 @@ xa_cg_branch_eq_str0(Expr, Wanttrue, Lbl, Ctx, Mod) ->
     cmp_ri(1, 0),
     jcc("e", Lbl),
     label(Lfail)
-)]
+))
     end.
 
 %% Emit the jump-on-false sequence for empty-string equality (jump if non-string tag or non-zero byte length).
 xa_cg_branch_eq_str0_false_to(Lbl, Ctx, Mod) ->
-    [Ctx | xa_emit(
+    al_cons(Ctx, xa_emit(
     Mod,
     lea_rm(1, 0, -2),
     test_ri(1, 7),
@@ -8731,7 +8760,7 @@ xa_cg_branch_eq_str0_false_to(Lbl, Ctx, Mod) ->
     mov_rm(1, 0, 6),
     cmp_ri(1, 0),
     jcc("ne", Lbl)
-)].
+)).
 
 %% Emit a fast-reject constant-string equality branch checking pointer eq, string tag, length, and first byte before `rt_equal_bool`.
 xa_cg_branch_eq_cstr(Expr, Lit, Wanttrue, Lbl, Ctx, Mod) ->
@@ -8746,7 +8775,7 @@ xa_cg_branch_eq_cstr(Expr, Lit, Wanttrue, Lbl, Ctx, Mod) ->
         false ->
             Lp = xa_cmod_label(".Lk", M0),
             Lok = al_car(Lp),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp), cmp_rr(0, 6)),
     jcc("e", Lok),
     lea_rm(1, 0, -2),
@@ -8763,14 +8792,14 @@ xa_cg_branch_eq_cstr(Expr, Lit, Wanttrue, Lbl, Ctx, Mod) ->
     cmp_ri(0, 0),
     jcc("e", Lbl),
     label(Lok)
-)]
+))
     end.
 
 %% Emit the jump-on-true path of a constant-string equality branch using pointer, length, and first-byte prefilters.
 xa_cg_branch_eq_cstr_true_with(Slen, C0, Lbl, Ctx, Mod) ->
     Lp = xa_cmod_label(".Lf", Mod),
     Lfail = al_car(Lp),
-    [Ctx | xa_emit(
+    al_cons(Ctx, xa_emit(
     xa_emit(al_cdr(Lp), cmp_rr(0, 6)),
     jcc("e", Lbl),
     lea_rm(1, 0, -2),
@@ -8787,7 +8816,7 @@ xa_cg_branch_eq_cstr_true_with(Slen, C0, Lbl, Ctx, Mod) ->
     cmp_ri(0, 0),
     jcc("ne", Lbl),
     label(Lfail)
-)].
+)).
 
 %% Emit a completely inline equality branch against a 1-byte string literal (checking string tag, len == 1, and byte 0).
 xa_cg_branch_eq_ch1(Expr, Chcode, Wanttrue, Lbl, Ctx, Mod) ->
@@ -8800,7 +8829,7 @@ xa_cg_branch_eq_ch1(Expr, Chcode, Wanttrue, Lbl, Ctx, Mod) ->
         false ->
             Lp = xa_cmod_label(".Lf", M0),
             Lfail = al_car(Lp),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp), lea_rm(1, 0, -2)),
     test_ri(1, 7),
     jcc("ne", Lfail),
@@ -8811,12 +8840,12 @@ xa_cg_branch_eq_ch1(Expr, Chcode, Wanttrue, Lbl, Ctx, Mod) ->
     cmp_ri(1, Chcode),
     jcc("e", Lbl),
     label(Lfail)
-)]
+))
     end.
 
 %% Emit the jump-on-false path for 1-byte string equality without calling `rt_equal_bool`.
 xa_cg_branch_eq_ch1_false_against(Chcode, Lbl, Ctx, Mod) ->
-    [Ctx | xa_emit(
+    al_cons(Ctx, xa_emit(
     Mod,
     lea_rm(1, 0, -2),
     test_ri(1, 7),
@@ -8827,7 +8856,7 @@ xa_cg_branch_eq_ch1_false_against(Chcode, Lbl, Ctx, Mod) ->
     movzx_rm8(1, 0, 14),
     cmp_ri(1, Chcode),
     jcc("ne", Lbl)
-)].
+)).
 
 %% <= and >= never accept a pair of boxed f64 (typed f64 <= / >= is an error), so they use rt_cmp_i; < > = use rt_cmp.
 xa_cmp_callee(Cc) ->
@@ -8851,7 +8880,7 @@ xa_cg_branch_cmp(Cc, E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
             Lpass = al_car(Lp2),
             Lp3 = xa_cmod_label(".Ln", al_cdr(Lp2)),
             Lnan = al_car(Lp3),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp3), mov_rr(0, 7)),
     or_rr(0, 6),
     test_ri(0, 7),
@@ -8876,7 +8905,7 @@ xa_cg_branch_cmp(Cc, E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
             end
         ]
     )
-)]
+))
         end
     end.
 
@@ -8885,19 +8914,19 @@ xa_cg_branch_cmp_fast(Jccuse, E1, E2, Lbl, Ctx, Mod) ->
     R1 = xa_cg_reg_atom(E1, Ctx),
     R2 = xa_cg_reg_atom(E2, Ctx),
     case (al_null((R1 =:= nil orelse R1 =:= [])) andalso al_null((R2 =:= nil orelse R2 =:= []))) of
-        true -> [Ctx | xa_emit(Mod, cmp_rr(R1, R2), jcc(Jccuse, Lbl))];
+        true -> al_cons(Ctx, xa_emit(Mod, cmp_rr(R1, R2), jcc(Jccuse, Lbl)));
         false -> case (al_null((R2 =:= nil orelse R2 =:= [])) andalso
             (al_truthy(xa_atom_in_p(E1, Ctx)) orelse al_truthy(xa_cg_callee_saved_p(R2)))) of
             true -> Saved = xa_fnctx_xfcslot(Ctx),
             Ev = case al_truthy(xa_atom_in_p(E1, Ctx)) of
-                true -> [Ctx | xa_emit_atom_into(E1, 0, Ctx, Mod)];
+                true -> al_cons(Ctx, xa_emit_atom_into(E1, 0, Ctx, Mod));
                 false ->
                     Rr = xa_cg_expr(E1, nil, Ctx, Mod),
-                    [xa_ctx_restore_car(Saved, Rr) | al_cdr(Rr)]
+                    al_cons(xa_ctx_restore_car(Saved, Rr), al_cdr(Rr))
             end,
-            [al_car(Ev) | xa_emit(al_cdr(Ev), cmp_rr(0, R2), jcc(Jccuse, Lbl))];
+            al_cons(al_car(Ev), xa_emit(al_cdr(Ev), cmp_rr(0, R2), jcc(Jccuse, Lbl)));
             false -> Pr = xa_cg_pair_args(E1, E2, Ctx, Mod),
-            [al_car(Pr) | xa_emit(xa_emit(al_cdr(Pr), cmp_rr(7, 6)), jcc(Jccuse, Lbl))]
+            al_cons(al_car(Pr), xa_emit(xa_emit(al_cdr(Pr), cmp_rr(7, 6)), jcc(Jccuse, Lbl)))
         end
     end.
 
@@ -8914,7 +8943,7 @@ xa_cg_branch_cmp_imm(Jccuse, E1, K, Lbl, Ctx, Mod) ->
             Lp2 = xa_cmod_label(".Lp", al_cdr(Lp1)),
             Lpass = al_car(Lp2),
             K8 = (K * 8),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp2), test_ri(0, 7)),
     jcc("ne", Lslow),
     cmp_ri(0, K8),
@@ -8927,7 +8956,7 @@ xa_cg_branch_cmp_imm(Jccuse, E1, K, Lbl, Ctx, Mod) ->
     xa_cmod_emit_cold([10, 0, 0]),
     xa_cmod_emit_cold([5, Jccuse, Lbl]),
     xa_cmod_emit_cold([7, Lpass])
-)]
+))
     end.
 
 %% Fast path for immediate comparison branches when the operand is statically proven to be a fixnum.
@@ -8936,7 +8965,7 @@ xa_cg_branch_cmp_imm_fast(Jccuse, E1, K, Lbl, Ctx, Mod) ->
     R1 = xa_cg_expr(E1, nil, Ctx, Mod),
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     K8 = (K * 8),
-    [Ctx1 | xa_emit(xa_emit(al_cdr(R1), cmp_ri(0, K8)), jcc(Jccuse, Lbl))].
+    al_cons(Ctx1, xa_emit(xa_emit(al_cdr(R1), cmp_ri(0, K8)), jcc(Jccuse, Lbl))).
 
 %% Left-fold an n-ary `f64` arithmetic call into nested binary calls so unboxed XMM codegen can compile it.
 xa_f64_left_fold(Fsym, Acc, Rem) ->
@@ -9139,7 +9168,7 @@ xa_cg_builtin_poly_f64(Hname, Args, Argc, Intail, Ctx, Mod) ->
 xa_cg_builtin_poly(Hname, Args, Argc, Intail, Ctx, Mod) ->
     case (Hname =:= "cat") of
         true -> case (Argc =:= 0) of
-            true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_empty_str")))];
+            true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_empty_str"))));
             false -> case (Argc =:= 1) of
                 true -> xa_cg_cat1(al_car(Args), Intail, Ctx, Mod);
                 false -> case (Argc =:= 2) of
@@ -9195,7 +9224,7 @@ xa_cg_builtin(Hname, Binfo, Args, Intail, Ctx, Mod) ->
     Argc = xa_list_len(Args),
     Barity = al_car(Binfo),
     case (is_number(Barity) andalso (Barity >= 0) andalso (not (Argc =:= Barity))) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, call("rt_err_arity")))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, call("rt_err_arity"))));
         false -> xa_cg_builtin_checked(Hname, Binfo, Args, Argc, Intail, Ctx, Mod)
     end.
 
@@ -9220,7 +9249,7 @@ xa_cg_builtin_checked(Hname, Binfo, Args, Argc, Intail, Ctx, Mod) ->
                                 false -> case ((Argc =:= 2) andalso (Hname =:= "mod")) of
                                     true -> xa_cg_arith_divmod(true, al_car(Args), al_nth(1, Args), Intail, Ctx, Mod);
                                     false -> case ((Hname =:= "string-append") andalso (Argc =:= 0)) of
-                                        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_empty_str")))];
+                                        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_rrip(0, "rt_val_empty_str"))));
                                         false -> case ((Hname =:= "string-append") andalso (Argc =:= 1)) of
                                             true -> xa_cg_cat1(al_car(Args), Intail, Ctx, Mod);
                                             false -> case ((Hname =:= "string-append") andalso (Argc =:= 2)) of
@@ -9556,7 +9585,7 @@ xa_cg_inline_map_get_has(Rawlbl, Args, Intail, Ctx, Mod) ->
     Lp3 = xa_cmod_label(".Lmd", al_cdr(Lp2)),
     Ldone = al_car(Lp3),
     Lp4 = case al_truthy(Issym) of
-        true -> [nil | al_cdr(Lp3)];
+        true -> al_cons(nil, al_cdr(Lp3));
         false -> xa_cmod_label(".Lma", al_cdr(Lp3))
     end,
     Lslowa = al_car(Lp4),
@@ -9609,7 +9638,7 @@ xa_cg_inline_map_get_has(Rawlbl, Args, Intail, Ctx, Mod) ->
             _Th3 = xa_cmod_emit_cold([9, Rawlbl], _Th2),
             xa_cmod_emit_cold([7, Ldone], _Th3)
     end,
-    [Ctx1 | xa_finish_tail(Intail, Ctx1, Mc7)].
+    al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, Mc7)).
 
 %% Emit inline `vec-len`: constant-fold raw structs, load raw length directly on proven boxed vectors, skip tag-5 on `"vec"`, or check tag-5 subtag 104.
 xa_cg_inline_veclen_on(Arg, Intail, Ctx, Mod) ->
@@ -9621,7 +9650,7 @@ xa_cg_inline_veclen_on(Arg, Intail, Ctx, Mod) ->
     case (is_number(Nf) andalso
         al_truthy(xa_raw_struct_p(Vt, Mod)) andalso
         al_truthy(xa_atom_in_p(Arg, Ctx))) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_cg_int((Nf + 1), Mod))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_cg_int((Nf + 1), Mod)));
         false ->
             Isvec = case xa_boxed_vec_type_p(Vt, Mod) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -9633,7 +9662,7 @@ xa_cg_inline_veclen_on(Arg, Intail, Ctx, Mod) ->
                     Saved = xa_fnctx_xfcslot(Ctx),
                     R1 = xa_cg_expr(Arg, nil, Ctx, Mod),
                     Ctx1 = xa_ctx_restore_car(Saved, R1),
-                    [Ctx1 | xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, 3)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1))];
+                    al_cons(Ctx1, xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, 3)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1)));
                 false -> xa_cg_inline_tag5len(104, "rt_b_vec_len", Arg, Intail, Ctx, Mod)
             end
     end.
@@ -9646,7 +9675,7 @@ xa_cg_inline_i64veclen_on(Arg, Intail, Ctx, Mod) ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_expr(Arg, nil, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, R1),
-            [Ctx1 | xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, 3)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1))];
+            al_cons(Ctx1, xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, 3)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1)));
         false -> xa_cg_inline_tag5len(136, "rt_b_i64_vec_len", Arg, Intail, Ctx, Mod)
     end.
 
@@ -9675,7 +9704,7 @@ xa_cg_inline_pveclen_on(Ty, Sub, Slowlbl, Arg, Intail, Ctx, Mod) ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_expr(Arg, nil, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, R1),
-            [Ctx1 | xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, 3)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1))];
+            al_cons(Ctx1, xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, 3)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1)));
         false -> xa_cg_inline_tag5len(Sub, Slowlbl, Arg, Intail, Ctx, Mod)
     end.
 
@@ -9700,7 +9729,7 @@ xa_cg_pvec_tag5_chk(Ispv, Sub, Reg, Lslow, Mod) ->
 xa_cg_inline_pvecref_body_o2(Isi32, Vreg, Ireg, Inb, Intail, Ctx, Mod) ->
     case al_truthy(Inb) of
         true ->
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     Mod,
     mov_rr(1, Ireg),
     sar_ri(1, 3),
@@ -9718,13 +9747,13 @@ xa_cg_inline_pvecref_body_o2(Isi32, Vreg, Ireg, Inb, Intail, Ctx, Mod) ->
     ),
     shl_ri(0, 3),
     xa_finish_tail(Intail, Ctx)
-)];
+));
         false ->
             Lp1 = xa_cmod_label(".Ln", Mod),
             Lneg = al_car(Lp1),
             Lp2 = xa_cmod_label(".Ll", al_cdr(Lp1)),
             Lload = al_car(Lp2),
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     al_cdr(Lp2),
     mov_rr(1, Ireg),
     sar_ri(1, 3),
@@ -9753,7 +9782,7 @@ xa_cg_inline_pvecref_body_o2(Isi32, Vreg, Ireg, Inb, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([5, "l", "rt_prim_oob"]),
     xa_cmod_emit_cold([7, Lload]),
     xa_finish_tail(Intail, Ctx)
-)]
+))
     end.
 
 %% Emit inline `i32-vec-ref` / `u8-vec-ref` indexed element load, eliding tag and bounds checks when proven by static types and BCE.
@@ -9787,7 +9816,7 @@ xa_cg_inline_pvecref_over(Ty, Sub, Isi32, Slowlbl, Args, Intail, Ctx, Mod) ->
             Ctx1_1 = al_car(Pr_1),
             case (al_truthy(Ispv) andalso al_truthy(Ifix) andalso al_truthy(Inb)) of
                 true ->
-                    [Ctx1_1 | xa_emit(
+                    al_cons(Ctx1_1, xa_emit(
     xa_emit(al_cdr(Pr_1), mov_rr(1, 6)),
     sar_ri(1, 3),
     lea_rm(2, 7, 11),
@@ -9804,7 +9833,7 @@ xa_cg_inline_pvecref_over(Ty, Sub, Isi32, Slowlbl, Args, Intail, Ctx, Mod) ->
     ),
     shl_ri(0, 3),
     xa_finish_tail(Intail, Ctx1_1)
-)];
+));
                 false ->
                     Lp1 = xa_cmod_label(".Ls", al_cdr(Pr_1)),
                     Lslow = al_car(Lp1),
@@ -9814,7 +9843,7 @@ xa_cg_inline_pvecref_over(Ty, Sub, Isi32, Slowlbl, Args, Intail, Ctx, Mod) ->
                     M8 = xa_cg_vecref_idx_tag(Ifix, Lslow, M7),
                     M9 = xa_emit(M8, mov_rr(1, 6)),
                     M10 = xa_emit(M9, sar_ri(1, 3)),
-                    [Ctx1_1 | xa_emit(
+                    al_cons(Ctx1_1, xa_emit(
     case al_truthy(Inb) of
         true -> M10;
         false -> xa_emit(M10, mov_rm(2, 7, 3), cmp_rr(1, 2), jcc("ae", Lslow))
@@ -9837,7 +9866,7 @@ xa_cg_inline_pvecref_over(Ty, Sub, Isi32, Slowlbl, Args, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, Slowlbl]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1_1)
-)]
+))
             end
     end.
 
@@ -9847,11 +9876,11 @@ xa_cg_inline_i64vecref_body_o2(Vreg, Ireg, Inb, Fxonly, Intail, Ctx, Mod) ->
         true ->
             M0 = xa_emit(Mod, lea_rm(2, Vreg, 11), add_rr(2, Ireg), mov_rm(0, 2, 0)),
             case al_truthy(Fxonly) of
-                true -> [Ctx | xa_emit(M0, imul_rri(0, 0, 8), jcc("o", "rt_err_not_num"), xa_finish_tail(Intail, Ctx))];
+                true -> al_cons(Ctx, xa_emit(M0, imul_rri(0, 0, 8), jcc("o", "rt_err_not_num"), xa_finish_tail(Intail, Ctx)));
                 false ->
                     Lp = xa_cmod_label(".Ld", M0),
                     Ldone = al_car(Lp),
-                    [Ctx | xa_emit(al_cdr(Lp), xa_cg_raw_i64_box_rax(Ldone), xa_finish_tail(Intail, Ctx))]
+                    al_cons(Ctx, xa_emit(al_cdr(Lp), xa_cg_raw_i64_box_rax(Ldone), xa_finish_tail(Intail, Ctx)))
             end;
         false ->
             M0_1 = case (Ireg =:= 6) of
@@ -9880,7 +9909,7 @@ xa_cg_inline_i64vecref_body_o2(Vreg, Ireg, Inb, Fxonly, Intail, Ctx, Mod) ->
                     Ldone_1 = al_car(Lp3),
                     xa_cg_raw_i64_box_rax(Ldone_1, al_cdr(Lp3))
             end,
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     M2,
     xa_cmod_emit_cold([0, Lneg]),
     xa_cmod_emit_cold([10, 6, 0]),
@@ -9890,7 +9919,7 @@ xa_cg_inline_i64vecref_body_o2(Vreg, Ireg, Inb, Fxonly, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([5, "l", "rt_prim_oob"]),
     xa_cmod_emit_cold([7, Lload]),
     xa_finish_tail(Intail, Ctx)
-)]
+))
     end.
 
 %% Emit an `-O2` typed `i64-vec` element load that traps directly to `rt_err_not_num` on 61-bit fixnum overflow for fixnum-only consumers.
@@ -9948,19 +9977,19 @@ xa_cg_inline_i64vecref_over(Args, Intail, Ctx, Mod) ->
             Ldone = al_car(Lp),
             case (al_truthy(Isi64v) andalso al_truthy(Ifix) andalso al_truthy(Inb)) of
                 true ->
-                    [Ctx1_1 | xa_emit(
+                    al_cons(Ctx1_1, xa_emit(
     xa_emit(al_cdr(Lp), lea_rm(2, 7, 11)),
     add_rr(2, 6),
     mov_rm(0, 2, 0),
     xa_cg_raw_i64_box_rax(Ldone),
     xa_finish_tail(Intail, Ctx1_1)
-)];
+));
                 false ->
                     Lp1 = xa_cmod_label(".Ls", al_cdr(Lp)),
                     Lslow = al_car(Lp1),
                     M7 = xa_cg_i64vec_tag5_chk(Isi64v, 7, Lslow, al_cdr(Lp1)),
                     M8 = xa_cg_vecref_idx_tag(Ifix, Lslow, M7),
-                    [Ctx1_1 | xa_emit(
+                    al_cons(Ctx1_1, xa_emit(
     case al_truthy(Inb) of
         true -> M8;
         false -> xa_emit(M8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", Lslow))
@@ -9973,7 +10002,7 @@ xa_cg_inline_i64vecref_over(Args, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, "rt_b_i64_vec_ref"]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1_1)
-)]
+))
             end
     end.
 
@@ -10009,7 +10038,7 @@ xa_f64_safe_fixexpr_loop(Wl, Ctx, Mod) ->
                                         Args = al_cdr(Expr),
                                         Argc = xa_list_len(Args),
                                         case ((Argc =:= 1) andalso (Hname =:= "fx-")) of
-                                            true -> xa_f64_safe_fixexpr_loop([al_car(Args) | Rem], Ctx, Mod);
+                                            true -> xa_f64_safe_fixexpr_loop(al_cons(al_car(Args), Rem), Ctx, Mod);
                                             false -> case ((Argc =:= 2) andalso
                                                 ((Hname =:= "fx+") orelse
                                                     (Hname =:= "fx-") orelse
@@ -10019,7 +10048,7 @@ xa_f64_safe_fixexpr_loop(Wl, Ctx, Mod) ->
                                                     (Hname =:= "fxxor") orelse
                                                     (Hname =:= "fxshl") orelse
                                                     (Hname =:= "fxshr"))) of
-                                                true -> xa_f64_safe_fixexpr_loop([al_car(Args) | [al_nth(1, Args) | Rem]], Ctx, Mod);
+                                                true -> xa_f64_safe_fixexpr_loop([al_car(Args) | al_cons(al_nth(1, Args), Rem)], Ctx, Mod);
                                                 false -> case ((Argc =:= 1) andalso (Hname =:= "string-length")) of
                                                     true -> S = al_car(Args),
                                                     case (is_atom(S) andalso
@@ -10160,8 +10189,8 @@ xa_f64_struct_acc_idx(Hname, Args, Ctx, Mod) ->
                                         true ->
                                             case ((Bh =:= "__xa_raw_f64_ref") orelse
                                                 al_truthy(xa_raw_f64_struct_p(xa_expr_type(al_car(Args), Ctx, Mod), Mod))) of
-                                                true -> [raw | Ba1];
-                                                false -> [boxed | Ba1]
+                                                true -> al_cons(raw, Ba1);
+                                                false -> al_cons(boxed, Ba1)
                                             end;
                                         false -> nil
                                     end;
@@ -10400,14 +10429,14 @@ xa_cg_raw_verified_ref(Vloc, Sub, Ci, Intail, Ctx, Mod) ->
     end,
     Off = (11 + ((Ci - 1) * 8)),
     case (Sub =:= 120) of
-        true -> [Ctx | xa_emit(M0, movsd_xm(0, Fastreg, Off), fun xa_cg_f64_box_xmm0/1, xa_finish_tail(Intail, Ctx))];
+        true -> al_cons(Ctx, xa_emit(M0, movsd_xm(0, Fastreg, Off), fun xa_cg_f64_box_xmm0/1, xa_finish_tail(Intail, Ctx)));
         false ->
             Lp = xa_cmod_label(".Ld", M0),
             Ldone = al_car(Lp),
             _Th1 = xa_emit(al_cdr(Lp), mov_rm(0, Fastreg, Off)),
             _Th2 = xa_cg_raw_i64_box_rax(Ldone, _Th1),
             _Th3 = xa_finish_tail(Intail, Ctx, _Th2),
-            [Ctx | _Th3]
+            al_cons(Ctx, _Th3)
     end.
 
 %% Load an unboxed `f64` struct field directly into `dstxmm`, skipping header checks on verified params and emitting cold fallback otherwise.
@@ -10425,7 +10454,7 @@ xa_cg_f64_load_raw_field(S, Ci, Dstxmm, Ctx, Mod) ->
                 false -> xa_emit_read_var(Vloc, 0, Mod)
             end,
             Off = (11 + ((Ci - 1) * 8)),
-            [Ctx | xa_emit(M0, movsd_xm(Dstxmm, Fastreg, Off))];
+            al_cons(Ctx, xa_emit(M0, movsd_xm(Dstxmm, Fastreg, Off)));
         false ->
             Loc = xa_lex_lookup(al_str(S), xa_fnctx_xfcenv(Ctx)),
             Isreg_1 = ((al_car(Loc) =:= 0) andalso (al_nth(2, Loc) =:= 0)),
@@ -10441,7 +10470,7 @@ xa_cg_f64_load_raw_field(S, Ci, Dstxmm, Ctx, Mod) ->
             Lslow = al_car(Lp1),
             Lp2 = xa_cmod_label(".Lrd", al_cdr(Lp1)),
             Ldone = al_car(Lp2),
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     xa_emit(al_cdr(Lp2), lea_rm(1, Fastreg_1, -5)),
     test_ri(1, 7),
     jcc("ne", Lslow),
@@ -10469,7 +10498,7 @@ xa_cg_f64_load_raw_field(S, Ci, Dstxmm, Ctx, Mod) ->
     xa_cmod_emit_cold([2, 0, 0, 3]),
     xa_cmod_emit_cold([79, Dstxmm, 0]),
     xa_cmod_emit_cold([7, Ldone])
-)]
+))
     end.
 
 %% Emit SSE2/XMM instructions for unboxed `f64` operations (`+`/`-`/`*`/`/`/`sqrt`, struct/vec loads, `f64` casts, and `$f64` ABI calls).
@@ -10482,13 +10511,13 @@ xa_cg_f64_unboxed_op(Hname, Args, Dstxmm, Ctx, Mod) ->
         true -> case (al_car(AccCi) =:= raw) of
             true -> xa_cg_f64_load_raw_field(al_car(Args), al_cdr(AccCi), Dstxmm, Ctx, Mod);
             false ->
-                [Ctx | xa_emit(
+                al_cons(Ctx, xa_emit(
     Mod,
     xa_emit_atom_into(al_car(Args), 0, Ctx),
     mov_rm(0, 0, (11 + (al_cdr(AccCi) * 8))),
     mov_rm(0, 0, 3),
     movq_xr(Dstxmm, 0)
-)]
+))
         end;
         false -> case (al_null(xa_unshadowed_builtin_p(Hname, Ctx, Mod)) andalso
             al_truthy(xa_o2_fn_f64abi_p(Hname, Mod))) of
@@ -10502,19 +10531,19 @@ xa_cg_f64_unboxed_op(Hname, Args, Dstxmm, Ctx, Mod) ->
                     _Th2 = xa_cg_quote_into(al_car(Args), 0, _Th1),
                     _Th3 = xa_cmod_emit([2, 0, 0, 3], _Th2),
                     _Th4 = xa_cmod_emit([79, Dstxmm, 0], _Th3),
-                    [Ctx | _Th4];
+                    al_cons(Ctx, _Th4);
                     false -> case (Hname =:= "f64") of
                         true -> A0 = al_car(Args),
                         case (is_number(A0) andalso al_truthy(xa_fixnum_fits(A0))) of
                             true ->
                                 M1 = xa_emit(Mod, mov_ri(0, A0)),
-                                [Ctx | xa_emit(M1, cvtsi2sd_xr(Dstxmm, 0))];
+                                al_cons(Ctx, xa_emit(M1, cvtsi2sd_xr(Dstxmm, 0)));
                             false ->
                                 Saved = xa_fnctx_xfcslot(Ctx),
                                 R1 = xa_cg_expr(A0, nil, Ctx, Mod),
                                 Ctx1 = xa_ctx_restore_car(Saved, R1),
                                 M1_1 = xa_emit(al_cdr(R1), sar_ri(0, 3)),
-                                [Ctx1 | xa_emit(M1_1, cvtsi2sd_xr(Dstxmm, 0))]
+                                al_cons(Ctx1, xa_emit(M1_1, cvtsi2sd_xr(Dstxmm, 0)))
                         end;
                         false -> case ((Hname =:= "f64-vec-ref") orelse
                             ((Hname =:= "at") andalso (xa_expr_type(al_car(Args), Ctx, Mod) =:= "f64-vec"))) of
@@ -10524,13 +10553,13 @@ xa_cg_f64_unboxed_op(Hname, Args, Dstxmm, Ctx, Mod) ->
                                 case al_truthy(xa_raw_f64_struct_p(xa_expr_type(al_car(Args), Ctx, Mod), Mod)) of
                                     true -> xa_cg_f64_load_raw_field(al_car(Args), Ci, Dstxmm, Ctx, Mod);
                                     false ->
-                                        [Ctx | xa_emit(
+                                        al_cons(Ctx, xa_emit(
     Mod,
     xa_emit_atom_into(al_car(Args), 0, Ctx),
     mov_rm(0, 0, (11 + (Ci * 8))),
     mov_rm(0, 0, 3),
     movq_xr(Dstxmm, 0)
-)]
+))
                                 end;
                                 false -> case ((xa_list_len(Args) >= 3) andalso ((Hname =:= "+") orelse (Hname =:= "*"))) of
                                     true -> Folded = xa_f64_left_fold(
@@ -10546,7 +10575,7 @@ xa_cg_f64_unboxed_op(Hname, Args, Dstxmm, Ctx, Mod) ->
                                         true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
                                         R1_1 = xa_cg_f64_unboxed(al_car(Args), Dstxmm, Ctx, Mod),
                                         Ctx1_1 = xa_ctx_restore_car(Saved_1, R1_1),
-                                        [Ctx1_1 | xa_emit(al_cdr(R1_1), sqrtsd_xx(Dstxmm, Dstxmm))];
+                                        al_cons(Ctx1_1, xa_emit(al_cdr(R1_1), sqrtsd_xx(Dstxmm, Dstxmm)));
                                         false -> Sseop = case ((Hname =:= "f64+") orelse (Hname =:= "+")) of
                                             true -> 86;
                                             false -> case ((Hname =:= "f64-") orelse (Hname =:= "-")) of
@@ -10562,7 +10591,7 @@ xa_cg_f64_unboxed_op(Hname, Args, Dstxmm, Ctx, Mod) ->
                                         Ctx1_2 = xa_ctx_restore_car(Saved_2, R1_2),
                                         R2 = xa_cg_f64_unboxed(al_nth(1, Args), (Dstxmm + 1), Ctx1_2, al_cdr(R1_2)),
                                         Ctx2 = xa_ctx_restore_car(Saved_2, R2),
-                                        [Ctx2 | xa_cmod_emit([Sseop, Dstxmm, (Dstxmm + 1)], al_cdr(R2))]
+                                        al_cons(Ctx2, xa_cmod_emit([Sseop, Dstxmm, (Dstxmm + 1)], al_cdr(R2)))
                                     end
                                 end
                             end
@@ -10579,11 +10608,11 @@ xa_cg_f64_unboxed(Expr, Dstxmm, Ctx, Mod) ->
         true ->
             Loc = xa_lex_lookup(al_str(Expr), xa_fnctx_xfcenv(Ctx)),
             case (al_car(Loc) =:= 3) of
-                true -> [Ctx | xa_emit(Mod, movsd_xx(Dstxmm, al_nth(1, Loc)))];
+                true -> al_cons(Ctx, xa_emit(Mod, movsd_xx(Dstxmm, al_nth(1, Loc))));
                 false -> case ((al_car(Loc) =:= 0) andalso (al_nth(2, Loc) =:= 0)) of
                     true -> M1 = xa_emit(Mod, mov_rm(0, al_nth(1, Loc), 3)),
-                    [Ctx | xa_emit(M1, movq_xr(Dstxmm, 0))];
-                    false -> [Ctx | xa_emit(Mod, xa_emit_read_var(Loc, 0), mov_rm(0, 0, 3), movq_xr(Dstxmm, 0))]
+                    al_cons(Ctx, xa_emit(M1, movq_xr(Dstxmm, 0)));
+                    false -> al_cons(Ctx, xa_emit(Mod, xa_emit_read_var(Loc, 0), mov_rm(0, 0, 3), movq_xr(Dstxmm, 0)))
                 end
             end;
         false -> xa_cg_f64_unboxed_op(al_str(al_car(Expr)), al_cdr(Expr), Dstxmm, Ctx, Mod)
@@ -10595,14 +10624,14 @@ xa_cg_f64_vecref_unboxed(V, I, Dstxmm, Ctx, Mod) ->
     case (is_number(I) andalso (I >= 0) andalso (I =< 268435455)) of
         true ->
             M0 = xa_emit_atom_into(V, 0, Ctx, Mod),
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     case al_truthy(Inb) of
         true -> M0;
         false -> xa_emit(M0, mov_rm(1, 0, 3), cmp_ri(1, I), jcc("be", "rt_prim_oob"))
     end,
     mov_rm(0, 0, (11 + (I * 8))),
     movq_xr(Dstxmm, 0)
-)];
+));
         false ->
             Pr = xa_cg_pair_args(V, I, Ctx, Mod),
             M3 = case al_truthy(Inb) of
@@ -10623,7 +10652,7 @@ xa_cg_f64_vecref_unboxed(V, I, Dstxmm, Ctx, Mod) ->
             M4 = xa_emit(M3, lea_rm(2, 7, 11)),
             M5 = xa_emit(M4, add_rr(2, 6)),
             M6 = xa_emit(M5, mov_rm(0, 2, 0)),
-            [al_car(Pr) | xa_emit(M6, movq_xr(Dstxmm, 0))]
+            al_cons(al_car(Pr), xa_emit(M6, movq_xr(Dstxmm, 0)))
     end.
 
 %% Allocate a 16-byte tagged `f64` box (header 4312, tag 5) in the nursery from `xmm0` with a cold `rt_f64_box_slow` fallback.
@@ -10673,13 +10702,13 @@ xa_cg_f64_cmp_val(Hname, E1, E2, Intail, Ctx, Mod) ->
     M0 = al_cdr(R2),
     case (Hname =:= "f64<") of
         true -> M1 = xa_emit(M0, ucomisd_xx(1, 0)),
-        [Ctx2 | xa_finish_tail(Intail, Ctx2, xa_emit_bool_cmov("a", M1))];
+        al_cons(Ctx2, xa_finish_tail(Intail, Ctx2, xa_emit_bool_cmov("a", M1)));
         false -> case (Hname =:= "f64>") of
             true -> M1_1 = xa_emit(M0, ucomisd_xx(0, 1)),
-            [Ctx2 | xa_finish_tail(Intail, Ctx2, xa_emit_bool_cmov("a", M1_1))];
+            al_cons(Ctx2, xa_finish_tail(Intail, Ctx2, xa_emit_bool_cmov("a", M1_1)));
             false -> Lp = xa_cmod_label(".Lfev", M0),
             Ldone = al_car(Lp),
-            [Ctx2 | xa_emit(
+            al_cons(Ctx2, xa_emit(
     xa_emit(al_cdr(Lp), ucomisd_xx(0, 1)),
     mov_ri(0, 7),
     jcc("b", Ldone),
@@ -10687,7 +10716,7 @@ xa_cg_f64_cmp_val(Hname, E1, E2, Intail, Ctx, Mod) ->
     cmovcc("e", 0, 1),
     label(Ldone),
     xa_finish_tail(Intail, Ctx2)
-)]
+))
         end
     end.
 
@@ -10695,7 +10724,7 @@ xa_cg_f64_cmp_val(Hname, E1, E2, Intail, Ctx, Mod) ->
 xa_cg_f64_builtin(Hname, Binfo, Args, Argc, Intail, Ctx, Mod) ->
     Barity = al_car(Binfo),
     case (is_number(Barity) andalso (Barity >= 0) andalso (not (Argc =:= Barity))) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, call("rt_err_arity")))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, call("rt_err_arity"))));
         false -> case ((Argc =:= 1) andalso (Hname =:= "f64->int")) of
             true -> case al_truthy(xa_f64_unboxable_p(al_car(Args), Ctx, Mod, 0)) of
                 true ->
@@ -10703,7 +10732,7 @@ xa_cg_f64_builtin(Hname, Binfo, Args, Argc, Intail, Ctx, Mod) ->
                     R1 = xa_cg_f64_unboxed(al_car(Args), 0, Ctx, Mod),
                     Ctx1 = xa_ctx_restore_car(Saved, R1),
                     M1 = xa_emit(al_cdr(R1), call("rt_f64_xmm0_to_int")),
-                    [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)];
+                    al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1));
                 false -> xa_cg_fixed1(al_nth(1, Binfo), Args, Intail, Ctx, Mod)
             end;
             false -> case ((Argc =:= 2) andalso ((Hname =:= "f64<") orelse (Hname =:= "f64>") orelse (Hname =:= "f64="))) of
@@ -10714,10 +10743,10 @@ xa_cg_f64_builtin(Hname, Binfo, Args, Argc, Intail, Ctx, Mod) ->
                 end;
                 false -> case al_truthy(xa_f64_unboxable_op_p(Hname, Args, Argc, Ctx, Mod, 0)) of
                     true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
-                    R1_1 = xa_cg_f64_unboxed([al_sym(Hname) | Args], 0, Ctx, Mod),
+                    R1_1 = xa_cg_f64_unboxed(al_cons(al_sym(Hname), Args), 0, Ctx, Mod),
                     Ctx1_1 = xa_ctx_restore_car(Saved_1, R1_1),
                     M1_1 = xa_cg_f64_box_xmm0(al_cdr(R1_1)),
-                    [Ctx1_1 | xa_finish_tail(Intail, Ctx1_1, M1_1)];
+                    al_cons(Ctx1_1, xa_finish_tail(Intail, Ctx1_1, M1_1));
                     false -> case (Argc =:= 1) of
                         true -> xa_cg_fixed1(al_nth(1, Binfo), Args, Intail, Ctx, Mod);
                         false -> xa_cg_fixed2(al_nth(1, Binfo), Args, Intail, Ctx, Mod)
@@ -10731,7 +10760,7 @@ xa_cg_f64_builtin(Hname, Binfo, Args, Argc, Intail, Ctx, Mod) ->
 xa_cg_apply_spread_args(Args, Acc) ->
     case al_null(al_cdr(Args)) of
         true -> xa_append_fast(lists:reverse(Acc), al_cdr(al_car(Args)));
-        false -> xa_cg_apply_spread_args(al_cdr(Args), [al_car(Args) | Acc])
+        false -> xa_cg_apply_spread_args(al_cdr(Args), al_cons(al_car(Args), Acc))
     end.
 
 %% True when `(apply fn p... (list ...))` targets an unshadowed known user function with matching spread arity.
@@ -10811,8 +10840,8 @@ xa_cg_apply_builtin_over(Args, Intail, Ctx, Mod) ->
                 false ->
                     M3 = xa_emit(M2, call("rt_b_apply")),
                     case (Intail =:= 2) of
-                        true -> [Ctx2 | M3];
-                        false -> [Ctx2 | xa_finish_tail(Intail, Ctx2, M3)]
+                        true -> al_cons(Ctx2, M3);
+                        false -> al_cons(Ctx2, xa_finish_tail(Intail, Ctx2, M3))
                     end
             end
     end.
@@ -10854,12 +10883,12 @@ xa_cg_apply_tail(Argc, Topsl, Tg, Ctx, Mod) ->
             );
         false -> M3
     end,
-    [Ctx | xa_finish_tail(true, Ctx, M4)].
+    al_cons(Ctx, xa_finish_tail(true, Ctx, M4)).
 
 %% Emit a 0-argument runtime helper call and finalize tail position.
 xa_cg_fixed0(Flbl, Intail, Ctx, Mod) ->
     M1 = xa_emit(Mod, call(Flbl)),
-    [Ctx | xa_finish_tail(Intail, Ctx, M1)].
+    al_cons(Ctx, xa_finish_tail(Intail, Ctx, M1)).
 
 %% Emit a 1-argument runtime helper call (staging arg in `rdi`), using the atomic fast path when applicable.
 xa_cg_fixed1(Flbl, Args, Intail, Ctx, Mod) ->
@@ -10870,18 +10899,18 @@ xa_cg_fixed1(Flbl, Args, Intail, Ctx, Mod) ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_expr(Arg0, nil, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, R1),
-            [Ctx1 | xa_emit(xa_emit(al_cdr(R1), mov_rr(7, 0)), call(Flbl), xa_finish_tail(Intail, Ctx1))]
+            al_cons(Ctx1, xa_emit(xa_emit(al_cdr(R1), mov_rr(7, 0)), call(Flbl), xa_finish_tail(Intail, Ctx1)))
     end.
 
 %% Fast path loading an atomic single argument directly into `rdi` before calling a runtime helper.
 xa_cg_fixed1_atom(Flbl, Arg0, Intail, Ctx, Mod) ->
-    [Ctx | xa_emit(Mod, xa_emit_atom_into(Arg0, 7, Ctx), call(Flbl), xa_finish_tail(Intail, Ctx))].
+    al_cons(Ctx, xa_emit(Mod, xa_emit_atom_into(Arg0, 7, Ctx), call(Flbl), xa_finish_tail(Intail, Ctx))).
 
 %% Emit a 2-argument runtime helper call with operands evaluated into `rdi` and `rsi`.
 xa_cg_fixed2(Flbl, Args, Intail, Ctx, Mod) ->
     Pr = xa_cg_pair_args(al_car(Args), al_nth(1, Args), Ctx, Mod),
     M1 = xa_emit(al_cdr(Pr), call(Flbl)),
-    [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M1)].
+    al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M1)).
 
 %% Check whether an atomic expression is pure, non-mutable, and guaranteed not to trap as an unbound global.
 xa_cg_atom_pure_local_p(Expr, Ctx) ->
@@ -10906,7 +10935,7 @@ xa_cg_load3_args(A1, A2, A3, Ctx, Mod) ->
     case al_truthy(xa_atom_in_p(A3, Ctx)) of
         true -> Pr = xa_cg_pair_args(A1, A2, Ctx, Mod),
         M1 = xa_emit_atom_into(A3, 2, al_car(Pr), al_cdr(Pr)),
-        [al_car(Pr) | M1];
+        al_cons(al_car(Pr), M1);
         false -> case (al_truthy(xa_atom_in_p(A1, Ctx)) andalso
             al_truthy(xa_cg_atom_pure_local_p(A1, Ctx)) andalso
             al_truthy(xa_atom_in_p(A2, Ctx)) andalso
@@ -10917,7 +10946,7 @@ xa_cg_load3_args(A1, A2, A3, Ctx, Mod) ->
             _Th1 = xa_emit(al_cdr(R3), mov_rr(2, 0)),
             _Th2 = xa_emit_atom_into(A1, 7, Ctx1, _Th1),
             _Th3 = xa_emit_atom_into(A2, 6, Ctx1, _Th2),
-            [Ctx1 | _Th3];
+            al_cons(Ctx1, _Th3);
             false -> Saved_1 = xa_fnctx_xfcslot(Ctx),
             Sp = xa_ctx_alloc_slots(2, Ctx),
             S0 = al_car(Sp),
@@ -10931,11 +10960,11 @@ xa_cg_load3_args(A1, A2, A3, Ctx, Mod) ->
             M2 = xa_emit(al_cdr(R2), mov_mr(5, xa_slot_off(S1), 0)),
             R3_1 = xa_cg_expr(A3, nil, Ctx3, M2),
             Ctx4 = xa_ctx_restore_car(Saved_1, R3_1),
-            [Ctx4 | xa_emit(
+            al_cons(Ctx4, xa_emit(
     xa_emit(al_cdr(R3_1), mov_rr(2, 0)),
     mov_rm(7, 5, xa_slot_off(S0)),
     mov_rm(6, 5, xa_slot_off(S1))
-)]
+))
         end
     end.
 
@@ -10980,7 +11009,7 @@ xa_cg_inline_fbip_i64vecset(A1, A2, A3, Intail, Ctx, Mod) ->
         true -> M4;
         false -> xa_emit(M4, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", Lslow))
     end,
-    [Ctx1 | xa_emit(
+    al_cons(Ctx1, xa_emit(
     M5,
     lea_rm(1, 7, 11),
     add_rr(1, 6),
@@ -10993,7 +11022,7 @@ xa_cg_inline_fbip_i64vecset(A1, A2, A3, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, "rt_fbip_i64_vec_set"]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1)
-)].
+)).
 
 %% Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), specializing `-O2` FBIP `i64-vec-set` inline and avoiding unnecessary spills.
 xa_cg_fixed3(Flbl, Args, Intail, Ctx, Mod) ->
@@ -11007,7 +11036,7 @@ xa_cg_fixed3(Flbl, Args, Intail, Ctx, Mod) ->
         false ->
             Pr = xa_cg_load3_args(A1, A2, A3, Ctx, Mod),
             M1 = xa_emit(al_cdr(Pr), call(Flbl)),
-            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M1)]
+            al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M1))
     end.
 
 %% Emit a 4-argument runtime helper call (`rdi`, `rsi`, `rdx`, `rcx`), spilling earlier args when args 3-4 are non-atomic.
@@ -11036,14 +11065,14 @@ xa_cg_fixed4(Flbl, Args, Intail, Ctx, Mod) ->
             M3 = xa_emit(al_cdr(R3), mov_mr(5, xa_slot_off(S2), 0)),
             R4 = xa_cg_expr(A4, nil, Ctx4, M3),
             Ctx5 = xa_ctx_restore_car(Saved, R4),
-            [Ctx5 | xa_emit(
+            al_cons(Ctx5, xa_emit(
     xa_emit(al_cdr(R4), mov_rr(1, 0)),
     mov_rm(7, 5, xa_slot_off(S0)),
     mov_rm(6, 5, xa_slot_off(S1)),
     mov_rm(2, 5, xa_slot_off(S2)),
     call(Flbl),
     xa_finish_tail(Intail, Ctx5)
-)]
+))
     end.
 
 %% Fast path for 4-argument runtime calls when arguments 3 and 4 are atomic.
@@ -11056,7 +11085,7 @@ xa_cg_fixed4_atoms(Flbl, A1, A2, A3, A4, Intail, Ctx, Mod) ->
     _Th4 = xa_emit_atom_into(A4, 1, Ctx1, _Th3),
     _Th5 = xa_cmod_emit([9, Flbl], _Th4),
     _Th6 = xa_finish_tail(Intail, Ctx1, _Th5),
-    [Ctx1 | _Th6].
+    al_cons(Ctx1, _Th6).
 
 %% Emit a variadic runtime builtin call passing argc in `rdi` and a pointer to reverse-order spilled args in `rsi`.
 xa_cg_variadic_builtin(Flbl, Args, Intail, Ctx, Mod) ->
@@ -11071,17 +11100,17 @@ xa_cg_variadic_builtin(Flbl, Args, Intail, Ctx, Mod) ->
             Topsl = ((Base + Argc) - 1),
             Ev = xa_cg_eval_args_rev_slots(Args, Topsl, Ctx1, Mod),
             Ctx2 = xa_ctx_restore_car(Saved, Ev),
-            [Ctx2 | xa_emit(
+            al_cons(Ctx2, xa_emit(
     xa_emit(al_cdr(Ev), mov_ri(7, Argc)),
     lea_rm(6, 5, xa_slot_off(Topsl)),
     call(Flbl),
     xa_finish_tail(Intail, Ctx2)
-)]
+))
     end.
 
 %% Fast path for 0-argument calls to variadic runtime builtins (`rdi = 0`, `rsi = 0`).
 xa_cg_variadic0(Flbl, Intail, Ctx, Mod) ->
-    [Ctx | xa_emit(Mod, mov_ri(7, 0), mov_ri(6, 0), call(Flbl), xa_finish_tail(Intail, Ctx))].
+    al_cons(Ctx, xa_emit(Mod, mov_ri(7, 0), mov_ri(6, 0), call(Flbl), xa_finish_tail(Intail, Ctx))).
 
 %% Emit one inline `car`/`cdr` dereference step (passing `nil` through, checking tag 1, and cold-calling on type error).
 xa_cg_carcdr_step(Off, Slowlbl, Mod) ->
@@ -11139,7 +11168,7 @@ xa_cg_inline_carcdr(Off, Slowlbl, Arg, Intail, Ctx, Mod) ->
             false -> xa_cg_carcdr_step(Off, Slowlbl, al_cdr(R1))
         end
     end,
-    [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)].
+    al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1)).
 
 %% Emit fused two-step inline `caar`/`cadr`/`cdar`/`cddr` dereferences without intermediate function calls.
 xa_cg_inline_carcdr2(Off1, Slow1, Off2, Slow2, Arg, Intail, Ctx, Mod) ->
@@ -11160,7 +11189,7 @@ xa_cg_inline_carcdr2(Off1, Slow1, Off2, Slow2, Arg, Intail, Ctx, Mod) ->
     end,
     _Th2 = xa_cg_carcdr_step(Off2, Slow2, _Th1),
     _Th3 = xa_finish_tail(Intail, Ctx1, _Th2),
-    [Ctx1 | _Th3].
+    al_cons(Ctx1, _Th3).
 
 %% Unroll `(nth k lst)` inline for constant indices `0 <= k <= 7`, falling back to `rt_b_nth` otherwise.
 xa_cg_try_inline_nth_over(Args, Intail, Ctx, Mod) ->
@@ -11207,7 +11236,7 @@ xa_cg_inline_nth(K, Lst, Intail, Ctx, Mod) ->
     _Th10 = xa_cmod_emit([4, 0, 7], _Th9),
     _Th11 = xa_cmod_emit([0, Ldone], _Th10),
     _Th12 = xa_finish_tail(Intail, Ctx1, _Th11),
-    [Ctx1 | _Th12].
+    al_cons(Ctx1, _Th12).
 
 %% Materialize a Lisp boolean (`rt_val_t` vs `nil` = 7) into rax from CPU flags using branchless `cmovcc`.
 xa_emit_bool_cmov(Cc, Mod) ->
@@ -11228,7 +11257,7 @@ xa_cg_inline_null_on(Arg, Intail, Ctx, Mod) ->
     _Th1 = xa_emit(al_cdr(R1), cmp_ri(0, 7)),
     _Th2 = xa_emit_bool_cmov("e", _Th1),
     _Th3 = xa_finish_tail(Intail, Ctx1, _Th2),
-    [Ctx1 | _Th3].
+    al_cons(Ctx1, _Th3).
 
 %% Canonicalize inferred expression types into coarse runtime tag kinds for static predicate folding.
 xa_static_type_kind(Ty, Mod) ->
@@ -11393,7 +11422,7 @@ xa_cg_emit_static_bool(Isone, Intail, Ctx, Mod) ->
         true -> xa_emit(Mod, mov_rrip(0, "rt_val_t"));
         false -> xa_emit(Mod, mov_ri(0, 7))
     end,
-    [Ctx | xa_finish_tail(Intail, Ctx, M1)].
+    al_cons(Ctx, xa_finish_tail(Intail, Ctx, M1)).
 
 %% Emit inline 3-bit low-tag predicate check (`pairp`/`stringp`/`symbolp`/`functionp`) with static folding.
 xa_cg_inline_tagp(Tag, Arg, Intail, Ctx, Mod) ->
@@ -11404,12 +11433,12 @@ xa_cg_inline_tagp(Tag, Arg, Intail, Ctx, Mod) ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_expr(Arg, nil, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, R1),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(R1), lea_rm(1, 0, (0 - Tag))),
     test_ri(1, 7),
     xa_emit_bool_cmov("e"),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Emit branchless inline `numberp` testing both fixnum (tag 0) and bignum (tag 6) via two `cmov` instructions.
@@ -11421,7 +11450,7 @@ xa_cg_inline_nump_on(Arg, Intail, Ctx, Mod) ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_expr(Arg, nil, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, R1),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(R1), mov_rr(2, 0)),
     mov_ri(0, 7),
     mov_rrip(1, "rt_val_t"),
@@ -11431,7 +11460,7 @@ xa_cg_inline_nump_on(Arg, Intail, Ctx, Mod) ->
     test_ri(2, 7),
     cmovcc("e", 0, 1),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Emit a string low-tag (2) guard on rax jumping to `rt_bytes_notstr` unless statically known to be a string.
@@ -11457,7 +11486,7 @@ xa_cg_cat1(Arg, Intail, Ctx, Mod) ->
             R1 = xa_cg_expr(Arg, nil, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, R1),
             M1 = xa_cg_str_tag_chk_rax(nil, al_cdr(R1)),
-            [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)]
+            al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1))
     end.
 
 %% Emit inline `string-length` loading the byte length at `[rax+6]` and tagging it, with cold fallback unless statically `str`.
@@ -11467,13 +11496,13 @@ xa_cg_inline_strlen_on(Arg, Intail, Ctx, Mod) ->
     R1 = xa_cg_expr(Arg, nil, Ctx, Mod),
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     case al_truthy(Isstr) of
-        true -> [Ctx1 | xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, 6)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1))];
+        true -> al_cons(Ctx1, xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, 6)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1)));
         false ->
             Lp1 = xa_cmod_label(".Ls", al_cdr(R1)),
             Lslow = al_car(Lp1),
             Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
             Ldone = al_car(Lp2),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp2), lea_rm(1, 0, -2)),
     test_ri(1, 7),
     jcc("ne", Lslow),
@@ -11485,7 +11514,7 @@ xa_cg_inline_strlen_on(Arg, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, "rt_b_string_length"]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Emit a string low-tag guard on rax jumping to a local slow label unless statically proven `str`.
@@ -11526,7 +11555,7 @@ xa_cg_inline_charcode_on(Arg, Intail, Ctx, Mod) ->
             _Th12 = xa_cmod_emit_cold([9, "rt_b_char_code"], _Th11),
             _Th13 = xa_cmod_emit_cold([7, Ldone], _Th12),
             _Th14 = xa_finish_tail(Intail, Ctx1, _Th13),
-            [Ctx1 | _Th14]
+            al_cons(Ctx1, _Th14)
     end.
 
 %% Emit inline `string-ref` indexing directly into the preallocated 256-entry single-byte string table in `xa_bss_base`.
@@ -11560,7 +11589,7 @@ xa_cg_inline_sref_over(Args, Intail, Ctx, Mod) ->
     _Th17 = xa_cmod_emit_cold([9, "rt_b_string_ref"], _Th16),
     _Th18 = xa_cmod_emit_cold([7, Ldone], _Th17),
     _Th19 = xa_finish_tail(Intail, Ctx1, _Th18),
-    [Ctx1 | _Th19].
+    al_cons(Ctx1, _Th19).
 
 %% Match an unshadowed `(cons a b)` with atomic operands eligible for `-O2` batched 2-cons nursery allocation.
 xa_o2_cons_call_p(Expr, Ctx, Mod) ->
@@ -11599,7 +11628,7 @@ xa_cg_cons2_batch(Outerfirst, A, B, C, Intail, Ctx, Mod) ->
     M13 = xa_emit(M12, mov_mr(10, 0, 1)),
     case al_truthy(Outerfirst) of
         true ->
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     M13,
     xa_emit_atom_into(A, 0, Ctx),
     mov_mr(10, 8, 0),
@@ -11612,9 +11641,9 @@ xa_cg_cons2_batch(Outerfirst, A, B, C, Intail, Ctx, Mod) ->
     mov_mr(10, 40, 0),
     lea_rm(0, 10, 1),
     xa_finish_tail(Intail, Ctx)
-)];
+));
         false ->
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     M13,
     xa_emit_atom_into(A, 0, Ctx),
     mov_mr(10, 8, 0),
@@ -11627,7 +11656,7 @@ xa_cg_cons2_batch(Outerfirst, A, B, C, Intail, Ctx, Mod) ->
     mov_mr(10, 40, 0),
     lea_rm(0, 10, 25),
     xa_finish_tail(Intail, Ctx)
-)]
+))
     end.
 
 %% Emit inline 24-byte nursery bump allocation for `(cons a b)` (or 48-byte `-O2` pair batching) with cold `rt_cons_slow` fallback.
@@ -11648,7 +11677,7 @@ xa_cg_inline_cons_over(Args, Intail, Ctx, Mod) ->
             Lslow = al_car(Lp1),
             Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
             Ldone = al_car(Lp2),
-            [Ctx3 | xa_emit(
+            al_cons(Ctx3, xa_emit(
     xa_emit(al_cdr(Lp2), mov_rr(0, 12)),
     add_ri(0, 24),
     cmp_rr(0, 13),
@@ -11664,7 +11693,7 @@ xa_cg_inline_cons_over(Args, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, "rt_cons_slow"]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx3)
-)]
+))
         end
     end.
 
@@ -11713,7 +11742,7 @@ xa_cg_inline_list_batch(Args, Argc, Intail, Ctx, Mod) ->
     Lslow = al_car(Lp1),
     Lp2 = xa_cmod_label(".Lg", al_cdr(Lp1)),
     Lgo = al_car(Lp2),
-    [Ctx | xa_emit(
+    al_cons(Ctx, xa_emit(
     xa_emit(al_cdr(Lp2), mov_rr(10, 12)),
     lea_rm(0, 12, Totb),
     cmp_rr(0, 13),
@@ -11729,12 +11758,12 @@ xa_cg_inline_list_batch(Args, Argc, Intail, Ctx, Mod) ->
     xa_cg_batch_list_fill(Args, 0, Ctx),
     lea_rm(0, 10, 1),
     xa_finish_tail(Intail, Ctx)
-)].
+)).
 
 %% Compile `(list ...)` via `nil`, single `cons`, batched 2-6 atomic conses, or spilled reverse `rt_b_cons` loop.
 xa_cg_inline_list(Args, Intail, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7))));
         false ->
             Argc = xa_list_len(Args),
             case (Argc =:= 1) of
@@ -11750,7 +11779,7 @@ xa_cg_inline_list(Args, Intail, Ctx, Mod) ->
                     _Th1 = xa_emit(al_cdr(Ev), mov_ri(0, 7)),
                     _Th2 = xa_cg_list_cons_loop_from(Base, (Argc - 1), _Th1),
                     _Th3 = xa_finish_tail(Intail, Ctx2, _Th2),
-                    [Ctx2 | _Th3]
+                    al_cons(Ctx2, _Th3)
                 end
             end
     end.
@@ -11826,13 +11855,13 @@ xa_cg_inline_vec(Args, Argc, Intail, Ctx, Mod) ->
     Totb = (16 + (Argc * 8)),
     case ((Argc =:= 0) orelse al_truthy(xa_all_atoms_in_p(Args, Ctx))) of
         true ->
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     Mod,
     xa_cg_vec_alloc_bump(Totb, Argc),
     xa_cg_vec_fill_atoms(Args, 16, Ctx),
     lea_rm(0, 10, 5),
     xa_finish_tail(Intail, Ctx)
-)];
+));
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             Sp = xa_ctx_alloc_slots(Argc, Ctx),
@@ -11844,7 +11873,7 @@ xa_cg_inline_vec(Args, Argc, Intail, Ctx, Mod) ->
             M2 = xa_cg_vec_fill_slots(Base, 0, Argc, 16, M1),
             Ctx3 = xa_ctx_restore_slot(Saved, Ctx2),
             M3 = xa_emit(M2, lea_rm(0, 10, 5)),
-            [Ctx3 | xa_finish_tail(Intail, Ctx3, M3)]
+            al_cons(Ctx3, xa_finish_tail(Intail, Ctx3, M3))
     end.
 
 %% Check whether all field expressions of a raw `f64` struct constructor can be evaluated unboxed into `xmm0..k-1`.
@@ -11860,7 +11889,7 @@ xa_raw_f64_all_unboxable_p(Es, Idx, Ctx, Mod) ->
 %% Evaluate raw `f64` struct field expressions sequentially into `xmm0..k-1` before allocating the struct.
 xa_cg_raw_f64_eval_xmm(Es, Idx, Ctx, Mod) ->
     case (Es =:= nil orelse Es =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_f64_unboxed(al_car(Es), Idx, Ctx, Mod),
@@ -11946,9 +11975,9 @@ xa_cg_raw_f64_struct(Args, Intail, Ctx, Mod) ->
         _Th4 = xa_cg_raw_f64_store_xmm(0, K, _Th3),
         _Th5 = xa_cmod_emit([14, 0, 10, 5], _Th4),
         _Th6 = xa_finish_tail(Intail, Ctx1, _Th5),
-        [Ctx1 | _Th6];
+        al_cons(Ctx1, _Th6);
         false -> case (K =:= 0) of
-            true -> [Ctx | xa_emit(Mod, xa_cg_raw_f64_struct_alloc(16, TagQ), lea_rm(0, 10, 5), xa_finish_tail(Intail, Ctx))];
+            true -> al_cons(Ctx, xa_emit(Mod, xa_cg_raw_f64_struct_alloc(16, TagQ), lea_rm(0, 10, 5), xa_finish_tail(Intail, Ctx)));
             false -> Saved = xa_fnctx_xfcslot(Ctx),
             Sp = xa_ctx_alloc_slots(K, Ctx),
             Base = al_car(Sp),
@@ -11961,7 +11990,7 @@ xa_cg_raw_f64_struct(Args, Intail, Ctx, Mod) ->
             _Th4_1 = xa_cg_raw_f64_store_slots(Base, 0, K, _Th3_1),
             _Th5_1 = xa_cmod_emit([14, 0, 10, 5], _Th4_1),
             _Th6_1 = xa_finish_tail(Intail, Ctx2, _Th5_1),
-            [Ctx2 | _Th6_1]
+            al_cons(Ctx2, _Th6_1)
         end
     end.
 
@@ -12004,33 +12033,33 @@ xa_cg_raw_checked_ref(Sub, Idx, Intail, Ctx1, Mod) ->
     Mc = xa_cg_emit_raw_vec_chk(Sub, Reqb, Lslow, al_cdr(Lp2)),
     case (Idx =:= 0) of
         true ->
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     Mc,
     mov_rm(0, 0, 3),
     label(Ldone),
     xa_cg_emit_raw_vecref_cold(0, Lslow, Ldone),
     xa_finish_tail(Intail, Ctx1)
-)];
+));
         false ->
             Off = (11 + ((Idx - 1) * 8)),
             case (Sub =:= 120) of
                 true ->
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     Mc,
     movsd_xm(0, 0, Off),
     fun xa_cg_f64_box_xmm0/1,
     label(Ldone),
     xa_cg_emit_raw_vecref_cold(Idx, Lslow, Ldone),
     xa_finish_tail(Intail, Ctx1)
-)];
+));
                 false ->
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     Mc,
     mov_rm(0, 0, Off),
     xa_cg_raw_i64_box_rax(Ldone),
     xa_cg_emit_raw_vecref_cold(Idx, Lslow, Ldone),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
             end
     end.
 
@@ -12118,15 +12147,15 @@ xa_cg_raw_i64_struct(Args, Intail, Ctx, Mod) ->
     K = xa_list_len(Fexprs),
     Totb = (16 + (K * 8)),
     case (K =:= 0) of
-        true -> [Ctx | xa_emit(Mod, xa_cg_raw_struct_alloc(152, 16, TagQ), lea_rm(0, 10, 5), xa_finish_tail(Intail, Ctx))];
+        true -> al_cons(Ctx, xa_emit(Mod, xa_cg_raw_struct_alloc(152, 16, TagQ), lea_rm(0, 10, 5), xa_finish_tail(Intail, Ctx)));
         false -> case al_truthy(xa_all_atoms_in_p(Fexprs, Ctx)) of
-            true -> [Ctx | xa_emit(
+            true -> al_cons(Ctx, xa_emit(
     Mod,
     xa_cg_raw_struct_alloc(152, Totb, TagQ),
     xa_cg_raw_i64_store_atoms(Fexprs, 0, Ctx),
     lea_rm(0, 10, 5),
     xa_finish_tail(Intail, Ctx)
-)];
+));
             false -> Saved = xa_fnctx_xfcslot(Ctx),
             Sp = xa_ctx_alloc_slots(K, Ctx),
             Base = al_car(Sp),
@@ -12139,7 +12168,7 @@ xa_cg_raw_i64_struct(Args, Intail, Ctx, Mod) ->
             _Th4 = xa_cg_raw_i64_store_slots(Fexprs, Base, 0, Ctx2, _Th3),
             _Th5 = xa_cmod_emit([14, 0, 10, 5], _Th4),
             _Th6 = xa_finish_tail(Intail, Ctx2, _Th5),
-            [Ctx2 | _Th6]
+            al_cons(Ctx2, _Th6)
         end
     end.
 
@@ -12190,27 +12219,27 @@ xa_cg_inline_eq_over(Args, Intail, Ctx, Mod) ->
                     R1 = xa_cg_reg_atom(E1, Ctx),
                     R2 = xa_cg_reg_atom(E2, Ctx),
                     case ((not (R1 =:= nil orelse R1 =:= [])) andalso (not (R2 =:= nil orelse R2 =:= []))) of
-                        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit_bool_cmov("e", xa_emit(Mod, cmp_rr(R1, R2))))];
+                        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit_bool_cmov("e", xa_emit(Mod, cmp_rr(R1, R2)))));
                         false -> case (not (R2 =:= nil orelse R2 =:= [])) of
                             true -> Saved = xa_fnctx_xfcslot(Ctx),
                             Res1 = xa_cg_expr(E1, nil, Ctx, Mod),
                             Ctx1 = xa_ctx_restore_car(Saved, Res1),
-                            [Ctx1 | xa_finish_tail(Intail, Ctx1, xa_emit_bool_cmov("e", xa_emit(al_cdr(Res1), cmp_rr(0, R2))))];
+                            al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, xa_emit_bool_cmov("e", xa_emit(al_cdr(Res1), cmp_rr(0, R2)))));
                             false -> case ((not (R1 =:= nil orelse R1 =:= [])) andalso al_truthy(xa_cg_callee_saved_p(R1))) of
                                 true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
                                 Res2 = xa_cg_expr(E2, nil, Ctx, Mod),
                                 Ctx1_1 = xa_ctx_restore_car(Saved_1, Res2),
-                                [Ctx1_1 | xa_finish_tail(Intail, Ctx1_1, xa_emit_bool_cmov("e", xa_emit(al_cdr(Res2), cmp_rr(0, R1))))];
+                                al_cons(Ctx1_1, xa_finish_tail(Intail, Ctx1_1, xa_emit_bool_cmov("e", xa_emit(al_cdr(Res2), cmp_rr(0, R1)))));
                                 false -> case al_truthy(xa_atom_in_p(E2, Ctx)) of
                                     true -> Saved_2 = xa_fnctx_xfcslot(Ctx),
                                     Res1_1 = xa_cg_expr(E1, nil, Ctx, Mod),
                                     Ctx1_2 = xa_ctx_restore_car(Saved_2, Res1_1),
                                     M1 = xa_emit_atom_into(E2, 1, Ctx1_2, al_cdr(Res1_1)),
-                                    [Ctx1_2 | xa_finish_tail(Intail, Ctx1_2, xa_emit_bool_cmov("e", xa_emit(M1, cmp_rr(0, 1))))];
+                                    al_cons(Ctx1_2, xa_finish_tail(Intail, Ctx1_2, xa_emit_bool_cmov("e", xa_emit(M1, cmp_rr(0, 1)))));
                                     false -> Pr = xa_cg_pair_args(E1, E2, Ctx, Mod),
                                     M3 = xa_emit(al_cdr(Pr), cmp_rr(7, 6)),
                                     M4 = xa_emit_bool_cmov("e", M3),
-                                    [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M4)]
+                                    al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M4))
                                 end
                             end
                         end
@@ -12226,7 +12255,7 @@ xa_cg_inline_eq_imm(Expr, Imm, Intail, Ctx, Mod) ->
     _Th1 = xa_emit(al_cdr(R1), cmp_ri(0, Imm)),
     _Th2 = xa_emit_bool_cmov("e", _Th1),
     _Th3 = xa_finish_tail(Intail, Ctx1, _Th2),
-    [Ctx1 | _Th3].
+    al_cons(Ctx1, _Th3).
 
 %% Reduce `equal` against immediate or symbol literals to `eq`, using structural equality otherwise.
 xa_cg_inline_equal_over(Args, Intail, Ctx, Mod) ->
@@ -12238,7 +12267,7 @@ xa_cg_inline_equal_over(Args, Intail, Ctx, Mod) ->
             Pr = xa_cg_pair_args(E1, E2, Ctx, Mod),
             Ctx1 = al_car(Pr),
             M1 = xa_emit(al_cdr(Pr), call("rt_equal_bool"), cmp_ri(0, 0)),
-            [Ctx1 | xa_finish_tail(Intail, Ctx1, xa_emit_bool_cmov("ne", M1))]
+            al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, xa_emit_bool_cmov("ne", M1)))
     end.
 
 %% Compile generic numeric comparison (`<`, `>`, `<=`, `>=`, `=`) with inline fixnum fast path and cold `rt_cmp`/`rt_cmp_i` fallback.
@@ -12273,7 +12302,7 @@ xa_cg_inline_cmp(Cc, Args, Intail, Ctx, Mod) ->
             M16 = xa_cmod_emit_cold([0, Lnan], M15),
             M17 = xa_cmod_emit_cold([4, 0, 7], M16),
             M18 = xa_cmod_emit_cold([7, Ldone], M17),
-            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M18)]
+            al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M18))
         end
     end.
 
@@ -12282,7 +12311,7 @@ xa_cg_inline_cmp_fast(Cc, E1, E2, Intail, Ctx, Mod) ->
     Pr = xa_cg_pair_args(E1, E2, Ctx, Mod),
     M1 = xa_emit(al_cdr(Pr), cmp_rr(7, 6)),
     M2 = xa_emit_bool_cmov(Cc, M1),
-    [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M2)].
+    al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M2)).
 
 %% Compile value-producing numeric comparison against a small fixnum immediate with cold `rt_cmp` fallback for non-fixnums.
 xa_cg_inline_cmp_imm(Cc, E1, K, Intail, Ctx, Mod) ->
@@ -12297,7 +12326,7 @@ xa_cg_inline_cmp_imm(Cc, E1, K, Intail, Ctx, Mod) ->
             Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
             Ldone = al_car(Lp2),
             K8 = (K * 8),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp2), test_ri(0, 7)),
     jcc("ne", Lslow),
     cmp_ri(0, K8),
@@ -12311,7 +12340,7 @@ xa_cg_inline_cmp_imm(Cc, E1, K, Intail, Ctx, Mod) ->
     xa_emit_bool_cmov_cold(Cc),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Fast path for value-producing immediate comparison when the operand is statically proven to be a fixnum.
@@ -12323,7 +12352,7 @@ xa_cg_inline_cmp_imm_fast(Cc, E1, K, Intail, Ctx, Mod) ->
     _Th1 = xa_emit(al_cdr(R1), cmp_ri(0, K8)),
     _Th2 = xa_emit_bool_cmov(Cc, _Th1),
     _Th3 = xa_finish_tail(Intail, Ctx1, _Th2),
-    [Ctx1 | _Th3].
+    al_cons(Ctx1, _Th3).
 
 %% Check whether an integer literal's shifted tagged value (`n * 8`) fits in a signed 32-bit x86-64 immediate.
 xa_small_fix_imm_p(Expr) ->
@@ -12403,7 +12432,7 @@ xa_cg_divmod_pow2_fast(Ismod, E1, D, K, Intail, Ctx, Mod) ->
     R1 = xa_cg_expr(E1, nil, Ctx, Mod),
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     M1 = xa_cg_divmod_pow2_body(Ismod, D, K, al_cdr(R1)),
-    [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)].
+    al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1)).
 
 %% Emit shift/mask instructions for tagged fixnum floor-division or modulo by `2^k`.
 xa_cg_divmod_pow2_body(Ismod, D, K, Mod) ->
@@ -12460,7 +12489,7 @@ xa_cg_divmod_posconst_fast(Ismod, E1, D, Intail, Ctx, Mod) ->
     R1 = xa_cg_expr(E1, nil, Ctx, Mod),
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     M1 = xa_cg_divmod_posconst_body(Ismod, D, al_cdr(R1)),
-    [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)].
+    al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1)).
 
 %% Emit optional post-multiply arithmetic right shift on `rdx` when the magic-division shift count is positive.
 xa_cg_opt_sar_rdx(Sh, Mod) ->
@@ -12540,7 +12569,7 @@ xa_cg_divmod_finish_cold(Slbl, Ldone, Intail, Ctx, Mod) ->
     _Th2 = xa_cmod_emit_cold([9, Slbl], _Th1),
     _Th3 = xa_cmod_emit_cold([7, Ldone], _Th2),
     _Th4 = xa_finish_tail(Intail, Ctx, _Th3),
-    [Ctx | _Th4].
+    al_cons(Ctx, _Th4).
 
 %% Compile unary `(+ x)` / `(* x)` with a runtime fixnum/bignum tag check unless statically proven a fixnum.
 xa_cg_num1_checked(Arg, Intail, Ctx, Mod) ->
@@ -12552,7 +12581,7 @@ xa_cg_num1_checked(Arg, Intail, Ctx, Mod) ->
             Ctx1 = xa_ctx_restore_car(Saved, R1),
             Lp = xa_cmod_label(".Ln", al_cdr(R1)),
             Lok = al_car(Lp),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp), test_ri(0, 7)),
     jcc("e", Lok),
     lea_rm(1, 0, -6),
@@ -12560,19 +12589,19 @@ xa_cg_num1_checked(Arg, Intail, Ctx, Mod) ->
     jcc("ne", "rt_err_not_num"),
     label(Lok),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Compile n-ary `+` (0-arg -> `0`, 1-arg checked identity, 2-arg inline add, >2 left-folded).
 xa_cg_arith_add(Args, Intail, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 0)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 0))));
         false -> case al_null(al_cdr(Args)) of
             true -> xa_cg_num1_checked(al_car(Args), Intail, Ctx, Mod);
             false -> case al_null(al_cdr(al_cdr(Args))) of
                 true -> xa_cg_add2(al_car(Args), al_nth(1, Args), Intail, Ctx, Mod);
                 false -> Fold = ['+', al_car(Args), al_nth(1, Args)],
-                xa_cg_arith_add([Fold | al_cdr(al_cdr(Args))], Intail, Ctx, Mod)
+                xa_cg_arith_add(al_cons(Fold, al_cdr(al_cdr(Args))), Intail, Ctx, Mod)
             end
         end
     end.
@@ -12593,18 +12622,18 @@ xa_cg_add2(E1, E2, Intail, Ctx, Mod) ->
 %% Emit a constant-folded integer result into rax and apply tail handling.
 xa_cg_fold_const(Val, Intail, Ctx, Mod) ->
     M1 = xa_cg_int(Val, Mod),
-    [Ctx | xa_finish_tail(Intail, Ctx, M1)].
+    al_cons(Ctx, xa_finish_tail(Intail, Ctx, M1)).
 
 %% Compile n-ary `-` (0-arg arity error, 1-arg `rt_neg`, 2-arg inline sub, >2 left-folded).
 xa_cg_arith_sub(Args, Intail, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, call("rt_err_arity")))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, call("rt_err_arity"))));
         false -> case al_null(al_cdr(Args)) of
             true -> xa_cg_fixed1("rt_neg", Args, Intail, Ctx, Mod);
             false -> case al_null(al_cdr(al_cdr(Args))) of
                 true -> xa_cg_sub2(al_car(Args), al_nth(1, Args), Intail, Ctx, Mod);
                 false -> Fold = ['-', al_car(Args), al_nth(1, Args)],
-                xa_cg_arith_sub([Fold | al_cdr(al_cdr(Args))], Intail, Ctx, Mod)
+                xa_cg_arith_sub(al_cons(Fold, al_cdr(al_cdr(Args))), Intail, Ctx, Mod)
             end
         end
     end.
@@ -12622,13 +12651,13 @@ xa_cg_sub2(E1, E2, Intail, Ctx, Mod) ->
 %% Compile n-ary `*` (0-arg -> `1`, 1-arg checked identity, 2-arg inline mul, >2 left-folded).
 xa_cg_arith_mul(Args, Intail, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 8)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 8))));
         false -> case al_null(al_cdr(Args)) of
             true -> xa_cg_num1_checked(al_car(Args), Intail, Ctx, Mod);
             false -> case al_null(al_cdr(al_cdr(Args))) of
                 true -> xa_cg_mul2(al_car(Args), al_nth(1, Args), Intail, Ctx, Mod);
                 false -> Fold = ['*', al_car(Args), al_nth(1, Args)],
-                xa_cg_arith_mul([Fold | al_cdr(al_cdr(Args))], Intail, Ctx, Mod)
+                xa_cg_arith_mul(al_cons(Fold, al_cdr(al_cdr(Args))), Intail, Ctx, Mod)
             end
         end
     end.
@@ -12667,7 +12696,7 @@ xa_cg_mul2(E1, E2, Intail, Ctx, Mod) ->
                     M13 = xa_cmod_emit_cold([0, Lslow], M12),
                     M14 = xa_cmod_emit_cold([9, "rt_mul2"], M13),
                     M15 = xa_cmod_emit_cold([7, Ldone], M14),
-                    [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M15)]
+                    al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M15))
                 end
             end
         end
@@ -12688,7 +12717,7 @@ xa_cg_mul2_fast_on(E1, E2, Intail, Ctx, Mod) ->
     M13 = xa_cmod_emit_cold([0, Lslow], M12),
     M14 = xa_cmod_emit_cold([9, "rt_mul2"], M13),
     M15 = xa_cmod_emit_cold([7, Ldone], M14),
-    [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M15)].
+    al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M15)).
 
 %% Compile `*` with one constant factor via inline `imul` and cold `rt_mul2` fallback on non-fixnum or overflow.
 xa_cg_mul_const_on(E1, K, Intail, Ctx, Mod) ->
@@ -12714,7 +12743,7 @@ xa_cg_mul_const_on(E1, K, Intail, Ctx, Mod) ->
             _Th3 = xa_cmod_emit_cold([9, "rt_mul2"], _Th2),
             _Th4 = xa_cmod_emit_cold([7, Ldone], _Th3),
             _Th5 = xa_finish_tail(Intail, Ctx1, _Th4),
-            [Ctx1 | _Th5]
+            al_cons(Ctx1, _Th5)
     end.
 
 %% Fast path for multiplying a proven fixnum by a constant (handling `0`, `1`, and overflow-checked `imul`).
@@ -12724,9 +12753,9 @@ xa_cg_mul_const_fast_on(E1, K, Intail, Ctx, Mod) ->
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     M0 = al_cdr(R1),
     case (K =:= 1) of
-        true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, M0)];
+        true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M0));
         false -> case (K =:= 0) of
-            true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, xa_emit(M0, mov_ri(0, 0)))];
+            true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, xa_emit(M0, mov_ri(0, 0))));
             false -> Lp1 = xa_cmod_label(".Ls", M0),
             Lslow = al_car(Lp1),
             Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
@@ -12741,7 +12770,7 @@ xa_cg_mul_const_fast_on(E1, K, Intail, Ctx, Mod) ->
             _Th3 = xa_cmod_emit_cold([9, "rt_mul2"], _Th2),
             _Th4 = xa_cmod_emit_cold([7, Ldone], _Th3),
             _Th5 = xa_finish_tail(Intail, Ctx1, _Th4),
-            [Ctx1 | _Th5]
+            al_cons(Ctx1, _Th5)
         end
     end.
 
@@ -12772,7 +12801,7 @@ xa_cg_addsub_imm(Op, Slowlbl, E1, K, Intail, Ctx, Mod) ->
             Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
             Ldone = al_car(Lp2),
             K8 = (K * 8),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp2), mov_rr(7, 0)),
     test_ri(0, 7),
     jcc("ne", Lslow),
@@ -12784,7 +12813,7 @@ xa_cg_addsub_imm(Op, Slowlbl, E1, K, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, Slowlbl]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Fast path for adding/subtracting a small immediate on a proven fixnum (eliding `+ 0` and tag check, keeping overflow check).
@@ -12794,14 +12823,14 @@ xa_cg_addsub_imm_fast(Op, Slowlbl, E1, K, Intail, Ctx, Mod) ->
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     M0 = al_cdr(R1),
     case (K =:= 0) of
-        true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, M0)];
+        true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M0));
         false ->
             Lp1 = xa_cmod_label(".Ls", M0),
             Lslow = al_car(Lp1),
             Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
             Ldone = al_car(Lp2),
             K8 = (K * 8),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp2), mov_rr(7, 0)),
     xa_cmod_emit([Op, 0, K8]),
     jcc("o", Lslow),
@@ -12811,7 +12840,7 @@ xa_cg_addsub_imm_fast(Op, Slowlbl, E1, K, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, Slowlbl]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Compile binary fixnum add/sub checking both tags and signed overflow with cold fallback to `rt_add2`/`rt_sub2`.
@@ -12835,7 +12864,7 @@ xa_cg_binfix(Op, Slowlbl, E1, E2, Intail, Ctx, Mod) ->
             M12 = xa_cmod_emit_cold([0, Lslow], M11),
             M13 = xa_cmod_emit_cold([9, Slowlbl], M12),
             M14 = xa_cmod_emit_cold([7, Ldone], M13),
-            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M14)]
+            al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M14))
     end.
 
 %% Fast path for binary add/sub on two proven fixnums, checking only signed overflow.
@@ -12852,7 +12881,7 @@ xa_cg_binfix_fast(Op, Slowlbl, E1, E2, Intail, Ctx, Mod) ->
     M12 = xa_cmod_emit_cold([0, Lslow], M11),
     M13 = xa_cmod_emit_cold([9, Slowlbl], M12),
     M14 = xa_cmod_emit_cold([7, Ldone], M13),
-    [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M14)].
+    al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M14)).
 
 %% Map extra multi-value return indices 4..7 to their thread-local GC-rooted spill offsets in `gs:[232..256]`.
 xa_mv_root_off(Idx) ->
@@ -12873,19 +12902,19 @@ xa_mv_root_off(Idx) ->
 %% Finalize `(values ...)` according to caller position (scalar drop, tail return, mv-let direct, or normal single-value).
 xa_cg_values_finish(Nv, Intail, Ctx, Mod) ->
     case ((Intail =:= true) andalso al_truthy(xa_cg_scalar_return_p(Ctx, Mod))) of
-        true -> [Ctx | xa_finish_tail(true, Ctx, Mod)];
+        true -> al_cons(Ctx, xa_finish_tail(true, Ctx, Mod));
         false -> case (Intail =:= true) of
             true -> xa_cg_values_finish_tail(Nv, Ctx, Mod);
             false -> case (Intail =:= 2) of
                 true -> xa_cg_values_finish_mv(Nv, Ctx, Mod);
-                false -> [Ctx | Mod]
+                false -> al_cons(Ctx, Mod)
             end
         end
     end.
 
 %% Publish the multi-value frame marker (`gs:[224] = rsp`) and count (`gs:[216] = nv`) for an enclosing `mv-let`.
 xa_cg_values_finish_mv(Nv, Ctx, Mod) ->
-    [Ctx | xa_emit(Mod, mov_gsr(224, 4), mov_ri(9, Nv), mov_gsr(216, 9))].
+    al_cons(Ctx, xa_emit(Mod, mov_gsr(224, 4), mov_ri(9, Nv), mov_gsr(216, 9))).
 
 %% Tear down a non-leaf frame and stamp `gs:[224]` with the caller's post-`ret` `rsp` so `mv-let` recognizes the multi-value return.
 xa_cg_values_finish_tail(Nv, Ctx, Mod) ->
@@ -12897,7 +12926,7 @@ xa_cg_values_finish_tail(Nv, Ctx, Mod) ->
     case al_truthy(xa_fnctx_xfcleaf(Ctx)) of
         true -> xa_cg_values_finish_leaf(Nv, Ctx, Mg);
         false ->
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     Mg,
     xa_emit_prof_exit_in(Ctx),
     mov_rm(15, 5, -32),
@@ -12910,12 +12939,12 @@ xa_cg_values_finish_tail(Nv, Ctx, Mod) ->
     mov_ri(9, Nv),
     mov_gsr(216, 9),
     ret()
-)]
+))
     end.
 
 %% Publish multi-value metadata for a leaf function returning directly via `ret`.
 xa_cg_values_finish_leaf(Nv, Ctx, Mod) ->
-    [Ctx | xa_emit(Mod, lea_rm(9, 4, 8), mov_gsr(224, 9), mov_ri(9, Nv), mov_gsr(216, 9), ret())].
+    al_cons(Ctx, xa_emit(Mod, lea_rm(9, 4, 8), mov_gsr(224, 9), mov_ri(9, Nv), mov_gsr(216, 9), ret())).
 
 %% Load spilled `(values ...)` results into return registers (`rax`, `rdx`, `rcx`, `r8`) and extra TLS slots (indices 4..7).
 xa_cg_values_load_regs_from(Base, Nv, Idx, Mod) ->
@@ -13075,7 +13104,7 @@ xa_cg_mvlet_store_loop(Exactp, Vars, Idx, Ctx, Mod, Acc) ->
                     M1 = xa_cg_mvlet_emit_slot(Exactp, Idx, Sl, Mod),
                     Loc = [1, Sl, 0],
                     Ent = [Vname, Loc, 0],
-                    xa_cg_mvlet_store_loop(Exactp, al_cdr(Vars), (Idx + 1), Ctx1, M1, [Ent | Acc])
+                    xa_cg_mvlet_store_loop(Exactp, al_cdr(Vars), (Idx + 1), Ctx1, M1, al_cons(Ent, Acc))
             end
     end.
 
@@ -13085,7 +13114,7 @@ xa_cg_mvlet_store_reg(Exactp, Vname, Idx, Reg, Remregs, Remvars, Ctx, Mod, Acc) 
     Ctx1 = xa_fnctx_upd(Ctx, ':freeregs', Remregs),
     Loc = [0, Reg, 0],
     Ent = [Vname, Loc, 0],
-    xa_cg_mvlet_store_loop(Exactp, Remvars, (Idx + 1), Ctx1, M1, [Ent | Acc]).
+    xa_cg_mvlet_store_loop(Exactp, Remvars, (Idx + 1), Ctx1, M1, al_cons(Ent, Acc)).
 
 %% Bind stored `mv-let` variables (invalidating shadowed FBIP uniqueness), compile the body, and restore outer scope.
 xa_cg_mvlet_finish(Exactp, Vars, Body, Intail, Savedenv, Savedslot, Savedregs, Savedfix, Ctx1, M1) ->
@@ -13102,7 +13131,7 @@ xa_cg_mvlet_finish(Exactp, Vars, Body, Intail, Savedenv, Savedslot, Savedregs, S
         _Rec = al_car(Rb),
         xa_fnctx_upd(_Rec, ':env', Savedenv, ':slot', Savedslot, ':freeregs', Savedregs, ':fix', Savedfix)
     end,
-    [Ctx4 | al_cdr(Rb)].
+    al_cons(Ctx4, al_cdr(Rb)).
 
 %% Fast `-O2` `mv-let` path when the producer is statically proven to return the exact arity (1..4), skipping TLS MV protocol.
 xa_cg_mvlet_exact(Vars, Prod, Body, Intail, Ctx, Mod) ->
@@ -13221,11 +13250,11 @@ xa_case_scan_dense(Cls, Arm, State, Arms, Defbody) ->
             Hd = al_car(Cl),
             Body = al_cdr(Cl),
             case al_truthy(xa_case_is_def_head_p(Hd)) of
-                true -> [State, lists:reverse(Arms), [true | Body]];
+                true -> [State, lists:reverse(Arms), al_cons(true, Body)];
                 false ->
                     Ks = xa_case_norm_datums(Hd),
                     Nstate = xa_case_dense_add_keys(Ks, Arm, State),
-                    xa_case_scan_dense(al_cdr(Cls), (Arm + 1), Nstate, [[Arm | Body] | Arms], Defbody)
+                    xa_case_scan_dense(al_cdr(Cls), (Arm + 1), Nstate, al_cons(al_cons(Arm, Body), Arms), Defbody)
             end
     end.
 
@@ -13246,7 +13275,7 @@ xa_case_emit_jtbl_data(Tid, Cur, Lim, Kmap, Dlbl, Mod) ->
 %% Emit labeled arm bodies for a jump-table `case` (used by both dense integer and perfect-hash symbol jump tables).
 xa_case_emit_arms(Arms, Tid, Ldone, Intail, Ctx, Mod) ->
     case (Arms =:= nil orelse Arms =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             Ent = al_car(Arms),
@@ -13303,16 +13332,16 @@ xa_cg_case_jtbl(Keye, Mink, Span, Kmap, Arms, Defbody, Intail, Ctx, Mod) ->
     Rd = xa_cg_case_def_body(Defbody, Intail, Ctx2, M14),
     Ctx3 = xa_ctx_restore_car(Saved, Rd),
     case (Intail =:= true) of
-        true -> [Ctx3 | al_cdr(Rd)];
+        true -> al_cons(Ctx3, al_cdr(Rd));
         false ->
             M15 = xa_emit(al_cdr(Rd), label(Ldone)),
-            [Ctx3 | M15]
+            al_cons(Ctx3, M15)
     end.
 
 %% Emit the default arm of a jump-table `case`, returning `nil` (7) when no default clause is present.
 xa_cg_case_def_body(Defbody, Intail, Ctx, Mod) ->
     case (Defbody =:= nil orelse Defbody =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7))));
         false -> xa_cg_seq(al_cdr(Defbody), Intail, Ctx, Mod)
     end.
 
@@ -13361,7 +13390,7 @@ xa_cg_case_cmp_list(Ks, Koff, Lhit, Ctx, Mod) ->
 %% Compile fallback `case` clauses as a sequential test-and-branch chain against the spilled discriminant slot.
 xa_cg_case_chain_loop(Cls, Koff, Ldone, Intail, Ctx, Mod) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [Ctx | xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7)))];
+        true -> al_cons(Ctx, xa_finish_tail(Intail, Ctx, xa_emit(Mod, mov_ri(0, 7))));
         false ->
             Cl = al_car(Cls),
             Hd = al_car(Cl),
@@ -13413,7 +13442,7 @@ xa_symcase_add_keys(Ks, Arm, State) ->
                                 true -> [nil, 0, 0, 0, nil, nil];
                                 false ->
                                     Nkmap = xa_sb_put(Low, Arm, Kmap),
-                                    Nsyms = [[Low | Arm] | Syms],
+                                    Nsyms = al_cons(al_cons(Low, Arm), Syms),
                                     case (Cnt =:= 0) of
                                         true -> xa_symcase_add_keys(al_cdr(Ks), Arm, [true, 1, Slen, Slen, Nkmap, Nsyms]);
                                         false ->
@@ -13443,12 +13472,12 @@ xa_case_scan_sym(Cls, Arm, State, Arms, Defbody) ->
             Hd = al_car(Cl),
             Body = al_cdr(Cl),
             case al_truthy(xa_case_is_def_head_p(Hd)) of
-                true -> [State, lists:reverse(Arms), [true | Body]];
+                true -> [State, lists:reverse(Arms), al_cons(true, Body)];
                 false -> case (Hd =:= nil orelse Hd =:= []) of
                     true -> [[nil, 0, 0, 0, nil, nil], lists:reverse(Arms), Defbody];
                     false -> Ks = xa_case_norm_datums(Hd),
                     Nstate = xa_symcase_add_keys(Ks, Arm, State),
-                    xa_case_scan_sym(al_cdr(Cls), (Arm + 1), Nstate, [[Arm | Body] | Arms], Defbody)
+                    xa_case_scan_sym(al_cdr(Cls), (Arm + 1), Nstate, al_cons(al_cons(Arm, Body), Arms), Defbody)
                 end
             end
         end
@@ -13495,8 +13524,8 @@ xa_symcase_key(S, Sel1, Sel2) ->
 %% Build candidate byte-offset selectors `0..lim-1` plus `-1` (last byte) and `-2` (midpoint) for symbol discrimination.
 xa_symcase_cands_loop(Cur, Lim, Acc) ->
     case (Cur >= Lim) of
-        true -> lists:reverse([-2 | [-1 | Acc]]);
-        false -> xa_symcase_cands_loop((Cur + 1), Lim, [Cur | Acc])
+        true -> lists:reverse([-2 | al_cons(-1, Acc)]);
+        false -> xa_symcase_cands_loop((Cur + 1), Lim, al_cons(Cur, Acc))
     end.
 
 %% Append clamped selectors (`-100 - k`) for offsets `k` in `cur..lim-1`, which only some (longer) names reach, so
@@ -13504,7 +13533,7 @@ xa_symcase_cands_loop(Cur, Lim, Acc) ->
 xa_symcase_clamp_cands_loop(Cur, Lim, Acc) ->
     case (Cur >= Lim) of
         true -> lists:reverse(Acc);
-        false -> xa_symcase_clamp_cands_loop((Cur + 1), Lim, [(-100 - Cur) | Acc])
+        false -> xa_symcase_clamp_cands_loop((Cur + 1), Lim, al_cons((-100 - Cur), Acc))
     end.
 
 %% Search selector triples `a < b < c` drawn in order from `cs` for a collision-free 3-byte pre-key; nil if none.
@@ -13540,7 +13569,7 @@ xa_symcase_find_sels3(Syms, C1, C2, C3) ->
 xa_symcase_take(Xs, N, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (N =< 0)) of
         true -> lists:reverse(Acc);
-        false -> xa_symcase_take(al_cdr(Xs), (N - 1), [al_car(Xs) | Acc])
+        false -> xa_symcase_take(al_cdr(Xs), (N - 1), al_cons(al_car(Xs), Acc))
     end.
 
 %% Test whether a 1- or 2-byte selector pair assigns a unique pre-key to every symbol in the `case`.
@@ -13553,7 +13582,14 @@ xa_symcase_pair_keys(Syms, Sel1, Sel2, Seen, Acc) ->
             Kstr = al_str(K),
             case al_truthy(xa_sb_has_p(Kstr, Seen)) of
                 true -> nil;
-                false -> xa_symcase_pair_keys(al_cdr(Syms), Sel1, Sel2, xa_sb_put(Kstr, true, Seen), [[K | It] | Acc])
+                false ->
+                    xa_symcase_pair_keys(
+                        al_cdr(Syms),
+                        Sel1,
+                        Sel2,
+                        xa_sb_put(Kstr, true, Seen),
+                        al_cons(al_cons(K, It), Acc)
+                    )
             end
     end.
 
@@ -13614,7 +13650,15 @@ xa_symcase_pair_keys3(Syms, Sel1, Sel2, Sel3, Seen, Acc) ->
             Kstr = al_str(K),
             case al_truthy(xa_sb_has_p(Kstr, Seen)) of
                 true -> nil;
-                false -> xa_symcase_pair_keys3(al_cdr(Syms), Sel1, Sel2, Sel3, xa_sb_put(Kstr, true, Seen), [[K | It] | Acc])
+                false ->
+                    xa_symcase_pair_keys3(
+                        al_cdr(Syms),
+                        Sel1,
+                        Sel2,
+                        Sel3,
+                        xa_sb_put(Kstr, true, Seen),
+                        al_cons(al_cons(K, It), Acc)
+                    )
             end
     end.
 
@@ -13678,7 +13722,7 @@ xa_symcase_try_slots(Klist, Mask, Mult, Sh, Smap) ->
         false ->
             It = al_car(Klist),
             Key = al_car(It),
-            Slot = ((al_wrap((Key * Mult)) bsr Sh) band Mask),
+            Slot = ((al_wrap((Key * Mult)) bsr (Sh band 63)) band Mask),
             Sstr = al_str(Slot),
             case al_truthy(xa_sb_has_p(Sstr, Smap)) of
                 true -> nil;
@@ -13694,7 +13738,7 @@ xa_symcase_try_shifts(Klist, Mask, Mult, Shifts) ->
             Sh = al_car(Shifts),
             Hit = xa_symcase_try_slots(Klist, Mask, Mult, Sh, nil),
             case al_null((Hit =:= nil orelse Hit =:= [])) of
-                true -> [Sh | Hit];
+                true -> al_cons(Sh, Hit);
                 false -> xa_symcase_try_shifts(Klist, Mask, Mult, al_cdr(Shifts))
             end
     end.
@@ -13707,7 +13751,7 @@ xa_symcase_try_mults(Klist, Mask, Mults, Shifts) ->
             Mult = al_car(Mults),
             Hit = xa_symcase_try_shifts(Klist, Mask, Mult, Shifts),
             case al_null((Hit =:= nil orelse Hit =:= [])) of
-                true -> [Mult | Hit];
+                true -> al_cons(Mult, Hit);
                 false -> xa_symcase_try_mults(Klist, Mask, al_cdr(Mults), Shifts)
             end
     end.
@@ -13783,7 +13827,7 @@ xa_symcase_solve(Syms, Cnt, Minlen, Maxlen) ->
 %% Intern all symbol literals referenced by a symbol-`case` dispatch table and return their `xsym_*` label map.
 xa_symcase_intern_all(Syms, Map, Mod) ->
     case (Syms =:= nil orelse Syms =:= []) of
-        true -> [Map | Mod];
+        true -> al_cons(Map, Mod);
         false ->
             Low = al_car(al_car(Syms)),
             Pair = xa_cmod_intern_sym(Low, Mod),
@@ -13946,8 +13990,8 @@ xa_cg_case_symjtbl(Keye, Minlen, Maxlen, Syms, Arms, Defbody, Sol, Intail, Ctx, 
     Rd = xa_cg_case_def_body(Defbody, Intail, Ctx2, Me1),
     Ctx3 = xa_ctx_restore_car(Saved, Rd),
     case (Intail =:= true) of
-        true -> [Ctx3 | al_cdr(Rd)];
-        false -> [Ctx3 | xa_emit(al_cdr(Rd), label(Ldone))]
+        true -> al_cons(Ctx3, al_cdr(Rd));
+        false -> al_cons(Ctx3, xa_emit(al_cdr(Rd), label(Ldone)))
     end.
 
 %% Attempt to compile a `case` expression as an O(1) perfect-hash symbol jump table, returning `nil` if ineligible.
@@ -14015,10 +14059,10 @@ xa_cg_case(Args, Intail, Ctx, Mod) ->
                             Rc = xa_cg_case_chain_loop(Cls, Koff, Ldone, Intail, Ctx2, al_cdr(Lp)),
                             Ctx3 = xa_ctx_restore_car(Saved, Rc),
                             case (Intail =:= true) of
-                                true -> [Ctx3 | al_cdr(Rc)];
+                                true -> al_cons(Ctx3, al_cdr(Rc));
                                 false ->
                                     M2 = xa_emit(al_cdr(Rc), label(Ldone)),
-                                    [Ctx3 | M2]
+                                    al_cons(Ctx3, M2)
                             end
                     end
             end
@@ -14030,7 +14074,7 @@ xa_cg_case_empty(Keye, Intail, Ctx, Mod) ->
     Rk = xa_cg_expr(Keye, nil, Ctx, Mod),
     Ctx1 = xa_ctx_restore_car(Saved, Rk),
     M1 = xa_emit(al_cdr(Rk), mov_ri(0, 7)),
-    [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)].
+    al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1)).
 
 %% Emit a fused tag-5 + header-subtag conditional branch (matching raw structs 120/152 alongside boxed vec 104 for `vecp`).
 xa_cg_branch_tag5p(Sub, Arg, Wanttrue, Lbl, Ctx, Mod) ->
@@ -14053,7 +14097,7 @@ xa_cg_branch_tag5p(Sub, Arg, Wanttrue, Lbl, Ctx, Mod) ->
                     M4 = xa_emit(M3, mov_rm(1, 0, -5)),
                     case (Sub =:= 104) of
                         true ->
-                            [Ctx1 | xa_emit(
+                            al_cons(Ctx1, xa_emit(
     M4,
     mov_rr(2, 1),
     and_ri(1, 232),
@@ -14063,8 +14107,8 @@ xa_cg_branch_tag5p(Sub, Arg, Wanttrue, Lbl, Ctx, Mod) ->
     cmp_ri(2, 152),
     jcc("e", Lbl),
     label(Lfail)
-)];
-                        false -> [Ctx1 | xa_emit(M4, and_ri(1, 248), cmp_ri(1, Sub), jcc("e", Lbl), label(Lfail))]
+));
+                        false -> al_cons(Ctx1, xa_emit(M4, and_ri(1, 248), cmp_ri(1, Sub), jcc("e", Lbl), label(Lfail)))
                     end
             end
     end.
@@ -14079,7 +14123,7 @@ xa_cg_branch_tag5p_false(Sub, Lbl, Ctx, Mod) ->
         true ->
             Lp = xa_cmod_label(".Lok", M4),
             Lok = al_car(Lp),
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     xa_emit(al_cdr(Lp), mov_rr(2, 1)),
     and_ri(1, 232),
     cmp_ri(1, 104),
@@ -14088,8 +14132,8 @@ xa_cg_branch_tag5p_false(Sub, Lbl, Ctx, Mod) ->
     cmp_ri(2, 152),
     jcc("ne", Lbl),
     label(Lok)
-)];
-        false -> [Ctx | xa_emit(M4, and_ri(1, 248), cmp_ri(1, Sub), jcc("ne", Lbl))]
+));
+        false -> al_cons(Ctx, xa_emit(M4, and_ri(1, 248), cmp_ri(1, Sub), jcc("ne", Lbl)))
     end.
 
 %% Compile a value-producing tag-5 heap-subtag predicate (`vecp`, `mapp`, `f64p`, etc.) with static folding and branchless `cmov`.
@@ -14113,7 +14157,7 @@ xa_cg_inline_tag5p(Sub, Arg, Intail, Ctx, Mod) ->
                 true ->
                     Lp2 = xa_cmod_label(".Lh", M5),
                     Lhit = al_car(Lp2),
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Lp2), and_ri(1, 232)),
     cmp_ri(1, 104),
     jcc("e", Lhit),
@@ -14125,9 +14169,9 @@ xa_cg_inline_tag5p(Sub, Arg, Intail, Ctx, Mod) ->
     mov_rrip(0, "rt_val_t"),
     label(Ldone),
     xa_finish_tail(Intail, Ctx1)
-)];
+));
                 false ->
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     M5,
     and_ri(1, 248),
     cmp_ri(1, Sub),
@@ -14135,7 +14179,7 @@ xa_cg_inline_tag5p(Sub, Arg, Intail, Ctx, Mod) ->
     cmovcc("e", 0, 1),
     label(Ldone),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
             end
     end.
 
@@ -14152,7 +14196,7 @@ xa_cg_inline_tag5len_off(Sub, Off, Slowlbl, Arg, Intail, Ctx, Mod) ->
     R1 = xa_cg_expr(Arg, nil, Ctx, Mod),
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     case al_truthy(Isslice) of
-        true -> [Ctx1 | xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, Off)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1))];
+        true -> al_cons(Ctx1, xa_emit(xa_emit(al_cdr(R1), mov_rm(0, 0, Off)), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1)));
         false ->
             Lp1 = xa_cmod_label(".Ls", al_cdr(R1)),
             Lslow = al_car(Lp1),
@@ -14162,7 +14206,7 @@ xa_cg_inline_tag5len_off(Sub, Off, Slowlbl, Arg, Intail, Ctx, Mod) ->
                 true -> al_cdr(Lp2);
                 false -> xa_emit(al_cdr(Lp2), lea_rm(1, 0, -5), test_ri(1, 7), jcc("ne", Lslow))
             end,
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     M0,
     mov_rm(1, 0, -5),
     and_ri(1, 248),
@@ -14176,7 +14220,7 @@ xa_cg_inline_tag5len_off(Sub, Off, Slowlbl, Arg, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, Slowlbl]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Emit a fixnum tag check on index register `rsi` unless statically proven a fixnum.
@@ -14231,12 +14275,12 @@ xa_cg_inline_vecref_over(Args, Intail, Ctx, Mod) ->
             Ctx1 = al_car(Pr),
             case (al_truthy(Isvec) andalso al_truthy(Ifix) andalso al_truthy(Inb)) of
                 true ->
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Pr), lea_rm(2, 7, 11)),
     add_rr(2, 6),
     mov_rm(0, 2, 0),
     xa_finish_tail(Intail, Ctx1)
-)];
+));
                 false ->
                     Lp1 = xa_cmod_label(".Ls", al_cdr(Pr)),
                     Lslow = al_car(Lp1),
@@ -14244,7 +14288,7 @@ xa_cg_inline_vecref_over(Args, Intail, Ctx, Mod) ->
                     Ldone = al_car(Lp2),
                     M7 = xa_cg_vecref_tag5_chk_ex(Isvec, Istag5, 7, Lslow, al_cdr(Lp2)),
                     M8 = xa_cg_vecref_idx_tag(Ifix, Lslow, M7),
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     case al_truthy(Inb) of
         true -> M8;
         false -> xa_emit(M8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", Lslow))
@@ -14257,7 +14301,7 @@ xa_cg_inline_vecref_over(Args, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, "rt_b_vec_ref"]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
             end
     end.
 
@@ -14281,7 +14325,7 @@ xa_cg_inline_vecref_const(Vexpr, Idx, Intail, Ctx, Mod) ->
         R1 = xa_cg_expr(Vexpr, nil, Ctx, Mod),
         Ctx1 = xa_ctx_restore_car(Saved, R1),
         M1 = xa_emit(al_cdr(R1), mov_rm(0, 0, 11)),
-        [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)];
+        al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1));
         false -> case (is_number(Nf) andalso (Idx >= 0) andalso (Idx =< Nf)) of
             true -> case al_truthy(Israw) of
                 true -> Vloc = case (Idx >= 1) of
@@ -14313,7 +14357,7 @@ xa_cg_inline_vecref_const(Vexpr, Idx, Intail, Ctx, Mod) ->
                     R1_3 = xa_cg_expr(Vexpr, nil, Ctx, Mod),
                     Ctx1_3 = xa_ctx_restore_car(Saved_3, R1_3),
                     M1_1 = xa_emit(al_cdr(R1_3), mov_rm(0, 0, (11 + (Idx * 8)))),
-                    [Ctx1_3 | xa_finish_tail(Intail, Ctx1_3, M1_1)]
+                    al_cons(Ctx1_3, xa_finish_tail(Intail, Ctx1_3, M1_1))
                 end
             end;
             false -> Isvec = case xa_bce_bvec_p(Vexpr, Ctx, Mod) of
@@ -14342,14 +14386,14 @@ xa_cg_inline_vecref_const(Vexpr, Idx, Intail, Ctx, Mod) ->
             case (al_truthy(Isvec) andalso al_truthy(Inb)) of
                 true ->
                     M11 = xa_emit(al_cdr(R1_4), mov_rm(0, 0, (11 + I8))),
-                    [Ctx1_4 | xa_finish_tail(Intail, Ctx1_4, M11)];
+                    al_cons(Ctx1_4, xa_finish_tail(Intail, Ctx1_4, M11));
                 false ->
                     Lp1 = xa_cmod_label(".Ls", al_cdr(R1_4)),
                     Lslow = al_car(Lp1),
                     Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
                     Ldone = al_car(Lp2),
                     M7 = xa_cg_vecref_tag5_chk_ex(Isvec, Istag5, 0, Lslow, al_cdr(Lp2)),
-                    [Ctx1_4 | xa_emit(
+                    al_cons(Ctx1_4, xa_emit(
     case al_truthy(Inb) of
         true -> M7;
         false -> xa_emit(M7, mov_rm(1, 0, 3), cmp_ri(1, Idx), jcc("be", Lslow))
@@ -14362,7 +14406,7 @@ xa_cg_inline_vecref_const(Vexpr, Idx, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, "rt_b_vec_ref"]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1_4)
-)]
+))
             end
         end
     end.
@@ -14392,14 +14436,14 @@ xa_cg_inline_cca_over(Args, Intail, Ctx, Mod) ->
     Ctx1 = al_car(Pr),
     case (al_truthy(Isstr) andalso al_truthy(Isidx) andalso al_truthy(Inb)) of
         true ->
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Pr), mov_rr(1, 6)),
     sar_ri(1, 3),
     lea_rm(2, 7, 14),
     movzx_rx8(0, 2, 1),
     shl_ri(0, 3),
     xa_finish_tail(Intail, Ctx1)
-)];
+));
         false ->
             Lp1 = xa_cmod_label(".Ls", al_cdr(Pr)),
             Lslow = al_car(Lp1),
@@ -14408,7 +14452,7 @@ xa_cg_inline_cca_over(Args, Intail, Ctx, Mod) ->
             M3 = xa_cg_cca_idx_chk(Isidx, Lslow, xa_cg_cca_str_chk(Isstr, Lslow, al_cdr(Lp2))),
             M4 = xa_emit(M3, mov_rr(1, 6)),
             M5 = xa_emit(M4, sar_ri(1, 3)),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     case al_truthy(Inb) of
         true -> M5;
         false -> xa_emit(M5, mov_rm(2, 7, 6), cmp_rr(1, 2), jcc("ae", Lslow))
@@ -14421,7 +14465,7 @@ xa_cg_inline_cca_over(Args, Intail, Ctx, Mod) ->
     xa_cmod_emit_cold([9, "rt_b_char_code_at"]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx1)
-)]
+))
     end.
 
 %% Emit an `-O2` inline fast path for `bytes-skip-ws` handling 0 or 1 leading ASCII space without a runtime call.
@@ -14469,7 +14513,7 @@ xa_cg_inline_bytes_skip_ws_over(Args, Intail, Ctx, Mod) ->
     _Th29 = xa_cmod_emit_cold([9, "rt_b_bytes_skip_ws"], _Th28),
     _Th30 = xa_cmod_emit_cold([7, Ldone], _Th29),
     _Th31 = xa_finish_tail(Intail, Ctx1, _Th30),
-    [Ctx1 | _Th31].
+    al_cons(Ctx1, _Th31).
 
 %% Emit direct-trap tag checks and bounds-checked inline load for `-O2` `bytes-u32-at` (0), `bytes-u64-at` (1), and `bytes-i64-at` (2).
 xa_cg_inline_bytes_at_body(Width, Kind, Sreg, Ireg, Isstr, Isidx, Intail, Ctx, Mod) ->
@@ -14494,13 +14538,13 @@ xa_cg_inline_bytes_at_body(Width, Kind, Sreg, Ireg, Isstr, Isidx, Intail, Ctx, M
         add_rr(2, 1)
     ),
     case (Kind =:= 0) of
-        true -> [Ctx | xa_emit(M3, mov_rm32(0, 2, 0), shl_ri(0, 3), xa_finish_tail(Intail, Ctx))];
+        true -> al_cons(Ctx, xa_emit(M3, mov_rm32(0, 2, 0), shl_ri(0, 3), xa_finish_tail(Intail, Ctx)));
         false -> case (Kind =:= 1) of
             true -> Lp1 = xa_cmod_label(".Lu64b", M3),
             Lcold = al_car(Lp1),
             Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
             Ldone = al_car(Lp2),
-            [Ctx | xa_emit(
+            al_cons(Ctx, xa_emit(
     al_cdr(Lp2),
     mov_rm(0, 2, 0),
     mov_rr(1, 0),
@@ -14512,10 +14556,10 @@ xa_cg_inline_bytes_at_body(Width, Kind, Sreg, Ireg, Isstr, Isidx, Intail, Ctx, M
     xa_cmod_emit_cold([9, "rt_b_bytes_u64_at"]),
     xa_cmod_emit_cold([7, Ldone]),
     xa_finish_tail(Intail, Ctx)
-)];
+));
             false -> Lp = xa_cmod_label(".Ld", M3),
             Ldone_1 = al_car(Lp),
-            [Ctx | xa_emit(al_cdr(Lp), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(Ldone_1), xa_finish_tail(Intail, Ctx))]
+            al_cons(Ctx, xa_emit(al_cdr(Lp), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(Ldone_1), xa_finish_tail(Intail, Ctx)))
         end
     end.
 
@@ -14542,7 +14586,7 @@ xa_cg_inline_bytes_at_over(Width, Kind, Args, Intail, Ctx, Mod) ->
             true -> Mod;
             false -> xa_emit(Mod, lea_rm(1, Rs, -2), test_ri(1, 7), jcc("ne", "rt_bytes_notstr"))
         end,
-        [Ctx | xa_emit(
+        al_cons(Ctx, xa_emit(
     M1,
     mov_rm(2, Rs, 6),
     cmp_ri(2, (Iexpr + 4)),
@@ -14550,7 +14594,7 @@ xa_cg_inline_bytes_at_over(Width, Kind, Args, Intail, Ctx, Mod) ->
     mov_rm32(0, Rs, (Iexpr + 14)),
     shl_ri(0, 3),
     xa_finish_tail(Intail, Ctx)
-)];
+));
         false -> case (al_null((Rs =:= nil orelse Rs =:= [])) andalso al_null((Ri =:= nil orelse Ri =:= []))) of
             true -> xa_cg_inline_bytes_at_body(Width, Kind, Rs, Ri, Isstr, Isidx, Intail, Ctx, Mod);
             false -> case ((Kind =:= 0) andalso
@@ -14655,7 +14699,7 @@ xa_cg_inline_sliceref_over(Args, Intail, Ctx, Mod) ->
     _Th14 = xa_cmod_emit([40, 0, 2, 6], _Th13),
     _Th15 = xa_cmod_emit([34, 0, 3], _Th14),
     _Th16 = xa_finish_tail(Intail, Ctx1, _Th15),
-    [Ctx1 | _Th16].
+    al_cons(Ctx1, _Th16).
 
 %% Emit a fixnum low-tag check on one register jumping to `rt_err_not_num` unless statically proven a fixnum.
 xa_cg_chk_fix_reg(Reg, Isfix, Mod) ->
@@ -14704,13 +14748,13 @@ xa_cg_branch_fx_cmp(Cc, E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
                     R1 = xa_cg_expr_fx(E1, Ctx, Mod),
                     Ctx1 = xa_ctx_restore_car(Saved, R1),
                     K8 = (E2 * 8),
-                    [Ctx1 | xa_emit(al_cdr(R1), cmp_ri(0, K8), jcc(Jccuse, Lbl))];
+                    al_cons(Ctx1, xa_emit(al_cdr(R1), cmp_ri(0, K8), jcc(Jccuse, Lbl)));
                     false -> Saved_1 = xa_fnctx_xfcslot(Ctx),
                     R1_1 = xa_cg_expr(E1, nil, Ctx, Mod),
                     Ctx1_1 = xa_ctx_restore_car(Saved_1, R1_1),
                     M0 = xa_cg_chk_fix_reg(0, nil, al_cdr(R1_1)),
                     K8_1 = (E2 * 8),
-                    [Ctx1_1 | xa_emit(M0, cmp_ri(0, K8_1), jcc(Jccuse, Lbl))]
+                    al_cons(Ctx1_1, xa_emit(M0, cmp_ri(0, K8_1), jcc(Jccuse, Lbl)))
                 end
             end;
         false ->
@@ -14737,7 +14781,7 @@ xa_cg_branch_fx_cmp(Cc, E1, E2, Wanttrue, Lbl, Ctx, Mod) ->
                 true -> xa_cg_branch_cmp_fast(Jccuse, E1, E2, Lbl, Ctx, Mod);
                 false ->
                     Pr = xa_cg_pair_args_fx(E1, E2, Ctx, Mod),
-                    [al_car(Pr) | xa_emit(al_cdr(Pr), xa_cg_chk_fix2(Isf1, Isf2), cmp_rr(7, 6), jcc(Jccuse, Lbl))]
+                    al_cons(al_car(Pr), xa_emit(al_cdr(Pr), xa_cg_chk_fix2(Isf1, Isf2), cmp_rr(7, 6), jcc(Jccuse, Lbl)))
             end
     end.
 
@@ -14754,13 +14798,13 @@ xa_cg_inline_fxcmp(Cc, Args, Intail, Ctx, Mod) ->
                     R1 = xa_cg_expr_fx(E1, Ctx, Mod),
                     Ctx1 = xa_ctx_restore_car(Saved, R1),
                     K8 = (E2 * 8),
-                    [Ctx1 | xa_emit(al_cdr(R1), cmp_ri(0, K8), xa_emit_bool_cmov(Cc), xa_finish_tail(Intail, Ctx1))];
+                    al_cons(Ctx1, xa_emit(al_cdr(R1), cmp_ri(0, K8), xa_emit_bool_cmov(Cc), xa_finish_tail(Intail, Ctx1)));
                     false -> Saved_1 = xa_fnctx_xfcslot(Ctx),
                     R1_1 = xa_cg_expr(E1, nil, Ctx, Mod),
                     Ctx1_1 = xa_ctx_restore_car(Saved_1, R1_1),
                     M0 = xa_cg_chk_fix_reg(0, nil, al_cdr(R1_1)),
                     K8_1 = (E2 * 8),
-                    [Ctx1_1 | xa_emit(M0, cmp_ri(0, K8_1), xa_emit_bool_cmov(Cc), xa_finish_tail(Intail, Ctx1_1))]
+                    al_cons(Ctx1_1, xa_emit(M0, cmp_ri(0, K8_1), xa_emit_bool_cmov(Cc), xa_finish_tail(Intail, Ctx1_1)))
                 end
             end;
         false ->
@@ -14790,7 +14834,7 @@ xa_cg_inline_fxcmp(Cc, Args, Intail, Ctx, Mod) ->
                     M0_1 = xa_cg_chk_fix2(Isf1, Isf2, al_cdr(Pr)),
                     M1 = xa_emit(M0_1, cmp_rr(7, 6)),
                     M2 = xa_emit_bool_cmov(Cc, M1),
-                    [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M2)]
+                    al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M2))
             end
     end.
 
@@ -14810,7 +14854,7 @@ xa_cg_inline_fxneg_on(E1, Intail, Ctx, Mod) ->
     _Th3 = xa_cg_chk_fix_reg(0, Isf1, _Th2),
     _Th4 = xa_cmod_emit([61, 0], _Th3),
     _Th5 = xa_finish_tail(Intail, Ctx1, _Th4),
-    [Ctx1 | _Th5].
+    al_cons(Ctx1, _Th5).
 
 %% Emit a binary fixnum ALU op (`add`/`sub`/`or`/`and`/`xor`) using direct reg-reg or reserved scratch-reg (`r10`/`r9`/`r11`) targeting when safe.
 xa_cg_inline_fxbin_alu(Rrop, Comm, E1, E2, Intail, Ctx, Mod) ->
@@ -14841,10 +14885,10 @@ xa_cg_inline_fxbin_alu(Rrop, Comm, E1, E2, Intail, Ctx, Mod) ->
             (al_truthy(xa_cmod_o2_p(Mod)) andalso al_truthy(xa_cg_fx_tree_p(E1, Ctx, Mod))))) of
         true -> Saved = xa_fnctx_xfcslot(Ctx),
         Ev = case al_truthy(xa_atom_in_p(E1, Ctx)) of
-            true -> [Ctx | xa_emit_atom_into(E1, 0, Ctx, Mod)];
+            true -> al_cons(Ctx, xa_emit_atom_into(E1, 0, Ctx, Mod));
             false ->
                 Rr = xa_cg_expr_fx(E1, Ctx, Mod),
-                [xa_ctx_restore_car(Saved, Rr) | al_cdr(Rr)]
+                al_cons(xa_ctx_restore_car(Saved, Rr), al_cdr(Rr))
         end,
         Ctx1 = al_car(Ev),
         _Th1 = Ev,
@@ -14853,7 +14897,7 @@ xa_cg_inline_fxbin_alu(Rrop, Comm, E1, E2, Intail, Ctx, Mod) ->
         _Th4 = xa_cg_chk_fix_reg(R2, Isf2, _Th3),
         _Th5 = xa_cmod_emit([Rrop, 0, R2], _Th4),
         _Th6 = xa_finish_tail(Intail, Ctx1, _Th5),
-        [Ctx1 | _Th6];
+        al_cons(Ctx1, _Th6);
         false -> case (al_truthy(Comm) andalso
             al_null((R1 =:= nil orelse R1 =:= [])) andalso
             (al_truthy(xa_atom_in_p(E2, Ctx)) orelse
@@ -14861,10 +14905,10 @@ xa_cg_inline_fxbin_alu(Rrop, Comm, E1, E2, Intail, Ctx, Mod) ->
                 (al_truthy(xa_cmod_o2_p(Mod)) andalso al_truthy(xa_cg_fx_tree_p(E2, Ctx, Mod))))) of
             true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
             Ev_1 = case al_truthy(xa_atom_in_p(E2, Ctx)) of
-                true -> [Ctx | xa_emit_atom_into(E2, 0, Ctx, Mod)];
+                true -> al_cons(Ctx, xa_emit_atom_into(E2, 0, Ctx, Mod));
                 false ->
                     Rr_1 = xa_cg_expr_fx(E2, Ctx, Mod),
-                    [xa_ctx_restore_car(Saved_1, Rr_1) | al_cdr(Rr_1)]
+                    al_cons(xa_ctx_restore_car(Saved_1, Rr_1), al_cdr(Rr_1))
             end,
             Ctx1_1 = al_car(Ev_1),
             _Th1_1 = Ev_1,
@@ -14873,7 +14917,7 @@ xa_cg_inline_fxbin_alu(Rrop, Comm, E1, E2, Intail, Ctx, Mod) ->
             _Th4_1 = xa_cg_chk_fix_reg(R1, Isf1, _Th3_1),
             _Th5_1 = xa_cmod_emit([Rrop, 0, R1], _Th4_1),
             _Th6_1 = xa_finish_tail(Intail, Ctx1_1, _Th5_1),
-            [Ctx1_1 | _Th6_1];
+            al_cons(Ctx1_1, _Th6_1);
             false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso
                 al_null(xa_fnctx_xfcleaf(Ctx)) andalso
                 al_null(xa_atom_in_p(E1, Ctx)) andalso
@@ -14894,11 +14938,11 @@ xa_cg_inline_fxbin_alu(Rrop, Comm, E1, E2, Intail, Ctx, Mod) ->
                     true -> xa_cmod_emit([Rrop, 0, Treg], M2);
                     false -> xa_cmod_emit([Rrop, 0, 6], xa_emit(xa_emit(M2, mov_rr(6, 0)), mov_rr(0, Treg)))
                 end,
-                [Ctx2 | xa_finish_tail(Intail, Ctx2, M3)];
+                al_cons(Ctx2, xa_finish_tail(Intail, Ctx2, M3));
                 false -> Pr = xa_cg_pair_args_alu_fx(E1, E2, Ctx, Mod),
                 M0 = xa_cg_chk_fix_alu(Isf1, Isf2, al_cdr(Pr)),
                 M1_1 = xa_cmod_emit([Rrop, 0, 6], M0),
-                [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M1_1)]
+                al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M1_1))
             end
         end
     end.
@@ -14926,11 +14970,11 @@ xa_cg_inline_fx_riop(Riop, E1, K, Intail, Ctx, Mod) ->
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     M0 = xa_cg_chk_fix_reg(0, Isf1, al_cdr(R1)),
     case ((K =:= 0) andalso (not (Riop =:= 31))) of
-        true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, M0)];
+        true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M0));
         false ->
             K8 = (K * 8),
             M1 = xa_cmod_emit([Riop, 0, K8], M0),
-            [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)]
+            al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1))
     end.
 
 %% Compile `fxand`/`fxor`/`fxxor` inline on tagged fixnums (low 3 tag bits remain 0) with small-immediate specialization.
@@ -14969,7 +15013,7 @@ xa_cg_inline_fxmul_on(E1, E2, Intail, Ctx, Mod) ->
             M0 = xa_cg_chk_fix_alu(Isf1, Isf2, al_cdr(Pr)),
             M1 = xa_emit(M0, sar_ri(0, 3)),
             M2 = xa_emit(M1, imul_rr(0, 6)),
-            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M2)]
+            al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M2))
         end
     end.
 
@@ -14986,20 +15030,20 @@ xa_cg_inline_fxmul_const_on(E1, K, Intail, Ctx, Mod) ->
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     M0 = xa_cg_chk_fix_reg(0, Isf1, al_cdr(R1)),
     case (K =:= 1) of
-        true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, M0)];
+        true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M0));
         false -> case (K =:= 0) of
-            true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, xa_emit(M0, mov_ri(0, 0)))];
+            true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, xa_emit(M0, mov_ri(0, 0))));
             false -> case (K =:= -1) of
-                true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, xa_emit(M0, neg_r(0)))];
+                true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, xa_emit(M0, neg_r(0))));
                 false -> P2 = case (K > 0) of
                     true -> xa_pow2_exp(K);
                     false -> nil
                 end,
                 case al_null((P2 =:= nil orelse P2 =:= [])) of
-                    true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, xa_emit(M0, shl_ri(0, P2)))];
+                    true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, xa_emit(M0, shl_ri(0, P2))));
                     false -> case al_truthy(xa_i32_fits(K)) of
-                        true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, xa_emit(M0, imul_rri(0, 0, K)))];
-                        false -> [Ctx1 | xa_emit(M0, mov_ri(1, K), imul_rr(0, 1), xa_finish_tail(Intail, Ctx1))]
+                        true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, xa_emit(M0, imul_rri(0, 0, K))));
+                        false -> al_cons(Ctx1, xa_emit(M0, mov_ri(1, K), imul_rr(0, 1), xa_finish_tail(Intail, Ctx1)))
                     end
                 end
             end
@@ -15022,7 +15066,7 @@ xa_cg_inline_fxdivmod(Ismod, E1, E2, Intail, Ctx, Mod) ->
                 _Th3 = xa_cg_chk_fix_reg(0, nil, _Th2),
                 _Th4 = xa_cg_divmod_pow2_body(Ismod, E2, P2, _Th3),
                 _Th5 = xa_finish_tail(Intail, Ctx1, _Th4),
-                [Ctx1 | _Th5]
+                al_cons(Ctx1, _Th5)
         end;
         false -> case (is_number(E2) andalso (E2 >= 1) andalso (E2 =< 2147483647)) of
             true -> case al_truthy(Isf1) of
@@ -15036,7 +15080,7 @@ xa_cg_inline_fxdivmod(Ismod, E1, E2, Intail, Ctx, Mod) ->
                     _Th3_1 = xa_cg_chk_fix_reg(0, nil, _Th2_1),
                     _Th4_1 = xa_cg_divmod_posconst_body(Ismod, E2, _Th3_1),
                     _Th5_1 = xa_finish_tail(Intail, Ctx1_1, _Th4_1),
-                    [Ctx1_1 | _Th5_1]
+                    al_cons(Ctx1_1, _Th5_1)
             end;
             false -> case al_truthy(Ismod) of
                 true -> xa_cg_fixed2("rt_b_fx_mod", [E1, E2], Intail, Ctx, Mod);
@@ -15072,7 +15116,7 @@ xa_cg_inline_fxshl_on(E1, E2, Intail, Ctx, Cmod) ->
             M2 = xa_emit(M1, sar_ri(1, 3)),
             M3 = xa_emit(M2, mov_rr(0, 7)),
             M4 = xa_emit(M3, shl_rcl(0)),
-            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M4)]
+            al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M4))
     end.
 
 %% Emit a constant-shift `fxshl` on a tag-checked fixnum (no-op when shift is 0).
@@ -15088,10 +15132,10 @@ xa_cg_inline_fxshl_const_on(E1, Sh, Intail, Ctx, Mod) ->
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     M0 = xa_cg_chk_fix_reg(0, Isf1, al_cdr(R1)),
     case (Sh =:= 0) of
-        true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, M0)];
+        true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M0));
         false ->
             M1 = xa_emit(M0, shl_ri(0, Sh)),
-            [Ctx1 | xa_finish_tail(Intail, Ctx1, M1)]
+            al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M1))
     end.
 
 %% Compile arithmetic `fxshr` inline via constant shift or variable untag-shift-retag sequence.
@@ -15123,7 +15167,7 @@ xa_cg_inline_fxshr_on(E1, E2, Intail, Ctx, Cmod) ->
             M4 = xa_emit(M3, sar_ri(0, 3)),
             M5 = xa_emit(M4, sar_rcl(0)),
             M6 = xa_emit(M5, shl_ri(0, 3)),
-            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M6)]
+            al_cons(al_car(Pr), xa_finish_tail(Intail, al_car(Pr), M6))
     end.
 
 %% Emit a constant arithmetic right shift on a fixnum using fast shift+mask when `sh <= 60`.
@@ -15139,16 +15183,16 @@ xa_cg_inline_fxshr_const_on(E1, Sh, Intail, Ctx, Mod) ->
     Ctx1 = xa_ctx_restore_car(Saved, R1),
     M0 = xa_cg_chk_fix_reg(0, Isf1, al_cdr(R1)),
     case (Sh =:= 0) of
-        true -> [Ctx1 | xa_finish_tail(Intail, Ctx1, M0)];
+        true -> al_cons(Ctx1, xa_finish_tail(Intail, Ctx1, M0));
         false -> case (Sh =< 60) of
             true -> xa_cg_inline_fxshr_fast(Sh, Ctx1, M0, Intail);
-            false -> [Ctx1 | xa_emit(M0, sar_ri(0, 3), sar_ri(0, Sh), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1))]
+            false -> al_cons(Ctx1, xa_emit(M0, sar_ri(0, 3), sar_ri(0, Sh), shl_ri(0, 3), xa_finish_tail(Intail, Ctx1)))
         end
     end.
 
 %% Fast path for `(fxshr x sh)` (`1 <= sh <= 60`): shift tagged fixnum directly and clear the low 3 tag bits.
 xa_cg_inline_fxshr_fast(Sh, Ctx, Mod, Intail) ->
-    [Ctx | xa_emit(Mod, sar_ri(0, Sh), and_ri(0, -8), xa_finish_tail(Intail, Ctx))].
+    al_cons(Ctx, xa_emit(Mod, sar_ri(0, Sh), and_ri(0, -8), xa_finish_tail(Intail, Ctx))).
 
 %% Check whether a parameter name is still marked true (loop-invariant) in the LICM AVL set.
 xa_licm_in_set_p(Nm, Set) ->
@@ -15232,7 +15276,7 @@ xa_licm_inv_loop(Stk, Fname, Arity, Pnames, HasTco, Cands) ->
                                                 al_pairp(al_cdr(Args)) andalso
                                                 al_pairp(al_cdr(al_cdr(Args)))) of
                                                 true ->
-                                                    S1_1 = [[al_nth(1, Args) | Shad] | Rem],
+                                                    S1_1 = al_cons(al_cons(al_nth(1, Args), Shad), Rem),
                                                     Nshad_1 = xa_sym_set_add_list(al_car(Args), Shad),
                                                     xa_licm_inv_loop(
                                                         xa_push_exprs_with(Nshad_1, S1_1, al_cdr(al_cdr(Args))),
@@ -15262,7 +15306,7 @@ xa_licm_inv_loop(Stk, Fname, Arity, Pnames, HasTco, Cands) ->
                                                     true -> case (is_list(Args) andalso Args =/= []) of
                                                         true ->
                                                             xa_licm_inv_loop(
-                                                                [[al_car(Args) | Shad] | xa_push_case_clauses(al_cdr(Args), Shad, Rem)],
+                                                                al_cons(al_cons(al_car(Args), Shad), xa_push_case_clauses(al_cdr(Args), Shad, Rem)),
                                                                 Fname,
                                                                 Arity,
                                                                 Pnames,
@@ -15275,7 +15319,7 @@ xa_licm_inv_loop(Stk, Fname, Arity, Pnames, HasTco, Cands) ->
                                                         true -> xa_licm_inv_loop(xa_push_cond_clauses(Args, Shad, Rem), Fname, Arity, Pnames, HasTco, Cands);
                                                         false -> case (Hn =:= "__xa_setq") of
                                                             true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                                true -> xa_licm_inv_loop([[al_nth(1, Args) | Shad] | Rem], Fname, Arity, Pnames, HasTco, Cands);
+                                                                true -> xa_licm_inv_loop(al_cons(al_cons(al_nth(1, Args), Shad), Rem), Fname, Arity, Pnames, HasTco, Cands);
                                                                 false -> xa_licm_inv_loop(Rem, Fname, Arity, Pnames, HasTco, Cands)
                                                             end;
                                                             false -> case ((Hn =:= Fname) andalso al_null(xa_avl_get(Hn, Shad)) andalso (xa_list_len(Args) =:= Arity)) of
@@ -15332,7 +15376,7 @@ xa_licm_safe_fix_loop(Wl, Invset, Shad, Ctx, Mod) ->
                                 Args = al_cdr(Expr),
                                 Argc = xa_list_len(Args),
                                 case ((Argc =:= 1) andalso (Hn =:= "fx-")) of
-                                    true -> xa_licm_safe_fix_loop([al_car(Args) | Rem], Invset, Shad, Ctx, Mod);
+                                    true -> xa_licm_safe_fix_loop(al_cons(al_car(Args), Rem), Invset, Shad, Ctx, Mod);
                                     false -> case ((Argc =:= 2) andalso
                                         ((Hn =:= "fx+") orelse
                                             (Hn =:= "fx-") orelse
@@ -15342,7 +15386,7 @@ xa_licm_safe_fix_loop(Wl, Invset, Shad, Ctx, Mod) ->
                                             (Hn =:= "fxxor") orelse
                                             (Hn =:= "fxshl") orelse
                                             (Hn =:= "fxshr"))) of
-                                        true -> xa_licm_safe_fix_loop([al_car(Args) | [al_nth(1, Args) | Rem]], Invset, Shad, Ctx, Mod);
+                                        true -> xa_licm_safe_fix_loop([al_car(Args) | al_cons(al_nth(1, Args), Rem)], Invset, Shad, Ctx, Mod);
                                         false -> nil
                                     end
                                 end
@@ -15439,7 +15483,7 @@ xa_licm_trapfree_loop(Wl, Invset, Shad, Ctx, Mod) ->
                                             true -> nil;
                                             false ->
                                                 xa_licm_trapfree_loop(
-                                                    [[al_car(Args) | Depth] | [[al_nth(1, Args) | (Depth + 1)] | Rem]],
+                                                    [al_cons(al_car(Args), Depth) | al_cons(al_cons(al_nth(1, Args), (Depth + 1)), Rem)],
                                                     Invset,
                                                     Shad,
                                                     Ctx,
@@ -15453,7 +15497,7 @@ xa_licm_trapfree_loop(Wl, Invset, Shad, Ctx, Mod) ->
                                                     true -> nil;
                                                     false ->
                                                         xa_licm_trapfree_loop(
-                                                            [[al_car(Args) | Depth] | [[al_nth(1, Args) | (Depth + 1)] | Rem]],
+                                                            [al_cons(al_car(Args), Depth) | al_cons(al_cons(al_nth(1, Args), (Depth + 1)), Rem)],
                                                             Invset,
                                                             Shad,
                                                             Ctx,
@@ -15469,7 +15513,7 @@ xa_licm_trapfree_loop(Wl, Invset, Shad, Ctx, Mod) ->
                                                         true -> nil;
                                                         false ->
                                                             Folded = xa_f64_left_fold(al_sym(Fop), al_car(Args), al_cdr(Args)),
-                                                            xa_licm_trapfree_loop([[Folded | Depth] | Rem], Invset, Shad, Ctx, Mod)
+                                                            xa_licm_trapfree_loop(al_cons(al_cons(Folded, Depth), Rem), Invset, Shad, Ctx, Mod)
                                                     end;
                                                     false -> nil
                                                 end
@@ -15491,7 +15535,7 @@ xa_licm_hoistable_p(Expr, Invset, Shad, Ctx, Mod) ->
         true -> nil;
         false -> case (not (xa_expr_type(Expr, Ctx, Mod) =:= "f64")) of
             true -> nil;
-            false -> case al_truthy(xa_licm_trapfree_loop([[Expr | 0]], Invset, Shad, Ctx, Mod)) of
+            false -> case al_truthy(xa_licm_trapfree_loop([al_cons(Expr, 0)], Invset, Shad, Ctx, Mod)) of
                 true ->
                     xa_f64_unboxable_p(Expr, Ctx, Mod, 0);
                 false -> nil
@@ -15560,7 +15604,7 @@ xa_licm_gpr_fix_loop(Wl, Invset, Shad, Ctx, Mod) ->
                                     case ((Argc =:= 1) andalso (Hn =:= "fx-")) of
                                         true -> case (Depth >= 7) of
                                             true -> nil;
-                                            false -> xa_licm_gpr_fix_loop([[al_car(Args) | (Depth + 1)] | Rem], Invset, Shad, Ctx, Mod)
+                                            false -> xa_licm_gpr_fix_loop(al_cons(al_cons(al_car(Args), (Depth + 1)), Rem), Invset, Shad, Ctx, Mod)
                                         end;
                                         false -> case ((Argc =:= 2) andalso
                                             ((Hn =:= "fx+") orelse
@@ -15575,7 +15619,7 @@ xa_licm_gpr_fix_loop(Wl, Invset, Shad, Ctx, Mod) ->
                                                 true -> nil;
                                                 false ->
                                                     xa_licm_gpr_fix_loop(
-                                                        [[al_car(Args) | (Depth + 1)] | [[al_nth(1, Args) | (Depth + 1)] | Rem]],
+                                                        [al_cons(al_car(Args), (Depth + 1)) | al_cons(al_cons(al_nth(1, Args), (Depth + 1)), Rem)],
                                                         Invset,
                                                         Shad,
                                                         Ctx,
@@ -15989,7 +16033,7 @@ xa_licm_gpr_cand_type(Expr, Invset, Shad, Ctx, Mod, HasCfext, HasXmm) ->
             Args = al_cdr(Expr),
             case al_truthy(xa_licm_gpr_len_ok_p(Hn, Args, Invset, Shad, Ctx, Mod, HasCfext)) of
                 true -> 1;
-                false -> case al_truthy(xa_licm_gpr_fix_loop([[Expr | 0]], Invset, Shad, Ctx, Mod)) of
+                false -> case al_truthy(xa_licm_gpr_fix_loop([al_cons(Expr, 0)], Invset, Shad, Ctx, Mod)) of
                     true -> 1;
                     false -> case al_truthy(xa_licm_gpr_struct_ref_ok_p(Hn, Args, Invset, Shad, Ctx, Mod)) of
                         true -> xa_expr_type(Expr, Ctx, Mod);
@@ -16003,7 +16047,7 @@ xa_licm_gpr_cand_type(Expr, Invset, Shad, Ctx, Mod, HasCfext, HasXmm) ->
 xa_licm_push_seq_rev(Rxs, Shad, Stk) ->
     case (Rxs =:= nil orelse Rxs =:= []) of
         true -> Stk;
-        false -> xa_licm_push_seq_rev(al_cdr(Rxs), Shad, [[al_car(Rxs) | Shad] | Stk])
+        false -> xa_licm_push_seq_rev(al_cdr(Rxs), Shad, al_cons(al_cons(al_car(Rxs), Shad), Stk))
     end.
 
 %% Push a sequence of expressions onto the LICM worklist with shared lexical shadowing.
@@ -16017,7 +16061,7 @@ xa_licm_let_rhss_rev(Bnds, Acc) ->
         false ->
             B = al_car(Bnds),
             case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
-                true -> xa_licm_let_rhss_rev(al_cdr(Bnds), [al_nth(1, B) | Acc]);
+                true -> xa_licm_let_rhss_rev(al_cdr(Bnds), al_cons(al_nth(1, B), Acc));
                 false -> xa_licm_let_rhss_rev(al_cdr(Bnds), Acc)
             end
     end.
@@ -16025,12 +16069,12 @@ xa_licm_let_rhss_rev(Bnds, Acc) ->
 %% Collect `let*` RHS expressions paired with their incrementally shadowed sets in reverse order for LICM traversal.
 xa_licm_letstar_rev(Bnds, Shad, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [Shad | Acc];
+        true -> al_cons(Shad, Acc);
         false ->
             B = al_car(Bnds),
             case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
                 true ->
-                    Nacc = [[al_nth(1, B) | Shad] | Acc],
+                    Nacc = al_cons(al_cons(al_nth(1, B), Shad), Acc),
                     Nshad = case is_atom(al_car(B)) of
                         true -> xa_avl_put(al_str(al_car(B)), true, Shad);
                         false -> Shad
@@ -16046,7 +16090,7 @@ xa_licm_push_pairs(Ps, Stk) ->
         true -> Stk;
         false ->
             P = al_car(Ps),
-            xa_licm_push_pairs(al_cdr(Ps), [P | Stk])
+            xa_licm_push_pairs(al_cdr(Ps), al_cons(P, Stk))
     end.
 
 %% Push `case` clause bodies onto the LICM worklist.
@@ -16090,17 +16134,17 @@ xa_licm_push_form(Hn, Args, Shad, Rem) ->
                 false -> case (Hn =:= "mv-let") of
                     true -> Nshad_1 = xa_sym_set_add_list(al_car(Args), Shad),
                     S1_1 = xa_licm_push_seq(al_cdr(al_cdr(Args)), Nshad_1, Rem),
-                    [[al_nth(1, Args) | Shad] | S1_1];
+                    al_cons(al_cons(al_nth(1, Args), Shad), S1_1);
                     false -> case (Hn =:= "lambda") of
                         true -> Nshad_2 = xa_sym_set_add_list(xa_param_names_list(al_car(Args), nil), Shad),
                         xa_licm_push_seq(al_cdr(Args), Nshad_2, Rem);
                         false -> case (Hn =:= "case") of
-                            true -> [[al_car(Args) | Shad] | xa_licm_push_case_rev(lists:reverse(al_cdr(Args)), Shad, Rem)];
+                            true -> al_cons(al_cons(al_car(Args), Shad), xa_licm_push_case_rev(lists:reverse(al_cdr(Args)), Shad, Rem));
                             false -> case (Hn =:= "cond") of
                                 true -> xa_licm_push_cond_rev(lists:reverse(Args), Shad, Rem);
                                 false -> case ((Hn =:= "__xa_uniq") orelse (Hn =:= "__xa_setq")) of
                                     true -> case al_pairp(al_cdr(Args)) of
-                                        true -> [[al_nth(1, Args) | Shad] | Rem];
+                                        true -> al_cons(al_cons(al_nth(1, Args), Shad), Rem);
                                         false -> Rem
                                     end;
                                     false -> xa_licm_push_seq(Args, Shad, Rem)
@@ -16151,7 +16195,7 @@ xa_licm_collect_loop(Stk, Invset, Ctx, Mod, HasXmm, HasCfext, Nf64, Ngpr, Cands)
                                     HasCfext,
                                     (Nf64 + 1),
                                     Ngpr,
-                                    [[Expr, 3, 0, "f64"] | Cands]
+                                    al_cons([Expr, 3, 0, "f64"], Cands)
                                 )
                         end;
                         false -> Gty = case (Ngpr < 6) of
@@ -16181,7 +16225,7 @@ xa_licm_collect_loop(Stk, Invset, Ctx, Mod, HasXmm, HasCfext, Nf64, Ngpr, Cands)
                                     HasCfext,
                                     Nf64,
                                     (Ngpr + 1),
-                                    [[Expr, 1, 0, Gty] | Cands]
+                                    al_cons([Expr, 1, 0, Gty], Cands)
                                 )
                             end
                         end
@@ -16259,7 +16303,7 @@ xa_expr_mentions_licm_loop(Wl) ->
                     false -> xa_expr_mentions_licm_loop(Rem)
                 end;
                 false -> case (is_list(E) andalso E =/= []) of
-                    true -> xa_expr_mentions_licm_loop([al_car(E) | [al_cdr(E) | Rem]]);
+                    true -> xa_expr_mentions_licm_loop([al_car(E) | al_cons(al_cdr(E), Rem)]);
                     false -> xa_expr_mentions_licm_loop(Rem)
                 end
             end
@@ -16287,7 +16331,7 @@ xa_licm_find_cand(Expr, Cands, Idx, Shad) ->
 xa_licm_subst_list(Xs, Shad, Kstk, Cands) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_licm_subst_cont(nil, Kstk, Cands);
-        false -> xa_licm_subst_eval(al_car(Xs), Shad, [[0, nil, al_cdr(Xs), Shad] | Kstk], Cands)
+        false -> xa_licm_subst_eval(al_car(Xs), Shad, al_cons([0, nil, al_cdr(Xs), Shad], Kstk), Cands)
     end.
 
 %% CPS-style helper substituting LICM candidates across `case` clause bodies while leaving datum heads untouched.
@@ -16296,7 +16340,12 @@ xa_licm_subst_clauses(Cls, Shad, Kstk, Cands) ->
         true -> xa_licm_subst_cont(nil, Kstk, Cands);
         false ->
             Cl0 = al_car(Cls),
-            xa_licm_subst_list(al_cdr(Cl0), Shad, [[4, nil, al_cdr(Cls), al_car(Cl0), Shad] | Kstk], Cands)
+            xa_licm_subst_list(
+                al_cdr(Cl0),
+                Shad,
+                al_cons([4, nil, al_cdr(Cls), al_car(Cl0), Shad], Kstk),
+                Cands
+            )
     end.
 
 %% CPS-style helper substituting LICM candidates in `let`/`let*` bindings and bodies while tracking lexical shadowing.
@@ -16304,14 +16353,14 @@ xa_licm_subst_let(Hd, Args, Shad, Kstk, Cands) ->
     Bnds = al_car(Args),
     Body = al_cdr(Args),
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> xa_licm_subst_list(Body, Shad, [[1, [Hd, nil]] | Kstk], Cands);
+        true -> xa_licm_subst_list(Body, Shad, al_cons([1, [Hd, nil]], Kstk), Cands);
         false ->
             B0 = al_car(Bnds),
             Isstar = (al_str(Hd) =:= "let*"),
             xa_licm_subst_eval(
                 al_nth(1, B0),
                 Shad,
-                [[2, Hd, nil, al_cdr(Bnds), Body, al_car(B0), Shad, Isstar] | Kstk],
+                al_cons([2, Hd, nil, al_cdr(Bnds), Body, al_car(B0), Shad, Isstar], Kstk),
                 Cands
             )
     end.
@@ -16320,7 +16369,7 @@ xa_licm_subst_let(Hd, Args, Shad, Kstk, Cands) ->
 xa_licm_subst_cond(Hd, Args, Shad, Kstk, Cands) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> xa_licm_subst_cont([Hd], Kstk, Cands);
-        false -> xa_licm_subst_list(al_car(Args), Shad, [[3, nil, al_cdr(Args), Shad] | Kstk], Cands)
+        false -> xa_licm_subst_list(al_car(Args), Shad, al_cons([3, nil, al_cdr(Args), Shad], Kstk), Cands)
     end.
 
 %% CPS-style AST rewriter replacing every unshadowed occurrence of a hoisted LICM expression with its `__xa_licm_N` temp symbol.
@@ -16351,7 +16400,7 @@ xa_licm_subst_eval(Expr, Shad, Kstk, Cands) ->
                                             xa_licm_subst_eval(
                                                 al_nth(1, Args),
                                                 Shad,
-                                                [[6, Hd, al_car(Args), al_cdr(al_cdr(Args)), xa_sym_set_add_list(al_car(Args), Shad)] | Kstk],
+                                                al_cons([6, Hd, al_car(Args), al_cdr(al_cdr(Args)), xa_sym_set_add_list(al_car(Args), Shad)], Kstk),
                                                 Cands
                                             );
                                         false -> xa_licm_subst_cont(Expr, Kstk, Cands)
@@ -16360,23 +16409,23 @@ xa_licm_subst_eval(Expr, Shad, Kstk, Cands) ->
                                         true -> case (is_list(Args) andalso Args =/= []) of
                                             true ->
                                                 Nshad = xa_sym_set_add_list(al_car(Args), Shad),
-                                                xa_licm_subst_list(al_cdr(Args), Nshad, [[1, [Hd, al_car(Args)]] | Kstk], Cands);
+                                                xa_licm_subst_list(al_cdr(Args), Nshad, al_cons([1, [Hd, al_car(Args)]], Kstk), Cands);
                                             false -> xa_licm_subst_cont(Expr, Kstk, Cands)
                                         end;
                                         false -> case (Hn =:= "__xa_setq") of
                                             true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                true -> xa_licm_subst_list(al_cdr(Args), Shad, [[1, [Hd, al_car(Args)]] | Kstk], Cands);
+                                                true -> xa_licm_subst_list(al_cdr(Args), Shad, al_cons([1, [Hd, al_car(Args)]], Kstk), Cands);
                                                 false -> xa_licm_subst_cont(Expr, Kstk, Cands)
                                             end;
                                             false -> case (Hn =:= "case") of
                                                 true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                    true -> xa_licm_subst_eval(al_car(Args), Shad, [[5, Hd, al_cdr(Args), Shad] | Kstk], Cands);
+                                                    true -> xa_licm_subst_eval(al_car(Args), Shad, al_cons([5, Hd, al_cdr(Args), Shad], Kstk), Cands);
                                                     false -> xa_licm_subst_cont(Expr, Kstk, Cands)
                                                 end;
                                                 false -> Hit = xa_licm_find_cand(Expr, Cands, 0, Shad),
                                                 case al_null((Hit =:= nil orelse Hit =:= [])) of
                                                     true -> xa_licm_subst_cont(Hit, Kstk, Cands);
-                                                    false -> xa_licm_subst_list(Args, Shad, [[8, Hd] | Kstk], Cands)
+                                                    false -> xa_licm_subst_list(Args, Shad, al_cons([8, Hd], Kstk), Cands)
                                                 end
                                             end
                                         end
@@ -16397,7 +16446,7 @@ xa_licm_subst_cont(Val, Kstk, Cands) ->
             Rem = al_cdr(Kstk),
             Kind = al_car(Fr),
             case (Kind =:= 0) of
-                true -> Ndone = [Val | al_nth(1, Fr)],
+                true -> Ndone = al_cons(Val, al_nth(1, Fr)),
                 Todo = al_nth(2, Fr),
                 case (Todo =:= nil orelse Todo =:= []) of
                     true -> xa_licm_subst_cont(lists:reverse(Ndone), Rem, Cands);
@@ -16405,7 +16454,7 @@ xa_licm_subst_cont(Val, Kstk, Cands) ->
                         xa_licm_subst_eval(
                             al_car(Todo),
                             al_nth(3, Fr),
-                            [[0, Ndone, al_cdr(Todo), al_nth(3, Fr)] | Rem],
+                            al_cons([0, Ndone, al_cdr(Todo), al_nth(3, Fr)], Rem),
                             Cands
                         )
                 end;
@@ -16414,7 +16463,7 @@ xa_licm_subst_cont(Val, Kstk, Cands) ->
                     false -> case (Kind =:= 2) of
                         true -> Hd = al_nth(1, Fr),
                         Bvar = al_nth(5, Fr),
-                        Ndone_1 = [[Bvar, Val] | al_nth(2, Fr)],
+                        Ndone_1 = al_cons([Bvar, Val], al_nth(2, Fr)),
                         Btodo = al_nth(3, Fr),
                         Body = al_nth(4, Fr),
                         Cshad = al_nth(6, Fr),
@@ -16430,32 +16479,32 @@ xa_licm_subst_cont(Val, Kstk, Cands) ->
                                     true -> Nshad;
                                     false -> xa_sym_set_add_list(xa_o2_let_bnd_names(Rbnds, nil), Cshad)
                                 end,
-                                xa_licm_subst_list(Body, Fshad, [[1, [Hd, Rbnds]] | Rem], Cands);
+                                xa_licm_subst_list(Body, Fshad, al_cons([1, [Hd, Rbnds]], Rem), Cands);
                             false ->
                                 Bn = al_car(Btodo),
                                 xa_licm_subst_eval(
                                     al_nth(1, Bn),
                                     Nshad,
-                                    [[2, Hd, Ndone_1, al_cdr(Btodo), Body, al_car(Bn), Nshad, Isstar] | Rem],
+                                    al_cons([2, Hd, Ndone_1, al_cdr(Btodo), Body, al_car(Bn), Nshad, Isstar], Rem),
                                     Cands
                                 )
                         end;
                         false -> case (Kind =:= 3) of
-                            true -> Ndone_2 = [Val | al_nth(1, Fr)],
+                            true -> Ndone_2 = al_cons(Val, al_nth(1, Fr)),
                             Todo_1 = al_nth(2, Fr),
                             case (Todo_1 =:= nil orelse Todo_1 =:= []) of
-                                true -> xa_licm_subst_cont(['cond' | lists:reverse(Ndone_2)], Rem, Cands);
+                                true -> xa_licm_subst_cont(al_cons('cond', lists:reverse(Ndone_2)), Rem, Cands);
                                 false ->
                                     xa_licm_subst_list(
                                         al_car(Todo_1),
                                         al_nth(3, Fr),
-                                        [[3, Ndone_2, al_cdr(Todo_1), al_nth(3, Fr)] | Rem],
+                                        al_cons([3, Ndone_2, al_cdr(Todo_1), al_nth(3, Fr)], Rem),
                                         Cands
                                     )
                             end;
                             false -> case (Kind =:= 4) of
-                                true -> Ncl = [al_nth(3, Fr) | Val],
-                                Ndone_3 = [Ncl | al_nth(1, Fr)],
+                                true -> Ncl = al_cons(al_nth(3, Fr), Val),
+                                Ndone_3 = al_cons(Ncl, al_nth(1, Fr)),
                                 Todo_2 = al_nth(2, Fr),
                                 case (Todo_2 =:= nil orelse Todo_2 =:= []) of
                                     true -> xa_licm_subst_cont(lists:reverse(Ndone_3), Rem, Cands);
@@ -16464,20 +16513,20 @@ xa_licm_subst_cont(Val, Kstk, Cands) ->
                                         xa_licm_subst_list(
                                             al_cdr(Nxt),
                                             al_nth(4, Fr),
-                                            [[4, Ndone_3, al_cdr(Todo_2), al_car(Nxt), al_nth(4, Fr)] | Rem],
+                                            al_cons([4, Ndone_3, al_cdr(Todo_2), al_car(Nxt), al_nth(4, Fr)], Rem),
                                             Cands
                                         )
                                 end;
                                 false -> case (Kind =:= 5) of
-                                    true -> xa_licm_subst_clauses(al_nth(2, Fr), al_nth(3, Fr), [[1, [al_nth(1, Fr), Val]] | Rem], Cands);
+                                    true -> xa_licm_subst_clauses(al_nth(2, Fr), al_nth(3, Fr), al_cons([1, [al_nth(1, Fr), Val]], Rem), Cands);
                                     false -> case (Kind =:= 6) of
                                         true -> xa_licm_subst_list(
                                             al_nth(3, Fr),
                                             al_nth(4, Fr),
-                                            [[1, [al_nth(1, Fr), al_nth(2, Fr), Val]] | Rem],
+                                            al_cons([1, [al_nth(1, Fr), al_nth(2, Fr), Val]], Rem),
                                             Cands
                                         );
-                                        false -> xa_licm_subst_cont([al_nth(1, Fr) | Val], Rem, Cands)
+                                        false -> xa_licm_subst_cont(al_cons(al_nth(1, Fr), Val), Rem, Cands)
                                     end
                                 end
                             end
@@ -16494,7 +16543,7 @@ xa_licm_subst_seq(Xs, Cands) ->
 %% Assign hoisted LICM candidates to unboxed `xmm12..xmm15` registers (`kind 3`) or dedicated frame spill slots (`kind 1`).
 xa_licm_assign_locs(Cands, Fidx, Ctx, Acc) ->
     case (Cands =:= nil orelse Cands =:= []) of
-        true -> [lists:reverse(Acc) | Ctx];
+        true -> al_cons(lists:reverse(Acc), Ctx);
         false ->
             It = al_car(Cands),
             Expr = al_nth(0, It),
@@ -16503,11 +16552,11 @@ xa_licm_assign_locs(Cands, Fidx, Ctx, Acc) ->
             case (Kind =:= 3) of
                 true ->
                     Loc = [3, (12 + Fidx), 0],
-                    xa_licm_assign_locs(al_cdr(Cands), (Fidx + 1), Ctx, [[Expr, 3, Loc, Ty] | Acc]);
+                    xa_licm_assign_locs(al_cdr(Cands), (Fidx + 1), Ctx, al_cons([Expr, 3, Loc, Ty], Acc));
                 false ->
                     Sp = xa_ctx_alloc_slot(Ctx),
                     Loc_1 = [1, al_car(Sp), 0],
-                    xa_licm_assign_locs(al_cdr(Cands), Fidx, al_cdr(Sp), [[Expr, 1, Loc_1, Ty] | Acc])
+                    xa_licm_assign_locs(al_cdr(Cands), Fidx, al_cdr(Sp), al_cons([Expr, 1, Loc_1, Ty], Acc))
             end
     end.
 
@@ -16515,13 +16564,13 @@ xa_licm_assign_locs(Cands, Fidx, Ctx, Acc) ->
 xa_licm_extract_exprs(Acands, Acc) ->
     case (Acands =:= nil orelse Acands =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_licm_extract_exprs(al_cdr(Acands), [al_car(al_car(Acands)) | Acc])
+        false -> xa_licm_extract_exprs(al_cdr(Acands), al_cons(al_car(al_car(Acands)), Acc))
     end.
 
 %% Emit loop-preheader code evaluating each hoisted LICM candidate once into its assigned `xmm12..15` register or frame slot.
 xa_licm_emit_preheader(Cands, Saved, Ctx, Mod) ->
     case (Cands =:= nil orelse Cands =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             It = al_car(Cands),
             Expr = al_nth(0, It),
@@ -16551,8 +16600,8 @@ xa_licm_bind_ctx(Acands, Idx, Ctx, Mod) ->
             Loc = al_nth(2, It),
             Ty = al_nth(3, It),
             Nm = ("__xa_licm_" ++ al_str(Idx)),
-            Nenv = [[Nm | Loc] | xa_fnctx_xfcenv(Ctx)],
-            Nfix0 = [[Nm | Ty] | xa_fnctx_xfcfix(Ctx)],
+            Nenv = al_cons(al_cons(Nm, Loc), xa_fnctx_xfcenv(Ctx)),
+            Nfix0 = al_cons(al_cons(Nm, Ty), xa_fnctx_xfcfix(Ctx)),
             Nfix = xa_bce_add_bnd(Nm, Loc, Expr, Ctx, Nenv, Nfix0, Mod),
             Ctx1 = xa_ctx_with_fix(xa_ctx_with_env(Ctx, Nenv), Nfix),
             xa_licm_bind_ctx(al_cdr(Acands), (Idx + 1), Ctx1, Mod)
@@ -16687,7 +16736,7 @@ xa_o2_unroll_lim_ok(Limexpr, Iname, Selfargs, Ctx) ->
             al_truthy(xa_small_fix_imm_p(Limexpr)) andalso
             al_truthy(xa_small_fix_imm_p((Limexpr - 4))) andalso
             al_truthy(xa_small_fix_imm_p((Limexpr + 4)))) of
-            true -> [imm | Limexpr];
+            true -> al_cons(imm, Limexpr);
             false -> nil
         end
     end.
@@ -16757,7 +16806,7 @@ xa_o2_unroll_other_chg(Chg, Iname, Acc) ->
             It = al_car(Chg),
             case (al_nth(1, It) =:= Iname) of
                 true -> xa_o2_unroll_other_chg(al_cdr(Chg), Iname, Acc);
-                false -> xa_o2_unroll_other_chg(al_cdr(Chg), Iname, [It | Acc])
+                false -> xa_o2_unroll_other_chg(al_cdr(Chg), Iname, al_cons(It, Acc))
             end
     end.
 
@@ -16851,9 +16900,9 @@ xa_o2_unroll_safe_gpr_loop(Stk, Mod) ->
                                                 true -> nil;
                                                 false ->
                                                     CtxThn = xa_narrow_ctx_for_test(al_car(Args), Ctx, Mod),
-                                                    Wl1 = [[al_car(Args) | Ctx] | [[al_nth(1, Args) | CtxThn] | Rem]],
+                                                    Wl1 = [al_cons(al_car(Args), Ctx) | al_cons(al_cons(al_nth(1, Args), CtxThn), Rem)],
                                                     Wl2 = case (Argc =:= 3) of
-                                                        true -> [[al_nth(2, Args) | Ctx] | Wl1];
+                                                        true -> al_cons(al_cons(al_nth(2, Args), Ctx), Wl1);
                                                         false -> Wl1
                                                     end,
                                                     xa_o2_unroll_safe_gpr_loop(Wl2, Mod)
@@ -16922,13 +16971,13 @@ xa_o2_unroll_safe_f64_loop(Wl, Ctx, Mod) ->
                         false ->
                             Argc = xa_list_len(Args),
                             case ((Argc =:= 1) andalso (Hn =:= "f64")) of
-                                true -> case (al_truthy(xa_o2_unroll_safe_gpr_loop([[al_car(Args) | Ctx]], Mod)) andalso
+                                true -> case (al_truthy(xa_o2_unroll_safe_gpr_loop([al_cons(al_car(Args), Ctx)], Mod)) andalso
                                     al_truthy(xa_f64_safe_fixexpr_p(al_car(Args), Ctx, Mod))) of
                                     true -> xa_o2_unroll_safe_f64_loop(Rem, Ctx, Mod);
                                     false -> nil
                                 end;
                                 false -> case ((Argc =:= 1) andalso (Hn =:= "f64sqrt")) of
-                                    true -> xa_o2_unroll_safe_f64_loop([al_car(Args) | Rem], Ctx, Mod);
+                                    true -> xa_o2_unroll_safe_f64_loop(al_cons(al_car(Args), Rem), Ctx, Mod);
                                     false -> case (((Argc =:= 2) andalso
                                             ((Hn =:= "f64+") orelse (Hn =:= "f64-") orelse (Hn =:= "f64*") orelse (Hn =:= "f64/"))) orelse
                                         (((Argc =:= 2) orelse ((Argc >= 3) andalso ((Hn =:= "+") orelse (Hn =:= "*")))) andalso
@@ -16954,7 +17003,7 @@ xa_o2_unroll_safe_expr_p(Expr, Loc, Ctx, Mod) ->
                     xa_o2_unroll_safe_f64_loop([Expr], Ctx, Mod);
                 false -> nil
             end;
-            false -> xa_o2_unroll_safe_gpr_loop([[Expr | Ctx]], Mod)
+            false -> xa_o2_unroll_safe_gpr_loop([al_cons(Expr, Ctx)], Mod)
         end
     end.
 
@@ -16996,7 +17045,7 @@ xa_o2_unroll_drop_reg(Regs, R, Acc) ->
         true -> lists:reverse(Acc);
         false -> case (al_car(Regs) =:= R) of
             true -> xa_o2_unroll_drop_reg(al_cdr(Regs), R, Acc);
-            false -> xa_o2_unroll_drop_reg(al_cdr(Regs), R, [al_car(Regs) | Acc])
+            false -> xa_o2_unroll_drop_reg(al_cdr(Regs), R, al_cons(al_car(Regs), Acc))
         end
     end.
 
@@ -17039,7 +17088,7 @@ xa_o2_tight_xmm_collect(Expr, Pname, Ctx, Mod, Acc) ->
     case al_truthy(xa_o2_is_var_p(Expr, Pname)) of
         true -> case (Acc =:= nil orelse Acc =:= []) of
             true -> nil;
-            false -> [true | Acc]
+            false -> al_cons(true, Acc)
         end;
         false -> case (al_null((is_list(Expr) andalso Expr =/= [])) orelse al_null(is_atom(al_car(Expr)))) of
             true -> nil;
@@ -17071,7 +17120,7 @@ xa_o2_tight_xmm_collect(Expr, Pname, Ctx, Mod, Acc) ->
                             Rhs = al_nth(1, Args),
                             case (al_truthy(xa_f64_unboxable_p(Rhs, Ctx, Mod, 0)) andalso
                                 al_null(xa_expr_uses_var_p(Rhs, Pname))) of
-                                true -> xa_o2_tight_xmm_collect(al_car(Args), Pname, Ctx, Mod, [[Sop | Rhs] | Acc]);
+                                true -> xa_o2_tight_xmm_collect(al_car(Args), Pname, Ctx, Mod, al_cons(al_cons(Sop, Rhs), Acc));
                                 false -> nil
                             end
                     end
@@ -17082,7 +17131,7 @@ xa_o2_tight_xmm_collect(Expr, Pname, Ctx, Mod, Acc) ->
 %% Emit in-place SSE2 operations directly into an XMM accumulator register along a collected accumulator chain.
 xa_cg_tight_xmm_chain_emit(Items, Txmm, Ctx, Mod) ->
     case (Items =:= nil orelse Items =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             It = al_car(Items),
             Sop = al_car(It),
@@ -17126,22 +17175,22 @@ xa_cg_tight_direct_gpr(Item, Ctx, Mod) ->
                 false -> case (Op =:= "fx+") of
                     true -> case (al_truthy(xa_o2_is_var_p(al_car(Args), Pname)) andalso
                         al_truthy(xa_small_fix_imm_p(al_nth(1, Args)))) of
-                        true -> [Ctx | case (al_nth(1, Args) =:= 0) of
+                        true -> al_cons(Ctx, case (al_nth(1, Args) =:= 0) of
     true -> Mod;
     false -> xa_emit(Mod, add_ri(Rdst, (al_nth(1, Args) * 8)))
-end];
+end);
                         false -> case (al_truthy(xa_o2_is_var_p(al_nth(1, Args), Pname)) andalso
                             al_truthy(xa_small_fix_imm_p(al_car(Args)))) of
-                            true -> [Ctx | case (al_car(Args) =:= 0) of
+                            true -> al_cons(Ctx, case (al_car(Args) =:= 0) of
     true -> Mod;
     false -> xa_emit(Mod, add_ri(Rdst, (al_car(Args) * 8)))
-end];
+end);
                             false -> case (al_truthy(xa_o2_is_var_p(al_car(Args), Pname)) andalso is_atom(al_nth(1, Args))) of
                                 true -> Vl = xa_lex_lookup(al_str(al_nth(1, Args)), xa_fnctx_xfcenv(Ctx)),
                                 case (al_null((Vl =:= nil orelse Vl =:= [])) andalso
                                     (al_car(Vl) =:= 0) andalso
                                     (not (al_nth(1, Vl) =:= Rdst))) of
-                                    true -> [Ctx | xa_emit(Mod, add_rr(Rdst, al_nth(1, Vl)))];
+                                    true -> al_cons(Ctx, xa_emit(Mod, add_rr(Rdst, al_nth(1, Vl))));
                                     false -> nil
                                 end;
                                 false -> case (al_truthy(xa_o2_is_var_p(al_nth(1, Args), Pname)) andalso is_atom(al_car(Args))) of
@@ -17149,7 +17198,7 @@ end];
                                     case (al_null((Vl_1 =:= nil orelse Vl_1 =:= [])) andalso
                                         (al_car(Vl_1) =:= 0) andalso
                                         (not (al_nth(1, Vl_1) =:= Rdst))) of
-                                        true -> [Ctx | xa_emit(Mod, add_rr(Rdst, al_nth(1, Vl_1)))];
+                                        true -> al_cons(Ctx, xa_emit(Mod, add_rr(Rdst, al_nth(1, Vl_1))));
                                         false -> nil
                                     end;
                                     false -> nil
@@ -17160,16 +17209,16 @@ end];
                     false -> case (Op =:= "fx-") of
                         true -> case (al_truthy(xa_o2_is_var_p(al_car(Args), Pname)) andalso
                             al_truthy(xa_small_fix_imm_p(al_nth(1, Args)))) of
-                            true -> [Ctx | case (al_nth(1, Args) =:= 0) of
+                            true -> al_cons(Ctx, case (al_nth(1, Args) =:= 0) of
     true -> Mod;
     false -> xa_emit(Mod, sub_ri(Rdst, (al_nth(1, Args) * 8)))
-end];
+end);
                             false -> case (al_truthy(xa_o2_is_var_p(al_car(Args), Pname)) andalso is_atom(al_nth(1, Args))) of
                                 true -> Vl_2 = xa_lex_lookup(al_str(al_nth(1, Args)), xa_fnctx_xfcenv(Ctx)),
                                 case (al_null((Vl_2 =:= nil orelse Vl_2 =:= [])) andalso
                                     (al_car(Vl_2) =:= 0) andalso
                                     (not (al_nth(1, Vl_2) =:= Rdst))) of
-                                    true -> [Ctx | xa_emit(Mod, sub_rr(Rdst, al_nth(1, Vl_2)))];
+                                    true -> al_cons(Ctx, xa_emit(Mod, sub_rr(Rdst, al_nth(1, Vl_2))));
                                     false -> nil
                                 end;
                                 false -> nil
@@ -17184,14 +17233,14 @@ end];
 %% Emit one unrolled iteration of a tight loop's accumulator updates, using direct XMM/GPR in-place updates when applicable.
 xa_cg_tight_one_step(K3s, OtherGprs, Ctx, Mod) ->
     case ((K3s =:= nil orelse K3s =:= []) andalso (OtherGprs =:= nil orelse OtherGprs =:= [])) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false -> case ((xa_list_len(K3s) =:= 1) andalso (OtherGprs =:= nil orelse OtherGprs =:= [])) of
             true -> K0 = al_car(K3s),
             Ch = xa_o2_tight_xmm_collect(al_car(K0), al_nth(1, K0), Ctx, Mod, nil),
             case (Ch =:= nil orelse Ch =:= []) of
                 true ->
                     Ek = xa_cg_self_k3_eval_xmm(K3s, 0, Ctx, Mod),
-                    [al_car(Ek) | xa_cg_self_k3_copy_xmm(K3s, 0, al_cdr(Ek))];
+                    al_cons(al_car(Ek), xa_cg_self_k3_copy_xmm(K3s, 0, al_cdr(Ek)));
                 false -> xa_cg_tight_xmm_chain_emit(al_cdr(Ch), al_nth(1, al_nth(2, K0)), Ctx, Mod)
             end;
             false -> case ((K3s =:= nil orelse K3s =:= []) andalso (xa_list_len(OtherGprs) =:= 1)) of
@@ -17201,7 +17250,7 @@ xa_cg_tight_one_step(K3s, OtherGprs, Ctx, Mod) ->
                     false -> Dr
                 end;
                 false -> Ek_1 = case (K3s =:= nil orelse K3s =:= []) of
-                    true -> [Ctx | Mod];
+                    true -> al_cons(Ctx, Mod);
                     false -> xa_cg_self_k3_eval_xmm(K3s, 0, Ctx, Mod)
                 end,
                 Rg = case (OtherGprs =:= nil orelse OtherGprs =:= []) of
@@ -17212,7 +17261,7 @@ xa_cg_tight_one_step(K3s, OtherGprs, Ctx, Mod) ->
                     true -> al_cdr(Rg);
                     false -> xa_cg_self_k3_copy_xmm(K3s, 0, al_cdr(Rg))
                 end,
-                [al_car(Rg) | M1]
+                al_cons(al_car(Rg), M1)
             end
         end
     end.
@@ -17220,7 +17269,7 @@ xa_cg_tight_one_step(K3s, OtherGprs, Ctx, Mod) ->
 %% Emit `cnt` unrolled body steps, optionally stepping the induction register by `+/- 8` (tagged 1) after each step.
 xa_cg_tight_repeat_step(Cnt, WithI, RI, Iop, K3s, OtherGprs, Ctx, Mod) ->
     case (Cnt =< 0) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             R1 = xa_cg_tight_one_step(K3s, OtherGprs, Ctx, Mod),
             M1 = case al_truthy(WithI) of
@@ -17240,7 +17289,7 @@ xa_cg_tight_4steps(UseI, RI, Dir, K3s, OtherGprs, Ctx, Mod) ->
         true -> xa_cg_tight_repeat_step(4, true, RI, Iop, K3s, OtherGprs, Ctx, Mod);
         false ->
             R1 = xa_cg_tight_repeat_step(4, nil, RI, Iop, K3s, OtherGprs, Ctx, Mod),
-            [al_car(R1) | xa_cmod_emit([Iop, RI, 32], al_cdr(R1))]
+            al_cons(al_car(R1), xa_cmod_emit([Iop, RI, 32], al_cdr(R1)))
     end.
 
 %% Emit a comparison and conditional jump between the induction register and an immediate, register, or slot loop bound.
@@ -17542,17 +17591,17 @@ xa_o2_unroll_analyze(Tst, Thn, Els, Ctx, Mod) ->
 xa_o2_tight_push_list(Es, Cur, Stk) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> Stk;
-        false -> xa_o2_tight_push_list(al_cdr(Es), Cur, [[al_car(Es) | Cur] | Stk])
+        false -> xa_o2_tight_push_list(al_cdr(Es), Cur, al_cons(al_cons(al_car(Es), Cur), Stk))
     end.
 
 %% Push `let` binding RHSs onto the tight-loop let-depth estimator stack while incrementing the binding count.
 xa_o2_tight_push_bnds(Bnds, Cur, Stk) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [Cur | Stk];
+        true -> al_cons(Cur, Stk);
         false ->
             B = al_car(Bnds),
             S1 = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
-                true -> [[al_nth(1, B) | Cur] | Stk];
+                true -> al_cons(al_cons(al_nth(1, B), Cur), Stk);
                 false -> Stk
             end,
             xa_o2_tight_push_bnds(al_cdr(Bnds), (Cur + 1), S1)
@@ -17617,7 +17666,7 @@ xa_o2_tight_max_lets_loop(Stk, Mx) ->
                                             al_pairp(al_cdr(al_cdr(Args)))) of
                                             true ->
                                                 Ncur_1 = (Cur + xa_list_len(al_car(Args))),
-                                                S1 = [[al_nth(1, Args) | Cur] | Rem],
+                                                S1 = al_cons(al_cons(al_nth(1, Args), Cur), Rem),
                                                 xa_o2_tight_max_lets_loop(
                                                     xa_o2_tight_push_list(al_cdr(al_cdr(Args)), Ncur_1, S1),
                                                     xa_max2(Nmx, Ncur_1)
@@ -17630,7 +17679,7 @@ xa_o2_tight_max_lets_loop(Stk, Mx) ->
                                                 true -> case (is_list(Args) andalso Args =/= []) of
                                                     true ->
                                                         xa_o2_tight_max_lets_loop(
-                                                            [[al_car(Args) | Cur] | xa_o2_tight_push_case(al_cdr(Args), Cur, Rem)],
+                                                            al_cons(al_cons(al_car(Args), Cur), xa_o2_tight_push_case(al_cdr(Args), Cur, Rem)),
                                                             Nmx
                                                         );
                                                     false -> xa_o2_tight_max_lets_loop(Rem, Nmx)
@@ -17667,7 +17716,7 @@ xa_cg_tight_tco_emit_if_ok(Iname, Iloc, Dir, Liminfo, ExitExpr, OtherChg, Ctx, M
                         true -> 1;
                         false -> 0
                     end,
-                    MaxLets = xa_o2_tight_max_lets([ExitExpr | xa_self_extract_args(OtherGprs, nil)]),
+                    MaxLets = xa_o2_tight_max_lets(al_cons(ExitExpr, xa_self_extract_args(OtherGprs, nil))),
                     (xa_list_len(xa_fnctx_xfcfreeregs(Ctx)) < (NeedLim + MaxLets))
                 end)) of
                 true -> nil;
@@ -17779,7 +17828,7 @@ xa_f64abi_ctx_thunks(Ctx) ->
 %% Register a deferred `(thunk-label . target-label)` tail-call trampoline for a frameless `$f64` ABI function.
 xa_f64abi_ctx_add_thunk(Ctx, Tlbl, Dest) ->
     C = xa_fnctx_xfccapt(Ctx),
-    Nc = [al_car(C) | [[Tlbl | Dest] | al_cdr(C)]],
+    Nc = [al_car(C) | al_cons(al_cons(Tlbl, Dest), al_cdr(C))],
     xa_fnctx_upd(Ctx, ':capt', Nc).
 
 %% Merge max-slot watermark and accumulated tail-call thunks back into an outer `$f64` ABI context.
@@ -17813,13 +17862,13 @@ xa_f64abi_pair_args(E1, E2, Ctx, Mod) ->
             case al_truthy(xa_atom_p(E1)) of
                 true ->
                     M1 = xa_emit_atom_into(E1, 7, Ctx, Mod),
-                    [Ctx | xa_emit_atom_into(E2, 6, Ctx, M1)];
+                    al_cons(Ctx, xa_emit_atom_into(E2, 6, Ctx, M1));
                 false ->
                     Saved = xa_fnctx_xfcslot(Ctx),
                     R1 = xa_cg_f64abi_emit_gpr(E1, Ctx, Mod),
                     Ctx1 = xa_ctx_restore_car(Saved, R1),
                     M1_1 = xa_emit(al_cdr(R1), mov_rr(7, 0)),
-                    [Ctx1 | xa_emit_atom_into(E2, 6, Ctx1, M1_1)]
+                    al_cons(Ctx1, xa_emit_atom_into(E2, 6, Ctx1, M1_1))
             end;
         false ->
             Saved_1 = xa_fnctx_xfcslot(Ctx),
@@ -17831,7 +17880,7 @@ xa_f64abi_pair_args(E1, E2, Ctx, Mod) ->
             M1_2 = xa_emit(al_cdr(R1_1), mov_mr(4, (S0 * 8), 0)),
             R2 = xa_cg_f64abi_emit_gpr(E2, Ctx2, M1_2),
             Ctx3 = xa_ctx_restore_car(Saved_1, R2),
-            [Ctx3 | xa_emit(xa_emit(al_cdr(R2), mov_rr(6, 0)), mov_rm(7, 4, (S0 * 8)))]
+            al_cons(Ctx3, xa_emit(xa_emit(al_cdr(R2), mov_rr(6, 0)), mov_rm(7, 4, (S0 * 8))))
     end.
 
 %% Emit a 1-argument GPR runtime call inside a `$f64` ABI function.
@@ -17839,19 +17888,19 @@ xa_f64abi_fixed1(Flbl, A0, Ctx, Mod) ->
     case al_truthy(xa_atom_p(A0)) of
         true ->
             M1 = xa_emit_atom_into(A0, 7, Ctx, Mod),
-            [Ctx | xa_emit(M1, call(Flbl))];
+            al_cons(Ctx, xa_emit(M1, call(Flbl)));
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_f64abi_emit_gpr(A0, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, R1),
             M1_1 = xa_emit(al_cdr(R1), mov_rr(7, 0)),
-            [Ctx1 | xa_emit(M1_1, call(Flbl))]
+            al_cons(Ctx1, xa_emit(M1_1, call(Flbl)))
     end.
 
 %% Emit a 2-argument GPR runtime call inside a `$f64` ABI function.
 xa_f64abi_fixed2(Flbl, A0, A1, Ctx, Mod) ->
     Pr = xa_f64abi_pair_args(A0, A1, Ctx, Mod),
-    [al_car(Pr) | xa_emit(al_cdr(Pr), call(Flbl))].
+    al_cons(al_car(Pr), xa_emit(al_cdr(Pr), call(Flbl))).
 
 %% Emit a 3-argument GPR runtime call (`rdi`/`rsi`/`rdx`) using `rsp`-relative spills inside a `$f64` ABI function.
 xa_f64abi_fixed3(Flbl, A0, A1, A2, Ctx, Mod) ->
@@ -17859,7 +17908,7 @@ xa_f64abi_fixed3(Flbl, A0, A1, A2, Ctx, Mod) ->
         true ->
             Pr = xa_f64abi_pair_args(A0, A1, Ctx, Mod),
             M1 = xa_emit_atom_into(A2, 2, al_car(Pr), al_cdr(Pr)),
-            [al_car(Pr) | xa_emit(M1, call(Flbl))];
+            al_cons(al_car(Pr), xa_emit(M1, call(Flbl)));
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             Sp = xa_ctx_alloc_slots(2, Ctx),
@@ -17873,12 +17922,12 @@ xa_f64abi_fixed3(Flbl, A0, A1, A2, Ctx, Mod) ->
             M2 = xa_emit(al_cdr(R2), mov_mr(4, ((S0 + 1) * 8), 0)),
             R3 = xa_cg_f64abi_emit_gpr(A2, Ctx3, M2),
             Ctx4 = xa_ctx_restore_car(Saved, R3),
-            [Ctx4 | xa_emit(
+            al_cons(Ctx4, xa_emit(
     xa_emit(al_cdr(R3), mov_rr(2, 0)),
     mov_rm(7, 4, (S0 * 8)),
     mov_rm(6, 4, ((S0 + 1) * 8)),
     call(Flbl)
-)]
+))
     end.
 
 %% Check whether every argument expression produces an unboxed `f64` under `$f64` ABI type rules.
@@ -17909,8 +17958,8 @@ xa_f64abi_rt_let_extend(Isstar, Bnds, Origctx, Ctx, Mod) ->
                 false -> xa_expr_type(Rhs, Evalctx, Mod)
             end,
             Nctx = xa_ctx_with_fix(
-                xa_ctx_with_env(Ctx, [[Vn | [4, 0, 0]] | xa_fnctx_xfcenv(Ctx)]),
-                [[Vn | Vt] | xa_fnctx_xfcfix(Ctx)]
+                xa_ctx_with_env(Ctx, al_cons([Vn | [4, 0, 0]], xa_fnctx_xfcenv(Ctx))),
+                al_cons(al_cons(Vn, Vt), xa_fnctx_xfcfix(Ctx))
             ),
             xa_f64abi_rt_let_extend(Isstar, al_cdr(Bnds), Origctx, Nctx, Mod)
     end.
@@ -18047,16 +18096,16 @@ xa_f64abi_has_call_loop(Stk, Ctx, Mod) ->
 %% Allocate `cnt` `rsp`-relative spill slots and return their slot indices paired with the updated context.
 xa_cg_f64abi_alloc_locs(Cnt, Ctx, Acc) ->
     case (Cnt =< 0) of
-        true -> [lists:reverse(Acc) | Ctx];
+        true -> al_cons(lists:reverse(Acc), Ctx);
         false ->
             Sp = xa_ctx_alloc_slot(Ctx),
-            xa_cg_f64abi_alloc_locs((Cnt - 1), al_cdr(Sp), [al_car(Sp) | Acc])
+            xa_cg_f64abi_alloc_locs((Cnt - 1), al_cdr(Sp), al_cons(al_car(Sp), Acc))
     end.
 
 %% Evaluate mixed `f64` and GPR arguments for a nested `$f64` ABI call into their allocated `rsp`-relative staging slots.
 xa_cg_f64abi_in_eval_args(Ptypes, Args, Flocs, Glocs, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Pt = al_car(Ptypes),
             Arg = al_car(Args),
@@ -18144,7 +18193,7 @@ xa_cg_f64abi_call_other(Hname, Args, Dstxmm, Intail, Ctx, Mod) ->
             Lp = xa_cmod_label(".Ltc", M2),
             Tlbl = al_car(Lp),
             M3 = xa_emit(al_cdr(Lp), jmp(Tlbl)),
-            [xa_f64abi_ctx_add_thunk(Ctx1, Tlbl, Dest) | M3];
+            al_cons(xa_f64abi_ctx_add_thunk(Ctx1, Tlbl, Dest), M3);
         false ->
             M3_1 = xa_emit(M2, call(Dest)),
             _Th1 = case (Dstxmm > 0) of
@@ -18152,13 +18201,13 @@ xa_cg_f64abi_call_other(Hname, Args, Dstxmm, Intail, Ctx, Mod) ->
                 false -> M3_1
             end,
             _Th2 = xa_cg_f64abi_rest_xmms(0, Slocs, _Th1),
-            [Ctx1 | _Th2]
+            al_cons(Ctx1, _Th2)
     end.
 
 %% Evaluate multiple changed self-TCO arguments into temporary `rsp`-relative slots inside a `$f64` ABI function.
 xa_cg_f64abi_self_eval_chg(Chg, Tmplocs, Ctx, Mod) ->
     case (Chg =:= nil orelse Chg =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             It = al_car(Chg),
             Arg = al_nth(0, It),
@@ -18200,7 +18249,7 @@ xa_cg_f64abi_self_copy_chg(Chg, Tmplocs, Ctx, Mod) ->
 xa_cg_f64abi_self_tco(Args, Ctx, Mod) ->
     Chg = xa_self_collect_changed(Args, xa_fnctx_xfcparams(Ctx), xa_fnctx_xfcparlocs(Ctx), Ctx, nil),
     case (Chg =:= nil orelse Chg =:= []) of
-        true -> [Ctx | xa_emit(Mod, jmp(xa_fnctx_xfcbodylbl(Ctx)))];
+        true -> al_cons(Ctx, xa_emit(Mod, jmp(xa_fnctx_xfcbodylbl(Ctx))));
         false -> case al_null(al_cdr(Chg)) of
             true -> It = al_car(Chg),
             Arg = al_nth(0, It),
@@ -18212,12 +18261,12 @@ xa_cg_f64abi_self_tco(Args, Ctx, Mod) ->
                     Rr = xa_cg_f64abi_emit_f64(Arg, 0, nil, Ctx, Mod),
                     Ctx1 = xa_ctx_restore_car(Saved, Rr),
                     M1 = xa_f64abi_emit_store_xmm(Psl, 0, al_cdr(Rr)),
-                    [Ctx1 | xa_emit(M1, jmp(xa_fnctx_xfcbodylbl(Ctx1)))];
+                    al_cons(Ctx1, xa_emit(M1, jmp(xa_fnctx_xfcbodylbl(Ctx1))));
                 false ->
                     Rr_1 = xa_cg_f64abi_emit_gpr(Arg, Ctx, Mod),
                     Ctx1_1 = xa_ctx_restore_car(Saved, Rr_1),
                     M1_1 = xa_f64abi_emit_store_slot(Psl, 0, al_cdr(Rr_1)),
-                    [Ctx1_1 | xa_emit(M1_1, jmp(xa_fnctx_xfcbodylbl(Ctx1_1)))]
+                    al_cons(Ctx1_1, xa_emit(M1_1, jmp(xa_fnctx_xfcbodylbl(Ctx1_1))))
             end;
             false -> Nchg = xa_list_len(Chg),
             Saved_1 = xa_fnctx_xfcslot(Ctx),
@@ -18226,7 +18275,7 @@ xa_cg_f64abi_self_tco(Args, Ctx, Mod) ->
             Ev = xa_cg_f64abi_self_eval_chg(Chg, Tmplocs, al_cdr(Ta), Mod),
             Ctx1_2 = xa_ctx_restore_car(Saved_1, Ev),
             M1_2 = xa_cg_f64abi_self_copy_chg(Chg, Tmplocs, Ctx1_2, al_cdr(Ev)),
-            [Ctx1_2 | xa_emit(M1_2, jmp(xa_fnctx_xfcbodylbl(Ctx1_2)))]
+            al_cons(Ctx1_2, xa_emit(M1_2, jmp(xa_fnctx_xfcbodylbl(Ctx1_2))))
         end
     end.
 
@@ -18267,13 +18316,25 @@ xa_cg_f64abi_bind_let_eval(Bnds, Outerctx, Ctx, Mod, Acc) ->
                     Rr = xa_cg_f64abi_emit_f64(Rhs, 0, nil, Evctx2, Mod),
                     Ctx2 = xa_f64abi_ctx_merge(Ctx1, al_car(Rr)),
                     M1 = xa_f64abi_emit_store_xmm(Sl, 0, al_cdr(Rr)),
-                    xa_cg_f64abi_bind_let_eval(al_cdr(Bnds), Outerctx, Ctx2, M1, [[Vn, [4, Sl, 0], "f64", Rhs] | Acc]);
+                    xa_cg_f64abi_bind_let_eval(
+                        al_cdr(Bnds),
+                        Outerctx,
+                        Ctx2,
+                        M1,
+                        al_cons([Vn, [4, Sl, 0], "f64", Rhs], Acc)
+                    );
                 false ->
                     Rr_1 = xa_cg_f64abi_emit_gpr(Rhs, Evctx2, Mod),
                     Ctx2_1 = xa_f64abi_ctx_merge(Ctx1, al_car(Rr_1)),
                     M1_1 = xa_f64abi_emit_store_slot(Sl, 0, al_cdr(Rr_1)),
                     Ty = xa_expr_type(Rhs, Outerctx, Mod),
-                    xa_cg_f64abi_bind_let_eval(al_cdr(Bnds), Outerctx, Ctx2_1, M1_1, [[Vn, [4, Sl, 0], Ty, Rhs] | Acc])
+                    xa_cg_f64abi_bind_let_eval(
+                        al_cdr(Bnds),
+                        Outerctx,
+                        Ctx2_1,
+                        M1_1,
+                        al_cons([Vn, [4, Sl, 0], Ty, Rhs], Acc)
+                    )
             end
     end.
 
@@ -18287,8 +18348,8 @@ xa_cg_f64abi_bind_let_apply_loop(Pairs, Allpairs, Origctx, Origfix, Ctx, Mod) ->
             Loc = al_nth(1, P),
             Ty = al_nth(2, P),
             Rhs = al_nth(3, P),
-            Nenv = [[Vn | Loc] | xa_fnctx_xfcenv(Ctx)],
-            Nfix0 = [[Vn | Ty] | xa_fnctx_xfcfix(Ctx)],
+            Nenv = al_cons(al_cons(Vn, Loc), xa_fnctx_xfcenv(Ctx)),
+            Nfix0 = al_cons(al_cons(Vn, Ty), xa_fnctx_xfcfix(Ctx)),
             Nfix = case al_truthy(xa_bce_name_in_pairs_p(Vn, al_cdr(Pairs))) of
                 true -> Nfix0;
                 false ->
@@ -18315,7 +18376,7 @@ xa_cg_f64abi_bind_let_apply(Pairs, Origctx, Origfix, Ctx, Mod) ->
 %% Sequentially evaluate and bind `let*` slots (unboxed `f64` or tagged GPR with BCE facts) inside a `$f64` ABI function.
 xa_cg_f64abi_bind_letstar(Bnds, Ctx, Mod) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             B = al_car(Bnds),
             Vn = al_str(al_car(B)),
@@ -18329,8 +18390,8 @@ xa_cg_f64abi_bind_letstar(Bnds, Ctx, Mod) ->
                     Rr = xa_cg_f64abi_emit_f64(Rhs, 0, nil, Ctx1, Mod),
                     Ctx2 = xa_f64abi_ctx_merge_open(Ctx1, al_car(Rr)),
                     M1 = xa_f64abi_emit_store_xmm(Sl, 0, al_cdr(Rr)),
-                    Nenv = [[Vn | Loc] | xa_fnctx_xfcenv(Ctx2)],
-                    Nfix = [[Vn | "f64"] | xa_fnctx_xfcfix(Ctx2)],
+                    Nenv = al_cons(al_cons(Vn, Loc), xa_fnctx_xfcenv(Ctx2)),
+                    Nfix = al_cons(al_cons(Vn, "f64"), xa_fnctx_xfcfix(Ctx2)),
                     Ctx3 = xa_ctx_with_fix(xa_ctx_with_env(Ctx2, Nenv), Nfix),
                     xa_cg_f64abi_bind_letstar(al_cdr(Bnds), Ctx3, M1);
                 false ->
@@ -18338,8 +18399,8 @@ xa_cg_f64abi_bind_letstar(Bnds, Ctx, Mod) ->
                     Ctx2_1 = xa_f64abi_ctx_merge_open(Ctx1, al_car(Rr_1)),
                     M1_1 = xa_f64abi_emit_store_slot(Sl, 0, al_cdr(Rr_1)),
                     Ty = xa_expr_type(Rhs, Ctx, Mod),
-                    Nenv_1 = [[Vn | Loc] | xa_fnctx_xfcenv(Ctx2_1)],
-                    Nfix0 = [[Vn | Ty] | xa_fnctx_xfcfix(Ctx2_1)],
+                    Nenv_1 = al_cons(al_cons(Vn, Loc), xa_fnctx_xfcenv(Ctx2_1)),
+                    Nfix0 = al_cons(al_cons(Vn, Ty), xa_fnctx_xfcfix(Ctx2_1)),
                     Nfix_1 = xa_bce_add_bnd(Vn, Loc, Rhs, Ctx, Nenv_1, Nfix0, M1_1),
                     Ctx3_1 = xa_ctx_with_fix(xa_ctx_with_env(Ctx2_1, Nenv_1), Nfix_1),
                     xa_cg_f64abi_bind_letstar(al_cdr(Bnds), Ctx3_1, M1_1)
@@ -18349,7 +18410,7 @@ xa_cg_f64abi_bind_letstar(Bnds, Ctx, Mod) ->
 %% Compile an expression sequence whose final expression yields an unboxed `f64` in `dstxmm`.
 xa_cg_f64abi_emit_f64_seq(Forms, Dstxmm, Intail, Ctx, Mod) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false -> case al_null(al_cdr(Forms)) of
             true -> xa_cg_f64abi_emit_f64(al_car(Forms), Dstxmm, Intail, Ctx, Mod);
             false -> Saved = xa_fnctx_xfcslot(Ctx),
@@ -18362,7 +18423,7 @@ xa_cg_f64abi_emit_f64_seq(Forms, Dstxmm, Intail, Ctx, Mod) ->
 %% Compile a `cond` returning an unboxed `f64` inside a `$f64` ABI function.
 xa_cg_f64abi_emit_f64_cond(Cls, Dstxmm, Intail, Ctx, Mod) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Savedfix = xa_fnctx_xfcfix(Ctx),
             Lp = xa_cmod_label(".Lfc", Mod),
@@ -18370,8 +18431,8 @@ xa_cg_f64abi_emit_f64_cond(Cls, Dstxmm, Intail, Ctx, Mod) ->
             Rr = xa_cg_f64abi_emit_f64_cond_loop(Cls, Ldone, Dstxmm, Intail, Ctx, al_cdr(Lp)),
             Ctxf = xa_ctx_with_fix(al_car(Rr), Savedfix),
             case (Intail =:= true) of
-                true -> [Ctxf | al_cdr(Rr)];
-                false -> [Ctxf | xa_emit(al_cdr(Rr), label(Ldone))]
+                true -> al_cons(Ctxf, al_cdr(Rr));
+                false -> al_cons(Ctxf, xa_emit(al_cdr(Rr), label(Ldone)))
             end
     end.
 
@@ -18408,14 +18469,14 @@ xa_cg_f64abi_vecref(V, I, Dstxmm, Ctx, Mod) ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_f64abi_emit_gpr(V, Ctx, Mod),
             Ctx1 = xa_ctx_restore_car(Saved, R1),
-            [Ctx1 | xa_emit(
+            al_cons(Ctx1, xa_emit(
     case al_truthy(Inb) of
         true -> al_cdr(R1);
         false -> xa_emit(xa_emit(al_cdr(R1), mov_rm(1, 0, 3)), cmp_ri(1, I), jcc("be", "rt_prim_oob"))
     end,
     mov_rm(0, 0, (11 + (I * 8))),
     movq_xr(Dstxmm, 0)
-)];
+));
         false ->
             Pr = xa_f64abi_pair_args(V, I, Ctx, Mod),
             M3 = case al_truthy(Inb) of
@@ -18436,7 +18497,7 @@ xa_cg_f64abi_vecref(V, I, Dstxmm, Ctx, Mod) ->
             M4 = xa_emit(M3, lea_rm(2, 7, 11)),
             M5 = xa_emit(M4, add_rr(2, 6)),
             M6 = xa_emit(M5, mov_rm(0, 2, 0)),
-            [al_car(Pr) | xa_emit(M6, movq_xr(Dstxmm, 0))]
+            al_cons(al_car(Pr), xa_emit(M6, movq_xr(Dstxmm, 0)))
     end.
 
 %% Emit unboxed `f64` compound forms (`if`/`cond`/`let`/`let*`/struct getters/self-TCO/`$f64` calls/SSE2 arithmetic) into `dstxmm`.
@@ -18459,7 +18520,7 @@ xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod) ->
             true ->
                 M1 = xa_emit(al_cdr(Rthn), label(Lels)),
                 Rels = xa_cg_f64abi_emit_f64(al_nth(2, Args), Dstxmm, true, CtxEls, M1),
-                [xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rels), Savedfix) | al_cdr(Rels)];
+                al_cons(xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rels), Savedfix), al_cdr(Rels));
             false ->
                 Ldpair = xa_cmod_label(".Lfd", al_cdr(Rthn)),
                 Ldone = al_car(Ldpair),
@@ -18467,7 +18528,7 @@ xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod) ->
                 M2 = xa_emit(M1_1, label(Lels)),
                 Rels_1 = xa_cg_f64abi_emit_f64(al_nth(2, Args), Dstxmm, nil, CtxEls, M2),
                 Ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rels_1), Savedfix),
-                [Ctx3 | xa_emit(al_cdr(Rels_1), label(Ldone))]
+                al_cons(Ctx3, xa_emit(al_cdr(Rels_1), label(Ldone)))
         end;
         false -> case (Hn =:= "progn") of
             true -> xa_cg_f64abi_emit_f64_seq(Args, Dstxmm, Intail, Ctx, Mod);
@@ -18481,7 +18542,7 @@ xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod) ->
                     Ctx1_1 = xa_cg_f64abi_bind_let_apply(al_nth(0, Ev), Ctx, Savedfix_1, al_nth(1, Ev), al_nth(2, Ev)),
                     Rb = xa_cg_f64abi_emit_f64_seq(al_cdr(Args), Dstxmm, Intail, Ctx1_1, al_nth(2, Ev)),
                     Ctxf = xa_ctx_with_fix(xa_ctx_with_env(xa_ctx_restore_car(Savedslot, Rb), Savedenv), Savedfix_1),
-                    [Ctxf | al_cdr(Rb)];
+                    al_cons(Ctxf, al_cdr(Rb));
                     false -> case (Hn =:= "let*") of
                         true -> Savedenv_1 = xa_fnctx_xfcenv(Ctx),
                         Savedslot_1 = xa_fnctx_xfcslot(Ctx),
@@ -18489,7 +18550,7 @@ xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod) ->
                         Bd = xa_cg_f64abi_bind_letstar(al_car(Args), Ctx, Mod),
                         Rb_1 = xa_cg_f64abi_emit_f64_seq(al_cdr(Args), Dstxmm, Intail, al_car(Bd), al_cdr(Bd)),
                         Ctxf_1 = xa_ctx_with_fix(xa_ctx_with_env(xa_ctx_restore_car(Savedslot_1, Rb_1), Savedenv_1), Savedfix_2),
-                        [Ctxf_1 | al_cdr(Rb_1)];
+                        al_cons(Ctxf_1, al_cdr(Rb_1));
                         false -> case (al_null(xa_unshadowed_builtin_p(Hn, Ctx, Mod)) andalso
                             al_truthy(xa_sb_has_p(Hn, xa_cmod_xcmfuns(Mod)))) of
                             true -> AccCi = xa_f64_struct_acc_idx(Hn, Args, Ctx, Mod),
@@ -18498,11 +18559,11 @@ xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod) ->
                                 R1 = xa_cg_f64abi_emit_gpr(al_car(Args), Ctx, Mod),
                                 Ctx1_2 = xa_ctx_restore_car(Saved_1, R1),
                                 M1_2 = xa_emit(al_cdr(R1), movsd_xm(Dstxmm, 0, (11 + ((al_cdr(AccCi) - 1) * 8)))),
-                                [Ctx1_2 | xa_f64abi_finish_ret(Intail, Ctx1_2, M1_2)];
+                                al_cons(Ctx1_2, xa_f64abi_finish_ret(Intail, Ctx1_2, M1_2));
                                 false -> case ((Intail =:= true) andalso (Hn =:= xa_fnctx_xfcfn(Ctx))) of
                                     true -> xa_cg_f64abi_self_tco(Args, Ctx, Mod);
                                     false -> Cr = xa_cg_f64abi_call_other(Hn, Args, Dstxmm, Intail, Ctx, Mod),
-                                    [al_car(Cr) | al_cdr(Cr)]
+                                    al_cons(al_car(Cr), al_cdr(Cr))
                                 end
                             end;
                             false -> case (Hn =:= "__xa_raw_f64_ref") of
@@ -18510,25 +18571,25 @@ xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod) ->
                                 R1_1 = xa_cg_f64abi_emit_gpr(al_car(Args), Ctx, Mod),
                                 Ctx1_3 = xa_ctx_restore_car(Saved_2, R1_1),
                                 M1_3 = xa_emit(al_cdr(R1_1), movsd_xm(Dstxmm, 0, (11 + ((al_nth(1, Args) - 1) * 8)))),
-                                [Ctx1_3 | xa_f64abi_finish_ret(Intail, Ctx1_3, M1_3)];
+                                al_cons(Ctx1_3, xa_f64abi_finish_ret(Intail, Ctx1_3, M1_3));
                                 false -> case ((Hn =:= "f64-vec-ref") orelse (Hn =:= "at")) of
                                     true -> Vr = xa_cg_f64abi_vecref(al_car(Args), al_nth(1, Args), Dstxmm, Ctx, Mod),
-                                    [al_car(Vr) | xa_f64abi_finish_ret(Intail, al_car(Vr), al_cdr(Vr))];
+                                    al_cons(al_car(Vr), xa_f64abi_finish_ret(Intail, al_car(Vr), al_cdr(Vr)));
                                     false -> case (Hn =:= "f64") of
                                         true -> A0 = al_car(Args),
                                         case al_truthy(xa_f64abi_rt_is_f64_p(A0, Ctx, Mod)) of
                                             true -> xa_cg_f64abi_emit_f64(A0, Dstxmm, Intail, Ctx, Mod);
                                             false -> case (is_number(A0) andalso al_truthy(xa_fixnum_fits(A0))) of
                                                 true -> M1_4 = xa_emit(Mod, mov_ri(0, A0), cvtsi2sd_xr(Dstxmm, 0)),
-                                                [Ctx | xa_f64abi_finish_ret(Intail, Ctx, M1_4)];
+                                                al_cons(Ctx, xa_f64abi_finish_ret(Intail, Ctx, M1_4));
                                                 false -> Saved_3 = xa_fnctx_xfcslot(Ctx),
                                                 R1_2 = xa_cg_f64abi_emit_gpr(A0, Ctx, Mod),
                                                 Ctx1_4 = xa_ctx_restore_car(Saved_3, R1_2),
-                                                [Ctx1_4 | xa_emit(
+                                                al_cons(Ctx1_4, xa_emit(
     xa_emit(al_cdr(R1_2), sar_ri(0, 3)),
     cvtsi2sd_xr(Dstxmm, 0),
     xa_f64abi_finish_ret(Intail, Ctx1_4)
-)]
+))
                                             end
                                         end;
                                         false -> case (Hn =:= "f64sqrt") of
@@ -18536,7 +18597,7 @@ xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod) ->
                                             R1_3 = xa_cg_f64abi_emit_f64(al_car(Args), Dstxmm, nil, Ctx, Mod),
                                             Ctx1_5 = xa_ctx_restore_car(Saved_4, R1_3),
                                             M1_5 = xa_emit(al_cdr(R1_3), sqrtsd_xx(Dstxmm, Dstxmm)),
-                                            [Ctx1_5 | xa_f64abi_finish_ret(Intail, Ctx1_5, M1_5)];
+                                            al_cons(Ctx1_5, xa_f64abi_finish_ret(Intail, Ctx1_5, M1_5));
                                             false -> case ((Argc >= 3) andalso ((Hn =:= "+") orelse (Hn =:= "*"))) of
                                                 true -> xa_cg_f64abi_emit_f64(
                                                     xa_f64_left_fold(
@@ -18586,14 +18647,14 @@ xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod) ->
                                                         end,
                                                         _Th2 = xa_cg_f64abi_rest_xmms(0, Slocs, _Th1),
                                                         _Th3 = xa_f64abi_finish_ret(Intail, Ctx2_1, _Th2),
-                                                        [Ctx2_1 | _Th3];
+                                                        al_cons(Ctx2_1, _Th3);
                                                     false ->
                                                         R1_5 = xa_cg_f64abi_emit_f64(Lhs, Dstxmm, nil, Ctx, Mod),
                                                         Ctx1_7 = xa_ctx_restore_car(Saved_5, R1_5),
                                                         R2_1 = xa_cg_f64abi_emit_f64(Rhs, (Dstxmm + 1), nil, Ctx1_7, al_cdr(R1_5)),
                                                         Ctx2_2 = xa_ctx_restore_car(Saved_5, R2_1),
                                                         M1_7 = xa_cmod_emit([Sseop, Dstxmm, (Dstxmm + 1)], al_cdr(R2_1)),
-                                                        [Ctx2_2 | xa_f64abi_finish_ret(Intail, Ctx2_2, M1_7)]
+                                                        al_cons(Ctx2_2, xa_f64abi_finish_ret(Intail, Ctx2_2, M1_7))
                                                 end
                                             end
                                         end
@@ -18613,29 +18674,29 @@ xa_cg_f64abi_emit_f64(Expr, Dstxmm, Intail, Ctx, Mod) ->
         true ->
             Loc = xa_lex_lookup(al_str(Expr), xa_fnctx_xfcenv(Ctx)),
             M1 = xa_f64abi_emit_load_xmm(al_nth(1, Loc), Dstxmm, Mod),
-            [Ctx | xa_f64abi_finish_ret(Intail, Ctx, M1)];
+            al_cons(Ctx, xa_f64abi_finish_ret(Intail, Ctx, M1));
         false -> xa_cg_f64abi_emit_f64_op(Expr, Dstxmm, Intail, Ctx, Mod)
     end.
 
 %% Short-circuit `(and ...)` in branch context inside a `$f64` ABI function.
 xa_cg_f64abi_branch_and(Args, Wt, Lbl, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | case al_truthy(Wt) of
+        true -> al_cons(Ctx, case al_truthy(Wt) of
     true -> xa_emit(Mod, jmp(Lbl));
     false -> Mod
-end];
+end);
         false -> case al_null(al_cdr(Args)) of
             true -> xa_cg_f64abi_branch(al_car(Args), Wt, Lbl, Ctx, Mod);
             false -> Savedfix = xa_fnctx_xfcfix(Ctx),
             case (Wt =:= nil orelse Wt =:= []) of
                 true ->
                     R1 = xa_cg_f64abi_branch_and_false(Args, Lbl, Ctx, Mod),
-                    [xa_ctx_with_fix(al_car(R1), Savedfix) | al_cdr(R1)];
+                    al_cons(xa_ctx_with_fix(al_car(R1), Savedfix), al_cdr(R1));
                 false ->
                     Lp = xa_cmod_label(".Lfs", Mod),
                     Lskip = al_car(Lp),
                     R1_1 = xa_cg_f64abi_branch_and_true(Args, Lbl, Lskip, Ctx, al_cdr(Lp)),
-                    [xa_ctx_with_fix(al_car(R1_1), Savedfix) | xa_emit(al_cdr(R1_1), label(Lskip))]
+                    al_cons(xa_ctx_with_fix(al_car(R1_1), Savedfix), xa_emit(al_cdr(R1_1), label(Lskip)))
             end
         end
     end.
@@ -18643,7 +18704,7 @@ end];
 %% Emit jump-on-false short-circuit tests for `(and ...)` inside a `$f64` ABI function.
 xa_cg_f64abi_branch_and_false(Args, Lbl, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_f64abi_branch(al_car(Args), nil, Lbl, Ctx, Mod),
@@ -18665,22 +18726,22 @@ xa_cg_f64abi_branch_and_true(Args, Lbl, Lskip, Ctx, Mod) ->
 %% Short-circuit `(or ...)` in branch context inside a `$f64` ABI function.
 xa_cg_f64abi_branch_or(Args, Wt, Lbl, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | case al_truthy(Wt) of
+        true -> al_cons(Ctx, case al_truthy(Wt) of
     true -> Mod;
     false -> xa_emit(Mod, jmp(Lbl))
-end];
+end);
         false -> case al_null(al_cdr(Args)) of
             true -> xa_cg_f64abi_branch(al_car(Args), Wt, Lbl, Ctx, Mod);
             false -> Savedfix = xa_fnctx_xfcfix(Ctx),
             case al_truthy(Wt) of
                 true ->
                     R1 = xa_cg_f64abi_branch_or_true(Args, Lbl, Ctx, Mod),
-                    [xa_ctx_with_fix(al_car(R1), Savedfix) | al_cdr(R1)];
+                    al_cons(xa_ctx_with_fix(al_car(R1), Savedfix), al_cdr(R1));
                 false ->
                     Lp = xa_cmod_label(".Lfs", Mod),
                     Lskip = al_car(Lp),
                     R1_1 = xa_cg_f64abi_branch_or_false(Args, Lbl, Lskip, Ctx, al_cdr(Lp)),
-                    [xa_ctx_with_fix(al_car(R1_1), Savedfix) | xa_emit(al_cdr(R1_1), label(Lskip))]
+                    al_cons(xa_ctx_with_fix(al_car(R1_1), Savedfix), xa_emit(al_cdr(R1_1), label(Lskip)))
             end
         end
     end.
@@ -18688,7 +18749,7 @@ end];
 %% Emit jump-on-true short-circuit tests for `(or ...)` inside a `$f64` ABI function.
 xa_cg_f64abi_branch_or_true(Args, Lbl, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false ->
             Saved = xa_fnctx_xfcslot(Ctx),
             R1 = xa_cg_f64abi_branch(al_car(Args), true, Lbl, Ctx, Mod),
@@ -18721,29 +18782,29 @@ xa_cg_f64abi_branch_f64cmp(Hn, E1, E2, Wt, Lbl, Ctx, Mod) ->
     M3 = xa_f64abi_emit_load_xmm(Sl, 0, M2),
     case ((Hn =:= "f64<") orelse (Hn =:= "<")) of
         true -> case al_truthy(Wt) of
-            true -> [Ctx2 | xa_emit(M3, ucomisd_xx(1, 0), jcc("a", Lbl))];
-            false -> [Ctx2 | xa_emit(M3, ucomisd_xx(1, 0), jcc("be", Lbl))]
+            true -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(1, 0), jcc("a", Lbl)));
+            false -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(1, 0), jcc("be", Lbl)))
         end;
         false -> case ((Hn =:= "f64<=") orelse (Hn =:= "<=")) of
             true -> case al_truthy(Wt) of
-                true -> [Ctx2 | xa_emit(M3, ucomisd_xx(1, 0), jcc("ae", Lbl))];
-                false -> [Ctx2 | xa_emit(M3, ucomisd_xx(1, 0), jcc("b", Lbl))]
+                true -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(1, 0), jcc("ae", Lbl)));
+                false -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(1, 0), jcc("b", Lbl)))
             end;
             false -> case ((Hn =:= "f64>") orelse (Hn =:= ">")) of
                 true -> case al_truthy(Wt) of
-                    true -> [Ctx2 | xa_emit(M3, ucomisd_xx(0, 1), jcc("a", Lbl))];
-                    false -> [Ctx2 | xa_emit(M3, ucomisd_xx(0, 1), jcc("be", Lbl))]
+                    true -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(0, 1), jcc("a", Lbl)));
+                    false -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(0, 1), jcc("be", Lbl)))
                 end;
                 false -> case ((Hn =:= "f64>=") orelse (Hn =:= ">=")) of
                     true -> case al_truthy(Wt) of
-                        true -> [Ctx2 | xa_emit(M3, ucomisd_xx(0, 1), jcc("ae", Lbl))];
-                        false -> [Ctx2 | xa_emit(M3, ucomisd_xx(0, 1), jcc("b", Lbl))]
+                        true -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(0, 1), jcc("ae", Lbl)));
+                        false -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(0, 1), jcc("b", Lbl)))
                     end;
                     false -> case al_truthy(Wt) of
                         true -> Lp = xa_cmod_label(".Lfbf", M3),
                         Lfail = al_car(Lp),
-                        [Ctx2 | xa_emit(xa_emit(al_cdr(Lp), ucomisd_xx(0, 1)), jcc("b", Lfail), jcc("e", Lbl), label(Lfail))];
-                        false -> [Ctx2 | xa_emit(M3, ucomisd_xx(0, 1), jcc("b", Lbl), jcc("ne", Lbl))]
+                        al_cons(Ctx2, xa_emit(xa_emit(al_cdr(Lp), ucomisd_xx(0, 1)), jcc("b", Lfail), jcc("e", Lbl), label(Lfail)));
+                        false -> al_cons(Ctx2, xa_emit(M3, ucomisd_xx(0, 1), jcc("b", Lbl), jcc("ne", Lbl)))
                     end
                 end
             end
@@ -18753,21 +18814,21 @@ xa_cg_f64abi_branch_f64cmp(Hn, E1, E2, Wt, Lbl, Ctx, Mod) ->
 %% Fused conditional-branch codegen inside a `$f64` ABI function handling `and`/`or`/`not`, `f64` and fixnum comparisons, and GPR tests.
 xa_cg_f64abi_branch(Expr, Wt, Lbl, Ctx, Mod) ->
     case (Expr =:= nil orelse Expr =:= []) of
-        true -> [Ctx | case al_truthy(Wt) of
+        true -> al_cons(Ctx, case al_truthy(Wt) of
     true -> Mod;
     false -> xa_emit(Mod, jmp(Lbl))
-end];
+end);
         false -> case (is_number(Expr) orelse (Expr =:= true)) of
-            true -> [Ctx | case al_truthy(Wt) of
+            true -> al_cons(Ctx, case al_truthy(Wt) of
     true -> xa_emit(Mod, jmp(Lbl));
     false -> Mod
-end];
+end);
             false -> case (is_atom(Expr) andalso al_null(xa_lex_lookup(al_str(Expr), xa_fnctx_xfcenv(Ctx)))) of
                 true -> IsT = (al_str(Expr) =:= "t"),
-                [Ctx | case (IsT =:= Wt) of
+                al_cons(Ctx, case (IsT =:= Wt) of
     true -> xa_emit(Mod, jmp(Lbl));
     false -> Mod
-end];
+end);
                 false -> case ((is_list(Expr) andalso Expr =/= []) andalso is_atom(al_car(Expr))) of
                     true -> Hn = al_str(al_car(Expr)),
                     Args = al_cdr(Expr),
@@ -18821,20 +18882,20 @@ end];
                                                 R1 = xa_cg_f64abi_emit_gpr(E1, Ctx, Mod),
                                                 Ctx1 = xa_ctx_restore_car(Saved, R1),
                                                 M1 = xa_emit(al_cdr(R1), cmp_ri(0, (E2 * 8))),
-                                                [Ctx1 | xa_emit(M1, Jcc(Jcc, Lbl))];
+                                                al_cons(Ctx1, xa_emit(M1, Jcc(Jcc, Lbl)));
                                             false ->
                                                 Isf1 = xa_expr_fixnum_p(E1, Ctx, Mod),
                                                 Isf2 = xa_expr_fixnum_p(E2, Ctx, Mod),
                                                 Pr = xa_f64abi_pair_args(E1, E2, Ctx, Mod),
                                                 M0 = xa_cg_chk_fix2(Isf1, Isf2, al_cdr(Pr)),
                                                 M1_1 = xa_emit(M0, cmp_rr(7, 6)),
-                                                [al_car(Pr) | xa_emit(M1_1, Jcc(Jcc, Lbl))]
+                                                al_cons(al_car(Pr), xa_emit(M1_1, Jcc(Jcc, Lbl)))
                                         end;
                                         false -> Saved_1 = xa_fnctx_xfcslot(Ctx),
                                         R1_1 = xa_cg_f64abi_emit_gpr(Expr, Ctx, Mod),
                                         Ctx1_1 = xa_ctx_restore_car(Saved_1, R1_1),
                                         M1_2 = xa_emit(al_cdr(R1_1), cmp_ri(0, 7)),
-                                        [Ctx1_1 | xa_emit(M1_2, jcc(xa_pick_cc("ne", Wt), Lbl))]
+                                        al_cons(Ctx1_1, xa_emit(M1_2, jcc(xa_pick_cc("ne", Wt), Lbl)))
                                     end
                                 end
                             end
@@ -18844,7 +18905,7 @@ end];
                     R1_2 = xa_cg_f64abi_emit_gpr(Expr, Ctx, Mod),
                     Ctx1_2 = xa_ctx_restore_car(Saved_2, R1_2),
                     M1_3 = xa_emit(al_cdr(R1_2), cmp_ri(0, 7)),
-                    [Ctx1_2 | xa_emit(M1_3, jcc(xa_pick_cc("ne", Wt), Lbl))]
+                    al_cons(Ctx1_2, xa_emit(M1_3, jcc(xa_pick_cc("ne", Wt), Lbl)))
                 end
             end
         end
@@ -18853,7 +18914,7 @@ end];
 %% Compile an expression sequence yielding a tagged GPR value in rax inside a `$f64` ABI function.
 xa_cg_f64abi_emit_gpr_seq(Forms, Ctx, Mod) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [Ctx | xa_emit(Mod, mov_ri(0, 7))];
+        true -> al_cons(Ctx, xa_emit(Mod, mov_ri(0, 7)));
         false -> case al_null(al_cdr(Forms)) of
             true -> xa_cg_f64abi_emit_gpr(al_car(Forms), Ctx, Mod);
             false -> Saved = xa_fnctx_xfcslot(Ctx),
@@ -18866,10 +18927,10 @@ xa_cg_f64abi_emit_gpr_seq(Forms, Ctx, Mod) ->
 %% Compile value-producing short-circuiting `and`/`or` yielding a tagged GPR value inside a `$f64` ABI function.
 xa_cg_f64abi_emit_andor(Isand, Args, Ctx, Mod) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Ctx | case al_truthy(Isand) of
+        true -> al_cons(Ctx, case al_truthy(Isand) of
     true -> xa_emit(Mod, mov_rrip(0, "rt_val_t"));
     false -> xa_emit(Mod, mov_ri(0, 7))
-end];
+end);
         false -> case al_null(al_cdr(Args)) of
             true -> xa_cg_f64abi_emit_gpr(al_car(Args), Ctx, Mod);
             false -> Savedfix = xa_fnctx_xfcfix(Ctx),
@@ -18877,7 +18938,7 @@ end];
             Ldone = al_car(Lp),
             Rr = xa_cg_f64abi_emit_andor_loop(Isand, Args, Ldone, Ctx, al_cdr(Lp)),
             Ctxf = xa_ctx_with_fix(al_car(Rr), Savedfix),
-            [Ctxf | xa_emit(al_cdr(Rr), label(Ldone))]
+            al_cons(Ctxf, xa_emit(al_cdr(Rr), label(Ldone)))
         end
     end.
 
@@ -18910,19 +18971,19 @@ xa_cg_f64abi_emit_andor_loop(Isand, Args, Ldone, Ctx, Mod) ->
 %% Compile a tagged GPR-returning `cond` inside a `$f64` ABI function.
 xa_cg_f64abi_emit_gpr_cond(Cls, Ctx, Mod) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [Ctx | xa_emit(Mod, mov_ri(0, 7))];
+        true -> al_cons(Ctx, xa_emit(Mod, mov_ri(0, 7)));
         false ->
             Savedfix = xa_fnctx_xfcfix(Ctx),
             Lp = xa_cmod_label(".Lfcg", Mod),
             Ldone = al_car(Lp),
             Rr = xa_cg_f64abi_emit_gpr_cond_loop(Cls, Ldone, Ctx, al_cdr(Lp)),
-            [xa_ctx_with_fix(al_car(Rr), Savedfix) | xa_emit(al_cdr(Rr), label(Ldone))]
+            al_cons(xa_ctx_with_fix(al_car(Rr), Savedfix), xa_emit(al_cdr(Rr), label(Ldone)))
     end.
 
 %% Emit clauses of a GPR-returning `cond` with branch fusion and flow narrowing inside a `$f64` ABI function.
 xa_cg_f64abi_emit_gpr_cond_loop(Cls, Ldone, Ctx, Mod) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [Ctx | xa_emit(Mod, mov_ri(0, 7))];
+        true -> al_cons(Ctx, xa_emit(Mod, mov_ri(0, 7)));
         false ->
             Cl = al_car(Cls),
             Tst = al_car(Cl),
@@ -18958,7 +19019,7 @@ xa_cg_f64abi_gpr_pvecref(Ty, Sub, Isbytes, Isi32, Slowlbl, Args, Ctx, Mod) ->
         true ->
             case al_truthy(Isbytes) of
                 true ->
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     xa_emit(al_cdr(Pr), mov_rr(1, 6)),
     sar_ri(1, 3),
     lea_rm(2, 7, 11),
@@ -18974,8 +19035,8 @@ xa_cg_f64abi_gpr_pvecref(Ty, Sub, Isbytes, Isi32, Slowlbl, Args, Ctx, Mod) ->
         ]
     ),
     shl_ri(0, 3)
-)];
-                false -> [Ctx1 | xa_emit(xa_emit(al_cdr(Pr), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0))]
+));
+                false -> al_cons(Ctx1, xa_emit(xa_emit(al_cdr(Pr), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0)))
             end;
         false ->
             Lp1 = xa_cmod_label(".Ls", al_cdr(Pr)),
@@ -18988,7 +19049,7 @@ xa_cg_f64abi_gpr_pvecref(Ty, Sub, Isbytes, Isi32, Slowlbl, Args, Ctx, Mod) ->
                 true ->
                     M9 = xa_emit(M8, mov_rr(1, 6)),
                     M10 = xa_emit(M9, sar_ri(1, 3)),
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     case al_truthy(Inb) of
         true -> M10;
         false -> xa_emit(M10, mov_rm(2, 7, 3), cmp_rr(1, 2), jcc("ae", Lslow))
@@ -19010,9 +19071,9 @@ xa_cg_f64abi_gpr_pvecref(Ty, Sub, Isbytes, Isi32, Slowlbl, Args, Ctx, Mod) ->
     xa_cmod_emit_cold([0, Lslow]),
     xa_cmod_emit_cold([9, Slowlbl]),
     xa_cmod_emit_cold([7, Ldone])
-)];
+));
                 false ->
-                    [Ctx1 | xa_emit(
+                    al_cons(Ctx1, xa_emit(
     case al_truthy(Inb) of
         true -> M8;
         false -> xa_emit(M8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", Lslow))
@@ -19024,7 +19085,7 @@ xa_cg_f64abi_gpr_pvecref(Ty, Sub, Isbytes, Isi32, Slowlbl, Args, Ctx, Mod) ->
     xa_cmod_emit_cold([0, Lslow]),
     xa_cmod_emit_cold([9, Slowlbl]),
     xa_cmod_emit_cold([7, Ldone])
-)]
+))
             end
     end.
 
@@ -19034,7 +19095,7 @@ xa_cg_f64abi_emit_gpr_form(Expr, Ctx, Mod) ->
     Args = al_cdr(Expr),
     Argc = xa_list_len(Args),
     case (Hn =:= "quote") of
-        true -> [Ctx | xa_cg_quote_into(al_car(Args), 0, Mod)];
+        true -> al_cons(Ctx, xa_cg_quote_into(al_car(Args), 0, Mod));
         false -> case (Hn =:= "progn") of
             true -> xa_cg_f64abi_emit_gpr_seq(Args, Ctx, Mod);
             false -> case (Hn =:= "and") of
@@ -19060,10 +19121,10 @@ xa_cg_f64abi_emit_gpr_form(Expr, Ctx, Mod) ->
                             CtxEls = xa_narrow_ctx_for_false(al_car(Args), Ctx2, M2),
                             Rels = case (Argc =:= 3) of
                                 true -> xa_cg_f64abi_emit_gpr(al_nth(2, Args), CtxEls, M2);
-                                false -> [CtxEls | xa_emit(M2, mov_ri(0, 7))]
+                                false -> al_cons(CtxEls, xa_emit(M2, mov_ri(0, 7)))
                             end,
                             Ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(Saved, Rels), Savedfix),
-                            [Ctx3 | xa_emit(al_cdr(Rels), label(Ldone))];
+                            al_cons(Ctx3, xa_emit(al_cdr(Rels), label(Ldone)));
                             false -> case (Hn =:= "let") of
                                 true -> Savedenv = xa_fnctx_xfcenv(Ctx),
                                 Savedslot = xa_fnctx_xfcslot(Ctx),
@@ -19072,7 +19133,7 @@ xa_cg_f64abi_emit_gpr_form(Expr, Ctx, Mod) ->
                                 Ctx1_1 = xa_cg_f64abi_bind_let_apply(al_nth(0, Ev), Ctx, Savedfix_1, al_nth(1, Ev), al_nth(2, Ev)),
                                 Rb = xa_cg_f64abi_emit_gpr_seq(al_cdr(Args), Ctx1_1, al_nth(2, Ev)),
                                 Ctxf = xa_ctx_with_fix(xa_ctx_with_env(xa_ctx_restore_car(Savedslot, Rb), Savedenv), Savedfix_1),
-                                [Ctxf | al_cdr(Rb)];
+                                al_cons(Ctxf, al_cdr(Rb));
                                 false -> case (Hn =:= "let*") of
                                     true -> Savedenv_1 = xa_fnctx_xfcenv(Ctx),
                                     Savedslot_1 = xa_fnctx_xfcslot(Ctx),
@@ -19080,7 +19141,7 @@ xa_cg_f64abi_emit_gpr_form(Expr, Ctx, Mod) ->
                                     Bd = xa_cg_f64abi_bind_letstar(al_car(Args), Ctx, Mod),
                                     Rb_1 = xa_cg_f64abi_emit_gpr_seq(al_cdr(Args), al_car(Bd), al_cdr(Bd)),
                                     Ctxf_1 = xa_ctx_with_fix(xa_ctx_with_env(xa_ctx_restore_car(Savedslot_1, Rb_1), Savedenv_1), Savedfix_2),
-                                    [Ctxf_1 | al_cdr(Rb_1)];
+                                    al_cons(Ctxf_1, al_cdr(Rb_1));
                                     false -> case (al_null(xa_unshadowed_builtin_p(Hn, Ctx, Mod)) andalso al_truthy(xa_o2_fn_f64abi_p(Hn, Mod))) of
                                         true -> xa_cg_f64abi_call_other(Hn, Args, 0, nil, Ctx, Mod);
                                         false -> xa_cg_f64abi_emit_gpr_bi(Hn, Args, Argc, Ctx, Mod)
@@ -19097,14 +19158,14 @@ xa_cg_f64abi_emit_gpr_form(Expr, Ctx, Mod) ->
 %% Entry point compiling a tagged GPR expression into rax inside a `$f64` ABI function.
 xa_cg_f64abi_emit_gpr(Expr, Ctx, Mod) ->
     case (is_atom(Expr) andalso (xa_lex_lookup(al_str(Expr), xa_fnctx_xfcfix(Ctx)) =:= "f64")) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false -> case ((Expr =:= nil orelse Expr =:= []) orelse
             is_number(Expr) orelse
             is_atom(Expr) orelse
             (Expr =:= true)) of
-            true -> [Ctx | xa_emit_atom_into(Expr, 0, Ctx, Mod)];
+            true -> al_cons(Ctx, xa_emit_atom_into(Expr, 0, Ctx, Mod));
             false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
-                true -> [Ctx | xa_emit(Mod, mov_ri(0, 7))];
+                true -> al_cons(Ctx, xa_emit(Mod, mov_ri(0, 7)));
                 false -> xa_cg_f64abi_emit_gpr_form(Expr, Ctx, Mod)
             end
         end
@@ -19153,7 +19214,7 @@ xa_cg_f64abi_emit_gpr_bi(Hn, Args, Argc, Ctx, Mod) ->
         R1 = xa_cg_f64abi_emit_gpr(al_car(Args), Ctx, Mod),
         Ctx1 = xa_ctx_restore_car(Saved, R1),
         M0 = xa_cg_chk_fix_reg(0, Isf, al_cdr(R1)),
-        [Ctx1 | xa_emit(M0, neg_r(0))];
+        al_cons(Ctx1, xa_emit(M0, neg_r(0)));
         false -> case ((Argc =:= 2) andalso
             ((Hn =:= "fx+") orelse
                 (Hn =:= "fx-") orelse
@@ -19178,7 +19239,7 @@ xa_cg_f64abi_emit_gpr_bi(Hn, Args, Argc, Ctx, Mod) ->
             Pr = xa_f64abi_pair_args(al_car(Args), al_nth(1, Args), Ctx, Mod),
             M0_1 = xa_cg_chk_fix2(Isf1, Isf2, al_cdr(Pr)),
             M1 = xa_emit(M0_1, mov_rr(0, 7)),
-            [al_car(Pr) | xa_cmod_emit([Op, 0, 6], M1)];
+            al_cons(al_car(Pr), xa_cmod_emit([Op, 0, 6], M1));
             false -> case ((Argc =:= 2) andalso (Hn =:= "fx*")) of
                 true -> Isf1_1 = xa_expr_fixnum_p(al_car(Args), Ctx, Mod),
                 Isf2_1 = xa_expr_fixnum_p(al_nth(1, Args), Ctx, Mod),
@@ -19186,7 +19247,7 @@ xa_cg_f64abi_emit_gpr_bi(Hn, Args, Argc, Ctx, Mod) ->
                 M0_2 = xa_cg_chk_fix2(Isf1_1, Isf2_1, al_cdr(Pr_1)),
                 M1_1 = xa_emit(M0_2, mov_rr(0, 7)),
                 M2 = xa_emit(M1_1, sar_ri(0, 3)),
-                [al_car(Pr_1) | xa_emit(M2, imul_rr(0, 6))];
+                al_cons(al_car(Pr_1), xa_emit(M2, imul_rr(0, 6)));
                 false -> case ((Argc =:= 2) andalso (Hn =:= "fxshl")) of
                     true -> Isf1_2 = xa_expr_fixnum_p(al_car(Args), Ctx, Mod),
                     Isf2_2 = xa_expr_fixnum_p(al_nth(1, Args), Ctx, Mod),
@@ -19195,7 +19256,7 @@ xa_cg_f64abi_emit_gpr_bi(Hn, Args, Argc, Ctx, Mod) ->
                     M1_2 = xa_emit(M0_3, mov_rr(1, 6)),
                     M2_1 = xa_emit(M1_2, sar_ri(1, 3)),
                     M3 = xa_emit(M2_1, mov_rr(0, 7)),
-                    [al_car(Pr_2) | xa_emit(M3, shl_rcl(0))];
+                    al_cons(al_car(Pr_2), xa_emit(M3, shl_rcl(0)));
                     false -> case ((Argc =:= 2) andalso (Hn =:= "fxshr")) of
                         true -> Isf1_3 = xa_expr_fixnum_p(al_car(Args), Ctx, Mod),
                         Isf2_3 = xa_expr_fixnum_p(al_nth(1, Args), Ctx, Mod),
@@ -19206,17 +19267,17 @@ xa_cg_f64abi_emit_gpr_bi(Hn, Args, Argc, Ctx, Mod) ->
                         M3_1 = xa_emit(M2_2, mov_rr(0, 7)),
                         M4 = xa_emit(M3_1, sar_ri(0, 3)),
                         M5 = xa_emit(M4, sar_rcl(0)),
-                        [al_car(Pr_3) | xa_emit(M5, shl_ri(0, 3))];
+                        al_cons(al_car(Pr_3), xa_emit(M5, shl_ri(0, 3)));
                         false -> case ((Argc =:= 1) andalso ((Hn =:= "not") orelse (Hn =:= "null"))) of
                             true -> Saved_1 = xa_fnctx_xfcslot(Ctx),
                             R1_1 = xa_cg_f64abi_emit_gpr(al_car(Args), Ctx, Mod),
                             Ctx1_1 = xa_ctx_restore_car(Saved_1, R1_1),
                             M0_5 = xa_emit(al_cdr(R1_1), cmp_ri(0, 7)),
-                            [Ctx1_1 | xa_emit_bool_cmov("e", M0_5)];
+                            al_cons(Ctx1_1, xa_emit_bool_cmov("e", M0_5));
                             false -> case ((Argc =:= 2) andalso (Hn =:= "eq")) of
                                 true -> Pr_4 = xa_f64abi_pair_args(al_car(Args), al_nth(1, Args), Ctx, Mod),
                                 M1_4 = xa_emit(al_cdr(Pr_4), cmp_rr(7, 6)),
-                                [al_car(Pr_4) | xa_emit_bool_cmov("e", M1_4)];
+                                al_cons(al_car(Pr_4), xa_emit_bool_cmov("e", M1_4));
                                 false -> case ((Argc =:= 2) andalso (Hn =:= "u8-vec-ref")) of
                                     true -> xa_cg_f64abi_gpr_pvecref("u8-vec", 248, true, nil, "rt_b_u8_vec_ref", Args, Ctx, Mod);
                                     false -> case ((Argc =:= 2) andalso (Hn =:= "i32-vec-ref")) of
@@ -19256,12 +19317,12 @@ xa_cg_f64abi_emit_gpr_bi(Hn, Args, Argc, Ctx, Mod) ->
                                                     Ltrue = al_car(Lp1),
                                                     Lp2 = xa_cmod_label(".Lbd", al_cdr(Lp1)),
                                                     Ldone = al_car(Lp2),
-                                                    Rb = xa_cg_f64abi_branch([al_sym(Hn) | Args], true, Ltrue, Ctx, al_cdr(Lp2)),
+                                                    Rb = xa_cg_f64abi_branch(al_cons(al_sym(Hn), Args), true, Ltrue, Ctx, al_cdr(Lp2)),
                                                     M1_5 = xa_emit(al_cdr(Rb), mov_ri(0, 7)),
                                                     M2_3 = xa_emit(M1_5, jmp(Ldone)),
                                                     M3_2 = xa_emit(M2_3, label(Ltrue)),
                                                     M4_1 = xa_emit(M3_2, mov_rrip(0, "rt_val_t")),
-                                                    [al_car(Rb) | xa_emit(M4_1, label(Ldone))];
+                                                    al_cons(al_car(Rb), xa_emit(M4_1, label(Ldone)));
                                                     false -> case al_null(xa_f64abi_safe_fixed_bi_p(Hn, Argc)) of
                                                         true -> error(("f64abi: forbidden runtime call in $f64 body: " ++ Hn));
                                                         false -> Binfo = xa_builtin_info(Hn),
@@ -19290,7 +19351,7 @@ xa_cg_f64abi_emit_gpr_bi(Hn, Args, Argc, Ctx, Mod) ->
 %% Compile a top-level `$f64` ABI function body sequence, emitting intermediate forms for GPR effects and the final form into `xmm0`.
 xa_cg_f64abi_seq(Forms, Intail, Ctx, Mod) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [Ctx | Mod];
+        true -> al_cons(Ctx, Mod);
         false -> case al_null(al_cdr(Forms)) of
             true -> xa_cg_f64abi_emit_f64(al_car(Forms), 0, Intail, Ctx, Mod);
             false -> Saved = xa_fnctx_xfcslot(Ctx),
@@ -19371,6 +19432,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

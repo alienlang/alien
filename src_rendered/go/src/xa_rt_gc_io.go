@@ -5905,14 +5905,18 @@ func xaRtEmitVcfChainOnto(flags any, tgt any, acc any) any {
 	if (flags == nil) {
 		return acc
 	} else {
-		return xaRtEmitVcfChainOnto(alTail(flags), tgt, xaAsm(
-			acc,
-			movRm(7, 5, -16),
-			leaRip(6, alHead(flags)),
-			call("rt_cstr_eq"),
-			cmpRi(0, 0),
-			jcc("ne", tgt),
-		))
+		return xaRtEmitVcfChainOnto(
+			alTail(flags),
+			tgt,
+			xaAsm(
+				acc,
+				movRm(7, 5, -16),
+				leaRip(6, alHead(flags)),
+				call("rt_cstr_eq"),
+				cmpRi(0, 0),
+				jcc("ne", tgt),
+			),
+		)
 	}
 }
 
@@ -5984,34 +5988,40 @@ func xaRtEmitVcfBodyOnto(acc any) any {
 		xaRtEmitVcfChainOnto([]any{"rt_fl_gcsize", "rt_fl_gcthresh"}, "rt_vcf_gc"),
 		xaRtEmitVcfChainOnto([]any{"rt_fl_bench"}, "rt_vcf_bench"),
 		xaRtEmitVcfChainOnto([]any{"rt_fl_intarg"}, "rt_vcf_int"),
-		xaRtEmitVcfChainOnto([]any{
-			"rt_fl_call",
-			"rt_fl_arg",
-			"rt_fl_args",
-			"rt_fl_filearg",
-			"rt_fl_filearg2",
-			"rt_fl_lisparg",
-			"rt_fl_lispman",
-			"rt_fl_out",
-			"rt_fl_outelf",
-			"rt_fl_outelfraw",
-			"rt_fl_jitlisp",
-			"rt_fl_rinit",
-			"rt_fl_rstep",
-			"rt_fl_rreply",
-			"rt_fl_tsep",
-			"rt_fl_sfile",
-		}, "rt_vcf_val"),
-		xaRtEmitVcfChainOnto([]any{
-			"rt_fl_raw",
-			"rt_fl_fmtprog",
-			"rt_fl_gcstats",
-			"rt_fl_profile",
-			"rt_fl_profjson",
-			"rt_fl_sbworker",
-			"rt_fl_compd",
-			"rt_fl_notypecheck",
-		}, "rt_vcf_next"),
+		xaRtEmitVcfChainOnto(
+			[]any{
+				"rt_fl_call",
+				"rt_fl_arg",
+				"rt_fl_args",
+				"rt_fl_filearg",
+				"rt_fl_filearg2",
+				"rt_fl_lisparg",
+				"rt_fl_lispman",
+				"rt_fl_out",
+				"rt_fl_outelf",
+				"rt_fl_outelfraw",
+				"rt_fl_jitlisp",
+				"rt_fl_rinit",
+				"rt_fl_rstep",
+				"rt_fl_rreply",
+				"rt_fl_tsep",
+				"rt_fl_sfile",
+			},
+			"rt_vcf_val",
+		),
+		xaRtEmitVcfChainOnto(
+			[]any{
+				"rt_fl_raw",
+				"rt_fl_fmtprog",
+				"rt_fl_gcstats",
+				"rt_fl_profile",
+				"rt_fl_profjson",
+				"rt_fl_sbworker",
+				"rt_fl_compd",
+				"rt_fl_notypecheck",
+			},
+			"rt_vcf_next",
+		),
 		label("rt_vcf_unknown"),
 		xaRtEmitVcfWriteOnto("rt_msg_vcf_err", nil),
 		xaRtEmitVcfWriteOnto("rt_msg_vcf_unk", nil),

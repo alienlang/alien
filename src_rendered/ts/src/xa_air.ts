@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 495 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 497 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -319,9 +319,12 @@ export function xaAirFnAttrs(f: unknown): unknown {
   return nth(10n, f);
 }
 
-/** Block: (list 'air-blk id name params insts term attrs) */
+/** Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail. */
 export function xaAirMkBlk(id: unknown, name: unknown, params: unknown, insts: unknown, term: unknown, attrs: unknown): unknown {
-  return [sym("air-blk"), id, name, params, insts, term, attrs];
+  return cons(
+    sym("air-blk"),
+    cons(id, cons(name, cons(params, cons(insts, cons(term, ((attrs === null) ? [null] : [attrs]))))))
+  );
 }
 
 /** Extracts the numeric block index from an air-blk record. */
@@ -354,9 +357,10 @@ export function xaAirBlkAttrs(b: unknown): unknown {
   return nth(6n, b);
 }
 
-/** Inst: (list 'air-inst dsts op args facts src attrs) */
+/** Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails. */
 export function xaAirMkInst(dsts: unknown, op: unknown, args: unknown, facts: unknown, src: unknown, attrs: unknown): unknown {
-  return [sym("air-inst"), dsts, op, args, facts, src, attrs];
+  const tail_2 = ((!(attrs === null)) ? [facts, src, attrs] : ((!(src === null)) ? cons(facts, cons(src, [null])) : ((!(facts === null)) ? cons(facts, [null, null]) : [null, null, null])));
+  return cons(sym("air-inst"), cons(dsts, cons(op, cons(args, tail_2))));
 }
 
 /** Extracts the list of (name type) SSA destinations defined by an instruction. */
@@ -389,9 +393,10 @@ export function xaAirInstAttrs(ins: unknown): unknown {
   return nth(6n, ins);
 }
 
-/** Term: (list 'air-term op args src attrs) */
+/** Term: (list 'air-term op args src attrs). Reuse absent metadata tails. */
 export function xaAirMkTerm(op: unknown, args: unknown, src: unknown, attrs: unknown): unknown {
-  return [sym("air-term"), op, args, src, attrs];
+  const tail_2 = ((!(attrs === null)) ? [src, attrs] : ((!(src === null)) ? cons(src, [null]) : [null, null]));
+  return cons(sym("air-term"), cons(op, cons(args, tail_2)));
 }
 
 /** Extracts the terminator mnemonic string from an air-term record. */
@@ -3953,12 +3958,14 @@ export function xaAirVNblks(blocks: unknown): bigint {
   }
 }
 
-/** Indexes the i-th basic block from either a vector or a list representation. */
+/** Indexes the i-th basic block in the compiler's vector representation or in a list fixture. */
 export function xaAirVBlkAt(blocks: unknown, i: bigint): unknown {
-  if (vecp(blocks)) {
-    return al_vec_ref(blocks, i);
-  } else {
+  if (pairp(blocks)) {
     return nth(i, blocks);
+  } else if ((blocks === null)) {
+    return null;
+  } else {
+    return al_vec_ref(blocks, i);
   }
 }
 
@@ -3971,12 +3978,14 @@ export function xaAirVNinsts(insts: unknown): bigint {
   }
 }
 
-/** Indexes the i-th instruction from either a vector or a list representation. */
+/** Indexes the i-th instruction in the compiler's vector representation or in a list fixture. */
 export function xaAirVInstAt(insts: unknown, i: bigint): unknown {
-  if (vecp(insts)) {
-    return al_vec_ref(insts, i);
-  } else {
+  if (pairp(insts)) {
     return nth(i, insts);
+  } else if ((insts === null)) {
+    return null;
+  } else {
+    return al_vec_ref(insts, i);
   }
 }
 
@@ -4074,15 +4083,25 @@ export function xaAirVDedupInts(xs: XaAirIntList): XaAirIntList {
   return xaAirVDedupIntsLoop(xs, null, null);
 }
 
-/** Checks whether an attribute or fact list contains a bare or pair-headed entry matching a key. */
+/** Tests bare tags and pair heads without formatting the whole pair for a normal tag key. */
 export function xaAirVHasTagP(items: readonly unknown[], key: string): boolean {
   if ((items === null)) {
     return null;
   } else {
     const it = head(items);
-    if (al_equal(String(it), key)) {
-      return true;
-    } else if ((pairp(it) && al_equal(String(head(it)), key))) {
+    if (al_truthy((
+      pairp(it)
+        ? (
+          al_equal(String(head(it)), key)
+            ? true
+            : (
+              al_truthy(al_or(stringEqAt(key, 0n, "("), () => stringEqAt(key, 0n, "'")))
+                ? al_equal(String(it), key)
+                : null
+            )
+        )
+        : al_equal(String(it), key)
+    ))) {
       return true;
     } else {
       return xaAirVHasTagP(tail(items), key);
@@ -4096,8 +4115,9 @@ export function xaAirVGetTagVal(items: readonly unknown[], key: string): unknown
     return null;
   } else {
     const it = head(items);
-    if ((pairp(it) && al_equal(String(head(it)), key) && pairp(tail(it)))) {
-      return cons(true, nth(1n, it));
+    const tail_2 = (pairp(it) ? tail(it) : null);
+    if ((pairp(tail_2) && al_equal(String(head(it)), key))) {
+      return cons(true, head(tail_2));
     } else {
       return xaAirVGetTagVal(tail(items), key);
     }
@@ -4372,24 +4392,14 @@ export function xaAirVValEntry(vname: unknown, valtbl: unknown): unknown {
   return xaSbGetVal(vname, valtbl);
 }
 
-/** Looks up an SSA variable's declared AIR type from valtbl. */
+/** Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry. */
 export function xaAirVValType(vname: unknown, valtbl: unknown): unknown {
-  const e = xaAirVValEntry(vname, valtbl);
-  if ((e === null)) {
-    return null;
-  } else {
-    return nth(1n, e);
-  }
+  return nth(1n, xaAirVValEntry(vname, valtbl));
 }
 
 /** Looks up an SSA variable's declared refinement facts from valtbl. */
 export function xaAirVValFacts(vname: unknown, valtbl: unknown): unknown {
-  const e = xaAirVValEntry(vname, valtbl);
-  if ((e === null)) {
-    return null;
-  } else {
-    return nth(2n, e);
-  }
+  return nth(2n, xaAirVValEntry(vname, valtbl));
 }
 
 /** Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags. */
@@ -4735,63 +4745,49 @@ export function xaAirVAttrEffMask(attrs: unknown, acc: unknown, foundP: unknown)
   }
 }
 
-/** Determines whether an instruction can trigger GC, honoring callee effects and privileged nogc attrs. */
-export function xaAirVIsSafepointP(inst: unknown, fnMap: unknown, privP: unknown): unknown {
-  const op = xaAirInstOp(inst);
-  const opstr = String(op);
-  const info = xaAirOpInfo(op);
-  const flags = xaAirVOpFlags(info);
-  const attrs = xaAirInstAttrs(inst);
+/** Shares the safepoint rules with callers that have already decoded the opcode flags. */
+export function xaAirVSafepointOpP(inst: unknown, opstr: unknown, flags: unknown, fnMap: unknown, privP: unknown): unknown {
   if ((al_equal(opstr, "call") || al_equal(opstr, "call.u"))) {
     const cname = xaAirVCalleeName(xaAirInstArgs(inst));
-    if ((cname === null)) {
+    const callee = ((cname === null) ? null : xaSbGetVal(cname, fnMap));
+    if ((callee === null)) {
       return true;
     } else {
-      const callee = xaSbGetVal(cname, fnMap);
-      if ((callee === null)) {
-        return true;
-      } else {
-        const ceff = xaAirFnEffects(callee);
-        if ((ceff === null)) {
-          return null;
-        } else {
-          return ((!((ceff & 28n) === 0n)) ? true : xaAirVHasAttrP(attrs, "safepoint"));
-        }
-      }
+      const ceff = xaAirFnEffects(callee);
+      return (
+        (!(ceff === null))
+          ? ((!((ceff & 28n) === 0n)) ? true : xaAirVHasAttrP(xaAirInstAttrs(inst), "safepoint"))
+          : null
+      );
     }
   } else if ((al_equal(opstr, "call.clo") || al_equal(opstr, "h.mv.call"))) {
     return true;
   } else if (al_equal(opstr, "call.rt")) {
-    const ng = xaAirVGetAttr(attrs, "nogc");
-    const aeres = xaAirVAttrEffMask(attrs, 0n, null);
-    const aeff = tail(aeres);
-    if ((al_truthy(privP) &&
-      (!(ng === null)) &&
-      (!(tail(ng) === null)) &&
-      ((aeff & 28n) === 0n) &&
-      (xaAirVHasAttrP(attrs, "safepoint") === null))) {
-      return null;
-    } else {
+    if ((privP === null)) {
       return true;
+    } else {
+      const attrs = xaAirInstAttrs(inst);
+      const ng = xaAirVGetAttr(attrs, "nogc");
+      return al_bool((!((!(ng === null)) &&
+        (!(tail(ng) === null)) &&
+        ((tail(xaAirVAttrEffMask(attrs, 0n, null)) & 28n) === 0n) &&
+        (xaAirVHasAttrP(attrs, "safepoint") === null))));
     }
   } else if ((al_equal(opstr, "l.alloc") || al_equal(opstr, "l.alloc.fill"))) {
     return true;
   } else {
-    return (
-      al_bool((!((flags & 1n) === 0n))) ||
-      (al_bool((!((flags & 64n) === 0n))) || al_equal(opstr, "h.arena.exit"))
-    );
+    return (al_bool((!((flags & 65n) === 0n))) || al_equal(opstr, "h.arena.exit"));
   }
 }
 
-/** Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr). */
-export function xaAirVIsConsumingP(inst: unknown): unknown {
+/** Determines whether an instruction can trigger GC, honoring callee effects and privileged nogc attrs. */
+export function xaAirVIsSafepointP(inst: unknown, fnMap: unknown, privP: unknown): unknown {
   const op = xaAirInstOp(inst);
-  const opstr = String(op);
-  const info = xaAirOpInfo(op);
-  const flags = xaAirVOpFlags(info);
-  const attrs = xaAirInstAttrs(inst);
-  const rattr = xaAirVGetAttr(attrs, "reuse");
+  return xaAirVSafepointOpP(inst, String(op), xaAirVOpFlags(xaAirOpInfo(op)), fnMap, privP);
+}
+
+/** Determines whether the opcode or its attributes consume a unique operand in place. */
+export function xaAirVConsumingOpP(opstr: unknown, flags: unknown, attrs: unknown): unknown {
   return (
     (!((flags & 2n) === 0n))
       ? true
@@ -4805,14 +4801,27 @@ export function xaAirVIsConsumingP(inst: unknown): unknown {
                 al_equal(opstr, "h.rev.reuse")
                   ? true
                   : (
-                    ((!(rattr === null)) && (!(tail(rattr) === null)))
-                      ? true
-                      : al_or(xaAirVInListP("reuse", attrs), () => xaAirVInListP(sym("reuse"), attrs))
+                    (!(attrs === null))
+                      ? (() => {
+                        const rattr = xaAirVGetAttr(attrs, "reuse");
+                        return (
+                          ((!(rattr === null)) && (!(tail(rattr) === null)))
+                            ? true
+                            : al_or(xaAirVInListP("reuse", attrs), () => xaAirVInListP(sym("reuse"), attrs))
+                        );
+                      })()
+                      : null
                   )
               )
           )
       )
   );
+}
+
+/** Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr). */
+export function xaAirVIsConsumingP(inst: unknown): unknown {
+  const op = xaAirInstOp(inst);
+  return xaAirVConsumingOpP(String(op), xaAirVOpFlags(xaAirOpInfo(op)), xaAirInstAttrs(inst));
 }
 
 /** For an SSA value defined by h.refine, returns (parent-var . refined-fact) for refinement-chain walks. */
@@ -7628,10 +7637,15 @@ export function xaAirVCheckInstsStruct(insts: unknown, i: unknown, n: unknown, b
         ? 4n
         : 0n
     );
-    const b8 = (al_truthy(xaAirVIsConsumingP(inst)) ? 8n : 0n);
-    const b16 = (al_truthy(xaAirVHasFactP(facts, "unique")) ? 16n : 0n);
+    const b8 = (al_truthy(xaAirVConsumingOpP(opstr, flags, attrs)) ? 8n : 0n);
+    const uniqueFactP = xaAirVHasFactP(facts, "unique");
+    const b16 = (al_truthy(uniqueFactP) ? 16n : 0n);
     const nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)));
-    const e4a = xaAirVCheckFactsList(facts, fnName, blkName, src, ("inst " + opstr), e3);
+    const e4a = (
+      (facts === null)
+        ? e3
+        : xaAirVCheckFactsList(facts, fnName, blkName, src, ("inst " + opstr), e3)
+    );
     const e4 = (
       (xaAirVGetAttr(attrs, "ret-guard") === null)
         ? e4a
@@ -7644,14 +7658,14 @@ export function xaAirVCheckInstsStruct(insts: unknown, i: unknown, n: unknown, b
       (al_truthy(xaAirVHasImmDataArgP(args)) &&
         (al_equal(opstr, "l.addr") || al_equal(opstr, "l.tag") || al_equal(opstr, "l.copy")))) ? (() => {
       const ea = xaAirVCheckUniqueConstDsts(dsts, valtbl, fnName, blkName, src, e5);
-      if (al_truthy(xaAirVHasFactP(facts, "unique"))) {
+      if (al_truthy(uniqueFactP)) {
         return xaAirVPushErr(ea, fnName, blkName, src, ("Illegal unique fact on " + opstr));
       } else {
         return ea;
       }
     })() : ((!(al_truthy(xaAirVUniqueAllocInstP(opstr, args, attrs)))) ? (() => {
       const ea = xaAirVCheckUniqueNonallocDsts(dsts, opstr, valtbl, fnName, blkName, src, e5);
-      if (al_truthy(xaAirVHasFactP(facts, "unique"))) {
+      if (al_truthy(uniqueFactP)) {
         return xaAirVPushErr(ea, fnName, blkName, src, ("Illegal unique fact on non-allocating op " + opstr));
       } else {
         return ea;
@@ -8020,10 +8034,20 @@ export function xaAirVCatchEdgesInsts(insts: unknown, i: unknown, n: unknown, bl
   }
 }
 
-/** Projects an edge list down to a deduplicated list of successor block IDs. */
+/** Projects an edge list to unique successors in first-seen order, without a map for ordinary branches. */
 export function xaAirVEdgesToSuccs(edges: unknown, acc: unknown): unknown {
   if ((edges === null)) {
     return xaAirVDedupInts(reverse(acc));
+  } else if (((acc === null) && (tail(edges) === null))) {
+    return [head(head(edges))];
+  } else if (((acc === null) && (tail(tail(edges)) === null))) {
+    const first = head(head(edges));
+    const second = head(head(tail(edges)));
+    if ((first === second)) {
+      return [first];
+    } else {
+      return [first, second];
+    }
   } else {
     return xaAirVEdgesToSuccs(tail(edges), cons(head(head(edges)), acc));
   }
@@ -9228,13 +9252,10 @@ export function xaAirVStepYoungInsts(insts: unknown, i: unknown, n: unknown, yse
         : xaAirVCheckWbInst(inst, valtbl, hptrs, yset, emitP, fnName, blkName, errs)
     );
     const killsY = al_or(
-      xaAirVIsSafepointP(inst, fnMap, privP),
+      xaAirVSafepointOpP(inst, opstr, flags, fnMap, privP),
       () => (
-        al_bool((!((flags & 32n) === 0n))) ||
-        (
-          al_bool((!((flags & 64n) === 0n))) ||
-          (al_equal(opstr, "h.arena.enter") || al_equal(opstr, "h.arena.exit"))
-        )
+        al_bool((!((flags & 96n) === 0n))) ||
+        (al_equal(opstr, "h.arena.enter") || al_equal(opstr, "h.arena.exit"))
       )
     );
     const y1 = (al_truthy(killsY) ? new Map() : yset);

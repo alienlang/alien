@@ -84,7 +84,7 @@ xal_list_len(Xs) ->
 xal_rev_append(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> xal_rev_append(al_cdr(Xs), [al_car(Xs) | Acc])
+        false -> xal_rev_append(al_cdr(Xs), al_cons(al_car(Xs), Acc))
     end.
 
 %% Compute the byte padding needed to round offset n up to a multiple of align.
@@ -116,7 +116,7 @@ xal_repeat_chunk(Chunk, Cnt, Acc) ->
         true -> bytes_concat(Acc);
         false ->
             Nacc = case ((Cnt band 1) =:= 1) of
-                true -> [Chunk | Acc];
+                true -> al_cons(Chunk, Acc);
                 false -> Acc
             end,
             Nh = (Cnt bsr 1),
@@ -175,7 +175,7 @@ xal_a64_nops(N) ->
 xal_bytes_of_loop(Bs, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
-        false -> xal_bytes_of_loop(al_cdr(Bs), [bytes_byte(al_car(Bs)) | Acc])
+        false -> xal_bytes_of_loop(al_cdr(Bs), al_cons(bytes_byte(al_car(Bs)), Acc))
     end.
 
 %% Pack a list of unsigned byte integers into a binary string.
@@ -243,7 +243,7 @@ xal_read_str_at(Buf, Pos) ->
 xal_split_prefix(Xs, Remaining, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (Remaining =< 0)) of
         true -> {values, lists:reverse(Acc), Xs};
-        false -> xal_split_prefix(al_cdr(Xs), al_wrap((Remaining - 1)), [al_car(Xs) | Acc])
+        false -> xal_split_prefix(al_cdr(Xs), al_wrap((Remaining - 1)), al_cons(al_car(Xs), Acc))
     end.
 
 %% Partition a flat list into 256-element vector blocks to build a bounded-stack 2-level vector.
@@ -253,7 +253,7 @@ xal_v256_chunks(Xs, Acc) ->
         true -> al_apply(vec, lists:reverse(Acc));
         false ->
             {values, Blk, Rem} = xal_split_prefix(Xs, 256, nil),
-            xal_v256_chunks(Rem, [al_apply(vec, Blk) | Acc])
+            xal_v256_chunks(Rem, al_cons(al_apply(vec, Blk), Acc))
     end.
 
 %% Convert a list into a 2-level 256-way vector for O(1) indexed relocation lookup.
@@ -328,8 +328,8 @@ xal_merge_str_car(A, B, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xal_rev_append(Acc, A);
             false -> case al_truthy(xal_str_lt_(caar(B), caar(A))) of
-                true -> xal_merge_str_car(A, al_cdr(B), [al_car(B) | Acc]);
-                false -> xal_merge_str_car(al_cdr(A), B, [al_car(A) | Acc])
+                true -> xal_merge_str_car(A, al_cdr(B), al_cons(al_car(B), Acc));
+                false -> xal_merge_str_car(al_cdr(A), B, al_cons(al_car(A), Acc))
             end
         end
     end.
@@ -340,10 +340,10 @@ xal_merge_str_pass(Runs, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
-            true -> lists:reverse([al_car(Runs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
             false -> xal_merge_str_pass(
                 al_cdr(al_cdr(Runs)),
-                [xal_merge_str_car(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+                al_cons(xal_merge_str_car(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
             )
         end
     end.
@@ -355,14 +355,14 @@ xal_runs_str_car(Xs, CurRev, Runs) ->
         true ->
             lists:reverse(case (CurRev =:= nil orelse CurRev =:= []) of
     true -> Runs;
-    false -> [lists:reverse(CurRev) | Runs]
+    false -> al_cons(lists:reverse(CurRev), Runs)
 end);
         false ->
             X = al_car(Xs),
             case ((CurRev =:= nil orelse CurRev =:= []) orelse
                 (not al_truthy(xal_str_lt_(al_car(X), caar(CurRev))))) of
-                true -> xal_runs_str_car(al_cdr(Xs), [X | CurRev], Runs);
-                false -> xal_runs_str_car(al_cdr(Xs), [X], [lists:reverse(CurRev) | Runs])
+                true -> xal_runs_str_car(al_cdr(Xs), al_cons(X, CurRev), Runs);
+                false -> xal_runs_str_car(al_cdr(Xs), [X], al_cons(lists:reverse(CurRev), Runs))
             end
     end.
 
@@ -393,8 +393,8 @@ xal_merge_str_list(A, B, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xal_rev_append(Acc, A);
             false -> case al_truthy(xal_str_lt_(al_car(B), al_car(A))) of
-                true -> xal_merge_str_list(A, al_cdr(B), [al_car(B) | Acc]);
-                false -> xal_merge_str_list(al_cdr(A), B, [al_car(A) | Acc])
+                true -> xal_merge_str_list(A, al_cdr(B), al_cons(al_car(B), Acc));
+                false -> xal_merge_str_list(al_cdr(A), B, al_cons(al_car(A), Acc))
             end
         end
     end.
@@ -405,10 +405,10 @@ xal_merge_str_list_pass(Runs, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
-            true -> lists:reverse([al_car(Runs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
             false -> xal_merge_str_list_pass(
                 al_cdr(al_cdr(Runs)),
-                [xal_merge_str_list(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+                al_cons(xal_merge_str_list(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
             )
         end
     end.
@@ -420,13 +420,13 @@ xal_runs_str_list(Xs, CurRev, Runs) ->
         true ->
             lists:reverse(case (CurRev =:= nil orelse CurRev =:= []) of
     true -> Runs;
-    false -> [lists:reverse(CurRev) | Runs]
+    false -> al_cons(lists:reverse(CurRev), Runs)
 end);
         false ->
             X = al_car(Xs),
             case ((CurRev =:= nil orelse CurRev =:= []) orelse (not al_truthy(xal_str_lt_(X, al_car(CurRev))))) of
-                true -> xal_runs_str_list(al_cdr(Xs), [X | CurRev], Runs);
-                false -> xal_runs_str_list(al_cdr(Xs), [X], [lists:reverse(CurRev) | Runs])
+                true -> xal_runs_str_list(al_cdr(Xs), al_cons(X, CurRev), Runs);
+                false -> xal_runs_str_list(al_cdr(Xs), [X], al_cons(lists:reverse(CurRev), Runs))
             end
     end.
 
@@ -457,8 +457,8 @@ xal_merge_fx_car(A, B, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xal_rev_append(Acc, A);
             false -> case (caar(B) < caar(A)) of
-                true -> xal_merge_fx_car(A, al_cdr(B), [al_car(B) | Acc]);
-                false -> xal_merge_fx_car(al_cdr(A), B, [al_car(A) | Acc])
+                true -> xal_merge_fx_car(A, al_cdr(B), al_cons(al_car(B), Acc));
+                false -> xal_merge_fx_car(al_cdr(A), B, al_cons(al_car(A), Acc))
             end
         end
     end.
@@ -469,10 +469,10 @@ xal_merge_fx_pass(Runs, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
-            true -> lists:reverse([al_car(Runs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
             false -> xal_merge_fx_pass(
                 al_cdr(al_cdr(Runs)),
-                [xal_merge_fx_car(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+                al_cons(xal_merge_fx_car(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
             )
         end
     end.
@@ -484,13 +484,13 @@ xal_runs_fx_car(Xs, CurRev, Runs) ->
         true ->
             lists:reverse(case (CurRev =:= nil orelse CurRev =:= []) of
     true -> Runs;
-    false -> [lists:reverse(CurRev) | Runs]
+    false -> al_cons(lists:reverse(CurRev), Runs)
 end);
         false ->
             X = al_car(Xs),
             case ((CurRev =:= nil orelse CurRev =:= []) orelse (al_car(X) >= caar(CurRev))) of
-                true -> xal_runs_fx_car(al_cdr(Xs), [X | CurRev], Runs);
-                false -> xal_runs_fx_car(al_cdr(Xs), [X], [lists:reverse(CurRev) | Runs])
+                true -> xal_runs_fx_car(al_cdr(Xs), al_cons(X, CurRev), Runs);
+                false -> xal_runs_fx_car(al_cdr(Xs), [X], al_cons(lists:reverse(CurRev), Runs))
             end
     end.
 
@@ -522,8 +522,8 @@ xal_merge_vdesc(A, B, Slot, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xal_rev_append(Acc, A);
             false -> case (al_at(al_car(B), Slot) > al_at(al_car(A), Slot)) of
-                true -> xal_merge_vdesc(A, al_cdr(B), Slot, [al_car(B) | Acc]);
-                false -> xal_merge_vdesc(al_cdr(A), B, Slot, [al_car(A) | Acc])
+                true -> xal_merge_vdesc(A, al_cdr(B), Slot, al_cons(al_car(B), Acc));
+                false -> xal_merge_vdesc(al_cdr(A), B, Slot, al_cons(al_car(A), Acc))
             end
         end
     end.
@@ -534,11 +534,11 @@ xal_merge_vdesc_pass(Runs, Slot, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
-            true -> lists:reverse([al_car(Runs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
             false -> xal_merge_vdesc_pass(
                 al_cdr(al_cdr(Runs)),
                 Slot,
-                [xal_merge_vdesc(al_car(Runs), al_car(al_cdr(Runs)), Slot, nil) | Acc]
+                al_cons(xal_merge_vdesc(al_car(Runs), al_car(al_cdr(Runs)), Slot, nil), Acc)
             )
         end
     end.
@@ -550,13 +550,13 @@ xal_runs_vdesc(Xs, Slot, CurRev, Runs) ->
         true ->
             lists:reverse(case (CurRev =:= nil orelse CurRev =:= []) of
     true -> Runs;
-    false -> [lists:reverse(CurRev) | Runs]
+    false -> al_cons(lists:reverse(CurRev), Runs)
 end);
         false ->
             X = al_car(Xs),
             case ((CurRev =:= nil orelse CurRev =:= []) orelse (al_at(X, Slot) =< al_at(al_car(CurRev), Slot))) of
-                true -> xal_runs_vdesc(al_cdr(Xs), Slot, [X | CurRev], Runs);
-                false -> xal_runs_vdesc(al_cdr(Xs), Slot, [X], [lists:reverse(CurRev) | Runs])
+                true -> xal_runs_vdesc(al_cdr(Xs), Slot, al_cons(X, CurRev), Runs);
+                false -> xal_runs_vdesc(al_cdr(Xs), Slot, [X], al_cons(lists:reverse(CurRev), Runs))
             end
     end.
 
@@ -654,10 +654,10 @@ xal_safe_stem_loop(S, I, N, InBad, Acc) ->
         false ->
             C = al_at(S, I),
             case al_truthy(xal_is_stem_ok(C)) of
-                true -> xal_safe_stem_loop(S, al_wrap((I + 1)), N, nil, [bytes_byte(C) | Acc]);
+                true -> xal_safe_stem_loop(S, al_wrap((I + 1)), N, nil, al_cons(bytes_byte(C), Acc));
                 false -> case al_truthy(InBad) of
                     true -> xal_safe_stem_loop(S, al_wrap((I + 1)), N, true, Acc);
-                    false -> xal_safe_stem_loop(S, al_wrap((I + 1)), N, true, ["_" | Acc])
+                    false -> xal_safe_stem_loop(S, al_wrap((I + 1)), N, true, al_cons("_", Acc))
                 end
             end
     end.
@@ -791,7 +791,7 @@ xal_read_plan_objects(Key, Paths, Acc) ->
             Raw = xal_read_authentic(Key, al_car(Paths)),
             case (Raw =:= nil orelse Raw =:= []) of
                 true -> {values, nil, nil};
-                false -> xal_read_plan_objects(Key, al_cdr(Paths), [Raw | Acc])
+                false -> xal_read_plan_objects(Key, al_cdr(Paths), al_cons(Raw, Acc))
             end
     end.
 
@@ -823,7 +823,7 @@ xal_spawn_plan_workers(Parent, Key, N, Acc) ->
                 Parent,
                 Key,
                 al_wrap((N - 1)),
-                [spawn(fun() -> xal_plan_obj_worker(Parent, Key) end) | Acc]
+                al_cons(spawn(fun() -> xal_plan_obj_worker(Parent, Key) end), Acc)
             )
     end.
 
@@ -854,7 +854,7 @@ xal_plan_pool_loop(RemJobs, Pending, ResMap) ->
 xal_mk_idx_path_jobs(Paths, Idx, Acc) ->
     case (Paths =:= nil orelse Paths =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_mk_idx_path_jobs(al_cdr(Paths), al_wrap((Idx + 1)), [[Idx | al_car(Paths)] | Acc])
+        false -> xal_mk_idx_path_jobs(al_cdr(Paths), al_wrap((Idx + 1)), al_cons(al_cons(Idx, al_car(Paths)), Acc))
     end.
 
 %% Reassemble indexed plan-object byte buffers in exact order, returning `(values nil nil)` if any failed auth.
@@ -865,7 +865,7 @@ xal_collect_plan_raws(ResMap, I, N, Acc) ->
             Raw = maps:get(I, ResMap, nil),
             case (Raw =:= nil orelse Raw =:= []) of
                 true -> {values, nil, nil};
-                false -> xal_collect_plan_raws(ResMap, al_wrap((I + 1)), N, [Raw | Acc])
+                false -> xal_collect_plan_raws(ResMap, al_wrap((I + 1)), N, al_cons(Raw, Acc))
             end
     end.
 
@@ -1068,7 +1068,7 @@ xal_hex_bytes_loop(D, I, N, Acc) ->
                 D,
                 al_wrap((I + 1)),
                 N,
-                [xal_hex_ch((B band 15)) | [xal_hex_ch(((B bsr 4) band 15)) | Acc]]
+                [xal_hex_ch((B band 15)) | al_cons(xal_hex_ch(((B bsr 4) band 15)), Acc)]
             )
     end.
 
@@ -1087,7 +1087,7 @@ xal_hash8(S) ->
 xal_hash16_multi_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xal_hash16(bytes_concat(lists:reverse(Acc)));
-        false -> xal_hash16_multi_loop(al_cdr(Xs), [al_car(Xs) | [bytes_u64(al_len(al_car(Xs))) | Acc]])
+        false -> xal_hash16_multi_loop(al_cdr(Xs), [al_car(Xs) | al_cons(bytes_u64(al_len(al_car(Xs))), Acc)])
     end.
 
 %% Compute a length-prefixed SHA-256 content identity over a list of byte strings.
@@ -1106,7 +1106,7 @@ xal_bytes_hex_loop(B, I, N, Acc) ->
                 B,
                 al_wrap((I + 1)),
                 N,
-                [xal_hex_ch((V band 15)) | [xal_hex_ch(((V bsr 4) band 15)) | Acc]]
+                [xal_hex_ch((V band 15)) | al_cons(xal_hex_ch(((V bsr 4) band 15)), Acc)]
             )
     end.
 
@@ -1123,7 +1123,7 @@ xal_frame_parts_loop(Xs, Acc) ->
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             X = al_car(Xs),
-            xal_frame_parts_loop(al_cdr(Xs), ["\n" | [X | [":" | [al_str(al_len(X)) | Acc]]]])
+            xal_frame_parts_loop(al_cdr(Xs), ["\n" | [X | [":" | al_cons(al_str(al_len(X)), Acc)]]])
     end.
 
 %% Compute an unambiguous SHA-256 hex digest over framed multi-part inputs.
@@ -1155,7 +1155,7 @@ xal_hex_dec_tail(S, I, End, Acc) ->
             Lo = xal_hex_nib(al_at(S, al_wrap((I + 1)))),
             case ((Hi < 0) orelse (Lo < 0)) of
                 true -> {values, nil, "Invalid hex digit"};
-                false -> xal_hex_dec_tail(S, al_wrap((I + 2)), End, [bytes_byte((al_wrap((Hi bsl 4)) bor Lo)) | Acc])
+                false -> xal_hex_dec_tail(S, al_wrap((I + 2)), End, al_cons(bytes_byte((al_wrap((Hi bsl 4)) bor Lo)), Acc))
             end
     end.
 
@@ -1181,7 +1181,7 @@ xal_hex_dec_u32(S, I, Lim, End, Acc) ->
                     B2 = (al_wrap((N4 bsl 4)) bor N5),
                     B3 = (al_wrap((N6 bsl 4)) bor N7),
                     W = (B0 bor (al_wrap((B1 bsl 8)) bor (al_wrap((B2 bsl 16)) bor al_wrap((B3 bsl 24))))),
-                    xal_hex_dec_u32(S, al_wrap((I + 8)), Lim, End, [bytes_u32(W) | Acc])
+                    xal_hex_dec_u32(S, al_wrap((I + 8)), Lim, End, al_cons(bytes_u32(W), Acc))
             end
     end.
 
@@ -1204,7 +1204,12 @@ xal_hex_enc_loop(S, I, N, Acc) ->
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             B = al_at(S, I),
-            xal_hex_enc_loop(S, al_wrap((I + 1)), N, [xal_hex_ch((B band 15)) | [xal_hex_ch((B bsr 4)) | Acc]])
+            xal_hex_enc_loop(
+                S,
+                al_wrap((I + 1)),
+                N,
+                [xal_hex_ch((B band 15)) | al_cons(xal_hex_ch((B bsr 4)), Acc)]
+            )
     end.
 
 %% Encode a binary string into lowercase hexadecimal for XAO1 ASCII serialization.
@@ -1398,7 +1403,7 @@ xal_split_defs_loop(Defs, ObjId, HasPfx, Sec, SecLen, LocMap, BodyClosures, Gacc
                         SecLen,
                         LocMap,
                         BodyClosures,
-                        [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Gacc]]]
+                        [Sym | [bytes_u32(al_len(Sym)) | al_cons(bytes_u32(Off), Gacc)]]
                     )
                 end
             end
@@ -1454,7 +1459,7 @@ xal_split_cdata_defs_loop(Defs, ObjId, HasPfx, Clen, LocMap, XcloMap, Gacc, Xacc
                             LocMap,
                             al_put(XcloMap, Sym, Off),
                             Gacc,
-                            [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Xacc]]]
+                            [Sym | [bytes_u32(al_len(Sym)) | al_cons(bytes_u32(Off), Xacc)]]
                         );
                         false -> xal_split_cdata_defs_loop(
                             al_cdr(Defs),
@@ -1463,7 +1468,7 @@ xal_split_cdata_defs_loop(Defs, ObjId, HasPfx, Clen, LocMap, XcloMap, Gacc, Xacc
                             Clen,
                             LocMap,
                             XcloMap,
-                            [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(Off) | Gacc]]],
+                            [Sym | [bytes_u32(al_len(Sym)) | al_cons(bytes_u32(Off), Gacc)]],
                             Xacc
                         )
                     end
@@ -1497,19 +1502,19 @@ xal_intern_rels_loop(Rels, LocMap, Smap, Srev, Cnt, Out) ->
             Sym = al_cdr(R),
             Lv = maps:get(Sym, LocMap, nil),
             case al_truthy(Lv) of
-                true -> xal_intern_rels_loop(al_cdr(Rels), LocMap, Smap, Srev, Cnt, [[Off | Lv] | Out]);
+                true -> xal_intern_rels_loop(al_cdr(Rels), LocMap, Smap, Srev, Cnt, al_cons(al_cons(Off, Lv), Out));
                 false ->
                     Sv = maps:get(Sym, Smap, nil),
                     case al_truthy(Sv) of
-                        true -> xal_intern_rels_loop(al_cdr(Rels), LocMap, Smap, Srev, Cnt, [[Off | Sv] | Out]);
+                        true -> xal_intern_rels_loop(al_cdr(Rels), LocMap, Smap, Srev, Cnt, al_cons(al_cons(Off, Sv), Out));
                         false ->
                             xal_intern_rels_loop(
                                 al_cdr(Rels),
                                 LocMap,
                                 al_put(Smap, Sym, Cnt),
-                                [Sym | Srev],
+                                al_cons(Sym, Srev),
                                 al_wrap((Cnt + 1)),
-                                [[Off | Cnt] | Out]
+                                al_cons(al_cons(Off, Cnt), Out)
                             )
                     end
             end
@@ -1528,7 +1533,7 @@ xal_pack_rel_pairs_loop(Rps, Acc) ->
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             P = al_car(Rps),
-            xal_pack_rel_pairs_loop(al_cdr(Rps), [bytes_u32(al_cdr(P)) | [bytes_u32(al_car(P)) | Acc]])
+            xal_pack_rel_pairs_loop(al_cdr(Rps), [bytes_u32(al_cdr(P)) | al_cons(bytes_u32(al_car(P)), Acc)])
     end.
 
 %% Sort x86-64 relocations by offset and pack them into the XAO7 binary relocation table.
@@ -1546,7 +1551,7 @@ xal_tag_off29(Rps, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             P = al_car(Rps),
-            xal_tag_off29(al_cdr(Rps), [[(al_car(P) band 536870911) | P] | Acc])
+            xal_tag_off29(al_cdr(Rps), al_cons(al_cons((al_car(P) band 536870911), P), Acc))
     end.
 
 %% Strip temporary 29-bit sort keys after ordering AArch64 relocations by byte offset.
@@ -1554,7 +1559,7 @@ xal_tag_off29(Rps, Acc) ->
 xal_untag_rel_pairs(Tagged, Acc) ->
     case (Tagged =:= nil orelse Tagged =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_untag_rel_pairs(al_cdr(Tagged), [al_cdr(al_car(Tagged)) | Acc])
+        false -> xal_untag_rel_pairs(al_cdr(Tagged), al_cons(al_cdr(al_car(Tagged)), Acc))
     end.
 
 %% Sort AArch64 relocations by low-29-bit offset and pack them into the XAO7 relocation table.
@@ -1572,7 +1577,7 @@ xal_pack_syms_loop(Syms, Acc) ->
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             S = al_car(Syms),
-            xal_pack_syms_loop(al_cdr(Syms), [S | [bytes_u32(al_len(S)) | Acc]])
+            xal_pack_syms_loop(al_cdr(Syms), [S | al_cons(bytes_u32(al_len(S)), Acc)])
     end.
 
 %% Parse an '@cdata+<off>' reference into a validated .cdata byte offset (or nil if sym is not an @cdata+ token).
@@ -1599,16 +1604,16 @@ xal_pack_exports_loop(Exps, LocMap, XcloMap, Clen, Acc) ->
             Clo = al_at(E, 1),
             Cstr = al_at(E, 2),
             Ar = al_at(E, 3),
-            A0 = [Fn | [bytes_u32(al_len(Fn)) | Acc]],
+            A0 = [Fn | al_cons(bytes_u32(al_len(Fn)), Acc)],
             Xoff0 = xal_parse_cdata_ref(Clo, Clen, 16),
             Xoff = case (Xoff0 =:= nil orelse Xoff0 =:= []) of
                 true -> maps:get(Clo, XcloMap, nil);
                 false -> Xoff0
             end,
             A1 = case (Xoff =:= nil orelse Xoff =:= []) of
-                true -> [Clo | [bytes_u32(al_len(Clo)) | [bytes_u32(4294967295) | A0]]];
+                true -> [Clo | [bytes_u32(al_len(Clo)) | al_cons(bytes_u32(4294967295), A0)]];
                 false -> case ((Xoff >= 0) andalso (al_wrap((Xoff + 16)) =< Clen)) of
-                    true -> [bytes_u32(Xoff) | A0];
+                    true -> al_cons(bytes_u32(Xoff), A0);
                     false -> error(("Malformed EXPORT local closure offset: " ++ Clo))
                 end
             end,
@@ -1623,12 +1628,19 @@ xal_pack_exports_loop(Exps, LocMap, XcloMap, Clen, Acc) ->
                     LocMap,
                     XcloMap,
                     Clen,
-                    [bytes_u32(Ar) | [bytes_u32(Coff0) | A1]]
+                    [bytes_u32(Ar) | al_cons(bytes_u32(Coff0), A1)]
                 );
                 false -> case (al_truthy(Lv) andalso (((Lv bsr 29) band 3) =:= 3)) of
                     true -> Coff = (Lv band 536870911),
                     case ((Coff >= 0) andalso (al_wrap((Coff + 8)) =< Clen)) of
-                        true -> xal_pack_exports_loop(al_cdr(Exps), LocMap, XcloMap, Clen, [bytes_u32(Ar) | [bytes_u32(Coff) | A1]]);
+                        true ->
+                            xal_pack_exports_loop(
+                                al_cdr(Exps),
+                                LocMap,
+                                XcloMap,
+                                Clen,
+                                [bytes_u32(Ar) | al_cons(bytes_u32(Coff), A1)]
+                            );
                         false -> error(("Malformed EXPORT local cstring offset: " ++ Cstr))
                     end;
                     false -> xal_pack_exports_loop(
@@ -1636,7 +1648,7 @@ xal_pack_exports_loop(Exps, LocMap, XcloMap, Clen, Acc) ->
                         LocMap,
                         XcloMap,
                         Clen,
-                        [bytes_u32(Ar) | [Cstr | [bytes_u32(al_len(Cstr)) | [bytes_u32(4294967295) | A1]]]]
+                        [bytes_u32(Ar) | [Cstr | [bytes_u32(al_len(Cstr)) | al_cons(bytes_u32(4294967295), A1)]]]
                     )
                 end
             end
@@ -1667,7 +1679,7 @@ xal_pack_u64_map_loop(Keys, Mp, Acc) ->
             xal_pack_u64_map_loop(
                 al_cdr(Keys),
                 Mp,
-                [bytes_u64(al_map_get_or(Mp, K, 0)) | [K | [bytes_u32(al_len(K)) | Acc]]]
+                [bytes_u64(al_map_get_or(Mp, K, 0)) | [K | al_cons(bytes_u32(al_len(K)), Acc)]]
             )
     end.
 
@@ -1716,7 +1728,7 @@ xal_pack_btbl_field(Sym, Cmap, Clen, Need, Acc) ->
         true ->
             {values, Off, Ok} = xal_parse_int_slice(Sym, 7, al_len(Sym)),
             case (al_truthy(Ok) andalso (Off >= 0) andalso (al_wrap((Off + Need)) =< Clen)) of
-                true -> [bytes_u32(Off) | Acc];
+                true -> al_cons(bytes_u32(Off), Acc);
                 false -> error(("Malformed BTBL @cdata offset: " ++ Sym))
             end;
         false ->
@@ -1724,10 +1736,10 @@ xal_pack_btbl_field(Sym, Cmap, Clen, Need, Acc) ->
             case (not (Off_1 =:= nil orelse Off_1 =:= [])) of
                 true ->
                     case ((Off_1 >= 0) andalso (al_wrap((Off_1 + Need)) =< Clen)) of
-                        true -> [bytes_u32(Off_1) | Acc];
+                        true -> al_cons(bytes_u32(Off_1), Acc);
                         false -> error(("Malformed BTBL local .cdata offset: " ++ Sym))
                     end;
-                false -> [Sym | [bytes_u32(al_len(Sym)) | [bytes_u32(4294967295) | Acc]]]
+                false -> [Sym | [bytes_u32(al_len(Sym)) | al_cons(bytes_u32(4294967295), Acc)]]
             end
     end.
 
@@ -2156,7 +2168,7 @@ xal_unpack_syms_v256_loop(Bin, Pos, N, Acc) ->
         true -> xal_list_to_v256(lists:reverse(Acc));
         false ->
             {values, S, Npos} = xal_read_str_at(Bin, Pos),
-            xal_unpack_syms_v256_loop(Bin, Npos, N, [S | Acc])
+            xal_unpack_syms_v256_loop(Bin, Npos, N, al_cons(S, Acc))
     end.
 
 %% Build an O(1) 256-way symbol lookup vector from an XAO7 object's rel-syms binary.
@@ -2189,12 +2201,12 @@ xal_esc_rep(C) ->
 % -spec xal_esc_loop(string(), integer(), integer(), integer(), xal_strlist()) -> string().
 xal_esc_loop(S, I, N, Start, Acc) ->
     case (I >= N) of
-        true -> bytes_concat(lists:reverse([al_sub(S, Start, N) | Acc]));
+        true -> bytes_concat(lists:reverse(al_cons(al_sub(S, Start, N), Acc)));
         false ->
             R = xal_esc_rep(al_at(S, I)),
             case (R =:= nil orelse R =:= []) of
                 true -> xal_esc_loop(S, al_wrap((I + 1)), N, Start, Acc);
-                false -> xal_esc_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [R | [al_sub(S, Start, I) | Acc]])
+                false -> xal_esc_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [R | al_cons(al_sub(S, Start, I), Acc)])
             end
     end.
 
@@ -2210,7 +2222,7 @@ xal_esc(S) ->
 % -spec xal_unesc_loop(string(), integer(), integer(), integer(), xal_strlist()) -> any().
 xal_unesc_loop(S, I, B, Start, Acc) ->
     case (I >= B) of
-        true -> bytes_concat(lists:reverse([al_sub(S, Start, B) | Acc]));
+        true -> bytes_concat(lists:reverse(al_cons(al_sub(S, Start, B), Acc)));
         false -> case (not (al_at(S, I) =:= 92)) of
             true -> xal_unesc_loop(S, al_wrap((I + 1)), B, Start, Acc);
             false -> case (al_wrap((I + 1)) >= B) of
@@ -2234,7 +2246,7 @@ xal_unesc_loop(S, I, B, Start, Acc) ->
                 end,
                 case (Rep =:= nil orelse Rep =:= []) of
                     true -> nil;
-                    false -> xal_unesc_loop(S, al_wrap((I + 2)), B, al_wrap((I + 2)), [Rep | [al_sub(S, Start, I) | Acc]])
+                    false -> xal_unesc_loop(S, al_wrap((I + 2)), B, al_wrap((I + 2)), [Rep | al_cons(al_sub(S, Start, I), Acc)])
                 end
             end
         end
@@ -2262,7 +2274,7 @@ xal_ser_defs_loop(Tag, Bin, Pos, N, Acc) ->
             Sym = xal_read_slice_at(Bin, S0, Slen, "def sym"),
             S1 = al_wrap((S0 + Slen)),
             Ln = bytes_concat([Tag, " ", xal_esc(Sym), " ", al_str(Off), "\n"]),
-            xal_ser_defs_loop(Tag, Bin, S1, N, [Ln | Acc])
+            xal_ser_defs_loop(Tag, Bin, S1, N, al_cons(Ln, Acc))
     end.
 
 %% Serialize packed x86-64 relocations into XAO1 '<TAG> <off> <sym>' lines.
@@ -2275,7 +2287,7 @@ xal_ser_rels_loop(Tag, Bin, Pos, N, Sv256, Acc) ->
             Idx = xal_read_u32_at(Bin, al_wrap((Pos + 4))),
             Sym = xal_v256_ref(Sv256, Idx),
             Ln = bytes_concat([Tag, " ", al_str(Off), " ", xal_esc(Sym), "\n"]),
-            xal_ser_rels_loop(Tag, Bin, al_wrap((Pos + 8)), N, Sv256, [Ln | Acc])
+            xal_ser_rels_loop(Tag, Bin, al_wrap((Pos + 8)), N, Sv256, al_cons(Ln, Acc))
     end.
 
 %% Read an EXPORT closure/cstring field as either an external symbol name or '@cdata+<off>'.
@@ -2298,7 +2310,7 @@ xal_ser_exports_loop(Bin, Pos, N, Acc) ->
             {values, Cstr, P3} = xal_read_exp_field_str(Bin, P2),
             Ar = xal_u32_to_i32(xal_read_u32_at(Bin, P3)),
             Ln = bytes_concat(["EXPORT ", xal_esc(Fn), " ", xal_esc(Clo), " ", xal_esc(Cstr), " ", al_str(Ar), "\n"]),
-            xal_ser_exports_loop(Bin, al_wrap((P3 + 4)), N, [Ln | Acc])
+            xal_ser_exports_loop(Bin, al_wrap((P3 + 4)), N, al_cons(Ln, Acc))
     end.
 
 %% Serialize packed binary BTBL records into XAO1 'BTBL <clo> <cstr>' lines.
@@ -2310,7 +2322,7 @@ xal_ser_btbl_loop(Bin, Pos, N, Acc) ->
             {values, Clo, P1} = xal_read_exp_field_str(Bin, Pos),
             {values, Cstr, P2} = xal_read_exp_field_str(Bin, P1),
             Ln = bytes_concat(["BTBL ", xal_esc(Clo), " ", xal_esc(Cstr), "\n"]),
-            xal_ser_btbl_loop(Bin, P2, N, [Ln | Acc])
+            xal_ser_btbl_loop(Bin, P2, N, al_cons(Ln, Acc))
     end.
 
 %% Serialize packed uniqueness/capability u64 mask tables into XAO1 ASCII lines.
@@ -2322,7 +2334,7 @@ xal_ser_uniq_lines_loop(Tag, Bin, Pos, N, Acc) ->
             {values, Nm, P1} = xal_read_str_at(Bin, Pos),
             Um = xal_read_u64_at(Bin, P1),
             Ln = bytes_concat([Tag, " ", xal_esc(Nm), " ", al_str(Um), "\n"]),
-            xal_ser_uniq_lines_loop(Tag, Bin, al_wrap((P1 + 8)), N, [Ln | Acc])
+            xal_ser_uniq_lines_loop(Tag, Bin, al_wrap((P1 + 8)), N, al_cons(Ln, Acc))
     end.
 
 %% Map an AArch64 3-bit relocation kind (0..3) to its XAO1 directive name.
@@ -2349,7 +2361,7 @@ xal_ser_a64_rels_loop(Bin, Pos, N, Sv256, Acc) ->
             Sym = xal_v256_ref(Sv256, Idx),
             Tag = xal_a64_rel_tag(Kind),
             Ln = bytes_concat([Tag, " ", al_str(Off), " ", xal_esc(Sym), "\n"]),
-            xal_ser_a64_rels_loop(Bin, al_wrap((Pos + 8)), N, Sv256, [Ln | Acc])
+            xal_ser_a64_rels_loop(Bin, al_wrap((Pos + 8)), N, Sv256, al_cons(Ln, Acc))
     end.
 
 %% Serialize an in-memory XaoObject back into canonical XAO1 ASCII format.
@@ -2387,33 +2399,33 @@ xal_serialize_xao1(Obj) ->
     end,
     A0 = [("XAO1 " ++ ObjId ++ "\n")],
     A0a = case al_truthy(IsA64) of
-        true -> ["ARCH aarch64\n" | A0];
+        true -> al_cons("ARCH aarch64\n", A0);
         false -> A0
     end,
-    A1 = [("INIT " ++ case al_truthy(InitSym) of
+    A1 = al_cons(("INIT " ++ case al_truthy(InitSym) of
     true -> InitSym;
     false -> "NONE"
-end ++ "\n") | A0a],
-    A2 = [("TEXT_LEN " ++ al_str(al_len(Tb)) ++ "\n") | A1],
-    A3 = [("TEXT_HEX " ++ xal_hex_encode(Tb) ++ "\n") | A2],
+end ++ "\n"), A0a),
+    A2 = al_cons(("TEXT_LEN " ++ al_str(al_len(Tb)) ++ "\n"), A1),
+    A3 = al_cons(("TEXT_HEX " ++ xal_hex_encode(Tb) ++ "\n"), A2),
     A4 = xal_ser_defs_loop("TEXT_DEF", Td, 0, al_len(Td), A3),
     A5 = case al_truthy(IsA64) of
         true -> xal_ser_a64_rels_loop(Tr, 0, al_len(Tr), Sv, A4);
         false -> xal_ser_rels_loop("TEXT_REL32", Tr, 0, al_len(Tr), Sv, A4)
     end,
-    A6 = [("GDATA_LEN " ++ al_str(al_len(Gb)) ++ "\n") | A5],
-    A7 = [("GDATA_HEX " ++ xal_hex_encode(Gb) ++ "\n") | A6],
+    A6 = al_cons(("GDATA_LEN " ++ al_str(al_len(Gb)) ++ "\n"), A5),
+    A7 = al_cons(("GDATA_HEX " ++ xal_hex_encode(Gb) ++ "\n"), A6),
     A8 = xal_ser_defs_loop("GDATA_DEF", Gd, 0, al_len(Gd), A7),
     A9 = case ((al_len(Mb) > 0) orelse (al_len(Md) > 0)) of
         true ->
             _Th1 = A8,
-            _Th2 = [("MDATA_LEN " ++ al_str(al_len(Mb)) ++ "\n") | _Th1],
-            _Th3 = [("MDATA_HEX " ++ xal_hex_encode(Mb) ++ "\n") | _Th2],
+            _Th2 = al_cons(("MDATA_LEN " ++ al_str(al_len(Mb)) ++ "\n"), _Th1),
+            _Th3 = al_cons(("MDATA_HEX " ++ xal_hex_encode(Mb) ++ "\n"), _Th2),
             xal_ser_defs_loop("MDATA_DEF", Md, 0, al_len(Md), _Th3);
         false -> A8
     end,
-    A10 = [("CDATA_LEN " ++ al_str(al_len(Cb)) ++ "\n") | A9],
-    A11 = [("CDATA_HEX " ++ xal_hex_encode(Cb) ++ "\n") | A10],
+    A10 = al_cons(("CDATA_LEN " ++ al_str(al_len(Cb)) ++ "\n"), A9),
+    A11 = al_cons(("CDATA_HEX " ++ xal_hex_encode(Cb) ++ "\n"), A10),
     A12 = xal_ser_defs_loop("CDATA_DEF", Cd, 0, al_len(Cd), A11),
     A12b = xal_ser_defs_loop("CDATA_DEF", Xc, 0, al_len(Xc), A12),
     A13 = xal_ser_rels_loop("CDATA_REL64", Cr, 0, al_len(Cr), Sv, A12b),
@@ -2421,21 +2433,21 @@ end ++ "\n") | A0a],
     A14b = xal_ser_btbl_loop(Bt, 0, al_len(Bt), A14),
     A14t = case (Ute =:= nil orelse Ute =:= []) of
         true -> A14b;
-        false -> [("USER_TEXT_END " ++ al_str(Ute) ++ "\n") | A14b]
+        false -> al_cons(("USER_TEXT_END " ++ al_str(Ute) ++ "\n"), A14b)
     end,
     A14u = xal_ser_uniq_lines_loop("UNIQ_EXPORT", Ue, 0, al_len(Ue), A14t),
     A14c = xal_ser_uniq_lines_loop("UNIQ_CHECKED", Uc, 0, al_len(Uc), A14u),
     A14ce = xal_ser_uniq_lines_loop("CAP_EXPORT", Ce, 0, al_len(Ce), A14c),
     A14cc = xal_ser_uniq_lines_loop("CAP_CHECKED", Cc, 0, al_len(Cc), A14ce),
     A14ee = case al_truthy(Ee) of
-        true -> ["EFF_ESCAPE 1\n" | A14cc];
+        true -> al_cons("EFF_ESCAPE 1\n", A14cc);
         false -> A14cc
     end,
     _Th1_1 = case al_truthy(Pi) of
-        true -> ["PURE_IND_CALL 1\n" | A14ee];
+        true -> al_cons("PURE_IND_CALL 1\n", A14ee);
         false -> A14ee
     end,
-    _Th2_1 = ["END\n" | _Th1_1],
+    _Th2_1 = al_cons("END\n", _Th1_1),
     _Th3_1 = lists:reverse(_Th2_1),
     bytes_concat(_Th3_1).
 
@@ -2586,7 +2598,7 @@ xal_parse_btbl_args(S, P0, End) ->
                             N1 = xal_unesc_slice(S, A0, A1),
                             N2 = xal_unesc_slice(S, B0, B1),
                             case ((not (N1 =:= nil orelse N1 =:= [])) andalso (not (N2 =:= nil orelse N2 =:= []))) of
-                                true -> {values, [N1 | N2], true};
+                                true -> {values, al_cons(N1, N2), true};
                                 false -> {values, nil, nil}
                             end
                     end
@@ -2853,7 +2865,7 @@ xal_parse_a64_rel_line(Text, R0, L1, Lineno, St, Kind, Tag) ->
         ((Kind =:= 3) orelse ((Off band 3) =:= 0))) of
         true ->
             Packed = (al_wrap((Kind bsl 29)) bor Off),
-            St1 = al_put(St, 5, [[Packed | Sym] | al_at(St, 5)]),
+            St1 = al_put(St, 5, al_cons(al_cons(Packed, Sym), al_at(St, 5))),
             {values, al_put(St1, 24, true), nil, nil};
         false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed " ++ Tag)}
     end.
@@ -2867,7 +2879,7 @@ xal_xao1_line(Text, L0, L1, Lineno, St) ->
     case (Tag =:= "TEXT_REL32") of
         true -> {values, Off, Sym, Ok} = xal_parse_rel_args(Text, R0, L1),
         case al_truthy(Ok) of
-            true -> {values, al_put(al_put(St, 5, [[Off | Sym] | al_at(St, 5)]), 25, true), nil, nil};
+            true -> {values, al_put(al_put(St, 5, al_cons(al_cons(Off, Sym), al_at(St, 5))), 25, true), nil, nil};
             false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed TEXT_REL32")}
         end;
         false -> case (Tag =:= "TEXT_REL_A64_CALL26") of
@@ -2905,43 +2917,43 @@ xal_xao1_line(Text, L0, L1, Lineno, St) ->
                             false -> case (Tag =:= "TEXT_DEF") of
                                 true -> {values, Sym_1, Off_1, Ok_1} = xal_parse_def_args(Text, R0, L1),
                                 case al_truthy(Ok_1) of
-                                    true -> {values, al_put(St, 4, [[Sym_1 | Off_1] | al_at(St, 4)]), nil, nil};
+                                    true -> {values, al_put(St, 4, al_cons(al_cons(Sym_1, Off_1), al_at(St, 4))), nil, nil};
                                     false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed TEXT_DEF")}
                                 end;
                                 false -> case (Tag =:= "CDATA_DEF") of
                                     true -> {values, Sym_2, Off_2, Ok_2} = xal_parse_def_args(Text, R0, L1),
                                     case al_truthy(Ok_2) of
-                                        true -> {values, al_put(St, 14, [[Sym_2 | Off_2] | al_at(St, 14)]), nil, nil};
+                                        true -> {values, al_put(St, 14, al_cons(al_cons(Sym_2, Off_2), al_at(St, 14))), nil, nil};
                                         false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed CDATA_DEF")}
                                     end;
                                     false -> case (Tag =:= "CDATA_REL64") of
                                         true -> {values, Off_3, Sym_3, Ok_3} = xal_parse_rel_args(Text, R0, L1),
                                         case al_truthy(Ok_3) of
-                                            true -> {values, al_put(St, 15, [[Off_3 | Sym_3] | al_at(St, 15)]), nil, nil};
+                                            true -> {values, al_put(St, 15, al_cons(al_cons(Off_3, Sym_3), al_at(St, 15))), nil, nil};
                                             false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed CDATA_REL64")}
                                         end;
                                         false -> case (Tag =:= "GDATA_DEF") of
                                             true -> {values, Sym_4, Off_4, Ok_4} = xal_parse_def_args(Text, R0, L1),
                                             case al_truthy(Ok_4) of
-                                                true -> {values, al_put(St, 8, [[Sym_4 | Off_4] | al_at(St, 8)]), nil, nil};
+                                                true -> {values, al_put(St, 8, al_cons(al_cons(Sym_4, Off_4), al_at(St, 8))), nil, nil};
                                                 false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed GDATA_DEF")}
                                             end;
                                             false -> case (Tag =:= "MDATA_DEF") of
                                                 true -> {values, Sym_5, Off_5, Ok_5} = xal_parse_def_args(Text, R0, L1),
                                                 case al_truthy(Ok_5) of
-                                                    true -> {values, al_put(St, 11, [[Sym_5 | Off_5] | al_at(St, 11)]), nil, nil};
+                                                    true -> {values, al_put(St, 11, al_cons(al_cons(Sym_5, Off_5), al_at(St, 11))), nil, nil};
                                                     false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed MDATA_DEF")}
                                                 end;
                                                 false -> case (Tag =:= "EXPORT") of
                                                     true -> {values, Exp, Ok_6} = xal_parse_exp_args(Text, R0, L1),
                                                     case al_truthy(Ok_6) of
-                                                        true -> {values, al_put(St, 16, [Exp | al_at(St, 16)]), nil, nil};
+                                                        true -> {values, al_put(St, 16, al_cons(Exp, al_at(St, 16))), nil, nil};
                                                         false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed EXPORT")}
                                                     end;
                                                     false -> case (Tag =:= "BTBL") of
                                                         true -> {values, Bt, Ok_7} = xal_parse_btbl_args(Text, R0, L1),
                                                         case al_truthy(Ok_7) of
-                                                            true -> {values, al_put(St, 27, [Bt | al_at(St, 27)]), nil, nil};
+                                                            true -> {values, al_put(St, 27, al_cons(Bt, al_at(St, 27))), nil, nil};
                                                             false -> {values, nil, nil, ("Line " ++ al_str(Lineno) ++ ": malformed BTBL")}
                                                         end;
                                                         false -> case (Tag =:= "USER_TEXT_END") of
@@ -3350,7 +3362,7 @@ xal_rec_defun(Meta, Umask, Cmask, Defuns, Ldefuns, TopOrd, Mst) ->
         true ->
             Uq1 = xal_put_nonzero_mask(al_at(Mst, 9), Name, Umask),
             Cp1 = xal_put_nonzero_mask(al_at(Mst, 11), Name, Cmask),
-            {values, al_put(Defuns, Name, Pc), Ldefuns, [[Name | Pc] | TopOrd], al_put(al_put(Mst, 9, Uq1), 11, Cp1)};
+            {values, al_put(Defuns, Name, Pc), Ldefuns, al_cons(al_cons(Name, Pc), TopOrd), al_put(al_put(Mst, 9, Uq1), 11, Cp1)};
         false -> {values, Defuns, al_put(Ldefuns, Name, Pc), TopOrd, Mst}
     end.
 
@@ -3376,7 +3388,7 @@ xal_finalize_mod_defs_loop(CurMod, Mexp, Mdefs, Defuns, Ldefuns, TopOrd, Uniqs, 
                         al_cdr(Mdefs),
                         al_put(Defuns, Mangled, Ar),
                         Ldefuns,
-                        [[Mangled | Ar] | TopOrd],
+                        al_cons(al_cons(Mangled, Ar), TopOrd),
                         xal_put_nonzero_mask(Uniqs, Mangled, Umask),
                         xal_put_nonzero_mask(Caps, Mangled, Cmask)
                     );
@@ -3436,7 +3448,7 @@ xal_rec_form_def(Kind, Name, Pc, Umask, Cmask, Mst, Defuns, Ldefuns, TopOrd) ->
     case (al_len(CurMod) =:= 0) of
         true -> xal_rec_defun(al_vec([Kind, Name, Pc]), Umask, Cmask, Defuns, Ldefuns, TopOrd, Mst0);
         false ->
-            Nm2 = al_put(al_put(Mst0, 2, [al_vec([Kind, Name, Pc, Umask, Cmask]) | al_at(Mst0, 2)]), 3, al_put(al_at(Mst0, 3), Name, true)),
+            Nm2 = al_put(al_put(Mst0, 2, al_cons(al_vec([Kind, Name, Pc, Umask, Cmask]), al_at(Mst0, 2))), 3, al_put(al_at(Mst0, 3), Name, true)),
             {values, Defuns, Ldefuns, TopOrd, Nm2}
     end.
 
@@ -3444,7 +3456,7 @@ xal_rec_form_def(Kind, Name, Pc, Umask, Cmask, Mst, Defuns, Ldefuns, TopOrd) ->
 % -spec xal_push_decl_tok(list(), string()) -> list().
 xal_push_decl_tok(Mst, Tok) ->
     Acc = al_at(Mst, 6),
-    al_put(Mst, 6, [Tok | [bytes_u32(al_len(Tok)) | Acc]]).
+    al_put(Mst, 6, [Tok | al_cons(bytes_u32(al_len(Tok)), Acc)]).
 
 %% Append sorted '<pfx><name>:<mask>' tokens into the declaration hash stream so mask changes invalidate caches.
 % -spec xal_push_mask_decls_loop(string(), xal_strlist(), xal_intmap(), xal_strlist()) -> xal_strlist().
@@ -3454,7 +3466,7 @@ xal_push_mask_decls_loop(Pfx, Keys, Mp, Acc) ->
         false ->
             K = al_car(Keys),
             Tok = (Pfx ++ K ++ ":" ++ al_str(al_map_get_or(Mp, K, 0))),
-            xal_push_mask_decls_loop(Pfx, al_cdr(Keys), Mp, [Tok | [bytes_u32(al_len(Tok)) | Acc]])
+            xal_push_mask_decls_loop(Pfx, al_cdr(Keys), Mp, [Tok | al_cons(bytes_u32(al_len(Tok)), Acc)])
     end.
 
 %% Mark the start of a structural top-level declaration (macro/struct/data/import/export) in the fingerprint stream.
@@ -3602,8 +3614,8 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                             (K >= 0) andalso
                                             (K < 60)),
                                         Um0 = al_at(Nmst0, 7),
-                                        Um1 = case (al_truthy(IsBang) andalso ((Um0 band al_wrap((1 bsl K))) =:= 0)) of
-                                            true -> (Um0 bor al_wrap((1 bsl K)));
+                                        Um1 = case (al_truthy(IsBang) andalso ((Um0 band al_wrap((1 bsl (K band 63)))) =:= 0)) of
+                                            true -> (Um0 bor al_wrap((1 bsl (K band 63))));
                                             false -> Um0
                                         end,
                                         al_put(al_put(Nmst0, 7, Um1), 8, al_wrap((Ptok + 1)));
@@ -4262,8 +4274,8 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                                             false -> nil
                                                                         end,
                                                                         Um0_1 = al_at(MstTr, 7),
-                                                                        Um1_1 = case (al_truthy(IsBang_1) andalso ((Um0_1 band al_wrap((1 bsl K_1))) =:= 0)) of
-                                                                            true -> (Um0_1 bor al_wrap((1 bsl K_1)));
+                                                                        Um1_1 = case (al_truthy(IsBang_1) andalso ((Um0_1 band al_wrap((1 bsl (K_1 band 63)))) =:= 0)) of
+                                                                            true -> (Um0_1 bor al_wrap((1 bsl (K_1 band 63))));
                                                                             false -> Um0_1
                                                                         end,
                                                                         al_put(al_put(MstTr, 7, Um1_1), 8, al_wrap((Ptok_1 + 1)));
@@ -4273,8 +4285,8 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                                             (al_at(MstTr, 8) =:= 2)) of
                                                                             true -> K_2 = al_wrap((Pc - 1)),
                                                                             Um0_2 = al_at(MstTr, 7),
-                                                                            Um1_2 = case ((K_2 >= 0) andalso (K_2 < 60) andalso ((Um0_2 band al_wrap((1 bsl K_2))) =:= 0)) of
-                                                                                true -> (Um0_2 bor al_wrap((1 bsl K_2)));
+                                                                            Um1_2 = case ((K_2 >= 0) andalso (K_2 < 60) andalso ((Um0_2 band al_wrap((1 bsl (K_2 band 63)))) =:= 0)) of
+                                                                                true -> (Um0_2 bor al_wrap((1 bsl (K_2 band 63))));
                                                                                 false -> Um0_2
                                                                             end,
                                                                             al_put(MstTr, 7, Um1_2);
@@ -4491,7 +4503,7 @@ xal_pack_top_ord_loop(Xs, Acc) ->
             P = al_car(Xs),
             Nm = al_car(P),
             Ar = al_cdr(P),
-            xal_pack_top_ord_loop(al_cdr(Xs), [bytes_u32(Ar) | [Nm | [bytes_u32(al_len(Nm)) | Acc]]])
+            xal_pack_top_ord_loop(al_cdr(Xs), [bytes_u32(Ar) | [Nm | al_cons(bytes_u32(al_len(Nm)), Acc)]])
     end.
 
 %% Pack candidate external symbol references (excluding locally defined functions) for dependency resolution.
@@ -4516,7 +4528,7 @@ xal_pack_ext_cands_loop(Keys, Defuns, Ldefuns, ModRaw, TopRefs, Acc) ->
                         Ldefuns,
                         ModRaw,
                         TopRefs,
-                        [K | [bytes_u32(al_len(K)) | Acc]]
+                        [K | al_cons(bytes_u32(al_len(K)), Acc)]
                     )
             end
     end.
@@ -4542,7 +4554,7 @@ xal_pack_pruned_refs_loop(Keys, Defuns, Ldefuns, ModRaw, TopRefs, Acc) ->
                         Ldefuns,
                         ModRaw,
                         TopRefs,
-                        [K | [bytes_u32(al_len(K)) | Acc]]
+                        [K | al_cons(bytes_u32(al_len(K)), Acc)]
                     );
                 false -> xal_pack_pruned_refs_loop(al_cdr(Keys), Defuns, Ldefuns, ModRaw, TopRefs, Acc)
             end
@@ -4561,7 +4573,7 @@ xal_pack_imports_loop(Keys, SelfMods, Acc) ->
             K = al_car(Keys),
             case maps:is_key(K, SelfMods) of
                 true -> xal_pack_imports_loop(al_cdr(Keys), SelfMods, Acc);
-                false -> xal_pack_imports_loop(al_cdr(Keys), SelfMods, [K | [bytes_u32(al_len(K)) | Acc]])
+                false -> xal_pack_imports_loop(al_cdr(Keys), SelfMods, [K | al_cons(bytes_u32(al_len(K)), Acc)])
             end
     end.
 
@@ -4623,22 +4635,22 @@ xal_enc_sig_entries(Keys, Cmap, Acc) ->
             Ubin = al_at(Ent, 8),
             Cpbin = al_at(Ent, 9),
             Pbin = al_at(Ent, 10),
-            A1 = [P | [bytes_u32(al_len(P)) | Acc]],
-            _Th1 = [bytes_u32(Hstd) | [H16 | [bytes_u64(Mt) | [bytes_u64(Sz) | A1]]]],
-            _Th2 = [bytes_u32(al_len(Tbin)) | _Th1],
-            _Th3 = [Tbin | _Th2],
-            _Th4 = [bytes_u32(al_len(Cbin)) | _Th3],
-            _Th5 = [Cbin | _Th4],
-            _Th6 = [bytes_u32(al_len(Ibin)) | _Th5],
-            _Th7 = [Ibin | _Th6],
-            _Th8 = [bytes_u32(al_len(Dbin)) | _Th7],
-            _Th9 = [Dbin | _Th8],
-            _Th10 = [bytes_u32(al_len(Ubin)) | _Th9],
-            _Th11 = [Ubin | _Th10],
-            _Th12 = [bytes_u32(al_len(Cpbin)) | _Th11],
-            _Th13 = [Cpbin | _Th12],
-            _Th14 = [bytes_u32(al_len(Pbin)) | _Th13],
-            _Th15 = [Pbin | _Th14],
+            A1 = [P | al_cons(bytes_u32(al_len(P)), Acc)],
+            _Th1 = [bytes_u32(Hstd) | [H16 | [bytes_u64(Mt) | al_cons(bytes_u64(Sz), A1)]]],
+            _Th2 = al_cons(bytes_u32(al_len(Tbin)), _Th1),
+            _Th3 = al_cons(Tbin, _Th2),
+            _Th4 = al_cons(bytes_u32(al_len(Cbin)), _Th3),
+            _Th5 = al_cons(Cbin, _Th4),
+            _Th6 = al_cons(bytes_u32(al_len(Ibin)), _Th5),
+            _Th7 = al_cons(Ibin, _Th6),
+            _Th8 = al_cons(bytes_u32(al_len(Dbin)), _Th7),
+            _Th9 = al_cons(Dbin, _Th8),
+            _Th10 = al_cons(bytes_u32(al_len(Ubin)), _Th9),
+            _Th11 = al_cons(Ubin, _Th10),
+            _Th12 = al_cons(bytes_u32(al_len(Cpbin)), _Th11),
+            _Th13 = al_cons(Cpbin, _Th12),
+            _Th14 = al_cons(bytes_u32(al_len(Pbin)), _Th13),
+            _Th15 = al_cons(Pbin, _Th14),
             xal_enc_sig_entries(al_cdr(Keys), Cmap, _Th15)
     end.
 
@@ -4744,7 +4756,7 @@ xal_fmt_extern_items(Xs, Acc) ->
                     end;
                 false -> bytes_concat(["(", Nm, " . ", al_str(V), ")"])
             end,
-            xal_fmt_extern_items(al_cdr(Xs), [Item | Acc])
+            xal_fmt_extern_items(al_cdr(Xs), al_cons(Item, Acc))
     end.
 
 %% Render the externs signature list written to temporary compiler externs files.
@@ -4778,11 +4790,11 @@ xal_read_manifest_loop(Text, Pos, N, ManDir, Acc) ->
                 false ->
                     Line = al_sub(Text, L0, L1),
                     case al_truthy(sys_stat(Line)) of
-                        true -> xal_read_manifest_loop(Text, Nxt, N, ManDir, [Line | Acc]);
+                        true -> xal_read_manifest_loop(Text, Nxt, N, ManDir, al_cons(Line, Acc));
                         false ->
                             Rel = xal_path_join(ManDir, Line),
                             case al_truthy(sys_stat(Rel)) of
-                                true -> xal_read_manifest_loop(Text, Nxt, N, ManDir, [Rel | Acc]);
+                                true -> xal_read_manifest_loop(Text, Nxt, N, ManDir, al_cons(Rel, Acc));
                                 false -> {values, nil, ("Manifest entry not found: " ++ Line)}
                             end
                     end
@@ -4814,7 +4826,7 @@ xal_dup_def_name(F) ->
                 end
             end,
             case al_truthy(Nm) of
-                true -> [al_str(Nm) | ((al_str(al_car(F)) =:= "def") orelse (al_str(al_car(F)) =:= "defun"))];
+                true -> al_cons(al_str(Nm), ((al_str(al_car(F)) =:= "def") orelse (al_str(al_car(F)) =:= "defun")));
                 false -> nil
             end;
         false -> nil
@@ -4848,17 +4860,17 @@ xal_dup_scan_forms(Forms, Path, Seen, Strict) ->
                         false -> xal_dup_scan_forms(
                             al_cdr(Forms),
                             Path,
-                            al_put(Seen, Nm, [case al_truthy(Prev) of
+                            al_put(Seen, Nm, al_cons(case al_truthy(Prev) of
                                 true -> al_car(Prev);
                                 false -> Path
-                            end | case al_truthy(al_cdr(D)) of
+                            end, case al_truthy(al_cdr(D)) of
                                 true ->
                                     case al_truthy(PubPath) of
                                         true -> PubPath;
                                         false -> Path
                                     end;
                                 false -> PubPath
-                            end]),
+                            end)),
                             Strict
                         )
                     end
@@ -4889,7 +4901,7 @@ xal_dup_scan_files(Paths, Seen, Strict) ->
 xal_dup_parse(Src) ->
     R = al_try_parse_lisp(Src),
     case (al_at(R, 0) =:= ok) of
-        true -> [true | al_at(R, 1)];
+        true -> al_cons(true, al_at(R, 1));
         false -> [nil]
     end.
 
@@ -4902,7 +4914,7 @@ xal_dup_extract_defs(Forms, Acc) ->
             xal_dup_extract_defs(
                 al_cdr(Forms),
                 case al_truthy(D) of
-                    true -> [D | Acc];
+                    true -> al_cons(D, Acc);
                     false -> Acc
                 end
             )
@@ -4950,7 +4962,7 @@ xal_dup_fast_loop(S, I, N, Depth, St, IsPub, Qp, Acc) ->
     case (I >= N) of
         true ->
             case ((Depth =:= 0) andalso (not al_truthy(Qp))) of
-                true -> [true | lists:reverse(Acc)];
+                true -> al_cons(true, lists:reverse(Acc));
                 false -> [nil]
             end;
         false ->
@@ -5060,7 +5072,7 @@ xal_dup_fast_loop(S, I, N, Depth, St, IsPub, Qp, Acc) ->
                                                                         ((al_at(S, al_wrap((I + 1))) =:= 46) orelse
                                                                             ((al_at(S, al_wrap((I + 1))) >= 48) andalso (al_at(S, al_wrap((I + 1))) =< 57))))) of
                                                                     true -> [nil];
-                                                                    false -> xal_dup_fast_loop(S, E, N, Depth, 0, nil, nil, [[Nm | IsPub] | Acc])
+                                                                    false -> xal_dup_fast_loop(S, E, N, Depth, 0, nil, nil, al_cons(al_cons(Nm, IsPub), Acc))
                                                                 end;
                                                                 false -> xal_dup_fast_loop(S, E, N, Depth, 0, nil, nil, Acc)
                                                             end
@@ -5120,7 +5132,7 @@ xal_spawn_dup_workers(Parent, N, Acc) ->
             xal_spawn_dup_workers(
                 Parent,
                 al_wrap((N - 1)),
-                [spawn(fun() -> xal_dup_worker_loop(Parent) end) | Acc]
+                al_cons(spawn(fun() -> xal_dup_worker_loop(Parent) end), Acc)
             )
     end.
 
@@ -5179,17 +5191,17 @@ xal_dup_merge_one(Defs, Path, Seen, Strict) ->
                     false -> xal_dup_merge_one(
                         al_cdr(Defs),
                         Path,
-                        al_put(Seen, Nm, [case al_truthy(Prev) of
+                        al_put(Seen, Nm, al_cons(case al_truthy(Prev) of
                             true -> al_car(Prev);
                             false -> Path
-                        end | case al_truthy(al_cdr(D)) of
+                        end, case al_truthy(al_cdr(D)) of
                             true ->
                                 case al_truthy(PubPath) of
                                     true -> PubPath;
                                     false -> Path
                                 end;
                             false -> PubPath
-                        end]),
+                        end)),
                         Strict
                     )
                 end
@@ -5391,7 +5403,7 @@ xal_reg_defs(DefsBin, BaseVa, SecLen, Meta, SymVa) ->
 xal_idx_list(Xs, Idx, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_idx_list(al_cdr(Xs), al_wrap((Idx + 1)), [[Idx | al_car(Xs)] | Acc])
+        false -> xal_idx_list(al_cdr(Xs), al_wrap((Idx + 1)), al_cons(al_cons(Idx, al_car(Xs)), Acc))
     end.
 
 %% Detect and validate homogeneous target architecture across input objects
@@ -5437,7 +5449,7 @@ xal_collect_top_syms(InitSyms, SymVa, Acc) ->
                         al_cdr(InitSyms),
                         SymVa,
                         case al_truthy(maps:get(Tsym, SymVa, nil)) of
-                            true -> [Tsym | Acc];
+                            true -> al_cons(Tsym, Acc);
                             false -> Acc
                         end
                     );
@@ -5457,7 +5469,7 @@ xal_p1_text(Iobjs, CurOff, SymVa, ToffsMap, InitSymsRev, RtRev, NonrtRev, IsA64,
             InitSyms = case (TopSyms =:= nil orelse TopSyms =:= []) of
                 true -> BaseInitSyms;
                 false -> case al_truthy(maps:get("rt_freeze_const_globals", SymVa, nil)) of
-                    true -> (BaseInitSyms ++ ["rt_freeze_const_globals" | TopSyms]);
+                    true -> (BaseInitSyms ++ al_cons("rt_freeze_const_globals", TopSyms));
                     false -> (BaseInitSyms ++ TopSyms)
                 end
             end,
@@ -5546,16 +5558,16 @@ xal_p1_text(Iobjs, CurOff, SymVa, ToffsMap, InitSymsRev, RtRev, NonrtRev, IsA64,
                                 (not (InitSym =:= "")) andalso
                                 (not (InitSym =:= "NONE")) andalso
                                 (not (InitSym =:= "_start"))) of
-                                true -> [InitSym | InitSymsRev];
+                                true -> al_cons(InitSym, InitSymsRev);
                                 false -> InitSymsRev
                             end,
                             NRt = case al_truthy(IsRt) of
-                                true -> [Pair | RtRev];
+                                true -> al_cons(Pair, RtRev);
                                 false -> RtRev
                             end,
                             NNrt = case al_truthy(IsRt) of
                                 true -> NonrtRev;
-                                false -> [Pair | NonrtRev]
+                                false -> al_cons(Pair, NonrtRev)
                             end,
                             xal_p1_text(
                                 al_cdr(Iobjs),
@@ -5586,7 +5598,7 @@ xal_a64_add_veneer(Tva, Vmap, VlistRev, NextVoff) ->
         true -> {values, Vmap, VlistRev, NextVoff};
         false ->
             Vva = al_wrap((4194304 + NextVoff)),
-            {values, al_put(Vmap, Tva, Vva), [Tva | VlistRev], al_wrap((NextVoff + 16))}
+            {values, al_put(Vmap, Tva, Vva), al_cons(Tva, VlistRev), al_wrap((NextVoff + 16))}
     end.
 
 %% Test the inclusive veneer threshold in either direction without taking an absolute value.
@@ -5607,12 +5619,12 @@ xal_a64_text_vas_loop(Bin, Pos, N, SymVa, Chunks) ->
                 Next,
                 N,
                 SymVa,
-                [bytes_u64(
+                al_cons(bytes_u64(
                     case al_truthy(Va) of
                         true -> Va;
                         false -> 0
                     end
-                ) | Chunks]
+                ), Chunks)
             )
     end.
 
@@ -5988,7 +6000,7 @@ xal_collect_exps_obj(Bin, Pos, N, Cinfo, Seen, Dups, HasExt, NExps, Chunks) ->
                     Nseen = al_put(Seen, Fn, true),
                     Nch = case (al_truthy(ExtNow) orelse (al_len(Dups) > 0)) of
                         true -> nil;
-                        false -> [bytes_u64(Ar) | [bytes_u64(CloV) | [bytes_u64(CstrV) | Chunks]]]
+                        false -> [bytes_u64(Ar) | [bytes_u64(CloV) | al_cons(bytes_u64(CstrV), Chunks)]]
                     end,
                     xal_collect_exps_obj(Bin, Np, N, Cinfo, Nseen, Dups, ExtNow, al_wrap((NExps + 1)), Nch)
             end
@@ -6009,7 +6021,7 @@ xal_collect_exps_all(Iobjs, CvaMap, HasBtbl, Seen, Dups, HasExt, NExps, Chunks) 
         true ->
             FastBytes = case (al_truthy(HasExt) orelse (al_len(Dups) > 0)) of
                 true -> nil;
-                false -> bytes_concat(lists:reverse([xal_exports_term_bytes(HasBtbl) | Chunks]))
+                false -> bytes_concat(lists:reverse(al_cons(xal_exports_term_bytes(HasBtbl), Chunks)))
             end,
             al_vec([NExps, Dups, HasExt, FastBytes]);
         false ->
@@ -6025,7 +6037,7 @@ xal_collect_exps_all(Iobjs, CvaMap, HasBtbl, Seen, Dups, HasExt, NExps, Chunks) 
                         Ebin,
                         0,
                         Elen,
-                        [maps:get(Idx, CvaMap, nil) | al_len(al_at(Obj, 6))],
+                        al_cons(maps:get(Idx, CvaMap, nil), al_len(al_at(Obj, 6))),
                         Seen,
                         Dups,
                         HasExt,
@@ -6113,7 +6125,7 @@ xal_collect_btbl_bin(Bin, Pos, N, Cinfo, HasExt, NBt, Chunks, Zero) ->
                         false ->
                             Nch = case al_truthy(HasExt) of
                                 true -> nil;
-                                false -> [Zero | [bytes_u64(al_wrap((Cva + Clo))) | [bytes_u64(al_wrap((Cva + Name))) | Chunks]]]
+                                false -> [Zero | [bytes_u64(al_wrap((Cva + Clo))) | al_cons(bytes_u64(al_wrap((Cva + Name))), Chunks)]]
                             end,
                             xal_collect_btbl_bin(Bin, al_wrap((Pos + 8)), N, Cinfo, HasExt, al_wrap((NBt + 1)), Nch, Zero)
                     end;
@@ -6144,7 +6156,7 @@ xal_collect_btbl_exp_fallback(Bin, Pos, N, Cinfo, HasExt, NBt, Chunks) ->
             end,
             Nch = case al_truthy(ExtNow) of
                 true -> nil;
-                false -> [bytes_u64(0) | [bytes_u64(CloV) | [bytes_u64(CstrV) | Chunks]]]
+                false -> [bytes_u64(0) | [bytes_u64(CloV) | al_cons(bytes_u64(CstrV), Chunks)]]
             end,
             xal_collect_btbl_exp_fallback(Bin, al_wrap((P3 + 4)), N, Cinfo, ExtNow, al_wrap((NBt + 1)), Nch)
     end.
@@ -6158,7 +6170,7 @@ xal_collect_btbl_all(Iobjs, CvaMap, ToffsMap, IsA64, ObjVlists, HasExt, NBt, Chu
                 true -> "";
                 false -> case al_truthy(HasExt) of
                     true -> nil;
-                    false -> bytes_concat(lists:reverse([xal_zeros(24) | Chunks]))
+                    false -> bytes_concat(lists:reverse(al_cons(xal_zeros(24), Chunks)))
                 end
             end,
             al_vec([NBt, HasExt, FastBytes]);
@@ -6166,7 +6178,7 @@ xal_collect_btbl_all(Iobjs, CvaMap, ToffsMap, IsA64, ObjVlists, HasExt, NBt, Chu
             Pair = al_car(Iobjs),
             Idx = al_car(Pair),
             Obj = al_cdr(Pair),
-            Cinfo = [maps:get(Idx, CvaMap, nil) | al_len(al_at(Obj, 6))],
+            Cinfo = al_cons(maps:get(Idx, CvaMap, nil), al_len(al_at(Obj, 6))),
             Btbin = case (al_len(Obj) > 23) of
                 true -> al_at(Obj, 23);
                 false -> ""
@@ -6191,7 +6203,7 @@ xal_collect_btbl_all(Iobjs, CvaMap, ToffsMap, IsA64, ObjVlists, HasExt, NBt, Chu
             end,
             Ch2 = case ((BarVa =:= nil orelse BarVa =:= []) orelse al_truthy(Ext1)) of
                 true -> Ch1;
-                false -> [bytes_u64(BarVa) | [bytes_u64(0) | [bytes_u64(1) | Ch1]]]
+                false -> [bytes_u64(BarVa) | [bytes_u64(0) | al_cons(bytes_u64(1), Ch1)]]
             end,
             xal_collect_btbl_all(al_cdr(Iobjs), CvaMap, ToffsMap, IsA64, ObjVlists, Ext1, N2, Ch2)
     end.
@@ -6221,17 +6233,35 @@ xal_resolve_obj_syms_loop(Bin, Pos, N, SymVa, MissMap, MissRev, VasRev, HadMiss)
             {values, Sym, Npos} = xal_read_str_at(Bin, Pos),
             Va = maps:get(Sym, SymVa, nil),
             case al_truthy(Va) of
-                true -> xal_resolve_obj_syms_loop(Bin, Npos, N, SymVa, MissMap, MissRev, [bytes_u64(Va) | VasRev], HadMiss);
+                true -> xal_resolve_obj_syms_loop(
+                    Bin,
+                    Npos,
+                    N,
+                    SymVa,
+                    MissMap,
+                    MissRev,
+                    al_cons(bytes_u64(Va), VasRev),
+                    HadMiss
+                );
                 false -> case al_truthy(maps:get(Sym, MissMap, nil)) of
-                    true -> xal_resolve_obj_syms_loop(Bin, Npos, N, SymVa, MissMap, MissRev, [bytes_u64(0) | VasRev], true);
+                    true -> xal_resolve_obj_syms_loop(
+                        Bin,
+                        Npos,
+                        N,
+                        SymVa,
+                        MissMap,
+                        MissRev,
+                        al_cons(bytes_u64(0), VasRev),
+                        true
+                    );
                     false -> xal_resolve_obj_syms_loop(
                         Bin,
                         Npos,
                         N,
                         SymVa,
                         al_put(MissMap, Sym, true),
-                        [Sym | MissRev],
-                        [bytes_u64(0) | VasRev],
+                        al_cons(Sym, MissRev),
+                        al_cons(bytes_u64(0), VasRev),
                         true
                     )
                 end
@@ -6272,7 +6302,7 @@ xal_resolve_all_objs_loop(Iobjs, SymVa, MissMap, MissRev, VasMap, MissIobjs) ->
                         Mr2,
                         al_put(VasMap, Idx, Vbin),
                         case al_truthy(Hmiss) of
-                            true -> [Pair | MissIobjs];
+                            true -> al_cons(Pair, MissIobjs);
                             false -> MissIobjs
                         end
                     )
@@ -6379,7 +6409,7 @@ xal_check_sym_list(Syms, SymVa, MissMap, MissRev) ->
             S = al_car(Syms),
             case (al_truthy(maps:get(S, SymVa, nil)) orelse al_truthy(maps:get(S, MissMap, nil))) of
                 true -> xal_check_sym_list(al_cdr(Syms), SymVa, MissMap, MissRev);
-                false -> xal_check_sym_list(al_cdr(Syms), SymVa, al_put(MissMap, S, true), [S | MissRev])
+                false -> xal_check_sym_list(al_cdr(Syms), SymVa, al_put(MissMap, S, true), al_cons(S, MissRev))
             end
     end.
 
@@ -6404,7 +6434,7 @@ xal_collect_ext_exp_obj(Bin, Pos, N, Cinfo, SymVa, Mm, Mr) ->
             Mr1 = case (is_list(CloV) andalso
                 (not al_truthy(maps:get(CloV, SymVa, nil))) andalso
                 (not al_truthy(maps:get(CloV, Mm, nil)))) of
-                true -> [CloV | Mr];
+                true -> al_cons(CloV, Mr);
                 false -> Mr
             end,
             Mm2 = case (is_list(CstrV) andalso
@@ -6416,7 +6446,7 @@ xal_collect_ext_exp_obj(Bin, Pos, N, Cinfo, SymVa, Mm, Mr) ->
             Mr2 = case (is_list(CstrV) andalso
                 (not al_truthy(maps:get(CstrV, SymVa, nil))) andalso
                 (not al_truthy(maps:get(CstrV, Mm1, nil)))) of
-                true -> [CstrV | Mr1];
+                true -> al_cons(CstrV, Mr1);
                 false -> Mr1
             end,
             xal_collect_ext_exp_obj(Bin, al_wrap((P3 + 4)), N, Cinfo, SymVa, Mm2, Mr2)
@@ -6440,7 +6470,7 @@ xal_collect_ext_exp_all(Iobjs, CvaMap, SymVa, Mm, Mr) ->
                         Ebin,
                         0,
                         Elen,
-                        [maps:get(Idx, CvaMap, nil) | al_len(al_at(Obj, 6))],
+                        al_cons(maps:get(Idx, CvaMap, nil), al_len(al_at(Obj, 6))),
                         SymVa,
                         Mm,
                         Mr
@@ -6505,7 +6535,7 @@ xal_build_exps_slow_obj(Bin, Pos, N, Cinfo, Dups, DupDone, SymVa, Mm, Mr, Chunks
                                 Mr,
                                 case al_truthy(Mr) of
                                     true -> Chunks;
-                                    false -> [bytes_u64(Av) | [bytes_u64(CloVa) | [bytes_u64(CstrVa) | Chunks]]]
+                                    false -> [bytes_u64(Av) | [bytes_u64(CloVa) | al_cons(bytes_u64(CstrVa), Chunks)]]
                                 end
                             );
                         false ->
@@ -6515,7 +6545,7 @@ xal_build_exps_slow_obj(Bin, Pos, N, Cinfo, Dups, DupDone, SymVa, Mm, Mr, Chunks
                             end,
                             Mr1 = case (al_truthy(CstrVa) orelse al_truthy(maps:get(Sv, Mm, nil))) of
                                 true -> Mr;
-                                false -> [Sv | Mr]
+                                false -> al_cons(Sv, Mr)
                             end,
                             Mm2 = case (al_truthy(CloVa) orelse al_truthy(maps:get(Cv, Mm1, nil))) of
                                 true -> Mm1;
@@ -6523,7 +6553,7 @@ xal_build_exps_slow_obj(Bin, Pos, N, Cinfo, Dups, DupDone, SymVa, Mm, Mr, Chunks
                             end,
                             Mr2 = case (al_truthy(CloVa) orelse al_truthy(maps:get(Cv, Mm1, nil))) of
                                 true -> Mr1;
-                                false -> [Cv | Mr1]
+                                false -> al_cons(Cv, Mr1)
                             end,
                             xal_build_exps_slow_obj(Bin, Np, N, Cinfo, Dups, Ndone, SymVa, Mm2, Mr2, Chunks)
                     end
@@ -6538,7 +6568,7 @@ xal_build_exps_slow_all(Iobjs, CvaMap, HasBtbl, Dups, DupDone, SymVa, Mm, Mr, Ch
             al_vec([
                 case al_truthy(Mr) of
                     true -> "";
-                    false -> bytes_concat(lists:reverse([xal_exports_term_bytes(HasBtbl) | Chunks]))
+                    false -> bytes_concat(lists:reverse(al_cons(xal_exports_term_bytes(HasBtbl), Chunks)))
                 end,
                 Mm,
                 Mr
@@ -6556,7 +6586,7 @@ xal_build_exps_slow_all(Iobjs, CvaMap, HasBtbl, Dups, DupDone, SymVa, Mm, Mr, Ch
                         Ebin,
                         0,
                         Elen,
-                        [maps:get(Idx, CvaMap, nil) | al_len(al_at(Obj, 6))],
+                        al_cons(maps:get(Idx, CvaMap, nil), al_len(al_at(Obj, 6))),
                         Dups,
                         DupDone,
                         SymVa,
@@ -6603,7 +6633,7 @@ xal_collect_ext_btbl_bin(Bin, Pos, N, Cinfo, SymVa, Mm, Mr) ->
             Mr1 = case (is_list(CloV) andalso
                 (not al_truthy(maps:get(CloV, SymVa, nil))) andalso
                 (not al_truthy(maps:get(CloV, Mm, nil)))) of
-                true -> [CloV | Mr];
+                true -> al_cons(CloV, Mr);
                 false -> Mr
             end,
             Mm2 = case (is_list(CstrV) andalso
@@ -6615,7 +6645,7 @@ xal_collect_ext_btbl_bin(Bin, Pos, N, Cinfo, SymVa, Mm, Mr) ->
             Mr2 = case (is_list(CstrV) andalso
                 (not al_truthy(maps:get(CstrV, SymVa, nil))) andalso
                 (not al_truthy(maps:get(CstrV, Mm1, nil)))) of
-                true -> [CstrV | Mr1];
+                true -> al_cons(CstrV, Mr1);
                 false -> Mr1
             end,
             xal_collect_ext_btbl_bin(Bin, P2, N, Cinfo, SymVa, Mm2, Mr2)
@@ -6630,7 +6660,7 @@ xal_collect_ext_btbl_all(Iobjs, CvaMap, SymVa, Mm, Mr) ->
             Pair = al_car(Iobjs),
             Idx = al_car(Pair),
             Obj = al_cdr(Pair),
-            Cinfo = [maps:get(Idx, CvaMap, nil) | al_len(al_at(Obj, 6))],
+            Cinfo = al_cons(maps:get(Idx, CvaMap, nil), al_len(al_at(Obj, 6))),
             Btbin = case (al_len(Obj) > 23) of
                 true -> al_at(Obj, 23);
                 false -> ""
@@ -6679,7 +6709,7 @@ xal_build_btbl_slow_bin(Bin, Pos, N, Cinfo, SymVa, Mm, Mr, Chunks) ->
                         Mr,
                         case al_truthy(Mr) of
                             true -> Chunks;
-                            false -> [bytes_u64(0) | [bytes_u64(CloVa) | [bytes_u64(CstrVa) | Chunks]]]
+                            false -> [bytes_u64(0) | [bytes_u64(CloVa) | al_cons(bytes_u64(CstrVa), Chunks)]]
                         end
                     );
                 false ->
@@ -6689,7 +6719,7 @@ xal_build_btbl_slow_bin(Bin, Pos, N, Cinfo, SymVa, Mm, Mr, Chunks) ->
                     end,
                     Mr1 = case (al_truthy(CstrVa) orelse al_truthy(maps:get(CstrV, Mm, nil))) of
                         true -> Mr;
-                        false -> [CstrV | Mr]
+                        false -> al_cons(CstrV, Mr)
                     end,
                     Mm2 = case (al_truthy(CloVa) orelse al_truthy(maps:get(CloV, Mm1, nil))) of
                         true -> Mm1;
@@ -6697,7 +6727,7 @@ xal_build_btbl_slow_bin(Bin, Pos, N, Cinfo, SymVa, Mm, Mr, Chunks) ->
                     end,
                     Mr2 = case (al_truthy(CloVa) orelse al_truthy(maps:get(CloV, Mm1, nil))) of
                         true -> Mr1;
-                        false -> [CloV | Mr1]
+                        false -> al_cons(CloV, Mr1)
                     end,
                     xal_build_btbl_slow_bin(Bin, P2, N, Cinfo, SymVa, Mm2, Mr2, Chunks)
             end
@@ -6736,7 +6766,7 @@ xal_build_btbl_slow_exp(Bin, Pos, N, Cinfo, SymVa, Mm, Mr, Chunks) ->
                         Mr,
                         case al_truthy(Mr) of
                             true -> Chunks;
-                            false -> [bytes_u64(0) | [bytes_u64(CloVa) | [bytes_u64(CstrVa) | Chunks]]]
+                            false -> [bytes_u64(0) | [bytes_u64(CloVa) | al_cons(bytes_u64(CstrVa), Chunks)]]
                         end
                     );
                 false ->
@@ -6746,7 +6776,7 @@ xal_build_btbl_slow_exp(Bin, Pos, N, Cinfo, SymVa, Mm, Mr, Chunks) ->
                     end,
                     Mr1 = case (al_truthy(CstrVa) orelse al_truthy(maps:get(CstrV, Mm, nil))) of
                         true -> Mr;
-                        false -> [CstrV | Mr]
+                        false -> al_cons(CstrV, Mr)
                     end,
                     Mm2 = case (al_truthy(CloVa) orelse al_truthy(maps:get(CloV, Mm1, nil))) of
                         true -> Mm1;
@@ -6754,7 +6784,7 @@ xal_build_btbl_slow_exp(Bin, Pos, N, Cinfo, SymVa, Mm, Mr, Chunks) ->
                     end,
                     Mr2 = case (al_truthy(CloVa) orelse al_truthy(maps:get(CloV, Mm1, nil))) of
                         true -> Mr1;
-                        false -> [CloV | Mr1]
+                        false -> al_cons(CloV, Mr1)
                     end,
                     xal_build_btbl_slow_exp(Bin, Np, N, Cinfo, SymVa, Mm2, Mr2, Chunks)
             end
@@ -6768,7 +6798,7 @@ xal_build_btbl_slow_all(Iobjs, CvaMap, ToffsMap, IsA64, ObjVlists, SymVa, Mm, Mr
             al_vec([
                 case al_truthy(Mr) of
                     true -> "";
-                    false -> bytes_concat(lists:reverse([xal_zeros(24) | Chunks]))
+                    false -> bytes_concat(lists:reverse(al_cons(xal_zeros(24), Chunks)))
                 end,
                 Mm,
                 Mr
@@ -6777,7 +6807,7 @@ xal_build_btbl_slow_all(Iobjs, CvaMap, ToffsMap, IsA64, ObjVlists, SymVa, Mm, Mr
             Pair = al_car(Iobjs),
             Idx = al_car(Pair),
             Obj = al_cdr(Pair),
-            Cinfo = [maps:get(Idx, CvaMap, nil) | al_len(al_at(Obj, 6))],
+            Cinfo = al_cons(maps:get(Idx, CvaMap, nil), al_len(al_at(Obj, 6))),
             Btbin = case (al_len(Obj) > 23) of
                 true -> al_at(Obj, 23);
                 false -> ""
@@ -6798,7 +6828,7 @@ xal_build_btbl_slow_all(Iobjs, CvaMap, ToffsMap, IsA64, ObjVlists, SymVa, Mm, Mr
             BarVa = xal_obj_barrier_va(Obj, Idx, ToffsMap, IsA64, ObjVlists),
             Ch2 = case ((BarVa =:= nil orelse BarVa =:= []) orelse al_truthy(Mr1)) of
                 true -> Ch1;
-                false -> [bytes_u64(BarVa) | [bytes_u64(0) | [bytes_u64(1) | Ch1]]]
+                false -> [bytes_u64(BarVa) | [bytes_u64(0) | al_cons(bytes_u64(1), Ch1)]]
             end,
             xal_build_btbl_slow_all(al_cdr(Iobjs), CvaMap, ToffsMap, IsA64, ObjVlists, SymVa, Mm1, Mr1, Ch2)
     end.
@@ -6824,7 +6854,7 @@ xal_build_btbl_slow(Iobjs, Cfg, SymVa, Mm, Mr) ->
 xal_take_n(Xs, K, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (K =< 0)) of
         true -> lists:reverse(Acc);
-        false -> xal_take_n(al_cdr(Xs), al_wrap((K - 1)), [al_car(Xs) | Acc])
+        false -> xal_take_n(al_cdr(Xs), al_wrap((K - 1)), al_cons(al_car(Xs), Acc))
     end.
 
 %% Format up to 20 unresolved symbol names (plus remaining count) into a link error message.
@@ -6860,7 +6890,7 @@ xal_patch_text_loop(Tbytes, Tlim, PcBase, RelBin, Pos, Rend, BaseVas, VasBin, Bi
     case (Pos >= Rend) of
         true ->
             C2 = case (Prev < Tlim) of
-                true -> [al_sub(Tbytes, Prev, Tlim) | Chunks];
+                true -> al_cons(al_sub(Tbytes, Prev, Tlim), Chunks);
                 false -> Chunks
             end,
             al_vec([bytes_concat(lists:reverse(C2)), nil]);
@@ -6881,10 +6911,10 @@ xal_patch_text_loop(Tbytes, Tlim, PcBase, RelBin, Pos, Rend, BaseVas, VasBin, Bi
                                 true -> al_vec([nil, ("Object " ++ ObjId ++ ": TEXT_REL32 overflow")]);
                                 false ->
                                     C1 = case (RelOff > Prev) of
-                                        true -> [al_sub(Tbytes, Prev, RelOff) | Chunks];
+                                        true -> al_cons(al_sub(Tbytes, Prev, RelOff), Chunks);
                                         false -> Chunks
                                     end,
-                                    C2_1 = [bytes_u32(Rel) | C1],
+                                    C2_1 = al_cons(bytes_u32(Rel), C1),
                                     xal_patch_text_loop(
                                         Tbytes,
                                         Tlim,
@@ -6911,7 +6941,7 @@ xal_patch_text_a64_loop(Tbytes, Tlim, TextVa, RelBin, Pos, Rend, BaseVas, VasBin
     case (Pos >= Rend) of
         true ->
             C2 = case (Prev < Tlim) of
-                true -> [al_sub(Tbytes, Prev, Tlim) | Chunks];
+                true -> al_cons(al_sub(Tbytes, Prev, Tlim), Chunks);
                 false -> Chunks
             end,
             al_vec([bytes_concat(lists:reverse(C2)), nil]);
@@ -6938,7 +6968,7 @@ end)),
                                 false ->
                                     Pc = al_wrap((TextVa + RelOff)),
                                     C1 = case (RelOff > Prev) of
-                                        true -> [al_sub(Tbytes, Prev, RelOff) | Chunks];
+                                        true -> al_cons(al_sub(Tbytes, Prev, RelOff), Chunks);
                                         false -> Chunks
                                     end,
                                     case (Kind < 2) of
@@ -6963,7 +6993,7 @@ end)),
                                                             false -> 335544320
                                                         end,
                                                         Word = (BaseOp bor ((Delta bsr 2) band 67108863)),
-                                                        C2_1 = [bytes_u32(Word) | C1],
+                                                        C2_1 = al_cons(bytes_u32(Word), C1),
                                                         xal_patch_text_a64_loop(
                                                             Tbytes,
                                                             Tlim,
@@ -7002,7 +7032,7 @@ end)),
                                                             AdrpW = (2415919104 bor (al_wrap((Immlo bsl 29)) bor (al_wrap((Immhi bsl 5)) bor Rd))),
                                                             Lo12 = (Tva band 4095),
                                                             AddW = (2432696320 bor (al_wrap((Lo12 bsl 10)) bor (al_wrap((Rd bsl 5)) bor Rd))),
-                                                            C2_2 = [(bytes_u32(AdrpW) ++ bytes_u32(AddW)) | C1],
+                                                            C2_2 = al_cons((bytes_u32(AdrpW) ++ bytes_u32(AddW)), C1),
                                                             xal_patch_text_a64_loop(
                                                                 Tbytes,
                                                                 Tlim,
@@ -7021,7 +7051,7 @@ end)),
                                                             )
                                                     end
                                             end;
-                                            false -> C2_3 = [bytes_u64(Tva) | C1],
+                                            false -> C2_3 = al_cons(bytes_u64(Tva), C1),
                                             xal_patch_text_a64_loop(
                                                 Tbytes,
                                                 Tlim,
@@ -7053,7 +7083,7 @@ xal_patch_cdata_loop(Cbytes, Clen, RelBin, Pos, Rlen, BaseVas, VasBin, Prev, Chu
     case (Pos >= Rlen) of
         true ->
             C2 = case (Prev < Clen) of
-                true -> [al_sub(Cbytes, Prev, Clen) | Chunks];
+                true -> al_cons(al_sub(Cbytes, Prev, Clen), Chunks);
                 false -> Chunks
             end,
             al_vec([bytes_concat(lists:reverse(C2)), nil]);
@@ -7069,10 +7099,10 @@ xal_patch_cdata_loop(Cbytes, Clen, RelBin, Pos, Rlen, BaseVas, VasBin, Prev, Chu
                         true -> al_vec([nil, ("Object " ++ ObjId ++ ": local relocation targets unallocated section")]);
                         false ->
                             C1 = case (RelOff > Prev) of
-                                true -> [al_sub(Cbytes, Prev, RelOff) | Chunks];
+                                true -> al_cons(al_sub(Cbytes, Prev, RelOff), Chunks);
                                 false -> Chunks
                             end,
-                            C2_1 = [bytes_u64(Tva) | C1],
+                            C2_1 = al_cons(bytes_u64(Tva), C1),
                             xal_patch_cdata_loop(
                                 Cbytes,
                                 Clen,
@@ -7167,7 +7197,7 @@ xal_exec_patch_job(Job) ->
                 end,
                 case al_truthy(al_at(PcRes, 1)) of
                     true -> al_vec([err, Key, al_at(PcRes, 1)]);
-                    false -> al_vec([ok, Key, [al_at(PtRes, 0) | al_at(PcRes, 0)]])
+                    false -> al_vec([ok, Key, al_cons(al_at(PtRes, 0), al_at(PcRes, 0))])
                 end
         end;
         false -> case (Kind =:= 1) of
@@ -7205,7 +7235,7 @@ xal_exec_patch_job(Job) ->
 xal_patch_worker_loop(Parent) ->
     Cont = receive
         nil -> nil;
-        Job -> (Parent ! [self() | xal_exec_patch_job(Job)]),
+        Job -> (Parent ! al_cons(self(), xal_exec_patch_job(Job))),
         true
     end,
     case al_truthy(Cont) of
@@ -7266,7 +7296,7 @@ xal_spawn_patch_workers(Parent, N, Acc) ->
             xal_spawn_patch_workers(
                 Parent,
                 al_wrap((N - 1)),
-                [spawn(fun() -> xal_patch_worker_loop(Parent) end) | Acc]
+                al_cons(spawn(fun() -> xal_patch_worker_loop(Parent) end), Acc)
             )
     end.
 
@@ -7401,9 +7431,9 @@ xal_build_patch_jobs(Iobjs, ToffsMap, GvaMap, MvaMap, CvaMap, VasMap, Workers, A
                                         al_wrap((Trlen - Q3)),
                                         JobA64
                                     ]),
-                                    A1 = [J3 | [J2 | [J1 | [J0 | Acc]]]],
+                                    A1 = [J3 | [J2 | [J1 | al_cons(J0, Acc)]]],
                                     A2 = case (Crlen > 0) of
-                                        true -> [al_vec([2, al_wrap((Basek + 5)), nil, nil, Cb, Cr, Bvas, Vbin, Oid, Crlen, JobA64]) | A1];
+                                        true -> al_cons(al_vec([2, al_wrap((Basek + 5)), nil, nil, Cb, Cr, Bvas, Vbin, Oid, Crlen, JobA64]), A1);
                                         false -> A1
                                     end,
                                     xal_build_patch_jobs(al_cdr(Iobjs), ToffsMap, GvaMap, MvaMap, CvaMap, VasMap, Workers, A64Cfg, A2);
@@ -7418,7 +7448,7 @@ xal_build_patch_jobs(Iobjs, ToffsMap, GvaMap, MvaMap, CvaMap, VasMap, Workers, A
                                         VasMap,
                                         Workers,
                                         A64Cfg,
-                                        [Job | Acc]
+                                        al_cons(Job, Acc)
                                     )
                             end;
                         false ->
@@ -7432,7 +7462,7 @@ xal_build_patch_jobs(Iobjs, ToffsMap, GvaMap, MvaMap, CvaMap, VasMap, Workers, A
                                 VasMap,
                                 Workers,
                                 A64Cfg,
-                                [Job_1 | Acc]
+                                al_cons(Job_1, Acc)
                             )
                     end
             end
@@ -7452,10 +7482,10 @@ xal_emit_texts_patched(Iobjs, ToffsMap, CurOff, Pmap, IsA64, ObjVlists, Chunks) 
             Pad = al_wrap((ObjOff - CurOff)),
             C0 = case (Pad > 0) of
                 true ->
-                    [case al_truthy(IsA64) of
+                    al_cons(case al_truthy(IsA64) of
     true -> xal_a64_nops(Pad);
     false -> xal_nops(Pad)
-end | Chunks];
+end, Chunks);
                 false -> Chunks
             end,
             Basek = al_wrap((Idx bsl 3)),
@@ -7466,7 +7496,7 @@ end | Chunks];
                     S1 = maps:get(al_wrap((Basek + 2)), Pmap, nil),
                     S2 = maps:get(al_wrap((Basek + 3)), Pmap, nil),
                     S3 = maps:get(al_wrap((Basek + 4)), Pmap, nil),
-                    [S3 | [S2 | [S1 | [S0 | C0]]]];
+                    [S3 | [S2 | [S1 | al_cons(S0, C0)]]];
                 false ->
                     Pr = maps:get(Basek, Pmap, nil),
                     Tb = case al_truthy(Pr) of
@@ -7474,7 +7504,7 @@ end | Chunks];
                         false -> al_at(Obj, 3)
                     end,
                     case (Tlen > 0) of
-                        true -> [Tb | C0];
+                        true -> al_cons(Tb, C0);
                         false -> C0
                     end
             end,
@@ -7496,7 +7526,7 @@ end | Chunks];
 % -spec xal_emit_init_calls(xal_strlist(), integer(), xal_intmap(), xal_strlist()) -> any().
 xal_emit_init_calls(InitSyms, CurOff, SymVa, Chunks) ->
     case (InitSyms =:= nil orelse InitSyms =:= []) of
-        true -> {values, al_wrap((CurOff + 2)), [xal_bytes_of([201, 195]) | Chunks], nil};
+        true -> {values, al_wrap((CurOff + 2)), al_cons(xal_bytes_of([201, 195]), Chunks), nil};
         false ->
             Isym = al_car(InitSyms),
             Tva = maps:get(Isym, SymVa, nil),
@@ -7508,7 +7538,7 @@ xal_emit_init_calls(InitSyms, CurOff, SymVa, Chunks) ->
                         al_cdr(InitSyms),
                         al_wrap((CurOff + 5)),
                         SymVa,
-                        [bytes_u32(Rel) | [bytes_byte(232) | Chunks]]
+                        [bytes_u32(Rel) | al_cons(bytes_byte(232), Chunks)]
                     )
             end
     end.
@@ -7518,7 +7548,7 @@ xal_emit_init_calls(InitSyms, CurOff, SymVa, Chunks) ->
 xal_emit_init_calls_a64(InitSyms, CurOff, SymVa, VeneerMap, VeneerThresh, Chunks) ->
     case (InitSyms =:= nil orelse InitSyms =:= []) of
         true ->
-            C1 = [bytes_u32(3596551104) | [bytes_u32(2831252477) | [bytes_u32(2432697279) | Chunks]]],
+            C1 = [bytes_u32(3596551104) | [bytes_u32(2831252477) | al_cons(bytes_u32(2432697279), Chunks)]],
             {values, al_wrap((CurOff + 12)), C1, nil};
         false ->
             Isym = al_car(InitSyms),
@@ -7548,7 +7578,7 @@ xal_emit_init_calls_a64(InitSyms, CurOff, SymVa, VeneerMap, VeneerThresh, Chunks
                                 SymVa,
                                 VeneerMap,
                                 VeneerThresh,
-                                [bytes_u32(Word) | Chunks]
+                                al_cons(bytes_u32(Word), Chunks)
                             )
                     end
             end
@@ -7565,7 +7595,7 @@ xal_emit_a64_veneers(Tvas, CurOff, Chunks) ->
             W1 = (4070572048 bor al_wrap((((Tva bsr 16) band 65535) bsl 5))),
             W2 = (4072669200 bor al_wrap((((Tva bsr 32) band 65535) bsl 5))),
             W3 = 3592356352,
-            C1 = [bytes_u32(W3) | [bytes_u32(W2) | [bytes_u32(W1) | [bytes_u32(W0) | Chunks]]]],
+            C1 = [bytes_u32(W3) | [bytes_u32(W2) | [bytes_u32(W1) | al_cons(bytes_u32(W0), Chunks)]]],
             xal_emit_a64_veneers(al_cdr(Tvas), al_wrap((CurOff + 16)), C1)
     end.
 
@@ -7603,11 +7633,11 @@ xal_emit_cdatas_patched(Iobjs, CurDlen, Pmap, Chunks) ->
                 false ->
                     Pad = xal_align_pad(CurDlen, 8),
                     C0 = case (Pad > 0) of
-                        true -> [xal_zeros(Pad) | Chunks];
+                        true -> al_cons(xal_zeros(Pad), Chunks);
                         false -> Chunks
                     end,
                     C1 = case (Clen > 0) of
-                        true -> [Cb | C0];
+                        true -> al_cons(Cb, C0);
                         false -> C0
                     end,
                     xal_emit_cdatas_patched(al_cdr(Iobjs), al_wrap((CurDlen + al_wrap((Pad + Clen)))), Pmap, C1)
@@ -7629,11 +7659,11 @@ xal_emit_gmdatas(Iobjs, ByteSlot, DefSlot, CurDlen, Chunks) ->
                 false ->
                     Pad = xal_align_pad(CurDlen, 8),
                     C0 = case (Pad > 0) of
-                        true -> [xal_zeros(Pad) | Chunks];
+                        true -> al_cons(xal_zeros(Pad), Chunks);
                         false -> Chunks
                     end,
                     C1 = case (Blen > 0) of
-                        true -> [B | C0];
+                        true -> al_cons(B, C0);
                         false -> C0
                     end,
                     xal_emit_gmdatas(al_cdr(Iobjs), ByteSlot, DefSlot, al_wrap((CurDlen + al_wrap((Pad + Blen)))), C1)
@@ -7656,7 +7686,7 @@ xal_collect_all_uexp_bin(Bin, Pos, N, Oi, Mp) ->
         false ->
             {values, Nm, P1} = xal_read_str_at(Bin, Pos),
             Um = xal_read_u64_at(Bin, P1),
-            xal_collect_all_uexp_bin(Bin, al_wrap((P1 + 8)), N, Oi, al_put(Mp, Nm, [Oi | Um]))
+            xal_collect_all_uexp_bin(Bin, al_wrap((P1 + 8)), N, Oi, al_put(Mp, Nm, al_cons(Oi, Um)))
     end.
 
 %% Collect all exported !unique parameter bitmasks across all linked objects.
@@ -8054,7 +8084,7 @@ end)),
                                                                                 case al_truthy(Mr4) of
                                                                                     true -> {values, nil, xal_format_missing(lists:reverse(Mr4))};
                                                                                     false ->
-                                                                                        ElfTables = [PubExpBytes | BtBytes],
+                                                                                        ElfTables = al_cons(PubExpBytes, BtBytes),
                                                                                         Pjobs = xal_build_patch_jobs(Iobjs, ToffsMap, GvaMap, MvaMap, CvaMap, VasMap, Workers, A64Cfg, nil),
                                                                                         {values, Pmap, Perr} = xal_run_patch_jobs(Pjobs, Workers),
                                                                                         case al_truthy(Perr) of
@@ -8165,15 +8195,15 @@ xal_link_emit_elf64(St) ->
     Ipad = al_wrap((InitOff - Toff1)),
     Ch2 = case (Ipad > 0) of
         true ->
-            [case al_truthy(IsA64) of
+            al_cons(case al_truthy(IsA64) of
     true -> xal_a64_nops(Ipad);
     false -> xal_nops(Ipad)
-end | Ch1];
+end, Ch1);
         false -> Ch1
     end,
     Ch3 = case al_truthy(IsA64) of
-        true -> [bytes_u32(2835382271) | [bytes_u32(3506455551) | [bytes_u32(2432697341) | [bytes_u32(2847898621) | Ch2]]]];
-        false -> [xal_bytes_of([85, 72, 137, 229, 106, 0, 106, 0]) | Ch2]
+        true -> [bytes_u32(2835382271) | [bytes_u32(3506455551) | [bytes_u32(2432697341) | al_cons(bytes_u32(2847898621), Ch2)]]];
+        false -> al_cons(xal_bytes_of([85, 72, 137, 229, 106, 0, 106, 0]), Ch2)
     end,
     {values, Toff2a, Ch4a, ErrI} = case al_truthy(IsA64) of
         true -> xal_emit_init_calls_a64(InitSyms, al_wrap((InitOff + 16)), SymVa, InitVmap, VeneerThresh, Ch3);
@@ -8188,42 +8218,42 @@ end | Ch1];
             end,
             Ppad = al_wrap((Dataoff - Toff2)),
             Ch5 = case (Ppad > 0) of
-                true -> [xal_zeros(Ppad) | Ch4];
+                true -> al_cons(xal_zeros(Ppad), Ch4);
                 false -> Ch4
             end,
             {values, Dl1, Ch6} = xal_emit_cdatas_patched(RtIobjs, 0, Pmap, Ch5),
             Gp0 = xal_align_pad(Dl1, 8),
             Ch6a = case (Gp0 > 0) of
-                true -> [xal_zeros(Gp0) | Ch6];
+                true -> al_cons(xal_zeros(Gp0), Ch6);
                 false -> Ch6
             end,
             {values, Dl2, Ch7} = xal_emit_gmdatas(Iobjs, 4, 8, al_wrap((Dl1 + Gp0)), Ch6a),
             Mp0 = xal_align_pad(Dl2, 8),
             Ch7a = case (Mp0 > 0) of
-                true -> [xal_zeros(Mp0) | Ch7];
+                true -> al_cons(xal_zeros(Mp0), Ch7);
                 false -> Ch7
             end,
             {values, Dl3, Ch8} = xal_emit_gmdatas(Iobjs, 5, 9, al_wrap((Dl2 + Mp0)), Ch7a),
             Np0 = xal_align_pad(Dl3, 8),
             Ch8a = case (Np0 > 0) of
-                true -> [xal_zeros(Np0) | Ch8];
+                true -> al_cons(xal_zeros(Np0), Ch8);
                 false -> Ch8
             end,
             {values, Dl4, Ch9} = xal_emit_cdatas_patched(NonrtIobjs, al_wrap((Dl3 + Np0)), Pmap, Ch8a),
             Ep0 = xal_align_pad(Dl4, 8),
             Ch9a = case (Ep0 > 0) of
-                true -> [xal_zeros(Ep0) | Ch9];
+                true -> al_cons(xal_zeros(Ep0), Ch9);
                 false -> Ch9
             end,
-            Ch10 = [al_cdr(Tables) | [al_car(Tables) | Ch9a]],
+            Ch10 = [al_cdr(Tables) | al_cons(al_car(Tables), Ch9a)],
             Dl5 = al_wrap((Dl4 + al_wrap((Ep0 + al_wrap((al_len(al_car(Tables)) + al_len(al_cdr(Tables)))))))),
             Pp1 = xal_align_pad(Dl5, 8),
             Ch10a = case (Pp1 > 0) of
-                true -> [xal_zeros(Pp1) | Ch10];
+                true -> al_cons(xal_zeros(Pp1), Ch10);
                 false -> Ch10
             end,
             Ch11 = case al_truthy(NeedProf) of
-                true -> [bytes_u64(0) | Ch10a];
+                true -> al_cons(bytes_u64(0), Ch10a);
                 false -> Ch10a
             end,
             ElfBytes = bytes_concat(lists:reverse(Ch11)),
@@ -8299,7 +8329,7 @@ xal_hash_batch_loop(Items, Acc) ->
                     Src = xal_read_input(P),
                     case (Src =:= nil orelse Src =:= []) of
                         true -> al_vec([err, ("Cannot read source file: " ++ P)]);
-                        false -> xal_hash_batch_loop(al_cdr(Items), [al_vec([Idx, P, Sz, Mt, xal_hash16(Src)]) | Acc])
+                        false -> xal_hash_batch_loop(al_cdr(Items), al_cons(al_vec([Idx, P, Sz, Mt, xal_hash16(Src)]), Acc))
                     end
             end
     end.
@@ -8313,7 +8343,7 @@ xal_hash_worker_fn(Parent, Batch) ->
 %% Prepend an item into bucket bi of a round-robin worker batch vector.
 % -spec xal_bucket_add(list(list(A)), integer(), A) -> list(list(A)).
 xal_bucket_add(Bvec, Bi, Item) ->
-    al_put(Bvec, Bi, [Item | al_at(Bvec, Bi)]).
+    al_put(Bvec, Bi, al_cons(Item, al_at(Bvec, Bi))).
 
 %% Partition manifest paths round-robin across nw worker buckets for parallel content hashing.
 % -spec xal_split_batches_loop(xal_strlist(), integer(), integer(), list(list(xal_intstrpair()))) -> list(list(xal_intstrpair())).
@@ -8326,7 +8356,7 @@ xal_split_batches_loop(Paths, Idx, Nw, Bvec) ->
                 al_cdr(Paths),
                 al_wrap((Idx + 1)),
                 Nw,
-                xal_bucket_add(Bvec, Bi, [Idx | al_car(Paths)])
+                xal_bucket_add(Bvec, Bi, al_cons(Idx, al_car(Paths)))
             )
     end.
 
@@ -8335,7 +8365,7 @@ xal_split_batches_loop(Paths, Idx, Nw, Bvec) ->
 xal_make_nil_vec_loop(N, Acc) ->
     case (N =< 0) of
         true -> al_apply(vec, Acc);
-        false -> xal_make_nil_vec_loop(al_wrap((N - 1)), [nil | Acc])
+        false -> xal_make_nil_vec_loop(al_wrap((N - 1)), al_cons(nil, Acc))
     end.
 
 %% Spawn one content-hashing actor per populated bucket.
@@ -8367,8 +8397,8 @@ xal_recv_hash_batches(Rem, Hmap, FirstErr) ->
         true -> {values, Hmap, FirstErr};
         false ->
             Res = receive
-                {al_vec, [err, Msg]} -> [nil | Msg];
-                {al_vec, [ok, Items]} -> [true | Items]
+                {al_vec, [err, Msg]} -> al_cons(nil, Msg);
+                {al_vec, [ok, Items]} -> al_cons(true, Items)
             end,
             case al_truthy(al_car(Res)) of
                 true -> xal_recv_hash_batches(al_wrap((Rem - 1)), xal_insert_hash_batch(al_cdr(Res), Hmap), FirstErr);
@@ -8389,7 +8419,7 @@ xal_recv_hash_batches(Rem, Hmap, FirstErr) ->
 xal_collect_ordered_fstats(Hmap, I, N, Acc) ->
     case (I >= N) of
         true -> lists:reverse(Acc);
-        false -> xal_collect_ordered_fstats(Hmap, al_wrap((I + 1)), N, [maps:get(I, Hmap, nil) | Acc])
+        false -> xal_collect_ordered_fstats(Hmap, al_wrap((I + 1)), N, al_cons(maps:get(I, Hmap, nil), Acc))
     end.
 
 %% Stat, read, and SHA-256 hash manifest source files sequentially, retaining in-memory sources up to 4 MiB total.
@@ -8418,7 +8448,7 @@ xal_hash_seq_fstats_srcs(Paths, Idx, Acc, SrcMap, TotSz) ->
                             xal_hash_seq_fstats_srcs(
                                 al_cdr(Paths),
                                 al_wrap((Idx + 1)),
-                                [al_vec([Idx, P, Sz, Mt, xal_hash16(Src)]) | Acc],
+                                al_cons(al_vec([Idx, P, Sz, Mt, xal_hash16(Src)]), Acc),
                                 Nsmap,
                                 Ntot
                             )
@@ -8565,7 +8595,7 @@ xal_spawn_scan_workers(Parent, N, Acc) ->
             xal_spawn_scan_workers(
                 Parent,
                 al_wrap((N - 1)),
-                [spawn(fun() -> xal_scan_worker_loop(Parent) end) | Acc]
+                al_cons(spawn(fun() -> xal_scan_worker_loop(Parent) end), Acc)
             )
     end.
 
@@ -8644,7 +8674,7 @@ xal_xao6_cmd(Cmd) ->
         true ->
             X6 = xal_xao6_entry_name(al_nth(2, Cmd)),
             case al_truthy(X6) of
-                true -> [al_car(Cmd) | ["--call" | [X6 | al_cdr(al_cdr(al_cdr(Cmd)))]]];
+                true -> [al_car(Cmd) | ["--call" | al_cons(X6, al_cdr(al_cdr(al_cdr(Cmd))))]];
                 false -> nil
             end;
         false -> nil
@@ -9084,7 +9114,7 @@ xal_comp_pool_loop(RemJobs, Pending, FirstErr) ->
         true -> FirstErr;
         false ->
             Msg = receive
-                {al_vec, [err, Wpid, Err]} -> [Wpid | Err];
+                {al_vec, [err, Wpid, Err]} -> al_cons(Wpid, Err);
                 {al_vec, [ok, Wpid_1, _Ok]} -> [Wpid_1]
             end,
             Wpid_2 = al_car(Msg),
@@ -9126,7 +9156,7 @@ xal_spawn_comp_workers(Parent, N, Acc) ->
             xal_spawn_comp_workers(
                 Parent,
                 al_wrap((N - 1)),
-                [spawn(fun() -> xal_comp_worker_loop(Parent) end) | Acc]
+                al_cons(spawn(fun() -> xal_comp_worker_loop(Parent) end), Acc)
             )
     end.
 
@@ -9177,7 +9207,7 @@ xal_load_xao2_seq_map(Key, Paths, VerifiedRaws, RawsMap, Acc) ->
                             false -> nil
                         end,
                         RawsMap,
-                        [Obj | Acc]
+                        al_cons(Obj, Acc)
                     )
             end
     end.
@@ -9226,7 +9256,7 @@ xal_manifest_key_loop(Fstats, Acc) ->
         true -> xal_hash16_multi(lists:reverse(Acc));
         false ->
             Fs = al_car(Fstats),
-            xal_manifest_key_loop(al_cdr(Fstats), [al_at(Fs, 4) | [al_at(Fs, 1) | Acc]])
+            xal_manifest_key_loop(al_cdr(Fstats), [al_at(Fs, 4) | al_cons(al_at(Fs, 1), Acc)])
     end.
 
 %% Compute the XPL2 manifest-level cache key over the scanner version, compiler key, and every source path and content hash.
@@ -9242,7 +9272,7 @@ xal_pack_str_list(Xs, Acc) ->
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             S = al_car(Xs),
-            xal_pack_str_list(al_cdr(Xs), [S | [bytes_u32(al_len(S)) | Acc]])
+            xal_pack_str_list(al_cdr(Xs), [S | al_cons(bytes_u32(al_len(S)), Acc)])
     end.
 
 %% Atomically write and HMAC-sign the XPL2 manifest plan cache (_plan_v2*.bin).
@@ -9341,7 +9371,7 @@ xal_dec_plan_paths(Buf, Pos, N, Rem, CacheDir, Acc) ->
                 true -> error(("Unsafe path in _plan_v2.bin: " ++ P));
                 false -> case al_null(sys_stat(P)) of
                     true -> {values, nil, nil};
-                    false -> xal_dec_plan_paths(Buf, Np, N, al_wrap((Rem - 1)), CacheDir, [P | Acc])
+                    false -> xal_dec_plan_paths(Buf, Np, N, al_wrap((Rem - 1)), CacheDir, al_cons(P, Acc))
                 end
             end
         end
@@ -9438,8 +9468,8 @@ xal_prep_sources(OrigPaths, Fstats, SigCache, HashesRev, SizesRev, HitsMap, Miss
                         al_cdr(OrigPaths),
                         al_cdr(Fstats),
                         SigCache,
-                        [H16 | HashesRev],
-                        [Sz | SizesRev],
+                        al_cons(H16, HashesRev),
+                        al_cons(Sz, SizesRev),
                         al_put(HitsMap, Idx, Ent),
                         MissesRev
                     );
@@ -9448,10 +9478,10 @@ xal_prep_sources(OrigPaths, Fstats, SigCache, HashesRev, SizesRev, HitsMap, Miss
                         al_cdr(OrigPaths),
                         al_cdr(Fstats),
                         SigCache,
-                        [H16 | HashesRev],
-                        [Sz | SizesRev],
+                        al_cons(H16, HashesRev),
+                        al_cons(Sz, SizesRev),
                         HitsMap,
-                        [al_vec([Idx, ReadP, Sz, Mt, H16, OrigP]) | MissesRev]
+                        al_cons(al_vec([Idx, ReadP, Sz, Mt, H16, OrigP]), MissesRev)
                     )
             end
     end.
@@ -9485,7 +9515,7 @@ xal_merge_summaries(Paths, Idx, HitMap, MissMap, SigCache, SumsRev, HasStd) ->
                 HitMap,
                 MissMap,
                 Ncache,
-                [Sum | SumsRev],
+                al_cons(Sum, SumsRev),
                 Nhstd
             )
     end.
@@ -9603,9 +9633,9 @@ xal_ext_sig_val(Sym, Ar, Umap, Cmap) ->
         end
     end,
     case (Cm > 0) of
-        true -> [Ar | [Um | Cm]];
+        true -> [Ar | al_cons(Um, Cm)];
         false -> case (Um > 0) of
-            true -> [Ar | Um];
+            true -> al_cons(Ar, Um);
             false -> Ar
         end
     end.
@@ -9627,7 +9657,7 @@ xal_collect_externs_bin(Cbin, Pos, N, Gmap, Umap, Cmap, Acc) ->
                         Gmap,
                         Umap,
                         Cmap,
-                        [[Sym | xal_ext_sig_val(Sym, V, Umap, Cmap)] | Acc]
+                        al_cons(al_cons(Sym, xal_ext_sig_val(Sym, V, Umap, Cmap)), Acc)
                     );
                 false -> xal_collect_externs_bin(Cbin, Npos, N, Gmap, Umap, Cmap, Acc)
             end
@@ -9656,9 +9686,9 @@ xal_build_mod_sig_map_loop(Keys, Gmap, Umap, Cmap, Msm) ->
                 true -> xal_build_mod_sig_map_loop(al_cdr(Keys), Gmap, Umap, Cmap, Msm);
                 false ->
                     Mname = al_sub(K, 0, Sl),
-                    Ent = [K | xal_ext_sig_val(K, al_map_get_or(Gmap, K, 0), Umap, Cmap)],
+                    Ent = al_cons(K, xal_ext_sig_val(K, al_map_get_or(Gmap, K, 0), Umap, Cmap)),
                     Cur = al_map_get_or(Msm, Mname, nil),
-                    xal_build_mod_sig_map_loop(al_cdr(Keys), Gmap, Umap, Cmap, al_put(Msm, Mname, [Ent | Cur]))
+                    xal_build_mod_sig_map_loop(al_cdr(Keys), Gmap, Umap, Cmap, al_put(Msm, Mname, al_cons(Ent, Cur)))
             end
     end.
 
@@ -9742,7 +9772,7 @@ xal_map_to_alist(Keys, Mp, Acc) ->
         true -> Acc;
         false ->
             Key = al_car(Keys),
-            xal_map_to_alist(al_cdr(Keys), Mp, [[Key | maps:get(Key, Mp, nil)] | Acc])
+            xal_map_to_alist(al_cdr(Keys), Mp, al_cons(al_cons(Key, maps:get(Key, Mp, nil)), Acc))
     end.
 
 %% The compiler itself derives each module's interface (`xa-xao-iface`, run once
@@ -9769,7 +9799,7 @@ xal_xif_split_sp(S, I, N, Start, Acc) ->
                 U = xal_unesc_slice(S, Start, N),
                 case (U =:= nil orelse U =:= []) of
                     true -> {values, nil, "Malformed interface trigger line"};
-                    false -> {values, lists:reverse([U | Acc]), nil}
+                    false -> {values, lists:reverse(al_cons(U, Acc)), nil}
                 end;
             false -> {values, lists:reverse(Acc), nil}
         end;
@@ -9779,7 +9809,7 @@ xal_xif_split_sp(S, I, N, Start, Acc) ->
                     U_1 = xal_unesc_slice(S, Start, I),
                     case (U_1 =:= nil orelse U_1 =:= []) of
                         true -> {values, nil, "Malformed interface trigger line"};
-                        false -> xal_xif_split_sp(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [U_1 | Acc])
+                        false -> xal_xif_split_sp(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons(U_1, Acc))
                     end;
                 false -> xal_xif_split_sp(S, al_wrap((I + 1)), N, al_wrap((I + 1)), Acc)
             end;
@@ -9791,7 +9821,7 @@ xal_xif_split_sp(S, I, N, Start, Acc) ->
 % -spec xal_xif_unesc_line_loop(string(), integer(), integer(), integer(), xal_strlist()) -> any().
 xal_xif_unesc_line_loop(S, I, B, Start, Acc) ->
     case (I >= B) of
-        true -> bytes_concat(lists:reverse([al_sub(S, Start, B) | Acc]));
+        true -> bytes_concat(lists:reverse(al_cons(al_sub(S, Start, B), Acc)));
         false -> case ((al_at(S, I) =:= 10) orelse (al_at(S, I) =:= 13)) of
             true -> nil;
             false -> case (not (al_at(S, I) =:= 92)) of
@@ -9817,7 +9847,7 @@ xal_xif_unesc_line_loop(S, I, B, Start, Acc) ->
                                 al_wrap((I + 2)),
                                 B,
                                 al_wrap((I + 2)),
-                                [Rep | [al_sub(S, Start, I) | Acc]]
+                                [Rep | al_cons(al_sub(S, Start, I), Acc)]
                             )
                     end
                 end
@@ -9984,13 +10014,13 @@ xal_xif_parse_loop(Text, Pos, N, Trigs, Metas, Sigs) ->
                             false -> case (C =:= 77) of
                                 true -> M = xal_xif_unesc_line(Text, al_wrap((Pos + 2)), E),
                                 case (al_truthy(M) andalso al_truthy(xal_xif_valid_meta_p(M))) of
-                                    true -> xal_xif_parse_loop(Text, Nxt, N, Trigs, [M | Metas], Sigs);
+                                    true -> xal_xif_parse_loop(Text, Nxt, N, Trigs, al_cons(M, Metas), Sigs);
                                     false -> {values, nil, "Malformed interface metadata line"}
                                 end;
                                 false -> case (C =:= 83) of
                                     true -> Sg = xal_xif_parse_sig(al_sub(Text, al_wrap((Pos + 2)), E)),
                                     case al_truthy(Sg) of
-                                        true -> xal_xif_parse_loop(Text, Nxt, N, Trigs, Metas, [Sg | Sigs]);
+                                        true -> xal_xif_parse_loop(Text, Nxt, N, Trigs, Metas, al_cons(Sg, Sigs));
                                         false -> {values, nil, "Malformed interface signature line"}
                                     end;
                                     false -> {values, nil, "Unknown interface line"}
@@ -10207,7 +10237,7 @@ xal_unit_may_have_iface_p(Src) ->
 
 %% Append a length-prefixed token onto the XIF header fingerprint accumulator.
 xal_xif_push_tok(Acc, Tok) ->
-    [Tok | [bytes_u32(al_len(Tok)) | Acc]].
+    [Tok | al_cons(bytes_u32(al_len(Tok)), Acc)].
 
 %% Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/module/export/import + def/defun headers),
 %% skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
@@ -10627,7 +10657,7 @@ xal_xif_collect_loop_with(OrigPaths, Paths, Hashes, Sizes, Idx, CompKey, CacheDi
                         Secret,
                         SrcMap,
                         JobsRev,
-                        [nil | OutRev]
+                        al_cons(nil, OutRev)
                     );
                 false ->
                     Xp = xal_xif_path(CacheDir, CompKey, XifKey),
@@ -10646,7 +10676,7 @@ xal_xif_collect_loop_with(OrigPaths, Paths, Hashes, Sizes, Idx, CompKey, CacheDi
                                 Secret,
                                 SrcMap,
                                 JobsRev,
-                                [[hit | Txt] | OutRev]
+                                al_cons(al_cons(hit, Txt), OutRev)
                             );
                         false ->
                             Job = al_vec([
@@ -10670,8 +10700,8 @@ xal_xif_collect_loop_with(OrigPaths, Paths, Hashes, Sizes, Idx, CompKey, CacheDi
                                 CompilerBin,
                                 Secret,
                                 SrcMap,
-                                [Job | JobsRev],
-                                [[miss | Xp] | OutRev]
+                                al_cons(Job, JobsRev),
+                                al_cons(al_cons(miss, Xp), OutRev)
                             )
                     end
             end
@@ -11001,7 +11031,7 @@ xal_xif_refine_plan(Idx, Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, Comp
                                 Secret,
                                 SrcMap,
                                 Jobs,
-                                [[Idx | [hit | Txt]] | Plan]
+                                al_cons([Idx | al_cons(hit, Txt)], Plan)
                             );
                         false ->
                             xal_xif_refine_plan(
@@ -11018,7 +11048,7 @@ xal_xif_refine_plan(Idx, Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, Comp
                                 CompilerBin,
                                 Secret,
                                 SrcMap,
-                                [al_vec([
+                                al_cons(al_vec([
                                     iface,
                                     CompilerBin,
                                     P,
@@ -11027,8 +11057,8 @@ xal_xif_refine_plan(Idx, Imap, Ictx, Sums, OrigPaths, Paths, Hashes, Sizes, Comp
                                     Xp,
                                     al_car(Sizes),
                                     Secret
-                                ]) | Jobs],
-                                [[Idx | [miss | Xp]] | Plan]
+                                ]), Jobs),
+                                al_cons([Idx | al_cons(miss, Xp)], Plan)
                             )
                     end
             end
@@ -11132,7 +11162,7 @@ xal_xif_meta_name_loop(M, I, N, Start, Acc) ->
     case (I >= N) of
         true -> nil;
         false -> case (al_at(M, I) =:= 34) of
-            true -> bytes_concat(lists:reverse([al_sub(M, Start, I) | Acc]));
+            true -> bytes_concat(lists:reverse(al_cons(al_sub(M, Start, I), Acc)));
             false -> case (al_at(M, I) =:= 92) of
                 true -> case (al_wrap((I + 1)) >= N) of
                     true -> nil;
@@ -11159,7 +11189,7 @@ xal_xif_meta_name_loop(M, I, N, Start, Acc) ->
                             al_wrap((I + 2)),
                             N,
                             al_wrap((I + 2)),
-                            [Rep | [al_sub(M, Start, I) | Acc]]
+                            [Rep | al_cons(al_sub(M, Start, I), Acc)]
                         )
                 end;
                 false -> xal_xif_meta_name_loop(M, al_wrap((I + 1)), N, Start, Acc)
@@ -11180,7 +11210,7 @@ xal_xif_meta_name(M) ->
 % -spec xal_xif_dup_metas(xal_strlist(), integer(), xal_strlist(), xal_intmap()) -> {any(), xal_intmap()}.
 xal_xif_dup_metas(Ms, Idx, Paths, Seen) ->
     case (Ms =:= nil orelse Ms =:= []) of
-        true -> [nil | Seen];
+        true -> al_cons(nil, Seen);
         false ->
             Nm = xal_xif_meta_name(al_car(Ms)),
             case (Nm =:= nil orelse Nm =:= []) of
@@ -11188,7 +11218,7 @@ xal_xif_dup_metas(Ms, Idx, Paths, Seen) ->
                 false ->
                     Prev = maps:get(Nm, Seen, nil),
                     case ((not (Prev =:= nil orelse Prev =:= [])) andalso (not (Prev =:= Idx))) of
-                        true -> [("Link error: duplicate struct/data type " ++ Nm ++ " defined in both " ++ al_nth(Prev, Paths) ++ " and " ++ al_nth(Idx, Paths)) | Seen];
+                        true -> al_cons(("Link error: duplicate struct/data type " ++ Nm ++ " defined in both " ++ al_nth(Prev, Paths) ++ " and " ++ al_nth(Idx, Paths)), Seen);
                         false -> xal_xif_dup_metas(al_cdr(Ms), Idx, Paths, al_put(Seen, Nm, Idx))
                     end
             end
@@ -11216,7 +11246,7 @@ xal_xif_index_trigs(Trigs, Idx, Tmap) ->
             xal_xif_index_trigs(
                 al_cdr(Trigs),
                 Idx,
-                al_put(Tmap, al_car(Trigs), [Idx | al_map_get_or(Tmap, al_car(Trigs), nil)])
+                al_put(Tmap, al_car(Trigs), al_cons(Idx, al_map_get_or(Tmap, al_car(Trigs), nil)))
             )
     end.
 
@@ -11230,7 +11260,7 @@ xal_xif_index_sigs(Sigs, Idx, Smap, Msmap) ->
             Nm = al_at(Sg, 0),
             Sl = string_find(Nm, "/", 0),
             Nms = case (Sl > 0) of
-                true -> al_put(Msmap, al_sub(Nm, 0, Sl), [Nm | al_map_get_or(Msmap, al_sub(Nm, 0, Sl), nil)]);
+                true -> al_put(Msmap, al_sub(Nm, 0, Sl), al_cons(Nm, al_map_get_or(Msmap, al_sub(Nm, 0, Sl), nil)));
                 false -> Msmap
             end,
             xal_xif_index_sigs(
@@ -11428,7 +11458,7 @@ xal_xif_meta_items(Idxs, Imap, Acc) ->
 xal_xif_meta_items_one(Metas, Acc) ->
     case (Metas =:= nil orelse Metas =:= []) of
         true -> Acc;
-        false -> xal_xif_meta_items_one(al_cdr(Metas), [("(xif-meta " ++ al_car(Metas) ++ ")\n") | Acc])
+        false -> xal_xif_meta_items_one(al_cdr(Metas), al_cons(("(xif-meta " ++ al_car(Metas) ++ ")\n"), Acc))
     end.
 
 %% Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals.
@@ -11441,7 +11471,7 @@ xal_xif_sig_items(Names, Smap, Acc) ->
             xal_xif_sig_items(
                 al_cdr(Names),
                 Smap,
-                [bytes_concat(["(xif-sig ", format_sexp(al_car(Names)), " ", al_str(al_at(R, 1)), " ", al_at(R, 2), ")\n"]) | Acc]
+                al_cons(bytes_concat(["(xif-sig ", format_sexp(al_car(Names)), " ", al_str(al_at(R, 1)), " ", al_at(R, 2), ")\n"]), Acc)
             )
     end.
 
@@ -11450,7 +11480,7 @@ xal_xif_sig_items(Names, Smap, Acc) ->
 xal_xif_pairs(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> xal_xif_pairs(al_cdr(Xs), [[al_car(Xs) | 0] | Acc])
+        false -> xal_xif_pairs(al_cdr(Xs), al_cons(al_cons(al_car(Xs), 0), Acc))
     end.
 
 %% Extract the sorted fixnum unit indices back out of dummy-paired tuples.
@@ -11458,7 +11488,7 @@ xal_xif_pairs(Xs, Acc) ->
 xal_xif_cars(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_xif_cars(al_cdr(Xs), [al_car(al_car(Xs)) | Acc])
+        false -> xal_xif_cars(al_cdr(Xs), al_cons(al_car(al_car(Xs)), Acc))
     end.
 
 %% Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys.
@@ -11483,9 +11513,9 @@ xal_xif_syms_loop(Stk, Acc) ->
         false ->
             X = al_car(Stk),
             case (is_list(X) andalso X =/= []) of
-                true -> xal_xif_syms_loop([al_car(X) | [al_cdr(X) | al_cdr(Stk)]], Acc);
+                true -> xal_xif_syms_loop([al_car(X) | al_cons(al_cdr(X), al_cdr(Stk))], Acc);
                 false -> case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
-                    true -> xal_xif_syms_loop(al_cdr(Stk), [string:lowercase(al_str(X)) | Acc]);
+                    true -> xal_xif_syms_loop(al_cdr(Stk), al_cons(string:lowercase(al_str(X)), Acc));
                     false -> xal_xif_syms_loop(al_cdr(Stk), Acc)
                 end
             end
@@ -11501,7 +11531,7 @@ xal_xif_closure_seed(Snames, Smap, Idxs, Imap, Acc) ->
             Smap,
             Idxs,
             Imap,
-            [al_at(maps:get(al_car(Snames), Smap, nil), 2) | Acc]
+            al_cons(al_at(maps:get(al_car(Snames), Smap, nil), 2), Acc)
         );
         false -> case (not (Idxs =:= nil orelse Idxs =:= [])) of
             true -> xal_xif_closure_seed(
@@ -11519,7 +11549,7 @@ xal_xif_closure_seed(Snames, Smap, Idxs, Imap, Acc) ->
 % -spec xal_xif_closure_idxs(xal_intlist(), integer(), xal_idxvecmap(), xal_idxset(), xal_strlist()) -> any().
 xal_xif_closure_idxs(Idxs, Self, Imap, Mods, Texts) ->
     case (Idxs =:= nil orelse Idxs =:= []) of
-        true -> [Mods | Texts];
+        true -> al_cons(Mods, Texts);
         false -> case ((al_car(Idxs) =:= Self) orelse maps:is_key(al_car(Idxs), Mods)) of
             true -> xal_xif_closure_idxs(al_cdr(Idxs), Self, Imap, Mods, Texts);
             false -> xal_xif_closure_idxs(
@@ -11536,7 +11566,7 @@ xal_xif_closure_idxs(Idxs, Self, Imap, Mods, Texts) ->
 % -spec xal_xif_closure_add(xal_strlist(), integer(), list(), xal_idxset(), xal_strlist()) -> any().
 xal_xif_closure_add(Toks, Self, Ictx, Mods, Texts) ->
     case (Toks =:= nil orelse Toks =:= []) of
-        true -> [Mods | Texts];
+        true -> al_cons(Mods, Texts);
         false ->
             R = xal_xif_closure_idxs(
                 xal_xif_trig_idxs(al_car(Toks), al_at(Ictx, 1)),
@@ -11586,7 +11616,7 @@ xal_xif_ustd_items(Names, Acc) ->
         false ->
             xal_xif_ustd_items(
                 al_cdr(Names),
-                [bytes_concat(["(xif-ustd ", format_sexp(al_car(Names)), ")\n"]) | Acc]
+                al_cons(bytes_concat(["(xif-ustd ", format_sexp(al_car(Names)), ")\n"]), Acc)
             )
     end.
 
@@ -11613,7 +11643,7 @@ xal_xif_meta_text_for(Self, Cbin, Pbin, Ibin, Ictx) ->
     Mods = al_at(xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx), 0),
     case (xal_list_len(maps:keys(Mods)) =:= 0) of
         true -> "";
-        false -> bytes_concat(["(" | (lists:reverse(xal_xif_meta_items(xal_xif_sort_fx(maps:keys(Mods)), al_at(Ictx, 0), nil)) ++ [")\n"])])
+        false -> bytes_concat(al_cons("(", (lists:reverse(xal_xif_meta_items(xal_xif_sort_fx(maps:keys(Mods)), al_at(Ictx, 0), nil)) ++ [")\n"])))
     end.
 
 %% Interface item text for module `self` (or "" when it references no sibling interface names)
@@ -11632,7 +11662,7 @@ xal_xif_text_for(Self, Cbin, Pbin, Ibin, Ictx) ->
             MItems = xal_xif_meta_items(Midx, al_at(Ictx, 0), nil),
             SItems = xal_xif_sig_items(Snames, al_at(Ictx, 2), nil),
             UItems = xal_xif_ustd_items(xal_sort_str_list(maps:keys(Ustd)), nil),
-            bytes_concat(["(" | (lists:reverse(MItems) ++ (lists:reverse(SItems) ++ (lists:reverse(UItems) ++ [")\n"])))])
+            bytes_concat(al_cons("(", (lists:reverse(MItems) ++ (lists:reverse(SItems) ++ (lists:reverse(UItems) ++ [")\n"])))))
     end.
 
 %% Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
@@ -11646,7 +11676,7 @@ xal_xif_drop_self(Exts, SelfNames, Acc) ->
                 SelfNames,
                 case maps:is_key(al_car(al_car(Exts)), SelfNames) of
                     true -> Acc;
-                    false -> [al_car(Exts) | Acc]
+                    false -> al_cons(al_car(Exts), Acc)
                 end
             )
     end.
@@ -11669,7 +11699,7 @@ xal_collect_global_decls_h16(Sums, HasAny, Acc) ->
                     _ ->
                         (al_len(Dbin) > 0)
                 end,
-                [Dbin | Acc]
+                al_cons(Dbin, Acc)
             )
     end.
 
@@ -11816,14 +11846,14 @@ xal_mac_defmacro_byte(Pos) ->
 % -spec xal_mac_scan_bar(string(), integer(), integer(), integer(), boolean()) -> {boolean(), integer()}.
 xal_mac_scan_bar(S, Idx, N, Pos, Ok) ->
     case (Idx >= N) of
-        true -> [nil | N];
+        true -> al_cons(nil, N);
         false ->
             C = al_at(S, Idx),
             case (C =:= 124) of
-                true -> [case al_truthy(Ok) of true -> (Pos =:= 8); false -> nil end | al_wrap((Idx + 1))];
+                true -> al_cons(case al_truthy(Ok) of true -> (Pos =:= 8); false -> nil end, al_wrap((Idx + 1)));
                 false -> case (C =:= 92) of
                     true -> case (al_wrap((Idx + 1)) >= N) of
-                        true -> [nil | N];
+                        true -> al_cons(nil, N);
                         false ->
                             Uc = xal_mac_bar_unesc(al_at(S, al_wrap((Idx + 1)))),
                             Nok = case al_truthy(Ok) of
@@ -11930,9 +11960,9 @@ xal_package_unit_srcs_loop(Fstats, Acc, ShasRev, SrcsRev) ->
                 false ->
                     xal_package_unit_srcs_loop(
                         al_cdr(Fstats),
-                        ["\n" | [format_sexp(Src) | Acc]],
-                        [H16 | ShasRev],
-                        [Src | SrcsRev]
+                        ["\n" | al_cons(format_sexp(Src), Acc)],
+                        al_cons(H16, ShasRev),
+                        al_cons(Src, SrcsRev)
                     )
             end
     end.
@@ -12074,7 +12104,7 @@ xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, CompKey, Cac
                         Secret,
                         Queued,
                         JobsRev,
-                        [[nil | Fs] | EntriesRev]
+                        al_cons(al_cons(nil, Fs), EntriesRev)
                     );
                 false ->
                     Xp = xal_xme_path(CacheDir, CompKey, Idx, SrcSha, PreSha),
@@ -12085,7 +12115,7 @@ xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, CompKey, Cac
                     end,
                     Jobs2 = case al_truthy(Need) of
                         true ->
-                            [al_vec([
+                            al_cons(al_vec([
     mexp,
     CompilerBin,
     P,
@@ -12094,7 +12124,7 @@ xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, CompKey, Cac
     Xp,
     Sz,
     Secret
-]) | JobsRev];
+]), JobsRev);
                         false -> JobsRev
                     end,
                     xal_xme_collect_loop(
@@ -12110,7 +12140,7 @@ xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, CompKey, Cac
                         Secret,
                         Queued2,
                         Jobs2,
-                        [[true | Xp] | EntriesRev]
+                        al_cons(al_cons(true, Xp), EntriesRev)
                     )
             end
     end.
@@ -12130,8 +12160,8 @@ xal_xme_load_fstats(Entries, Secret, Idx, PathsRev, FstatsRev) ->
                         al_cdr(Entries),
                         Secret,
                         al_wrap((Idx + 1)),
-                        [al_at(Fs, 1) | PathsRev],
-                        [Fs | FstatsRev]
+                        al_cons(al_at(Fs, 1), PathsRev),
+                        al_cons(Fs, FstatsRev)
                     );
                 false ->
                     Xp = al_cdr(Ent),
@@ -12143,8 +12173,8 @@ xal_xme_load_fstats(Entries, Secret, Idx, PathsRev, FstatsRev) ->
                                 al_cdr(Entries),
                                 Secret,
                                 al_wrap((Idx + 1)),
-                                [Xp | PathsRev],
-                                [al_vec([Idx, Xp, al_len(Txt), 0, xal_hash16(Txt)]) | FstatsRev]
+                                al_cons(Xp, PathsRev),
+                                al_cons(al_vec([Idx, Xp, al_len(Txt), 0, xal_hash16(Txt)]), FstatsRev)
                             )
                     end
             end
@@ -12342,7 +12372,7 @@ xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Idx, CompilerBin, Comp
                         Ictx,
                         TgtTag,
                         Nused,
-                        [X2path | X2pathsRev],
+                        al_cons(X2path, X2pathsRev),
                         JobsRev,
                         al_wrap((Uhits + 1)),
                         Umisses,
@@ -12378,8 +12408,8 @@ xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Idx, CompilerBin, Comp
                         Ictx,
                         TgtTag,
                         Nused,
-                        [X2path | X2pathsRev],
-                        [Job | JobsRev],
+                        al_cons(X2path, X2pathsRev),
+                        al_cons(Job, JobsRev),
                         Uhits,
                         al_wrap((Umisses + 1)),
                         RawsMap
@@ -12470,7 +12500,7 @@ xal_finish_build_staged(AllX2s, VerifiedRaws, RawsMap, Meta, TTot0, ScanNs, Comp
             {values, nil, Lerr};
         false ->
             RtObj = al_put(al_car(Loaded), 2, true),
-            AllObjs = [RtObj | al_cdr(Loaded)],
+            AllObjs = al_cons(RtObj, al_cdr(Loaded)),
             LoadNs = al_wrap((sys_time_ns() - TLoad0)),
             TLink0 = sys_time_ns(),
             {values, Lstats, Lkerr} = xal_link_xao_objects_staged(AllObjs, OutElf, BssSize, Nw, EffStage),
@@ -12691,7 +12721,7 @@ xal_proc_env_find_loop(Buf, Pos, N, Name, Nlen) ->
             case ((Elen > Nlen) andalso
                 (al_at(Buf, al_wrap((Pos + Nlen))) =:= 61) andalso
                 al_truthy(xal_match_at_loop(Buf, Pos, Name, 0, Nlen))) of
-                true -> [true | al_sub(Buf, al_wrap((Pos + al_wrap((Nlen + 1)))), End)];
+                true -> al_cons(true, al_sub(Buf, al_wrap((Pos + al_wrap((Nlen + 1)))), End));
                 false -> xal_proc_env_find_loop(Buf, al_wrap((End + 1)), N, Name, Nlen)
             end
     end.
@@ -12861,7 +12891,7 @@ xal_walk_abs_symlink_stack(Segs, Stk) ->
                     end,
                     case al_truthy(xal_lstat_symlink_p(Next)) of
                         true -> Next;
-                        false -> xal_walk_abs_symlink_stack(Rem, [Next | Stk])
+                        false -> xal_walk_abs_symlink_stack(Rem, al_cons(Next, Stk))
                     end
                 end
             end
@@ -12944,12 +12974,12 @@ xal_strip_trail_slashes(P) ->
 xal_split_segs_loop(S, I, N, Start, Acc) ->
     case (I >= N) of
         true -> lists:reverse(case (I > Start) of
-    true -> [al_sub(S, Start, I) | Acc];
+    true -> al_cons(al_sub(S, Start, I), Acc);
     false -> Acc
 end);
         false -> case (al_at(S, I) =:= 47) of
             true -> Acc2 = case (I > Start) of
-                true -> [al_sub(S, Start, I) | Acc];
+                true -> al_cons(al_sub(S, Start, I), Acc);
                 false -> Acc
             end,
             xal_split_segs_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), Acc2);
@@ -13362,7 +13392,7 @@ xal_output_input_alias_loop(Output, Inputs, BatchSize) ->
     true -> ("check_batch() { resolved=$(/usr/bin/realpath -m -- \"$@\" && printf .) || return; " ++ "nl='\n'; alias=; for input do case $resolved in *\"$nl\"*) ;; *) return;; esac; " ++ "in_r=${resolved%%\"$nl\"*}; resolved=${resolved#*\"$nl\"}; " ++ "if [ -z \"$alias\" ] && { [ \"$out\" -ef \"$input\" ] || [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; }; then alias=$input; fi; " ++ "done; [ \"$resolved\" = . ] || return; [ -n \"$alias\" ] || exit 1; printf %s \"$alias\" || exit 2; exit 0; }; " ++ "check_batch \"$@\"; ");
     false -> ""
 end ++ "for input do " ++ "if [ \"$out\" -ef \"$input\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; " ++ "in_r=$(/usr/bin/realpath -m -- \"$input\") || exit 2; " ++ "if [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; " ++ "done; exit 1"),
-            Res = sys_exec(["/bin/sh" | ["-c" | [Check | ["_" | [Output | Batch]]]]], ""),
+            Res = sys_exec(["/bin/sh" | ["-c" | [Check | ["_" | al_cons(Output, Batch)]]]], ""),
             case (al_car(Res) =:= 0) of
                 true -> {values, al_car(al_cdr(Res)), nil};
                 false -> case (al_car(Res) =:= 1) of
@@ -13388,7 +13418,7 @@ xal_output_input_alias_native_loop(Inputs, OutR, OutD, OutSt, NeedEf) ->
                 false -> case ((OutR =:= InR) orelse (OutD =:= InR)) of
                     true -> {values, Inp, nil, nil};
                     false -> case (al_truthy(OutSt) andalso al_truthy(xal_stat_may_be_ef_p(OutSt, sys_stat(Inp)))) of
-                        true -> xal_output_input_alias_native_loop(al_cdr(Inputs), OutR, OutD, OutSt, [Inp | NeedEf]);
+                        true -> xal_output_input_alias_native_loop(al_cdr(Inputs), OutR, OutD, OutSt, al_cons(Inp, NeedEf));
                         false -> xal_output_input_alias_native_loop(al_cdr(Inputs), OutR, OutD, OutSt, NeedEf)
                     end
                 end
@@ -13559,7 +13589,7 @@ xal_build_manifest_target(ManifestPath, OutElf, CompilerBin, CacheDir, WbPair, T
                             true -> {values, nil, Calias};
                             false -> {values, Upaths, Merr} = xal_read_manifest(ManifestPath),
                             {values, Ialias, Ierr} = case (not al_truthy(Merr)) of
-                                true -> xal_output_input_alias(OutElf, [CompilerBin | [ManifestPath | Upaths]]);
+                                true -> xal_output_input_alias(OutElf, [CompilerBin | al_cons(ManifestPath, Upaths)]);
                                 false -> {values, nil, nil}
                             end,
                             case al_truthy(Merr) of
@@ -13687,7 +13717,7 @@ xal_incr_pipeline(UserPaths, Fstats, SrcMap, RtX2, RtHit, RtRaw, RtSeqJob, Manif
                         false -> nil
                     end,
                     BaseJobs = case al_truthy(RtSeqJob) of
-                        true -> [RtSeqJob | Bj0];
+                        true -> al_cons(RtSeqJob, Bj0);
                         false -> Bj0
                     end,
                     {values, XifJobs, XifXps} = xal_xif_collect_loop_with(
@@ -13789,10 +13819,10 @@ xal_incr_pipeline(UserPaths, Fstats, SrcMap, RtX2, RtHit, RtRaw, RtSeqJob, Manif
                                                             case al_truthy(Uerr) of
                                                                 true -> al_vec([nil, nil, 0, 0, Uerr, nil]);
                                                                 false ->
-                                                                    AllX2s = [RtX2 | case al_truthy(IncludeStdlib) of
-    true -> [StdX2 | UserX2s];
+                                                                    AllX2s = al_cons(RtX2, case al_truthy(IncludeStdlib) of
+    true -> al_cons(StdX2, UserX2s);
     false -> UserX2s
-end],
+end),
                                                                     Btot = al_wrap((1 + case al_truthy(IncludeStdlib) of
     true -> 1;
     false -> 0
@@ -14066,7 +14096,7 @@ xal_build_manifest_private(ManifestPath, OutElf, Compiler, CacheDir, WbPair) ->
                             false -> xal_read_manifest(ManifestPath)
                         end,
                         {values, Alias, AliasErr} = case ((not al_truthy(Merr)) andalso (PreUpaths =:= nil orelse PreUpaths =:= [])) of
-                            true -> xal_output_input_alias(OutElf, [CompilerLabel | [ManifestPath | UserPaths]]);
+                            true -> xal_output_input_alias(OutElf, [CompilerLabel | al_cons(ManifestPath, UserPaths)]);
                             false -> {values, nil, nil}
                         end,
                         case al_truthy(Merr) of
@@ -14155,14 +14185,14 @@ xal_build_manifest_private(ManifestPath, OutElf, Compiler, CacheDir, WbPair) ->
 xal_emit_rip(CodeRev, RelsRev, CurLen, PfxBytes, Sym) ->
     Plen = al_len(PfxBytes),
     RelOff = al_wrap((CurLen + Plen)),
-    Nc = [bytes_u32(0) | [PfxBytes | CodeRev]],
-    Nr = [[RelOff | Sym] | RelsRev],
+    Nc = [bytes_u32(0) | al_cons(PfxBytes, CodeRev)],
+    Nr = al_cons(al_cons(RelOff, Sym), RelsRev),
     {values, Nc, Nr, al_wrap((RelOff + 4))}.
 
 %% Self-test helper appending literal machine code bytes to the synthetic object code buffer.
 % -spec xal_emit_raw(xal_strlist(), integer(), string()) -> any().
 xal_emit_raw(CodeRev, CurLen, B) ->
-    {values, [B | CodeRev], al_wrap((CurLen + al_len(B)))}.
+    {values, al_cons(B, CodeRev), al_wrap((CurLen + al_len(B)))}.
 
 %% Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
 % -spec xal_self_test_build_obj2() -> list().
@@ -14173,7 +14203,7 @@ xal_self_test_build_obj2() ->
     {values, C4, L4} = xal_emit_raw(C3, L3, xal_bytes_of([72, 199, 0, 2, 0, 0, 0, 195])),
     Pad = xal_align_pad(L4, 16),
     C5 = case (Pad > 0) of
-        true -> [xal_nops(Pad) | C4];
+        true -> al_cons(xal_nops(Pad), C4);
         false -> C4
     end,
     FnOff = al_wrap((L4 + Pad)),
@@ -14213,29 +14243,29 @@ xal_self_test_build_obj2() ->
         "init_obj2",
         nil,
         bytes_concat(lists:reverse(C19)),
-        [["init_obj2" | 0], ["obj2_get_exit_code" | FnOff]],
+        [al_cons("init_obj2", 0), al_cons("obj2_get_exit_code", FnOff)],
         lists:reverse(R18),
         bytes_u64(0),
-        [["xg_const_val" | 0]],
+        [al_cons("xg_const_val", 0)],
         bytes_u64(0),
-        [["xm_mut_accum" | 0]],
+        [al_cons("xm_mut_accum", 0)],
         Cdata,
         [
-            ["obj2_cval" | 0],
-            ["obj2_clo_ptr" | 8],
-            ["obj2_name_cstr" | 16],
-            ["obj2_exports_ref" | 24],
-            ["obj2_glob_bounds" | 32]
+            al_cons("obj2_cval", 0),
+            al_cons("obj2_clo_ptr", 8),
+            al_cons("obj2_name_cstr", 16),
+            al_cons("obj2_exports_ref", 24),
+            al_cons("obj2_glob_bounds", 32)
         ],
         [
-            [8 | "obj2_get_exit_code"],
-            [24 | "xa_exports_table"],
-            [32 | "xa_user_globals_start"],
-            [40 | "xa_const_globals_start"],
-            [48 | "xa_const_globals_end"],
-            [56 | "xa_mut_globals_start"],
-            [64 | "xa_mut_globals_end"],
-            [72 | "xa_user_globals_end"]
+            al_cons(8, "obj2_get_exit_code"),
+            al_cons(24, "xa_exports_table"),
+            al_cons(32, "xa_user_globals_start"),
+            al_cons(40, "xa_const_globals_start"),
+            al_cons(48, "xa_const_globals_end"),
+            al_cons(56, "xa_mut_globals_start"),
+            al_cons(64, "xa_mut_globals_end"),
+            al_cons(72, "xa_user_globals_end")
         ],
         [al_vec(["mock-fn", "obj2_clo_ptr", "obj2_name_cstr", 0])]
     ).
@@ -14258,10 +14288,10 @@ xal_run_self_test_sigs() ->
     Df = al_at(Sig, 0),
     Ldf = al_at(Sig, 1),
     Refs = al_at(Sig, 3),
-    ExtE0 = ["ext-fn" | 1],
-    ExtE1 = ["mut" | [1 | 1]],
-    ExtE2 = ["log1" | [1 | [0 | 1]]],
-    ExtE3 = ["um" | [2 | [1 | 257]]],
+    ExtE0 = al_cons("ext-fn", 1),
+    ExtE1 = ["mut" | al_cons(1, 1)],
+    ExtE2 = ["log1" | [1 | al_cons(0, 1)]],
+    ExtE3 = ["um" | [2 | al_cons(1, 257)]],
     ExtStr = xal_format_externs([ExtE0, ExtE1, ExtE2, ExtE3]),
     case (not ((al_len(Df) =:= 4) andalso
         (maps:get("g-str", Df, nil) =:= 0) andalso
@@ -14281,7 +14311,7 @@ xal_run_self_test_sigs() ->
                             true -> ("Self-test failed: bad format-externs: " ++ ExtStr);
                             false -> case al_truthy(begin
                                 EvilNm = "z . 0)) ((xif-sig \"id-vec\" 1 (def id-vec (v) -> !vec nil))) ;",
-                                EvilExt = xal_format_externs([[EvilNm | 0]]),
+                                EvilExt = xal_format_externs([al_cons(EvilNm, 0)]),
                                 ParsedE = parse_lisp(EvilExt),
                                 (not ((is_list(ParsedE) andalso ParsedE =/= []) andalso
                                 al_null(al_cdr(ParsedE)) andalso
@@ -14380,8 +14410,8 @@ xal_run_self_test_sigs() ->
                                                                                     ),
                                                                                     UmapU = xal_unpack_u64_map(al_at(SumU, 8)),
                                                                                     UmapS = xal_unpack_u64_map(al_at(SumS, 8)),
-                                                                                    ExtU = xal_format_externs([["mut" | xal_ext_sig_val("mut", 1, UmapU, #{})]]),
-                                                                                    ExtS = xal_format_externs([["mut" | xal_ext_sig_val("mut", 1, UmapS, #{})]]),
+                                                                                    ExtU = xal_format_externs([al_cons("mut", xal_ext_sig_val("mut", 1, UmapU, #{}))]),
+                                                                                    ExtS = xal_format_externs([al_cons("mut", xal_ext_sig_val("mut", 1, UmapS, #{}))]),
                                                                                     SumM = xal_scan_summary(
                                                                                         "(def mfn ((a i64) (b !i64-vec) (c (vec i64)) (d !map (> (len d) 0))) -> i64 0)\n",
                                                                                         79,
@@ -15143,7 +15173,7 @@ xal_st_reader_parity() ->
         true -> "generic-def: (!vec a) uniqueness mask missing";
         false -> case (not (al_map_get_or(al_at(Gsig, 9), "gfn", 0) =:= 1)) of
             true -> "generic-def: !io capability mask missing";
-            false -> case (not (xal_dup_defs_for_src(GenSrc) =:= [["gfn" | true], ["gpriv"]])) of
+            false -> case (not (xal_dup_defs_for_src(GenSrc) =:= [al_cons("gfn", true), ["gpriv"]])) of
                 true -> "generic-def: xal-dup-defs-for-src missed generic headers";
                 false -> nil
             end
@@ -15200,15 +15230,15 @@ xal_run_self_test() ->
                                 nil,
                                 true,
                                 RtText,
-                                [["_start" | 0]],
-                                [[1 | "xa_init_program"], [6 | "obj2_get_exit_code"]],
+                                [al_cons("_start", 0)],
+                                [al_cons(1, "xa_init_program"), al_cons(6, "obj2_get_exit_code")],
                                 "",
                                 nil,
                                 "",
                                 nil,
                                 RtCdata,
-                                [["rt_magic" | 0], ["rt_ptr_to_obj2" | 8]],
-                                [[8 | "obj2_cval"]],
+                                [al_cons("rt_magic", 0), al_cons("rt_ptr_to_obj2", 8)],
+                                [al_cons(8, "obj2_cval")],
                                 nil
                             ),
                             MockObj2 = xal_self_test_build_obj2(),
@@ -15470,7 +15500,7 @@ xalj_json_esc_loop(S, I, N, Seg, Acc) ->
     case (I >= N) of
         true ->
             Acc2 = case (I > Seg) of
-                true -> [al_sub(S, Seg, I) | Acc];
+                true -> al_cons(al_sub(S, Seg, I), Acc);
                 false -> Acc
             end,
             bytes_concat(lists:reverse(Acc2));
@@ -15481,10 +15511,16 @@ xalj_json_esc_loop(S, I, N, Seg, Acc) ->
                     case ((Cc =:= 34) orelse (Cc =:= 92) orelse (Cc < 32)) of
                         true ->
                             Acc2_1 = case (I > Seg) of
-                                true -> [al_sub(S, Seg, I) | Acc];
+                                true -> al_cons(al_sub(S, Seg, I), Acc);
                                 false -> Acc
                             end,
-                            xalj_json_esc_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [xalj_json_esc_char(Cc) | Acc2_1]);
+                            xalj_json_esc_loop(
+                                S,
+                                al_wrap((I + 1)),
+                                N,
+                                al_wrap((I + 1)),
+                                al_cons(xalj_json_esc_char(Cc), Acc2_1)
+                            );
                         false -> xalj_json_esc_loop(S, al_wrap((I + 1)), N, Seg, Acc)
                     end;
                 false ->
@@ -15493,10 +15529,16 @@ xalj_json_esc_loop(S, I, N, Seg, Acc) ->
                         true -> xalj_json_esc_loop(S, al_wrap((I + Ul)), N, Seg, Acc);
                         false ->
                             Acc2_2 = case (I > Seg) of
-                                true -> [al_sub(S, Seg, I) | Acc];
+                                true -> al_cons(al_sub(S, Seg, I), Acc);
                                 false -> Acc
                             end,
-                            xalj_json_esc_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [xalj_json_esc_char(Cc) | Acc2_2])
+                            xalj_json_esc_loop(
+                                S,
+                                al_wrap((I + 1)),
+                                N,
+                                al_wrap((I + 1)),
+                                al_cons(xalj_json_esc_char(Cc), Acc2_2)
+                            )
                     end
             end
     end.
@@ -16295,10 +16337,10 @@ xal_st_cache_alias_checks(Td) ->
                                                                                                                                                                                                         _ ->
                                                                                                                                                                                                             case begin
                                                                                                                                                                                                                 FakeComp = al_vec([Comp, "ck", Comp, "0123456789abcdef0123456789abcdef", "x86_64-linux", Kfile, Sdir]),
-                                                                                                                                                                                                                {values, _S1, B1} = xal_build_manifest_private(Man, Plan, FakeComp, Cdir, [1 | 65536]),
-                                                                                                                                                                                                                {values, _S2, B2} = xal_build_manifest_private(Man, SymPlan, FakeComp, Cdir, [1 | 65536]),
-                                                                                                                                                                                                                {values, _S3, B3} = xal_build_manifest_private(Man, Kfile, FakeComp, Cdir, [1 | 65536]),
-                                                                                                                                                                                                                {values, _S4, B4} = xal_build_manifest_private(Man, xal_path_join(Sdir, "new.elf"), FakeComp, Cdir, [1 | 65536]),
+                                                                                                                                                                                                                {values, _S1, B1} = xal_build_manifest_private(Man, Plan, FakeComp, Cdir, al_cons(1, 65536)),
+                                                                                                                                                                                                                {values, _S2, B2} = xal_build_manifest_private(Man, SymPlan, FakeComp, Cdir, al_cons(1, 65536)),
+                                                                                                                                                                                                                {values, _S3, B3} = xal_build_manifest_private(Man, Kfile, FakeComp, Cdir, al_cons(1, 65536)),
+                                                                                                                                                                                                                {values, _S4, B4} = xal_build_manifest_private(Man, xal_path_join(Sdir, "new.elf"), FakeComp, Cdir, al_cons(1, 65536)),
                                                                                                                                                                                                                 case ((B1 =:= nil orelse B1 =:= []) orelse (string_find(B1, "plan file", 0) < 0)) of
                                                                                                                                                                                                                     true -> "cache-alias private: plan file not rejected";
                                                                                                                                                                                                                     false -> case ((B2 =:= nil orelse B2 =:= []) orelse (string_find(B2, "plan file", 0) < 0)) of
@@ -16657,8 +16699,12 @@ xal_st_a64_veneer_and_guards() ->
         nil,
         true,
         RtB,
-        [["_start" | 0]],
-        [[0 | "target_far"], [(al_wrap((1 bsl 29)) bor 4) | "target_far"], [8 | "target_near"]],
+        [al_cons("_start", 0)],
+        [
+            al_cons(0, "target_far"),
+            al_cons((al_wrap((1 bsl 29)) bor 4), "target_far"),
+            al_cons(8, "target_near")
+        ],
         "",
         nil,
         "",
@@ -16675,7 +16721,7 @@ xal_st_a64_veneer_and_guards() ->
         nil,
         nil,
         O2B,
-        [["target_near" | 0], ["target_far" | 64]],
+        [al_cons("target_near", 0), al_cons("target_far", 64)],
         nil,
         "",
         nil,
@@ -16692,7 +16738,7 @@ xal_st_a64_veneer_and_guards() ->
         nil,
         true,
         xal_bytes_of([195]),
-        [["_start" | 0]],
+        [al_cons("_start", 0)],
         nil,
         "",
         nil,
@@ -16818,8 +16864,8 @@ xal_st_a64_fwd_veneer_and_guards() ->
         nil,
         true,
         F0B,
-        [["_start" | 0]],
-        [[0 | "target_in_obj2"]],
+        [al_cons("_start", 0)],
+        [al_cons(0, "target_in_obj2")],
         "",
         nil,
         "",
@@ -16838,7 +16884,7 @@ xal_st_a64_fwd_veneer_and_guards() ->
         nil,
         nil,
         F2B,
-        [["target_in_obj2" | 0]],
+        [al_cons("target_in_obj2", 0)],
         nil,
         "",
         nil,
@@ -16939,7 +16985,7 @@ xal_st_init_freeze_top_order() ->
         nil,
         true,
         xal_bytes_of([195, 195]),
-        [["_start" | 0], ["rt_freeze_const_globals" | 1]],
+        [al_cons("_start", 0), al_cons("rt_freeze_const_globals", 1)],
         nil,
         "",
         nil,
@@ -16955,7 +17001,7 @@ xal_st_init_freeze_top_order() ->
         "xa_init_u1",
         nil,
         xal_bytes_of([195]),
-        [["xa_init_u1" | 0]],
+        [al_cons("xa_init_u1", 0)],
         nil,
         "",
         nil,
@@ -16971,7 +17017,7 @@ xal_st_init_freeze_top_order() ->
         "xa_init_u2",
         nil,
         xal_bytes_of([195, 195]),
-        [["xa_init_u2" | 0], ["xa_top_u2" | 1]],
+        [al_cons("xa_init_u2", 0), al_cons("xa_top_u2", 1)],
         nil,
         "",
         nil,
@@ -16987,7 +17033,7 @@ xal_st_init_freeze_top_order() ->
         "xa_init_u3",
         nil,
         xal_bytes_of([195, 195]),
-        [["xa_init_u3" | 0], ["xa_top_u3" | 1]],
+        [al_cons("xa_init_u3", 0), al_cons("xa_top_u3", 1)],
         nil,
         "",
         nil,
@@ -17005,7 +17051,7 @@ xal_st_init_freeze_top_order() ->
         nil,
         true,
         ARet2,
-        [["_start" | 0], ["rt_freeze_const_globals" | 4]],
+        [al_cons("_start", 0), al_cons("rt_freeze_const_globals", 4)],
         nil,
         "",
         nil,
@@ -17022,7 +17068,7 @@ xal_st_init_freeze_top_order() ->
         "xa_init_u1",
         nil,
         ARet,
-        [["xa_init_u1" | 0]],
+        [al_cons("xa_init_u1", 0)],
         nil,
         "",
         nil,
@@ -17039,7 +17085,7 @@ xal_st_init_freeze_top_order() ->
         "xa_init_u2",
         nil,
         ARet2,
-        [["xa_init_u2" | 0], ["xa_top_u2" | 4]],
+        [al_cons("xa_init_u2", 0), al_cons("xa_top_u2", 4)],
         nil,
         "",
         nil,
@@ -17056,7 +17102,7 @@ xal_st_init_freeze_top_order() ->
         "xa_init_u3",
         nil,
         ARet2,
-        [["xa_init_u3" | 0], ["xa_top_u3" | 4]],
+        [al_cons("xa_init_u3", 0), al_cons("xa_top_u3", 4)],
         nil,
         "",
         nil,
@@ -17583,7 +17629,7 @@ xa_cli_main() ->
                                     true -> xal_path_join(xal_path_dirname(OutElf), ".xao_cache");
                                     false -> Cdir0
                                 end,
-                                {values, St, Berr} = xal_build_manifest_target(Man, OutElf, Comp, Cdir, [Workers | BssSz], Target),
+                                {values, St, Berr} = xal_build_manifest_target(Man, OutElf, Comp, Cdir, al_cons(Workers, BssSz), Target),
                                 case al_truthy(Berr) of
                                     true ->
                                         print(("ERROR: " ++ Berr)),
@@ -17685,6 +17731,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

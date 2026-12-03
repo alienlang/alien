@@ -6,7 +6,7 @@
 xa_air_rt_w2p_rev_prepend(Rxs, Acc) ->
     case (Rxs =:= nil orelse Rxs =:= []) of
         true -> Acc;
-        false -> xa_air_rt_w2p_rev_prepend(al_cdr(Rxs), [al_car(Rxs) | Acc])
+        false -> xa_air_rt_w2p_rev_prepend(al_cdr(Rxs), al_cons(al_car(Rxs), Acc))
     end.
 
 %% Stage-0 tail-recursive list append preserving element order without stack growth.
@@ -32,17 +32,17 @@ xa_air_rt_w2p_lc256_rev(I, Acc) ->
         false ->
             xa_air_rt_w2p_lc256_rev(
                 (I - 1),
-                [case ((I < 65) orelse (I > 90)) of
+                al_cons(case ((I < 65) orelse (I > 90)) of
                     true -> I;
                     false -> (I + 32)
-                end | Acc]
+                end, Acc)
             )
     end.
 
 %% Public export returning Wave 2 Parallel static (data ...) forms: actor/future/network errors,
 %% monitor/result symbols, ALNODE02 handshake tags, /proc or /sys paths, and the symbol-interning lowercase map.
 xa_air_rt_w2p_data() ->
-    [[data, "rt_d_w2p_lc256", "raw", xa_air_rt_w2p_lc256_rev(255, nil)] | [
+    al_cons([data, "rt_d_w2p_lc256", "raw", xa_air_rt_w2p_lc256_rev(255, nil)], [
     [data, "rt_d_w2p_msg_not_pid", "string", "Expected pid\n"],
     [data, "rt_d_w2p_msg_pid_rng", "string", "make-pid expects node and local ids in 0..4294967295\n"],
     [data, "rt_d_w2p_msg_not_fut", "string", "Expected future\n"],
@@ -122,7 +122,7 @@ xa_air_rt_w2p_data() ->
     [data, "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"],
     [data, "rt_d_w2p_proc_task", "raw", "/proc/self/task/"],
     [data, "rt_d_w2p_localhost", "raw", "localhost"]
-]].
+]).
 
 %% Returns Wave 2 Parallel TTAS spinlocks, permanent allocator, multicore symbol interning,
 %% per-thread TC/dead-thread reaping, shared-bin lifecycle, and cross-heap wire codec routines.
@@ -4008,7 +4008,7 @@ xa_air_rt_w2p_cls_miss(Fold, Nlen, Twin) ->
 %% wymix m = wymix(lw ^ seed, y), fold h = m ^ (m >> 32) so the bucket and HAMT low bits see every product bit, and
 %% probe for a name satisfying `match`, else run `miss`.
 xa_air_rt_w2p_sym_lookup(Binds, Y, Match, Miss) ->
-    ['let*' | [xa_air_rt_w2p_append(
+    ['let*' | al_cons(xa_air_rt_w2p_append(
     Binds,
     [
         [seed, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]],
@@ -4018,7 +4018,7 @@ xa_air_rt_w2p_sym_lookup(Binds, Y, Match, Miss) ->
         [h, i64, ['xor', hm, [shr, hm, 32]]],
         [cur, i64, 0]
     ]
-) | xa_air_rt_w2p_sym_probe(Match, Miss)]].
+), xa_air_rt_w2p_sym_probe(Match, Miss))].
 
 %% Match test of the 1..7-byte classes: the stored name has length nlen and its word `sword` equals lw.
 xa_air_rt_w2p_sym_match(Nlen, Sword) ->
@@ -4113,11 +4113,11 @@ xa_air_rt_w2p_intern_classes(Fold, Long) ->
                 xa_air_rt_w2p_sym_lookup(
                     case al_truthy(Fold) of
                         true ->
-                            [[
+                            al_cons([
                         w,
                         i64,
                         ['or', [zext, i64, [load, i32, bp, 0]], [shl, [zext, i64, [load, i32, ['ptr+', bp, n], -4]], 32]]
-                    ] | xa_air_rt_w2p_lc_binds(w, t1, lw)];
+                    ], xa_air_rt_w2p_lc_binds(w, t1, lw));
                         false ->
                             [
                                 [
@@ -4241,10 +4241,10 @@ xa_air_rt_w2p_intern_long_routine(Fold) ->
             xa_air_rt_w2p_sym_lookup(
                 case al_truthy(Fold) of
                     true ->
-                        [[wa, i64, [load, i64, bp, 0]] | xa_air_rt_w2p_append(
+                        al_cons([wa, i64, [load, i64, bp, 0]], xa_air_rt_w2p_append(
                     xa_air_rt_w2p_lc_binds(wa, ta, lw),
-                    [[wb, i64, [load, i64, ['ptr+', bp, n], -8]] | xa_air_rt_w2p_lc_binds(wb, tb, b)]
-                )];
+                    al_cons([wb, i64, [load, i64, ['ptr+', bp, n], -8]], xa_air_rt_w2p_lc_binds(wb, tb, b))
+                ));
                     false -> [[lw, i64, [load, i64, bp, 0]], [b, i64, [load, i64, ['ptr+', bp, n], -8]]]
                 end,
                 ['xor', b, ['+', ['+', seed, n], 2135587861]],
@@ -4286,21 +4286,21 @@ xa_air_rt_w2p_sym_hash_let(Fold, Body) ->
             [
                 'let*',
                 case al_truthy(Fold) of
-                    true -> [[w, i64, [load, i64, ['i64->ptr', p], 0]] | xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(w, t1, lw), [[x, i64, ['xor', lw, seed]]])];
+                    true -> al_cons([w, i64, [load, i64, ['i64->ptr', p], 0]], xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(w, t1, lw), [[x, i64, ['xor', lw, seed]]]));
                     false -> [[x, i64, ['xor', [load, i64, ['i64->ptr', p], 0], seed]]]
                 end,
                 ['set!', acc, ['xor', ['*', acc, x], [umulh, acc, x]]],
                 ['set!', p, ['+', p, 8]]
             ]
         ],
-        ['let*' | [case al_truthy(Fold) of
+        ['let*' | al_cons(case al_truthy(Fold) of
             true ->
-                [[wa, i64, [load, i64, ['i64->ptr', e], 0]] | xa_air_rt_w2p_append(
+                al_cons([wa, i64, [load, i64, ['i64->ptr', e], 0]], xa_air_rt_w2p_append(
             xa_air_rt_w2p_lc_binds(wa, ta, la),
-            [[wb, i64, [load, i64, ['i64->ptr', e], 8]] | xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(wb, tb, lb), xa_air_rt_w2p_sym_hash_tail())]
-        )];
-            false -> [[la, i64, [load, i64, ['i64->ptr', e], 0]] | [[lb, i64, [load, i64, ['i64->ptr', e], 8]] | xa_air_rt_w2p_sym_hash_tail()]]
-        end | Body]]
+            al_cons([wb, i64, [load, i64, ['i64->ptr', e], 8]], xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(wb, tb, lb), xa_air_rt_w2p_sym_hash_tail()))
+        ));
+            false -> [[la, i64, [load, i64, ['i64->ptr', e], 0]] | al_cons([lb, i64, [load, i64, ['i64->ptr', e], 8]], xa_air_rt_w2p_sym_hash_tail())]
+        end, Body)]
     ].
 
 %% rt_w2p_sym_hash, the case-folding n >= 17-byte name hash (rt_w2p_intern_xlong_fold and the cold string->symbol path).
@@ -4413,7 +4413,7 @@ xa_air_rt_w2p_intern_xlong_routine() ->
 %% case-folding twins (rt_w2p_sym_hash, rt_w2p_intern_ci), rt_w2p_intern_empty, rt_intern_buf, string->symbol (with
 %% its cold and error paths) and the fused (sym (slice ...)) entry rt_str_range_to_sym with its slow path.
 xa_air_rt_w2p_sym_routines() ->
-    [xa_air_rt_w2p_sym_hash_routine() | xa_air_rt_w2p_append(
+    al_cons(xa_air_rt_w2p_sym_hash_routine(), xa_air_rt_w2p_append(
     [
         [
             routine,
@@ -4530,7 +4530,7 @@ xa_air_rt_w2p_sym_routines() ->
                 xa_air_rt_w2p_cls_miss(true, 0, nil)
             )
         ]
-    ] | [xa_air_rt_w2p_intern_xlong_routine() | [xa_air_rt_w2p_intern_long_routine(true) | [xa_air_rt_w2p_intern_long_routine(nil) | [xa_air_rt_w2p_intern_ptr_routine(true) | [xa_air_rt_w2p_intern_ptr_routine(nil) | [xa_air_rt_w2p_srsym_routine() | [
+    ] | [xa_air_rt_w2p_intern_xlong_routine() | [xa_air_rt_w2p_intern_long_routine(true) | [xa_air_rt_w2p_intern_long_routine(nil) | [xa_air_rt_w2p_intern_ptr_routine(true) | [xa_air_rt_w2p_intern_ptr_routine(nil) | al_cons(xa_air_rt_w2p_srsym_routine(), [
         [
             routine,
             "rt_intern_buf",
@@ -4677,8 +4677,8 @@ xa_air_rt_w2p_sym_routines() ->
                 ]
             ]
         ]
-    ]]]]]]]]
-)].
+    ])]]]]]]
+)).
 
 %% Returns Wave 2 Parallel work-stealing thread pool, task/future execution with catch barriers,
 %% parallel combinators (pmap, pmap-vec, pfold, par-run), and future/force routines.
@@ -11658,6 +11658,9 @@ xa_air_rt_w2p_routines() ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -65,6 +66,21 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
 	}
@@ -75,6 +91,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -545,7 +571,7 @@ func xaStdIsWs(cc any) any {
 // Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
 // 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
 func xaStdIsDelim(cc any) any {
-	return (((cc < 60) && (!(((576482214255011328 >> cc) & 1) == 0))) || (cc == 96))
+	return (((cc < 60) && (!((alShr(576482214255011328, cc) & 1) == 0))) || (cc == 96))
 }
 
 // Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
@@ -632,7 +658,13 @@ func xaStdReadDelimited(s any, idx any, n any, term any) any {
 	} else if (alWrap((end + 1)) >= n) {
 		return xaStdUnclosedToken(term)
 	} else {
-		return xaStdScanStrEsc(s, end, n, func() any { if (end > idx) { return []any{alSub(s, idx, end)} }; return nil }(), term)
+		return xaStdScanStrEsc(
+			s,
+			end,
+			n,
+			func() any { if (end > idx) { return []any{alSub(s, idx, end)} }; return nil }(),
+			term,
+		)
 	}
 }
 
@@ -908,7 +940,16 @@ func xaStdParseDelimited(s any, idx any, n any, items any, pfx any, kind any, pa
 	if (alHead(tok) == nil) {
 		return []any{alSym("err"), alTail(tok)}
 	} else {
-		return xaStdAttach(func() any { if (cc == 124) { return alSym(alTail(tok)) }; return alTail(tok) }(), s, alHead(tok), n, items, pfx, kind, parents)
+		return xaStdAttach(
+			func() any { if (cc == 124) { return alSym(alTail(tok)) }; return alTail(tok) }(),
+			s,
+			alHead(tok),
+			n,
+			items,
+			pfx,
+			kind,
+			parents,
+		)
 	}
 }
 
@@ -928,14 +969,30 @@ func xaStdParseLoop(s any, idx any, n any, items any, pfx any, kind any, parents
 		} else if (cc == 59) {
 			return xaStdParseLoop(s, xaStdSkipComment(s, next, n), n, items, pfx, kind, parents)
 		} else if ((cc == 35) && (next < n) && (alAt(s, next) == 40)) {
-			return xaStdParseLoop(s, alWrap((next + 1)), n, nil, nil, 2, alCons(alCons(alCons(kind, items), pfx), parents))
+			return xaStdParseLoop(
+				s,
+				alWrap((next + 1)),
+				n,
+				nil,
+				nil,
+				2,
+				alCons(alCons(alCons(kind, items), pfx), parents),
+			)
 		} else if (cc == 39) {
 			return xaStdParseLoop(s, next, n, items, alCons(alSym("quote"), pfx), kind, parents)
 		} else if (cc == 96) {
 			return xaStdParseLoop(s, next, n, items, alCons(alSym("quasiquote"), pfx), kind, parents)
 		} else if (cc == 44) {
 			if ((next < n) && (alAt(s, next) == 64)) {
-				return xaStdParseLoop(s, alWrap((next + 1)), n, items, alCons(alSym("unquote-splicing"), pfx), kind, parents)
+				return xaStdParseLoop(
+					s,
+					alWrap((next + 1)),
+					n,
+					items,
+					alCons(alSym("unquote-splicing"), pfx),
+					kind,
+					parents,
+				)
 			} else {
 				return xaStdParseLoop(s, next, n, items, alCons(alSym("unquote"), pfx), kind, parents)
 			}
@@ -1045,7 +1102,12 @@ func xaStdSymBarEsc(s any, i any, n any, acc any) any {
 	if (e >= n) {
 		return xaStdJoinRev(alCons("|", acc2))
 	} else {
-		return xaStdSymBarEsc(s, (e + 1), n, alCons(func() any { if alEqual(alAt(s, e), 124) { return "\\|" }; return "\\\\" }(), acc2))
+		return xaStdSymBarEsc(
+			s,
+			(e + 1),
+			n,
+			alCons(func() any { if alEqual(alAt(s, e), 124) { return "\\|" }; return "\\\\" }(), acc2),
+		)
 	}
 }
 
@@ -1138,17 +1200,21 @@ func xaStdF64Round(num any, den any, k any, neg any) any {
 	dd := alTail(nd)
 	q := alDiv(nn, dd)
 	r2 := (alMod(nn, dd) * 2)
-	return xaStdF64Build(func() any {
-		if (r2 > dd) {
-			return (q + 1)
-		} else if (r2 < dd) {
-			return q
-		} else if alEqual(alMod(q, 2), 1) {
-			return (q + 1)
-		} else {
-			return q
-		}
-	}(), k, neg)
+	return xaStdF64Build(
+		func() any {
+			if (r2 > dd) {
+				return (q + 1)
+			} else if (r2 < dd) {
+				return q
+			} else if alEqual(alMod(q, 2), 1) {
+				return (q + 1)
+			} else {
+				return q
+			}
+		}(),
+		k,
+		neg,
+	)
 }
 
 // Picks the binary shift placing num/den into the 53-bit normal significand band (clamping at subnormal 1074).
@@ -1216,7 +1282,12 @@ func xaStdF64ExpVal(s any, i any, n any, acc any) any {
 	} else {
 		c := alAt(s, i)
 		if ((c >= 48) && (c <= 57)) {
-			return xaStdF64ExpVal(s, (i + 1), n, func() any { if (acc > 100000000000000) { return acc }; return ((acc * 10) + (c - 48)) }())
+			return xaStdF64ExpVal(
+				s,
+				(i + 1),
+				n,
+				func() any { if (acc > 100000000000000) { return acc }; return ((acc * 10) + (c - 48)) }(),
+			)
 		} else {
 			return acc
 		}
@@ -1290,7 +1361,12 @@ func xaStdF64Parse(s any) any {
 	dot := ((e1 < n) && alEqual(alAt(s, e1), 46))
 	e2 := func() any { if alTruthy(dot) { return xaStdF64ScanDigits(s, (e1 + 1), n) }; return e1 }()
 	fs := func() any { if alTruthy(dot) { return alSub(s, (e1 + 1), e2) }; return "" }()
-	return xaStdF64FromDigits(alCat(alSub(s, i1, e1), fs), alLen(fs), xaStdF64Exp(s, e2, n), (alEqual(c0, 45) && ((e1 > i1) || (e2 > (e1 + 1)))))
+	return xaStdF64FromDigits(
+		alCat(alSub(s, i1, e1), fs),
+		alLen(fs),
+		xaStdF64Exp(s, e2, n),
+		(alEqual(c0, 45) && ((e1 > i1) || (e2 > (e1 + 1)))),
+	)
 }
 
 // Maps a 4-bit nibble (0..15) to its lowercase hex digit for JSON \u00xx escapes.
@@ -1300,7 +1376,7 @@ func xaStdJxHex(d any) any {
 
 // Encodes a single byte as a JSON \u00xx escape sequence.
 func xaStdJxU00(c any) any {
-	return alCat("\\u00", alCat(xaStdJxHex((c >> 4)), xaStdJxHex((c & 15))))
+	return alCat("\\u00", alCat(xaStdJxHex(alShr(c, 4)), xaStdJxHex((c & 15))))
 }
 
 // Tests whether byte i is a valid UTF-8 continuation byte (0x80..0xBF).
@@ -1695,8 +1771,8 @@ func xaStdFvLoop(r any, a any, b any, i any, n any) any {
 	if (i >= n) {
 		return 0
 	} else {
-		va := func() any { if (r == 11) { return f64VecRef(a, i) }; return alAt(a, i) }()
-		vb := func() any { if (r == 11) { return f64VecRef(b, i) }; return alAt(b, i) }()
+		va := func() any { if (r == 11) { return alVecRef(a, i) }; return alAt(a, i) }()
+		vb := func() any { if (r == 11) { return alVecRef(b, i) }; return alAt(b, i) }()
 		c := xaStdCmpF64(va, vb)
 		if (c == 0) {
 			return xaStdFvLoop(r, a, b, alWrap((i + 1)), n)
@@ -1708,8 +1784,8 @@ func xaStdFvLoop(r any, a any, b any, i any, n any) any {
 
 // Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
 func xaStdFvCmp(r any, a any, b any) any {
-	la := func() any { if (r == 11) { return f64VecLen(a) }; return alLen(a) }()
-	lb := func() any { if (r == 11) { return f64VecLen(b) }; return alLen(b) }()
+	la := func() any { if (r == 11) { return alLen(a) }; return alLen(a) }()
+	lb := func() any { if (r == 11) { return alLen(b) }; return alLen(b) }()
 	if (la < lb) {
 		return -1
 	} else if (la > lb) {
@@ -1877,7 +1953,11 @@ func xaStdMsPass(runs any, dir any, acc any) any {
 	} else if (alTail(runs) == nil) {
 		return alCons(reverse(alHead(runs)), acc)
 	} else {
-		return xaStdMsPass(alTail(alTail(runs)), dir, alCons(xaStdMsMerge(alHead(runs), alHead(alTail(runs)), nil, dir), acc))
+		return xaStdMsPass(
+			alTail(alTail(runs)),
+			dir,
+			alCons(xaStdMsMerge(alHead(runs), alHead(alTail(runs)), nil, dir), acc),
+		)
 	}
 }
 
@@ -1893,7 +1973,10 @@ func xaStdUndecoRev(xs any, acc any) any {
 // Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order.
 func xaStdMsLoop(runs any, dir any) any {
 	if (alTail(runs) == nil) {
-		return xaStdUndecoRev(func() any { if (dir == 1) { return reverse(alHead(runs)) }; return alHead(runs) }(), nil)
+		return xaStdUndecoRev(
+			func() any { if (dir == 1) { return reverse(alHead(runs)) }; return alHead(runs) }(),
+			nil,
+		)
 	} else {
 		return xaStdMsLoop(xaStdMsPass(runs, dir, nil), alWrap((0 - dir)))
 	}
@@ -2080,7 +2163,10 @@ func xaStdSmsPassAsc(runs any, acc any) any {
 	} else if (alTail(runs) == nil) {
 		return alCons(reverse(alHead(runs)), acc)
 	} else {
-		return xaStdSmsPassAsc(alTail(alTail(runs)), alCons(xaStdSmsMergeAsc(alHead(runs), alHead(alTail(runs)), nil), acc))
+		return xaStdSmsPassAsc(
+			alTail(alTail(runs)),
+			alCons(xaStdSmsMergeAsc(alHead(runs), alHead(alTail(runs)), nil), acc),
+		)
 	}
 }
 
@@ -2091,7 +2177,10 @@ func xaStdSmsPassDesc(runs any, acc any) any {
 	} else if (alTail(runs) == nil) {
 		return alCons(reverse(alHead(runs)), acc)
 	} else {
-		return xaStdSmsPassDesc(alTail(alTail(runs)), alCons(xaStdSmsMergeDesc(alHead(runs), alHead(alTail(runs)), nil), acc))
+		return xaStdSmsPassDesc(
+			alTail(alTail(runs)),
+			alCons(xaStdSmsMergeDesc(alHead(runs), alHead(alTail(runs)), nil), acc),
+		)
 	}
 }
 
@@ -2147,7 +2236,11 @@ func xaStdSortStrKeys(a any, b any, c any, d any, r4 any) any {
 		f := alHead(t5)
 		t6 := alTail(t5)
 		if (t6 == nil) {
-			return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), func() any { if (xaStdCmpStr(e, f) >= 0) { return r4 }; return alCons(f, alCons(e, nil)) }(), nil)
+			return xaStdSmsMergeDesc(
+				xaStdSort4StrDesc(a, b, c, d),
+				func() any { if (xaStdCmpStr(e, f) >= 0) { return r4 }; return alCons(f, alCons(e, nil)) }(),
+				nil,
+			)
 		} else {
 			g := alHead(t6)
 			t7 := alTail(t6)

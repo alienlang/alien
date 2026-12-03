@@ -76,7 +76,7 @@ xa_air_ra_in_list_p(X, Xs) ->
 xa_air_ra_add_unique(X, Xs) ->
     case al_truthy(xa_air_ra_in_list_p(X, Xs)) of
         true -> Xs;
-        false -> [X | Xs]
+        false -> al_cons(X, Xs)
     end.
 
 %% Tail-recursively drops all elements `equal` to the target while preserving order.
@@ -86,7 +86,7 @@ xa_air_ra_filter_neq(X, Xs, Acc) ->
         true -> lists:reverse(Acc);
         false -> case (X =:= al_car(Xs)) of
             true -> xa_air_ra_filter_neq(X, al_cdr(Xs), Acc);
-            false -> xa_air_ra_filter_neq(X, al_cdr(Xs), [al_car(Xs) | Acc])
+            false -> xa_air_ra_filter_neq(X, al_cdr(Xs), al_cons(al_car(Xs), Acc))
         end
     end.
 
@@ -153,7 +153,7 @@ xa_air_ra_q_empty_p(Q) ->
 %% Enqueues an item at the back of the two-list FIFO worklist queue in O(1).
 % -spec xa_air_ra_q_push(A, xa_air_ra_queue(A)) -> xa_air_ra_queue(A).
 xa_air_ra_q_push(X, Q) ->
-    [al_car(Q) | [X | al_cdr(Q)]].
+    [al_car(Q) | al_cons(X, al_cdr(Q))].
 
 %% Enqueues every element of a list in order onto the FIFO worklist queue.
 % -spec xa_air_ra_q_push_list(list(A), xa_air_ra_queue(A)) -> xa_air_ra_queue(A).
@@ -169,10 +169,10 @@ xa_air_ra_q_pop(Q) ->
     Front = al_car(Q),
     Back = al_cdr(Q),
     case (not (Front =:= nil orelse Front =:= [])) of
-        true -> [al_car(Front) | [al_cdr(Front) | Back]];
+        true -> [al_car(Front) | al_cons(al_cdr(Front), Back)];
         false ->
             Nf = lists:reverse(Back),
-            [al_car(Nf) | [al_cdr(Nf) | Front]]
+            [al_car(Nf) | al_cons(al_cdr(Nf), Front)]
     end.
 
 %% Sorted ascending integer lists (deduplicated)
@@ -186,10 +186,10 @@ xa_air_ra_iset_union_loop(A, B, Acc) ->
             false -> X = al_car(A),
             Y = al_car(B),
             case (X < Y) of
-                true -> xa_air_ra_iset_union_loop(al_cdr(A), B, [X | Acc]);
+                true -> xa_air_ra_iset_union_loop(al_cdr(A), B, al_cons(X, Acc));
                 false -> case (X > Y) of
-                    true -> xa_air_ra_iset_union_loop(A, al_cdr(B), [Y | Acc]);
-                    false -> xa_air_ra_iset_union_loop(al_cdr(A), al_cdr(B), [X | Acc])
+                    true -> xa_air_ra_iset_union_loop(A, al_cdr(B), al_cons(Y, Acc));
+                    false -> xa_air_ra_iset_union_loop(al_cdr(A), al_cdr(B), al_cons(X, Acc))
                 end
             end
         end
@@ -216,7 +216,7 @@ xa_air_ra_iset_diff_loop(A, B, Acc) ->
             false -> X = al_car(A),
             Y = al_car(B),
             case (X < Y) of
-                true -> xa_air_ra_iset_diff_loop(al_cdr(A), B, [X | Acc]);
+                true -> xa_air_ra_iset_diff_loop(al_cdr(A), B, al_cons(X, Acc));
                 false -> case (X > Y) of
                     true -> xa_air_ra_iset_diff_loop(A, al_cdr(B), Acc);
                     false -> xa_air_ra_iset_diff_loop(al_cdr(A), al_cdr(B), Acc)
@@ -279,7 +279,7 @@ xa_air_ra_bm_from_list_loop(Xs, Acc) ->
             X = al_car(Xs),
             case ((not is_number(X)) orelse (X < 0) orelse (X >= 60)) of
                 true -> -1;
-                false -> xa_air_ra_bm_from_list_loop(al_cdr(Xs), (Acc bor al_wrap((1 bsl X))))
+                false -> xa_air_ra_bm_from_list_loop(al_cdr(Xs), (Acc bor al_wrap((1 bsl (X band 63)))))
             end
     end.
 
@@ -290,7 +290,7 @@ xa_air_ra_bm_to_list_loop(M, V, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Nacc = case (not ((M band 1) =:= 0)) of
-                true -> [V | Acc];
+                true -> al_cons(V, Acc);
                 false -> Acc
             end,
             xa_air_ra_bm_to_list_loop((M bsr 1), al_wrap((V + 1)), Nacc)
@@ -355,8 +355,8 @@ xa_air_ra_msort_merge_by(Xs, Ys, Lt, Acc) ->
         false -> case (Ys =:= nil orelse Ys =:= []) of
             true -> xa_rev_prepend(Acc, Xs);
             false -> case al_truthy(Lt(al_car(Ys), al_car(Xs))) of
-                true -> xa_air_ra_msort_merge_by(Xs, al_cdr(Ys), Lt, [al_car(Ys) | Acc]);
-                false -> xa_air_ra_msort_merge_by(al_cdr(Xs), Ys, Lt, [al_car(Xs) | Acc])
+                true -> xa_air_ra_msort_merge_by(Xs, al_cdr(Ys), Lt, al_cons(al_car(Ys), Acc));
+                false -> xa_air_ra_msort_merge_by(al_cdr(Xs), Ys, Lt, al_cons(al_car(Xs), Acc))
             end
         end
     end.
@@ -369,8 +369,8 @@ xa_air_ra_msort_merge(A, B, CmpKind, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xa_rev_prepend(Acc, A);
             false -> case al_truthy(xa_air_ra_cmp_lt(CmpKind, al_car(B), al_car(A))) of
-                true -> xa_air_ra_msort_merge(A, al_cdr(B), CmpKind, [al_car(B) | Acc]);
-                false -> xa_air_ra_msort_merge(al_cdr(A), B, CmpKind, [al_car(A) | Acc])
+                true -> xa_air_ra_msort_merge(A, al_cdr(B), CmpKind, al_cons(al_car(B), Acc));
+                false -> xa_air_ra_msort_merge(al_cdr(A), B, CmpKind, al_cons(al_car(A), Acc))
             end
         end
     end.
@@ -380,7 +380,7 @@ xa_air_ra_msort_merge(A, B, CmpKind, Acc) ->
 xa_air_ra_msort_wrap(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_ra_msort_wrap(al_cdr(Xs), [[al_car(Xs)] | Acc])
+        false -> xa_air_ra_msort_wrap(al_cdr(Xs), al_cons([al_car(Xs)], Acc))
     end.
 
 %% Merges adjacent pairs of sorted runs for one bottom-up merge-sort level using a checked comparator.
@@ -389,11 +389,11 @@ xa_air_ra_msort_pass_by(Runs, Lt, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
-            true -> lists:reverse([al_car(Runs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
             false -> xa_air_ra_msort_pass_by(
                 al_cdr(al_cdr(Runs)),
                 Lt,
-                [xa_air_ra_msort_merge_by(al_car(Runs), al_car(al_cdr(Runs)), Lt, nil) | Acc]
+                al_cons(xa_air_ra_msort_merge_by(al_car(Runs), al_car(al_cdr(Runs)), Lt, nil), Acc)
             )
         end
     end.
@@ -423,11 +423,11 @@ xa_air_ra_msort_pass(Runs, CmpKind, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
-            true -> lists:reverse([al_car(Runs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
             false -> xa_air_ra_msort_pass(
                 al_cdr(al_cdr(Runs)),
                 CmpKind,
-                [xa_air_ra_msort_merge(al_car(Runs), al_car(al_cdr(Runs)), CmpKind, nil) | Acc]
+                al_cons(xa_air_ra_msort_merge(al_car(Runs), al_car(al_cdr(Runs)), CmpKind, nil), Acc)
             )
         end
     end.
@@ -472,7 +472,7 @@ xa_air_ra_dedup_sorted_int_loop(Xs, Prev, HasPrev, Acc) ->
             X = al_car(Xs),
             case (al_truthy(HasPrev) andalso (X =:= Prev)) of
                 true -> xa_air_ra_dedup_sorted_int_loop(al_cdr(Xs), Prev, HasPrev, Acc);
-                false -> xa_air_ra_dedup_sorted_int_loop(al_cdr(Xs), X, true, [X | Acc])
+                false -> xa_air_ra_dedup_sorted_int_loop(al_cdr(Xs), X, true, al_cons(X, Acc))
             end
     end.
 
@@ -515,8 +515,16 @@ xa_air_ra_heap_down(H1, H2, Stk) ->
         false -> case (H2 =:= nil orelse H2 =:= []) of
             true -> xa_air_ra_heap_up(H1, Stk);
             false -> case al_truthy(xa_air_ra_heap_lt(al_at(H1, 0), al_at(H1, 1), al_at(H2, 0), al_at(H2, 1))) of
-                true -> xa_air_ra_heap_down(al_at(H1, 3), H2, [al_vec([al_at(H1, 0), al_at(H1, 1), al_at(H1, 2)]) | Stk]);
-                false -> xa_air_ra_heap_down(H1, al_at(H2, 3), [al_vec([al_at(H2, 0), al_at(H2, 1), al_at(H2, 2)]) | Stk])
+                true -> xa_air_ra_heap_down(
+                    al_at(H1, 3),
+                    H2,
+                    al_cons(al_vec([al_at(H1, 0), al_at(H1, 1), al_at(H1, 2)]), Stk)
+                );
+                false -> xa_air_ra_heap_down(
+                    H1,
+                    al_at(H2, 3),
+                    al_cons(al_vec([al_at(H2, 0), al_at(H2, 1), al_at(H2, 2)]), Stk)
+                )
             end
         end
     end.
@@ -1088,7 +1096,7 @@ xa_air_ra_bridge_vregs_loop(Vars, Valtbl, Vid, Vmap, VrepM, Acc) ->
                 al_wrap((Vid + 1)),
                 al_put(Vmap, Nm, Vid),
                 al_put(VrepM, Vid, Rep),
-                [xa_air_ra_mk_vreg(Vid, Nm, Rep) | Acc]
+                al_cons(xa_air_ra_mk_vreg(Vid, Nm, Rep), Acc)
             )
     end.
 
@@ -1114,7 +1122,7 @@ xa_air_ra_bridge_param_vids(Params, Vmap, Acc) ->
                 Vmap,
                 case (Vid =:= nil orelse Vid =:= []) of
                     true -> Acc;
-                    false -> [Vid | Acc]
+                    false -> al_cons(Vid, Acc)
                 end
             )
     end.
@@ -1130,7 +1138,7 @@ xa_air_ra_bridge_blk_param_vids_loop(Blocks, I, N, Vmap, Acc) ->
                 al_wrap((I + 1)),
                 N,
                 Vmap,
-                [xa_air_ra_bridge_param_vids(xa_air_blk_params(Blk), Vmap, nil) | Acc]
+                al_cons(xa_air_ra_bridge_param_vids(xa_air_blk_params(Blk), Vmap, nil), Acc)
             )
     end.
 
@@ -1221,7 +1229,7 @@ xa_air_ra_bridge_dst_vids(Dsts, Vmap, Acc) ->
                 Vmap,
                 case (Vid =:= nil orelse Vid =:= []) of
                     true -> Acc;
-                    false -> [Vid | Acc]
+                    false -> al_cons(Vid, Acc)
                 end
             )
     end.
@@ -1340,7 +1348,7 @@ xa_air_ra_bridge_build_uses_raw(RawArgs, RawIdx, Vmap, VrepM, Opstr, Target, Cal
                                 X64P,
                                 Gidx1,
                                 Fidx1,
-                                [xa_air_ra_mk_use(Vid, Con) | Acc]
+                                al_cons(xa_air_ra_mk_use(Vid, Con), Acc)
                             )
                     end
             end
@@ -1413,7 +1421,7 @@ xa_air_ra_bridge_build_defs(Dvids, Idx, VrepM, Opstr, Target, CallP, RetP, Tied0
                 X64P,
                 Gidx1,
                 Fidx1,
-                [xa_air_ra_mk_def(Vid, Con) | Acc]
+                al_cons(xa_air_ra_mk_def(Vid, Con), Acc)
             )
     end.
 
@@ -1561,7 +1569,7 @@ xa_air_ra_bridge_insts_loop(Insts, I, N, Vmap, VrepM, Target, Acc) ->
                 Vmap,
                 VrepM,
                 Target,
-                [xa_air_ra_bridge_inst(xa_air_v_inst_at(Insts, I), Vmap, VrepM, Target) | Acc]
+                al_cons(xa_air_ra_bridge_inst(xa_air_v_inst_at(Insts, I), Vmap, VrepM, Target), Acc)
             )
     end.
 
@@ -1577,7 +1585,7 @@ xa_air_ra_bridge_edge_pairs(Params, Args, Vmap, Acc) ->
                     Vid = maps:get(xa_air_v_op_arg1(Aop), Vmap, nil),
                     case (Vid =:= nil orelse Vid =:= []) of
                         true -> xa_air_ra_bridge_edge_pairs(al_cdr(Params), al_cdr(Args), Vmap, Acc);
-                        false -> xa_air_ra_bridge_edge_pairs(al_cdr(Params), al_cdr(Args), Vmap, [[Pvid | Vid] | Acc])
+                        false -> xa_air_ra_bridge_edge_pairs(al_cdr(Params), al_cdr(Args), Vmap, al_cons(al_cons(Pvid, Vid), Acc))
                     end;
                 false -> xa_air_ra_bridge_edge_pairs(al_cdr(Params), al_cdr(Args), Vmap, Acc)
             end
@@ -1586,7 +1594,7 @@ xa_air_ra_bridge_edge_pairs(Params, Args, Vmap, Acc) ->
 %% Extracts successor block IDs and edge-copy lists from branch/switch target operands.
 xa_air_ra_bridge_blk_refs_loop(Xs, Bmap, Bpvids, Vmap, SuccsAcc, EcAcc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [lists:reverse(SuccsAcc) | lists:reverse(EcAcc)];
+        true -> al_cons(lists:reverse(SuccsAcc), lists:reverse(EcAcc));
         false ->
             It = al_car(Xs),
             Bref = case (xa_air_v_op_tag(It) =:= 'sw-arm') of
@@ -1611,10 +1619,10 @@ xa_air_ra_bridge_blk_refs_loop(Xs, Bmap, Bpvids, Vmap, SuccsAcc, EcAcc) ->
                                 Bmap,
                                 Bpvids,
                                 Vmap,
-                                [Sbid | SuccsAcc],
+                                al_cons(Sbid, SuccsAcc),
                                 case (Pairs =:= nil orelse Pairs =:= []) of
                                     true -> EcAcc;
-                                    false -> [[Sbid, Pairs] | EcAcc]
+                                    false -> al_cons([Sbid, Pairs], EcAcc)
                                 end
                             )
                     end;
@@ -1625,7 +1633,7 @@ xa_air_ra_bridge_blk_refs_loop(Xs, Bmap, Bpvids, Vmap, SuccsAcc, EcAcc) ->
 %% Scans block body instructions for `h.case` dispatch ops to collect their target successors and edge copies.
 xa_air_ra_bridge_hcase_refs_insts(Insts, I, N, Bmap, Bpvids, Vmap, SuccsAcc, EcAcc) ->
     case (I >= N) of
-        true -> [SuccsAcc | EcAcc];
+        true -> al_cons(SuccsAcc, EcAcc);
         false ->
             Ins = xa_air_v_inst_at(Insts, I),
             Opstr = al_str(xa_air_inst_op(Ins)),
@@ -1678,9 +1686,9 @@ xa_air_ra_bridge_catch_step_insts(Insts, I, N, Bmap, Cstk, AbnAcc, HtargetsAcc, 
                             al_wrap((I + 1)),
                             N,
                             Bmap,
-                            [Hid | Cstk],
-                            [Hid | AbnAcc],
-                            [[Hid, Cstk] | HtargetsAcc],
+                            al_cons(Hid, Cstk),
+                            al_cons(Hid, AbnAcc),
+                            al_cons([Hid, Cstk], HtargetsAcc),
                             nil
                         )
                 end;
@@ -1902,7 +1910,7 @@ end),
                 VrepM,
                 AbnEdgesM,
                 Target,
-                [Mblk | BlkAcc],
+                al_cons(Mblk, BlkAcc),
                 case SpP of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> BlkSp end,
                 case CatchP of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> BlkCatch end
             )
@@ -2025,7 +2033,7 @@ xa_air_ra_rpo_cold_vec_loop(Blks, I, N, Acc) ->
                 Blks,
                 al_wrap((I + 1)),
                 N,
-                [xa_air_ra_rpo_cold_blk_p(al_at(Blks, I)) | Acc]
+                al_cons(xa_air_ra_rpo_cold_blk_p(al_at(Blks, I)), Acc)
             )
     end.
 
@@ -2042,8 +2050,8 @@ xa_air_ra_rpo_split_succs(Succs, ColdV, HotAcc, ColdAcc) ->
                 false -> nil
             end,
             case al_truthy(ColdP) of
-                true -> xa_air_ra_rpo_split_succs(al_cdr(Succs), ColdV, HotAcc, [S | ColdAcc]);
-                false -> xa_air_ra_rpo_split_succs(al_cdr(Succs), ColdV, [S | HotAcc], ColdAcc)
+                true -> xa_air_ra_rpo_split_succs(al_cdr(Succs), ColdV, HotAcc, al_cons(S, ColdAcc));
+                false -> xa_air_ra_rpo_split_succs(al_cdr(Succs), ColdV, al_cons(S, HotAcc), ColdAcc)
             end
     end.
 
@@ -2075,7 +2083,7 @@ xa_air_ra_rpo_heads_loop(Stk, Blks, Nblks, Vis, Onstk, Heads) ->
                 true -> xa_air_ra_rpo_heads_loop(RemStk, Blks, Nblks, Vis, al_put(Onstk, Bid, nil), Heads);
                 false ->
                     S = al_car(RemSuccs),
-                    Nstk = [[Bid | al_cdr(RemSuccs)] | RemStk],
+                    Nstk = al_cons(al_cons(Bid, al_cdr(RemSuccs)), RemStk),
                     case ((S < 0) orelse (S >= Nblks)) of
                         true -> xa_air_ra_rpo_heads_loop(Nstk, Blks, Nblks, Vis, Onstk, Heads);
                         false -> case (not al_null(maps:get(S, Onstk, nil))) of
@@ -2089,13 +2097,13 @@ xa_air_ra_rpo_heads_loop(Stk, Blks, Nblks, Vis, Onstk, Heads) ->
                                 Onstk,
                                 al_put(Heads, S, case (Child =:= nil orelse Child =:= []) of
                                     true -> Cur;
-                                    false -> [Child | Cur]
+                                    false -> al_cons(Child, Cur)
                                 end)
                             );
                             false -> case maps:is_key(S, Vis) of
                                 true -> xa_air_ra_rpo_heads_loop(Nstk, Blks, Nblks, Vis, Onstk, Heads);
                                 false -> xa_air_ra_rpo_heads_loop(
-                                    [[S | xa_air_ra_mblk_succs(al_at(Blks, S))] | Nstk],
+                                    al_cons(al_cons(S, xa_air_ra_mblk_succs(al_at(Blks, S))), Nstk),
                                     Blks,
                                     Nblks,
                                     al_put(Vis, S, true),
@@ -2125,8 +2133,8 @@ xa_air_ra_rpo_loop_split(Succs, Inl, OutAcc, InAcc) ->
         false ->
             S = al_car(Succs),
             case al_truthy(xa_air_ra_rpo_mem_p(S, Inl)) of
-                true -> xa_air_ra_rpo_loop_split(al_cdr(Succs), Inl, OutAcc, [S | InAcc]);
-                false -> xa_air_ra_rpo_loop_split(al_cdr(Succs), Inl, [S | OutAcc], InAcc)
+                true -> xa_air_ra_rpo_loop_split(al_cdr(Succs), Inl, OutAcc, al_cons(S, InAcc));
+                false -> xa_air_ra_rpo_loop_split(al_cdr(Succs), Inl, al_cons(S, OutAcc), InAcc)
             end
     end.
 
@@ -2143,21 +2151,29 @@ xa_air_ra_rpo_order_succs(Bid, Blks, ColdV, Heads, Nblks) ->
 %% Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
 xa_air_ra_rpo_dfs_loop(Stk, Blks, ColdV, Heads, Nblks, Vis, Rpo) ->
     case (Stk =:= nil orelse Stk =:= []) of
-        true -> [Vis | Rpo];
+        true -> al_cons(Vis, Rpo);
         false ->
             Top = al_car(Stk),
             RemStk = al_cdr(Stk),
             Bid = al_car(Top),
             RemSuccs = al_cdr(Top),
             case (RemSuccs =:= nil orelse RemSuccs =:= []) of
-                true -> xa_air_ra_rpo_dfs_loop(RemStk, Blks, ColdV, Heads, Nblks, Vis, [Bid | Rpo]);
+                true -> xa_air_ra_rpo_dfs_loop(RemStk, Blks, ColdV, Heads, Nblks, Vis, al_cons(Bid, Rpo));
                 false ->
                     S = al_car(RemSuccs),
-                    Nstk = [[Bid | al_cdr(RemSuccs)] | RemStk],
+                    Nstk = al_cons(al_cons(Bid, al_cdr(RemSuccs)), RemStk),
                     case ((S >= 0) andalso (S < Nblks) andalso (not maps:is_key(S, Vis))) of
                         true ->
                             Ssuccs = xa_air_ra_rpo_order_succs(S, Blks, ColdV, Heads, Nblks),
-                            xa_air_ra_rpo_dfs_loop([[S | Ssuccs] | Nstk], Blks, ColdV, Heads, Nblks, al_put(Vis, S, true), Rpo);
+                            xa_air_ra_rpo_dfs_loop(
+                                al_cons(al_cons(S, Ssuccs), Nstk),
+                                Blks,
+                                ColdV,
+                                Heads,
+                                Nblks,
+                                al_put(Vis, S, true),
+                                Rpo
+                            );
                         false -> xa_air_ra_rpo_dfs_loop(Nstk, Blks, ColdV, Heads, Nblks, Vis, Rpo)
                     end
             end
@@ -2169,7 +2185,7 @@ xa_air_ra_rpo_unreached_loop(I, Nblks, Blks, ColdV, Heads, Vis, Acc) ->
         true -> Acc;
         false -> case (not maps:is_key(I, Vis)) of
             true -> Ssuccs = xa_air_ra_rpo_order_succs(I, Blks, ColdV, Heads, Nblks),
-            Res = xa_air_ra_rpo_dfs_loop([[I | Ssuccs]], Blks, ColdV, Heads, Nblks, al_put(Vis, I, true), nil),
+            Res = xa_air_ra_rpo_dfs_loop([al_cons(I, Ssuccs)], Blks, ColdV, Heads, Nblks, al_put(Vis, I, true), nil),
             xa_air_ra_rpo_unreached_loop(
                 al_wrap((I + 1)),
                 Nblks,
@@ -2191,8 +2207,8 @@ xa_air_ra_rpo_partition_cold(Order, Blks, HotAcc, ColdAcc) ->
             Bid = al_car(Order),
             ColdP = xa_air_ra_mblk_cold_p(al_at(Blks, Bid)),
             case al_truthy(ColdP) of
-                true -> xa_air_ra_rpo_partition_cold(al_cdr(Order), Blks, HotAcc, [Bid | ColdAcc]);
-                false -> xa_air_ra_rpo_partition_cold(al_cdr(Order), Blks, [Bid | HotAcc], ColdAcc)
+                true -> xa_air_ra_rpo_partition_cold(al_cdr(Order), Blks, HotAcc, al_cons(Bid, ColdAcc));
+                false -> xa_air_ra_rpo_partition_cold(al_cdr(Order), Blks, al_cons(Bid, HotAcc), ColdAcc)
             end
     end.
 
@@ -2205,7 +2221,7 @@ xa_air_ra_rpo_order(Mfn) ->
         false ->
             ColdV = xa_air_ra_rpo_cold_vec_loop(Blks, 0, Nblks, nil),
             Heads = xa_air_ra_rpo_heads_loop(
-                [[0 | xa_air_ra_mblk_succs(al_at(Blks, 0))]],
+                [al_cons(0, xa_air_ra_mblk_succs(al_at(Blks, 0)))],
                 Blks,
                 Nblks,
                 al_put(#{}, 0, true),
@@ -2213,7 +2229,7 @@ xa_air_ra_rpo_order(Mfn) ->
                 #{}
             ),
             S0 = xa_air_ra_rpo_order_succs(0, Blks, ColdV, Heads, Nblks),
-            Res0 = xa_air_ra_rpo_dfs_loop([[0 | S0]], Blks, ColdV, Heads, Nblks, al_put(#{}, 0, true), nil),
+            Res0 = xa_air_ra_rpo_dfs_loop([al_cons(0, S0)], Blks, ColdV, Heads, Nblks, al_put(#{}, 0, true), nil),
             ReachRpo = al_cdr(Res0),
             AllRpo = xa_air_ra_rpo_unreached_loop(1, Nblks, Blks, ColdV, Heads, al_car(Res0), ReachRpo),
             AllRpo
@@ -2223,17 +2239,17 @@ xa_air_ra_rpo_order(Mfn) ->
 xa_air_ra_liv_opnds_vids(Opnds, Acc) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> Acc;
-        false -> xa_air_ra_liv_opnds_vids(al_cdr(Opnds), [xa_air_ra_opnd_vid(al_car(Opnds)) | Acc])
+        false -> xa_air_ra_liv_opnds_vids(al_cdr(Opnds), al_cons(xa_air_ra_opnd_vid(al_car(Opnds)), Acc))
     end.
 
 %% Records upward-exposed uses (vregs read before being defined earlier in the same block).
 xa_air_ra_liv_scan_uses(Uvids, DefM, UseM, UseAcc) ->
     case (Uvids =:= nil orelse Uvids =:= []) of
-        true -> [UseM | UseAcc];
+        true -> al_cons(UseM, UseAcc);
         false ->
             V = al_car(Uvids),
             case ((not maps:is_key(V, DefM)) andalso (not maps:is_key(V, UseM))) of
-                true -> xa_air_ra_liv_scan_uses(al_cdr(Uvids), DefM, al_put(UseM, V, true), [V | UseAcc]);
+                true -> xa_air_ra_liv_scan_uses(al_cdr(Uvids), DefM, al_put(UseM, V, true), al_cons(V, UseAcc));
                 false -> xa_air_ra_liv_scan_uses(al_cdr(Uvids), DefM, UseM, UseAcc)
             end
     end.
@@ -2241,11 +2257,11 @@ xa_air_ra_liv_scan_uses(Uvids, DefM, UseM, UseAcc) ->
 %% Records vregs defined within a block so later uses in the block are not marked upward-exposed.
 xa_air_ra_liv_scan_defs(Dvids, DefM, DefAcc) ->
     case (Dvids =:= nil orelse Dvids =:= []) of
-        true -> [DefM | DefAcc];
+        true -> al_cons(DefM, DefAcc);
         false ->
             V = al_car(Dvids),
             case (not maps:is_key(V, DefM)) of
-                true -> xa_air_ra_liv_scan_defs(al_cdr(Dvids), al_put(DefM, V, true), [V | DefAcc]);
+                true -> xa_air_ra_liv_scan_defs(al_cdr(Dvids), al_put(DefM, V, true), al_cons(V, DefAcc));
                 false -> xa_air_ra_liv_scan_defs(al_cdr(Dvids), DefM, DefAcc)
             end
     end.
@@ -2253,11 +2269,11 @@ xa_air_ra_liv_scan_defs(Dvids, DefM, DefAcc) ->
 %% Records upward-exposed uses directly from MIR use operands without allocating an intermediate vid list.
 xa_air_ra_liv_scan_use_opnds(Opnds, DefM, UseM, UseAcc) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
-        true -> [UseM | UseAcc];
+        true -> al_cons(UseM, UseAcc);
         false ->
             V = xa_air_ra_opnd_vid(al_car(Opnds)),
             case ((not maps:is_key(V, DefM)) andalso (not maps:is_key(V, UseM))) of
-                true -> xa_air_ra_liv_scan_use_opnds(al_cdr(Opnds), DefM, al_put(UseM, V, true), [V | UseAcc]);
+                true -> xa_air_ra_liv_scan_use_opnds(al_cdr(Opnds), DefM, al_put(UseM, V, true), al_cons(V, UseAcc));
                 false -> xa_air_ra_liv_scan_use_opnds(al_cdr(Opnds), DefM, UseM, UseAcc)
             end
     end.
@@ -2265,11 +2281,11 @@ xa_air_ra_liv_scan_use_opnds(Opnds, DefM, UseM, UseAcc) ->
 %% Records block definitions directly from MIR def operands without allocating an intermediate vid list.
 xa_air_ra_liv_scan_def_opnds(Opnds, DefM, DefAcc) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
-        true -> [DefM | DefAcc];
+        true -> al_cons(DefM, DefAcc);
         false ->
             V = xa_air_ra_opnd_vid(al_car(Opnds)),
             case (not maps:is_key(V, DefM)) of
-                true -> xa_air_ra_liv_scan_def_opnds(al_cdr(Opnds), al_put(DefM, V, true), [V | DefAcc]);
+                true -> xa_air_ra_liv_scan_def_opnds(al_cdr(Opnds), al_put(DefM, V, true), al_cons(V, DefAcc));
                 false -> xa_air_ra_liv_scan_def_opnds(al_cdr(Opnds), DefM, DefAcc)
             end
     end.
@@ -2277,7 +2293,7 @@ xa_air_ra_liv_scan_def_opnds(Opnds, DefM, DefAcc) ->
 %% Computes a block's sorted `(use-set . def-set)` summary by scanning its MIR instructions forward.
 xa_air_ra_liv_blk_ud_insts(Minsts, I, N, UseM, DefM, UseAcc, DefAcc) ->
     case (I >= N) of
-        true -> [xa_air_ra_iset_from_list(UseAcc) | xa_air_ra_iset_from_list(DefAcc)];
+        true -> al_cons(xa_air_ra_iset_from_list(UseAcc), xa_air_ra_iset_from_list(DefAcc));
         false ->
             Mi = al_at(Minsts, I),
             R1 = xa_air_ra_liv_scan_use_opnds(xa_air_ra_minst_uses(Mi), DefM, UseM, UseAcc),
@@ -2297,7 +2313,7 @@ xa_air_ra_liv_blk_ud_insts(Minsts, I, N, UseM, DefM, UseAcc, DefAcc) ->
 xa_air_ra_liv_ec_srcs(Pairs, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> Acc;
-        false -> xa_air_ra_liv_ec_srcs(al_cdr(Pairs), [al_cdr(al_car(Pairs)) | Acc])
+        false -> xa_air_ra_liv_ec_srcs(al_cdr(Pairs), al_cons(al_cdr(al_car(Pairs)), Acc))
     end.
 
 %% Builds a per-successor map of sorted edge-copy source vreg sets for a block.
@@ -2327,7 +2343,7 @@ xa_air_ra_liv_add_preds(Succs, Bid, Nblks, PredsMap) ->
                     Cur = maps:get(S, PredsMap, nil),
                     Upd = case al_truthy(xa_air_ra_in_list_p(Bid, Cur)) of
                         true -> Cur;
-                        false -> [Bid | Cur]
+                        false -> al_cons(Bid, Cur)
                     end,
                     xa_air_ra_liv_add_preds(al_cdr(Succs), Bid, Nblks, al_put(PredsMap, S, Upd));
                 false -> xa_air_ra_liv_add_preds(al_cdr(Succs), Bid, Nblks, PredsMap)
@@ -2356,10 +2372,10 @@ xa_air_ra_liv_precompute_loop(Blks, I, Nblks, UseAcc, DefAcc, ParamAcc, EcAcc, P
                 Blks,
                 al_wrap((I + 1)),
                 Nblks,
-                [al_car(Ud) | UseAcc],
-                [al_cdr(Ud) | DefAcc],
-                [PIset | ParamAcc],
-                [EcMap | EcAcc],
+                al_cons(al_car(Ud), UseAcc),
+                al_cons(al_cdr(Ud), DefAcc),
+                al_cons(PIset, ParamAcc),
+                al_cons(EcMap, EcAcc),
                 Pm1
             )
     end.
@@ -2374,17 +2390,17 @@ xa_air_ra_liv_preds_vec_loop(I, Nblks, PredsMap, Acc) ->
                 al_wrap((I + 1)),
                 Nblks,
                 PredsMap,
-                [case (Cur =:= nil orelse Cur =:= []) of
+                al_cons(case (Cur =:= nil orelse Cur =:= []) of
                     true -> nil;
                     false -> lists:reverse(Cur)
-                end | Acc]
+                end, Acc)
             )
     end.
 
 %% Enqueues predecessor blocks onto the liveness FIFO queue while deduplicating via `in-wl`.
 xa_air_ra_liv_q_push(Bs, Q, InWl) ->
     case (Bs =:= nil orelse Bs =:= []) of
-        true -> [Q | InWl];
+        true -> al_cons(Q, InWl);
         false ->
             B = al_car(Bs),
             case (not maps:is_key(B, InWl)) of
@@ -2481,7 +2497,7 @@ xa_air_ra_liv_wl_loop(Q, InWl, Blks, Nblks, UseVec, DefVec, ParamVec, EcVec, Pre
 xa_air_ra_liv_map_to_vec_loop(I, N, M, Acc) ->
     case (I >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
-        false -> xa_air_ra_liv_map_to_vec_loop(al_wrap((I + 1)), N, M, [maps:get(I, M, nil) | Acc])
+        false -> xa_air_ra_liv_map_to_vec_loop(al_wrap((I + 1)), N, M, al_cons(maps:get(I, M, nil), Acc))
     end.
 
 %% Checks whether every vreg ID fits in `0..59`, enabling the fast 60-bit fixnum bitmask liveness path.
@@ -2506,7 +2522,7 @@ xa_air_ra_liv_bm_scan_uses(Opnds, DefBm, UseBm) ->
             case ((not is_number(V)) orelse (V < 0) orelse (V >= 60)) of
                 true -> -1;
                 false ->
-                    Bit = al_wrap((1 bsl V)),
+                    Bit = al_wrap((1 bsl (V band 63))),
                     case ((DefBm band Bit) =:= 0) of
                         true -> xa_air_ra_liv_bm_scan_uses(al_cdr(Opnds), DefBm, (UseBm bor Bit));
                         false -> xa_air_ra_liv_bm_scan_uses(al_cdr(Opnds), DefBm, UseBm)
@@ -2523,14 +2539,14 @@ xa_air_ra_liv_bm_scan_defs(Opnds, DefBm) ->
             V = xa_air_ra_opnd_vid(al_car(Opnds)),
             case ((not is_number(V)) orelse (V < 0) orelse (V >= 60)) of
                 true -> -1;
-                false -> xa_air_ra_liv_bm_scan_defs(al_cdr(Opnds), (DefBm bor al_wrap((1 bsl V))))
+                false -> xa_air_ra_liv_bm_scan_defs(al_cdr(Opnds), (DefBm bor al_wrap((1 bsl (V band 63)))))
             end
     end.
 
 %% Computes a block's bitmask `(use-bm . def-bm)` pair, bailing out with `nil` if any vreg exceeds 59.
 xa_air_ra_liv_bm_blk_ud_insts(Minsts, I, N, UseBm, DefBm) ->
     case (I >= N) of
-        true -> [UseBm | DefBm];
+        true -> al_cons(UseBm, DefBm);
         false ->
             Mi = al_at(Minsts, I),
             Ubm = xa_air_ra_liv_bm_scan_uses(xa_air_ra_minst_uses(Mi), DefBm, UseBm),
@@ -2553,7 +2569,7 @@ xa_air_ra_liv_bm_ec_srcs(Pairs, Acc) ->
             V = al_cdr(al_car(Pairs)),
             case ((not is_number(V)) orelse (V < 0) orelse (V >= 60)) of
                 true -> -1;
-                false -> xa_air_ra_liv_bm_ec_srcs(al_cdr(Pairs), (Acc bor al_wrap((1 bsl V))))
+                false -> xa_air_ra_liv_bm_ec_srcs(al_cdr(Pairs), (Acc bor al_wrap((1 bsl (V band 63)))))
             end
     end.
 
@@ -2608,10 +2624,10 @@ xa_air_ra_liv_bm_precompute_loop(Blks, I, Nblks, UseAcc, DefAcc, ParamAcc, EcAcc
                                         Blks,
                                         al_wrap((I + 1)),
                                         Nblks,
-                                        [al_car(Ud) | UseAcc],
-                                        [al_cdr(Ud) | DefAcc],
-                                        [PBm | ParamAcc],
-                                        [EcMap | EcAcc],
+                                        al_cons(al_car(Ud), UseAcc),
+                                        al_cons(al_cdr(Ud), DefAcc),
+                                        al_cons(PBm, ParamAcc),
+                                        al_cons(EcMap, EcAcc),
                                         Pm1
                                     )
                             end
@@ -2647,11 +2663,11 @@ xa_air_ra_liv_bm_compute_out(Succs, Nblks, LiveIn, ParamVec, EcMap, Acc) ->
 %% Enqueues predecessor blocks onto the bitmask liveness queue using either a 60-bit or map worklist membership set.
 xa_air_ra_liv_bm_q_push(Bs, Q, InWl, BmWlP) ->
     case (Bs =:= nil orelse Bs =:= []) of
-        true -> [Q | InWl];
+        true -> al_cons(Q, InWl);
         false ->
             B = al_car(Bs),
             case al_truthy(BmWlP) of
-                true -> Bit = al_wrap((1 bsl B)),
+                true -> Bit = al_wrap((1 bsl (B band 63))),
                 case ((InWl band Bit) =:= 0) of
                     true -> xa_air_ra_liv_bm_q_push(al_cdr(Bs), xa_air_ra_q_push(B, Q), (InWl bor Bit), true);
                     false -> xa_air_ra_liv_bm_q_push(al_cdr(Bs), Q, InWl, true)
@@ -2673,7 +2689,7 @@ xa_air_ra_liv_bm_wl_loop(Q, InWl, BmWlP, Blks, Nblks, UseVec, DefVec, ParamVec, 
             Bid = al_car(Pop),
             Q1 = al_cdr(Pop),
             InWl1 = case al_truthy(BmWlP) of
-                true -> xa_air_ra_bm_andnot(InWl, al_wrap((1 bsl Bid)));
+                true -> xa_air_ra_bm_andnot(InWl, al_wrap((1 bsl (Bid band 63))));
                 false -> maps:remove(Bid, InWl)
             end,
             Blk = al_at(Blks, Bid),
@@ -2745,7 +2761,7 @@ xa_air_ra_liv_bm_map_to_vec_loop(I, N, M, Acc) ->
                 al_wrap((I + 1)),
                 N,
                 M,
-                [xa_air_ra_bm_to_list(maps:get(I, M, nil)) | Acc]
+                al_cons(xa_air_ra_bm_to_list(maps:get(I, M, nil)), Acc)
             )
     end.
 
@@ -2921,7 +2937,7 @@ xa_air_ra_iv_ranges(Iv) ->
         false -> nil
     end,
     case (Rs =:= nil orelse Rs =:= []) of
-        true -> [[al_at(Iv, 2) | al_at(Iv, 3)]];
+        true -> [al_cons(al_at(Iv, 2), al_at(Iv, 3))];
         false -> Rs
     end.
 
@@ -2991,7 +3007,7 @@ xa_air_ra_arena_id_key(Bid, Idx) ->
 %% Scans one block's instructions and assigns sequential positive region IDs to each `h.arena.enter` site.
 xa_air_ra_assign_arena_ids_insts(Minsts, I, N, Bid, NextRid, IdMap) ->
     case (I >= N) of
-        true -> [NextRid | IdMap];
+        true -> al_cons(NextRid, IdMap);
         false ->
             Fl = xa_air_ra_minst_flags(al_at(Minsts, I)),
             case (not ((Fl band 16) =:= 0)) of
@@ -3032,7 +3048,7 @@ xa_air_ra_arena_blk_delta_stk(Minsts, I, N, Bid, IdMap, Stk) ->
                     true -> 1;
                     false -> Rid0
                 end,
-                xa_air_ra_arena_blk_delta_stk(Minsts, al_wrap((I + 1)), N, Bid, IdMap, [Rid | Stk]);
+                xa_air_ra_arena_blk_delta_stk(Minsts, al_wrap((I + 1)), N, Bid, IdMap, al_cons(Rid, Stk));
                 false -> case (not ((Fl band 32) =:= 0)) of
                     true -> xa_air_ra_arena_blk_delta_stk(
                         Minsts,
@@ -3090,16 +3106,16 @@ xa_air_ra_arena_wl_loop(Q, Vis, Blks, Nblks, IdMap, ArenaIn) ->
 xa_air_ra_compute_arena_cfg(Blks, Order) ->
     Nblks = al_len(Blks),
     case (Nblks =:= 0) of
-        true -> [#{} | #{}];
+        true -> al_cons(#{}, #{});
         false ->
             IdMap = xa_air_ra_assign_arena_ids_blks(Blks, 0, Nblks, 1, #{}),
             case (al_len(IdMap) =:= 0) of
-                true -> [IdMap | #{}];
+                true -> al_cons(IdMap, #{});
                 false ->
                     InitQ = xa_air_ra_q_push(0, [nil]),
                     InitVis = al_put(#{}, 0, true),
                     ArenaIn = xa_air_ra_arena_wl_loop(InitQ, InitVis, Blks, Nblks, IdMap, al_put(#{}, 0, nil)),
-                    [IdMap | ArenaIn]
+                    al_cons(IdMap, ArenaIn)
             end
     end.
 
@@ -3125,13 +3141,13 @@ xa_air_ra_compute_must_spill_loop(Blks, Ord, LiveIn, M) ->
 xa_air_ra_iv_extend_span(Vid, Pos, Spans) ->
     Sp = maps:get(Vid, Spans, nil),
     case (Sp =:= nil orelse Sp =:= []) of
-        true -> al_put(Spans, Vid, [Pos | Pos]);
+        true -> al_put(Spans, Vid, al_cons(Pos, Pos));
         false ->
             S0 = al_car(Sp),
             E0 = al_cdr(Sp),
             case ((Pos >= S0) andalso (Pos =< E0)) of
                 true -> Spans;
-                false -> al_put(Spans, Vid, [xa_air_ra_min2(S0, Pos) | xa_air_ra_max2(E0, Pos)])
+                false -> al_put(Spans, Vid, al_cons(xa_air_ra_min2(S0, Pos), xa_air_ra_max2(E0, Pos)))
             end
     end.
 
@@ -3164,7 +3180,7 @@ xa_air_ra_iv_note_start_vids(Vids, Pos, Starts) ->
 %% Records span starts (when `st-p`) for an instruction's use operands at `ipos` and first fixed-register preferences.
 xa_air_ra_iv_extend_uses(Uses, Ipos, StP, Spans, FixedM) ->
     case (Uses =:= nil orelse Uses =:= []) of
-        true -> [Spans | FixedM];
+        true -> al_cons(Spans, FixedM);
         false ->
             U = al_car(Uses),
             Vid = xa_air_ra_opnd_vid(U),
@@ -3238,7 +3254,7 @@ xa_air_ra_iv_walk_insts(Minsts, I, N, BlkStart, Bid, IdMap, Astk, StP, Spans, Fi
             BlkEnd = al_wrap((BlkStart + al_wrap((2 * al_wrap((N + 1)))))),
             FrAcc1 = case (FlagOpen =:= nil orelse FlagOpen =:= []) of
                 true -> FrAcc;
-                false -> [[FlagOpen | BlkEnd] | FrAcc]
+                false -> al_cons(al_cons(FlagOpen, BlkEnd), FrAcc)
             end,
             al_vec([
                 BlkEnd,
@@ -3274,11 +3290,11 @@ xa_air_ra_iv_walk_insts(Minsts, I, N, BlkStart, Bid, IdMap, Astk, StP, Spans, Fi
             FclobAcc1 = case ((not (FlagOpen =:= nil orelse FlagOpen =:= [])) andalso
                 (not al_truthy(FuseP)) andalso
                 (al_truthy(FdefP) orelse al_truthy(CallP) orelse al_truthy(xa_air_ra_in_list_p("flags", Clobs)))) of
-                true -> [Ipos | FclobAcc];
+                true -> al_cons(Ipos, FclobAcc);
                 false -> FclobAcc
             end,
             FrAcc1_1 = case (al_truthy(FuseP) andalso (not (FlagOpen =:= nil orelse FlagOpen =:= []))) of
-                true -> [[FlagOpen | Ipos] | FrAcc];
+                true -> al_cons(al_cons(FlagOpen, Ipos), FrAcc);
                 false -> FrAcc
             end,
             FlagOpen1 = case al_truthy(FdefP) of
@@ -3364,23 +3380,23 @@ xa_air_ra_iv_walk_insts(Minsts, I, N, BlkStart, Bid, IdMap, Astk, StP, Spans, Fi
                         true -> 1;
                         false -> Rid0
                     end,
-                    [Rid | AstkAfterExit];
+                    al_cons(Rid, AstkAfterExit);
                 false -> AstkAfterExit
             end,
             SpAcc1 = case al_truthy(SpP) of
-                true -> [Ipos | SpAcc];
+                true -> al_cons(Ipos, SpAcc);
                 false -> SpAcc
             end,
             CallAcc1 = case al_truthy(CallP) of
-                true -> [Ipos | CallAcc];
+                true -> al_cons(Ipos, CallAcc);
                 false -> CallAcc
             end,
             ClobAcc1 = case (Clobs =:= nil orelse Clobs =:= []) of
                 true -> ClobAcc;
-                false -> [[Ipos | Clobs] | ClobAcc]
+                false -> al_cons(al_cons(Ipos, Clobs), ClobAcc)
             end,
             AeAcc1 = case al_truthy(AexitP) of
-                true -> [[Ipos, xa_air_ra_liv_opnds_vids(Defs, nil), ClosingRid] | AeAcc];
+                true -> al_cons([Ipos, xa_air_ra_liv_opnds_vids(Defs, nil), ClosingRid], AeAcc);
                 false -> AeAcc
             end,
             xa_air_ra_iv_walk_insts(
@@ -3498,7 +3514,7 @@ xa_air_ra_iv_walk_blks(Ord, Blks, LiveIn, LiveOut, IdMap, ArenaIn, CurPos, StP, 
                 true -> xa_air_ra_iv_note_start_vids(OutVids, BlkEnd, al_at(Wres, 1));
                 false -> al_at(Wres, 1)
             end,
-            Bs1 = al_put(BlkSpans, Bid, [BlkStart | BlkEnd]),
+            Bs1 = al_put(BlkSpans, Bid, al_cons(BlkStart, BlkEnd)),
             xa_air_ra_iv_walk_blks(
                 al_cdr(Ord),
                 Blks,
@@ -3527,7 +3543,7 @@ xa_air_ra_iv_walk_blks(Ord, Blks, LiveIn, LiveOut, IdMap, ArenaIn, CurPos, StP, 
 xa_air_ra_iv_note_end(Vid, Pos, Starts, Spans) ->
     case maps:is_key(Vid, Spans) of
         true -> Spans;
-        false -> al_put(Spans, Vid, [maps:get(Vid, Starts, nil) | Pos])
+        false -> al_put(Spans, Vid, al_cons(maps:get(Vid, Starts, nil), Pos))
     end.
 
 %% Reverse-walk span ends for every vreg ID in a list at `pos`.
@@ -3561,9 +3577,9 @@ xa_air_ra_iv_note_end_uses(Uses, Pos, Starts, Spans) ->
 xa_air_ra_iv_note_end_max(Vid, Pos, Starts, Spans) ->
     Cur = maps:get(Vid, Spans, nil),
     case (Cur =:= nil orelse Cur =:= []) of
-        true -> al_put(Spans, Vid, [maps:get(Vid, Starts, nil) | Pos]);
+        true -> al_put(Spans, Vid, al_cons(maps:get(Vid, Starts, nil), Pos));
         false -> case (al_cdr(Cur) < Pos) of
-            true -> al_put(Spans, Vid, [al_car(Cur) | Pos]);
+            true -> al_put(Spans, Vid, al_cons(al_car(Cur), Pos));
             false -> Spans
         end
     end.
@@ -3631,7 +3647,7 @@ xa_air_ra_iv_rev_blks(Rord, Blks, LiveIn, LiveOut, BlkSpans, Starts, Spans) ->
 xa_air_ra_xp_clob_poss(ClobList, Acc) ->
     case (ClobList =:= nil orelse ClobList =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_ra_xp_clob_poss(al_cdr(ClobList), [al_car(al_car(ClobList)) | Acc])
+        false -> xa_air_ra_xp_clob_poss(al_cdr(ClobList), al_cons(al_car(al_car(ClobList)), Acc))
     end.
 
 %% Sorted, deduplicated positions of every instruction that is a call, a safepoint or declares register clobbers.
@@ -3663,7 +3679,7 @@ xa_air_ra_xp_kinds(Ips, Sps, Calls, Csps, Acc) ->
                 S1,
                 C1,
                 K1,
-                [((case ((is_list(S1) andalso S1 =/= []) andalso (al_car(S1) =:= P)) of
+                al_cons(((case ((is_list(S1) andalso S1 =/= []) andalso (al_car(S1) =:= P)) of
                     true -> 1;
                     false -> 0
                 end bor case ((is_list(C1) andalso C1 =/= []) andalso (al_car(C1) =:= P)) of
@@ -3672,14 +3688,14 @@ xa_air_ra_xp_kinds(Ips, Sps, Calls, Csps, Acc) ->
                 end) bor case ((is_list(K1) andalso K1 =/= []) andalso (al_car(K1) =:= P)) of
                     true -> 4;
                     false -> 0
-                end) | Acc]
+                end), Acc)
             )
     end.
 
 %% Collects the positions ipv[k..] below `hi`, OR-ing their kind bits; returns `(bits . positions-reversed)`.
 xa_air_ra_xp_range_scan(Hi, Ipv, Kv, K, N, Bits, Acc) ->
     case ((K >= N) orelse (al_at(Ipv, K) >= Hi)) of
-        true -> [Bits | Acc];
+        true -> al_cons(Bits, Acc);
         false ->
             xa_air_ra_xp_range_scan(
                 Hi,
@@ -3688,7 +3704,7 @@ xa_air_ra_xp_range_scan(Hi, Ipv, Kv, K, N, Bits, Acc) ->
                 al_wrap((K + 1)),
                 N,
                 (Bits bor al_at(Kv, K)),
-                [al_at(Ipv, K) | Acc]
+                al_cons(al_at(Ipv, K), Acc)
             )
     end.
 
@@ -3696,7 +3712,7 @@ xa_air_ra_xp_range_scan(Hi, Ipv, Kv, K, N, Bits, Acc) ->
 %% Returns `(kind-bits . positions)`, positions ascending.
 xa_air_ra_xp_ranges(Rs, Ipv, Kv, N, Bits, Acc) ->
     case (Rs =:= nil orelse Rs =:= []) of
-        true -> [Bits | lists:reverse(Acc)];
+        true -> al_cons(Bits, lists:reverse(Acc));
         false ->
             R = xa_air_ra_xp_range_scan(
                 al_cdr(al_car(Rs)),
@@ -3759,7 +3775,7 @@ xa_air_ra_csp_insts(Minsts, I, N, BlkStart, Acc) ->
                 BlkStart,
                 case ((xa_air_ra_minst_flags(al_at(Minsts, I)) band 256) =:= 0) of
                     true -> Acc;
-                    false -> [al_wrap((BlkStart + al_wrap((2 * al_wrap((I + 1)))))) | Acc]
+                    false -> al_cons(al_wrap((BlkStart + al_wrap((2 * al_wrap((I + 1)))))), Acc)
                 end
             )
     end.
@@ -3767,7 +3783,7 @@ xa_air_ra_csp_insts(Minsts, I, N, BlkStart, Acc) ->
 %% Records one edge copy `dst <- src` in the partner maps `(ein-m . eout-m)` (self-copies skipped).
 xa_air_ra_ec_partner_pairs(Pairs, EinM, EoutM) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
-        true -> [EinM | EoutM];
+        true -> al_cons(EinM, EoutM);
         false ->
             D = al_car(al_car(Pairs)),
             Sv = al_cdr(al_car(Pairs)),
@@ -3785,7 +3801,7 @@ xa_air_ra_ec_partner_pairs(Pairs, EinM, EoutM) ->
 %% Records every pair of one block's outgoing edge-copy lists in the partner maps.
 xa_air_ra_ec_partner_ecs(Ecs, EinM, EoutM) ->
     case (Ecs =:= nil orelse Ecs =:= []) of
-        true -> [EinM | EoutM];
+        true -> al_cons(EinM, EoutM);
         false ->
             R = xa_air_ra_ec_partner_pairs(al_nth(1, al_car(Ecs)), EinM, EoutM),
             xa_air_ra_ec_partner_ecs(al_cdr(Ecs), al_car(R), al_cdr(R))
@@ -3795,7 +3811,7 @@ xa_air_ra_ec_partner_ecs(Ecs, EinM, EoutM) ->
 %% into it and eout-m = vreg -> the block parameters it is copied into (copy-coalescing hints for linear scan).
 xa_air_ra_ec_partner_maps(Ord, Blks, EinM, EoutM) ->
     case (Ord =:= nil orelse Ord =:= []) of
-        true -> [EinM | EoutM];
+        true -> al_cons(EinM, EoutM);
         false ->
             R = xa_air_ra_ec_partner_ecs(xa_air_ra_mblk_edge_copies(al_at(Blks, al_car(Ord))), EinM, EoutM),
             xa_air_ra_ec_partner_maps(al_cdr(Ord), Blks, al_car(R), al_cdr(R))
@@ -3804,8 +3820,8 @@ xa_air_ra_ec_partner_maps(Ord, Blks, EinM, EoutM) ->
 %% Prepends range [lo, hi] to the ascending ranges `rest` (all after it), merging when the first one starts at hi+1.
 xa_air_ra_rng_add(Lo, Hi, Rest) ->
     case ((is_list(Rest) andalso Rest =/= []) andalso (al_wrap((Hi + 1)) >= al_car(al_car(Rest)))) of
-        true -> [[Lo | xa_air_ra_max2(Hi, al_cdr(al_car(Rest)))] | al_cdr(Rest)];
-        false -> [[Lo | Hi] | Rest]
+        true -> al_cons(al_cons(Lo, xa_air_ra_max2(Hi, al_cdr(al_car(Rest)))), al_cdr(Rest));
+        false -> al_cons(al_cons(Lo, Hi), Rest)
     end.
 
 %% Opens a run of `vid` ending at `hi` (its last position in the current block).
@@ -3823,7 +3839,7 @@ xa_air_ra_rng_open(Vid, Hi, Rng) ->
 xa_air_ra_rng_close(Vid, Lo, Hi0, Rng) ->
     Ent = maps:get(Vid, Rng, nil),
     case (Ent =:= nil orelse Ent =:= []) of
-        true -> al_put(Rng, Vid, al_vec([nil, 0, [[Lo | Hi0]], Hi0]));
+        true -> al_put(Rng, Vid, al_vec([nil, 0, [al_cons(Lo, Hi0)], Hi0]));
         false -> case al_truthy(al_at(Ent, 0)) of
             true -> al_put(Rng, Vid, al_vec([nil, 0, xa_air_ra_rng_add(Lo, al_at(Ent, 1), al_at(Ent, 2)), al_at(Ent, 3)]));
             false -> case (al_pairp(al_at(Ent, 2)) andalso
@@ -4160,7 +4176,7 @@ xa_air_ra_iv_build_list_loop(Vregs, I, N, Spans, FixedM, TiedM, ArenaM, MustSpil
                     xa_air_ra_xp_ranges(
                         case (is_list(Rr) andalso Rr =/= []) of
                             true -> Rr;
-                            false -> [[S | E]]
+                            false -> [al_cons(S, E)]
                         end,
                         Ipv,
                         al_at(Xpc, 1),
@@ -4205,7 +4221,7 @@ xa_air_ra_iv_build_list_loop(Vregs, I, N, Spans, FixedM, TiedM, ArenaM, MustSpil
                 HasTied,
                 HasArena,
                 HasMs,
-                [al_vec([
+                al_cons(al_vec([
                     Vid,
                     Rep,
                     S,
@@ -4228,7 +4244,7 @@ xa_air_ra_iv_build_list_loop(Vregs, I, N, Spans, FixedM, TiedM, ArenaM, MustSpil
                     end,
                     Rr,
                     maps:get(Vid, Croots, nil)
-                ]) | Acc]
+                ]), Acc)
             )
     end.
 
@@ -4239,7 +4255,7 @@ xa_air_ra_build_intervals_core(Mfn, Order, LiveIn, LiveOut, SingleBlkP) ->
     Acfg = case al_truthy(SingleBlkP) of
         true ->
             Minsts0 = xa_air_ra_mblk_minsts(al_at(Blks, 0)),
-            [al_cdr(xa_air_ra_assign_arena_ids_insts(Minsts0, 0, al_len(Minsts0), 0, 1, #{})) | #{}];
+            al_cons(al_cdr(xa_air_ra_assign_arena_ids_insts(Minsts0, 0, al_len(Minsts0), 0, 1, #{})), #{});
         false -> xa_air_ra_compute_arena_cfg(Blks, Order)
     end,
     IdMap = al_car(Acfg),
@@ -4424,7 +4440,7 @@ xa_air_ra_parcopy_filter_self(Copies, Acc) ->
             S = al_cdr(P),
             case (D =:= S) of
                 true -> xa_air_ra_parcopy_filter_self(al_cdr(Copies), Acc);
-                false -> xa_air_ra_parcopy_filter_self(al_cdr(Copies), [P | Acc])
+                false -> xa_air_ra_parcopy_filter_self(al_cdr(Copies), al_cons(P, Acc))
             end
     end.
 
@@ -4474,10 +4490,10 @@ xa_air_ra_parcopy_seed(Copies, FpLocs, FpSimdAcc, GprAcc) ->
                     xa_air_ra_parcopy_seed(
                         al_cdr(Copies),
                         al_put(al_put(FpLocs, D, true), S, true),
-                        [P | FpSimdAcc],
+                        al_cons(P, FpSimdAcc),
                         GprAcc
                     );
-                false -> xa_air_ra_parcopy_seed(al_cdr(Copies), FpLocs, FpSimdAcc, [P | GprAcc])
+                false -> xa_air_ra_parcopy_seed(al_cdr(Copies), FpLocs, FpSimdAcc, al_cons(P, GprAcc))
             end
     end.
 
@@ -4498,11 +4514,11 @@ xa_air_ra_parcopy_expand(Rem, FpLocs, FpSimdAcc, GprAcc, Changed) ->
                     xa_air_ra_parcopy_expand(
                         al_cdr(Rem),
                         al_put(al_put(FpLocs, D, true), S, true),
-                        [P | FpSimdAcc],
+                        al_cons(P, FpSimdAcc),
                         GprAcc,
                         true
                     );
-                false -> xa_air_ra_parcopy_expand(al_cdr(Rem), FpLocs, FpSimdAcc, [P | GprAcc], Changed)
+                false -> xa_air_ra_parcopy_expand(al_cdr(Rem), FpLocs, FpSimdAcc, al_cons(P, GprAcc), Changed)
             end
     end.
 
@@ -4538,8 +4554,8 @@ xa_air_ra_parcopy_find_ready(Rem, Counts, PrevRev) ->
                 false -> C0
             end,
             case (C =:= 0) of
-                true -> [P | xa_rev_prepend(PrevRev, al_cdr(Rem))];
-                false -> xa_air_ra_parcopy_find_ready(al_cdr(Rem), Counts, [P | PrevRev])
+                true -> al_cons(P, xa_rev_prepend(PrevRev, al_cdr(Rem)));
+                false -> xa_air_ra_parcopy_find_ready(al_cdr(Rem), Counts, al_cons(P, PrevRev))
             end
     end.
 
@@ -4560,16 +4576,16 @@ xa_air_ra_parcopy_rewrite_src(Rem, OldSrc, NewSrc, Acc) ->
         false ->
             P = al_car(Rem),
             case (al_cdr(P) =:= OldSrc) of
-                true -> xa_air_ra_parcopy_rewrite_src(al_cdr(Rem), OldSrc, NewSrc, [[al_car(P) | NewSrc] | Acc]);
-                false -> xa_air_ra_parcopy_rewrite_src(al_cdr(Rem), OldSrc, NewSrc, [P | Acc])
+                true -> xa_air_ra_parcopy_rewrite_src(al_cdr(Rem), OldSrc, NewSrc, al_cons(al_cons(al_car(P), NewSrc), Acc));
+                false -> xa_air_ra_parcopy_rewrite_src(al_cdr(Rem), OldSrc, NewSrc, al_cons(P, Acc))
             end
     end.
 
 %% Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
 xa_air_ra_parcopy_emit_mov(Dst, Src, MemTmp, Acc) ->
     case (al_truthy(xa_air_ra_parcopy_slot_p(Dst)) andalso al_truthy(xa_air_ra_parcopy_slot_p(Src))) of
-        true -> [[mov, Dst, MemTmp] | [[mov, MemTmp, Src] | Acc]];
-        false -> [[mov, Dst, Src] | Acc]
+        true -> [[mov, Dst, MemTmp] | al_cons([mov, MemTmp, Src], Acc)];
+        false -> al_cons([mov, Dst, Src], Acc)
     end.
 
 %% Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded steps.
@@ -4842,7 +4858,7 @@ xa_air_ra_clob_add_regs(Regs, Pos, Cmap) ->
         false ->
             R = al_car(Regs),
             Cur = maps:get(R, Cmap, nil),
-            xa_air_ra_clob_add_regs(al_cdr(Regs), Pos, al_put(Cmap, R, [Pos | Cur]))
+            xa_air_ra_clob_add_regs(al_cdr(Regs), Pos, al_put(Cmap, R, al_cons(Pos, Cur)))
     end.
 
 %% Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers.
@@ -4858,7 +4874,7 @@ xa_air_ra_clob_add_explicit(ClobList, TgtAll, AllPtr, AllPos, Cmap, PosM) ->
                     al_cdr(ClobList),
                     TgtAll,
                     AllPtr,
-                    [Pos | AllPos],
+                    al_cons(Pos, AllPos),
                     Cmap,
                     al_put(PosM, Pos, true)
                 );
@@ -4867,7 +4883,7 @@ xa_air_ra_clob_add_explicit(ClobList, TgtAll, AllPtr, AllPos, Cmap, PosM) ->
                         al_cdr(ClobList),
                         TgtAll,
                         Regs,
-                        [Pos | AllPos],
+                        al_cons(Pos, AllPos),
                         Cmap,
                         al_put(PosM, Pos, true)
                     );
@@ -4891,7 +4907,7 @@ xa_air_ra_clob_filter_sps(Sps, ExplicitPosM, Acc) ->
             P = al_car(Sps),
             case maps:is_key(P, ExplicitPosM) of
                 true -> xa_air_ra_clob_filter_sps(al_cdr(Sps), ExplicitPosM, Acc);
-                false -> xa_air_ra_clob_filter_sps(al_cdr(Sps), ExplicitPosM, [P | Acc])
+                false -> xa_air_ra_clob_filter_sps(al_cdr(Sps), ExplicitPosM, al_cons(P, Acc))
             end
     end.
 
@@ -4974,7 +4990,7 @@ xa_air_ra_soft_uses(Uses, Ipos, M) ->
                 al_cdr(Uses),
                 Ipos,
                 case ((is_list(Con) andalso Con =/= []) andalso (al_car(Con) =:= fixed)) of
-                    true -> al_put(M, al_nth(1, Con), [[Ipos | xa_air_ra_opnd_vid(U)] | maps:get(al_nth(1, Con), M, nil)]);
+                    true -> al_put(M, al_nth(1, Con), al_cons(al_cons(Ipos, xa_air_ra_opnd_vid(U)), maps:get(al_nth(1, Con), M, nil)));
                     false -> M
                 end
             )
@@ -5228,7 +5244,7 @@ xa_air_ra_occ_live(Occ, S, Acc) ->
         true -> Acc;
         false -> case (al_car(al_car(Occ)) < S) of
             true -> xa_air_ra_occ_live(al_cdr(Occ), S, Acc);
-            false -> xa_air_ra_occ_live(al_cdr(Occ), S, [al_car(Occ) | Acc])
+            false -> xa_air_ra_occ_live(al_cdr(Occ), S, al_cons(al_car(Occ), Acc))
         end
     end.
 
@@ -5238,7 +5254,7 @@ xa_air_ra_occ_conflicts(Occ, Rs, S, Acc) ->
         true -> Acc;
         false -> case ((al_car(al_car(Occ)) >= S) andalso
             al_truthy(xa_air_ra_ranges_meet_p(xa_air_ra_iv_ranges(al_cdr(al_car(Occ))), Rs))) of
-            true -> xa_air_ra_occ_conflicts(al_cdr(Occ), Rs, S, [al_car(Occ) | Acc]);
+            true -> xa_air_ra_occ_conflicts(al_cdr(Occ), Rs, S, al_cons(al_car(Occ), Acc));
             false -> xa_air_ra_occ_conflicts(al_cdr(Occ), Rs, S, Acc)
         end
     end.
@@ -5249,7 +5265,7 @@ xa_air_ra_occ_drop(Occ, Ent, Acc) ->
         true -> Acc;
         false -> case (al_car(Occ) =:= Ent) of
             true -> xa_air_ra_occ_drop(al_cdr(Occ), Ent, Acc);
-            false -> xa_air_ra_occ_drop(al_cdr(Occ), Ent, [al_car(Occ) | Acc])
+            false -> xa_air_ra_occ_drop(al_cdr(Occ), Ent, al_cons(al_car(Occ), Acc))
         end
     end.
 
@@ -5316,7 +5332,7 @@ xa_air_ra_pick_free_reg(Cands, Iv, S, ActiveRegs, ClobMap) ->
 %% Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap.
 xa_air_ra_expire_slots(ActHeap, FreeHeap, S) ->
     case ((ActHeap =:= nil orelse ActHeap =:= []) orelse (xa_air_ra_heap_min_key(ActHeap) >= S)) of
-        true -> [ActHeap | FreeHeap];
+        true -> al_cons(ActHeap, FreeHeap);
         false ->
             Slot = xa_air_ra_heap_min_val(ActHeap),
             xa_air_ra_expire_slots(xa_air_ra_heap_pop(ActHeap), xa_air_ra_heap_push(FreeHeap, Slot, Slot), S)
@@ -5432,7 +5448,7 @@ xa_air_ra_ls_evict_and_take(Iv, Preg, AllowGcP, St) ->
                 OtherIv = al_cdr(Ah),
                 OtherVid = xa_air_ra_iv_vid(OtherIv),
                 OtherRk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(OtherIv)),
-                Ar1 = al_put(ActiveRegs, Preg, [[E | Iv] | xa_air_ra_occ_drop(Occ, Ah, nil)]),
+                Ar1 = al_put(ActiveRegs, Preg, al_cons(al_cons(E, Iv), xa_air_ra_occ_drop(Occ, Ah, nil))),
                 case (al_truthy(AllowGcP) andalso (OtherRk =:= val)) of
                     true ->
                         Slot = GcNext,
@@ -5466,7 +5482,7 @@ xa_air_ra_ord_pos_loop(Ord, Idx, M) ->
 %% Appends backward CFG edges `(hdr-pos . latch-pos)` and marks loop-header block IDs for one block's successors.
 xa_air_ra_be_succs_loop(Succs, SrcPos, OrdPos, BeAcc, HdrM) ->
     case (Succs =:= nil orelse Succs =:= []) of
-        true -> [BeAcc | HdrM];
+        true -> al_cons(BeAcc, HdrM);
         false ->
             Sbid = al_car(Succs),
             Spos = maps:get(Sbid, OrdPos, nil),
@@ -5476,7 +5492,7 @@ xa_air_ra_be_succs_loop(Succs, SrcPos, OrdPos, BeAcc, HdrM) ->
                         al_cdr(Succs),
                         SrcPos,
                         OrdPos,
-                        [[Spos | SrcPos] | BeAcc],
+                        al_cons(al_cons(Spos, SrcPos), BeAcc),
                         al_put(HdrM, Sbid, true)
                     );
                 false -> xa_air_ra_be_succs_loop(al_cdr(Succs), SrcPos, OrdPos, BeAcc, HdrM)
@@ -5486,7 +5502,7 @@ xa_air_ra_be_succs_loop(Succs, SrcPos, OrdPos, BeAcc, HdrM) ->
 %% Collects all backward RPO index ranges `(lo . hi)` and loop-header block IDs across `order`.
 xa_air_ra_collect_backedges(Ord, Blks, OrdPos, BeAcc, HdrM) ->
     case (Ord =:= nil orelse Ord =:= []) of
-        true -> [BeAcc | HdrM];
+        true -> al_cons(BeAcc, HdrM);
         false ->
             Bid = al_car(Ord),
             Blk = al_at(Blks, Bid),
@@ -5648,7 +5664,7 @@ xa_air_ra_ls_assign_reg(Iv, Preg, St) ->
     Ar = al_at(St, 1),
     Ar1 = case (S < 0) of
         true -> Ar;
-        false -> al_put(Ar, Preg, [[E | Iv] | xa_air_ra_occ_live(maps:get(Preg, Ar, nil), S, nil)])
+        false -> al_put(Ar, Preg, al_cons(al_cons(E, Iv), xa_air_ra_occ_live(maps:get(Preg, Ar, nil), S, nil)))
     end,
     al_vec([
         Lm1,
@@ -5801,13 +5817,13 @@ xa_air_ra_add_prefs(Ivs, PrefM, Left, Acc) ->
             Iv = al_car(Ivs),
             P = maps:get(xa_air_ra_iv_vid(Iv), PrefM, nil),
             case (P =:= nil orelse P =:= []) of
-                true -> xa_air_ra_add_prefs(al_cdr(Ivs), PrefM, Left, [Iv | Acc]);
+                true -> xa_air_ra_add_prefs(al_cdr(Ivs), PrefM, Left, al_cons(Iv, Acc));
                 false ->
                     xa_air_ra_add_prefs(
                         al_cdr(Ivs),
                         PrefM,
                         al_wrap((Left - 1)),
-                        [al_vec([
+                        al_cons(al_vec([
                             al_at(Iv, 0),
                             al_at(Iv, 1),
                             al_at(Iv, 2),
@@ -5827,7 +5843,7 @@ xa_air_ra_add_prefs(Ivs, PrefM, Left, Acc) ->
                                 false -> nil
                             end,
                             xa_air_ra_iv_croot(Iv)
-                        ]) | Acc]
+                        ]), Acc)
                     )
             end
     end.
@@ -5873,7 +5889,7 @@ xa_air_ra_partner_locs(Ps, LocMap, Acc) ->
                 al_cdr(Ps),
                 LocMap,
                 case is_list(L) of
-                    true -> [L | Acc];
+                    true -> al_cons(L, Acc);
                     false -> Acc
                 end
             )
@@ -6031,7 +6047,7 @@ xa_air_ra_filter_ordered_used(Regs, UsedM, Acc) ->
         false ->
             R = al_car(Regs),
             case maps:is_key(R, UsedM) of
-                true -> xa_air_ra_filter_ordered_used(al_cdr(Regs), UsedM, [R | Acc]);
+                true -> xa_air_ra_filter_ordered_used(al_cdr(Regs), UsedM, al_cons(R, Acc));
                 false -> xa_air_ra_filter_ordered_used(al_cdr(Regs), UsedM, Acc)
             end
     end.
@@ -6039,7 +6055,7 @@ xa_air_ra_filter_ordered_used(Regs, UsedM, Acc) ->
 %% Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
 xa_air_ra_offset_gc_loc_map(Vregs, I, N, K, LocMap, AccM, AccList) ->
     case (I >= N) of
-        true -> [AccM | xa_air_list_to_vec(lists:reverse(AccList))];
+        true -> al_cons(AccM, xa_air_list_to_vec(lists:reverse(AccList)));
         false ->
             Vid = xa_air_ra_vreg_id(al_at(Vregs, I)),
             Loc = maps:get(Vid, LocMap, nil),
@@ -6054,7 +6070,7 @@ xa_air_ra_offset_gc_loc_map(Vregs, I, N, K, LocMap, AccM, AccList) ->
                 K,
                 LocMap,
                 al_put(AccM, Vid, Nloc),
-                [Nloc | AccList]
+                al_cons(Nloc, AccList)
             )
     end.
 
@@ -6082,7 +6098,7 @@ xa_air_ra_lower_uses(Uses, Ipos, LocMap, InFlPre, Acc) ->
                             Ipos,
                             LocMap,
                             InFlPre,
-                            [[Ipos, Vid, 'fixup-in', Preg, Loc, InFlPre, 'mov-noflags'] | Acc]
+                            al_cons([Ipos, Vid, 'fixup-in', Preg, Loc, InFlPre, 'mov-noflags'], Acc)
                         )
                 end;
                 false -> case al_truthy(xa_air_ra_any_slot_p(Loc)) of
@@ -6091,7 +6107,7 @@ xa_air_ra_lower_uses(Uses, Ipos, LocMap, InFlPre, Acc) ->
                         Ipos,
                         LocMap,
                         InFlPre,
-                        [[Ipos, Vid, reload, 'scratch-tmp', Loc, InFlPre, 'mov-noflags'] | Acc]
+                        al_cons([Ipos, Vid, reload, 'scratch-tmp', Loc, InFlPre, 'mov-noflags'], Acc)
                     );
                     false -> xa_air_ra_lower_uses(al_cdr(Uses), Ipos, LocMap, InFlPre, Acc)
                 end
@@ -6121,7 +6137,7 @@ xa_air_ra_lower_defs(Defs, Uses, Ipos, LocMap, FrCur, InFlPre, Acc) ->
                             Uloc = maps:get(Uvid, LocMap, nil),
                             case (Dloc =:= Uloc) of
                                 true -> Acc;
-                                false -> [[Ipos, Dvid, 'tied-copy', Dloc, Uloc, InFlPre, 'mov-noflags'] | Acc]
+                                false -> al_cons([Ipos, Dvid, 'tied-copy', Dloc, Uloc, InFlPre, 'mov-noflags'], Acc)
                             end;
                         false -> Acc
                     end;
@@ -6131,10 +6147,10 @@ xa_air_ra_lower_defs(Defs, Uses, Ipos, LocMap, FrCur, InFlPre, Acc) ->
                 true -> Preg = al_nth(1, Con),
                 case (Dloc =:= Preg) of
                     true -> Acc1;
-                    false -> [[Dpos, Dvid, 'fixup-out', Dloc, Preg, InFlPost, 'mov-noflags'] | Acc1]
+                    false -> al_cons([Dpos, Dvid, 'fixup-out', Dloc, Preg, InFlPost, 'mov-noflags'], Acc1)
                 end;
                 false -> case al_truthy(xa_air_ra_any_slot_p(Dloc)) of
-                    true -> [[Dpos, Dvid, spill, Dloc, 'scratch-tmp', InFlPost, 'mov-noflags'] | Acc1];
+                    true -> al_cons([Dpos, Dvid, spill, Dloc, 'scratch-tmp', InFlPost, 'mov-noflags'], Acc1);
                     false -> Acc1
                 end
             end,
@@ -6144,7 +6160,7 @@ xa_air_ra_lower_defs(Defs, Uses, Ipos, LocMap, FrCur, InFlPre, Acc) ->
 %% Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness.
 xa_air_ra_lower_insts(Minsts, I, N, Bstart, LocMap, FrCur, Acc) ->
     case (I >= N) of
-        true -> [Acc | FrCur];
+        true -> al_cons(Acc, FrCur);
         false ->
             Ipos = al_wrap((Bstart + al_wrap((2 * al_wrap((I + 1)))))),
             FrCur1 = xa_air_ra_advance_fr(Ipos, FrCur),
@@ -6174,7 +6190,7 @@ xa_air_ra_lower_constraints_blks(Blks, Ord, BlkSpans, LocMap, FrCur, Acc) ->
 %% Segregate 16-byte SIMD slots on 16-byte boundaries before 8-byte scalar slots
 xa_air_ra_raw_layout_stats(I, RawNext, RawSizes, N16, N8) ->
     case (I >= RawNext) of
-        true -> [N16 | N8];
+        true -> al_cons(N16, N8);
         false ->
             Sz0 = maps:get(I, RawSizes, nil),
             Sz = case (Sz0 =:= nil orelse Sz0 =:= []) of
@@ -6191,7 +6207,12 @@ xa_air_ra_raw_layout_stats(I, RawNext, RawSizes, N16, N8) ->
 xa_air_ra_mk_saved_root_slots(Roots, Idx, Acc) ->
     case (Roots =:= nil orelse Roots =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_ra_mk_saved_root_slots(al_cdr(Roots), al_wrap((Idx + 1)), [[Idx | al_car(Roots)] | Acc])
+        false ->
+            xa_air_ra_mk_saved_root_slots(
+                al_cdr(Roots),
+                al_wrap((Idx + 1)),
+                al_cons(al_cons(Idx, al_car(Roots)), Acc)
+            )
     end.
 
 %% Region-based arena-exit scrub plan:
@@ -6262,7 +6283,7 @@ xa_air_ra_scrub_locs_for_ae(Ivs, ClosingRid, ResVids, LiveLocs, LocMap, Target, 
                                         LocMap,
                                         Target,
                                         al_put(Seen, Loc, true),
-                                        [Loc | Acc]
+                                        al_cons(Loc, Acc)
                                     );
                                 false -> xa_air_ra_scrub_locs_for_ae(al_cdr(Ivs), ClosingRid, ResVids, LiveLocs, LocMap, Target, Seen, Acc)
                             end
@@ -6282,7 +6303,7 @@ xa_air_ra_build_scrub_plan(AeList, Ivs, LocMap, Target, Acc) ->
             ClosingRid = al_nth(2, Ae),
             LiveLocs = xa_air_ra_live_across_ae_locs(Ivs, AePos, LocMap, #{}),
             ScrubLocs = xa_air_ra_scrub_locs_for_ae(Ivs, ClosingRid, ResVids, LiveLocs, LocMap, Target, #{}, nil),
-            xa_air_ra_build_scrub_plan(al_cdr(AeList), Ivs, LocMap, Target, [[AePos, ScrubLocs] | Acc])
+            xa_air_ra_build_scrub_plan(al_cdr(AeList), Ivs, LocMap, Target, al_cons([AePos, ScrubLocs], Acc))
     end.
 
 %% Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
@@ -6314,7 +6335,7 @@ xa_air_ra_map_ec_pairs(Pairs, LocMap, VrepM, Acc) ->
                         al_cdr(Pairs),
                         LocMap,
                         VrepM,
-                        [[xa_air_ra_parcopy_tag_loc(Dvid, Dloc, VrepM) | xa_air_ra_parcopy_tag_loc(Svid, Sloc, VrepM)] | Acc]
+                        al_cons(al_cons(xa_air_ra_parcopy_tag_loc(Dvid, Dloc, VrepM), xa_air_ra_parcopy_tag_loc(Svid, Sloc, VrepM)), Acc)
                     );
                 false -> xa_air_ra_map_ec_pairs(al_cdr(Pairs), LocMap, VrepM, Acc)
             end
@@ -6329,7 +6350,7 @@ xa_air_ra_resolve_blk_ecs(Ecs, Bid, LocMap, VrepM, TmpReg, Acc) ->
             Sbid = al_nth(0, E),
             LocPairs = xa_air_ra_map_ec_pairs(al_nth(1, E), LocMap, VrepM, nil),
             Movs = xa_air_ra_resolve_parcopy(LocPairs, TmpReg),
-            xa_air_ra_resolve_blk_ecs(al_cdr(Ecs), Bid, LocMap, VrepM, TmpReg, [[Bid, Sbid, Movs] | Acc])
+            xa_air_ra_resolve_blk_ecs(al_cdr(Ecs), Bid, LocMap, VrepM, TmpReg, al_cons([Bid, Sbid, Movs], Acc))
     end.
 
 %% Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
@@ -6404,7 +6425,7 @@ xa_air_ra_build_vrep_map(Vregs, I, N, M) ->
 xa_air_ra_span_csps_loop(V, K, E, Acc) ->
     case ((K >= al_len(V)) orelse (al_at(V, K) >= E)) of
         true -> lists:reverse(Acc);
-        false -> xa_air_ra_span_csps_loop(V, al_wrap((K + 1)), E, [al_at(V, K) | Acc])
+        false -> xa_air_ra_span_csps_loop(V, al_wrap((K + 1)), E, al_cons(al_at(V, K), Acc))
     end.
 
 %% Cold-safepoint positions an interval with only a linear span (s, e) may be live across.
@@ -6423,7 +6444,7 @@ xa_air_ra_save_add(Ps, CspM, Ent, M) ->
                 al_cdr(Ps),
                 CspM,
                 Ent,
-                al_put(M, al_car(Ps), [Ent | maps:get(al_car(Ps), M, nil)])
+                al_put(M, al_car(Ps), al_cons(Ent, maps:get(al_car(Ps), M, nil)))
             );
             false -> xa_air_ra_save_add(al_cdr(Ps), CspM, Ent, M)
         end
@@ -6476,7 +6497,7 @@ xa_air_ra_ranges_keep_across(Ps, Rs, Acc) ->
             true -> xa_air_ra_ranges_keep_across(Ps, al_cdr(Rs), Acc);
             false -> case (al_car(al_car(Rs)) >= al_car(Ps)) of
                 true -> xa_air_ra_ranges_keep_across(al_cdr(Ps), Rs, Acc);
-                false -> xa_air_ra_ranges_keep_across(al_cdr(Ps), Rs, [al_car(Ps) | Acc])
+                false -> xa_air_ra_ranges_keep_across(al_cdr(Ps), Rs, al_cons(al_car(Ps), Acc))
             end
         end
     end.
@@ -6498,7 +6519,7 @@ xa_air_ra_save_assign(Ents, GcBase, RawBase, Kv, Kr, Acc) ->
                     RawBase,
                     al_wrap((Kv + 1)),
                     Kr,
-                    [[Loc, ['gc-slot', al_wrap((GcBase + Kv))], Rk] | Acc]
+                    al_cons([Loc, ['gc-slot', al_wrap((GcBase + Kv))], Rk], Acc)
                 );
                 false -> case (Rk =:= simd) of
                     true -> error(("air-ra: SIMD register live across a cold safepoint: " ++ Loc));
@@ -6508,7 +6529,7 @@ xa_air_ra_save_assign(Ents, GcBase, RawBase, Kv, Kr, Acc) ->
                         RawBase,
                         Kv,
                         al_wrap((Kr + 1)),
-                        [[Loc, ['raw-slot', al_wrap((RawBase + Kr))], Rk] | Acc]
+                        al_cons([Loc, ['raw-slot', al_wrap((RawBase + Kr))], Rk], Acc)
                     )
                 end
             end
@@ -6532,7 +6553,7 @@ xa_air_ra_save_plan_loop(Poss, Grp, GcBase, RawBase, Kg, Kr, Acc) ->
                         RawBase,
                         xa_air_ra_max2(Kg, al_nth(1, R)),
                         xa_air_ra_max2(Kr, al_nth(2, R)),
-                        [[al_car(Poss) | al_nth(0, R)] | Acc]
+                        al_cons(al_cons(al_car(Poss), al_nth(0, R)), Acc)
                     )
             end
     end.
@@ -6730,7 +6751,7 @@ xa_air_ra_finalize_frame_and_res(Mode, Mfn, Target, Order, Ivinfo, Ivs, LocMap, 
 %% Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
 xa_air_ra_scan_allocas_insts(Insts, I, N, Tot, OffsM) ->
     case (I >= N) of
-        true -> [Tot | OffsM];
+        true -> al_cons(Tot, OffsM);
         false ->
             Inst = xa_air_v_inst_at(Insts, I),
             Opstr = al_str(xa_air_inst_op(Inst)),
@@ -6772,7 +6793,7 @@ xa_air_ra_scan_allocas_insts(Insts, I, N, Tot, OffsM) ->
 %% Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
 xa_air_ra_scan_allocas_blks(Blocks, B, Nb, Tot, OffsM) ->
     case (B >= Nb) of
-        true -> [Tot | OffsM];
+        true -> al_cons(Tot, OffsM);
         false ->
             Blk = xa_air_v_blk_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
@@ -6926,8 +6947,8 @@ xa_air_ra_sink_exits_loop(Ord, Blks, Keep, Sink) ->
         false ->
             Bid = al_car(Ord),
             case al_truthy(xa_air_ra_sinkable_exit_p(al_at(Blks, Bid), Bid)) of
-                true -> xa_air_ra_sink_exits_loop(al_cdr(Ord), Blks, Keep, [Bid | Sink]);
-                false -> xa_air_ra_sink_exits_loop(al_cdr(Ord), Blks, [Bid | Keep], Sink)
+                true -> xa_air_ra_sink_exits_loop(al_cdr(Ord), Blks, Keep, al_cons(Bid, Sink));
+                false -> xa_air_ra_sink_exits_loop(al_cdr(Ord), Blks, al_cons(Bid, Keep), Sink)
             end
     end.
 
@@ -7032,7 +7053,7 @@ xa_air_ra_minsts_flag_p(Minsts, I, N, Mask) ->
 %% Collects (hoisted-set . pred -> reversed list of hoisted trap blocks) over a block order.
 xa_air_ra_trap_hoist_map(Ord, Blks, Preds, Hset, Pm) ->
     case (Ord =:= nil orelse Ord =:= []) of
-        true -> [Hset | Pm];
+        true -> al_cons(Hset, Pm);
         false ->
             Bid = al_car(Ord),
             case al_truthy(xa_air_ra_hoistable_trap_p(al_at(Blks, Bid), Bid, Preds)) of
@@ -7043,7 +7064,7 @@ xa_air_ra_trap_hoist_map(Ord, Blks, Preds, Hset, Pm) ->
                         Blks,
                         Preds,
                         al_put(Hset, Bid, true),
-                        al_put(Pm, P, [Bid | maps:get(P, Pm, nil)])
+                        al_put(Pm, P, al_cons(Bid, maps:get(P, Pm, nil)))
                     );
                 false -> xa_air_ra_trap_hoist_map(al_cdr(Ord), Blks, Preds, Hset, Pm)
             end
@@ -7064,8 +7085,8 @@ xa_air_ra_hoist_traps_loop(Ord, Hset, Pm, Acc) ->
                         Hset,
                         Pm,
                         case (Hs =:= nil orelse Hs =:= []) of
-                            true -> [Bid | Acc];
-                            false -> xa_append_fast(Hs, [Bid | Acc])
+                            true -> al_cons(Bid, Acc);
+                            false -> xa_append_fast(Hs, al_cons(Bid, Acc))
                         end
                     )
             end
@@ -7283,7 +7304,7 @@ xa_air_ra_fast_scan_insts(Minsts, I, N, BlkStart, Bid, IdMap, SpCnt, CallCnt, As
             BlkEnd = al_wrap((BlkStart + al_wrap((2 * al_wrap((N + 1)))))),
             FrAcc1 = case (FlagOpen =:= nil orelse FlagOpen =:= []) of
                 true -> FrAcc;
-                false -> [[FlagOpen | BlkEnd] | FrAcc]
+                false -> al_cons(al_cons(FlagOpen, BlkEnd), FrAcc)
             end,
             [
                 BlkEnd,
@@ -7323,11 +7344,11 @@ xa_air_ra_fast_scan_insts(Minsts, I, N, BlkStart, Bid, IdMap, SpCnt, CallCnt, As
             FclobAcc1 = case ((not (FlagOpen =:= nil orelse FlagOpen =:= [])) andalso
                 (not al_truthy(FuseP)) andalso
                 (al_truthy(FdefP) orelse al_truthy(CallP) orelse al_truthy(xa_air_ra_in_list_p("flags", Clobs)))) of
-                true -> [Ipos | FclobAcc];
+                true -> al_cons(Ipos, FclobAcc);
                 false -> FclobAcc
             end,
             FrAcc1_1 = case (al_truthy(FuseP) andalso (not (FlagOpen =:= nil orelse FlagOpen =:= []))) of
-                true -> [[FlagOpen | Ipos] | FrAcc];
+                true -> al_cons(al_cons(FlagOpen, Ipos), FrAcc);
                 false -> FrAcc
             end,
             FlagOpen1 = case al_truthy(FdefP) of
@@ -7406,23 +7427,23 @@ xa_air_ra_fast_scan_insts(Minsts, I, N, BlkStart, Bid, IdMap, SpCnt, CallCnt, As
                         true -> 1;
                         false -> Rid0
                     end,
-                    [Rid | AstkAfterExit];
+                    al_cons(Rid, AstkAfterExit);
                 false -> AstkAfterExit
             end,
             SpAcc1 = case al_truthy(SpP) of
-                true -> [Ipos | SpAcc];
+                true -> al_cons(Ipos, SpAcc);
                 false -> SpAcc
             end,
             CallAcc1 = case al_truthy(CallP) of
-                true -> [Ipos | CallAcc];
+                true -> al_cons(Ipos, CallAcc);
                 false -> CallAcc
             end,
             ClobAcc1 = case (Clobs =:= nil orelse Clobs =:= []) of
                 true -> ClobAcc;
-                false -> [[Ipos | Clobs] | ClobAcc]
+                false -> al_cons(al_cons(Ipos, Clobs), ClobAcc)
             end,
             AeAcc1 = case al_truthy(AexitP) of
-                true -> [[Ipos, xa_air_ra_liv_opnds_vids(Defs, nil), ClosingRid] | AeAcc];
+                true -> al_cons([Ipos, xa_air_ra_liv_opnds_vids(Defs, nil), ClosingRid], AeAcc);
                 false -> AeAcc
             end,
             xa_air_ra_fast_scan_insts(
@@ -7557,7 +7578,7 @@ xa_air_ra_fast_scan_blks(Blks, Ord, IdMap, ArenaIn, CurPos, DefBlk, CrossM, SpCr
                 FclobAcc
             ),
             BlkEnd = al_nth(0, Ir),
-            Bs1 = al_put(BlkSpans, Bid, [BlkStart | BlkEnd]),
+            Bs1 = al_put(BlkSpans, Bid, al_cons(BlkStart, BlkEnd)),
             xa_air_ra_fast_scan_blks(
                 Blks,
                 al_cdr(Ord),
@@ -7591,7 +7612,7 @@ xa_air_ra_fast_pick_local(Pool, S, E, ClobMap) ->
             R = al_car(Pool),
             case al_truthy(xa_air_ra_reg_clobbered_p(R, S, E, ClobMap)) of
                 true -> xa_air_ra_fast_pick_local(al_cdr(Pool), S, E, ClobMap);
-                false -> [R | al_cdr(Pool)]
+                false -> al_cons(R, al_cdr(Pool))
             end
     end.
 
@@ -7662,7 +7683,7 @@ xa_air_ra_fast_assign_safe(Vregs, I, N, Target, CrossM, SpCrossM, CallCrossM, Ar
                             al_wrap((GcNext + 1)),
                             RawNext,
                             RawSizes,
-                            [Iv | IvAcc],
+                            al_cons(Iv, IvAcc),
                             BlkPools
                         );
                     false ->
@@ -7688,7 +7709,7 @@ xa_air_ra_fast_assign_safe(Vregs, I, N, Target, CrossM, SpCrossM, CallCrossM, Ar
                             GcNext,
                             al_wrap((RawNext + 1)),
                             al_put(RawSizes, RawNext, Sz),
-                            [Iv | IvAcc],
+                            al_cons(Iv, IvAcc),
                             BlkPools
                         )
                 end;
@@ -7714,8 +7735,8 @@ xa_air_ra_fast_assign_safe(Vregs, I, N, Target, CrossM, SpCrossM, CallCrossM, Ar
                                 GcNext,
                                 RawNext,
                                 RawSizes,
-                                [Iv | IvAcc],
-                                al_put(BlkPools, MyBlk, [Lscr | al_cdr(Pick)])
+                                al_cons(Iv, IvAcc),
+                                al_put(BlkPools, MyBlk, al_cons(Lscr, al_cdr(Pick)))
                             );
                         false ->
                             Sz_1 = case (Rk =:= simd) of
@@ -7740,7 +7761,7 @@ xa_air_ra_fast_assign_safe(Vregs, I, N, Target, CrossM, SpCrossM, CallCrossM, Ar
                                 GcNext,
                                 al_wrap((RawNext + 1)),
                                 al_put(RawSizes, RawNext, Sz_1),
-                                [Iv | IvAcc],
+                                al_cons(Iv, IvAcc),
                                 BlkPools
                             )
                     end;
@@ -7764,8 +7785,8 @@ xa_air_ra_fast_assign_safe(Vregs, I, N, Target, CrossM, SpCrossM, CallCrossM, Ar
                             GcNext,
                             RawNext,
                             RawSizes,
-                            [Iv | IvAcc],
-                            al_put(BlkPools, MyBlk, [al_cdr(Pick_1) | Lfp])
+                            al_cons(Iv, IvAcc),
+                            al_put(BlkPools, MyBlk, al_cons(al_cdr(Pick_1), Lfp))
                         );
                         false -> case (al_truthy(AllowGcP) andalso (Rk =:= val)) of
                             true -> xa_air_ra_fast_assign_safe(
@@ -7786,7 +7807,7 @@ xa_air_ra_fast_assign_safe(Vregs, I, N, Target, CrossM, SpCrossM, CallCrossM, Ar
                                 al_wrap((GcNext + 1)),
                                 RawNext,
                                 RawSizes,
-                                [Iv | IvAcc],
+                                al_cons(Iv, IvAcc),
                                 BlkPools
                             );
                             false -> xa_air_ra_fast_assign_safe(
@@ -7807,7 +7828,7 @@ xa_air_ra_fast_assign_safe(Vregs, I, N, Target, CrossM, SpCrossM, CallCrossM, Ar
                                 GcNext,
                                 al_wrap((RawNext + 1)),
                                 al_put(RawSizes, RawNext, 8),
-                                [Iv | IvAcc],
+                                al_cons(Iv, IvAcc),
                                 BlkPools
                             )
                         end
@@ -8024,7 +8045,7 @@ xa_air_ra_chk_all_present(Regs, SavedM, Label, Errs) ->
                         al_cdr(Regs),
                         SavedM,
                         Label,
-                        [(Label ++ (": missing saved reg " ++ R)) | Errs]
+                        al_cons((Label ++ (": missing saved reg " ++ R)), Errs)
                     );
                 false -> xa_air_ra_chk_all_present(al_cdr(Regs), SavedM, Label, Errs)
             end
@@ -8047,7 +8068,7 @@ xa_air_ra_chk_loc_vec(Vregs, I, N, LocVec, LocMap, Errs) ->
                         N,
                         LocVec,
                         LocMap,
-                        [("loc-vec mismatch at index " ++ al_str(I)) | Errs]
+                        al_cons(("loc-vec mismatch at index " ++ al_str(I)), Errs)
                     )
             end
     end.
@@ -8081,31 +8102,31 @@ xa_air_ra_chk_ivs_loop(Ivs, LocMap, Target, CountedP, KRoots, NGcSlots, SavedRoo
                         ClobMap,
                         Buckets,
                         RawSizes,
-                        [("missing allocation for vreg " ++ al_str(Vid)) | Errs]
+                        al_cons(("missing allocation for vreg " ++ al_str(Vid)), Errs)
                     );
                 false ->
                     Errs1 = case (is_list(Loc) andalso
                         (al_truthy(xa_air_ra_tgt_is_pinned_p(Target, Loc)) orelse
                             al_truthy(xa_air_ra_tgt_is_reserved_p(Target, Loc)))) of
-                        true -> [("pinned/reserved reg assigned to vreg " ++ (al_str(Vid) ++ (": " ++ Loc))) | Errs];
+                        true -> al_cons(("pinned/reserved reg assigned to vreg " ++ (al_str(Vid) ++ (": " ++ Loc))), Errs);
                         false -> Errs
                     end,
                     Errs2 = case (not al_truthy(xa_air_ra_chk_loc_allowed_p(Rk, CrossSp, CrossCall, CountedP, Loc, Target))) of
-                        true -> [("R1/R2 violation on vreg " ++ (al_str(Vid) ++ (" loc=" ++ format_sexp(Loc)))) | Errs1];
+                        true -> al_cons(("R1/R2 violation on vreg " ++ (al_str(Vid) ++ (" loc=" ++ format_sexp(Loc)))), Errs1);
                         false -> Errs1
                     end,
                     Errs3 = case (al_truthy(MustSpill) andalso (not al_truthy(xa_air_ra_any_slot_p(Loc)))) of
-                        true -> [("catch handler live-in not spilled for vreg " ++ al_str(Vid)) | Errs2];
+                        true -> al_cons(("catch handler live-in not spilled for vreg " ++ al_str(Vid)), Errs2);
                         false -> Errs2
                     end,
                     Errs4 = case is_list(Loc) of
                         true ->
                             case (al_truthy(xa_air_ra_tgt_is_root_p(Target, Loc)) andalso (not maps:is_key(Loc, SavedRootM))) of
-                                true -> [("R4 violation: used root reg not in saved-roots: " ++ Loc) | Errs3];
+                                true -> al_cons(("R4 violation: used root reg not in saved-roots: " ++ Loc), Errs3);
                                 false -> case (al_truthy(xa_air_ra_tgt_is_rawsave_p(Target, Loc)) andalso (not maps:is_key(Loc, SavedRawM))) of
-                                    true -> [("used rawsave reg not in saved-rawsave: " ++ Loc) | Errs3];
+                                    true -> al_cons(("used rawsave reg not in saved-rawsave: " ++ Loc), Errs3);
                                     false -> case (al_truthy(xa_air_ra_tgt_is_fpsave_p(Target, Loc)) andalso (not maps:is_key(Loc, SavedFpM))) of
-                                        true -> [("used fpsave reg not in saved-fpsave: " ++ Loc) | Errs3];
+                                        true -> al_cons(("used fpsave reg not in saved-fpsave: " ++ Loc), Errs3);
                                         false -> Errs3
                                     end
                                 end
@@ -8114,11 +8135,11 @@ xa_air_ra_chk_ivs_loop(Ivs, LocMap, Target, CountedP, KRoots, NGcSlots, SavedRoo
                     end,
                     Errs5 = case (al_truthy(xa_air_ra_gc_slot_p(Loc)) andalso
                         ((not al_truthy(CountedP)) orelse (al_nth(1, Loc) < KRoots) orelse (al_nth(1, Loc) >= NGcSlots))) of
-                        true -> [("R4 violation: gc-slot out of range or collides with saved-roots: " ++ format_sexp(Loc)) | Errs4];
+                        true -> al_cons(("R4 violation: gc-slot out of range or collides with saved-roots: " ++ format_sexp(Loc)), Errs4);
                         false -> Errs4
                     end,
                     Errs6 = case (is_list(Loc) andalso (S >= 0) andalso al_truthy(xa_air_ra_iv_clobbered_p(Loc, Iv, ClobMap))) of
-                        true -> [("clobber violation on vreg " ++ (al_str(Vid) ++ (" reg=" ++ Loc))) | Errs5];
+                        true -> al_cons(("clobber violation on vreg " ++ (al_str(Vid) ++ (" reg=" ++ Loc))), Errs5);
                         false -> Errs5
                     end,
                     RawSizes1 = case al_truthy(xa_air_ra_raw_slot_p(Loc)) of
@@ -8142,7 +8163,7 @@ xa_air_ra_chk_ivs_loop(Ivs, LocMap, Target, CountedP, KRoots, NGcSlots, SavedRoo
                     Buckets1 = case ((S >= 0) andalso (not is_list(Loc))) of
                         true ->
                             Cur = maps:get(Loc, Buckets, nil),
-                            al_put(Buckets, Loc, [Iv | Cur]);
+                            al_put(Buckets, Loc, al_cons(Iv, Cur));
                         false -> Buckets
                     end,
                     xa_air_ra_chk_ivs_loop(
@@ -8174,7 +8195,7 @@ xa_air_ra_chk_bucket_sorted(SortedIvs, PrevIv, Loc, AdjM, Errs) ->
             case ((not (PrevIv =:= nil orelse PrevIv =:= [])) andalso
                 (xa_air_ra_iv_start(Cur) =< xa_air_ra_iv_end(PrevIv)) andalso
                 (not ((xa_air_ra_iv_start(Cur) =:= xa_air_ra_iv_end(PrevIv)) andalso
-                    maps:is_key([xa_air_ra_iv_vid(Cur) | xa_air_ra_iv_vid(PrevIv)], AdjM)))) of
+                    maps:is_key(al_cons(xa_air_ra_iv_vid(Cur), xa_air_ra_iv_vid(PrevIv)), AdjM)))) of
                 true ->
                     xa_air_ra_chk_bucket_sorted(
                         al_cdr(SortedIvs),
@@ -8184,7 +8205,7 @@ xa_air_ra_chk_bucket_sorted(SortedIvs, PrevIv, Loc, AdjM, Errs) ->
                         end,
                         Loc,
                         AdjM,
-                        [("overlap at loc " ++ (format_sexp(Loc) ++ (" between vregs " ++ (al_str(xa_air_ra_iv_vid(PrevIv)) ++ (" and " ++ al_str(xa_air_ra_iv_vid(Cur))))))) | Errs]
+                        al_cons(("overlap at loc " ++ (format_sexp(Loc) ++ (" between vregs " ++ (al_str(xa_air_ra_iv_vid(PrevIv)) ++ (" and " ++ al_str(xa_air_ra_iv_vid(Cur))))))), Errs)
                     );
                 false ->
                     xa_air_ra_chk_bucket_sorted(
@@ -8209,7 +8230,7 @@ xa_air_ra_chk_adj_pairs(Pairs, M) ->
             true -> xa_air_ra_chk_adj_pairs(al_cdr(Pairs), M);
             false -> xa_air_ra_chk_adj_pairs(
                 al_cdr(Pairs),
-                al_put(M, [al_car(al_car(Pairs)) | al_cdr(al_car(Pairs))], true)
+                al_put(M, al_cons(al_car(al_car(Pairs)), al_cdr(al_car(Pairs))), true)
             )
         end
     end.
@@ -8258,7 +8279,7 @@ xa_air_ra_chk_saved_root_slots_order(SavedRoots, Idx, Errs) ->
                     xa_air_ra_chk_saved_root_slots_order(
                         al_cdr(SavedRoots),
                         al_wrap((Idx + 1)),
-                        [("R4 violation: saved-root slot mismatch at index " ++ al_str(Idx)) | Errs]
+                        al_cons(("R4 violation: saved-root slot mismatch at index " ++ al_str(Idx)), Errs)
                     )
             end
     end.
@@ -8284,7 +8305,7 @@ xa_air_ra_chk_moves_flags(Moves, FlagRanges, Errs) ->
                     xa_air_ra_chk_moves_flags(
                         al_cdr(Moves),
                         FlagRanges,
-                        [("flag-liveness violation at pos " ++ al_str(Pos)) | Errs]
+                        al_cons(("flag-liveness violation at pos " ++ al_str(Pos)), Errs)
                     );
                 false -> xa_air_ra_chk_moves_flags(al_cdr(Moves), FlagRanges, Errs)
             end
@@ -8297,7 +8318,7 @@ xa_air_ra_chk_flag_clobs(Fclobs, Errs) ->
         false ->
             xa_air_ra_chk_flag_clobs(
                 al_cdr(Fclobs),
-                [("flag-clobbering MIR op inside flag-live range at pos " ++ al_str(al_car(Fclobs))) | Errs]
+                al_cons(("flag-clobbering MIR op inside flag-live range at pos " ++ al_str(al_car(Fclobs))), Errs)
             )
     end.
 
@@ -8337,7 +8358,7 @@ xa_air_ra_chk_inst_uses_con(Uses, Ipos, LocMap, MvMap, Errs) ->
                                         Ipos,
                                         LocMap,
                                         MvMap,
-                                        [("fixed use constraint unlowered for vreg " ++ (al_str(Vid) ++ (" at pos " ++ al_str(Ipos)))) | Errs]
+                                        al_cons(("fixed use constraint unlowered for vreg " ++ (al_str(Vid) ++ (" at pos " ++ al_str(Ipos)))), Errs)
                                     )
                             end
                     end;
@@ -8375,7 +8396,7 @@ xa_air_ra_chk_inst_defs_con(Defs, Uses, Ipos, LocMap, MvMap, Errs) ->
                                     Ipos,
                                     LocMap,
                                     MvMap,
-                                    [("fixed def constraint unlowered for vreg " ++ (al_str(Dvid) ++ (" at pos " ++ al_str(Dpos)))) | Errs]
+                                    al_cons(("fixed def constraint unlowered for vreg " ++ (al_str(Dvid) ++ (" at pos " ++ al_str(Dpos)))), Errs)
                                 )
                         end
                 end;
@@ -8400,7 +8421,7 @@ xa_air_ra_chk_inst_defs_con(Defs, Uses, Ipos, LocMap, MvMap, Errs) ->
                                                 Ipos,
                                                 LocMap,
                                                 MvMap,
-                                                [("tied def constraint unlowered for vreg " ++ (al_str(Dvid) ++ (" at pos " ++ al_str(Ipos)))) | Errs]
+                                                al_cons(("tied def constraint unlowered for vreg " ++ (al_str(Dvid) ++ (" at pos " ++ al_str(Ipos)))), Errs)
                                             )
                                     end
                             end;
@@ -8471,7 +8492,7 @@ xa_air_ra_chk_ae_missing(Expected, ScrubM, AePos, Errs) ->
                         al_cdr(Expected),
                         ScrubM,
                         AePos,
-                        [("arena-exit scrub missing loc " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(AePos)))) | Errs]
+                        al_cons(("arena-exit scrub missing loc " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(AePos)))), Errs)
                     );
                 false -> xa_air_ra_chk_ae_missing(al_cdr(Expected), ScrubM, AePos, Errs)
             end
@@ -8489,7 +8510,7 @@ xa_air_ra_chk_ae_live(ScrubLocs, LiveLocs, AePos, Errs) ->
                         al_cdr(ScrubLocs),
                         LiveLocs,
                         AePos,
-                        [("arena-exit scrub overwrites live loc " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(AePos)))) | Errs]
+                        al_cons(("arena-exit scrub overwrites live loc " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(AePos)))), Errs)
                     );
                 false -> xa_air_ra_chk_ae_live(al_cdr(ScrubLocs), LiveLocs, AePos, Errs)
             end
@@ -8522,7 +8543,7 @@ xa_air_ra_chk_arena_exits(AeList, ScrubPlan, Ivs, LocMap, Target, AeM, Errs) ->
                         LocMap,
                         Target,
                         AeM,
-                        [("missing scrub-plan entry for arena-exit at pos " ++ al_str(AePos)) | Errs]
+                        al_cons(("missing scrub-plan entry for arena-exit at pos " ++ al_str(AePos)), Errs)
                     );
                 false ->
                     Slocs = al_nth(1, Entry),
@@ -8544,7 +8565,7 @@ xa_air_ra_chk_parcopy_movs(Movs, Errs) ->
                 (al_car(M) =:= mov) andalso
                 al_truthy(xa_air_ra_parcopy_slot_p(al_nth(1, M))) andalso
                 al_truthy(xa_air_ra_parcopy_slot_p(al_nth(2, M)))) of
-                true -> xa_air_ra_chk_parcopy_movs(al_cdr(Movs), ["parcopy emitted illegal mem-to-mem mov" | Errs]);
+                true -> xa_air_ra_chk_parcopy_movs(al_cdr(Movs), al_cons("parcopy emitted illegal mem-to-mem mov", Errs));
                 false -> xa_air_ra_chk_parcopy_movs(al_cdr(Movs), Errs)
             end
     end.
@@ -8556,7 +8577,7 @@ xa_air_ra_chk_parcopies(Pcs, Errs) ->
         false ->
             Movs = al_nth(2, al_car(Pcs)),
             case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
-                true -> xa_air_ra_chk_parcopies(al_cdr(Pcs), [("parcopy error: " ++ al_nth(1, Movs)) | Errs]);
+                true -> xa_air_ra_chk_parcopies(al_cdr(Pcs), al_cons(("parcopy error: " ++ al_nth(1, Movs)), Errs));
                 false -> xa_air_ra_chk_parcopies(al_cdr(Pcs), xa_air_ra_chk_parcopy_movs(Movs, Errs))
             end
     end.
@@ -8565,7 +8586,7 @@ xa_air_ra_chk_parcopies(Pcs, Errs) ->
 % -spec xa_air_ra_chk_sum_raw_sizes(xa_air_ra_iset(), xa_air_ra_int_map(), integer(), integer()) -> xa_air_ra_int_pair().
 xa_air_ra_chk_sum_raw_sizes(Keys, RawSizes, N16, N8) ->
     case (Keys =:= nil orelse Keys =:= []) of
-        true -> [N16 | N8];
+        true -> al_cons(N16, N8);
         false ->
             Sz = maps:get(al_car(Keys), RawSizes, nil),
             case (Sz > 8) of
@@ -8620,12 +8641,12 @@ xa_air_ra_chk_precise_vids(Vids, Defs, SpP, CallP, CspP, Clobs, Ents, LocMap, Vr
                         Loc,
                         Target
                     )))) of
-                    true -> [("live-across violation on vreg " ++ (al_str(Vid) ++ (" loc=" ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))))) | Errs];
+                    true -> al_cons(("live-across violation on vreg " ++ (al_str(Vid) ++ (" loc=" ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))))), Errs);
                     false -> case (is_list(Loc) andalso al_truthy(xa_air_ra_in_list_p(Loc, Clobs))) of
-                        true -> [("live-across clobber of vreg " ++ (al_str(Vid) ++ (" reg=" ++ (Loc ++ (" at pos " ++ al_str(Ipos)))))) | Errs];
+                        true -> al_cons(("live-across clobber of vreg " ++ (al_str(Vid) ++ (" reg=" ++ (Loc ++ (" at pos " ++ al_str(Ipos)))))), Errs);
                         false -> case (al_truthy(CsaveP) andalso
                             ((Rk =:= simd) orelse (not al_truthy(xa_air_ra_chk_plan_has_p(Ents, Loc, Rk))))) of
-                            true -> [("cold-safepoint save missing for vreg " ++ (al_str(Vid) ++ (" reg=" ++ (Loc ++ (" at pos " ++ al_str(Ipos)))))) | Errs];
+                            true -> al_cons(("cold-safepoint save missing for vreg " ++ (al_str(Vid) ++ (" reg=" ++ (Loc ++ (" at pos " ++ al_str(Ipos)))))), Errs);
                             false -> Errs
                         end
                     end
@@ -8846,9 +8867,9 @@ xa_air_ra_chk_def_interf(Defs, Dset, Live, Occ, LocMap, Ccm, Seen, Ipos, Errs) -
             Errs1 = case (Loc =:= nil orelse Loc =:= []) of
                 true -> Errs;
                 false -> case maps:is_key(Loc, Seen) of
-                    true -> [("interference: two defs share " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))) | Errs];
+                    true -> al_cons(("interference: two defs share " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))), Errs);
                     false -> case (not (W =:= nil orelse W =:= [])) of
-                        true -> [("interference: def of vreg " ++ (al_str(D) ++ (" overwrites live vreg " ++ (al_str(W) ++ (" in " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))))))) | Errs];
+                        true -> al_cons(("interference: def of vreg " ++ (al_str(D) ++ (" overwrites live vreg " ++ (al_str(W) ++ (" in " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))))))), Errs);
                         false -> Errs
                     end
                 end
@@ -8881,7 +8902,7 @@ xa_air_ra_chk_early_uses(D, Dloc, Uses, LocMap, Ipos, Errs) ->
                 al_cdr(Uses),
                 LocMap,
                 Ipos,
-                [("interference: early-clobber def of vreg " ++ (al_str(D) ++ (" shares a use location at pos " ++ al_str(Ipos)))) | Errs]
+                al_cons(("interference: early-clobber def of vreg " ++ (al_str(D) ++ (" shares a use location at pos " ++ al_str(Ipos)))), Errs)
             );
             false -> xa_air_ra_chk_early_uses(D, Dloc, al_cdr(Uses), LocMap, Ipos, Errs)
         end
@@ -8919,7 +8940,7 @@ xa_air_ra_chk_list_drop(Ws, V, Acc) ->
         true -> Acc;
         false -> case (al_car(Ws) =:= V) of
             true -> xa_air_ra_chk_list_drop(al_cdr(Ws), V, Acc);
-            false -> xa_air_ra_chk_list_drop(al_cdr(Ws), V, [al_car(Ws) | Acc])
+            false -> xa_air_ra_chk_list_drop(al_cdr(Ws), V, al_cons(al_car(Ws), Acc))
         end
     end.
 
@@ -8953,7 +8974,7 @@ xa_air_ra_chk_occ_kill(Defs, Occ, LocMap) ->
 %% copy class; returns `(occ . errs)`.
 xa_air_ra_chk_occ_gen(Vids, Live, Occ, LocMap, Ccm, Ipos, Errs) ->
     case (Vids =:= nil orelse Vids =:= []) of
-        true -> [Occ | Errs];
+        true -> al_cons(Occ, Errs);
         false ->
             V = al_car(Vids),
             Loc = maps:get(V, LocMap, nil),
@@ -8964,7 +8985,7 @@ xa_air_ra_chk_occ_gen(Vids, Live, Occ, LocMap, Ccm, Ipos, Errs) ->
                     W = xa_air_ra_chk_occ_foe(Ws, V, xa_air_ra_chk_cls(V, Ccm), Live, #{}, Ccm),
                     Occ1 = case al_truthy(xa_air_ra_in_list_p(V, Ws)) of
                         true -> Occ;
-                        false -> al_put(Occ, Loc, [V | Ws])
+                        false -> al_put(Occ, Loc, al_cons(V, Ws))
                     end,
                     xa_air_ra_chk_occ_gen(
                         al_cdr(Vids),
@@ -8975,7 +8996,7 @@ xa_air_ra_chk_occ_gen(Vids, Live, Occ, LocMap, Ccm, Ipos, Errs) ->
                         Ipos,
                         case (W =:= nil orelse W =:= []) of
                             true -> Errs;
-                            false -> [("interference: live vregs " ++ (al_str(W) ++ (" and " ++ (al_str(V) ++ (" share " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))))))) | Errs]
+                            false -> al_cons(("interference: live vregs " ++ (al_str(W) ++ (" and " ++ (al_str(V) ++ (" share " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))))))), Errs)
                         end
                     )
             end
@@ -8985,7 +9006,7 @@ xa_air_ra_chk_occ_gen(Vids, Live, Occ, LocMap, Ccm, Ipos, Errs) ->
 xa_air_ra_chk_opnd_vids(Opnds, Acc) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> Acc;
-        false -> xa_air_ra_chk_opnd_vids(al_cdr(Opnds), [xa_air_ra_opnd_vid(al_car(Opnds)) | Acc])
+        false -> xa_air_ra_chk_opnd_vids(al_cdr(Opnds), al_cons(xa_air_ra_opnd_vid(al_car(Opnds)), Acc))
     end.
 
 %% Reports block parameters sharing a location with each other or with another vreg live at the block start.
@@ -9002,9 +9023,9 @@ xa_air_ra_chk_param_interf(Params, Live, Occ, LocMap, Ccm, Seen, Bstart, Errs) -
             Errs1 = case (Loc =:= nil orelse Loc =:= []) of
                 true -> Errs;
                 false -> case maps:is_key(Loc, Seen) of
-                    true -> [("interference: two block parameters share " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Bstart)))) | Errs];
+                    true -> al_cons(("interference: two block parameters share " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Bstart)))), Errs);
                     false -> case (not (W =:= nil orelse W =:= [])) of
-                        true -> [("interference: block parameter " ++ (al_str(P) ++ (" overwrites live vreg " ++ (al_str(W) ++ (" in " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Bstart)))))))) | Errs];
+                        true -> al_cons(("interference: block parameter " ++ (al_str(P) ++ (" overwrites live vreg " ++ (al_str(W) ++ (" in " ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Bstart)))))))), Errs);
                         false -> Errs
                     end
                 end
@@ -9039,7 +9060,7 @@ xa_air_ra_chk_coloc(Vids, Live, Occ, LocMap, Ipos, Errs) ->
                 Ipos,
                 case ((not (Loc =:= nil orelse Loc =:= [])) andalso
                     (xa_air_ra_chk_live_count(maps:get(Loc, Occ, nil), Live, 0) > 1)) of
-                    true -> [("interference: co-located copies live across pos " ++ (al_str(Ipos) ++ (" in " ++ format_sexp(Loc)))) | Errs];
+                    true -> al_cons(("interference: co-located copies live across pos " ++ (al_str(Ipos) ++ (" in " ++ format_sexp(Loc)))), Errs);
                     false -> Errs
                 end
             )
@@ -9081,7 +9102,7 @@ xa_air_ra_chk_plan_ents(Ents, Dset, Live, Occ, VrepM, Seen, Ipos, Errs) ->
                 Ipos,
                 case (Bad =:= nil orelse Bad =:= []) of
                     true -> Errs;
-                    false -> [("cold-safepoint plan: " ++ (Bad ++ (" (" ++ (al_str(Reg) ++ (") at pos " ++ al_str(Ipos)))))) | Errs]
+                    false -> al_cons(("cold-safepoint plan: " ++ (Bad ++ (" (" ++ (al_str(Reg) ++ (") at pos " ++ al_str(Ipos)))))), Errs)
                 end
             )
     end.
@@ -9220,7 +9241,7 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
 %% solver); returns `(errs . ae-m)`.
 xa_air_ra_chk_precise_blks(Ord, Blks, BlkSpans, LiveOut, LocMap, VrepM, Target, CountedP, PlanM, Ccm, AeM, Errs) ->
     case (Ord =:= nil orelse Ord =:= []) of
-        true -> [Errs | AeM];
+        true -> al_cons(Errs, AeM);
         false ->
             Bid = al_car(Ord),
             Bs = maps:get(Bid, BlkSpans, nil),
@@ -9302,9 +9323,9 @@ xa_air_ra_chk_save_plan(Plan, Prev, CspM, GcFloor, NGcSlots, OwnedM, Target, Err
             Ent = al_car(Plan),
             Pos = al_car(Ent),
             _Th1 = case (Pos =< Prev) of
-                true -> [("save plan position out of order: " ++ al_str(Pos)) | Errs];
+                true -> al_cons(("save plan position out of order: " ++ al_str(Pos)), Errs);
                 false -> case (not maps:is_key(Pos, CspM)) of
-                    true -> [("save plan position is no cold safepoint: " ++ al_str(Pos)) | Errs];
+                    true -> al_cons(("save plan position is no cold safepoint: " ++ al_str(Pos)), Errs);
                     false -> Errs
                 end
             end,
@@ -9353,7 +9374,7 @@ xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, OwnedM, Target, Seen, Pos, Er
                 Pos,
                 case (Bad =:= nil orelse Bad =:= []) of
                     true -> Errs;
-                    false -> [(Bad ++ (" at pos " ++ al_str(Pos))) | Errs]
+                    false -> al_cons((Bad ++ (" at pos " ++ al_str(Pos))), Errs)
                 end
             )
     end.
@@ -9469,12 +9490,12 @@ xa_air_ra_check_result(Mfn, Target, Res) ->
     Errs1 = case al_truthy(CountedP) of
         true -> xa_air_ra_chk_saved_root_slots_order(SavedRoots, 0, Errs0);
         false -> case (not (NGcSlots =:= 0)) of
-            true -> ["uncounted frame must have n-gc-slots = 0" | Errs0];
+            true -> al_cons("uncounted frame must have n-gc-slots = 0", Errs0);
             false -> Errs0
         end
     end,
     Errs2 = case (al_truthy(HasSp) andalso (not al_truthy(CountedP))) of
-        true -> ["safepointing/catch function must have counted frame" | Errs1];
+        true -> al_cons("safepointing/catch function must have counted frame", Errs1);
         false -> Errs1
     end,
     Errs3 = case al_truthy(HasCatch) of
@@ -9487,7 +9508,7 @@ xa_air_ra_check_result(Mfn, Target, Res) ->
     end,
     Errs4 = case ((not (is_tuple(LocVec) andalso element(1, LocVec) =:= al_vec)) orelse
         (not (al_len(LocVec) =:= Nv))) of
-        true -> ["loc-vec length mismatch" | Errs3];
+        true -> al_cons("loc-vec length mismatch", Errs3);
         false -> xa_air_ra_chk_loc_vec(Vregs, 0, Nv, LocVec, LocMap, Errs3)
     end,
     Chk = xa_air_ra_chk_ivs_loop(
@@ -9528,23 +9549,23 @@ end + al_wrap((xa_list_len(SavedRawsave) + xa_list_len(SavedFpsave))))))),
         false -> 0
     end,
     Errs6 = case (not (al_mod(RawBytes, EffAlign) =:= 0)) of
-        true -> [("raw-bytes not aligned to " ++ al_str(EffAlign)) | Errs5];
+        true -> al_cons(("raw-bytes not aligned to " ++ al_str(EffAlign)), Errs5);
         false -> Errs5
     end,
     Errs7 = case (RawBytes < ReqRaw) of
-        true -> [("raw-bytes too small: " ++ (al_str(RawBytes) ++ (" < " ++ al_str(ReqRaw)))) | Errs6];
+        true -> al_cons(("raw-bytes too small: " ++ (al_str(RawBytes) ++ (" < " ++ al_str(ReqRaw)))), Errs6);
         false -> Errs6
     end,
     Errs8 = case (TotBytes < al_wrap((HdrGcBytes + RawBytes))) of
-        true -> ["total-frame-bytes smaller than hdr+gc+raw" | Errs7];
+        true -> al_cons("total-frame-bytes smaller than hdr+gc+raw", Errs7);
         false -> Errs7
     end,
     Errs9 = case ((Align =:= 16) andalso (not (al_mod(TotBytes, 16) =:= 0))) of
-        true -> ["A64 total frame bytes not 16-byte aligned" | Errs8];
+        true -> al_cons("A64 total frame bytes not 16-byte aligned", Errs8);
         false -> Errs8
     end,
     Errs10 = case ((Align =:= 16) andalso al_truthy(CountedP) andalso (not (al_mod(HdrGcBytes, 16) =:= 0))) of
-        true -> ["A64 counted GC area not 16-byte aligned" | Errs9];
+        true -> al_cons("A64 counted GC area not 16-byte aligned", Errs9);
         false -> Errs9
     end,
     Errs11 = xa_air_ra_chk_all_buckets(
@@ -9628,7 +9649,7 @@ xa_air_ra_gen_blk_vregs(Vid, Count, BaseIdx, Acc) ->
         false ->
             Rep = xa_air_ra_gen_rep_for(al_wrap((BaseIdx + Count))),
             Vr = xa_air_ra_mk_vreg(Vid, ("v" ++ al_str(Vid)), Rep),
-            xa_air_ra_gen_blk_vregs(al_wrap((Vid + 1)), al_wrap((Count - 1)), BaseIdx, [Vr | Acc])
+            xa_air_ra_gen_blk_vregs(al_wrap((Vid + 1)), al_wrap((Count - 1)), BaseIdx, al_cons(Vr, Acc))
     end.
 
 %% Synthesizes mixed GC, call, arithmetic, flag-def, FP, SIMD, and arena enter/exit instructions for one stress block.
@@ -9650,13 +9671,13 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
                     LiveSimd,
                     Bid,
                     nil,
-                    [xa_air_ra_mk_minst(
+                    al_cons(xa_air_ra_mk_minst(
                         "h.arena.exit",
                         [xa_air_ra_mk_use(LiveVal, any)],
                         [xa_air_ra_mk_def(Vid, any)],
                         nil,
                         33
-                    ) | Acc]
+                    ), Acc)
                 );
                 false -> case ((not al_truthy(InArena)) andalso
                     (Acc =:= nil orelse Acc =:= []) andalso
@@ -9669,7 +9690,7 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
                         LiveSimd,
                         Bid,
                         true,
-                        [xa_air_ra_mk_minst("h.cons", [xa_air_ra_mk_use(LiveVal, any)], [xa_air_ra_mk_def(Vid, any)], nil, 1) | [xa_air_ra_mk_minst("h.arena.enter", nil, nil, nil, 16) | Acc]]
+                        [xa_air_ra_mk_minst("h.cons", [xa_air_ra_mk_use(LiveVal, any)], [xa_air_ra_mk_def(Vid, any)], nil, 1) | al_cons(xa_air_ra_mk_minst("h.arena.enter", nil, nil, nil, 16), Acc)]
                     );
                     false -> case (Rep =:= "val") of
                         true -> IsCall = (al_mod(Idx, 5) =:= 0),
@@ -9682,7 +9703,7 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
                             LiveSimd,
                             Bid,
                             InArena,
-                            [xa_air_ra_mk_minst(
+                            al_cons(xa_air_ra_mk_minst(
                                 case al_truthy(IsCall) of
                                     true -> "call";
                                     false -> case al_truthy(IsSp) of
@@ -9700,7 +9721,7 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
                                         false -> 0
                                     end
                                 end
-                            ) | Acc]
+                            ), Acc)
                         );
                         false -> case (Rep =:= "i64") of
                             true -> IsFdef = case al_truthy(IsLast) of true -> (al_mod(Bid, 10) =:= 4); false -> nil end,
@@ -9712,7 +9733,7 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
                                 LiveSimd,
                                 Bid,
                                 InArena,
-                                [xa_air_ra_mk_minst(
+                                al_cons(xa_air_ra_mk_minst(
                                     case al_truthy(IsFdef) of
                                         true -> "l.add.ovf";
                                         false -> "l.add"
@@ -9724,7 +9745,7 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
                                         true -> 4;
                                         false -> 0
                                     end
-                                ) | Acc]
+                                ), Acc)
                             );
                             false -> case (Rep =:= "f64") of
                                 true -> xa_air_ra_gen_blk_insts(
@@ -9735,7 +9756,7 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
                                     LiveSimd,
                                     Bid,
                                     InArena,
-                                    [xa_air_ra_mk_minst("l.fadd", [xa_air_ra_mk_use(LiveF64, fp)], [xa_air_ra_mk_def(Vid, fp)], nil, 0) | Acc]
+                                    al_cons(xa_air_ra_mk_minst("l.fadd", [xa_air_ra_mk_use(LiveF64, fp)], [xa_air_ra_mk_def(Vid, fp)], nil, 0), Acc)
                                 );
                                 false -> xa_air_ra_gen_blk_insts(
                                     Rest,
@@ -9745,7 +9766,7 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
                                     Vid,
                                     Bid,
                                     InArena,
-                                    [xa_air_ra_mk_minst("v.add", [xa_air_ra_mk_use(LiveSimd, fp)], [xa_air_ra_mk_def(Vid, fp)], nil, 0) | Acc]
+                                    al_cons(xa_air_ra_mk_minst("v.add", [xa_air_ra_mk_use(LiveSimd, fp)], [xa_air_ra_mk_def(Vid, fp)], nil, 0), Acc)
                                 )
                             end
                         end
@@ -9759,7 +9780,7 @@ xa_air_ra_gen_blk_insts(Vids, LiveVal, LiveI64, LiveF64, LiveSimd, Bid, InArena,
 xa_air_ra_gen_vid_list(Start, Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> lists:reverse(Acc);
-        false -> xa_air_ra_gen_vid_list(al_wrap((Start + 1)), al_wrap((Cnt - 1)), [Start | Acc])
+        false -> xa_air_ra_gen_vid_list(al_wrap((Start + 1)), al_wrap((Cnt - 1)), al_cons(Start, Acc))
     end.
 
 %% Constructs a cyclic CFG with loops, diamonds, cold blocks, arena regions, and swapping edge copies for stress testing.
@@ -9868,21 +9889,21 @@ xa_air_ra_gen_stress_loop(Bid, NBlks, Vpb, NextVid, LiveVal, LiveI64, LiveF64, L
             Ecs = case al_truthy(IsLoopBody) of
                 true -> HdrP0 = al_wrap((NextVid - Vpb)),
                 HdrP1 = al_wrap((HdrP0 + 1)),
-                [[al_wrap((Bid - 1)), [[HdrP0 | HdrP1], [HdrP1 | HdrP0]]]];
+                [[al_wrap((Bid - 1)), [al_cons(HdrP0, HdrP1), al_cons(HdrP1, HdrP0)]]];
                 false -> case ((al_mod(NextBid, 10) =:= 2) andalso (al_wrap((NextBid + 3)) =< NBlks)) of
                     true -> Np0 = al_wrap((NextVid + al_wrap((NParams + NBody)))),
                     Np1 = al_wrap((Np0 + 1)),
-                    [[NextBid, [[Np0 | Lv0], [Np1 | Lv0]]]];
+                    [[NextBid, [al_cons(Np0, Lv0), al_cons(Np1, Lv0)]]];
                     false -> case ((al_mod(NextBid, 10) =:= 7) andalso (NextBid < NBlks)) of
                         true -> Np0_1 = al_wrap((NextVid + al_wrap((NParams + NBody)))),
                         Np1_1 = al_wrap((Np0_1 + 1)),
-                        [[NextBid, [[Np0_1 | Lv0], [Np1_1 | Lv0]]]];
+                        [[NextBid, [al_cons(Np0_1, Lv0), al_cons(Np1_1, Lv0)]]];
                         false -> case ((Mod10 =:= 5) andalso
                             (al_wrap((Bid + 2)) < NBlks) andalso
                             (al_mod(al_wrap((Bid + 2)), 10) =:= 7)) of
                             true -> Np0_2 = al_wrap((NextVid + al_wrap((NParams + al_wrap((NBody + Vpb)))))),
                             Np1_2 = al_wrap((Np0_2 + 1)),
-                            [[al_wrap((Bid + 2)), [[Np0_2 | Lv0], [Np1_2 | Lv0]]]];
+                            [[al_wrap((Bid + 2)), [al_cons(Np0_2, Lv0), al_cons(Np1_2, Lv0)]]];
                             false -> nil
                         end
                     end
@@ -9900,7 +9921,7 @@ xa_air_ra_gen_stress_loop(Bid, NBlks, Vpb, NextVid, LiveVal, LiveI64, LiveF64, L
                 Lf0,
                 Ls0,
                 VregAcc1,
-                [Blk | BlkAcc]
+                al_cons(Blk, BlkAcc)
             )
     end.
 
@@ -10096,14 +10117,14 @@ xa_air_ra_bench_suite() ->
     Tx64 = xa_air_ra_target_x64(),
     Ta64 = xa_air_ra_target_a64(),
     Pc1 = xa_air_ra_sim_parcopy_check_p(
-        [["rax" | "rbx"], ["rbx" | "rax"], ["rcx" | "rax"], ["rdx" | "rdx"]],
+        [al_cons("rax", "rbx"), al_cons("rbx", "rax"), al_cons("rcx", "rax"), al_cons("rdx", "rdx")],
         "r11"
     ),
     Pc2 = xa_air_ra_sim_parcopy_check_p(
         [
-            ["x0" | "x1"],
-            ["x1" | "x2"],
-            ["x2" | "x0"],
+            al_cons("x0", "x1"),
+            al_cons("x1", "x2"),
+            al_cons("x2", "x0"),
             [['gc-slot', 0] | ['gc-slot', 1]],
             [['gc-slot', 1] | ['gc-slot', 0]]
         ],
@@ -10113,32 +10134,35 @@ xa_air_ra_bench_suite() ->
         [
             [['gc-slot', 0] | ['gc-slot', 1]],
             [['gc-slot', 1] | ['gc-slot', 0]],
-            ["xmm0" | "xmm1"],
-            ["xmm1" | "xmm0"],
+            al_cons("xmm0", "xmm1"),
+            al_cons("xmm1", "xmm0"),
             [['simd-slot', 0] | ['simd-slot', 1]],
             [['simd-slot', 1] | ['simd-slot', 0]]
         ],
         "r11"
     ),
-    PcA64SimdFpMovs = xa_air_ra_resolve_parcopy([[['simd-slot', 0] | "d0"], ["d0" | "d1"]], "x16"),
+    PcA64SimdFpMovs = xa_air_ra_resolve_parcopy([al_cons(['simd-slot', 0], "d0"), al_cons("d0", "d1")], "x16"),
     PcA64SimdFpOk = case (PcA64SimdFpMovs =:= [[mov, ['simd-slot', 0], "d0"], [mov, "d0", "d1"]]) of
         true ->
-            case al_truthy(xa_air_ra_sim_parcopy_check_p([[['simd-slot', 0] | "d0"], ["d0" | "d1"], ["d1" | "d0"]], "x16")) of
+            case al_truthy(xa_air_ra_sim_parcopy_check_p(
+                [al_cons(['simd-slot', 0], "d0"), al_cons("d0", "d1"), al_cons("d1", "d0")],
+                "x16"
+            )) of
                 true ->
                     case al_truthy(xa_air_ra_sim_parcopy_check_p(
                         [["d0" | ['raw-slot', 0]], [['raw-slot', 0] | ['raw-slot', 1]]],
                         "x16"
                     )) of
                         true ->
-                            (xa_air_ra_resolve_parcopy([[['simd-slot', 0] | "xmm0"], ["xmm0" | "xmm1"]], "r11") =:= [[mov, ['simd-slot', 0], "xmm0"], [mov, "xmm0", "xmm1"]]);
+                            (xa_air_ra_resolve_parcopy([al_cons(['simd-slot', 0], "xmm0"), al_cons("xmm0", "xmm1")], "r11") =:= [[mov, ['simd-slot', 0], "xmm0"], [mov, "xmm0", "xmm1"]]);
                         false -> nil
                     end;
                 false -> nil
             end;
         false -> nil
     end,
-    PcErrTmp = (al_car(xa_air_ra_resolve_parcopy([["rax" | "r11"]], "r11")) =:= err),
-    PcErrDup = (al_car(xa_air_ra_resolve_parcopy([["rax" | "rbx"], ["rax" | "rcx"]], "r11")) =:= err),
+    PcErrTmp = (al_car(xa_air_ra_resolve_parcopy([al_cons("rax", "r11")], "r11")) =:= err),
+    PcErrDup = (al_car(xa_air_ra_resolve_parcopy([al_cons("rax", "rbx"), al_cons("rax", "rcx")], "r11")) =:= err),
     AirSrc = "(func sum_loop ((xs val) (acc val)) -> (val)\n                     (attrs (effects alloc trap) (caps))\n                     (block entry ((xs val) (acc val))\n                       (= c (h.null? xs))\n                       (br c (done) (step)))\n                     (block done ()\n                       (ret acc))\n                     (block step ()\n                       (= hd (h.car xs))\n                       (= tl (h.cdr xs))\n                       (= s (h.add acc hd))\n                       (jump entry tl s)))",
     AirFn = al_cdr(xa_air_parse_func(al_car(xa_std_parse_lisp(AirSrc)))),
     MfnX64 = xa_air_ra_from_air_fn(AirFn, Tx64),
@@ -10446,7 +10470,7 @@ xa_air_ra_bench_suite() ->
         xa_air_ra_res_loc_vec(RngX64),
         true,
         1,
-        [[0 | LocB]],
+        [al_cons(0, LocB)],
         nil,
         nil,
         0,
@@ -10790,6 +10814,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

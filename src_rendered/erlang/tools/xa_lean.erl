@@ -149,7 +149,7 @@ xal_min2(A, B) ->
 xal_rev_append(Rxs, Tail) ->
     case (Rxs =:= nil orelse Rxs =:= []) of
         true -> Tail;
-        false -> xal_rev_append(al_cdr(Rxs), [al_car(Rxs) | Tail])
+        false -> xal_rev_append(al_cdr(Rxs), al_cons(al_car(Rxs), Tail))
     end.
 
 %% Concatenates two lists in linear time using tail-recursive reversal.
@@ -173,7 +173,7 @@ xal_list_all_p(Pred, Xs) ->
 xal_list_map_rev(F, Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_list_map_rev(F, al_cdr(Xs), [F(al_car(Xs)) | Acc])
+        false -> xal_list_map_rev(F, al_cdr(Xs), al_cons(F(al_car(Xs)), Acc))
     end.
 
 %% Maps a pure function over a list in linear time preserving element order.
@@ -235,7 +235,7 @@ xal_law_form_valid_p(F) ->
 
 %% Builds a uniform error result for syntactically invalid law or verify-theorem declarations.
 xal_malformed_law(F) ->
-    [nil | ("Malformed " ++ al_str(al_car(F)) ++ ": expected (name (vars...) lhs rhs)")].
+    al_cons(nil, ("Malformed " ++ al_str(al_car(F)) ++ ": expected (name (vars...) lhs rhs)")).
 
 %% Computes non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
 % !caps: !io
@@ -334,7 +334,7 @@ xal_join(Items, Sep) ->
 xal_vec_to_list_loop(V, I, Acc) ->
     case (I < 0) of
         true -> Acc;
-        false -> xal_vec_to_list_loop(V, al_wrap((I - 1)), [al_at(V, I) | Acc])
+        false -> xal_vec_to_list_loop(V, al_wrap((I - 1)), al_cons(al_at(V, I), Acc))
     end.
 
 %% Converts a vector into a proper list for uniform AST traversal.
@@ -387,7 +387,7 @@ xal_has_f64_p(Stk) ->
             case is_float(X) of
                 true -> true;
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> xal_has_f64_p([al_car(X) | [al_cdr(X) | Rest]]);
+                    true -> xal_has_f64_p([al_car(X) | al_cons(al_cdr(X), Rest)]);
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> xal_has_f64_p(xal_rev_append(lists:reverse(xal_vec_to_list(X)), Rest));
                         false -> xal_has_f64_p(Rest)
@@ -401,8 +401,8 @@ xal_has_f64_p(Stk) ->
 xal_parse_lisp(Src) ->
     Forms = parse_lisp(Src),
     case al_truthy(xal_has_f64_p([Forms])) of
-        true -> [nil | "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"];
-        false -> [true | Forms]
+        true -> al_cons(nil, "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)");
+        false -> al_cons(true, Forms)
     end.
 
 %% Parses Alien source with pure `try-parse-lisp`, returning `(t . forms)` or `(nil . msg)` without `!try`.
@@ -410,10 +410,10 @@ xal_parse_lisp(Src) ->
 xal_parse_lisp_guarded(Src) ->
     R = al_try_parse_lisp(Src),
     case (not (al_at(R, 0) =:= ok)) of
-        true -> [nil | ("parse error: " ++ al_str(al_at(R, 1)))];
+        true -> al_cons(nil, ("parse error: " ++ al_str(al_at(R, 1))));
         false -> case al_truthy(xal_has_f64_p([al_at(R, 1)])) of
-            true -> [nil | "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"];
-            false -> [true | al_at(R, 1)]
+            true -> al_cons(nil, "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)");
+            false -> al_cons(true, al_at(R, 1))
         end
     end.
 
@@ -424,7 +424,7 @@ xal_push_bind_vals(Binds, Stk) ->
         false ->
             B = al_car(Binds),
             case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
-                true -> xal_push_bind_vals(al_cdr(Binds), [al_car(al_cdr(B)) | Stk]);
+                true -> xal_push_bind_vals(al_cdr(Binds), al_cons(al_car(al_cdr(B)), Stk));
                 false -> xal_push_bind_vals(al_cdr(Binds), Stk)
             end
     end.
@@ -477,7 +477,7 @@ xal_push_case_clauses(Clauses, Stk) ->
 %% Validates match clause structure and pushes each arm's optional :when guard and body onto the stack.
 xal_push_match_clauses(Clauses, Stk) ->
     case (Clauses =:= nil orelse Clauses =:= []) of
-        true -> [true | Stk];
+        true -> al_cons(true, Stk);
         false ->
             Sr = xal_split_match_clause(al_car(Clauses)),
             case al_null(al_at(Sr, 0)) of
@@ -487,7 +487,7 @@ xal_push_match_clauses(Clauses, Stk) ->
                     Guard = al_at(Sr, 3),
                     Body = al_at(Sr, 4),
                     _Th1 = case al_truthy(Hasg) of
-                        true -> [Guard | Stk];
+                        true -> al_cons(Guard, Stk);
                         false -> Stk
                     end,
                     _Th2 = xal_rev_append(Body, _Th1),
@@ -706,12 +706,12 @@ xal_pure_special_p(Op) ->
 %% string-append and map accept any count).
 xal_builtin_arity_range(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= '/'; AlCase_1 =:= mod; AlCase_1 =:= 'fx+'; AlCase_1 =:= 'fx*'; AlCase_1 =:= 'fx/'; AlCase_1 =:= fxmod; AlCase_1 =:= fxand; AlCase_1 =:= fxor; AlCase_1 =:= fxxor; AlCase_1 =:= fxshl; AlCase_1 =:= fxshr; AlCase_1 =:= '<'; AlCase_1 =:= '>'; AlCase_1 =:= '<='; AlCase_1 =:= '>='; AlCase_1 =:= '='; AlCase_1 =:= 'fx<'; AlCase_1 =:= 'fx>'; AlCase_1 =:= 'fx<='; AlCase_1 =:= 'fx>='; AlCase_1 =:= 'fx='; AlCase_1 =:= eq; AlCase_1 =:= equal; AlCase_1 =:= cons; AlCase_1 =:= nth; AlCase_1 =:= assoc; AlCase_1 =:= member; AlCase_1 =:= 'vec-ref'; AlCase_1 =:= 'i64-vec-make'; AlCase_1 =:= 'i64-vec-ref'; AlCase_1 =:= 'f32-vec-make'; AlCase_1 =:= 'f32-vec-ref'; AlCase_1 =:= 'f32-vec-add'; AlCase_1 =:= 'f32-vec-scale'; AlCase_1 =:= 'i32-vec-make'; AlCase_1 =:= 'i32-vec-ref'; AlCase_1 =:= 'i32-vec-add'; AlCase_1 =:= 'i32-vec-dot'; AlCase_1 =:= 'u8-vec-make'; AlCase_1 =:= 'u8-vec-ref'; AlCase_1 =:= 'map-get'; AlCase_1 =:= 'map-has'; AlCase_1 =:= 'map-del'; AlCase_1 =:= get; AlCase_1 =:= has; AlCase_1 =:= del; AlCase_1 =:= 'char-code-at'; AlCase_1 =:= byte; AlCase_1 =:= at; AlCase_1 =:= 'list-head-or' -> [2 | 2];
-        AlCase_2 when AlCase_2 =:= car; AlCase_2 =:= cdr; AlCase_2 =:= cadr; AlCase_2 =:= cddr; AlCase_2 =:= caar; AlCase_2 =:= cdar; AlCase_2 =:= reverse; AlCase_2 =:= length; AlCase_2 =:= null; AlCase_2 =:= 'not'; AlCase_2 =:= pairp; AlCase_2 =:= numberp; AlCase_2 =:= symbolp; AlCase_2 =:= stringp; AlCase_2 =:= vecp; AlCase_2 =:= mapp; AlCase_2 =:= 'i64-vecp'; AlCase_2 =:= 'f64-vecp'; AlCase_2 =:= 'f32-vecp'; AlCase_2 =:= 'i32-vecp'; AlCase_2 =:= 'u8-vecp'; AlCase_2 =:= 'vec-len'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-len'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-len'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-len'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-len'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'map-len'; AlCase_2 =:= 'string-length'; AlCase_2 =:= 'symbol-to-string'; AlCase_2 =:= 'string-to-symbol'; AlCase_2 =:= sym; AlCase_2 =:= 'number-to-string'; AlCase_2 =:= str; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= int; AlCase_2 =:= len -> [1 | 1];
-        AlCase_3 when AlCase_3 =:= 'vec-set'; AlCase_3 =:= 'i64-vec-set'; AlCase_3 =:= 'f32-vec-set'; AlCase_3 =:= 'i32-vec-set'; AlCase_3 =:= 'u8-vec-set'; AlCase_3 =:= 'u8-vec-find'; AlCase_3 =:= 'map-put'; AlCase_3 =:= put; AlCase_3 =:= substring; AlCase_3 =:= sub; AlCase_3 =:= 'map-get-or'; AlCase_3 =:= 'get-or'; AlCase_3 =:= 'vec-get-or' -> [3 | 3];
-        'make-map' -> [0 | 0];
-        '-' -> [1 | -1];
-        'fx-' -> [1 | 2];
+        AlCase_1 when AlCase_1 =:= '/'; AlCase_1 =:= mod; AlCase_1 =:= 'fx+'; AlCase_1 =:= 'fx*'; AlCase_1 =:= 'fx/'; AlCase_1 =:= fxmod; AlCase_1 =:= fxand; AlCase_1 =:= fxor; AlCase_1 =:= fxxor; AlCase_1 =:= fxshl; AlCase_1 =:= fxshr; AlCase_1 =:= '<'; AlCase_1 =:= '>'; AlCase_1 =:= '<='; AlCase_1 =:= '>='; AlCase_1 =:= '='; AlCase_1 =:= 'fx<'; AlCase_1 =:= 'fx>'; AlCase_1 =:= 'fx<='; AlCase_1 =:= 'fx>='; AlCase_1 =:= 'fx='; AlCase_1 =:= eq; AlCase_1 =:= equal; AlCase_1 =:= cons; AlCase_1 =:= nth; AlCase_1 =:= assoc; AlCase_1 =:= member; AlCase_1 =:= 'vec-ref'; AlCase_1 =:= 'i64-vec-make'; AlCase_1 =:= 'i64-vec-ref'; AlCase_1 =:= 'f32-vec-make'; AlCase_1 =:= 'f32-vec-ref'; AlCase_1 =:= 'f32-vec-add'; AlCase_1 =:= 'f32-vec-scale'; AlCase_1 =:= 'i32-vec-make'; AlCase_1 =:= 'i32-vec-ref'; AlCase_1 =:= 'i32-vec-add'; AlCase_1 =:= 'i32-vec-dot'; AlCase_1 =:= 'u8-vec-make'; AlCase_1 =:= 'u8-vec-ref'; AlCase_1 =:= 'map-get'; AlCase_1 =:= 'map-has'; AlCase_1 =:= 'map-del'; AlCase_1 =:= get; AlCase_1 =:= has; AlCase_1 =:= del; AlCase_1 =:= 'char-code-at'; AlCase_1 =:= byte; AlCase_1 =:= at; AlCase_1 =:= 'list-head-or' -> al_cons(2, 2);
+        AlCase_2 when AlCase_2 =:= car; AlCase_2 =:= cdr; AlCase_2 =:= cadr; AlCase_2 =:= cddr; AlCase_2 =:= caar; AlCase_2 =:= cdar; AlCase_2 =:= reverse; AlCase_2 =:= length; AlCase_2 =:= null; AlCase_2 =:= 'not'; AlCase_2 =:= pairp; AlCase_2 =:= numberp; AlCase_2 =:= symbolp; AlCase_2 =:= stringp; AlCase_2 =:= vecp; AlCase_2 =:= mapp; AlCase_2 =:= 'i64-vecp'; AlCase_2 =:= 'f64-vecp'; AlCase_2 =:= 'f32-vecp'; AlCase_2 =:= 'i32-vecp'; AlCase_2 =:= 'u8-vecp'; AlCase_2 =:= 'vec-len'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-len'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-len'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-len'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-len'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'map-len'; AlCase_2 =:= 'string-length'; AlCase_2 =:= 'symbol-to-string'; AlCase_2 =:= 'string-to-symbol'; AlCase_2 =:= sym; AlCase_2 =:= 'number-to-string'; AlCase_2 =:= str; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= int; AlCase_2 =:= len -> al_cons(1, 1);
+        AlCase_3 when AlCase_3 =:= 'vec-set'; AlCase_3 =:= 'i64-vec-set'; AlCase_3 =:= 'f32-vec-set'; AlCase_3 =:= 'i32-vec-set'; AlCase_3 =:= 'u8-vec-set'; AlCase_3 =:= 'u8-vec-find'; AlCase_3 =:= 'map-put'; AlCase_3 =:= put; AlCase_3 =:= substring; AlCase_3 =:= sub; AlCase_3 =:= 'map-get-or'; AlCase_3 =:= 'get-or'; AlCase_3 =:= 'vec-get-or' -> al_cons(3, 3);
+        'make-map' -> al_cons(0, 0);
+        '-' -> al_cons(1, -1);
+        'fx-' -> al_cons(1, 2);
         _ -> nil
     end.
 
@@ -877,7 +877,7 @@ xal_let_lhs_parts(Lhs) ->
             is_atom(al_car(Lhs)) andalso
             (not al_null(al_car(Lhs))) andalso
             (not al_truthy(xaln_tag_p(Lhs, true)))) of
-            true -> [al_car(Lhs) | al_car(al_cdr(Lhs))];
+            true -> al_cons(al_car(Lhs), al_car(al_cdr(Lhs)));
             false -> nil
         end
     end.
@@ -1000,7 +1000,7 @@ xal_pure_add_pat_vars(Pat, Bnd, Vmap) ->
 xal_pure_push(Exprs, Bnd, Stk) ->
     case (Exprs =:= nil orelse Exprs =:= []) of
         true -> Stk;
-        false -> xal_pure_push(al_cdr(Exprs), Bnd, [[al_car(Exprs) | Bnd] | Stk])
+        false -> xal_pure_push(al_cdr(Exprs), Bnd, al_cons(al_cons(al_car(Exprs), Bnd), Stk))
     end.
 
 %% The native comparator first checks object identity and raises on deep trees.
@@ -1123,11 +1123,11 @@ xal_key_refine_then(Test, Bnd) ->
 %% Queues let/let* initializer expressions and propagates bounded key sizes into the body scope.
 xal_pure_push_let_loop(Binds, EvalBnd, BodyBnd, SeqP, Rvals) ->
     case (Binds =:= nil orelse Binds =:= []) of
-        true -> [Rvals | BodyBnd];
+        true -> al_cons(Rvals, BodyBnd);
         false ->
             B = al_car(Binds),
             Vsym = xal_let_lhs_sym(al_car(B)),
-            Rvals1 = [[al_car(al_cdr(B)) | EvalBnd] | Rvals],
+            Rvals1 = al_cons(al_cons(al_car(al_cdr(B)), EvalBnd), Rvals),
             Size = xal_key_size(al_car(al_cdr(B)), EvalBnd, 64),
             BodyBnd1 = case (is_atom(Vsym) andalso (not (Vsym =:= nil orelse Vsym =:= [])) andalso (not (Vsym =:= true))) of
                 true -> al_put(BodyBnd, Vsym, case Size of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> true end);
@@ -1188,7 +1188,7 @@ xal_pure_push_case_clauses_rev(Rclauses, Bnd, Stk) ->
 %% Validates reversed match arms and queues each arm's :when guard and body under its pattern bindings.
 xal_pure_push_match_clauses_rev(Rclauses, Bnd, Vmap, Stk) ->
     case (Rclauses =:= nil orelse Rclauses =:= []) of
-        true -> [true | Stk];
+        true -> al_cons(true, Stk);
         false ->
             Sr = xal_split_match_clause(al_car(Rclauses)),
             case al_null(al_at(Sr, 0)) of
@@ -1197,7 +1197,7 @@ xal_pure_push_match_clauses_rev(Rclauses, Bnd, Vmap, Stk) ->
                     ArmBnd = xal_pure_add_pat_vars(al_at(Sr, 1), Bnd, Vmap),
                     Stk1 = xal_pure_push(lists:reverse(al_at(Sr, 4)), ArmBnd, Stk),
                     Stk2 = case al_truthy(al_at(Sr, 2)) of
-                        true -> [[al_at(Sr, 3) | ArmBnd] | Stk1];
+                        true -> al_cons(al_cons(al_at(Sr, 3), ArmBnd), Stk1);
                         false -> Stk1
                     end,
                     xal_pure_push_match_clauses_rev(al_cdr(Rclauses), Bnd, Vmap, Stk2)
@@ -1224,20 +1224,20 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                         false -> case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
                             maps:is_key(Expr, Vmap) andalso
                             al_null(al_at(maps:get(Expr, Vmap, nil), 2))) of
-                            true -> [nil | ("Lean verify error: bare nullary constructor " ++ al_str(Expr) ++ " is a function value at runtime (write (" ++ al_str(Expr) ++ ") to construct it)")];
+                            true -> al_cons(nil, ("Lean verify error: bare nullary constructor " ++ al_str(Expr) ++ " is a function value at runtime (write (" ++ al_str(Expr) ++ ") to construct it)"));
                             false -> case (al_truthy(xal_impure_op_p(Expr)) orelse
                                 ((not (Effects =:= nil orelse Effects =:= [])) andalso maps:is_key(Expr, Effects))) of
-                                true -> [nil | ("Lean verify error: effectful op/function cannot be used as value: " ++ al_str(Expr))];
+                                true -> al_cons(nil, ("Lean verify error: effectful op/function cannot be used as value: " ++ al_str(Expr)));
                                 false -> case al_truthy(xal_pure_special_p(Expr)) of
-                                    true -> [nil | ("Lean verify error: special form cannot be used as value: " ++ al_str(Expr))];
+                                    true -> al_cons(nil, ("Lean verify error: special form cannot be used as value: " ++ al_str(Expr)));
                                     false -> case ((((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Expr, Allowed)) orelse
                                             al_truthy(xal_pure_builtin_p(Expr))) andalso
                                         (not ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
                                             maps:is_key(Expr, Vmap) andalso
                                             al_null(al_at(maps:get(Expr, Vmap, nil), 2))))) of
-                                        true -> [nil | ("Lean verify error: first-class function value is unsupported: " ++ al_str(Expr))];
+                                        true -> al_cons(nil, ("Lean verify error: first-class function value is unsupported: " ++ al_str(Expr)));
                                         false -> case al_truthy(xal_known_type_sym_p(Expr)) of
-                                            true -> [nil | ("Lean verify error: unbound variable " ++ al_str(Expr) ++ " in " ++ Ctx ++ " (a type name used as a value, e.g. a return type written after the parameter list; the compiler rejects it with Unbound variable)")];
+                                            true -> al_cons(nil, ("Lean verify error: unbound variable " ++ al_str(Expr) ++ " in " ++ Ctx ++ " (a type name used as a value, e.g. a return type written after the parameter list; the compiler rejects it with Unbound variable)"));
                                             false -> xal_check_expr_pure_loop(Rem, Ctx, Allowed, Effects, Vmap, Tmap)
                                         end
                                     end
@@ -1247,15 +1247,15 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                     end;
                     false -> Hd = al_car(Expr),
                     case (not is_atom(Hd)) of
-                        true -> [nil | ("purity violation in " ++ Ctx ++ ": non-symbol call head")];
+                        true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": non-symbol call head"));
                         false -> case ((Hd =:= quote) orelse (Hd =:= '__xa_vec_lit')) of
                             true -> xal_check_expr_pure_loop(Rem, Ctx, Allowed, Effects, Vmap, Tmap);
                             false -> case al_truthy(xal_impure_op_p(Hd)) of
-                                true -> [nil | ("purity violation in " ++ Ctx ++ ": forbidden impure form (" ++ al_str(Hd) ++ " ...)")];
+                                true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": forbidden impure form (" ++ al_str(Hd) ++ " ...)"));
                                 false -> case ((Hd =:= 'if') andalso (xal_proper_list_len(Expr) =:= 4)) of
                                     true -> Test = al_car(al_cdr(Expr)),
                                     xal_check_expr_pure_loop(
-                                        [[Test | Bnd] | [[al_nth(2, Expr) | xal_key_refine_then(Test, Bnd)] | [[al_nth(3, Expr) | Bnd] | Rem]]],
+                                        [al_cons(Test, Bnd) | [al_cons(al_nth(2, Expr), xal_key_refine_then(Test, Bnd)) | al_cons(al_cons(al_nth(3, Expr), Bnd), Rem)]],
                                         Ctx,
                                         Allowed,
                                         Effects,
@@ -1267,9 +1267,9 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                                             maps:is_key('map-put', Bnd) orelse
                                             ((not (Effects =:= nil orelse Effects =:= [])) andalso maps:is_key('make-map', Effects)) orelse
                                             ((not (Effects =:= nil orelse Effects =:= [])) andalso maps:is_key('map-put', Effects)))) of
-                                        true -> [nil | ("Lean verify error: shadowed map constructor in " ++ Ctx)];
+                                        true -> al_cons(nil, ("Lean verify error: shadowed map constructor in " ++ Ctx));
                                         false -> case (not al_truthy(xal_verified_keys_p(Expr, Bnd))) of
-                                            true -> [nil | ("Lean verify error: unbounded or identity-sensitive key in " ++ Ctx ++ " (" ++ al_str(Hd) ++ ")")];
+                                            true -> al_cons(nil, ("Lean verify error: unbounded or identity-sensitive key in " ++ Ctx ++ " (" ++ al_str(Hd) ++ ")"));
                                             false -> case ((Hd =:= 'let') orelse (Hd =:= 'par-let') orelse (Hd =:= 'let*')) of
                                                 true -> case (al_truthy(xal_proper_list_p(Expr)) andalso
                                                     (xal_proper_list_len(Expr) >= 3) andalso
@@ -1284,7 +1284,7 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                                                             Vmap,
                                                             Tmap
                                                         );
-                                                    false -> [nil | ("purity violation in " ++ Ctx ++ ": malformed or duplicate " ++ al_str(Hd) ++ " bindings")]
+                                                    false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": malformed or duplicate " ++ al_str(Hd) ++ " bindings"))
                                                 end;
                                                 false -> case ((Hd =:= 'mv-let') orelse (Hd =:= bind)) of
                                                     true -> case (al_truthy(xal_proper_list_p(Expr)) andalso
@@ -1301,13 +1301,13 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                                                                 al_truthy(xaln_tag_p(Prod, values)) andalso
                                                                 al_truthy(xal_proper_list_p(Prod))) of
                                                                 true -> xal_pure_push(lists:reverse(al_cdr(Prod)), Bnd, Stk1);
-                                                                false -> [[Prod | Bnd] | Stk1]
+                                                                false -> al_cons(al_cons(Prod, Bnd), Stk1)
                                                             end,
                                                             xal_check_expr_pure_loop(Stk2, Ctx, Allowed, Effects, Vmap, Tmap);
-                                                        false -> [nil | ("purity violation in " ++ Ctx ++ ": malformed " ++ al_str(Hd) ++ " form")]
+                                                        false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": malformed " ++ al_str(Hd) ++ " form"))
                                                     end;
                                                     false -> case ((Hd =:= values) andalso (not (xal_proper_list_len(al_cdr(Expr)) =:= 1))) of
-                                                        true -> [nil | ("unsupported in verified model in " ++ Ctx ++ ": (values ...) with " ++ al_str(xal_proper_list_len(al_cdr(Expr))) ++ " value(s) is only modelled as the direct producer of bind/mv-let (the runtime returns only the first value in every other context)")];
+                                                        true -> al_cons(nil, ("unsupported in verified model in " ++ Ctx ++ ": (values ...) with " ++ al_str(xal_proper_list_len(al_cdr(Expr))) ++ " value(s) is only modelled as the direct producer of bind/mv-let (the runtime returns only the first value in every other context)"));
                                                         false -> case (Hd =:= 'cond') of
                                                             true -> case (al_truthy(xal_proper_list_p(Expr)) andalso al_truthy(xal_valid_clauses_p(al_cdr(Expr)))) of
                                                                 true ->
@@ -1319,7 +1319,7 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                                                                         Vmap,
                                                                         Tmap
                                                                     );
-                                                                false -> [nil | ("purity violation in " ++ Ctx ++ ": malformed cond clauses")]
+                                                                false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": malformed cond clauses"))
                                                             end;
                                                             false -> case (Hd =:= 'case') of
                                                                 true -> case (al_truthy(xal_proper_list_p(Expr)) andalso
@@ -1328,8 +1328,8 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                                                                     true ->
                                                                         Scrut = al_car(al_cdr(Expr)),
                                                                         Stk1_1 = xal_pure_push_case_clauses_rev(lists:reverse(al_cdr(al_cdr(Expr))), Bnd, Rem),
-                                                                        xal_check_expr_pure_loop([[Scrut | Bnd] | Stk1_1], Ctx, Allowed, Effects, Vmap, Tmap);
-                                                                    false -> [nil | ("purity violation in " ++ Ctx ++ ": malformed case form")]
+                                                                        xal_check_expr_pure_loop(al_cons(al_cons(Scrut, Bnd), Stk1_1), Ctx, Allowed, Effects, Vmap, Tmap);
+                                                                    false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": malformed case form"))
                                                                 end;
                                                                 false -> case (Hd =:= match) of
                                                                     true -> case (al_truthy(xal_proper_list_p(Expr)) andalso
@@ -1339,19 +1339,27 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                                                                             Scrut_1 = al_car(al_cdr(Expr)),
                                                                             Mr = xal_pure_push_match_clauses_rev(lists:reverse(al_cdr(al_cdr(Expr))), Bnd, Vmap, Rem),
                                                                             case al_null(al_car(Mr)) of
-                                                                                true -> [nil | ("purity violation in " ++ Ctx ++ ": malformed match clause (check :when guard and body)")];
-                                                                                false -> xal_check_expr_pure_loop([[Scrut_1 | Bnd] | al_cdr(Mr)], Ctx, Allowed, Effects, Vmap, Tmap)
+                                                                                true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": malformed match clause (check :when guard and body)"));
+                                                                                false ->
+                                                                                    xal_check_expr_pure_loop(
+                                                                                        al_cons(al_cons(Scrut_1, Bnd), al_cdr(Mr)),
+                                                                                        Ctx,
+                                                                                        Allowed,
+                                                                                        Effects,
+                                                                                        Vmap,
+                                                                                        Tmap
+                                                                                    )
                                                                             end;
-                                                                        false -> [nil | ("purity violation in " ++ Ctx ++ ": malformed match form")]
+                                                                        false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": malformed match form"))
                                                                     end;
                                                                     false -> case ((not (Effects =:= nil orelse Effects =:= [])) andalso maps:is_key(Hd, Effects)) of
-                                                                        true -> [nil | ("purity violation in " ++ Ctx ++ ": pure code cannot call effectful function " ++ al_str(Hd) ++ " (" ++ maps:get(Hd, Effects, nil) ++ ")")];
+                                                                        true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": pure code cannot call effectful function " ++ al_str(Hd) ++ " (" ++ maps:get(Hd, Effects, nil) ++ ")"));
                                                                         false -> case (al_truthy(xal_proper_list_p(al_cdr(Expr))) andalso
                                                                             al_truthy(xal_pure_builtin_p(Hd)) andalso
                                                                             (not maps:is_key(Hd, Bnd)) andalso
                                                                             (not ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) andalso
                                                                             al_truthy(xal_builtin_arity_problem(Hd, al_cdr(Expr)))) of
-                                                                            true -> [nil | xal_builtin_arity_problem(Hd, al_cdr(Expr))];
+                                                                            true -> al_cons(nil, xal_builtin_arity_problem(Hd, al_cdr(Expr)));
                                                                             false -> case (al_truthy(xal_pure_special_p(Hd)) orelse
                                                                                 al_truthy(xal_pure_builtin_p(Hd)) orelse
                                                                                 ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) of
@@ -1365,9 +1373,9 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap) ->
                                                                                             Vmap,
                                                                                             Tmap
                                                                                         );
-                                                                                    false -> [nil | ("purity violation in " ++ Ctx ++ ": improper call form (" ++ al_str(Hd) ++ " ...)")]
+                                                                                    false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": improper call form (" ++ al_str(Hd) ++ " ...)"))
                                                                                 end;
-                                                                                false -> [nil | ("purity violation in " ++ Ctx ++ ": disallowed or unmodeled op (" ++ al_str(Hd) ++ " ...)")]
+                                                                                false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": disallowed or unmodeled op (" ++ al_str(Hd) ++ " ...)"))
                                                                             end
                                                                         end
                                                                     end
@@ -1469,7 +1477,7 @@ xal_i64_param_conds(Params, Ptypes, Acc) ->
                 al_cdr(Params),
                 al_cdr(Ptypes),
                 case al_truthy(xal_i64_type_p(al_car(Ptypes))) of
-                    true -> [("aIn61 " ++ xal_lean_var(al_car(Params))) | Acc];
+                    true -> al_cons(("aIn61 " ++ xal_lean_var(al_car(Params))), Acc);
                     false -> Acc
                 end
             )
@@ -1504,7 +1512,7 @@ xal_field_conds(Ftypes, Names, GuardFn, Acc) ->
                 al_cdr(Names),
                 GuardFn,
                 case al_truthy(xal_i64_type_p(al_car(Ftypes))) of
-                    true -> [(GuardFn ++ " " ++ al_car(Names)) | Acc];
+                    true -> al_cons((GuardFn ++ " " ++ al_car(Names)), Acc);
                     false -> Acc
                 end
             )
@@ -1515,7 +1523,7 @@ xal_field_conds(Ftypes, Names, GuardFn, Acc) ->
 xal_data_ctor_wrap(Tag, Ftypes, Es) ->
     Names = xal_data_ctor_names(xal_proper_list_len(Es), 1, nil),
     Conds = xal_field_conds(Ftypes, Names, "aIn61", nil),
-    Elems = [("AVal.err " ++ xal_lean_str(Tag)) | Names],
+    Elems = al_cons(("AVal.err " ++ xal_lean_str(Tag)), Names),
     Vecs = ("AVal.vec [" ++ xal_join(Elems, ", ") ++ "]"),
     Inner = case (Conds =:= nil orelse Conds =:= []) of
         true -> Vecs;
@@ -1528,7 +1536,7 @@ xal_data_ctor_wrap(Tag, Ftypes, Es) ->
 xal_data_ctor_names(N, I, Acc) ->
     case (I > N) of
         true -> lists:reverse(Acc);
-        false -> xal_data_ctor_names(N, al_wrap((I + 1)), [("__xg" ++ al_str(I)) | Acc])
+        false -> xal_data_ctor_names(N, al_wrap((I + 1)), al_cons(("__xg" ++ al_str(I)), Acc))
     end.
 
 %% Formats chained Lean `let __xgN := expr;` bindings preceding a guarded data constructor vector.
@@ -1542,27 +1550,33 @@ xal_data_ctor_lets(Names, Es) ->
 %% Tail-recursively parses bare, typed (x ty), and refined (x ty pred) parameter declarations.
 xal_parse_param_list_loop(Ps, Names, Types, HasT, Preqs) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> [true | al_vec([lists:reverse(Names), lists:reverse(Types), HasT, lists:reverse(Preqs)])];
+        true -> al_cons(true, al_vec([lists:reverse(Names), lists:reverse(Types), HasT, lists:reverse(Preqs)]));
         false -> case (not (is_list(Ps) andalso Ps =/= [])) of
             true -> [nil];
             false -> P = al_car(Ps),
             case is_atom(P) of
-                true -> xal_parse_param_list_loop(al_cdr(Ps), [P | Names], [nil | Types], HasT, Preqs);
+                true -> xal_parse_param_list_loop(al_cdr(Ps), al_cons(P, Names), al_cons(nil, Types), HasT, Preqs);
                 false -> case ((is_list(P) andalso P =/= []) andalso
                     (xal_proper_list_len(P) =:= 2) andalso
                     is_atom(al_car(P)) andalso
                     (not al_null(al_car(P)))) of
-                    true -> xal_parse_param_list_loop(al_cdr(Ps), [al_car(P) | Names], [al_car(al_cdr(P)) | Types], true, Preqs);
+                    true -> xal_parse_param_list_loop(
+                        al_cdr(Ps),
+                        al_cons(al_car(P), Names),
+                        al_cons(al_car(al_cdr(P)), Types),
+                        true,
+                        Preqs
+                    );
                     false -> case ((is_list(P) andalso P =/= []) andalso
                         (xal_proper_list_len(P) =:= 3) andalso
                         is_atom(al_car(P)) andalso
                         (not al_null(al_car(P)))) of
                         true -> xal_parse_param_list_loop(
                             al_cdr(Ps),
-                            [al_car(P) | Names],
-                            [al_car(al_cdr(P)) | Types],
+                            al_cons(al_car(P), Names),
+                            al_cons(al_car(al_cdr(P)), Types),
                             true,
-                            [al_nth(2, P) | Preqs]
+                            al_cons(al_nth(2, P), Preqs)
                         );
                         false -> [nil]
                     end
@@ -1614,18 +1628,18 @@ xal_cap_form_p(C0) ->
 %% Parses and validates one `!cap` annotation, rejecting the deprecated `!pure` annotation.
 xal_parse_one_cap(Sym) ->
     case (not is_atom(Sym)) of
-        true -> [nil | ("Unknown capability annotation: " ++ al_str(Sym))];
+        true -> al_cons(nil, ("Unknown capability annotation: " ++ al_str(Sym)));
         false ->
             Raw = al_str(Sym),
             case ((al_len(Raw) < 2) orelse (not (al_at(Raw, 0) =:= 33))) of
-                true -> [nil | ("Unknown capability annotation: " ++ Raw)];
+                true -> al_cons(nil, ("Unknown capability annotation: " ++ Raw));
                 false ->
                     Low = string:lowercase(al_sub(Raw, 1, al_len(Raw))),
                     case (Low =:= "pure") of
-                        true -> [nil | "Capability error: functions are pure by default; !pure is removed"];
+                        true -> al_cons(nil, "Capability error: functions are pure by default; !pure is removed");
                         false -> case al_truthy(xal_cap_name_valid_p(Low)) of
-                            true -> [true | Low];
-                            false -> [nil | ("Unknown capability annotation: " ++ Raw)]
+                            true -> al_cons(true, Low);
+                            false -> al_cons(nil, ("Unknown capability annotation: " ++ Raw))
                         end
                     end
             end
@@ -1635,21 +1649,21 @@ xal_parse_one_cap(Sym) ->
 xal_parse_cap_list_loop(Xs, Hasother, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> case (Hasother =:= nil orelse Hasother =:= []) of
-            true -> [nil | "Unknown capability annotation: empty capability list"];
-            false -> [true | al_vec([effect, nil, bytes_concat(lists:reverse([")" | Acc]))])]
+            true -> al_cons(nil, "Unknown capability annotation: empty capability list");
+            false -> al_cons(true, al_vec([effect, nil, bytes_concat(lists:reverse(al_cons(")", Acc)))]))
         end;
         false -> case (not (is_list(Xs) andalso Xs =/= [])) of
-            true -> [nil | "Unknown capability annotation: invalid capability list"];
+            true -> al_cons(nil, "Unknown capability annotation: invalid capability list");
             false -> xal_let_ok(
                 (pr(xal_parse_one_cap(al_car(Xs))))(),
-                begin
+                [begin
                     Sep = case al_null(al_cdr(Acc)) of
                         true -> "";
                         false -> " "
                     end,
-                    Nacc = [al_str(al_car(Xs)) | [Sep | Acc]],
+                    Nacc = [al_str(al_car(Xs)) | al_cons(Sep, Acc)],
                     xal_parse_cap_list_loop(al_cdr(Xs), true, Nacc)
-                end
+                end]
             )
         end
     end.
@@ -1807,7 +1821,7 @@ xal_ret_mentions_result_loop(Stk) ->
                     case (is_atom(Hd) andalso
                         ((string:lowercase(al_str(Hd)) =:= "quote") orelse (al_str(Hd) =:= "__xa_vec_lit"))) of
                         true -> xal_ret_mentions_result_loop(Rem);
-                        false -> xal_ret_mentions_result_loop([Hd | [al_cdr(Expr) | Rem]])
+                        false -> xal_ret_mentions_result_loop([Hd | al_cons(al_cdr(Expr), Rem)])
                     end;
                     false -> xal_ret_mentions_result_loop(Rem)
                 end
@@ -1881,7 +1895,7 @@ xal_split_ret_refinement_in(Rawret, Tmap, ResIsTp) ->
             case (not (is_list(P0) andalso P0 =/= [])) of
                 true -> [Rawret];
                 false -> case (not is_atom(T0)) of
-                    true -> [T0 | P0];
+                    true -> al_cons(T0, P0);
                     false -> Ts = string:lowercase(al_str(T0)),
                     Nt = case ((Tmap =:= nil orelse Tmap =:= []) orelse (not maps:is_key(T0, Tmap))) of
                         true -> 0;
@@ -1895,16 +1909,16 @@ xal_split_ret_refinement_in(Rawret, Tmap, ResIsTp) ->
                                 al_truthy(xal_type_expr_p_with(P0, Tmap, nil, true))) of
                                 true -> [Rawret];
                                 false -> case al_truthy(Mres) of
-                                    true -> [T0 | P0];
+                                    true -> al_cons(T0, P0);
                                     false -> [Rawret]
                                 end
                             end;
                             false -> case ((Ts =:= "list") orelse (Ts =:= "vec") orelse (Ts =:= "pvec") orelse (Ts =:= "!vec")) of
                                 true -> case (al_truthy(Mres) orelse al_truthy(xal_ret_pred_head_p(P0))) of
-                                    true -> [T0 | P0];
+                                    true -> al_cons(T0, P0);
                                     false -> [Rawret]
                                 end;
-                                false -> [T0 | P0]
+                                false -> al_cons(T0, P0)
                             end
                         end
                     end
@@ -2000,17 +2014,17 @@ xal_tparam_sym_valid_p(Tp) ->
 %% Validates a list of generic type parameters, returning `(t . tps)` or `(nil . "Type error: ...")`.
 xal_parse_tparams_checked(Tps, Nstr, Seen, Acc) ->
     case (Tps =:= nil orelse Tps =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false -> case (not (is_list(Tps) andalso Tps =/= [])) of
-            true -> [nil | ("Type error: malformed type parameter list in " ++ Nstr)];
+            true -> al_cons(nil, ("Type error: malformed type parameter list in " ++ Nstr));
             false -> Tp = al_car(Tps),
             case (not al_truthy(xal_tparam_sym_valid_p(Tp))) of
-                true -> [nil | ("Type error: invalid type parameter " ++ al_str(Tp) ++ " in " ++ Nstr)];
+                true -> al_cons(nil, ("Type error: invalid type parameter " ++ al_str(Tp) ++ " in " ++ Nstr));
                 false ->
                     Low = string:lowercase(al_str(Tp)),
                     case maps:is_key(Low, Seen) of
-                        true -> [nil | ("Type error: duplicate type parameter " ++ Low ++ " in " ++ Nstr)];
-                        false -> xal_parse_tparams_checked(al_cdr(Tps), Nstr, al_put(Seen, Low, true), [Tp | Acc])
+                        true -> al_cons(nil, ("Type error: duplicate type parameter " ++ Low ++ " in " ++ Nstr));
+                        false -> xal_parse_tparams_checked(al_cdr(Tps), Nstr, al_put(Seen, Low, true), al_cons(Tp, Acc))
                     end
             end
         end
@@ -2022,21 +2036,21 @@ xal_parse_defun_header_checked(Hdr) ->
         true -> [true | [Hdr]];
         false -> case (is_list(Hdr) andalso Hdr =/= []) of
             true -> case (not al_truthy(xal_proper_list_p(Hdr))) of
-                true -> [nil | ("Type error: malformed function header " ++ format_sexp(Hdr))];
+                true -> al_cons(nil, ("Type error: malformed function header " ++ format_sexp(Hdr)));
                 false ->
                     Fn = al_car(Hdr),
                     case ((not is_atom(Fn)) orelse (Fn =:= nil orelse Fn =:= []) orelse (Fn =:= true)) of
-                        true -> [nil | ("Type error: invalid function name in header " ++ format_sexp(Hdr))];
+                        true -> al_cons(nil, ("Type error: invalid function name in header " ++ format_sexp(Hdr)));
                         false -> case al_null(al_cdr(Hdr)) of
-                            true -> [nil | ("Type error: generic function " ++ al_str(Fn) ++ " expects at least 1 type parameter")];
+                            true -> al_cons(nil, ("Type error: generic function " ++ al_str(Fn) ++ " expects at least 1 type parameter"));
                             false -> xal_let_ok(
                                 (tps(xal_parse_tparams_checked(al_cdr(Hdr), al_str(Fn), #{}, nil)))(),
-                                [true | [Fn | tps]]
+                                [[true | al_cons(Fn, tps)]]
                             )
                         end
                     end
             end;
-            false -> [nil | ("Type error: invalid function name " ++ format_sexp(Hdr))]
+            false -> al_cons(nil, ("Type error: invalid function name " ++ format_sexp(Hdr)))
         end
     end.
 
@@ -2048,12 +2062,12 @@ xal_parse_type_alias_header_checked(Hdr) ->
         (not (Hdr =:= '_'))) of
         true -> S = string:lowercase(al_str(Hdr)),
         case ((al_len(S) =:= 0) orelse (al_at(S, 0) =:= 33) orelse al_truthy(xal_reserved_type_name_p(Hdr))) of
-            true -> [nil | ("Type error: invalid type alias name " ++ al_str(Hdr))];
+            true -> al_cons(nil, ("Type error: invalid type alias name " ++ al_str(Hdr)));
             false -> [true | [Hdr]]
         end;
         false -> case (is_list(Hdr) andalso Hdr =/= []) of
             true -> case (not al_truthy(xal_proper_list_p(Hdr))) of
-                true -> [nil | ("Type error: malformed type alias header " ++ format_sexp(Hdr))];
+                true -> al_cons(nil, ("Type error: malformed type alias header " ++ format_sexp(Hdr)));
                 false ->
                     Nm = al_car(Hdr),
                     case ((not is_atom(Nm)) orelse
@@ -2072,17 +2086,17 @@ xal_parse_type_alias_header_checked(Hdr) ->
                                     end
                             end
                         end)) of
-                        true -> [nil | ("Type error: invalid type alias name " ++ format_sexp(Nm))];
+                        true -> al_cons(nil, ("Type error: invalid type alias name " ++ format_sexp(Nm)));
                         false -> case al_null(al_cdr(Hdr)) of
-                            true -> [nil | ("Type error: generic type alias " ++ al_str(Nm) ++ " expects at least 1 type parameter")];
+                            true -> al_cons(nil, ("Type error: generic type alias " ++ al_str(Nm) ++ " expects at least 1 type parameter"));
                             false -> xal_let_ok(
                                 (tps(xal_parse_tparams_checked(al_cdr(Hdr), al_str(Nm), #{}, nil)))(),
-                                [true | [Nm | tps]]
+                                [[true | al_cons(Nm, tps)]]
                             )
                         end
                     end
             end;
-            false -> [nil | ("Type error: invalid type alias header " ++ format_sexp(Hdr))]
+            false -> al_cons(nil, ("Type error: invalid type alias header " ++ format_sexp(Hdr)))
         end
     end.
 
@@ -2097,7 +2111,7 @@ xal_parse_defun_form_with(F, Tmap) ->
         true ->
             xal_let_ok_nil(
                 (hdr(xal_parse_defun_header_checked(al_car(al_cdr(F)))))(info(xal_parse_param_list(al_nth(2, F)))),
-                begin
+                [begin
                     Fnm = al_car(hdr),
                     Tparams = al_cdr(hdr),
                     Tmap2 = case (Tparams =:= nil orelse Tparams =:= []) of
@@ -2144,7 +2158,7 @@ xal_parse_defun_form_with(F, Tmap) ->
                                             Reqs = xal_append_fast(Preqs, al_at(Cinfo, 0)),
                                             Ens = case (RetPred =:= nil orelse RetPred =:= []) of
                                                 true -> al_at(Cinfo, 1);
-                                                false -> [RetPred | al_at(Cinfo, 1)]
+                                                false -> al_cons(RetPred, al_at(Cinfo, 1))
                                             end,
                                             al_vec([
                                                 Fnm,
@@ -2200,7 +2214,7 @@ xal_parse_defun_form_with(F, Tmap) ->
                                     ])
                             end
                     end
-                end
+                end]
             );
         false -> nil
     end.
@@ -2237,7 +2251,7 @@ xal_parse_type_header(Hdr) ->
             (not al_null(al_car(Hdr))) andalso
             (not al_truthy(xaln_tag_p(Hdr, true))) andalso
             al_truthy(xal_check_tparams_loop(al_cdr(Hdr), #{}))) of
-            true -> [al_car(Hdr) | al_cdr(Hdr)];
+            true -> al_cons(al_car(Hdr), al_cdr(Hdr));
             false -> nil
         end
     end.
@@ -2349,12 +2363,12 @@ xal_parse_data_variant(V) ->
 %% Parses all variant clauses of a `data` ADT declaration into variant descriptor vectors.
 xal_parse_data_variants_loop(Vs, Acc) ->
     case (Vs =:= nil orelse Vs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Vr = xal_parse_data_variant(al_car(Vs)),
             case (Vr =:= nil orelse Vr =:= []) of
                 true -> [nil];
-                false -> xal_parse_data_variants_loop(al_cdr(Vs), [Vr | Acc])
+                false -> xal_parse_data_variants_loop(al_cdr(Vs), al_cons(Vr, Acc))
             end
     end.
 
@@ -2370,7 +2384,7 @@ xal_parse_data_form(F) ->
                 false ->
                     xal_let_ok_nil(
                         (vres(xal_parse_data_variants_loop(al_cdr(al_cdr(F)), nil)))(),
-                        al_vec([al_car(Hdr), vres, al_cdr(Hdr)])
+                        [al_vec([al_car(Hdr), vres, al_cdr(Hdr)])]
                     )
             end;
         false -> nil
@@ -2398,8 +2412,8 @@ xal_mod_split_prefix(Sym) ->
     S = al_str(Sym),
     Sl = xal_last_slash_loop(S, 0, -1),
     case (Sl < 0) of
-        true -> ["" | S];
-        false -> [al_sub(S, 0, al_wrap((Sl + 1))) | al_sub(S, al_wrap((Sl + 1)), al_len(S))]
+        true -> al_cons("", S);
+        false -> al_cons(al_sub(S, 0, al_wrap((Sl + 1))), al_sub(S, al_wrap((Sl + 1)), al_len(S)))
     end.
 
 %% Interns a freshly sliced copy of a string as a permanent symbol safe across arena lifetimes.
@@ -2469,7 +2483,7 @@ xal_collect_allowed_ops_loop(Forms, Tmap, Allowed, Effects, Parsed) ->
                             Tmap,
                             Allowed,
                             al_put(Effects, al_at(Drec, 0), al_at(Drec, 11)),
-                            [Pitem | Parsed]
+                            al_cons(Pitem, Parsed)
                         );
                     false ->
                         xal_collect_allowed_ops_loop(
@@ -2477,7 +2491,7 @@ xal_collect_allowed_ops_loop(Forms, Tmap, Allowed, Effects, Parsed) ->
                             Tmap,
                             al_put(Allowed, al_at(Drec, 0), true),
                             Effects,
-                            [Pitem | Parsed]
+                            al_cons(Pitem, Parsed)
                         )
                 end;
                 false -> case (not (Srec =:= nil orelse Srec =:= [])) of
@@ -2485,21 +2499,27 @@ xal_collect_allowed_ops_loop(Forms, Tmap, Allowed, Effects, Parsed) ->
                     M1 = al_put(Allowed, xal_struct_op_sym_make(Sn), true),
                     M2 = al_put(M1, xal_struct_op_sym_pred(Sn), true),
                     M3 = xal_allow_struct_fields(Sn, al_at(Srec, 1), M2),
-                    xal_collect_allowed_ops_loop(al_cdr(Forms), Tmap, M3, Effects, [al_vec([struct, F, Srec]) | Parsed]);
+                    xal_collect_allowed_ops_loop(
+                        al_cdr(Forms),
+                        Tmap,
+                        M3,
+                        Effects,
+                        al_cons(al_vec([struct, F, Srec]), Parsed)
+                    );
                     false -> case (not (Darec =:= nil orelse Darec =:= [])) of
                         true -> xal_collect_allowed_ops_loop(
                             al_cdr(Forms),
                             Tmap,
                             xal_allow_data_variants(al_at(Darec, 1), Allowed),
                             Effects,
-                            [al_vec([data, F, Darec]) | Parsed]
+                            al_cons(al_vec([data, F, Darec]), Parsed)
                         );
                         false -> xal_collect_allowed_ops_loop(
                             al_cdr(Forms),
                             Tmap,
                             Allowed,
                             Effects,
-                            [al_vec([other, F, nil]) | Parsed]
+                            al_cons(al_vec([other, F, nil]), Parsed)
                         )
                     end
                 end
@@ -2594,7 +2614,7 @@ xal_ta_charge_size(Stk, Budget) ->
             false -> X = al_car(Stk),
             Rem = al_cdr(Stk),
             case (is_list(X) andalso X =/= []) of
-                true -> xal_ta_charge_size([al_car(X) | [al_cdr(X) | Rem]], al_wrap((Budget - 1)));
+                true -> xal_ta_charge_size([al_car(X) | al_cons(al_cdr(X), Rem)], al_wrap((Budget - 1)));
                 false -> xal_ta_charge_size(Rem, al_wrap((Budget - 1)))
             end
         end
@@ -2603,51 +2623,51 @@ xal_ta_charge_size(Stk, Budget) ->
 %% Expands type aliases across a list of type expressions while threading the remaining expansion budget.
 xal_ta_expand_type_list_budget(Xs, Amap, Subst, Active, Depth, Budget, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [true | [lists:reverse(Acc) | Budget]];
+        true -> [true | al_cons(lists:reverse(Acc), Budget)];
         false ->
             xal_let_ok(
                 (er(xal_ta_expand_type_budget(al_car(Xs), Amap, Subst, Active, Depth, Budget)))(),
-                xal_ta_expand_type_list_budget(
+                [xal_ta_expand_type_list_budget(
                     al_cdr(Xs),
                     Amap,
                     Subst,
                     Active,
                     Depth,
                     al_cdr(er),
-                    [al_car(er) | Acc]
-                )
+                    al_cons(al_car(er), Acc)
+                )]
             )
     end.
 
 %% Expands type aliases in one type expression with a shared step/node budget, rejecting cycles, arity errors, and DoS blowups.
 xal_ta_expand_type_budget(Ty, Amap, Subst, Active, Depth, Budget) ->
     case (Budget =< 0) of
-        true -> [nil | "Type error: type alias expansion limit exceeded"];
+        true -> al_cons(nil, "Type error: type alias expansion limit exceeded");
         false -> case (Depth =< 0) of
-            true -> [nil | "Type error: type alias expansion depth exceeded"];
+            true -> al_cons(nil, "Type error: type alias expansion depth exceeded");
             false -> case (Ty =:= nil orelse Ty =:= []) of
-                true -> [true | [nil | al_wrap((Budget - 1))]];
+                true -> [true | al_cons(nil, al_wrap((Budget - 1)))];
                 false -> case is_atom(Ty) of
                     true -> B1 = al_wrap((Budget - 1)),
                     case ((not (Subst =:= nil orelse Subst =:= [])) andalso maps:is_key(Ty, Subst)) of
                         true -> Val = maps:get(Ty, Subst, nil),
                         B2 = xal_ta_charge_size([Val], B1),
                         case (B2 < 0) of
-                            true -> [nil | "Type error: type alias expansion limit exceeded"];
-                            false -> [true | [Val | B2]]
+                            true -> al_cons(nil, "Type error: type alias expansion limit exceeded");
+                            false -> [true | al_cons(Val, B2)]
                         end;
                         false -> case ((not (Amap =:= nil orelse Amap =:= [])) andalso maps:is_key(Ty, Amap)) of
                             true -> Arec = maps:get(Ty, Amap, nil),
                             Atps = al_at(Arec, 1),
                             Atarget = al_at(Arec, 2),
                             case (not (Atps =:= nil orelse Atps =:= [])) of
-                                true -> [nil | ("Type error: type alias " ++ al_str(Ty) ++ " expects " ++ al_str(xal_proper_list_len(Atps)) ++ " type arguments, got 0")];
+                                true -> al_cons(nil, ("Type error: type alias " ++ al_str(Ty) ++ " expects " ++ al_str(xal_proper_list_len(Atps)) ++ " type arguments, got 0"));
                                 false -> case maps:is_key(Ty, Active) of
-                                    true -> [nil | ("Type error: cyclic type alias involving " ++ al_str(Ty))];
+                                    true -> al_cons(nil, ("Type error: cyclic type alias involving " ++ al_str(Ty)));
                                     false -> xal_ta_expand_type_budget(Atarget, Amap, #{}, al_put(Active, Ty, true), al_wrap((Depth - 1)), B1)
                                 end
                             end;
-                            false -> [true | [Ty | B1]]
+                            false -> [true | al_cons(Ty, B1)]
                         end
                     end;
                     false -> case ((is_list(Ty) andalso Ty =/= []) andalso
@@ -2665,26 +2685,26 @@ xal_ta_expand_type_budget(Ty, Amap, Subst, Active, Depth, Budget) ->
                                 true ->
                                     xal_let_ok(
                                         (ep(xal_ta_expand_type_list_budget(al_car(Args), Amap, Subst, Active, Depth, B1_1, nil)))(er(xal_ta_expand_type_budget(al_car(al_cdr(Args)), Amap, Subst, Active, Depth, al_cdr(ep)))),
-                                        [true | [[Hd, al_car(ep), al_car(er)] | al_cdr(er)]]
+                                        [[true | al_cons([Hd, al_car(ep), al_car(er)], al_cdr(er))]]
                                     );
-                                false -> [nil | ("Type error: malformed function type " ++ format_sexp(Ty))]
+                                false -> al_cons(nil, ("Type error: malformed function type " ++ format_sexp(Ty)))
                             end;
                             false -> case ((not (Subst =:= nil orelse Subst =:= [])) andalso maps:is_key(Hd, Subst)) of
-                                true -> [nil | ("Type error: type parameter " ++ al_str(Hd) ++ " cannot take type arguments")];
+                                true -> al_cons(nil, ("Type error: type parameter " ++ al_str(Hd) ++ " cannot take type arguments"));
                                 false -> case ((not (Amap =:= nil orelse Amap =:= [])) andalso maps:is_key(Hd, Amap)) of
                                     true -> Arec_1 = maps:get(Hd, Amap, nil),
                                     Atps_1 = al_at(Arec_1, 1),
                                     Atarget_1 = al_at(Arec_1, 2),
                                     Expected = xal_proper_list_len(Atps_1),
                                     case (Expected =:= 0) of
-                                        true -> [nil | ("Type error: type alias " ++ al_str(Hd) ++ " takes no type arguments")];
+                                        true -> al_cons(nil, ("Type error: type alias " ++ al_str(Hd) ++ " takes no type arguments"));
                                         false -> case (not (N =:= Expected)) of
-                                            true -> [nil | ("Type error: type alias " ++ al_str(Hd) ++ " expects " ++ al_str(Expected) ++ " type arguments, got " ++ al_str(N))];
+                                            true -> al_cons(nil, ("Type error: type alias " ++ al_str(Hd) ++ " expects " ++ al_str(Expected) ++ " type arguments, got " ++ al_str(N)));
                                             false -> case maps:is_key(Hd, Active) of
-                                                true -> [nil | ("Type error: cyclic type alias involving " ++ al_str(Hd))];
+                                                true -> al_cons(nil, ("Type error: cyclic type alias involving " ++ al_str(Hd)));
                                                 false -> xal_let_ok(
                                                     (eargs(xal_ta_expand_type_list_budget(Args, Amap, Subst, Active, al_wrap((Depth - 1)), B1_1, nil)))(),
-                                                    begin
+                                                    [begin
                                                         Subst2 = xal_ta_bind_subst(Atps_1, al_car(eargs), #{}),
                                                         xal_ta_expand_type_budget(
                                                             Atarget_1,
@@ -2694,19 +2714,19 @@ xal_ta_expand_type_budget(Ty, Amap, Subst, Active, Depth, Budget) ->
                                                             al_wrap((Depth - 1)),
                                                             al_cdr(eargs)
                                                         )
-                                                    end
+                                                    end]
                                                 )
                                             end
                                         end
                                     end;
                                     false -> xal_let_ok(
                                         (eargs(xal_ta_expand_type_list_budget(Args, Amap, Subst, Active, Depth, B1_1, nil)))(),
-                                        [true | [[Hd | al_car(eargs)] | al_cdr(eargs)]]
+                                        [[true | al_cons(al_cons(Hd, al_car(eargs)), al_cdr(eargs))]]
                                     )
                                 end
                             end
                         end;
-                        false -> [true | [Ty | al_wrap((Budget - 1))]]
+                        false -> [true | al_cons(Ty, al_wrap((Budget - 1)))]
                     end
                 end
             end
@@ -2717,15 +2737,15 @@ xal_ta_expand_type_budget(Ty, Amap, Subst, Active, Depth, Budget) ->
 xal_ta_expand_type(Ty, Amap, Subst, Active, Depth) ->
     xal_let_ok(
         (r(xal_ta_expand_type_budget(Ty, Amap, Subst, Active, Depth, 4096)))(),
-        [true | al_car(r)]
+        [al_cons(true, al_car(r))]
     ).
 
 %% Expands type aliases across parameter annotations and refinement predicates of a function or lambda header.
 xal_ta_expand_params(Ps, Amap, Subst, Depth, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false -> case (not (is_list(Ps) andalso Ps =/= [])) of
-            true -> [true | xal_append_fast(lists:reverse(Acc), Ps)];
+            true -> al_cons(true, xal_append_fast(lists:reverse(Acc), Ps));
             false -> P = al_car(Ps),
             case ((is_list(P) andalso P =/= []) andalso
                 al_truthy(xal_proper_list_p(P)) andalso
@@ -2733,7 +2753,7 @@ xal_ta_expand_params(Ps, Amap, Subst, Depth, Acc) ->
                 is_atom(al_car(P))) of
                 true -> xal_let_ok(
                     (et(xal_ta_expand_type(al_car(al_cdr(P)), Amap, Subst, #{}, Depth)))(),
-                    xal_ta_expand_params(al_cdr(Ps), Amap, Subst, Depth, [[al_car(P), et] | Acc])
+                    [xal_ta_expand_params(al_cdr(Ps), Amap, Subst, Depth, al_cons([al_car(P), et], Acc))]
                 );
                 false -> case ((is_list(P) andalso P =/= []) andalso
                     al_truthy(xal_proper_list_p(P)) andalso
@@ -2741,9 +2761,9 @@ xal_ta_expand_params(Ps, Amap, Subst, Depth, Acc) ->
                     is_atom(al_car(P))) of
                     true -> xal_let_ok(
                         (et(xal_ta_expand_type(al_car(al_cdr(P)), Amap, Subst, #{}, Depth)))(ep(xal_ta_expand_expr(al_nth(2, P), Amap, Subst, Depth))),
-                        xal_ta_expand_params(al_cdr(Ps), Amap, Subst, Depth, [[al_car(P), et, ep] | Acc])
+                        [xal_ta_expand_params(al_cdr(Ps), Amap, Subst, Depth, al_cons([al_car(P), et, ep], Acc))]
                     );
-                    false -> xal_ta_expand_params(al_cdr(Ps), Amap, Subst, Depth, [P | Acc])
+                    false -> xal_ta_expand_params(al_cdr(Ps), Amap, Subst, Depth, al_cons(P, Acc))
                 end
             end
         end
@@ -2752,7 +2772,7 @@ xal_ta_expand_params(Ps, Amap, Subst, Depth, Acc) ->
 %% Expands type aliases inside typed `let`/`let*`/`par-let` bindings and their initializer expressions.
 xal_ta_expand_let_binds(Bnds, Amap, Subst, Depth, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             B = al_car(Bnds),
             case ((is_list(B) andalso B =/= []) andalso
@@ -2770,37 +2790,37 @@ xal_ta_expand_let_binds(Bnds, Amap, Subst, Depth, Acc) ->
                                 true ->
                                     xal_let_ok(
                                         (et(xal_ta_expand_type(al_car(al_cdr(Lhs)), Amap, Subst, #{}, Depth)))(),
-                                        [true | [al_car(Lhs), et]]
+                                        [[true | [al_car(Lhs), et]]]
                                     );
-                                false -> [true | Lhs]
+                                false -> al_cons(true, Lhs)
                             end
                         ))(erhs(xal_ta_expand_expr(Rhs, Amap, Subst, Depth))),
-                        xal_ta_expand_let_binds(al_cdr(Bnds), Amap, Subst, Depth, [[elhs, erhs] | Acc])
+                        [xal_ta_expand_let_binds(al_cdr(Bnds), Amap, Subst, Depth, al_cons([elhs, erhs], Acc))]
                     );
-                false -> xal_ta_expand_let_binds(al_cdr(Bnds), Amap, Subst, Depth, [B | Acc])
+                false -> xal_ta_expand_let_binds(al_cdr(Bnds), Amap, Subst, Depth, al_cons(B, Acc))
             end
     end.
 
 %% Expands type annotations nested inside `cond` clause tests and bodies.
 xal_ta_expand_cond_cls(Cls, Amap, Subst, Depth, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Cl = al_car(Cls),
             case ((is_list(Cl) andalso Cl =/= []) andalso al_truthy(xal_proper_list_p(Cl))) of
                 true ->
                     xal_let_ok(
                         (ecl(xal_ta_expand_expr_list(Cl, Amap, Subst, Depth, nil)))(),
-                        xal_ta_expand_cond_cls(al_cdr(Cls), Amap, Subst, Depth, [ecl | Acc])
+                        [xal_ta_expand_cond_cls(al_cdr(Cls), Amap, Subst, Depth, al_cons(ecl, Acc))]
                     );
-                false -> xal_ta_expand_cond_cls(al_cdr(Cls), Amap, Subst, Depth, [Cl | Acc])
+                false -> xal_ta_expand_cond_cls(al_cdr(Cls), Amap, Subst, Depth, al_cons(Cl, Acc))
             end
     end.
 
 %% Expands type annotations nested inside `case` clause bodies while leaving datum keys intact.
 xal_ta_expand_case_cls(Cls, Amap, Subst, Depth, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Cl = al_car(Cls),
             case ((is_list(Cl) andalso Cl =/= []) andalso
@@ -2809,21 +2829,21 @@ xal_ta_expand_case_cls(Cls, Amap, Subst, Depth, Acc) ->
                 true ->
                     xal_let_ok(
                         (eb(xal_ta_expand_expr_list(al_cdr(Cl), Amap, Subst, Depth, nil)))(),
-                        xal_ta_expand_case_cls(al_cdr(Cls), Amap, Subst, Depth, [[al_car(Cl) | eb] | Acc])
+                        [xal_ta_expand_case_cls(al_cdr(Cls), Amap, Subst, Depth, al_cons(al_cons(al_car(Cl), eb), Acc))]
                     );
-                false -> xal_ta_expand_case_cls(al_cdr(Cls), Amap, Subst, Depth, [Cl | Acc])
+                false -> xal_ta_expand_case_cls(al_cdr(Cls), Amap, Subst, Depth, al_cons(Cl, Acc))
             end
     end.
 
 %% Expands type annotations nested inside `match` `:when` guards and arm bodies while preserving patterns.
 xal_ta_expand_match_cls(Cls, Amap, Subst, Depth, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Cl = al_car(Cls),
             Sr = xal_split_match_clause(Cl),
             case al_null(al_at(Sr, 0)) of
-                true -> xal_ta_expand_match_cls(al_cdr(Cls), Amap, Subst, Depth, [Cl | Acc]);
+                true -> xal_ta_expand_match_cls(al_cdr(Cls), Amap, Subst, Depth, al_cons(Cl, Acc));
                 false ->
                     Pat = al_at(Sr, 1),
                     Hasg = al_at(Sr, 2),
@@ -2836,13 +2856,13 @@ xal_ta_expand_match_cls(Cls, Amap, Subst, Depth, Acc) ->
                                 false -> [true]
                             end
                         ))(eb(xal_ta_expand_expr_list(Body, Amap, Subst, Depth, nil))),
-                        begin
+                        [begin
                             Ncl = case al_truthy(Hasg) of
-                                true -> [Pat | [':when' | [eg | eb]]];
-                                false -> [Pat | eb]
+                                true -> [Pat | [':when' | al_cons(eg, eb)]];
+                                false -> al_cons(Pat, eb)
                             end,
-                            xal_ta_expand_match_cls(al_cdr(Cls), Amap, Subst, Depth, [Ncl | Acc])
-                        end
+                            xal_ta_expand_match_cls(al_cdr(Cls), Amap, Subst, Depth, al_cons(Ncl, Acc))
+                        end]
                     )
             end
     end.
@@ -2850,58 +2870,64 @@ xal_ta_expand_match_cls(Cls, Amap, Subst, Depth, Acc) ->
 %% Expands type aliases across a list of expressions.
 xal_ta_expand_expr_list(Xs, Amap, Subst, Depth, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             xal_let_ok(
                 (ex(xal_ta_expand_expr(al_car(Xs), Amap, Subst, Depth)))(),
-                xal_ta_expand_expr_list(al_cdr(Xs), Amap, Subst, Depth, [ex | Acc])
+                [xal_ta_expand_expr_list(al_cdr(Xs), Amap, Subst, Depth, al_cons(ex, Acc))]
             )
     end.
 
 %% Recursively expands type aliases inside typed `let`/`lambda` annotations within an expression without altering quoted datums.
 xal_ta_expand_expr(Expr, Amap, Subst, Depth) ->
     case ((not (is_list(Expr) andalso Expr =/= [])) orelse (not al_truthy(xal_proper_list_p(Expr)))) of
-        true -> [true | Expr];
+        true -> al_cons(true, Expr);
         false -> case (not is_atom(al_car(Expr))) of
             true -> xal_ta_expand_expr_list(Expr, Amap, Subst, Depth, nil);
             false -> Hd = al_car(Expr),
             Args = al_cdr(Expr),
             case ((Hd =:= quote) orelse (Hd =:= '__xa_vec_lit')) of
-                true -> [true | Expr];
+                true -> al_cons(true, Expr);
                 false -> case (((Hd =:= 'let') orelse (Hd =:= 'let*') orelse (Hd =:= 'par-let')) andalso
                     (is_list(Args) andalso Args =/= []) andalso
                     al_truthy(xal_proper_list_p(al_car(Args)))) of
                     true -> xal_let_ok(
                         (eb(xal_ta_expand_let_binds(al_car(Args), Amap, Subst, Depth, nil)))(ebd(xal_ta_expand_expr_list(al_cdr(Args), Amap, Subst, Depth, nil))),
-                        [true | [Hd | [eb | ebd]]]
+                        [[true | [Hd | al_cons(eb, ebd)]]]
                     );
                     false -> case (((Hd =:= 'mv-let') orelse (Hd =:= bind)) andalso
                         (is_list(Args) andalso Args =/= []) andalso
                         al_pairp(al_cdr(Args))) of
                         true -> xal_let_ok(
                             (ep(xal_ta_expand_expr(al_car(al_cdr(Args)), Amap, Subst, Depth)))(ebd(xal_ta_expand_expr_list(al_cdr(al_cdr(Args)), Amap, Subst, Depth, nil))),
-                            [true | [Hd | [al_car(Args) | [ep | ebd]]]]
+                            [[true | [Hd | [al_car(Args) | al_cons(ep, ebd)]]]]
                         );
                         false -> case ((Hd =:= lambda) andalso
                             (is_list(Args) andalso Args =/= []) andalso
                             al_truthy(xal_proper_list_p(al_car(Args)))) of
                             true -> xal_let_ok(
                                 (ep(xal_ta_expand_params(al_car(Args), Amap, Subst, Depth, nil)))(ebd(xal_ta_expand_expr_list(al_cdr(Args), Amap, Subst, Depth, nil))),
-                                [true | [Hd | [ep | ebd]]]
+                                [[true | [Hd | al_cons(ep, ebd)]]]
                             );
                             false -> case (Hd =:= 'cond') of
-                                true -> xal_let_ok((ec(xal_ta_expand_cond_cls(Args, Amap, Subst, Depth, nil)))(), [true | [Hd | ec]]);
+                                true -> xal_let_ok(
+                                    (ec(xal_ta_expand_cond_cls(Args, Amap, Subst, Depth, nil)))(),
+                                    [[true | al_cons(Hd, ec)]]
+                                );
                                 false -> case ((Hd =:= 'case') andalso (is_list(Args) andalso Args =/= [])) of
                                     true -> xal_let_ok(
                                         (es(xal_ta_expand_expr(al_car(Args), Amap, Subst, Depth)))(ec(xal_ta_expand_case_cls(al_cdr(Args), Amap, Subst, Depth, nil))),
-                                        [true | [Hd | [es | ec]]]
+                                        [[true | [Hd | al_cons(es, ec)]]]
                                     );
                                     false -> case ((Hd =:= match) andalso (is_list(Args) andalso Args =/= [])) of
                                         true -> xal_let_ok(
                                             (es(xal_ta_expand_expr(al_car(Args), Amap, Subst, Depth)))(ec(xal_ta_expand_match_cls(al_cdr(Args), Amap, Subst, Depth, nil))),
-                                            [true | [Hd | [es | ec]]]
+                                            [[true | [Hd | al_cons(es, ec)]]]
                                         );
-                                        false -> xal_let_ok((ea(xal_ta_expand_expr_list(Args, Amap, Subst, Depth, nil)))(), [true | [Hd | ea]])
+                                        false -> xal_let_ok(
+                                            (ea(xal_ta_expand_expr_list(Args, Amap, Subst, Depth, nil)))(),
+                                            [[true | al_cons(Hd, ea)]]
+                                        )
                                     end
                                 end
                             end
@@ -2915,7 +2941,7 @@ xal_ta_expand_expr(Expr, Amap, Subst, Depth) ->
 %% Expands type aliases across field type annotations of a `struct` or `data` variant.
 xal_ta_expand_struct_fields(Fields, Amap, Subst, Depth, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Fld = al_car(Fields),
             case ((is_list(Fld) andalso Fld =/= []) andalso
@@ -2925,16 +2951,16 @@ xal_ta_expand_struct_fields(Fields, Amap, Subst, Depth, Acc) ->
                 true ->
                     xal_let_ok(
                         (et(xal_ta_expand_type(al_car(al_cdr(Fld)), Amap, Subst, #{}, Depth)))(),
-                        xal_ta_expand_struct_fields(al_cdr(Fields), Amap, Subst, Depth, [[al_car(Fld), et] | Acc])
+                        [xal_ta_expand_struct_fields(al_cdr(Fields), Amap, Subst, Depth, al_cons([al_car(Fld), et], Acc))]
                     );
-                false -> xal_ta_expand_struct_fields(al_cdr(Fields), Amap, Subst, Depth, [Fld | Acc])
+                false -> xal_ta_expand_struct_fields(al_cdr(Fields), Amap, Subst, Depth, al_cons(Fld, Acc))
             end
     end.
 
 %% Expands type aliases across all variant field types of a `data` declaration.
 xal_ta_expand_data_vars(Vs, Amap, Subst, Depth, Acc) ->
     case (Vs =:= nil orelse Vs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             V = al_car(Vs),
             case ((is_list(V) andalso V =/= []) andalso
@@ -2943,16 +2969,16 @@ xal_ta_expand_data_vars(Vs, Amap, Subst, Depth, Acc) ->
                 true ->
                     xal_let_ok(
                         (ef(xal_ta_expand_struct_fields(al_cdr(V), Amap, Subst, Depth, nil)))(),
-                        xal_ta_expand_data_vars(al_cdr(Vs), Amap, Subst, Depth, [[al_car(V) | ef] | Acc])
+                        [xal_ta_expand_data_vars(al_cdr(Vs), Amap, Subst, Depth, al_cons(al_cons(al_car(V), ef), Acc))]
                     );
-                false -> xal_ta_expand_data_vars(al_cdr(Vs), Amap, Subst, Depth, [V | Acc])
+                false -> xal_ta_expand_data_vars(al_cdr(Vs), Amap, Subst, Depth, al_cons(V, Acc))
             end
     end.
 
 %% Pre-scans top-level forms to validate `def`/`type` headers and index type aliases, `struct`/`data` arities, and Wave 1 tparams.
 xal_ta_collect_loop(Forms, Amap, Aorder, BaseTmap, AllTmap, SdTparams) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [true | al_vec([Amap, lists:reverse(Aorder), BaseTmap, AllTmap, xal_tmap_with_tparams(AllTmap, SdTparams)])];
+        true -> al_cons(true, al_vec([Amap, lists:reverse(Aorder), BaseTmap, AllTmap, xal_tmap_with_tparams(AllTmap, SdTparams)]));
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F)))) of
@@ -2960,29 +2986,29 @@ xal_ta_collect_loop(Forms, Amap, Aorder, BaseTmap, AllTmap, SdTparams) ->
                     Hn = string:lowercase(al_str(al_car(F))),
                     case (Hn =:= "type") of
                         true -> case (not (al_truthy(xal_proper_list_p(F)) andalso (xal_proper_list_len(F) =:= 3))) of
-                            true -> [nil | "Type error: malformed type alias (expected (type Name Target) or (type (Name tp1 ...) Target))"];
+                            true -> al_cons(nil, "Type error: malformed type alias (expected (type Name Target) or (type (Name tp1 ...) Target))");
                             false ->
                                 xal_let_ok(
                                     (hr(xal_parse_type_alias_header_checked(al_car(al_cdr(F)))))(),
-                                    begin
+                                    [begin
                                         Aname = al_car(hr),
                                         Atps = al_cdr(hr),
                                         Ar = xal_proper_list_len(Atps),
                                         case maps:is_key(Aname, Amap) of
-                                            true -> [nil | ("Type error: duplicate type alias " ++ al_str(Aname))];
+                                            true -> al_cons(nil, ("Type error: duplicate type alias " ++ al_str(Aname)));
                                             false -> case maps:is_key(Aname, BaseTmap) of
-                                                true -> [nil | ("Type error: type alias " ++ al_str(Aname) ++ " conflicts with type declaration")];
+                                                true -> al_cons(nil, ("Type error: type alias " ++ al_str(Aname) ++ " conflicts with type declaration"));
                                                 false -> xal_ta_collect_loop(
                                                     al_cdr(Forms),
                                                     al_put(Amap, Aname, al_vec([Aname, Atps, al_nth(2, F)])),
-                                                    [Aname | Aorder],
+                                                    al_cons(Aname, Aorder),
                                                     BaseTmap,
                                                     al_put(AllTmap, Aname, Ar),
                                                     SdTparams
                                                 )
                                             end
                                         end
-                                    end
+                                    end]
                                 )
                         end;
                         false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data")) of
@@ -2996,7 +3022,7 @@ xal_ta_collect_loop(Forms, Amap, Aorder, BaseTmap, AllTmap, SdTparams) ->
                                             Tps = al_cdr(Hdr),
                                             Ar_1 = xal_proper_list_len(al_cdr(Hdr)),
                                             case maps:is_key(Tn, Amap) of
-                                                true -> [nil | ("Type error: type alias " ++ al_str(Tn) ++ " conflicts with type declaration")];
+                                                true -> al_cons(nil, ("Type error: type alias " ++ al_str(Tn) ++ " conflicts with type declaration"));
                                                 false ->
                                                     xal_ta_collect_loop(
                                                         al_cdr(Forms),
@@ -3015,7 +3041,7 @@ xal_ta_collect_loop(Forms, Amap, Aorder, BaseTmap, AllTmap, SdTparams) ->
                                     true ->
                                         xal_let_ok(
                                             (a__hr(xal_parse_defun_header_checked(al_car(al_cdr(F)))))(),
-                                            xal_ta_collect_loop(al_cdr(Forms), Amap, Aorder, BaseTmap, AllTmap, SdTparams)
+                                            [xal_ta_collect_loop(al_cdr(Forms), Amap, Aorder, BaseTmap, AllTmap, SdTparams)]
                                         );
                                     false -> xal_ta_collect_loop(al_cdr(Forms), Amap, Aorder, BaseTmap, AllTmap, SdTparams)
                                 end;
@@ -3039,20 +3065,20 @@ xal_ta_validate_all(Aorder, Amap, BaseTmap) ->
             IdSubst = xal_ta_id_subst(Atps, #{}),
             xal_let_ok(
                 (et(xal_ta_expand_type(Atarget, Amap, IdSubst, al_put(#{}, Aname, true), 64)))(),
-                case ((not (et =:= nil orelse et =:= [])) andalso
+                [case ((not (et =:= nil orelse et =:= [])) andalso
                     (not (et =:= true)) andalso
                     (not (et =:= '_')) andalso
                     al_truthy(xal_type_expr_p(et, xal_tmap_with_tparams(BaseTmap, Atps)))) of
                     true -> xal_ta_validate_all(al_cdr(Aorder), Amap, BaseTmap);
-                    false -> [nil | ("Type error: invalid target type in type alias " ++ al_str(Aname))]
-                end
+                    false -> al_cons(nil, ("Type error: invalid target type in type alias " ++ al_str(Aname)))
+                end]
             )
     end.
 
 %% Rewrites all top-level declarations and expressions with type aliases expanded, dropping `(type ...)` forms.
 xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso
@@ -3064,27 +3090,27 @@ xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, Acc) ->
                     case (Hn =:= "type") of
                         true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, Acc);
                         false -> case (Hn =:= "export") of
-                            true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [F | Acc]);
+                            true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(F, Acc));
                             false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
                                 true -> Hdr = case al_pairp(al_cdr(F)) of
                                     true -> xal_parse_type_header(al_car(al_cdr(F)));
                                     false -> nil
                                 end,
                                 case (Hdr =:= nil orelse Hdr =:= []) of
-                                    true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [F | Acc]);
+                                    true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(F, Acc));
                                     false ->
                                         Tparams = al_cdr(Hdr),
                                         Subst = xal_ta_id_subst(Tparams, #{}),
                                         Fields = xal_defstruct_raw_fields_with(al_cdr(al_cdr(F)), AllTmap, Tparams),
                                         xal_let_ok(
                                             (ef(xal_ta_expand_struct_fields(Fields, Amap, Subst, 64, nil)))(),
-                                            begin
+                                            [begin
                                                 Nf = case ((is_list(ef) andalso ef =/= []) andalso al_null(al_cdr(ef)) andalso al_pairp(al_car(ef))) of
                                                     true -> [al_car(F), al_car(al_cdr(F)), ef];
-                                                    false -> [al_car(F) | [al_car(al_cdr(F)) | ef]]
+                                                    false -> [al_car(F) | al_cons(al_car(al_cdr(F)), ef)]
                                                 end,
-                                                xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [Nf | Acc])
-                                            end
+                                                xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(Nf, Acc))
+                                            end]
                                         )
                                 end;
                                 false -> case (Hn =:= "data") of
@@ -3093,27 +3119,27 @@ xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, Acc) ->
                                         false -> nil
                                     end,
                                     case (Hdr_1 =:= nil orelse Hdr_1 =:= []) of
-                                        true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [F | Acc]);
+                                        true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(F, Acc));
                                         false ->
                                             Subst_1 = xal_ta_id_subst(al_cdr(Hdr_1), #{}),
                                             xal_let_ok(
                                                 (ev(xal_ta_expand_data_vars(al_cdr(al_cdr(F)), Amap, Subst_1, 64, nil)))(),
-                                                xal_ta_rw_forms_loop(
+                                                [xal_ta_rw_forms_loop(
                                                     al_cdr(Forms),
                                                     Amap,
                                                     AllTmap,
                                                     Wave1Tmap,
-                                                    [[data | [al_car(al_cdr(F)) | ev]] | Acc]
-                                                )
+                                                    al_cons([data | al_cons(al_car(al_cdr(F)), ev)], Acc)
+                                                )]
                                             )
                                     end;
                                     false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
                                         true -> case ((xal_proper_list_len(F) < 4) orelse (not al_truthy(xal_proper_list_p(al_nth(2, F))))) of
-                                            true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [F | Acc]);
+                                            true -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(F, Acc));
                                             false ->
                                                 xal_let_ok(
                                                     (hr(xal_parse_defun_header_checked(al_car(al_cdr(F)))))(),
-                                                    begin
+                                                    [begin
                                                         Tparams_1 = al_cdr(hr),
                                                         Subst_2 = xal_ta_id_subst(Tparams_1, #{}),
                                                         TmapFn = case (Tparams_1 =:= nil orelse Tparams_1 =:= []) of
@@ -3123,7 +3149,7 @@ xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, Acc) ->
                                                         ResIsTp = xal_tparams_has_name_p(Tparams_1, "result"),
                                                         xal_let_ok(
                                                             (ep(xal_ta_expand_params(al_nth(2, F), Amap, Subst_2, 64, nil)))(),
-                                                            begin
+                                                            [begin
                                                                 Sig = xal_mod_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
                                                                 Hasret = al_at(Sig, 0),
                                                                 Hascap = al_at(Sig, 2),
@@ -3137,30 +3163,30 @@ xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, Acc) ->
                                                                                 Rp0 = al_cdr(Rr),
                                                                                 xal_let_ok(
                                                                                     (ert(xal_ta_expand_type(Rt0, Amap, Subst_2, #{}, 64)))(),
-                                                                                    case (Rp0 =:= nil orelse Rp0 =:= []) of
-                                                                                        true -> [true | ert];
-                                                                                        false -> xal_let_ok((erp(xal_ta_expand_expr(Rp0, Amap, Subst_2, 64)))(), [true | [ert, erp]])
-                                                                                    end
+                                                                                    [case (Rp0 =:= nil orelse Rp0 =:= []) of
+                                                                                        true -> al_cons(true, ert);
+                                                                                        false -> xal_let_ok((erp(xal_ta_expand_expr(Rp0, Amap, Subst_2, 64)))(), [[true | [ert, erp]]])
+                                                                                    end]
                                                                                 );
                                                                             false -> [true]
                                                                         end
                                                                     ))(eb(xal_ta_expand_expr_list(al_at(Sig, 4), Amap, Subst_2, 64, nil))),
-                                                                    begin
+                                                                    [begin
                                                                         Withcap = case al_truthy(Hascap) of
-                                                                            true -> [Rawcap | eb];
+                                                                            true -> al_cons(Rawcap, eb);
                                                                             false -> eb
                                                                         end,
                                                                         Nrest = case al_truthy(Hasret) of
-                                                                            true -> ['->' | [er | Withcap]];
+                                                                            true -> ['->' | al_cons(er, Withcap)];
                                                                             false -> Withcap
                                                                         end,
-                                                                        Nf_1 = [al_car(F) | [al_car(al_cdr(F)) | [ep | Nrest]]],
-                                                                        xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [Nf_1 | Acc])
-                                                                    end
+                                                                        Nf_1 = [al_car(F) | [al_car(al_cdr(F)) | al_cons(ep, Nrest)]],
+                                                                        xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(Nf_1, Acc))
+                                                                    end]
                                                                 )
-                                                            end
+                                                            end]
                                                         )
-                                                    end
+                                                    end]
                                                 )
                                         end;
                                         false -> case ((Hn =:= "law") orelse (Hn =:= "bidi-law") orelse (Hn =:= "verify-theorem")) of
@@ -3168,19 +3194,19 @@ xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, Acc) ->
                                                 true ->
                                                     xal_let_ok(
                                                         (el(xal_ta_expand_expr(al_nth(3, F), Amap, #{}, 64)))(er(xal_ta_expand_expr(al_nth(4, F), Amap, #{}, 64))),
-                                                        xal_ta_rw_forms_loop(
+                                                        [xal_ta_rw_forms_loop(
                                                             al_cdr(Forms),
                                                             Amap,
                                                             AllTmap,
                                                             Wave1Tmap,
-                                                            [[al_car(F), al_car(al_cdr(F)), al_nth(2, F), el, er] | Acc]
-                                                        )
+                                                            al_cons([al_car(F), al_car(al_cdr(F)), al_nth(2, F), el, er], Acc)
+                                                        )]
                                                     );
-                                                false -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [F | Acc])
+                                                false -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(F, Acc))
                                             end;
                                             false -> xal_let_ok(
                                                 (ex(xal_ta_expand_expr(F, Amap, #{}, 64)))(),
-                                                xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [ex | Acc])
+                                                [xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(ex, Acc))]
                                             )
                                         end
                                     end
@@ -3188,7 +3214,7 @@ xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, Acc) ->
                             end
                         end
                     end;
-                false -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, [F | Acc])
+                false -> xal_ta_rw_forms_loop(al_cdr(Forms), Amap, AllTmap, Wave1Tmap, al_cons(F, Acc))
             end
     end.
 
@@ -3196,21 +3222,21 @@ xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, Acc) ->
 xal_expand_type_aliases(Forms) ->
     xal_let_ok(
         (col(xal_ta_collect_loop(Forms, #{}, nil, #{}, #{}, nil)))(),
-        begin
+        [begin
             Amap = al_at(col, 0),
             Aorder = al_at(col, 1),
             BaseTmap = al_at(col, 2),
             AllTmap = al_at(col, 3),
             Wave1Tmap = al_at(col, 4),
             case (Aorder =:= nil orelse Aorder =:= []) of
-                true -> [true | Forms];
+                true -> al_cons(true, Forms);
                 false ->
                     xal_let_ok(
                         (a__ok(xal_ta_validate_all(Aorder, Amap, BaseTmap)))(),
-                        xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, nil)
+                        [xal_ta_rw_forms_loop(Forms, Amap, AllTmap, Wave1Tmap, nil)]
                     )
             end
-        end
+        end]
     ).
 
 %% Enforce Lean-extraction purity and type-annotation validity across pre-parsed `defun`, `struct`, `data`, laws, and top-level forms.
@@ -3229,10 +3255,10 @@ xal_verify_purity_with_parsed(Parsed, Tmap, FnTmap, Allowed, Effects, Vmap) ->
                     false -> xal_tmap_with_tparams(Tmap, Ftps)
                 end,
                 case (not al_null(al_at(Drec, 10))) of
-                    true -> [nil | al_at(Drec, 10)];
+                    true -> al_cons(nil, al_at(Drec, 10));
                     false -> case (not (al_truthy(xal_check_opt_types_valid_p(al_at(Drec, 3), LocalFnTmap)) andalso
                         (al_null(al_at(Drec, 4)) orelse al_truthy(xal_type_expr_p(al_at(Drec, 4), LocalFnTmap))))) of
-                        true -> [nil | ("invalid type annotation in defun " ++ al_str(al_at(Drec, 0)))];
+                        true -> al_cons(nil, ("invalid type annotation in defun " ++ al_str(al_at(Drec, 0))));
                         false -> case (al_at(Drec, 9) =:= effect) of
                             true -> xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap);
                             false -> Fname = al_str(al_at(Drec, 0)),
@@ -3244,7 +3270,7 @@ xal_verify_purity_with_parsed(Parsed, Tmap, FnTmap, Allowed, Effects, Vmap) ->
                             Stk3 = xal_pure_push(lists:reverse(al_at(Drec, 6)), Bnd0, Stk2),
                             xal_let_ok(
                                 (res(xal_check_expr_pure_loop(Stk3, ("defun " ++ Fname), Allowed, Effects, Vmap, LocalFnTmap)))(),
-                                xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)
+                                [xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)]
                             )
                         end
                     end
@@ -3254,27 +3280,27 @@ xal_verify_purity_with_parsed(Parsed, Tmap, FnTmap, Allowed, Effects, Vmap) ->
                     Tm2 = xal_tmap_with_tparams(Tmap, al_at(Srec, 4)),
                     case al_truthy(xal_check_opt_types_valid_with_p(al_at(Srec, 2), Tm2, nil)) of
                         true -> xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap);
-                        false -> [nil | ("invalid type annotation in struct " ++ al_str(al_at(Srec, 0)))]
+                        false -> al_cons(nil, ("invalid type annotation in struct " ++ al_str(al_at(Srec, 0))))
                     end;
                     false -> case (Tag =:= data) of
                         true -> Darec = al_at(It, 2),
                         Tm2_1 = xal_tmap_with_tparams(Tmap, al_at(Darec, 2)),
                         case al_truthy(xal_check_variants_types_valid_p(al_at(Darec, 1), Tm2_1)) of
                             true -> xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap);
-                            false -> [nil | ("invalid type annotation in data " ++ al_str(al_at(Darec, 0)))]
+                            false -> al_cons(nil, ("invalid type annotation in data " ++ al_str(al_at(Darec, 0))))
                         end;
                         false -> case (not (is_list(F) andalso F =/= [])) of
                             true -> case ((is_tuple(F) andalso element(1, F) =:= al_vec) orelse is_atom(F)) of
                                 true ->
                                     xal_let_ok(
-                                        (res(xal_check_expr_pure_loop([[F | #{}]], "top-level", Allowed, Effects, Vmap, Tmap)))(),
-                                        xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)
+                                        (res(xal_check_expr_pure_loop([al_cons(F, #{})], "top-level", Allowed, Effects, Vmap, Tmap)))(),
+                                        [xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)]
                                     );
                                 false -> xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)
                             end;
                             false -> Hd = al_car(F),
                             case al_truthy(xal_impure_op_p(Hd)) of
-                                true -> [nil | ("purity violation at top level: forbidden impure form (" ++ al_str(Hd) ++ " ...)")];
+                                true -> al_cons(nil, ("purity violation at top level: forbidden impure form (" ++ al_str(Hd) ++ " ...)"));
                                 false -> case (Hd =:= export) of
                                     true -> xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap);
                                     false -> case ((Hd =:= law) orelse (Hd =:= 'bidi-law') orelse (Hd =:= 'verify-theorem')) of
@@ -3285,13 +3311,13 @@ xal_verify_purity_with_parsed(Parsed, Tmap, FnTmap, Allowed, Effects, Vmap) ->
                                                 Stk0_1 = xal_pure_push([al_nth(4, F), al_nth(3, F)], Lbnd, nil),
                                                 xal_let_ok(
                                                     (res(xal_check_expr_pure_loop(Stk0_1, ("law " ++ Lname), Allowed, Effects, Vmap, Tmap)))(),
-                                                    xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)
+                                                    [xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)]
                                                 );
                                             false -> xal_malformed_law(F)
                                         end;
                                         false -> xal_let_ok(
-                                            (res(xal_check_expr_pure_loop([[F | #{}]], "top-level", Allowed, Effects, Vmap, Tmap)))(),
-                                            xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)
+                                            (res(xal_check_expr_pure_loop([al_cons(F, #{})], "top-level", Allowed, Effects, Vmap, Tmap)))(),
+                                            [xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap)]
                                         )
                                     end
                                 end
@@ -3318,7 +3344,7 @@ xal_modeled_name_conflict(Names) ->
 xal_verify_purity_and_parse(Forms0) ->
     xal_let_ok(
         (forms(xal_expand_type_aliases(Forms0)))(),
-        begin
+        [begin
             Tmap = xal_collect_type_names_loop(forms, #{}),
             Ae = xal_collect_allowed_ops_loop(forms, Tmap, #{}, #{}, nil),
             Allowed = al_at(Ae, 0),
@@ -3339,11 +3365,11 @@ xal_verify_purity_and_parse(Forms0) ->
                     end,
                     case al_null(al_car(OkR)) of
                         true -> OkR;
-                        false -> [true | [Tmap | Parsed]]
+                        false -> [true | al_cons(Tmap, Parsed)]
                     end;
-                false -> [nil | ("Lean verify error: declaration shadows modeled operator " ++ al_str(Conflict))]
+                false -> al_cons(nil, ("Lean verify error: declaration shadows modeled operator " ++ al_str(Conflict)))
             end
-        end
+        end]
     ).
 
 %% Top-level purity-verification pass: collects type/op tables, rejects builtin shadowing, and checks all forms.
@@ -3440,7 +3466,7 @@ xal_collect_parsed_loop(Parsed, Defuns, Tdecls, Laws, TopOther, DefMap, StructMa
                         Nm = al_at(Drec, 0),
                         xal_collect_parsed_loop(
                             al_cdr(Parsed),
-                            [Drec | Defuns],
+                            al_cons(Drec, Defuns),
                             Tdecls,
                             Laws,
                             TopOther,
@@ -3457,7 +3483,7 @@ xal_collect_parsed_loop(Parsed, Defuns, Tdecls, Laws, TopOther, DefMap, StructMa
                     xal_collect_parsed_loop(
                         al_cdr(Parsed),
                         Defuns,
-                        [[struct | Srec] | Tdecls],
+                        al_cons(al_cons(struct, Srec), Tdecls),
                         Laws,
                         TopOther,
                         DefMap,
@@ -3474,7 +3500,7 @@ xal_collect_parsed_loop(Parsed, Defuns, Tdecls, Laws, TopOther, DefMap, StructMa
                         xal_collect_parsed_loop(
                             al_cdr(Parsed),
                             Defuns,
-                            [[data | Darec] | Tdecls],
+                            al_cons(al_cons(data, Darec), Tdecls),
                             Laws,
                             TopOther,
                             DefMap,
@@ -3493,7 +3519,7 @@ xal_collect_parsed_loop(Parsed, Defuns, Tdecls, Laws, TopOther, DefMap, StructMa
                                 al_cdr(Parsed),
                                 Defuns,
                                 Tdecls,
-                                [F | Laws],
+                                al_cons(F, Laws),
                                 TopOther,
                                 DefMap,
                                 StructMap,
@@ -3519,7 +3545,7 @@ xal_collect_parsed_loop(Parsed, Defuns, Tdecls, Laws, TopOther, DefMap, StructMa
                                     Defuns,
                                     Tdecls,
                                     Laws,
-                                    [F | TopOther],
+                                    al_cons(F, TopOther),
                                     DefMap,
                                     StructMap,
                                     DataMap,
@@ -3538,7 +3564,7 @@ xal_collect_parsed_loop(Parsed, Defuns, Tdecls, Laws, TopOther, DefMap, StructMa
 xal_add_uniq(X, Xs) ->
     case al_truthy(member(X, Xs)) of
         true -> Xs;
-        false -> [X | Xs]
+        false -> al_cons(X, Xs)
     end.
 
 %% Walks an expression worklist to collect all distinct user-defined functions called in a body.
@@ -3575,7 +3601,7 @@ xal_collect_calls_loop(Stk, DefMap, Acc) ->
                                         false -> case ((Hd =:= 'case') andalso al_pairp(al_cdr(Expr))) of
                                             true -> Scrut = al_car(al_cdr(Expr)),
                                             Stk1_1 = xal_push_case_clauses(al_cdr(al_cdr(Expr)), Rem),
-                                            xal_collect_calls_loop([Scrut | Stk1_1], DefMap, Acc);
+                                            xal_collect_calls_loop(al_cons(Scrut, Stk1_1), DefMap, Acc);
                                             false -> case ((Hd =:= match) andalso al_pairp(al_cdr(Expr))) of
                                                 true -> Scrut_1 = al_car(al_cdr(Expr)),
                                                 Mr = xal_push_match_clauses(al_cdr(al_cdr(Expr)), Rem),
@@ -3583,7 +3609,7 @@ xal_collect_calls_loop(Stk, DefMap, Acc) ->
                                                     true -> al_cdr(Mr);
                                                     false -> xal_push_case_clauses(al_cdr(al_cdr(Expr)), Rem)
                                                 end,
-                                                xal_collect_calls_loop([Scrut_1 | Stk1_2], DefMap, Acc);
+                                                xal_collect_calls_loop(al_cons(Scrut_1, Stk1_2), DefMap, Acc);
                                                 false -> Acc1 = case maps:is_key(Hd, DefMap) of
                                                     true -> xal_add_uniq(Hd, Acc);
                                                     false -> Acc
@@ -3658,7 +3684,7 @@ xal_scc_scan(Stack, Cg, Seen, Active, Candidates, Preorder, Cyclic) ->
     Item = al_car(Stack),
     Rest = al_cdr(Stack),
     case (Stack =:= nil orelse Stack =:= []) of
-        true -> [Seen | Cyclic];
+        true -> al_cons(Seen, Cyclic);
         false -> case (Item =:= nil orelse Item =:= []) of
             true -> xal_scc_scan(Rest, Cg, Seen, Active, Candidates, Preorder, Cyclic);
             false -> case is_atom(Item) of
@@ -3692,7 +3718,7 @@ xal_scc_scan(Stack, Cg, Seen, Active, Candidates, Preorder, Cyclic) ->
                 false -> Fn = al_car(Item),
                 Pending = case al_null(al_cdr(Item)) of
                     true -> Rest;
-                    false -> [al_cdr(Item) | Rest]
+                    false -> al_cons(al_cdr(Item), Rest)
                 end,
                 Index = maps:get(Fn, Seen, nil),
                 case is_number(Index) of
@@ -3702,13 +3728,13 @@ xal_scc_scan(Stack, Cg, Seen, Active, Candidates, Preorder, Cyclic) ->
                         case (Outgoing =:= nil orelse Outgoing =:= []) of
                             true -> xal_scc_scan(Pending, Cg, Seen, Active, Candidates, Preorder, Cyclic);
                             false ->
-                                Entry = [Fn | Preorder],
+                                Entry = al_cons(Fn, Preorder),
                                 xal_scc_scan(
-                                    [Outgoing | [Fn | Pending]],
+                                    [Outgoing | al_cons(Fn, Pending)],
                                     Cg,
                                     al_put(Seen, Fn, Preorder),
-                                    [Entry | Active],
-                                    [Entry | Candidates],
+                                    al_cons(Entry, Active),
+                                    al_cons(Entry, Candidates),
                                     al_wrap((Preorder + 1)),
                                     Cyclic
                                 )
@@ -3741,7 +3767,7 @@ xal_find_cycles_loop(Defuns, Cg, Seen, Cyclic) ->
             Outgoing = maps:get(Fn, Cg, nil),
             case ((not maps:is_key(Fn, Seen)) andalso al_truthy(xal_scc_nonterminal_edge_p(Outgoing, Cg))) of
                 true ->
-                    Entry = [Fn | 1],
+                    Entry = al_cons(Fn, 1),
                     Scan = xal_scc_scan([Outgoing, Fn], Cg, al_put(Seen, Fn, 1), [Entry], [Entry], 2, Cyclic),
                     xal_find_cycles_loop(al_cdr(Defuns), Cg, al_car(Scan), al_cdr(Scan));
                 false -> xal_find_cycles_loop(al_cdr(Defuns), Cg, Seen, Cyclic)
@@ -3766,7 +3792,7 @@ xal_any_in_map_p(Xs, M) ->
 %% Propagate needs-fuel backwards: f needs fuel if f is in cyc-map or calls any needs-fuel fn
 xal_prop_fuel_pass(Defuns, Cg, Nf, Chg) ->
     case (Defuns =:= nil orelse Defuns =:= []) of
-        true -> [Chg | Nf];
+        true -> al_cons(Chg, Nf);
         false ->
             Nm = al_at(al_car(Defuns), 0),
             case maps:is_key(Nm, Nf) of
@@ -3797,7 +3823,7 @@ xal_prop_fuel_loop(Defuns, Cg, Nf, Lim) ->
 %% Propagates mutual-block membership to fuel-using callees invoked by functions already in the mutual block.
 xal_mark_mutual_pass(Defuns, Cg, Mut, Nf, Chg) ->
     case (Defuns =:= nil orelse Defuns =:= []) of
-        true -> [Chg | Mut];
+        true -> al_cons(Chg, Mut);
         false ->
             Nm = al_at(al_car(Defuns), 0),
             case maps:is_key(Nm, Mut) of
@@ -3849,13 +3875,13 @@ xal_deps_ready_p(Deps, Allowed, Emitted) ->
 %% Selects the first remaining function whose in-subset callees are already emitted, preserving source order.
 xal_topo_pick(Rem, Allowed, Emitted, Cg, Skipped) ->
     case (Rem =:= nil orelse Rem =:= []) of
-        true -> [nil | lists:reverse(Skipped)];
+        true -> al_cons(nil, lists:reverse(Skipped));
         false ->
             D = al_car(Rem),
             Nm = al_at(D, 0),
             case al_truthy(xal_deps_ready_p(maps:get(Nm, Cg, nil), Allowed, Emitted)) of
-                true -> [D | xal_append_fast(lists:reverse(Skipped), al_cdr(Rem))];
-                false -> xal_topo_pick(al_cdr(Rem), Allowed, Emitted, Cg, [D | Skipped])
+                true -> al_cons(D, xal_append_fast(lists:reverse(Skipped), al_cdr(Rem)));
+                false -> xal_topo_pick(al_cdr(Rem), Allowed, Emitted, Cg, al_cons(D, Skipped))
             end
     end.
 
@@ -3867,7 +3893,7 @@ xal_topo_sort_loop(Rem, Allowed, Emitted, Cg, Acc) ->
             D0 = al_car(Rem),
             Nm0 = al_at(D0, 0),
             case al_truthy(xal_deps_ready_p(maps:get(Nm0, Cg, nil), Allowed, Emitted)) of
-                true -> xal_topo_sort_loop(al_cdr(Rem), Allowed, al_put(Emitted, Nm0, true), Cg, [D0 | Acc]);
+                true -> xal_topo_sort_loop(al_cdr(Rem), Allowed, al_put(Emitted, Nm0, true), Cg, al_cons(D0, Acc));
                 false ->
                     Pick = xal_topo_pick(al_cdr(Rem), Allowed, Emitted, Cg, [D0]),
                     case al_null(al_car(Pick)) of
@@ -3875,7 +3901,7 @@ xal_topo_sort_loop(Rem, Allowed, Emitted, Cg, Acc) ->
                         false ->
                             D = al_car(Pick),
                             Nm = al_at(D, 0),
-                            xal_topo_sort_loop(al_cdr(Pick), Allowed, al_put(Emitted, Nm, true), Cg, [D | Acc])
+                            xal_topo_sort_loop(al_cdr(Pick), Allowed, al_put(Emitted, Nm, true), Cg, al_cons(D, Acc))
                     end
             end
     end.
@@ -3896,11 +3922,11 @@ xal_topo_sort(Defuns, Cg) ->
 %% Rejects duplicate constructor names across `data` declarations to prevent ambiguous tag/pattern lowering.
 xal_check_dup_variants_in_vs(Tname, Vs, Seen) ->
     case (Vs =:= nil orelse Vs =:= []) of
-        true -> [true | Seen];
+        true -> al_cons(true, Seen);
         false ->
             Vn = al_at(al_car(Vs), 0),
             case maps:is_key(Vn, Seen) of
-                true -> [nil | ("duplicate data variant '" ++ al_str(Vn) ++ "' in data " ++ al_str(Tname) ++ " (already declared in " ++ al_str(maps:get(Vn, Seen, nil)) ++ ")")];
+                true -> al_cons(nil, ("duplicate data variant '" ++ al_str(Vn) ++ "' in data " ++ al_str(Tname) ++ " (already declared in " ++ al_str(maps:get(Vn, Seen, nil)) ++ ")"));
                 false -> xal_check_dup_variants_in_vs(Tname, al_cdr(Vs), al_put(Seen, Vn, Tname))
             end
     end.
@@ -3915,14 +3941,14 @@ xal_check_dup_tdecls_loop(Tdecls, SeenTypes, SeenVariants) ->
             Rec = al_cdr(Td),
             Tname = al_at(Rec, 0),
             case maps:is_key(Tname, SeenTypes) of
-                true -> [nil | ("duplicate type declaration: " ++ al_str(Tname))];
+                true -> al_cons(nil, ("duplicate type declaration: " ++ al_str(Tname)));
                 false ->
                     St2 = al_put(SeenTypes, Tname, true),
                     case (Kind =:= data) of
                         true ->
                             xal_let_ok(
                                 (vr(xal_check_dup_variants_in_vs(Tname, al_at(Rec, 1), SeenVariants)))(),
-                                xal_check_dup_tdecls_loop(al_cdr(Tdecls), St2, vr)
+                                [xal_check_dup_tdecls_loop(al_cdr(Tdecls), St2, vr)]
                             );
                         false -> xal_check_dup_tdecls_loop(al_cdr(Tdecls), St2, SeenVariants)
                     end
@@ -4000,28 +4026,28 @@ xal_build_tdecl_deps(Tdecls, Tmap, Depmap) ->
 %% Picks the next struct/data declaration whose referenced user types have already been emitted.
 xal_tdecl_topo_pick(Rem, Allowed, Emitted, Depmap, Skipped) ->
     case (Rem =:= nil orelse Rem =:= []) of
-        true -> [nil | lists:reverse(Skipped)];
+        true -> al_cons(nil, lists:reverse(Skipped));
         false ->
             Td = al_car(Rem),
             Tn = xal_tdecl_name(Td),
             case al_truthy(xal_deps_ready_p(maps:get(Tn, Depmap, nil), Allowed, Emitted)) of
-                true -> [Td | xal_append_fast(lists:reverse(Skipped), al_cdr(Rem))];
-                false -> xal_tdecl_topo_pick(al_cdr(Rem), Allowed, Emitted, Depmap, [Td | Skipped])
+                true -> al_cons(Td, xal_append_fast(lists:reverse(Skipped), al_cdr(Rem)));
+                false -> xal_tdecl_topo_pick(al_cdr(Rem), Allowed, Emitted, Depmap, al_cons(Td, Skipped))
             end
     end.
 
 %% Topologically sorts type declarations and fails closed on cyclic mutual type dependencies.
 xal_tdecl_topo_sort_loop(Rem, Allowed, Emitted, Depmap, Acc) ->
     case (Rem =:= nil orelse Rem =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Pick = xal_tdecl_topo_pick(Rem, Allowed, Emitted, Depmap, nil),
             case al_null(al_car(Pick)) of
-                true -> [nil | ("cyclic type dependency involving: " ++ al_str(xal_tdecl_name(al_car(Rem))))];
+                true -> al_cons(nil, ("cyclic type dependency involving: " ++ al_str(xal_tdecl_name(al_car(Rem)))));
                 false ->
                     Td = al_car(Pick),
                     Tn = xal_tdecl_name(Td),
-                    xal_tdecl_topo_sort_loop(al_cdr(Pick), Allowed, al_put(Emitted, Tn, true), Depmap, [Td | Acc])
+                    xal_tdecl_topo_sort_loop(al_cdr(Pick), Allowed, al_put(Emitted, Tn, true), Depmap, al_cons(Td, Acc))
             end
     end.
 
@@ -4162,7 +4188,7 @@ xal_pure_int_args_p(Args, Vars) ->
 %% Checks that all let/let* bindings in a pure-Int function have integer-compatible types and values.
 xal_pure_int_binds_p(Binds, Vars, SeqP) ->
     case (Binds =:= nil orelse Binds =:= []) of
-        true -> [true | Vars];
+        true -> al_cons(true, Vars);
         false ->
             B = al_car(Binds),
             Lp = case ((is_list(B) andalso B =/= []) andalso (xal_proper_list_len(B) =:= 2)) of
@@ -4176,7 +4202,7 @@ xal_pure_int_binds_p(Binds, Vars, SeqP) ->
                     xal_pure_int_binds_p(
                         al_cdr(Binds),
                         case al_truthy(SeqP) of
-                            true -> [al_car(Lp) | Vars];
+                            true -> al_cons(al_car(Lp), Vars);
                             false -> Vars
                         end,
                         SeqP
@@ -4199,7 +4225,7 @@ xal_bind_names(Binds, Acc) ->
                 al_cdr(Binds),
                 case (Vsym =:= nil orelse Vsym =:= []) of
                     true -> Acc;
-                    false -> [Vsym | Acc]
+                    false -> al_cons(Vsym, Acc)
                 end
             )
     end.
@@ -4396,7 +4422,7 @@ xal_san_loop(S, I, N, Start, Acc) ->
                 true -> S;
                 false ->
                     Acc1 = case (Start < N) of
-                        true -> [al_sub(S, Start, N) | Acc];
+                        true -> al_cons(al_sub(S, Start, N), Acc);
                         false -> Acc
                     end,
                     bytes_concat(lists:reverse(Acc1))
@@ -4407,10 +4433,10 @@ xal_san_loop(S, I, N, Start, Acc) ->
                 true -> xal_san_loop(S, al_wrap((I + 1)), N, Start, Acc);
                 false ->
                     Acc1_1 = case (I > Start) of
-                        true -> [al_sub(S, Start, I) | Acc];
+                        true -> al_cons(al_sub(S, Start, I), Acc);
                         false -> Acc
                     end,
-                    xal_san_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [xal_san_char(C) | Acc1_1])
+                    xal_san_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons(xal_san_char(C), Acc1_1))
             end
     end.
 
@@ -4456,7 +4482,7 @@ xal_var_encode_loop(Raw, I, N, Start, Acc) ->
                 true -> Raw;
                 false ->
                     Acc1 = case (Start < N) of
-                        true -> [al_sub(Raw, Start, N) | Acc];
+                        true -> al_cons(al_sub(Raw, Start, N), Acc);
                         false -> Acc
                     end,
                     bytes_concat(lists:reverse(Acc1))
@@ -4467,7 +4493,7 @@ xal_var_encode_loop(Raw, I, N, Start, Acc) ->
                 true -> xal_var_encode_loop(Raw, al_wrap((I + 1)), N, Start, Acc);
                 false ->
                     Acc1_1 = case (I > Start) of
-                        true -> [al_sub(Raw, Start, I) | Acc];
+                        true -> al_cons(al_sub(Raw, Start, I), Acc);
                         false -> Acc
                     end,
                     xal_var_encode_loop(
@@ -4475,7 +4501,7 @@ xal_var_encode_loop(Raw, I, N, Start, Acc) ->
                         al_wrap((I + 1)),
                         N,
                         al_wrap((I + 1)),
-                        [("_" ++ al_str(Byte) ++ "_") | Acc1_1]
+                        al_cons(("_" ++ al_str(Byte) ++ "_"), Acc1_1)
                     )
             end
     end.
@@ -4493,7 +4519,7 @@ xal_esc_loop(S, I, N, Start, Acc) ->
                 true -> S;
                 false ->
                     Acc1 = case (Start < N) of
-                        true -> [al_sub(S, Start, N) | Acc];
+                        true -> al_cons(al_sub(S, Start, N), Acc);
                         false -> Acc
                     end,
                     bytes_concat(lists:reverse(Acc1))
@@ -4512,10 +4538,10 @@ xal_esc_loop(S, I, N, Start, Acc) ->
                 true -> xal_esc_loop(S, al_wrap((I + 1)), N, Start, Acc);
                 false ->
                     Acc1_1 = case (I > Start) of
-                        true -> [al_sub(S, Start, I) | Acc];
+                        true -> al_cons(al_sub(S, Start, I), Acc);
                         false -> Acc
                     end,
-                    xal_esc_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [Esc | Acc1_1])
+                    xal_esc_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons(Esc, Acc1_1))
             end
     end.
 
@@ -4563,7 +4589,7 @@ xal_decaval_fragments(Ps, Acc) ->
             P = al_car(Ps),
             xal_decaval_fragments(
                 al_cdr(Ps),
-                [[("  | " ++ P ++ ", ") | (P ++ " => isFalse (by intro h; cases h)\n")] | Acc]
+                al_cons(al_cons(("  | " ++ P ++ ", "), (P ++ " => isFalse (by intro h; cases h)\n")), Acc)
             )
     end.
 
@@ -4578,7 +4604,7 @@ xal_decaval_offdiag_inner(P1, All, Acc) ->
                 al_cdr(All),
                 case (P1 =:= P2) of
                     true -> Acc;
-                    false -> [al_cdr(P2) | [al_car(P1) | Acc]]
+                    false -> [al_cdr(P2) | al_cons(al_car(P1), Acc)]
                 end
             )
     end.
@@ -5464,7 +5490,7 @@ xal_tenv_sop(Tenv) ->
 xal_emit_datum_list(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_emit_datum_list(al_cdr(Xs), [xal_emit_datum(al_car(Xs)) | Acc])
+        false -> xal_emit_datum_list(al_cdr(Xs), al_cons(xal_emit_datum(al_car(Xs)), Acc))
     end.
 
 %% Translates a quoted Alien datum (scalar, symbol, vector literal, or pair tree) into a Lean `AVal` literal.
@@ -5508,7 +5534,7 @@ xal_emit_expr_list(Xs, Nf, IntVars, Tenv, Bvars, Acc) ->
                 IntVars,
                 Tenv,
                 Bvars,
-                [xal_emit_expr(al_car(Xs), Nf, IntVars, Tenv, Bvars) | Acc]
+                al_cons(xal_emit_expr(al_car(Xs), Nf, IntVars, Tenv, Bvars), Acc)
             )
     end.
 
@@ -5614,7 +5640,7 @@ xal_valid_case_clauses_p(Cls, SeenDef) ->
 %% Collects the alternative datums from a parenthesized `case` key list.
 xal_case_key_list(Xs, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
-        true -> xal_case_key_list(al_cdr(Xs), [al_car(Xs) | Acc]);
+        true -> xal_case_key_list(al_cdr(Xs), al_cons(al_car(Xs), Acc));
         false -> lists:reverse(Acc)
     end.
 
@@ -5678,17 +5704,17 @@ xal_aval_or_conds(Alts, Sv, Vmap, Smap, Acc) ->
                 true -> "true";
                 false -> ("(" ++ xal_join(Cs, " && ") ++ ")")
             end,
-            xal_aval_or_conds(al_cdr(Alts), Sv, Vmap, Smap, [Cstr | Acc])
+            xal_aval_or_conds(al_cdr(Alts), Sv, Vmap, Smap, al_cons(Cstr, Acc))
     end.
 
 %% Compiles an Alien `match` pattern into Lean `Bool` predicates over the scrutinee (using `aVecRaw` for ADT tags).
 xal_aval_pat_conds(Pat, Sv, Vmap, Smap, Acc) ->
     case (Pat =:= nil orelse Pat =:= []) of
-        true -> [("decide (" ++ Sv ++ " = AVal.nil)") | Acc];
+        true -> al_cons(("decide (" ++ Sv ++ " = AVal.nil)"), Acc);
         false -> case (Pat =:= true) of
-            true -> [("decide (" ++ Sv ++ " = aTrue)") | Acc];
+            true -> al_cons(("decide (" ++ Sv ++ " = aTrue)"), Acc);
             false -> case (is_number(Pat) orelse is_list(Pat)) of
-                true -> [("decide (" ++ Sv ++ " = " ++ xal_emit_datum(Pat) ++ ")") | Acc];
+                true -> al_cons(("decide (" ++ Sv ++ " = " ++ xal_emit_datum(Pat) ++ ")"), Acc);
                 false -> case is_atom(Pat) of
                     true -> case (Pat =:= '_') of
                         true -> Acc;
@@ -5700,7 +5726,7 @@ xal_aval_pat_conds(Pat, Sv, Vmap, Smap, Acc) ->
                             C0 = ("aTruth (aVecP " ++ Sv ++ ")"),
                             C1 = ("decide (aVecLen " ++ Sv ++ " = AVal.int 1)"),
                             C2 = ("decide (aVecRaw " ++ Sv ++ " (AVal.int 0) = AVal.err " ++ xal_lean_str(Tag) ++ ")"),
-                            [C2 | [C1 | [C0 | Acc]]];
+                            [C2 | [C1 | al_cons(C0, Acc)]];
                             false -> Acc
                         end
                     end;
@@ -5710,50 +5736,50 @@ xal_aval_pat_conds(Pat, Sv, Vmap, Smap, Acc) ->
                         true -> Hd = al_car(Pat),
                         Args = al_cdr(Pat),
                         case ((Hd =:= quote) andalso (xal_proper_list_len(Args) =:= 1)) of
-                            true -> [("decide (" ++ Sv ++ " = " ++ xal_emit_datum(al_car(Args)) ++ ")") | Acc];
+                            true -> al_cons(("decide (" ++ Sv ++ " = " ++ xal_emit_datum(al_car(Args)) ++ ")"), Acc);
                             false -> case (Hd =:= 'or') of
                                 true -> case (Args =:= nil orelse Args =:= []) of
-                                    true -> ["false" | Acc];
+                                    true -> al_cons("false", Acc);
                                     false ->
                                         Aconds = xal_aval_or_conds(Args, Sv, Vmap, Smap, nil),
-                                        [("(" ++ xal_join(Aconds, " || ") ++ ")") | Acc]
+                                        al_cons(("(" ++ xal_join(Aconds, " || ") ++ ")"), Acc)
                                 end;
                                 false -> case (Hd =:= list) of
                                     true -> xal_aval_pat_conds(xal_desugar_list_pat(Args), Sv, Vmap, Smap, Acc);
                                     false -> case ((Hd =:= cons) andalso (xal_proper_list_len(Args) =:= 2)) of
                                         true -> _Th1 = Acc,
-                                        _Th2 = [("aTruth (aPairp " ++ Sv ++ ")") | _Th1],
+                                        _Th2 = al_cons(("aTruth (aPairp " ++ Sv ++ ")"), _Th1),
                                         _Th3 = xal_aval_pat_conds(al_nth(0, Args), ("(aCar " ++ Sv ++ ")"), Vmap, Smap, _Th2),
                                         xal_aval_pat_conds(al_nth(1, Args), ("(aCdr " ++ Sv ++ ")"), Vmap, Smap, _Th3);
                                         false -> case (Hd =:= vec) of
                                             true -> K = xal_proper_list_len(Args),
-                                            Acc1 = [("decide (aVecLen " ++ Sv ++ " = AVal.int " ++ al_str(K) ++ ")") | [("aTruth (aVecP " ++ Sv ++ ")") | Acc]],
+                                            Acc1 = [("decide (aVecLen " ++ Sv ++ " = AVal.int " ++ al_str(K) ++ ")") | al_cons(("aTruth (aVecP " ++ Sv ++ ")"), Acc)],
                                             xal_aval_pat_vec_conds(Args, Sv, 0, Vmap, Smap, Acc1);
                                             false -> case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso maps:is_key(Hd, Vmap)) of
                                                 true -> Vi_1 = maps:get(Hd, Vmap, nil),
                                                 K_1 = xal_proper_list_len(al_at(Vi_1, 2)),
                                                 case (not (xal_proper_list_len(Args) =:= K_1)) of
-                                                    true -> ["false" | Acc];
+                                                    true -> al_cons("false", Acc);
                                                     false ->
                                                         Tag_1 = xal_data_tag(al_at(Vi_1, 0), al_at(Vi_1, 1)),
                                                         C0_1 = ("aTruth (aVecP " ++ Sv ++ ")"),
                                                         C1_1 = ("decide (aVecLen " ++ Sv ++ " = AVal.int " ++ al_str(al_wrap((K_1 + 1))) ++ ")"),
                                                         C2_1 = ("decide (aVecRaw " ++ Sv ++ " (AVal.int 0) = AVal.err " ++ xal_lean_str(Tag_1) ++ ")"),
-                                                        xal_aval_pat_vec_conds(Args, Sv, 1, Vmap, Smap, [C2_1 | [C1_1 | [C0_1 | Acc]]])
+                                                        xal_aval_pat_vec_conds(Args, Sv, 1, Vmap, Smap, [C2_1 | [C1_1 | al_cons(C0_1, Acc)]])
                                                 end;
                                                 false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Hd, Smap)) of
                                                     true -> Sr = maps:get(Hd, Smap, nil),
                                                     K_2 = xal_proper_list_len(al_at(Sr, 1)),
                                                     case (not (xal_proper_list_len(Args) =:= K_2)) of
-                                                        true -> ["false" | Acc];
+                                                        true -> al_cons("false", Acc);
                                                         false ->
                                                             Tag_2 = ("__struct_" ++ al_str(Hd)),
                                                             C0_2 = ("aTruth (aVecP " ++ Sv ++ ")"),
                                                             C1_2 = ("decide (aVecLen " ++ Sv ++ " = AVal.int " ++ al_str(al_wrap((K_2 + 1))) ++ ")"),
                                                             C2_2 = ("decide (aVecRef " ++ Sv ++ " (AVal.int 0) = AVal.sym " ++ xal_lean_str(Tag_2) ++ ")"),
-                                                            xal_aval_pat_vec_conds(Args, Sv, 1, Vmap, Smap, [C2_2 | [C1_2 | [C0_2 | Acc]]])
+                                                            xal_aval_pat_vec_conds(Args, Sv, 1, Vmap, Smap, [C2_2 | [C1_2 | al_cons(C0_2, Acc)]])
                                                     end;
-                                                    false -> ["false" | Acc]
+                                                    false -> al_cons("false", Acc)
                                                 end
                                             end
                                         end
@@ -5761,7 +5787,7 @@ xal_aval_pat_conds(Pat, Sv, Vmap, Smap, Acc) ->
                                 end
                             end
                         end;
-                        false -> ["false" | Acc]
+                        false -> al_cons("false", Acc)
                     end
                 end
             end
@@ -5771,7 +5797,7 @@ xal_aval_pat_conds(Pat, Sv, Vmap, Smap, Acc) ->
 %% Accumulates `aVecRef` field bindings for sub-patterns of a vector, struct, or data-variant pattern.
 xal_aval_pat_vec_binds(Pats, Sv, Idx, Vmap, Smap, Bnds, Bvs) ->
     case (Pats =:= nil orelse Pats =:= []) of
-        true -> [Bnds | Bvs];
+        true -> al_cons(Bnds, Bvs);
         false ->
             Res = xal_aval_pat_binds(
                 al_car(Pats),
@@ -5791,14 +5817,14 @@ xal_aval_pat_binds(Pat, Sv, Vmap, Smap, Bnds, Bvs) ->
         (Pat =:= true) orelse
         is_number(Pat) orelse
         is_list(Pat)) of
-        true -> [Bnds | Bvs];
+        true -> al_cons(Bnds, Bvs);
         false -> case is_atom(Pat) of
             true -> case ((Pat =:= '_') orelse
                 ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
                     maps:is_key(Pat, Vmap) andalso
                     al_null(al_at(maps:get(Pat, Vmap, nil), 2)))) of
-                true -> [Bnds | Bvs];
-                false -> [[[xal_lean_var(Pat) | Sv] | Bnds] | [Pat | Bvs]]
+                true -> al_cons(Bnds, Bvs);
+                false -> [al_cons(al_cons(xal_lean_var(Pat), Sv), Bnds) | al_cons(Pat, Bvs)]
             end;
             false -> case ((is_list(Pat) andalso Pat =/= []) andalso
                 al_truthy(xal_proper_list_p(Pat)) andalso
@@ -5806,7 +5832,7 @@ xal_aval_pat_binds(Pat, Sv, Vmap, Smap, Bnds, Bvs) ->
                 true -> Hd = al_car(Pat),
                 Args = al_cdr(Pat),
                 case (Hd =:= quote) of
-                    true -> [Bnds | Bvs];
+                    true -> al_cons(Bnds, Bvs);
                     false -> case (Hd =:= list) of
                         true -> xal_aval_pat_binds(xal_desugar_list_pat(Args), Sv, Vmap, Smap, Bnds, Bvs);
                         false -> case ((Hd =:= cons) andalso (xal_proper_list_len(Args) =:= 2)) of
@@ -5817,13 +5843,13 @@ xal_aval_pat_binds(Pat, Sv, Vmap, Smap, Bnds, Bvs) ->
                                 false -> case (((not (Vmap =:= nil orelse Vmap =:= [])) andalso maps:is_key(Hd, Vmap)) orelse
                                     ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Hd, Smap))) of
                                     true -> xal_aval_pat_vec_binds(Args, Sv, 1, Vmap, Smap, Bnds, Bvs);
-                                    false -> [Bnds | Bvs]
+                                    false -> al_cons(Bnds, Bvs)
                                 end
                             end
                         end
                     end
                 end;
-                false -> [Bnds | Bvs]
+                false -> al_cons(Bnds, Bvs)
             end
         end
     end.
@@ -5896,7 +5922,7 @@ xal_pat_or_lit_t_p(Pat) ->
 xal_tag_match_clauses(Clauses, FromOr, Acc) ->
     case (Clauses =:= nil orelse Clauses =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_tag_match_clauses(al_cdr(Clauses), FromOr, [al_vec([al_car(Clauses), FromOr]) | Acc])
+        false -> xal_tag_match_clauses(al_cdr(Clauses), FromOr, al_cons(al_vec([al_car(Clauses), FromOr]), Acc))
     end.
 
 %% Expands an `(or p1 p2 ...)` arm into individual tagged clauses so `t`/`else` inside `or` stays literal.
@@ -5907,7 +5933,7 @@ xal_match_expand_or_tagged_rev(Ralts, RestCl, Rest) ->
             xal_match_expand_or_tagged_rev(
                 al_cdr(Ralts),
                 RestCl,
-                [al_vec([[al_car(Ralts) | RestCl], true]) | Rest]
+                al_cons(al_vec([al_cons(al_car(Ralts), RestCl), true]), Rest)
             )
     end.
 
@@ -5915,7 +5941,12 @@ xal_match_expand_or_tagged_rev(Ralts, RestCl, Rest) ->
 xal_match_expand_or_clauses_rev(Ralts, RestCl, Rest) ->
     case (Ralts =:= nil orelse Ralts =:= []) of
         true -> Rest;
-        false -> xal_match_expand_or_clauses_rev(al_cdr(Ralts), RestCl, [[al_car(Ralts) | RestCl] | Rest])
+        false ->
+            xal_match_expand_or_clauses_rev(
+                al_cdr(Ralts),
+                RestCl,
+                al_cons(al_cons(al_car(Ralts), RestCl), Rest)
+            )
     end.
 
 %% Expands the reversed alternatives of a GUARDED `(or ...)` clause into tagged items carrying the group marker `grp`
@@ -5928,7 +5959,7 @@ xal_match_expand_or_group_rev(Ralts, RestCl, Grp, Rest) ->
                 al_cdr(Ralts),
                 RestCl,
                 Grp,
-                [al_vec([[al_car(Ralts) | RestCl], true, Grp]) | Rest]
+                al_cons(al_vec([al_cons(al_car(Ralts), RestCl), true, Grp]), Rest)
             )
     end.
 
@@ -5947,7 +5978,7 @@ xal_or_pat_flat_alts(Pats, Acc) ->
             al_truthy(xal_proper_list_p(al_car(Pats))) andalso
             al_truthy(xaln_tag_p(al_car(Pats), 'or'))) of
             true -> xal_or_pat_flat_alts(al_cdr(Pats), xal_rev_append(xal_or_pat_flat_alts(cdar(Pats), nil), Acc));
-            false -> xal_or_pat_flat_alts(al_cdr(Pats), [al_car(Pats) | Acc])
+            false -> xal_or_pat_flat_alts(al_cdr(Pats), al_cons(al_car(Pats), Acc))
         end
     end.
 
@@ -6098,7 +6129,7 @@ xal_remove_sym(Sym, Xs, Acc) ->
                 al_cdr(Xs),
                 case al_truthy(xaln_tag_p(Xs, Sym)) of
                     true -> Acc;
-                    false -> [al_car(Xs) | Acc]
+                    false -> al_cons(al_car(Xs), Acc)
                 end
             )
     end.
@@ -6120,14 +6151,18 @@ xal_emit_let_star(Binds, Body, Nf, IntVars, Tenv, Bvars) ->
             Vname = xal_lean_var(Vsym),
             Vexpr = xal_emit_expr(al_car(al_cdr(B)), Nf, IntVars, Tenv, Bvars),
             Iv2 = xal_remove_sym(Vsym, IntVars, nil),
-            ("(let " ++ Vname ++ " := " ++ Vexpr ++ "; " ++ xal_emit_let_star(al_cdr(Binds), Body, Nf, Iv2, Tenv, [Vsym | Bvars]) ++ ")")
+            ("(let " ++ Vname ++ " := " ++ Vexpr ++ "; " ++ xal_emit_let_star(al_cdr(Binds), Body, Nf, Iv2, Tenv, al_cons(Vsym, Bvars)) ++ ")")
     end.
 
 %% Collects encoded Lean local parameter names for a parallel `let` binding header.
 xal_let_param_names(Binds, Acc) ->
     case (Binds =:= nil orelse Binds =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_let_param_names(al_cdr(Binds), [xal_lean_var(xal_let_lhs_sym(al_car(al_car(Binds)))) | Acc])
+        false ->
+            xal_let_param_names(
+                al_cdr(Binds),
+                al_cons(xal_lean_var(xal_let_lhs_sym(al_car(al_car(Binds)))), Acc)
+            )
     end.
 
 %% Emits all parallel `let` initializer expressions under the outer lexical environment.
@@ -6141,7 +6176,7 @@ xal_let_val_exprs(Binds, Nf, IntVars, Tenv, Bvars, Acc) ->
                 IntVars,
                 Tenv,
                 Bvars,
-                [xal_emit_expr(al_car(al_cdr(al_car(Binds))), Nf, IntVars, Tenv, Bvars) | Acc]
+                al_cons(xal_emit_expr(al_car(al_cdr(al_car(Binds))), Nf, IntVars, Tenv, Bvars), Acc)
             )
     end.
 
@@ -6169,7 +6204,7 @@ xal_emit_mv_tmp_binds(Es, Idx, Acc) ->
             xal_emit_mv_tmp_binds(
                 al_cdr(Es),
                 al_wrap((Idx + 1)),
-                [("let __xal_mv" ++ al_str(Idx) ++ " := " ++ al_car(Es) ++ "; ") | Acc]
+                al_cons(("let __xal_mv" ++ al_str(Idx) ++ " := " ++ al_car(Es) ++ "; "), Acc)
             )
     end.
 
@@ -6529,7 +6564,7 @@ end ++ " " ++ xal_emit_expr(al_nth(0, Args), Nf, IntVars, Tenv, Bvars) ++ " " ++
                                                                                                                                                                             Es_16 = xal_emit_expr_list(Args, Nf, IntVars, Tenv, Bvars, nil),
                                                                                                                                                                             NeedF = maps:is_key(Hd, Nf),
                                                                                                                                                                             AllArgs = case al_truthy(NeedF) of
-                                                                                                                                                                                true -> ["fuel" | Es_16];
+                                                                                                                                                                                true -> al_cons("fuel", Es_16);
                                                                                                                                                                                 false -> Es_16
                                                                                                                                                                             end,
                                                                                                                                                                             case (AllArgs =:= nil orelse AllArgs =:= []) of
@@ -6630,7 +6665,7 @@ xal_int_op_str(Op) ->
 xal_emit_int_args(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_emit_int_args(al_cdr(Xs), [xal_emit_int_expr(al_car(Xs)) | Acc])
+        false -> xal_emit_int_args(al_cdr(Xs), al_cons(xal_emit_int_expr(al_car(Xs)), Acc))
     end.
 
 %% Left-folds an infix Lean operator string across emitted `Int` operand strings.
@@ -6653,7 +6688,7 @@ xal_emit_int_let_star(Binds, Body) ->
 xal_int_let_val_exprs(Binds, Acc) ->
     case (Binds =:= nil orelse Binds =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_int_let_val_exprs(al_cdr(Binds), [xal_emit_int_expr(al_car(al_cdr(al_car(Binds)))) | Acc])
+        false -> xal_int_let_val_exprs(al_cdr(Binds), al_cons(xal_emit_int_expr(al_car(al_cdr(al_car(Binds)))), Acc))
     end.
 
 %% Emits parallel `let`/`par-let` as an immediately applied lambda in unboxed `Int` companions.
@@ -6740,7 +6775,7 @@ xal_fmt_params_loop(Params, Ty, Acc) ->
             xal_fmt_params_loop(
                 al_cdr(Params),
                 Ty,
-                [("(" ++ xal_lean_var(al_car(Params)) ++ " : " ++ Ty ++ ")") | Acc]
+                al_cons(("(" ++ xal_lean_var(al_car(Params)) ++ " : " ++ Ty ++ ")"), Acc)
             )
     end.
 
@@ -6758,10 +6793,10 @@ xal_lean_pascal_loop(S, I, N, Cap, Acc) ->
             case ((C =:= 45) orelse (C =:= 95) orelse (C =:= 46) orelse (C =:= 47)) of
                 true -> xal_lean_pascal_loop(S, al_wrap((I + 1)), N, true, Acc);
                 false -> case (al_truthy(Cap) andalso (C >= 97) andalso (C =< 122)) of
-                    true -> xal_lean_pascal_loop(S, al_wrap((I + 1)), N, nil, [bytes_byte(al_wrap((C - 32))) | Acc]);
+                    true -> xal_lean_pascal_loop(S, al_wrap((I + 1)), N, nil, al_cons(bytes_byte(al_wrap((C - 32))), Acc));
                     false -> case al_truthy(xal_is_ident_char(C)) of
-                        true -> xal_lean_pascal_loop(S, al_wrap((I + 1)), N, nil, [string_ref(S, I) | Acc]);
-                        false -> xal_lean_pascal_loop(S, al_wrap((I + 1)), N, nil, [xal_san_char(C) | Acc])
+                        true -> xal_lean_pascal_loop(S, al_wrap((I + 1)), N, nil, al_cons(string_ref(S, I), Acc));
+                        false -> xal_lean_pascal_loop(S, al_wrap((I + 1)), N, nil, al_cons(xal_san_char(C), Acc))
                     end
                 end
             end
@@ -6842,12 +6877,12 @@ xal_kind_targs(K) ->
 %% Resolves a list of Alien type arguments into internal type-kind descriptors, failing on any unsupported arg.
 xal_type_kind_list(Tys, TpEnv, Smap, Dmap, AllowAval, Acc) ->
     case (Tys =:= nil orelse Tys =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             K = xal_type_kind_in(al_car(Tys), TpEnv, Smap, Dmap, AllowAval),
             case (K =:= nil orelse K =:= []) of
                 true -> [nil];
-                false -> xal_type_kind_list(al_cdr(Tys), TpEnv, Smap, Dmap, AllowAval, [K | Acc])
+                false -> xal_type_kind_list(al_cdr(Tys), TpEnv, Smap, Dmap, AllowAval, al_cons(K, Acc))
             end
     end.
 
@@ -6930,7 +6965,7 @@ xal_type_kind_in(Ty, TpEnv, Smap, Dmap, AllowAval) ->
                                 true ->
                                     xal_let_ok_nil(
                                         (ksr(xal_type_kind_list(Targs, TpEnv, Smap, Dmap, AllowAval, nil)))(),
-                                        [data, Hd, ksr]
+                                        [[data, Hd, ksr]]
                                     );
                                 false -> nil
                             end;
@@ -6942,7 +6977,7 @@ xal_type_kind_in(Ty, TpEnv, Smap, Dmap, AllowAval) ->
                                     true ->
                                         xal_let_ok_nil(
                                             (ksr(xal_type_kind_list(Targs, TpEnv, Smap, Dmap, AllowAval, nil)))(),
-                                            [struct, Hd, ksr]
+                                            [[struct, Hd, ksr]]
                                         );
                                     false -> nil
                                 end;
@@ -6986,7 +7021,7 @@ xal_field_type_kind(Ty, Smap, Dmap) ->
 xal_kind_lean_args(Ks, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_kind_lean_args(al_cdr(Ks), [xal_kind_lean_type_inner(al_car(Ks), nil) | Acc])
+        false -> xal_kind_lean_args(al_cdr(Ks), al_cons(xal_kind_lean_type_inner(al_car(Ks), nil), Acc))
     end.
 
 %% Renders an internal type-kind descriptor to Lean 4 type syntax, parenthesizing compound types in arg position.
@@ -7058,7 +7093,7 @@ xal_type_to_lean_args(Tys, Tpset, Smap, Dmap, Acc) ->
                 Tpset,
                 Smap,
                 Dmap,
-                [xal_type_to_lean_inner(al_car(Tys), Tpset, Smap, Dmap, nil) | Acc]
+                al_cons(xal_type_to_lean_inner(al_car(Tys), Tpset, Smap, Dmap, nil), Acc)
             )
     end.
 
@@ -7411,7 +7446,7 @@ xal_fmt_doc_params_loop(Params, Ptypes, Tpset, Smap, Dmap, Acc) ->
                 Tpset,
                 Smap,
                 Dmap,
-                [Seg | Acc]
+                al_cons(Seg, Acc)
             )
     end.
 
@@ -7437,7 +7472,7 @@ xal_fmt_tparam_binders_loop(Tps, Acc) ->
         false ->
             xal_fmt_tparam_binders_loop(
                 al_cdr(Tps),
-                [(" (" ++ xal_lean_ident(al_car(Tps)) ++ " : Type)") | Acc]
+                al_cons((" (" ++ xal_lean_ident(al_car(Tps)) ++ " : Type)"), Acc)
             )
     end.
 
@@ -7445,7 +7480,7 @@ xal_fmt_tparam_binders_loop(Tps, Acc) ->
 xal_fmt_tparam_app_loop(Tps, Acc) ->
     case (Tps =:= nil orelse Tps =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
-        false -> xal_fmt_tparam_app_loop(al_cdr(Tps), [(" " ++ xal_lean_ident(al_car(Tps))) | Acc])
+        false -> xal_fmt_tparam_app_loop(al_cdr(Tps), al_cons((" " ++ xal_lean_ident(al_car(Tps))), Acc))
     end.
 
 %% Emits Lean `structure` field declarations (`field : LeanType`) for a typed `defstruct`.
@@ -7467,7 +7502,7 @@ xal_struct_field_lines(Fields, Ftypes, Tpset, Smap, Dmap, Acc) ->
                 Tpset,
                 Smap,
                 Dmap,
-                [Ln | Acc]
+                al_cons(Ln, Acc)
             )
     end.
 
@@ -7505,7 +7540,7 @@ end ++ "\n"),
                 end,
                 Gfn,
                 al_wrap((Idx + 1)),
-                [Udef | [Adef | Acc]]
+                [Udef | al_cons(Adef, Acc)]
             )
     end.
 
@@ -7514,7 +7549,7 @@ end ++ "\n"),
 xal_struct_wilds(N, Acc) ->
     case (N =< 0) of
         true -> Acc;
-        false -> xal_struct_wilds(al_wrap((N - 1)), ["_" | Acc])
+        false -> xal_struct_wilds(al_wrap((N - 1)), al_cons("_", Acc))
     end.
 
 %% Emits a Lean `structure` (when typed) plus `AVal` constructor, predicate, getters, and `-with-` updaters.
@@ -7540,7 +7575,7 @@ xal_emit_struct(Srec, Smap, Dmap) ->
     MkLname = xal_lean_ident(xal_struct_op_sym_make(Sn)),
     PLname = xal_lean_ident(xal_struct_op_sym_pred(Sn)),
     MkPstr = xal_fmt_params_loop(Fields, "AVal", nil),
-    MkElems = [("AVal.sym " ++ xal_lean_str(Tag)) | xal_struct_mk_elems(Fields, nil)],
+    MkElems = al_cons(("AVal.sym " ++ xal_lean_str(Tag)), xal_struct_mk_elems(Fields, nil)),
     Gfn = case (al_truthy(HasT) andalso
         (is_list(Ftypes) andalso Ftypes =/= []) andalso
         al_truthy(xal_all_i64_types_p(Ftypes))) of
@@ -7557,7 +7592,7 @@ xal_emit_struct(Srec, Smap, Dmap) ->
         true -> ("@[simp] def " ++ MkLname ++ " : AVal := " ++ MkBody ++ "\n");
         false -> ("@[simp] def " ++ MkLname ++ " " ++ MkPstr ++ " : AVal := " ++ MkBody ++ "\n")
     end,
-    PatElems = [("AVal.sym " ++ xal_lean_str(Tag)) | xal_struct_wilds(Nf, nil)],
+    PatElems = al_cons(("AVal.sym " ++ xal_lean_str(Tag)), xal_struct_wilds(Nf, nil)),
     PDef = ("@[simp] def " ++ PLname ++ " : AVal -> AVal\n" ++ "  | AVal.vec [" ++ xal_join(PatElems, ", ") ++ "] => aTrue\n" ++ "  | _ => AVal.nil\n"),
     Fdefs = xal_struct_acc_fns(Sn, Tag, Fields, Ftypes, Gfn, 1, nil),
     (Sdef ++ MkDef ++ PDef ++ Fdefs ++ "\n").
@@ -7586,7 +7621,7 @@ xal_data_ctor_params(Fields, Ftypes, Tpset, Smap, Dmap, Acc) ->
                 Tpset,
                 Smap,
                 Dmap,
-                [Seg | Acc]
+                al_cons(Seg, Acc)
             )
     end.
 
@@ -7614,7 +7649,7 @@ xal_data_variant_lines(TretStr, Vs, Tpset, Smap, Dmap, Acc) ->
                 true -> ("  | " ++ Vn ++ " : " ++ TretStr ++ "\n");
                 false -> ("  | " ++ Vn ++ " " ++ xal_join(Pstrs, " ") ++ " : " ++ TretStr ++ "\n")
             end,
-            xal_data_variant_lines(TretStr, al_cdr(Vs), Tpset, Smap, Dmap, [Line | Acc])
+            xal_data_variant_lines(TretStr, al_cdr(Vs), Tpset, Smap, Dmap, al_cons(Line, Acc))
     end.
 
 %% Check all variants, sharing completed type checks across their fields.
@@ -7658,7 +7693,7 @@ xal_emit_type_decls_loop(Tdecls, Smap, Dmap, Acc) ->
                 true -> xal_emit_data(al_cdr(Td), Smap, Dmap);
                 false -> xal_emit_struct(al_cdr(Td), Smap, Dmap)
             end,
-            xal_emit_type_decls_loop(al_cdr(Tdecls), Smap, Dmap, [S | Acc])
+            xal_emit_type_decls_loop(al_cdr(Tdecls), Smap, Dmap, al_cons(S, Acc))
     end.
 
 %% Non-zero divisor tracking inside vt (integer keys 0=nz-int, 1=nz-fx, disjoint from symbol keys)
@@ -7780,7 +7815,7 @@ xal_alist_drop_sym(Xs, Sym, Acc) ->
             P = al_car(Xs),
             case (al_truthy(xaln_tag_p(P, Sym)) orelse (al_cdr(P) =:= Sym)) of
                 true -> xal_alist_drop_sym(al_cdr(Xs), Sym, Acc);
-                false -> xal_alist_drop_sym(al_cdr(Xs), Sym, [P | Acc])
+                false -> xal_alist_drop_sym(al_cdr(Xs), Sym, al_cons(P, Acc))
             end
     end.
 
@@ -7799,7 +7834,7 @@ xal_vt_mark_lt_vlen(Vt, Isym, Vsym) ->
     Xs = xal_vt_get_list_k(Vt, 5),
     case al_truthy(xal_alist_has_pair_p(Xs, Isym, Vsym)) of
         true -> Vt;
-        false -> al_put(Vt, 5, [[Isym | Vsym] | Xs])
+        false -> al_put(Vt, 5, al_cons(al_cons(Isym, Vsym), Xs))
     end.
 
 %% Queries whether `isym` is statically known to be strictly less than `vsym`'s length.
@@ -7819,7 +7854,7 @@ xal_vt_mark_le_vlen(Vt, Isym, Vsym) ->
     Xs = xal_vt_get_list_k(Vt, 10),
     case al_truthy(xal_alist_has_pair_p(Xs, Isym, Vsym)) of
         true -> Vt;
-        false -> al_put(Vt, 10, [[Isym | Vsym] | Xs])
+        false -> al_put(Vt, 10, al_cons(al_cons(Isym, Vsym), Xs))
     end.
 
 %% Queries whether `isym` is known to be `<=` (or `<`) `vsym`'s length.
@@ -7875,7 +7910,7 @@ xal_vt_mark_vlen_exact(Vt, Vsym, K) ->
 %% Records that a bound vector symbol shares the same length as an existing base vector symbol.
 xal_vt_mark_vlen_alias(Vt, Asym, Tsym) ->
     Xs = xal_vt_get_list_k(Vt, 7),
-    al_put(Vt, 7, [[Asym | Tsym] | Xs]).
+    al_put(Vt, 7, al_cons(al_cons(Asym, Tsym), Xs)).
 
 %% Records that two vector symbols have equal length and propagates any known exact length between them.
 xal_vt_mark_eq_vlen(Vt, A, B) ->
@@ -7885,7 +7920,7 @@ xal_vt_mark_eq_vlen(Vt, A, B) ->
             Xs = xal_vt_get_list_k(Vt, 12),
             Vt1 = case (al_truthy(xal_alist_has_pair_p(Xs, A, B)) orelse al_truthy(xal_alist_has_pair_p(Xs, B, A))) of
                 true -> Vt;
-                false -> al_put(Vt, 12, [[A | B] | Xs])
+                false -> al_put(Vt, 12, al_cons(al_cons(A, B), Xs))
             end,
             Ea = xal_vt_get_vlen_exact(Vt1, A),
             Eb = xal_vt_get_vlen_exact(Vt1, B),
@@ -7951,7 +7986,7 @@ xal_vt_get_ibound(Vt, Sym) ->
                 true -> xal_i64vec_max_len();
                 false -> Hi0
             end,
-            [Lo1 | Hi1]
+            al_cons(Lo1, Hi1)
     end.
 
 %% Intersects a symbol's integer interval with `[nlo, nhi]` and updates derived nonneg and capacity flags.
@@ -7982,7 +8017,7 @@ xal_vt_refine_ibound(Vt, Sym, Nlo, Nhi) ->
                     end
                 end
             end,
-            Vt1 = al_put(Vt, 9, al_put(xal_vt_get_map_k(Vt, 9), Sym, [Lo | Hi])),
+            Vt1 = al_put(Vt, 9, al_put(xal_vt_get_map_k(Vt, 9), Sym, al_cons(Lo, Hi))),
             Vt2 = case ((not (Lo =:= nil orelse Lo =:= [])) andalso (Lo >= 0)) of
                 true -> xal_vt_mark_nonneg(Vt1, Sym);
                 false -> Vt1
@@ -8189,7 +8224,7 @@ xal_safe_bound_for_cmp(C, IsFx) ->
 %% Performs lightweight interval analysis over integer arithmetic, typed vector reads, lengths, and `if` branches.
 xal_expr_ibound(Expr, Vt) ->
     case is_number(Expr) of
-        true -> [Expr | Expr];
+        true -> al_cons(Expr, Expr);
         false -> case is_atom(Expr) of
             true -> xal_vt_get_ibound(Vt, Expr);
             false -> case ((is_list(Expr) andalso Expr =/= []) andalso
@@ -8199,39 +8234,39 @@ xal_expr_ibound(Expr, Vt) ->
                 Alen = xal_proper_list_len(Expr),
                 case ((Hd =:= '-') andalso (Alen =:= 2)) of
                     true -> B = xal_expr_ibound(al_nth(1, Expr), Vt),
-                    [case al_null(al_cdr(B)) of
+                    al_cons(case al_null(al_cdr(B)) of
     true -> nil;
     false -> (0 - al_cdr(B))
-end | case al_null(al_car(B)) of
+end, case al_null(al_car(B)) of
     true -> nil;
     false -> (0 - al_car(B))
-end];
+end);
                     false -> case ((Hd =:= '+') andalso (Alen =:= 3)) of
                         true -> Ba = xal_expr_ibound(al_nth(1, Expr), Vt),
                         Bb = xal_expr_ibound(al_nth(2, Expr), Vt),
-                        [case (al_null(al_car(Ba)) orelse al_null(al_car(Bb))) of
+                        al_cons(case (al_null(al_car(Ba)) orelse al_null(al_car(Bb))) of
     true -> nil;
     false -> (al_car(Ba) + al_car(Bb))
-end | case (al_null(al_cdr(Ba)) orelse al_null(al_cdr(Bb))) of
+end, case (al_null(al_cdr(Ba)) orelse al_null(al_cdr(Bb))) of
     true -> nil;
     false -> (al_cdr(Ba) + al_cdr(Bb))
-end];
+end);
                         false -> case ((Hd =:= '-') andalso (Alen =:= 3)) of
                             true -> Ba_1 = xal_expr_ibound(al_nth(1, Expr), Vt),
                             Bb_1 = xal_expr_ibound(al_nth(2, Expr), Vt),
-                            [case (al_null(al_car(Ba_1)) orelse al_null(al_cdr(Bb_1))) of
+                            al_cons(case (al_null(al_car(Ba_1)) orelse al_null(al_cdr(Bb_1))) of
     true -> nil;
     false -> (al_car(Ba_1) - al_cdr(Bb_1))
-end | case (al_null(al_cdr(Ba_1)) orelse al_null(al_car(Bb_1))) of
+end, case (al_null(al_cdr(Ba_1)) orelse al_null(al_car(Bb_1))) of
     true -> nil;
     false -> (al_cdr(Ba_1) - al_car(Bb_1))
-end];
+end);
                             false -> case ((Hd =:= 'u8-vec-ref') andalso (Alen =:= 3)) of
-                                true -> [0 | 255];
+                                true -> al_cons(0, 255);
                                 false -> case ((Hd =:= 'i64-vec-ref') andalso (Alen =:= 3)) of
-                                    true -> [xal_i64_min_val() | xal_i64_max_val()];
+                                    true -> al_cons(xal_i64_min_val(), xal_i64_max_val());
                                     false -> case ((Hd =:= 'i32-vec-ref') andalso (Alen =:= 3)) of
-                                        true -> [xal_i32_min_val() | xal_i32_max_val()];
+                                        true -> al_cons(xal_i32_min_val(), xal_i32_max_val());
                                         false -> Lmax = case (Alen =:= 2) of
                                             true -> xal_vec_len_op_max(Hd);
                                             false -> nil
@@ -8239,8 +8274,8 @@ end];
                                         case (not (Lmax =:= nil orelse Lmax =:= [])) of
                                             true -> R = xal_vec_known_len_range(al_nth(1, Expr), Vt),
                                             case (not al_null(al_cdr(R))) of
-                                                true -> [al_cdr(R) | al_cdr(R)];
-                                                false -> [al_car(R) | Lmax]
+                                                true -> al_cons(al_cdr(R), al_cdr(R));
+                                                false -> al_cons(al_car(R), Lmax)
                                             end;
                                             false -> case (((Hd =:= len) orelse (Hd =:= length) orelse (Hd =:= 'string-length')) andalso (Alen =:= 2)) of
                                                 true -> [0];
@@ -8261,7 +8296,7 @@ end];
                                                             false -> al_cdr(Bf)
                                                         end
                                                     end,
-                                                    [Lo | Hi];
+                                                    al_cons(Lo, Hi);
                                                     false -> [nil]
                                                 end
                                             end
@@ -8300,11 +8335,11 @@ xal_literal_list_elems(Expr) ->
                 true -> Q = al_car(al_cdr(Expr)),
                 case ((Q =:= nil orelse Q =:= []) orelse
                     ((is_list(Q) andalso Q =/= []) andalso al_truthy(xal_proper_list_p(Q)))) of
-                    true -> [true | Q];
+                    true -> al_cons(true, Q);
                     false -> [nil]
                 end;
                 false -> case (Hd =:= list) of
-                    true -> [true | al_cdr(Expr)];
+                    true -> al_cons(true, al_cdr(Expr));
                     false -> [nil]
                 end
             end;
@@ -8349,7 +8384,7 @@ xal_vec_known_len_range(Vexpr, Vt) ->
             true -> Ex;
             false -> Ml
         end,
-        [Ml2 | Ex];
+        al_cons(Ml2, Ex);
         false -> case ((is_list(Vexpr) andalso Vexpr =/= []) andalso al_truthy(xal_proper_list_p(Vexpr))) of
             true -> Hd = al_car(Vexpr),
             Alen = xal_proper_list_len(Vexpr),
@@ -8367,10 +8402,10 @@ xal_vec_known_len_range(Vexpr, Vt) ->
                         (not (Hi =:= nil orelse Hi =:= [])) andalso
                         (Hi =< Mmax)) of
                         true ->
-                            [Lo | case (Lo == Hi) of
+                            al_cons(Lo, case (Lo == Hi) of
     true -> Lo;
     false -> nil
-end];
+end);
                         false -> [0]
                     end;
                 false ->
@@ -8384,7 +8419,7 @@ end];
                             true ->
                                 K = xal_proper_list_len(al_cdr(Lr)),
                                 case ((K >= 0) andalso (K =< Flmax)) of
-                                    true -> [K | K];
+                                    true -> al_cons(K, K);
                                     false -> [0]
                                 end;
                             false -> [0]
@@ -8407,7 +8442,7 @@ end];
                                     true -> al_cdr(Ra);
                                     false -> al_cdr(Rb)
                                 end,
-                                [Ml_1 | Ex_1];
+                                al_cons(Ml_1, Ex_1);
                                 false -> [0]
                             end
                         end
@@ -8484,9 +8519,9 @@ xal_eq_vlen_neighbors(Pairs, Cur, Acc) ->
             A = al_car(P),
             B = al_cdr(P),
             Acc1 = case (A =:= Cur) of
-                true -> [B | Acc];
+                true -> al_cons(B, Acc);
                 false -> case (B =:= Cur) of
-                    true -> [A | Acc];
+                    true -> al_cons(A, Acc);
                     false -> Acc
                 end
             end,
@@ -9057,7 +9092,7 @@ xal_vec_elems_safe_p(Kind, Xs, Vt, Quoted) ->
 xal_vec_from_list_safe_p(Kind, Lexpr, Maxcap, Vt) ->
     xal_let_ok_nil(
         (elems(xal_literal_list_elems(Lexpr)))(),
-        begin
+        [begin
             K = xal_proper_list_len(elems),
             case (K >= 0) of
                 true ->
@@ -9068,7 +9103,7 @@ xal_vec_from_list_safe_p(Kind, Lexpr, Maxcap, Vt) ->
                     end;
                 false -> nil
             end
-        end
+        end]
     ).
 
 %% Proves a vector index satisfies `0 <= idx < len(v)` via interval bounds or symbolic `< vlen` facts.
@@ -9285,12 +9320,12 @@ xal_i64vec_safe_p(Op, Args, Vt) ->
 %% Converts all declared parameter types of a function into internal kinds, failing if any parameter is untyped/opaque.
 xal_typed_param_kinds(Ptypes, Smap, Dmap, Acc) ->
     case (Ptypes =:= nil orelse Ptypes =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             K = xal_type_kind(al_car(Ptypes), Smap, Dmap),
             case (K =:= nil orelse K =:= []) of
                 true -> [nil];
-                false -> xal_typed_param_kinds(al_cdr(Ptypes), Smap, Dmap, [K | Acc])
+                false -> xal_typed_param_kinds(al_cdr(Ptypes), Smap, Dmap, al_cons(K, Acc))
             end
     end.
 
@@ -9311,7 +9346,7 @@ xal_field_kinds_list_in(Ftypes, TpEnv, Smap, Dmap, Acc) ->
                 TpEnv,
                 Smap,
                 Dmap,
-                [xal_field_type_kind_in(al_car(Ftypes), TpEnv, Smap, Dmap) | Acc]
+                al_cons(xal_field_type_kind_in(al_car(Ftypes), TpEnv, Smap, Dmap), Acc)
             )
     end.
 
@@ -9322,12 +9357,12 @@ xal_field_kinds_list(Ftypes, Smap, Dmap, Acc) ->
 %% Unifies parallel lists of generic field type templates and actual argument kinds to infer type parameters.
 xal_unify_typelist(Fts, Aks, Tps, TpEnv, Smap, Dmap) ->
     case ((Fts =:= nil orelse Fts =:= []) andalso (Aks =:= nil orelse Aks =:= [])) of
-        true -> [true | TpEnv];
+        true -> al_cons(true, TpEnv);
         false -> case ((Fts =:= nil orelse Fts =:= []) orelse (Aks =:= nil orelse Aks =:= [])) of
             true -> [nil];
             false -> xal_let_ok(
                 (r(xal_unify_type_term(al_car(Fts), al_car(Aks), Tps, TpEnv, Smap, Dmap)))(),
-                xal_unify_typelist(al_cdr(Fts), al_cdr(Aks), Tps, r, Smap, Dmap)
+                [xal_unify_typelist(al_cdr(Fts), al_cdr(Aks), Tps, r, Smap, Dmap)]
             )
         end
     end.
@@ -9338,10 +9373,10 @@ xal_unify_type_term(Ft, ArgK, Tps, TpEnv, Smap, Dmap) ->
         true -> case maps:is_key(Ft, TpEnv) of
             true ->
                 case (maps:get(Ft, TpEnv, nil) =:= ArgK) of
-                    true -> [true | TpEnv];
+                    true -> al_cons(true, TpEnv);
                     false -> [nil]
                 end;
-            false -> [true | al_put(TpEnv, Ft, ArgK)]
+            false -> al_cons(true, al_put(TpEnv, Ft, ArgK))
         end;
         false -> case ((is_list(Ft) andalso Ft =/= []) andalso
             al_truthy(xal_proper_list_p(Ft)) andalso
@@ -9362,7 +9397,7 @@ xal_unify_type_term(Ft, ArgK, Tps, TpEnv, Smap, Dmap) ->
             end;
             false -> Fk = xal_field_type_kind_in(Ft, nil, Smap, Dmap),
             case (Fk =:= ArgK) of
-                true -> [true | TpEnv];
+                true -> al_cons(true, TpEnv);
                 false -> [nil]
             end
         end
@@ -9371,10 +9406,10 @@ xal_unify_type_term(Ft, ArgK, Tps, TpEnv, Smap, Dmap) ->
 %% Materializes the ordered list of inferred type arguments once unification has bound every type parameter.
 xal_resolve_targs_from_map(Tps, TpEnv, Acc) ->
     case (Tps =:= nil orelse Tps =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false -> case (not maps:is_key(al_car(Tps), TpEnv)) of
             true -> [nil];
-            false -> xal_resolve_targs_from_map(al_cdr(Tps), TpEnv, [maps:get(al_car(Tps), TpEnv, nil) | Acc])
+            false -> xal_resolve_targs_from_map(al_cdr(Tps), TpEnv, al_cons(maps:get(al_car(Tps), TpEnv, nil), Acc))
         end
     end.
 
@@ -9382,7 +9417,7 @@ xal_resolve_targs_from_map(Tps, TpEnv, Acc) ->
 %% (an unvalidated argument unifies by its shape; generic payloads are read back as unvalidated).
 xal_typed_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) ->
     case ((Args =:= nil orelse Args =:= []) andalso (Ftypes =:= nil orelse Ftypes =:= [])) of
-        true -> [true | [TpEnv | lists:reverse(Astrs)]];
+        true -> [true | al_cons(TpEnv, lists:reverse(Astrs))];
         false -> case ((Args =:= nil orelse Args =:= []) orelse (Ftypes =:= nil orelse Ftypes =:= [])) of
             true -> [nil];
             false -> Ft = al_car(Ftypes),
@@ -9406,7 +9441,7 @@ xal_typed_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) ->
                                 xal_tenv_dmap(Tenv)
                             )
                         ))(),
-                        xal_typed_infer_ctor_args(
+                        [xal_typed_infer_ctor_args(
                             al_cdr(Args),
                             al_cdr(Ftypes),
                             Tps,
@@ -9414,8 +9449,8 @@ xal_typed_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) ->
                             Vt,
                             Tsigs,
                             Tenv,
-                            [al_cdr(Ar) | Astrs]
-                        )
+                            al_cons(al_cdr(Ar), Astrs)
+                        )]
                     )
             end
         end
@@ -9424,7 +9459,7 @@ xal_typed_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) ->
 %% Type-checks constructor arguments inside contract terms while unifying generic type parameters (by shape).
 xal_contract_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) ->
     case ((Args =:= nil orelse Args =:= []) andalso (Ftypes =:= nil orelse Ftypes =:= [])) of
-        true -> [true | [TpEnv | lists:reverse(Astrs)]];
+        true -> [true | al_cons(TpEnv, lists:reverse(Astrs))];
         false -> case ((Args =:= nil orelse Args =:= []) orelse (Ftypes =:= nil orelse Ftypes =:= [])) of
             true -> [nil];
             false -> Ft = al_car(Ftypes),
@@ -9448,7 +9483,7 @@ xal_contract_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) -
                                 xal_tenv_dmap(Tenv)
                             )
                         ))(),
-                        xal_contract_infer_ctor_args(
+                        [xal_contract_infer_ctor_args(
                             al_cdr(Args),
                             al_cdr(Ftypes),
                             Tps,
@@ -9456,8 +9491,8 @@ xal_contract_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) -
                             Vt,
                             Tsigs,
                             Tenv,
-                            [al_cdr(Ar) | Astrs]
-                        )
+                            al_cons(al_cdr(Ar), Astrs)
+                        )]
                     )
             end
         end
@@ -9492,7 +9527,7 @@ xal_utd_kind(K) ->
         true -> tbool;
         false -> case ((K =:= nil orelse K =:= []) orelse (K =:= aval) orelse al_truthy(xal_utd_p(K))) of
             true -> K;
-            false -> [utd | K]
+            false -> al_cons(utd, K)
         end
     end.
 
@@ -9555,7 +9590,7 @@ xal_int_operand_pair_ok_p(Ka, Kb, IsFx) ->
 %% (mixed int/float operands trap), else an unvalidated int (float + float does not trap).
 xal_int_arith_kind(Ks) ->
     case al_null(member(int, Ks)) of
-        true -> [utd | int];
+        true -> al_cons(utd, int);
         false -> int
     end.
 
@@ -9649,7 +9684,7 @@ xal_taint_result(Expr, Tsigs, R) ->
         (is_list(Expr) andalso Expr =/= []) andalso
         is_atom(al_car(Expr)) andalso
         (not al_truthy(xal_real_bool_head_p(al_car(Expr), Tsigs)))) of
-        true -> [tbool | al_cdr(R)];
+        true -> al_cons(tbool, al_cdr(R));
         false -> R
     end.
 
@@ -9686,11 +9721,19 @@ xal_andor_kind(Hd, Ks) ->
 %% Translates operands of `and`/`or` in typed mode, requiring every operand to be `'bool` or `'tbool`.
 xal_typed_bool_operands(Args, Vt, Tsigs, Tenv, Ks, Ss) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | al_vec([lists:reverse(Ks), lists:reverse(Ss)])];
+        true -> al_cons(true, al_vec([lists:reverse(Ks), lists:reverse(Ss)]));
         false ->
             R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, bool),
             case al_truthy(xal_boolish_p(R)) of
-                true -> xal_typed_bool_operands(al_cdr(Args), Vt, Tsigs, Tenv, [al_car(R) | Ks], [al_cdr(R) | Ss]);
+                true ->
+                    xal_typed_bool_operands(
+                        al_cdr(Args),
+                        Vt,
+                        Tsigs,
+                        Tenv,
+                        al_cons(al_car(R), Ks),
+                        al_cons(al_cdr(R), Ss)
+                    );
                 false -> [nil]
             end
     end.
@@ -9698,11 +9741,11 @@ xal_typed_bool_operands(Args, Vt, Tsigs, Tenv, Ks, Ss) ->
 %% Validates that every operand of a contract-level `and`/`or` is `'bool` or `'tbool`.
 xal_contract_bool_operands(Args, Vt, Tsigs, Tenv, Ks) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | lists:reverse(Ks)];
+        true -> al_cons(true, lists:reverse(Ks));
         false ->
             R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, bool),
             case al_truthy(xal_boolish_p(R)) of
-                true -> xal_contract_bool_operands(al_cdr(Args), Vt, Tsigs, Tenv, [al_car(R) | Ks]);
+                true -> xal_contract_bool_operands(al_cdr(Args), Vt, Tsigs, Tenv, al_cons(al_car(R), Ks));
                 false -> [nil]
             end
     end.
@@ -9731,7 +9774,7 @@ xal_fmt_typed_params_loop(Params, Kinds, Acc) ->
             xal_fmt_typed_params_loop(
                 al_cdr(Params),
                 al_cdr(Kinds),
-                [("(" ++ xal_lean_var(al_car(Params)) ++ " : " ++ Tstr ++ ")") | Acc]
+                al_cons(("(" ++ xal_lean_var(al_car(Params)) ++ " : " ++ Tstr ++ ")"), Acc)
             )
     end.
 
@@ -9765,13 +9808,13 @@ xal_typed_cmp_op(Op) ->
 %% Translates a list of expressions in typed mode, optionally enforcing a uniform expected kind.
 xal_typed_expr_list(Args, Vt, Tsigs, Tenv, ExpectedK, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, ExpectedK),
             case ((R =:= nil orelse R =:= []) orelse
                 ((not (ExpectedK =:= nil orelse ExpectedK =:= [])) andalso (not (al_car(R) =:= ExpectedK)))) of
                 true -> [nil];
-                false -> xal_typed_expr_list(al_cdr(Args), Vt, Tsigs, Tenv, ExpectedK, [al_cdr(R) | Acc])
+                false -> xal_typed_expr_list(al_cdr(Args), Vt, Tsigs, Tenv, ExpectedK, al_cons(al_cdr(R), Acc))
             end
     end.
 
@@ -9779,13 +9822,13 @@ xal_typed_expr_list(Args, Vt, Tsigs, Tenv, ExpectedK, Acc) ->
 %% xal-int-arith-kind of the returned kinds) -> (cons t (cons kinds lean-strs)) | (cons nil nil).
 xal_int_args_typed(Args, Vt, Tsigs, Tenv, Ks, Ss) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | [lists:reverse(Ks) | lists:reverse(Ss)]];
+        true -> [true | al_cons(lists:reverse(Ks), lists:reverse(Ss))];
         false ->
             R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, int),
             case ((R =:= nil orelse R =:= []) orelse
                 (not ((al_car(R) =:= int) orelse al_truthy(xal_utd_int_p(al_car(R)))))) of
                 true -> [nil];
-                false -> xal_int_args_typed(al_cdr(Args), Vt, Tsigs, Tenv, [al_car(R) | Ks], [al_cdr(R) | Ss])
+                false -> xal_int_args_typed(al_cdr(Args), Vt, Tsigs, Tenv, al_cons(al_car(R), Ks), al_cons(al_cdr(R), Ss))
             end
     end.
 
@@ -9793,14 +9836,14 @@ xal_int_args_typed(Args, Vt, Tsigs, Tenv, Ks, Ss) ->
 %% callee's entry guard (or a constructor's field check) re-validates (xal-kind-boundary-ok-p).
 xal_typed_call_args(Args, ParamKinds, Vt, Tsigs, Tenv, Acc) ->
     case ((Args =:= nil orelse Args =:= []) andalso (ParamKinds =:= nil orelse ParamKinds =:= [])) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false -> case ((Args =:= nil orelse Args =:= []) orelse (ParamKinds =:= nil orelse ParamKinds =:= [])) of
             true -> [nil];
             false -> R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, al_car(ParamKinds)),
             case ((R =:= nil orelse R =:= []) orelse
                 (not al_truthy(xal_kind_boundary_ok_p(al_car(R), al_car(ParamKinds), true)))) of
                 true -> [nil];
-                false -> xal_typed_call_args(al_cdr(Args), al_cdr(ParamKinds), Vt, Tsigs, Tenv, [al_cdr(R) | Acc])
+                false -> xal_typed_call_args(al_cdr(Args), al_cdr(ParamKinds), Vt, Tsigs, Tenv, al_cons(al_cdr(R), Acc))
             end
         end
     end.
@@ -9834,7 +9877,7 @@ xal_collect_let_bound_set(Binds, Acc) ->
 %% Type-checks and translates `let`/`let*` bindings while propagating fix61, vector-length, and interval facts.
 xal_typed_let_binds_in(Binds, Vt, Tsigs, Tenv, SeqP, BoundSet, Pnames, Vstrs, VtCur) ->
     case (Binds =:= nil orelse Binds =:= []) of
-        true -> [true | al_vec([lists:reverse(Pnames), lists:reverse(Vstrs), VtCur])];
+        true -> al_cons(true, al_vec([lists:reverse(Pnames), lists:reverse(Vstrs), VtCur]));
         false ->
             B = al_car(Binds),
             Lp = case ((is_list(B) andalso B =/= []) andalso (xal_proper_list_len(B) =:= 2)) of
@@ -9874,8 +9917,8 @@ xal_typed_let_binds_in(Binds, Vt, Tsigs, Tenv, SeqP, BoundSet, Pnames, Vstrs, Vt
                                         Tenv,
                                         SeqP,
                                         BoundSet,
-                                        [xal_lean_var(Vsym) | Pnames],
-                                        [al_cdr(R) | Vstrs],
+                                        al_cons(xal_lean_var(Vsym), Pnames),
+                                        al_cons(al_cdr(R), Vstrs),
                                         Vt2
                                     )
                             end
@@ -9909,7 +9952,7 @@ xal_typed_progn(Exprs, Vt, Tsigs, Tenv, ExpectedK) ->
             R2 = xal_typed_progn(al_cdr(Exprs), Vt, Tsigs, Tenv, ExpectedK),
             case ((R1 =:= nil orelse R1 =:= []) orelse (R2 =:= nil orelse R2 =:= [])) of
                 true -> nil;
-                false -> [al_car(R2) | ("(let _ := " ++ al_cdr(R1) ++ "; " ++ al_cdr(R2) ++ ")")]
+                false -> al_cons(al_car(R2), ("(let _ := " ++ al_cdr(R1) ++ "; " ++ al_cdr(R2) ++ ")"))
             end
         end
     end.
@@ -9936,7 +9979,7 @@ xal_typed_cond(Clauses, Vt, Tsigs, Tenv, ExpectedK) ->
                     end,
                     Rb0 = case ((Body =:= nil orelse Body =:= []) andalso al_truthy(IsDefault)) of
                         true -> case ((ExpectedK =:= nil orelse ExpectedK =:= []) orelse (ExpectedK =:= bool)) of
-                            true -> [bool | "true"];
+                            true -> al_cons(bool, "true");
                             false -> nil
                         end;
                         false -> case (Body =:= nil orelse Body =:= []) of
@@ -9972,7 +10015,7 @@ xal_typed_cond(Clauses, Vt, Tsigs, Tenv, ExpectedK) ->
                                 (not (Rb =:= nil orelse Rb =:= [])) andalso
                                 (not (Rr =:= nil orelse Rr =:= [])) andalso
                                 (not al_null(xal_kind_join(al_car(Rb), al_car(Rr))))) of
-                                true -> [xal_kind_join(al_car(Rb), al_car(Rr)) | ("(if _h : " ++ al_cdr(Rc) ++ " then " ++ al_cdr(Rb) ++ " else " ++ al_cdr(Rr) ++ ")")];
+                                true -> al_cons(xal_kind_join(al_car(Rb), al_car(Rr)), ("(if _h : " ++ al_cdr(Rc) ++ " then " ++ al_cdr(Rb) ++ " else " ++ al_cdr(Rr) ++ ")"));
                                 false -> nil
                             end
                     end
@@ -10129,7 +10172,7 @@ xal_filter_missing_unguarded(Seen, RemCtors, Acc) ->
                 RemCtors,
                 case maps:is_key(Vn, RemCtors) of
                     true -> Acc;
-                    false -> [Cl | Acc]
+                    false -> al_cons(Cl, Acc)
                 end
             )
     end.
@@ -10138,7 +10181,7 @@ xal_filter_missing_unguarded(Seen, RemCtors, Acc) ->
 %% binders are unvalidated (utd): `match` never checks payload or struct-pattern field types.
 xal_typed_match_subpats(Pats, Ftypes, TpEnv, Vt, Tenv, Acc) ->
     case ((Pats =:= nil orelse Pats =:= []) andalso (Ftypes =:= nil orelse Ftypes =:= [])) of
-        true -> [true | al_vec([lists:reverse(Acc), Vt])];
+        true -> al_cons(true, al_vec([lists:reverse(Acc), Vt]));
         false -> case ((Pats =:= nil orelse Pats =:= []) orelse (Ftypes =:= nil orelse Ftypes =:= [])) of
             true -> [nil];
             false -> Smap = xal_tenv_smap(Tenv),
@@ -10147,15 +10190,15 @@ xal_typed_match_subpats(Pats, Ftypes, TpEnv, Vt, Tenv, Acc) ->
             xal_let_ok_or(
                 fun xal_fail_cons/1,
                 (pinfo(xal_typed_match_pat(al_car(Pats), Fk, Vt, Tenv, nil, nil)))(),
-                begin
+                [begin
                     Pstr = al_at(pinfo, 0),
                     Vt1 = al_at(pinfo, 1),
                     Seg = case al_truthy(xal_str_contains_p(Pstr, " ")) of
                         true -> ("(" ++ Pstr ++ ")");
                         false -> Pstr
                     end,
-                    xal_typed_match_subpats(al_cdr(Pats), al_cdr(Ftypes), TpEnv, Vt1, Tenv, [Seg | Acc])
-                end
+                    xal_typed_match_subpats(al_cdr(Pats), al_cdr(Ftypes), TpEnv, Vt1, Tenv, al_cons(Seg, Acc))
+                end]
             )
         end
     end.
@@ -10193,33 +10236,33 @@ xal_typed_match_pat_core(Pat, ExpectedK, BindK, Vt, Tenv, TopP, IsLast) ->
             ((Pat =:= true) andalso
                 (is_list(ExpectedK) andalso ExpectedK =/= []) andalso
                 al_truthy(xaln_tag_p(ExpectedK, data))))) of
-        true -> [true | al_vec(["_", Vt])];
+        true -> al_cons(true, al_vec(["_", Vt]));
         false -> case (al_truthy(xal_utd_p(BindK)) andalso al_truthy(xal_literal_pat_p(Pat))) of
             true -> [nil];
             false -> case (Pat =:= nil orelse Pat =:= []) of
                 true -> case (ExpectedK =:= bool) of
-                    true -> [true | al_vec(["false", Vt])];
+                    true -> al_cons(true, al_vec(["false", Vt]));
                     false -> [nil]
                 end;
                 false -> case (Pat =:= true) of
                     true -> case (ExpectedK =:= bool) of
-                        true -> [true | al_vec(["true", Vt])];
+                        true -> al_cons(true, al_vec(["true", Vt]));
                         false -> [nil]
                     end;
                     false -> case is_number(Pat) of
                         true -> case (ExpectedK =:= int) of
-                            true -> [true | al_vec([xal_lean_int(Pat), Vt])];
+                            true -> al_cons(true, al_vec([xal_lean_int(Pat), Vt]));
                             false -> [nil]
                         end;
                         false -> case is_list(Pat) of
                             true -> case (ExpectedK =:= str) of
-                                true -> [true | al_vec([xal_lean_str(Pat), Vt])];
+                                true -> al_cons(true, al_vec([xal_lean_str(Pat), Vt]));
                                 false -> [nil]
                             end;
                             false -> case is_atom(Pat) of
                                 true -> Vmap = xal_tenv_vmap(Tenv),
                                 case (Pat =:= '_') of
-                                    true -> [true | al_vec(["_", Vt])];
+                                    true -> al_cons(true, al_vec(["_", Vt]));
                                     false -> case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
                                         maps:is_key(Pat, Vmap) andalso
                                         al_null(al_at(maps:get(Pat, Vmap, nil), 2)) andalso
@@ -10227,8 +10270,8 @@ xal_typed_match_pat_core(Pat, ExpectedK, BindK, Vt, Tenv, TopP, IsLast) ->
                                         al_truthy(xaln_tag_p(ExpectedK, data)) andalso
                                         (al_car(al_cdr(ExpectedK)) =:= al_at(maps:get(Pat, Vmap, nil), 0))) of
                                         true -> Vi = maps:get(Pat, Vmap, nil),
-                                        [true | al_vec([("." ++ xal_lean_variant_ident(al_at(Vi, 1))), Vt])];
-                                        false -> [true | al_vec([xal_lean_var(Pat), xal_vt_put_var(Vt, Pat, BindK)])]
+                                        al_cons(true, al_vec([("." ++ xal_lean_variant_ident(al_at(Vi, 1))), Vt]));
+                                        false -> al_cons(true, al_vec([xal_lean_var(Pat), xal_vt_put_var(Vt, Pat, BindK)]))
                                     end
                                 end;
                                 false -> case ((is_list(Pat) andalso Pat =/= []) andalso
@@ -10241,13 +10284,13 @@ xal_typed_match_pat_core(Pat, ExpectedK, BindK, Vt, Tenv, TopP, IsLast) ->
                                     case ((Hd =:= quote) andalso (xal_proper_list_len(Args) =:= 1)) of
                                         true -> Q = al_car(Args),
                                         case ((Q =:= nil orelse Q =:= []) andalso (ExpectedK =:= bool)) of
-                                            true -> [true | al_vec(["false", Vt])];
+                                            true -> al_cons(true, al_vec(["false", Vt]));
                                             false -> case ((Q =:= true) andalso (ExpectedK =:= bool)) of
-                                                true -> [true | al_vec(["true", Vt])];
+                                                true -> al_cons(true, al_vec(["true", Vt]));
                                                 false -> case (is_number(Q) andalso (ExpectedK =:= int)) of
-                                                    true -> [true | al_vec([xal_lean_int(Q), Vt])];
+                                                    true -> al_cons(true, al_vec([xal_lean_int(Q), Vt]));
                                                     false -> case (is_list(Q) andalso (ExpectedK =:= str)) of
-                                                        true -> [true | al_vec([xal_lean_str(Q), Vt])];
+                                                        true -> al_cons(true, al_vec([xal_lean_str(Q), Vt]));
                                                         false -> [nil]
                                                     end
                                                 end
@@ -10270,7 +10313,7 @@ xal_typed_match_pat_core(Pat, ExpectedK, BindK, Vt, Tenv, TopP, IsLast) ->
                                                     xal_let_ok_or(
                                                         fun xal_fail_cons/1,
                                                         (sinfo(xal_typed_match_subpats(Args, Ftypes, TpEnv, Vt, Tenv, nil)))(),
-                                                        begin
+                                                        [begin
                                                             Pstrs = al_at(sinfo, 0),
                                                             Vt1 = al_at(sinfo, 1),
                                                             Vn = xal_lean_variant_ident(Vname),
@@ -10278,8 +10321,8 @@ xal_typed_match_pat_core(Pat, ExpectedK, BindK, Vt, Tenv, TopP, IsLast) ->
                                                                 true -> ("." ++ Vn);
                                                                 false -> ("." ++ Vn ++ " " ++ xal_join(Pstrs, " "))
                                                             end,
-                                                            [true | al_vec([Pstr, Vt1])]
-                                                        end
+                                                            al_cons(true, al_vec([Pstr, Vt1]))
+                                                        end]
                                                     )
                                             end;
                                             false -> case (al_truthy(xal_utd_p(BindK)) andalso
@@ -10303,11 +10346,11 @@ xal_typed_match_pat_core(Pat, ExpectedK, BindK, Vt, Tenv, TopP, IsLast) ->
                                                             xal_let_ok_or(
                                                                 fun xal_fail_cons/1,
                                                                 (sinfo(xal_typed_match_subpats(Args, Ftypes_1, TpEnv_1, Vt, Tenv, nil)))(),
-                                                                begin
+                                                                [begin
                                                                     Pstrs_1 = al_at(sinfo, 0),
                                                                     Vt1_1 = al_at(sinfo, 1),
-                                                                    [true | al_vec([("⟨" ++ xal_join(Pstrs_1, ", ") ++ "⟩"), Vt1_1])]
-                                                                end
+                                                                    al_cons(true, al_vec([("⟨" ++ xal_join(Pstrs_1, ", ") ++ "⟩"), Vt1_1]))
+                                                                end]
                                                             )
                                                     end;
                                                     false -> [nil]
@@ -10540,12 +10583,12 @@ xal_match_has_unsafe_nested_catchall_p(Clauses, Tenv, Marks) ->
 %% Resolve each constructor field type list under `tp-env` for eta-retyping compatibility checks.
 xal_eta_field_kinds(Ftypes, TpEnv, Tenv, Acc) ->
     case (Ftypes =:= nil orelse Ftypes =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Fk = xal_field_type_kind_in(al_car(Ftypes), TpEnv, xal_tenv_smap(Tenv), xal_tenv_dmap(Tenv)),
             case (Fk =:= nil orelse Fk =:= []) of
                 true -> [nil];
-                false -> xal_eta_field_kinds(al_cdr(Ftypes), TpEnv, Tenv, [Fk | Acc])
+                false -> xal_eta_field_kinds(al_cdr(Ftypes), TpEnv, Tenv, al_cons(Fk, Acc))
             end
     end.
 
@@ -10553,18 +10596,23 @@ xal_eta_field_kinds(Ftypes, TpEnv, Tenv, Acc) ->
 %% Lean binder identifiers (generating `__xal_rc<idx>` for `_`).
 xal_eta_flat_binders(Args, Idx, Vmap, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             A = al_car(Args),
             case (A =:= '_') of
-                true -> xal_eta_flat_binders(al_cdr(Args), al_wrap((Idx + 1)), Vmap, [("__xal_rc" ++ al_str(Idx)) | Acc]);
+                true -> xal_eta_flat_binders(
+                    al_cdr(Args),
+                    al_wrap((Idx + 1)),
+                    Vmap,
+                    al_cons(("__xal_rc" ++ al_str(Idx)), Acc)
+                );
                 false -> case (is_atom(A) andalso
                     (not (A =:= nil orelse A =:= [])) andalso
                     (not (A =:= true)) andalso
                     (not ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
                         maps:is_key(A, Vmap) andalso
                         al_null(al_at(maps:get(A, Vmap, nil), 2))))) of
-                    true -> xal_eta_flat_binders(al_cdr(Args), al_wrap((Idx + 1)), Vmap, [xal_lean_var(A) | Acc]);
+                    true -> xal_eta_flat_binders(al_cdr(Args), al_wrap((Idx + 1)), Vmap, al_cons(xal_lean_var(A), Acc));
                     false -> [nil]
                 end
             end
@@ -10639,7 +10687,7 @@ xal_typed_match_ctor_eta(Pat, Body, ScrutStr, Bk, RetK, Tenv) ->
                                         false -> (Cname ++ " " ++ xal_join(Bs, " "))
                                     end,
                                     Bstr = ("(" ++ App ++ " : " ++ xal_kind_lean_type(RetK) ++ ")"),
-                                    [Pstr | Bstr]
+                                    al_cons(Pstr, Bstr)
                             end
                     end
             end
@@ -10681,7 +10729,7 @@ xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, 
             case ((RetK =:= nil orelse RetK =:= []) orelse
                 (not al_truthy(xal_match_cov_complete_p(Bk, SeenCtors, CovWild, Tenv)))) of
                 true -> [nil];
-                false -> [RetK | lists:reverse(Acc)]
+                false -> al_cons(RetK, lists:reverse(Acc))
             end;
         false ->
             Item = al_car(Clauses),
@@ -10718,7 +10766,7 @@ xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, 
                                                     begin
                                                         G0 = xal_match_item_grp(Item),
                                                         case (G0 =:= nil orelse G0 =:= []) of
-                                                            true -> [grp | al_cdr(Clauses)];
+                                                            true -> al_cons(grp, al_cdr(Clauses));
                                                             false -> G0
                                                         end
                                                     end,
@@ -10754,7 +10802,7 @@ xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, 
                                     xal_let_ok_or(
                                         fun xal_fail_cons/1,
                                         (pinfo(xal_typed_match_pat(Pat, Sk, Vt, Tenv, (not al_truthy(FromOr)), IsLast)))(),
-                                        begin
+                                        [begin
                                             Pstr = al_at(pinfo, 0),
                                             Vt1 = al_at(pinfo, 1),
                                             Irref = case al_truthy(IsOrTElse) of
@@ -10770,7 +10818,7 @@ xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, 
                                                     end,
                                                     Br = case (Eta =:= nil orelse Eta =:= []) of
                                                         true -> xal_typed_progn(Body, Vt1, Tsigs, Tenv, RetK);
-                                                        false -> [RetK | al_cdr(Eta)]
+                                                        false -> al_cons(RetK, al_cdr(Eta))
                                                     end,
                                                     Jk = case (Br =:= nil orelse Br =:= []) of
                                                         true -> nil;
@@ -10809,7 +10857,7 @@ xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, 
                                                             end,
                                                             Su2 = case (Cv =:= nil orelse Cv =:= []) of
                                                                 true -> SeenUng;
-                                                                false -> [[Cv | Item] | SeenUng]
+                                                                false -> al_cons(al_cons(Cv, Item), SeenUng)
                                                             end,
                                                             xal_typed_match_clauses_with(
                                                                 al_cdr(Clauses),
@@ -10819,7 +10867,7 @@ xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, 
                                                                 Tsigs,
                                                                 Tenv,
                                                                 Rk,
-                                                                [Arm | Acc],
+                                                                al_cons(Arm, Acc),
                                                                 Sc2,
                                                                 Su2,
                                                                 case CovWild of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsWildCov end,
@@ -10897,19 +10945,19 @@ xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, 
                                                                             case (Kres =:= nil orelse Kres =:= []) of
                                                                                 true -> [nil];
                                                                                 false -> case al_truthy(AllSyn) of
-                                                                                    true -> [Kres | lists:reverse([Garm | Acc])];
+                                                                                    true -> al_cons(Kres, lists:reverse(al_cons(Garm, Acc)));
                                                                                     false -> PatStr = case (Grp =:= nil orelse Grp =:= []) of
                                                                                         true -> RemStr;
                                                                                         false -> ("(match " ++ ScrutStr ++ " with " ++ xal_join(al_cdr(Pcr0), " ") ++ ")")
                                                                                     end,
-                                                                                    [Kres | lists:reverse([("| _ => " ++ PatStr) | [Garm | Acc]])]
+                                                                                    al_cons(Kres, lists:reverse([("| _ => " ++ PatStr) | al_cons(Garm, Acc)]))
                                                                                 end
                                                                             end
                                                                     end
                                                             end
                                                     end
                                             end
-                                        end
+                                        end]
                                     )
                             end
                     end
@@ -10954,8 +11002,8 @@ xal_typed_match(Scrut, Clauses, Vt, Tsigs, Tenv, ExpectedK) ->
                     case al_null(al_car(Cr)) of
                         true -> nil;
                         false -> case al_truthy(UseLet) of
-                            true -> [al_car(Cr) | ("(let __xal_tm := " ++ Sstr ++ "; (match __xal_tm with " ++ xal_join(al_cdr(Cr), " ") ++ "))")];
-                            false -> [al_car(Cr) | ("(match " ++ Sstr ++ " with " ++ xal_join(al_cdr(Cr), " ") ++ ")")]
+                            true -> al_cons(al_car(Cr), ("(let __xal_tm := " ++ Sstr ++ "; (match __xal_tm with " ++ xal_join(al_cdr(Cr), " ") ++ "))"));
+                            false -> al_cons(al_car(Cr), ("(match " ++ Sstr ++ " with " ++ xal_join(al_cdr(Cr), " ") ++ ")"))
                         end
                     end
             end
@@ -10986,19 +11034,19 @@ xal_typed_as_float(Expr, Vt, Tsigs, Tenv) ->
 %% Translates literal `f32-vec-from-list` elements into Lean `Float` expressions rounded via `aF32Cast`.
 xal_typed_float_list(Xs, Vt, Tsigs, Tenv, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             S = xal_typed_as_float(al_car(Xs), Vt, Tsigs, Tenv),
             case (S =:= nil orelse S =:= []) of
                 true -> [nil];
-                false -> xal_typed_float_list(al_cdr(Xs), Vt, Tsigs, Tenv, [("(aF32Cast " ++ S ++ ")") | Acc])
+                false -> xal_typed_float_list(al_cdr(Xs), Vt, Tsigs, Tenv, al_cons(("(aF32Cast " ++ S ++ ")"), Acc))
             end
     end.
 
 %% Translates literal `i32`/`u8`-vec-from-list elements into Lean `Int` terms optionally wrapped with a range helper.
 xal_typed_int_list(Xs, Vt, Tsigs, Tenv, WrapFn, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             R = xal_typed_expr(al_car(Xs), Vt, Tsigs, Tenv, nil, int),
             case ((R =:= nil orelse R =:= []) orelse (not al_truthy(xaln_tag_p(R, int)))) of
@@ -11010,10 +11058,10 @@ xal_typed_int_list(Xs, Vt, Tsigs, Tenv, WrapFn, Acc) ->
                         Tsigs,
                         Tenv,
                         WrapFn,
-                        [case (WrapFn =:= nil orelse WrapFn =:= []) of
+                        al_cons(case (WrapFn =:= nil orelse WrapFn =:= []) of
                             true -> al_cdr(R);
                             false -> ("(" ++ WrapFn ++ " " ++ al_cdr(R) ++ ")")
-                        end | Acc]
+                        end, Acc)
                     )
             end
     end.
@@ -11048,7 +11096,7 @@ xal_expr_has_tsigs_call_p(Work, Tsigs) ->
 %% Emits short-circuiting `and` via nested dependent `if _h :` expressions so later clauses receive earlier refinements.
 xal_typed_and_dep(Args, Vt, Tsigs, Tenv) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [bool | "true"];
+        true -> al_cons(bool, "true");
         false -> case al_null(al_cdr(Args)) of
             true -> R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, bool),
             case al_truthy(xal_boolish_p(R)) of
@@ -11063,7 +11111,7 @@ xal_typed_and_dep(Args, Vt, Tsigs, Tenv) ->
                     R2 = xal_typed_and_dep(al_cdr(Args), Vt1, Tsigs, Tenv),
                     case (R2 =:= nil orelse R2 =:= []) of
                         true -> nil;
-                        false -> [al_car(R2) | ("(if _h : " ++ al_cdr(R1) ++ " then " ++ al_cdr(R2) ++ " else false)")]
+                        false -> al_cons(al_car(R2), ("(if _h : " ++ al_cdr(R1) ++ " then " ++ al_cdr(R2) ++ " else false)"))
                     end
             end
         end
@@ -11072,7 +11120,7 @@ xal_typed_and_dep(Args, Vt, Tsigs, Tenv) ->
 %% Emits short-circuiting `or` via nested dependent `if _h :` expressions, refining later clauses with negated tests.
 xal_typed_or_dep(Args, Vt, Tsigs, Tenv) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [bool | "false"];
+        true -> al_cons(bool, "false");
         false -> case al_null(al_cdr(Args)) of
             true -> R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, bool),
             case al_truthy(xal_boolish_p(R)) of
@@ -11087,7 +11135,7 @@ xal_typed_or_dep(Args, Vt, Tsigs, Tenv) ->
                     R2 = xal_typed_or_dep(al_cdr(Args), Vt1, Tsigs, Tenv),
                     case (R2 =:= nil orelse R2 =:= []) of
                         true -> nil;
-                        false -> [xal_andor_kind('or', [al_car(R1), al_car(R2)]) | ("(if _h : " ++ al_cdr(R1) ++ " then true else " ++ al_cdr(R2) ++ ")")]
+                        false -> al_cons(xal_andor_kind('or', [al_car(R1), al_car(R2)]), ("(if _h : " ++ al_cdr(R1) ++ " then true else " ++ al_cdr(R2) ++ ")"))
                     end
             end
         end
@@ -11106,7 +11154,7 @@ xal_emit_par_let_temps(Pnames, Vstrs, Bstr, Idx, Tnames) ->
         true -> xal_emit_par_let_rebinds(Pnames, lists:reverse(Tnames), Bstr);
         false ->
             Tn = ("__xal_pb_" ++ al_str(Idx)),
-            ("(let " ++ Tn ++ " := " ++ al_car(Vstrs) ++ "; " ++ xal_emit_par_let_temps(Pnames, al_cdr(Vstrs), Bstr, al_wrap((Idx + 1)), [Tn | Tnames]) ++ ")")
+            ("(let " ++ Tn ++ " := " ++ al_car(Vstrs) ++ "; " ++ xal_emit_par_let_temps(Pnames, al_cdr(Vstrs), Bstr, al_wrap((Idx + 1)), al_cons(Tn, Tnames)) ++ ")")
     end.
 
 %% Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
@@ -11120,17 +11168,17 @@ xal_typed_expr(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
 %% Core native typed translator lowering scalars, structs, ADTs, typed vectors, and control flow to Lean terms.
 xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
     case is_number(Expr) of
-        true -> [int | xal_lean_int(Expr)];
+        true -> al_cons(int, xal_lean_int(Expr));
         false -> case (Expr =:= true) of
-            true -> [bool | "true"];
+            true -> al_cons(bool, "true");
             false -> case (Expr =:= nil orelse Expr =:= []) of
-                true -> [bool | "false"];
+                true -> al_cons(bool, "false");
                 false -> case is_list(Expr) of
-                    true -> [str | xal_lean_str(Expr)];
+                    true -> al_cons(str, xal_lean_str(Expr));
                     false -> case is_atom(Expr) of
                         true -> K = maps:get(Expr, Vt, nil),
                         case (not (K =:= nil orelse K =:= [])) of
-                            true -> [K | xal_lean_var(Expr)];
+                            true -> al_cons(K, xal_lean_var(Expr));
                             false ->
                                 Vmap = xal_tenv_vmap(Tenv),
                                 case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
@@ -11143,11 +11191,11 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                                         Tps = al_at(Vi, 4),
                                         Cname = (xal_lean_type_ident(Tname) ++ "." ++ xal_lean_variant_ident(Vname)),
                                         case (Tps =:= nil orelse Tps =:= []) of
-                                            true -> [[data, Tname, nil] | Cname];
+                                            true -> al_cons([data, Tname, nil], Cname);
                                             false -> case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso
                                                 al_truthy(xaln_tag_p(ExpectedK, data)) andalso
                                                 (al_car(al_cdr(ExpectedK)) =:= Tname)) of
-                                                true -> [ExpectedK | ("(" ++ Cname ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")")];
+                                                true -> al_cons(ExpectedK, ("(" ++ Cname ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")"));
                                                 false -> nil
                                             end
                                         end;
@@ -11177,14 +11225,14 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                                                 false ->
                                                     xal_let_ok_nil(
                                                         (ir(xal_int_args_typed(Args, Vt, Tsigs, Tenv, nil, nil)))(),
-                                                        [xal_int_arith_kind(al_car(ir)) | xal_int_arith_term(Aop, al_car(ir), al_cdr(ir))]
+                                                        [al_cons(xal_int_arith_kind(al_car(ir)), xal_int_arith_term(Aop, al_car(ir), al_cdr(ir)))]
                                                     )
                                             end;
                                             false -> case (Len =:= 0) of
                                                 true -> case (Aop =:= "+") of
-                                                    true -> [int | "0"];
+                                                    true -> al_cons(int, "0");
                                                     false -> case (Aop =:= "*") of
-                                                        true -> [int | "1"];
+                                                        true -> al_cons(int, "1");
                                                         false -> nil
                                                     end
                                                 end;
@@ -11194,13 +11242,13 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                                                         (not (al_truthy(xaln_tag_p(R, int)) orelse al_truthy(xal_utd_int_p(al_car(R)))))) of
                                                         true -> nil;
                                                         false -> case (Aop =:= "-") of
-                                                            true -> [int | ("(0 - " ++ al_cdr(R) ++ ")")];
+                                                            true -> al_cons(int, ("(0 - " ++ al_cdr(R) ++ ")"));
                                                             false -> R
                                                         end
                                                     end;
                                                     false -> xal_let_ok_nil(
                                                         (ir(xal_int_args_typed(Args, Vt, Tsigs, Tenv, nil, nil)))(),
-                                                        [xal_int_arith_kind(al_car(ir)) | xal_int_arith_term(Aop, al_car(ir), al_cdr(ir))]
+                                                        [al_cons(xal_int_arith_kind(al_car(ir)), xal_int_arith_term(Aop, al_car(ir), al_cdr(ir)))]
                                                     )
                                                 end
                                             end
@@ -11212,13 +11260,13 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                                                     true -> R_1 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, int),
                                                     case ((R_1 =:= nil orelse R_1 =:= []) orelse (not al_truthy(xaln_tag_p(R_1, int)))) of
                                                         true -> nil;
-                                                        false -> [int | ("(aFxSubInt 0 " ++ al_cdr(R_1) ++ ")")]
+                                                        false -> al_cons(int, ("(aFxSubInt 0 " ++ al_cdr(R_1) ++ ")"))
                                                     end;
                                                     false -> case (((Hd =:= 'fx+') orelse (Hd =:= 'fx*')) andalso (Len =:= 1)) of
                                                         true -> R_2 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, int),
                                                         case ((R_2 =:= nil orelse R_2 =:= []) orelse (not al_truthy(xaln_tag_p(R_2, int)))) of
                                                             true -> nil;
-                                                            false -> [int | ("(aFxWrap " ++ al_cdr(R_2) ++ ")")]
+                                                            false -> al_cons(int, ("(aFxWrap " ++ al_cdr(R_2) ++ ")"))
                                                         end;
                                                         false -> case al_truthy(xal_fx_div_op_p(Hd)) of
                                                             true -> case ((not (Len =:= 2)) orelse (not al_truthy(xal_div_divisor_safe_p(al_nth(1, Args), Vt, true)))) of
@@ -11226,7 +11274,7 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                                                                 false ->
                                                                     xal_let_ok_nil(
                                                                         (rs(xal_typed_expr_list(Args, Vt, Tsigs, Tenv, int, nil)))(),
-                                                                        [int | xal_fold_left(Fxop, al_cdr(rs), al_car(rs))]
+                                                                        [al_cons(int, xal_fold_left(Fxop, al_cdr(rs), al_car(rs)))]
                                                                     )
                                                             end;
                                                             false -> case al_truthy(case al_truthy(xal_int_bin_only_op_p(Hd)) of
@@ -11235,7 +11283,7 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                                                             end) of
                                                                 true -> xal_let_ok_nil(
                                                                     (rs(xal_typed_expr_list(Args, Vt, Tsigs, Tenv, int, nil)))(),
-                                                                    [int | xal_fold_left(Fxop, al_cdr(rs), al_car(rs))]
+                                                                    [al_cons(int, xal_fold_left(Fxop, al_cdr(rs), al_car(rs)))]
                                                                 );
                                                                 false -> nil
                                                             end
@@ -11264,10 +11312,10 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                                                                     false -> al_cdr(R1)
                                                                 end,
                                                                 Cmp = (S0 ++ " " ++ Cop ++ " " ++ S1),
-                                                                [bool | case al_truthy(PropCtx) of
+                                                                al_cons(bool, case al_truthy(PropCtx) of
     true -> Cmp;
     false -> ("(decide (" ++ Cmp ++ "))")
-end];
+end);
                                                             false -> nil
                                                         end
                                                 end;
@@ -11290,10 +11338,10 @@ end];
                                                                 al_truthy(xal_comparison_kind_p(Hd, al_car(R0_1), Tenv))) of
                                                                 true ->
                                                                     Cmp_1 = (al_cdr(R0_1) ++ " = " ++ al_cdr(R1_1)),
-                                                                    [bool | case al_truthy(PropCtx) of
+                                                                    al_cons(bool, case al_truthy(PropCtx) of
     true -> Cmp_1;
     false -> ("(decide (" ++ Cmp_1 ++ "))")
-end];
+end);
                                                                 false -> nil
                                                             end
                                                     end;
@@ -11303,14 +11351,14 @@ end];
                                                             false ->
                                                                 R_3 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, bool),
                                                                 case al_truthy(xal_boolish_p(R_3)) of
-                                                                    true -> [bool | ("(!" ++ al_cdr(R_3) ++ ")")];
+                                                                    true -> al_cons(bool, ("(!" ++ al_cdr(R_3) ++ ")"));
                                                                     false -> nil
                                                                 end
                                                         end;
                                                         false -> case ((Hd =:= 'i64-vec-len') andalso (Len =:= 1)) of
                                                             true -> R_4 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, i64vec),
                                                             case ((not (R_4 =:= nil orelse R_4 =:= [])) andalso al_truthy(xaln_tag_p(R_4, i64vec))) of
-                                                                true -> [int | ("(aI64VecLenTyped " ++ al_cdr(R_4) ++ ")")];
+                                                                true -> al_cons(int, ("(aI64VecLenTyped " ++ al_cdr(R_4) ++ ")"));
                                                                 false -> nil
                                                             end;
                                                             false -> case ((Hd =:= 'i64-vec-make') andalso (Len =:= 2)) of
@@ -11323,7 +11371,7 @@ end];
                                                                             (not (R1_2 =:= nil orelse R1_2 =:= [])) andalso
                                                                             al_truthy(xaln_tag_p(R0_2, int)) andalso
                                                                             al_truthy(xaln_tag_p(R1_2, int))) of
-                                                                            true -> [i64vec | ("(aI64VecMakeTyped " ++ al_cdr(R0_2) ++ " " ++ al_cdr(R1_2) ++ ")")];
+                                                                            true -> al_cons(i64vec, ("(aI64VecMakeTyped " ++ al_cdr(R0_2) ++ " " ++ al_cdr(R1_2) ++ ")"));
                                                                             false -> nil
                                                                         end
                                                                 end;
@@ -11337,7 +11385,7 @@ end];
                                                                                 (not (R1_3 =:= nil orelse R1_3 =:= [])) andalso
                                                                                 al_truthy(xaln_tag_p(R0_3, i64vec)) andalso
                                                                                 al_truthy(xaln_tag_p(R1_3, int))) of
-                                                                                true -> [int | ("(aI64VecRefTyped " ++ al_cdr(R0_3) ++ " " ++ al_cdr(R1_3) ++ ")")];
+                                                                                true -> al_cons(int, ("(aI64VecRefTyped " ++ al_cdr(R0_3) ++ " " ++ al_cdr(R1_3) ++ ")"));
                                                                                 false -> nil
                                                                             end
                                                                     end;
@@ -11354,20 +11402,20 @@ end];
                                                                                     al_truthy(xaln_tag_p(R0_4, i64vec)) andalso
                                                                                     al_truthy(xaln_tag_p(R1_4, int)) andalso
                                                                                     al_truthy(xaln_tag_p(R2, int))) of
-                                                                                    true -> [i64vec | ("(aI64VecSetTyped " ++ al_cdr(R0_4) ++ " " ++ al_cdr(R1_4) ++ " " ++ al_cdr(R2) ++ ")")];
+                                                                                    true -> al_cons(i64vec, ("(aI64VecSetTyped " ++ al_cdr(R0_4) ++ " " ++ al_cdr(R1_4) ++ " " ++ al_cdr(R2) ++ ")"));
                                                                                     false -> nil
                                                                                 end
                                                                         end;
                                                                         false -> case ((Hd =:= 'i64-vec-sum') andalso (Len =:= 1)) of
                                                                             true -> R_5 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, i64vec),
                                                                             case ((not (R_5 =:= nil orelse R_5 =:= [])) andalso al_truthy(xaln_tag_p(R_5, i64vec))) of
-                                                                                true -> [int | ("(aSumInts " ++ al_cdr(R_5) ++ ")")];
+                                                                                true -> al_cons(int, ("(aSumInts " ++ al_cdr(R_5) ++ ")"));
                                                                                 false -> nil
                                                                             end;
                                                                             false -> case ((Hd =:= 'f32-vec-len') andalso (Len =:= 1)) of
                                                                                 true -> R_6 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, f32vec),
                                                                                 case ((not (R_6 =:= nil orelse R_6 =:= [])) andalso al_truthy(xaln_tag_p(R_6, f32vec))) of
-                                                                                    true -> [int | ("(aF32VecLenTyped " ++ al_cdr(R_6) ++ ")")];
+                                                                                    true -> al_cons(int, ("(aF32VecLenTyped " ++ al_cdr(R_6) ++ ")"));
                                                                                     false -> nil
                                                                                 end;
                                                                                 false -> case ((Hd =:= 'f32-vec-make') andalso (Len =:= 2)) of
@@ -11379,7 +11427,7 @@ end];
                                                                                             case ((not (R0_5 =:= nil orelse R0_5 =:= [])) andalso
                                                                                                 al_truthy(xaln_tag_p(R0_5, int)) andalso
                                                                                                 (not (S1_1 =:= nil orelse S1_1 =:= []))) of
-                                                                                                true -> [f32vec | ("(aF32VecMakeTyped " ++ al_cdr(R0_5) ++ " " ++ S1_1 ++ ")")];
+                                                                                                true -> al_cons(f32vec, ("(aF32VecMakeTyped " ++ al_cdr(R0_5) ++ " " ++ S1_1 ++ ")"));
                                                                                                 false -> nil
                                                                                             end
                                                                                     end;
@@ -11389,7 +11437,7 @@ end];
                                                                                             false ->
                                                                                                 xal_let_ok_nil(
                                                                                                     (lr(xal_literal_list_elems(al_car(Args))))(fr(xal_typed_float_list(lr, Vt, Tsigs, Tenv, nil))),
-                                                                                                    [f32vec | ("[" ++ xal_join(fr, ", ") ++ "]")]
+                                                                                                    [al_cons(f32vec, ("[" ++ xal_join(fr, ", ") ++ "]"))]
                                                                                                 )
                                                                                         end;
                                                                                         false -> case ((Hd =:= 'f32-vec-ref') andalso (Len =:= 2)) of
@@ -11417,7 +11465,7 @@ end];
                                                                                                             (not (S2 =:= nil orelse S2 =:= [])) andalso
                                                                                                             al_truthy(xaln_tag_p(R0_6, f32vec)) andalso
                                                                                                             al_truthy(xaln_tag_p(R1_5, int))) of
-                                                                                                            true -> [f32vec | ("(aF32VecSetTyped " ++ al_cdr(R0_6) ++ " " ++ al_cdr(R1_5) ++ " " ++ S2 ++ ")")];
+                                                                                                            true -> al_cons(f32vec, ("(aF32VecSetTyped " ++ al_cdr(R0_6) ++ " " ++ al_cdr(R1_5) ++ " " ++ S2 ++ ")"));
                                                                                                             false -> nil
                                                                                                         end
                                                                                                 end;
@@ -11443,7 +11491,7 @@ end];
                                                                                                                 case ((not (R0_7 =:= nil orelse R0_7 =:= [])) andalso
                                                                                                                     al_truthy(xaln_tag_p(R0_7, f32vec)) andalso
                                                                                                                     (not (S1_2 =:= nil orelse S1_2 =:= []))) of
-                                                                                                                    true -> [f32vec | ("(aF32VecScaleTyped " ++ al_cdr(R0_7) ++ " " ++ S1_2 ++ ")")];
+                                                                                                                    true -> al_cons(f32vec, ("(aF32VecScaleTyped " ++ al_cdr(R0_7) ++ " " ++ S1_2 ++ ")"));
                                                                                                                     false -> nil
                                                                                                                 end
                                                                                                         end;
@@ -11463,13 +11511,13 @@ end];
                                                                                                             false -> case ((Hd =:= 'f32-vec-sum') andalso (Len =:= 1)) of
                                                                                                                 true -> R_7 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, f32vec),
                                                                                                                 case ((not (R_7 =:= nil orelse R_7 =:= [])) andalso al_truthy(xaln_tag_p(R_7, f32vec))) of
-                                                                                                                    true -> [float | ("(aF32VecSumTyped " ++ al_cdr(R_7) ++ ")")];
+                                                                                                                    true -> al_cons(float, ("(aF32VecSumTyped " ++ al_cdr(R_7) ++ ")"));
                                                                                                                     false -> nil
                                                                                                                 end;
                                                                                                                 false -> case ((Hd =:= 'i32-vec-len') andalso (Len =:= 1)) of
                                                                                                                     true -> R_8 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, i32vec),
                                                                                                                     case ((not (R_8 =:= nil orelse R_8 =:= [])) andalso al_truthy(xaln_tag_p(R_8, i32vec))) of
-                                                                                                                        true -> [int | ("(aI32VecLenTyped " ++ al_cdr(R_8) ++ ")")];
+                                                                                                                        true -> al_cons(int, ("(aI32VecLenTyped " ++ al_cdr(R_8) ++ ")"));
                                                                                                                         false -> nil
                                                                                                                     end;
                                                                                                                     false -> case ((Hd =:= 'i32-vec-make') andalso (Len =:= 2)) of
@@ -11491,7 +11539,7 @@ end];
                                                                                                                                 false ->
                                                                                                                                     xal_let_ok_nil(
                                                                                                                                         (lr(xal_literal_list_elems(al_car(Args))))(ir(xal_typed_int_list(lr, Vt, Tsigs, Tenv, "aI32Wrap", nil))),
-                                                                                                                                        [i32vec | ("[" ++ xal_join(ir, ", ") ++ "]")]
+                                                                                                                                        [al_cons(i32vec, ("[" ++ xal_join(ir, ", ") ++ "]"))]
                                                                                                                                     )
                                                                                                                             end;
                                                                                                                             false -> case ((Hd =:= 'i32-vec-ref') andalso (Len =:= 2)) of
@@ -11520,7 +11568,7 @@ end];
                                                                                                                                                 al_truthy(xaln_tag_p(R0_8, i32vec)) andalso
                                                                                                                                                 al_truthy(xaln_tag_p(R1_6, int)) andalso
                                                                                                                                                 al_truthy(xaln_tag_p(R2_1, int))) of
-                                                                                                                                                true -> [i32vec | ("(aI32VecSetTyped " ++ al_cdr(R0_8) ++ " " ++ al_cdr(R1_6) ++ " " ++ al_cdr(R2_1) ++ ")")];
+                                                                                                                                                true -> al_cons(i32vec, ("(aI32VecSetTyped " ++ al_cdr(R0_8) ++ " " ++ al_cdr(R1_6) ++ " " ++ al_cdr(R2_1) ++ ")"));
                                                                                                                                                 false -> nil
                                                                                                                                             end
                                                                                                                                     end;
@@ -11553,13 +11601,13 @@ end];
                                                                                                                                             false -> case ((Hd =:= 'i32-vec-sum') andalso (Len =:= 1)) of
                                                                                                                                                 true -> R_9 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, i32vec),
                                                                                                                                                 case ((not (R_9 =:= nil orelse R_9 =:= [])) andalso al_truthy(xaln_tag_p(R_9, i32vec))) of
-                                                                                                                                                    true -> [int | ("(aSumInts ((" ++ al_cdr(R_9) ++ ").map aI32Wrap))")];
+                                                                                                                                                    true -> al_cons(int, ("(aSumInts ((" ++ al_cdr(R_9) ++ ").map aI32Wrap))"));
                                                                                                                                                     false -> nil
                                                                                                                                                 end;
                                                                                                                                                 false -> case ((Hd =:= 'u8-vec-len') andalso (Len =:= 1)) of
                                                                                                                                                     true -> R_10 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, u8vec),
                                                                                                                                                     case ((not (R_10 =:= nil orelse R_10 =:= [])) andalso al_truthy(xaln_tag_p(R_10, u8vec))) of
-                                                                                                                                                        true -> [int | ("(aU8VecLenTyped " ++ al_cdr(R_10) ++ ")")];
+                                                                                                                                                        true -> al_cons(int, ("(aU8VecLenTyped " ++ al_cdr(R_10) ++ ")"));
                                                                                                                                                         false -> nil
                                                                                                                                                     end;
                                                                                                                                                     false -> case ((Hd =:= 'u8-vec-make') andalso (Len =:= 2)) of
@@ -11581,7 +11629,7 @@ end];
                                                                                                                                                                 false ->
                                                                                                                                                                     xal_let_ok_nil(
                                                                                                                                                                         (lr(xal_literal_list_elems(al_car(Args))))(ir(xal_typed_int_list(lr, Vt, Tsigs, Tenv, "aU8Wrap", nil))),
-                                                                                                                                                                        [u8vec | ("[" ++ xal_join(ir, ", ") ++ "]")]
+                                                                                                                                                                        [al_cons(u8vec, ("[" ++ xal_join(ir, ", ") ++ "]"))]
                                                                                                                                                                     )
                                                                                                                                                             end;
                                                                                                                                                             false -> case ((Hd =:= 'u8-vec-ref') andalso (Len =:= 2)) of
@@ -11610,7 +11658,7 @@ end];
                                                                                                                                                                                 al_truthy(xaln_tag_p(R0_9, u8vec)) andalso
                                                                                                                                                                                 al_truthy(xaln_tag_p(R1_7, int)) andalso
                                                                                                                                                                                 al_truthy(xaln_tag_p(R2_2, int))) of
-                                                                                                                                                                                true -> [u8vec | ("(aU8VecSetTyped " ++ al_cdr(R0_9) ++ " " ++ al_cdr(R1_7) ++ " " ++ al_cdr(R2_2) ++ ")")];
+                                                                                                                                                                                true -> al_cons(u8vec, ("(aU8VecSetTyped " ++ al_cdr(R0_9) ++ " " ++ al_cdr(R1_7) ++ " " ++ al_cdr(R2_2) ++ ")"));
                                                                                                                                                                                 false -> nil
                                                                                                                                                                             end
                                                                                                                                                                     end;
@@ -11627,14 +11675,14 @@ end];
                                                                                                                                                                                     al_truthy(xaln_tag_p(R0_10, u8vec)) andalso
                                                                                                                                                                                     al_truthy(xaln_tag_p(R1_8, int)) andalso
                                                                                                                                                                                     al_truthy(xaln_tag_p(R2_3, int))) of
-                                                                                                                                                                                    true -> [int | ("(aU8VecFindTyped " ++ al_cdr(R0_10) ++ " " ++ al_cdr(R1_8) ++ " " ++ al_cdr(R2_3) ++ ")")];
+                                                                                                                                                                                    true -> al_cons(int, ("(aU8VecFindTyped " ++ al_cdr(R0_10) ++ " " ++ al_cdr(R1_8) ++ " " ++ al_cdr(R2_3) ++ ")"));
                                                                                                                                                                                     false -> nil
                                                                                                                                                                                 end
                                                                                                                                                                         end;
                                                                                                                                                                         false -> case ((Hd =:= 'u8-vec-sum') andalso (Len =:= 1)) of
                                                                                                                                                                             true -> R_11 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, u8vec),
                                                                                                                                                                             case ((not (R_11 =:= nil orelse R_11 =:= [])) andalso al_truthy(xaln_tag_p(R_11, u8vec))) of
-                                                                                                                                                                                true -> [int | ("(aSumInts ((" ++ al_cdr(R_11) ++ ").map aU8Wrap))")];
+                                                                                                                                                                                true -> al_cons(int, ("(aSumInts ((" ++ al_cdr(R_11) ++ ").map aU8Wrap))"));
                                                                                                                                                                                 false -> nil
                                                                                                                                                                             end;
                                                                                                                                                                             false -> case ((Hd =:= null) andalso (Len =:= 1)) of
@@ -11642,10 +11690,10 @@ end];
                                                                                                                                                                                 case ((not (R_12 =:= nil orelse R_12 =:= [])) andalso al_truthy(xal_list_kind_p(al_car(R_12)))) of
                                                                                                                                                                                     true ->
                                                                                                                                                                                         Em = ("(" ++ al_cdr(R_12) ++ ").isEmpty"),
-                                                                                                                                                                                        [bool | case al_truthy(PropCtx) of
+                                                                                                                                                                                        al_cons(bool, case al_truthy(PropCtx) of
     true -> (Em ++ " = true");
     false -> Em
-end];
+end);
                                                                                                                                                                                     false -> nil
                                                                                                                                                                                 end;
                                                                                                                                                                                 false -> case (((Hd =:= length) orelse (Hd =:= len) orelse (Hd =:= 'string-length')) andalso (Len =:= 1)) of
@@ -11653,17 +11701,17 @@ end];
                                                                                                                                                                                     case (R_13 =:= nil orelse R_13 =:= []) of
                                                                                                                                                                                         true -> nil;
                                                                                                                                                                                         false -> case (al_truthy(xaln_tag_p(R_13, str)) andalso ((Hd =:= len) orelse (Hd =:= 'string-length'))) of
-                                                                                                                                                                                            true -> [int | ("(Int.ofNat (" ++ al_cdr(R_13) ++ ").utf8ByteSize)")];
+                                                                                                                                                                                            true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_13) ++ ").utf8ByteSize)"));
                                                                                                                                                                                             false -> case ((((Hd =:= length) orelse (Hd =:= len)) andalso al_truthy(xal_list_kind_p(al_car(R_13)))) orelse
                                                                                                                                                                                                 ((Hd =:= len) andalso al_truthy(xal_typed_vec_len_kind_p(al_car(R_13))))) of
-                                                                                                                                                                                                true -> [int | ("(Int.ofNat (" ++ al_cdr(R_13) ++ ").length)")];
+                                                                                                                                                                                                true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_13) ++ ").length)"));
                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                             end
                                                                                                                                                                                         end
                                                                                                                                                                                     end;
                                                                                                                                                                                     false -> case (Hd =:= 'and') of
                                                                                                                                                                                         true -> case (Len =:= 0) of
-                                                                                                                                                                                            true -> [bool | "true"];
+                                                                                                                                                                                            true -> al_cons(bool, "true");
                                                                                                                                                                                             false -> case (Len =:= 1) of
                                                                                                                                                                                                 true -> R_14 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, bool),
                                                                                                                                                                                                 case al_truthy(xal_boolish_p(R_14)) of
@@ -11675,14 +11723,14 @@ end];
                                                                                                                                                                                                     false -> Ro = xal_typed_bool_operands(Args, Vt, Tsigs, Tenv, nil, nil),
                                                                                                                                                                                                     case al_null(al_car(Ro)) of
                                                                                                                                                                                                         true -> nil;
-                                                                                                                                                                                                        false -> [xal_andor_kind('and', al_at(al_cdr(Ro), 0)) | xal_fold_infix("&&", al_cdr(al_at(al_cdr(Ro), 1)), al_car(al_at(al_cdr(Ro), 1)))]
+                                                                                                                                                                                                        false -> al_cons(xal_andor_kind('and', al_at(al_cdr(Ro), 0)), xal_fold_infix("&&", al_cdr(al_at(al_cdr(Ro), 1)), al_car(al_at(al_cdr(Ro), 1))))
                                                                                                                                                                                                     end
                                                                                                                                                                                                 end
                                                                                                                                                                                             end
                                                                                                                                                                                         end;
                                                                                                                                                                                         false -> case (Hd =:= 'or') of
                                                                                                                                                                                             true -> case (Len =:= 0) of
-                                                                                                                                                                                                true -> [bool | "false"];
+                                                                                                                                                                                                true -> al_cons(bool, "false");
                                                                                                                                                                                                 false -> case (Len =:= 1) of
                                                                                                                                                                                                     true -> R_15 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, bool),
                                                                                                                                                                                                     case al_truthy(xal_boolish_p(R_15)) of
@@ -11694,7 +11742,7 @@ end];
                                                                                                                                                                                                         false -> Ro_1 = xal_typed_bool_operands(Args, Vt, Tsigs, Tenv, nil, nil),
                                                                                                                                                                                                         case al_null(al_car(Ro_1)) of
                                                                                                                                                                                                             true -> nil;
-                                                                                                                                                                                                            false -> [xal_andor_kind('or', al_at(al_cdr(Ro_1), 0)) | xal_fold_infix("||", al_cdr(al_at(al_cdr(Ro_1), 1)), al_car(al_at(al_cdr(Ro_1), 1)))]
+                                                                                                                                                                                                            false -> al_cons(xal_andor_kind('or', al_at(al_cdr(Ro_1), 0)), xal_fold_infix("||", al_cdr(al_at(al_cdr(Ro_1), 1)), al_car(al_at(al_cdr(Ro_1), 1))))
                                                                                                                                                                                                         end
                                                                                                                                                                                                     end
                                                                                                                                                                                                 end
@@ -11724,7 +11772,7 @@ end];
                                                                                                                                                                                                     (not (Rf =:= nil orelse Rf =:= [])) andalso
                                                                                                                                                                                                     al_truthy(xal_boolish_p(Rc)) andalso
                                                                                                                                                                                                     (not al_null(xal_kind_join(al_car(Rt), al_car(Rf))))) of
-                                                                                                                                                                                                    true -> [xal_kind_join(al_car(Rt), al_car(Rf)) | ("(if _h : " ++ al_cdr(Rc) ++ " then " ++ al_cdr(Rt) ++ " else " ++ al_cdr(Rf) ++ ")")];
+                                                                                                                                                                                                    true -> al_cons(xal_kind_join(al_car(Rt), al_car(Rf)), ("(if _h : " ++ al_cdr(Rc) ++ " then " ++ al_cdr(Rt) ++ " else " ++ al_cdr(Rf) ++ ")"));
                                                                                                                                                                                                     false -> nil
                                                                                                                                                                                                 end;
                                                                                                                                                                                                 false -> case ((Hd =:= progn) orelse (Hd =:= 'with-arena')) of
@@ -11739,7 +11787,7 @@ end];
                                                                                                                                                                                                                 true -> SeqP = (Hd =:= 'let*'),
                                                                                                                                                                                                                 xal_let_ok_nil(
                                                                                                                                                                                                                     (info(xal_typed_let_binds(al_car(Args), Vt, Tsigs, Tenv, SeqP, nil, nil, Vt)))(),
-                                                                                                                                                                                                                    begin
+                                                                                                                                                                                                                    [begin
                                                                                                                                                                                                                         Pnames = al_at(info, 0),
                                                                                                                                                                                                                         Vstrs = al_at(info, 1),
                                                                                                                                                                                                                         Vt2 = al_at(info, 2),
@@ -11747,11 +11795,11 @@ end];
                                                                                                                                                                                                                         case (Rbody =:= nil orelse Rbody =:= []) of
                                                                                                                                                                                                                             true -> nil;
                                                                                                                                                                                                                             false -> case (al_truthy(SeqP) orelse (Pnames =:= nil orelse Pnames =:= []) orelse al_null(al_cdr(Pnames))) of
-                                                                                                                                                                                                                                true -> [al_car(Rbody) | xal_typed_let_star_emit(Pnames, Vstrs, al_cdr(Rbody))];
-                                                                                                                                                                                                                                false -> [al_car(Rbody) | xal_emit_par_let_temps(Pnames, Vstrs, al_cdr(Rbody), 0, nil)]
+                                                                                                                                                                                                                                true -> al_cons(al_car(Rbody), xal_typed_let_star_emit(Pnames, Vstrs, al_cdr(Rbody)));
+                                                                                                                                                                                                                                false -> al_cons(al_car(Rbody), xal_emit_par_let_temps(Pnames, Vstrs, al_cdr(Rbody), 0, nil))
                                                                                                                                                                                                                             end
                                                                                                                                                                                                                         end
-                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                    end]
                                                                                                                                                                                                                 );
                                                                                                                                                                                                                 false -> case ((not (Vmap_1 =:= nil orelse Vmap_1 =:= [])) andalso maps:is_key(Hd, Vmap_1)) of
                                                                                                                                                                                                                     true -> Vi_1 = maps:get(Hd, Vmap_1, nil),
@@ -11766,10 +11814,10 @@ end];
                                                                                                                                                                                                                             true -> Fkinds = xal_field_kinds_list(Ftypes, Smap, Dmap, nil),
                                                                                                                                                                                                                             xal_let_ok_nil(
                                                                                                                                                                                                                                 (astrs(xal_typed_call_args(Args, Fkinds, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                                                [[data, Tname_1, nil] | case (astrs =:= nil orelse astrs =:= []) of
+                                                                                                                                                                                                                                [al_cons([data, Tname_1, nil], case (astrs =:= nil orelse astrs =:= []) of
                                                                                                                                                                                                                                     true -> Cname_1;
                                                                                                                                                                                                                                     false -> ("(" ++ Cname_1 ++ " " ++ xal_join(astrs, " ") ++ ")")
-                                                                                                                                                                                                                                end]
+                                                                                                                                                                                                                                end)]
                                                                                                                                                                                                                             );
                                                                                                                                                                                                                             false -> ExpTargs = case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso
                                                                                                                                                                                                                                 al_truthy(xaln_tag_p(ExpectedK, data)) andalso
@@ -11783,13 +11831,13 @@ end];
                                                                                                                                                                                                                                     Fkinds_1 = xal_field_kinds_list_in(Ftypes, TpEnv, Smap, Dmap, nil),
                                                                                                                                                                                                                                     xal_let_ok_nil(
                                                                                                                                                                                                                                         (astrs(xal_typed_call_args(Args, Fkinds_1, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                                                        begin
+                                                                                                                                                                                                                                        [begin
                                                                                                                                                                                                                                             App = case (astrs =:= nil orelse astrs =:= []) of
                                                                                                                                                                                                                                                 true -> Cname_1;
                                                                                                                                                                                                                                                 false -> (Cname_1 ++ " " ++ xal_join(astrs, " "))
                                                                                                                                                                                                                                             end,
-                                                                                                                                                                                                                                            [ExpectedK | ("(" ++ App ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")")]
-                                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                                            al_cons(ExpectedK, ("(" ++ App ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")"))
+                                                                                                                                                                                                                                        end]
                                                                                                                                                                                                                                     );
                                                                                                                                                                                                                                 false ->
                                                                                                                                                                                                                                     Ir = xal_typed_infer_ctor_args(Args, Ftypes, Tps_1, #{}, Vt, Tsigs, Tenv, nil),
@@ -11800,14 +11848,14 @@ end];
                                                                                                                                                                                                                                             Astrs = al_cdr(al_cdr(Ir)),
                                                                                                                                                                                                                                             xal_let_ok_nil(
                                                                                                                                                                                                                                                 (tr(xal_resolve_targs_from_map(Tps_1, TpEnv_1, nil)))(),
-                                                                                                                                                                                                                                                begin
+                                                                                                                                                                                                                                                [begin
                                                                                                                                                                                                                                                     Rk = [data, Tname_1, tr],
                                                                                                                                                                                                                                                     App_1 = case (Astrs =:= nil orelse Astrs =:= []) of
                                                                                                                                                                                                                                                         true -> Cname_1;
                                                                                                                                                                                                                                                         false -> (Cname_1 ++ " " ++ xal_join(Astrs, " "))
                                                                                                                                                                                                                                                     end,
-                                                                                                                                                                                                                                                    [Rk | ("(" ++ App_1 ++ " : " ++ xal_kind_lean_type(Rk) ++ ")")]
-                                                                                                                                                                                                                                                end
+                                                                                                                                                                                                                                                    al_cons(Rk, ("(" ++ App_1 ++ " : " ++ xal_kind_lean_type(Rk) ++ ")"))
+                                                                                                                                                                                                                                                end]
                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                     end
                                                                                                                                                                                                                             end
@@ -11827,10 +11875,10 @@ end];
                                                                                                                                                                                                                                     true -> Fkinds_2 = xal_field_kinds_list(Ftypes_1, Smap, Dmap, nil),
                                                                                                                                                                                                                                     xal_let_ok_nil(
                                                                                                                                                                                                                                         (astrs(xal_typed_call_args(Args, Fkinds_2, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                                                        [[struct, Sn, nil] | case (astrs =:= nil orelse astrs =:= []) of
+                                                                                                                                                                                                                                        [al_cons([struct, Sn, nil], case (astrs =:= nil orelse astrs =:= []) of
                                                                                                                                                                                                                                             true -> Mkname;
                                                                                                                                                                                                                                             false -> ("(" ++ Mkname ++ " " ++ xal_join(astrs, " ") ++ ")")
-                                                                                                                                                                                                                                        end]
+                                                                                                                                                                                                                                        end)]
                                                                                                                                                                                                                                     );
                                                                                                                                                                                                                                     false -> ExpTargs_1 = case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso
                                                                                                                                                                                                                                         al_truthy(xaln_tag_p(ExpectedK, struct)) andalso
@@ -11844,13 +11892,13 @@ end];
                                                                                                                                                                                                                                             Fkinds_3 = xal_field_kinds_list_in(Ftypes_1, TpEnv_2, Smap, Dmap, nil),
                                                                                                                                                                                                                                             xal_let_ok_nil(
                                                                                                                                                                                                                                                 (astrs(xal_typed_call_args(Args, Fkinds_3, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                                                                begin
+                                                                                                                                                                                                                                                [begin
                                                                                                                                                                                                                                                     App_2 = case (astrs =:= nil orelse astrs =:= []) of
                                                                                                                                                                                                                                                         true -> Mkname;
                                                                                                                                                                                                                                                         false -> (Mkname ++ " " ++ xal_join(astrs, " "))
                                                                                                                                                                                                                                                     end,
-                                                                                                                                                                                                                                                    [ExpectedK | ("(" ++ App_2 ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")")]
-                                                                                                                                                                                                                                                end
+                                                                                                                                                                                                                                                    al_cons(ExpectedK, ("(" ++ App_2 ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")"))
+                                                                                                                                                                                                                                                end]
                                                                                                                                                                                                                                             );
                                                                                                                                                                                                                                         false ->
                                                                                                                                                                                                                                             Ir_1 = xal_typed_infer_ctor_args(Args, Ftypes_1, Tps_2, #{}, Vt, Tsigs, Tenv, nil),
@@ -11861,14 +11909,14 @@ end];
                                                                                                                                                                                                                                                     Astrs_1 = al_cdr(al_cdr(Ir_1)),
                                                                                                                                                                                                                                                     xal_let_ok_nil(
                                                                                                                                                                                                                                                         (tr(xal_resolve_targs_from_map(Tps_2, TpEnv_3, nil)))(),
-                                                                                                                                                                                                                                                        begin
+                                                                                                                                                                                                                                                        [begin
                                                                                                                                                                                                                                                             Rk_1 = [struct, Sn, tr],
                                                                                                                                                                                                                                                             App_3 = case (Astrs_1 =:= nil orelse Astrs_1 =:= []) of
                                                                                                                                                                                                                                                                 true -> Mkname;
                                                                                                                                                                                                                                                                 false -> (Mkname ++ " " ++ xal_join(Astrs_1, " "))
                                                                                                                                                                                                                                                             end,
-                                                                                                                                                                                                                                                            [Rk_1 | ("(" ++ App_3 ++ " : " ++ xal_kind_lean_type(Rk_1) ++ ")")]
-                                                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                                                            al_cons(Rk_1, ("(" ++ App_3 ++ " : " ++ xal_kind_lean_type(Rk_1) ++ ")"))
+                                                                                                                                                                                                                                                        end]
                                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                             end
                                                                                                                                                                                                                                     end
@@ -11888,7 +11936,7 @@ end];
                                                                                                                                                                                                                                             true -> Fk0;
                                                                                                                                                                                                                                             false -> xal_utd_kind(Fk0)
                                                                                                                                                                                                                                         end,
-                                                                                                                                                                                                                                        [Fk | (al_cdr(R0_11) ++ "." ++ xal_lean_ident(al_at(Opinfo, 2)))]
+                                                                                                                                                                                                                                        al_cons(Fk, (al_cdr(R0_11) ++ "." ++ xal_lean_ident(al_at(Opinfo, 2))))
                                                                                                                                                                                                                                 end;
                                                                                                                                                                                                                                 false -> case ((Okind =:= set) andalso (Len =:= 2)) of
                                                                                                                                                                                                                                     true -> R0_12 = xal_typed_expr(al_nth(0, Args), Vt, Tsigs, Tenv, nil, nil),
@@ -11903,7 +11951,7 @@ end];
                                                                                                                                                                                                                                             R1_9 = xal_typed_expr(al_nth(1, Args), Vt, Tsigs, Tenv, nil, Fk_1),
                                                                                                                                                                                                                                             case ((not (R1_9 =:= nil orelse R1_9 =:= [])) andalso
                                                                                                                                                                                                                                                 al_truthy(xal_kind_boundary_ok_p(al_car(R1_9), Fk_1, true))) of
-                                                                                                                                                                                                                                                true -> [xal_strip_utd(al_car(R0_12)) | ("{ " ++ al_cdr(R0_12) ++ " with " ++ xal_lean_ident(al_at(Opinfo, 2)) ++ " := " ++ al_cdr(R1_9) ++ " }")];
+                                                                                                                                                                                                                                                true -> al_cons(xal_strip_utd(al_car(R0_12)), ("{ " ++ al_cdr(R0_12) ++ " with " ++ xal_lean_ident(al_at(Opinfo, 2)) ++ " := " ++ al_cdr(R1_9) ++ " }"));
                                                                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                                                                             end
                                                                                                                                                                                                                                     end;
@@ -11917,14 +11965,14 @@ end];
                                                                                                                                                                                                                             Pks = al_cdr(Sig),
                                                                                                                                                                                                                             xal_let_ok_nil(
                                                                                                                                                                                                                                 (ra(xal_typed_call_args(Args, Pks, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                                                begin
+                                                                                                                                                                                                                                [begin
                                                                                                                                                                                                                                     Cname_2 = (xal_lean_ident(Hd) ++ "_typed"),
                                                                                                                                                                                                                                     Astrs_2 = ra,
-                                                                                                                                                                                                                                    [Rk_2 | case (Astrs_2 =:= nil orelse Astrs_2 =:= []) of
+                                                                                                                                                                                                                                    al_cons(Rk_2, case (Astrs_2 =:= nil orelse Astrs_2 =:= []) of
                                                                                                                                                                                                                                     true -> Cname_2;
                                                                                                                                                                                                                                     false -> ("(" ++ Cname_2 ++ " " ++ xal_join(Astrs_2, " ") ++ ")")
+                                                                                                                                                                                                                                end)
                                                                                                                                                                                                                                 end]
-                                                                                                                                                                                                                                end
                                                                                                                                                                                                                             );
                                                                                                                                                                                                                             false -> nil
                                                                                                                                                                                                                         end
@@ -12210,40 +12258,40 @@ xal_contract_cmp_prop_op(Op) ->
 %% Translates a list of contract subterms, optionally checking each against an expected kind.
 xal_contract_term_list(Args, Vt, Tsigs, Tenv, ExpectedK, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, ExpectedK),
             case ((R =:= nil orelse R =:= []) orelse
                 ((not (ExpectedK =:= nil orelse ExpectedK =:= [])) andalso (not (al_car(R) =:= ExpectedK)))) of
                 true -> [nil];
-                false -> xal_contract_term_list(al_cdr(Args), Vt, Tsigs, Tenv, ExpectedK, [al_cdr(R) | Acc])
+                false -> xal_contract_term_list(al_cdr(Args), Vt, Tsigs, Tenv, ExpectedK, al_cons(al_cdr(R), Acc))
             end
     end.
 
 %% Translates int-operator operands inside a contract (same admissibility as xal-int-args-typed).
 xal_int_args_contract(Args, Vt, Tsigs, Tenv, Ks, Ss) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | [lists:reverse(Ks) | lists:reverse(Ss)]];
+        true -> [true | al_cons(lists:reverse(Ks), lists:reverse(Ss))];
         false ->
             R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
             case ((R =:= nil orelse R =:= []) orelse
                 (not ((al_car(R) =:= int) orelse al_truthy(xal_utd_int_p(al_car(R)))))) of
                 true -> [nil];
-                false -> xal_int_args_contract(al_cdr(Args), Vt, Tsigs, Tenv, [al_car(R) | Ks], [al_cdr(R) | Ss])
+                false -> xal_int_args_contract(al_cdr(Args), Vt, Tsigs, Tenv, al_cons(al_car(R), Ks), al_cons(al_cdr(R), Ss))
             end
     end.
 
 %% Translates function call arguments inside a contract against a typed callee's parameter kinds.
 xal_contract_call_args(Args, ParamKinds, Vt, Tsigs, Tenv, Acc) ->
     case ((Args =:= nil orelse Args =:= []) andalso (ParamKinds =:= nil orelse ParamKinds =:= [])) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false -> case ((Args =:= nil orelse Args =:= []) orelse (ParamKinds =:= nil orelse ParamKinds =:= [])) of
             true -> [nil];
             false -> R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, al_car(ParamKinds)),
             case ((R =:= nil orelse R =:= []) orelse
                 (not al_truthy(xal_kind_boundary_ok_p(al_car(R), al_car(ParamKinds), true)))) of
                 true -> [nil];
-                false -> xal_contract_call_args(al_cdr(Args), al_cdr(ParamKinds), Vt, Tsigs, Tenv, [al_cdr(R) | Acc])
+                false -> xal_contract_call_args(al_cdr(Args), al_cdr(ParamKinds), Vt, Tsigs, Tenv, al_cons(al_cdr(R), Acc))
             end
         end
     end.
@@ -12251,7 +12299,7 @@ xal_contract_call_args(Args, ParamKinds, Vt, Tsigs, Tenv, Acc) ->
 %% Translates `let`/`let*` bindings inside contracts, handling shadowing of the special `result` postcondition symbol.
 xal_contract_let_binds_in(Binds, Vt, Tsigs, Tenv, SeqP, BoundSet, Pnames, Vstrs, VtCur) ->
     case (Binds =:= nil orelse Binds =:= []) of
-        true -> [true | al_vec([lists:reverse(Pnames), lists:reverse(Vstrs), VtCur])];
+        true -> al_cons(true, al_vec([lists:reverse(Pnames), lists:reverse(Vstrs), VtCur]));
         false ->
             B = al_car(Binds),
             Lp = case ((is_list(B) andalso B =/= []) andalso (xal_proper_list_len(B) =:= 2)) of
@@ -12295,8 +12343,8 @@ xal_contract_let_binds_in(Binds, Vt, Tsigs, Tenv, SeqP, BoundSet, Pnames, Vstrs,
                                         Tenv,
                                         SeqP,
                                         BoundSet,
-                                        [xal_lean_var(Vsym) | Pnames],
-                                        [al_cdr(R) | Vstrs],
+                                        al_cons(xal_lean_var(Vsym), Pnames),
+                                        al_cons(al_cdr(R), Vstrs),
                                         Vt2
                                     )
                             end
@@ -12338,19 +12386,19 @@ xal_contract_as_float(Expr, Vt, Tsigs, Tenv) ->
 %% Translates literal float-vector element terms inside contracts, rounding each with `aF32Cast`.
 xal_contract_float_list(Xs, Vt, Tsigs, Tenv, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             S = xal_contract_as_float(al_car(Xs), Vt, Tsigs, Tenv),
             case (S =:= nil orelse S =:= []) of
                 true -> [nil];
-                false -> xal_contract_float_list(al_cdr(Xs), Vt, Tsigs, Tenv, [("(aF32Cast " ++ S ++ ")") | Acc])
+                false -> xal_contract_float_list(al_cdr(Xs), Vt, Tsigs, Tenv, al_cons(("(aF32Cast " ++ S ++ ")"), Acc))
             end
     end.
 
 %% Translates literal `i32`/`u8` vector element terms inside contracts with optional width wrapping.
 xal_contract_int_list(Xs, Vt, Tsigs, Tenv, WrapFn, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             R = xal_contract_term(al_car(Xs), Vt, Tsigs, Tenv, int),
             case ((R =:= nil orelse R =:= []) orelse (not al_truthy(xaln_tag_p(R, int)))) of
@@ -12362,10 +12410,10 @@ xal_contract_int_list(Xs, Vt, Tsigs, Tenv, WrapFn, Acc) ->
                         Tsigs,
                         Tenv,
                         WrapFn,
-                        [case (WrapFn =:= nil orelse WrapFn =:= []) of
+                        al_cons(case (WrapFn =:= nil orelse WrapFn =:= []) of
                             true -> al_cdr(R);
                             false -> ("(" ++ WrapFn ++ " " ++ al_cdr(R) ++ ")")
-                        end | Acc]
+                        end, Acc)
                     )
             end
     end.
@@ -12381,17 +12429,17 @@ xal_contract_term(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
 %% Core contract term translator lowering arithmetic, vectors, structs, ADTs, and typed calls into Lean terms.
 xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
     case is_number(Expr) of
-        true -> [int | xal_lean_int(Expr)];
+        true -> al_cons(int, xal_lean_int(Expr));
         false -> case (Expr =:= true) of
-            true -> [bool | "true"];
+            true -> al_cons(bool, "true");
             false -> case (Expr =:= nil orelse Expr =:= []) of
-                true -> [bool | "false"];
+                true -> al_cons(bool, "false");
                 false -> case is_list(Expr) of
-                    true -> [str | xal_lean_str(Expr)];
+                    true -> al_cons(str, xal_lean_str(Expr));
                     false -> case is_atom(Expr) of
                         true -> K = maps:get(Expr, Vt, nil),
                         case (not (K =:= nil orelse K =:= [])) of
-                            true -> [K | xal_contract_var(Expr, Vt)];
+                            true -> al_cons(K, xal_contract_var(Expr, Vt));
                             false ->
                                 Vmap = xal_tenv_vmap(Tenv),
                                 case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
@@ -12404,11 +12452,11 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                                         Tps = al_at(Vi, 4),
                                         Cname = (xal_lean_type_ident(Tname) ++ "." ++ xal_lean_variant_ident(Vname)),
                                         case (Tps =:= nil orelse Tps =:= []) of
-                                            true -> [[data, Tname, nil] | Cname];
+                                            true -> al_cons([data, Tname, nil], Cname);
                                             false -> case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso
                                                 al_truthy(xaln_tag_p(ExpectedK, data)) andalso
                                                 (al_car(al_cdr(ExpectedK)) =:= Tname)) of
-                                                true -> [ExpectedK | ("(" ++ Cname ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")")];
+                                                true -> al_cons(ExpectedK, ("(" ++ Cname ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")"));
                                                 false -> nil
                                             end
                                         end;
@@ -12438,14 +12486,14 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                                                 false ->
                                                     xal_let_ok_nil(
                                                         (ir(xal_int_args_contract(Args, Vt, Tsigs, Tenv, nil, nil)))(),
-                                                        [xal_int_arith_kind(al_car(ir)) | xal_int_arith_term(Aop, al_car(ir), al_cdr(ir))]
+                                                        [al_cons(xal_int_arith_kind(al_car(ir)), xal_int_arith_term(Aop, al_car(ir), al_cdr(ir)))]
                                                     )
                                             end;
                                             false -> case (Len =:= 0) of
                                                 true -> case (Aop =:= "+") of
-                                                    true -> [int | "0"];
+                                                    true -> al_cons(int, "0");
                                                     false -> case (Aop =:= "*") of
-                                                        true -> [int | "1"];
+                                                        true -> al_cons(int, "1");
                                                         false -> nil
                                                     end
                                                 end;
@@ -12455,13 +12503,13 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                                                         (not (al_truthy(xaln_tag_p(R, int)) orelse al_truthy(xal_utd_int_p(al_car(R)))))) of
                                                         true -> nil;
                                                         false -> case (Aop =:= "-") of
-                                                            true -> [int | ("(0 - " ++ al_cdr(R) ++ ")")];
+                                                            true -> al_cons(int, ("(0 - " ++ al_cdr(R) ++ ")"));
                                                             false -> R
                                                         end
                                                     end;
                                                     false -> xal_let_ok_nil(
                                                         (ir(xal_int_args_contract(Args, Vt, Tsigs, Tenv, nil, nil)))(),
-                                                        [xal_int_arith_kind(al_car(ir)) | xal_int_arith_term(Aop, al_car(ir), al_cdr(ir))]
+                                                        [al_cons(xal_int_arith_kind(al_car(ir)), xal_int_arith_term(Aop, al_car(ir), al_cdr(ir)))]
                                                     )
                                                 end
                                             end
@@ -12473,13 +12521,13 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                                                     true -> R_1 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
                                                     case ((R_1 =:= nil orelse R_1 =:= []) orelse (not al_truthy(xaln_tag_p(R_1, int)))) of
                                                         true -> nil;
-                                                        false -> [int | ("(aFxSubInt 0 " ++ al_cdr(R_1) ++ ")")]
+                                                        false -> al_cons(int, ("(aFxSubInt 0 " ++ al_cdr(R_1) ++ ")"))
                                                     end;
                                                     false -> case (((Hd =:= 'fx+') orelse (Hd =:= 'fx*')) andalso (Len =:= 1)) of
                                                         true -> R_2 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
                                                         case ((R_2 =:= nil orelse R_2 =:= []) orelse (not al_truthy(xaln_tag_p(R_2, int)))) of
                                                             true -> nil;
-                                                            false -> [int | ("(aFxWrap " ++ al_cdr(R_2) ++ ")")]
+                                                            false -> al_cons(int, ("(aFxWrap " ++ al_cdr(R_2) ++ ")"))
                                                         end;
                                                         false -> case al_truthy(xal_fx_div_op_p(Hd)) of
                                                             true -> case ((not (Len =:= 2)) orelse (not al_truthy(xal_div_divisor_safe_p(al_nth(1, Args), Vt, true)))) of
@@ -12487,7 +12535,7 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                                                                 false ->
                                                                     xal_let_ok_nil(
                                                                         (rs(xal_contract_term_list(Args, Vt, Tsigs, Tenv, int, nil)))(),
-                                                                        [int | xal_fold_left(Fxop, al_cdr(rs), al_car(rs))]
+                                                                        [al_cons(int, xal_fold_left(Fxop, al_cdr(rs), al_car(rs)))]
                                                                     )
                                                             end;
                                                             false -> case al_truthy(case al_truthy(xal_int_bin_only_op_p(Hd)) of
@@ -12496,7 +12544,7 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                                                             end) of
                                                                 true -> xal_let_ok_nil(
                                                                     (rs(xal_contract_term_list(Args, Vt, Tsigs, Tenv, int, nil)))(),
-                                                                    [int | xal_fold_left(Fxop, al_cdr(rs), al_car(rs))]
+                                                                    [al_cons(int, xal_fold_left(Fxop, al_cdr(rs), al_car(rs)))]
                                                                 );
                                                                 false -> nil
                                                             end
@@ -12508,7 +12556,7 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                                                 true -> P = xal_contract_prop(Expr, Vt, Tsigs, Tenv),
                                                 case (P =:= nil orelse P =:= []) of
                                                     true -> nil;
-                                                    false -> [bool | ("(decide (" ++ P ++ "))")]
+                                                    false -> al_cons(bool, ("(decide (" ++ P ++ "))"))
                                                 end;
                                                 false -> case ((Hd =:= 'and') orelse (Hd =:= 'or') orelse (Hd =:= 'not')) of
                                                     true -> P_1 = xal_contract_prop(Expr, Vt, Tsigs, Tenv),
@@ -12519,15 +12567,15 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                                                     case ((P_1 =:= nil orelse P_1 =:= []) orelse al_null(al_car(Ko))) of
                                                         true -> nil;
                                                         false ->
-                                                            [case (Hd =:= 'not') of
+                                                            al_cons(case (Hd =:= 'not') of
     true -> bool;
     false -> xal_andor_kind(Hd, al_cdr(Ko))
-end | ("(decide (" ++ P_1 ++ "))")]
+end, ("(decide (" ++ P_1 ++ "))"))
                                                     end;
                                                     false -> case ((Hd =:= 'i64-vec-len') andalso (Len =:= 1)) of
                                                         true -> R_3 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, i64vec),
                                                         case ((not (R_3 =:= nil orelse R_3 =:= [])) andalso al_truthy(xaln_tag_p(R_3, i64vec))) of
-                                                            true -> [int | ("(aI64VecLenTyped " ++ al_cdr(R_3) ++ ")")];
+                                                            true -> al_cons(int, ("(aI64VecLenTyped " ++ al_cdr(R_3) ++ ")"));
                                                             false -> nil
                                                         end;
                                                         false -> case ((Hd =:= 'i64-vec-make') andalso (Len =:= 2)) of
@@ -12540,7 +12588,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                         (not (R1 =:= nil orelse R1 =:= [])) andalso
                                                                         al_truthy(xaln_tag_p(R0, int)) andalso
                                                                         al_truthy(xaln_tag_p(R1, int))) of
-                                                                        true -> [i64vec | ("(aI64VecMakeTyped " ++ al_cdr(R0) ++ " " ++ al_cdr(R1) ++ ")")];
+                                                                        true -> al_cons(i64vec, ("(aI64VecMakeTyped " ++ al_cdr(R0) ++ " " ++ al_cdr(R1) ++ ")"));
                                                                         false -> nil
                                                                     end
                                                             end;
@@ -12554,7 +12602,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                             (not (R1_1 =:= nil orelse R1_1 =:= [])) andalso
                                                                             al_truthy(xaln_tag_p(R0_1, i64vec)) andalso
                                                                             al_truthy(xaln_tag_p(R1_1, int))) of
-                                                                            true -> [int | ("(aI64VecRefTyped " ++ al_cdr(R0_1) ++ " " ++ al_cdr(R1_1) ++ ")")];
+                                                                            true -> al_cons(int, ("(aI64VecRefTyped " ++ al_cdr(R0_1) ++ " " ++ al_cdr(R1_1) ++ ")"));
                                                                             false -> nil
                                                                         end
                                                                 end;
@@ -12571,20 +12619,20 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                 al_truthy(xaln_tag_p(R0_2, i64vec)) andalso
                                                                                 al_truthy(xaln_tag_p(R1_2, int)) andalso
                                                                                 al_truthy(xaln_tag_p(R2, int))) of
-                                                                                true -> [i64vec | ("(aI64VecSetTyped " ++ al_cdr(R0_2) ++ " " ++ al_cdr(R1_2) ++ " " ++ al_cdr(R2) ++ ")")];
+                                                                                true -> al_cons(i64vec, ("(aI64VecSetTyped " ++ al_cdr(R0_2) ++ " " ++ al_cdr(R1_2) ++ " " ++ al_cdr(R2) ++ ")"));
                                                                                 false -> nil
                                                                             end
                                                                     end;
                                                                     false -> case ((Hd =:= 'i64-vec-sum') andalso (Len =:= 1)) of
                                                                         true -> R_4 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, i64vec),
                                                                         case ((not (R_4 =:= nil orelse R_4 =:= [])) andalso al_truthy(xaln_tag_p(R_4, i64vec))) of
-                                                                            true -> [int | ("(aSumInts " ++ al_cdr(R_4) ++ ")")];
+                                                                            true -> al_cons(int, ("(aSumInts " ++ al_cdr(R_4) ++ ")"));
                                                                             false -> nil
                                                                         end;
                                                                         false -> case ((Hd =:= 'f32-vec-len') andalso (Len =:= 1)) of
                                                                             true -> R_5 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, f32vec),
                                                                             case ((not (R_5 =:= nil orelse R_5 =:= [])) andalso al_truthy(xaln_tag_p(R_5, f32vec))) of
-                                                                                true -> [int | ("(aF32VecLenTyped " ++ al_cdr(R_5) ++ ")")];
+                                                                                true -> al_cons(int, ("(aF32VecLenTyped " ++ al_cdr(R_5) ++ ")"));
                                                                                 false -> nil
                                                                             end;
                                                                             false -> case ((Hd =:= 'f32-vec-make') andalso (Len =:= 2)) of
@@ -12596,7 +12644,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                         case ((not (R0_3 =:= nil orelse R0_3 =:= [])) andalso
                                                                                             al_truthy(xaln_tag_p(R0_3, int)) andalso
                                                                                             (not (S1 =:= nil orelse S1 =:= []))) of
-                                                                                            true -> [f32vec | ("(aF32VecMakeTyped " ++ al_cdr(R0_3) ++ " " ++ S1 ++ ")")];
+                                                                                            true -> al_cons(f32vec, ("(aF32VecMakeTyped " ++ al_cdr(R0_3) ++ " " ++ S1 ++ ")"));
                                                                                             false -> nil
                                                                                         end
                                                                                 end;
@@ -12606,7 +12654,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                         false ->
                                                                                             xal_let_ok_nil(
                                                                                                 (lr(xal_literal_list_elems(al_car(Args))))(fr(xal_contract_float_list(lr, Vt, Tsigs, Tenv, nil))),
-                                                                                                [f32vec | ("[" ++ xal_join(fr, ", ") ++ "]")]
+                                                                                                [al_cons(f32vec, ("[" ++ xal_join(fr, ", ") ++ "]"))]
                                                                                             )
                                                                                     end;
                                                                                     false -> case ((Hd =:= 'f32-vec-ref') andalso (Len =:= 2)) of
@@ -12634,7 +12682,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                         (not (S2 =:= nil orelse S2 =:= [])) andalso
                                                                                                         al_truthy(xaln_tag_p(R0_4, f32vec)) andalso
                                                                                                         al_truthy(xaln_tag_p(R1_3, int))) of
-                                                                                                        true -> [f32vec | ("(aF32VecSetTyped " ++ al_cdr(R0_4) ++ " " ++ al_cdr(R1_3) ++ " " ++ S2 ++ ")")];
+                                                                                                        true -> al_cons(f32vec, ("(aF32VecSetTyped " ++ al_cdr(R0_4) ++ " " ++ al_cdr(R1_3) ++ " " ++ S2 ++ ")"));
                                                                                                         false -> nil
                                                                                                     end
                                                                                             end;
@@ -12660,7 +12708,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                             case ((not (R0_5 =:= nil orelse R0_5 =:= [])) andalso
                                                                                                                 al_truthy(xaln_tag_p(R0_5, f32vec)) andalso
                                                                                                                 (not (S1_1 =:= nil orelse S1_1 =:= []))) of
-                                                                                                                true -> [f32vec | ("(aF32VecScaleTyped " ++ al_cdr(R0_5) ++ " " ++ S1_1 ++ ")")];
+                                                                                                                true -> al_cons(f32vec, ("(aF32VecScaleTyped " ++ al_cdr(R0_5) ++ " " ++ S1_1 ++ ")"));
                                                                                                                 false -> nil
                                                                                                             end
                                                                                                     end;
@@ -12680,13 +12728,13 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                         false -> case ((Hd =:= 'f32-vec-sum') andalso (Len =:= 1)) of
                                                                                                             true -> R_6 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, f32vec),
                                                                                                             case ((not (R_6 =:= nil orelse R_6 =:= [])) andalso al_truthy(xaln_tag_p(R_6, f32vec))) of
-                                                                                                                true -> [float | ("(aF32VecSumTyped " ++ al_cdr(R_6) ++ ")")];
+                                                                                                                true -> al_cons(float, ("(aF32VecSumTyped " ++ al_cdr(R_6) ++ ")"));
                                                                                                                 false -> nil
                                                                                                             end;
                                                                                                             false -> case ((Hd =:= 'i32-vec-len') andalso (Len =:= 1)) of
                                                                                                                 true -> R_7 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, i32vec),
                                                                                                                 case ((not (R_7 =:= nil orelse R_7 =:= [])) andalso al_truthy(xaln_tag_p(R_7, i32vec))) of
-                                                                                                                    true -> [int | ("(aI32VecLenTyped " ++ al_cdr(R_7) ++ ")")];
+                                                                                                                    true -> al_cons(int, ("(aI32VecLenTyped " ++ al_cdr(R_7) ++ ")"));
                                                                                                                     false -> nil
                                                                                                                 end;
                                                                                                                 false -> case ((Hd =:= 'i32-vec-make') andalso (Len =:= 2)) of
@@ -12708,7 +12756,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                             false ->
                                                                                                                                 xal_let_ok_nil(
                                                                                                                                     (lr(xal_literal_list_elems(al_car(Args))))(ir(xal_contract_int_list(lr, Vt, Tsigs, Tenv, "aI32Wrap", nil))),
-                                                                                                                                    [i32vec | ("[" ++ xal_join(ir, ", ") ++ "]")]
+                                                                                                                                    [al_cons(i32vec, ("[" ++ xal_join(ir, ", ") ++ "]"))]
                                                                                                                                 )
                                                                                                                         end;
                                                                                                                         false -> case ((Hd =:= 'i32-vec-ref') andalso (Len =:= 2)) of
@@ -12737,7 +12785,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                             al_truthy(xaln_tag_p(R0_6, i32vec)) andalso
                                                                                                                                             al_truthy(xaln_tag_p(R1_4, int)) andalso
                                                                                                                                             al_truthy(xaln_tag_p(R2_1, int))) of
-                                                                                                                                            true -> [i32vec | ("(aI32VecSetTyped " ++ al_cdr(R0_6) ++ " " ++ al_cdr(R1_4) ++ " " ++ al_cdr(R2_1) ++ ")")];
+                                                                                                                                            true -> al_cons(i32vec, ("(aI32VecSetTyped " ++ al_cdr(R0_6) ++ " " ++ al_cdr(R1_4) ++ " " ++ al_cdr(R2_1) ++ ")"));
                                                                                                                                             false -> nil
                                                                                                                                         end
                                                                                                                                 end;
@@ -12770,13 +12818,13 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                         false -> case ((Hd =:= 'i32-vec-sum') andalso (Len =:= 1)) of
                                                                                                                                             true -> R_8 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, i32vec),
                                                                                                                                             case ((not (R_8 =:= nil orelse R_8 =:= [])) andalso al_truthy(xaln_tag_p(R_8, i32vec))) of
-                                                                                                                                                true -> [int | ("(aSumInts ((" ++ al_cdr(R_8) ++ ").map aI32Wrap))")];
+                                                                                                                                                true -> al_cons(int, ("(aSumInts ((" ++ al_cdr(R_8) ++ ").map aI32Wrap))"));
                                                                                                                                                 false -> nil
                                                                                                                                             end;
                                                                                                                                             false -> case ((Hd =:= 'u8-vec-len') andalso (Len =:= 1)) of
                                                                                                                                                 true -> R_9 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, u8vec),
                                                                                                                                                 case ((not (R_9 =:= nil orelse R_9 =:= [])) andalso al_truthy(xaln_tag_p(R_9, u8vec))) of
-                                                                                                                                                    true -> [int | ("(aU8VecLenTyped " ++ al_cdr(R_9) ++ ")")];
+                                                                                                                                                    true -> al_cons(int, ("(aU8VecLenTyped " ++ al_cdr(R_9) ++ ")"));
                                                                                                                                                     false -> nil
                                                                                                                                                 end;
                                                                                                                                                 false -> case ((Hd =:= 'u8-vec-make') andalso (Len =:= 2)) of
@@ -12798,7 +12846,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                             false ->
                                                                                                                                                                 xal_let_ok_nil(
                                                                                                                                                                     (lr(xal_literal_list_elems(al_car(Args))))(ir(xal_contract_int_list(lr, Vt, Tsigs, Tenv, "aU8Wrap", nil))),
-                                                                                                                                                                    [u8vec | ("[" ++ xal_join(ir, ", ") ++ "]")]
+                                                                                                                                                                    [al_cons(u8vec, ("[" ++ xal_join(ir, ", ") ++ "]"))]
                                                                                                                                                                 )
                                                                                                                                                         end;
                                                                                                                                                         false -> case ((Hd =:= 'u8-vec-ref') andalso (Len =:= 2)) of
@@ -12827,7 +12875,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                             al_truthy(xaln_tag_p(R0_7, u8vec)) andalso
                                                                                                                                                                             al_truthy(xaln_tag_p(R1_5, int)) andalso
                                                                                                                                                                             al_truthy(xaln_tag_p(R2_2, int))) of
-                                                                                                                                                                            true -> [u8vec | ("(aU8VecSetTyped " ++ al_cdr(R0_7) ++ " " ++ al_cdr(R1_5) ++ " " ++ al_cdr(R2_2) ++ ")")];
+                                                                                                                                                                            true -> al_cons(u8vec, ("(aU8VecSetTyped " ++ al_cdr(R0_7) ++ " " ++ al_cdr(R1_5) ++ " " ++ al_cdr(R2_2) ++ ")"));
                                                                                                                                                                             false -> nil
                                                                                                                                                                         end
                                                                                                                                                                 end;
@@ -12844,20 +12892,20 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                 al_truthy(xaln_tag_p(R0_8, u8vec)) andalso
                                                                                                                                                                                 al_truthy(xaln_tag_p(R1_6, int)) andalso
                                                                                                                                                                                 al_truthy(xaln_tag_p(R2_3, int))) of
-                                                                                                                                                                                true -> [int | ("(aU8VecFindTyped " ++ al_cdr(R0_8) ++ " " ++ al_cdr(R1_6) ++ " " ++ al_cdr(R2_3) ++ ")")];
+                                                                                                                                                                                true -> al_cons(int, ("(aU8VecFindTyped " ++ al_cdr(R0_8) ++ " " ++ al_cdr(R1_6) ++ " " ++ al_cdr(R2_3) ++ ")"));
                                                                                                                                                                                 false -> nil
                                                                                                                                                                             end
                                                                                                                                                                     end;
                                                                                                                                                                     false -> case ((Hd =:= 'u8-vec-sum') andalso (Len =:= 1)) of
                                                                                                                                                                         true -> R_10 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, u8vec),
                                                                                                                                                                         case ((not (R_10 =:= nil orelse R_10 =:= [])) andalso al_truthy(xaln_tag_p(R_10, u8vec))) of
-                                                                                                                                                                            true -> [int | ("(aSumInts ((" ++ al_cdr(R_10) ++ ").map aU8Wrap))")];
+                                                                                                                                                                            true -> al_cons(int, ("(aSumInts ((" ++ al_cdr(R_10) ++ ").map aU8Wrap))"));
                                                                                                                                                                             false -> nil
                                                                                                                                                                         end;
                                                                                                                                                                         false -> case ((Hd =:= null) andalso (Len =:= 1)) of
                                                                                                                                                                             true -> R_11 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, nil),
                                                                                                                                                                             case ((not (R_11 =:= nil orelse R_11 =:= [])) andalso al_truthy(xal_list_kind_p(al_car(R_11)))) of
-                                                                                                                                                                                true -> [bool | ("(" ++ al_cdr(R_11) ++ ").isEmpty")];
+                                                                                                                                                                                true -> al_cons(bool, ("(" ++ al_cdr(R_11) ++ ").isEmpty"));
                                                                                                                                                                                 false -> nil
                                                                                                                                                                             end;
                                                                                                                                                                             false -> case (((Hd =:= length) orelse (Hd =:= len) orelse (Hd =:= 'string-length')) andalso (Len =:= 1)) of
@@ -12865,10 +12913,10 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                 case (R_12 =:= nil orelse R_12 =:= []) of
                                                                                                                                                                                     true -> nil;
                                                                                                                                                                                     false -> case (al_truthy(xaln_tag_p(R_12, str)) andalso ((Hd =:= len) orelse (Hd =:= 'string-length'))) of
-                                                                                                                                                                                        true -> [int | ("(Int.ofNat (" ++ al_cdr(R_12) ++ ").utf8ByteSize)")];
+                                                                                                                                                                                        true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_12) ++ ").utf8ByteSize)"));
                                                                                                                                                                                         false -> case ((((Hd =:= length) orelse (Hd =:= len)) andalso al_truthy(xal_list_kind_p(al_car(R_12)))) orelse
                                                                                                                                                                                             ((Hd =:= len) andalso al_truthy(xal_typed_vec_len_kind_p(al_car(R_12))))) of
-                                                                                                                                                                                            true -> [int | ("(Int.ofNat (" ++ al_cdr(R_12) ++ ").length)")];
+                                                                                                                                                                                            true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_12) ++ ").length)"));
                                                                                                                                                                                             false -> nil
                                                                                                                                                                                         end
                                                                                                                                                                                     end
@@ -12897,7 +12945,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                         (not (Rt =:= nil orelse Rt =:= [])) andalso
                                                                                                                                                                                         (not (Rf =:= nil orelse Rf =:= [])) andalso
                                                                                                                                                                                         (not al_null(xal_kind_join(al_car(Rt), al_car(Rf))))) of
-                                                                                                                                                                                        true -> [xal_kind_join(al_car(Rt), al_car(Rf)) | ("(if _h : " ++ Pc ++ " then " ++ al_cdr(Rt) ++ " else " ++ al_cdr(Rf) ++ ")")];
+                                                                                                                                                                                        true -> al_cons(xal_kind_join(al_car(Rt), al_car(Rf)), ("(if _h : " ++ Pc ++ " then " ++ al_cdr(Rt) ++ " else " ++ al_cdr(Rf) ++ ")"));
                                                                                                                                                                                         false -> nil
                                                                                                                                                                                     end;
                                                                                                                                                                                     false -> case (((Hd =:= 'let') orelse (Hd =:= 'par-let') orelse (Hd =:= 'let*')) andalso
@@ -12906,7 +12954,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                         true -> SeqP = (Hd =:= 'let*'),
                                                                                                                                                                                         xal_let_ok_nil(
                                                                                                                                                                                             (info(xal_contract_let_binds(al_car(Args), Vt, Tsigs, Tenv, SeqP, nil, nil, Vt)))(),
-                                                                                                                                                                                            begin
+                                                                                                                                                                                            [begin
                                                                                                                                                                                                 Pnames = al_at(info, 0),
                                                                                                                                                                                                 Vstrs = al_at(info, 1),
                                                                                                                                                                                                 Vt2 = al_at(info, 2),
@@ -12914,11 +12962,11 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                 case (Rbody =:= nil orelse Rbody =:= []) of
                                                                                                                                                                                                     true -> nil;
                                                                                                                                                                                                     false -> case (al_truthy(SeqP) orelse (Pnames =:= nil orelse Pnames =:= []) orelse al_null(al_cdr(Pnames))) of
-                                                                                                                                                                                                        true -> [al_car(Rbody) | xal_typed_let_star_emit(Pnames, Vstrs, al_cdr(Rbody))];
-                                                                                                                                                                                                        false -> [al_car(Rbody) | xal_emit_par_let_temps(Pnames, Vstrs, al_cdr(Rbody), 0, nil)]
+                                                                                                                                                                                                        true -> al_cons(al_car(Rbody), xal_typed_let_star_emit(Pnames, Vstrs, al_cdr(Rbody)));
+                                                                                                                                                                                                        false -> al_cons(al_car(Rbody), xal_emit_par_let_temps(Pnames, Vstrs, al_cdr(Rbody), 0, nil))
                                                                                                                                                                                                     end
                                                                                                                                                                                                 end
-                                                                                                                                                                                            end
+                                                                                                                                                                                            end]
                                                                                                                                                                                         );
                                                                                                                                                                                         false -> case ((not (Vmap_1 =:= nil orelse Vmap_1 =:= [])) andalso maps:is_key(Hd, Vmap_1)) of
                                                                                                                                                                                             true -> Vi_1 = maps:get(Hd, Vmap_1, nil),
@@ -12933,10 +12981,10 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                     true -> Fkinds = xal_field_kinds_list(Ftypes, Smap, Dmap, nil),
                                                                                                                                                                                                     xal_let_ok_nil(
                                                                                                                                                                                                         (astrs(xal_contract_call_args(Args, Fkinds, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                        [[data, Tname_1, nil] | case (astrs =:= nil orelse astrs =:= []) of
+                                                                                                                                                                                                        [al_cons([data, Tname_1, nil], case (astrs =:= nil orelse astrs =:= []) of
                                                                                                                                                                                                             true -> Cname_1;
                                                                                                                                                                                                             false -> ("(" ++ Cname_1 ++ " " ++ xal_join(astrs, " ") ++ ")")
-                                                                                                                                                                                                        end]
+                                                                                                                                                                                                        end)]
                                                                                                                                                                                                     );
                                                                                                                                                                                                     false -> ExpTargs = case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso
                                                                                                                                                                                                         al_truthy(xaln_tag_p(ExpectedK, data)) andalso
@@ -12950,13 +12998,13 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                             Fkinds_1 = xal_field_kinds_list_in(Ftypes, TpEnv, Smap, Dmap, nil),
                                                                                                                                                                                                             xal_let_ok_nil(
                                                                                                                                                                                                                 (astrs(xal_contract_call_args(Args, Fkinds_1, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                                begin
+                                                                                                                                                                                                                [begin
                                                                                                                                                                                                                     App = case (astrs =:= nil orelse astrs =:= []) of
                                                                                                                                                                                                                         true -> Cname_1;
                                                                                                                                                                                                                         false -> (Cname_1 ++ " " ++ xal_join(astrs, " "))
                                                                                                                                                                                                                     end,
-                                                                                                                                                                                                                    [ExpectedK | ("(" ++ App ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")")]
-                                                                                                                                                                                                                end
+                                                                                                                                                                                                                    al_cons(ExpectedK, ("(" ++ App ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")"))
+                                                                                                                                                                                                                end]
                                                                                                                                                                                                             );
                                                                                                                                                                                                         false ->
                                                                                                                                                                                                             Ir = xal_contract_infer_ctor_args(Args, Ftypes, Tps_1, #{}, Vt, Tsigs, Tenv, nil),
@@ -12967,14 +13015,14 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                                     Astrs = al_cdr(al_cdr(Ir)),
                                                                                                                                                                                                                     xal_let_ok_nil(
                                                                                                                                                                                                                         (tr(xal_resolve_targs_from_map(Tps_1, TpEnv_1, nil)))(),
-                                                                                                                                                                                                                        begin
+                                                                                                                                                                                                                        [begin
                                                                                                                                                                                                                             Rk = [data, Tname_1, tr],
                                                                                                                                                                                                                             App_1 = case (Astrs =:= nil orelse Astrs =:= []) of
                                                                                                                                                                                                                                 true -> Cname_1;
                                                                                                                                                                                                                                 false -> (Cname_1 ++ " " ++ xal_join(Astrs, " "))
                                                                                                                                                                                                                             end,
-                                                                                                                                                                                                                            [Rk | ("(" ++ App_1 ++ " : " ++ xal_kind_lean_type(Rk) ++ ")")]
-                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                            al_cons(Rk, ("(" ++ App_1 ++ " : " ++ xal_kind_lean_type(Rk) ++ ")"))
+                                                                                                                                                                                                                        end]
                                                                                                                                                                                                                     )
                                                                                                                                                                                                             end
                                                                                                                                                                                                     end
@@ -12994,10 +13042,10 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                             true -> Fkinds_2 = xal_field_kinds_list(Ftypes_1, Smap, Dmap, nil),
                                                                                                                                                                                                             xal_let_ok_nil(
                                                                                                                                                                                                                 (astrs(xal_contract_call_args(Args, Fkinds_2, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                                [[struct, Sn, nil] | case (astrs =:= nil orelse astrs =:= []) of
+                                                                                                                                                                                                                [al_cons([struct, Sn, nil], case (astrs =:= nil orelse astrs =:= []) of
                                                                                                                                                                                                                     true -> Mkname;
                                                                                                                                                                                                                     false -> ("(" ++ Mkname ++ " " ++ xal_join(astrs, " ") ++ ")")
-                                                                                                                                                                                                                end]
+                                                                                                                                                                                                                end)]
                                                                                                                                                                                                             );
                                                                                                                                                                                                             false -> ExpTargs_1 = case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso
                                                                                                                                                                                                                 al_truthy(xaln_tag_p(ExpectedK, struct)) andalso
@@ -13011,13 +13059,13 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                                     Fkinds_3 = xal_field_kinds_list_in(Ftypes_1, TpEnv_2, Smap, Dmap, nil),
                                                                                                                                                                                                                     xal_let_ok_nil(
                                                                                                                                                                                                                         (astrs(xal_contract_call_args(Args, Fkinds_3, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                                        begin
+                                                                                                                                                                                                                        [begin
                                                                                                                                                                                                                             App_2 = case (astrs =:= nil orelse astrs =:= []) of
                                                                                                                                                                                                                                 true -> Mkname;
                                                                                                                                                                                                                                 false -> (Mkname ++ " " ++ xal_join(astrs, " "))
                                                                                                                                                                                                                             end,
-                                                                                                                                                                                                                            [ExpectedK | ("(" ++ App_2 ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")")]
-                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                            al_cons(ExpectedK, ("(" ++ App_2 ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")"))
+                                                                                                                                                                                                                        end]
                                                                                                                                                                                                                     );
                                                                                                                                                                                                                 false ->
                                                                                                                                                                                                                     Ir_1 = xal_contract_infer_ctor_args(Args, Ftypes_1, Tps_2, #{}, Vt, Tsigs, Tenv, nil),
@@ -13028,14 +13076,14 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                                             Astrs_1 = al_cdr(al_cdr(Ir_1)),
                                                                                                                                                                                                                             xal_let_ok_nil(
                                                                                                                                                                                                                                 (tr(xal_resolve_targs_from_map(Tps_2, TpEnv_3, nil)))(),
-                                                                                                                                                                                                                                begin
+                                                                                                                                                                                                                                [begin
                                                                                                                                                                                                                                     Rk_1 = [struct, Sn, tr],
                                                                                                                                                                                                                                     App_3 = case (Astrs_1 =:= nil orelse Astrs_1 =:= []) of
                                                                                                                                                                                                                                         true -> Mkname;
                                                                                                                                                                                                                                         false -> (Mkname ++ " " ++ xal_join(Astrs_1, " "))
                                                                                                                                                                                                                                     end,
-                                                                                                                                                                                                                                    [Rk_1 | ("(" ++ App_3 ++ " : " ++ xal_kind_lean_type(Rk_1) ++ ")")]
-                                                                                                                                                                                                                                end
+                                                                                                                                                                                                                                    al_cons(Rk_1, ("(" ++ App_3 ++ " : " ++ xal_kind_lean_type(Rk_1) ++ ")"))
+                                                                                                                                                                                                                                end]
                                                                                                                                                                                                                             )
                                                                                                                                                                                                                     end
                                                                                                                                                                                                             end
@@ -13055,7 +13103,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                                     true -> Fk0;
                                                                                                                                                                                                                     false -> xal_utd_kind(Fk0)
                                                                                                                                                                                                                 end,
-                                                                                                                                                                                                                [Fk | (al_cdr(R0_9) ++ "." ++ xal_lean_ident(al_at(Opinfo, 2)))]
+                                                                                                                                                                                                                al_cons(Fk, (al_cdr(R0_9) ++ "." ++ xal_lean_ident(al_at(Opinfo, 2))))
                                                                                                                                                                                                         end;
                                                                                                                                                                                                         false -> case ((Okind =:= set) andalso (Len =:= 2)) of
                                                                                                                                                                                                             true -> R0_10 = xal_contract_term(al_nth(0, Args), Vt, Tsigs, Tenv, nil),
@@ -13070,7 +13118,7 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                                     R1_7 = xal_contract_term(al_nth(1, Args), Vt, Tsigs, Tenv, Fk_1),
                                                                                                                                                                                                                     case ((not (R1_7 =:= nil orelse R1_7 =:= [])) andalso
                                                                                                                                                                                                                         al_truthy(xal_kind_boundary_ok_p(al_car(R1_7), Fk_1, true))) of
-                                                                                                                                                                                                                        true -> [xal_strip_utd(al_car(R0_10)) | ("{ " ++ al_cdr(R0_10) ++ " with " ++ xal_lean_ident(al_at(Opinfo, 2)) ++ " := " ++ al_cdr(R1_7) ++ " }")];
+                                                                                                                                                                                                                        true -> al_cons(xal_strip_utd(al_car(R0_10)), ("{ " ++ al_cdr(R0_10) ++ " with " ++ xal_lean_ident(al_at(Opinfo, 2)) ++ " := " ++ al_cdr(R1_7) ++ " }"));
                                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                                     end
                                                                                                                                                                                                             end;
@@ -13084,14 +13132,14 @@ end | ("(decide (" ++ P_1 ++ "))")]
                                                                                                                                                                                                     Pks = al_cdr(Sig),
                                                                                                                                                                                                     xal_let_ok_nil(
                                                                                                                                                                                                         (ra(xal_contract_call_args(Args, Pks, Vt, Tsigs, Tenv, nil)))(),
-                                                                                                                                                                                                        begin
+                                                                                                                                                                                                        [begin
                                                                                                                                                                                                             Cname_2 = (xal_lean_ident(Hd) ++ "_typed"),
                                                                                                                                                                                                             Astrs_2 = ra,
-                                                                                                                                                                                                            [Rk_2 | case (Astrs_2 =:= nil orelse Astrs_2 =:= []) of
+                                                                                                                                                                                                            al_cons(Rk_2, case (Astrs_2 =:= nil orelse Astrs_2 =:= []) of
                                                                                                                                                                                                             true -> Cname_2;
                                                                                                                                                                                                             false -> ("(" ++ Cname_2 ++ " " ++ xal_join(Astrs_2, " ") ++ ")")
+                                                                                                                                                                                                        end)
                                                                                                                                                                                                         end]
-                                                                                                                                                                                                        end
                                                                                                                                                                                                     );
                                                                                                                                                                                                     false -> nil
                                                                                                                                                                                                 end
@@ -13146,19 +13194,19 @@ end | ("(decide (" ++ P_1 ++ "))")]
 %% Translates a list of contract predicates into Lean `Prop` strings without threading refinements between siblings.
 xal_contract_prop_list(Args, Vt, Tsigs, Tenv, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             P = xal_contract_prop(al_car(Args), Vt, Tsigs, Tenv),
             case (P =:= nil orelse P =:= []) of
                 true -> [nil];
-                false -> xal_contract_prop_list(al_cdr(Args), Vt, Tsigs, Tenv, [P | Acc])
+                false -> xal_contract_prop_list(al_cdr(Args), Vt, Tsigs, Tenv, al_cons(P, Acc))
             end
     end.
 
 %% Translates a conjunction of contract predicates left-to-right, threading earlier facts into `vt` for later conjuncts.
 xal_contract_prop_and_list(Args, Vt, Tsigs, Tenv, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             P = xal_contract_prop(al_car(Args), Vt, Tsigs, Tenv),
             case (P =:= nil orelse P =:= []) of
@@ -13169,7 +13217,7 @@ xal_contract_prop_and_list(Args, Vt, Tsigs, Tenv, Acc) ->
                         xal_vt_add_nz_from_pred(al_car(Args), Vt),
                         Tsigs,
                         Tenv,
-                        [P | Acc]
+                        al_cons(P, Acc)
                     )
             end
     end.
@@ -13281,7 +13329,7 @@ xal_contract_prop(Expr, Vt, Tsigs, Tenv) ->
                                     true -> SeqP = (Hd =:= 'let*'),
                                     xal_let_ok_nil(
                                         (info(xal_contract_let_binds(al_car(Args), Vt, Tsigs, Tenv, SeqP, nil, nil, Vt)))(),
-                                        begin
+                                        [begin
                                             Pnames = al_at(info, 0),
                                             Vstrs = al_at(info, 1),
                                             Vt2 = al_at(info, 2),
@@ -13293,7 +13341,7 @@ xal_contract_prop(Expr, Vt, Tsigs, Tenv) ->
                                                     false -> xal_emit_par_let_temps(Pnames, Vstrs, Pbody, 0, nil)
                                                 end
                                             end
-                                        end
+                                        end]
                                     );
                                     false -> case (Hd =:= 'and') of
                                         true -> case (Len =:= 0) of
@@ -13304,7 +13352,7 @@ xal_contract_prop(Expr, Vt, Tsigs, Tenv) ->
                                                     true -> xal_contract_prop_and_dep(Args, Vt, Tsigs, Tenv);
                                                     false -> xal_let_ok_nil(
                                                         (ps(xal_contract_prop_and_list(Args, Vt, Tsigs, Tenv, nil)))(),
-                                                        xal_fold_infix("∧", al_cdr(ps), al_car(ps))
+                                                        [xal_fold_infix("∧", al_cdr(ps), al_car(ps))]
                                                     )
                                                 end
                                             end
@@ -13318,7 +13366,7 @@ xal_contract_prop(Expr, Vt, Tsigs, Tenv) ->
                                                         true -> xal_contract_prop_or_dep(Args, Vt, Tsigs, Tenv);
                                                         false -> xal_let_ok_nil(
                                                             (ps(xal_contract_prop_list(Args, Vt, Tsigs, Tenv, nil)))(),
-                                                            xal_fold_infix("∨", al_cdr(ps), al_car(ps))
+                                                            [xal_fold_infix("∨", al_cdr(ps), al_car(ps))]
                                                         )
                                                     end
                                                 end
@@ -13367,7 +13415,7 @@ xal_contract_prop(Expr, Vt, Tsigs, Tenv) ->
 %% Emits `(_h_reqN : Prop)` hypothesis binders for a `<name>_spec` theorem while threading preconditions into `vt`.
 xal_contract_req_params(Reqs, Idx, Vt, Tsigs, Tenv, Acc) ->
     case (Reqs =:= nil orelse Reqs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             P = xal_contract_prop(al_car(Reqs), Vt, Tsigs, Tenv),
             case (P =:= nil orelse P =:= []) of
@@ -13379,7 +13427,7 @@ xal_contract_req_params(Reqs, Idx, Vt, Tsigs, Tenv, Acc) ->
                         xal_vt_add_nz_from_pred(al_car(Reqs), Vt),
                         Tsigs,
                         Tenv,
-                        [("(_h_req" ++ al_str(Idx) ++ " : " ++ P ++ ")") | Acc]
+                        al_cons(("(_h_req" ++ al_str(Idx) ++ " : " ++ P ++ ")"), Acc)
                     )
             end
     end.
@@ -13387,7 +13435,7 @@ xal_contract_req_params(Reqs, Idx, Vt, Tsigs, Tenv, Acc) ->
 %% Emits auto-discharged `(_h_reqN : Prop := by ...)` precondition binders on recursive/contracted `_typed` functions.
 xal_rec_req_binders(Reqs, Idx, Vt, Tsigs, Tenv, Acc) ->
     case (Reqs =:= nil orelse Reqs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             P = xal_contract_prop(al_car(Reqs), Vt, Tsigs, Tenv),
             case (P =:= nil orelse P =:= []) of
@@ -13399,7 +13447,7 @@ xal_rec_req_binders(Reqs, Idx, Vt, Tsigs, Tenv, Acc) ->
                         xal_vt_add_nz_from_pred(al_car(Reqs), Vt),
                         Tsigs,
                         Tenv,
-                        [("(_h_req" ++ al_str(Idx) ++ " : " ++ P ++ " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))") | Acc]
+                        al_cons(("(_h_req" ++ al_str(Idx) ++ " : " ++ P ++ " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))"), Acc)
                     )
             end
     end.
@@ -13408,14 +13456,14 @@ xal_rec_req_binders(Reqs, Idx, Vt, Tsigs, Tenv, Acc) ->
 xal_rec_req_names(Reqs, Idx, Acc) ->
     case (Reqs =:= nil orelse Reqs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_rec_req_names(al_cdr(Reqs), al_wrap((Idx + 1)), [("_h_req" ++ al_str(Idx)) | Acc])
+        false -> xal_rec_req_names(al_cdr(Reqs), al_wrap((Idx + 1)), al_cons(("_h_req" ++ al_str(Idx)), Acc))
     end.
 
 %% Formats encoded Lean parameter variable names separated by spaces for function application.
 xal_fmt_param_names(Params, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> xal_join(lists:reverse(Acc), " ");
-        false -> xal_fmt_param_names(al_cdr(Params), [xal_lean_var(al_car(Params)) | Acc])
+        false -> xal_fmt_param_names(al_cdr(Params), al_cons(xal_lean_var(al_car(Params)), Acc))
     end.
 
 %% Iteratively checks whether any expression in a worklist mentions a target symbol (e.g. `result` in `ensures`).
@@ -13431,7 +13479,7 @@ xal_expr_mentions_sym_work(Work, Target) ->
                     false -> xal_expr_mentions_sym_work(Rem, Target)
                 end;
                 false -> case (is_list(Cur) andalso Cur =/= []) of
-                    true -> xal_expr_mentions_sym_work([al_car(Cur) | [al_cdr(Cur) | Rem]], Target);
+                    true -> xal_expr_mentions_sym_work([al_car(Cur) | al_cons(al_cdr(Cur), Rem)], Target);
                     false -> xal_expr_mentions_sym_work(Rem, Target)
                 end
             end
@@ -13451,7 +13499,7 @@ xal_collect_typed_callees_loop(Work, Cg, Nf, Tsigs, Visited, Acc) ->
                     Callees = maps:get(Cur, Cg, nil),
                     Work1 = xal_append_fast(Callees, Rem),
                     Acc1 = case (maps:is_key(Cur, Tsigs) andalso (not maps:is_key(Cur, Nf))) of
-                        true -> [(xal_lean_ident(Cur) ++ "_typed") | Acc];
+                        true -> al_cons((xal_lean_ident(Cur) ++ "_typed"), Acc);
                         false -> Acc
                     end,
                     xal_collect_typed_callees_loop(Work1, Cg, Nf, Tsigs, Visited1, Acc1)
@@ -13575,7 +13623,7 @@ xal_dec_nonneg_obligations(Decs, Vt, Tsigs, Tenv, Acc) ->
                 Tsigs,
                 Tenv,
                 case ((not (R =:= nil orelse R =:= [])) andalso (al_car(R) =:= int)) of
-                    true -> [['>=', al_car(Decs), 0] | Acc];
+                    true -> al_cons(['>=', al_car(Decs), 0], Acc);
                     false -> Acc
                 end
             )
@@ -13584,12 +13632,12 @@ xal_dec_nonneg_obligations(Decs, Vt, Tsigs, Tenv, Acc) ->
 %% Translates all expressions in a `(decreases ...)` clause into Lean termination measure components.
 xal_dec_list(Decs, Vt, Tsigs, Tenv, Acc) ->
     case (Decs =:= nil orelse Decs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             A = xal_dec_atom(al_car(Decs), Vt, Tsigs, Tenv),
             case (A =:= nil orelse A =:= []) of
                 true -> [nil];
-                false -> xal_dec_list(al_cdr(Decs), Vt, Tsigs, Tenv, [A | Acc])
+                false -> xal_dec_list(al_cdr(Decs), Vt, Tsigs, Tenv, al_cons(A, Acc))
             end
     end.
 
@@ -13597,7 +13645,7 @@ xal_dec_list(Decs, Vt, Tsigs, Tenv, Acc) ->
 xal_emit_termination_by(Decs, Vt, Tsigs, Tenv) ->
     xal_let_ok_nil(
         (ms(xal_dec_list(Decs, Vt, Tsigs, Tenv, nil)))(),
-        case (ms =:= nil orelse ms =:= []) of
+        [case (ms =:= nil orelse ms =:= []) of
             true -> nil;
             false ->
                 Meas = case al_null(al_cdr(ms)) of
@@ -13605,7 +13653,7 @@ xal_emit_termination_by(Decs, Vt, Tsigs, Tenv) ->
                     false -> ("(" ++ xal_join(ms, ", ") ++ ")")
                 end,
                 ("\ntermination_by " ++ Meas ++ "\ndecreasing_by all_goals (try simp_wf); first | omega | simp_all | (simp_all; omega)")
-        end
+        end]
     ).
 
 %% Checks whether any parameter has an inductive `data` type, enabling structural recursion without `decreases`.
@@ -13716,7 +13764,7 @@ xal_try_emit_typed_defun(D, Tsigs, Tenv, Cg, Nf, IsRec, InMutual) ->
                                     end;
                                 false ->
                                     Vt = xal_vt_add_nz_from_preds(Reqs, Vt0),
-                                    TsigsBody = al_put(Tsigs, Nm, [RetK | Pkinds]),
+                                    TsigsBody = al_put(Tsigs, Nm, al_cons(RetK, Pkinds)),
                                     Bres = xal_typed_progn(Body, Vt, TsigsBody, Tenv1, RetK),
                                     case ((Bres =:= nil orelse Bres =:= []) orelse
                                         (not al_truthy(xal_kind_boundary_ok_p(al_car(Bres), RetK, nil)))) of
@@ -13861,7 +13909,7 @@ xal_emit_nonfuel_defun_arena(D, Nf, Tsigs, Tenv, Cg) ->
             Nm = al_at(D, 0),
             Ts2 = al_at(Res, 2),
             Sig = case ((not (Ts2 =:= Tsigs)) andalso maps:is_key(Nm, Ts2)) of
-                true -> [Nm | maps:get(Nm, Ts2, nil)];
+                true -> al_cons(Nm, maps:get(Nm, Ts2, nil));
                 false -> nil
             end,
             al_vec([true, al_at(Res, 1), Sig])
@@ -13881,7 +13929,7 @@ xal_emit_nonfuel_defuns_loop(Defuns, Nf, Tsigs, Tenv, Cg, Acc) ->
                         true -> Tsigs;
                         false -> al_put(Tsigs, al_car(Sig), al_cdr(Sig))
                     end,
-                    xal_emit_nonfuel_defuns_loop(al_cdr(Defuns), Nf, Tsigs2, Tenv, Cg, [al_at(Res, 1) | Acc])
+                    xal_emit_nonfuel_defuns_loop(al_cdr(Defuns), Nf, Tsigs2, Tenv, Cg, al_cons(al_at(Res, 1), Acc))
             end
     end.
 
@@ -13897,7 +13945,7 @@ xal_emit_defuns_loop(Defuns, Kind, Nf, Tenv, Acc) ->
                     _ -> xal_emit_wrapper_defun(al_car(Defuns), Nf, Tenv)
                 end
             end,
-            xal_emit_defuns_loop(al_cdr(Defuns), Kind, Nf, Tenv, [S | Acc])
+            xal_emit_defuns_loop(al_cdr(Defuns), Kind, Nf, Tenv, al_cons(S, Acc))
     end.
 
 %% Attempt typed Lean emission for a recursive or mutual function inside a scratch arena, returning its Lean text and newly registered signature if accepted.
@@ -13912,7 +13960,7 @@ xal_emit_rec_typed_arena(D, Cyc, Cg, Nf, Tsigs, Tenv) ->
         false ->
             Ts2 = al_at(Res, 2),
             Sig = case ((not (Ts2 =:= Tsigs)) andalso maps:is_key(Nm, Ts2)) of
-                true -> [Nm | maps:get(Nm, Ts2, nil)];
+                true -> al_cons(Nm, maps:get(Nm, Ts2, nil));
                 false -> nil
             end,
             al_vec([true, al_at(Res, 1), Sig])
@@ -13932,7 +13980,7 @@ xal_emit_rec_typed_loop(Defuns, Cyc, Cg, Nf, Tsigs, Tenv, Acc) ->
                         true -> Tsigs;
                         false -> al_put(Tsigs, al_car(Sig), al_cdr(Sig))
                     end,
-                    xal_emit_rec_typed_loop(al_cdr(Defuns), Cyc, Cg, Nf, Tsigs2, Tenv, [al_at(Res, 1) | Acc])
+                    xal_emit_rec_typed_loop(al_cdr(Defuns), Cyc, Cg, Nf, Tsigs2, Tenv, al_cons(al_at(Res, 1), Acc))
             end
     end.
 
@@ -13961,7 +14009,7 @@ xal_law_callees_bfs(Work, Cg, Nf, Seen, Acc) ->
                         Cg,
                         Nf,
                         al_put(Seen, Fn, true),
-                        [xal_lean_ident(Fn) | Acc]
+                        al_cons(xal_lean_ident(Fn), Acc)
                     )
             end
     end.
@@ -14013,7 +14061,7 @@ xal_emit_laws_loop(Laws, Nf, DefMap, Cg, Tenv, Acc) ->
                 DefMap,
                 Cg,
                 Tenv,
-                [xal_emit_law(al_car(Laws), Nf, DefMap, Cg, Tenv) | Acc]
+                al_cons(xal_emit_law(al_car(Laws), Nf, DefMap, Cg, Tenv), Acc)
             )
     end.
 
@@ -14025,10 +14073,10 @@ xal_split_defuns_loop(Defuns, Nf, Mut, Nonf, Mutf, Wrapf) ->
             D = al_car(Defuns),
             Nm = al_at(D, 0),
             case (not maps:is_key(Nm, Nf)) of
-                true -> xal_split_defuns_loop(al_cdr(Defuns), Nf, Mut, [D | Nonf], Mutf, Wrapf);
+                true -> xal_split_defuns_loop(al_cdr(Defuns), Nf, Mut, al_cons(D, Nonf), Mutf, Wrapf);
                 false -> case maps:is_key(Nm, Mut) of
-                    true -> xal_split_defuns_loop(al_cdr(Defuns), Nf, Mut, Nonf, [D | Mutf], Wrapf);
-                    false -> xal_split_defuns_loop(al_cdr(Defuns), Nf, Mut, Nonf, Mutf, [D | Wrapf])
+                    true -> xal_split_defuns_loop(al_cdr(Defuns), Nf, Mut, Nonf, al_cons(D, Mutf), Wrapf);
+                    false -> xal_split_defuns_loop(al_cdr(Defuns), Nf, Mut, Nonf, Mutf, al_cons(D, Wrapf))
                 end
             end
     end.
@@ -14037,11 +14085,11 @@ xal_split_defuns_loop(Defuns, Nf, Mut, Nonf, Mutf, Wrapf) ->
 %% Validates each arm of an `(or ...)` pattern independently against outer pattern variables for duplicates.
 xal_check_dup_pvars_or(Arms, Seen, Vmap, Smap) ->
     case (Arms =:= nil orelse Arms =:= []) of
-        true -> [true | Seen];
+        true -> al_cons(true, Seen);
         false ->
             xal_let_ok(
                 (r(xal_check_dup_pvars_pat(al_car(Arms), Seen, Vmap, Smap)))(),
-                xal_check_dup_pvars_or(al_cdr(Arms), Seen, Vmap, Smap)
+                [xal_check_dup_pvars_or(al_cdr(Arms), Seen, Vmap, Smap)]
             )
     end.
 
@@ -14100,7 +14148,7 @@ xal_keys_in_p(Ks, M) ->
 %% an alternative's body can never silently read an outer binding.
 xal_check_or_alts_sym(Arms, Vmap) ->
     case (Arms =:= nil orelse Arms =:= []) of
-        true -> [nil | "Match error: invalid or-pattern"];
+        true -> al_cons(nil, "Match error: invalid or-pattern");
         false ->
             Ref = xal_or_alt_vars(al_car(Arms), Vmap, #{}),
             xal_check_or_alts_sym_loop(al_cdr(Arms), Vmap, Ref)
@@ -14114,18 +14162,18 @@ xal_check_or_alts_sym_loop(Arms, Vmap, Ref) ->
             Vs = xal_or_alt_vars(al_car(Arms), Vmap, #{}),
             case ((al_len(Vs) =:= al_len(Ref)) andalso al_truthy(xal_keys_in_p(maps:keys(Vs), Ref))) of
                 true -> xal_check_or_alts_sym_loop(al_cdr(Arms), Vmap, Ref);
-                false -> [nil | "Match error: or-pattern alternatives must bind identical variables"]
+                false -> al_cons(nil, "Match error: or-pattern alternatives must bind identical variables")
             end
     end.
 
 %% Checks a sequence of sub-patterns for duplicate variable bindings after Lean identifier sanitization.
 xal_check_dup_pvars_list(Pats, Seen, Vmap, Smap) ->
     case (Pats =:= nil orelse Pats =:= []) of
-        true -> [true | Seen];
+        true -> al_cons(true, Seen);
         false ->
             xal_let_ok(
                 (r(xal_check_dup_pvars_pat(al_car(Pats), Seen, Vmap, Smap)))(),
-                xal_check_dup_pvars_list(al_cdr(Pats), r, Vmap, Smap)
+                [xal_check_dup_pvars_list(al_cdr(Pats), r, Vmap, Smap)]
             )
     end.
 
@@ -14135,18 +14183,18 @@ xal_check_dup_pvars_pat(Pat, Seen, Vmap, Smap) ->
         (Pat =:= true) orelse
         is_number(Pat) orelse
         is_list(Pat)) of
-        true -> [true | Seen];
+        true -> al_cons(true, Seen);
         false -> case is_atom(Pat) of
             true -> case ((Pat =:= '_') orelse
                 ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
                     maps:is_key(Pat, Vmap) andalso
                     al_null(al_at(maps:get(Pat, Vmap, nil), 2)))) of
-                true -> [true | Seen];
+                true -> al_cons(true, Seen);
                 false ->
                     Lid = xal_lean_ident(Pat),
                     case maps:is_key(Lid, Seen) of
-                        true -> [nil | ("Match error: duplicate pattern variable '" ++ al_str(Pat) ++ "' (Lean ident '" ++ Lid ++ "')")];
-                        false -> [true | al_put(Seen, Lid, al_str(Pat))]
+                        true -> al_cons(nil, ("Match error: duplicate pattern variable '" ++ al_str(Pat) ++ "' (Lean ident '" ++ Lid ++ "')"));
+                        false -> al_cons(true, al_put(Seen, Lid, al_str(Pat)))
                     end
             end;
             false -> case ((is_list(Pat) andalso Pat =/= []) andalso
@@ -14155,16 +14203,16 @@ xal_check_dup_pvars_pat(Pat, Seen, Vmap, Smap) ->
                 true -> Hd = al_car(Pat),
                 Args = al_cdr(Pat),
                 case ((Hd =:= quote) orelse (Hd =:= '__xa_vec_lit')) of
-                    true -> [true | Seen];
+                    true -> al_cons(true, Seen);
                     false -> case (Hd =:= 'or') of
                         true -> xal_let_ok(
                             (a__sym(xal_check_or_alts_sym(Args, Vmap)))(),
-                            xal_check_dup_pvars_or(Args, Seen, Vmap, Smap)
+                            [xal_check_dup_pvars_or(Args, Seen, Vmap, Smap)]
                         );
                         false -> xal_check_dup_pvars_list(Args, Seen, Vmap, Smap)
                     end
                 end;
-                false -> [true | Seen]
+                false -> al_cons(true, Seen)
             end
         end
     end.
@@ -14172,7 +14220,7 @@ xal_check_dup_pvars_pat(Pat, Seen, Vmap, Smap) ->
 %% Flattens `(or ...)` patterns in `match` clauses into `(vec pat has-guard from-or)` entries for exhaustiveness checking.
 xal_expand_match_clauses_chk_work(Work, Acc) ->
     case (Work =:= nil orelse Work =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Item = al_car(Work),
             Cl = al_at(Item, 0),
@@ -14195,7 +14243,7 @@ xal_expand_match_clauses_chk_work(Work, Acc) ->
                                         Acc
                                     )
                             end;
-                        false -> xal_expand_match_clauses_chk_work(al_cdr(Work), [al_vec([Pat, Hasg, FromOr]) | Acc])
+                        false -> xal_expand_match_clauses_chk_work(al_cdr(Work), al_cons(al_vec([Pat, Hasg, FromOr]), Acc))
                     end
             end
     end.
@@ -14277,15 +14325,15 @@ xal_match_exhaust_step(Cls, HasAdt, CovWild, UngBt, UngBf, SawGuard, PrevCov, Ad
             case al_truthy(SawGuard) of
                 true -> case (al_truthy(CovWild) orelse al_truthy(AdtCov) orelse al_truthy(BoolCov)) of
                     true -> [true];
-                    false -> [nil | "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)"]
+                    false -> al_cons(nil, "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)")
                 end;
                 false -> case (al_truthy(HasAdt) andalso (not al_truthy(CovWild)) andalso (not al_truthy(AdtCov))) of
-                    true -> [nil | "Lean verify error: non-exhaustive ADT match"];
+                    true -> al_cons(nil, "Lean verify error: non-exhaustive ADT match");
                     false -> case (al_truthy(OnlyBool) andalso
                         (al_truthy(UngBt) orelse al_truthy(UngBf)) andalso
                         (not al_truthy(CovWild)) andalso
                         (not al_truthy(BoolCov))) of
-                        true -> [nil | "Lean verify error: non-exhaustive Bool match"];
+                        true -> al_cons(nil, "Lean verify error: non-exhaustive Bool match");
                         false -> [true]
                     end
                 end
@@ -14297,7 +14345,7 @@ xal_match_exhaust_step(Cls, HasAdt, CovWild, UngBt, UngBf, SawGuard, PrevCov, Ad
             FromOr = al_at(Item, 2),
             IsOrTElse = case al_truthy(FromOr) of true -> xal_pat_or_lit_t_p(Pat); false -> nil end,
             case (al_truthy(HasAdt) andalso al_truthy(IsOrTElse)) of
-                true -> [nil | "Lean verify error: t inside (or ...) is not an ADT wildcard"];
+                true -> al_cons(nil, "Lean verify error: t inside (or ...) is not an ADT wildcard");
                 false ->
                     IsLast = al_null(al_cdr(Cls)),
                     Vmap_1 = xal_tenv_vmap(Tenv),
@@ -14355,7 +14403,7 @@ xal_match_exhaust_step(Cls, HasAdt, CovWild, UngBt, UngBf, SawGuard, PrevCov, Ad
                     case al_truthy(Hasg) of
                         true ->
                             case (al_truthy(IsLast) andalso (not al_truthy(NowPrev))) of
-                                true -> [nil | "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)"];
+                                true -> al_cons(nil, "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)");
                                 false ->
                                     Nb = case al_truthy(OnlyBool) of
                                         true ->
@@ -14572,14 +14620,14 @@ xal_check_guarded_or(Pat, Hasg, Vmap) ->
         al_truthy(xaln_tag_p(Pat, 'or')) andalso
         (al_len(xal_or_alt_vars(Pat, Vmap, #{})) > 0) andalso
         (not al_truthy(xal_or_alts_disjoint_p(al_cdr(Pat), Vmap)))) of
-        true -> [nil | "Lean verify error: guarded or-pattern alternatives that bind variables must be disjoint"];
+        true -> al_cons(nil, "Lean verify error: guarded or-pattern alternatives that bind variables must be disjoint");
         false -> [true]
     end.
 
 %% Checks every arm of a `match` for duplicate pattern variables and queues guards and bodies for nested match checks.
 xal_check_match_dups_clauses(Clauses, Vmap, Smap, Stk, Tenv) ->
     case (Clauses =:= nil orelse Clauses =:= []) of
-        true -> [true | Stk];
+        true -> al_cons(true, Stk);
         false ->
             Cl = al_car(Clauses),
             case (not (is_list(Cl) andalso Cl =/= [])) of
@@ -14601,9 +14649,9 @@ xal_check_match_dups_clauses(Clauses, Vmap, Smap, Stk, Tenv) ->
                     end,
                     xal_let_ok(
                         (pr(xal_check_dup_pvars_pat(Pat, #{}, Vmap, Smap)))(),
-                        begin
+                        [begin
                             Stk0 = case al_truthy(Hasg) of
-                                true -> [Guard | Stk];
+                                true -> al_cons(Guard, Stk);
                                 false -> Stk
                             end,
                             Stk1 = case al_truthy(xal_proper_list_p(Body)) of
@@ -14611,7 +14659,7 @@ xal_check_match_dups_clauses(Clauses, Vmap, Smap, Stk, Tenv) ->
                                 false -> Stk0
                             end,
                             xal_check_match_dups_clauses(al_cdr(Clauses), Vmap, Smap, Stk1, Tenv)
-                        end
+                        end]
                     )
             end
     end.
@@ -14641,7 +14689,7 @@ xal_check_match_dups_loop(Stk, Tenv) ->
                                 true -> Cls = al_cdr(al_cdr(Expr)),
                                 Er = xal_expand_match_clauses_chk(Cls, nil),
                                 case al_null(al_car(Er)) of
-                                    true -> [nil | "Lean verify error: malformed match clause"];
+                                    true -> al_cons(nil, "Lean verify error: malformed match clause");
                                     false ->
                                         xal_let_ok(
                                             (exr(
@@ -14660,13 +14708,13 @@ xal_check_match_dups_loop(Stk, Tenv) ->
                                                     Tenv
                                                 )
                                             ))(),
-                                            begin
-                                                Stk1_1 = [al_car(al_cdr(Expr)) | Rem],
+                                            [begin
+                                                Stk1_1 = al_cons(al_car(al_cdr(Expr)), Rem),
                                                 xal_let_ok(
                                                     (cr(xal_check_match_dups_clauses(Cls, Vmap, Smap, Stk1_1, Tenv)))(),
-                                                    xal_check_match_dups_loop(cr, Tenv)
+                                                    [xal_check_match_dups_loop(cr, Tenv)]
                                                 )
-                                            end
+                                            end]
                                         )
                                 end;
                                 false -> Stk1_2 = case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
@@ -14708,8 +14756,8 @@ xal_collect_match_stk_loop(Forms, Tmap, Acc) ->
                             al_truthy(xaln_tag_p(F, 'verify-theorem'))) andalso
                         (xal_proper_list_len(F) >= 5) andalso
                         is_atom(al_car(al_cdr(F)))) of
-                        true -> xal_collect_match_stk_loop(al_cdr(Forms), Tmap, [al_nth(3, F) | [al_nth(4, F) | Acc]]);
-                        false -> xal_collect_match_stk_loop(al_cdr(Forms), Tmap, [F | Acc])
+                        true -> xal_collect_match_stk_loop(al_cdr(Forms), Tmap, [al_nth(3, F) | al_cons(al_nth(4, F), Acc)]);
+                        false -> xal_collect_match_stk_loop(al_cdr(Forms), Tmap, al_cons(F, Acc))
                     end
                 end
             end
@@ -14727,7 +14775,7 @@ xal_check_unique_sanitized_syms(Syms, Seen, Ctx) ->
             S = al_car(Syms),
             Lid = xal_lean_ident(S),
             case maps:is_key(Lid, Seen) of
-                true -> [nil | ("Lean identifier collision in " ++ Ctx ++ ": '" ++ al_str(S) ++ "' -> '" ++ Lid ++ "' (conflicts with '" ++ al_str(maps:get(Lid, Seen, nil)) ++ "')")];
+                true -> al_cons(nil, ("Lean identifier collision in " ++ Ctx ++ ": '" ++ al_str(S) ++ "' -> '" ++ Lid ++ "' (conflicts with '" ++ al_str(maps:get(Lid, Seen, nil)) ++ "')"));
                 false -> xal_check_unique_sanitized_syms(al_cdr(Syms), al_put(Seen, Lid, S), Ctx)
             end
     end.
@@ -14735,17 +14783,17 @@ xal_check_unique_sanitized_syms(Syms, Seen, Ctx) ->
 %% Registers a sanitized top-level Lean name and rejects collisions with earlier top-level or generated sibling names.
 xal_reg_top_name(Lid, Desc, SeenTop, SeenSibs) ->
     case maps:is_key(Lid, SeenTop) of
-        true -> [nil | ("Lean identifier collision: '" ++ Lid ++ "' (" ++ Desc ++ " conflicts with " ++ maps:get(Lid, SeenTop, nil) ++ ")")];
+        true -> al_cons(nil, ("Lean identifier collision: '" ++ Lid ++ "' (" ++ Desc ++ " conflicts with " ++ maps:get(Lid, SeenTop, nil) ++ ")"));
         false -> case ((not (SeenSibs =:= nil orelse SeenSibs =:= [])) andalso maps:is_key(Lid, SeenSibs)) of
-            true -> [nil | ("Lean identifier collision: '" ++ Lid ++ "' (" ++ Desc ++ " conflicts with generated " ++ maps:get(Lid, SeenSibs, nil) ++ ")")];
-            false -> [true | al_put(SeenTop, Lid, Desc)]
+            true -> al_cons(nil, ("Lean identifier collision: '" ++ Lid ++ "' (" ++ Desc ++ " conflicts with generated " ++ maps:get(Lid, SeenSibs, nil) ++ ")"));
+            false -> al_cons(true, al_put(SeenTop, Lid, Desc))
         end
     end.
 
 %% Verifies that every generated struct getter and `-with-` updater sanitizes to a unique top-level Lean name.
 xal_check_struct_op_names(Sn, Fields, SeenTop) ->
     case (Fields =:= nil orelse Fields =:= []) of
-        true -> [true | SeenTop];
+        true -> al_cons(true, SeenTop);
         false ->
             Fn = al_car(Fields),
             An = xal_lean_ident(xal_struct_op_sym_get(Sn, Fn)),
@@ -14754,14 +14802,14 @@ xal_check_struct_op_names(Sn, Fields, SeenTop) ->
             Fl = xal_lean_ident(Fn),
             xal_let_ok(
                 (r1(xal_reg_top_name(An, ("struct accessor " ++ Sl ++ "." ++ Fl), SeenTop, nil)))(r2(xal_reg_top_name(Un, ("struct updater " ++ Sl ++ "." ++ Fl), r1, nil))),
-                xal_check_struct_op_names(Sn, al_cdr(Fields), r2)
+                [xal_check_struct_op_names(Sn, al_cdr(Fields), r2)]
             )
     end.
 
 %% Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization.
 xal_check_variants_sanitized(Tname, Vs, SeenVars) ->
     case (Vs =:= nil orelse Vs =:= []) of
-        true -> [true | SeenVars];
+        true -> al_cons(true, SeenVars);
         false ->
             V = al_car(Vs),
             Vn = al_at(V, 0),
@@ -14769,11 +14817,11 @@ xal_check_variants_sanitized(Tname, Vs, SeenVars) ->
             case maps:is_key(Lv, SeenVars) of
                 true ->
                     Prev = maps:get(Lv, SeenVars, nil),
-                    [nil | ("Lean identifier collision for data variant '" ++ al_str(Vn) ++ "' -> '" ++ Lv ++ "' (conflicts with '" ++ al_str(al_cdr(Prev)) ++ "' in " ++ al_str(al_car(Prev)) ++ ")")];
+                    al_cons(nil, ("Lean identifier collision for data variant '" ++ al_str(Vn) ++ "' -> '" ++ Lv ++ "' (conflicts with '" ++ al_str(al_cdr(Prev)) ++ "' in " ++ al_str(al_car(Prev)) ++ ")"));
                 false ->
                     xal_let_ok(
                         (fr(xal_check_unique_sanitized_syms(al_at(V, 1), #{}, ("variant " ++ al_str(Vn) ++ " field"))))(),
-                        xal_check_variants_sanitized(Tname, al_cdr(Vs), al_put(SeenVars, Lv, [Tname | Vn]))
+                        [xal_check_variants_sanitized(Tname, al_cdr(Vs), al_put(SeenVars, Lv, al_cons(Tname, Vn)))]
                     )
             end
     end.
@@ -14798,22 +14846,22 @@ xal_check_tdecls_collisions(Tdecls, SeenTypes, SeenVars, SeenTop) ->
                             xal_let_ok_or(
                                 fun xal_fail_vec3/1,
                                 (vr(xal_check_variants_sanitized(Tn, al_at(Rec, 1), SeenVars)))(),
-                                xal_check_tdecls_collisions(al_cdr(Tdecls), St1, vr, Top1)
+                                [xal_check_tdecls_collisions(al_cdr(Tdecls), St1, vr, Top1)]
                             );
                         false ->
                             Fields = al_at(Rec, 1),
                             xal_let_ok_or(
                                 fun xal_fail_vec3/1,
                                 (fr(xal_check_unique_sanitized_syms(Fields, #{}, ("struct " ++ al_str(Tn) ++ " field"))))(),
-                                begin
+                                [begin
                                     MkLn = xal_lean_ident(xal_struct_op_sym_make(Tn)),
                                     PLn = xal_lean_ident(xal_struct_op_sym_pred(Tn)),
                                     xal_let_ok_or(
                                         fun xal_fail_vec3/1,
                                         (r1(xal_reg_top_name(MkLn, ("struct " ++ MkLn), Top1, nil)))(r2(xal_reg_top_name(PLn, ("struct " ++ PLn), r1, nil)), r3(xal_check_struct_op_names(Tn, Fields, r2))),
-                                        xal_check_tdecls_collisions(al_cdr(Tdecls), St1, SeenVars, r3)
+                                        [xal_check_tdecls_collisions(al_cdr(Tdecls), St1, SeenVars, r3)]
                                     )
-                                end
+                                end]
                             )
                     end
             end
@@ -14822,10 +14870,10 @@ xal_check_tdecls_collisions(Tdecls, SeenTypes, SeenVars, SeenTop) ->
 %% Reserves a generated `_int`, `_typed`, or `_spec` sibling identifier and rejects clashes with any declaration.
 xal_reg_sibling_name(Sib, Desc, SeenTop, SeenSibs) ->
     case maps:is_key(Sib, SeenTop) of
-        true -> [nil | ("Lean identifier collision: generated " ++ Desc ++ " '" ++ Sib ++ "' conflicts with " ++ maps:get(Sib, SeenTop, nil))];
+        true -> al_cons(nil, ("Lean identifier collision: generated " ++ Desc ++ " '" ++ Sib ++ "' conflicts with " ++ maps:get(Sib, SeenTop, nil)));
         false -> case maps:is_key(Sib, SeenSibs) of
-            true -> [nil | ("Lean identifier collision: generated " ++ Desc ++ " '" ++ Sib ++ "' conflicts with " ++ maps:get(Sib, SeenSibs, nil))];
-            false -> [true | al_put(SeenSibs, Sib, Desc)]
+            true -> al_cons(nil, ("Lean identifier collision: generated " ++ Desc ++ " '" ++ Sib ++ "' conflicts with " ++ maps:get(Sib, SeenSibs, nil)));
+            false -> al_cons(true, al_put(SeenSibs, Sib, Desc))
         end
     end.
 
@@ -14842,13 +14890,13 @@ xal_check_defuns_collisions(Defuns, SeenTop, SeenSibs) ->
                 fun xal_fail_vec3/1,
                 (pr(
                     case al_truthy(member(true, Params)) of
-                        true -> [nil | ("Lean verify error: parameter shadows t in " ++ al_str(Nm))];
+                        true -> al_cons(nil, ("Lean verify error: parameter shadows t in " ++ al_str(Nm)));
                         false -> xal_check_unique_sanitized_syms(Params, #{}, ("defun " ++ al_str(Nm) ++ " parameter"))
                     end
                 ))(top1(xal_reg_top_name(Lname, ("defun " ++ al_str(Nm)), SeenTop, SeenSibs)), sib1(
                     case al_truthy(xal_defun_pure_int_p(D)) of
                         true -> xal_reg_sibling_name((Lname ++ "_int"), ("unboxed " ++ al_str(Nm) ++ "_int"), top1, SeenSibs);
-                        false -> [true | SeenSibs]
+                        false -> al_cons(true, SeenSibs)
                     end
                 ), sib2(
                     case ((al_null(al_at(D, 12)) orelse
@@ -14860,15 +14908,15 @@ xal_check_defuns_collisions(Defuns, SeenTop, SeenSibs) ->
                             (not al_null(al_at(D, 7))) orelse
                             (not al_null(al_at(D, 8))))) of
                         true -> xal_reg_sibling_name((Lname ++ "_typed"), ("typed " ++ al_str(Nm) ++ "_typed"), top1, sib1);
-                        false -> [true | sib1]
+                        false -> al_cons(true, sib1)
                     end
                 ), r3(
                     case (not al_null(al_at(D, 7))) of
                         true -> xal_reg_sibling_name((Lname ++ "_spec"), ("spec theorem " ++ al_str(Nm) ++ "_spec"), top1, sib2);
-                        false -> [true | sib2]
+                        false -> al_cons(true, sib2)
                     end
                 )),
-                xal_check_defuns_collisions(al_cdr(Defuns), top1, r3)
+                [xal_check_defuns_collisions(al_cdr(Defuns), top1, r3)]
             )
     end.
 
@@ -14887,7 +14935,7 @@ xal_check_laws_collisions(Laws, SeenTop, SeenSibs) ->
                 false -> case (al_truthy(xal_proper_list_p(Vars)) andalso al_truthy(xal_all_symbols_p(Vars))) of
                     true -> xal_let_ok(
                         (vr(xal_check_unique_sanitized_syms(Vars, #{}, ("law " ++ al_str(Lnm) ++ " variable"))))(),
-                        xal_check_laws_collisions(al_cdr(Laws), al_cdr(R0), SeenSibs)
+                        [xal_check_laws_collisions(al_cdr(Laws), al_cdr(R0), SeenSibs)]
                     );
                     false -> xal_check_laws_collisions(al_cdr(Laws), al_cdr(R0), SeenSibs)
                 end
@@ -14900,7 +14948,7 @@ xal_check_laws_collisions(Laws, SeenTop, SeenSibs) ->
 xal_scope_push(Exprs, Vars, Work) ->
     case (Exprs =:= nil orelse Exprs =:= []) of
         true -> Work;
-        false -> xal_scope_push(al_cdr(Exprs), Vars, [[al_car(Exprs) | Vars] | Work])
+        false -> xal_scope_push(al_cdr(Exprs), Vars, al_cons(al_cons(al_car(Exprs), Vars), Work))
     end.
 
 %% Queues `let`/`let*` initializer expressions for call-head scope checking, extending lexical vars sequentially for `let*`.
@@ -14914,10 +14962,15 @@ xal_scope_let(Binds, Vars, Sequential, Work) ->
                 false -> nil
             end,
             NextVars = case (al_truthy(Sequential) andalso (not (Vsym =:= nil orelse Vsym =:= []))) of
-                true -> [Vsym | Vars];
+                true -> al_cons(Vsym, Vars);
                 false -> Vars
             end,
-            xal_scope_let(al_cdr(Binds), NextVars, Sequential, [[al_car(al_cdr(Binding)) | Vars] | Work])
+            xal_scope_let(
+                al_cdr(Binds),
+                NextVars,
+                Sequential,
+                al_cons(al_cons(al_car(al_cdr(Binding)), Vars), Work)
+            )
     end.
 
 %% Adds non-wildcard, non-nullary-ctor variables bound by a `match` pattern to the lexical variable list.
@@ -14927,7 +14980,7 @@ xal_scope_pattern_vars(Pat, Vars, Vmap) ->
         (not (Pat =:= true)) andalso
         (not (Pat =:= '_')) andalso
         (not (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))))) of
-        true -> [Pat | Vars];
+        true -> al_cons(Pat, Vars);
         false -> case ((is_list(Pat) andalso Pat =/= []) andalso
             (not al_truthy(xaln_tag_p(Pat, quote))) andalso
             al_truthy(xal_proper_list_p(Pat))) of
@@ -14967,7 +15020,7 @@ xal_scope_clauses(Clauses, Kind, Vars, Vmap, Work) ->
                     end,
                     ArmVars = xal_scope_pattern_vars(Pat, Vars, Vmap),
                     W1 = case al_truthy(Hasg) of
-                        true -> [[Guard | ArmVars] | Work];
+                        true -> al_cons(al_cons(Guard, ArmVars), Work);
                         false -> Work
                     end,
                     xal_scope_clauses(al_cdr(Clauses), Kind, Vars, Vmap, xal_scope_push(Body, ArmVars, W1));
@@ -14978,14 +15031,14 @@ xal_scope_clauses(Clauses, Kind, Vars, Vmap, Work) ->
 %% Queues `cond` clauses for scope checking and rejects unbound `else` (Alien `cond` uses `t` as default).
 xal_scope_cond_clauses(Clauses, Vars, Work) ->
     case (Clauses =:= nil orelse Clauses =:= []) of
-        true -> [true | Work];
+        true -> al_cons(true, Work);
         false ->
             Clause = al_car(Clauses),
             Test = al_car(Clause),
             case (Test =:= true) of
-                true -> [true | xal_scope_push(al_cdr(Clause), Vars, Work)];
+                true -> al_cons(true, xal_scope_push(al_cdr(Clause), Vars, Work));
                 false -> case ((Test =:= 'else') andalso (not al_truthy(member('else', Vars)))) of
-                    true -> [nil | "Lean verify error: cond requires a binding for else. Use t for the default clause"];
+                    true -> al_cons(nil, "Lean verify error: cond requires a binding for else. Use t for the default clause");
                     false -> xal_scope_cond_clauses(al_cdr(Clauses), Vars, xal_scope_push(Clause, Vars, Work))
                 end
             end
@@ -15017,7 +15070,7 @@ xal_check_call_scope_loop(Work, Vmap) ->
                                     xal_scope_push(
                                         al_cdr(al_cdr(Args)),
                                         xal_append_fast(al_car(Args), Vars),
-                                        [[al_car(al_cdr(Args)) | Vars] | Rest]
+                                        al_cons(al_cons(al_car(al_cdr(Args)), Vars), Rest)
                                     ),
                                     Vmap
                                 );
@@ -15029,11 +15082,11 @@ xal_check_call_scope_loop(Work, Vmap) ->
                                     end;
                                     false -> case ((Op =:= 'case') orelse (Op =:= match)) of
                                         true -> xal_check_call_scope_loop(
-                                            xal_scope_clauses(al_cdr(Args), Op, Vars, Vmap, [[al_car(Args) | Vars] | Rest]),
+                                            xal_scope_clauses(al_cdr(Args), Op, Vars, Vmap, al_cons(al_cons(al_car(Args), Vars), Rest)),
                                             Vmap
                                         );
                                         false -> case (al_truthy(member(Op, Vars)) andalso (not al_truthy(xal_pure_special_p(Op)))) of
-                                            true -> [nil | ("Lean verify error: indirect call to local binding " ++ al_str(Op))];
+                                            true -> al_cons(nil, ("Lean verify error: indirect call to local binding " ++ al_str(Op)));
                                             false -> xal_check_call_scope_loop(xal_scope_push(Args, Vars, Rest), Vmap)
                                         end
                                     end
@@ -15058,12 +15111,12 @@ xal_check_defun_scopes(Defuns, Vmap) ->
                 xal_scope_push(
                     al_at(D, 6),
                     Params,
-                    xal_scope_push(al_at(D, 7), [result | Params], xal_scope_push(al_at(D, 8), Params, nil))
+                    xal_scope_push(al_at(D, 7), al_cons(result, Params), xal_scope_push(al_at(D, 8), Params, nil))
                 )
             ),
             xal_let_ok(
                 (res(xal_check_call_scope_loop(Work, Vmap)))(),
-                xal_check_defun_scopes(al_cdr(Defuns), Vmap)
+                [xal_check_defun_scopes(al_cdr(Defuns), Vmap)]
             )
     end.
 
@@ -15078,10 +15131,10 @@ xal_check_law_scopes(Laws, Vmap) ->
                 (res(
                     case (al_truthy(xal_proper_list_p(Vars)) andalso (not al_truthy(member(true, Vars)))) of
                         true -> xal_check_call_scope_loop(xal_scope_push([al_nth(3, F), al_nth(4, F)], Vars, nil), Vmap);
-                        false -> [nil | "Lean verify error: invalid law variables"]
+                        false -> al_cons(nil, "Lean verify error: invalid law variables")
                     end
                 ))(),
-                xal_check_law_scopes(al_cdr(Laws), Vmap)
+                [xal_check_law_scopes(al_cdr(Laws), Vmap)]
             )
     end.
 
@@ -15090,11 +15143,11 @@ xal_check_lean_collisions(Tdecls, Defuns, Laws, Tenv) ->
     InitTop = al_put(al_put(#{}, "AVal", "prelude type AVal"), "aTrue", "prelude abbrev aTrue"),
     Tr = xal_check_tdecls_collisions(Tdecls, #{}, #{}, InitTop),
     case al_null(al_at(Tr, 0)) of
-        true -> [nil | al_at(Tr, 1)];
+        true -> al_cons(nil, al_at(Tr, 1));
         false ->
             Dr = xal_check_defuns_collisions(Defuns, al_at(Tr, 1), #{}),
             case al_null(al_at(Dr, 0)) of
-                true -> [nil | al_at(Dr, 1)];
+                true -> al_cons(nil, al_at(Dr, 1));
                 false ->
                     Lr = xal_check_laws_collisions(Laws, al_at(Dr, 1), al_at(Dr, 2)),
                     Vmap = xal_tenv_vmap(Tenv),
@@ -15105,7 +15158,7 @@ xal_check_lean_collisions(Tdecls, Defuns, Laws, Tenv) ->
                                 false -> xal_check_defun_scopes(Defuns, Vmap)
                             end
                         ))(),
-                        xal_check_law_scopes(Laws, Vmap)
+                        [xal_check_law_scopes(Laws, Vmap)]
                     )
             end
     end.
@@ -15199,7 +15252,7 @@ xal_check_div0_loop(Stk) ->
                                         false -> case ((Hd =:= 'case') andalso al_pairp(al_cdr(Expr))) of
                                             true -> Scrut = al_car(al_cdr(Expr)),
                                             Stk1_3 = xal_push_case_clauses(al_cdr(al_cdr(Expr)), Rem),
-                                            xal_check_div0_loop([Scrut | Stk1_3]);
+                                            xal_check_div0_loop(al_cons(Scrut, Stk1_3));
                                             false -> case ((Hd =:= match) andalso al_pairp(al_cdr(Expr))) of
                                                 true -> Scrut_1 = al_car(al_cdr(Expr)),
                                                 Mr = xal_push_match_clauses(al_cdr(al_cdr(Expr)), Rem),
@@ -15207,16 +15260,16 @@ xal_check_div0_loop(Stk) ->
                                                     true -> al_cdr(Mr);
                                                     false -> xal_push_case_clauses(al_cdr(al_cdr(Expr)), Rem)
                                                 end,
-                                                xal_check_div0_loop([Scrut_1 | Stk1_4]);
+                                                xal_check_div0_loop(al_cons(Scrut_1, Stk1_4));
                                                 false -> case (al_truthy(xal_div_op_p(Hd)) andalso
                                                     (xal_proper_list_len(Expr) =:= 3) andalso
                                                     al_truthy(xal_zero_lit_p(al_nth(2, Expr), xal_fx_div_op_p(Hd)))) of
-                                                    true -> [nil | "Lean verify error: division/mod by zero"];
+                                                    true -> al_cons(nil, "Lean verify error: division/mod by zero");
                                                     false -> case ((Hd =:= eq) andalso
                                                         (xal_proper_list_len(Expr) =:= 3) andalso
                                                         (not (al_truthy(xal_safe_eq_imm_p(al_nth(1, Expr))) orelse
                                                             al_truthy(xal_safe_eq_imm_p(al_nth(2, Expr)))))) of
-                                                        true -> [nil | "Lean verify error: eq requires at least one immediate literal (sym/nil/t/fixnum); use = or equal"];
+                                                        true -> al_cons(nil, "Lean verify error: eq requires at least one immediate literal (sym/nil/t/fixnum); use = or equal");
                                                         false -> Stk1_5 = case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
                                                             true -> xal_rev_append(al_cdr(Expr), Rem);
                                                             false -> Rem
@@ -15293,7 +15346,7 @@ xal_collect_pat_vars(Pat, Vmap, Acc) ->
                     maps:is_key(Pat, Vmap) andalso
                     al_null(al_at(maps:get(Pat, Vmap, nil), 2)))) of
                 true -> Acc;
-                false -> [Pat | Acc]
+                false -> al_cons(Pat, Acc)
             end;
             false -> case ((is_list(Pat) andalso Pat =/= []) andalso
                 al_truthy(xal_proper_list_p(Pat)) andalso
@@ -15314,9 +15367,9 @@ xal_extract_bind_syms(Raw, Acc) ->
         false ->
             P = al_car(Raw),
             case is_atom(P) of
-                true -> xal_extract_bind_syms(al_cdr(Raw), [P | Acc]);
+                true -> xal_extract_bind_syms(al_cdr(Raw), al_cons(P, Acc));
                 false -> case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P))) of
-                    true -> xal_extract_bind_syms(al_cdr(Raw), [al_car(P) | Acc]);
+                    true -> xal_extract_bind_syms(al_cdr(Raw), al_cons(al_car(P), Acc));
                     false -> xal_extract_bind_syms(al_cdr(Raw), Acc)
                 end
             end
@@ -15329,7 +15382,7 @@ xal_check_i64vec_list(Exprs, Vt, FnName, Vmap) ->
         false ->
             xal_let_ok(
                 (r(xal_check_i64vec_expr(al_car(Exprs), Vt, FnName, Vmap)))(),
-                xal_check_i64vec_list(al_cdr(Exprs), Vt, FnName, Vmap)
+                [xal_check_i64vec_list(al_cdr(Exprs), Vt, FnName, Vmap)]
             )
     end.
 
@@ -15371,7 +15424,7 @@ xal_audit_infer_val_kind(Rhs, Vt) ->
 %% Audits `let`/`let*` initializers for safe typed-vector ops while propagating fix61, length, and interval facts.
 xal_check_i64vec_let_binds_in(Binds, Vt, VtCur, SeqP, BoundSet, FnName, Vmap) ->
     case (Binds =:= nil orelse Binds =:= []) of
-        true -> [true | VtCur];
+        true -> al_cons(true, VtCur);
         false ->
             B = al_car(Binds),
             case ((is_list(B) andalso B =/= []) andalso (xal_proper_list_len(B) =:= 2)) of
@@ -15390,7 +15443,7 @@ xal_check_i64vec_let_binds_in(Binds, Vt, VtCur, SeqP, BoundSet, FnName, Vmap) ->
                     Rhs = al_car(al_cdr(B)),
                     xal_let_ok(
                         (r(xal_check_i64vec_expr(Rhs, EvVt, FnName, Vmap)))(),
-                        begin
+                        [begin
                             Vt1 = case (Vs =:= nil orelse Vs =:= []) of
                                 true -> VtCur;
                                 false -> xal_vt_clear_nz(VtCur, Vs)
@@ -15412,7 +15465,7 @@ xal_check_i64vec_let_binds_in(Binds, Vt, VtCur, SeqP, BoundSet, FnName, Vmap) ->
                                 false -> xal_vt_bind_i64vec_info_in(Vt2, Vs, Rhs, EvVt, BoundSet)
                             end,
                             xal_check_i64vec_let_binds_in(al_cdr(Binds), Vt, Vt3, SeqP, BoundSet, FnName, Vmap)
-                        end
+                        end]
                     );
                 false -> xal_check_i64vec_let_binds_in(al_cdr(Binds), Vt, VtCur, SeqP, BoundSet, FnName, Vmap)
             end
@@ -15445,7 +15498,7 @@ xal_check_i64vec_cond(Clauses, Vt, FnName, Vmap) ->
                                 false -> xal_check_i64vec_expr(Test, Vt, FnName, Vmap)
                             end
                         ))(),
-                        begin
+                        [begin
                             VtThen = case al_truthy(IsElse) of
                                 true -> Vt;
                                 false -> xal_vt_add_nz_from_pred(Test, Vt)
@@ -15458,7 +15511,7 @@ xal_check_i64vec_cond(Clauses, Vt, FnName, Vmap) ->
                                     false -> xal_check_i64vec_cond(al_cdr(Clauses), xal_vt_add_nz_from_pred(['not', Test], Vt), FnName, Vmap)
                                 end
                             end
-                        end
+                        end]
                     )
             end
     end.
@@ -15488,21 +15541,21 @@ xal_check_i64vec_match_clauses(Clauses, Vt, IsMatch, FnName, Vmap) ->
                                         false -> [true]
                                     end
                                 ))(),
-                                begin
+                                [begin
                                     VtBody = case al_truthy(Hasg) of
                                         true -> xal_vt_add_nz_from_pred(Guard, VtArm);
                                         false -> VtArm
                                     end,
                                     xal_let_ok(
                                         (rb(xal_check_i64vec_list(Body, VtBody, FnName, Vmap)))(),
-                                        xal_check_i64vec_match_clauses(al_cdr(Clauses), Vt, IsMatch, FnName, Vmap)
+                                        [xal_check_i64vec_match_clauses(al_cdr(Clauses), Vt, IsMatch, FnName, Vmap)]
                                     )
-                                end
+                                end]
                             )
                     end;
                     false -> xal_let_ok(
                         (rb(xal_check_i64vec_list(al_cdr(Cl), Vt, FnName, Vmap)))(),
-                        xal_check_i64vec_match_clauses(al_cdr(Clauses), Vt, IsMatch, FnName, Vmap)
+                        [xal_check_i64vec_match_clauses(al_cdr(Clauses), Vt, IsMatch, FnName, Vmap)]
                     )
                 end
             end
@@ -15527,20 +15580,20 @@ xal_check_i64vec_expr(Expr, Vt, FnName, Vmap) ->
                         al_truthy(xal_proper_list_p(al_car(al_cdr(Expr))))) of
                         true -> xal_let_ok(
                             (rb(xal_check_i64vec_let_binds(al_car(al_cdr(Expr)), Vt, Vt, (Hd =:= 'let*'), FnName, Vmap)))(),
-                            xal_check_i64vec_list(al_cdr(al_cdr(Expr)), rb, FnName, Vmap)
+                            [xal_check_i64vec_list(al_cdr(al_cdr(Expr)), rb, FnName, Vmap)]
                         );
                         false -> case (((Hd =:= 'mv-let') orelse (Hd =:= bind)) andalso
                             al_pairp(al_cdr(Expr)) andalso
                             al_pairp(al_cdr(al_cdr(Expr)))) of
                             true -> xal_let_ok(
                                 (rv(xal_check_i64vec_expr(al_nth(2, Expr), Vt, FnName, Vmap)))(),
-                                begin
+                                [begin
                                     Vt1 = case al_truthy(xal_proper_list_p(al_car(al_cdr(Expr)))) of
                                         true -> xal_vt_clear_syms(Vt, xal_extract_bind_syms(al_car(al_cdr(Expr)), nil));
                                         false -> Vt
                                     end,
                                     xal_check_i64vec_list(al_cdr(al_cdr(al_cdr(Expr))), Vt1, FnName, Vmap)
-                                end
+                                end]
                             );
                             false -> case ((Hd =:= lambda) andalso al_pairp(al_cdr(Expr))) of
                                 true -> Vt1_1 = case al_truthy(xal_proper_list_p(al_car(al_cdr(Expr)))) of
@@ -15554,7 +15607,7 @@ xal_check_i64vec_expr(Expr, Vt, FnName, Vmap) ->
                                     true -> CondE = al_nth(1, Expr),
                                     xal_let_ok(
                                         (rc(xal_check_i64vec_expr(CondE, Vt, FnName, Vmap)))(),
-                                        begin
+                                        [begin
                                             Rt = xal_check_i64vec_expr(al_nth(2, Expr), xal_vt_add_nz_from_pred(CondE, Vt), FnName, Vmap),
                                             case al_null(al_car(Rt)) of
                                                 true -> Rt;
@@ -15563,14 +15616,14 @@ xal_check_i64vec_expr(Expr, Vt, FnName, Vmap) ->
                                                     false -> [true]
                                                 end
                                             end
-                                        end
+                                        end]
                                     );
                                     false -> case (Hd =:= 'cond') of
                                         true -> xal_check_i64vec_cond(al_cdr(Expr), Vt, FnName, Vmap);
                                         false -> case (((Hd =:= match) orelse (Hd =:= 'case')) andalso al_pairp(al_cdr(Expr))) of
                                             true -> xal_let_ok(
                                                 (rs(xal_check_i64vec_expr(al_car(al_cdr(Expr)), Vt, FnName, Vmap)))(),
-                                                xal_check_i64vec_match_clauses(al_cdr(al_cdr(Expr)), Vt, (Hd =:= match), FnName, Vmap)
+                                                [xal_check_i64vec_match_clauses(al_cdr(al_cdr(Expr)), Vt, (Hd =:= match), FnName, Vmap)]
                                             );
                                             false -> case al_truthy(xal_vec_safe_op_p(Hd)) of
                                                 true -> Args = al_cdr(Expr),
@@ -15582,7 +15635,7 @@ xal_check_i64vec_expr(Expr, Vt, FnName, Vmap) ->
                                                     true -> Ra;
                                                     false -> case (al_truthy(xal_proper_list_p(Args)) andalso al_truthy(xal_vec_safe_p(Hd, Args, Vt))) of
                                                         true -> [true];
-                                                        false -> [nil | ("Lean verify error: unsafe " ++ al_str(Hd) ++ " in " ++ FnName ++ " (missing provable bounds, range, or matching length guard)")]
+                                                        false -> al_cons(nil, ("Lean verify error: unsafe " ++ al_str(Hd) ++ " in " ++ FnName ++ " (missing provable bounds, range, or matching length guard)"))
                                                     end
                                                 end;
                                                 false -> case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
@@ -15604,11 +15657,11 @@ xal_check_i64vec_expr(Expr, Vt, FnName, Vmap) ->
 %% Audits `requires` clauses for typed-vector safety while accumulating their predicate facts into `vt`.
 xal_check_i64vec_reqs(Reqs, Vt, FnName, Vmap) ->
     case (Reqs =:= nil orelse Reqs =:= []) of
-        true -> [true | Vt];
+        true -> al_cons(true, Vt);
         false ->
             xal_let_ok(
                 (r(xal_check_i64vec_expr(al_car(Reqs), Vt, FnName, Vmap)))(),
-                xal_check_i64vec_reqs(al_cdr(Reqs), xal_vt_add_nz_from_pred(al_car(Reqs), Vt), FnName, Vmap)
+                [xal_check_i64vec_reqs(al_cdr(Reqs), xal_vt_add_nz_from_pred(al_car(Reqs), Vt), FnName, Vmap)]
             )
     end.
 
@@ -15629,21 +15682,21 @@ xal_has_vec_safe_op_loop(Stk) ->
                             xal_has_vec_safe_op_loop(
                                 case (Tl =:= nil orelse Tl =:= []) of
                                     true -> Rem;
-                                    false -> [Tl | Rem]
+                                    false -> al_cons(Tl, Rem)
                                 end
                             )
                     end;
                     false -> case (is_list(Hd) andalso Hd =/= []) of
                         true -> xal_has_vec_safe_op_loop(
                             case (Tl =:= nil orelse Tl =:= []) of
-                                true -> [Hd | Rem];
-                                false -> [Hd | [Tl | Rem]]
+                                true -> al_cons(Hd, Rem);
+                                false -> [Hd | al_cons(Tl, Rem)]
                             end
                         );
                         false -> xal_has_vec_safe_op_loop(
                             case (Tl =:= nil orelse Tl =:= []) of
                                 true -> Rem;
-                                false -> [Tl | Rem]
+                                false -> al_cons(Tl, Rem)
                             end
                         )
                     end
@@ -15681,7 +15734,7 @@ xal_check_i64vec_defuns(Defuns, Smap, Dmap, Vmap) ->
                     Vt0 = xal_bind_i64_params_only(Params, Ptypes, #{}, Smap1, Dmap1, AllowBig),
                     xal_let_ok(
                         (vt(xal_check_i64vec_reqs(Reqs, Vt0, Nm, Vmap)))(rb(xal_check_i64vec_list(Body, vt, Nm, Vmap)), re(xal_check_i64vec_list(Ens, vt, Nm, Vmap)), rd(xal_check_i64vec_list(Decs, vt, Nm, Vmap))),
-                        xal_check_i64vec_defuns(al_cdr(Defuns), Smap, Dmap, Vmap)
+                        [xal_check_i64vec_defuns(al_cdr(Defuns), Smap, Dmap, Vmap)]
                     )
             end
     end.
@@ -15701,7 +15754,7 @@ xal_check_i64vec_laws(Laws, Vmap) ->
                         Vmap
                     )
                 ))(),
-                xal_check_i64vec_laws(al_cdr(Laws), Vmap)
+                [xal_check_i64vec_laws(al_cdr(Laws), Vmap)]
             )
     end.
 
@@ -15712,7 +15765,7 @@ xal_check_i64vec_top_other(TopOther, Vmap) ->
         false ->
             xal_let_ok(
                 (r(xal_check_i64vec_expr(al_car(TopOther), #{}, "top-level", Vmap)))(),
-                xal_check_i64vec_top_other(al_cdr(TopOther), Vmap)
+                [xal_check_i64vec_top_other(al_cdr(TopOther), Vmap)]
             )
     end.
 
@@ -15728,11 +15781,11 @@ xal_check_i64vec_parsed(Defuns, Laws, TopOther, Tenv) ->
                 false -> xal_check_i64vec_laws(Laws, Vmap)
             end
         )),
-        case ((TopOther =:= nil orelse TopOther =:= []) orelse
+        [case ((TopOther =:= nil orelse TopOther =:= []) orelse
             (not al_truthy(xal_has_vec_safe_op_loop(TopOther)))) of
             true -> [true];
             false -> xal_check_i64vec_top_other(TopOther, Vmap)
-        end
+        end]
     ).
 
 %% Runs the typed-vector soundness audit across law sides and top-level pure expressions.
@@ -15762,11 +15815,11 @@ xal_check_i64vec_top_nondefuns(Forms, Tmap, Vmap) ->
                                 Vmap
                             )
                         ))(),
-                        xal_check_i64vec_top_nondefuns(al_cdr(Forms), Tmap, Vmap)
+                        [xal_check_i64vec_top_nondefuns(al_cdr(Forms), Tmap, Vmap)]
                     );
                     false -> xal_let_ok(
                         (r(xal_check_i64vec_expr(F, #{}, "top-level", Vmap)))(),
-                        xal_check_i64vec_top_nondefuns(al_cdr(Forms), Tmap, Vmap)
+                        [xal_check_i64vec_top_nondefuns(al_cdr(Forms), Tmap, Vmap)]
                     )
                 end
             end
@@ -15779,7 +15832,7 @@ xal_check_i64vec_forms(Defuns, Forms, Tmap, Tenv) ->
     Vmap = xal_tenv_vmap(Tenv),
     xal_let_ok(
         (rd(xal_check_i64vec_defuns(Defuns, Smap, Dmap, Vmap)))(),
-        xal_check_i64vec_top_nondefuns(Forms, Tmap, Vmap)
+        [xal_check_i64vec_top_nondefuns(Forms, Tmap, Vmap)]
     ).
 
 %% Checks whether a byte is an ASCII letter or underscore allowed to start a module path segment.
@@ -15887,12 +15940,12 @@ xal_mod_has_forms_p(Forms) ->
 %% Ensures a module-local declaration/export symbol contains no `/` and returns its lowercased name.
 xal_mod_check_no_slash_sym(Sym, What) ->
     case ((not is_atom(Sym)) orelse (Sym =:= nil orelse Sym =:= []) orelse (Sym =:= true)) of
-        true -> [nil | ("Module error: expected identifier for " ++ What)];
+        true -> al_cons(nil, ("Module error: expected identifier for " ++ What));
         false ->
             S = al_str(Sym),
             case (xal_last_slash_loop(S, 0, -1) >= 0) of
-                true -> [nil | ("Module error: identifier cannot contain '/': " ++ S)];
-                false -> [true | string:lowercase(S)]
+                true -> al_cons(nil, ("Module error: identifier cannot contain '/': " ++ S));
+                false -> al_cons(true, string:lowercase(S))
             end
     end.
 
@@ -15972,33 +16025,33 @@ xal_mod_field_name_sym(Spec) ->
 %% Registers a module struct's generated getter (`S-f`) and updater (`S-with-f`) names in the module defmap.
 xal_mod_add_struct_defs(Nstr, Fields, Defmap) ->
     case (Fields =:= nil orelse Fields =:= []) of
-        true -> [true | Defmap];
+        true -> al_cons(true, Defmap);
         false ->
             xal_let_ok(
                 (fnm(xal_mod_check_no_slash_sym(xal_mod_field_name_sym(al_car(Fields)), ("field of struct " ++ Nstr))))(),
-                begin
+                [begin
                     D1 = al_put(Defmap, (Nstr ++ "-" ++ fnm), true),
                     D2 = al_put(D1, (Nstr ++ "-with-" ++ fnm), true),
                     xal_mod_add_struct_defs(Nstr, al_cdr(Fields), D2)
-                end
+                end]
             )
     end.
 
 %% Registers a module ADT variant's generated field accessor names (`V-f`) in the module defmap.
 xal_mod_add_data_var_defs(Vn, Fspecs, Defmap) ->
     case (Fspecs =:= nil orelse Fspecs =:= []) of
-        true -> [true | Defmap];
+        true -> al_cons(true, Defmap);
         false ->
             xal_let_ok(
                 (fr(xal_mod_check_no_slash_sym(xal_mod_field_name_sym(al_car(Fspecs)), ("field of variant " ++ Vn))))(),
-                xal_mod_add_data_var_defs(Vn, al_cdr(Fspecs), al_put(Defmap, (Vn ++ "-" ++ fr), true))
+                [xal_mod_add_data_var_defs(Vn, al_cdr(Fspecs), al_put(Defmap, (Vn ++ "-" ++ fr), true))]
             )
     end.
 
 %% Registers all variant constructors, predicates, field getters, and nullary/ctor tags for a module `data` form.
 xal_mod_add_data_vars(Tname, Vars, Defmap, Adtset, Mname) ->
     case (Vars =:= nil orelse Vars =:= []) of
-        true -> [true | [Defmap | Adtset]];
+        true -> [true | al_cons(Defmap, Adtset)];
         false ->
             V = al_car(Vars),
             Vsym = case is_atom(V) of
@@ -16010,7 +16063,7 @@ xal_mod_add_data_vars(Tname, Vars, Defmap, Adtset, Mname) ->
             end,
             xal_let_ok(
                 (vn(xal_mod_check_no_slash_sym(Vsym, ("variant of " ++ Tname))))(),
-                begin
+                [begin
                     Fspecs = case is_atom(V) of
                         true -> nil;
                         false -> case al_truthy(xal_proper_list_p(al_cdr(V))) of
@@ -16021,66 +16074,66 @@ xal_mod_add_data_vars(Tname, Vars, Defmap, Adtset, Mname) ->
                     D1 = al_put(al_put(Defmap, (vn ++ "-p"), true), vn, true),
                     xal_let_ok(
                         (dr(xal_mod_add_data_var_defs(vn, Fspecs, D1)))(),
-                        begin
+                        [begin
                             A1 = al_put(Adtset, vn, case (Fspecs =:= nil orelse Fspecs =:= []) of
                             true -> nullary;
                             false -> ctor
                         end),
                             xal_mod_add_data_vars(Tname, al_cdr(Vars), dr, A1, Mname)
-                        end
+                        end]
                     )
-                end
+                end]
             )
     end.
 
 %% Validates and collects exported symbol names from an `(export ...)` form inside a module.
 xal_mod_add_exports_loop(Syms, Mname, Exps) ->
     case (Syms =:= nil orelse Syms =:= []) of
-        true -> [true | Exps];
+        true -> al_cons(true, Exps);
         false ->
             xal_let_ok(
                 (sr(xal_mod_check_no_slash_sym(al_car(Syms), ("export in module " ++ Mname))))(),
-                xal_mod_add_exports_loop(al_cdr(Syms), Mname, [sr | Exps])
+                [xal_mod_add_exports_loop(al_cdr(Syms), Mname, al_cons(sr, Exps))]
             )
     end.
 
 %% Returns (cons t (vec (reverse exps) defmap typmap adtset (reverse imps))) or (cons nil err)
 xal_mod_scan_body(Body, Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps) ->
     case (Body =:= nil orelse Body =:= []) of
-        true -> [true | al_vec([lists:reverse(Exps), Defmap, Typmap, Adtset, lists:reverse(Imps)])];
+        true -> al_cons(true, al_vec([lists:reverse(Exps), Defmap, Typmap, Adtset, lists:reverse(Imps)]));
         false ->
             F = al_car(Body),
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F)))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
                     case (Hn =:= "module") of
-                        true -> [nil | "Module error: nested modules are not allowed"];
+                        true -> al_cons(nil, "Module error: nested modules are not allowed");
                         false -> case (Hn =:= "import") of
                             true -> Imps1 = case (al_truthy(xal_proper_list_p(F)) andalso
                                 al_pairp(al_cdr(F)) andalso
                                 is_atom(al_car(al_cdr(F))) andalso
                                 (not al_null(al_car(al_cdr(F)))) andalso
                                 (not (al_car(al_cdr(F)) =:= true))) of
-                                true -> [string:lowercase(al_str(al_car(al_cdr(F)))) | Imps];
+                                true -> al_cons(string:lowercase(al_str(al_car(al_cdr(F)))), Imps);
                                 false -> Imps
                             end,
                             xal_mod_scan_body(al_cdr(Body), Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps1);
                             false -> case (Hn =:= "export") of
                                 true -> case (not al_truthy(xal_proper_list_p(F))) of
-                                    true -> [nil | ("Module error: invalid export form in module " ++ Mname)];
+                                    true -> al_cons(nil, ("Module error: invalid export form in module " ++ Mname));
                                     false ->
                                         xal_let_ok(
                                             (er(xal_mod_add_exports_loop(al_cdr(F), Mname, Exps)))(),
-                                            xal_mod_scan_body(al_cdr(Body), Mname, BodyTmap, er, Defmap, Typmap, Adtset, Imps)
+                                            [xal_mod_scan_body(al_cdr(Body), Mname, BodyTmap, er, Defmap, Typmap, Adtset, Imps)]
                                         )
                                 end;
                                 false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
                                     true -> case (not (al_truthy(xal_proper_list_p(F)) andalso (xal_proper_list_len(F) >= 2))) of
-                                        true -> [nil | ("Module error: malformed " ++ Hn ++ " in module " ++ Mname)];
+                                        true -> al_cons(nil, ("Module error: malformed " ++ Hn ++ " in module " ++ Mname));
                                         false ->
                                             xal_let_ok(
                                                 (hr(xal_parse_defun_header_checked(al_car(al_cdr(F)))))(nr(xal_mod_check_no_slash_sym(al_car(hr), (Hn ++ " in module " ++ Mname)))),
-                                                xal_mod_scan_body(
+                                                [xal_mod_scan_body(
                                                     al_cdr(Body),
                                                     Mname,
                                                     BodyTmap,
@@ -16089,16 +16142,16 @@ xal_mod_scan_body(Body, Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps) ->
                                                     Typmap,
                                                     Adtset,
                                                     Imps
-                                                )
+                                                )]
                                             )
                                     end;
                                     false -> case (Hn =:= "defvar") of
                                         true -> case (not (al_truthy(xal_proper_list_p(F)) andalso (xal_proper_list_len(F) >= 2))) of
-                                            true -> [nil | ("Module error: malformed " ++ Hn ++ " in module " ++ Mname)];
+                                            true -> al_cons(nil, ("Module error: malformed " ++ Hn ++ " in module " ++ Mname));
                                             false ->
                                                 xal_let_ok(
                                                     (nr(xal_mod_check_no_slash_sym(al_car(al_cdr(F)), (Hn ++ " in module " ++ Mname))))(),
-                                                    xal_mod_scan_body(
+                                                    [xal_mod_scan_body(
                                                         al_cdr(Body),
                                                         Mname,
                                                         BodyTmap,
@@ -16107,16 +16160,16 @@ xal_mod_scan_body(Body, Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps) ->
                                                         Typmap,
                                                         Adtset,
                                                         Imps
-                                                    )
+                                                    )]
                                                 )
                                         end;
                                         false -> case (Hn =:= "type") of
                                             true -> case (not (al_truthy(xal_proper_list_p(F)) andalso (xal_proper_list_len(F) =:= 3))) of
-                                                true -> [nil | ("Type error: malformed type alias in module " ++ Mname)];
+                                                true -> al_cons(nil, ("Type error: malformed type alias in module " ++ Mname));
                                                 false ->
                                                     xal_let_ok(
                                                         (hr(xal_parse_type_alias_header_checked(al_car(al_cdr(F)))))(aname(xal_mod_check_no_slash_sym(al_car(hr), ("type alias in module " ++ Mname)))),
-                                                        xal_mod_scan_body(
+                                                        [xal_mod_scan_body(
                                                             al_cdr(Body),
                                                             Mname,
                                                             BodyTmap,
@@ -16125,7 +16178,7 @@ xal_mod_scan_body(Body, Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps) ->
                                                             al_put(Typmap, aname, xal_proper_list_len(al_cdr(hr))),
                                                             Adtset,
                                                             Imps
-                                                        )
+                                                        )]
                                                     )
                                             end;
                                             false -> case ((Hn =:= "law") orelse (Hn =:= "bidi-law") orelse (Hn =:= "verify-theorem")) of
@@ -16133,31 +16186,31 @@ xal_mod_scan_body(Body, Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps) ->
                                                     true ->
                                                         xal_let_ok(
                                                             (nr(xal_mod_check_no_slash_sym(al_car(al_cdr(F)), (Hn ++ " in module " ++ Mname))))(),
-                                                            xal_mod_scan_body(al_cdr(Body), Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps)
+                                                            [xal_mod_scan_body(al_cdr(Body), Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps)]
                                                         );
                                                     false -> xal_mod_scan_body(al_cdr(Body), Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps)
                                                 end;
                                                 false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
                                                     true -> case (not (al_truthy(xal_proper_list_p(F)) andalso al_pairp(al_cdr(F)))) of
-                                                        true -> [nil | ("Module error: invalid struct in module " ++ Mname)];
+                                                        true -> al_cons(nil, ("Module error: invalid struct in module " ++ Mname));
                                                         false ->
                                                             Hdr = xal_parse_type_header(al_car(al_cdr(F))),
                                                             case (Hdr =:= nil orelse Hdr =:= []) of
-                                                                true -> [nil | ("Module error: invalid struct header in module " ++ Mname)];
+                                                                true -> al_cons(nil, ("Module error: invalid struct header in module " ++ Mname));
                                                                 false ->
                                                                     xal_let_ok(
                                                                         (sname(xal_mod_check_no_slash_sym(al_car(Hdr), ("struct in module " ++ Mname))))(),
-                                                                        begin
+                                                                        [begin
                                                                             Tparams = al_cdr(Hdr),
                                                                             Fields = xal_defstruct_raw_fields_with(al_cdr(al_cdr(F)), BodyTmap, Tparams),
                                                                             Pres = xal_parse_param_list(Fields),
                                                                             case (al_null(al_car(Pres)) orelse (not al_null(al_at(al_cdr(Pres), 3)))) of
-                                                                                true -> [nil | ("Module error: invalid struct fields in " ++ sname)];
+                                                                                true -> al_cons(nil, ("Module error: invalid struct fields in " ++ sname));
                                                                                 false ->
                                                                                     D0 = al_put(al_put(al_put(Defmap, (sname ++ "-p"), true), ("make-" ++ sname), true), sname, true),
                                                                                     xal_let_ok(
                                                                                         (dr(xal_mod_add_struct_defs(sname, Fields, D0)))(),
-                                                                                        xal_mod_scan_body(
+                                                                                        [xal_mod_scan_body(
                                                                                             al_cdr(Body),
                                                                                             Mname,
                                                                                             BodyTmap,
@@ -16166,29 +16219,29 @@ xal_mod_scan_body(Body, Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps) ->
                                                                                             al_put(Typmap, sname, xal_proper_list_len(Tparams)),
                                                                                             Adtset,
                                                                                             Imps
-                                                                                        )
+                                                                                        )]
                                                                                     )
                                                                             end
-                                                                        end
+                                                                        end]
                                                                     )
                                                             end
                                                     end;
                                                     false -> case (Hn =:= "data") of
                                                         true -> case (not (al_truthy(xal_proper_list_p(F)) andalso al_pairp(al_cdr(F)))) of
-                                                            true -> [nil | ("Module error: invalid data type in module " ++ Mname)];
+                                                            true -> al_cons(nil, ("Module error: invalid data type in module " ++ Mname));
                                                             false ->
                                                                 Hdr_1 = xal_parse_type_header(al_car(al_cdr(F))),
                                                                 case (Hdr_1 =:= nil orelse Hdr_1 =:= []) of
-                                                                    true -> [nil | ("Module error: invalid data header in module " ++ Mname)];
+                                                                    true -> al_cons(nil, ("Module error: invalid data header in module " ++ Mname));
                                                                     false ->
                                                                         xal_let_ok(
                                                                             (tname(xal_mod_check_no_slash_sym(al_car(Hdr_1), ("data type in module " ++ Mname))))(),
-                                                                            begin
+                                                                            [begin
                                                                                 Tparams_1 = al_cdr(Hdr_1),
                                                                                 D0_1 = al_put(al_put(Defmap, (tname ++ "-p"), true), tname, true),
                                                                                 xal_let_ok(
                                                                                     (vr(xal_mod_add_data_vars(tname, al_cdr(al_cdr(F)), D0_1, Adtset, Mname)))(),
-                                                                                    xal_mod_scan_body(
+                                                                                    [xal_mod_scan_body(
                                                                                         al_cdr(Body),
                                                                                         Mname,
                                                                                         BodyTmap,
@@ -16197,9 +16250,9 @@ xal_mod_scan_body(Body, Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps) ->
                                                                                         al_put(Typmap, tname, xal_proper_list_len(Tparams_1)),
                                                                                         al_cdr(vr),
                                                                                         Imps
-                                                                                    )
+                                                                                    )]
                                                                                 )
-                                                                            end
+                                                                            end]
                                                                         )
                                                                 end
                                                         end;
@@ -16220,11 +16273,11 @@ xal_mod_scan_body(Body, Mname, BodyTmap, Exps, Defmap, Typmap, Adtset, Imps) ->
 %% Verifies that every symbol listed in a module's `(export ...)` clauses is actually defined in that module.
 xal_mod_verify_exports(Exps, Defmap, Mname, Acc) ->
     case (Exps =:= nil orelse Exps =:= []) of
-        true -> [true | Acc];
+        true -> al_cons(true, Acc);
         false ->
             E = al_car(Exps),
             case (not maps:is_key(E, Defmap)) of
-                true -> [nil | ("Module error: exported symbol " ++ E ++ " is not defined in module " ++ Mname)];
+                true -> al_cons(nil, ("Module error: exported symbol " ++ E ++ " is not defined in module " ++ Mname));
                 false -> xal_mod_verify_exports(al_cdr(Exps), Defmap, Mname, al_put(Acc, E, true))
             end
     end.
@@ -16232,7 +16285,7 @@ xal_mod_verify_exports(Exps, Defmap, Mname, Acc) ->
 %% Module record in modmap: (vec expmap defmap typmap adtset imps)
 xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Topadt) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [true | al_vec([Modmap, lists:reverse(ModOrder), Topdefs, Toptypes, Topadt])];
+        true -> al_cons(true, al_vec([Modmap, lists:reverse(ModOrder), Topdefs, Toptypes, Topadt]));
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F)))) of
@@ -16244,18 +16297,18 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                             (not is_atom(al_car(al_cdr(F)))) orelse
                             al_null(al_car(al_cdr(F))) orelse
                             (al_car(al_cdr(F)) =:= true)) of
-                            true -> [nil | "Module error: expected (module name ...)"];
+                            true -> al_cons(nil, "Module error: expected (module name ...)");
                             false ->
                                 Mname = string:lowercase(al_str(al_car(al_cdr(F)))),
                                 case (not al_truthy(xal_mod_valid_name_p(Mname))) of
-                                    true -> [nil | ("Module error: invalid module name " ++ al_str(al_car(al_cdr(F))))];
+                                    true -> al_cons(nil, ("Module error: invalid module name " ++ al_str(al_car(al_cdr(F)))));
                                     false -> case maps:is_key(Mname, Modmap) of
-                                        true -> [nil | ("Module error: duplicate module " ++ Mname)];
+                                        true -> al_cons(nil, ("Module error: duplicate module " ++ Mname));
                                         false -> Body = al_cdr(al_cdr(F)),
                                         BodyTmap = xal_mod_collect_body_tnames(Body, TopSymTmap),
                                         xal_let_ok(
                                             (sc(xal_mod_scan_body(Body, Mname, BodyTmap, nil, #{}, #{}, #{}, nil)))(),
-                                            begin
+                                            [begin
                                                 Exps = al_at(sc, 0),
                                                 Defmap = al_at(sc, 1),
                                                 Typmap = al_at(sc, 2),
@@ -16263,20 +16316,20 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                                 Imps = al_at(sc, 4),
                                                 xal_let_ok(
                                                     (vr(xal_mod_verify_exports(Exps, Defmap, Mname, #{})))(),
-                                                    begin
+                                                    [begin
                                                         Mrec = al_vec([vr, Defmap, Typmap, Adtset, Imps]),
                                                         xal_mod_collect_loop(
                                                             al_cdr(Forms),
                                                             TopSymTmap,
                                                             al_put(Modmap, Mname, Mrec),
-                                                            [Mname | ModOrder],
+                                                            al_cons(Mname, ModOrder),
                                                             Topdefs,
                                                             Toptypes,
                                                             Topadt
                                                         )
-                                                    end
+                                                    end]
                                                 )
-                                            end
+                                            end]
                                         )
                                     end
                                 end
@@ -16287,7 +16340,7 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                 false ->
                                     xal_let_ok(
                                         (hr(xal_parse_defun_header_checked(al_car(al_cdr(F)))))(nr(xal_mod_check_no_slash_sym(al_car(hr), Hn))),
-                                        xal_mod_collect_loop(
+                                        [xal_mod_collect_loop(
                                             al_cdr(Forms),
                                             TopSymTmap,
                                             Modmap,
@@ -16295,7 +16348,7 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                             al_put(Topdefs, nr, true),
                                             Toptypes,
                                             Topadt
-                                        )
+                                        )]
                                     )
                             end;
                             false -> case (Hn =:= "defvar") of
@@ -16304,7 +16357,7 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                     false ->
                                         xal_let_ok(
                                             (nr(xal_mod_check_no_slash_sym(al_car(al_cdr(F)), Hn)))(),
-                                            xal_mod_collect_loop(
+                                            [xal_mod_collect_loop(
                                                 al_cdr(Forms),
                                                 TopSymTmap,
                                                 Modmap,
@@ -16312,16 +16365,16 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                                 al_put(Topdefs, nr, true),
                                                 Toptypes,
                                                 Topadt
-                                            )
+                                            )]
                                         )
                                 end;
                                 false -> case (Hn =:= "type") of
                                     true -> case (not (al_truthy(xal_proper_list_p(F)) andalso (xal_proper_list_len(F) =:= 3))) of
-                                        true -> [nil | "Type error: malformed type alias"];
+                                        true -> al_cons(nil, "Type error: malformed type alias");
                                         false ->
                                             xal_let_ok(
                                                 (hr(xal_parse_type_alias_header_checked(al_car(al_cdr(F)))))(aname(xal_mod_check_no_slash_sym(al_car(hr), "type alias"))),
-                                                xal_mod_collect_loop(
+                                                [xal_mod_collect_loop(
                                                     al_cdr(Forms),
                                                     TopSymTmap,
                                                     Modmap,
@@ -16329,7 +16382,7 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                                     Topdefs,
                                                     al_put(Toptypes, aname, xal_proper_list_len(al_cdr(hr))),
                                                     Topadt
-                                                )
+                                                )]
                                             )
                                     end;
                                     false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
@@ -16342,7 +16395,7 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                                     false ->
                                                         xal_let_ok(
                                                             (sr(xal_mod_check_no_slash_sym(al_car(Hdr), "struct")))(),
-                                                            xal_mod_collect_loop(
+                                                            [xal_mod_collect_loop(
                                                                 al_cdr(Forms),
                                                                 TopSymTmap,
                                                                 Modmap,
@@ -16350,7 +16403,7 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                                                 Topdefs,
                                                                 al_put(Toptypes, sr, xal_proper_list_len(al_cdr(Hdr))),
                                                                 Topadt
-                                                            )
+                                                            )]
                                                         )
                                                 end
                                         end;
@@ -16364,7 +16417,7 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                                         false ->
                                                             xal_let_ok(
                                                                 (tr(xal_mod_check_no_slash_sym(al_car(Hdr_1), "data")))(vr(xal_mod_add_data_vars(tr, al_cdr(al_cdr(F)), Topdefs, Topadt, ""))),
-                                                                xal_mod_collect_loop(
+                                                                [xal_mod_collect_loop(
                                                                     al_cdr(Forms),
                                                                     TopSymTmap,
                                                                     Modmap,
@@ -16372,7 +16425,7 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
                                                                     al_car(vr),
                                                                     al_put(Toptypes, tr, xal_proper_list_len(al_cdr(Hdr_1))),
                                                                     al_cdr(vr)
-                                                                )
+                                                                )]
                                                             )
                                                     end
                                             end;
@@ -16390,12 +16443,12 @@ xal_mod_collect_loop(Forms, TopSymTmap, Modmap, ModOrder, Topdefs, Toptypes, Top
 %% Formats a circular module import path (`a -> b -> a`) from the DFS active stack for error reporting.
 xal_mod_fmt_cycle_loop(Active, Target, Acc) ->
     case (Active =:= nil orelse Active =:= []) of
-        true -> xal_join([Target | Acc], " -> ");
+        true -> xal_join(al_cons(Target, Acc), " -> ");
         false ->
             M = al_car(Active),
             case (M =:= Target) of
-                true -> xal_join([M | Acc], " -> ");
-                false -> xal_mod_fmt_cycle_loop(al_cdr(Active), Target, [M | Acc])
+                true -> xal_join(al_cons(M, Acc), " -> ");
+                false -> xal_mod_fmt_cycle_loop(al_cdr(Active), Target, al_cons(M, Acc))
             end
     end.
 
@@ -16406,7 +16459,7 @@ xal_mod_push_cycle_deps(Imps, Modmap, Stk) ->
         false ->
             Imp = al_car(Imps),
             case maps:is_key(Imp, Modmap) of
-                true -> xal_mod_push_cycle_deps(al_cdr(Imps), Modmap, [[visit | Imp] | Stk]);
+                true -> xal_mod_push_cycle_deps(al_cdr(Imps), Modmap, al_cons(al_cons(visit, Imp), Stk));
                 false -> xal_mod_push_cycle_deps(al_cdr(Imps), Modmap, Stk)
             end
     end.
@@ -16431,11 +16484,11 @@ xal_mod_cycle_dfs_loop(Stk, Visiting, Active, Visited, Modmap) ->
                 false -> case maps:is_key(Mname, Visited) of
                     true -> xal_mod_cycle_dfs_loop(Rem, Visiting, Active, Visited, Modmap);
                     false -> case maps:is_key(Mname, Visiting) of
-                        true -> [nil | ("Module error: circular import detected: " ++ xal_mod_fmt_cycle_loop(Active, Mname, [Mname]))];
+                        true -> al_cons(nil, ("Module error: circular import detected: " ++ xal_mod_fmt_cycle_loop(Active, Mname, [Mname])));
                         false -> Imps = al_at(maps:get(Mname, Modmap, nil), 4),
-                        St1 = [[finish | Mname] | Rem],
+                        St1 = al_cons(al_cons(finish, Mname), Rem),
                         St2 = xal_mod_push_cycle_deps(lists:reverse(Imps), Modmap, St1),
-                        xal_mod_cycle_dfs_loop(St2, al_put(Visiting, Mname, true), [Mname | Active], Visited, Modmap)
+                        xal_mod_cycle_dfs_loop(St2, al_put(Visiting, Mname, true), al_cons(Mname, Active), Visited, Modmap)
                     end
                 end
             end
@@ -16445,7 +16498,7 @@ xal_mod_cycle_dfs_loop(Stk, Visiting, Active, Visited, Modmap) ->
 xal_mod_init_cycle_stk(ModOrder, Acc) ->
     case (ModOrder =:= nil orelse ModOrder =:= []) of
         true -> lists:reverse(Acc);
-        false -> xal_mod_init_cycle_stk(al_cdr(ModOrder), [[visit | al_car(ModOrder)] | Acc])
+        false -> xal_mod_init_cycle_stk(al_cdr(ModOrder), al_cons(al_cons(visit, al_car(ModOrder)), Acc))
     end.
 
 %% Checks the entire module dependency graph for circular imports before flattening.
@@ -16455,38 +16508,38 @@ xal_mod_check_cycles(ModOrder, Modmap) ->
 %% Validates every symbol in an `(import mod :only (...))` list against the target module's export map.
 xal_mod_parse_only_list(Syms, Tname, Expmap, Onlyset) ->
     case (Syms =:= nil orelse Syms =:= []) of
-        true -> [true | Onlyset];
+        true -> al_cons(true, Onlyset);
         false ->
             xal_let_ok(
                 (s(xal_mod_check_no_slash_sym(al_car(Syms), (":only import of " ++ Tname))))(),
-                case (not maps:is_key(s, Expmap)) of
-                    true -> [nil | ("Module error: symbol " ++ s ++ " is not exported by module " ++ Tname)];
+                [case (not maps:is_key(s, Expmap)) of
+                    true -> al_cons(nil, ("Module error: symbol " ++ s ++ " is not exported by module " ++ Tname));
                     false -> xal_mod_parse_only_list(al_cdr(Syms), Tname, Expmap, al_put(Onlyset, s, true))
-                end
+                end]
             )
     end.
 
 %% Parses `:as` alias and `:only` filter options on an `(import ...)` declaration, rejecting duplicates/unknowns.
 xal_mod_parse_imp_opts(Opts, Tname, Expmap, Alias, Onlyset, Hasonly) ->
     case (Opts =:= nil orelse Opts =:= []) of
-        true -> [true | al_vec([Alias, Onlyset, Hasonly])];
+        true -> al_cons(true, al_vec([Alias, Onlyset, Hasonly]));
         false ->
             Kw = al_car(Opts),
             case (not is_atom(Kw)) of
-                true -> [nil | ("Module error: invalid import option in import of " ++ Tname)];
+                true -> al_cons(nil, ("Module error: invalid import option in import of " ++ Tname));
                 false ->
                     Ks = string:lowercase(al_str(Kw)),
                     case (Ks =:= ":as") of
                         true -> case (not (Alias =:= nil orelse Alias =:= [])) of
-                            true -> [nil | ("Module error: duplicate :as option in import of " ++ Tname)];
+                            true -> al_cons(nil, ("Module error: duplicate :as option in import of " ++ Tname));
                             false -> case ((not al_pairp(al_cdr(Opts))) orelse
                                 (not is_atom(al_car(al_cdr(Opts)))) orelse
                                 al_null(al_car(al_cdr(Opts))) orelse
                                 (al_car(al_cdr(Opts)) =:= true)) of
-                                true -> [nil | ("Module error: invalid :as option in import of " ++ Tname)];
+                                true -> al_cons(nil, ("Module error: invalid :as option in import of " ++ Tname));
                                 false -> Al = string:lowercase(al_str(al_car(al_cdr(Opts)))),
                                 case (not al_truthy(xal_mod_valid_seg_p(Al))) of
-                                    true -> [nil | ("Module error: invalid import alias " ++ al_str(al_car(al_cdr(Opts))))];
+                                    true -> al_cons(nil, ("Module error: invalid import alias " ++ al_str(al_car(al_cdr(Opts)))));
                                     false -> xal_mod_parse_imp_opts(al_cdr(al_cdr(Opts)), Tname, Expmap, Al, Onlyset, Hasonly)
                                 end
                             end
@@ -16495,14 +16548,14 @@ xal_mod_parse_imp_opts(Opts, Tname, Expmap, Alias, Onlyset, Hasonly) ->
                             true -> case (al_truthy(Hasonly) orelse
                                 (not al_pairp(al_cdr(Opts))) orelse
                                 (not al_truthy(xal_proper_list_p(al_car(al_cdr(Opts)))))) of
-                                true -> [nil | ("Module error: invalid :only option in import of " ++ Tname)];
+                                true -> al_cons(nil, ("Module error: invalid :only option in import of " ++ Tname));
                                 false ->
                                     xal_let_ok(
                                         (xal_mod_parse_only_list(al_car(al_cdr(Opts)), Tname, Expmap, #{}))(),
-                                        xal_mod_parse_imp_opts(al_cdr(al_cdr(Opts)), Tname, Expmap, Alias, 'or', true)
+                                        [xal_mod_parse_imp_opts(al_cdr(al_cdr(Opts)), Tname, Expmap, Alias, 'or', true)]
                                     )
                             end;
-                            false -> [nil | ("Module error: unknown import option " ++ Ks)]
+                            false -> al_cons(nil, ("Module error: unknown import option " ++ Ks))
                         end
                     end
             end
@@ -16511,17 +16564,24 @@ xal_mod_parse_imp_opts(Opts, Tname, Expmap, Alias, Onlyset, Hasonly) ->
 %% Binds unqualified imported names in scope while rejecting conflicts with local defs or other imports.
 xal_mod_bind_unqual_keys(Keys, Tname, Curmod, Localdefs, Unqual) ->
     case (Keys =:= nil orelse Keys =:= []) of
-        true -> [true | Unqual];
+        true -> al_cons(true, Unqual);
         false ->
             K = al_car(Keys),
             case ((not (Curmod =:= nil orelse Curmod =:= [])) andalso maps:is_key(K, Localdefs)) of
-                true -> [nil | ("Module error: ambiguous import of " ++ K ++ " conflicts with local definition in " ++ Curmod)];
+                true -> al_cons(nil, ("Module error: ambiguous import of " ++ K ++ " conflicts with local definition in " ++ Curmod));
                 false ->
                     Prev = maps:get(K, Unqual, nil),
                     Nq = (Tname ++ "/" ++ K),
                     case ((not (Prev =:= nil orelse Prev =:= [])) andalso (not (al_cdr(Prev) =:= Nq))) of
-                        true -> [nil | ("Module error: ambiguous unqualified import of " ++ K ++ " from " ++ al_car(Prev) ++ " and " ++ Tname)];
-                        false -> xal_mod_bind_unqual_keys(al_cdr(Keys), Tname, Curmod, Localdefs, al_put(Unqual, K, [Tname | Nq]))
+                        true -> al_cons(nil, ("Module error: ambiguous unqualified import of " ++ K ++ " from " ++ al_car(Prev) ++ " and " ++ Tname));
+                        false ->
+                            xal_mod_bind_unqual_keys(
+                                al_cdr(Keys),
+                                Tname,
+                                Curmod,
+                                Localdefs,
+                                al_put(Unqual, K, al_cons(Tname, Nq))
+                            )
                     end
             end
     end.
@@ -16533,20 +16593,20 @@ xal_mod_process_import(Impform, Curmod, Localdefs, Unqual, Aliases, Modmap) ->
         (not is_atom(al_car(al_cdr(Impform)))) orelse
         al_null(al_car(al_cdr(Impform))) orelse
         (al_car(al_cdr(Impform)) =:= true)) of
-        true -> [nil | "Module error: invalid import declaration"];
+        true -> al_cons(nil, "Module error: invalid import declaration");
         false ->
             Tname = string:lowercase(al_str(al_car(al_cdr(Impform)))),
             case (not al_truthy(xal_mod_valid_name_p(Tname))) of
-                true -> [nil | ("Module error: invalid module name " ++ al_str(al_car(al_cdr(Impform))))];
+                true -> al_cons(nil, ("Module error: invalid module name " ++ al_str(al_car(al_cdr(Impform)))));
                 false -> case ((not (Curmod =:= nil orelse Curmod =:= [])) andalso (Tname =:= Curmod)) of
-                    true -> [nil | ("Module error: module cannot import itself: " ++ Curmod)];
+                    true -> al_cons(nil, ("Module error: module cannot import itself: " ++ Curmod));
                     false -> case (not maps:is_key(Tname, Modmap)) of
-                        true -> [nil | ("Module error: unknown module " ++ Tname)];
+                        true -> al_cons(nil, ("Module error: unknown module " ++ Tname));
                         false -> Mrec = maps:get(Tname, Modmap, nil),
                         Expmap = al_at(Mrec, 0),
                         xal_let_ok(
                             (op(xal_mod_parse_imp_opts(al_cdr(al_cdr(Impform)), Tname, Expmap, nil, #{}, nil)))(),
-                            begin
+                            [begin
                                 Alias = al_at(op, 0),
                                 Onlyset = al_at(op, 1),
                                 Hasonly = al_at(op, 2),
@@ -16564,19 +16624,19 @@ xal_mod_process_import(Impform, Curmod, Localdefs, Unqual, Aliases, Modmap) ->
                                 end,
                                 Aprev = maps:get(Apfx, Aliases, nil),
                                 case ((not (Aprev =:= nil orelse Aprev =:= [])) andalso (not (al_at(Aprev, 0) =:= Tname))) of
-                                    true -> [nil | ("Module error: duplicate import alias " ++ Apfx)];
+                                    true -> al_cons(nil, ("Module error: duplicate import alias " ++ Apfx));
                                     false ->
                                         Naliases = al_put(Aliases, Apfx, al_vec([Tname, Qallowed, Expmap])),
                                         case (Alias =:= nil orelse Alias =:= []) of
                                             true ->
                                                 xal_let_ok(
                                                     (ur(xal_mod_bind_unqual_keys(maps:keys(Allowed), Tname, Curmod, Localdefs, Unqual)))(),
-                                                    [true | [ur | Naliases]]
+                                                    [[true | al_cons(ur, Naliases)]]
                                                 );
-                                            false -> [true | [Unqual | Naliases]]
+                                            false -> [true | al_cons(Unqual, Naliases)]
                                         end
                                 end
-                            end
+                            end]
                         )
                     end
                 end
@@ -16635,13 +16695,13 @@ xal_mod_is_adt_ctor_p(Nm, Unqual, Env) ->
 %% Rewrites a value or type symbol to its canonical `mod/name` form, enforcing export/import visibility rules.
 xal_mod_rw_sym(S, Lex, Istype, Env) ->
     case ((not is_atom(S)) orelse (S =:= nil orelse S =:= []) orelse (S =:= true)) of
-        true -> [true | S];
+        true -> al_cons(true, S);
         false ->
             Nm = string:lowercase(al_str(S)),
             case ((Nm =:= "/") orelse (Nm =:= "fx/") orelse (Nm =:= "f64/")) of
-                true -> [true | S];
+                true -> al_cons(true, S);
                 false -> case ((not (Lex =:= nil orelse Lex =:= [])) andalso maps:is_key(Nm, Lex)) of
-                    true -> [true | S];
+                    true -> al_cons(true, S);
                     false -> Curmod = al_at(Env, 0),
                     Defmap = al_at(Env, 1),
                     Typmap = al_at(Env, 2),
@@ -16653,15 +16713,15 @@ xal_mod_rw_sym(S, Lex, Istype, Env) ->
                         true -> Pfx = al_sub(Nm, 0, Sl),
                         Mem = al_sub(Nm, al_wrap((Sl + 1)), al_len(Nm)),
                         case ((al_len(Pfx) =:= 0) orelse (al_len(Mem) =:= 0)) of
-                            true -> [nil | ("Module error: invalid qualified symbol " ++ Nm)];
+                            true -> al_cons(nil, ("Module error: invalid qualified symbol " ++ Nm));
                             false -> case (not maps:is_key(Pfx, Aliases)) of
                                 true -> case (not maps:is_key(Pfx, Modmap)) of
-                                    true -> [nil | ("Module error: undefined alias " ++ Pfx ++ " in " ++ Nm)];
+                                    true -> al_cons(nil, ("Module error: undefined alias " ++ Pfx ++ " in " ++ Nm));
                                     false ->
                                         Expmap = al_at(maps:get(Pfx, Modmap, nil), 0),
                                         case (not maps:is_key(Mem, Expmap)) of
-                                            true -> [nil | ("Module error: symbol " ++ Mem ++ " is not exported by module " ++ Pfx)];
-                                            false -> [nil | ("Module error: module " ++ Pfx ++ " is not imported for " ++ Nm)]
+                                            true -> al_cons(nil, ("Module error: symbol " ++ Mem ++ " is not exported by module " ++ Pfx));
+                                            false -> al_cons(nil, ("Module error: module " ++ Pfx ++ " is not imported for " ++ Nm))
                                         end
                                 end;
                                 false -> Arec = maps:get(Pfx, Aliases, nil),
@@ -16669,10 +16729,10 @@ xal_mod_rw_sym(S, Lex, Istype, Env) ->
                                 ImpAllowed = al_at(Arec, 1),
                                 ExpAllowed = al_at(Arec, 2),
                                 case (not maps:is_key(Mem, ExpAllowed)) of
-                                    true -> [nil | ("Module error: symbol " ++ Mem ++ " is not exported by module " ++ Tm)];
+                                    true -> al_cons(nil, ("Module error: symbol " ++ Mem ++ " is not exported by module " ++ Tm));
                                     false -> case (not maps:is_key(Mem, ImpAllowed)) of
-                                        true -> [nil | ("Module error: symbol " ++ Mem ++ " is not imported from module " ++ Tm)];
-                                        false -> [true | al_sym((Tm ++ "/" ++ Mem))]
+                                        true -> al_cons(nil, ("Module error: symbol " ++ Mem ++ " is not imported from module " ++ Tm));
+                                        false -> al_cons(true, al_sym((Tm ++ "/" ++ Mem)))
                                     end
                                 end
                             end
@@ -16681,23 +16741,23 @@ xal_mod_rw_sym(S, Lex, Istype, Env) ->
                             true -> case ((not (Curmod =:= nil orelse Curmod =:= [])) andalso
                                 (not (Typmap =:= nil orelse Typmap =:= [])) andalso
                                 maps:is_key(Nm, Typmap)) of
-                                true -> [true | al_sym((Curmod ++ "/" ++ Nm))];
+                                true -> al_cons(true, al_sym((Curmod ++ "/" ++ Nm)));
                                 false -> case ((not (Unqual =:= nil orelse Unqual =:= [])) andalso maps:is_key(Nm, Unqual)) of
                                     true -> Uhit = maps:get(Nm, Unqual, nil),
                                     case al_truthy(xal_mod_is_exported_type_p(al_car(Uhit), Nm, Modmap)) of
-                                        true -> [true | al_sym(al_cdr(Uhit))];
-                                        false -> [true | S]
+                                        true -> al_cons(true, al_sym(al_cdr(Uhit)));
+                                        false -> al_cons(true, S)
                                     end;
-                                    false -> [true | S]
+                                    false -> al_cons(true, S)
                                 end
                             end;
                             false -> case ((not (Curmod =:= nil orelse Curmod =:= [])) andalso
                                 (not (Defmap =:= nil orelse Defmap =:= [])) andalso
                                 maps:is_key(Nm, Defmap)) of
-                                true -> [true | al_sym((Curmod ++ "/" ++ Nm))];
+                                true -> al_cons(true, al_sym((Curmod ++ "/" ++ Nm)));
                                 false -> case ((not (Unqual =:= nil orelse Unqual =:= [])) andalso maps:is_key(Nm, Unqual)) of
-                                    true -> [true | al_sym(al_cdr(maps:get(Nm, Unqual, nil)))];
-                                    false -> [true | S]
+                                    true -> al_cons(true, al_sym(al_cdr(maps:get(Nm, Unqual, nil))));
+                                    false -> al_cons(true, S)
                                 end
                             end
                         end
@@ -16935,24 +16995,24 @@ xal_mod_looks_like_type_p(Expr, Env) ->
 xal_mod_rw_type_list(Xs, Tpset, Env, Kstk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xal_mod_rw_type_cont([true], Tpset, Env, Kstk);
-        false -> xal_mod_rw_type_eval(al_car(Xs), Tpset, Env, [al_vec([nil, al_cdr(Xs)]) | Kstk])
+        false -> xal_mod_rw_type_eval(al_car(Xs), Tpset, Env, al_cons(al_vec([nil, al_cdr(Xs)]), Kstk))
     end.
 
 %% CPS evaluator rewriting type symbols in a type expression while leaving `!`-prefixed linear types intact.
 xal_mod_rw_type_eval(Texpr, Tpset, Env, Kstk) ->
     case is_atom(Texpr) of
         true -> case ((Texpr =:= nil orelse Texpr =:= []) orelse (Texpr =:= true)) of
-            true -> xal_mod_rw_type_cont([true | Texpr], Tpset, Env, Kstk);
+            true -> xal_mod_rw_type_cont(al_cons(true, Texpr), Tpset, Env, Kstk);
             false ->
                 S = al_str(Texpr),
                 case ((al_len(S) > 0) andalso (al_at(S, 0) =:= 33)) of
-                    true -> xal_mod_rw_type_cont([true | Texpr], Tpset, Env, Kstk);
+                    true -> xal_mod_rw_type_cont(al_cons(true, Texpr), Tpset, Env, Kstk);
                     false -> xal_mod_rw_type_cont(xal_mod_rw_sym(Texpr, Tpset, true, Env), Tpset, Env, Kstk)
                 end
         end;
         false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso al_truthy(xal_proper_list_p(Texpr))) of
             true -> xal_mod_rw_type_list(Texpr, Tpset, Env, Kstk);
-            false -> xal_mod_rw_type_cont([true | Texpr], Tpset, Env, Kstk)
+            false -> xal_mod_rw_type_cont(al_cons(true, Texpr), Tpset, Env, Kstk)
         end
     end.
 
@@ -16964,11 +17024,11 @@ xal_mod_rw_type_cont(Res, Tpset, Env, Kstk) ->
             true -> Res;
             false -> Fr = al_car(Kstk),
             Rem = al_cdr(Kstk),
-            Ndone = [al_cdr(Res) | al_at(Fr, 0)],
+            Ndone = al_cons(al_cdr(Res), al_at(Fr, 0)),
             Todo = al_at(Fr, 1),
             case (Todo =:= nil orelse Todo =:= []) of
-                true -> xal_mod_rw_type_cont([true | lists:reverse(Ndone)], Tpset, Env, Rem);
-                false -> xal_mod_rw_type_eval(al_car(Todo), Tpset, Env, [al_vec([Ndone, al_cdr(Todo)]) | Rem])
+                true -> xal_mod_rw_type_cont(al_cons(true, lists:reverse(Ndone)), Tpset, Env, Rem);
+                false -> xal_mod_rw_type_eval(al_car(Todo), Tpset, Env, al_cons(al_vec([Ndone, al_cdr(Todo)]), Rem))
             end
         end
     end.
@@ -16987,38 +17047,38 @@ xal_mod_pat_eval(Pat, Headp, Env, Pvars, Kstk) ->
         (Pat =:= true) orelse
         is_number(Pat) orelse
         is_list(Pat)) of
-        true -> xal_mod_pat_cont([true | Pat], Pvars, Env, Kstk);
+        true -> xal_mod_pat_cont(al_cons(true, Pat), Pvars, Env, Kstk);
         false -> case is_atom(Pat) of
             true -> Sn = string:lowercase(al_str(Pat)),
             case (Sn =:= "_") of
-                true -> xal_mod_pat_cont([true | Pat], Pvars, Env, Kstk);
+                true -> xal_mod_pat_cont(al_cons(true, Pat), Pvars, Env, Kstk);
                 false -> case al_truthy(Headp) of
                     true -> xal_mod_pat_cont(xal_mod_rw_sym(Pat, nil, nil, Env), Pvars, Env, Kstk);
                     false -> case ((xal_last_slash_loop(Sn, 0, -1) >= 0) orelse
                         al_truthy(xal_mod_is_adt_ctor_p(Sn, al_at(Env, 4), Env))) of
                         true -> xal_mod_pat_cont(xal_mod_rw_sym(Pat, nil, nil, Env), Pvars, Env, Kstk);
-                        false -> xal_mod_pat_cont([true | Pat], al_put(Pvars, Sn, true), Env, Kstk)
+                        false -> xal_mod_pat_cont(al_cons(true, Pat), al_put(Pvars, Sn, true), Env, Kstk)
                     end
                 end
             end;
             false -> case ((not (is_list(Pat) andalso Pat =/= [])) orelse (not al_truthy(xal_proper_list_p(Pat)))) of
-                true -> xal_mod_pat_cont([true | Pat], Pvars, Env, Kstk);
+                true -> xal_mod_pat_cont(al_cons(true, Pat), Pvars, Env, Kstk);
                 false -> Hd = al_car(Pat),
                 case ((not is_atom(Hd)) orelse (Hd =:= nil orelse Hd =:= []) orelse (Hd =:= true)) of
-                    true -> xal_mod_pat_cont([true | Pat], Pvars, Env, Kstk);
+                    true -> xal_mod_pat_cont(al_cons(true, Pat), Pvars, Env, Kstk);
                     false ->
                         Hn = string:lowercase(al_str(Hd)),
                         case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
-                            true -> xal_mod_pat_cont([true | Pat], Pvars, Env, Kstk);
+                            true -> xal_mod_pat_cont(al_cons(true, Pat), Pvars, Env, Kstk);
                             false ->
                                 xal_let_ok(
                                     (hdr(
                                         case ((Hn =:= "cons") orelse (Hn =:= "vec") orelse (Hn =:= "list") orelse (Hn =:= "or")) of
-                                            true -> [true | Hd];
+                                            true -> al_cons(true, Hd);
                                             false -> xal_mod_rw_sym(Hd, nil, nil, Env)
                                         end
                                     ))(),
-                                    xal_mod_pat_list(al_cdr(Pat), Env, Pvars, [al_vec([0, hdr, nil]) | Kstk])
+                                    [xal_mod_pat_list(al_cdr(Pat), Env, Pvars, al_cons(al_vec([0, hdr, nil]), Kstk))]
                                 )
                         end
                 end
@@ -17030,7 +17090,7 @@ xal_mod_pat_eval(Pat, Headp, Env, Pvars, Kstk) ->
 xal_mod_pat_list(Xs, Env, Pvars, Kstk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xal_mod_pat_cont([true], Pvars, Env, Kstk);
-        false -> xal_mod_pat_eval(al_car(Xs), nil, Env, Pvars, [al_vec([1, nil, al_cdr(Xs)]) | Kstk])
+        false -> xal_mod_pat_eval(al_car(Xs), nil, Env, Pvars, al_cons(al_vec([1, nil, al_cdr(Xs)]), Kstk))
     end.
 
 %% CPS continuation reassembling rewritten `match` patterns and threading collected pattern variables.
@@ -17038,18 +17098,18 @@ xal_mod_pat_cont(Res, Pvars, Env, Kstk) ->
     case al_null(al_car(Res)) of
         true -> Res;
         false -> case (Kstk =:= nil orelse Kstk =:= []) of
-            true -> [true | [al_cdr(Res) | Pvars]];
+            true -> [true | al_cons(al_cdr(Res), Pvars)];
             false -> Fr = al_car(Kstk),
             Rem = al_cdr(Kstk),
             Tag = al_at(Fr, 0),
             case (Tag =:= 0) of
-                true -> xal_mod_pat_cont([true | [al_at(Fr, 1) | al_cdr(Res)]], Pvars, Env, Rem);
+                true -> xal_mod_pat_cont([true | al_cons(al_at(Fr, 1), al_cdr(Res))], Pvars, Env, Rem);
                 false ->
-                    Ndone = [al_cdr(Res) | al_at(Fr, 1)],
+                    Ndone = al_cons(al_cdr(Res), al_at(Fr, 1)),
                     Todo = al_at(Fr, 2),
                     case (Todo =:= nil orelse Todo =:= []) of
-                        true -> xal_mod_pat_cont([true | lists:reverse(Ndone)], Pvars, Env, Rem);
-                        false -> xal_mod_pat_eval(al_car(Todo), nil, Env, Pvars, [al_vec([1, Ndone, al_cdr(Todo)]) | Rem])
+                        true -> xal_mod_pat_cont(al_cons(true, lists:reverse(Ndone)), Pvars, Env, Rem);
+                        false -> xal_mod_pat_eval(al_car(Todo), nil, Env, Pvars, al_cons(al_vec([1, Ndone, al_cdr(Todo)]), Rem))
                     end
             end
         end
@@ -17058,15 +17118,15 @@ xal_mod_pat_cont(Res, Pvars, Env, Kstk) ->
 %% Rewrites any type annotation on a `let`/`let*` binding LHS `(x ty)` without qualifying the bound variable name.
 xal_mod_rw_bnd_pair(B, Tpset, Env) ->
     case (not (is_list(B) andalso B =/= [])) of
-        true -> [true | B];
+        true -> al_cons(true, B);
         false ->
             Lhs = al_car(B),
             case ((is_list(Lhs) andalso Lhs =/= []) andalso
                 al_truthy(xal_proper_list_p(Lhs)) andalso
                 al_pairp(al_cdr(Lhs)) andalso
                 al_null(al_cdr(al_cdr(Lhs)))) of
-                true -> xal_let_ok((tr(xal_mod_rw_type(al_car(al_cdr(Lhs)), Tpset, Env)))(), [true | [al_car(Lhs), tr]]);
-                false -> [true | Lhs]
+                true -> xal_let_ok((tr(xal_mod_rw_type(al_car(al_cdr(Lhs)), Tpset, Env)))(), [[true | [al_car(Lhs), tr]]]);
+                false -> al_cons(true, Lhs)
             end
     end.
 
@@ -17103,27 +17163,27 @@ xal_mod_add_bnds_lex(Bnds, Lex) ->
 %% Rewrites parameter type annotations and refinement predicates in a function or lambda parameter list.
 xal_mod_rw_params_loop(Ps, Lex, Env, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> [true | [lists:reverse(Acc) | Lex]];
+        true -> [true | al_cons(lists:reverse(Acc), Lex)];
         false -> case (not (is_list(Ps) andalso Ps =/= [])) of
-            true -> [nil | "Module error: malformed parameter list"];
+            true -> al_cons(nil, "Module error: malformed parameter list");
             false -> P = al_car(Ps),
             case is_atom(P) of
-                true -> xal_mod_rw_params_loop(al_cdr(Ps), Lex, Env, [P | Acc]);
+                true -> xal_mod_rw_params_loop(al_cdr(Ps), Lex, Env, al_cons(P, Acc));
                 false -> case ((is_list(P) andalso P =/= []) andalso
                     al_truthy(xal_proper_list_p(P)) andalso
                     (xal_proper_list_len(P) =:= 2)) of
                     true -> xal_let_ok(
                         (tr(xal_mod_rw_type(al_car(al_cdr(P)), nil, Env)))(),
-                        xal_mod_rw_params_loop(al_cdr(Ps), Lex, Env, [[al_car(P), tr] | Acc])
+                        [xal_mod_rw_params_loop(al_cdr(Ps), Lex, Env, al_cons([al_car(P), tr], Acc))]
                     );
                     false -> case ((is_list(P) andalso P =/= []) andalso
                         al_truthy(xal_proper_list_p(P)) andalso
                         (xal_proper_list_len(P) =:= 3)) of
                         true -> xal_let_ok(
                             (tr(xal_mod_rw_type(al_car(al_cdr(P)), nil, Env)))(pr(xal_mod_rw_expr_eval(al_nth(2, P), Lex, Env, nil))),
-                            xal_mod_rw_params_loop(al_cdr(Ps), Lex, Env, [[al_car(P), tr, pr] | Acc])
+                            [xal_mod_rw_params_loop(al_cdr(Ps), Lex, Env, al_cons([al_car(P), tr, pr], Acc))]
                         );
-                        false -> xal_mod_rw_params_loop(al_cdr(Ps), Lex, Env, [P | Acc])
+                        false -> xal_mod_rw_params_loop(al_cdr(Ps), Lex, Env, al_cons(P, Acc))
                     end
                 end
             end
@@ -17152,25 +17212,25 @@ xal_mod_rw_params(Ps, Lex, Env) ->
 xal_mod_rw_expr_list(Xs, Lex, Env, Kstk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xal_mod_rw_expr_cont([true], Lex, Env, Kstk);
-        false -> xal_mod_rw_expr_eval(al_car(Xs), Lex, Env, [al_vec([0, nil, al_cdr(Xs), Lex]) | Kstk])
+        false -> xal_mod_rw_expr_eval(al_car(Xs), Lex, Env, al_cons(al_vec([0, nil, al_cdr(Xs), Lex]), Kstk))
     end.
 
 %% CPS helper rewriting each `cond` clause's test and body expressions in sequence.
 xal_mod_rw_cond_step(Cls, Ndone, Lex, Env, Kstk) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> xal_mod_rw_expr_cont([true | lists:reverse(Ndone)], Lex, Env, Kstk);
+        true -> xal_mod_rw_expr_cont(al_cons(true, lists:reverse(Ndone)), Lex, Env, Kstk);
         false ->
             Cl0 = al_car(Cls),
             case ((is_list(Cl0) andalso Cl0 =/= []) andalso al_truthy(xal_proper_list_p(Cl0))) of
-                true -> xal_mod_rw_expr_list(Cl0, Lex, Env, [al_vec([5, Ndone, al_cdr(Cls), Lex]) | Kstk]);
-                false -> [nil | "Module error: malformed cond clause"]
+                true -> xal_mod_rw_expr_list(Cl0, Lex, Env, al_cons(al_vec([5, Ndone, al_cdr(Cls), Lex]), Kstk));
+                false -> al_cons(nil, "Module error: malformed cond clause")
             end
     end.
 
 %% CPS helper rewriting `case` clause bodies while leaving quoted datum key lists untouched.
 xal_mod_rw_case_step(Cls, Ndone, Lex, Env, Kstk) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> xal_mod_rw_expr_cont([true | lists:reverse(Ndone)], Lex, Env, Kstk);
+        true -> xal_mod_rw_expr_cont(al_cons(true, lists:reverse(Ndone)), Lex, Env, Kstk);
         false ->
             Cl0 = al_car(Cls),
             case ((is_list(Cl0) andalso Cl0 =/= []) andalso al_truthy(xal_proper_list_p(Cl0))) of
@@ -17179,21 +17239,21 @@ xal_mod_rw_case_step(Cls, Ndone, Lex, Env, Kstk) ->
                         al_cdr(Cl0),
                         Lex,
                         Env,
-                        [al_vec([7, Ndone, al_cdr(Cls), al_car(Cl0), Lex]) | Kstk]
+                        al_cons(al_vec([7, Ndone, al_cdr(Cls), al_car(Cl0), Lex]), Kstk)
                     );
-                false -> [nil | "Module error: malformed case clause"]
+                false -> al_cons(nil, "Module error: malformed case clause")
             end
     end.
 
 %% CPS helper rewriting `match` arm patterns, optional `:when` guards, and bodies under pattern-extended lexical scope.
 xal_mod_rw_match_step(Cls, Ndone, Lex, Env, Kstk) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> xal_mod_rw_expr_cont([true | lists:reverse(Ndone)], Lex, Env, Kstk);
+        true -> xal_mod_rw_expr_cont(al_cons(true, lists:reverse(Ndone)), Lex, Env, Kstk);
         false ->
             Cl0 = al_car(Cls),
             Sr = xal_split_match_clause(Cl0),
             case al_null(al_at(Sr, 0)) of
-                true -> [nil | "Module error: malformed match clause"];
+                true -> al_cons(nil, "Module error: malformed match clause");
                 false ->
                     Pat = al_at(Sr, 1),
                     Hasg = al_at(Sr, 2),
@@ -17212,7 +17272,7 @@ xal_mod_rw_match_step(Cls, Ndone, Lex, Env, Kstk) ->
                                 nil
                             )
                         ))(),
-                        begin
+                        [begin
                             Npat = al_car(pr),
                             Clex = al_cdr(pr),
                             case al_truthy(Hasg) of
@@ -17221,11 +17281,17 @@ xal_mod_rw_match_step(Cls, Ndone, Lex, Env, Kstk) ->
                                         Guard,
                                         Clex,
                                         Env,
-                                        [al_vec([9, Ndone, al_cdr(Cls), Npat, Body, Clex, Lex]) | Kstk]
+                                        al_cons(al_vec([9, Ndone, al_cdr(Cls), Npat, Body, Clex, Lex]), Kstk)
                                     );
-                                false -> xal_mod_rw_expr_list(Body, Clex, Env, [al_vec([8, Ndone, al_cdr(Cls), Npat, nil, nil, Lex]) | Kstk])
+                                false ->
+                                    xal_mod_rw_expr_list(
+                                        Body,
+                                        Clex,
+                                        Env,
+                                        al_cons(al_vec([8, Ndone, al_cdr(Cls), Npat, nil, nil, Lex]), Kstk)
+                                    )
                             end
-                        end
+                        end]
                     )
             end
     end.
@@ -17233,14 +17299,14 @@ xal_mod_rw_match_step(Cls, Ndone, Lex, Env, Kstk) ->
 %% CPS expression rewriter qualifying module/imported references while respecting lexical shadowing and special forms.
 xal_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
     case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
-        true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
+        true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
         false -> case (not (is_list(Expr) andalso Expr =/= [])) of
             true -> case is_atom(Expr) of
                 true -> xal_mod_rw_expr_cont(xal_mod_rw_sym(Expr, Lex, nil, Env), Lex, Env, Kstk);
-                false -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk)
+                false -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk)
             end;
             false -> case (not al_truthy(xal_proper_list_p(Expr))) of
-                true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
+                true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
                 false -> Hd = al_car(Expr),
                 Args = al_cdr(Expr),
                 case ((not is_atom(Hd)) orelse (Hd =:= nil orelse Hd =:= []) orelse (Hd =:= true)) of
@@ -17248,33 +17314,33 @@ xal_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                     false ->
                         Hn = string:lowercase(al_str(Hd)),
                         case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
-                            true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
+                            true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
                             false -> case (Hn =:= "module") of
-                                true -> [nil | "Module error: module must be at top level"];
+                                true -> al_cons(nil, "Module error: module must be at top level");
                                 false -> case ((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) of
                                     true -> case ((not (is_list(Args) andalso Args =/= [])) orelse
                                         (not al_truthy(xal_proper_list_p(al_car(Args))))) of
-                                        true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
+                                        true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
                                         false ->
                                             Bnds = al_car(Args),
                                             Body = al_cdr(Args),
                                             case (Bnds =:= nil orelse Bnds =:= []) of
-                                                true -> xal_mod_rw_expr_list(Body, Lex, Env, [al_vec([1, [Hd, nil]]) | Kstk]);
+                                                true -> xal_mod_rw_expr_list(Body, Lex, Env, al_cons(al_vec([1, [Hd, nil]]), Kstk));
                                                 false ->
                                                     B0 = al_car(Bnds),
                                                     case (not ((is_list(B0) andalso B0 =/= []) andalso
                                                         al_truthy(xal_proper_list_p(B0)) andalso
                                                         (xal_proper_list_len(B0) =:= 2))) of
-                                                        true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
+                                                        true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
                                                         false ->
                                                             xal_let_ok(
                                                                 (lr(xal_mod_rw_bnd_pair(B0, nil, Env)))(),
-                                                                xal_mod_rw_expr_eval(
+                                                                [xal_mod_rw_expr_eval(
                                                                     al_car(al_cdr(B0)),
                                                                     Lex,
                                                                     Env,
-                                                                    [al_vec([2, Hd, nil, al_cdr(Bnds), Body, lr, Lex, (Hn =:= "let*"), Lex]) | Kstk]
-                                                                )
+                                                                    al_cons(al_vec([2, Hd, nil, al_cdr(Bnds), Body, lr, Lex, (Hn =:= "let*"), Lex]), Kstk)
+                                                                )]
                                                             )
                                                     end
                                             end
@@ -17283,7 +17349,7 @@ xal_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                                         true -> case ((not (is_list(Args) andalso Args =/= [])) orelse
                                             (not al_pairp(al_cdr(Args))) orelse
                                             (not al_truthy(xal_proper_list_p(al_car(Args))))) of
-                                            true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
+                                            true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
                                             false ->
                                                 Nlex = xal_mod_sym_list_to_str_map(
                                                     al_car(Args),
@@ -17296,33 +17362,33 @@ xal_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                                                     al_car(al_cdr(Args)),
                                                     Lex,
                                                     Env,
-                                                    [al_vec([3, Hd, al_car(Args), al_cdr(al_cdr(Args)), Nlex]) | Kstk]
+                                                    al_cons(al_vec([3, Hd, al_car(Args), al_cdr(al_cdr(Args)), Nlex]), Kstk)
                                                 )
                                         end;
                                         false -> case (Hn =:= "lambda") of
                                             true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
+                                                true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
                                                 false ->
                                                     xal_let_ok(
                                                         (pr(xal_mod_rw_params(al_car(Args), Lex, Env)))(),
-                                                        begin
+                                                        [begin
                                                             Nparams = al_car(pr),
                                                             Nlex_1 = al_cdr(pr),
-                                                            xal_mod_rw_expr_list(al_cdr(Args), Nlex_1, Env, [al_vec([1, [Hd, Nparams]]) | Kstk])
-                                                        end
+                                                            xal_mod_rw_expr_list(al_cdr(Args), Nlex_1, Env, al_cons(al_vec([1, [Hd, Nparams]]), Kstk))
+                                                        end]
                                                     )
                                             end;
                                             false -> case (Hn =:= "case") of
                                                 true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                    true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
-                                                    false -> xal_mod_rw_expr_eval(al_car(Args), Lex, Env, [al_vec([4, Hd, al_cdr(Args), Lex]) | Kstk])
+                                                    true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
+                                                    false -> xal_mod_rw_expr_eval(al_car(Args), Lex, Env, al_cons(al_vec([4, Hd, al_cdr(Args), Lex]), Kstk))
                                                 end;
                                                 false -> case (Hn =:= "cond") of
-                                                    true -> xal_mod_rw_cond_step(Args, nil, Lex, Env, [al_vec([1, [Hd]]) | Kstk]);
+                                                    true -> xal_mod_rw_cond_step(Args, nil, Lex, Env, al_cons(al_vec([1, [Hd]]), Kstk));
                                                     false -> case (Hn =:= "match") of
                                                         true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                            true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
-                                                            false -> xal_mod_rw_expr_eval(al_car(Args), Lex, Env, [al_vec([6, Hd, al_cdr(Args), Lex]) | Kstk])
+                                                            true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
+                                                            false -> xal_mod_rw_expr_eval(al_car(Args), Lex, Env, al_cons(al_vec([6, Hd, al_cdr(Args), Lex]), Kstk))
                                                         end;
                                                         false -> case ((Hn =:= "if") orelse
                                                             (Hn =:= "and") orelse
@@ -17333,19 +17399,19 @@ xal_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                                                             (Hn =:= "values") orelse
                                                             (Hn =:= "future") orelse
                                                             (Hn =:= "->>")) of
-                                                            true -> xal_mod_rw_expr_list(Args, Lex, Env, [al_vec([1, [Hd]]) | Kstk]);
+                                                            true -> xal_mod_rw_expr_list(Args, Lex, Env, al_cons(al_vec([1, [Hd]]), Kstk));
                                                             false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar")) of
                                                                 true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                                    true -> xal_mod_rw_expr_cont([true | Expr], Lex, Env, Kstk);
+                                                                    true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
                                                                     false ->
                                                                         xal_let_ok(
                                                                             (vr(xal_mod_rw_sym(al_car(Args), Lex, nil, Env)))(),
-                                                                            xal_mod_rw_expr_list(al_cdr(Args), Lex, Env, [al_vec([1, [Hd, vr]]) | Kstk])
+                                                                            [xal_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons(al_vec([1, [Hd, vr]]), Kstk))]
                                                                         )
                                                                 end;
                                                                 false -> xal_let_ok(
                                                                     (hr(xal_mod_rw_sym(Hd, Lex, nil, Env)))(),
-                                                                    xal_mod_rw_expr_list(Args, Lex, Env, [al_vec([1, [hr]]) | Kstk])
+                                                                    [xal_mod_rw_expr_list(Args, Lex, Env, al_cons(al_vec([1, [hr]]), Kstk))]
                                                                 )
                                                             end
                                                         end
@@ -17373,16 +17439,16 @@ xal_mod_rw_expr_cont(Res, Lex, Env, Kstk) ->
             Rem = al_cdr(Kstk),
             Kind = al_at(Fr, 0),
             case Kind of
-                0 -> Ndone = [Val | al_at(Fr, 1)],
+                0 -> Ndone = al_cons(Val, al_at(Fr, 1)),
                 Todo = al_at(Fr, 2),
                 Clex = al_at(Fr, 3),
                 case (Todo =:= nil orelse Todo =:= []) of
-                    true -> xal_mod_rw_expr_cont([true | lists:reverse(Ndone)], Lex, Env, Rem);
-                    false -> xal_mod_rw_expr_eval(al_car(Todo), Clex, Env, [al_vec([0, Ndone, al_cdr(Todo), Clex]) | Rem])
+                    true -> xal_mod_rw_expr_cont(al_cons(true, lists:reverse(Ndone)), Lex, Env, Rem);
+                    false -> xal_mod_rw_expr_eval(al_car(Todo), Clex, Env, al_cons(al_vec([0, Ndone, al_cdr(Todo), Clex]), Rem))
                 end;
-                1 -> xal_mod_rw_expr_cont([true | xal_append_fast(al_at(Fr, 1), Val)], Lex, Env, Rem);
+                1 -> xal_mod_rw_expr_cont(al_cons(true, xal_append_fast(al_at(Fr, 1), Val)), Lex, Env, Rem);
                 2 -> Hd = al_at(Fr, 1),
-                Ndone_1 = [[al_at(Fr, 5), Val] | al_at(Fr, 2)],
+                Ndone_1 = al_cons([al_at(Fr, 5), Val], al_at(Fr, 2)),
                 Btodo = al_at(Fr, 3),
                 Body = al_at(Fr, 4),
                 Curlex = al_at(Fr, 6),
@@ -17411,22 +17477,22 @@ end, Vn, true);
                                     end
                                 )
                         end,
-                        xal_mod_rw_expr_list(Body, Flex, Env, [al_vec([1, [Hd, Rbnds]]) | Rem]);
+                        xal_mod_rw_expr_list(Body, Flex, Env, al_cons(al_vec([1, [Hd, Rbnds]]), Rem));
                     false ->
                         Bn = al_car(Btodo),
                         case (not ((is_list(Bn) andalso Bn =/= []) andalso
                             al_truthy(xal_proper_list_p(Bn)) andalso
                             (xal_proper_list_len(Bn) =:= 2))) of
-                            true -> [nil | "Module error: malformed let/let* binding"];
+                            true -> al_cons(nil, "Module error: malformed let/let* binding");
                             false ->
                                 xal_let_ok(
                                     (lr(xal_mod_rw_bnd_pair(Bn, nil, Env)))(),
-                                    xal_mod_rw_expr_eval(
+                                    [xal_mod_rw_expr_eval(
                                         al_car(al_cdr(Bn)),
                                         Nextlex,
                                         Env,
-                                        [al_vec([2, Hd, Ndone_1, al_cdr(Btodo), Body, lr, Nextlex, Isstar, Baselex]) | Rem]
-                                    )
+                                        al_cons(al_vec([2, Hd, Ndone_1, al_cdr(Btodo), Body, lr, Nextlex, Isstar, Baselex]), Rem)
+                                    )]
                                 )
                         end
                 end;
@@ -17434,34 +17500,40 @@ end, Vn, true);
                     al_at(Fr, 3),
                     al_at(Fr, 4),
                     Env,
-                    [al_vec([1, [al_at(Fr, 1), al_at(Fr, 2), Val]]) | Rem]
+                    al_cons(al_vec([1, [al_at(Fr, 1), al_at(Fr, 2), Val]]), Rem)
                 );
-                4 -> xal_mod_rw_case_step(al_at(Fr, 2), nil, al_at(Fr, 3), Env, [al_vec([1, [al_at(Fr, 1), Val]]) | Rem]);
-                5 -> xal_mod_rw_cond_step(al_at(Fr, 2), [Val | al_at(Fr, 1)], al_at(Fr, 3), Env, Rem);
+                4 -> xal_mod_rw_case_step(
+                    al_at(Fr, 2),
+                    nil,
+                    al_at(Fr, 3),
+                    Env,
+                    al_cons(al_vec([1, [al_at(Fr, 1), Val]]), Rem)
+                );
+                5 -> xal_mod_rw_cond_step(al_at(Fr, 2), al_cons(Val, al_at(Fr, 1)), al_at(Fr, 3), Env, Rem);
                 6 -> xal_mod_rw_match_step(
                     al_at(Fr, 2),
                     nil,
                     al_at(Fr, 3),
                     Env,
-                    [al_vec([1, [al_at(Fr, 1), Val]]) | Rem]
+                    al_cons(al_vec([1, [al_at(Fr, 1), Val]]), Rem)
                 );
-                7 -> Ncl = [al_at(Fr, 3) | Val],
-                xal_mod_rw_case_step(al_at(Fr, 2), [Ncl | al_at(Fr, 1)], al_at(Fr, 4), Env, Rem);
+                7 -> Ncl = al_cons(al_at(Fr, 3), Val),
+                xal_mod_rw_case_step(al_at(Fr, 2), al_cons(Ncl, al_at(Fr, 1)), al_at(Fr, 4), Env, Rem);
                 8 -> Npat = al_at(Fr, 3),
                 Hasg = al_at(Fr, 4),
                 Gval = al_at(Fr, 5),
                 Ncl_1 = case al_truthy(Hasg) of
-                    true -> [Npat | [':when' | [Gval | Val]]];
-                    false -> [Npat | Val]
+                    true -> [Npat | [':when' | al_cons(Gval, Val)]];
+                    false -> al_cons(Npat, Val)
                 end,
-                xal_mod_rw_match_step(al_at(Fr, 2), [Ncl_1 | al_at(Fr, 1)], al_at(Fr, 6), Env, Rem);
+                xal_mod_rw_match_step(al_at(Fr, 2), al_cons(Ncl_1, al_at(Fr, 1)), al_at(Fr, 6), Env, Rem);
                 9 -> xal_mod_rw_expr_list(
                     al_at(Fr, 4),
                     al_at(Fr, 5),
                     Env,
-                    [al_vec([8, al_at(Fr, 1), al_at(Fr, 2), al_at(Fr, 3), true, Val, al_at(Fr, 6)]) | Rem]
+                    al_cons(al_vec([8, al_at(Fr, 1), al_at(Fr, 2), al_at(Fr, 3), true, Val, al_at(Fr, 6)]), Rem)
                 );
-                _ -> xal_mod_rw_expr_cont([true | al_apply(vec, Val)], Lex, Env, Rem)
+                _ -> xal_mod_rw_expr_cont(al_cons(true, al_apply(vec, Val)), Lex, Env, Rem)
             end
         end
     end.
@@ -17473,11 +17545,11 @@ xal_mod_rw_expr(Expr, Lex, Env) ->
 %% Rewrites a list of top-level or contract expressions sequentially under a lexical environment.
 xal_mod_rw_exprs_loop(Xs, Lex, Env, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             xal_let_ok(
                 (er(xal_mod_rw_expr(al_car(Xs), Lex, Env)))(),
-                xal_mod_rw_exprs_loop(al_cdr(Xs), Lex, Env, [er | Acc])
+                [xal_mod_rw_exprs_loop(al_cdr(Xs), Lex, Env, al_cons(er, Acc))]
             )
     end.
 
@@ -17541,13 +17613,13 @@ xal_mod_rw_ret_sig(Rawret, Lex, Env) ->
             P0 = al_car(al_cdr(Rawret)),
             xal_let_ok(
                 (tr(xal_mod_rw_type(T0, nil, Env)))(),
-                begin
+                [begin
                     Elex = al_put(case (Lex =:= nil orelse Lex =:= []) of
                     true -> #{};
                     false -> Lex
                 end, "result", true),
-                    xal_let_ok((pr(xal_mod_rw_expr(P0, Elex, Env)))(), [true | [tr, pr]])
-                end
+                    xal_let_ok((pr(xal_mod_rw_expr(P0, Elex, Env)))(), [[true | [tr, pr]]])
+                end]
             );
         false -> xal_mod_rw_type(Rawret, nil, Env)
     end.
@@ -17589,7 +17661,7 @@ xal_mod_split_defun_sig(Rest) ->
 %% Rewrites leading `requires`/`ensures`/`decreases` clauses (adding `result` for `ensures`) followed by body expressions.
 xal_mod_rw_contracts_body(Xs, Lex, Env, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             F = al_car(Xs),
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F)))) of
@@ -17602,23 +17674,23 @@ xal_mod_rw_contracts_body(Xs, Lex, Env, Acc) ->
 end, "result", true),
                         xal_let_ok(
                             (er(xal_mod_rw_exprs_loop(al_cdr(F), Elex, Env, nil)))(),
-                            xal_mod_rw_contracts_body(al_cdr(Xs), Lex, Env, [[al_car(F) | er] | Acc])
+                            [xal_mod_rw_contracts_body(al_cdr(Xs), Lex, Env, al_cons(al_cons(al_car(F), er), Acc))]
                         );
                         false -> case ((Hn =:= "requires") orelse (Hn =:= "decreases")) of
                             true -> xal_let_ok(
                                 (er(xal_mod_rw_exprs_loop(al_cdr(F), Lex, Env, nil)))(),
-                                xal_mod_rw_contracts_body(al_cdr(Xs), Lex, Env, [[al_car(F) | er] | Acc])
+                                [xal_mod_rw_contracts_body(al_cdr(Xs), Lex, Env, al_cons(al_cons(al_car(F), er), Acc))]
                             );
                             false -> xal_let_ok(
                                 (er(xal_mod_rw_exprs_loop(Xs, Lex, Env, nil)))(),
-                                [true | xal_append_fast(lists:reverse(Acc), er)]
+                                [al_cons(true, xal_append_fast(lists:reverse(Acc), er))]
                             )
                         end
                     end;
                 false ->
                     xal_let_ok(
                         (er(xal_mod_rw_exprs_loop(Xs, Lex, Env, nil)))(),
-                        [true | xal_append_fast(lists:reverse(Acc), er)]
+                        [al_cons(true, xal_append_fast(lists:reverse(Acc), er))]
                     )
             end
     end.
@@ -17626,23 +17698,23 @@ end, "result", true),
 %% Rewrites field type annotations inside a `struct` or `data` variant definition under its generic type parameters.
 xal_mod_rw_struct_fields(Fields, Tpset, Env, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Sp = al_car(Fields),
             case ((is_list(Sp) andalso Sp =/= []) andalso al_pairp(al_cdr(Sp))) of
                 true ->
                     xal_let_ok(
                         (tr(xal_mod_rw_type(al_car(al_cdr(Sp)), Tpset, Env)))(),
-                        xal_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, [[al_car(Sp), tr] | Acc])
+                        [xal_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, al_cons([al_car(Sp), tr], Acc))]
                     );
-                false -> xal_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, [Sp | Acc])
+                false -> xal_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, al_cons(Sp, Acc))
             end
     end.
 
 %% Qualifies every variant constructor name of a module `data` declaration and rewrites its field types.
 xal_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
     case (Vars =:= nil orelse Vars =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             V = al_car(Vars),
             case is_atom(V) of
@@ -17650,7 +17722,7 @@ xal_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
                     true -> V;
                     false -> al_sym((Curmod ++ "/" ++ string:lowercase(al_str(V))))
                 end,
-                xal_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, [Nv | Acc]);
+                xal_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(Nv, Acc));
                 false -> case (is_list(V) andalso V =/= []) of
                     true -> Vn = string:lowercase(al_str(al_car(V))),
                     Nv_1 = case (Curmod =:= nil orelse Curmod =:= []) of
@@ -17659,9 +17731,9 @@ xal_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
                     end,
                     xal_let_ok(
                         (fr(xal_mod_rw_struct_fields(al_cdr(V), Tpset, Env, nil)))(),
-                        xal_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, [[Nv_1 | fr] | Acc])
+                        [xal_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(al_cons(Nv_1, fr), Acc))]
                     );
-                    false -> xal_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, [V | Acc])
+                    false -> xal_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(V, Acc))
                 end
             end
     end.
@@ -17672,18 +17744,18 @@ xal_mod_rw_top_hdr(Hdr, Curmod) ->
         true -> Hdr;
         false -> case is_atom(Hdr) of
             true -> al_sym((Curmod ++ "/" ++ string:lowercase(al_str(Hdr))));
-            false -> [al_sym((Curmod ++ "/" ++ string:lowercase(al_str(al_car(Hdr))))) | al_cdr(Hdr)]
+            false -> al_cons(al_sym((Curmod ++ "/" ++ string:lowercase(al_str(al_car(Hdr))))), al_cdr(Hdr))
         end
     end.
 
 %% Qualifies a module `def`/`defun` name (preserving explicit type parameters) and rewrites its parameters, return signature, contracts, and body.
 xal_mod_rw_def_form(F, Env) ->
     case ((not al_truthy(xal_proper_list_p(F))) orelse (xal_proper_list_len(F) < 4)) of
-        true -> [true | F];
+        true -> al_cons(true, F);
         false ->
             xal_let_ok(
                 (hr(xal_parse_defun_header_checked(al_car(al_cdr(F)))))(),
-                begin
+                [begin
                     Curmod = al_at(Env, 0),
                     Fnm = al_car(hr),
                     Tparams = al_cdr(hr),
@@ -17693,7 +17765,7 @@ xal_mod_rw_def_form(F, Env) ->
                     end,
                     Nhdr = case (Tparams =:= nil orelse Tparams =:= []) of
                         true -> Nfnm;
-                        false -> [Nfnm | Tparams]
+                        false -> al_cons(Nfnm, Tparams)
                     end,
                     Tpset = case (Tparams =:= nil orelse Tparams =:= []) of
                         true -> nil;
@@ -17716,7 +17788,7 @@ xal_mod_rw_def_form(F, Env) ->
                     end,
                     xal_let_ok(
                         (pr(xal_mod_rw_params(al_nth(2, F), nil, Env2)))(),
-                        begin
+                        [begin
                             Nparams = al_car(pr),
                             Lex0 = al_cdr(pr),
                             Sig = xal_mod_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
@@ -17728,28 +17800,28 @@ xal_mod_rw_def_form(F, Env) ->
                                         false -> [true]
                                     end
                                 ))(),
-                                begin
+                                [begin
                                     Hascap = al_at(Sig, 2),
                                     Rawcap = al_at(Sig, 3),
                                     xal_let_ok(
                                         (br(xal_mod_rw_contracts_body(al_at(Sig, 4), Lex0, Env2, nil)))(),
-                                        begin
+                                        [begin
                                             Withcap = case al_truthy(Hascap) of
-                                                true -> [Rawcap | br];
+                                                true -> al_cons(Rawcap, br);
                                                 false -> br
                                             end,
                                             Nrest = case al_truthy(Hasret) of
-                                                true -> ['->' | [rr | Withcap]];
+                                                true -> ['->' | al_cons(rr, Withcap)];
                                                 false -> Withcap
                                             end,
-                                            [true | [al_car(F) | [Nhdr | [Nparams | Nrest]]]]
-                                        end
+                                            [true | [al_car(F) | [Nhdr | al_cons(Nparams, Nrest)]]]
+                                        end]
                                     )
-                                end
+                                end]
                             )
-                        end
+                        end]
                     )
-                end
+                end]
             )
     end.
 
@@ -17768,7 +17840,7 @@ xal_mod_rw_law_form(F, Env) ->
             Lex = xal_mod_sym_list_to_str_map(Vars, #{}),
             xal_let_ok(
                 (lr(xal_mod_rw_expr(al_nth(3, F), Lex, Env)))(rr(xal_mod_rw_expr(al_nth(4, F), Lex, Env))),
-                [true | [al_car(F), Nlnm, Vars, lr, rr]]
+                [[true | [al_car(F), Nlnm, Vars, lr, rr]]]
             )
     end.
 
@@ -17777,7 +17849,7 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true ->
             case (Stk =:= nil orelse Stk =:= []) of
-                true -> [true | lists:reverse(Acc)];
+                true -> al_cons(true, lists:reverse(Acc));
                 false ->
                     Top = al_car(Stk),
                     xal_mod_rw_top_list(al_cdr(Top), al_car(Top), al_cdr(Stk), Acc)
@@ -17802,11 +17874,11 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                             nil,
                             al_at(Env, 8)
                         ]),
-                        xal_mod_rw_top_list(al_cdr(al_cdr(F)), Menv, [[Env | al_cdr(Forms)] | Stk], Acc);
+                        xal_mod_rw_top_list(al_cdr(al_cdr(F)), Menv, al_cons(al_cons(Env, al_cdr(Forms)), Stk), Acc);
                         false -> case (Hn =:= "import") of
                             true -> xal_let_ok(
                                 (ir(xal_mod_process_import(F, Curmod, al_at(Env, 1), al_at(Env, 4), al_at(Env, 5), al_at(Env, 6))))(),
-                                begin
+                                [begin
                                     Nenv = al_vec([
                                         Curmod,
                                         al_at(Env, 1),
@@ -17819,38 +17891,38 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                         al_at(Env, 8)
                                     ]),
                                     xal_mod_rw_top_list(al_cdr(Forms), Nenv, Stk, Acc)
-                                end
+                                end]
                             );
                             false -> case (Hn =:= "export") of
                                 true -> case (Curmod =:= nil orelse Curmod =:= []) of
-                                    true -> xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [F | Acc]);
+                                    true -> xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(F, Acc));
                                     false -> xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, Acc)
                                 end;
                                 false -> case (Hn =:= "type") of
                                     true -> case (not (al_truthy(xal_proper_list_p(F)) andalso (xal_proper_list_len(F) =:= 3))) of
-                                        true -> [nil | "Type error: malformed type alias"];
+                                        true -> al_cons(nil, "Type error: malformed type alias");
                                         false ->
                                             xal_let_ok(
                                                 (hr(xal_parse_type_alias_header_checked(al_car(al_cdr(F)))))(),
-                                                begin
+                                                [begin
                                                     Tpset = xal_mod_str_list_to_map(al_cdr(hr), #{}),
                                                     Nhdr = xal_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
                                                     xal_let_ok(
                                                         (tr(xal_mod_rw_type(al_nth(2, F), Tpset, Env)))(),
-                                                        xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [[type, Nhdr, tr] | Acc])
+                                                        [xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons([type, Nhdr, tr], Acc))]
                                                     )
-                                                end
+                                                end]
                                             )
                                     end;
                                     false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
                                         true -> xal_let_ok(
                                             (dr(xal_mod_rw_def_form(F, Env)))(),
-                                            xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [dr | Acc])
+                                            [xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(dr, Acc))]
                                         );
                                         false -> case ((Hn =:= "law") orelse (Hn =:= "bidi-law") orelse (Hn =:= "verify-theorem")) of
                                             true -> xal_let_ok(
                                                 (lr(xal_mod_rw_law_form(F, Env)))(),
-                                                xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [lr | Acc])
+                                                [xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(lr, Acc))]
                                             );
                                             false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
                                                 true -> Hdr = case al_pairp(al_cdr(F)) of
@@ -17858,7 +17930,7 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                                     false -> nil
                                                 end,
                                                 case (Hdr =:= nil orelse Hdr =:= []) of
-                                                    true -> [nil | "Module error: invalid struct definition"];
+                                                    true -> al_cons(nil, "Module error: invalid struct definition");
                                                     false ->
                                                         Tpset_1 = xal_mod_str_list_to_map(al_cdr(Hdr), #{}),
                                                         AllTm = xal_mod_all_types_env(Env),
@@ -17867,7 +17939,7 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                                         Nhdr_1 = xal_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
                                                         xal_let_ok(
                                                             (fr(xal_mod_rw_struct_fields(Fields, Tpset_1, Env, nil)))(),
-                                                            xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [[al_car(F) | [Nhdr_1 | fr]] | Acc])
+                                                            [xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons([al_car(F) | al_cons(Nhdr_1, fr)], Acc))]
                                                         )
                                                 end;
                                                 false -> case (Hn =:= "data") of
@@ -17876,18 +17948,18 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                                         false -> nil
                                                     end,
                                                     case (Hdr_1 =:= nil orelse Hdr_1 =:= []) of
-                                                        true -> [nil | "Module error: invalid data definition"];
+                                                        true -> al_cons(nil, "Module error: invalid data definition");
                                                         false ->
                                                             Tpset_2 = xal_mod_str_list_to_map(al_cdr(Hdr_1), #{}),
                                                             Nhdr_2 = xal_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
                                                             xal_let_ok(
                                                                 (vr(xal_mod_rw_data_vars(al_cdr(al_cdr(F)), Curmod, Tpset_2, Env, nil)))(),
-                                                                xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [[data | [Nhdr_2 | vr]] | Acc])
+                                                                [xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons([data | al_cons(Nhdr_2, vr)], Acc))]
                                                             )
                                                     end;
                                                     false -> case (Hn =:= "defvar") of
                                                         true -> case (not (xal_proper_list_len(F) =:= 3)) of
-                                                            true -> xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [F | Acc]);
+                                                            true -> xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(F, Acc));
                                                             false ->
                                                                 Nv = case (Curmod =:= nil orelse Curmod =:= []) of
                                                                     true -> al_car(al_cdr(F));
@@ -17895,12 +17967,12 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                                                 end,
                                                                 xal_let_ok(
                                                                     (rr(xal_mod_rw_expr(al_nth(2, F), nil, Env)))(),
-                                                                    xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [[al_car(F), Nv, rr] | Acc])
+                                                                    [xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons([al_car(F), Nv, rr], Acc))]
                                                                 )
                                                         end;
                                                         false -> xal_let_ok(
                                                             (er(xal_mod_rw_expr(F, nil, Env)))(),
-                                                            xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [er | Acc])
+                                                            [xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(er, Acc))]
                                                         )
                                                     end
                                                 end
@@ -17914,7 +17986,7 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                 false ->
                     xal_let_ok(
                         (er(xal_mod_rw_expr(F, nil, Env)))(),
-                        xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, [er | Acc])
+                        [xal_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(er, Acc))]
                     )
             end
     end.
@@ -17922,12 +17994,12 @@ xal_mod_rw_top_list(Forms, Env, Stk, Acc) ->
 %% Top-level module flattener: collects modules, checks import cycles, validates exports, and rewrites all forms.
 xal_expand_modules(Forms) ->
     case (not al_truthy(xal_mod_has_forms_p(Forms))) of
-        true -> [true | Forms];
+        true -> al_cons(true, Forms);
         false ->
             TopSymTmap = xal_mod_collect_body_tnames(Forms, #{}),
             xal_let_ok(
                 (col(xal_mod_collect_loop(Forms, TopSymTmap, #{}, nil, #{}, #{}, #{})))(a__cyc(xal_mod_check_cycles(al_at(col, 1), al_at(col, 0)))),
-                begin
+                [begin
                     Env0 = al_vec([
                         nil,
                         al_at(col, 2),
@@ -17940,7 +18012,7 @@ xal_expand_modules(Forms) ->
                         al_at(col, 3)
                     ]),
                     xal_mod_rw_top_list(Forms, Env0, nil, nil)
-                end
+                end]
             )
     end.
 
@@ -17999,7 +18071,7 @@ xal_has_thread_loop(Stk) ->
             case (E =:= '->>') of
                 true -> true;
                 false -> case (is_list(E) andalso E =/= []) of
-                    true -> xal_has_thread_loop([al_car(E) | [al_cdr(E) | Rem]]);
+                    true -> xal_has_thread_loop([al_car(E) | al_cons(al_cdr(E), Rem)]);
                     false -> xal_has_thread_loop(Rem)
                 end
             end
@@ -18015,7 +18087,7 @@ xal_thread_used_loop(Stk, Used) ->
             case is_atom(E) of
                 true -> xal_thread_used_loop(Rem, al_put(Used, string:lowercase(al_str(E)), true));
                 false -> case (is_list(E) andalso E =/= []) of
-                    true -> xal_thread_used_loop([al_car(E) | [al_cdr(E) | Rem]], Used);
+                    true -> xal_thread_used_loop([al_car(E) | al_cons(al_cdr(E), Rem)], Used);
                     false -> xal_thread_used_loop(Rem, Used)
                 end
             end
@@ -18035,7 +18107,7 @@ xal_thread_apply_step(St, Tsym) ->
         true -> case ((St =:= nil orelse St =:= []) orelse
             (St =:= true) orelse
             al_truthy(xal_thread_bad_head_p(string:lowercase(al_str(St))))) of
-            true -> [nil | ("Invalid ->> step: " ++ format_sexp(St))];
+            true -> al_cons(nil, ("Invalid ->> step: " ++ format_sexp(St)));
             false -> [true | [St, Tsym]]
         end;
         false -> case ((is_list(St) andalso St =/= []) andalso al_truthy(xal_proper_list_p(St))) of
@@ -18045,10 +18117,10 @@ xal_thread_apply_step(St, Tsym) ->
                     (not (Shd =:= nil orelse Shd =:= [])) andalso
                     (not (Shd =:= true)) andalso
                     (not al_truthy(xal_thread_bad_head_p(string:lowercase(al_str(Shd))))))) of
-                true -> [true | (St ++ [Tsym])];
-                false -> [nil | ("Invalid ->> step: " ++ format_sexp(St))]
+                true -> al_cons(true, (St ++ [Tsym]));
+                false -> al_cons(nil, ("Invalid ->> step: " ++ format_sexp(St)))
             end;
-            false -> [nil | ("Invalid ->> step: " ++ format_sexp(St))]
+            false -> al_cons(nil, ("Invalid ->> step: " ++ format_sexp(St)))
         end
     end.
 
@@ -18060,7 +18132,7 @@ xal_thread_build_letstar(Steps, PrevSym, N, Used, Acc) ->
         false -> case al_null(al_cdr(Steps)) of
             true -> {values, true, ['let*', lists:reverse(Acc), al_cdr(Ar)], N, Used};
             false -> {values, Nsym, N1, U1} = xal_thread_fresh(N, Used),
-            xal_thread_build_letstar(al_cdr(Steps), Nsym, N1, U1, [[Nsym, al_cdr(Ar)] | Acc])
+            xal_thread_build_letstar(al_cdr(Steps), Nsym, N1, U1, al_cons([Nsym, al_cdr(Ar)], Acc))
         end
     end.
 
@@ -18072,7 +18144,7 @@ xal_thread_expand_list(Xs, N, Used, Acc) ->
             {values, Ok, V, N1, U1} = xal_thread_expand_expr(al_car(Xs), N, Used),
             case (Ok =:= nil orelse Ok =:= []) of
                 true -> {values, nil, V, N1, U1};
-                false -> xal_thread_expand_list(al_cdr(Xs), N1, U1, [V | Acc])
+                false -> xal_thread_expand_list(al_cdr(Xs), N1, U1, al_cons(V, Acc))
             end
     end.
 
@@ -18089,9 +18161,9 @@ xal_thread_expand_bnds(Bnds, N, Used, Acc) ->
                     {values, Ok, Rv, N1, U1} = xal_thread_expand_expr(al_car(al_cdr(B)), N, Used),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> {values, nil, Rv, N1, U1};
-                        false -> xal_thread_expand_bnds(al_cdr(Bnds), N1, U1, [[al_car(B), Rv] | Acc])
+                        false -> xal_thread_expand_bnds(al_cdr(Bnds), N1, U1, al_cons([al_car(B), Rv], Acc))
                     end;
-                false -> xal_thread_expand_bnds(al_cdr(Bnds), N, Used, [B | Acc])
+                false -> xal_thread_expand_bnds(al_cdr(Bnds), N, Used, al_cons(B, Acc))
             end
     end.
 
@@ -18106,9 +18178,9 @@ xal_thread_expand_cond(Cls, N, Used, Acc) ->
                     {values, Ok, Cl2, N1, U1} = xal_thread_expand_list(Cl, N, Used, nil),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> {values, nil, Cl2, N1, U1};
-                        false -> xal_thread_expand_cond(al_cdr(Cls), N1, U1, [Cl2 | Acc])
+                        false -> xal_thread_expand_cond(al_cdr(Cls), N1, U1, al_cons(Cl2, Acc))
                     end;
-                false -> xal_thread_expand_cond(al_cdr(Cls), N, Used, [Cl | Acc])
+                false -> xal_thread_expand_cond(al_cdr(Cls), N, Used, al_cons(Cl, Acc))
             end
     end.
 
@@ -18123,9 +18195,9 @@ xal_thread_expand_case(Cls, N, Used, Acc) ->
                     {values, Ok, B2, N1, U1} = xal_thread_expand_list(al_cdr(Cl), N, Used, nil),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> {values, nil, B2, N1, U1};
-                        false -> xal_thread_expand_case(al_cdr(Cls), N1, U1, [[al_car(Cl) | B2] | Acc])
+                        false -> xal_thread_expand_case(al_cdr(Cls), N1, U1, al_cons(al_cons(al_car(Cl), B2), Acc))
                     end;
-                false -> xal_thread_expand_case(al_cdr(Cls), N, Used, [Cl | Acc])
+                false -> xal_thread_expand_case(al_cdr(Cls), N, Used, al_cons(Cl, Acc))
             end
     end.
 
@@ -18153,17 +18225,17 @@ xal_thread_expand_match(Cls, N, Used, Acc) ->
                                     {values, Ok2, B2, N2, U2} = xal_thread_expand_list(al_cdr(al_cdr(Rest)), N1, U1, nil),
                                     case (Ok2 =:= nil orelse Ok2 =:= []) of
                                         true -> {values, nil, B2, N2, U2};
-                                        false -> xal_thread_expand_match(al_cdr(Cls), N2, U2, [[Pat | [al_car(Rest) | [G2 | B2]]] | Acc])
+                                        false -> xal_thread_expand_match(al_cdr(Cls), N2, U2, al_cons([Pat | [al_car(Rest) | al_cons(G2, B2)]], Acc))
                                     end
                             end;
                         false ->
                             {values, Ok_1, B2_1, N1_1, U1_1} = xal_thread_expand_list(Rest, N, Used, nil),
                             case (Ok_1 =:= nil orelse Ok_1 =:= []) of
                                 true -> {values, nil, B2_1, N1_1, U1_1};
-                                false -> xal_thread_expand_match(al_cdr(Cls), N1_1, U1_1, [[Pat | B2_1] | Acc])
+                                false -> xal_thread_expand_match(al_cdr(Cls), N1_1, U1_1, al_cons(al_cons(Pat, B2_1), Acc))
                             end
                     end;
-                false -> xal_thread_expand_match(al_cdr(Cls), N, Used, [Cl | Acc])
+                false -> xal_thread_expand_match(al_cdr(Cls), N, Used, al_cons(Cl, Acc))
             end
     end.
 
@@ -18207,7 +18279,7 @@ xal_thread_expand_expr(Expr, N, Used) ->
                                         {values, Ok2, Bd2, N2_1, U2_1} = xal_thread_expand_list(al_cdr(Args), N1_1, U1_1, nil),
                                         case (Ok2 =:= nil orelse Ok2 =:= []) of
                                             true -> {values, nil, Bd2, N2_1, U2_1};
-                                            false -> {values, true, [Hd | [B2 | Bd2]], N2_1, U2_1}
+                                            false -> {values, true, [Hd | al_cons(B2, Bd2)], N2_1, U2_1}
                                         end
                                 end;
                                 false -> case (((Hn =:= "mv-let") orelse (Hn =:= "bind")) andalso
@@ -18220,20 +18292,20 @@ xal_thread_expand_expr(Expr, N, Used) ->
                                             {values, Ok2_1, Bd2_1, N2_2, U2_2} = xal_thread_expand_list(al_cdr(al_cdr(Args)), N1_2, U1_2, nil),
                                             case (Ok2_1 =:= nil orelse Ok2_1 =:= []) of
                                                 true -> {values, nil, Bd2_1, N2_2, U2_2};
-                                                false -> {values, true, [Hd | [al_car(Args) | [P2 | Bd2_1]]], N2_2, U2_2}
+                                                false -> {values, true, [Hd | [al_car(Args) | al_cons(P2, Bd2_1)]], N2_2, U2_2}
                                             end
                                     end;
                                     false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
                                         true -> {values, Ok_3, Bd2_2, N1_3, U1_3} = xal_thread_expand_list(al_cdr(Args), N, Used, nil),
                                         case (Ok_3 =:= nil orelse Ok_3 =:= []) of
                                             true -> {values, nil, Bd2_2, N1_3, U1_3};
-                                            false -> {values, true, [Hd | [al_car(Args) | Bd2_2]], N1_3, U1_3}
+                                            false -> {values, true, [Hd | al_cons(al_car(Args), Bd2_2)], N1_3, U1_3}
                                         end;
                                         false -> case (Hn =:= "cond") of
                                             true -> {values, Ok_4, C2, N1_4, U1_4} = xal_thread_expand_cond(Args, N, Used, nil),
                                             case (Ok_4 =:= nil orelse Ok_4 =:= []) of
                                                 true -> {values, nil, C2, N1_4, U1_4};
-                                                false -> {values, true, [Hd | C2], N1_4, U1_4}
+                                                false -> {values, true, al_cons(Hd, C2), N1_4, U1_4}
                                             end;
                                             false -> case ((Hn =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
                                                 true -> {values, Ok_5, K2, N1_5, U1_5} = xal_thread_expand_expr(al_car(Args), N, Used),
@@ -18243,7 +18315,7 @@ xal_thread_expand_expr(Expr, N, Used) ->
                                                         {values, Ok2_2, C2_1, N2_3, U2_3} = xal_thread_expand_case(al_cdr(Args), N1_5, U1_5, nil),
                                                         case (Ok2_2 =:= nil orelse Ok2_2 =:= []) of
                                                             true -> {values, nil, C2_1, N2_3, U2_3};
-                                                            false -> {values, true, [Hd | [K2 | C2_1]], N2_3, U2_3}
+                                                            false -> {values, true, [Hd | al_cons(K2, C2_1)], N2_3, U2_3}
                                                         end
                                                 end;
                                                 false -> case ((Hn =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
@@ -18254,13 +18326,13 @@ xal_thread_expand_expr(Expr, N, Used) ->
                                                             {values, Ok2_3, C2_2, N2_4, U2_4} = xal_thread_expand_match(al_cdr(Args), N1_6, U1_6, nil),
                                                             case (Ok2_3 =:= nil orelse Ok2_3 =:= []) of
                                                                 true -> {values, nil, C2_2, N2_4, U2_4};
-                                                                false -> {values, true, [Hd | [S2 | C2_2]], N2_4, U2_4}
+                                                                false -> {values, true, [Hd | al_cons(S2, C2_2)], N2_4, U2_4}
                                                             end
                                                     end;
                                                     false -> {values, Ok_7, A2, N1_7, U1_7} = xal_thread_expand_list(Args, N, Used, nil),
                                                     case (Ok_7 =:= nil orelse Ok_7 =:= []) of
                                                         true -> {values, nil, A2, N1_7, U1_7};
-                                                        false -> {values, true, [Hd | A2], N1_7, U1_7}
+                                                        false -> {values, true, al_cons(Hd, A2), N1_7, U1_7}
                                                     end
                                                 end
                                             end
@@ -18287,9 +18359,9 @@ xal_thread_expand_params(Ps, N, Used, Acc) ->
                     {values, Ok, Pr2, N1, U1} = xal_thread_expand_expr(al_nth(2, P), N, Used),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> {values, nil, Pr2, N1, U1};
-                        false -> xal_thread_expand_params(al_cdr(Ps), N1, U1, [[al_car(P), al_car(al_cdr(P)), Pr2] | Acc])
+                        false -> xal_thread_expand_params(al_cdr(Ps), N1, U1, al_cons([al_car(P), al_car(al_cdr(P)), Pr2], Acc))
                     end;
-                false -> xal_thread_expand_params(al_cdr(Ps), N, Used, [P | Acc])
+                false -> xal_thread_expand_params(al_cdr(Ps), N, Used, al_cons(P, Acc))
             end
     end.
 
@@ -18322,12 +18394,12 @@ xal_thread_expand_rest(Rest, N, Used) ->
                 true -> {values, Ok2, B2, N2, U2} = xal_thread_expand_list(al_cdr(After), N1, U1, nil),
                 case (Ok2 =:= nil orelse Ok2 =:= []) of
                     true -> {values, nil, B2, N2, U2};
-                    false -> {values, true, [al_car(Rest) | [Rt2 | [al_car(After) | B2]]], N2, U2}
+                    false -> {values, true, [al_car(Rest) | [Rt2 | al_cons(al_car(After), B2)]], N2, U2}
                 end;
                 false -> {values, Ok2_1, B2_1, N2_1, U2_1} = xal_thread_expand_list(After, N1, U1, nil),
                 case (Ok2_1 =:= nil orelse Ok2_1 =:= []) of
                     true -> {values, nil, B2_1, N2_1, U2_1};
-                    false -> {values, true, [al_car(Rest) | [Rt2 | B2_1]], N2_1, U2_1}
+                    false -> {values, true, [al_car(Rest) | al_cons(Rt2, B2_1)], N2_1, U2_1}
                 end
             end
         end;
@@ -18337,7 +18409,7 @@ xal_thread_expand_rest(Rest, N, Used) ->
             true -> {values, Ok_1, B2_2, N1_1, U1_1} = xal_thread_expand_list(al_cdr(Rest), N, Used, nil),
             case (Ok_1 =:= nil orelse Ok_1 =:= []) of
                 true -> {values, nil, B2_2, N1_1, U1_1};
-                false -> {values, true, [al_car(Rest) | B2_2], N1_1, U1_1}
+                false -> {values, true, al_cons(al_car(Rest), B2_2), N1_1, U1_1}
             end;
             false -> xal_thread_expand_list(Rest, N, Used, nil)
         end
@@ -18346,7 +18418,7 @@ xal_thread_expand_rest(Rest, N, Used) ->
 %% Expands `->>` across all top-level functions, laws, and expressions while leaving type declarations untouched.
 xal_thread_expand_top_loop(Forms, N, Used, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso
@@ -18358,24 +18430,24 @@ xal_thread_expand_top_loop(Forms, N, Used, Acc) ->
                     (Hn =:= "data") orelse
                     (Hn =:= "type") orelse
                     (Hn =:= "export")) of
-                    true -> xal_thread_expand_top_loop(al_cdr(Forms), N, Used, [F | Acc]);
+                    true -> xal_thread_expand_top_loop(al_cdr(Forms), N, Used, al_cons(F, Acc));
                     false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
                         al_pairp(al_cdr(F)) andalso
                         al_pairp(al_cdr(al_cdr(F))) andalso
                         al_truthy(xal_proper_list_p(al_nth(2, F)))) of
                         true -> {values, Ok, Ps2, N1, U1} = xal_thread_expand_params(al_nth(2, F), N, Used, nil),
                         case (Ok =:= nil orelse Ok =:= []) of
-                            true -> [nil | Ps2];
+                            true -> al_cons(nil, Ps2);
                             false ->
                                 {values, Ok2, R2, N2, U2} = xal_thread_expand_rest(al_cdr(al_cdr(al_cdr(F))), N1, U1),
                                 case (Ok2 =:= nil orelse Ok2 =:= []) of
-                                    true -> [nil | R2];
+                                    true -> al_cons(nil, R2);
                                     false ->
                                         xal_thread_expand_top_loop(
                                             al_cdr(Forms),
                                             N2,
                                             U2,
-                                            [[al_car(F) | [al_car(al_cdr(F)) | [Ps2 | R2]]] | Acc]
+                                            al_cons([al_car(F) | [al_car(al_cdr(F)) | al_cons(Ps2, R2)]], Acc)
                                         )
                                 end
                         end;
@@ -18385,24 +18457,24 @@ xal_thread_expand_top_loop(Forms, N, Used, Acc) ->
                             al_truthy(xal_proper_list_p(al_nth(2, F)))) of
                             true -> {values, Ok1, L2, N1_1, U1_1} = xal_thread_expand_expr(al_nth(3, F), N, Used),
                             case (Ok1 =:= nil orelse Ok1 =:= []) of
-                                true -> [nil | L2];
+                                true -> al_cons(nil, L2);
                                 false ->
                                     {values, Ok2_1, R2_1, N2_1, U2_1} = xal_thread_expand_expr(al_nth(4, F), N1_1, U1_1),
                                     case (Ok2_1 =:= nil orelse Ok2_1 =:= []) of
-                                        true -> [nil | R2_1];
+                                        true -> al_cons(nil, R2_1);
                                         false ->
                                             xal_thread_expand_top_loop(
                                                 al_cdr(Forms),
                                                 N2_1,
                                                 U2_1,
-                                                [[al_car(F) | [al_car(al_cdr(F)) | [al_nth(2, F) | [L2 | [R2_1 | al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F)))))]]]]] | Acc]
+                                                al_cons([al_car(F) | [al_car(al_cdr(F)) | [al_nth(2, F) | [L2 | al_cons(R2_1, al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F))))))]]]], Acc)
                                             )
                                     end
                             end;
                             false -> {values, Ok_1, F2, N1_2, U1_2} = xal_thread_expand_expr(F, N, Used),
                             case (Ok_1 =:= nil orelse Ok_1 =:= []) of
-                                true -> [nil | F2];
-                                false -> xal_thread_expand_top_loop(al_cdr(Forms), N1_2, U1_2, [F2 | Acc])
+                                true -> al_cons(nil, F2);
+                                false -> xal_thread_expand_top_loop(al_cdr(Forms), N1_2, U1_2, al_cons(F2, Acc))
                             end
                         end
                     end
@@ -18410,8 +18482,8 @@ xal_thread_expand_top_loop(Forms, N, Used, Acc) ->
                 false -> case ((is_list(F) andalso F =/= []) andalso
                     is_atom(al_car(F)) andalso
                     (string:lowercase(al_str(al_car(F))) =:= "->>")) of
-                    true -> [nil | "Malformed ->>: improper argument list"];
-                    false -> xal_thread_expand_top_loop(al_cdr(Forms), N, Used, [F | Acc])
+                    true -> al_cons(nil, "Malformed ->>: improper argument list");
+                    false -> xal_thread_expand_top_loop(al_cdr(Forms), N, Used, al_cons(F, Acc))
                 end
             end
     end.
@@ -18419,7 +18491,7 @@ xal_thread_expand_top_loop(Forms, N, Used, Acc) ->
 %% Top-level `->>` expansion pass running after module flattening so extractor and compiler desugar identically.
 xal_expand_thread_forms(Forms) ->
     case (not al_truthy(xal_has_thread_loop([Forms]))) of
-        true -> [true | Forms];
+        true -> al_cons(true, Forms);
         false ->
             Used = xal_thread_used_loop([Forms], #{}),
             xal_thread_expand_top_loop(Forms, 1, Used, nil)
@@ -18531,7 +18603,7 @@ xal_pat_combos_each(Ds, Rest, Racc) ->
 xal_cons_each(X, Xss) ->
     case (Xss =:= nil orelse Xss =:= []) of
         true -> nil;
-        false -> [[X | al_car(Xss)] | xal_cons_each(X, al_cdr(Xss))]
+        false -> al_cons(al_cons(X, al_car(Xss)), xal_cons_each(X, al_cdr(Xss)))
     end.
 
 %% Normalizes one match clause pattern: bare `else` -> `_`; nested `or`s distributed (empty `or`s are left for the
@@ -18540,19 +18612,19 @@ xal_mnorm_pat(Pat) ->
     case (is_atom(Pat) andalso
         (not (Pat =:= nil orelse Pat =:= [])) andalso
         (string:lowercase(al_str(Pat)) =:= "else")) of
-        true -> [true | '_'];
+        true -> al_cons(true, '_');
         false -> case (not al_truthy(xal_pat_has_or_p(Pat))) of
-            true -> [true | Pat];
+            true -> al_cons(true, Pat);
             false -> N = xal_pat_disj_count(Pat),
             case (N =:= 0) of
-                true -> [true | Pat];
+                true -> al_cons(true, Pat);
                 false -> case (N > 128) of
-                    true -> [nil | "Match error: or-pattern expansion exceeds 128 branches"];
+                    true -> al_cons(nil, "Match error: or-pattern expansion exceeds 128 branches");
                     false -> Ds = xal_pat_disjuncts(Pat),
-                    [true | case al_null(al_cdr(Ds)) of
+                    al_cons(true, case al_null(al_cdr(Ds)) of
     true -> al_car(Ds);
-    false -> ['or' | Ds]
-end]
+    false -> al_cons('or', Ds)
+end)
                 end
             end
         end
@@ -18561,18 +18633,18 @@ end]
 %% Normalizes the pattern of every clause in a `match`/`recv-match` clause list (non-pattern entries kept).
 xal_mnorm_clauses(Cls, Racc) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [true | lists:reverse(Racc)];
+        true -> al_cons(true, lists:reverse(Racc));
         false -> case (not (is_list(Cls) andalso Cls =/= [])) of
-            true -> [true | xal_rev_append(Racc, Cls)];
+            true -> al_cons(true, xal_rev_append(Racc, Cls));
             false -> case (not al_pairp(al_car(Cls))) of
-                true -> xal_mnorm_clauses(al_cdr(Cls), [al_car(Cls) | Racc]);
+                true -> xal_mnorm_clauses(al_cdr(Cls), al_cons(al_car(Cls), Racc));
                 false -> case (al_pairp(al_car(al_car(Cls))) andalso
                     is_atom(al_car(al_car(al_car(Cls)))) andalso
                     (string:lowercase(al_str(al_car(al_car(al_car(Cls))))) =:= ":after")) of
-                    true -> xal_mnorm_clauses(al_cdr(Cls), [al_car(Cls) | Racc]);
+                    true -> xal_mnorm_clauses(al_cdr(Cls), al_cons(al_car(Cls), Racc));
                     false -> xal_let_ok(
                         (np(xal_mnorm_pat(al_car(al_car(Cls)))))(),
-                        xal_mnorm_clauses(al_cdr(Cls), [[np | al_cdr(al_car(Cls))] | Racc])
+                        [xal_mnorm_clauses(al_cdr(Cls), al_cons(al_cons(np, al_cdr(al_car(Cls))), Racc))]
                     )
                 end
             end
@@ -18582,13 +18654,13 @@ xal_mnorm_clauses(Cls, Racc) ->
 %% Normalizes the clause patterns of one `match`/`recv-match` form.
 xal_mnorm_match_form(E) ->
     case (al_car(E) =:= 'recv-match') of
-        true -> xal_let_ok((ncls(xal_mnorm_clauses(al_cdr(E), nil)))(), [true | [al_car(E) | ncls]]);
+        true -> xal_let_ok((ncls(xal_mnorm_clauses(al_cdr(E), nil)))(), [[true | al_cons(al_car(E), ncls)]]);
         false -> case al_pairp(al_cdr(E)) of
             true -> xal_let_ok(
                 (ncls(xal_mnorm_clauses(al_cdr(al_cdr(E)), nil)))(),
-                [true | [al_car(E) | [al_car(al_cdr(E)) | ncls]]]
+                [[true | [al_car(E) | al_cons(al_car(al_cdr(E)), ncls)]]]
             );
-            false -> [true | E]
+            false -> al_cons(true, E)
         end
     end.
 
@@ -18600,14 +18672,14 @@ xal_mnorm_eval(E, Kstk) ->
         (al_car(E) =:= quote) orelse
         (al_car(E) =:= '__xa_vec_lit') orelse
         (al_car(E) =:= quasiquote)) of
-        true -> xal_mnorm_cont([true | E], Kstk);
+        true -> xal_mnorm_cont(al_cons(true, E), Kstk);
         false -> R = case ((al_car(E) =:= match) orelse (al_car(E) =:= 'recv-match')) of
             true -> xal_mnorm_match_form(E);
-            false -> [true | E]
+            false -> al_cons(true, E)
         end,
         case al_null(al_car(R)) of
             true -> R;
-            false -> xal_mnorm_eval(al_car(al_cdr(R)), [al_vec([nil, al_cdr(al_cdr(R))]) | Kstk])
+            false -> xal_mnorm_eval(al_car(al_cdr(R)), al_cons(al_vec([nil, al_cdr(al_cdr(R))]), Kstk))
         end
     end.
 
@@ -18618,11 +18690,11 @@ xal_mnorm_cont(Res, Kstk) ->
         false -> case (Kstk =:= nil orelse Kstk =:= []) of
             true -> Res;
             false -> Fr = al_car(Kstk),
-            Done = [al_cdr(Res) | al_at(Fr, 0)],
+            Done = al_cons(al_cdr(Res), al_at(Fr, 0)),
             Todo = al_at(Fr, 1),
             case (Todo =:= nil orelse Todo =:= []) of
-                true -> xal_mnorm_cont([true | lists:reverse(Done)], al_cdr(Kstk));
-                false -> xal_mnorm_eval(al_car(Todo), [al_vec([Done, al_cdr(Todo)]) | al_cdr(Kstk)])
+                true -> xal_mnorm_cont(al_cons(true, lists:reverse(Done)), al_cdr(Kstk));
+                false -> xal_mnorm_eval(al_car(Todo), al_cons(al_vec([Done, al_cdr(Todo)]), al_cdr(Kstk)))
             end
         end
     end.
@@ -18652,7 +18724,7 @@ xal_collect_stk_from_laws(Laws, Acc) ->
         true -> Acc;
         false ->
             F = al_car(Laws),
-            xal_collect_stk_from_laws(al_cdr(Laws), [al_nth(3, F) | [al_nth(4, F) | Acc]])
+            xal_collect_stk_from_laws(al_cdr(Laws), [al_nth(3, F) | al_cons(al_nth(4, F), Acc)])
     end.
 
 %% Runs all static soundness and hygiene gates (duplicates, collisions, matches, div0, typed-vecs, type topo-sort).
@@ -18662,7 +18734,7 @@ xal_translate_validate(Tdecls, Defuns, Laws, TopOther, Tenv) ->
     Stk2 = xal_collect_stk_from_defuns(Defuns, Stk1),
     xal_let_ok(
         (a__dup(xal_check_dup_tdecls_loop(Tdecls, #{}, #{})))(a__col(xal_check_lean_collisions(Tdecls, Defuns, Laws, Tenv)), a__mat(xal_check_match_dups_loop(Stk2, Tenv)), a__dz(xal_check_div0_loop(Stk2)), a__iv(xal_check_i64vec_parsed(Defuns, Laws, TopOther, Tenv))),
-        xal_topo_sort_tdecls(Tdecls)
+        [xal_topo_sort_tdecls(Tdecls)]
     ).
 
 %% PROOF-2: a function with `requires` carries a proof obligation at every call site, which only the
@@ -18693,7 +18765,7 @@ xal_find_req_mention(Stk, Reqs) ->
                         false -> xal_find_req_mention(al_cdr(Stk), Reqs)
                     end;
                     false -> case (is_list(E) andalso E =/= []) of
-                        true -> xal_find_req_mention([al_car(E) | [al_cdr(E) | al_cdr(Stk)]], Reqs);
+                        true -> xal_find_req_mention([al_car(E) | al_cons(al_cdr(E), al_cdr(Stk))], Reqs);
                         false -> case (is_tuple(E) andalso element(1, E) =:= al_vec) of
                             true -> xal_find_req_mention(al_cdr(Stk), Reqs);
                             false -> xal_find_req_mention(al_cdr(Stk), Reqs)
@@ -18712,7 +18784,7 @@ xal_check_untyped_req_calls(Defuns, Tsigs, Reqs) ->
             false -> Hit = xal_find_req_mention(al_at(al_car(Defuns), 2), Reqs),
             case (Hit =:= nil orelse Hit =:= []) of
                 true -> xal_check_untyped_req_calls(al_cdr(Defuns), Tsigs, Reqs);
-                false -> [nil | ("Lean verify error: untyped function '" ++ al_str(al_at(al_car(Defuns), 0)) ++ "' calls or references '" ++ al_str(Hit) ++ "' which has requires; add type annotations to the caller so the precondition is checked")]
+                false -> al_cons(nil, ("Lean verify error: untyped function '" ++ al_str(al_at(al_car(Defuns), 0)) ++ "' calls or references '" ++ al_str(Hit) ++ "' which has requires; add type annotations to the caller so the precondition is checked"))
             end
         end
     end.
@@ -18790,7 +18862,7 @@ xal_translate_program_opts(Forms0, ModName, UsePre) ->
     xal_let_ok_or(
         fun xal_fail_mv4/1,
         (nforms(xal_mnorm_eval(Forms0, nil)))(mforms(xal_expand_modules(nforms)), forms(xal_expand_thread_forms(mforms)), pinfo(xal_verify_purity_and_parse(forms))),
-        begin
+        [begin
             Parsed = al_cdr(pinfo),
             {values, Defuns, Tdecls, Laws, DefMap, Tenv, TopOther} = xal_collect_parsed_loop(Parsed, nil, nil, nil, nil, #{}, #{}, #{}, #{}, #{}),
             Vres = begin
@@ -18803,7 +18875,7 @@ xal_translate_program_opts(Forms0, ModName, UsePre) ->
                     R = xal_translate_emit_opts(ModName, Defuns, al_cdr(Vres), Laws, DefMap, Tenv, UsePre),
                     {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3)}
             end
-        end
+        end]
     ).
 
 %% End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission.
@@ -18945,13 +19017,13 @@ xal_st_all_rejected_p(Srcs) ->
         false ->
             xal_let_ok_nil(
                 (p(xal_parse_lisp(al_car(Srcs))))(),
-                begin
+                [begin
                     {values, Ok, _Msg, _Dc, _Lc} = xal_translate_program(p, "RejectTest"),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> xal_st_all_rejected_p(al_cdr(Srcs));
                         false -> nil
                     end
-                end
+                end]
             )
     end.
 
@@ -19046,7 +19118,7 @@ xal_st_purity_reject() ->
     P3 = xal_parse_lisp("(def ok-var (a) (list (+ a 1 2) (- a) (fx- a 1) (* a a a) (append a a a) (+) (list))) (def empty () nil) (def ok () (empty)) (def shadow (empty) empty) (defun ok-quote (op) (or (eq op 'defvar) (eq op 'setq))) (data (Opt a) (OEmpty) (OSome (v a))) (def unwrap-opt ((o (Opt a)) (d a)) -> a (match o ((OEmpty) d) ((OSome x) x))) (def ok-any ((x any) (v (vec any))) -> any x) (def ok-uniq ((v (!vec i64)) (m (!map str i64))) -> (!vec i64) v) (struct CBox (v (vec i64)) (m (map str i64)) (pv (pvec i64)) (pr (pair str i64)) (xs (list i64))) (def ok-ct ((v (!vec i64)) (m (!map str i64)) (pv (pvec i64)) (xs (list i64))) -> (pair str i64) (cons \"k\" (+ (map-get-or m \"a\" 0) (get-or m \"b\" 1) (vec-get-or v 0 2) (list-head-or xs 3))))"),
     R3 = case al_truthy(al_car(P3)) of
         true -> xal_verify_purity_loop(al_cdr(P3));
-        false -> [nil | "parse"]
+        false -> al_cons(nil, "parse")
     end,
     T3 = case (al_truthy(al_car(P3)) andalso al_truthy(al_car(R3))) of
         true ->
@@ -19145,8 +19217,16 @@ xal_st_spawn_lean_workers(Parent, LeanBin, TmpDir, Threads, UsePre, N, Acc) ->
         true -> Acc;
         false ->
             Pid = spawn(fun() -> xal_st_lean_worker(Parent, LeanBin, TmpDir, Threads, UsePre) end),
-            monitor(Pid),
-            xal_st_spawn_lean_workers(Parent, LeanBin, TmpDir, Threads, UsePre, al_wrap((N - 1)), [Pid | Acc])
+            erlang:monitor(process, Pid),
+            xal_st_spawn_lean_workers(
+                Parent,
+                LeanBin,
+                TmpDir,
+                Threads,
+                UsePre,
+                al_wrap((N - 1)),
+                al_cons(Pid, Acc)
+            )
     end.
 
 %% Deals the initial wave of Lean self-test jobs to worker actors, shutting down excess idle workers.
@@ -20445,10 +20525,10 @@ xal_st_fid_pos_lines(Tab) ->
         true -> nil;
         false ->
             E = al_car(Tab),
-            [case al_null(al_at(E, 5)) of
+            al_cons(case al_null(al_at(E, 5)) of
     true -> ("theorem pos_" ++ al_at(E, 0) ++ " : " ++ al_at(E, 1) ++ " = " ++ al_at(E, 3) ++ " := by " ++ al_at(E, 4));
     false -> ("theorem pos_" ++ al_at(E, 0) ++ " : " ++ al_at(E, 5))
-end | xal_st_fid_pos_lines(al_cdr(Tab))]
+end, xal_st_fid_pos_lines(al_cdr(Tab)))
     end.
 
 %% Renders negative `theorem neg_<name>` lines from a fidelity table that the Lean kernel must refute.
@@ -20457,7 +20537,7 @@ xal_st_fid_neg_lines(Tab) ->
         true -> nil;
         false ->
             E = al_car(Tab),
-            [("theorem neg_" ++ al_at(E, 0) ++ " : " ++ al_at(E, 1) ++ " = " ++ al_at(E, 2) ++ " := by " ++ al_at(E, 4)) | xal_st_fid_neg_lines(al_cdr(Tab))]
+            al_cons(("theorem neg_" ++ al_at(E, 0) ++ " : " ++ al_at(E, 1) ++ " = " ++ al_at(E, 2) ++ " := by " ++ al_at(E, 4)), xal_st_fid_neg_lines(al_cdr(Tab)))
     end.
 
 %% Counts newline bytes in a string prefix to compute exact 1-based line numbers for negative theorem files.
@@ -20499,10 +20579,10 @@ xal_st_err_lines_loop(Out, I, N, Acc) ->
                 Out,
                 al_wrap((I + 7)),
                 N,
-                [case al_truthy(Ok) of
+                al_cons(case al_truthy(Ok) of
                     true -> al_int(al_sub(Out, al_wrap((Lstart + 1)), al_wrap((Lend + 1))));
                     false -> -1
-                end | Acc]
+                end, Acc)
             );
             false -> xal_st_err_lines_loop(Out, al_wrap((I + 1)), N, Acc)
         end
@@ -20526,7 +20606,7 @@ xal_st_sublist_p(Xs, Ys) ->
 xal_st_seq_lines(Start, N, Acc) ->
     case (N =< 0) of
         true -> lists:reverse(Acc);
-        false -> xal_st_seq_lines(al_wrap((Start + 1)), al_wrap((N - 1)), [Start | Acc])
+        false -> xal_st_seq_lines(al_wrap((Start + 1)), al_wrap((N - 1)), al_cons(Start, Acc))
     end.
 
 %% LOW-3: a negative theorem only counts as REFUTED when Lean reports a refutation-kind error (decide proved the
@@ -20971,7 +21051,7 @@ xal_st_sound2_plain_lines(Items) ->
         true -> nil;
         false ->
             E = al_car(Items),
-            [("theorem pos2_" ++ al_at(E, 0) ++ " : " ++ al_at(E, 1) ++ " = " ++ al_at(E, 2) ++ " := by " ++ al_at(E, 3)) | xal_st_sound2_plain_lines(al_cdr(Items))]
+            al_cons(("theorem pos2_" ++ al_at(E, 0) ++ " : " ++ al_at(E, 1) ++ " = " ++ al_at(E, 2) ++ " := by " ++ al_at(E, 3)), xal_st_sound2_plain_lines(al_cdr(Items)))
     end.
 
 %% Prepares the positive and negative Lean files testing ADT tag opacity, i64 range guards, and literal bigint shifts.
@@ -21320,13 +21400,13 @@ xal_st_all_rejected_with_p(Srcs, Needle) ->
         false ->
             xal_let_ok_nil(
                 (p(xal_parse_lisp(al_car(Srcs))))(),
-                begin
+                [begin
                     {values, Ok, Msg, _Dc, _Lc} = xal_translate_program(p, "RejectTest"),
                     case ((Ok =:= nil orelse Ok =:= []) andalso al_truthy(xal_str_contains_p(Msg, Needle))) of
                         true -> xal_st_all_rejected_with_p(al_cdr(Srcs), Needle);
                         false -> nil
                     end
-                end
+                end]
             )
     end.
 
@@ -21594,15 +21674,15 @@ xal_st_ta_kernel_negs() ->
 % !caps: !fs
 xal_st_ta_prep_negs(Srcs, TmpDir, Idx, UsePre, Jobs, Keys) ->
     case (Srcs =:= nil orelse Srcs =:= []) of
-        true -> [lists:reverse(Jobs) | lists:reverse(Keys)];
+        true -> al_cons(lists:reverse(Jobs), lists:reverse(Keys));
         false ->
             Pr = xal_parse_lisp(al_car(Srcs)),
             case al_null(al_car(Pr)) of
-                true -> xal_st_ta_prep_negs(al_cdr(Srcs), TmpDir, al_wrap((Idx + 1)), UsePre, Jobs, [nil | Keys]);
+                true -> xal_st_ta_prep_negs(al_cdr(Srcs), TmpDir, al_wrap((Idx + 1)), UsePre, Jobs, al_cons(nil, Keys));
                 false ->
                     {values, Ok, Code, _Dc, _Lc} = xal_translate_program_opts(al_cdr(Pr), ("TaNeg" ++ al_str(Idx)), UsePre),
                     case (Ok =:= nil orelse Ok =:= []) of
-                        true -> xal_st_ta_prep_negs(al_cdr(Srcs), TmpDir, al_wrap((Idx + 1)), UsePre, Jobs, [nil | Keys]);
+                        true -> xal_st_ta_prep_negs(al_cdr(Srcs), TmpDir, al_wrap((Idx + 1)), UsePre, Jobs, al_cons(nil, Keys));
                         false ->
                             Key = ("types_audit_neg" ++ al_str(Idx)),
                             Path = (TmpDir ++ "/" ++ Key ++ ".lean"),
@@ -21612,8 +21692,8 @@ xal_st_ta_prep_negs(Srcs, TmpDir, Idx, UsePre, Jobs, Keys) ->
                                 TmpDir,
                                 al_wrap((Idx + 1)),
                                 UsePre,
-                                [[Key, Path] | Jobs],
-                                [[Key | Path] | Keys]
+                                al_cons([Key, Path], Jobs),
+                                al_cons(al_cons(Key, Path), Keys)
                             )
                     end
             end
@@ -21702,7 +21782,7 @@ xal_st_prep_types_audit(LeanBin, TmpDir, UsePre) ->
                             end,
                             al_vec([
                                 run,
-                                [["types_audit", Ppath] | al_car(Nr)],
+                                al_cons(["types_audit", Ppath], al_car(Nr)),
                                 al_vec([Ppath, Dcnt, NoSorrySrc, HasSpecs, ExRej, al_cdr(Nr)])
                             ])
                     end
@@ -22088,7 +22168,7 @@ xal_default_opts() ->
 % -spec xal_take_str(string(), xal_strlist(), #{string() => any()}, string()) -> xal_respair().
 xal_take_str(Flag, Rest, Opts, Key) ->
     case (Rest =:= nil orelse Rest =:= []) of
-        true -> [nil | ("missing value for " ++ Flag)];
+        true -> al_cons(nil, ("missing value for " ++ Flag));
         false -> xal_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, al_car(Rest)))
     end.
 
@@ -22110,11 +22190,11 @@ xal_parse_jobs_str(S) ->
 % -spec xal_take_jobs(xal_strlist(), #{string() => any()}) -> xal_respair().
 xal_take_jobs(Rest, Opts) ->
     case (Rest =:= nil orelse Rest =:= []) of
-        true -> [nil | ["missing value for --jobs" | 2]];
+        true -> [nil | al_cons("missing value for --jobs", 2)];
         false ->
             V = xal_parse_jobs_str(al_car(Rest)),
             case (V =:= nil orelse V =:= []) of
-                true -> [nil | [("invalid --jobs value (expected integer 1..16): " ++ al_car(Rest)) | 2]];
+                true -> [nil | al_cons(("invalid --jobs value (expected integer 1..16): " ++ al_car(Rest)), 2)];
                 false -> xal_parse_args_loop(al_cdr(Rest), al_put(Opts, "jobs", V))
             end
     end.
@@ -22123,7 +22203,7 @@ xal_take_jobs(Rest, Opts) ->
 % -spec xal_parse_args_loop(xal_strlist(), #{string() => any()}) -> xal_respair().
 xal_parse_args_loop(Args, Opts) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | Opts];
+        true -> al_cons(true, Opts);
         false ->
             A = al_car(Args),
             Rest = al_cdr(Args),
@@ -22144,8 +22224,8 @@ xal_parse_args_loop(Args, Opts) ->
                                         false -> case (A =:= "--self-test") of
                                             true -> xal_parse_args_loop(Rest, al_put(Opts, "self-test", true));
                                             false -> case (A =:= "--") of
-                                                true -> [true | Opts];
-                                                false -> [nil | ("unknown argument: " ++ A)]
+                                                true -> al_cons(true, Opts);
+                                                false -> al_cons(nil, ("unknown argument: " ++ A))
                                             end
                                         end
                                     end
@@ -22311,6 +22391,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

@@ -17720,16 +17720,16 @@ def xa_be_a64_f64_ldexp(x, k):
     elif (k >= 1):
         return xa_be_a64_f64_ldexp((x * f64(2)), al_wrap((k - 1)))
     elif (k <= -64):
-        return xa_be_a64_f64_ldexp((x / xa_be_a64_f64_two64()), al_wrap((k + 64)))
+        return xa_be_a64_f64_ldexp(al_div(float(x), float(xa_be_a64_f64_two64())), al_wrap((k + 64)))
     else:
-        return xa_be_a64_f64_ldexp((x / f64(2)), al_wrap((k + 1)))
+        return xa_be_a64_f64_ldexp(al_div(float(x), float(f64(2))), al_wrap((k + 1)))
 
 # Normalize a positive normal f64 into `[2^52, 2^53)` while tracking its biased IEEE-754 exponent.
 def xa_be_a64_f64_scale_step(ax, e, lo, hi):
     if (ax < lo):
         return xa_be_a64_f64_scale_step((ax * f64(2)), al_wrap((e - 1)), lo, hi)
     elif (not (ax < hi)):
-        return xa_be_a64_f64_scale_step((ax / f64(2)), al_wrap((e + 1)), lo, hi)
+        return xa_be_a64_f64_scale_step(al_div(float(ax), float(f64(2))), al_wrap((e + 1)), lo, hi)
     else:
         return cons(ax, e)
 
@@ -17742,7 +17742,7 @@ def xa_be_a64_f64_to_bits(x):
     elif al_num_eq(x, f64("-inf")):
         return -4503599627370496
     elif al_num_eq(x, f64(0)):
-        if ((f64(1) / x) < f64(0)):
+        if (al_div(float(f64(1)), float(x)) < f64(0)):
             return xa_be_a64_u64_to_i64(9223372036854775808)
         else:
             return 0
