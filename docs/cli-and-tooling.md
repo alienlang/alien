@@ -130,7 +130,7 @@ Everything outside the core and the two exceptions above is optional and enables
 | `objdump` | Zero-`(bad)`-opcode disassembly checks, encoder cross-check in `alien-ir-verify` | `[SKIP]` (the 139-opcode size check still runs) |
 | `ldd` | Static-binary (zero `libc`) assertions | `[SKIP]` |
 | `node` / `python3` | Renderer output execution & syntax checks (`alien-render --self-test`), Python benchmark arm | `[SKIP]` per missing tool |
-| `python3` + `lean` *(for `make verify` only)* | Workload 5 proof harness (`bench/verify/run_verify.sh` + `audit_verif.py`) | **`make verify` FAILS (exit 1)** — never passes without running Lean proof stages (stated exception) |
+| `python3` + `lean` *(for `make verify` only)* | Workload 5 proof harness (`bench/verify/run_verify.sh` + `audit_verif.py`) | **`make verify` FAILS (exit 1)**; never passes without running Lean proof stages (stated exception) |
 | `cc` (C11 + `libm`) | One-time cold `make bootstrap` (`bootstrap/stage0_vm.c`) on a host without `build/alien-compiler` (stated exception) | Not needed once a compiler binary exists |
 | `gcc` / `rustc` (+`cargo`) / `go` / `erlc`+`erl` | C, Rust, Go, and Erlang/OTP baselines in `make bench` | Those arms `[SKIP]`; Alien arms still run |
 | `lean` (`~/.local/lean4/bin/lean`, `~/.local/bin/lean`, `~/.elan/bin/lean`, or `PATH`) | Lean 4 kernel checks (`--verify`, `alien-lean --self-test`, `alien-fuzz --lean-oracle`, `make verify`) | `[SKIP]` in `make test`/`alien-lean --self-test`; FAIL in `make verify` |
@@ -345,7 +345,7 @@ build/alien --daemon-stop
 ### Operational Details & Security
 
 - **Speed**: Warm `--fast` compiles take **`~29 ms`** (`29.2 ms` measured); `--eval-fast` runs in **`0.7 ms`** over zero-fork RPC.
-- **Supported compile flags**: `--fast` supports the full compile flag set — `-O1`, `-O2`, `--shake`, `--caps`, `--check-contracts`, and `--trace` — and falls back cleanly to a cold compile when ineligible.
+- **Supported compile flags**: `--fast` supports the full compile flag set (`-O1`, `-O2`, `--shake`, `--caps`, `--check-contracts`, and `--trace`) and falls back cleanly to a cold compile when ineligible.
 - **Socket & process isolation**: Uses a private per-user mode-`0700` `--daemon-dir` and **generation-pinned bounded Unix socket FDs**. `--eval-fast` executes in a subprocess-isolated sandbox guarded with `prlimit`/`timeout`.
 - **Lazy sibling resolution**: Sibling tool binaries are resolved lazily via `/proc/<pid>/exe`.
 - **Source-path resolution**: `--fast` resolves relative source paths from the **invoking checkout**, not the daemon's startup directory.
@@ -387,7 +387,7 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 
 - **Artifact formats**: Incremental artifacts use HMAC-SHA256-authenticated **`XSG7`**, **`XAO6`**, **`XPL2`**, and **`XIF1`** containers with full SHA-256 macro-cache keys.
 - **Isolated unit parsing & exported macros**: Every module unit is parsed in isolation. Only exported macros are generated across units; macro helper aliases use the `__xam_p<digits>_` prefix with separate private/public helper maps and a dedicated type map.
-- **Compiler-derived interfaces (`XIF1`)**: Each module's interface — `struct`/`data` definitions, explicit affine uniqueness (`!T`), and explicit typed signatures — is derived by the compiler itself. Cross-module `struct`/`data`/`match` usage, uniqueness (`UNIQ_EXPORT`/`UNIQ_CHECKED`), and static type/arity errors behave identically to a whole-program build. **Inferred-only types are not exported.**
+- **Compiler-derived interfaces (`XIF1`)**: Each module's interface (`struct`/`data` definitions, explicit affine uniqueness `!T`, and explicit typed signatures) is derived by the compiler itself. Cross-module `struct`/`data`/`match` usage, uniqueness (`UNIQ_EXPORT`/`UNIQ_CHECKED`), and static type/arity errors behave identically to a whole-program build. **Inferred-only types are not exported.**
 - **Cross-module capability/effect enforcement**: Static effects are enforced at link time (`CAP_EXPORT`/`CAP_CHECKED`/`EFF_ESCAPE`/`PURE_IND_CALL`); a pure function in module A calling an `!io` function in module B is rejected at link time with `Capability error ... requires !io`.
 
 ### Cache Directory Security Requirements
@@ -419,13 +419,13 @@ build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --s
 ### Supported Targets & Options
 
 - **Targets (`--render` / `--lang`)**:
-  - `py` (`python`) — PEP 484 typed Python
-  - `js` (`javascript`) — JSDoc JavaScript
-  - `ts` (`typescript`) — TypeScript
-  - `rust` (`rs`) — Rust-style view
-  - `go` (`golang`) — `gofmt`-clean Go with sealed-interface ADTs, generics, and multi-value returns
-  - `erl` (`erlang`) — Idiomatic Erlang with `-module`/`-export`/`-record`, tagged-tuple ADTs, single-assignment scoping, and native `spawn`/`!`/`receive ... after` actors
-  - `compact` (`alien`) — Canonical 1-token Alien (`--render compact` only canonicalizes provably identical aliases)
+  - `py` (`python`): PEP 484 typed Python
+  - `js` (`javascript`): JSDoc JavaScript
+  - `ts` (`typescript`): TypeScript
+  - `rust` (`rs`): Rust-style view
+  - `go` (`golang`): `gofmt`-clean Go with sealed-interface ADTs, generics, and multi-value returns
+  - `erl` (`erlang`): Idiomatic Erlang with `-module`/`-export`/`-record`, tagged-tuple ADTs, single-assignment scoping, and native `spawn`/`!`/`receive ... after` actors
+  - `compact` (`alien`): Canonical 1-token Alien (`--render compact` only canonicalizes provably identical aliases)
 - **Docblock preservation**: All six human targets automatically preserve contiguous Alien `;;` docblock comments directly above top-level and module-level declarations as native doc comments (`#` in Python, `/** ... */` in JS/TS, `///` in Rust, `//` in Go, `%%` in Erlang), while ignoring file banners and `;;; ====` section dividers.
 - **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `% Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, `gofmt -e`, `erlc` (when present), structural Erlang, docblock, and compact round-trip checks (skipping missing optional tools with `[SKIP]`).
 

@@ -1,6 +1,6 @@
 # Alien Benchmarks & Performance
 
-Head-to-head benchmark charts and auto-updated tables comparing **6 languages** — **Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Erlang/OTP (BEAM)**, and **Python (CPython)** — across the 4-workload **Mini-Alien** core, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**, plus extended Linux x86-64 microbenchmarks.
+Head-to-head benchmark charts and auto-updated tables comparing **6 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**, plus extended Linux x86-64 microbenchmarks.
 
 > **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
 
@@ -8,7 +8,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **6 languages** 
 
 1. [Overview & Methodology](#1-overview--methodology)
 2. [Pure Compile Time (Cold Build Only)](#2-pure-compile-time-cold-build-only)
-3. [Pure Runtime — Steady-State Execution Only](#3-pure-runtime--steady-state-execution-only)
+3. [Pure Runtime: Steady-State Execution Only](#3-pure-runtime-steady-state-execution-only)
 4. [Workload 5: Lean 4 Formal Verifiability](#4-workload-5-lean-4-formal-verifiability)
 5. [Token Efficiency, Code & Binary Footprint](#5-token-efficiency-code--binary-footprint)
    - [5.1 Agent Token Efficiency & Code Compactness](#51-agent-token-efficiency--code-compactness)
@@ -32,15 +32,15 @@ All 5 charts and all tables in Sections 2–5 are generated automatically from [
 
 Cold build latency across all 8 compiled arms for the full Mini-Alien core (`1,313–3,178 LOC`), excluding execution time. Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
 
-![Pure Compile Time — Cold Build Only](assets/bench-compile-time.svg)
+![Pure Compile Time: Cold Build Only](assets/bench-compile-time.svg)
 
 ---
 
-## 3. Pure Runtime — Steady-State Execution Only
+## 3. Pure Runtime: Steady-State Execution Only
 
 Excluding all compile time, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`), beats Go on `eval-symbolic` while matching Go on `parallel-batch`, and beats Erlang/BEAM and Python across every workload (Erlang and Python off-scale medians are listed in the chart footer and full table below so native bars remain uncompressed).
 
-![Pure Runtime — Steady-State Execution Only (Compile Time Excluded)](assets/bench-steady-state.svg)
+![Pure Runtime: Steady-State Execution Only (Compile Time Excluded)](assets/bench-steady-state.svg)
 
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
@@ -72,7 +72,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 ![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](assets/bench-verification.svg)
 
 <!-- BENCH:VERIF_TABLE:START -->
-#### Static Verification-Surface Audit (`bench/mini_alien.*` — All 6 Languages)
+#### Static Verification-Surface Audit (`bench/mini_alien.*`, All 6 Languages)
 
 | Verification-Surface Metric | **Alien `--pure`** | Erlang/OTP | Python | Rust | Go | C11 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -150,7 +150,7 @@ Total source size and compiled binary/bytecode footprint across all 6 languages.
 
 ## 6. Additional Measured Performance (Linux x86-64)
 
-Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, persistent HAMT maps, native `clone` actors, the warm `AF_UNIX` compile daemon, and Stage-2 self-hosting (also mirrored in [Internals — Additional Measured Performance](internals.md#additional-measured-performance)):
+Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, persistent HAMT maps, native `clone` actors, the warm `AF_UNIX` compile daemon, and Stage-2 self-hosting (also mirrored in [Internals: Additional Measured Performance](internals.md#additional-measured-performance)):
 
 | Benchmark | Baseline | Alien Native ELF64 | Speedup |
 |---|---:|---:|---:|

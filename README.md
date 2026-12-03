@@ -2,13 +2,13 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-lockup-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-lockup-light.svg">
-    <img alt="Alien — Agent Language: Immutable, Effect-safe, Native" src="docs/assets/alien-lockup-light.svg" width="520">
+    <img alt="Alien (Agent Language: Immutable, Effect-safe, Native)" src="docs/assets/alien-lockup-light.svg" width="520">
   </picture>
 </p>
 
-# Alien — **A**gent **L**anguage: **I**mmutable, **E**ffect-safe, **N**ative
+# Alien (**A**gent **L**anguage: **I**mmutable, **E**ffect-safe, **N**ative)
 
-**A minimalist, speed-obsessed, memory-safe, formally verifiable native language designed for AI agents — with zero human syntax overhead.**
+**A minimalist, speed-obsessed, memory-safe, formally verifiable native language designed for AI agents, with zero human syntax overhead.**
 
 Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux ELF64 executables, strict W^X in-process JIT machine code, and kernel-checked **Lean 4** proofs. The day-to-day toolchain (compiler, linker, optimizer, evaluator, renderer, formatter, native verifier, fuzzer, test suite) is self-hosted in Alien and needs **no `gcc`, no `as`/`ld`, no `libc`, and no Python**.
 
@@ -16,16 +16,16 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 
 ## Highlights
 
-- **Zero Syntax Overhead**: Pure S-expression ASTs with concise polymorphic defaults compile directly to native x86-64 and AArch64 machine code — built for agents to generate and transform without parser ceremony.
+- **Zero Syntax Overhead**: Pure S-expression ASTs with concise polymorphic defaults compile directly to native x86-64 and AArch64 machine code, built for agents to generate and transform without parser ceremony.
 - **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with transitive capability effects (such as `!io` or `!net`), enforced statically and at runtime.
 - **In-Place Native Speed**: Gradual types, generic ADTs, scoped arenas, and affine uniqueness unlock zero-allocation functional-but-in-place updates and AVX2 SIMD without sacrificing immutability.
-- **Built-In Formal Verification**: Inline refinement contracts verify in one command — via a zero-dependency native verifier or mechanized **Lean 4** (`0 sorry`) — alongside a proof-carrying E-graph optimizer.
+- **Built-In Formal Verification**: Inline refinement contracts verify in one command via a zero-dependency native verifier or mechanized **Lean 4** (`0 sorry`), alongside a proof-carrying E-graph optimizer.
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed**: Compiles **7.8x–25.8x faster** than C `-O2` / Rust `-O` (~149 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **1.87x**, Go by up to **1.94x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
-- **Unified Concurrency & Distribution**: Strict immutability unifies zero-copy multicore parallelism and Erlang-style local or networked actors under one safe message-passing model — no locks and no separate RPC layer.
+- **Unified Concurrency & Distribution**: Strict immutability unifies zero-copy multicore parallelism and Erlang-style local or networked actors under one safe message-passing model, with no locks and no separate RPC layer.
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages — **1.5x–1.9x fewer LLM tokens** than Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
+- **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages, using **1.5x–1.9x fewer LLM tokens** than Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 - **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views on demand, in `git diff`, or under [`src_rendered/`](src_rendered/).
 - **Hardened Sandboxing**: Run untrusted agent code in-process with W^X, fuel, and memory limits, or inside an OS-isolated `seccomp-bpf` subprocess.
@@ -231,7 +231,7 @@ build/alien --file parallel.aln --caps none --run main
 # => (9227465 14930352 55)
 ```
 
-For message-passing concurrency, spawn lean OS-thread actors with private heaps and selective `recv-match`. Like Erlang, strict immutability lets Alien unify local multicore concurrency and distributed multi-node messaging (`node-listen`, `node-connect`, `make-pid`) under the exact same `send` / `recv-match` paradigm — a location-transparent model that languages like Go and Rust cannot provide natively because of mutable shared memory and ownership constraints:
+For message-passing concurrency, spawn lean OS-thread actors with private heaps and selective `recv-match`. Like Erlang, strict immutability lets Alien unify local multicore concurrency and distributed multi-node messaging (`node-listen`, `node-connect`, `make-pid`) under the exact same `send` / `recv-match` paradigm. Languages like Go and Rust cannot provide this location-transparent model natively because of mutable shared memory and ownership constraints:
 
 ```lisp
 (data Msg
@@ -314,7 +314,7 @@ build/alien-link --manifest app.manifest --out-elf build/app \
 build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 ```
 
-> **Dependencies**: Compiled binaries and the compiler itself need only the Linux kernel; the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. Exactly two tasks need external tools: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs `python3` + `lean` (failing closed without them). Run `./scripts/setup-deps.sh --check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`). See [CLI & Tooling — Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) for the full matrix.
+> **Dependencies**: Compiled binaries and the compiler itself need only the Linux kernel; the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. Exactly two tasks need external tools: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs `python3` + `lean` (failing closed without them). Run `./scripts/setup-deps.sh --check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`). See [CLI & Tooling: Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) for the full matrix.
 
 ---
 
@@ -322,9 +322,9 @@ build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 
 Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Pure compile time** and **pure steady-state runtime** (compile time excluded) are reported separately:
 
-![Pure Compile Time — Cold Build Only](docs/assets/bench-compile-time.svg)
+![Pure Compile Time: Cold Build Only](docs/assets/bench-compile-time.svg)
 
-![Pure Runtime — Steady-State Execution Only (Compile Time Excluded)](docs/assets/bench-steady-state.svg)
+![Pure Runtime: Steady-State Execution Only (Compile Time Excluded)](docs/assets/bench-steady-state.svg)
 
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
@@ -352,7 +352,7 @@ Pure-by-default semantics, immutability, GC, and 1-token S-expression defaults l
 
 ![Agent Token Efficiency & Code Compactness](docs/assets/bench-tokens.svg)
 
-For full 6-language steady-state, verification-surface, token, and binary-footprint tables plus SIMD/FBIP/daemon microbenchmarks, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [Internals — Additional Measured Performance](docs/internals.md#additional-measured-performance)).
+For full 6-language steady-state, verification-surface, token, and binary-footprint tables plus SIMD/FBIP/daemon microbenchmarks, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [Internals: Additional Measured Performance](docs/internals.md#additional-measured-performance)).
 
 ---
 
@@ -373,13 +373,13 @@ For full 6-language steady-state, verification-surface, token, and binary-footpr
 
 ## Repository Layout
 
-- [`src/`](src/) — 22 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend) + assembled `xa_compiler_all.aln`.
-- [`tools/`](tools/) — 12 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`) + POSIX-sh runner [`run_tests.sh`](tools/run_tests.sh).
-- [`lib/`](lib/) — Standard pure, hygienic macro library ([`macros.aln`](lib/macros.aln): `when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`).
-- [`examples/`](examples/) — 5 runnable demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
-- [`src_rendered/`](src_rendered/) — Auto-generated multi-language views (`py/`, `js/`, `ts/`, `rust/`, `go/`, `erlang/`) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
-- [`docs/`](docs/) — User guides, API reference, verification & security specs, compiler internals, AIR design, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
-- [`bench/`](bench/) — 6-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite (`bench/verify/`, `make verify`).
-- [`tests/regress/`](tests/regress/README) — Regression test corpus executed by the 24-phase `alien-test` suite.
-- [`bootstrap/`](bootstrap/) — Minimal Stage-0 C11 bootstrapper used once on a host with no prebuilt compiler binary.
-- [`AGENTS.md`](AGENTS.md) — Compiler invariants, branch/worktree workflow, documentation routing, and adversarial review policy.
+- [`src/`](src/): 22 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend) + assembled `xa_compiler_all.aln`.
+- [`tools/`](tools/): 12 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`) + POSIX-sh runner [`run_tests.sh`](tools/run_tests.sh).
+- [`lib/`](lib/): Standard pure, hygienic macro library ([`macros.aln`](lib/macros.aln): `when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`).
+- [`examples/`](examples/): 5 runnable demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
+- [`src_rendered/`](src_rendered/): Auto-generated multi-language views (`py/`, `js/`, `ts/`, `rust/`, `go/`, `erlang/`) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
+- [`docs/`](docs/): User guides, API reference, verification & security specs, compiler internals, AIR design, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
+- [`bench/`](bench/): 6-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite (`bench/verify/`, `make verify`).
+- [`tests/regress/`](tests/regress/README): Regression test corpus executed by the 24-phase `alien-test` suite.
+- [`bootstrap/`](bootstrap/): Minimal Stage-0 C11 bootstrapper used once on a host with no prebuilt compiler binary.
+- [`AGENTS.md`](AGENTS.md): Compiler invariants, branch/worktree workflow, documentation routing, and adversarial review policy.

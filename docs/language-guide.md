@@ -128,7 +128,7 @@ Key rules for `f64` literals:
   - Positional with at least one fractional digit (`123.5`, `100.0`, `0.0001`) when `1e-4 <= |x| < 1e15`.
   - Scientific `d.ddde+X` / `d.ddde-X` (`1.0e+22`, `1.234e-5`) outside that range.
   - Special values: `-0.0` prints `-0.0`, NaN prints `nan`, infinities print `inf` and `-inf`.
-  - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` — they print as those names and read back as symbols; construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
+  - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` (they print as those names and read back as symbols); construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
 - **Printer implementation (`rt_ryu`)**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
   1. Inline fast path for `<= 15` significant digits and `|exponent| <= 22` (one exact rounding).
@@ -399,9 +399,9 @@ Capabilities are checked both statically (within modules and across `.xao2` via 
        nil)))
 ```
 
-- **100% native execution**: Macro bodies compile and run natively inside `xa-jit-sandbox` with `--caps none` — no VM or interpreter is involved during native compilation.
+- **100% native execution**: Macro bodies compile and run natively inside `xa-jit-sandbox` with `--caps none`, with no VM or interpreter involved during native compilation.
 - **Inspection**: View expanded code with `alien --expand-macros --file <path>` (or its alias `--macroexpand`).
-- **Standard library**: Import the 12 pure hygienic macros in [`lib/macros.aln`](../lib/macros.aln) via `(import macros)` with `--lib-dir lib` (demonstrated in [`examples/macros_demo.aln`](../examples/macros_demo.aln) and documented in [API Reference — Standard Pure Macro Library](api-reference.md#11-standard-pure-macro-library-libmacrosaln--12-macros)).
+- **Standard library**: Import the 12 pure hygienic macros in [`lib/macros.aln`](../lib/macros.aln) via `(import macros)` with `--lib-dir lib` (demonstrated in [`examples/macros_demo.aln`](../examples/macros_demo.aln) and documented in [API Reference: Standard Pure Macro Library](api-reference.md#11-standard-pure-macro-library-libmacrosaln-12-macros)).
 
 ### Hygiene & `var#` Auto-Gensym Rules
 
@@ -413,12 +413,12 @@ A macro expansion is permitted to emit a `__mg_<id>_<name>` symbol **only** if i
 3. It is one of those permitted names followed by a suffix whose **first character is not alphanumeric** (for example, receiving `v#` and deriving `..._v-len`).
    > **Residual caveat**: If a caller simultaneously introduces both `v#` and `v-len#` in the same expansion id, a derived `..._v-len` name can collide with `v-len#`.
 
-Emitting any other `__mg_*` symbol — such as synthesizing a sibling binding name from a received gensym — is a **compile error**.
+Emitting any other `__mg_*` symbol (such as synthesizing a sibling binding name from a received gensym) is a **compile error**.
 
 ### Free Names & Module Template-Time Qualification
 
 - **Non-module free names**: Free names in a template other than module-level bindings (builtins, special forms, and other call-site names) resolve at the **expansion site**. A call-site local variable such as `car` will shadow the template's `car`, so templates must not rely on names that call sites may locally rebind.
-- **Module template-time qualification**: Templates of macros defined inside a `(module ...)` additionally resolve that module's own functions/macros — and its `:as` and unqualified imports — to the defining module's bindings.
+- **Module template-time qualification**: Templates of macros defined inside a `(module ...)` additionally resolve that module's own functions and macros (along with its `:as` and unqualified imports) to the defining module's bindings.
   - **Flow analysis**: A quasiquote in a module macro body is walked as code with per-scope binders and qualified **unless** it is provably consumed only as data (comparisons, predicates, arithmetic, string builders, conditions, or lookup tables probed with quoted keys).
   - **What gets qualified**: Quasiquotes returned directly or flowing through `let`/`let*`/`car`/`nth`/`list`/helper arguments are qualified, as are quoted symbol literals in such code positions (`(list 'f1 a)`, `,(quote f1)`).
   - **What stays data**: A hole directly under a quote in a template (`',x`) is data and never qualified. A lookup table computed by a call and probed with a quoted key (`(assoc 'f1 (tbl))`) is data, so neither the table's keys nor its helper are rewritten.
@@ -461,7 +461,7 @@ Alien separates **zero-capability deterministic data parallelism** from **explic
 
 ### Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `future`)
 
-These constructs require **no capability tags** — the compiler statically verifies that their worker expressions/functions are pure:
+These constructs require **no capability tags**; the compiler statically verifies that their worker expressions/functions are pure:
 
 - **`(par-let ((x e1) (y e2) ...) body...)`**: Pure structured fork-join supporting 2-level nested divide-and-conquer, affine `!T` unique bindings, and direct Lean 4 extraction (modeled as pure sequential `let` bindings).
 - **`(pmap-vec f v)`**: Chunked pure parallel map over a vector `v`, returning a new vector.
@@ -523,7 +523,7 @@ Alien maintains strict value and error parity across AOT (`-O1`, `-O2`, GC64K), 
 
 ### Embedded Stdlib Everywhere
 
-The embedded standard library — including persistent 32-way vectors (`pvec-empty`, `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`), `parse-lisp`, `format-sexp`, `format-program`, `xa-std-sort-keys`, and `xa-std-f64-parse` — is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
+The embedded standard library (including persistent 32-way vectors `pvec-empty`/`pvecp`/`pvec-len`/`pvec-ref`/`pvec-set`/`pvec-push`, `parse-lisp`, `format-sexp`, `format-program`, `xa-std-sort-keys`, and `xa-std-f64-parse`) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
 
 - **Immunity to user shadowing**: If a user program defines a function with the same name as a builtin (`reverse`, `get`, `cons`, `len`, `str`, `cat`, `<`, `vec`, `apply`, etc.), the compiler respells the embedded stdlib's internal call sites and value references to the real builtins so `map-keys`, `format-sexp`, `parse-lisp`, `format-program`, and `pvec-*` keep working reliably.
 - The self-test verifies every builtin in the compiler's builtin tables plus all public stdlib functions across AOT, `--jit-aln`, and sandbox (excluding `xa-jit-*` inside sandboxes, which can never hold `jit`).
@@ -532,7 +532,7 @@ The embedded standard library — including persistent 32-way vectors (`pvec-emp
 
 - **Dynamic `f64` arithmetic**:
   - `+`, `-`, `*` (two or more operands), binary `/`, and `<`, `>`, `=` accept boxed `f64` operands dynamically even when the compiler cannot infer `f64` statically, with the exact same semantics as `f64+`, `f64-`, `f64*`, `f64/`, `f64<`, `f64>`, `f64=` (every comparison with `NaN` is `nil`, signed zero `-0.0`, infinities).
-  - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code — convert explicitly with `(f64 n)` or `(f64->int x)`.
+  - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code; convert explicitly with `(f64 n)` or `(f64->int x)`.
   - `<=`, `>=`, and unary `-` are **not** defined on `f64` and raise `Expected integer` in both modes. Negate a float with `(* a -1.0)` or `(* a (f64 "-1.0"))`.
 - **`f32-vec` reductions accumulate in `f64`**:
   - `f32-vec-dot` and `f32-vec-sum` widen every element to `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path (AVX2 main loop, scalar tail, and SSE2 fallback). Thus 40 elements of `1e30` produce `4.0e+61`, matching 3 elements giving `3.0e+60`. Only the 4-wide lane summation order differs between the vector loop and scalar tail.
@@ -555,9 +555,9 @@ The embedded standard library — including persistent 32-way vectors (`pvec-emp
 
 ### Tail Calls
 
-Tail calls execute in constant stack space, including `funcall` and `apply` in tail position — so loops written with `(apply f (list ...))` can run for millions of iterations without growing the stack.
+Tail calls execute in constant stack space, including `funcall` and `apply` in tail position, so loops written with `(apply f (list ...))` can run for millions of iterations without growing the stack.
 
-> **Caveat — Declared Return Types (`-> T`, including `-> any`)**:
+> **Caveat (Declared Return Types `-> T`, including `-> any`)**:
 > Inside a function that declares a return type (`-> T`, including `-> any`), `funcall`, `apply`, and calls to callees that may return multiple values are **not** tail calls on either the default backend or AIR. The caller must keep its stack frame to check the returned value against `T` (or truncate to a single value for `-> any`) after the call returns, so millions of tail `funcall`s inside a `-> any` function (e.g., 3,000,000 iterations) will end in `LispError: Stack overflow`.
 > - A **direct** tail call to a known function with the same declared return guard (for instance, a `-> i64` function calling itself or another `-> i64` function) or to a callee that provably returns a single value remains a proper tail call.
 > - Functions with **no** declared return type are unaffected.
@@ -590,7 +590,7 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 | `11` | `f64-vec` | By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality) |
 | `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in `xa-std-kr` and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
 
-> **Determinism tie exception**: Handles with identical printed forms — specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`) — have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs. Likewise, because keys containing `NaN` are never `equal`, multiple distinct `NaN` keys may appear in any relative order (they print identically and are interchangeable). Every other key kind — including PIDs, `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec` — has a strict total order.
+> **Determinism tie exception**: Handles with identical printed forms, specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`), have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs. Likewise, because keys containing `NaN` are never `equal`, multiple distinct `NaN` keys may appear in any relative order (they print identically and are interchangeable). Every other key kind (including PIDs, `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec`) has a strict total order.
 
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
