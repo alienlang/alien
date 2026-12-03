@@ -29,5 +29,5 @@
     (from-try (xa-try (lambda () (write-file path data)))))
 
   ;; Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure.
-  (def try-sys-exec ((argv list) (stdin-str str)) -> (Result list str) (!exec !try)
+  (def try-sys-exec ((argv (list str)) (stdin-str str)) -> (Result list str) (!exec !try)
     (from-try (xa-try (lambda () (sys-exec argv stdin-str))))))
