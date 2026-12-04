@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 59 fns, 0 structs | 26 effectful]
-% effects: spawn=2
+% [Alien pure view (erlang) | 63 fns, 0 structs | 26 effectful]
+% effects: spawn=3
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_http_request/7, acr_http_get/3, acr_http_post/5]).
 
@@ -250,6 +250,30 @@ status_reason(Code) ->
         _ -> "OK"
     end.
 
+%% Returns a pre-formatted HTTP/1.1 status line for common status codes, or formats one on demand.
+% local
+% -spec format_status_line(integer()) -> string().
+format_status_line(Code) ->
+    case Code of
+        200 -> "HTTP/1.1 200 OK\r\n";
+        201 -> "HTTP/1.1 201 Created\r\n";
+        202 -> "HTTP/1.1 202 Accepted\r\n";
+        204 -> "HTTP/1.1 204 No Content\r\n";
+        301 -> "HTTP/1.1 301 Moved Permanently\r\n";
+        302 -> "HTTP/1.1 302 Found\r\n";
+        304 -> "HTTP/1.1 304 Not Modified\r\n";
+        400 -> "HTTP/1.1 400 Bad Request\r\n";
+        401 -> "HTTP/1.1 401 Unauthorized\r\n";
+        403 -> "HTTP/1.1 403 Forbidden\r\n";
+        404 -> "HTTP/1.1 404 Not Found\r\n";
+        405 -> "HTTP/1.1 405 Method Not Allowed\r\n";
+        413 -> "HTTP/1.1 413 Content Too Large\r\n";
+        431 -> "HTTP/1.1 431 Request Header Fields Too Large\r\n";
+        500 -> "HTTP/1.1 500 Internal Server Error\r\n";
+        503 -> "HTTP/1.1 503 Service Unavailable\r\n";
+        _ -> ("HTTP/1.1 " ++ al_str(Code) ++ " " ++ status_reason(Code) ++ "\r\n")
+    end.
+
 %% Extracts an integer option from opts map or returns default-val.
 % local
 % -spec opt_i64(any(), any(), integer()) -> integer().
@@ -262,6 +286,87 @@ opt_i64(Opts, Key, DefaultVal) ->
                 false -> DefaultVal
             end;
         false -> DefaultVal
+    end.
+
+%% Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+% local
+% -spec eq_ci_slice_loop(string(), integer(), string(), integer(), integer()) -> boolean().
+eq_ci_slice_loop(Raw, Lo, Target, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            B0 = al_at(Raw, al_wrap((Lo + I))),
+            B = case ((B0 >= 65) andalso (B0 =< 90)) of
+                true -> al_wrap((B0 + 32));
+                false -> B0
+            end,
+            case (B =:= al_at(Target, I)) of
+                true -> eq_ci_slice_loop(Raw, Lo, Target, al_wrap((I + 1)), N);
+                false -> nil
+            end
+    end.
+
+%% Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
+% local
+% -spec eq_ci_slice_p(string(), integer(), integer(), string()) -> boolean().
+eq_ci_slice_p(Raw, Lo, Hi, Target) ->
+    N = al_len(Target),
+    case (al_wrap((Hi - Lo)) =:= N) of
+        true ->
+            eq_ci_slice_loop(Raw, Lo, Target, 0, N);
+        false -> nil
+    end.
+
+%% Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
+% local
+% -spec intern_header_name(string(), integer(), integer()) -> string().
+intern_header_name(Raw, Lo, Hi) ->
+    N = al_wrap((Hi - Lo)),
+    case (N =:= 4) of
+        true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "host")) of
+            true -> "host";
+            false -> ascii_lower(al_sub(Raw, Lo, Hi))
+        end;
+        false -> case (N =:= 6) of
+            true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "accept")) of
+                true -> "accept";
+                false -> ascii_lower(al_sub(Raw, Lo, Hi))
+            end;
+            false -> case (N =:= 10) of
+                true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "connection")) of
+                    true -> "connection";
+                    false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "user-agent")) of
+                        true -> "user-agent";
+                        false -> ascii_lower(al_sub(Raw, Lo, Hi))
+                    end
+                end;
+                false -> case (N =:= 12) of
+                    true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "content-type")) of
+                        true -> "content-type";
+                        false -> ascii_lower(al_sub(Raw, Lo, Hi))
+                    end;
+                    false -> case (N =:= 14) of
+                        true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "content-length")) of
+                            true -> "content-length";
+                            false -> ascii_lower(al_sub(Raw, Lo, Hi))
+                        end;
+                        false -> case (N =:= 15) of
+                            true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "accept-encoding")) of
+                                true -> "accept-encoding";
+                                false -> ascii_lower(al_sub(Raw, Lo, Hi))
+                            end;
+                            false -> case (N =:= 17) of
+                                true -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "transfer-encoding")) of
+                                    true -> "transfer-encoding";
+                                    false -> ascii_lower(al_sub(Raw, Lo, Hi))
+                                end;
+                                false -> ascii_lower(al_sub(Raw, Lo, Hi))
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end.
 
 %% Parses header lines from raw[pos..n) into a map with lowercased header names.
@@ -287,45 +392,88 @@ parse_headers_loop(Raw, Pos, N, Acc) ->
                     case ((Colon < 0) orelse (Colon >= Eol)) of
                         true -> parse_headers_loop(Raw, NextPos, N, Acc);
                         false ->
-                            K = ascii_lower(trim_ows(al_sub(Raw, Pos, Colon))),
-                            V = trim_ows(al_sub(Raw, al_wrap((Colon + 1)), Eol)),
-                            Acc1 = case (al_len(K) =:= 0) of
-                                true -> Acc;
-                                false -> case maps:is_key(K, Acc) of
-                                    true -> al_put(Acc, K, (maps:get(K, Acc, nil) ++ ", " ++ V));
-                                    false -> al_put(Acc, K, V)
-                                end
-                            end,
-                            parse_headers_loop(Raw, NextPos, N, Acc1)
+                            Klo = trim_left_idx(Raw, Pos, Colon),
+                            Khi = trim_right_idx(Raw, Klo, Colon),
+                            case (Khi =< Klo) of
+                                true -> parse_headers_loop(Raw, NextPos, N, Acc);
+                                false ->
+                                    K = intern_header_name(Raw, Klo, Khi),
+                                    Vlo = trim_left_idx(Raw, al_wrap((Colon + 1)), Eol),
+                                    Vhi = trim_right_idx(Raw, Vlo, Eol),
+                                    V = case (Vlo < Vhi) of
+                                        true -> al_sub(Raw, Vlo, Vhi);
+                                        false -> ""
+                                    end,
+                                    Acc1 = case maps:is_key(K, Acc) of
+                                        true -> al_put(Acc, K, (maps:get(K, Acc, nil) ++ ", " ++ V));
+                                        false -> al_put(Acc, K, V)
+                                    end,
+                                    parse_headers_loop(Raw, NextPos, N, Acc1)
+                            end
                     end
             end
     end.
 
-%% Parses an HTTP/1.1 request line into (list 'ok method path query version) or (cons 'err msg).
+%% Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
 % local
-% -spec parse_request_line(string()) -> any().
-parse_request_line(Line) ->
-    N = al_len(Line),
-    Sp1 = bytes_find_byte(Line, 0, 32),
-    case (Sp1 =< 0) of
+% -spec intern_method(string(), integer(), integer()) -> string().
+intern_method(Raw, Lo, Hi) ->
+    N = al_wrap((Hi - Lo)),
+    case ((N =:= 3) andalso al_truthy(string_eq_at(Raw, Lo, "GET"))) of
+        true -> "GET";
+        false -> case ((N =:= 4) andalso al_truthy(string_eq_at(Raw, Lo, "POST"))) of
+            true -> "POST";
+            false -> case ((N =:= 4) andalso al_truthy(string_eq_at(Raw, Lo, "HEAD"))) of
+                true -> "HEAD";
+                false -> case ((N =:= 3) andalso al_truthy(string_eq_at(Raw, Lo, "PUT"))) of
+                    true -> "PUT";
+                    false -> case ((N =:= 6) andalso al_truthy(string_eq_at(Raw, Lo, "DELETE"))) of
+                        true -> "DELETE";
+                        false -> al_sub(Raw, Lo, Hi)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
+% local
+% -spec intern_version(string(), integer(), integer()) -> string().
+intern_version(Raw, Lo, Hi) ->
+    N = al_wrap((Hi - Lo)),
+    case ((N =:= 8) andalso al_truthy(string_eq_at(Raw, Lo, "HTTP/1.1"))) of
+        true -> "HTTP/1.1";
+        false -> case ((N =:= 8) andalso al_truthy(string_eq_at(Raw, Lo, "HTTP/1.0"))) of
+            true -> "HTTP/1.0";
+            false -> al_sub(Raw, Lo, Hi)
+        end
+    end.
+
+%% Parses an HTTP/1.1 request line from raw[0..n) into (list 'ok method path query version) or (cons 'err msg).
+% local
+% -spec parse_request_line_range(string(), integer()) -> any().
+parse_request_line_range(Raw, N) ->
+    Sp1 = bytes_find_byte(Raw, 0, 32),
+    case ((Sp1 =< 0) orelse (Sp1 >= N)) of
         true -> al_cons(err, "bad request line");
         false ->
-            Sp2 = bytes_find_byte(Line, al_wrap((Sp1 + 1)), 32),
+            Sp2 = bytes_find_byte(Raw, al_wrap((Sp1 + 1)), 32),
             case ((Sp2 =< al_wrap((Sp1 + 1))) orelse (al_wrap((Sp2 + 1)) >= N)) of
                 true -> al_cons(err, "bad request line");
                 false ->
-                    Method = al_sub(Line, 0, Sp1),
-                    Target = al_sub(Line, al_wrap((Sp1 + 1)), Sp2),
-                    Version = al_sub(Line, al_wrap((Sp2 + 1)), N),
-                    Qidx = bytes_find_byte(Target, 0, 63),
-                    Path = case (Qidx >= 0) of
-                        true -> al_sub(Target, 0, Qidx);
-                        false -> Target
+                    Method = intern_method(Raw, 0, Sp1),
+                    Tlo = al_wrap((Sp1 + 1)),
+                    Qidx = bytes_find_byte(Raw, Tlo, 63),
+                    HasQ = ((Qidx >= Tlo) andalso (Qidx < Sp2)),
+                    Path = case al_truthy(HasQ) of
+                        true -> al_sub(Raw, Tlo, Qidx);
+                        false -> al_sub(Raw, Tlo, Sp2)
                     end,
-                    Query = case (Qidx >= 0) of
-                        true -> al_sub(Target, al_wrap((Qidx + 1)), al_len(Target));
+                    Query = case al_truthy(HasQ) of
+                        true -> al_sub(Raw, al_wrap((Qidx + 1)), Sp2);
                         false -> ""
                     end,
+                    Version = intern_version(Raw, al_wrap((Sp2 + 1)), N),
                     [ok, Method, Path, Query, Version]
             end
     end.
@@ -364,11 +512,20 @@ should_keep_alive_p(Version, Headers) ->
         true -> maps:get("connection", Headers, nil);
         false -> ""
     end,
-    case ((al_len(Conn) > 0) andalso al_truthy(str_contains_ci(Conn, "close"))) of
-        true -> nil;
-        false -> case (Version =:= "HTTP/1.0") of
-            true -> case (al_len(Conn) > 0) of true -> str_contains_ci(Conn, "keep-alive"); false -> nil end;
-            false -> true
+    case (al_len(Conn) =:= 0) of
+        true -> (not (Version =:= "HTTP/1.0"));
+        false -> case ((Conn =:= "keep-alive") orelse (Conn =:= "Keep-Alive")) of
+            true -> true;
+            false -> case ((Conn =:= "close") orelse (Conn =:= "Close")) of
+                true -> nil;
+                false -> case al_truthy(str_contains_ci(Conn, "close")) of
+                    true -> nil;
+                    false -> case (Version =:= "HTTP/1.0") of
+                        true -> str_contains_ci(Conn, "keep-alive");
+                        false -> true
+                    end
+                end
+            end
         end
     end.
 
@@ -378,35 +535,51 @@ should_keep_alive_p(Version, Headers) ->
 % !caps: !io
 % -spec read_header_block(integer(), string(), integer(), integer(), integer()) -> any().
 read_header_block(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
-    Idx = string_find(Buf, "\r\n\r\n", ScanFrom),
-    case (Idx >= 0) of
+    Blen = al_len(Buf),
+    case (Blen =:= 0) of
         true ->
-            case (Idx > MaxBytes) of
-                true -> al_cons('too-large', "header too large");
-                false -> [ok, al_sub(Buf, 0, Idx), al_sub(Buf, al_wrap((Idx + 4)), al_len(Buf))]
+            Rem = al_wrap((MaxBytes + 4)),
+            Want = case (Rem < 4096) of
+                true -> Rem;
+                false -> 4096
+            end,
+            Chunk = acr_net:acr_tcp_read(Fd, Want, TimeoutMs),
+            case (Chunk =:= nil orelse Chunk =:= []) of
+                true -> al_cons(timeout, "header read timeout");
+                false -> case (al_len(Chunk) =:= 0) of
+                    true -> al_cons(eof, "clean eof");
+                    false -> read_header_block(Fd, Chunk, MaxBytes, TimeoutMs, 0)
+                end
             end;
         false ->
-            Blen = al_len(Buf),
-            case (Blen >= al_wrap((MaxBytes + 4))) of
-                true -> al_cons('too-large', "header too large");
-                false ->
-                    Rem = al_wrap((al_wrap((MaxBytes + 4)) - Blen)),
-                    Want = case (Rem < 4096) of
-                        true -> Rem;
+            Idx = string_find(Buf, "\r\n\r\n", ScanFrom),
+            case (Idx >= 0) of
+                true -> case (Idx > MaxBytes) of
+                    true -> al_cons('too-large', "header too large");
+                    false ->
+                        After = al_wrap((Idx + 4)),
+                        [
+                            ok,
+                            al_sub(Buf, 0, Idx),
+                            case (After =:= Blen) of
+                                true -> "";
+                                false -> al_sub(Buf, After, Blen)
+                            end
+                        ]
+                end;
+                false -> case (Blen >= al_wrap((MaxBytes + 4))) of
+                    true -> al_cons('too-large', "header too large");
+                    false -> Rem_1 = al_wrap((al_wrap((MaxBytes + 4)) - Blen)),
+                    Want_1 = case (Rem_1 < 4096) of
+                        true -> Rem_1;
                         false -> 4096
                     end,
-                    Chunk = acr_net:acr_tcp_read(Fd, Want, TimeoutMs),
-                    case (Chunk =:= nil orelse Chunk =:= []) of
+                    Chunk_1 = acr_net:acr_tcp_read(Fd, Want_1, TimeoutMs),
+                    case (Chunk_1 =:= nil orelse Chunk_1 =:= []) of
                         true -> al_cons(timeout, "header read timeout");
-                        false -> case (al_len(Chunk) =:= 0) of
-                            true -> case (Blen =:= 0) of
-                                true -> al_cons(eof, "clean eof");
-                                false -> al_cons('eof-partial', "unexpected eof in headers")
-                            end;
-                            false -> NextBuf = case (Blen =:= 0) of
-                                true -> Chunk;
-                                false -> (Buf ++ Chunk)
-                            end,
+                        false -> case (al_len(Chunk_1) =:= 0) of
+                            true -> al_cons('eof-partial', "unexpected eof in headers");
+                            false -> NextBuf = (Buf ++ Chunk_1),
                             NextScan = case (Blen > 3) of
                                 true -> al_wrap((Blen - 3));
                                 false -> 0
@@ -414,6 +587,7 @@ read_header_block(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
                             read_header_block(Fd, NextBuf, MaxBytes, TimeoutMs, NextScan)
                         end
                     end
+                end
             end
     end.
 
@@ -534,7 +708,7 @@ read_chunked_loop(Fd, Buf, MaxBody, TimeoutMs, Total, Parts) ->
                         true -> Tr;
                         false -> [ok, bytes_concat(lists:reverse(Parts)), al_nth(1, Tr)]
                     end;
-                    false -> case (al_wrap((Total + Sz)) > MaxBody) of
+                    false -> case (Sz > al_wrap((MaxBody - Total))) of
                         true -> al_cons(err, "chunked body too large");
                         false -> Br = read_exact_body(Fd, Buf1, Sz, TimeoutMs),
                         case (not (al_car(Br) =:= ok)) of
@@ -613,27 +787,6 @@ acr_http_json(Status, Body) ->
 acr_http_text(Status, Body) ->
     acr_http_response(Status, #{"content-type" => "text/plain; charset=utf-8"}, Body).
 
-%% Returns t if headers map contains any key matching lower-name case-insensitively.
-% local
-% -spec has_header_ci_loop(map(), list(), string()) -> boolean().
-has_header_ci_loop(Hdrs, Keys, LowerName) ->
-    case (Keys =:= nil orelse Keys =:= []) of
-        true -> nil;
-        false -> case (ascii_lower(al_str(al_car(Keys))) =:= LowerName) of
-            true -> true;
-            false -> has_header_ci_loop(Hdrs, al_cdr(Keys), LowerName)
-        end
-    end.
-
-%% Checks whether headers map contains a header name case-insensitively.
-% local
-% -spec has_header_ci(map(), string()) -> boolean().
-has_header_ci(Hdrs, LowerName) ->
-    case is_map(Hdrs) of
-        true -> has_header_ci_loop(Hdrs, maps:keys(Hdrs), LowerName);
-        false -> nil
-    end.
-
 %% Strip CR/LF bytes from header names/values to prevent HTTP response splitting / CRLF injection.
 % local
 % -spec strip_crlf_loop(string(), integer(), integer(), list()) -> string().
@@ -652,25 +805,55 @@ strip_crlf_loop(S, I, N, Acc) ->
 % local
 % -spec sanitize_hdr_str(string()) -> string().
 sanitize_hdr_str(S) ->
-    case ((bytes_find_byte(S, 13, 0) < 0) andalso (bytes_find_byte(S, 10, 0) < 0)) of
+    case ((bytes_find_byte(S, 0, 13) < 0) andalso (bytes_find_byte(S, 0, 10) < 0)) of
         true -> S;
         false -> strip_crlf_loop(S, 0, al_len(S), nil)
     end.
 
-%% Serializes a headers map into reversed "Name: Value\r\n" string chunks.
+%% Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
+%% Returns (list chunks has-cl has-conn has-te has-host).
 % local
-% -spec format_headers_loop(map(), list(), list()) -> list().
-format_headers_loop(Hdrs, Keys, Acc) ->
+% -spec format_headers_tracked(map(), list(), list(), boolean(), boolean(), boolean(), boolean()) -> list().
+format_headers_tracked(Hdrs, Keys, Acc, HasCl, HasConn, HasTe, HasHost) ->
     case (Keys =:= nil orelse Keys =:= []) of
-        true -> Acc;
+        true -> [Acc, HasCl, HasConn, HasTe, HasHost];
         false ->
             K = al_car(Keys),
             Ks = sanitize_hdr_str(al_str(K)),
             Vs = sanitize_hdr_str(al_str(maps:get(K, Hdrs, nil))),
-            format_headers_loop(Hdrs, al_cdr(Keys), al_cons((Ks ++ ": " ++ Vs ++ "\r\n"), Acc))
+            Klen = al_len(Ks),
+            Cl1 = case HasCl of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Klen =:= 14) of true -> eq_ci_slice_p(Ks, 0, 14, "content-length"); false -> nil end
+            end,
+            Cn1 = case HasConn of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Klen =:= 10) of true -> eq_ci_slice_p(Ks, 0, 10, "connection"); false -> nil end
+            end,
+            Te1 = case HasTe of
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                _ ->
+                    case (Klen =:= 17) of true -> eq_ci_slice_p(Ks, 0, 17, "transfer-encoding"); false -> nil end
+            end,
+            Hs1 = case HasHost of
+                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                _ ->
+                    case (Klen =:= 4) of true -> eq_ci_slice_p(Ks, 0, 4, "host"); false -> nil end
+            end,
+            format_headers_tracked(
+                Hdrs,
+                al_cdr(Keys),
+                al_cons((Ks ++ ": " ++ Vs ++ "\r\n"), Acc),
+                Cl1,
+                Cn1,
+                Te1,
+                Hs1
+            )
     end.
 
-%% Serializes and writes a complete non-chunked HTTP/1.1 response to fd.
+%% Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
 % local
 % !caps: !io
 % -spec write_http_response(integer(), map(), boolean(), integer()) -> boolean().
@@ -687,25 +870,39 @@ write_http_response(Fd, Resp, KeepAlive, TimeoutMs) ->
         true -> maps:get(':body', Resp, nil);
         false -> ""
     end,
-    StatusLine = ("HTTP/1.1 " ++ al_str(Status) ++ " " ++ status_reason(Status) ++ "\r\n"),
-    H1 = format_headers_loop(Hdrs, maps:keys(Hdrs), [StatusLine]),
-    H2 = case al_truthy(has_header_ci(Hdrs, "content-length")) of
-        true -> H1;
-        false -> al_cons(("content-length: " ++ al_str(al_len(Body)) ++ "\r\n"), H1)
+    StatusLine = format_status_line(Status),
+    Hlen = al_len(Hdrs),
+    ConnHdr = case al_truthy(KeepAlive) of
+        true -> "connection: keep-alive\r\n\r\n";
+        false -> "connection: close\r\n\r\n"
     end,
-    H3 = case al_truthy(has_header_ci(Hdrs, "connection")) of
-        true -> H2;
-        false ->
-            al_cons(case al_truthy(KeepAlive) of
+    Wire = case (Hlen =:= 0) of
+        true -> (StatusLine ++ "content-length: " ++ al_str(al_len(Body)) ++ "\r\n" ++ ConnHdr ++ Body);
+        false -> case ((Hlen =:= 1) andalso maps:is_key("content-type", Hdrs)) of
+            true -> (StatusLine ++ "content-type: " ++ sanitize_hdr_str(al_str(maps:get("content-type", Hdrs, nil))) ++ "\r\ncontent-length: " ++ al_str(al_len(Body)) ++ "\r\n" ++ ConnHdr ++ Body);
+            false -> Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [StatusLine], nil, nil, nil, nil),
+            H1 = al_nth(0, Ft),
+            HasCl = al_nth(1, Ft),
+            HasConn = al_nth(2, Ft),
+            H2 = case al_truthy(HasCl) of
+                true -> H1;
+                false -> al_cons(("content-length: " ++ al_str(al_len(Body)) ++ "\r\n"), H1)
+            end,
+            H3 = case al_truthy(HasConn) of
+                true -> H2;
+                false ->
+                    al_cons(case al_truthy(KeepAlive) of
     true -> "connection: keep-alive\r\n";
     false -> "connection: close\r\n"
 end, H2)
+            end,
+            Parts = case (al_len(Body) > 0) of
+                true -> [Body | al_cons("\r\n", H3)];
+                false -> al_cons("\r\n", H3)
+            end,
+            bytes_concat(lists:reverse(Parts))
+        end
     end,
-    Parts = case (al_len(Body) > 0) of
-        true -> [Body | al_cons("\r\n", H3)];
-        false -> al_cons("\r\n", H3)
-    end,
-    Wire = bytes_concat(lists:reverse(Parts)),
     Nw = acr_net:acr_tcp_write(Fd, Wire, TimeoutMs),
     ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))).
 
@@ -731,13 +928,16 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
         true -> Headers;
         false -> #{}
     end,
-    StatusLine = ("HTTP/1.1 " ++ al_str(Status) ++ " " ++ status_reason(Status) ++ "\r\n"),
-    H1 = format_headers_loop(Hdrs, maps:keys(Hdrs), [StatusLine]),
-    H2 = case al_truthy(has_header_ci(Hdrs, "transfer-encoding")) of
+    StatusLine = format_status_line(Status),
+    Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [StatusLine], nil, nil, nil, nil),
+    H1 = al_nth(0, Ft),
+    HasConn = al_nth(2, Ft),
+    HasTe = al_nth(3, Ft),
+    H2 = case al_truthy(HasTe) of
         true -> H1;
         false -> al_cons("transfer-encoding: chunked\r\n", H1)
     end,
-    H3 = case al_truthy(has_header_ci(Hdrs, "connection")) of
+    H3 = case al_truthy(HasConn) of
         true -> H2;
         false ->
             al_cons(case al_truthy(Ka) of
@@ -853,15 +1053,15 @@ read_http_request(Fd, Buf, Cfg) ->
             Rest0 = al_nth(2, Hr),
             Hblen = al_len(HdrBlock),
             FirstCrlf = string_find(HdrBlock, "\r\n", 0),
-            Rline = case (FirstCrlf >= 0) of
-                true -> al_sub(HdrBlock, 0, FirstCrlf);
-                false -> HdrBlock
+            RlineEnd = case (FirstCrlf >= 0) of
+                true -> FirstCrlf;
+                false -> Hblen
             end,
             HdrStart = case (FirstCrlf >= 0) of
                 true -> al_wrap((FirstCrlf + 2));
                 false -> Hblen
             end,
-            Rl = parse_request_line(Rline),
+            Rl = parse_request_line_range(HdrBlock, RlineEnd),
             case (not (al_car(Rl) =:= ok)) of
                 true -> al_cons('bad-request', al_cdr(Rl));
                 false ->
@@ -981,38 +1181,43 @@ conn_actor(Fd, Handler, Cfg, Reaper) ->
 %% and immediately closes any client fd whose connection actor crashed before normal cleanup.
 % local
 % !caps: (!io !actors !dyn)
-% -spec conn_reaper_loop(any(), map(), map()) -> any().
-conn_reaper_loop(Handler, Cfg, Active) ->
+% -spec conn_reaper_loop(any(), map(), pid(), map()) -> any().
+conn_reaper_loop(Handler, Cfg, ReaperSelf, Active) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
-    case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= accept)) of
-        true -> Cfd = al_nth(1, Msg),
-        ReaperSelf = self(),
+    case (is_number(Msg) andalso (not is_float(Msg))) of
+        true -> Cfd = Msg,
         Cpid = spawn(fun() -> al_apply(fun() -> conn_actor(Cfd, Handler, Cfg, ReaperSelf) end, nil) end),
         erlang:monitor(process, Cpid),
-        conn_reaper_loop(Handler, Cfg, al_put(Active, Cpid, Cfd));
-        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= closed)) of
-            true -> Cpid_1 = al_nth(1, Msg),
-            NextActive = case maps:is_key(Cpid_1, Active) of
-                true -> maps:remove(Cpid_1, Active);
-                false -> Active
-            end,
-            conn_reaper_loop(Handler, Cfg, NextActive);
-            false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
+        conn_reaper_loop(Handler, Cfg, ReaperSelf, al_put(Active, Cpid, Cfd));
+        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= accept)) of
+            true -> Cfd_1 = al_nth(1, Msg),
+            Cpid_1 = spawn(fun() -> al_apply(fun() -> conn_actor(Cfd_1, Handler, Cfg, ReaperSelf) end, nil) end),
+            erlang:monitor(process, Cpid_1),
+            conn_reaper_loop(Handler, Cfg, ReaperSelf, al_put(Active, Cpid_1, Cfd_1));
+            false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= closed)) of
                 true -> Cpid_2 = al_nth(1, Msg),
-                Reason = al_nth(2, Msg),
-                case maps:is_key(Cpid_2, Active) of
-                    true ->
-                        case (not (Reason =:= normal)) of
-                            true -> acr_net:acr_tcp_close(maps:get(Cpid_2, Active, nil));
-                            false -> nil
-                        end,
-                        conn_reaper_loop(Handler, Cfg, maps:remove(Cpid_2, Active));
-                    false -> conn_reaper_loop(Handler, Cfg, Active)
-                end;
-                false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
-                    true -> (al_nth(1, Msg) ! ['reaper-stopped', self()]),
-                    stopped;
-                    false -> conn_reaper_loop(Handler, Cfg, Active)
+                NextActive = case maps:is_key(Cpid_2, Active) of
+                    true -> maps:remove(Cpid_2, Active);
+                    false -> Active
+                end,
+                conn_reaper_loop(Handler, Cfg, ReaperSelf, NextActive);
+                false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
+                    true -> Cpid_3 = al_nth(1, Msg),
+                    Reason = al_nth(2, Msg),
+                    case maps:is_key(Cpid_3, Active) of
+                        true ->
+                            case (not (Reason =:= normal)) of
+                                true -> acr_net:acr_tcp_close(maps:get(Cpid_3, Active, nil));
+                                false -> nil
+                            end,
+                            conn_reaper_loop(Handler, Cfg, ReaperSelf, maps:remove(Cpid_3, Active));
+                        false -> conn_reaper_loop(Handler, Cfg, ReaperSelf, Active)
+                    end;
+                    false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
+                        true -> (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
+                        stopped;
+                        false -> conn_reaper_loop(Handler, Cfg, ReaperSelf, Active)
+                    end
                 end
             end
         end
@@ -1025,7 +1230,7 @@ conn_reaper_loop(Handler, Cfg, Active) ->
 accept_loop_actor(Lfd, Reaper, PollMs) ->
     Cfd = acr_net:acr_tcp_accept(Lfd, PollMs),
     case (not (Cfd =:= nil orelse Cfd =:= [])) of
-        true -> (Reaper ! [accept, Cfd]);
+        true -> (Reaper ! Cfd);
         false -> nil
     end,
     accept_loop_actor(Lfd, Reaper, PollMs).
@@ -1043,7 +1248,7 @@ acr_http_start(Port, Handler, Opts) ->
             BoundPort = al_cdr(Lp),
             Cfg = #{':read-timeout-ms' => opt_i64(Opts, ':read-timeout-ms', 15000), ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
             PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
-            Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, #{}) end, nil) end),
+            Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
             Specs = [['http-listener', fun accept_loop_actor/3, [Lfd, Reaper, PollMs]]],
             SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
             _Ready = receive
@@ -1184,16 +1389,20 @@ acr_http_request(Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
                 false -> "/"
             end,
             ReqLine = (Method ++ " " ++ ReqPath ++ " HTTP/1.1\r\n"),
-            H1 = format_headers_loop(Hdrs, maps:keys(Hdrs), [ReqLine]),
-            H2 = case al_truthy(has_header_ci(Hdrs, "host")) of
+            Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [ReqLine], nil, nil, nil, nil),
+            H1 = al_nth(0, Ft),
+            HasCl = al_nth(1, Ft),
+            HasConn = al_nth(2, Ft),
+            HasHost = al_nth(4, Ft),
+            H2 = case al_truthy(HasHost) of
                 true -> H1;
                 false -> al_cons(("Host: " ++ Host ++ ":" ++ al_str(Port) ++ "\r\n"), H1)
             end,
-            H3 = case al_truthy(has_header_ci(Hdrs, "connection")) of
+            H3 = case al_truthy(HasConn) of
                 true -> H2;
                 false -> al_cons("Connection: close\r\n", H2)
             end,
-            H4 = case (al_truthy(has_header_ci(Hdrs, "content-length")) orelse
+            H4 = case (al_truthy(HasCl) orelse
                 ((al_len(ReqBody) =:= 0) andalso ((Method =:= "GET") orelse (Method =:= "HEAD")))) of
                 true -> H3;
                 false -> al_cons(("Content-Length: " ++ al_str(al_len(ReqBody)) ++ "\r\n"), H3)

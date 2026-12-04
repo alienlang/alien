@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 65 fns, 0 structs | 31 effectful]
+% [Alien pure view (erlang) | 70 fns, 0 structs | 31 effectful]
 -module(acr_net).
 -export([acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2]).
 
@@ -881,8 +881,101 @@ dns_parse_response(Pkt, ExpectedTxid, WantQtype) ->
             end
     end.
 
+%% Parse one hexadecimal value in s[pos..end) into an i64.
+% local
+% -spec dns_parse_hex_val(string(), integer(), integer(), integer()) -> integer().
+dns_parse_hex_val(S, Pos, End, Acc) ->
+    case (Pos >= End) of
+        true -> Acc;
+        false ->
+            C = al_at(S, Pos),
+            D = case ((C >= 48) andalso (C =< 57)) of
+                true -> al_wrap((C - 48));
+                false -> case ((C >= 97) andalso (C =< 102)) of
+                    true -> al_wrap((C - 87));
+                    false -> al_wrap((C - 55))
+                end
+            end,
+            dns_parse_hex_val(S, al_wrap((Pos + 1)), End, (al_wrap((Acc bsl 4)) bor D))
+    end.
+
+%% Prepend n zero 16-bit words onto acc.
+% local
+% -spec dns_prepend_zeros(integer(), list(integer())) -> list(integer()).
+dns_prepend_zeros(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> dns_prepend_zeros(al_wrap((N - 1)), al_cons(0, Acc))
+    end.
+
+%% Parse a dotted-decimal IPv4 tail starting at pos into two 16-bit big-endian words.
+% local
+% -spec dns_parse_ipv4_words(string(), integer(), integer()) -> list(integer()).
+dns_parse_ipv4_words(S, Pos, N) ->
+    R0 = ipv4_parse_oct(S, Pos, N, 0, 0),
+    R1 = ipv4_parse_oct(S, al_wrap((al_car(R0) + 1)), N, 0, 0),
+    R2 = ipv4_parse_oct(S, al_wrap((al_car(R1) + 1)), N, 0, 0),
+    R3 = ipv4_parse_oct(S, al_wrap((al_car(R2) + 1)), N, 0, 0),
+    [(al_wrap((al_cdr(R0) bsl 8)) bor al_cdr(R1)), (al_wrap((al_cdr(R2) bsl 8)) bor al_cdr(R3))].
+
+%% Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
+% local
+% -spec dns_parse_ipv6_groups(string(), integer(), integer(), boolean(), list(integer()), list(integer())) -> any().
+dns_parse_ipv6_groups(S, Pos, N, InTail, Head, Tail) ->
+    case (Pos >= N) of
+        true -> al_cons(Head, Tail);
+        false ->
+            R = ipv6_scan_hex(S, Pos, N, 0),
+            Npos = al_car(R),
+            case ((Npos < N) andalso (al_at(S, Npos) =:= 46)) of
+                true -> Ws = dns_parse_ipv4_words(S, Pos, N),
+                W0 = al_nth(0, Ws),
+                W1 = al_nth(1, Ws),
+                case al_truthy(InTail) of
+                    true -> [Head | [W1 | al_cons(W0, Tail)]];
+                    false -> al_cons([W1 | al_cons(W0, Head)], Tail)
+                end;
+                false -> W = dns_parse_hex_val(S, Pos, Npos, 0),
+                Head1 = case al_truthy(InTail) of
+                    true -> Head;
+                    false -> al_cons(W, Head)
+                end,
+                Tail1 = case al_truthy(InTail) of
+                    true -> al_cons(W, Tail);
+                    false -> Tail
+                end,
+                case (Npos >= N) of
+                    true -> al_cons(Head1, Tail1);
+                    false -> case ((al_wrap((Npos + 1)) < N) andalso (al_at(S, al_wrap((Npos + 1))) =:= 58)) of
+                        true -> dns_parse_ipv6_groups(S, al_wrap((Npos + 2)), N, true, Head1, Tail1);
+                        false -> dns_parse_ipv6_groups(S, al_wrap((Npos + 1)), N, InTail, Head1, Tail1)
+                    end
+                end
+            end
+    end.
+
+%% Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+% local
+% -spec dns_canonical_ip(string()) -> string().
+dns_canonical_ip(Ip) ->
+    case (not al_truthy(ipv6_literal_p(Ip))) of
+        true -> Ip;
+        false ->
+            N = al_len(Ip),
+            StartsDc = ((N >= 2) andalso (al_at(Ip, 0) =:= 58) andalso (al_at(Ip, 1) =:= 58)),
+            Parsed = case al_truthy(StartsDc) of
+                true -> dns_parse_ipv6_groups(Ip, 2, N, true, nil, nil);
+                false -> dns_parse_ipv6_groups(Ip, 0, N, nil, nil, nil)
+            end,
+            Head = lists:reverse(al_car(Parsed)),
+            Tail = lists:reverse(al_cdr(Parsed)),
+            Zcnt = al_wrap((8 - al_wrap((al_len(Head) + al_len(Tail))))),
+            Ws = (Head ++ dns_prepend_zeros(Zcnt, Tail)),
+            Br = dns_ipv6_best_run(Ws, 0, -1, 0, -1, 0),
+            dns_fmt_ipv6_loop(Ws, 0, al_car(Br), al_cdr(Br), nil)
+    end.
+
 %% Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-%% Wait for a matching DNS response from server-ip:server-port until deadline-ns.
 % local
 % !caps: !io
 % -spec dns_recv_loop(integer(), integer(), integer(), string(), integer(), integer()) -> list(string()).
@@ -934,6 +1027,7 @@ acr_dns_query_server(Host, ServerIp, ServerPort, Qtype, TimeoutMs) ->
     case (Pkt =:= nil orelse Pkt =:= []) of
         true -> nil;
         false ->
+            CanonSrv = dns_canonical_ip(ServerIp),
             BindHost = case al_truthy(ipv6_literal_p(ServerIp)) of
                 true -> "::";
                 false -> "0.0.0.0"
@@ -953,7 +1047,7 @@ acr_dns_query_server(Host, ServerIp, ServerPort, Qtype, TimeoutMs) ->
                                 Fd,
                                 Txid,
                                 Qtype,
-                                ServerIp,
+                                CanonSrv,
                                 ServerPort,
                                 al_wrap((sys_time_ns() + al_wrap((Tmo * 1000000))))
                             ),

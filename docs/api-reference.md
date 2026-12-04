@@ -170,7 +170,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 | [`write-stdout`](../src/xa_air_rt_w1_sys.aln#L3708) | `(write-stdout s)` | `!io` | Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure). |
 | [`cli-args`](../src/xa_air_rt_w1_sys.aln#L2942) | `(cli-args)` | `!io` | Return program user arguments (after `--` or runtime flags) as a list of strings. |
 | [`error`](../src/xa_air_rt.aln#L5803) | `(error msg ...)` | `pure` | Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). |
-| [`xa-try`](../src/xa_rt_gc_io.aln#L11657) | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError`. **Nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`, isolating `catch-return` barriers, `with-arena` frames, and `xa-jit-call` arenas while preserving actor selective-receive stashes (`recv-match`) across unwinds. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`). |
+| [`xa-try`](../src/xa_rt_gc_io.aln#L11757) | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError`. **Nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`, isolating `catch-return` barriers, `with-arena` frames, and `xa-jit-call` arenas while preserving actor selective-receive stashes (`recv-match`) across unwinds. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`). |
 
 ---
 
@@ -427,28 +427,28 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_analysis.aln#L5286)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
-| [`pmap-vec`](../src/xa_air_rt_w2_par.aln#L4414) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
-| [`pfold`](../src/xa_air_rt_w2_par.aln#L4525) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
+| [`pmap-vec`](../src/xa_air_rt_w2_par.aln#L4496) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
+| [`pfold`](../src/xa_air_rt_w2_par.aln#L4607) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
 | `future` ([`xa-mac-rw-future`](../src/xa_comp_analysis.aln#L5301)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
-| [`force`](../src/xa_air_rt_w2_par.aln#L4965) | `(force fut)` | `pure` | Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments. |
-| [`futurep`](../src/xa_air_rt_w2_par.aln#L4915) | `(futurep x)` | `pure` | `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard across all backends and `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`. |
+| [`force`](../src/xa_air_rt_w2_par.aln#L5047) | `(force fut)` | `pure` | Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments. |
+| [`futurep`](../src/xa_air_rt_w2_par.aln#L4997) | `(futurep x)` | `pure` | `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard across all backends and `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`. |
 
 ### OS-Thread Actors & Distributed TCP Nodes
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`pmap`](../src/xa_air_rt_w2_par.aln#L4326) | `(pmap f xs)` | `!actors` | Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors. |
-| [`spawn`](../src/xa_air_rt_w2_par.aln#L5479) | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with `256 KB` private TLS heap running `(apply fn args-list)`; returns its `pid`. `args-list` must be a proper list (else `spawn: expected proper list, got <type>`, checked before the actor starts). |
-| [`self`](../src/xa_air_rt_w2_par.aln#L5332) | `(self)` | `!actors` | Return the calling actor's own `pid`. |
-| [`pidp`](../src/xa_air_rt_w2_par.aln#L5324) | `(pidp x)` | `pure` | `t` iff `x` is a `pid`. |
-| [`send`](../src/xa_air_rt_w2_par.aln#L5662) | `(send pid msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` (binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected on legacy runtime and all TCP pids). |
-| [`recv`](../src/xa_air_rt_w2_par.aln#L5772) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
-| [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L5785) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout. |
+| [`pmap`](../src/xa_air_rt_w2_par.aln#L4408) | `(pmap f xs)` | `!actors` | Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors. |
+| [`spawn`](../src/xa_air_rt_w2_par.aln#L5561) | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with `256 KB` private TLS heap running `(apply fn args-list)`; returns its `pid`. `args-list` must be a proper list (else `spawn: expected proper list, got <type>`, checked before the actor starts). |
+| [`self`](../src/xa_air_rt_w2_par.aln#L5414) | `(self)` | `!actors` | Return the calling actor's own `pid`. |
+| [`pidp`](../src/xa_air_rt_w2_par.aln#L5406) | `(pidp x)` | `pure` | `t` iff `x` is a `pid`. |
+| [`send`](../src/xa_air_rt_w2_par.aln#L5744) | `(send pid msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` (binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected on legacy runtime and all TCP pids). |
+| [`recv`](../src/xa_air_rt_w2_par.aln#L5854) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
+| [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L5867) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout. |
 | `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_analysis.aln#L5147)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
-| [`monitor`](../src/xa_air_rt_w2_par.aln#L5877) | `(monitor pid)` | `!actors` | Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. |
-| [`make-pid`](../src/xa_air_rt_w2_par.aln#L5308) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
-| [`node-listen`](../src/xa_air_rt_w2_par.aln#L6601) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
-| [`node-connect`](../src/xa_air_rt_w2_par.aln#L6659) | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
+| [`monitor`](../src/xa_air_rt_w2_par.aln#L5959) | `(monitor pid)` | `!actors` | Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. |
+| [`make-pid`](../src/xa_air_rt_w2_par.aln#L5390) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
+| [`node-listen`](../src/xa_air_rt_w2_par.aln#L6683) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
+| [`node-connect`](../src/xa_air_rt_w2_par.aln#L6741) | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
 
 ---
 

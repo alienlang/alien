@@ -4089,9 +4089,8 @@ pub fn xa_par_flush_ir(mod_: Val, sst: Val, sdefs: Val) -> Val {
         vec![mod_, sst, sdefs]
     } else {
         let opt = xa_peephole_for_mod(reverse(raw), mod_);
-        let nsst = xa_stream_add_ir(opt, 0, sst);
-        let nsdefs = xa_par_collect_str_defs(opt, nth(1, nsst), sdefs);
-        vec![xa_par_reset_code(mod_), nsst, nsdefs]
+        let out = xa_par_stream_fn(opt, sst, sdefs);
+        vec![xa_par_reset_code(mod_), head(out), tail(out)]
     }
 }
 
@@ -4370,6 +4369,8 @@ pub fn xa_par_preintern_node(cur: Val, rem: Val, mod_: Val) -> Val {
         } else if ((name == "case") && pairp(tl)) {
             let pr = xa_par_preintern_case_cls(tail(tl), mod_, cons(head(tl), rem));
             xa_par_preintern_loop(tail(pr), head(pr))
+        } else if symbolp(hd) {
+            xa_par_preintern_node(tl, rem, mod_)
         } else {
             xa_par_preintern_node(hd, cons(tl, rem), mod_)
         }

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 59 fns, 0 structs | 26 effectful]
-// effects: spawn=2
+// [Alien pure view (go) | 63 fns, 0 structs | 26 effectful]
+// effects: spawn=3
 package acr_http
 
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -417,6 +418,48 @@ func statusReason(code int64) string {
 	}
 }
 
+// Returns a pre-formatted HTTP/1.1 status line for common status codes, or formats one on demand.
+// local
+func formatStatusLine(code int64) string {
+	__xar_case_k := code
+	switch __xar_case_k {
+	case 200:
+		return "HTTP/1.1 200 OK\r\n"
+	case 201:
+		return "HTTP/1.1 201 Created\r\n"
+	case 202:
+		return "HTTP/1.1 202 Accepted\r\n"
+	case 204:
+		return "HTTP/1.1 204 No Content\r\n"
+	case 301:
+		return "HTTP/1.1 301 Moved Permanently\r\n"
+	case 302:
+		return "HTTP/1.1 302 Found\r\n"
+	case 304:
+		return "HTTP/1.1 304 Not Modified\r\n"
+	case 400:
+		return "HTTP/1.1 400 Bad Request\r\n"
+	case 401:
+		return "HTTP/1.1 401 Unauthorized\r\n"
+	case 403:
+		return "HTTP/1.1 403 Forbidden\r\n"
+	case 404:
+		return "HTTP/1.1 404 Not Found\r\n"
+	case 405:
+		return "HTTP/1.1 405 Method Not Allowed\r\n"
+	case 413:
+		return "HTTP/1.1 413 Content Too Large\r\n"
+	case 431:
+		return "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+	case 500:
+		return "HTTP/1.1 500 Internal Server Error\r\n"
+	case 503:
+		return "HTTP/1.1 503 Service Unavailable\r\n"
+	default:
+		return alCat("HTTP/1.1 ", alStr(code), " ", statusReason(code), "\r\n")
+	}
+}
+
 // Extracts an integer option from opts map or returns default-val.
 // local
 func optI64(opts any, key any, defaultVal int64) int64 {
@@ -429,6 +472,82 @@ func optI64(opts any, key any, defaultVal int64) int64 {
 		}
 	} else {
 		return defaultVal
+	}
+}
+
+// Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+// local
+func eqCiSliceLoop(raw string, lo int64, target string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		b0 := alAt(raw, alWrap((lo + i)))
+		b := func() any { if ((b0 >= 65) && (b0 <= 90)) { return alWrap((b0 + 32)) }; return b0 }()
+		if (b == alAt(target, i)) {
+			return eqCiSliceLoop(raw, lo, target, alWrap((i + 1)), n)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
+// local
+func eqCiSliceP(raw string, lo int64, hi int64, target string) bool {
+	n := alLen(target)
+	return alAnd((alWrap((hi - lo)) == n), func() any { return eqCiSliceLoop(raw, lo, target, 0, n) })
+}
+
+// Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
+// local
+func internHeaderName(raw string, lo int64, hi int64) string {
+	n := alWrap((hi - lo))
+	if (n == 4) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "host")) {
+			return "host"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 6) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "accept")) {
+			return "accept"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 10) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "connection")) {
+			return "connection"
+		} else if alTruthy(eqCiSliceP(raw, lo, hi, "user-agent")) {
+			return "user-agent"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 12) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "content-type")) {
+			return "content-type"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 14) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "content-length")) {
+			return "content-length"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 15) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "accept-encoding")) {
+			return "accept-encoding"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 17) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "transfer-encoding")) {
+			return "transfer-encoding"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else {
+		return asciiLower(alSub(raw, lo, hi))
 	}
 }
 
@@ -448,41 +567,73 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[any]any) map[any]a
 			if ((colon < 0) || (colon >= eol)) {
 				return parseHeadersLoop(raw, nextPos, n, acc)
 			} else {
-				k := asciiLower(trimOws(alSub(raw, pos, colon)))
-				v := trimOws(alSub(raw, alWrap((colon + 1)), eol))
-				acc1 := func() any {
-					if (alLen(k) == 0) {
-						return acc
-					} else if alHas(acc, k) {
-						return alPut(acc, k, alCat(alGet(acc, k), ", ", v))
-					} else {
-						return alPut(acc, k, v)
-					}
-				}()
-				return parseHeadersLoop(raw, nextPos, n, acc1)
+				klo := trimLeftIdx(raw, pos, colon)
+				khi := trimRightIdx(raw, klo, colon)
+				if (khi <= klo) {
+					return parseHeadersLoop(raw, nextPos, n, acc)
+				} else {
+					k := internHeaderName(raw, klo, khi)
+					vlo := trimLeftIdx(raw, alWrap((colon + 1)), eol)
+					vhi := trimRightIdx(raw, vlo, eol)
+					v := func() any { if (vlo < vhi) { return alSub(raw, vlo, vhi) }; return "" }()
+					acc1 := func() any { if alHas(acc, k) { return alPut(acc, k, alCat(alGet(acc, k), ", ", v)) }; return alPut(acc, k, v) }()
+					return parseHeadersLoop(raw, nextPos, n, acc1)
+				}
 			}
 		}
 	}
 }
 
-// Parses an HTTP/1.1 request line into (list 'ok method path query version) or (cons 'err msg).
+// Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
 // local
-func parseRequestLine(line string) any {
-	n := alLen(line)
-	sp1 := bytesFindByte(line, 0, 32)
-	if (sp1 <= 0) {
+func internMethod(raw string, lo int64, hi int64) string {
+	n := alWrap((hi - lo))
+	if ((n == 3) && alTruthy(stringEqAt(raw, lo, "GET"))) {
+		return "GET"
+	} else if ((n == 4) && alTruthy(stringEqAt(raw, lo, "POST"))) {
+		return "POST"
+	} else if ((n == 4) && alTruthy(stringEqAt(raw, lo, "HEAD"))) {
+		return "HEAD"
+	} else if ((n == 3) && alTruthy(stringEqAt(raw, lo, "PUT"))) {
+		return "PUT"
+	} else if ((n == 6) && alTruthy(stringEqAt(raw, lo, "DELETE"))) {
+		return "DELETE"
+	} else {
+		return alSub(raw, lo, hi)
+	}
+}
+
+// Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
+// local
+func internVersion(raw string, lo int64, hi int64) string {
+	n := alWrap((hi - lo))
+	if ((n == 8) && alTruthy(stringEqAt(raw, lo, "HTTP/1.1"))) {
+		return "HTTP/1.1"
+	} else if ((n == 8) && alTruthy(stringEqAt(raw, lo, "HTTP/1.0"))) {
+		return "HTTP/1.0"
+	} else {
+		return alSub(raw, lo, hi)
+	}
+}
+
+// Parses an HTTP/1.1 request line from raw[0..n) into (list 'ok method path query version) or (cons 'err msg).
+// local
+func parseRequestLineRange(raw string, n int64) any {
+	sp1 := bytesFindByte(raw, 0, 32)
+	if ((sp1 <= 0) || (sp1 >= n)) {
 		return alCons(alSym("err"), "bad request line")
 	} else {
-		sp2 := bytesFindByte(line, alWrap((sp1 + 1)), 32)
+		sp2 := bytesFindByte(raw, alWrap((sp1 + 1)), 32)
 		if ((sp2 <= alWrap((sp1 + 1))) || (alWrap((sp2 + 1)) >= n)) {
 			return alCons(alSym("err"), "bad request line")
 		} else {
-			method := alSub(line, 0, sp1)
-			target := alSub(line, alWrap((sp1 + 1)), sp2)
-			version := alSub(line, alWrap((sp2 + 1)), n)
-			qidx := bytesFindByte(target, 0, 63)
-			path := func() any { if (qidx >= 0) { return alSub(target, 0, qidx) }; return target }()
-			query := func() any { if (qidx >= 0) { return alSub(target, alWrap((qidx + 1)), alLen(target)) }; return "" }()
+			method := internMethod(raw, 0, sp1)
+			tlo := alWrap((sp1 + 1))
+			qidx := bytesFindByte(raw, tlo, 63)
+			hasQ := ((qidx >= tlo) && (qidx < sp2))
+			path := func() any { if alTruthy(hasQ) { return alSub(raw, tlo, qidx) }; return alSub(raw, tlo, sp2) }()
+			query := func() any { if alTruthy(hasQ) { return alSub(raw, alWrap((qidx + 1)), sp2) }; return "" }()
+			version := internVersion(raw, alWrap((sp2 + 1)), n)
 			return []any{alSym("ok"), method, path, query, version}
 		}
 	}
@@ -513,10 +664,16 @@ func parseStatusLine(line string) any {
 // local
 func shouldKeepAliveP(version string, headers map[any]any) bool {
 	conn := func() any { if alHas(headers, "connection") { return alGet(headers, "connection") }; return "" }()
-	if ((alLen(conn) > 0) && alTruthy(strContainsCi(conn, "close"))) {
+	if (alLen(conn) == 0) {
+		return (!(alEqual(version, "HTTP/1.0")))
+	} else if (alEqual(conn, "keep-alive") || alEqual(conn, "Keep-Alive")) {
+		return true
+	} else if (alEqual(conn, "close") || alEqual(conn, "Close")) {
+		return nil
+	} else if alTruthy(strContainsCi(conn, "close")) {
 		return nil
 	} else if alEqual(version, "HTTP/1.0") {
-		return alAnd((alLen(conn) > 0), func() any { return strContainsCi(conn, "keep-alive") })
+		return strContainsCi(conn, "keep-alive")
 	} else {
 		return true
 	}
@@ -527,16 +684,32 @@ func shouldKeepAliveP(version string, headers map[any]any) bool {
 // local
 // !caps: !io
 func readHeaderBlock(fd int64, buf string, maxBytes int64, timeoutMs int64, scanFrom int64) any {
-	idx := stringFind(buf, "\r\n\r\n", scanFrom)
-	if (idx >= 0) {
-		if (idx > maxBytes) {
-			return alCons(alSym("too-large"), "header too large")
+	blen := alLen(buf)
+	if (blen == 0) {
+		rem := alWrap((maxBytes + 4))
+		want := func() any { if (rem < 4096) { return rem }; return 4096 }()
+		chunk := net.acrTcpRead(fd, want, timeoutMs)
+		if (chunk == nil) {
+			return alCons(alSym("timeout"), "header read timeout")
+		} else if (alLen(chunk) == 0) {
+			return alCons(alSym("eof"), "clean eof")
 		} else {
-			return []any{alSym("ok"), alSub(buf, 0, idx), alSub(buf, alWrap((idx + 4)), alLen(buf))}
+			return readHeaderBlock(fd, chunk, maxBytes, timeoutMs, 0)
 		}
 	} else {
-		blen := alLen(buf)
-		if (blen >= alWrap((maxBytes + 4))) {
+		idx := stringFind(buf, "\r\n\r\n", scanFrom)
+		if (idx >= 0) {
+			if (idx > maxBytes) {
+				return alCons(alSym("too-large"), "header too large")
+			} else {
+				after := alWrap((idx + 4))
+				return []any{
+					alSym("ok"),
+					alSub(buf, 0, idx),
+					func() any { if (after == blen) { return "" }; return alSub(buf, after, blen) }(),
+				}
+			}
+		} else if (blen >= alWrap((maxBytes + 4))) {
 			return alCons(alSym("too-large"), "header too large")
 		} else {
 			rem := alWrap((alWrap((maxBytes + 4)) - blen))
@@ -545,13 +718,9 @@ func readHeaderBlock(fd int64, buf string, maxBytes int64, timeoutMs int64, scan
 			if (chunk == nil) {
 				return alCons(alSym("timeout"), "header read timeout")
 			} else if (alLen(chunk) == 0) {
-				if (blen == 0) {
-					return alCons(alSym("eof"), "clean eof")
-				} else {
-					return alCons(alSym("eof-partial"), "unexpected eof in headers")
-				}
+				return alCons(alSym("eof-partial"), "unexpected eof in headers")
 			} else {
-				nextBuf := func() any { if (blen == 0) { return chunk }; return alCat(buf, chunk) }()
+				nextBuf := alCat(buf, chunk)
 				nextScan := func() any { if (blen > 3) { return alWrap((blen - 3)) }; return 0 }()
 				return readHeaderBlock(fd, nextBuf, maxBytes, timeoutMs, nextScan)
 			}
@@ -665,7 +834,7 @@ func readChunkedLoop(fd int64, buf string, maxBody int64, timeoutMs int64, total
 			} else {
 				return []any{alSym("ok"), bytesConcat(reverse(parts)), nth(1, tr)}
 			}
-		} else if (alWrap((total + sz)) > maxBody) {
+		} else if (sz > alWrap((maxBody - total))) {
 			return alCons(alSym("err"), "chunked body too large")
 		} else {
 			br := readExactBody(fd, buf1, sz, timeoutMs)
@@ -733,28 +902,6 @@ func acrHttpText(status int64, body string) map[any]any {
 	return acrHttpResponse(status, map[any]any{"content-type": "text/plain; charset=utf-8"}, body)
 }
 
-// Returns t if headers map contains any key matching lower-name case-insensitively.
-// local
-func hasHeaderCiLoop(hdrs map[any]any, keys []any, lowerName string) bool {
-	if (keys == nil) {
-		return nil
-	} else if alEqual(asciiLower(alStr(alHead(keys))), lowerName) {
-		return true
-	} else {
-		return hasHeaderCiLoop(hdrs, alTail(keys), lowerName)
-	}
-}
-
-// Checks whether headers map contains a header name case-insensitively.
-// local
-func hasHeaderCi(hdrs map[any]any, lowerName string) bool {
-	if mapp(hdrs) {
-		return hasHeaderCiLoop(hdrs, mapKeys(hdrs), lowerName)
-	} else {
-		panic("non-exhaustive")
-	}
-}
-
 // Strip CR/LF bytes from header names/values to prevent HTTP response splitting / CRLF injection.
 // local
 func stripCrlfLoop(s string, i int64, n int64, acc []any) string {
@@ -773,39 +920,86 @@ func stripCrlfLoop(s string, i int64, n int64, acc []any) string {
 // Sanitize a header token or value string by removing any CR or LF bytes.
 // local
 func sanitizeHdrStr(s string) string {
-	if ((bytesFindByte(s, 13, 0) < 0) && (bytesFindByte(s, 10, 0) < 0)) {
+	if ((bytesFindByte(s, 0, 13) < 0) && (bytesFindByte(s, 0, 10) < 0)) {
 		return s
 	} else {
 		return stripCrlfLoop(s, 0, alLen(s), nil)
 	}
 }
 
-// Serializes a headers map into reversed "Name: Value\r\n" string chunks.
+// Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
+// Returns (list chunks has-cl has-conn has-te has-host).
 // local
-func formatHeadersLoop(hdrs map[any]any, keys []any, acc []any) []any {
+func formatHeadersTracked(hdrs map[any]any, keys []any, acc []any, hasCl bool, hasConn bool, hasTe bool, hasHost bool) []any {
 	if (keys == nil) {
-		return acc
+		return []any{acc, hasCl, hasConn, hasTe, hasHost}
 	} else {
 		k := alHead(keys)
 		ks := sanitizeHdrStr(alStr(k))
 		vs := sanitizeHdrStr(alStr(alGet(hdrs, k)))
-		return formatHeadersLoop(hdrs, alTail(keys), alCons(alCat(ks, ": ", vs, "\r\n"), acc))
+		klen := alLen(ks)
+		cl1 := alOr(
+			hasCl,
+			func() any {
+				return alAnd((klen == 14), func() any { return eqCiSliceP(ks, 0, 14, "content-length") })
+			},
+		)
+		cn1 := alOr(
+			hasConn,
+			func() any {
+				return alAnd((klen == 10), func() any { return eqCiSliceP(ks, 0, 10, "connection") })
+			},
+		)
+		te1 := alOr(
+			hasTe,
+			func() any {
+				return alAnd((klen == 17), func() any { return eqCiSliceP(ks, 0, 17, "transfer-encoding") })
+			},
+		)
+		hs1 := alOr(
+			hasHost,
+			func() any {
+				return alAnd((klen == 4), func() any { return eqCiSliceP(ks, 0, 4, "host") })
+			},
+		)
+		return formatHeadersTracked(
+			hdrs,
+			alTail(keys),
+			alCons(alCat(ks, ": ", vs, "\r\n"), acc),
+			cl1,
+			cn1,
+			te1,
+			hs1,
+		)
 	}
 }
 
-// Serializes and writes a complete non-chunked HTTP/1.1 response to fd.
+// Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
 // local
 // !caps: !io
 func writeHttpResponse(fd int64, resp map[any]any, keepAlive bool, timeoutMs int64) bool {
 	status := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
 	hdrs := func() any { if (alHas(resp, alSym(":headers")) && mapp(alGet(resp, alSym(":headers")))) { return alGet(resp, alSym(":headers")) }; return map[any]any{} }()
 	body := func() any { if (alHas(resp, alSym(":body")) && stringp(alGet(resp, alSym(":body")))) { return alGet(resp, alSym(":body")) }; return "" }()
-	statusLine := alCat("HTTP/1.1 ", alStr(status), " ", statusReason(status), "\r\n")
-	h1 := formatHeadersLoop(hdrs, mapKeys(hdrs), []any{statusLine})
-	h2 := func() any { if alTruthy(hasHeaderCi(hdrs, "content-length")) { return h1 }; return alCons(alCat("content-length: ", alStr(alLen(body)), "\r\n"), h1) }()
-	h3 := func() any { if alTruthy(hasHeaderCi(hdrs, "connection")) { return h2 }; return alCons(func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
-	parts := func() any { if (alLen(body) > 0) { return alCons(body, alCons("\r\n", h3)) }; return alCons("\r\n", h3) }()
-	wire := bytesConcat(reverse(parts))
+	statusLine := formatStatusLine(status)
+	hlen := alLen(hdrs)
+	connHdr := func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n\r\n" }; return "connection: close\r\n\r\n" }()
+	wire := func() any {
+		if (hlen == 0) {
+			return alCat(statusLine, "content-length: ", alStr(alLen(body)), "\r\n", connHdr, body)
+		} else if ((hlen == 1) && alHas(hdrs, "content-type")) {
+			return alCat(statusLine, "content-type: ", sanitizeHdrStr(alStr(alGet(hdrs, "content-type"))), "\r\ncontent-length: ", alStr(alLen(body)), "\r\n", connHdr, body)
+		} else {
+			ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{statusLine}, nil, nil, nil, nil)
+			h1 := nth(0, ft)
+			hasCl := nth(1, ft)
+			hasConn := nth(2, ft)
+			h2 := func() any { if alTruthy(hasCl) { return h1 }; return alCons(alCat("content-length: ", alStr(alLen(body)), "\r\n"), h1) }()
+			h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
+			parts := func() any { if (alLen(body) > 0) { return alCons(body, alCons("\r\n", h3)) }; return alCons("\r\n", h3) }()
+			return bytesConcat(reverse(parts))
+		}
+	}()
 	nw := net.acrTcpWrite(fd, wire, timeoutMs)
 	return ((!(nw == nil)) && (nw == alLen(wire)))
 }
@@ -819,10 +1013,13 @@ func acrHttpStreamStart(reqOrFd any, status int64, headers any) map[any]any {
 	ka := func() any { if (alTruthy(isReq) && alHas(reqOrFd, alSym(":keep-alive"))) { return alGet(reqOrFd, alSym(":keep-alive")) }; return nil }()
 	tmo := func() any { if (alTruthy(isReq) && alHas(reqOrFd, alSym(":write-timeout-ms"))) { return alGet(reqOrFd, alSym(":write-timeout-ms")) }; return 15000 }()
 	hdrs := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
-	statusLine := alCat("HTTP/1.1 ", alStr(status), " ", statusReason(status), "\r\n")
-	h1 := formatHeadersLoop(hdrs, mapKeys(hdrs), []any{statusLine})
-	h2 := func() any { if alTruthy(hasHeaderCi(hdrs, "transfer-encoding")) { return h1 }; return alCons("transfer-encoding: chunked\r\n", h1) }()
-	h3 := func() any { if alTruthy(hasHeaderCi(hdrs, "connection")) { return h2 }; return alCons(func() any { if alTruthy(ka) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
+	statusLine := formatStatusLine(status)
+	ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{statusLine}, nil, nil, nil, nil)
+	h1 := nth(0, ft)
+	hasConn := nth(2, ft)
+	hasTe := nth(3, ft)
+	h2 := func() any { if alTruthy(hasTe) { return h1 }; return alCons("transfer-encoding: chunked\r\n", h1) }()
+	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(ka) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
 	wire := bytesConcat(reverse(alCons("\r\n", h3)))
 	nw := net.acrTcpWrite(fd, wire, tmo)
 	ok := ((!(nw == nil)) && (nw == alLen(wire)))
@@ -946,9 +1143,9 @@ func readHttpRequest(fd int64, buf string, cfg map[any]any) any {
 		rest0 := nth(2, hr)
 		hblen := alLen(hdrBlock)
 		firstCrlf := stringFind(hdrBlock, "\r\n", 0)
-		rline := func() any { if (firstCrlf >= 0) { return alSub(hdrBlock, 0, firstCrlf) }; return hdrBlock }()
+		rlineEnd := func() any { if (firstCrlf >= 0) { return firstCrlf }; return hblen }()
 		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
-		rl := parseRequestLine(rline)
+		rl := parseRequestLineRange(hdrBlock, rlineEnd)
 		if (!(alEq(alHead(rl), alSym("ok")))) {
 			return alCons(alSym("bad-request"), alTail(rl))
 		} else {
@@ -1096,11 +1293,10 @@ func connActor(fd int64, handler any, cfg map[any]any, reaper AlPid) any {
 // and immediately closes any client fd whose connection actor crashed before normal cleanup.
 // local
 // !caps: (!io !actors !dyn)
-func connReaperLoop(handler any, cfg map[any]any, active map[any]any) any {
+func connReaperLoop(handler any, cfg map[any]any, reaperSelf AlPid, active map[any]any) any {
 	msg := recv()
-	if (pairp(msg) && alEq(alHead(msg), alSym("accept"))) {
-		cfd := nth(1, msg)
-		reaperSelf := self()
+	if (numberp(msg) && (!f64p(msg))) {
+		cfd := msg
 		cpid := spawn(
 			func() any {
 				return connActor(cfd, handler, cfg, reaperSelf)
@@ -1108,11 +1304,21 @@ func connReaperLoop(handler any, cfg map[any]any, active map[any]any) any {
 			nil,
 		)
 		monitor(cpid)
-		return connReaperLoop(handler, cfg, alPut(active, cpid, cfd))
+		return connReaperLoop(handler, cfg, reaperSelf, alPut(active, cpid, cfd))
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("accept"))) {
+		cfd := nth(1, msg)
+		cpid := spawn(
+			func() any {
+				return connActor(cfd, handler, cfg, reaperSelf)
+			},
+			nil,
+		)
+		monitor(cpid)
+		return connReaperLoop(handler, cfg, reaperSelf, alPut(active, cpid, cfd))
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("closed"))) {
 		cpid := nth(1, msg)
 		nextActive := func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }()
-		return connReaperLoop(handler, cfg, nextActive)
+		return connReaperLoop(handler, cfg, reaperSelf, nextActive)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
 		cpid := nth(1, msg)
 		reason := nth(2, msg)
@@ -1120,15 +1326,15 @@ func connReaperLoop(handler any, cfg map[any]any, active map[any]any) any {
 			if (!(alEq(reason, alSym("normal")))) {
 				net.acrTcpClose(alGet(active, cpid))
 			}
-			return connReaperLoop(handler, cfg, alDel(active, cpid))
+			return connReaperLoop(handler, cfg, reaperSelf, alDel(active, cpid))
 		} else {
-			return connReaperLoop(handler, cfg, active)
+			return connReaperLoop(handler, cfg, reaperSelf, active)
 		}
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
-		send(nth(1, msg), []any{alSym("reaper-stopped"), self()})
+		send(nth(1, msg), []any{alSym("reaper-stopped"), reaperSelf})
 		return alSym("stopped")
 	} else {
-		return connReaperLoop(handler, cfg, active)
+		return connReaperLoop(handler, cfg, reaperSelf, active)
 	}
 }
 
@@ -1138,7 +1344,7 @@ func connReaperLoop(handler any, cfg map[any]any, active map[any]any) any {
 func acceptLoopActor(lfd int64, reaper AlPid, pollMs int64) any {
 	cfd := net.acrTcpAccept(lfd, pollMs)
 	if (!(cfd == nil)) {
-		send(reaper, []any{alSym("accept"), cfd})
+		send(reaper, cfd)
 	}
 	return acceptLoopActor(lfd, reaper, pollMs)
 }
@@ -1163,7 +1369,7 @@ func acrHttpStart(port int64, handler any, opts any) any {
 		pollMs := optI64(opts, alSym(":accept-poll-ms"), 200)
 		reaper := spawn(
 			func() any {
-				return connReaperLoop(handler, cfg, map[any]any{})
+				return connReaperLoop(handler, cfg, self(), map[any]any{})
 			},
 			nil,
 		)
@@ -1353,11 +1559,15 @@ func acrHttpRequest(host string, port int64, method string, path string, headers
 		reqBody := func() any { if stringp(body) { return body }; return "" }()
 		reqPath := func() any { if (stringp(path) && (alLen(path) > 0)) { return path }; return "/" }()
 		reqLine := alCat(method, " ", reqPath, " HTTP/1.1\r\n")
-		h1 := formatHeadersLoop(hdrs, mapKeys(hdrs), []any{reqLine})
-		h2 := func() any { if alTruthy(hasHeaderCi(hdrs, "host")) { return h1 }; return alCons(alCat("Host: ", host, ":", alStr(port), "\r\n"), h1) }()
-		h3 := func() any { if alTruthy(hasHeaderCi(hdrs, "connection")) { return h2 }; return alCons("Connection: close\r\n", h2) }()
+		ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{reqLine}, nil, nil, nil, nil)
+		h1 := nth(0, ft)
+		hasCl := nth(1, ft)
+		hasConn := nth(2, ft)
+		hasHost := nth(4, ft)
+		h2 := func() any { if alTruthy(hasHost) { return h1 }; return alCons(alCat("Host: ", host, ":", alStr(port), "\r\n"), h1) }()
+		h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons("Connection: close\r\n", h2) }()
 		h4 := func() any {
-			if (alTruthy(hasHeaderCi(hdrs, "content-length")) ||
+			if (alTruthy(hasCl) ||
 				((alLen(reqBody) == 0) && (alEqual(method, "GET") || alEqual(method, "HEAD")))) {
 				return h3
 			} else {

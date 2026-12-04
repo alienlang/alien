@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 59 fns, 0 structs | 26 effectful]
-// effects: spawn=2
+// [Alien pure view (ts) | 63 fns, 0 structs | 26 effectful]
+// effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -389,6 +389,81 @@ export namespace acr_http {
     }
   }
 
+  /** Returns a pre-formatted HTTP/1.1 status line for common status codes, or formats one on demand. */
+  // local
+  function formatStatusLine(code: bigint): string {
+    switch (code) {
+      case 200n:
+      {
+        return "HTTP/1.1 200 OK\r\n";
+      }
+      case 201n:
+      {
+        return "HTTP/1.1 201 Created\r\n";
+      }
+      case 202n:
+      {
+        return "HTTP/1.1 202 Accepted\r\n";
+      }
+      case 204n:
+      {
+        return "HTTP/1.1 204 No Content\r\n";
+      }
+      case 301n:
+      {
+        return "HTTP/1.1 301 Moved Permanently\r\n";
+      }
+      case 302n:
+      {
+        return "HTTP/1.1 302 Found\r\n";
+      }
+      case 304n:
+      {
+        return "HTTP/1.1 304 Not Modified\r\n";
+      }
+      case 400n:
+      {
+        return "HTTP/1.1 400 Bad Request\r\n";
+      }
+      case 401n:
+      {
+        return "HTTP/1.1 401 Unauthorized\r\n";
+      }
+      case 403n:
+      {
+        return "HTTP/1.1 403 Forbidden\r\n";
+      }
+      case 404n:
+      {
+        return "HTTP/1.1 404 Not Found\r\n";
+      }
+      case 405n:
+      {
+        return "HTTP/1.1 405 Method Not Allowed\r\n";
+      }
+      case 413n:
+      {
+        return "HTTP/1.1 413 Content Too Large\r\n";
+      }
+      case 431n:
+      {
+        return "HTTP/1.1 431 Request Header Fields Too Large\r\n";
+      }
+      case 500n:
+      {
+        return "HTTP/1.1 500 Internal Server Error\r\n";
+      }
+      case 503n:
+      {
+        return "HTTP/1.1 503 Service Unavailable\r\n";
+      }
+      default:
+      {
+        return ("HTTP/1.1 " + String(code) + " " + statusReason(code) + "\r\n");
+      }
+    }
+  }
+
   /** Extracts an integer option from opts map or returns default-val. */
   // local
   function optI64(opts: unknown, key: unknown, defaultVal: bigint): bigint {
@@ -401,6 +476,82 @@ export namespace acr_http {
       }
     } else {
       return defaultVal;
+    }
+  }
+
+  /** Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target. */
+  // local
+  function eqCiSliceLoop(raw: string, lo: bigint, target: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else {
+      const b0 = al_at(raw, al_wrap((lo + i)));
+      const b = (((b0 >= 65n) && (b0 <= 90n)) ? al_wrap((b0 + 32n)) : b0);
+      if ((b === al_at(target, i))) {
+        return eqCiSliceLoop(raw, lo, target, al_wrap((i + 1n)), n);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively. */
+  // local
+  function eqCiSliceP(raw: string, lo: bigint, hi: bigint, target: string): boolean {
+    const n = al_len(target);
+    return ((al_wrap((hi - lo)) === n) ? eqCiSliceLoop(raw, lo, target, 0n, n) : null);
+  }
+
+  /** Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies. */
+  // local
+  function internHeaderName(raw: string, lo: bigint, hi: bigint): string {
+    const n = al_wrap((hi - lo));
+    if ((n === 4n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "host"))) {
+        return "host";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 6n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "accept"))) {
+        return "accept";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 10n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "connection"))) {
+        return "connection";
+      } else if (al_truthy(eqCiSliceP(raw, lo, hi, "user-agent"))) {
+        return "user-agent";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 12n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "content-type"))) {
+        return "content-type";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 14n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "content-length"))) {
+        return "content-length";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 15n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "accept-encoding"))) {
+        return "accept-encoding";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 17n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "transfer-encoding"))) {
+        return "transfer-encoding";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else {
+      return asciiLower(al_sub(raw, lo, hi));
     }
   }
 
@@ -420,33 +571,73 @@ export namespace acr_http {
         if (((colon < 0n) || (colon >= eol))) {
           return parseHeadersLoop(raw, nextPos, n, acc);
         } else {
-          const k = asciiLower(trimOws(al_sub(raw, pos, colon)));
-          const v = trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
-          const acc1 = ((al_len(k) === 0n) ? acc : (acc.has(k) ? mapPut(acc, k, (acc.get(k) + ", " + v)) : mapPut(acc, k, v)));
-          return parseHeadersLoop(raw, nextPos, n, acc1);
+          const klo = trimLeftIdx(raw, pos, colon);
+          const khi = trimRightIdx(raw, klo, colon);
+          if ((khi <= klo)) {
+            return parseHeadersLoop(raw, nextPos, n, acc);
+          } else {
+            const k = internHeaderName(raw, klo, khi);
+            const vlo = trimLeftIdx(raw, al_wrap((colon + 1n)), eol);
+            const vhi = trimRightIdx(raw, vlo, eol);
+            const v = ((vlo < vhi) ? al_sub(raw, vlo, vhi) : "");
+            const acc1 = (acc.has(k) ? mapPut(acc, k, (acc.get(k) + ", " + v)) : mapPut(acc, k, v));
+            return parseHeadersLoop(raw, nextPos, n, acc1);
+          }
         }
       }
     }
   }
 
-  /** Parses an HTTP/1.1 request line into (list 'ok method path query version) or (cons 'err msg). */
+  /** Returns a canonical static method string when raw[lo..hi) matches a common HTTP method. */
   // local
-  function parseRequestLine(line: string): unknown {
-    const n = al_len(line);
-    const sp1 = bytesFindByte(line, 0n, 32n);
-    if ((sp1 <= 0n)) {
+  function internMethod(raw: string, lo: bigint, hi: bigint): string {
+    const n = al_wrap((hi - lo));
+    if (((n === 3n) && al_truthy(stringEqAt(raw, lo, "GET")))) {
+      return "GET";
+    } else if (((n === 4n) && al_truthy(stringEqAt(raw, lo, "POST")))) {
+      return "POST";
+    } else if (((n === 4n) && al_truthy(stringEqAt(raw, lo, "HEAD")))) {
+      return "HEAD";
+    } else if (((n === 3n) && al_truthy(stringEqAt(raw, lo, "PUT")))) {
+      return "PUT";
+    } else if (((n === 6n) && al_truthy(stringEqAt(raw, lo, "DELETE")))) {
+      return "DELETE";
+    } else {
+      return al_sub(raw, lo, hi);
+    }
+  }
+
+  /** Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0. */
+  // local
+  function internVersion(raw: string, lo: bigint, hi: bigint): string {
+    const n = al_wrap((hi - lo));
+    if (((n === 8n) && al_truthy(stringEqAt(raw, lo, "HTTP/1.1")))) {
+      return "HTTP/1.1";
+    } else if (((n === 8n) && al_truthy(stringEqAt(raw, lo, "HTTP/1.0")))) {
+      return "HTTP/1.0";
+    } else {
+      return al_sub(raw, lo, hi);
+    }
+  }
+
+  /** Parses an HTTP/1.1 request line from raw[0..n) into (list 'ok method path query version) or (cons 'err msg). */
+  // local
+  function parseRequestLineRange(raw: string, n: bigint): unknown {
+    const sp1 = bytesFindByte(raw, 0n, 32n);
+    if (((sp1 <= 0n) || (sp1 >= n))) {
       return cons(sym("err"), "bad request line");
     } else {
-      const sp2 = bytesFindByte(line, al_wrap((sp1 + 1n)), 32n);
+      const sp2 = bytesFindByte(raw, al_wrap((sp1 + 1n)), 32n);
       if (((sp2 <= al_wrap((sp1 + 1n))) || (al_wrap((sp2 + 1n)) >= n))) {
         return cons(sym("err"), "bad request line");
       } else {
-        const method = al_sub(line, 0n, sp1);
-        const target = al_sub(line, al_wrap((sp1 + 1n)), sp2);
-        const version = al_sub(line, al_wrap((sp2 + 1n)), n);
-        const qidx = bytesFindByte(target, 0n, 63n);
-        const path = ((qidx >= 0n) ? al_sub(target, 0n, qidx) : target);
-        const query = ((qidx >= 0n) ? al_sub(target, al_wrap((qidx + 1n)), al_len(target)) : "");
+        const method = internMethod(raw, 0n, sp1);
+        const tlo = al_wrap((sp1 + 1n));
+        const qidx = bytesFindByte(raw, tlo, 63n);
+        const hasQ = (al_bool((qidx >= tlo)) && al_bool((qidx < sp2)));
+        const path = (al_truthy(hasQ) ? al_sub(raw, tlo, qidx) : al_sub(raw, tlo, sp2));
+        const query = (al_truthy(hasQ) ? al_sub(raw, al_wrap((qidx + 1n)), sp2) : "");
+        const version = internVersion(raw, al_wrap((sp2 + 1n)), n);
         return [sym("ok"), method, path, query, version];
       }
     }
@@ -477,10 +668,16 @@ export namespace acr_http {
   // local
   function shouldKeepAliveP(version: string, headers: ReadonlyMap<unknown, unknown>): boolean {
     const conn = (headers.has("connection") ? headers.get("connection") : "");
-    if (((al_len(conn) > 0n) && al_truthy(strContainsCi(conn, "close")))) {
+    if ((al_len(conn) === 0n)) {
+      return al_bool((!(al_equal(version, "HTTP/1.0"))));
+    } else if ((al_equal(conn, "keep-alive") || al_equal(conn, "Keep-Alive"))) {
+      return true;
+    } else if ((al_equal(conn, "close") || al_equal(conn, "Close"))) {
+      return null;
+    } else if (al_truthy(strContainsCi(conn, "close"))) {
       return null;
     } else if (al_equal(version, "HTTP/1.0")) {
-      return ((al_len(conn) > 0n) ? strContainsCi(conn, "keep-alive") : null);
+      return strContainsCi(conn, "keep-alive");
     } else {
       return true;
     }
@@ -493,16 +690,28 @@ export namespace acr_http {
   // local
   /** @caps !io */
   function readHeaderBlock(fd: bigint, buf: string, maxBytes: bigint, timeoutMs: bigint, scanFrom: bigint): unknown {
-    const idx = stringFind(buf, "\r\n\r\n", scanFrom);
-    if ((idx >= 0n)) {
-      if ((idx > maxBytes)) {
-        return cons(sym("too-large"), "header too large");
+    const blen = al_len(buf);
+    if ((blen === 0n)) {
+      const rem = al_wrap((maxBytes + 4n));
+      const want = ((rem < 4096n) ? rem : 4096n);
+      const chunk = net.acrTcpRead(fd, want, timeoutMs);
+      if ((chunk === null)) {
+        return cons(sym("timeout"), "header read timeout");
+      } else if ((al_len(chunk) === 0n)) {
+        return cons(sym("eof"), "clean eof");
       } else {
-        return [sym("ok"), al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 4n)), al_len(buf))];
+        return readHeaderBlock(fd, chunk, maxBytes, timeoutMs, 0n);
       }
     } else {
-      const blen = al_len(buf);
-      if ((blen >= al_wrap((maxBytes + 4n)))) {
+      const idx = stringFind(buf, "\r\n\r\n", scanFrom);
+      if ((idx >= 0n)) {
+        if ((idx > maxBytes)) {
+          return cons(sym("too-large"), "header too large");
+        } else {
+          const after = al_wrap((idx + 4n));
+          return [sym("ok"), al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen))];
+        }
+      } else if ((blen >= al_wrap((maxBytes + 4n)))) {
         return cons(sym("too-large"), "header too large");
       } else {
         const rem = al_wrap((al_wrap((maxBytes + 4n)) - blen));
@@ -511,13 +720,9 @@ export namespace acr_http {
         if ((chunk === null)) {
           return cons(sym("timeout"), "header read timeout");
         } else if ((al_len(chunk) === 0n)) {
-          if ((blen === 0n)) {
-            return cons(sym("eof"), "clean eof");
-          } else {
-            return cons(sym("eof-partial"), "unexpected eof in headers");
-          }
+          return cons(sym("eof-partial"), "unexpected eof in headers");
         } else {
-          const nextBuf = ((blen === 0n) ? chunk : (buf + chunk));
+          const nextBuf = (buf + chunk);
           const nextScan = ((blen > 3n) ? al_wrap((blen - 3n)) : 0n);
           return readHeaderBlock(fd, nextBuf, maxBytes, timeoutMs, nextScan);
         }
@@ -631,7 +836,7 @@ export namespace acr_http {
         } else {
           return [sym("ok"), bytesConcat(reverse(parts)), nth(1n, tr)];
         }
-      } else if ((al_wrap((total + sz)) > maxBody)) {
+      } else if ((sz > al_wrap((maxBody - total)))) {
         return cons(sym("err"), "chunked body too large");
       } else {
         const br = readExactBody(fd, buf1, sz, timeoutMs);
@@ -692,28 +897,6 @@ export namespace acr_http {
     return acrHttpResponse(status, new Map([["content-type", "text/plain; charset=utf-8"]]), body);
   }
 
-  /** Returns t if headers map contains any key matching lower-name case-insensitively. */
-  // local
-  function hasHeaderCiLoop(hdrs: ReadonlyMap<unknown, unknown>, keys: readonly unknown[], lowerName: string): boolean {
-    if ((keys === null)) {
-      return null;
-    } else if (al_equal(asciiLower(String(head(keys))), lowerName)) {
-      return true;
-    } else {
-      return hasHeaderCiLoop(hdrs, tail(keys), lowerName);
-    }
-  }
-
-  /** Checks whether headers map contains a header name case-insensitively. */
-  // local
-  function hasHeaderCi(hdrs: ReadonlyMap<unknown, unknown>, lowerName: string): boolean {
-    if (mapp(hdrs)) {
-      return hasHeaderCiLoop(hdrs, mapKeys(hdrs), lowerName);
-    } else {
-      return null;
-    }
-  }
-
   /** Strip CR/LF bytes from header names/values to prevent HTTP response splitting / CRLF injection. */
   // local
   function stripCrlfLoop(s: string, i: bigint, n: bigint, acc: readonly unknown[]): string {
@@ -732,27 +915,39 @@ export namespace acr_http {
   /** Sanitize a header token or value string by removing any CR or LF bytes. */
   // local
   function sanitizeHdrStr(s: string): string {
-    if (((bytesFindByte(s, 13n, 0n) < 0n) && (bytesFindByte(s, 10n, 0n) < 0n))) {
+    if (((bytesFindByte(s, 0n, 13n) < 0n) && (bytesFindByte(s, 0n, 10n) < 0n))) {
       return s;
     } else {
       return stripCrlfLoop(s, 0n, al_len(s), null);
     }
   }
 
-  /** Serializes a headers map into reversed "Name: Value\r\n" string chunks. */
+  /**
+   * Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
+   * Returns (list chunks has-cl has-conn has-te has-host).
+   */
   // local
-  function formatHeadersLoop(hdrs: ReadonlyMap<unknown, unknown>, keys: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+  function formatHeadersTracked(hdrs: ReadonlyMap<unknown, unknown>, keys: readonly unknown[], acc: readonly unknown[], hasCl: boolean, hasConn: boolean, hasTe: boolean, hasHost: boolean): readonly unknown[] {
     if ((keys === null)) {
-      return acc;
+      return [acc, hasCl, hasConn, hasTe, hasHost];
     } else {
       const k = head(keys);
       const ks = sanitizeHdrStr(String(k));
       const vs = sanitizeHdrStr(String(hdrs.get(k)));
-      return formatHeadersLoop(hdrs, tail(keys), cons((ks + ": " + vs + "\r\n"), acc));
+      const klen = al_len(ks);
+      const cl1 = (al_truthy(hasCl) ? hasCl : ((klen === 14n) ? eqCiSliceP(ks, 0n, 14n, "content-length") : null));
+      const cn1 = (al_truthy(hasConn) ? hasConn : ((klen === 10n) ? eqCiSliceP(ks, 0n, 10n, "connection") : null));
+      const te1 = (
+        al_truthy(hasTe)
+          ? hasTe
+          : ((klen === 17n) ? eqCiSliceP(ks, 0n, 17n, "transfer-encoding") : null)
+      );
+      const hs1 = (al_truthy(hasHost) ? hasHost : ((klen === 4n) ? eqCiSliceP(ks, 0n, 4n, "host") : null));
+      return formatHeadersTracked(hdrs, tail(keys), cons((ks + ": " + vs + "\r\n"), acc), cl1, cn1, te1, hs1);
     }
   }
 
-  /** Serializes and writes a complete non-chunked HTTP/1.1 response to fd. */
+  /** Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. */
   // local
   /** @caps !io */
   function writeHttpResponse(fd: bigint, resp: ReadonlyMap<unknown, unknown>, keepAlive: boolean, timeoutMs: bigint): boolean {
@@ -763,20 +958,23 @@ export namespace acr_http {
         : new Map()
     );
     const body = ((resp.has(sym(":body")) && stringp(resp.get(sym(":body")))) ? resp.get(sym(":body")) : "");
-    const statusLine = ("HTTP/1.1 " + String(status) + " " + statusReason(status) + "\r\n");
-    const h1 = formatHeadersLoop(hdrs, mapKeys(hdrs), [statusLine]);
-    const h2 = (
-      al_truthy(hasHeaderCi(hdrs, "content-length"))
-        ? h1
-        : cons(("content-length: " + String(al_len(body)) + "\r\n"), h1)
-    );
-    const h3 = (
-      al_truthy(hasHeaderCi(hdrs, "connection"))
-        ? h2
-        : cons((al_truthy(keepAlive) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
-    );
-    const parts = ((al_len(body) > 0n) ? cons(body, cons("\r\n", h3)) : cons("\r\n", h3));
-    const wire = bytesConcat(reverse(parts));
+    const statusLine = formatStatusLine(status);
+    const hlen = al_len(hdrs);
+    const connHdr = (al_truthy(keepAlive) ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n");
+    const wire = ((hlen === 0n) ? (statusLine + "content-length: " + String(al_len(body)) + "\r\n" + connHdr + body) : (((hlen === 1n) && hdrs.has("content-type")) ? (statusLine + "content-type: " + sanitizeHdrStr(String(hdrs.get("content-type"))) + "\r\ncontent-length: " + String(al_len(body)) + "\r\n" + connHdr + body) : (() => {
+      const ft = formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null);
+      const h1 = nth(0n, ft);
+      const hasCl = nth(1n, ft);
+      const hasConn = nth(2n, ft);
+      const h2 = (al_truthy(hasCl) ? h1 : cons(("content-length: " + String(al_len(body)) + "\r\n"), h1));
+      const h3 = (
+        al_truthy(hasConn)
+          ? h2
+          : cons((al_truthy(keepAlive) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
+      );
+      const parts = ((al_len(body) > 0n) ? cons(body, cons("\r\n", h3)) : cons("\r\n", h3));
+      return bytesConcat(reverse(parts));
+    })()));
     const nw = net.acrTcpWrite(fd, wire, timeoutMs);
     return (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
   }
@@ -796,15 +994,14 @@ export namespace acr_http {
         : 15000n
     );
     const hdrs = (mapp(headers) ? headers : new Map());
-    const statusLine = ("HTTP/1.1 " + String(status) + " " + statusReason(status) + "\r\n");
-    const h1 = formatHeadersLoop(hdrs, mapKeys(hdrs), [statusLine]);
-    const h2 = (
-      al_truthy(hasHeaderCi(hdrs, "transfer-encoding"))
-        ? h1
-        : cons("transfer-encoding: chunked\r\n", h1)
-    );
+    const statusLine = formatStatusLine(status);
+    const ft = formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null);
+    const h1 = nth(0n, ft);
+    const hasConn = nth(2n, ft);
+    const hasTe = nth(3n, ft);
+    const h2 = (al_truthy(hasTe) ? h1 : cons("transfer-encoding: chunked\r\n", h1));
     const h3 = (
-      al_truthy(hasHeaderCi(hdrs, "connection"))
+      al_truthy(hasConn)
         ? h2
         : cons((al_truthy(ka) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
     );
@@ -929,9 +1126,9 @@ export namespace acr_http {
       const rest0 = nth(2n, hr);
       const hblen = al_len(hdrBlock);
       const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
-      const rline = ((firstCrlf >= 0n) ? al_sub(hdrBlock, 0n, firstCrlf) : hdrBlock);
+      const rlineEnd = ((firstCrlf >= 0n) ? firstCrlf : hblen);
       const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
-      const rl = parseRequestLine(rline);
+      const rl = parseRequestLineRange(hdrBlock, rlineEnd);
       if ((!(al_eq(head(rl), sym("ok"))))) {
         return cons(sym("bad-request"), tail(rl));
       } else {
@@ -1081,11 +1278,10 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors !dyn) */
-  function connReaperLoop(handler: unknown, cfg: ReadonlyMap<unknown, unknown>, active: ReadonlyMap<unknown, unknown>): unknown {
+  function connReaperLoop(handler: unknown, cfg: ReadonlyMap<unknown, unknown>, reaperSelf: Pid, active: ReadonlyMap<unknown, unknown>): unknown {
     const msg = recv();
-    if ((pairp(msg) && al_eq(head(msg), sym("accept")))) {
-      const cfd = nth(1n, msg);
-      const reaperSelf = self();
+    if ((numberp(msg) && (!f64p(msg)))) {
+      const cfd = msg;
       const cpid = spawn(
         (() => {
           return connActor(cfd, handler, cfg, reaperSelf);
@@ -1093,11 +1289,21 @@ export namespace acr_http {
         null
       );
       monitor(cpid);
-      return connReaperLoop(handler, cfg, mapPut(active, cpid, cfd));
+      return connReaperLoop(handler, cfg, reaperSelf, mapPut(active, cpid, cfd));
+    } else if ((pairp(msg) && al_eq(head(msg), sym("accept")))) {
+      const cfd = nth(1n, msg);
+      const cpid = spawn(
+        (() => {
+          return connActor(cfd, handler, cfg, reaperSelf);
+        }),
+        null
+      );
+      monitor(cpid);
+      return connReaperLoop(handler, cfg, reaperSelf, mapPut(active, cpid, cfd));
     } else if ((pairp(msg) && al_eq(head(msg), sym("closed")))) {
       const cpid = nth(1n, msg);
       const nextActive = (active.has(cpid) ? mapDel(active, cpid) : active);
-      return connReaperLoop(handler, cfg, nextActive);
+      return connReaperLoop(handler, cfg, reaperSelf, nextActive);
     } else if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
       const cpid = nth(1n, msg);
       const reason = nth(2n, msg);
@@ -1105,15 +1311,15 @@ export namespace acr_http {
         if ((!(al_eq(reason, sym("normal"))))) {
           net.acrTcpClose(active.get(cpid));
         }
-        return connReaperLoop(handler, cfg, mapDel(active, cpid));
+        return connReaperLoop(handler, cfg, reaperSelf, mapDel(active, cpid));
       } else {
-        return connReaperLoop(handler, cfg, active);
+        return connReaperLoop(handler, cfg, reaperSelf, active);
       }
     } else if ((pairp(msg) && al_eq(head(msg), sym("stop")))) {
-      send(nth(1n, msg), [sym("reaper-stopped"), self()]);
+      send(nth(1n, msg), [sym("reaper-stopped"), reaperSelf]);
       return sym("stopped");
     } else {
-      return connReaperLoop(handler, cfg, active);
+      return connReaperLoop(handler, cfg, reaperSelf, active);
     }
   }
 
@@ -1123,7 +1329,7 @@ export namespace acr_http {
   function acceptLoopActor(lfd: bigint, reaper: Pid, pollMs: bigint): unknown {
     const cfd = net.acrTcpAccept(lfd, pollMs);
     if ((!(cfd === null))) {
-      send(reaper, [sym("accept"), cfd]);
+      send(reaper, cfd);
     }
     return acceptLoopActor(lfd, reaper, pollMs);
   }
@@ -1150,7 +1356,7 @@ export namespace acr_http {
       const pollMs = optI64(opts, sym(":accept-poll-ms"), 200n);
       const reaper = spawn(
         (() => {
-          return connReaperLoop(handler, cfg, new Map());
+          return connReaperLoop(handler, cfg, self(), new Map());
         }),
         null
       );
@@ -1336,15 +1542,15 @@ export namespace acr_http {
       const reqBody = (stringp(body) ? body : "");
       const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
       const reqLine = (method + " " + reqPath + " HTTP/1.1\r\n");
-      const h1 = formatHeadersLoop(hdrs, mapKeys(hdrs), [reqLine]);
-      const h2 = (
-        al_truthy(hasHeaderCi(hdrs, "host"))
-          ? h1
-          : cons(("Host: " + host + ":" + String(port) + "\r\n"), h1)
-      );
-      const h3 = (al_truthy(hasHeaderCi(hdrs, "connection")) ? h2 : cons("Connection: close\r\n", h2));
+      const ft = formatHeadersTracked(hdrs, mapKeys(hdrs), [reqLine], null, null, null, null);
+      const h1 = nth(0n, ft);
+      const hasCl = nth(1n, ft);
+      const hasConn = nth(2n, ft);
+      const hasHost = nth(4n, ft);
+      const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + String(port) + "\r\n"), h1));
+      const h3 = (al_truthy(hasConn) ? h2 : cons("Connection: close\r\n", h2));
       const h4 = (
-        (al_truthy(hasHeaderCi(hdrs, "content-length")) ||
+        (al_truthy(hasCl) ||
           ((al_len(reqBody) === 0n) && (al_equal(method, "GET") || al_equal(method, "HEAD"))))
           ? h3
           : cons(("Content-Length: " + String(al_len(reqBody)) + "\r\n"), h3)
