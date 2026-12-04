@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 722 fns, 0 structs | 94 effectful]
+// [Alien pure view (rust) | 726 fns, 0 structs | 94 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -11090,14 +11090,76 @@ pub fn xa_air_lower_src_l_text(src: Val) -> Val {
     }
 }
 
-/// Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --air).
+/// Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
+/// jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+pub fn xa_dump_air_mir_extract_jtbls(cur: Val, stop_tail: Val, tgts: Val, tseen: Val, acc: Val) -> Val {
+    if (cur.is_none() || al_eq(cur, stop_tail)) {
+        acc
+    } else {
+        let it = head(cur);
+        let op = (if (pairp(it) && numberp(head(it))) { head(it) } else { -1 });
+        if ((op == 47) && pairp(tail(it)) && stringp(nth(1, it))) {
+            let tgt = nth(1, it);
+            if tseen.contains_key(tgt) {
+                xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, tgts, tseen, acc)
+            } else {
+                xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, cons(tgt, tgts), map_put(tseen, tgt, true), acc)
+            }
+        } else if ((op == 0) &&
+            pairp(tail(it)) &&
+            stringp(nth(1, it)) &&
+            al_truthy({
+                let s = nth(1, it);
+                (
+                    (s.len() >= 6) &&
+                    ((&s[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xjtbl_")
+                )
+            })) {
+            xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, None, HashMap::new(), cons(cons(nth(1, it), tgts), acc))
+        } else {
+            xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, None, HashMap::new(), acc)
+        }
+    }
+}
+
+/// Serialize a list of escaped string labels as space-separated S-expression elements, closing with `)`.
+pub fn xa_dump_air_mir_jtbl_strs(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xa_join_rev(cons(")", acc))
+    } else {
+        xa_dump_air_mir_jtbl_strs(tail(xs), cons(xa_ir_sexp_esc(head(xs)), cons(" ", acc)))
+    }
+}
+
+/// Serialize extracted jump-table entries `((jtbl-lbl tgt ...) ...)` for one MIR function entry.
+pub fn xa_dump_air_mir_jtbls_sexp_loop(jtbls: Val, acc: Val) -> Val {
+    if jtbls.is_none() {
+        xa_join_rev(cons(")", acc))
+    } else {
+        let jt = head(jtbls);
+        let item = xa_cat3("(", xa_ir_sexp_esc(head(jt)), xa_dump_air_mir_jtbl_strs(tail(jt), None));
+        xa_dump_air_mir_jtbls_sexp_loop(tail(jtbls), cons(item, (if tail(acc).is_none() { acc } else { cons(" ", acc) })))
+    }
+}
+
+/// Serialize a function's emitted jump-table target lists (`nil` when none) for `(xa-air-mir-dump ...)`.
+pub fn xa_dump_air_mir_jtbls_sexp(jtbls: Val) -> Val {
+    if jtbls.is_none() {
+        "nil"
+    } else {
+        xa_dump_air_mir_jtbls_sexp_loop(jtbls, vec!["("])
+    }
+}
+
+/// Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify).
 /// Format:
-///   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts>) ...))
+///   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
 pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, acc: Val) -> Val {
     if funcs.is_none() {
         xa_join_rev(cons(")", acc))
     } else {
         let afn = head(funcs);
+        let old_data = xa_cmod_xcmdata(cmod);
         let res = xa_be_x64_compile_fn_opts(afn, fn_lbl_map, data_map, cmod, None, true);
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
@@ -11112,12 +11174,13 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
             let opt = xa_peephole_for_mod(ir_list, new_cmod);
             let ninsts = xa_norm_insts(opt);
             let flbl = xa_be_x64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map);
+            let jtbls = xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new(), None);
             let entry = xa_cat5(
                 xa_cat5("(", xa_ir_sexp_esc(flbl), " ", n_gc_slots.to_string(), " "),
                 tot_bytes.to_string(),
                 (if al_truthy(noguard_p) { " t\n" } else { " nil\n" }),
                 xa_ir_sexp_list(ninsts),
-                ")\n"
+                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
             );
             xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, cons(entry, acc))
         }

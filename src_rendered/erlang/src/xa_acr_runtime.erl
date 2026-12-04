@@ -40,6 +40,10 @@ xa_acr_rt_data_ir() ->
         quad_data(2000),
         label("acr_stack_bytes"),
         quad_data(262144),
+        label("acr_max_frame"),
+        quad_data(0),
+        label("acr_guard_bytes"),
+        quad_data(36864),
         label("acr_max_live"),
         quad_data(100000),
         label("acr_max_mbox"),
@@ -91,6 +95,8 @@ xa_acr_rt_data_labels() ->
         "acr_nworkers",
         "acr_slice_budget",
         "acr_stack_bytes",
+        "acr_max_frame",
+        "acr_guard_bytes",
         "acr_max_live",
         "acr_max_mbox",
         "acr_workers_ptr",
@@ -1765,7 +1771,9 @@ xa_acr_rt_sched_routines() ->
                             i64,
                             [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_stack_kb"]], 19, 256, 64, 2048]
                         ],
-                        [stk_bytes, i64, ['and', ['+', ['*', stk_kb, 1024], 4095], -4096]],
+                        [mframe, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_max_frame"]], 0]],
+                        [guard_bytes, i64, ['+', 266240, ['and', ['+', mframe, 4095], -4096]]],
+                        [stk_bytes, i64, ['+', ['and', ['+', ['*', stk_kb, 1024], 4095], -4096], guard_bytes]],
                         [
                             max_live,
                             i64,
@@ -1807,6 +1815,7 @@ xa_acr_rt_sched_routines() ->
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0, nw],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slice_budget"]], 0, budget],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_stack_bytes"]], 0, stk_bytes],
+                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_guard_bytes"]], 0, guard_bytes],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_max_live"]], 0, max_live],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_max_mbox"]], 0, max_mbox],
                     [
@@ -2592,7 +2601,7 @@ xa_acr_rt_abi_routines() ->
                                 [
                                     [w, i64, ['+', warr, ['*', widx, 192]]],
                                     [stk_bytes, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_stack_bytes"]], 0]],
-                                    [guard_off, i64, ['if', ['>=', stk_bytes, 131072], 32768, 12288]],
+                                    [guard_off, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_guard_bytes"]], 0]],
                                     [stk, i64, 0],
                                     [tc, i64, 0],
                                     [ns0, i64, 0],

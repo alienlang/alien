@@ -217,11 +217,11 @@
          (_pp80 (assert-ok (cat label " ptx-parse sm_80") (pi/ptx-parse p80)))
          (_pp90 (assert-ok (cat label " ptx-parse sm_90") (pi/ptx-parse p90)))
          (ident (pe/ptx-ident label)))
-    (if (exe-path-p ptxas-bin)
-      (let* ((_c80 (run-ptxas-check! ptxas-bin tmpdir ident "sm_80" p80))
-             (_c90 (run-ptxas-check! ptxas-bin tmpdir ident "sm_90" p90)))
-        t)
-      (print (cat "  [SKIP] ptxas not found for " label)))
+    (if (equal ptxas-bin "")
+      (print (cat "  [SKIP] ptxas not found for " label))
+      (progn
+        (run-ptxas-check! ptxas-bin tmpdir ident "sm_80" p80)
+        (run-ptxas-check! ptxas-bin tmpdir ident "sm_90" p90)))
     t))
 
 ;; Verifies all synthesized kernels in a FusedPlan through ptx_emit + ptxas sm_80/sm_90.
@@ -255,7 +255,8 @@
          (fks (fu/fusedplan-fused-kernels plan))
          (_kcnt (assert-true "ddp_minigpt fused >= 1 kernel" (fx>= (length fks) 1)))
          (_vks (verify-plan-kernels-loop! ptxas-bin tmpdir "ddp_minigpt" fks 0)))
-    (print (cat "  [OK] Fused MiniGPT subgraph into " (str (length fks)) " ptxas-verified kernel(s)"))
+    (print (cat "  [OK] Fused MiniGPT subgraph into " (str (length fks)) " IR-verified PTX kernel(s)"
+                (if (equal ptxas-bin "") "" "; ptxas checked sm_80 and sm_90")))
     t))
 
 ;; Spawns world DDP worker processes, pinning ALIEN_ML_DEVICE_ID=rank on cuda/auto backends.

@@ -1,7 +1,17 @@
-# [Alien pure view (python) | 20 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 25 fns, 0 structs | 7 effectful]
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -16,6 +26,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
@@ -106,25 +119,52 @@ def xa_acr_c_peephole(ir_list, cmod, o2_p):
 
 # Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
 # local
-def xa_acr_c_verify_user_ir(fname, ir_list, preempt_p):
+def xa_acr_c_verify_user_ir(fname, ir_list, jtbl_map, preempt_p):
     if (preempt_p is None):
         return True
     else:
-        vr = xa_acr_verify_post_ra_cfg(fname, ir_list)
+        vr = xa_acr_verify_post_ra_cfg_opts(fname, ir_list, jtbl_map)
         if (pairp(vr) and al_truthy(head(vr))):
             return True
         else:
             raise RuntimeError(("acr-compile: post-RA CFG verification failed in " + fname))
 
-# Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-# peephole-optimize, and stream into sst.
+# Conservative upper bound on the stack bytes one compiled x86-64 function claims below its entry rsp: the return
+# address plus every push / push-i, `sub rsp, +k`, `add rsp, -k`, `lea rsp, [rsp - k]`, and 16 bytes for `and rsp`.
+# Sizes the green-stack guard margin so no guarded entry can step a frame over the guard page (rt_acr_ensure_sched).
 # local
-def xa_acr_c_compile_user_fns(funcs, fn_lbl_map, data_map, cmod, o2_p, preempt_p, sst):
+def xa_acr_c_frame_bytes(ir_list, acc):
+    if (ir_list is None):
+        return acc
+    else:
+        ins = head(ir_list)
+        op = (head(ins) if pairp(ins) else -1)
+        add = (8 if (al_equal(op, 18) or al_equal(op, 20)) else (nth(2, ins) if (al_equal(op, 12) and al_equal(nth(1, ins), 4) and numberp(nth(2, ins)) and (nth(2, ins) > 0)) else ((0 - nth(2, ins)) if (al_equal(op, 11) and al_equal(nth(1, ins), 4) and numberp(nth(2, ins)) and (nth(2, ins) < 0)) else ((0 - nth(3, ins)) if (al_equal(op, 14) and
+            al_equal(nth(1, ins), 4) and
+            al_equal(nth(2, ins), 4) and
+            numberp(nth(3, ins)) and
+            (nth(3, ins) < 0)) else (16 if (al_equal(op, 31) and al_equal(nth(1, ins), 4)) else 0)))))
+        return xa_acr_c_frame_bytes(tail(ir_list), (acc + add))
+
+# Larger of the running maximum frame claim `mf` and the claim of one compiled function IR list.
+# local
+def xa_acr_c_max_frame(mf, ir_list):
+    fb = xa_acr_c_frame_bytes(ir_list, 8)
+    if (fb > mf):
+        return fb
+    else:
+        return mf
+
+# Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
+# peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+# local
+def xa_acr_c_compile_user_fns(funcs, fn_lbl_map, data_map, cmod, o2_p, preempt_p, sst, mf):
     if (funcs is None):
-        return cons(cmod, sst)
+        return [cmod, sst, mf]
     else:
         afn = head(funcs)
         fname = xa_air_fn_name(afn)
+        old_data = xa_cmod_xcmdata(cmod)
         res = xa_be_x64_compile_fn(afn, fn_lbl_map, data_map, cmod, None)
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
@@ -133,18 +173,24 @@ def xa_acr_c_compile_user_fns(funcs, fn_lbl_map, data_map, cmod, o2_p, preempt_p
             ir_list = nth(0, payload)
             new_cmod = nth(1, payload)
             opt = xa_acr_c_peephole(ir_list, new_cmod, o2_p)
-            xa_acr_c_verify_user_ir(fname, opt, preempt_p)
-            return xa_acr_c_compile_user_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, xa_stream_add_fn_ir(opt, 4194304, sst))
+            jtbl_map = (
+                xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {})
+                if al_truthy(preempt_p)
+                else None
+            )
+            xa_acr_c_verify_user_ir(fname, opt, jtbl_map, preempt_p)
+            return xa_acr_c_compile_user_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, xa_stream_add_fn_ir(opt, 4194304, sst), xa_acr_c_max_frame(mf, opt))
 
 # Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-# and collect peepholed IR lists while accumulating interned literals in cmod.
+# and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
 # local
-def xa_acr_c_compile_top_fns(funcs, fn_lbl_map, data_map, cmod, o2_p, preempt_p, acc):
+def xa_acr_c_compile_top_fns(funcs, fn_lbl_map, data_map, cmod, o2_p, preempt_p, acc, mf):
     if (funcs is None):
-        return cons(cmod, reverse(acc))
+        return [cmod, reverse(acc), mf]
     else:
         afn = head(funcs)
         fname = xa_air_fn_name(afn)
+        old_data = xa_cmod_xcmdata(cmod)
         res = xa_be_x64_compile_fn(afn, fn_lbl_map, data_map, cmod, None)
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
@@ -153,8 +199,29 @@ def xa_acr_c_compile_top_fns(funcs, fn_lbl_map, data_map, cmod, o2_p, preempt_p,
             ir_list = nth(0, payload)
             new_cmod = nth(1, payload)
             opt = xa_acr_c_peephole(ir_list, new_cmod, o2_p)
-            xa_acr_c_verify_user_ir(fname, opt, preempt_p)
-            return xa_acr_c_compile_top_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, cons(opt, acc))
+            jtbl_map = (
+                xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {})
+                if al_truthy(preempt_p)
+                else None
+            )
+            xa_acr_c_verify_user_ir(fname, opt, jtbl_map, preempt_p)
+            return xa_acr_c_compile_top_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, cons(opt, acc), xa_acr_c_max_frame(mf, opt))
+
+# Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
+# label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
+# local
+def xa_acr_c_patch_max_frame(xs, mf, acc):
+    if (xs is None):
+        raise RuntimeError("acr-compile: acr_max_frame missing from the ACR runtime .data")
+    elif (pairp(head(xs)) and
+        al_equal(head(head(xs)), 0) and
+        al_equal(nth(1, head(xs)), "acr_max_frame")):
+        if (pairp(tail(xs)) and pairp(head(tail(xs))) and al_equal(head(head(tail(xs))), 46)):
+            return xa_append_fast(reverse(acc), cons(head(xs), cons([46, mf], tail(tail(xs)))))
+        else:
+            raise RuntimeError("acr-compile: acr_max_frame is not followed by a quad")
+    else:
+        return xa_acr_c_patch_max_frame(tail(xs), mf, cons(head(xs), acc))
 
 # Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
 def xa_acr_c_drop_dio_epoll_forms(forms, acc):
@@ -300,19 +367,20 @@ def xa_acr_compile_user_forms(forms, o2_p, preempt_p):
                 sst_opt0 = tail(opr)
                 sst_opt = (sst_opt0 if (asm_norm is None) else xa_stream_add_ir(asm_norm, 4194304, sst_opt0))
                 f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod_opt), None, None)
-                fpr = xa_acr_c_compile_user_fns(head(f_sp), fn_lbl_map, data_map, cmod_opt, o2_p, preempt_p, sst_opt)
-                cmod1 = xa_cmod_upd(head(fpr), _code, None)
-                sst3 = tail(fpr)
-                tpr = xa_acr_c_compile_top_fns(tail(f_sp), fn_lbl_map, data_map, cmod1, o2_p, preempt_p, None)
-                ipr = xa_air_m4b_compile_init_program(head(tpr), top_fn, sst3)
+                fpr = xa_acr_c_compile_user_fns(head(f_sp), fn_lbl_map, data_map, cmod_opt, o2_p, preempt_p, sst_opt, 0)
+                cmod1 = xa_cmod_upd(nth(0, fpr), _code, None)
+                sst3 = nth(1, fpr)
+                tpr = xa_acr_c_compile_top_fns(tail(f_sp), fn_lbl_map, data_map, cmod1, o2_p, preempt_p, None, nth(2, fpr))
+                ipr = xa_air_m4b_compile_init_program(nth(0, tpr), top_fn, sst3)
                 modf = head(ipr)
-                sstf = xa_air_stream_irs(tail(tpr), tail(ipr))
+                sstf = xa_air_stream_irs(nth(1, tpr), tail(ipr))
                 bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
                 rtdata0 = xa_air_m4b_rt_data_opts(bclo_refs_f, None)
+                mf = nth(2, tpr)
                 rtdata = (
                     rtdata0
                     if (data_norm is None)
-                    else xa_append_fast(rtdata0, cons([xa_op_id("align8")], data_norm))
+                    else xa_append_fast(rtdata0, cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(data_norm, mf, None)))
                 )
                 udata = xa_build_user_data(modf)
                 return xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, None)
@@ -338,7 +406,61 @@ def xa_acr_compile_elf_coop_packed(forms):
 def xa_acr_c_show_selftest(res):
     return print((res if stringp(res) else str(res)))
 
-# Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass).
+# True when the quad right after (label lbl) in normalized .data xs holds exactly v.
+# local
+def xa_acr_c_quad_after_p(xs, lbl, v):
+    if ((xs is None) or (tail(xs) is None)):
+        return None
+    elif (al_equal(head(head(xs)), 0) and al_equal(nth(1, head(xs)), lbl)):
+        return (al_equal(head(head(tail(xs))), 46) and al_equal(nth(1, head(tail(xs))), v))
+    else:
+        return xa_acr_c_quad_after_p(tail(xs), lbl, v)
+
+# Self-test the green-stack frame accounting behind the guard margin: pushes, `sub rsp, +k`, `add rsp, -k`,
+# `lea rsp, [rsp - k]`, `and rsp`, ignoring positive stack restores, running max, and fail-closed .data patching.
+# !caps: (!try)
+def xa_acr_selftest_frame_guard():
+    ir = [
+        [0, "xfn_fg"],
+        [70, 11, 504],
+        [22, 4, 11],
+        [5, "be", "rt_sb_stack_err"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 3],
+        [18, 3],
+        [20, 7],
+        [12, 4, 4096],
+        [11, 4, -64],
+        [11, 4, 64],
+        [14, 4, 4, -128],
+        [14, 4, 4, 128],
+        [31, 4, -16],
+        [9, "rt_acr_poll"],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    fb = xa_acr_c_frame_bytes(ir, 8)
+    mf = xa_acr_c_max_frame(xa_acr_c_max_frame(0, ir), [[21]])
+    dn = xa_norm_insts(xa_acr_rt_data_ir())
+    pd = xa_acr_c_patch_max_frame(dn, 12345, None)
+    miss = xa_try((lambda : xa_acr_c_patch_max_frame([[0, "acr_other"], [46, 0]], 1, None)))
+    if (not al_equal(fb, 4344)):
+        raise RuntimeError(("acr-frame-guard-selftest: frame bytes " + str(fb) + " != 4344"))
+    elif (not al_equal(mf, 4344)):
+        raise RuntimeError(("acr-frame-guard-selftest: max frame " + str(mf) + " != 4344"))
+    elif (not al_truthy(xa_acr_c_quad_after_p(pd, "acr_max_frame", 12345))):
+        raise RuntimeError("acr-frame-guard-selftest: acr_max_frame was not patched")
+    elif (not al_equal(xa_list_len(pd), xa_list_len(dn))):
+        raise RuntimeError("acr-frame-guard-selftest: patch changed the .data length")
+    elif (vecp(miss) and al_eq(al_at(miss, 0), sym("ok"))):
+        raise RuntimeError("acr-frame-guard-selftest: missing acr_max_frame label accepted")
+    else:
+        return "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"
+
+# Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
+# par, and the green-stack frame-guard accounting).
 # !caps: (!jit !io !try)
 def xa_acr_selftest_all():
     r1 = xa_acr_selftest_manifest()
@@ -355,5 +477,7 @@ def xa_acr_selftest_all():
     _6 = xa_acr_c_show_selftest(r6)
     r7 = xa_acr_selftest_par()
     _7 = xa_acr_c_show_selftest(r7)
-    return "acr-selftest-all ok (7/7)"
+    r8 = xa_acr_selftest_frame_guard()
+    _8 = xa_acr_c_show_selftest(r8)
+    return "acr-selftest-all ok (8/8)"
 

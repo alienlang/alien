@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 722 fns, 0 structs | 94 effectful]
+// [Alien pure view (go) | 726 fns, 0 structs | 94 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=5
 package alien
 
@@ -11669,14 +11669,82 @@ func xaAirLowerSrcLText(src any) any {
 	}
 }
 
-// Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --air).
+// Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
+// jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+func xaDumpAirMirExtractJtbls(cur any, stopTail any, tgts any, tseen any, acc any) any {
+	if ((cur == nil) || alEq(cur, stopTail)) {
+		return acc
+	} else {
+		it := alHead(cur)
+		op := func() any { if (pairp(it) && numberp(alHead(it))) { return alHead(it) }; return -1 }()
+		if ((op == 47) && pairp(alTail(it)) && stringp(nth(1, it))) {
+			tgt := nth(1, it)
+			if alHas(tseen, tgt) {
+				return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, tgts, tseen, acc)
+			} else {
+				return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, alCons(tgt, tgts), alPut(tseen, tgt, true), acc)
+			}
+		} else if ((op == 0) &&
+			pairp(alTail(it)) &&
+			stringp(nth(1, it)) &&
+			alTruthy(func() any {
+				s := nth(1, it)
+				return ((alLen(s) >= 6) && alEqual(alSub(s, 0, 6), "xjtbl_"))
+			}())) {
+			return xaDumpAirMirExtractJtbls(
+				alTail(cur),
+				stopTail,
+				nil,
+				map[any]any{},
+				alCons(alCons(nth(1, it), tgts), acc),
+			)
+		} else {
+			return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, nil, map[any]any{}, acc)
+		}
+	}
+}
+
+// Serialize a list of escaped string labels as space-separated S-expression elements, closing with `)`.
+func xaDumpAirMirJtblStrs(xs any, acc any) any {
+	if (xs == nil) {
+		return xaJoinRev(alCons(")", acc))
+	} else {
+		return xaDumpAirMirJtblStrs(alTail(xs), alCons(xaIrSexpEsc(alHead(xs)), alCons(" ", acc)))
+	}
+}
+
+// Serialize extracted jump-table entries `((jtbl-lbl tgt ...) ...)` for one MIR function entry.
+func xaDumpAirMirJtblsSexpLoop(jtbls any, acc any) any {
+	if (jtbls == nil) {
+		return xaJoinRev(alCons(")", acc))
+	} else {
+		jt := alHead(jtbls)
+		item := xaCat3("(", xaIrSexpEsc(alHead(jt)), xaDumpAirMirJtblStrs(alTail(jt), nil))
+		return xaDumpAirMirJtblsSexpLoop(
+			alTail(jtbls),
+			alCons(item, func() any { if (alTail(acc) == nil) { return acc }; return alCons(" ", acc) }()),
+		)
+	}
+}
+
+// Serialize a function's emitted jump-table target lists (`nil` when none) for `(xa-air-mir-dump ...)`.
+func xaDumpAirMirJtblsSexp(jtbls any) any {
+	if (jtbls == nil) {
+		return "nil"
+	} else {
+		return xaDumpAirMirJtblsSexpLoop(jtbls, []any{"("})
+	}
+}
+
+// Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify).
 // Format:
-//   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts>) ...))
+//   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
 func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, acc any) any {
 	if (funcs == nil) {
 		return xaJoinRev(alCons(")", acc))
 	} else {
 		afn := alHead(funcs)
+		oldData := xaCmodXcmdata(cmod)
 		res := xaBeX64CompileFnOpts(afn, fnLblMap, dataMap, cmod, nil, true)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
@@ -11691,12 +11759,13 @@ func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, acc any
 			opt := xaPeepholeForMod(irList, newCmod)
 			ninsts := xaNormInsts(opt)
 			flbl := xaBeX64FnLbl(xaAirFnName(afn), fnLblMap)
+			jtbls := xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}, nil)
 			entry := xaCat5(
 				xaCat5("(", xaIrSexpEsc(flbl), " ", alStr(nGcSlots), " "),
 				alStr(totBytes),
 				func() any { if alTruthy(noguardP) { return " t\n" }; return " nil\n" }(),
 				xaIrSexpList(ninsts),
-				")\n",
+				xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n"),
 			)
 			return xaDumpAirMirFnsLoop(alTail(funcs), fnLblMap, dataMap, newCmod, alCons(entry, acc))
 		}

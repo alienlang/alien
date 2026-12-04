@@ -108,18 +108,18 @@ Options:
   --strict-types        Require explicit type annotations on all top-level defs and reject implicit any
   -O2, --O2, --o2       Compile script with -O2 optimization
   --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap
-  --self-test           Run built-in 23-check self-test suite
+  --self-test           Run the built-in self-test suite
   -h, --help            Print usage and exit 0
 ```
 
 **Key guarantees & runtime notes**:
 
-- **Zero-fork warm cache hit (`~11 ms`)**: Warm runs verify the SHA-256 sidecar and launch the cached ELF64 binary directly with zero extra forks, maintaining separate cache entries across flag combinations (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`).
+- **Zero-fork warm cache hit (`~11 ms`)**: Warm runs verify the SHA-256 sidecar and launch the cached ELF64 binary directly with zero extra forks, maintaining separate cache entries across flag combinations (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`).
 - **`ALIEN_SCRIPT_PATH` injection**: Injects the canonical absolute script path into the `ALIEN_SCRIPT_PATH` environment variable for the executed script without adding an extra fork.
 - **Option-parsing stop rule**: `alien-run` stops parsing its own flags at the first non-option `<script.aln>` (or after `--`). Any subsequent tokens (including `-h`, `--help`, `-j`, `--check`, or `--`) are forwarded verbatim to the compiled script. *(Runtime note: Alien's ELF `_start` stub still pre-scans `argv[1..]` before `--` for `--gc-size`/`--gc-thresh` and intercepts a leading `argv[1] == "--sandbox-worker"`; pass `--` before user arguments if those flags may appear.)*
 - **Exit code & I/O propagation**: Captures child stdout/stderr via `sys-exec`, emits zero bytes for empty streams, preserves newline-terminated output without extra blank lines, and normalizes signal deaths to POSIX `128 + sig`. *(Runtime note: `print`/`print-err` append a trailing `\n` to non-empty output lacking one, and `sys-exec` supplies empty stdin `""`; for raw binary stdout/stderr or piped `stdin` streaming, run the compiled binary path printed by `--build-only` directly.)*
 - **Safe binary cache**: Refuses symlinked cache directories (including symlinked parent prefixes or relative paths inside a symlinked CWD) and directories not owned by the current user; enforces mode `0700` (clearing any inherited setgid bit); publishes verified `.sha256` sidecars before binaries via atomic same-filesystem `sys-rename`; and rebuilds automatically if an entry's sidecar is missing or corrupt. Setting `ALIEN_SCRIPT_NO_CACHE=1` bypasses the cache like `--no-cache` (unless `--build-only` is passed).
-- **Self-test & flag safety**: `build/alien-run --self-test` executes 23 built-in checks, including `--caps` isolation, `--check-contracts`, and distinct cache keys for default, `--no-typecheck`, and `--strict-types` builds. Combining `--strict-types` with `--no-typecheck`, or `--build-only` with `--no-cache`, is rejected with exit status `2`.
+- **Self-test & flag safety**: `build/alien-run --self-test` covers `--caps`, `--check-contracts`, `--no-typecheck`, `--strict-types`, cache-key separation and invalidation, argument forwarding, `ALIEN_SCRIPT_PATH`, and cache safety checks. Combining `--strict-types` with `--no-typecheck`, or `--build-only` with `--no-cache`, is rejected with exit status `2`.
 
 ---
 

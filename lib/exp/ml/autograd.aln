@@ -563,7 +563,7 @@
         ((eq op 'relu)
          (let* ((x (car inputs))
                 (z (ten/tensor-full '() dt 0.0)))
-           (list (cons x (ops/t-where (ops/t-gt x z) dout z)))))
+           (list (cons x (ops/t-where (ops/t-le x z) z dout)))))
         ((eq op 'silu)
          (let* ((x (car inputs))
                 (one (ten/tensor-full '() dt 1.0))
@@ -621,10 +621,10 @@
                       '())))
            (if b-act
              (let* ((nan-t (ten/tensor-full '() dt (f64/ 0.0 0.0)))
-                    (a-pos (ops/t-where (ops/t-gt a zero) a one))
-                    (db-pos (ops/t-mul dout (ops/t-mul out (ops/t-log a-pos))))
-                    (db (ops/t-where (ops/t-eq a zero) zero
-                                     (ops/t-where (ops/t-lt a zero) nan-t db-pos))))
+                    (db-raw (ops/t-mul dout (ops/t-mul out (ops/t-log a))))
+                    (db (ops/t-where (ops/t-eq a zero)
+                                     (ops/t-where (ops/t-ge b zero) zero db-raw)
+                                     (ops/t-where (ops/t-lt a zero) nan-t db-raw))))
                (cons (cons b db) p1))
              p1)))
         ((eq op 'max)

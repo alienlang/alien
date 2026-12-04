@@ -434,7 +434,7 @@
                          ((has by-long (cat "no-" name)) "(default: true)")
                          (t (cat "(default: true; --no-" name " disables)"))))
                       ((null default) "")
-                      ((stringp default) (cat "(default: \"" default "\")"))
+                      ((stringp default) (cat "(default: " (format-sexp default) ")"))
                       (t (cat "(default: " (str default) ")"))))
            (has-desc (and (stringp opt-desc) (fx> (len opt-desc) 0)))
            (has-def (fx> (len def-str) 0)))

@@ -622,7 +622,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         default:
             rt_free_slot_idx(st, slot);
             *out_h = 0;
-            strcpy(errcode, "ERR_INVALID_ARG");
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "unsupported CUDA fill dtype");
             return false;
     }
@@ -658,7 +658,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         if (r != CUDA_SUCCESS) {
             rt_free_slot_idx(st, slot);
             *out_h = 0;
-            strcpy(errcode, "ERR_CUDA");
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
             snprintf(errbuf, errsz, "CUDA 16-bit fill failed: %d", r);
             return false;
         }
@@ -1292,6 +1292,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     if (st->poisoned) {
         failed_at = (int)k;
         strcpy(errbuf, "cuStreamSynchronize failed freeing donated handles");
+
         goto batch_failed;
     }
 
@@ -1419,7 +1420,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             if (s && s->epoch == cur_epoch) s->epoch = st->epoch_depth;
         }
         int freed = 0;
-        for (int i = 1; i < RT_MAX_SLOTS; ++i) {
+        for (int i = 1; i <= st->last_new_slot; ++i) {
             if (st->slots[i].in_use && st->slots[i].epoch >= cur_epoch) {
                 rt_free_slot_idx(st, i);
                 freed++;
@@ -1427,6 +1428,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         if (st->poisoned) {
             send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize failed during epoch_pop");
+
             return true;
         }
         char payload[32];
@@ -1447,6 +1449,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         rt_free_slot_idx(st, rt_handle_slot(h));
         if (st->poisoned) {
             send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize failed during free");
+
             return true;
         }
         send_ok(fd, req_id, NULL);
@@ -1714,7 +1717,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (!rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
                               (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
                               true, (int)nargs, kargs, kslots, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
-            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
             return true;
         }
         char payload[32];
@@ -1894,6 +1897,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (!exec_compute_op(st, toks + 2, ntoks - 2, false, NULL, 0, &out_h, errcode, errbuf, sizeof(errbuf))) {
             const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL");
             send_err(fd, req_id, 0, code, errbuf);
+
             return true;
         }
         char payload[64];

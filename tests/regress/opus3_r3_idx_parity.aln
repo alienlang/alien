@@ -1,0 +1,62 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-3 R3: every compiled mode reports a non-fixnum index (f64, string, nil, symbol or BigInt) into a vec, packed vec
+;; or slice (vec-ref/at/put/vec-set, i64/u8/i32/f64/f32-vec-ref and -set, slice-ref, slice bounds, u8-vec-find start) as
+;; "Index out of bounds", and checks the index before the stored value and the slice bounds before the source string.
+;; alien-eval said "Expected integer" (also for BigInt f64-vec-ref and i64-vec-set indices), checked setter values first
+;; and said "pvec-ref: index out of bounds" for a BigInt pvec index where compiled code says "Expected integer". Strings,
+;; lists and pvecs keep "Expected integer" for a non-fixnum index.
+;; Opaque identity helper preventing static type narrowing of dynamic test operands.
+(def hide ((x any)) -> any x)
+;; Shortens the two index errors to oob / int, keeps any other error text, and maps a value to ok.
+(def m (r) (!try)
+  (if (eq (at r 0) 'err)
+    (let ((s (at r 1)))
+      (cond ((equal s "Index out of bounds\n") 'oob) ((equal s "Expected integer\n") 'int) (t s)))
+    'ok))
+;; Applies an indexed operation to f64, string, nil, symbol, +-BigInt, out-of-range and valid indices.
+(def row (f) (!try !dyn)
+  (list (m (xa-try (lambda () (funcall f (hide 1.0)))))
+        (m (xa-try (lambda () (funcall f (hide "1")))))
+        (m (xa-try (lambda () (funcall f (hide nil)))))
+        (m (xa-try (lambda () (funcall f (hide 'q)))))
+        (m (xa-try (lambda () (funcall f (hide 100000000000000000000)))))
+        (m (xa-try (lambda () (funcall f (hide -100000000000000000000)))))
+        (m (xa-try (lambda () (funcall f (hide 9)))))
+        (m (xa-try (lambda () (funcall f (hide 1)))))))
+;; Exercises indexed reads, writes, slices, and scans across all non-fixnum and out-of-range index shapes.
+(def main () (!try !dyn)
+  (let ((v (vec 1 2 3)) (iv (i64-vec-make 3 0)) (uv (u8-vec-make 3 0)) (jv (i32-vec-make 3 0))
+        (fv (f64-vec-from-list (list 1.0 2.0 3.0))) (gv (f32-vec-make 3 0.0)) (sl (slice "abc" 0 3))
+        (pv (pvec-push (pvec-push (pvec-push (pvec-empty) 1) 2) 3)))
+    (list
+      (row (lambda (i) (vec-ref (hide v) i)))
+      (row (lambda (i) (at (hide v) i)))
+      (row (lambda (i) (at (hide uv) i)))
+      (row (lambda (i) (at (hide fv) i)))
+      (row (lambda (i) (at (hide sl) i)))
+      (row (lambda (i) (i64-vec-ref (hide iv) i)))
+      (row (lambda (i) (u8-vec-ref (hide uv) i)))
+      (row (lambda (i) (i32-vec-ref (hide jv) i)))
+      (row (lambda (i) (f64-vec-ref (hide fv) i)))
+      (row (lambda (i) (f32-vec-ref (hide gv) i)))
+      (row (lambda (i) (slice-ref (hide sl) i)))
+      (row (lambda (i) (vec-set (hide v) i 0)))
+      (row (lambda (i) (put (hide v) i 0)))
+      (row (lambda (i) (i64-vec-set (hide iv) i 0)))
+      (row (lambda (i) (put (hide iv) i 0)))
+      (row (lambda (i) (u8-vec-set (hide uv) i 0)))
+      (row (lambda (i) (f64-vec-set (hide fv) i 0.0)))
+      (row (lambda (i) (slice (hide "abcdefgh") i 3)))
+      (row (lambda (i) (slice (hide "abcdefgh") 0 i)))
+      (row (lambda (i) (u8-vec-find (hide uv) 0 i)))
+      (row (lambda (i) (pvec-ref (hide pv) i)))
+      (row (lambda (i) (pvec-set (hide pv) i 0)))
+      (row (lambda (i) (at (hide "abc") i)))
+      (row (lambda (i) (nth i (hide (list 1 2 3)))))
+      (list (m (xa-try (lambda () (u8-vec-set (hide uv) (hide 9) (hide 300)))))
+            (m (xa-try (lambda () (i32-vec-set (hide jv) (hide 9) (hide 1.5)))))
+            (m (xa-try (lambda () (f32-vec-set (hide gv) (hide 9) (hide "x")))))
+            (m (xa-try (lambda () (put (hide uv) (hide 9) (hide 300)))))
+            (m (xa-try (lambda () (slice (hide 5) (hide 0) (hide 1.5)))))
+            (m (xa-try (lambda () (slice (hide 5) (hide 0) (hide 100)))))
+            (m (xa-try (lambda () (u8-vec-set (hide uv) (hide 1) (hide 300)))))))))

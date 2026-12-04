@@ -121,17 +121,20 @@
 ;; PTX emission, real ptxas sm_80/sm_90, and ptx_interp == simt_sim helpers
 ;; ---------------------------------------------------------------------------
 
-;; Returns t if path is a non-empty existing file.
-(def exe-path-p (p) (!fs-ro)
-  (and (stringp p) (fx> (len p) 0) (sh/file-p p)))
+;; Returns true for a non-empty executable file path.
+(def exe-path-p (p) !fs-ro
+  (and (stringp p) (fx> (len p) 0) (sh/file-p p) (sh/exec-p p)))
 
 ;; Finds a working NVIDIA ptxas binary (CUDA 13, CUDA 12, or PATH).
 (def find-ptxas () (!fs-ro !exec)
-  (let ((c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
+  (let ((override (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+        (c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
         (c12 "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas")
         (u13 "/usr/local/cuda-13.3/bin/ptxas")
         (u12 "/usr/local/cuda-12.0/bin/ptxas"))
     (cond
+      ((fx> (len override) 0)
+       (if (exe-path-p override) override (error "ALIEN_ML_PTXAS must name an executable ptxas")))
       ((exe-path-p c13) c13)
       ((exe-path-p c12) c12)
       ((exe-path-p u13) u13)
@@ -162,7 +165,7 @@
       (let* ((_c80 (run-ptxas-check! ptxas-bin tmpdir ident "sm_80" p80))
              (_c90 (run-ptxas-check! ptxas-bin tmpdir ident "sm_90" p90)))
         t)
-      t)
+      (print (cat "  [SKIP] " label " PTX assembly: ptxas not found")))
     p80))
 
 ;; Verifies all synthesized kernels in a FusedPlan through ptx_emit + ptxas sm_80/sm_90.
@@ -196,9 +199,32 @@
 ;; Gate 1: ml-capture + graph-optimize soundness
 ;; ---------------------------------------------------------------------------
 
+;; Maps a short f64 fixture to its exact IEEE-754 representation, including signed zero.
+(def- f64-list-bits ((xs (list f64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null xs)
+    (reverse acc)
+    (f64-list-bits (cdr xs) (cons (bc/f64-to-bits (car xs)) acc))))
+
+;; Verifies that the f32 wire packer preserves special values and crosses its chunk boundary correctly.
+(def- test-f32-upload-bits! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((negzero (num/f64-neg-zero))
+         (vals (append (list negzero (num/f64-inf) (num/f64-nan))
+                       (append (make-det-vals-loop 253 0 0.0 1.0 nil) (list negzero))))
+         (tn (ten/tensor-from-f32-list '(257) vals))
+         (uploaded (assert-ok "upload f32 boundary fixture" (xrt/ml-upload-tensor! sess tn)))
+         (h (ten/tensor-rt-handle uploaded))
+         (raw (assert-ok "download f32 boundary bytes" (rt/rt-download-bytes sess h))))
+    (assert-ok "free f32 fixture" (rt/rt-free sess h))
+    (assert-eq "f32 upload byte length" 1028 (len raw))
+    (assert-eq "f32 upload -0.0, Inf, NaN and chunk boundary words"
+      '(2147483648 2139095040 2143289344 1065353216 2147483648)
+      (list (bytes-u32-at raw 0) (bytes-u32-at raw 4) (bytes-u32-at raw 8)
+            (bytes-u32-at raw 1020) (bytes-u32-at raw 1024)))))
+
 ;; Runs Gate 1 tests: MLP fwd+bwd capture, SymbolTensor guards, and IEEE rewrites.
 (def test-gate1-capture-and-opt! (sess) (!io !fs !fs-ro !net !try !dyn)
   (print "[Gate 1] Testing ml-capture + graph-optimize soundness...")
+  (test-f32-upload-bits! sess)
   ;; 1a. Capture forward + backward (ag/value-and-grad) of a 2-layer MLP cleanly.
   (let* ((specs (list (list "x" 'f32 '(4 8))
                       (list "w1" 'f32 '(8 16))
@@ -263,6 +289,36 @@
            (bits-fm (bc/f32-to-bits (car vals-f))))
       (assert-eq "strict -0.0 + 0.0 is +0.0 (0x00000000)" 0 bits0)
       (assert-eq "fast-math folded -0.0 + 0.0 preserves -0.0 (0x80000000)" 2147483648 bits-fm)))
+
+  ;; Concat copies bits, including negative zero in both the initial and mask-selected regions.
+  (let* ((concat-fn (lambda (ins) (ops/t-concat ins 0)))
+         (specs (list (list "x" 'f64 '(2)) (list "y" 'f64 '(2))))
+         (inputs (list (ten/tensor-from-f64-list '(2) '(-0.0 1.0))
+                       (ten/tensor-from-f64-list '(2) '(2.0 -0.0))))
+         (expr (funcall concat-fn inputs))
+         (cg (assert-ok "compile signed-zero concat" (frt/ml-compile-plan sess "concat_sign" 1 concat-fn specs nil)))
+         (rt-outs (assert-ok "execute signed-zero concat" (xrt/ml-run! sess (list expr) nil)))
+         (rt-vals (car (download-and-free-all! sess rt-outs nil)))
+         (compiled (assert-ok "execute compiled signed-zero concat" (frt/ml-exec-compiled! sess cg inputs nil)))
+         (compiled-vals (car (download-and-free-all! sess compiled nil)))
+         (expected (f64-list-bits '(-0.0 1.0 2.0 -0.0) nil)))
+    (assert-eq "pure concat bits" expected (f64-list-bits (ten/tensor-to-list expr) nil))
+    (assert-eq "uncompiled concat bits" expected (f64-list-bits rt-vals nil))
+    (assert-eq "compiled concat bits" expected (f64-list-bits compiled-vals nil))
+    (assert-eq "concat active_handles == 0" 0 (get-active-handles! sess)))
+
+  ;; Zero volume before the concat axis still needs a correctly shaped output handle.
+  (let* ((concat-fn (lambda (ins) (ops/t-concat ins 1)))
+         (specs (list (list "x" 'f64 '(0 2)) (list "y" 'f64 '(0 3))))
+         (inputs (list (ten/tensor-from-f64-list '(0 2) nil) (ten/tensor-from-f64-list '(0 3) nil)))
+         (cg (assert-ok "compile all-empty concat" (frt/ml-compile-plan sess "concat_empty" 1 concat-fn specs nil)))
+         (compiled (assert-ok "execute compiled all-empty concat" (frt/ml-exec-compiled! sess cg inputs nil)))
+         (direct (assert-ok "execute all-empty concat" (xrt/ml-run! sess (list (funcall concat-fn inputs)) nil))))
+    (assert-eq "compiled all-empty concat shape" '(0 5) (ten/tensor-shape (car compiled)))
+    (assert-eq "direct all-empty concat shape" '(0 5) (ten/tensor-shape (car direct)))
+    (assert-eq "compiled all-empty concat values" '(nil) (download-and-free-all! sess compiled nil))
+    (assert-eq "direct all-empty concat values" '(nil) (download-and-free-all! sess direct nil))
+    (assert-eq "all-empty concat active_handles == 0" 0 (get-active-handles! sess)))
 
   ;; 1e. transpose(transpose(x)) cancels; non-inverse permute(permute(x, (1 2 0)), (1 2 0)) does NOT cancel.
   (let* ((tt-fn (lambda (ins) (ten/t-transpose (ten/t-transpose (nth 0 ins) 0 1) 0 1)))
@@ -562,7 +618,20 @@
          (r-sh (frt/ml-exec-compiled! sess cg (list (make-det-f32 '(4 4) 0.1 0.0)) nil)))
     (assert-err "ml-exec-compiled! rejects wrong input count" r-cnt)
     (assert-err "ml-exec-compiled! rejects wrong input shape" r-sh)
-    (print "  [OK] Regression: ml-exec-compiled! input count/shape validation")))
+    (print "  [OK] Regression: ml-exec-compiled! input count/shape validation"))
+
+  ;; An alternate path through an already-contracted cluster must veto the later merge.
+  (let* ((crossing (lambda (ins)
+                     (let* ((a (ops/t-relu (car ins)))
+                            (b (ops/t-relu (cadr ins)))
+                            (b-slice (ten/t-slice b 0 0 4))
+                            (a-join (ops/t-concat (list a a) 0)))
+                       (list a b-slice a-join (ops/t-add a b-slice) (ops/t-add b a-join)))))
+         (specs '(("x" f32 (4)) ("y" f32 (8))))
+         (inputs (list (ten/tensor-from-f32-list '(4) '(-1.0 2.0 -3.0 4.0))
+                       (ten/tensor-from-f32-list '(8) '(1.0 -2.0 3.0 -4.0 5.0 6.0 -7.0 8.0)))))
+    (check-fused-vs-unfused! sess ptxas-bin tmpdir "quotient_crossing" crossing specs inputs 1e-5)
+    (print "  [OK] Regression: crossing quotient dependencies stay acyclic")))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 3: Measured launch-count and wall-time speedup
@@ -683,9 +752,9 @@
 
 ;; Runs the complete M3b hard-gate test suite and returns 0 on success.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
-  (let* ((rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+  (let* ((ptxas-bin (find-ptxas))
+         (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
          (sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu")))
-         (ptxas-bin (find-ptxas))
          (tmpdir (sh/mktemp-dir "m3b-ptxas"))
          (tr (xa-try (lambda ()
                        (test-gate1-capture-and-opt! sess)

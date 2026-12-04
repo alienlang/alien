@@ -708,12 +708,10 @@
       dst
       (let* ((base (fx+ o-base in-i))
              (init
-               (if (fx= alen 0)
-                 (if (eq op 'sum)
-                   (if (float-dtype-p dt) 0.0 0)
-                   (error "ml-eval-pure: reduce-max on empty axis"))
+               (if (eq op 'sum)
+                 (if (float-dtype-p dt) 0.0 0)
                  (pvec-ref pv base)))
-             (start-j (if (fx= alen 0) 0 1))
+             (start-j (if (eq op 'sum) 0 1))
              (val (reduce-axis-slice op dt pv base inner start-j alen init)))
         (reduce-inner-loop op dt pv o-base alen (fx+ in-i 1) inner (pvec-push dst val)))))
 
@@ -730,13 +728,17 @@
     (let* ((pv (ensure-pure-contiguous-vec src))
            (dt (tensor-dtype src)))
       (if (null axis)
-        (let* ((n (tensor-numel src)))
-          (reduce-outer-loop op dt pv 0 1 n 1 (pvec-empty)))
+        (let ((n (tensor-numel src)))
+          (if (and (eq op 'reduce-max) (fx= n 0))
+            (error "ml-eval-pure: reduce-max on empty axis")
+            (reduce-outer-loop op dt pv 0 1 n 1 (pvec-empty))))
         (let* ((info (unwrap-shape-res "eval-reduce" (sh/shape-reduce (tensor-shape src) axis keepdim)))
                (outer (car (cdr (cdr info))))
                (alen (car (cdr (cdr (cdr info)))))
                (inner (car (cdr (cdr (cdr (cdr info)))))))
-          (reduce-outer-loop op dt pv 0 outer alen inner (pvec-empty))))))
+          (if (and (eq op 'reduce-max) (fx= alen 0))
+            (error "ml-eval-pure: reduce-max on empty axis")
+            (reduce-outer-loop op dt pv 0 outer alen inner (pvec-empty)))))))
 
   ;; Copies row_len elements from table starting at row * row_len into dst.
   (def- copy-row-loop ((tbl-pv any) (row-off i64) (c i64) (row-len i64) (dst any)) -> any

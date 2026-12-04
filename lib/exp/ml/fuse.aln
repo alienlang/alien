@@ -956,13 +956,6 @@
                     (match-patterns-loop (cdr rev-nodes) nmap counts out-set c2 p2 mg2))
                   (match-patterns-loop (cdr rev-nodes) nmap counts out-set claimed pmap member->group)))))))))
 
-  ;; Checks if any input of node n is already in c-set.
-  (def- has-input-in-set-p ((ins (list i64)) (c-set any)) -> bool
-    (cond
-      ((null ins) nil)
-      ((has c-set (car ins)) t)
-      (t (has-input-in-set-p (cdr ins) c-set))))
-
   ;; Counts how many nodes in a cluster have an absorbed 'expand input.
   (def- count-absorbed-expands ((nmap any) (c-nodes (list i64)) (c-set any) (target-sh (list i64)) (acc i64)) -> i64
     (if (null c-nodes)
@@ -983,76 +976,161 @@
             (count-node-expands nmap (cdr ins) c-set target-sh
                                 (if (not (eq (nth 1 cls) 'same)) (fx+ acc 1) acc)))))))
 
-  ;; Collects cluster outputs: nodes in c-nodes that are graph outputs or consumed outside c-set.
-  (def- find-cluster-outputs ((c-nodes (list i64))
-                              (c-set any)
-                              (nmap any)
-                              (all-nodes (list gr/MlNode))
-                              (out-set any)) -> (list i64)
-    (let ((ext-used (mark-external-uses all-nodes c-set (map))))
-      (filter-cluster-outputs c-nodes out-set ext-used nil)))
-
-  ;; Marks any node idx in c-set that is consumed by a node outside c-set.
-  (def- mark-external-uses ((nodes (list gr/MlNode)) (c-set any) (acc any)) -> any
+  ;; Indexes direct consumers once so each cluster can walk just its relevant edges.
+  (def- index-node-users ((nodes (list gr/MlNode)) (users any)) -> any
     (if (null nodes)
-      acc
+      users
       (let ((n (car nodes)))
-        (if (has c-set (gr/mlnode-idx n))
-          (mark-external-uses (cdr nodes) c-set acc)
-          (mark-external-uses (cdr nodes) c-set
-                              (mark-ins-in-set (gr/mlnode-input-idxs n) c-set acc))))))
+        (index-node-users (cdr nodes) (index-input-users (gr/mlnode-input-idxs n) (gr/mlnode-idx n) users)))))
 
-  ;; Marks input idxs that belong to c-set.
-  (def- mark-ins-in-set ((ins (list i64)) (c-set any) (acc any)) -> any
+  ;; Records one edge from each input to its consumer.
+  (def- index-input-users ((ins (list i64)) (idx i64) (users any)) -> any
     (if (null ins)
-      acc
+      users
       (let ((k (car ins)))
-        (mark-ins-in-set (cdr ins) c-set (if (has c-set k) (put acc k t) acc)))))
+        (index-input-users (cdr ins) idx (put users k (cons idx (get-or users k nil)))))))
 
-  ;; Filters c-nodes to those that are graph outputs or externally consumed.
-  (def- filter-cluster-outputs ((c-nodes (list i64)) (out-set any) (ext-used any) (acc (list i64))) -> (list i64)
+  ;; Returns true when a result is needed by a consumer outside the cluster.
+  (def- external-user-p ((users (list i64)) (c-set any)) -> bool
+    (and (not (null users))
+         (or (not (has c-set (car users))) (external-user-p (cdr users) c-set))))
+
+  ;; Keeps cluster results that escape to graph outputs or outside consumers, in original order.
+  (def- find-cluster-outputs ((c-nodes (list i64)) (c-set any) (users any) (out-set any) (acc (list i64))) -> (list i64)
     (if (null c-nodes)
       (rev-any acc nil)
       (let ((k (car c-nodes)))
-        (filter-cluster-outputs (cdr c-nodes) out-set ext-used
-                                (if (or (has out-set k) (has ext-used k)) (cons k acc) acc)))))
+        (find-cluster-outputs (cdr c-nodes) c-set users out-set
+          (if (or (has out-set k) (external-user-p (get-or users k nil) c-set)) (cons k acc) acc)))))
 
-  ;; Greedily grows a convex pointwise cluster starting from seed node in remaining topological nodes.
-  ;; Tracks dep-set (outside nodes transitively depending on c-set, expanded across member->group)
-  ;; to guarantee global quotient acyclicity across all patterns and clusters.
-  ;; Returns (list cluster-nodes cluster-set).
-  (def- grow-pw-cluster ((rest (list gr/MlNode))
-                         (nmap any)
-                         (target-sh (list i64))
-                         (claimed any)
-                         (member->group any)
-                         (c-nodes (list i64))
-                         (c-set any)
-                         (dep-set any)) -> any
-    (if (null rest)
+  ;; Melds two pairing heaps of raw node indices, keeping the least node at the root.
+  (def- frontier-meld ((a any) (b any)) -> any
+    (cond
+      ((null a) b)
+      ((null b) a)
+      ((fx< (car a) (car b)) (cons (car a) (cons b (cdr a))))
+      (t (cons (car b) (cons a (cdr b))))))
+
+  ;; Pairs the children of a popped root, accumulating melded pairs in reverse order.
+  (def- frontier-pair ((xs (list any)) (acc (list any))) -> any
+    (cond
+      ((null xs) (frontier-fold acc nil))
+      ((null (cdr xs)) (frontier-fold acc (car xs)))
+      (t (frontier-pair (cddr xs) (cons (frontier-meld (car xs) (cadr xs)) acc)))))
+
+  ;; Melds paired children right to left to restore the worklist after popping its minimum.
+  (def- frontier-fold ((xs (list any)) (acc any)) -> any
+    (if (null xs) acc (frontier-fold (cdr xs) (frontier-meld (car xs) acc))))
+
+  ;; Queues each direct consumer at most once for this cluster.
+  (def- frontier-add ((xs (list i64)) (pending any) (queued any)) -> (pair any any)
+    (if (null xs)
+      (cons pending queued)
+      (let ((idx (car xs)))
+        (if (has queued idx)
+          (frontier-add (cdr xs) pending queued)
+          (frontier-add (cdr xs) (frontier-meld pending (list idx)) (put queued idx t))))))
+
+  ;; Use the node map as reverse adjacency for singleton vertices and cache the
+  ;; raw incoming edges of each contracted vertex when the group is claimed.
+  (def- group-inputs ((members (list i64)) (nmap any) (acc (list i64))) -> (list i64)
+    (if (null members)
+      acc
+      (group-inputs (cdr members) nmap
+        (append-any (gr/mlnode-input-idxs (get nmap (car members))) acc))))
+
+  ;; Finds the tight span of the vertices in one contraction.
+  (def- group-span ((ids (list i64)) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (null ids)
+      (cons lo hi)
+      (let ((i (car ids)))
+        (group-span (cdr ids) (if (fx< i lo) i lo) (if (fx> i hi) i hi)))))
+
+  ;; Coalesces overlapping spans; no quotient edge can run backwards across a gap.
+  (def- insert-span ((span (pair i64 i64)) (spans (list (pair i64 i64))) (prev (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((or (null spans) (fx< (cdr span) (car (car spans))))
+       (append-any (rev-any prev nil) (cons span spans)))
+      ((fx< (cdr (car spans)) (car span))
+       (insert-span span (cdr spans) (cons (car spans) prev)))
+      (t
+       (let* ((s (car spans))
+              (lo (if (fx< (car span) (car s)) (car span) (car s)))
+              (hi (if (fx> (cdr span) (cdr s)) (cdr span) (cdr s))))
+         (insert-span (cons lo hi) (cdr spans) prev)))))
+
+  ;; Drops spans entirely before the given raw topological index.
+  (def- spans-from ((spans (list (pair i64 i64))) (idx i64)) -> (list (pair i64 i64))
+    (if (and (not (null spans)) (fx< (cdr (car spans)) idx))
+      (spans-from (cdr spans) idx)
+      spans))
+
+  ;; Indexes motif contractions once; pointwise claims update the same snapshot incrementally.
+  (def- index-pattern-quotient ((anchors (list i64)) (member->group any) (nmap any) (adj any) (spans (list (pair i64 i64)))) -> any
+    (if (null anchors)
+      (cons adj spans)
+      (let* ((i (car anchors))
+             (ids (get member->group i)))
+        (index-pattern-quotient (cdr anchors) member->group nmap
+          (put adj i (group-inputs ids nmap nil))
+          (insert-span (group-span ids i i) spans nil)))))
+
+  ;; Adds only outside predecessors; nil also gives the all-inputs-in-cluster fast path.
+  (def- outside-inputs ((ins (list i64)) (c-set any) (acc (list i64))) -> (list i64)
+    (if (null ins)
+      acc
+      (let ((i (car ins)))
+        (outside-inputs (cdr ins) c-set (if (has c-set i) acc (cons i acc))))))
+
+  ;; Detects an alternate path from the cluster to the candidate via an outside input.
+  ;; The quotient is fixed during growth, and a previously excluded vertex cannot
+  ;; become reachable when adding a new member already reachable from the seed.
+  (def- quotient-search ((todo (list (list i64))) (seen any) (c-set any) (claimed any) (adj any) (nmap any)
+                         (lo i64) (hi i64)) -> (pair bool any)
+    (cond
+      ((null todo) (cons nil seen))
+      ((null (car todo)) (quotient-search (cdr todo) seen c-set claimed adj nmap lo hi))
+      (t
+       (let* ((raw (car (car todo)))
+              (rest (cons (cdr (car todo)) (cdr todo)))
+              (i (if (has claimed raw) (get claimed raw) raw)))
+         (cond
+           ((has c-set i) (cons t seen))
+           ((or (fx< i lo) (fx> i hi) (has seen i))
+            (quotient-search rest seen c-set claimed adj nmap lo hi))
+           (t
+            (let ((ins (if (has adj i) (get adj i) (gr/mlnode-input-idxs (get nmap i)))))
+              (quotient-search (cons ins rest) (put seen i t) c-set claimed adj nmap lo hi))))))))
+
+  ;; Grows a convex cluster in raw topological order, visiting only direct consumers of accepted nodes.
+  (def- grow-pw-cluster ((frontier any) (nmap any) (users any) (target-sh (list i64))
+                         (claimed any) (adj any) (spans (list (pair i64 i64)))
+                         (lo i64) (c-nodes (list i64)) (c-set any) (queued any) (safe any)) -> any
+    (if (null frontier)
       (list (rev-any c-nodes nil) c-set)
-      (let* ((n (car rest))
-             (idx (gr/mlnode-idx n))
-             (ins (gr/mlnode-input-idxs n))
-             (depends-on-outside-dep (has-input-in-set-p ins dep-set))
-             (depends-on-c (has-input-in-set-p ins c-set)))
-        (if (and (not (has claimed idx))
-                 (not depends-on-outside-dep)
-                 (fusible-pointwise-node-p nmap n)
-                 (list-i64-eq (gr/mlnode-shape n) target-sh)
-                 depends-on-c)
-          (grow-pw-cluster (cdr rest) nmap target-sh claimed member->group
-                           (cons idx c-nodes) (put c-set idx t) dep-set)
-          (let ((dep2 (if (or depends-on-c depends-on-outside-dep)
-                        (let ((dep1 (put dep-set idx t)))
-                          (if (has member->group idx)
-                            (mark-idxs (get member->group idx) t dep1)
-                            dep1))
-                        dep-set)))
-            (grow-pw-cluster (cdr rest) nmap target-sh claimed member->group c-nodes c-set dep2))))))
+      (let* ((idx (car frontier))
+             (pending (frontier-pair (cdr frontier) nil))
+             (n (get nmap idx))
+             (cand-ok (and (not (has claimed idx))
+                           (fusible-pointwise-node-p nmap n)
+                           (list-i64-eq (gr/mlnode-shape n) target-sh)))
+             (ext (if cand-ok (outside-inputs (gr/mlnode-input-idxs n) c-set nil) nil))
+             (window (if (null ext) spans (spans-from spans idx)))
+             (hi (if (and (not (null window)) (fx<= (car (car window)) idx))
+                   (cdr (car window))
+                   (fx- idx 1)))
+             (check (if (null ext) (cons nil safe)
+                      (quotient-search (list ext) safe c-set claimed adj nmap lo hi))))
+        (if (and cand-ok (not (car check)))
+          (let ((next (frontier-add (get-or users idx nil) pending queued)))
+            (grow-pw-cluster (car next) nmap users target-sh claimed adj window lo
+                             (cons idx c-nodes) (put c-set idx t) (cdr next) (cdr check)))
+          (grow-pw-cluster pending nmap users target-sh claimed adj window lo
+                           c-nodes c-set queued (if (car check) safe (cdr check)))))))
 
   ;; Collects absorbed 'expand node idxs that are exclusive to a pointwise cluster.
   (def- collect-absorbed-expands ((nmap any)
+                                  (claimed any)
                                   (c-nodes (list i64))
                                   (c-set any)
                                   (target-sh (list i64))
@@ -1062,11 +1140,12 @@
     (if (null c-nodes)
       acc
       (let* ((n (get nmap (car c-nodes)))
-             (acc2 (collect-node-absorbed-expands nmap (gr/mlnode-input-idxs n) c-set target-sh counts out-set acc)))
-        (collect-absorbed-expands nmap (cdr c-nodes) c-set target-sh counts out-set acc2))))
+             (acc2 (collect-node-absorbed-expands nmap claimed (gr/mlnode-input-idxs n) c-set target-sh counts out-set acc)))
+        (collect-absorbed-expands nmap claimed (cdr c-nodes) c-set target-sh counts out-set acc2))))
 
   ;; Helper collecting exclusive absorbed 'expand inputs for one node.
   (def- collect-node-absorbed-expands ((nmap any)
+                                       (claimed any)
                                        (ins (list i64))
                                        (c-set any)
                                        (target-sh (list i64))
@@ -1076,8 +1155,8 @@
     (if (null ins)
       acc
       (let ((k (car ins)))
-        (if (has c-set k)
-          (collect-node-absorbed-expands nmap (cdr ins) c-set target-sh counts out-set acc)
+        (if (or (has c-set k) (has claimed k))
+          (collect-node-absorbed-expands nmap claimed (cdr ins) c-set target-sh counts out-set acc)
           (let* ((n (get nmap k))
                  (cls (classify-pw-input nmap k target-sh))
                  (is-exp (and (eq (gr/mlnode-kind n) 'op)
@@ -1085,42 +1164,42 @@
                               (not (eq (nth 1 cls) 'same))
                               (not (has out-set k))
                               (fx<= (if (has counts k) (get counts k) 0) 1))))
-            (collect-node-absorbed-expands nmap (cdr ins) c-set target-sh counts out-set
+            (collect-node-absorbed-expands nmap claimed (cdr ins) c-set target-sh counts out-set
                                            (if is-exp (cons k acc) acc)))))))
 
-  ;; Pass 3: discovers maximal pointwise clusters over unclaimed nodes.
-  ;; Returns (list claimed-map pw-map) where pw-map maps last-node-idx -> (list c-nodes c-set out-idxs target-sh).
-  (def- find-pw-clusters-loop ((nodes (list gr/MlNode))
-                               (all-nodes (list gr/MlNode))
-                               (nmap any)
-                               (counts any)
-                               (out-set any)
-                               (claimed any)
-                               (pw-map any)
-                               (member->group any)) -> any
+  ;; Discovers pointwise clusters over unclaimed nodes, retaining only live quotient spans.
+  (def- find-pw-clusters-loop ((nodes (list gr/MlNode)) (users any) (nmap any)
+                               (counts any) (out-set any) (claimed any) (pw-map any)
+                               (adj any) (spans (list (pair i64 i64)))) -> any
     (if (null nodes)
       (list claimed pw-map)
       (let* ((n (car nodes))
-             (idx (gr/mlnode-idx n)))
+             (idx (gr/mlnode-idx n))
+             (window (spans-from spans idx)))
         (if (or (has claimed idx) (not (fusible-pointwise-node-p nmap n)))
-          (find-pw-clusters-loop (cdr nodes) all-nodes nmap counts out-set claimed pw-map member->group)
+          (find-pw-clusters-loop (cdr nodes) users nmap counts out-set claimed pw-map adj window)
           (let* ((target-sh (gr/mlnode-shape n))
-                 (grown (grow-pw-cluster (cdr nodes) nmap target-sh claimed member->group
-                                         (list idx) (put (map) idx t) (map)))
+                 (lo (if (and (not (null window)) (fx<= (car (car window)) idx))
+                       (car (car window))
+                       (fx+ idx 1)))
+                 (frontier (frontier-add (get-or users idx nil) nil (map)))
+                 (grown (grow-pw-cluster (car frontier) nmap users target-sh claimed adj window lo
+                                         (list idx) (put (map) idx t) (cdr frontier) (map)))
                  (c-nodes (nth 0 grown))
                  (c-set (nth 1 grown))
                  (n-ops (length c-nodes))
                  (n-exp (count-absorbed-expands nmap c-nodes c-set target-sh 0)))
             (if (or (fx>= n-ops 2) (and (fx>= n-ops 1) (fx>= n-exp 1)))
-              (let* ((out-idxs (find-cluster-outputs c-nodes c-set nmap all-nodes out-set))
+              (let* ((out-idxs (find-cluster-outputs c-nodes c-set users out-set nil))
                      (anchor (last-i64 c-nodes))
-                     (abs-exps (collect-absorbed-expands nmap c-nodes c-set target-sh counts out-set nil))
+                     (abs-exps (collect-absorbed-expands nmap claimed c-nodes c-set target-sh counts out-set nil))
                      (all-c (append-any c-nodes abs-exps))
                      (c2 (mark-idxs all-c anchor claimed))
                      (p2 (put pw-map anchor (list c-nodes c-set out-idxs target-sh)))
-                     (mg2 (mark-idxs all-c all-c member->group)))
-                (find-pw-clusters-loop (cdr nodes) all-nodes nmap counts out-set c2 p2 mg2))
-              (find-pw-clusters-loop (cdr nodes) all-nodes nmap counts out-set claimed pw-map member->group)))))))
+                     (adj2 (put adj anchor (group-inputs all-c nmap nil)))
+                     (spans2 (insert-span (group-span all-c anchor anchor) window nil)))
+                (find-pw-clusters-loop (cdr nodes) users nmap counts out-set c2 p2 adj2 spans2))
+              (find-pw-clusters-loop (cdr nodes) users nmap counts out-set claimed pw-map adj window)))))))
 
   ;; Emits FusedSteps in topological order, synthesizing and verifying every fused kernel.
   (def- emit-steps-loop ((nodes (list gr/MlNode))
@@ -1310,7 +1389,9 @@
            (claimed1 (nth 0 pat-res))
            (pmap (nth 1 pat-res))
            (mg1 (nth 2 pat-res))
-           (pw-res (find-pw-clusters-loop nodes nodes nmap counts out-set claimed1 (map) mg1))
+           (q1 (index-pattern-quotient (map-keys pmap) mg1 nmap (map) nil))
+           (users (index-node-users nodes (map)))
+           (pw-res (find-pw-clusters-loop nodes users nmap counts out-set claimed1 (map) (car q1) (cdr q1)))
            (claimed2 (nth 0 pw-res))
            (pw-map (nth 1 pw-res))
            (er (emit-steps-loop nodes nmap claimed2 pmap pw-map 0 0 nil nil 0)))

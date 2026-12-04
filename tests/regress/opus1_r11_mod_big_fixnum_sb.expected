@@ -1,0 +1,1 @@
+(parity-ok (err "Sandbox fuel limit exceeded") 6 6 (err "Division by zero\n"))

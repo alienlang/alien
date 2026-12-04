@@ -12,6 +12,7 @@
 (import exp.ml.runtime :as rt)
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.autograd :as ag)
+(import exp.ml.nn :as nn)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and evaluation helpers
@@ -454,6 +455,125 @@
                        tol)
     (print "  [PASS] finite-difference gradcheck (f64, eps=1e-6, tol=1e-6, pure + rt)")))
 
+;; Compares each input component's symbolic derivative to a central difference on the pure forward path.
+(def- check-fd! ((sess rt/RtSession) (label str) (loss (fn (ten/Tensor) ten/Tensor))
+                  (xs (list f64)) (eps f64)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((n (len xs))
+         (input (ten/tensor-from-f64-list (list n) xs))
+         (actual (ag/grad (lambda (p) (loss p)) input))
+         (expected (fd-grad-loop
+                     (lambda (vals) (car (ten/tensor-to-list (loss (ten/tensor-from-f64-list (list n) vals)))))
+                     xs 0 n eps nil)))
+    (check-both! sess label actual expected 1e-6)))
+
+;; Extracts a differentiable parameter from a joint perturbation buffer.
+(def- fd-param ((p ten/Tensor) (start i64) (end i64) (shape (list i64))) -> ten/Tensor
+  (ten/t-reshape (ten/t-slice p -1 start end) shape))
+
+;; Exercises every differentiable argument of the model building blocks independently.
+(def- test-model-fd! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((weights (ten/tensor-from-f64-list '(2 2) '(0.2 -0.7 1.1 0.3)))
+         (loss (lambda ((a ten/Tensor)) -> ten/Tensor (ops/t-sum (ops/t-mul a weights) nil nil)))
+         (cast-loss (lambda ((p ten/Tensor) (dt sym)) -> ten/Tensor
+                      (ops/t-sum (ops/t-cast (ops/t-cast p dt) 'f64) nil nil))))
+    (check-fd! sess "fd RMSNorm input and gain"
+      (lambda (p) (loss (nn/rmsnorm-fwd (fd-param p 4 6 '(2)) 1e-5 (fd-param p 0 4 '(2 2)))))
+      '(0.2 -0.7 1.4 0.9 1.2 0.6) 1e-5)
+    (check-fd! sess "fd LayerNorm input, gain and bias"
+      (lambda (p) (loss (nn/layernorm-fwd (fd-param p 4 6 '(2)) (fd-param p 6 8 '(2)) 1e-3
+                          (fd-param p 0 4 '(2 2)))))
+      '(0.2 -0.7 1.4 0.9 1.2 0.6 -0.1 0.4) 1e-5)
+    (check-fd! sess "fd SwiGLU input and three weights"
+      (lambda (p) (loss (nn/swiglu-fwd (fd-param p 4 8 '(2 2)) (fd-param p 8 12 '(2 2))
+                          (fd-param p 12 16 '(2 2)) (fd-param p 0 4 '(2 2)))))
+      '(0.2 -0.7 1.4 0.9 1.2 0.6 -0.1 0.4 0.7 0.3 0.8 -0.9 0.5 0.1 -0.2 0.4) 1e-5)
+    (check-fd! sess "fd RoPE across positions and frequencies"
+      (lambda (p)
+        (let* ((v (ops/t-rope (ten/t-reshape p '(1 1 2 4)) 10000.0))
+               (w (ten/tensor-from-f64-list '(1 1 2 4) '(0.2 -0.7 1.4 0.9 1.2 0.6 -0.1 0.4))))
+          (ops/t-sum (ops/t-mul v w) nil nil)))
+      '(0.6 -0.2 0.8 0.3 0.5 0.9 1.3 -1.2) 1e-5)
+    (check-fd! sess "fd CausalSDPA query, key and value"
+      (lambda (p) (loss (ten/t-reshape
+                          (ops/t-causal-sdpa (fd-param p 0 4 '(1 1 2 2)) (fd-param p 4 8 '(1 1 2 2))
+                                             (fd-param p 8 12 '(1 1 2 2)))
+                          '(2 2))))
+      '(0.2 -0.7 1.4 0.9 1.2 0.6 -0.1 0.4 0.7 0.3 0.8 -0.9) 1e-5)
+    (check-fd! sess "fd cross-entropy with ignored target"
+      (lambda (p) (ops/t-cross-entropy (ten/t-reshape p '(2 3)) (ten/tensor-from-i32-list '(2) '(2 -100)) -100))
+      '(0.2 -0.7 1.4 0.9 1.2 0.6) 1e-5)
+    ;; The exact cast is piecewise constant. Use representable endpoints to check its straight-through rule.
+    (check-fd! sess "fd f16 cast straight-through secant" (lambda (p) (cast-loss p 'f16)) '(1.5 -0.75) 0.015625)
+    (check-fd! sess "fd bf16 cast straight-through secant" (lambda (p) (cast-loss p 'bf16)) '(1.5 -0.75) 0.015625)
+    (print "  [PASS] independent model and half-cast finite-difference checks (pure + rt)")))
+
+;; Checks unary VJPs where the forward operators are differentiable.
+(def- unary-fd-loop! ((sess rt/RtSession) (entries (list any))) -> any (!io !fs !fs-ro !net !try)
+  (if (null entries)
+    t
+    (let* ((entry (car entries))
+           ((op (fn (ten/Tensor) ten/Tensor)) (cdr entry)))
+      (check-fd! sess (cat "fd unary " (car entry)) (lambda (p) (ops/t-sum (op p) nil nil))
+        '(0.4 1.3 2.2) 1e-5)
+      (unary-fd-loop! sess (cdr entries)))))
+
+;; Checks both VJPs of each binary operator across a right-aligned broadcast.
+(def- binary-fd-loop! ((sess rt/RtSession) (entries (list any))) -> any (!io !fs !fs-ro !net !try)
+  (if (null entries)
+    t
+    (let* ((entry (car entries))
+           ((op (fn (ten/Tensor ten/Tensor) ten/Tensor)) (cdr entry)))
+      (check-fd! sess (cat "fd broadcast " (car entry))
+        (lambda (p) (ops/t-sum (op (fd-param p 0 4 '(2 2)) (fd-param p 4 6 '(2))) nil nil))
+        '(0.4 0.7 1.4 1.9 1.2 0.8) 1e-5)
+      (binary-fd-loop! sess (cdr entries)))))
+
+;; Gradchecks smooth branches of the pointwise VJPs; discontinuities and tie conventions use golden tests.
+(def- test-pointwise-fd! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (unary-fd-loop! sess (list (cons "neg" ops/t-neg) (cons "abs" ops/t-abs) (cons "exp" ops/t-exp)
+                         (cons "log" ops/t-log) (cons "sqrt" ops/t-sqrt) (cons "rsqrt" ops/t-rsqrt)
+                         (cons "tanh" ops/t-tanh) (cons "sigmoid" ops/t-sigmoid) (cons "relu" ops/t-relu)
+                         (cons "silu" ops/t-silu) (cons "gelu" ops/t-gelu) (cons "sin" ops/t-sin) (cons "cos" ops/t-cos)))
+  (binary-fd-loop! sess (list (cons "add" ops/t-add) (cons "sub" ops/t-sub) (cons "mul" ops/t-mul)
+                          (cons "div" ops/t-div) (cons "pow" ops/t-pow) (cons "min" ops/t-min) (cons "max" ops/t-max)))
+  (check-fd! sess "fd where with broadcast branch"
+    (lambda (p)
+      (ops/t-sum (ops/t-where (ten/tensor-from-bool-list '(2 2) '(t nil nil t))
+                   (fd-param p 0 4 '(2 2)) (fd-param p 4 6 '(2))) nil nil))
+    '(0.4 0.7 1.4 1.9 1.2 0.8) 1e-5))
+
+;; Gradchecks view and index routing with non-uniform weights and repeated indices.
+(def- test-layout-fd! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((xs '(0.4 0.7 1.4 1.9 1.2 0.8))
+         (idx (ten/tensor-from-i32-list '(3) '(2 0 2)))
+         (weights (ten/tensor-from-f64-list '(3 2) '(0.2 0.3 -0.4 0.1 -0.5 0.7)))
+         (loss (lambda ((a ten/Tensor)) -> ten/Tensor (ops/t-sum (ops/t-mul a weights) nil nil))))
+    (check-fd! sess "fd gather with repeated rows"
+      (lambda (p) (loss (ops/t-embedding (ten/t-reshape p '(3 2)) idx))) xs 1e-5)
+    (check-fd! sess "fd scatter-add with repeated rows"
+      (lambda (p) (loss (ops/t-scatter-add 3 idx (ten/t-reshape p '(3 2))))) xs 1e-5)
+    (check-fd! sess "fd permute, contiguous and reshape"
+      (lambda (p) (loss (ten/t-reshape (ten/t-contiguous (ten/t-permute (ten/t-reshape p '(2 1 3)) '(2 0 1))) '(3 2))))
+      xs 1e-5)
+    (check-fd! sess "fd negative-axis transpose"
+      (lambda (p) (loss (ten/t-transpose (ten/t-reshape p '(2 3)) -1 -2))) xs 1e-5)
+    (check-fd! sess "fd slice, expand and concat on negative axes"
+      (lambda (p)
+        (let* ((x (ten/t-reshape p '(3 2)))
+               (a (ten/t-expand (ten/t-slice x -2 0 1) '(2 2)))
+               (b (ten/t-slice x -2 1 2)))
+          (loss (ops/t-concat (list a b) -2)))) xs 1e-5)
+    (check-fd! sess "fd negative-axis reduce-max and full keepdim sum"
+      (lambda (p) (ops/t-sum (ops/t-reduce-max (ten/t-reshape p '(3 2)) -1 t) nil nil)) xs 1e-5)
+    (check-fd! sess "fd batched matmul with broadcast input"
+      (lambda (p)
+        (ops/t-sum (ops/t-matmul (fd-param p 0 4 '(2 1 2)) (fd-param p 4 6 '(1 2 1))) nil nil)) xs 1e-5)
+    (check-fd! sess "fd bmm with both batch arguments"
+      (lambda (p)
+        (ops/t-sum (ops/t-bmm (fd-param p 0 4 '(2 1 2)) (fd-param p 4 8 '(2 2 1))) nil nil))
+      '(0.4 0.7 1.4 1.9 1.2 0.8 0.6 0.3) 1e-5)
+    (print "  [PASS] pointwise and layout finite-difference gradchecks (pure + rt)")))
+
 ;; ---------------------------------------------------------------------------
 ;; Suite 3: All 10 Dedicated AD Soundness Tests
 ;; ---------------------------------------------------------------------------
@@ -794,6 +914,30 @@
     (assert-eq "empty broadcast gradient shape" '(1 2) (ten/tensor-shape g))
     (assert-eq "empty broadcast gradient zeros" '(0.0 0.0) (ten/tensor-to-list g))))
 
+;; Checks that an empty broadcast produces a shaped zero and non-finite VJPs follow their scalar rules.
+(def test-empty-and-nonfinite-grad! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((p (ten/tensor-from-f64-list '(1 2) '(1.0 2.0)))
+         (grad (ag/grad (lambda (x) (ops/t-sum (ten/t-expand x '(0 2)) nil t)) p))
+         (nan (ten/tensor-scalar-f64 (num/f64-nan)))
+         (relu-grad (ag/grad ops/t-relu nan))
+         (zero (ten/tensor-scalar-f64 0.0))
+         (minus-two (ten/tensor-scalar-f64 -2.0))
+         (ninf-grad (ag/grad (lambda (x) (ops/t-pow zero x)) minus-two))
+         (nan-grad (ag/grad (lambda (x) (ops/t-pow nan x)) zero))
+         (exprs (list ninf-grad nan-grad))
+         (rt-vals (assert-ok "non-finite VJPs runtime" (xrt/ml-run! sess exprs nil)))
+         (rt-neg (car (assert-ok "negative-infinity VJP download" (xrt/ml-to-host-list! sess (at rt-vals 0)))))
+         (rt-nan (car (assert-ok "NaN VJP download" (xrt/ml-to-host-list! sess (at rt-vals 1))))))
+    (assert-eq "empty broadcast gradient shape" '(1 2) (ten/tensor-shape grad))
+    (check-both! sess "empty broadcast gradient" grad '(0.0 0.0) 0.0)
+    (check-both-scalar! sess "relu gradient at NaN" relu-grad 1.0 0.0)
+    (assert-true "pow(0,-2) exponent VJP is -inf in pure" (f64= (num/f64-ninf) (car (ten/tensor-to-list ninf-grad))))
+    (assert-true "pow(0,-2) exponent VJP is -inf in runtime" (f64= (num/f64-ninf) rt-neg))
+    (assert-true "pow(NaN,0) exponent VJP is NaN in pure" (num/f64-nan-p (car (ten/tensor-to-list nan-grad))))
+    (assert-true "pow(NaN,0) exponent VJP is NaN in runtime" (num/f64-nan-p rt-nan))
+    (assert-ok "free -inf VJP" (rt/rt-free sess (ten/tensor-rt-handle (at rt-vals 0))))
+    (assert-ok "free NaN VJP" (rt/rt-free sess (ten/tensor-rt-handle (at rt-vals 1))))))
+
 ;; Runs all M3a autograd hard-gate tests on cpu-pure and cpu-rt and checks zero leaked handles.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (print "=== M3a Autograd Test Suite ===")
@@ -808,6 +952,9 @@
     (test-golden-mlp-ce! sess g)
     (test-golden-rope-sdpa! sess g)
     (test-fd-gradcheck! sess)
+    (test-model-fd! sess)
+    (test-pointwise-fd! sess)
+    (test-layout-fd! sess)
     (test-ad-soundness-1-to-5! sess)
     (test-ad-soundness-6-to-7! sess)
     (test-ad-soundness-8-siskind! sess)
@@ -815,6 +962,7 @@
     (test-audit-regressions-1! sess)
     (test-audit-regressions-2! sess)
     (test-empty-broadcast-grad!)
+    (test-empty-and-nonfinite-grad! sess)
     (let ((leaked (get-active-handles sess)))
       (assert-eq "zero leaked handles" 0 leaked)
       (print "  [PASS] active_handles == 0 (zero leaked handles)"))

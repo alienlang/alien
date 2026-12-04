@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 20 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 25 fns, 0 structs | 7 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -109,11 +109,11 @@ fn xa_acr_c_peephole(ir_list: Val, cmod: Val, o2_p: Val) -> Val {
 
 /// Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
 // local
-fn xa_acr_c_verify_user_ir(fname: Val, ir_list: Val, preempt_p: Val) -> Val {
+fn xa_acr_c_verify_user_ir(fname: Val, ir_list: Val, jtbl_map: Val, preempt_p: Val) -> Val {
     if preempt_p.is_none() {
         true
     } else {
-        let vr = xa_acr_verify_post_ra_cfg(fname, ir_list);
+        let vr = xa_acr_verify_post_ra_cfg_opts(fname, ir_list, jtbl_map);
         if (pairp(vr) && al_truthy(head(vr))) {
             true
         } else {
@@ -122,15 +122,46 @@ fn xa_acr_c_verify_user_ir(fname: Val, ir_list: Val, preempt_p: Val) -> Val {
     }
 }
 
-/// Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-/// peephole-optimize, and stream into sst.
+/// Conservative upper bound on the stack bytes one compiled x86-64 function claims below its entry rsp: the return
+/// address plus every push / push-i, `sub rsp, +k`, `add rsp, -k`, `lea rsp, [rsp - k]`, and 16 bytes for `and rsp`.
+/// Sizes the green-stack guard margin so no guarded entry can step a frame over the guard page (rt_acr_ensure_sched).
 // local
-fn xa_acr_c_compile_user_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_p: Val, preempt_p: Val, sst: Val) -> Val {
+fn xa_acr_c_frame_bytes(ir_list: Val, acc: Val) -> Val {
+    if ir_list.is_none() {
+        acc
+    } else {
+        let ins = head(ir_list);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        let add = (if ((op == 18) || (op == 20)) { 8 } else { (if ((op == 12) && (nth(1, ins) == 4) && numberp(nth(2, ins)) && (nth(2, ins) > 0)) { nth(2, ins) } else { (if ((op == 11) && (nth(1, ins) == 4) && numberp(nth(2, ins)) && (nth(2, ins) < 0)) { (0 - nth(2, ins)) } else { (if ((op == 14) &&
+            (nth(1, ins) == 4) &&
+            (nth(2, ins) == 4) &&
+            numberp(nth(3, ins)) &&
+            (nth(3, ins) < 0)) { (0 - nth(3, ins)) } else { (if ((op == 31) && (nth(1, ins) == 4)) { 16 } else { 0 }) }) }) }) });
+        xa_acr_c_frame_bytes(tail(ir_list), (acc + add))
+    }
+}
+
+/// Larger of the running maximum frame claim `mf` and the claim of one compiled function IR list.
+// local
+fn xa_acr_c_max_frame(mf: Val, ir_list: Val) -> Val {
+    let fb = xa_acr_c_frame_bytes(ir_list, 8);
+    if (fb > mf) {
+        fb
+    } else {
+        mf
+    }
+}
+
+/// Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
+/// peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+// local
+fn xa_acr_c_compile_user_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_p: Val, preempt_p: Val, sst: Val, mf: Val) -> Val {
     if funcs.is_none() {
-        cons(cmod, sst)
+        vec![cmod, sst, mf]
     } else {
         let afn = head(funcs);
         let fname = xa_air_fn_name(afn);
+        let old_data = xa_cmod_xcmdata(cmod);
         let res = xa_be_x64_compile_fn(afn, fn_lbl_map, data_map, cmod, None);
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
@@ -139,21 +170,27 @@ fn xa_acr_c_compile_user_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: V
             let ir_list = nth(0, payload);
             let new_cmod = nth(1, payload);
             let opt = xa_acr_c_peephole(ir_list, new_cmod, o2_p);
-            xa_acr_c_verify_user_ir(fname, opt, preempt_p);
-            xa_acr_c_compile_user_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, xa_stream_add_fn_ir(opt, 4194304, sst))
+            let jtbl_map = if al_truthy(preempt_p) {
+                xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
+            } else {
+                None
+            };
+            xa_acr_c_verify_user_ir(fname, opt, jtbl_map, preempt_p);
+            xa_acr_c_compile_user_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, xa_stream_add_fn_ir(opt, 4194304, sst), xa_acr_c_max_frame(mf, opt))
         }
     }
 }
 
 /// Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-/// and collect peepholed IR lists while accumulating interned literals in cmod.
+/// and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
 // local
-fn xa_acr_c_compile_top_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_p: Val, preempt_p: Val, acc: Val) -> Val {
+fn xa_acr_c_compile_top_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_p: Val, preempt_p: Val, acc: Val, mf: Val) -> Val {
     if funcs.is_none() {
-        cons(cmod, reverse(acc))
+        vec![cmod, reverse(acc), mf]
     } else {
         let afn = head(funcs);
         let fname = xa_air_fn_name(afn);
+        let old_data = xa_cmod_xcmdata(cmod);
         let res = xa_be_x64_compile_fn(afn, fn_lbl_map, data_map, cmod, None);
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
@@ -162,9 +199,31 @@ fn xa_acr_c_compile_top_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Va
             let ir_list = nth(0, payload);
             let new_cmod = nth(1, payload);
             let opt = xa_acr_c_peephole(ir_list, new_cmod, o2_p);
-            xa_acr_c_verify_user_ir(fname, opt, preempt_p);
-            xa_acr_c_compile_top_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, cons(opt, acc))
+            let jtbl_map = if al_truthy(preempt_p) {
+                xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
+            } else {
+                None
+            };
+            xa_acr_c_verify_user_ir(fname, opt, jtbl_map, preempt_p);
+            xa_acr_c_compile_top_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, cons(opt, acc), xa_acr_c_max_frame(mf, opt))
         }
+    }
+}
+
+/// Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
+/// label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
+// local
+fn xa_acr_c_patch_max_frame(xs: Val, mf: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        panic!("{}", "acr-compile: acr_max_frame missing from the ACR runtime .data");
+    } else if (pairp(head(xs)) && (head(head(xs)) == 0) && (nth(1, head(xs)) == "acr_max_frame")) {
+        if (pairp(tail(xs)) && pairp(head(tail(xs))) && (head(head(tail(xs))) == 46)) {
+            xa_append_fast(reverse(acc), cons(head(xs), cons(vec![46, mf], tail(tail(xs)))))
+        } else {
+            panic!("{}", "acr-compile: acr_max_frame is not followed by a quad");
+        }
+    } else {
+        xa_acr_c_patch_max_frame(tail(xs), mf, cons(head(xs), acc))
     }
 }
 
@@ -318,19 +377,23 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
                 let sst_opt0 = tail(opr);
                 let sst_opt = (if asm_norm.is_none() { sst_opt0 } else { xa_stream_add_ir(asm_norm, 4194304, sst_opt0) });
                 let f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod_opt), None, None);
-                let fpr = xa_acr_c_compile_user_fns(head(f_sp), fn_lbl_map, data_map, cmod_opt, o2_p, preempt_p, sst_opt);
-                let cmod1 = xa_cmod_upd(head(fpr), _code, None);
-                let sst3 = tail(fpr);
-                let tpr = xa_acr_c_compile_top_fns(tail(f_sp), fn_lbl_map, data_map, cmod1, o2_p, preempt_p, None);
-                let ipr = xa_air_m4b_compile_init_program(head(tpr), top_fn, sst3);
+                let fpr = xa_acr_c_compile_user_fns(head(f_sp), fn_lbl_map, data_map, cmod_opt, o2_p, preempt_p, sst_opt, 0);
+                let cmod1 = xa_cmod_upd(nth(0, fpr), _code, None);
+                let sst3 = nth(1, fpr);
+                let tpr = xa_acr_c_compile_top_fns(tail(f_sp), fn_lbl_map, data_map, cmod1, o2_p, preempt_p, None, nth(2, fpr));
+                let ipr = xa_air_m4b_compile_init_program(nth(0, tpr), top_fn, sst3);
                 let modf = head(ipr);
-                let sstf = xa_air_stream_irs(tail(tpr), tail(ipr));
+                let sstf = xa_air_stream_irs(nth(1, tpr), tail(ipr));
                 let bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf));
                 let rtdata0 = xa_air_m4b_rt_data_opts(bclo_refs_f, None);
+                let mf = nth(2, tpr);
                 let rtdata = if data_norm.is_none() {
                     rtdata0
                 } else {
-                    xa_append_fast(rtdata0, cons(vec![xa_op_id("align8")], data_norm))
+                    xa_append_fast(
+                        rtdata0,
+                        cons(vec![xa_op_id("align8")], xa_acr_c_patch_max_frame(data_norm, mf, None))
+                    )
                 };
                 let udata = xa_build_user_data(modf);
                 xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, None)
@@ -364,7 +427,69 @@ fn xa_acr_c_show_selftest(res: Val) -> Val {
     print((if stringp(res) { res } else { res.to_string() }))
 }
 
-/// Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass).
+/// True when the quad right after (label lbl) in normalized .data xs holds exactly v.
+// local
+fn xa_acr_c_quad_after_p(xs: Val, lbl: Val, v: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        None
+    } else if ((head(head(xs)) == 0) && (nth(1, head(xs)) == lbl)) {
+        ((head(head(tail(xs))) == 46) && (nth(1, head(tail(xs))) == v))
+    } else {
+        xa_acr_c_quad_after_p(tail(xs), lbl, v)
+    }
+}
+
+/// Self-test the green-stack frame accounting behind the guard margin: pushes, `sub rsp, +k`, `add rsp, -k`,
+/// `lea rsp, [rsp - k]`, `and rsp`, ignoring positive stack restores, running max, and fail-closed .data patching.
+// !caps: (!try)
+pub fn xa_acr_selftest_frame_guard() -> Val {
+    let ir = vec![
+        vec![0, "xfn_fg"],
+        vec![70, 11, 504],
+        vec![22, 4, 11],
+        vec![5, "be", "rt_sb_stack_err"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 3],
+        vec![18, 3],
+        vec![20, 7],
+        vec![12, 4, 4096],
+        vec![11, 4, -64],
+        vec![11, 4, 64],
+        vec![14, 4, 4, -128],
+        vec![14, 4, 4, 128],
+        vec![31, 4, -16],
+        vec![9, "rt_acr_poll"],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let fb = xa_acr_c_frame_bytes(ir, 8);
+    let mf = xa_acr_c_max_frame(xa_acr_c_max_frame(0, ir), vec![vec![21]]);
+    let dn = xa_norm_insts(xa_acr_rt_data_ir());
+    let pd = xa_acr_c_patch_max_frame(dn, 12345, None);
+    let miss = xa_try(
+        (|| {
+            xa_acr_c_patch_max_frame(vec![vec![0, "acr_other"], vec![46, 0]], 1, None)
+        })
+    );
+    if (!(fb == 4344)) {
+        panic!("{}", concat("acr-frame-guard-selftest: frame bytes ", fb.to_string(), " != 4344"));
+    } else if (!(mf == 4344)) {
+        panic!("{}", concat("acr-frame-guard-selftest: max frame ", mf.to_string(), " != 4344"));
+    } else if (!(al_truthy(xa_acr_c_quad_after_p(pd, "acr_max_frame", 12345)))) {
+        panic!("{}", "acr-frame-guard-selftest: acr_max_frame was not patched");
+    } else if (!(xa_list_len(pd) == xa_list_len(dn))) {
+        panic!("{}", "acr-frame-guard-selftest: patch changed the .data length");
+    } else if (vecp(miss) && al_eq(al_at(miss, 0), sym("ok"))) {
+        panic!("{}", "acr-frame-guard-selftest: missing acr_max_frame label accepted");
+    } else {
+        "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"
+    }
+}
+
+/// Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
+/// par, and the green-stack frame-guard accounting).
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_all() -> Val {
     let r1 = xa_acr_selftest_manifest();
@@ -381,6 +506,8 @@ pub fn xa_acr_selftest_all() -> Val {
     let _6 = xa_acr_c_show_selftest(r6);
     let r7 = xa_acr_selftest_par();
     let _7 = xa_acr_c_show_selftest(r7);
-    "acr-selftest-all ok (7/7)"
+    let r8 = xa_acr_selftest_frame_guard();
+    let _8 = xa_acr_c_show_selftest(r8);
+    "acr-selftest-all ok (8/8)"
 }
 

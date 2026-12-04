@@ -105,6 +105,7 @@ Parenthesized lists `(a b c)` form proper lists terminated by `nil`. A **bare, u
 `#(...)` constructs a flat immutable vector literal.
 
 - `#(...)`, `'#(...)`, and `(quote #(...))` are equivalent and evaluate to a flat vector in every pipeline (AOT, `--jit-aln`, `xa-jit-sandbox`, `--eval-fast`, and daemon compiles).
+- Elements are quoted data, never evaluated: `#(a (+ 1 2) 'b)` holds the symbol `a`, the list `(+ 1 2)`, and the list `(quote b)` in every backend (x86-64, AArch64) and `alien-eval`. Build a vector from evaluated expressions with `(vec e1 e2 ...)` or quasiquote (`` `#(a ,x) ``).
 - Code passed as data (for example, the output of [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)) carries vector literals as real vectors and is normalized to the same `(__xa_vec_lit ...)` form that the file reader produces.
 - Large vector literals (thousands of elements) are supported.
 
@@ -154,9 +155,10 @@ Key rules for `f64` literals:
   - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` (they print as those names and read back as symbols); construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
 - **Printer implementation ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1716))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
-  1. Inline fast path for `<= 15` significant digits and `|exponent| <= 22` (one exact rounding).
-  2. Native Eisel-Lemire parser ([`rt_el_scan`](../src/xa_air_rt_w1_num.aln#L2340), 19 significant digits plus sticky tail, sharing the `5^k` tables) for longer mantissas, larger exponents, and subnormals.
-  3. Exact big-integer fallback [`xa-std-f64-parse`](../src/xa_stdlib.aln#L757) (runtime hook [`xfn___xa_f64_parse`](../src/xa_comp_mod.aln#L2810)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
+  1. Native fast path ([`rt_f64_parse_fast_raw`](../src/xa_air_rt_w1_num.aln#L2615)) for plain spellings of at most 32 bytes with at most 19 significant digits and an exponent of at most 4 digits: one exact rounding when the mantissa is at most `2^53` and `|exponent| <= 22`, otherwise the Eisel-Lemire core ([`rt_el_core`](../src/xa_air_rt_w1_num.aln#L2285), sharing the `5^k` tables).
+  2. Full native scanner ([`rt_w1n_f64_parse_general`](../src/xa_air_rt_w1_num.aln#L2755)) for every other spelling (leading whitespace, ignored trailing text, `nan`/`inf`, longer inputs, more than 19 significant digits kept as a sticky tail): the same exact rounding for `<= 15` digits and `|exponent| <= 22`, else Eisel-Lemire.
+  3. Exact big-integer fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L2485)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, subnormal results, or a sticky tail that changes the Eisel-Lemire result).
+
 - **Malformed signs & negative zero**: A sign with no digits (`"-"`, `"-x"`, `"-.e5"`) is malformed input and parses as `0.0`. `"-0"`, `"-0.0"`, and `"-1e-400"` parse as `-0.0`.
 
 ### Escaped Symbols
@@ -221,7 +223,9 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 ### Conditionals, Branching & Non-Local Return (`catch-return`)
 
 - **`(if test then [else])`**: Evaluates `then` if `test` is non-`nil`, otherwise `else` (or `nil` if omitted). Drives flow-sensitive type narrowing (e.g., `symbolp`/`stringp` checks) and bounds-check elimination (BCE).
-- **`(cond (test1 body1...) ... (t default...))`**: Multi-branch conditional evaluated top to bottom.
+- **`(cond (test1 body1...) ... (t default...))`**: Multi-branch conditional evaluated top to bottom. A clause without a body returns its test value, and falling through every clause returns `nil`.
+  - **Catch-alls**: `t`, `else`, and `otherwise` are interchangeable catch-all tests. `t` is a catch-all unless a local named `t` is in scope, and `else`/`otherwise` unless bound as a local or a function; a bound name is tested like any other expression. This holds in every backend and `alien-eval` (the `alien-verify` and `alien-lean` subsets accept only an unbound `t` catch-all).
+  - **Typed exhaustiveness**: Under a declared return type, a `cond` that reaches a catch-all, or a test on a local whose static type can never be `nil` (such as a shadowed `t` typed `i64`, or a `(? T)` local already narrowed by `(null x)`), has no implicit `nil` fallthrough. A `bool`, `list`, untyped, or unnarrowed `(? T)` final test keeps the fallthrough, which must fit the declared type. Clauses after a never-`nil` local test are still compiled and typechecked, and a test-only clause must fit the declared type with its truthy (non-`nil`) test value.
 - **`(and e1 e2 ...)` / `(or e1 e2 ...)`**: Short-circuiting logical connectives returning the deciding value.
 - **`(case expr (key1 body1...) ((k2 k3) body2...) (else default...))`**: Multi-way dispatch compiled to **O(1) jump tables** for integers and 3-byte symbols. Keys may be integers, symbols, strings, or lists of keys. Float literals are forbidden as `case` keys (compile error), and duplicate keys or multiple `else` clauses are compile errors.
 - **`(catch-return body...)` & `(return-val expr)`**: Structured early exit from an enclosing `catch-return` block.
@@ -861,7 +865,7 @@ Prefixing a supported collection type with `!` marks a value as **affinely uniqu
 !vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
-When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5374) in-place mutation** while preserving pure value semantics:
+When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5389) in-place mutation** while preserving pure value semantics:
 
 ```lisp
 (def- bump-i32 ((iv !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -1022,7 +1026,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L9803); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L9844); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.

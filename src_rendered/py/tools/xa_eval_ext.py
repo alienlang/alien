@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 989 fns, 0 structs | 141 effectful]
+# [Alien pure view (python) | 998 fns, 0 structs | 141 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -322,6 +322,10 @@ def xae_genv_is_child(genv: list[Any]) -> bool:
 # Reads the struct/ADT descriptor and type-declaration registry from evaluator state.
 def xae_genv_structs(genv: list[Any]) -> XaeSymMap:
     return al_at(genv, 5)
+
+# Tests whether the current evaluator environment has registered any unboxed raw-i64 or raw-f64 struct type.
+def xae_genv_has_raw_p(genv: list[Any]) -> bool:
+    return al_bool((sym("__xae_has_raw_struct__") in xae_genv_structs(genv)))
 
 # Reads the selective-receive mailbox stash of unmatched actor messages.
 def xae_genv_stash(genv: list[Any]) -> list[Any]:
@@ -647,6 +651,13 @@ def xae_expect_idx(v, name):
         return v
     else:
         return xae_raise("Expected integer")
+
+# Validates a vec, packed-vec or slice index: like compiled code, any non-fixnum (another type or a BigInt) is out of bounds.
+def xae_expect_cidx(v, name):
+    if (numberp(v) and al_truthy(xae_fix61p(v))):
+        return v
+    else:
+        return xae_raise("Index out of bounds")
 
 # Validates that a value is an integer within signed 64-bit raw i64 range, raising overflow or type error.
 def xae_expect_i64(v, name):
@@ -981,10 +992,12 @@ def xae_format_program_loop(forms: list[Any], acc: XaeStrList) -> str:
         else:
             return xae_format_program_loop(nxt, cons("\n\n", cons(s, acc)))
 
-# Validates a proper list of forms and pretty-prints them as a complete Alien source file.
+# Pretty-prints a proper list of forms as a complete Alien source file; any other value raises "Expected pair" like
+# compiled code.
 def xae_format_program(forms) -> str:
-    xae_check_proper_list(forms, "format-program")
-    if (forms is None):
+    if (xae_proper_list_len_loop(forms, 0) < 0):
+        return xae_raise("Expected pair")
+    elif (forms is None):
         return ""
     else:
         return xae_format_program_loop(forms, None)
@@ -4569,11 +4582,14 @@ def xae_norm_type(typ0, tpset, smap):
 def xae_values_type_p(typ):
     return (pairp(typ) and (symbolp(head(typ)) and al_equal(string_downcase(str(head(typ))), "values")))
 
-# Produces the return-type check marker for a -> annotation, expanding aliases and preserving multi-values for -> (values ...).
+# Produces the return-type check marker for a -> annotation, expanding aliases and preserving multi-values for 2+-slot -> (values ...).
 def xae_ret_marker(typ0, tpset, smap):
     typ = xae_expand_type(typ0, smap, tpset, {}, {})
     if al_truthy(xae_values_type_p(typ)):
-        return None
+        if (pairp(tail(typ)) and (tail(tail(typ)) is None)):
+            return "any"
+        else:
+            return None
     else:
         nt = xae_norm_type(typ, tpset, smap)
         if al_equal(nt, 0):
@@ -4588,7 +4604,19 @@ def xae_norm_types_list(ts, tpset, smap, acc):
     else:
         return xae_norm_types_list(tail(ts), tpset, smap, cons(xae_norm_type(head(ts), tpset, smap), acc))
 
-# Produces the return-type check marker for a lambda -> annotation, encoding multi-slot (values T1 ... TN) for per-slot runtime checks.
+# Checks whether every normalized multi-value lambda return slot imposes no runtime type guard.
+def xae_mv_all_trivial_p(pts) -> bool:
+    if (pts is None):
+        return True
+    elif ((head(pts) is None) or
+        al_equal(head(pts), 0) or
+        al_equal(head(pts), "any") or
+        al_equal(head(pts), "bool")):
+        return xae_mv_all_trivial_p(tail(pts))
+    else:
+        return None
+
+# Produces the return-type check marker for a lambda -> annotation, encoding guarded 2+-slot (values T1 ... TN) for per-slot runtime checks and arity normalization while keeping unguarded 2+-slot (values ...) unwrapped for O(1) tail calls.
 def xae_lam_ret_marker(typ0, tpset, smap):
     typ = xae_expand_type(typ0, smap, tpset, {}, {})
     if al_truthy(xae_values_type_p(typ)):
@@ -4596,9 +4624,17 @@ def xae_lam_ret_marker(typ0, tpset, smap):
         if (not pairp(slots)):
             return None
         elif (tail(slots) is None):
-            return xae_norm_type(head(slots), tpset, smap)
+            nt = xae_norm_type(head(slots), tpset, smap)
+            if al_equal(nt, 0):
+                return "any"
+            else:
+                return nt
         else:
-            return cons(sym("mv"), xae_norm_types_list(slots, tpset, smap, None))
+            nts = xae_norm_types_list(slots, tpset, smap, None)
+            if al_truthy(xae_mv_all_trivial_p(nts)):
+                return None
+            else:
+                return cons(sym("mv"), nts)
     else:
         nt = xae_norm_type(typ, tpset, smap)
         if al_equal(nt, 0):
@@ -4824,19 +4860,19 @@ def xae_lamrt_p(pt) -> bool:
 def xae_mv_pt_p(pt) -> bool:
     return (pairp(pt) and (al_eq(head(pt), sym("mv")) and pairp(tail(pt))))
 
-# Validates each slot of a multi-value lambda return against its declared per-slot type descriptors, padding missing slots with nil.
-def xae_check_mv_slots(pts, mvals, idx: int, smap):
+# Validates and normalizes a multi-value lambda return against its declared per-slot type descriptors, truncating extras and padding missing slots with nil.
+def xae_check_mv_slots(pts, mvals, idx: int, smap, acc):
     if (pts is None):
-        return True
+        return reverse(acc)
     else:
         v = (head(mvals) if pairp(mvals) else None)
         rest = (tail(mvals) if pairp(mvals) else None)
         if al_truthy(xae_type_ok_p(head(pts), v, smap)):
-            return xae_check_mv_slots(tail(pts), rest, al_wrap((idx + 1)), smap)
+            return xae_check_mv_slots(tail(pts), rest, al_wrap((idx + 1)), smap, cons(v, acc))
         else:
             return xae_raise_nonl(("Type error: lambda return slot " + str(idx) + " failed runtime type check"))
 
-# Checks a function's return value against all accumulated tail-chain return-type descriptors, preserving multi-values unless truncated by a single-value marker.
+# Checks a function's return value against all accumulated tail-chain return-type descriptors, normalizing multi-value lambda arity and truncating single-value markers.
 def xae_check_rets(pend, v, smap, cname):
     if (pend is None):
         return v
@@ -4846,8 +4882,9 @@ def xae_check_rets(pend, v, smap, cname):
             ipt = tail(pt)
             if al_truthy(xae_mv_pt_p(ipt)):
                 mvals = (tail(v) if al_truthy(xae_mvp(v)) else [v])
-                xae_check_mv_slots(tail(ipt), mvals, 0, smap)
-                return xae_check_rets(tail(pend), v, smap, cname)
+                norm = xae_check_mv_slots(tail(ipt), mvals, 0, smap, None)
+                nv = (None if (norm is None) else (head(norm) if (tail(norm) is None) else cons(xae_mv_sentinel, norm)))
+                return xae_check_rets(tail(pend), nv, smap, cname)
             else:
                 sv = xae_single(v)
                 if al_truthy(xae_type_ok_p(ipt, sv, smap)):
@@ -4858,8 +4895,9 @@ def xae_check_rets(pend, v, smap, cname):
                     return xae_raise_nonl("Type error: lambda return failed runtime type check")
         elif al_truthy(xae_mv_pt_p(pt)):
             mvals = (tail(v) if al_truthy(xae_mvp(v)) else [v])
-            xae_check_mv_slots(tail(pt), mvals, 0, smap)
-            return xae_check_rets(tail(pend), v, smap, cname)
+            norm = xae_check_mv_slots(tail(pt), mvals, 0, smap, None)
+            nv = (None if (norm is None) else (head(norm) if (tail(norm) is None) else cons(xae_mv_sentinel, norm)))
+            return xae_check_rets(tail(pend), nv, smap, cname)
         else:
             sv = xae_single(v)
             if al_truthy(xae_type_ok_p(pt, sv, smap)):
@@ -5135,7 +5173,10 @@ def xae_eval_defstruct(args, genv):
         predsym = string_to_symbol((nstr + "-p"))
         _rm = xae_chk_reserved_name(mksym)
         _rp = xae_chk_reserved_name(predsym)
-        smap1 = map_put(map_put(map_put(smap0, sname, cons(tag, nf)), string_to_symbol(("__raw_tag:" + str(tag))), raw_kind), string_to_symbol(("__stype:" + nstr)), True)
+        smap1 = (
+            lambda s0:
+                (s0 if (raw_kind is None) else map_put(s0, sym("__xae_has_raw_struct__"), True))
+        )(map_put(map_put(map_put(smap0, sname, cons(tag, nf)), string_to_symbol(("__raw_tag:" + str(tag))), raw_kind), string_to_symbol(("__stype:" + nstr)), True))
         g1 = xae_genv_with_structs(genv, smap1)
         g2 = xae_env_define_global(mksym, (
             xae_make_clo_t(fields, [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))], None, g1, str(mksym), None, None, None, xae_opt_pts(cpts), None)
@@ -5998,14 +6039,7 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
             _mvchk = (xae_check_ret_values_arity(rawret, smap, tpset) if al_truthy(has_ret) else True)
             body = (tail(tail(after)) if al_truthy(has_ret) else after)
             ptypes = xae_opt_pts(xae_params_ptypes(head(args), tpset, smap))
-            rt0 = (xae_lam_ret_marker(rawret, tpset, smap) if al_truthy(has_ret) else None)
-            xret = (xae_expand_type(rawret, smap, tpset, {}, {}) if al_truthy(has_ret) else None)
-            slot1 = (
-                (pairp(tail(xret)) and al_bool((tail(tail(xret)) is None)))
-                if al_truthy(xae_values_type_p(xret))
-                else None
-            )
-            rt = (rt0 if (rt0 is None) else (cons(sym("lamrt1"), rt0) if al_truthy(slot1) else (rt0 if al_equal(rt0, "any") else cons(sym("lamrt"), rt0))))
+            rt = (xae_lam_ret_marker(rawret, tpset, smap) if al_truthy(has_ret) else None)
             return (xae_make_lam_clo(params, body, lenv, genv, ptypes, rt), genv)
     elif al_equal(__xar_case_k, sym("let*")):
         if ((not pairp(args)) or (not pairp(tail(args)))):
@@ -6520,6 +6554,8 @@ def xae_bmac_wrap_arg(expr, kind, bname):
         return [sym("xae-expect-int"), expr, bname]
     elif al_equal(__xar_case_k, sym("idx")):
         return [sym("xae-expect-idx"), expr, bname]
+    elif al_equal(__xar_case_k, sym("cidx")):
+        return [sym("xae-expect-cidx"), expr, bname]
     elif al_equal(__xar_case_k, sym("vec")):
         return [sym("xae-expect-vec"), expr, bname]
     elif al_equal(__xar_case_k, sym("map")):
@@ -6601,21 +6637,22 @@ def xae_def_b_ref(fname, bname, ckind, ikind, len_fn, ref_fn):
     )
     return [sym("def"), fname, [asym, gsym], [sym("xae-arity2"), asym, bname], [sym("let*"), [[sym("v#"), c_expr], [sym("idx#"), i_expr], [sym("n#"), [len_fn, sym("v#")]], [sym("ridx#"), [sym("if"), [sym("<"), sym("idx#"), 0], [sym("+"), sym("idx#"), sym("n#")], sym("idx#")]]], [sym("if"), [sym("or"), [sym("<"), sym("ridx#"), 0], [sym(">="), sym("ridx#"), sym("n#")]], oob_expr, [ref_fn, sym("v#"), sym("ridx#")]]]]
 
-# Defines a 3-arg indexed-write builtin supporting negative indexing and caller-specific out-of-bounds errors.
+# Defines a 3-arg indexed-write builtin supporting negative indexing and caller-specific out-of-bounds errors. As in
+# compiled code the index (a non-fixnum is "Expected integer" for pvec-set, else out of bounds) is checked before the value.
 # macro
 def xae_def_b_set(fname, bname, ckind, vkind, len_fn, set_fn):
     asym = sym("a#")
     gsym = sym("g#")
-    c_expr = xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)
-    i_expr = [sym("xae-expect-int"), [sym("cadr"), asym], bname]
-    v_expr = xae_bmac_wrap_arg([sym("nth"), 2, asym], vkind, bname)
     is_pvec = al_equal(bname, "pvec-set")
+    c_expr = xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)
+    i_expr = xae_bmac_wrap_arg([sym("cadr"), asym], (sym("idx") if al_truthy(is_pvec) else sym("cidx")), bname)
+    v_expr = xae_bmac_wrap_arg([sym("nth"), 2, asym], vkind, bname)
     oob_expr = (
         [sym("xae-raise-nonl"), "pvec-set: index out of bounds"]
         if al_truthy(is_pvec)
         else [sym("xae-raise"), "Index out of bounds"]
     )
-    return [sym("def"), fname, [asym, gsym], [sym("xae-arity3"), asym, bname], [sym("let*"), [[sym("v#"), c_expr], [sym("idx#"), i_expr], [sym("val#"), v_expr], [sym("n#"), [len_fn, sym("v#")]], [sym("ridx#"), [sym("if"), [sym("<"), sym("idx#"), 0], [sym("+"), sym("idx#"), sym("n#")], sym("idx#")]]], [sym("if"), [sym("or"), [sym("<"), sym("ridx#"), 0], [sym(">="), sym("ridx#"), sym("n#")]], oob_expr, [set_fn, sym("v#"), sym("ridx#"), sym("val#")]]]]
+    return [sym("def"), fname, [asym, gsym], [sym("xae-arity3"), asym, bname], [sym("let*"), [[sym("v#"), c_expr], [sym("idx#"), i_expr], [sym("n#"), [len_fn, sym("v#")]], [sym("ridx#"), [sym("if"), [sym("<"), sym("idx#"), 0], [sym("+"), sym("idx#"), sym("n#")], sym("idx#")]]], [sym("if"), [sym("or"), [sym("<"), sym("ridx#"), 0], [sym(">="), sym("ridx#"), sym("n#")]], oob_expr, [set_fn, sym("v#"), sym("ridx#"), v_expr]]]]
 
 # Defines a binary typed-vector builtin that checks equal vector lengths before delegating to the native op.
 # macro
@@ -6710,14 +6747,27 @@ def xae_push_eq_vec(a: list[Any], b: list[Any], i: int, nd: int, stk: list[Any])
     else:
         return xae_push_eq_vec(a, b, al_wrap((i - 1)), nd, cons(cons(nd, cons(al_at(a, i), al_at(b, i))), stk))
 
-# Scans map keys for one structurally equal to k via xae-equal, returning (cons t key) or nil.
+# Scans map keys for one structurally equal to k via xae-equal, only comparing pairs where at least one side
+# contains a raw-struct wrapper (all other keys were already resolved with AOT depth-probing parity by native HAMT).
+def xae_map_find_eq_key_loop(m: dict[Any, Any], k, k_has_raw: bool, ks: list[Any]):
+    if (ks is None):
+        return None
+    elif ((al_truthy(k_has_raw) or al_truthy(xae_val_has_raw_loop([head(ks)], None, 0))) and
+        al_truthy(xae_equal(head(ks), k))):
+        return cons(True, head(ks))
+    else:
+        return xae_map_find_eq_key_loop(m, k, k_has_raw, tail(ks))
+
+# Scans map keys for one structurally equal to k via xae-equal when either k or a key in m wraps a raw struct.
 def xae_map_find_eq_key(m: dict[Any, Any], k, ks: list[Any]):
     if (ks is None):
         return None
-    elif al_truthy(xae_equal(head(ks), k)):
-        return cons(True, head(ks))
     else:
-        return xae_map_find_eq_key(m, k, tail(ks))
+        k_raw = xae_val_has_raw_loop([k], None, 0)
+        if (al_truthy(k_raw) or al_truthy(xae_val_has_raw_loop(ks, None, 0))):
+            return xae_map_find_eq_key_loop(m, k, k_raw, ks)
+        else:
+            return None
 
 # Looks up key k in map m with raw-struct-vs-vec structural key parity, returning default on miss.
 def xae_map_get_eq(m: dict[Any, Any], k, default):
@@ -6856,7 +6906,13 @@ def xae_equal_loop(stk: list[Any], ok_self: list[Any], ok_cnt: int) -> bool:
 def xae_equal(a, b) -> bool:
     return xae_equal_loop([cons(1, cons(a, b))], None, 0)
 
-xae_def_b(xae_b_equal, "equal", xae_equal, any, any)
+# Builtin handler for equal delegating directly to native equal when no raw structs exist, or xae-equal otherwise.
+def xae_b_equal(args, genv):
+    xae_arity2(args, "equal")
+    if al_truthy(xae_genv_has_raw_p(genv)):
+        return xae_equal(head(args), head(tail(args)))
+    else:
+        return al_equal(head(args), head(tail(args)))
 
 # Validates that all non-final arguments to append are proper lists.
 def xae_append_check_prefix(xs):
@@ -7282,13 +7338,13 @@ def xae_vec_len_val(v: list[Any]) -> int:
 def xae_vec_ref_val(v: list[Any], idx: int):
     return al_at(xae_vec_unwrap(v), idx)
 
-xae_def_b_ref(xae_b_vec_ref, "vec-ref", vec, int, xae_vec_len_val, xae_vec_ref_val)
+xae_def_b_ref(xae_b_vec_ref, "vec-ref", vec, cidx, xae_vec_len_val, xae_vec_ref_val)
 
 # Builtin handler for vec-set matching AOT raw-struct preservation on representable field writes and widening to boxed vec otherwise.
 def xae_b_vec_set(args, genv):
     xae_arity3(args, "vec-set")
     v = xae_expect_vec(head(args), "vec-set")
-    idx = xae_expect_int(head(tail(args)), "vec-set")
+    idx = xae_expect_cidx(head(tail(args)), "vec-set")
     val = nth(2, args)
     is_raw = xae_raw_struct_p(v)
     iv = (xae_raw_struct_inner(v) if al_truthy(is_raw) else v)
@@ -7318,13 +7374,43 @@ xae_def_b(xae_b_make_map, "make-map", map)
 # Builtin handler for map-get / get supporting raw-struct and boxed-vec key equivalence.
 def xae_b_map_get(args, genv):
     xae_arity2(args, "map-get")
-    return xae_map_get_eq(xae_expect_map(head(args), "map-get"), head(tail(args)), None)
+    m = xae_expect_map(head(args), "map-get")
+    k = head(tail(args))
+    if al_truthy(xae_genv_has_raw_p(genv)):
+        return xae_map_get_eq(m, k, None)
+    else:
+        return al_map_get_or(m, k, None)
 
-xae_def_b(xae_b_map_put, "map-put", xae_map_put_eq, map, any, any)
+# Builtin handler for map-put delegating to native put when no raw structs exist, or xae-map-put-eq otherwise.
+def xae_b_map_put(args, genv):
+    xae_arity3(args, "map-put")
+    m = xae_expect_map(head(args), "map-put")
+    k = head(tail(args))
+    v = nth(2, args)
+    if al_truthy(xae_genv_has_raw_p(genv)):
+        return xae_map_put_eq(m, k, v)
+    else:
+        return map_put(m, k, v)
 
-xae_def_b(xae_b_map_del, "map-del", xae_map_del_eq, map, any)
+# Builtin handler for map-del delegating to native del when no raw structs exist, or xae-map-del-eq otherwise.
+def xae_b_map_del(args, genv):
+    xae_arity2(args, "map-del")
+    m = xae_expect_map(head(args), "map-del")
+    k = head(tail(args))
+    if al_truthy(xae_genv_has_raw_p(genv)):
+        return xae_map_del_eq(m, k)
+    else:
+        return map_del(m, k)
 
-xae_def_b(xae_b_map_has, "map-has", xae_map_has_eq, map, any)
+# Builtin handler for map-has delegating to native has when no raw structs exist, or xae-map-has-eq otherwise.
+def xae_b_map_has(args, genv):
+    xae_arity2(args, "map-has")
+    m = xae_expect_map(head(args), "map-has")
+    k = head(tail(args))
+    if al_truthy(xae_genv_has_raw_p(genv)):
+        return xae_map_has_eq(m, k)
+    else:
+        return al_bool((k in m))
 
 xae_def_b(xae_b_map_len, "map-len", len, map)
 
@@ -7437,7 +7523,13 @@ def xae_map_keys(m: dict[Any, Any]) -> list[Any]:
     else:
         return xae_raw_ms_loop(xae_raw_singles(xae_deco_keys_loop(ks, None), None))
 
-xae_def_b(xae_b_map_keys, "map-keys", xae_map_keys, map)
+# Builtin handler for map-keys delegating directly to native map-keys when no raw structs exist.
+def xae_b_map_keys(args, genv):
+    m = xae_expect_map(xae_arity1(args, "map-keys"), "map-keys")
+    if al_truthy(xae_genv_has_raw_p(genv)):
+        return xae_map_keys(m)
+    else:
+        return map_keys(m)
 
 xae_def_b(xae_b_mapp, "mapp", mapp, any)
 
@@ -14980,9 +15072,10 @@ def xae_pmap_loop(fn, xs, genv, acc):
         v, ng = xae_apply_task_nt(fn, [head(xs)], genv)
         return xae_pmap_loop(fn, tail(xs), ng, cons(v, acc))
     else:
-        return xae_raise("pmap expects proper list")
+        return xae_raise("Expected pair")
 
-# Builtin handler for pmap validating a callable function (excluding futures) and mapping over a proper list.
+# Builtin handler for pmap: rejects a non-callable (or future) function, then, like compiled code, raises "Expected pair"
+# for anything but a proper list before any element runs.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_b_pmap(args, genv):
     xae_arity2(args, "pmap")
@@ -14990,6 +15083,8 @@ def xae_b_pmap(args, genv):
     xs = head(tail(args))
     if ((not al_truthy(functionp(fn))) or al_truthy(xae_futurep(fn))):
         return xae_raise("Not callable")
+    elif (xae_proper_list_len_loop(xs, 0) < 0):
+        return xae_raise("Expected pair")
     else:
         return xae_pmap_loop(fn, xs, genv, None)
 
@@ -15113,7 +15208,8 @@ def xae_pfold_run(fn, combine, init, coll, kind, n, genv):
     else:
         return xae_pfold_chunks(fn, combine, init, coll, kind, n, xae_pfold_k(n), 0, 0, None, genv)
 
-# Builtin handler for pfold validating callables and dispatching across vec, packed vectors, and proper lists.
+# Builtin handler for pfold validating callables and dispatching across vec, packed vectors, and proper lists; as in
+# compiled code an improper list raises "Expected pair" and any other collection "Runtime type error".
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_b_pfold(args, genv):
     xae_arity4(args, "pfold")
@@ -15140,10 +15236,12 @@ def xae_b_pfold(args, genv):
     elif isinstance(coll, list):
         return xae_pfold_run(fn, combine, init, coll, sym("f64"), al_len(coll), genv)
     elif ((coll is None) or pairp(coll)):
-        xae_check_proper_list(coll, "pfold")
-        return xae_pfold_run(fn, combine, init, vec(*coll), sym("vec"), al_len(coll), genv)
+        if (xae_proper_list_len_loop(coll, 0) < 0):
+            return xae_raise("Expected pair")
+        else:
+            return xae_pfold_run(fn, combine, init, vec(*coll), sym("vec"), al_len(coll), genv)
     else:
-        return xae_raise(("pfold expects vec, packed vec, or proper list, got " + xae_format_sexp(coll)))
+        return xae_raise("Runtime type error")
 
 # Scan only after native-style fixnum checks (scanner positions are clamped, not bounds-checked).
 def xae_b_byte_scan(args, name, op):
@@ -15176,13 +15274,14 @@ def xae_b_bytes_find_byte(args, genv):
 
 xae_def_b_bytes_at(xae_b_bytes_i64_at, "bytes-i64-at", 8, bytes_i64_at)
 
-# Builtin handler for slice validating string/slice bounds (0 <= start <= end <= len) before creating a sub-slice.
+# Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
+# in compiled code's order.
 def xae_b_slice(args, genv):
     xae_arity3(args, "slice")
     src = head(args)
+    st = xae_expect_cidx(head(tail(args)), "slice")
+    en = xae_expect_cidx(nth(2, args), "slice")
     n = (al_len(src) if stringp(src) else (al_len(src) if al_truthy(slicep(src)) else xae_raise("Expected string")))
-    st = xae_expect_int(head(tail(args)), "slice")
-    en = xae_expect_int(nth(2, args), "slice")
     if ((st < 0) or (st > en) or (en > n)):
         return xae_raise("Index out of bounds")
     else:
@@ -15192,7 +15291,7 @@ xae_def_b(xae_b_slicep, "slicep", slicep, any)
 
 xae_def_b(xae_b_slice_len, "slice-len", len, slice)
 
-xae_def_b_ref(xae_b_slice_ref, "slice-ref", slice, int, len, at)
+xae_def_b_ref(xae_b_slice_ref, "slice-ref", slice, cidx, len, at)
 
 xae_def_b(xae_b_slice_to_string, "slice-to-string", str, slice)
 
@@ -15208,18 +15307,18 @@ def xae_b_slice_eq(args, genv):
     else:
         return xae_raise("Expected string")
 
-# Validates that a value is a proper list of cons pairs for map-from-pairs.
-def xae_check_alist(xs, who):
-    if (xs is None):
+# Checks that every map-from-pairs element is a cons pair ("Expected pair"); like compiled code, a non-list tail ends the walk.
+def xae_check_alist(xs):
+    if (not pairp(xs)):
         return True
-    elif (pairp(xs) and pairp(head(xs))):
-        return xae_check_alist(tail(xs), who)
+    elif pairp(head(xs)):
+        return xae_check_alist(tail(xs))
     else:
-        return xae_raise((who + ": expected proper list of pairs"))
+        return xae_raise("Expected pair")
 
-# Inserts key-value pairs from a validated alist into acc with raw-struct key equivalence.
+# Inserts key-value pairs from a validated alist into acc with raw-struct key equivalence (stopping on any non-pair tail).
 def xae_map_from_pairs_loop(ps, acc: dict[Any, Any]) -> dict[Any, Any]:
-    if (ps is None):
+    if (not pairp(ps)):
         return acc
     else:
         p = head(ps)
@@ -15229,8 +15328,11 @@ def xae_map_from_pairs_loop(ps, acc: dict[Any, Any]) -> dict[Any, Any]:
 def xae_b_map_from_pairs(args, genv):
     ps = xae_arity1(args, "map-from-pairs")
     if ((ps is None) or pairp(ps)):
-        xae_check_alist(ps, "map-from-pairs")
-        return xae_map_from_pairs_loop(ps, {})
+        xae_check_alist(ps)
+        if al_truthy(xae_genv_has_raw_p(genv)):
+            return xae_map_from_pairs_loop(ps, {})
+        else:
+            return map_from_pairs(ps)
     else:
         return {}
 
@@ -15247,7 +15349,10 @@ def xae_b_map_merge(args, genv):
     xae_arity2(args, "map-merge")
     a = xae_expect_map(head(args), "map-merge")
     b = xae_expect_map(head(tail(args)), "map-merge")
-    return xae_map_merge_loop(b, map_keys(b), a)
+    if al_truthy(xae_genv_has_raw_p(genv)):
+        return xae_map_merge_loop(b, map_keys(b), a)
+    else:
+        return map_merge(a, b)
 
 # Validates a proper list of f64 or integer values for f64-vec-from-list.
 def xae_check_f64num_list(xs, who):
@@ -15276,7 +15381,7 @@ def xae_b_f64_vec_from_list(args, genv):
 
 xae_def_b(xae_b_f64_vec_len, "f64-vec-len", f64_vec_len, f64vec)
 
-xae_def_b_ref(xae_b_f64_vec_ref, "f64-vec-ref", f64vec, idx, f64_vec_len, f64_vec_ref)
+xae_def_b_ref(xae_b_f64_vec_ref, "f64-vec-ref", f64vec, cidx, f64_vec_len, f64_vec_ref)
 
 xae_def_b_set(xae_b_f64_vec_set, "f64-vec-set", f64vec, f64num_f64, f64_vec_len, f64_vec_set)
 
@@ -15345,13 +15450,13 @@ def xae_b_i64_vec_from_list(args, genv):
     xae_check_i64_list(xs)
     return list(xs)
 
-xae_def_b_ref(xae_b_i64_vec_ref, "i64-vec-ref", i64vec, int, i64_vec_len, i64_vec_ref)
+xae_def_b_ref(xae_b_i64_vec_ref, "i64-vec-ref", i64vec, cidx, i64_vec_len, i64_vec_ref)
 
 # Builtin handler for i64-vec-set supporting negative fixnum indices and signed 64-bit elements.
 def xae_b_i64_vec_set(args, genv):
     xae_arity3(args, "i64-vec-set")
     v = xae_expect_i64vec(head(args), "i64-vec-set")
-    idx = xae_expect_idx(head(tail(args)), "i64-vec-set")
+    idx = xae_expect_cidx(head(tail(args)), "i64-vec-set")
     n = al_len(v)
     ridx = ((idx + n) if (idx < 0) else idx)
     if ((ridx < 0) or (ridx >= n)):
@@ -15458,7 +15563,7 @@ def xae_b_f32_vec_from_list(args, genv):
     xae_check_f32_list(xs, "f32-vec-from-list", 0)
     return list(xs)
 
-xae_def_b_ref(xae_b_f32_vec_ref, "f32-vec-ref", f32vec, int, f32_vec_len, f32_vec_ref)
+xae_def_b_ref(xae_b_f32_vec_ref, "f32-vec-ref", f32vec, cidx, f32_vec_len, f32_vec_ref)
 
 xae_def_b_set(xae_b_f32_vec_set, "f32-vec-set", f32vec, f64num, f32_vec_len, f32_vec_set)
 
@@ -15490,7 +15595,7 @@ def xae_b_i32_vec_from_list(args, genv):
     xae_check_i32_list(xs, "i32-vec-from-list", 0)
     return list(xs)
 
-xae_def_b_ref(xae_b_i32_vec_ref, "i32-vec-ref", i32vec, int, i32_vec_len, i32_vec_ref)
+xae_def_b_ref(xae_b_i32_vec_ref, "i32-vec-ref", i32vec, cidx, i32_vec_len, i32_vec_ref)
 
 xae_def_b_set(xae_b_i32_vec_set, "i32-vec-set", i32vec, i32, i32_vec_len, i32_vec_set)
 
@@ -15535,7 +15640,7 @@ def xae_b_u8_vec_from_list(args, genv):
     xae_check_u8_list(xs, "u8-vec-from-list", 0)
     return list(xs)
 
-xae_def_b_ref(xae_b_u8_vec_ref, "u8-vec-ref", u8vec, int, u8_vec_len, u8_vec_ref)
+xae_def_b_ref(xae_b_u8_vec_ref, "u8-vec-ref", u8vec, cidx, u8_vec_len, u8_vec_ref)
 
 xae_def_b_set(xae_b_u8_vec_set, "u8-vec-set", u8vec, u8, u8_vec_len, u8_vec_set)
 
@@ -15544,7 +15649,7 @@ def xae_b_u8_vec_find(args, genv):
     xae_arity3(args, "u8-vec-find")
     v = xae_expect_u8vec(head(args), "u8-vec-find")
     b = xae_expect_u8(head(tail(args)), "u8-vec-find")
-    st = xae_expect_int(nth(2, args), "u8-vec-find")
+    st = xae_expect_cidx(nth(2, args), "u8-vec-find")
     n = al_len(v)
     if ((st < 0) or (st > n)):
         return xae_raise("Index out of bounds")
@@ -15596,7 +15701,7 @@ xae_def_b(xae_b_pvecp, "pvecp", pvecp, any)
 
 xae_def_b(xae_b_pvec_len, "pvec-len", pvec_len, pvec)
 
-xae_def_b_ref(xae_b_pvec_ref, "pvec-ref", pvec, int, pvec_len, pvec_ref)
+xae_def_b_ref(xae_b_pvec_ref, "pvec-ref", pvec, idx, pvec_len, pvec_ref)
 
 xae_def_b_set(xae_b_pvec_set, "pvec-set", pvec, any, pvec_len, pvec_set)
 
@@ -15615,17 +15720,21 @@ def xae_b_xa_pvec_ref(args, genv):
     return xae_b_pvec_ref(args, genv)
 
 # Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
-def xae_map_kv_loop(xs, acc):
+def xae_map_kv_loop(xs, acc, has_raw: bool):
     if (xs is None):
         return acc
     elif (tail(xs) is None):
         return xae_raise("map expects even number of key/value arguments")
     else:
-        return xae_map_kv_loop(tail(tail(xs)), xae_map_put_eq(acc, head(xs), head(tail(xs))))
+        return xae_map_kv_loop(tail(tail(xs)), (
+            xae_map_put_eq(acc, head(xs), head(tail(xs)))
+            if al_truthy(has_raw)
+            else map_put(acc, head(xs), head(tail(xs)))
+        ), has_raw)
 
 # Builtin handler for variadic (map k1 v1 ...) map construction.
 def xae_b_map(args, genv):
-    return xae_map_kv_loop(args, {})
+    return xae_map_kv_loop(args, {}, xae_genv_has_raw_p(genv))
 
 # Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists.
 def xae_b_len(args, genv):
@@ -15693,7 +15802,10 @@ def xae_b_put(args, genv):
     xae_arity3(args, "put")
     col = head(args)
     if mapp(col):
-        return xae_map_put_eq(col, head(tail(args)), nth(2, args))
+        if al_truthy(xae_genv_has_raw_p(genv)):
+            return xae_map_put_eq(col, head(tail(args)), nth(2, args))
+        else:
+            return map_put(col, head(tail(args)), nth(2, args))
     elif vecp(col):
         return xae_b_vec_set(args, genv)
     elif isinstance(col, list):
@@ -15768,8 +15880,10 @@ def xae_b_map_get_or(args, genv):
     default = nth(2, args)
     if (not mapp(m)):
         return xae_raise_nonl("map-get-or: expected map")
-    else:
+    elif al_truthy(xae_genv_has_raw_p(genv)):
         return xae_map_get_eq(m, k, default)
+    else:
+        return al_map_get_or(m, k, default)
 
 # Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
 def xae_b_vec_get_or(args, genv):
@@ -18813,7 +18927,7 @@ def xae_parity_t7_types():
                                                                                                                                                                                                                                                 if al_truthy(xae_assert_err_msg("t7-h1-lam-mv-tail-in-def", "(def f (x y) -> i64 (funcall (lambda () -> (values i64 str) (values x y))))\n       (f 42 123)", "Type error: lambda return slot 1 failed runtime type check", xae_make_env()))
                                                                                                                                                                                                                                                 else None
                                                                                                                                                                                                                                             )
-                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t7-h1-lam-mv-1slot-bad", "(def mk (x) (funcall (lambda () -> (values i64) x)))\n       (mk \"bad\")", "Type error: lambda return slot 0 failed runtime type check", xae_make_env()))
+                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t7-h1-lam-mv-1slot-bad", "(def mk (x) (funcall (lambda () -> (values i64) x)))\n       (mk \"bad\")", "Type error: expected i64, got string", xae_make_env()))
                                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                         if al_truthy(xae_assert_err_msg("t7-h1-lam-mv-ret-missing-slot", "(def mk (x) (funcall (lambda () -> (values i64 str) x)))\n       (bind (a b) (mk 42) a)", "Type error: lambda return slot 1 failed runtime type check", xae_make_env()))
@@ -18882,7 +18996,7 @@ def xae_parity_t7_types():
                                                                                                                                                     if al_truthy(xae_assert_err("t7-typed-lambda-tuple-guard", "(let ((f (lambda ((t (tuple i64 str))) (vec-ref t 0)))) (f #(1)))", xae_make_env()))
                                                                                                                                                     else None
                                                                                                                                                 )
-                                                                                                                                                if al_truthy(xae_assert_err_msg("t7-typed-lambda-ret-guard", "(let ((f (lambda (x) -> i64 x))) (f \"bad\"))", "Type error: lambda return failed runtime type check", xae_make_env()))
+                                                                                                                                                if al_truthy(xae_assert_err_msg("t7-typed-lambda-ret-guard", "(let ((f (lambda (x) -> i64 x))) (f \"bad\"))", "Type error: expected i64, got string", xae_make_env()))
                                                                                                                                                 else None
                                                                                                                                             )
                                                                                                                                             if al_truthy(xae_assert_err_msg("t7-typed-lambda-param-guard", "(let ((f (lambda ((x i64)) -> i64 (+ x 1)))) (f \"bad\"))", "Type error: lambda parameter x failed runtime type check", xae_make_env()))

@@ -46,7 +46,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 
 ### Isolation, scheduling, work-stealing, pooling, and fault tolerance
 
-- **Isolated heaps & guarded stacks**: Each green actor receives a private 64 KiB initial nursery (grows via stock `rt_gc_grow_for`), a 131,072-byte private TC, and a demand-paged guarded stack (default 256 KiB via `ALIEN_ACR_STACK_KB`, 4 KiB `PROT_NONE` red-zone guard page, soft stack-overflow trap at `TC+504`).
+- **Isolated heaps & guarded stacks**: Each green actor receives a private 64 KiB initial nursery (grows via stock `rt_gc_grow_for`), a 131,072-byte private TC, and a demand-paged guarded stack: `ALIEN_ACR_STACK_KB` (default 256 KiB) of usable stack above the soft stack-overflow trap at `TC+504`, plus a guard margin below it made of a 4 KiB `PROT_NONE` red-zone guard page, 256 KiB of headroom for the stock runtime's unguarded routines, and the largest frame any compiled user function claims (`acr_max_frame`, computed by `src/xa_acr_compile.aln`), shared across both `spawn` (`src/xa_acr_runtime.aln`) and `future`/`pmap` (`src/xa_acr_par.aln`). In addition, `rt_w1d_eq_rec` enforces a stack floor loaded once per top-level comparison (`TC+504` on non-ACR stacks, and 16 KiB above the `PROT_NONE` guard page on ACR stacks), so deep recursion, deep `equal`, deep map keys, and large frames fail only their own actor cleanly instead of crashing the VM (`t15_small_stack_deep_equal`, `t16_guard_headroom`).
 - **M:N scheduler & work-stealing**: `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `max(1, min(online CPUs, 4))`, range `1..64`) use power-of-two-choices spawn placement, acyclic locking (`actor.mbox_lock -> worker.lock`), intrusive active-timer compaction on every loop iteration, and non-blocking `cmpxchg` trylock work-stealing with Dekker idle-worker wakeups (`ALIEN_ACR_WORK_STEAL=1`) so idle workers wake immediately and rebalance CPU-bound actors without deadlock risk.
 - **Zero-syscall actor resource pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default 16) recycles the stack, TC, 64 KiB nursery, and 4 KiB remembered set. The worker clears the entire TC off-stack before reusing it.
 - **Actor descriptors & bounds**: ACR reuses 224-byte descriptors only after their last scheduler, lookup, or link reference drops. Local PIDs are never reused. `ALIEN_ACR_MAX_LIVE` and `ALIEN_ACR_MAX_MBOX` bound live actors and mailbox depth.
@@ -95,13 +95,13 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L1013). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L1020). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
 | `ALIEN_ACR_WORKERS` | `1..64` | `max(1, min(online CPUs, 4))` | Scheduler OS worker threads |
 | `ALIEN_ACR_BUDGET` | `1..100000000` | `2000` | Reductions per preemptive time slice |
-| `ALIEN_ACR_STACK_KB` | `64..2048` | `256` | Demand-paged guarded stack size (KiB) per green actor |
+| `ALIEN_ACR_STACK_KB` | `64..2048` | `256` | Usable demand-paged stack (KiB) per green actor above the overflow trap (the guard margin is mapped below it) |
 | `ALIEN_ACR_MAX_LIVE` | `1..1000000` | `100000` | Maximum simultaneous live green actors |
 | `ALIEN_ACR_MAX_MBOX` | `1..100000000` | `1000000` | Maximum queued messages per actor mailbox |
 | `ALIEN_ACR_FSGSBASE` | `0..1` | `1` (auto) | Enable `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present |
@@ -113,7 +113,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 
 ### Test gates (`make test-acr`, `make test-acr-a64`)
 
-- **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln))**: **119/119 passed, 0 failures, 0 skips**. The fixture matrix covers `-O1`/`-O2` and `W=1`/`W=4`; the suite also covers fairness, work stealing, pooling, 10,000 live actors (`--scale-100k` selects 100,000), stock parity, fail-closed rejections (including CLI flags ACR cannot honor), distributed multi-process `node-listen`/`node-connect` (`t20_acr_dist_nodes`), pure-Alien TLS 1.3 & OpenSSL 3.x interop (`t21_acr_tls_https`), Wave-T7 `--strict-types` interop (`t22_acr_wave_t7_types`), actor lifecycle, hardening, and I/O regressions, the wake-token / TC lifetime stress (`t21_tc_lifetime_stress`), and reactor/dirty-IO handoff (`t25_reactor_dio_handoff`).
+- **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln))**: **128/128 passed, 0 failures, 0 skips**. The fixture matrix covers `-O1`/`-O2` and `W=1`/`W=4`, including `t15_small_stack_deep_equal` (64 KiB small-stack deep structural `equal` isolation + stock parity) and `t16_guard_headroom` (green-stack guard headroom for deep `equal` and large frames across 64 KiB and default stacks), `xa-acr-selftest-all` (8/8 including par and frame-guard accounting), fairness, work stealing, pooling, 10,000 live actors (`--scale-100k` selects 100,000), stock parity, fail-closed rejections (including CLI flags ACR cannot honor), distributed multi-process `node-listen`/`node-connect` (`t20_acr_dist_nodes`), pure-Alien TLS 1.3 & OpenSSL 3.x interop (`t21_acr_tls_https`), Wave-T7 `--strict-types` interop (`t22_acr_wave_t7_types`), actor lifecycle, hardening, and I/O regressions, the wake-token / TC lifetime stress (`t21_tc_lifetime_stress`), and reactor/dirty-IO handoff (`t25_reactor_dio_handoff`).
 - **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln))**: **29/29 passed, 0 failures**. Includes supervision, TCP/UDP/IPv6/DNS and Unix socket I/O, killing actors during I/O, structured parallelism, HTTP/SSE, pure-Alien TLS 1.3 + OpenSSL interop, distributed multi-process nodes, Wave-T7 `--strict-types`, subprocess and stdin offload, reactor-close, hardening, and self-kill regressions, the wake-token / TC lifetime stress (`t21_tc_lifetime_stress`), and reactor/dirty-IO handoff (`t25_reactor_dio_handoff`).
 
 ### Head-to-head benchmark (`make bench-acr`, Linux x86-64, `-O2`)

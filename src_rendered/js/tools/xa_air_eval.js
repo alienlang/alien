@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 467 fns, 0 structs | 27 effectful]
+// [Alien pure view (js) | 469 fns, 0 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1365,6 +1365,11 @@ function xaireRawP(v) {
   );
 }
 
+/** Wraps a closure thunk as an interpreter future value for `rt_b_future`/`rt_b_force`. */
+function xaireMkFut(clo) {
+  return [sym("xaire-fut"), clo];
+}
+
 /** Recognizes interpreter-internal boxed wrapper records that must not be treated as user cons pairs. */
 /** @param {unknown} v @returns {boolean} */
 function xaireSpecialValP(v) {
@@ -1375,8 +1380,11 @@ function xaireSpecialValP(v) {
       (
         al_eq(head(v), sym("xaire-clo")) ||
         (
-          al_eq(head(v), sym("xaire-struct")) ||
-          (al_eq(head(v), sym("xaire-aobj")) || al_eq(head(v), sym("xaire-hamt-fallback")))
+          al_eq(head(v), sym("xaire-fut")) ||
+          (
+            al_eq(head(v), sym("xaire-struct")) ||
+            (al_eq(head(v), sym("xaire-aobj")) || al_eq(head(v), sym("xaire-hamt-fallback")))
+          )
         )
       )
     )
@@ -1509,6 +1517,8 @@ function xaireCheckNoDeadWl(wl, deadGens, agen) {
       return xaireCheckNoDeadWl(rem, deadGens, agen);
     } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-clo")))) {
       return xaireCheckNoDeadWl(xairePushAllWl(nth(2n, dv), rem), deadGens, agen);
+    } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-fut")))) {
+      return xaireCheckNoDeadWl(cons(nth(1n, dv), rem), deadGens, agen);
     } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
       return xaireCheckNoDeadWl(xairePushAllWl(nth(2n, dv), rem), deadGens, agen);
     } else if (pairp(dv)) {
@@ -2199,6 +2209,16 @@ function xaireDeepEqualWl(wl, deadGens, mem) {
       } else if ((al_truthy(xaireTagHeadP(dx, sym("xaire-clo"))) ||
         al_truthy(xaireTagHeadP(dy, sym("xaire-clo"))))) {
         return [true, null];
+      } else if ((al_truthy(xaireTagHeadP(dx, sym("xaire-fut"))) &&
+        al_truthy(xaireTagHeadP(dy, sym("xaire-fut"))))) {
+        if (al_eq(dx, dy)) {
+          return xaireDeepEqualWl(rem, deadGens, mem);
+        } else {
+          return [true, null];
+        }
+      } else if ((al_truthy(xaireTagHeadP(dx, sym("xaire-fut"))) ||
+        al_truthy(xaireTagHeadP(dy, sym("xaire-fut"))))) {
+        return [true, null];
       } else if ((al_truthy(xaireTagHeadP(dx, sym("xaire-href"))) &&
         al_truthy(xaireTagHeadP(dy, sym("xaire-href"))))) {
         if (((nth(1n, dx) === nth(1n, dy)) && (nth(2n, dx) === nth(2n, dy)))) {
@@ -2431,6 +2451,8 @@ function xaireEvacFinish(val, stk, deadGens, outerGen, evst) {
       } else {
         return xaireEvacPush(head(todo), cons([sym("ev-clo"), nth(1n, fr), nth(2n, fr), done, tail(todo)], rem), deadGens, outerGen, evst);
       }
+    } else if (al_eq(tag, sym("ev-fut"))) {
+      return xaireEvacFinish(xaireMkFut(val), rem, deadGens, outerGen, evst);
     } else if (al_eq(tag, sym("ev-map-k"))) {
       const curPair = nth(1n, fr);
       return xaireEvacPush(tail(curPair), cons([sym("ev-map-v"), val, nth(2n, fr), nth(3n, fr)], rem), deadGens, outerGen, evst);
@@ -2501,6 +2523,8 @@ function xaireEvacPush(v, stk, deadGens, outerGen, evst) {
     } else {
       return xaireEvacPush(head(caps), cons([sym("ev-clo"), 0n, nth(1n, v), null, tail(caps)], stk), deadGens, outerGen, evst);
     }
+  } else if (al_truthy(xaireTagHeadP(v, sym("xaire-fut")))) {
+    return xaireEvacPush(nth(1n, v), cons([sym("ev-fut")], stk), deadGens, outerGen, evst);
   } else if (al_truthy(xaireTagHeadP(v, sym("xaire-struct")))) {
     const fs = nth(2n, v);
     if ((fs === null)) {
@@ -2634,6 +2658,8 @@ function xaireFmtLoop(stk, out) {
       return xaireFmtLoop(rem, cons(("#<href 0x" + (xaireToHex((nth(1n, item) + nth(2n, item))) + ">")), out));
     } else if (al_truthy(xaireTagHeadP(item, sym("xaire-clo")))) {
       return xaireFmtLoop(rem, cons(("#<closure " + (nth(1n, item) + ">")), out));
+    } else if (al_truthy(xaireTagHeadP(item, sym("xaire-fut")))) {
+      return xaireFmtLoop(rem, cons("#<future>", out));
     } else if (al_truthy(xaireTagHeadP(item, sym("xaire-hamt-fallback")))) {
       return xaireFmtLoop(rem, cons("#<hamt-fallback>", out));
     } else if (al_truthy(xaireTagHeadP(item, sym("xaire-struct")))) {
@@ -2900,7 +2926,7 @@ function xaireValTag(v, deadGens, mem) {
   if ((ok === null)) {
     return [null, dv];
   } else {
-    return [true, (al_truthy(xaireRawP(dv)) ? -1n : (al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) ? nth(2n, dv) : (al_truthy(xaireFixnumP(dv)) ? 0n : (numberp(dv) ? 6n : ((dv === null) ? 7n : (stringp(dv) ? 2n : (symbolp(dv) ? 3n : (al_truthy(xaireTagHeadP(dv, sym("xaire-clo"))) ? 4n : (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? 5n : (al_truthy(xaireTagHeadP(dv, sym("xaire-hamt-fallback"))) ? 5n : (pairp(dv) ? 1n : ((vecp(dv) ||
+    return [true, (al_truthy(xaireRawP(dv)) ? -1n : (al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) ? nth(2n, dv) : (al_truthy(xaireFixnumP(dv)) ? 0n : (numberp(dv) ? 6n : ((dv === null) ? 7n : (stringp(dv) ? 2n : (symbolp(dv) ? 3n : (al_truthy(xaireTagHeadP(dv, sym("xaire-clo"))) ? 4n : (al_truthy(xaireTagHeadP(dv, sym("xaire-fut"))) ? 5n : (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? 5n : (al_truthy(xaireTagHeadP(dv, sym("xaire-hamt-fallback"))) ? 5n : (pairp(dv) ? 1n : ((vecp(dv) ||
       mapp(dv) ||
       f64p(dv) ||
       (dv instanceof Float64Array) ||
@@ -2910,7 +2936,7 @@ function xaireValTag(v, deadGens, mem) {
       (dv instanceof Uint8Array) ||
       al_truthy(slicep(dv)) ||
       al_truthy(pidp(dv)) ||
-      al_truthy(futurep(dv))) ? 5n : -1n))))))))))))];
+      al_truthy(futurep(dv))) ? 5n : -1n)))))))))))))];
   }
 }
 
@@ -3001,7 +3027,7 @@ function xaireValIsKindP(v, kname, deadGens, mem) {
       al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))
         ? al_equal(nth(1n, dv), "raw-i64-struct")
         : null
-    ) : (al_equal(kname, "map") ? mapp(dv) : (al_equal(kname, "future") ? futurep(dv) : (al_equal(kname, "i32-vec") ? al_bool((dv instanceof Int32Array)) : (al_equal(kname, "slice") ? slicep(dv) : (al_equal(kname, "f64") ? f64p(dv) : (al_equal(kname, "u8-vec") ? al_bool((dv instanceof Uint8Array)) : (al_equal(kname, "cell") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "cell") : null) : (al_equal(kname, "hnode") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "hnode") : null) : null)))))))))))))))))))))];
+    ) : (al_equal(kname, "map") ? mapp(dv) : (al_equal(kname, "future") ? al_or(futurep(dv), () => xaireTagHeadP(dv, sym("xaire-fut"))) : (al_equal(kname, "i32-vec") ? al_bool((dv instanceof Int32Array)) : (al_equal(kname, "slice") ? slicep(dv) : (al_equal(kname, "f64") ? f64p(dv) : (al_equal(kname, "u8-vec") ? al_bool((dv instanceof Uint8Array)) : (al_equal(kname, "cell") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "cell") : null) : (al_equal(kname, "hnode") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "hnode") : null) : null)))))))))))))))))))))];
   }
 }
 
@@ -7024,6 +7050,13 @@ function xaireReifySexpLoop(mode, v, stk, hasRaw, mem, dgen, agen) {
       } else {
         return xaireReifySexpLoop(sym("ret"), xaireFmtFnSentinel, stk, hasRaw, mem, dgen, agen);
       }
+    } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-fut")))) {
+      const [okc, err] = xaireCheckNoDeadWl([nth(1n, dv)], dgen, agen);
+      if ((okc === null)) {
+        return [null, err, null];
+      } else {
+        return xaireReifySexpLoop(sym("ret"), cons(xaireFmtRawTag, "#<future>"), stk, true, mem, dgen, agen);
+      }
     } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
       const sk = nth(1n, dv);
       if ((al_equal(sk, "vec") || al_equal(sk, "raw-f64-struct") || al_equal(sk, "raw-i64-struct"))) {
@@ -7486,6 +7519,30 @@ function xaireCallRt(rname, vals, st) {
     al_equal(rname, "rt_b_sha256") ||
     al_equal(rname, "rt_b_hmac_sha256"))) {
     return xaireRtTextOp(rname, vals, dgen, agen, mem, astk);
+  } else if (al_equal(rname, "rt_b_future")) {
+    if ((xaireListLen(vals) === 1n)) {
+      const [okd, dc] = xaireDeref(nth(0n, vals), dgen);
+      if ((okd === null)) {
+        return [null, dc];
+      } else if ((!(al_truthy(xaireTagHeadP(dc, sym("xaire-clo")))))) {
+        return [null, [sym("trap"), "type", "rt_b_future expects closure"]];
+      } else {
+        return [true, [xaireWrapArena(xaireMkFut(nth(0n, vals)), astk)]];
+      }
+    } else {
+      return [null, [sym("trap"), "arity", "rt_b_future expects 1 arg"]];
+    }
+  } else if (al_equal(rname, "rt_b_futurep")) {
+    if ((xaireListLen(vals) === 1n)) {
+      const [okk, res] = xaireValIsKindP(nth(0n, vals), "future", dgen, mem);
+      if ((okk === null)) {
+        return [null, res];
+      } else {
+        return [true, [(al_truthy(res) ? true : null)]];
+      }
+    } else {
+      return [null, [sym("trap"), "arity", "rt_b_futurep expects 1 arg"]];
+    }
   } else if ((al_equal(rname, "rt_cons_slow") || al_equal(rname, "rt_b_cons"))) {
     if ((xaireListLen(vals) === 2n)) {
       return [true, [xaireWrapArena(cons(nth(0n, vals), nth(1n, vals)), astk)]];
@@ -8557,7 +8614,7 @@ function xaireHostTag5Subtag(dv) {
     return 248n;
   } else if (al_truthy(pidp(dv))) {
     return 72n;
-  } else if (al_truthy(futurep(dv))) {
+  } else if ((al_truthy(futurep(dv)) || al_truthy(xaireTagHeadP(dv, sym("xaire-fut"))))) {
     return 176n;
   } else {
     return null;
@@ -11148,6 +11205,23 @@ function xaireExecXaTry(vals, dsts, isTail, st) {
   }
 }
 
+/** Evaluates `rt_b_force` by invoking the future's wrapped closure thunk in either tail or non-tail position. */
+/** @param {XaaeAnyList} vals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeState} st @caps (!io !try) */
+function xaireExecForce(vals, dsts, isTail, st) {
+  if ((!(xaireListLen(vals) === 1n))) {
+    return [null, [sym("trap"), "arity", "rt_b_force expects 1 arg"]];
+  } else {
+    const [okd, dv] = xaireDeref(nth(0n, vals), xaireStDgen(st));
+    if ((okd === null)) {
+      return [null, dv];
+    } else if ((!(al_truthy(xaireTagHeadP(dv, sym("xaire-fut")))))) {
+      return [null, [sym("trap"), "type", ("rt_b_force: expected future, got " + xaireFormatVal(nth(0n, vals)))]];
+    } else {
+      return xaireExecCloCall(nth(1n, dv), null, dsts, isTail, st);
+    }
+  }
+}
+
 /**
  * Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
  * arity) or to `__xa_b_*` builtin routines.
@@ -11183,6 +11257,8 @@ function xaireExecCloCall(cloV, callArgs, dsts, isTail, st) {
         return xaireExecWriteStdout(bargs, dsts, isTail, st);
       } else if (al_equal(cname, "xa-try")) {
         return xaireExecXaTry(bargs, dsts, isTail, st);
+      } else if (al_equal(cname, "force")) {
+        return xaireExecForce(bargs, dsts, isTail, st);
       } else if (al_equal(cname, "funcall")) {
         if ((bargs === null)) {
           return [null, [sym("trap"), "arity", "rt_b_funcall expects closure"]];
@@ -12334,6 +12410,8 @@ function xaireExecInst(inst, st) {
         return xaireExecWriteStdout(vals, dsts, null, st);
       } else if (al_equal(rname, "rt_b_xa_try")) {
         return xaireExecXaTry(vals, dsts, null, st);
+      } else if (al_equal(rname, "rt_b_force")) {
+        return xaireExecForce(vals, dsts, null, st);
       } else {
         const [okr, rvals] = xaireCallRt(rname, vals, st);
         if ((okr === null)) {
@@ -13369,6 +13447,8 @@ function xaireExecTerm(term, st) {
           return xaireExecWriteStdout(vals, null, true, st1);
         } else if (al_equal(rname, "rt_b_xa_try")) {
           return xaireExecXaTry(vals, null, true, st1);
+        } else if (al_equal(rname, "rt_b_force")) {
+          return xaireExecForce(vals, null, true, st1);
         } else {
           const [okr, rvals] = xaireCallRt(rname, vals, st1);
           if ((okr === null)) {
@@ -13994,6 +14074,7 @@ function xaireRunAllSelfTests() {
   const m57 = "(air-module m57\n                  (func id1 ((x val)) -> (val) (block entry ((x val)) (ret x)))\n                  (func id2 ((x val)) -> (val) (block entry ((x val)) (ret x)))\n                  (func wrap_h ((n i64) (x val)) -> (val)\n                    (block entry ((n i64) (x val)) (jump loop n x))\n                    (block loop ((k i64) (cur val))\n                      (= (z b1) (l.le k (i 0)))\n                      (br z (done cur) (step k cur)))\n                    (block step ((k i64) (cur val))\n                      (= vnil (h.const nil))\n                      (= nx (h.cons cur vnil))\n                      (= (k1 i64) (l.sub k (i 1)))\n                      (jump loop k1 nx))\n                    (block done ((res val)) (ret res)))\n                  (func wrap_l ((n i64) (x val)) -> (val)\n                    (block entry ((n i64) (x val)) (jump loop n x))\n                    (block loop ((k i64) (cur val))\n                      (= (z b1) (l.le k (i 0)))\n                      (br z (done cur) (step k cur)))\n                    (block step ((k i64) (cur val))\n                      (= (p ptr) (l.alloc (i 24) (i 6152)))\n                      (= vnil (h.const nil))\n                      (l.store val p (i 8) cur)\n                      (l.store val p (i 16) vnil)\n                      (= (nx val) (l.tag p (i 1)))\n                      (= (k1 i64) (l.sub k (i 1)))\n                      (jump loop k1 nx))\n                    (block done ((res val)) (ret res)))\n                  (func deep_clo () -> (val val val val val)\n                    (block entry ()\n                      (= f1 (h.clo.new id1))\n                      (= f2 (h.clo.new id2))\n                      (= a200 (call wrap_h (i 200) f1))\n                      (= b200 (call wrap_l (i 200) f2))\n                      (= sa (call.rt (sym rt_b_str) a200))\n                      (= sb (call.rt (sym rt_b_str) b200))\n                      (= eq200 (call.rt (sym rt_b_equal) sa sb))\n                      (= a500 (call wrap_l (i 500) f1))\n                      (= b500 (call wrap_h (i 500) f2))\n                      (= sc (call.rt (sym rt_b_str) a500))\n                      (= sd (call.rt (sym rt_b_str) b500))\n                      (= eq500 (call.rt (sym rt_b_equal) sc sd))\n                      (= len500 (call.rt (sym rt_b_len) sc))\n                      (= c500 (h.const 500))\n                      (= c505 (h.const 505))\n                      (= c1004 (h.const 1004))\n                      (= c1005 (h.const 1005))\n                      (= mid (call.rt (sym rt_b_substring) sc c500 c505))\n                      (= endc (call.rt (sym rt_b_substring) sc c1004 c1005))\n                      (ret eq200 eq500 len500 mid endc)))\n                  (func deep_data_dotted () -> (val val val val)\n                    (block entry ()\n                      (= c7 (h.const 7))\n                      (= d500 (call wrap_l (i 500) c7))\n                      (= sdata (call.rt (sym rt_b_str) d500))\n                      (= dlen (call.rt (sym rt_b_len) sdata))\n                      (= c500 (h.const 500))\n                      (= c501 (h.const 501))\n                      (= dmid (call.rt (sym rt_b_substring) sdata c500 c501))\n                      (= f1 (h.clo.new id1))\n                      (= c9 (h.const 9))\n                      (= (pd ptr) (l.alloc (i 24) (i 6152)))\n                      (l.store val pd (i 8) f1)\n                      (l.store val pd (i 16) c9)\n                      (= (dp val) (l.tag pd (i 1)))\n                      (= dd500 (call wrap_l (i 500) dp))\n                      (= sdot (call.rt (sym rt_b_format_sexp) dd500))\n                      (= dotlen (call.rt (sym rt_b_len) sdot))\n                      (= c511 (h.const 511))\n                      (= dotmid (call.rt (sym rt_b_substring) sdot c500 c511))\n                      (ret dlen dmid dotlen dotmid)))\n                  (func deep_top_ret () -> (val)\n                    (block entry ()\n                      (= c7 (h.const 7))\n                      (= r (call wrap_l (i 200) c7))\n                      (ret r)))\n                  (func deep_dead_uaf () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p ptr) (l.alloc (i 16) (i 4312)))\n                      (l.store f64 p (i 8) (f 1.25))\n                      (= (v val) (l.tag p (i 5)))\n                      (= (out val) (h.arena.exit nil))\n                      (= w (call wrap_l (i 200) v))\n                      (= s (call.rt (sym rt_b_str) w))\n                      (ret s))))";
   const m58 = "(air-module m58\n                  (func big_maps () -> (val val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= (p2 ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p2 (i 8) (i 1000000))\n                      (= (m2 val) (l.tag p2 (i 5)))\n                      (= n1 (call.rt (sym rt_b_map_len) m1))\n                      (= n2 (call.rt (sym rt_b_len) m1))\n                      (= s1 (call.rt (sym rt_b_str) m1))\n                      (= s2 (call.rt (sym rt_b_format_sexp) m2))\n                      (ret n1 n2 s1 s2)))\n                  (func big_map_nested () -> (val val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= vnil (h.const nil))\n                      (= c1 (h.const 1))\n                      (= lst (h.cons m1 vnil))\n                      (= dot (h.cons c1 m1))\n                      (= v (h.vec.new m1))\n                      (= s_lst (call.rt (sym rt_b_str) lst))\n                      (= s_dot (call.rt (sym rt_b_format_sexp) dot))\n                      (= s_vec (call.rt (sym rt_b_str) v))\n                      (= s_prg (call.rt (sym rt_b_format_program) lst))\n                      (ret s_lst s_dot s_vec s_prg)))\n                  (func big_map_dead () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p1 ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= (out val) (h.arena.exit nil))\n                      (= s (call.rt (sym rt_b_str) m1))\n                      (ret s))))";
   const m59 = "(air-module m59\n                  (func xa_main () -> (val val val val val val val val)\n                    (block entry ()\n                      (= vnil (h.const nil))\n                      (= c10 (h.const 10))\n                      (= c20 (h.const 20))\n                      (= cm1 (h.const -1))\n                      (= c0 (h.const 0))\n                      (= c1 (h.const 1))\n                      (= c4 (h.const 4))\n                      (= c305 (h.const 305419896))\n                      (= t1 (h.cons c20 vnil))\n                      (= xs (h.cons c10 t1))\n                      (= iv (call.rt (sym rt_b_i64_vec_from_list) xs))\n                      (= iv_len (call.rt (sym rt_b_len) iv))\n                      (= iv_last (call.rt (sym rt_b_at) iv cm1))\n                      (= s0 (h.const (str \"xabc\")))\n                      (= sl (call.rt (sym rt_b_slice) s0 c1 c4))\n                      (= sl_len (call.rt (sym rt_b_len) sl))\n                      (= sl_last (call.rt (sym rt_b_at) sl cm1))\n                      (= el_last (call.rt (sym rt_b_elt) s0 cm1))\n                      (= b4 (call.rt (sym rt_b_bytes_u32) c305))\n                      (= u32v (call.rt (sym rt_b_bytes_u32_at) b4 c0))\n                      (= w1 (h.const (str \"ab\")))\n                      (= w2 (h.const (str \"cd\")))\n                      (= sep (h.const (str \"-\")))\n                      (= wt (h.cons w2 vnil))\n                      (= ws (h.cons w1 wt))\n                      (= bc (call.rt (sym rt_b_bytes_concat) ws))\n                      (= sj (call.rt (sym rt_b_string_join) ws sep))\n                      (ret iv_len iv_last sl_len sl_last el_last u32v bc sj))))";
+  const m60 = "(air-module m60\n                  (func thunk_add () -> (val)\n                    (block entry ()\n                      (= sclo (l.clo.self))\n                      (= c0 (l.load val sclo (i 36)))\n                      (= c1 (h.const 10))\n                      (= r (h.fx.add c0 c1))\n                      (ret r)))\n                  (func xa_main () -> (val val val val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= x (h.const 32))\n                      (= clo (h.clo.new thunk_add x))\n                      (= f0 (call.rt (sym rt_b_future) clo))\n                      (= f (h.arena.exit f0))\n                      (= fc (h.check (kind future) f))\n                      (= p1 (call.rt (sym rt_b_futurep) fc))\n                      (= p2 (call.rt (sym rt_b_futurep) x))\n                      (= v (call.rt (sym rt_b_force) fc))\n                      (= fs (call.rt (sym rt_b_str) fc))\n                      (ret p1 p2 v fs)))\n                  (func bad_force () -> (val)\n                    (block entry ()\n                      (= x (h.const 7))\n                      (= v (call.rt (sym rt_b_force) x))\n                      (ret v))))";
   const exp200 = xaireRepeatWrap(200n, "7");
   const __th_1 = acc_88;
   const __th_2 = xaireStCheck("53a.rt_map_len_href", m53, "heap_count", null, 1000n, null, sym("done"), "3", __th_1);
@@ -14012,7 +14093,9 @@ function xaireRunAllSelfTests() {
   const __th_15 = xaireStCheck("58b.map_168_2000_nested_and_dotted", m58, "big_map_nested", null, 1000n, null, sym("done"), "(values \"(#<map:2000>)\" \"(1 . #<map:2000>)\" \"#(#<map:2000>)\" \"#<map:2000>\\n\")", __th_14);
   const __th_16 = xaireStCheck("58c.map_168_2000_dead_uaf", m58, "big_map_dead", null, 1000n, null, sym("trap"), "arena-use-after-free", __th_15);
   const __th_17 = xaireStCheck("59.seq_packed_slice_byte_compose", m59, "xa_main", null, 2000n, null, sym("done"), "(values 2 20 3 99 \"c\" 305419896 \"abcd\" \"ab-cd\")", __th_16);
-  return reverse(__th_17);
+  const __th_18 = xaireStCheck("60a.future_force_futurep", m60, "xa_main", null, 2000n, null, sym("done"), "(values t nil 42 \"#<future>\")", __th_17);
+  const __th_19 = xaireStCheck("60b.force_non_future_trap", m60, "bad_force", null, 2000n, null, sym("trap"), "type", __th_18);
+  return reverse(__th_19);
 }
 
 /** Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations. */
