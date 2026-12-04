@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; H-1: an effectful builtin (print) passed to an undeclared effect variable must not escape uncharged.
+(def (holder !e) ((f (fn (any) any !e))) -> (list fn) !dyn (list f))
+(def main () -> any !dyn
+  (let ((l (holder print)))
+    ((car l) "IO-SIDE-EFFECT-ESCAPED")))
