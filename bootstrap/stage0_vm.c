@@ -5827,7 +5827,18 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
     if (argc != 6) vm_errorf(vm, "xa-jit-sandbox expects 6 args");
     if (vm->in_xa_try) vm_errorf(vm, "Nested sandbox calls are not allowed");
     if (!is_obj_kind(a[1], OBJ_STR)) vm_errorf(vm, "xa-jit-sandbox expects string function name");
-    if (!is_obj_kind(a[3], OBJ_STR)) vm_errorf(vm, "xa-jit-sandbox expects string capabilities");
+    /* Caps are a string spec or a vector. The compiler's defmacro expander passes `(xa-macro-scratch-caps)`, the
+       1-slot vector #(xa-macro-scratch) (src/xa_comp_analysis.aln), and the native runtime (rt_sb_parse_caps) and
+       xa-parse-caps-spec read any vector as "none". Stage-0 maps a vector to the pure "none" sandbox the same way:
+       it only ever drops capabilities, never grants them. */
+    const char *caps_data = "none";
+    size_t caps_len = 4;
+    if (is_obj_kind(a[3], OBJ_STR)) {
+        caps_data = ((ObjStr *)as_obj(a[3]))->data;
+        caps_len = ((ObjStr *)as_obj(a[3]))->len;
+    } else if (!is_obj_kind(a[3], OBJ_VEC)) {
+        vm_errorf(vm, "xa-jit-sandbox expects string or vector capabilities");
+    }
     if (!is_int_val(a[4]) || int_cmp(a[4], make_fix(0)) <= 0) {
         vm_errorf(vm, "xa-jit-sandbox expects positive integer memory limit");
     }
@@ -5836,7 +5847,6 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
     }
 
     ObjStr *fn_str = (ObjStr *)as_obj(a[1]);
-    ObjStr *caps_str = (ObjStr *)as_obj(a[3]);
 
     vm->in_xa_try = true;
     VM sb;
@@ -5855,7 +5865,7 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
                        : UINT64_MAX;
 
     char cerr[256];
-    if (!s0_apply_sandbox_caps(&sb, caps_str->data, caps_str->len, cerr, sizeof(cerr))) {
+    if (!s0_apply_sandbox_caps(&sb, caps_data, caps_len, cerr, sizeof(cerr))) {
         vm_destroy(&sb);
         vm->in_xa_try = false;
         Val vec = make_vec_raw(vm, 2);
@@ -10208,6 +10218,52 @@ static bool s0_selftest_wide_params_rejected(bool as_def) {
     return ok;
 }
 
+/* Self-test helper (cold-bootstrap smoke): load the live compiler aggregate (src/xa_compiler_all.aln, relative to the
+   repo root `make test` runs from) and compile a tiny defmacro program through the default Stage-1 entry. This walks the
+   macro-expander sandbox path every cold Stage-1 build takes (xa-jit-sandbox-stats with #(xa-macro-scratch) caps) in
+   about a second. Returns "ok" or "FAIL", or "SKIP" (printed on its own line) without the aggregate or under
+   --gc-stress. */
+static const char *s0_selftest_cold_compile_smoke(bool gc_stress) {
+    static const char src_path[] = "src/xa_compiler_all.aln";
+    static const char prog[] =
+        "(xa-compile-air-m4b-elf-packed '((defmacro s0-smoke-twice (x) (list '+ x x)) (def main () (s0-smoke-twice 21))))";
+    if (gc_stress) {
+        printf("[SKIP] stage0_vm cold-compile smoke: not run under --gc-stress\n");
+        return "SKIP";
+    }
+    if (access(src_path, R_OK) != 0) {
+        printf("[SKIP] stage0_vm cold-compile smoke: %s not found (run --self-test from the repo root)\n", src_path);
+        return "SKIP";
+    }
+    VM svm;
+    vm_init(&svm, false);
+    TrapFrame stf;
+    char *volatile src = NULL;
+    uint8_t *volatile elf = NULL;
+    volatile size_t elf_len = 0;
+    vm_trap_push(&svm, &stf);
+    if (setjmp(stf.env) == 0) {
+        size_t slen = 0;
+        src = read_whole_file(&svm, src_path, &slen);
+        vm_run_source(&svm, src, slen, NULL);
+        Val packed = vm_run_source(&svm, prog, sizeof(prog) - 1u, NULL);
+        root_push(&svm, packed);
+        size_t elen = 0;
+        elf = unpack_elf_packed(&svm, packed, &elen);
+        elf_len = elen;
+    }
+    vm_trap_pop(&svm, &stf);
+    bool ok = elf != NULL && elf_len > 64u && memcmp(elf, "\x7f" "ELF", 4) == 0;
+    if (!ok) {
+        fprintf(stderr, "[stage0_vm --self-test] cold-compile smoke FAILED: %s\n",
+                elf ? "compiled output is not an ELF image" : svm.err_msg);
+    }
+    free(elf);
+    free(src);
+    vm_destroy(&svm);
+    return ok ? "ok" : "FAIL";
+}
+
 static int run_self_test(bool gc_stress) {
     static const char *test_prog =
         "(def assert-eq (label got exp)\n"
@@ -10453,7 +10509,10 @@ static int run_self_test(bool gc_stress) {
         "       (sb-mem0 (xa-try (lambda () (xa-jit-sandbox '((def f () 1)) \"f\" '() \"none\" 0 100000))))\n"
         "       (sb-inf (xa-jit-sandbox '((def inf () (inf))) \"inf\" '() \"none\" 67108864 5000))\n"
         "       (sb-dead-dm (xa-jit-sandbox '((def f () (if nil (defmacro m () 1) 42))) \"f\" '() \"none\" 67108864 100000))\n"
-        "       (sb-q-dm (xa-jit-sandbox '((def f () (list '(defmacro m () 1) `(defmacro m2 () ,2)))) \"f\" '() \"none\" 67108864 100000)))\n"
+        "       (sb-q-dm (xa-jit-sandbox '((def f () (list '(defmacro m () 1) `(defmacro m2 () ,2)))) \"f\" '() \"none\" 67108864 100000))\n"
+        "       (sb-scratch (xa-jit-sandbox-stats '((def f (x) (+ x 1))) \"f\" '(41) (vec 'xa-macro-scratch) 67108864 100000))\n"
+        "       (sb-scratch-imp (xa-jit-sandbox '((def f () (read-file \"Makefile\"))) \"f\" '() (vec 'xa-macro-scratch) 67108864 100000))\n"
+        "       (sb-scratch-fuel (xa-jit-sandbox '((def inf () (inf))) \"inf\" '() (vec 'xa-macro-scratch) 67108864 5000)))\n"
         "  (assert-eq \"h5-fsro-w\" (at sb-fsro-w 0) 'err)\n"
         "  (assert-eq \"h5-empty\" (at sb-empty 0) 'err)\n"
         "  (assert-eq \"h5-bogus\" (at sb-bogus 0) 'err)\n"
@@ -10462,7 +10521,10 @@ static int run_self_test(bool gc_stress) {
         "  (assert-eq \"l1-mem0\" (at sb-mem0 0) 'err)\n"
         "  (assert-eq \"l1-inf\" sb-inf #(err \"Sandbox fuel limit exceeded\"))\n"
         "  (assert-eq \"l1-dead-dm\" (at sb-dead-dm 0) 'err)\n"
-        "  (assert-eq \"l1-q-dm\" sb-q-dm #(ok ((defmacro m () 1) (defmacro m2 () 2)))))\n"
+        "  (assert-eq \"l1-q-dm\" sb-q-dm #(ok ((defmacro m () 1) (defmacro m2 () 2))))\n"
+        "  (assert-eq \"scratch-caps-ok\" sb-scratch #(ok 42))\n"
+        "  (assert-eq \"scratch-caps-deny\" (at sb-scratch-imp 0) 'err)\n"
+        "  (assert-eq \"scratch-caps-fuel\" sb-scratch-fuel #(err \"Sandbox fuel limit exceeded\")))\n"
         ";; M1: ->> with pair-head step expands macros\n"
         "(assert-eq \"m1-thread-pair\" (->> 5 ((lambda (a b) (+ a (my-when t b))) (my-when t 10))) 15)\n"
         ";; M2: nested progn splicing from macro at top level\n"
@@ -10703,6 +10765,32 @@ static int run_self_test(bool gc_stress) {
             }
             vm_trap_pop(&lvm2, &ltf2);
             vm_destroy(&lvm2);
+        }
+        /* Sandbox caps are a string spec or a vector (the compiler's #(xa-macro-scratch), read as "none"); any other
+           caps value is still a hard error, checked before the sandbox VM is built. */
+        static const struct { const char *src; const char *want; } caps_rej[] = {
+            { "(xa-jit-sandbox '((def f () 1)) \"f\" '() 42 67108864 100000)",
+              "xa-jit-sandbox expects string or vector capabilities" },
+            { "(xa-jit-sandbox-stats '((def f () 1)) \"f\" '() 'none 67108864 100000)",
+              "xa-jit-sandbox expects string or vector capabilities" },
+            { "(xa-jit-sandbox '((def f () 1)) \"f\" '() nil 67108864 100000)",
+              "xa-jit-sandbox expects string or vector capabilities" },
+            { "(xa-jit-sandbox '((def f () 1)) \"f\" '() '(\"none\") 67108864 100000)",
+              "xa-jit-sandbox expects string or vector capabilities" }
+        };
+        for (volatile size_t ci = 0; ci < sizeof(caps_rej) / sizeof(caps_rej[0]); ci++) {
+            VM cvm;
+            vm_init(&cvm, gc_stress);
+            TrapFrame ctf;
+            vm_trap_push(&cvm, &ctf);
+            if (setjmp(ctf.env) == 0) {
+                vm_run_source(&cvm, caps_rej[ci].src, strlen(caps_rej[ci].src), NULL);
+                ok3 = false;
+            } else if (!strstr(cvm.err_msg, caps_rej[ci].want)) {
+                ok3 = false;
+            }
+            vm_trap_pop(&cvm, &ctf);
+            vm_destroy(&cvm);
         }
     }
     {
@@ -11033,9 +11121,11 @@ static int run_self_test(bool gc_stress) {
         }
     }
 
-    printf("[stage0_vm --self-test] %s (core=%s GCs=%zu, macro=%s GCs=%zu, neg=%s)\n",
-           (ok && ok2 && ok3) ? "PASS" : "FAIL", res1, gcs1, res2s, gcs2, ok3 ? "ok" : "FAIL");
-    return (ok && ok2 && ok3) ? 0 : 1;
+    const char *smoke = s0_selftest_cold_compile_smoke(gc_stress);
+    bool smoke_ok = strcmp(smoke, "FAIL") != 0;
+    printf("[stage0_vm --self-test] %s (core=%s GCs=%zu, macro=%s GCs=%zu, neg=%s, cold-smoke=%s)\n",
+           (ok && ok2 && ok3 && smoke_ok) ? "PASS" : "FAIL", res1, gcs1, res2s, gcs2, ok3 ? "ok" : "FAIL", smoke);
+    return (ok && ok2 && ok3 && smoke_ok) ? 0 : 1;
 }
 
 /* =========================================================================

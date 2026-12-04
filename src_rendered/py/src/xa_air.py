@@ -87,12 +87,43 @@ def xa_air_err(msg) -> XaAirRes:
 def xa_air_err_p(res: XaAirRes) -> bool:
     return al_bool((head(res) is None))
 
-# Converts a Lisp list into a fixed-length vector, handling the empty-list case.
+# Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+# vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 def xa_air_list_to_vec(xs: list[Any]) -> list[Any]:
     if (xs is None):
         return []
     else:
-        return vec(*xs)
+        t1 = tail(xs)
+        if (t1 is None):
+            return [head(xs)]
+        else:
+            t2 = tail(t1)
+            if (t2 is None):
+                return [head(xs), head(t1)]
+            else:
+                t3 = tail(t2)
+                if (t3 is None):
+                    return [head(xs), head(t1), head(t2)]
+                else:
+                    t4 = tail(t3)
+                    if (t4 is None):
+                        return [head(xs), head(t1), head(t2), head(t3)]
+                    else:
+                        t5 = tail(t4)
+                        if (t5 is None):
+                            return [head(xs), head(t1), head(t2), head(t3), head(t4)]
+                        else:
+                            t6 = tail(t5)
+                            if (t6 is None):
+                                return [head(xs), head(t1), head(t2), head(t3), head(t4), head(t5)]
+                            else:
+                                t7 = tail(t6)
+                                if (t7 is None):
+                                    return [head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6)]
+                                elif (tail(t7) is None):
+                                    return [head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6), head(t7)]
+                                else:
+                                    return vec(*xs)
 
 # Tail-recursively maps a unary function over a list into an accumulator, preserving order.
 def xa_air_map_list_loop[A, B](f: XaAirMapper[A, B], xs: list[A], acc: list[B]) -> list[B]:
@@ -210,7 +241,7 @@ def xa_air_mod_funcs(m):
 
 # Extracts the module-level attribute list from an air-mod record.
 def xa_air_mod_attrs(m):
-    return nth(4, m)
+    return nth(3, (tail(m) if pairp(m) else None))
 
 # Function: (list 'air-fn name params rets effects caps blocks valtbl valord blkidx attrs)
 def xa_air_mk_fn(name, params, rets, effects, caps, blocks, valtbl, valord, blkidx, attrs):
@@ -230,31 +261,58 @@ def xa_air_fn_rets(f):
 
 # Extracts the declared effect bitmask from an air-fn record.
 def xa_air_fn_effects(f):
-    return nth(4, f)
+    return nth(3, (tail(f) if pairp(f) else None))
 
 # Extracts the declared capability bitmask from an air-fn record.
 def xa_air_fn_caps(f):
-    return nth(5, f)
+    t1 = (tail(f) if pairp(f) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    return nth(3, t2)
 
 # Extracts the ordered list of air-blk basic blocks from an air-fn record.
 def xa_air_fn_blocks(f):
-    return nth(6, f)
+    t1 = (tail(f) if pairp(f) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    t3 = (tail(t2) if pairp(t2) else None)
+    return nth(3, t3)
 
 # Extracts the SSA value table mapping names to type and definition metadata.
 def xa_air_fn_valtbl(f):
-    return nth(7, f)
+    t1 = (tail(f) if pairp(f) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    t3 = (tail(t2) if pairp(t2) else None)
+    t4 = (tail(t3) if pairp(t3) else None)
+    return nth(3, t4)
 
 # Extracts the canonical definition-order list of SSA value names in a function.
 def xa_air_fn_valord(f):
-    return nth(8, f)
+    t1 = (tail(f) if pairp(f) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    t3 = (tail(t2) if pairp(t2) else None)
+    t4 = (tail(t3) if pairp(t3) else None)
+    t5 = (tail(t4) if pairp(t4) else None)
+    return nth(3, t5)
 
 # Extracts the block-name-to-index map used for fast CFG target lookups.
 def xa_air_fn_blkidx(f):
-    return nth(9, f)
+    t1 = (tail(f) if pairp(f) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    t3 = (tail(t2) if pairp(t2) else None)
+    t4 = (tail(t3) if pairp(t3) else None)
+    t5 = (tail(t4) if pairp(t4) else None)
+    t6 = (tail(t5) if pairp(t5) else None)
+    return nth(3, t6)
 
 # Extracts the function-level attribute list from an air-fn record.
 def xa_air_fn_attrs(f):
-    return nth(10, f)
+    t1 = (tail(f) if pairp(f) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    t3 = (tail(t2) if pairp(t2) else None)
+    t4 = (tail(t3) if pairp(t3) else None)
+    t5 = (tail(t4) if pairp(t4) else None)
+    t6 = (tail(t5) if pairp(t5) else None)
+    t7 = (tail(t6) if pairp(t6) else None)
+    return nth(3, t7)
 
 # Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
 def xa_air_mk_blk(id, name, params, insts, term, attrs):
@@ -280,15 +338,20 @@ def xa_air_blk_params(b):
 
 # Extracts the sequential air-inst instruction list from an air-blk record.
 def xa_air_blk_insts(b):
-    return nth(4, b)
+    return nth(3, (tail(b) if pairp(b) else None))
 
 # Extracts the terminating air-term record that ends a basic block.
 def xa_air_blk_term(b):
-    return nth(5, b)
+    t1 = (tail(b) if pairp(b) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    return nth(3, t2)
 
 # Extracts the block-level attribute list from an air-blk record.
 def xa_air_blk_attrs(b):
-    return nth(6, b)
+    t1 = (tail(b) if pairp(b) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    t3 = (tail(t2) if pairp(t2) else None)
+    return nth(3, t3)
 
 # Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
 def xa_air_mk_inst(dsts, op, args, facts, src, attrs):
@@ -309,15 +372,20 @@ def xa_air_inst_args(ins):
 
 # Extracts the refinement facts attached to an instruction's result.
 def xa_air_inst_facts(ins):
-    return nth(4, ins)
+    return nth(3, (tail(ins) if pairp(ins) else None))
 
 # Extracts the optional source-location span tag from an air-inst record.
 def xa_air_inst_src(ins):
-    return nth(5, ins)
+    t1 = (tail(ins) if pairp(ins) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    return nth(3, t2)
 
 # Extracts the trailing (key value) attribute alist from an air-inst record.
 def xa_air_inst_attrs(ins):
-    return nth(6, ins)
+    t1 = (tail(ins) if pairp(ins) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    t3 = (tail(t2) if pairp(t2) else None)
+    return nth(3, t3)
 
 # Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
 def xa_air_mk_term(op, args, src, attrs):
@@ -338,7 +406,7 @@ def xa_air_term_src(tm):
 
 # Extracts the trailing (key value) attribute alist from an air-term record.
 def xa_air_term_attrs(tm):
-    return nth(4, tm)
+    return nth(3, (tail(tm) if pairp(tm) else None))
 
 # Maximum object byte size (32 KiB) eligible for young-generation nursery allocation.
 def xa_air_young_max() -> int:
@@ -3821,17 +3889,20 @@ def xa_air_v_ordered_vars(fn):
         blocks = xa_air_fn_blocks(fn)
         return xa_air_v_collect_all_vars_blks(blocks, 0, xa_air_v_nblks(blocks), None, None)
 
-# Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl.
+# Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl (nil when absent or without a table).
 def xa_air_v_val_entry(vname, valtbl):
-    return xa_sb_get_val(vname, valtbl)
+    if (valtbl is None):
+        return None
+    else:
+        return valtbl.get(vname)
 
 # Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
 def xa_air_v_val_type(vname, valtbl):
-    return nth(1, xa_air_v_val_entry(vname, valtbl))
+    return nth(1, (None if (valtbl is None) else valtbl.get(vname)))
 
 # Looks up an SSA variable's declared refinement facts from valtbl.
 def xa_air_v_val_facts(vname, valtbl):
-    return nth(2, xa_air_v_val_entry(vname, valtbl))
+    return nth(2, (None if (valtbl is None) else valtbl.get(vname)))
 
 # Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
 def xa_air_v_op_type(op, valtbl):
@@ -4040,24 +4111,34 @@ def xa_air_v_term_vars(term):
 
 # Extracts the flags bitmask (field 5) from an xa-air-op-info descriptor.
 def xa_air_v_op_flags(info):
-    if (pairp(info) and pairp(tail(tail(tail(tail(tail(info))))))):
-        return nth(5, info)
+    if pairp(info):
+        t5 = tail(tail(tail(tail(tail(info)))))
+        if pairp(t5):
+            return head(t5)
+        else:
+            return 0
     else:
         return 0
 
 # Extracts the default effect bitmask (field 4) from an xa-air-op-info descriptor.
 def xa_air_v_op_eff(info):
-    if (pairp(info) and pairp(tail(tail(tail(tail(info)))))):
-        return nth(4, info)
+    if pairp(info):
+        t4 = tail(tail(tail(tail(info))))
+        if pairp(t4):
+            return head(t4)
+        else:
+            return 0
     else:
         return 0
 
 # Extracts an optional extra capability tag (field 6) from an op descriptor if present.
 def xa_air_v_op_extra_cap(info):
-    if (pairp(info) and
-        pairp(tail(tail(tail(tail(tail(info)))))) and
-        pairp(tail(tail(tail(tail(tail(tail(info)))))))):
-        return nth(6, info)
+    if pairp(info):
+        t5 = tail(tail(tail(tail(tail(info)))))
+        if (pairp(t5) and pairp(tail(t5))):
+            return head(tail(t5))
+        else:
+            return None
     else:
         return None
 

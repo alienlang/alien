@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 678 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 696 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -248,6 +248,41 @@ pub fn xa_air_ra_iset_diff(a: XaAirRaIset, b: XaAirRaIset) -> XaAirRaIset {
         a
     } else {
         xa_air_ra_iset_diff_loop(a, b, None)
+    }
+}
+
+/// Merge loop of xa-air-ra-iset-union-diff: `x` the remaining set to keep, `a` the remaining set to filter by the
+/// sorted set `b`, `out` the reversed result.
+pub fn xa_air_ra_iset_ud_loop(x: XaAirRaIset, a: XaAirRaIset, b: XaAirRaIset, out: XaAirRaIset) -> XaAirRaIset {
+    if a.is_none() {
+        xa_rev_prepend(out, x)
+    } else {
+        let v = head(a);
+        if (pairp(b) && (head(b) < v)) {
+            xa_air_ra_iset_ud_loop(x, a, tail(b), out)
+        } else if (pairp(b) && (head(b) == v)) {
+            xa_air_ra_iset_ud_loop(x, tail(a), tail(b), out)
+        } else if (pairp(x) && (head(x) < v)) {
+            xa_air_ra_iset_ud_loop(tail(x), a, b, cons(head(x), out))
+        } else if (pairp(x) && (head(x) == v)) {
+            xa_air_ra_iset_ud_loop(tail(x), tail(a), b, cons(v, out))
+        } else {
+            xa_air_ra_iset_ud_loop(x, tail(a), b, cons(v, out))
+        }
+    }
+}
+
+/// Computes `x U (a \ b)` on sorted deduplicated integer sets in one merge pass (the liveness transfer function
+/// without the intermediate difference list).
+pub fn xa_air_ra_iset_union_diff(x: XaAirRaIset, a: XaAirRaIset, b: XaAirRaIset) -> XaAirRaIset {
+    if a.is_none() {
+        x
+    } else if b.is_none() {
+        xa_air_ra_iset_union(x, a)
+    } else if x.is_none() {
+        xa_air_ra_iset_diff(a, b)
+    } else {
+        xa_air_ra_iset_ud_loop(x, a, b, None)
     }
 }
 
@@ -611,6 +646,63 @@ fn xa_air_ra_ivsort_merge(a: Vec<Val>, b: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     }
 }
 
+/// Collects an ascending run of intervals (none ordered before its predecessor by (start, vreg ID), the order of
+/// xa-air-ra-cmp-iv-start-lt) from `xs` after `prev`, reversed in `acc`; returns `(reversed-run . rest)`.
+pub fn xa_air_ra_ivsort_asc(xs: Val, prev: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(acc, xs)
+    } else {
+        let x = head(xs);
+        let sx = x[2];
+        let sp = prev[2];
+        if ((sx < sp) || ((sx == sp) && (x[0] < prev[0]))) {
+            cons(acc, xs)
+        } else {
+            xa_air_ra_ivsort_asc(tail(xs), x, cons(x, acc))
+        }
+    }
+}
+
+/// Collects a strictly descending run of intervals by (start, vreg ID) (accumulated ascending); returns `(run . rest)`.
+pub fn xa_air_ra_ivsort_desc(xs: Val, prev: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(acc, xs)
+    } else {
+        let x = head(xs);
+        let sx = x[2];
+        let sp = prev[2];
+        if ((sx < sp) || ((sx == sp) && (x[0] < prev[0]))) {
+            xa_air_ra_ivsort_desc(tail(xs), x, cons(x, acc))
+        } else {
+            cons(acc, xs)
+        }
+    }
+}
+
+/// Natural ascending runs of an interval list by (start, vreg ID), in order: xa-air-ra-nat-runs specialized to the
+/// interval order so the hot interval sort makes no comparator call per element.
+pub fn xa_air_ra_ivsort_runs(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let x0 = head(xs);
+        let rest = tail(xs);
+        if (pairp(rest) &&
+            al_truthy({
+                let x1 = head(rest);
+                let s1 = x1[2];
+                let s0 = x0[2];
+                ((s1 < s0) || ((s1 == s0) && (x1[0] < x0[0])))
+            })) {
+            let r = xa_air_ra_ivsort_desc(rest, x0, vec![x0]);
+            xa_air_ra_ivsort_runs(tail(r), cons(head(r), acc))
+        } else {
+            let r = xa_air_ra_ivsort_asc(rest, x0, vec![x0]);
+            xa_air_ra_ivsort_runs(tail(r), cons(reverse(head(r)), acc))
+        }
+    }
+}
+
 /// Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
 pub fn xa_air_ra_msort_pass(runs: Vec<Val>, cmp_kind: Val, acc: Vec<Val>) -> Vec<Val> {
     if runs.is_none() {
@@ -648,7 +740,7 @@ pub fn xa_air_ra_sort(xs: Vec<Val>, cmp_kind: Val) -> Vec<Val> {
     } else if al_eq(cmp_kind, sym("int")) {
         xa_air_ra_sort_by(xs, xa_air_ra_cmp_int_lt)
     } else if al_eq(cmp_kind, sym("iv-start")) {
-        xa_air_ra_msort_outer(xa_air_ra_nat_runs(xs, xa_air_ra_cmp_iv_start_lt, None), cmp_kind)
+        xa_air_ra_msort_outer(xa_air_ra_ivsort_runs(xs, None), cmp_kind)
     } else if al_eq(cmp_kind, sym("pair-car-int")) {
         xa_air_ra_sort_by(xs, xa_air_ra_cmp_pair_car_lt)
     } else if al_eq(cmp_kind, sym("str")) {
@@ -1483,7 +1575,7 @@ pub fn xa_air_ra_bridge_vregs_loop(vars: Val, valtbl: Val, vid: Val, vmap: Val, 
         vec![vmap, vrep_m, xa_air_list_to_vec(reverse(acc))]
     } else {
         let nm = head(vars);
-        let ty = xa_air_v_val_type(nm, valtbl);
+        let ty = nth(1, (if valtbl.is_none() { None } else { valtbl.get(nm) }));
         let rep = xa_air_ra_norm_rep((if ty.is_none() { "val" } else { ty }));
         xa_air_ra_bridge_vregs_loop(tail(vars), valtbl, al_wrap((vid + 1)), map_put(vmap, nm, vid), map_put(vrep_m, vid, rep), cons(vec![vid, nm, rep], acc))
     }
@@ -2059,7 +2151,7 @@ pub fn xa_air_ra_bridge_catch_enters_insts(insts: Val, i: Val, n: Val, bmap: Val
 pub fn xa_air_ra_bridge_any_flag_p(minsts: Val, mask: Val) -> Val {
     if minsts.is_none() {
         None
-    } else if (!((xa_air_ra_minst_flags(head(minsts)) & mask) == 0)) {
+    } else if (!((head(minsts)[4] & mask) == 0)) {
         true
     } else {
         xa_air_ra_bridge_any_flag_p(tail(minsts), mask)
@@ -2206,20 +2298,20 @@ pub fn xa_air_ra_cold_name_p(nm: Val) -> Val {
 /// Heuristically identifies cold blocks (cold/handler attr, trap/tailcall terminator, or slow/err/oob label) to defer in layout.
 pub fn xa_air_ra_rpo_cold_blk_p(blk: Val) -> Val {
     al_or(
-        xa_air_ra_mblk_cold_p(blk),
+        blk[2],
         || al_or(
-            xa_air_ra_mblk_handler_p(blk),
+            blk[7],
             || {
-                let minsts = xa_air_ra_mblk_minsts(blk);
+                let minsts = blk[4];
                 let nm = minsts.len();
-                let tm_op = (if (nm > 0) { xa_air_ra_minst_op(al_vec_ref(minsts, al_wrap((nm - 1)))) } else { "" });
+                let tm_op = (if (nm > 0) { (al_vec_ref(minsts, al_wrap((nm - 1))))[0] } else { "" });
                 al_or(
                     xa_air_v_tailcall_op_p(tm_op),
                     || if (tm_op == "trap") {
                         true
                     } else {
                         {
-                            let bn = xa_air_ra_mblk_name(blk);
+                            let bn = blk[1];
                             xa_air_ra_cold_name_p((if stringp(bn) { bn } else { bn.to_string() }))
                         }
                     }
@@ -2254,12 +2346,13 @@ pub fn xa_air_ra_rpo_split_succs(succs: Val, cold_v: Val, hot_acc: Val, cold_acc
     }
 }
 
-/// Block-id sets for the DFS walks: a fixnum bitmask when the function has at most 60 blocks, else a map.
+/// Block-id sets for the DFS walks: a fixnum bitmask when the function has at most 60 blocks, else a persistent
+/// i64-vec of 32-bit words (an update copies only nblks/32 words, no map node).
 pub fn xa_air_ra_bset_new(nblks: Val) -> Val {
     if (nblks <= 60) {
         0
     } else {
-        HashMap::new()
+        vec![0; (al_wrap(((nblks >> 5) + 1))) as usize]
     }
 }
 
@@ -2268,7 +2361,7 @@ pub fn xa_air_ra_bset_has(bs: Val, b: Val) -> Val {
     if numberp(bs) {
         (!((bs & al_wrap((1 << (b & 63)))) == 0))
     } else {
-        (!bs.get(b).is_none())
+        (!((al_vec_ref(bs, (b >> 5)) & al_wrap((1 << ((b & 31) & 63)))) == 0))
     }
 }
 
@@ -2277,7 +2370,8 @@ pub fn xa_air_ra_bset_add(bs: Val, b: Val) -> Val {
     if numberp(bs) {
         (bs | al_wrap((1 << (b & 63))))
     } else {
-        map_put(bs, b, true)
+        let w = (b >> 5);
+        i64_vec_set(bs, w, (al_vec_ref(bs, w) | al_wrap((1 << ((b & 31) & 63)))))
     }
 }
 
@@ -2286,7 +2380,8 @@ pub fn xa_air_ra_bset_del(bs: Val, b: Val) -> Val {
     if numberp(bs) {
         xa_air_ra_bm_andnot(bs, al_wrap((1 << (b & 63))))
     } else {
-        map_put(bs, b, None)
+        let w = (b >> 5);
+        i64_vec_set(bs, w, xa_air_ra_bm_andnot(al_vec_ref(bs, w), al_wrap((1 << ((b & 31) & 63)))))
     }
 }
 
@@ -2328,7 +2423,7 @@ pub fn xa_air_ra_rpo_heads_loop(stk: Val, blks: Val, nblks: Val, vis: Val, onstk
             } else if al_truthy(xa_air_ra_bset_has(vis, s)) {
                 xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
             } else {
-                xa_air_ra_rpo_heads_loop(cons(cons(s, xa_air_ra_mblk_succs(al_vec_ref(blks, s))), nstk), blks, nblks, xa_air_ra_bset_add(vis, s), xa_air_ra_bset_add(onstk, s), heads)
+                xa_air_ra_rpo_heads_loop(cons(cons(s, (al_vec_ref(blks, s))[5]), nstk), blks, nblks, xa_air_ra_bset_add(vis, s), xa_air_ra_bset_add(onstk, s), heads)
             }
         }
     }
@@ -2363,7 +2458,7 @@ pub fn xa_air_ra_rpo_loop_split(succs: Val, inl: Val, out_acc: Val, in_acc: Val)
 /// the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
 /// loop-carried values then cover only the loop, not the code after it).
 pub fn xa_air_ra_rpo_order_succs(bid: Val, blks: Val, cold_v: Val, heads: Val, nblks: Val) -> Val {
-    let ss = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, bid)), cold_v, None, None);
+    let ss = xa_air_ra_rpo_split_succs((al_vec_ref(blks, bid))[5], cold_v, None, None);
     if (pairp(ss) && pairp(tail(ss)) && heads.contains_key(bid)) {
         xa_air_ra_rpo_loop_split(ss, heads.get(bid), None, None)
     } else {
@@ -2414,7 +2509,7 @@ pub fn xa_air_ra_rpo_partition_cold(order: Val, blks: Val, hot_acc: Val, cold_ac
         xa_append_fast(reverse(hot_acc), reverse(cold_acc))
     } else {
         let bid = head(order);
-        let cold_p = xa_air_ra_mblk_cold_p(al_vec_ref(blks, bid));
+        let cold_p = (al_vec_ref(blks, bid))[2];
         if al_truthy(cold_p) {
             xa_air_ra_rpo_partition_cold(tail(order), blks, hot_acc, cons(bid, cold_acc))
         } else {
@@ -2425,19 +2520,19 @@ pub fn xa_air_ra_rpo_partition_cold(order: Val, blks: Val, hot_acc: Val, cold_ac
 
 /// Computes the linear block order for interval numbering with entry block 0 first and cold/unreachable blocks last.
 pub fn xa_air_ra_rpo_order(mfn: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let blks = mfn[3];
     xa_air_ra_rpo_order_cv(mfn, xa_air_ra_rpo_cold_vec_loop(blks, 0, blks.len(), None))
 }
 
 /// xa-air-ra-rpo-order with the per-block cold predicates `cold-v` already computed.
 pub fn xa_air_ra_rpo_order_cv(mfn: Val, cold_v: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let blks = mfn[3];
     let nblks = blks.len();
     if (nblks == 0) {
         None
     } else {
         let s00 = xa_air_ra_bset_add(xa_air_ra_bset_new(nblks), 0);
-        let heads = xa_air_ra_rpo_heads_loop(vec![cons(0, xa_air_ra_mblk_succs(blks[0]))], blks, nblks, s00, s00, HashMap::new());
+        let heads = xa_air_ra_rpo_heads_loop(vec![cons(0, blks[0][5])], blks, nblks, s00, s00, HashMap::new());
         let s0 = xa_air_ra_rpo_order_succs(0, blks, cold_v, heads, nblks);
         let res0 = xa_air_ra_rpo_dfs_loop(vec![cons(0, s0)], blks, cold_v, heads, nblks, s00, None);
         let reach_rpo = tail(res0);
@@ -2451,7 +2546,7 @@ pub fn xa_air_ra_liv_opnds_vids(opnds: Val, acc: Val) -> Val {
     if opnds.is_none() {
         acc
     } else {
-        xa_air_ra_liv_opnds_vids(tail(opnds), cons(xa_air_ra_opnd_vid(head(opnds)), acc))
+        xa_air_ra_liv_opnds_vids(tail(opnds), cons(head(opnds)[1], acc))
     }
 }
 
@@ -2488,7 +2583,7 @@ pub fn xa_air_ra_liv_scan_use_opnds(opnds: Val, def_m: Val, use_m: Val, use_acc:
     if opnds.is_none() {
         cons(use_m, use_acc)
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if ((!def_m.contains_key(v)) && (!use_m.contains_key(v))) {
             xa_air_ra_liv_scan_use_opnds(tail(opnds), def_m, map_put(use_m, v, true), cons(v, use_acc))
         } else {
@@ -2502,7 +2597,7 @@ pub fn xa_air_ra_liv_scan_def_opnds(opnds: Val, def_m: Val, def_acc: Val) -> Val
     if opnds.is_none() {
         cons(def_m, def_acc)
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if (!def_m.contains_key(v)) {
             xa_air_ra_liv_scan_def_opnds(tail(opnds), map_put(def_m, v, true), cons(v, def_acc))
         } else {
@@ -2517,8 +2612,8 @@ pub fn xa_air_ra_liv_blk_ud_insts(minsts: Val, i: Val, n: Val, use_m: Val, def_m
         cons(xa_air_ra_iset_from_list(use_acc), xa_air_ra_iset_from_list(def_acc))
     } else {
         let mi = al_vec_ref(minsts, i);
-        let r1 = xa_air_ra_liv_scan_use_opnds(xa_air_ra_minst_uses(mi), def_m, use_m, use_acc);
-        let r2 = xa_air_ra_liv_scan_def_opnds(xa_air_ra_minst_defs(mi), def_m, def_acc);
+        let r1 = xa_air_ra_liv_scan_use_opnds(mi[1], def_m, use_m, use_acc);
+        let r2 = xa_air_ra_liv_scan_def_opnds(mi[2], def_m, def_acc);
         xa_air_ra_liv_blk_ud_insts(minsts, al_wrap((i + 1)), n, head(r1), head(r2), tail(r1), tail(r2))
     }
 }
@@ -2539,7 +2634,7 @@ pub fn xa_air_ra_liv_small_uses(opnds: Val, defs: Val, acc: Val) -> Val {
     if opnds.is_none() {
         acc
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         xa_air_ra_liv_small_uses(tail(opnds), defs, (if al_truthy(xa_air_ra_memq_int(v, defs)) { acc } else { cons(v, acc) }))
     }
 }
@@ -2549,7 +2644,7 @@ pub fn xa_air_ra_liv_small_defs(opnds: Val, acc: Val) -> Val {
     if opnds.is_none() {
         acc
     } else {
-        xa_air_ra_liv_small_defs(tail(opnds), cons(xa_air_ra_opnd_vid(head(opnds)), acc))
+        xa_air_ra_liv_small_defs(tail(opnds), cons(head(opnds)[1], acc))
     }
 }
 
@@ -2560,7 +2655,7 @@ pub fn xa_air_ra_liv_small_ud_insts(minsts: Val, i: Val, n: Val, use_acc: Val, d
         cons(xa_air_ra_iset_from_list(use_acc), xa_air_ra_iset_from_list(def_acc))
     } else {
         let mi = al_vec_ref(minsts, i);
-        xa_air_ra_liv_small_ud_insts(minsts, al_wrap((i + 1)), n, xa_air_ra_liv_small_uses(xa_air_ra_minst_uses(mi), def_acc, use_acc), xa_air_ra_liv_small_defs(xa_air_ra_minst_defs(mi), def_acc))
+        xa_air_ra_liv_small_ud_insts(minsts, al_wrap((i + 1)), n, xa_air_ra_liv_small_uses(mi[1], def_acc, use_acc), xa_air_ra_liv_small_defs(mi[2], def_acc))
     }
 }
 
@@ -2652,11 +2747,11 @@ pub fn xa_air_ra_liv_precompute_loop(blks: Val, i: Val, nblks: Val, use_acc: Val
         ]
     } else {
         let blk = al_vec_ref(blks, i);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let ud = xa_air_ra_liv_blk_ud(minsts);
-        let p_iset = xa_air_ra_iset_from_list(xa_air_ra_mblk_params(blk));
-        let ec_map = xa_air_ra_liv_ec_map_loop(xa_air_ra_mblk_edge_copies(blk), None);
-        let pm1 = xa_air_ra_liv_add_preds(xa_air_ra_mblk_succs(blk), i, nblks, preds_map);
+        let p_iset = xa_air_ra_iset_from_list(blk[3]);
+        let ec_map = xa_air_ra_liv_ec_map_loop(blk[6], None);
+        let pm1 = xa_air_ra_liv_add_preds(blk[5], i, nblks, preds_map);
         xa_air_ra_liv_precompute_loop(blks, al_wrap((i + 1)), nblks, cons(head(ud), use_acc), cons(tail(ud), def_acc), cons(p_iset, param_acc), cons(ec_map, ec_acc), pm1)
     }
 }
@@ -2729,10 +2824,13 @@ pub fn xa_air_ra_liv_compute_out(succs: Val, nblks: Val, live_in: Val, param_vec
         let s = head(succs);
         if ((s >= 0) && (s < nblks)) {
             let s_in = live_in.get(s);
-            let s_params = al_vec_ref(param_vec, s);
             let ec_srcs = xa_air_ra_alist_get_int(s, ec_map);
-            let edge_live = xa_air_ra_iset_union(xa_air_ra_iset_diff(s_in, s_params), ec_srcs);
-            xa_air_ra_liv_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, xa_air_ra_iset_union(acc, edge_live))
+            let acc1 = if s_in.is_none() {
+                acc
+            } else {
+                xa_air_ra_iset_union_diff(acc, s_in, al_vec_ref(param_vec, s))
+            };
+            xa_air_ra_liv_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, (if ec_srcs.is_none() { acc1 } else { xa_air_ra_iset_union(acc1, ec_srcs) }))
         } else {
             xa_air_ra_liv_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, acc)
         }
@@ -2751,10 +2849,10 @@ pub fn xa_air_ra_liv_wl_loop(q: Val, in_wl: Val, blks: Val, nblks: Val, use_vec:
         let q1 = tail(pop);
         let in_wl1 = xa_air_ra_wl_del(in_wl, bid);
         let blk = al_vec_ref(blks, bid);
-        let succs = xa_air_ra_mblk_succs(blk);
+        let succs = blk[5];
         let ec_map = al_vec_ref(ec_vec, bid);
         let new_out = xa_air_ra_liv_compute_out(succs, nblks, live_in, param_vec, ec_map, None);
-        let new_in = xa_air_ra_iset_union(al_vec_ref(use_vec, bid), xa_air_ra_iset_diff(new_out, al_vec_ref(def_vec, bid)));
+        let new_in = xa_air_ra_iset_union_diff(al_vec_ref(use_vec, bid), new_out, al_vec_ref(def_vec, bid));
         let old_in = live_in.get(bid);
         let old_out = live_out.get(bid);
         let live_out1 = if al_truthy(xa_air_ra_iset_eq_p(old_out, new_out)) {
@@ -2786,7 +2884,7 @@ pub fn xa_air_ra_liv_vregs_bm_ok_p(vregs: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         true
     } else {
-        let vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i));
+        let vid = (al_vec_ref(vregs, i))[0];
         if (numberp(vid) && (vid >= 0) && (vid < 60)) {
             xa_air_ra_liv_vregs_bm_ok_p(vregs, al_wrap((i + 1)), n)
         } else {
@@ -2802,7 +2900,7 @@ pub fn xa_air_ra_liv_bm_scan_uses(opnds: Val, def_bm: Val, use_bm: Val) -> Val {
     } else if (use_bm < 0) {
         -1
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if ((!numberp(v)) || (v < 0) || (v >= 60)) {
             -1
         } else {
@@ -2821,7 +2919,7 @@ pub fn xa_air_ra_liv_bm_scan_defs(opnds: Val, def_bm: Val) -> Val {
     if opnds.is_none() {
         def_bm
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if ((!numberp(v)) || (v < 0) || (v >= 60)) {
             -1
         } else {
@@ -2836,12 +2934,12 @@ pub fn xa_air_ra_liv_bm_blk_ud_insts(minsts: Val, i: Val, n: Val, use_bm: Val, d
         vec![use_bm, def_bm, has_a]
     } else {
         let mi = al_vec_ref(minsts, i);
-        let ha = (if al_truthy(has_a) { has_a } else { (!((xa_air_ra_minst_flags(mi) & 16) == 0)) });
-        let ubm = xa_air_ra_liv_bm_scan_uses(xa_air_ra_minst_uses(mi), def_bm, use_bm);
+        let ha = (if al_truthy(has_a) { has_a } else { (!((mi[4] & 16) == 0)) });
+        let ubm = xa_air_ra_liv_bm_scan_uses(mi[1], def_bm, use_bm);
         if (ubm < 0) {
             None
         } else {
-            let dbm = xa_air_ra_liv_bm_scan_defs(xa_air_ra_minst_defs(mi), def_bm);
+            let dbm = xa_air_ra_liv_bm_scan_defs(mi[2], def_bm);
             if (dbm < 0) {
                 None
             } else {
@@ -2901,20 +2999,20 @@ pub fn xa_air_ra_liv_bm_precompute_loop(blks: Val, i: Val, nblks: Val, use_acc: 
         ]
     } else {
         let blk = al_vec_ref(blks, i);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let ud = xa_air_ra_liv_bm_blk_ud_insts(minsts, 0, minsts.len(), 0, 0, has_a);
         if ud.is_none() {
             None
         } else {
-            let p_bm = xa_air_ra_bm_from_list_loop(xa_air_ra_mblk_params(blk), 0);
+            let p_bm = xa_air_ra_bm_from_list_loop(blk[3], 0);
             if (p_bm < 0) {
                 None
             } else {
-                let ec_map = xa_air_ra_liv_bm_ec_map_loop(xa_air_ra_mblk_edge_copies(blk), None);
+                let ec_map = xa_air_ra_liv_bm_ec_map_loop(blk[6], None);
                 if ec_map.is_none() {
                     None
                 } else {
-                    let pm1 = xa_air_ra_liv_add_preds(xa_air_ra_mblk_succs(blk), i, nblks, preds_map);
+                    let pm1 = xa_air_ra_liv_add_preds(blk[5], i, nblks, preds_map);
                     xa_air_ra_liv_bm_precompute_loop(blks, al_wrap((i + 1)), nblks, cons(nth(0, ud), use_acc), cons(nth(1, ud), def_acc), cons(p_bm, param_acc), cons(ec_map, ec_acc), pm1, nth(2, ud))
                 }
             }
@@ -2980,7 +3078,7 @@ pub fn xa_air_ra_liv_bm_wl_loop(q: Val, in_wl: Val, bm_wl_p: Val, blks: Val, nbl
             map_del(in_wl, bid)
         };
         let blk = al_vec_ref(blks, bid);
-        let succs = xa_air_ra_mblk_succs(blk);
+        let succs = blk[5];
         let ec_map = al_vec_ref(ec_vec, bid);
         let new_out = xa_air_ra_liv_bm_compute_out(succs, nblks, states, param_vec, ec_map, 0);
         let new_in = (al_vec_ref(use_vec, bid) | xa_air_ra_bm_andnot(new_out, al_vec_ref(def_vec, bid)));
@@ -3018,7 +3116,7 @@ fn xa_air_ra_liv_bm_decode(i: Val, n: Val, states: Val, ins: Val, outs: Val) -> 
 
 /// General unbounded-vreg backward liveness solver using sorted integer sets and a bounded FIFO worklist.
 pub fn xa_air_ra_liveness_general(mfn: Val, order: Val, max_iters: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let blks = mfn[3];
     let nblks = blks.len();
     let pre = xa_air_ra_liv_precompute_loop(blks, 0, nblks, None, None, None, None, HashMap::new());
     let use_vec = nth(0, pre);
@@ -3045,7 +3143,7 @@ pub fn xa_air_ra_liv_vregs_lim_ok_p(vregs: Val, i: Val, n: Val, lim: Val) -> Val
     if (i >= n) {
         true
     } else {
-        let vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i));
+        let vid = (al_vec_ref(vregs, i))[0];
         if (numberp(vid) && (vid >= 0) && (vid < lim)) {
             xa_air_ra_liv_vregs_lim_ok_p(vregs, al_wrap((i + 1)), n, lim)
         } else {
@@ -3060,7 +3158,7 @@ pub fn xa_air_ra_liv_bm2_scan_uses(opnds: Val, d0: Val, d1: Val, u0: Val, u1: Va
     if opnds.is_none() {
         cons(u0, u1)
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if ((!numberp(v)) || (v < 0) || (v >= 120)) {
             None
         } else if (v < 60) {
@@ -3078,7 +3176,7 @@ pub fn xa_air_ra_liv_bm2_scan_defs(opnds: Val, d0: Val, d1: Val) -> Val {
     if opnds.is_none() {
         cons(d0, d1)
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if ((!numberp(v)) || (v < 0) || (v >= 120)) {
             None
         } else if (v < 60) {
@@ -3095,12 +3193,12 @@ pub fn xa_air_ra_liv_bm2_blk_ud(minsts: Val, i: Val, n: Val, u0: Val, u1: Val, d
         vec![cons(u0, u1), cons(d0, d1), has_a]
     } else {
         let mi = al_vec_ref(minsts, i);
-        let ha = (if al_truthy(has_a) { has_a } else { (!((xa_air_ra_minst_flags(mi) & 16) == 0)) });
-        let ur = xa_air_ra_liv_bm2_scan_uses(xa_air_ra_minst_uses(mi), d0, d1, u0, u1);
+        let ha = (if al_truthy(has_a) { has_a } else { (!((mi[4] & 16) == 0)) });
+        let ur = xa_air_ra_liv_bm2_scan_uses(mi[1], d0, d1, u0, u1);
         if ur.is_none() {
             None
         } else {
-            let dr = xa_air_ra_liv_bm2_scan_defs(xa_air_ra_minst_defs(mi), d0, d1);
+            let dr = xa_air_ra_liv_bm2_scan_defs(mi[2], d0, d1);
             if dr.is_none() {
                 None
             } else {
@@ -3177,20 +3275,20 @@ pub fn xa_air_ra_liv_bm2_precompute(blks: Val, i: Val, nblks: Val, use_acc: Val,
         ]
     } else {
         let blk = al_vec_ref(blks, i);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let ud = xa_air_ra_liv_bm2_blk_ud(minsts, 0, minsts.len(), 0, 0, 0, 0, has_a);
         if ud.is_none() {
             None
         } else {
-            let p_bm = xa_air_ra_bm2_from_list(xa_air_ra_mblk_params(blk), 0, 0);
+            let p_bm = xa_air_ra_bm2_from_list(blk[3], 0, 0);
             if p_bm.is_none() {
                 None
             } else {
-                let ec_map = xa_air_ra_liv_bm2_ec_map(xa_air_ra_mblk_edge_copies(blk), None);
+                let ec_map = xa_air_ra_liv_bm2_ec_map(blk[6], None);
                 if ec_map.is_none() {
                     None
                 } else {
-                    xa_air_ra_liv_bm2_precompute(blks, al_wrap((i + 1)), nblks, cons(nth(0, ud), use_acc), cons(nth(1, ud), def_acc), cons(p_bm, param_acc), cons(ec_map, ec_acc), xa_air_ra_liv_add_preds(xa_air_ra_mblk_succs(blk), i, nblks, preds_map), nth(2, ud))
+                    xa_air_ra_liv_bm2_precompute(blks, al_wrap((i + 1)), nblks, cons(nth(0, ud), use_acc), cons(nth(1, ud), def_acc), cons(p_bm, param_acc), cons(ec_map, ec_acc), xa_air_ra_liv_add_preds(blk[5], i, nblks, preds_map), nth(2, ud))
                 }
             }
         }
@@ -3234,7 +3332,7 @@ pub fn xa_air_ra_liv_bm2_wl_loop(q: Val, in_wl: Val, bm_wl_p: Val, blks: Val, nb
             map_del(in_wl, bid)
         };
         let blk = al_vec_ref(blks, bid);
-        let no = xa_air_ra_liv_bm2_compute_out(xa_air_ra_mblk_succs(blk), nblks, live_in, param_vec, al_vec_ref(ec_vec, bid), 0, 0);
+        let no = xa_air_ra_liv_bm2_compute_out(blk[5], nblks, live_in, param_vec, al_vec_ref(ec_vec, bid), 0, 0);
         let uv = al_vec_ref(use_vec, bid);
         let dv = al_vec_ref(def_vec, bid);
         let ni0 = (head(uv) | xa_air_ra_bm_andnot(head(no), head(dv)));
@@ -3283,7 +3381,7 @@ pub fn xa_air_ra_liv_bm4_scan_uses(opnds: Val, d0: Val, d1: Val, d2: Val, d3: Va
     if opnds.is_none() {
         vec![u0, u1, u2, u3]
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if ((!numberp(v)) || (v < 0) || (v >= 240)) {
             None
         } else if (v < 120) {
@@ -3309,7 +3407,7 @@ pub fn xa_air_ra_liv_bm4_scan_defs(opnds: Val, d0: Val, d1: Val, d2: Val, d3: Va
     if opnds.is_none() {
         vec![d0, d1, d2, d3]
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if ((!numberp(v)) || (v < 0) || (v >= 240)) {
             None
         } else if (v < 120) {
@@ -3332,12 +3430,12 @@ pub fn xa_air_ra_liv_bm4_blk_ud(minsts: Val, i: Val, n: Val, u0: Val, u1: Val, u
         vec![vec![u0, u1, u2, u3], vec![d0, d1, d2, d3], has_a]
     } else {
         let mi = al_vec_ref(minsts, i);
-        let ha = (if al_truthy(has_a) { has_a } else { (!((xa_air_ra_minst_flags(mi) & 16) == 0)) });
-        let ur = xa_air_ra_liv_bm4_scan_uses(xa_air_ra_minst_uses(mi), d0, d1, d2, d3, u0, u1, u2, u3);
+        let ha = (if al_truthy(has_a) { has_a } else { (!((mi[4] & 16) == 0)) });
+        let ur = xa_air_ra_liv_bm4_scan_uses(mi[1], d0, d1, d2, d3, u0, u1, u2, u3);
         if ur.is_none() {
             None
         } else {
-            let dr = xa_air_ra_liv_bm4_scan_defs(xa_air_ra_minst_defs(mi), d0, d1, d2, d3);
+            let dr = xa_air_ra_liv_bm4_scan_defs(mi[2], d0, d1, d2, d3);
             if dr.is_none() {
                 None
             } else {
@@ -3430,20 +3528,20 @@ pub fn xa_air_ra_liv_bm4_precompute(blks: Val, i: Val, nblks: Val, use_acc: Val,
         ]
     } else {
         let blk = al_vec_ref(blks, i);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let ud = xa_air_ra_liv_bm4_blk_ud(minsts, 0, minsts.len(), 0, 0, 0, 0, 0, 0, 0, 0, has_a);
         if ud.is_none() {
             None
         } else {
-            let p_bm = xa_air_ra_bm4_from_list(xa_air_ra_mblk_params(blk), 0, 0, 0, 0);
+            let p_bm = xa_air_ra_bm4_from_list(blk[3], 0, 0, 0, 0);
             if p_bm.is_none() {
                 None
             } else {
-                let ec_map = xa_air_ra_liv_bm4_ec_map(xa_air_ra_mblk_edge_copies(blk), None);
+                let ec_map = xa_air_ra_liv_bm4_ec_map(blk[6], None);
                 if ec_map.is_none() {
                     None
                 } else {
-                    xa_air_ra_liv_bm4_precompute(blks, al_wrap((i + 1)), nblks, cons(nth(0, ud), use_acc), cons(nth(1, ud), def_acc), cons(p_bm, param_acc), cons(ec_map, ec_acc), xa_air_ra_liv_add_preds(xa_air_ra_mblk_succs(blk), i, nblks, preds_map), nth(2, ud))
+                    xa_air_ra_liv_bm4_precompute(blks, al_wrap((i + 1)), nblks, cons(nth(0, ud), use_acc), cons(nth(1, ud), def_acc), cons(p_bm, param_acc), cons(ec_map, ec_acc), xa_air_ra_liv_add_preds(blk[5], i, nblks, preds_map), nth(2, ud))
                 }
             }
         }
@@ -3487,7 +3585,7 @@ pub fn xa_air_ra_liv_bm4_wl_loop(q: Val, in_wl: Val, bm_wl_p: Val, blks: Val, nb
             map_del(in_wl, bid)
         };
         let blk = al_vec_ref(blks, bid);
-        let no = xa_air_ra_liv_bm4_compute_out(xa_air_ra_mblk_succs(blk), nblks, live_in, param_vec, al_vec_ref(ec_vec, bid), 0, 0, 0, 0);
+        let no = xa_air_ra_liv_bm4_compute_out(blk[5], nblks, live_in, param_vec, al_vec_ref(ec_vec, bid), 0, 0, 0, 0);
         let uv = al_vec_ref(use_vec, bid);
         let dv = al_vec_ref(def_vec, bid);
         let ni0 = (uv[0] | xa_air_ra_bm_andnot(no[0], dv[0]));
@@ -3535,9 +3633,9 @@ pub fn xa_air_ra_liv_bm4_map_to_vec(i: Val, n: Val, m: Val, acc: Val) -> Val {
 /// Top-level liveness entry point dispatching to 60-bit, 120-bit, or 240-bit bitmask solvers before falling back
 /// to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`.
 pub fn xa_air_ra_liveness(mfn: Val, order: Val, max_iters: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let blks = mfn[3];
     let nblks = blks.len();
-    let vregs = xa_air_ra_mfn_vregs(mfn);
+    let vregs = mfn[2];
     let nv = vregs.len();
     if (nblks == 0) {
         vec![vec![], vec![], 0, None, None]
@@ -3753,7 +3851,7 @@ pub fn xa_air_ra_iv_tied2(iv: Val) -> Val {
 pub fn xa_air_ra_iv_class(iv: Val) -> Val {
     let r = xa_air_ra_iv_croot(iv);
     if r.is_none() {
-        xa_air_ra_iv_vid(iv)
+        iv[0]
     } else {
         r
     }
@@ -3844,7 +3942,7 @@ pub fn xa_air_ra_assign_arena_ids_insts(minsts: Val, i: Val, n: Val, bid: Val, n
     if (i >= n) {
         cons(next_rid, id_map)
     } else {
-        let fl = xa_air_ra_minst_flags(al_vec_ref(minsts, i));
+        let fl = (al_vec_ref(minsts, i))[4];
         if (!((fl & 16) == 0)) {
             xa_air_ra_assign_arena_ids_insts(minsts, al_wrap((i + 1)), n, bid, al_wrap((next_rid + 1)), map_put(id_map, xa_air_ra_arena_id_key(bid, i), next_rid))
         } else {
@@ -3859,7 +3957,7 @@ pub fn xa_air_ra_assign_arena_ids_blks(blks: Val, i: Val, n: Val, next_rid: Val,
         id_map
     } else {
         let blk = al_vec_ref(blks, i);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let r = xa_air_ra_assign_arena_ids_insts(minsts, 0, minsts.len(), i, next_rid, id_map);
         xa_air_ra_assign_arena_ids_blks(blks, al_wrap((i + 1)), n, head(r), tail(r))
     }
@@ -3967,9 +4065,9 @@ pub fn xa_air_ra_compute_must_spill_loop(blks: Val, ord: Val, live_in: Val, m: V
     } else {
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
-        if al_truthy(xa_air_ra_mblk_handler_p(blk)) {
+        if al_truthy(blk[7]) {
             let lin = al_vec_ref(live_in, bid);
-            let ps = xa_air_ra_iset_from_list(xa_air_ra_mblk_params(blk));
+            let ps = xa_air_ra_iset_from_list(blk[3]);
             let nonp = xa_air_ra_iset_diff(lin, ps);
             xa_air_ra_compute_must_spill_loop(blks, tail(ord), live_in, xa_air_ra_wl_set_loop(nonp, m))
         } else {
@@ -4031,8 +4129,8 @@ pub fn xa_air_ra_iv_extend_uses(uses: Val, ipos: Val, st_p: Val, spans: Val, fix
         cons(spans, fixed_ev)
     } else {
         let u = head(uses);
-        let vid = xa_air_ra_opnd_vid(u);
-        let con = xa_air_ra_opnd_con(u);
+        let vid = u[1];
+        let con = u[2];
         let sp1 = (if al_truthy(st_p) { xa_air_ra_iv_note_start(vid, ipos, spans) } else { spans });
         let fe1 = if (pairp(con) && al_eq(head(con), sym("fixed"))) {
             cons(cons(vid, nth(1, con)), fixed_ev)
@@ -4050,8 +4148,8 @@ pub fn xa_air_ra_iv_extend_defs(defs: Val, uses: Val, ipos: Val, cur_rid: Val, s
         vec![spans, fixed_ev, tied_ev, arena_m]
     } else {
         let d = head(defs);
-        let vid = xa_air_ra_opnd_vid(d);
-        let con = xa_air_ra_opnd_con(d);
+        let vid = d[1];
+        let con = d[2];
         let dpos = (if al_eq(con, sym("early")) { ipos } else { al_wrap((ipos + 1)) });
         let sp1 = (if (!al_truthy(st_p)) { spans } else { (if al_eq(con, sym("early")) { xa_air_ra_iv_note_start_min(vid, dpos, spans) } else { xa_air_ra_iv_note_start(vid, dpos, spans) }) });
         let fm1 = if (pairp(con) && al_eq(head(con), sym("fixed"))) {
@@ -4063,7 +4161,7 @@ pub fn xa_air_ra_iv_extend_defs(defs: Val, uses: Val, ipos: Val, cur_rid: Val, s
             {
                 let uidx = nth(1, con);
                 if (numberp(uidx) && (uidx >= 0) && (uidx < xa_list_len(uses))) {
-                    cons(cons(vid, xa_air_ra_opnd_vid(nth(uidx, uses))), tied_ev)
+                    cons(cons(vid, (nth(uidx, uses))[1]), tied_ev)
                 } else {
                     tied_ev
                 }
@@ -4090,7 +4188,7 @@ pub fn xa_air_ra_iv_mark_vids_arena(vids: Val, rid: Val, arena_m: Val) -> Val {
 pub fn xa_air_ra_opnds_plain_p(opnds: Val) -> Val {
     if opnds.is_none() {
         true
-    } else if pairp(xa_air_ra_opnd_con(head(opnds))) {
+    } else if pairp(head(opnds)[2]) {
         None
     } else {
         xa_air_ra_opnds_plain_p(tail(opnds))
@@ -4104,9 +4202,9 @@ pub fn xa_air_ra_walk_soft_uses(uses: Val, ipos: Val, acc: Val) -> Val {
         acc
     } else {
         let u = head(uses);
-        let con = xa_air_ra_opnd_con(u);
+        let con = u[2];
         xa_air_ra_walk_soft_uses(tail(uses), ipos, if (pairp(con) && al_eq(head(con), sym("fixed"))) {
-            cons(cons(nth(1, con), cons(ipos, xa_air_ra_opnd_vid(u))), acc)
+            cons(cons(nth(1, con), cons(ipos, u[1])), acc)
         } else {
             acc
         })
@@ -4142,11 +4240,11 @@ pub fn xa_air_ra_iv_walk_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bid:
     } else {
         let ipos = al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1))))));
         let mi = al_vec_ref(minsts, i);
-        let uses = xa_air_ra_minst_uses(mi);
-        let defs = xa_air_ra_minst_defs(mi);
-        let clobs = xa_air_ra_minst_clobbers(mi);
-        let fl = xa_air_ra_minst_flags(mi);
-        let tcall_p = (if ((fl & 3) == 0) { None } else { xa_air_v_tailcall_op_p(xa_air_ra_minst_op(mi)) });
+        let uses = mi[1];
+        let defs = mi[2];
+        let clobs = mi[3];
+        let fl = mi[4];
+        let tcall_p = (if ((fl & 3) == 0) { None } else { xa_air_v_tailcall_op_p(mi[0]) });
         let sp_p = ((!al_truthy(tcall_p)) && ((!((fl & 1) == 0)) && ((fl & 256) == 0)));
         let call_p = ((!al_truthy(tcall_p)) && (!((fl & 2) == 0)));
         let fdef_p = (!((fl & 4) == 0));
@@ -4174,11 +4272,7 @@ pub fn xa_air_ra_iv_walk_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bid:
         let ur = if (uses.is_none() ||
                 ((!al_truthy(st_p)) &&
                     ((al_truthy(cold_p) && (!((fl & 2) == 0))) ||
-                        al_truthy(if tail(uses).is_none() {
-                            (!pairp(xa_air_ra_opnd_con(head(uses))))
-                        } else {
-                            xa_air_ra_opnds_plain_p(uses)
-                        })))) {
+                        al_truthy((if tail(uses).is_none() { (!pairp(head(uses)[2])) } else { xa_air_ra_opnds_plain_p(uses) }))))) {
             None
         } else {
             xa_air_ra_iv_extend_uses(uses, ipos, st_p, spans, fixed_ev)
@@ -4188,24 +4282,20 @@ pub fn xa_air_ra_iv_walk_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bid:
         let dr = if (defs.is_none() ||
                 ((!al_truthy(st_p)) &&
                     def_rid.is_none() &&
-                    al_truthy(if tail(defs).is_none() {
-                        (!pairp(xa_air_ra_opnd_con(head(defs))))
-                    } else {
-                        xa_air_ra_opnds_plain_p(defs)
-                    }))) {
+                    al_truthy((if tail(defs).is_none() { (!pairp(head(defs)[2])) } else { xa_air_ra_opnds_plain_p(defs) })))) {
             None
         } else {
             xa_air_ra_iv_extend_defs(defs, uses, ipos, def_rid, st_p, sp1, fm1, tied_ev, arena_m)
         };
         let one_def = (pairp(defs) && tail(defs).is_none());
         let ohk = if (al_truthy(one_def) && pairp(uses)) {
-            xa_air_ra_op_hint_kind(xa_air_ra_minst_op(mi), x64_p, tail(uses).is_none())
+            xa_air_ra_op_hint_kind(mi[0], x64_p, tail(uses).is_none())
         } else {
             0
         };
         let copy_p = (ohk == 4);
         let hk0 = (if al_truthy(copy_p) { 0 } else { ohk });
-        let hk = (if (hk0 == 0) { 0 } else { (if (!pairp(xa_air_ra_opnd_con(head(defs)))) { hk0 } else { (if ((hk0 == 2) && pairp(tail(uses))) { 2 } else { 0 }) }) });
+        let hk = (if (hk0 == 0) { 0 } else { (if (!pairp(head(defs)[2])) { hk0 } else { (if ((hk0 == 2) && pairp(tail(uses))) { 2 } else { 0 }) }) });
         let sp2 = (if dr.is_none() { sp1 } else { dr[0] });
         let fm2 = (if dr.is_none() { fm1 } else { dr[1] });
         let tm1 = (if dr.is_none() { tied_ev } else { dr[2] });
@@ -4214,23 +4304,13 @@ pub fn xa_air_ra_iv_walk_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bid:
         } else {
             tm1
         };
-        let t2e = if ((hk >= 2) &&
-                pairp(tail(uses)) &&
-                (!(xa_air_ra_opnd_vid(head(uses)) == xa_air_ra_opnd_vid(head(tail(uses)))))) {
-            cons(cons(xa_air_ra_opnd_vid(head(defs)), xa_air_ra_opnd_vid(head(tail(uses)))), tied2_ev)
+        let t2e = if ((hk >= 2) && pairp(tail(uses)) && (!(head(uses)[1] == head(tail(uses))[1]))) {
+            cons(cons(head(defs)[1], head(tail(uses))[1]), tied2_ev)
         } else {
             tied2_ev
         };
-        let cand_new_p = if al_truthy(copy_p) {
-            (!(xa_air_ra_opnd_vid(head(defs)) == xa_air_ra_opnd_vid(head(uses))))
-        } else {
-            None
-        };
-        let cand1 = if al_truthy(cand_new_p) {
-            map_put(cand, xa_air_ra_opnd_vid(head(defs)), xa_air_ra_opnd_vid(head(uses)))
-        } else {
-            cand
-        };
+        let cand_new_p = (if al_truthy(copy_p) { (!(head(defs)[1] == head(uses)[1])) } else { None });
+        let cand1 = (if al_truthy(cand_new_p) { map_put(cand, head(defs)[1], head(uses)[1]) } else { cand });
         let am2 = (if dr.is_none() { arena_m } else { dr[3] });
         let astk_next = if al_truthy(aenter_p) {
             {
@@ -4255,8 +4335,8 @@ pub fn xa_air_ra_iv_walk_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bid:
         } else {
             xa_air_ra_walk_soft_uses(uses, ipos, soft_acc)
         };
-        let dlist1 = (if defs.is_none() { dlist } else { (if al_truthy(one_def) { cons(xa_air_ra_opnd_vid(head(defs)), dlist) } else { xa_air_ra_liv_small_defs(defs, dlist) }) });
-        xa_air_ra_iv_walk_insts(minsts, al_wrap((i + 1)), n, blk_start, bid, id_map, astk_next, st_p, sp2, fm2, tm2, am2, cand1, flag_open1, fr_acc1, sp_acc1, call_acc1, clob_acc1, ae_acc1, fclob_acc1, csp_acc1, soft_acc1, dlist1, (if al_truthy(cand_new_p) { cons(xa_air_ra_opnd_vid(head(defs)), cand_l) } else { cand_l }), x64_p, cold_p, t2e)
+        let dlist1 = (if defs.is_none() { dlist } else { (if al_truthy(one_def) { cons(head(defs)[1], dlist) } else { xa_air_ra_liv_small_defs(defs, dlist) }) });
+        xa_air_ra_iv_walk_insts(minsts, al_wrap((i + 1)), n, blk_start, bid, id_map, astk_next, st_p, sp2, fm2, tm2, am2, cand1, flag_open1, fr_acc1, sp_acc1, call_acc1, clob_acc1, ae_acc1, fclob_acc1, csp_acc1, soft_acc1, dlist1, (if al_truthy(cand_new_p) { cons(head(defs)[1], cand_l) } else { cand_l }), x64_p, cold_p, t2e)
     }
 }
 
@@ -4386,8 +4466,8 @@ pub fn xa_air_ra_copy_op_p(op: Val) -> Val {
 /// register, which linear scan can reuse when the source's interval ends at this instruction (no move). Prepends a
 /// `(dv uv)` event, which applies only while the def has no tied hint yet (see xa-air-ra-ev-tied).
 pub fn xa_air_ra_iv_copy_hint(uses: Val, defs: Val, tied_ev: Val) -> Val {
-    let dv = xa_air_ra_opnd_vid(head(defs));
-    let uv = xa_air_ra_opnd_vid(head(uses));
+    let dv = head(defs)[1];
+    let uv = head(uses)[1];
     if (numberp(dv) && numberp(uv) && (uv >= 0)) {
         cons(cons(dv, vec![uv]), tied_ev)
     } else {
@@ -4425,8 +4505,8 @@ pub fn xa_air_ra_iv_walk_blks(ord: Val, blks: Val, live_in: Val, live_out: Val, 
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
         let blk_start = cur_pos;
-        let params = xa_air_ra_mblk_params(blk);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let params = blk[3];
+        let minsts = blk[4];
         let astk = (if (arena_in.len() == 0) { None } else { arena_in.get(bid) });
         let in_rid = (if pairp(astk) { head(astk) } else { None });
         let sp1 = if al_truthy(st_p) {
@@ -4435,7 +4515,7 @@ pub fn xa_air_ra_iv_walk_blks(ord: Val, blks: Val, live_in: Val, live_out: Val, 
             spans
         };
         let am0 = xa_air_ra_iv_mark_vids_arena(params, in_rid, arena_m);
-        let wres = xa_air_ra_iv_walk_insts(minsts, 0, minsts.len(), blk_start, bid, id_map, astk, st_p, sp1, fixed_ev, tied_ev, am0, cand, None, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc, csp_acc, soft_acc, xa_rev_prepend(params, dlist), cand_l, x64_p, xa_air_ra_mblk_cold_p(blk), tied2_ev);
+        let wres = xa_air_ra_iv_walk_insts(minsts, 0, minsts.len(), blk_start, bid, id_map, astk, st_p, sp1, fixed_ev, tied_ev, am0, cand, None, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc, csp_acc, soft_acc, xa_rev_prepend(params, dlist), cand_l, x64_p, blk[2], tied2_ev);
         let blk_end = wres[0];
         let sp2 = if al_truthy(st_p) {
             xa_air_ra_iv_note_start_vids(al_vec_ref(live_out, bid), blk_end, wres[1])
@@ -4470,7 +4550,7 @@ pub fn xa_air_ra_iv_note_end_uses(uses: Val, pos: Val, starts: Val, spans: Val) 
     if uses.is_none() {
         spans
     } else {
-        xa_air_ra_iv_note_end_uses(tail(uses), pos, starts, xa_air_ra_iv_note_end(xa_air_ra_opnd_vid(head(uses)), pos, starts, spans))
+        xa_air_ra_iv_note_end_uses(tail(uses), pos, starts, xa_air_ra_iv_note_end(head(uses)[1], pos, starts, spans))
     }
 }
 
@@ -4493,10 +4573,10 @@ pub fn xa_air_ra_iv_note_end_defs(defs: Val, ipos: Val, starts: Val, spans: Val)
         spans
     } else {
         let d = head(defs);
-        xa_air_ra_iv_note_end_defs(tail(defs), ipos, starts, if al_eq(xa_air_ra_opnd_con(d), sym("early")) {
-            xa_air_ra_iv_note_end(xa_air_ra_opnd_vid(d), ipos, starts, spans)
+        xa_air_ra_iv_note_end_defs(tail(defs), ipos, starts, if al_eq(d[2], sym("early")) {
+            xa_air_ra_iv_note_end(d[1], ipos, starts, spans)
         } else {
-            xa_air_ra_iv_note_end_max(xa_air_ra_opnd_vid(d), al_wrap((ipos + 1)), starts, spans)
+            xa_air_ra_iv_note_end_max(d[1], al_wrap((ipos + 1)), starts, spans)
         })
     }
 }
@@ -4508,8 +4588,8 @@ pub fn xa_air_ra_iv_rev_insts(minsts: Val, i: Val, blk_start: Val, starts: Val, 
     } else {
         let ipos = al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1))))));
         let mi = al_vec_ref(minsts, i);
-        let s1 = xa_air_ra_iv_note_end_defs(xa_air_ra_minst_defs(mi), ipos, starts, spans);
-        xa_air_ra_iv_rev_insts(minsts, al_wrap((i - 1)), blk_start, starts, xa_air_ra_iv_note_end_uses(xa_air_ra_minst_uses(mi), ipos, starts, s1))
+        let s1 = xa_air_ra_iv_note_end_defs(mi[2], ipos, starts, spans);
+        xa_air_ra_iv_rev_insts(minsts, al_wrap((i - 1)), blk_start, starts, xa_air_ra_iv_note_end_uses(mi[1], ipos, starts, s1))
     }
 }
 
@@ -4523,10 +4603,10 @@ pub fn xa_air_ra_iv_rev_blks(rord: Val, blks: Val, live_in: Val, live_out: Val, 
         let blk = al_vec_ref(blks, bid);
         let bs = blk_spans.get(bid);
         let blk_start = head(bs);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let s1 = xa_air_ra_iv_note_end_vids(al_vec_ref(live_out, bid), tail(bs), starts, spans);
         let s2 = xa_air_ra_iv_rev_insts(minsts, al_wrap((minsts.len() - 1)), blk_start, starts, s1);
-        let s3 = xa_air_ra_iv_note_end_vids(xa_air_ra_mblk_params(blk), al_wrap((blk_start + 1)), starts, s2);
+        let s3 = xa_air_ra_iv_note_end_vids(blk[3], al_wrap((blk_start + 1)), starts, s2);
         xa_air_ra_iv_rev_blks(tail(rord), blks, live_in, live_out, blk_spans, starts, xa_air_ra_iv_note_end_vids(al_vec_ref(live_in, bid), blk_start, starts, s3))
     }
 }
@@ -4614,7 +4694,7 @@ pub fn xa_air_ra_csp_positions(ord: Val, blks: Val, blk_spans: Val, acc: Val) ->
     } else {
         let bid = head(ord);
         let bs = blk_spans.get(bid);
-        let minsts = xa_air_ra_mblk_minsts(al_vec_ref(blks, bid));
+        let minsts = (al_vec_ref(blks, bid))[4];
         xa_air_ra_csp_positions(tail(ord), blks, blk_spans, (if bs.is_none() { acc } else { xa_air_ra_csp_insts(minsts, 0, minsts.len(), head(bs), acc) }))
     }
 }
@@ -4624,7 +4704,7 @@ pub fn xa_air_ra_csp_insts(minsts: Val, i: Val, n: Val, blk_start: Val, acc: Val
     if (i >= n) {
         acc
     } else {
-        xa_air_ra_csp_insts(minsts, al_wrap((i + 1)), n, blk_start, if ((xa_air_ra_minst_flags(al_vec_ref(minsts, i)) & 256) == 0) {
+        xa_air_ra_csp_insts(minsts, al_wrap((i + 1)), n, blk_start, if (((al_vec_ref(minsts, i))[4] & 256) == 0) {
             acc
         } else {
             cons(al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1)))))), acc)
@@ -4665,7 +4745,7 @@ pub fn xa_air_ra_ec_partner_maps(ord: Val, blks: Val, ein: Val, eout: Val) -> Va
     if ord.is_none() {
         cons(xa_air_ra_sort_car(reverse(ein)), xa_air_ra_sort_car(reverse(eout)))
     } else {
-        let r = xa_air_ra_ec_partner_ecs(xa_air_ra_mblk_edge_copies(al_vec_ref(blks, head(ord))), ein, eout);
+        let r = xa_air_ra_ec_partner_ecs((al_vec_ref(blks, head(ord)))[6], ein, eout);
         xa_air_ra_ec_partner_maps(tail(ord), blks, head(r), tail(r))
     }
 }
@@ -4785,8 +4865,8 @@ pub fn xa_air_ra_lm_keys(lm: Val) -> Val {
 pub fn xa_air_ra_rngl_insts(minsts: Val, i: Val, defs: Val, uses: Val, ipos: Val, rng: Val, lm: Val, nlm: Val, lout: Val) -> Val {
     if pairp(defs) {
         let d = head(defs);
-        let vid = xa_air_ra_opnd_vid(d);
-        let p = (if al_eq(xa_air_ra_opnd_con(d), sym("early")) { ipos } else { al_wrap((ipos + 1)) });
+        let vid = d[1];
+        let p = (if al_eq(d[2], sym("early")) { ipos } else { al_wrap((ipos + 1)) });
         let h = (if (nlm == 0) { None } else { xa_air_ra_lm_get(lm, vid) });
         if h.is_none() {
             xa_air_ra_rngl_insts(minsts, i, tail(defs), uses, ipos, xa_air_ra_rng_close(vid, p, p, rng), lm, nlm, lout)
@@ -4794,7 +4874,7 @@ pub fn xa_air_ra_rngl_insts(minsts: Val, i: Val, defs: Val, uses: Val, ipos: Val
             xa_air_ra_rngl_insts(minsts, i, tail(defs), uses, ipos, rng, xa_air_ra_lm_del(lm, vid), al_wrap((nlm - 1)), cons(cons(vid, cons(p, h)), lout))
         }
     } else if pairp(uses) {
-        let vid = xa_air_ra_opnd_vid(head(uses));
+        let vid = head(uses)[1];
         if ((nlm > 0) && (!(xa_air_ra_lm_get(lm, vid)).is_none())) {
             xa_air_ra_rngl_insts(minsts, i, None, tail(uses), ipos, rng, lm, nlm, lout)
         } else {
@@ -4810,7 +4890,7 @@ pub fn xa_air_ra_rngl_insts(minsts: Val, i: Val, defs: Val, uses: Val, ipos: Val
     } else {
         let j = al_wrap((i - 1));
         let mi = al_vec_ref(minsts, j);
-        xa_air_ra_rngl_insts(minsts, j, xa_air_ra_minst_defs(mi), xa_air_ra_minst_uses(mi), al_wrap((ipos - 2)), rng, lm, nlm, lout)
+        xa_air_ra_rngl_insts(minsts, j, mi[2], mi[1], al_wrap((ipos - 2)), rng, lm, nlm, lout)
     }
 }
 
@@ -4947,9 +5027,9 @@ pub fn xa_air_ra_rng_blks(rord: Val, blks: Val, live_in: Val, live_out: Val, blk
         let bid = head(rord);
         let bs = head(blk_spans.get(bid));
         let blk = al_vec_ref(blks, bid);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let n = minsts.len();
-        let params = xa_air_ra_mblk_params(blk);
+        let params = blk[3];
         let r1 = if (n == 0) {
             vec![rng, None, 0, lout]
         } else {
@@ -5213,19 +5293,23 @@ pub fn xa_air_ra_xq_pos_masks(ipv: Val, k: Val, n: Val, csp_v: Val, pos_mask: Va
     }
 }
 
-/// Next-position table for positions `p..maxp`: the index of the first interesting position of `ipv` above each one.
-pub fn xa_air_ra_xq_next_loop(ipv: Val, n: Val, k: Val, p: Val, maxp: Val, acc: Val) -> Val {
+/// Fills the next-position table in place for positions `p..maxp`: `nv[p]` is the index of the first interesting
+/// position of `ipv` above `p`.
+// local
+// !unique: nv: !i64-vec, -> !i64-vec
+fn xa_air_ra_xq_next_fill(nv: Vec<i64>, ipv: Val, n: Val, k: Val, p: Val, maxp: Val) -> Vec<i64> {
     if (p > maxp) {
-        xa_air_list_to_vec(reverse(acc))
+        nv
     } else if ((k < n) && (al_vec_ref(ipv, k) <= p)) {
-        xa_air_ra_xq_next_loop(ipv, n, al_wrap((k + 1)), p, maxp, acc)
+        xa_air_ra_xq_next_fill(nv, ipv, n, al_wrap((k + 1)), p, maxp)
     } else {
-        xa_air_ra_xq_next_loop(ipv, n, k, al_wrap((p + 1)), maxp, cons(k, acc))
+        xa_air_ra_xq_next_fill(i64_vec_set(nv, p, k), ipv, n, k, al_wrap((p + 1)), maxp)
     }
 }
 
-/// Compact crossing context `(vec ipv n table-a table-b nil next-v)`: when the target has <= 56 numbered registers
-/// (both x86-64 and AArch64), packs `(mask << 4) | kind` into one sparse table (`table-b = nil`) to halve build/query work.
+/// Compact crossing context `(vec ipv n table-a table-b nil next-v)`, `next-v` an i64-vec: when the target has <= 56
+/// numbered registers (both x86-64 and AArch64), packs `(mask << 4) | kind` into one sparse table (`table-b = nil`) to
+/// halve build/query work.
 pub fn xa_air_ra_xq_context(xpc: Val, clob_map: Val, target: Val, maxp: Val) -> Val {
     let ipv = xpc[0];
     let kv = xpc[1];
@@ -5238,7 +5322,7 @@ pub fn xa_air_ra_xq_context(xpc: Val, clob_map: Val, target: Val, maxp: Val) -> 
     };
     let csp_v = clob_map[1];
     let caller = xa_air_ra_tgt_caller_mask(target);
-    let next_v = xa_air_ra_xq_next_loop(ipv, n, 0, 0, maxp, None);
+    let next_v = xa_air_ra_xq_next_fill(vec![0; ((if (maxp < 0) { 0 } else { al_wrap((maxp + 1)) })) as usize], ipv, n, 0, 0, maxp);
     if (xa_air_ra_tgt_reg_names(target).len() <= 56) {
         vec![
             ipv,
@@ -5377,8 +5461,8 @@ pub fn xa_air_ra_iv_build_list_loop(vregs: Val, i: Val, n: Val, spans: Val, aren
         reverse(acc)
     } else {
         let vr = al_vec_ref(vregs, i);
-        let vid = xa_air_ra_vreg_id(vr);
-        let rep = xa_air_ra_vreg_rep(vr);
+        let vid = vr[0];
+        let rep = vr[2];
         let rent = (if rng.is_none() { None } else { rng.get(vid) });
         let l_p = (if al_truthy(zip_p) { (pairp(le) && (head(head(le)) == vid)) } else { None });
         let locs = (if al_truthy(l_p) { xa_air_ra_lseg_take(le, vid, None) } else { (if al_truthy(zip_p) { None } else { le.get(vid) }) });
@@ -5464,10 +5548,10 @@ pub fn xa_air_ra_build_intervals_core(mfn: Val, order: Val, live_in: Val, live_o
 /// the compact crossing form with clobber masks and the bundle carries the clobber structure (slot 12).
 /// When `has-arena-p` is nil, skips the whole-function arena-CFG scan.
 pub fn xa_air_ra_build_intervals_tgt_opt(mfn: Val, order: Val, live_in: Val, live_out: Val, single_blk_p: Val, target: Val, has_arena_p: Val) -> Val {
-    let vregs = xa_air_ra_mfn_vregs(mfn);
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let vregs = mfn[2];
+    let blks = mfn[3];
     let acfg = (if (!al_truthy(has_arena_p)) { cons(HashMap::new(), HashMap::new()) } else { (if al_truthy(single_blk_p) { {
-        let minsts0 = xa_air_ra_mblk_minsts(blks[0]);
+        let minsts0 = blks[0][4];
         cons(
             tail(xa_air_ra_assign_arena_ids_insts(minsts0, 0, minsts0.len(), 0, 1, HashMap::new())),
             HashMap::new()
@@ -5475,7 +5559,7 @@ pub fn xa_air_ra_build_intervals_tgt_opt(mfn: Val, order: Val, live_in: Val, liv
     } } else { xa_air_ra_compute_arena_cfg(blks, order) }) });
     let id_map = head(acfg);
     let arena_in = tail(acfg);
-    let must_spill_m = if (al_truthy(single_blk_p) || xa_air_ra_mfn_has_catch(mfn).is_none()) {
+    let must_spill_m = if (al_truthy(single_blk_p) || mfn[5].is_none()) {
         HashMap::new()
     } else {
         xa_air_ra_compute_must_spill_loop(blks, order, live_in, HashMap::new())
@@ -5630,6 +5714,36 @@ pub fn xa_air_ra_parcopy_simd_loc_p(loc: Val) -> Val {
     }
 }
 
+/// True when the list `xs` has at most `k` elements; walks at most k+1 cells.
+pub fn xa_air_ra_len_le_p(xs: Val, k: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (k <= 0) {
+        None
+    } else {
+        xa_air_ra_len_le_p(tail(xs), al_wrap((k - 1)))
+    }
+}
+
+/// xa-air-ra-parcopy-validate for a short copy list: the destinations seen so far live in a list compared with `equal`,
+/// as the map keys compare, so the verdict and its order are unchanged without hashing every location.
+pub fn xa_air_ra_parcopy_validate_l(copies: Val, tmp_reg: Val, seen: Val) -> Val {
+    if copies.is_none() {
+        None
+    } else {
+        let p = head(copies);
+        let d = head(p);
+        let s = tail(p);
+        if ((d == tmp_reg) || (s == tmp_reg)) {
+            vec![sym("err"), concat("parcopy tmp-reg conflict: ", format_sexp(tmp_reg))]
+        } else if al_truthy(xa_air_ra_in_list_p(d, seen)) {
+            vec![sym("err"), concat("parcopy duplicate destination: ", format_sexp(d))]
+        } else {
+            xa_air_ra_parcopy_validate_l(tail(copies), tmp_reg, cons(d, seen))
+        }
+    }
+}
+
 /// Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
 pub fn xa_air_ra_parcopy_validate(copies: Val, tmp_reg: Val, dsts: Val) -> Val {
     if copies.is_none() {
@@ -5664,9 +5778,33 @@ pub fn xa_air_ra_parcopy_filter_self(copies: Val, acc: Val) -> Val {
     }
 }
 
-/// Classifies any location belonging to the unified FP/SIMD register-and-slot partition.
+/// Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
+/// names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
+/// first character so general-purpose register names cost one test).
 pub fn xa_air_ra_parcopy_fp_simd_p(loc: Val) -> Val {
-    al_or(xa_air_ra_parcopy_simd_loc_p(loc), || xa_air_ra_parcopy_fp_reg_p(loc))
+    if pairp(loc) {
+        xa_air_ra_parcopy_simd_loc_p(loc)
+    } else if stringp(loc) {
+        let n = loc.len();
+        if (n == 0) {
+            None
+        } else {
+            let c0 = al_at(loc, 0);
+            if (c0 == 120) {
+                xa_air_ra_parcopy_starts_with_p(loc, "xmm")
+            } else if (c0 == 121) {
+                xa_air_ra_parcopy_starts_with_p(loc, "ymm")
+            } else if (c0 == 122) {
+                xa_air_ra_parcopy_starts_with_p(loc, "zmm")
+            } else if ((c0 == 113) || (c0 == 118) || (c0 == 100)) {
+                (if (n >= 2) { xa_air_ra_parcopy_digit_p(al_at(loc, 1)) } else { None })
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
 }
 
 /// Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries.
@@ -5732,10 +5870,15 @@ pub fn xa_air_ra_parcopy_expand(rem: Val, fp_locs: Val, fp_simd_acc: Val, gpr_ac
     }
 }
 
-/// Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together)
+/// Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
+/// FP/SIMD move no location can join that partition, so the closure is skipped.
 pub fn xa_air_ra_parcopy_partition(copies: Val) -> Val {
     let seeded = xa_air_ra_parcopy_seed(copies, HashMap::new(), None, None);
-    xa_air_ra_parcopy_expand(nth(2, seeded), nth(0, seeded), nth(1, seeded), None, None)
+    if (nth(1, seeded)).is_none() {
+        vec![nth(2, seeded), None]
+    } else {
+        xa_air_ra_parcopy_expand(nth(2, seeded), nth(0, seeded), nth(1, seeded), None, None)
+    }
 }
 
 /// Counts how many pending parallel copies still read each source location to find safe overwrite targets.
@@ -5763,6 +5906,32 @@ pub fn xa_air_ra_parcopy_find_ready(rem: Val, counts: Val, prev_rev: Val) -> Val
             cons(p, xa_rev_prepend(prev_rev, tail(rem)))
         } else {
             xa_air_ra_parcopy_find_ready(tail(rem), counts, cons(p, prev_rev))
+        }
+    }
+}
+
+/// True when some pending copy of `rem` reads location `d`.
+pub fn xa_air_ra_parcopy_read_p(rem: Val, d: Val) -> Val {
+    if rem.is_none() {
+        None
+    } else if (tail(head(rem)) == d) {
+        true
+    } else {
+        xa_air_ra_parcopy_read_p(tail(rem), d)
+    }
+}
+
+/// xa-air-ra-parcopy-find-ready for a short pending list `all`: a copy is ready when no pending copy reads its
+/// destination (a zero source count), found by scanning instead of building the count map; same pick and order.
+pub fn xa_air_ra_parcopy_find_ready_l(rem: Val, all: Val, prev_rev: Val) -> Val {
+    if rem.is_none() {
+        None
+    } else {
+        let p = head(rem);
+        if al_truthy(xa_air_ra_parcopy_read_p(all, head(p))) {
+            xa_air_ra_parcopy_find_ready_l(tail(rem), all, cons(p, prev_rev))
+        } else {
+            cons(p, xa_rev_prepend(prev_rev, tail(rem)))
         }
     }
 }
@@ -5808,8 +5977,11 @@ pub fn xa_air_ra_parcopy_loop(rem: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle
     } else if (steps >= max_steps) {
         vec![sym("err"), "parcopy iteration cap exceeded"]
     } else {
-        let counts = xa_air_ra_parcopy_src_counts(rem, HashMap::new());
-        let ready = xa_air_ra_parcopy_find_ready(rem, counts, None);
+        let ready = if al_truthy(xa_air_ra_len_le_p(rem, 8)) {
+            xa_air_ra_parcopy_find_ready_l(rem, rem, None)
+        } else {
+            xa_air_ra_parcopy_find_ready(rem, xa_air_ra_parcopy_src_counts(rem, HashMap::new()), None)
+        };
         if (!ready.is_none()) {
             let p = head(ready);
             let nrem = tail(ready);
@@ -5838,7 +6010,11 @@ pub fn xa_air_ra_parcopy_run_part(part: Val, cycle_tmp: Val, mem_tmp: Val, slot_
 
 /// Top-level parallel-copy resolver validating inputs, partitioning GPR vs FP/SIMD copies, and emitting mem-to-mem-free moves.
 pub fn xa_air_ra_resolve_parcopy(copies: Val, tmp_reg: Val) -> Val {
-    let verr = xa_air_ra_parcopy_validate(copies, tmp_reg, HashMap::new());
+    let verr = if al_truthy(xa_air_ra_len_le_p(copies, 8)) {
+        xa_air_ra_parcopy_validate_l(copies, tmp_reg, None)
+    } else {
+        xa_air_ra_parcopy_validate(copies, tmp_reg, HashMap::new())
+    };
     if (!verr.is_none()) {
         verr
     } else {
@@ -6251,7 +6427,7 @@ pub fn xa_air_ra_reg_clobbered_at_p(preg: Val, ps: Val, clob_map: Val) -> Val {
 pub fn xa_air_ra_iv_clobbered_p(preg: Val, iv: Val, clob_map: Val) -> Val {
     let xp = xa_air_ra_iv_xp(iv);
     if al_eq(xp, sym("span")) {
-        xa_air_ra_reg_clobbered_p(preg, xa_air_ra_iv_start(iv), xa_air_ra_iv_end(iv), clob_map)
+        xa_air_ra_reg_clobbered_p(preg, iv[2], iv[3], clob_map)
     } else {
         xa_air_ra_reg_clobbered_at_p(preg, xp, clob_map)
     }
@@ -6480,7 +6656,7 @@ pub fn xa_air_ra_ls_spill_iv(iv: Val, st: Val) -> Val {
 
 /// Assigns a register to `iv`, spilling the one non-fixed interfering occupant when necessary.
 pub fn xa_air_ra_lx_evict_and_take(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -> Val {
-    let s = xa_air_ra_iv_start(iv);
+    let s = iv[2];
     let occ = al_vec_ref(st[1], i);
     let ent = xa_air_ra_lx_conflict(occ, rs, s, None);
     if ent.is_none() {
@@ -6489,11 +6665,11 @@ pub fn xa_air_ra_lx_evict_and_take(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -
         None
     } else {
         let other = tail(tail(ent));
-        if (!xa_air_ra_iv_fixed(other).is_none()) {
+        if (!other[6].is_none()) {
             None
         } else {
             let active = map_put(st[1], i, xa_air_ra_occ_drop(occ, ent, None));
-            let evicted = vec![map_del(st[0], xa_air_ra_iv_vid(other)), active, st[2], st[3], st[4]];
+            let evicted = vec![map_del(st[0], other[0]), active, st[2], st[3], st[4]];
             xa_air_ra_ls_spill_iv(other, xa_air_ra_lx_assign(iv, rs, i, nm, evicted))
         }
     }
@@ -6506,10 +6682,10 @@ pub fn xa_air_ra_pack_spill_slots(ivs: Val, allow_gc_p: Val, locs: Val, ga: Val,
         vec![locs, gn, rn, sizes]
     } else {
         let iv = head(ivs);
-        let vid = xa_air_ra_iv_vid(iv);
-        let rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv));
-        let s = xa_air_ra_iv_start(iv);
-        let e = xa_air_ra_iv_end(iv);
+        let vid = iv[0];
+        let rk = xa_air_ra_rep_kind(iv[1]);
+        let s = iv[2];
+        let e = iv[3];
         if (al_truthy(allow_gc_p) && al_eq(rk, sym("val"))) {
             let a = xa_air_ra_alloc_slot(ga, gf, gn, s, e);
             xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, vec![sym("gc-slot"), head(a)]), nth(1, a), nth(2, a), nth(3, a), ra, rf, rn, sizes)
@@ -6564,7 +6740,7 @@ pub fn xa_air_ra_collect_backedges(ord: Val, blks: Val, ord_pos: Val, be_acc: Va
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
         let src_pos = ord_pos.get(bid);
-        let sr = xa_air_ra_be_succs_loop(xa_air_ra_mblk_succs(blk), src_pos, ord_pos, be_acc, hdr_m);
+        let sr = xa_air_ra_be_succs_loop(blk[5], src_pos, ord_pos, be_acc, hdr_m);
         xa_air_ra_collect_backedges(tail(ord), blks, ord_pos, head(sr), tail(sr))
     }
 }
@@ -6594,7 +6770,7 @@ pub fn xa_air_ra_w_opnds(opnds: Val, delta: Val, wm: Val) -> Val {
     if opnds.is_none() {
         wm
     } else {
-        xa_air_ra_w_opnds(tail(opnds), delta, xa_air_ra_w_add(xa_air_ra_opnd_vid(head(opnds)), delta, wm))
+        xa_air_ra_w_opnds(tail(opnds), delta, xa_air_ra_w_add(head(opnds)[1], delta, wm))
     }
 }
 
@@ -6633,9 +6809,27 @@ pub fn xa_air_ra_w_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Val) -> Val {
     } else {
         let mi = al_vec_ref(minsts, i);
         let __th_1 = wm;
-        let __th_2 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, __th_1);
-        let __th_3 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, __th_2);
+        let __th_2 = xa_air_ra_w_opnds(mi[1], bw, __th_1);
+        let __th_3 = xa_air_ra_w_opnds(mi[2], bw, __th_2);
         xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, __th_3)
+    }
+}
+
+/// Loop-depth weight of block `blk` at RPO index `pos`: 1 when cold, else 8 / 128 / 2048 at depth 0 / 1 / 2+.
+pub fn xa_air_ra_w_blk_bw(blk: Val, pos: Val, backedges: Val) -> Val {
+    if al_truthy(blk[2]) {
+        1
+    } else if backedges.is_none() {
+        8
+    } else {
+        let d = xa_air_ra_loop_depth(pos, backedges, 0);
+        if (d == 0) {
+            8
+        } else if (d == 1) {
+            128
+        } else {
+            2048
+        }
     }
 }
 
@@ -6646,42 +6840,149 @@ pub fn xa_air_ra_w_blks(ord: Val, blks: Val, ord_pos: Val, backedges: Val, hdr_m
     } else {
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
-        let pos = ord_pos.get(bid);
-        let bw = (if al_truthy(xa_air_ra_mblk_cold_p(blk)) { 1 } else { (if backedges.is_none() { 8 } else { {
-            let d = xa_air_ra_loop_depth(pos, backedges, 0);
-            if (d == 0) {
-                8
-            } else if (d == 1) {
-                128
-            } else {
-                2048
-            }
-        } }) });
-        let params = xa_air_ra_mblk_params(blk);
+        let bw = xa_air_ra_w_blk_bw(blk, ord_pos.get(bid), backedges);
+        let params = blk[3];
         let wm0 = if (pairp(params) && hdr_m.contains_key(bid)) {
             xa_air_ra_w_vids(params, al_wrap((2 * bw)), wm)
         } else {
             xa_air_ra_w_vids(params, bw, wm)
         };
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let __th_1 = wm0;
         let __th_2 = xa_air_ra_w_insts(minsts, 0, minsts.len(), bw, __th_1);
-        let __th_3 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, __th_2);
+        let __th_3 = xa_air_ra_w_ecs(blk[6], bw, __th_2);
         xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, __th_3)
     }
 }
 
-/// Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction.
-pub fn xa_air_ra_compute_weights(order: Val, blks: Val) -> Val {
-    let ord_pos = xa_air_ra_ord_pos_loop(order, 0, HashMap::new());
-    let ber = xa_air_ra_collect_backedges(order, blks, ord_pos, None, HashMap::new());
-    xa_air_ra_w_blks(order, blks, ord_pos, head(ber), tail(ber), HashMap::new())
+/// Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place. A vid outside the vector
+/// names no vreg record (the length covers every vreg id), so it owns no interval and its weight is never read.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_add(vid: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
+    if (numberp(vid) && (vid >= 0) && (vid < wm.len())) {
+        i64_vec_set(wm, vid, al_wrap((al_vec_ref(wm, vid) + delta)))
+    } else {
+        wm
+    }
 }
 
-/// Reads the accumulated spill weight for `vid`, defaulting to 0 when no weight table is active.
+/// Dense twin of xa-air-ra-w-opnds (operand vids read in place).
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_opnds(opnds: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
+    if opnds.is_none() {
+        wm
+    } else {
+        xa_air_ra_wv_opnds(tail(opnds), delta, xa_air_ra_wv_add(head(opnds)[1], delta, wm))
+    }
+}
+
+/// Dense twin of xa-air-ra-w-vids.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_vids(vids: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
+    if vids.is_none() {
+        wm
+    } else {
+        xa_air_ra_wv_vids(tail(vids), delta, xa_air_ra_wv_add(head(vids), delta, wm))
+    }
+}
+
+/// Dense twin of xa-air-ra-w-ec-pairs.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_ec_pairs(pairs: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
+    if pairs.is_none() {
+        wm
+    } else {
+        let p = head(pairs);
+        xa_air_ra_wv_ec_pairs(tail(pairs), delta, xa_air_ra_wv_add(head(p), delta, xa_air_ra_wv_add(tail(p), delta, wm)))
+    }
+}
+
+/// Dense twin of xa-air-ra-w-ecs.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_ecs(ecs: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
+    if ecs.is_none() {
+        wm
+    } else {
+        xa_air_ra_wv_ecs(tail(ecs), delta, xa_air_ra_wv_ec_pairs(nth(1, head(ecs)), delta, wm))
+    }
+}
+
+/// Dense twin of xa-air-ra-w-insts (uses and defs of each MIR instruction).
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        wm
+    } else {
+        let mi = al_vec_ref(minsts, i);
+        xa_air_ra_wv_insts(minsts, al_wrap((i + 1)), n, bw, xa_air_ra_wv_opnds(mi[2], bw, xa_air_ra_wv_opnds(mi[1], bw, wm)))
+    }
+}
+
+/// Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_blks(ord: Val, blks: Val, ord_pos: Val, backedges: Val, hdr_m: Val, wm: Vec<i64>) -> Vec<i64> {
+    if ord.is_none() {
+        wm
+    } else {
+        let bid = head(ord);
+        let blk = al_vec_ref(blks, bid);
+        let bw = xa_air_ra_w_blk_bw(blk, ord_pos.get(bid), backedges);
+        let params = blk[3];
+        let minsts = blk[4];
+        xa_air_ra_wv_blks(tail(ord), blks, ord_pos, backedges, hdr_m, xa_air_ra_wv_ecs(blk[6], bw, xa_air_ra_wv_insts(minsts, 0, minsts.len(), bw, xa_air_ra_wv_vids(params, (if (pairp(params) && hdr_m.contains_key(bid)) { al_wrap((2 * bw)) } else { bw }), wm))))
+    }
+}
+
+/// Dense weight-vector length (one past the largest vreg id), or -1 when an id is not a non-negative fixnum or the ids
+/// are too sparse to index densely (the map-based weights then apply).
+pub fn xa_air_ra_w_dense_len(vregs: Val, i: Val, n: Val, hi: Val) -> Val {
+    if (i >= n) {
+        if (hi > al_wrap((al_wrap((4 * n)) + 1024))) {
+            -1
+        } else {
+            hi
+        }
+    } else {
+        let vid = (al_vec_ref(vregs, i))[0];
+        if (numberp(vid) && (vid >= 0)) {
+            xa_air_ra_w_dense_len(vregs, al_wrap((i + 1)), n, (if (vid >= hi) { al_wrap((vid + 1)) } else { hi }))
+        } else {
+            -1
+        }
+    }
+}
+
+/// Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction: a dense vid-indexed vector
+/// when the vreg ids of `vregs` allow it (the normal case), else a map.
+pub fn xa_air_ra_compute_weights(order: Val, blks: Val, vregs: Val) -> Val {
+    let ord_pos = xa_air_ra_ord_pos_loop(order, 0, HashMap::new());
+    let ber = xa_air_ra_collect_backedges(order, blks, ord_pos, None, HashMap::new());
+    let n = (if vecp(vregs) { xa_air_ra_w_dense_len(vregs, 0, vregs.len(), 0) } else { -1 });
+    if (n < 0) {
+        xa_air_ra_w_blks(order, blks, ord_pos, head(ber), tail(ber), HashMap::new())
+    } else {
+        xa_air_ra_wv_blks(order, blks, ord_pos, head(ber), tail(ber), vec![0; (n) as usize])
+    }
+}
+
+/// Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight
+/// table is active.
 pub fn xa_air_ra_iv_weight(vid: Val, weight_m: Val) -> Val {
     if weight_m.is_none() {
         0
+    } else if i64_vecp(weight_m) {
+        if (numberp(vid) && (vid >= 0) && (vid < weight_m.len())) {
+            al_vec_ref(weight_m, vid)
+        } else {
+            0
+        }
     } else {
         let w = weight_m.get(vid);
         if w.is_none() {
@@ -6698,12 +6999,12 @@ pub fn xa_air_ra_iv_density(iv: Val, weight_m: Val) -> Val {
     if weight_m.is_none() {
         0
     } else {
-        let w = xa_air_ra_iv_weight(xa_air_ra_iv_vid(iv), weight_m);
+        let w = xa_air_ra_iv_weight(iv[0], weight_m);
         if (w <= 0) {
             0
         } else {
-            let s = xa_air_ra_iv_start(iv);
-            let e = xa_air_ra_iv_end(iv);
+            let s = iv[2];
+            let e = iv[3];
             let span = (if (e > s) { al_wrap((16 + al_wrap((e - s)))) } else { 16 });
             al_wrap(al_div(al_wrap((w * 1024)), span))
         }
@@ -6713,26 +7014,20 @@ pub fn xa_air_ra_iv_density(iv: Val, weight_m: Val) -> Val {
 /// Binds `iv` to register index `i` (name `nm`) in `loc-map` and adds it, with its live ranges `rs`, to the register's
 /// occupants (expired ones dropped; an unreferenced interval occupies nothing).
 pub fn xa_air_ra_lx_assign(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -> Val {
-    let s = xa_air_ra_iv_start(iv);
+    let s = iv[2];
     let active = st[1];
     let ar1 = if (s < 0) {
         active
     } else {
-        map_put(active, i, cons(cons(xa_air_ra_iv_end(iv), cons(rs, iv)), xa_air_ra_occ_live(al_vec_ref(active, i), s, None)))
+        map_put(active, i, cons(cons(iv[3], cons(rs, iv)), xa_air_ra_occ_live(al_vec_ref(active, i), s, None)))
     };
-    vec![
-        map_put(st[0], xa_air_ra_iv_vid(iv), nm),
-        ar1,
-        st[2],
-        st[3],
-        (st[4] | al_wrap((1 << (i & 63))))
-    ]
+    vec![map_put(st[0], iv[0], nm), ar1, st[2], st[3], (st[4] | al_wrap((1 << (i & 63))))]
 }
 
 /// Density of the sole non-fixed conflict `ent` when spilling it is worthwhile, or -1 when
 /// `ent` is nil, 'many, fixed, or too valuable to evict.
 pub fn xa_air_ra_evict_one_w(ent: Val, e: Val, iv_w: Val, weight_m: Val) -> Val {
-    if ((!pairp(ent)) || (!xa_air_ra_iv_fixed(tail(tail(ent))).is_none())) {
+    if ((!pairp(ent)) || (!tail(tail(ent))[6].is_none())) {
         -1
     } else {
         let oend = head(ent);
@@ -6767,12 +7062,12 @@ pub fn xa_air_ra_lx_find_evict(cands: Val, active: Val, rs: Val, s: Val, cm: Val
     }
 }
 
-/// Spill weight map of a linear-scan state, computed on first use from its lazy `(vec 'lazy order blks)` marker (most
-/// functions never evict, so they never pay for the weights); nil when the state carries no weights.
+/// Spill weights of a linear-scan state, computed on first use from its lazy `(vec 'lazy order blks vregs)` marker
+/// (most functions never evict, so they never pay for the weights); nil when the state carries no weights.
 pub fn xa_air_ra_lx_weights(st: Val) -> Val {
     let w = st[3];
     if vecp(w) {
-        xa_air_ra_compute_weights(w[1], w[2])
+        xa_air_ra_compute_weights(w[1], w[2], (if (w.len() > 3) { w[3] } else { None }))
     } else {
         w
     }
@@ -6796,8 +7091,8 @@ pub fn xa_air_ra_iv_pref(iv: Val) -> Val {
 pub fn xa_air_ra_vid_rep(vregs: Val, vid: Val) -> Val {
     if (numberp(vid) && (vid >= 0) && (vid < vregs.len())) {
         let vr = al_vec_ref(vregs, vid);
-        if (xa_air_ra_vreg_id(vr) == vid) {
-            xa_air_ra_vreg_rep(vr)
+        if (vr[0] == vid) {
+            vr[2]
         } else {
             None
         }
@@ -6834,7 +7129,7 @@ pub fn xa_air_ra_add_prefs(ivs: Val, pref_m: Val, left: Val, acc: Val) -> Val {
         xa_rev_prepend(acc, ivs)
     } else {
         let iv = head(ivs);
-        let p = pref_m.get(xa_air_ra_iv_vid(iv));
+        let p = pref_m.get(iv[0]);
         if p.is_none() {
             xa_air_ra_add_prefs(tail(ivs), pref_m, left, cons(iv, acc))
         } else {
@@ -6845,12 +7140,12 @@ pub fn xa_air_ra_add_prefs(ivs: Val, pref_m: Val, left: Val, acc: Val) -> Val {
 
 /// Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
 pub fn xa_air_ra_prefer_entry_params(ivs: Val, mfn: Val, target: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
-    let params = (if (blks.len() > 0) { xa_air_ra_mblk_params(blks[0]) } else { None });
+    let blks = mfn[3];
+    let params = (if (blks.len() > 0) { blks[0][3] } else { None });
     let pref_m = if params.is_none() {
         None
     } else {
-        xa_air_ra_param_prefs(params, xa_air_ra_mfn_vregs(mfn), target, 0, 0, HashMap::new())
+        xa_air_ra_param_prefs(params, mfn[2], target, 0, 0, HashMap::new())
     };
     if (pref_m.is_none() || (pref_m.len() == 0)) {
         ivs
@@ -7062,7 +7357,7 @@ pub fn xa_air_ra_lx_span_mask(iv: Val, clob_map: Val, names: Val, i: Val, acc: V
     if (i >= names.len()) {
         acc
     } else {
-        xa_air_ra_lx_span_mask(iv, clob_map, names, al_wrap((i + 1)), if al_truthy(xa_air_ra_reg_clobbered_p(al_vec_ref(names, i), xa_air_ra_iv_start(iv), xa_air_ra_iv_end(iv), clob_map)) {
+        xa_air_ra_lx_span_mask(iv, clob_map, names, al_wrap((i + 1)), if al_truthy(xa_air_ra_reg_clobbered_p(al_vec_ref(names, i), iv[2], iv[3], clob_map)) {
             (acc | al_wrap((1 << (i & 63))))
         } else {
             acc
@@ -7075,11 +7370,11 @@ pub fn xa_air_ra_lx_span_mask(iv: Val, clob_map: Val, names: Val, i: Val, acc: V
 /// 8 simd; must-spill intervals and SIMD values crossing a call or safepoint get none. Raw values crossing a call or
 /// safepoint never use scratch or fp; `allow-raw-root-p` (no safepoints, no staging) unlocks the root registers.
 pub fn xa_air_ra_lx_cand_code(iv: Val, allow_raw_root_p: Val) -> Val {
-    if al_truthy(xa_air_ra_iv_must_spill(iv)) {
+    if al_truthy(iv[9]) {
         None
     } else {
-        let rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv));
-        let protected_p = al_or(xa_air_ra_iv_crosses_sp(iv), || xa_air_ra_iv_crosses_call(iv));
+        let rk = xa_air_ra_rep_kind(iv[1]);
+        let protected_p = al_or(iv[4], || iv[5]);
         if al_eq(rk, sym("val")) {
             if al_truthy(protected_p) {
                 0
@@ -7148,7 +7443,7 @@ pub fn xa_air_ra_lx_evict_or_spill(iv: Val, rs: Val, ev: Val, cx: Val, st: Val) 
 /// Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, edge-copy partners, entry-parameter
 /// preferences, free registers and density eviction, in that order.
 pub fn xa_air_ra_ls_step(iv: Val, cx: Val, st: Val) -> Val {
-    let s = xa_air_ra_iv_start(iv);
+    let s = iv[2];
     let code = xa_air_ra_lx_cand_code(iv, cx[3]);
     let cands = (if code.is_none() { None } else { al_vec_ref(cx[6], code) });
     if cands.is_none() {
@@ -7162,17 +7457,17 @@ pub fn xa_air_ra_ls_step(iv: Val, cx: Val, st: Val) -> Val {
 
 /// ls-step for a referenced interval with candidate index list `cands` (mask `cmask`): the fixed hint first.
 pub fn xa_air_ra_lx_step_live(iv: Val, s: Val, cands: Val, cmask: Val, cx: Val, st: Val) -> Val {
-    let e = xa_air_ra_iv_end(iv);
+    let e = iv[3];
     let rs = xa_air_ra_iv_ranges(iv);
     let cm = xa_air_ra_lx_clob_mask(iv, cx);
     let active = st[1];
     let names = cx[4];
-    let fi = xa_air_ra_lx_cand_idx(xa_air_ra_iv_fixed(iv), cx[5], cmask);
+    let fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], cmask);
     if ((fi >= 0) && ((cm & al_wrap((1 << (fi & 63)))) == 0)) {
         if al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, fi), rs, s)) {
             xa_air_ra_lx_assign(iv, rs, fi, al_vec_ref(names, fi), st)
         } else {
-            let alt = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], xa_air_ra_iv_vid(iv));
+            let alt = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0]);
             if (alt >= 0) {
                 xa_air_ra_lx_assign(iv, rs, alt, al_vec_ref(names, alt), st)
             } else {
@@ -7200,7 +7495,7 @@ pub fn xa_air_ra_lx_step_hints(iv: Val, s: Val, e: Val, rs: Val, cm: Val, cands:
     let loc_map = st[0];
     let names = cx[4];
     let idx_m = cx[5];
-    let tied = xa_air_ra_iv_tied(iv);
+    let tied = iv[7];
     let tloc = (if tied.is_none() { None } else { loc_map.get(tied) });
     let ti = (if stringp(tloc) { xa_air_ra_lx_cand_idx(tloc, idx_m, cmask) } else { -1 });
     if ((ti >= 0) &&
@@ -7234,13 +7529,13 @@ pub fn xa_air_ra_lx_step_rest(iv: Val, s: Val, e: Val, rs: Val, cm: Val, cands: 
     if (pp >= 0) {
         xa_air_ra_lx_assign(iv, rs, pp, al_vec_ref(names, pp), st)
     } else {
-        let pf = xa_air_ra_lx_cand_idx(xa_air_ra_iv_pref(iv), idx_m, cmask);
+        let pf = xa_air_ra_lx_cand_idx(iv[10], idx_m, cmask);
         if ((pf >= 0) &&
             ((cm & al_wrap((1 << (pf & 63)))) == 0) &&
             al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, pf), rs, s))) {
             xa_air_ra_lx_assign(iv, rs, pf, al_vec_ref(names, pf), st)
         } else {
-            let r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], xa_air_ra_iv_vid(iv));
+            let r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0]);
             if (r >= 0) {
                 xa_air_ra_lx_assign(iv, rs, r, al_vec_ref(names, r), st)
             } else {
@@ -7288,7 +7583,7 @@ pub fn xa_air_ra_collect_used_regs_map(vregs: Vec<Val>, i: i64, n: i64, loc_map:
     if (i >= n) {
         used_m
     } else {
-        let vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i));
+        let vid = (al_vec_ref(vregs, i))[0];
         let loc = loc_map.get(vid);
         if stringp(loc) {
             xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, map_put(used_m, loc, true))
@@ -7317,7 +7612,7 @@ pub fn xa_air_ra_offset_gc_loc_map(vregs: Val, i: Val, n: Val, k: Val, loc_map: 
     if (i >= n) {
         cons(acc_m, xa_air_list_to_vec(reverse(acc_list)))
     } else {
-        let vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i));
+        let vid = (al_vec_ref(vregs, i))[0];
         let loc = loc_map.get(vid);
         let nloc = if ((k > 0) && al_truthy(xa_air_ra_gc_slot_p(loc))) {
             vec![sym("gc-slot"), al_wrap((k + nth(1, loc)))]
@@ -7339,8 +7634,8 @@ pub fn xa_air_ra_lower_uses(uses: Val, ipos: Val, loc_map: Val, in_fl_pre: Val, 
         acc
     } else {
         let u = head(uses);
-        let vid = xa_air_ra_opnd_vid(u);
-        let con = xa_air_ra_opnd_con(u);
+        let vid = u[1];
+        let con = u[2];
         let loc = loc_map.get(vid);
         if (pairp(con) && al_eq(head(con), sym("fixed"))) {
             let preg = nth(1, con);
@@ -7363,8 +7658,8 @@ pub fn xa_air_ra_lower_defs(defs: Val, uses: Val, ipos: Val, loc_map: Val, fr_cu
         acc
     } else {
         let d = head(defs);
-        let dvid = xa_air_ra_opnd_vid(d);
-        let con = xa_air_ra_opnd_con(d);
+        let dvid = d[1];
+        let con = d[2];
         let dpos = (if al_eq(con, sym("early")) { ipos } else { al_wrap((ipos + 1)) });
         let dloc = loc_map.get(dvid);
         let in_fl_post = xa_air_ra_in_flag_post_sorted_p(dpos, fr_cur);
@@ -7372,7 +7667,7 @@ pub fn xa_air_ra_lower_defs(defs: Val, uses: Val, ipos: Val, loc_map: Val, fr_cu
             {
                 let uidx = nth(1, con);
                 if (numberp(uidx) && (uidx >= 0) && (uidx < xa_list_len(uses))) {
-                    let uvid = xa_air_ra_opnd_vid(nth(uidx, uses));
+                    let uvid = (nth(uidx, uses))[1];
                     let uloc = loc_map.get(uvid);
                     if (dloc == uloc) {
                         acc
@@ -7406,8 +7701,8 @@ pub fn xa_air_ra_lower_insts(minsts: Val, i: Val, n: Val, bstart: Val, loc_map: 
         let ipos = al_wrap((bstart + al_wrap((2 * al_wrap((i + 1))))));
         let fr_cur1 = xa_air_ra_advance_fr(ipos, fr_cur);
         let mi = al_vec_ref(minsts, i);
-        let uses = xa_air_ra_minst_uses(mi);
-        let defs = xa_air_ra_minst_defs(mi);
+        let uses = mi[1];
+        let defs = mi[2];
         let in_fl_pre = xa_air_ra_in_flag_pre_sorted_p(ipos, fr_cur1);
         let __th_1 = acc;
         let __th_2 = xa_air_ra_lower_uses(uses, ipos, loc_map, in_fl_pre, __th_1);
@@ -7424,7 +7719,7 @@ pub fn xa_air_ra_lower_constraints_blks(blks: Val, ord: Val, blk_spans: Val, loc
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
         let bstart = head(blk_spans.get(bid));
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let ir = xa_air_ra_lower_insts(minsts, 0, minsts.len(), bstart, loc_map, fr_cur, acc);
         xa_air_ra_lower_constraints_blks(blks, tail(ord), blk_spans, loc_map, tail(ir), head(ir))
     }
@@ -7463,9 +7758,9 @@ pub fn xa_air_ra_live_across_ae_locs(ivs: Val, ae_pos: Val, loc_map: Val, acc_m:
         acc_m
     } else {
         let iv = head(ivs);
-        let vid = xa_air_ra_iv_vid(iv);
-        let rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv));
-        let s = xa_air_ra_iv_start(iv);
+        let vid = iv[0];
+        let rk = xa_air_ra_rep_kind(iv[1]);
+        let s = iv[2];
         let live_p = if (s >= 0) {
             (if (s < ae_pos) { xa_air_ra_ranges_across_p(xa_air_ra_iv_ranges(iv), ae_pos) } else { None })
         } else {
@@ -7490,9 +7785,9 @@ pub fn xa_air_ra_scrub_locs_for_ae(ivs: Val, closing_rid: Val, res_vids: Val, li
         reverse(acc)
     } else {
         let iv = head(ivs);
-        let vid = xa_air_ra_iv_vid(iv);
-        let rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv));
-        let ab_rid = xa_air_ra_iv_arena_born(iv);
+        let vid = iv[0];
+        let rk = xa_air_ra_rep_kind(iv[1]);
+        let ab_rid = iv[8];
         let matches_region = ((!ab_rid.is_none()) && (closing_rid.is_none() || (ab_rid == closing_rid)));
         if (al_truthy(matches_region) &&
             al_eq(rk, sym("val")) &&
@@ -7552,7 +7847,7 @@ pub fn xa_air_ra_ae_mark_uses(opnds: Val, pend: Val, live: Val) -> Val {
     if opnds.is_none() {
         vec![pend, live]
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         if pend.contains_key(v) {
             xa_air_ra_ae_mark_uses(tail(opnds), map_del(pend, v), map_put(live, v, true))
         } else {
@@ -7579,8 +7874,8 @@ pub fn xa_air_ra_ae_mscan(minsts: Val, i: Val, n: Val, pend: Val, live: Val, ste
         vec![pend, live, steps]
     } else {
         let mi = al_vec_ref(minsts, i);
-        let ul = xa_air_ra_ae_mark_uses(xa_air_ra_minst_uses(mi), pend, live);
-        let p1 = xa_air_ra_ae_kill_vids(xa_air_ra_liv_opnds_vids(xa_air_ra_minst_defs(mi), None), ul[0]);
+        let ul = xa_air_ra_ae_mark_uses(mi[1], pend, live);
+        let p1 = xa_air_ra_ae_kill_vids(xa_air_ra_liv_opnds_vids(mi[2], None), ul[0]);
         xa_air_ra_ae_mscan(minsts, al_wrap((i + 1)), n, p1, ul[1], al_wrap((steps + 1)))
     }
 }
@@ -7656,16 +7951,12 @@ pub fn xa_air_ra_ae_pass_loop(blks: Val, wl: Val, seen: Val, live: Val, ncand: V
         } else {
             let blk = al_vec_ref(blks, b);
             let seen1 = map_put(seen, b, xa_air_ra_ae_seen_add(map_keys(new), seen_b));
-            let p0 = xa_air_ra_ae_kill_vids(xa_air_ra_mblk_params(blk), new);
-            let minsts = xa_air_ra_mblk_minsts(blk);
+            let p0 = xa_air_ra_ae_kill_vids(blk[3], new);
+            let minsts = blk[4];
             let sc = xa_air_ra_ae_mscan(minsts, 0, minsts.len(), p0, live, al_wrap((steps + 1)));
-            let ec = xa_air_ra_ae_mark_ecs(xa_air_ra_mblk_edge_copies(blk), sc[0], sc[1]);
+            let ec = xa_air_ra_ae_mark_ecs(blk[6], sc[0], sc[1]);
             let pend = ec[0];
-            xa_air_ra_ae_pass_loop(blks, if (pend.len() == 0) {
-                tail(wl)
-            } else {
-                xa_air_ra_ae_push_succs(xa_air_ra_mblk_succs(blk), pend, tail(wl))
-            }, seen1, ec[1], ncand, sc[2], budget)
+            xa_air_ra_ae_pass_loop(blks, (if (pend.len() == 0) { tail(wl) } else { xa_air_ra_ae_push_succs(blk[5], pend, tail(wl)) }), seen1, ec[1], ncand, sc[2], budget)
         }
     }
 }
@@ -7675,16 +7966,16 @@ pub fn xa_air_ra_ae_pass_loop(blks: Val, wl: Val, seen: Val, live: Val, ncand: V
 /// with `live` the candidates used before redefinition on some path, or nil when the step budget runs out.
 pub fn xa_air_ra_ae_live_pass(blks: Val, ae_bid: Val, ae_bs: Val, ae_pos: Val, cands: Val, steps: Val, budget: Val) -> Val {
     let blk = al_vec_ref(blks, ae_bid);
-    let minsts = xa_air_ra_mblk_minsts(blk);
+    let minsts = blk[4];
     let n = minsts.len();
     let i0 = al_wrap(al_div(al_wrap((ae_pos - ae_bs)), 2));
     let sc = xa_air_ra_ae_mscan(minsts, (if (i0 < 0) { 0 } else { i0 }), n, cands, HashMap::new(), al_wrap((steps + 1)));
-    let ec = xa_air_ra_ae_mark_ecs(xa_air_ra_mblk_edge_copies(blk), sc[0], sc[1]);
+    let ec = xa_air_ra_ae_mark_ecs(blk[6], sc[0], sc[1]);
     let pend = ec[0];
     if (pend.len() == 0) {
         vec![ec[1], sc[2]]
     } else {
-        xa_air_ra_ae_pass_loop(blks, xa_air_ra_ae_push_succs(xa_air_ra_mblk_succs(blk), pend, None), HashMap::new(), ec[1], cands.len(), sc[2], budget)
+        xa_air_ra_ae_pass_loop(blks, xa_air_ra_ae_push_succs(blk[5], pend, None), HashMap::new(), ec[1], cands.len(), sc[2], budget)
     }
 }
 
@@ -7694,12 +7985,12 @@ pub fn xa_air_ra_ae_span_cands(ivs: Val, ae_pos: Val, loc_map: Val, cands: Val, 
         vec![cands, locs]
     } else {
         let iv = head(ivs);
-        let vid = xa_air_ra_iv_vid(iv);
-        let s = xa_air_ra_iv_start(iv);
+        let vid = iv[0];
+        let s = iv[2];
         let loc = loc_map.get(vid);
         if ((s >= 0) &&
             (s < ae_pos) &&
-            al_eq(xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv)), sym("val")) &&
+            al_eq(xa_air_ra_rep_kind(iv[1]), sym("val")) &&
             (!loc.is_none()) &&
             al_truthy(xa_air_ra_ranges_across_p(xa_air_ra_iv_ranges(iv), ae_pos))) {
             xa_air_ra_ae_span_cands(tail(ivs), ae_pos, loc_map, map_put(cands, vid, true), map_put(locs, vid, loc))
@@ -7723,7 +8014,7 @@ pub fn xa_air_ra_ae_count_insts(blks: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
-        xa_air_ra_ae_count_insts(blks, al_wrap((i + 1)), n, al_wrap((acc + al_wrap((1 + (xa_air_ra_mblk_minsts(al_vec_ref(blks, i))).len())))))
+        xa_air_ra_ae_count_insts(blks, al_wrap((i + 1)), n, al_wrap((acc + al_wrap((1 + ((al_vec_ref(blks, i))[4]).len())))))
     }
 }
 
@@ -7810,7 +8101,7 @@ pub fn xa_air_ra_resolve_all_parcopies(ord: Val, blks: Val, loc_map: Val, vrep_m
     } else {
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
-        let acc1 = xa_air_ra_resolve_blk_ecs(xa_air_ra_mblk_edge_copies(blk), bid, loc_map, vrep_m, tmp_reg, acc);
+        let acc1 = xa_air_ra_resolve_blk_ecs(blk[6], bid, loc_map, vrep_m, tmp_reg, acc);
         xa_air_ra_resolve_all_parcopies(tail(ord), blks, loc_map, vrep_m, tmp_reg, acc1)
     }
 }
@@ -7820,7 +8111,7 @@ pub fn xa_air_ra_offset_gc_loc_only(vregs: Val, i: Val, n: Val, k: Val, loc_map:
     if (i >= n) {
         loc_map
     } else {
-        let vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i));
+        let vid = (al_vec_ref(vregs, i))[0];
         let loc = loc_map.get(vid);
         if al_truthy(xa_air_ra_gc_slot_p(loc)) {
             xa_air_ra_offset_gc_loc_only(vregs, al_wrap((i + 1)), n, k, map_put(loc_map, vid, vec![sym("gc-slot"), al_wrap((k + nth(1, loc)))]))
@@ -7836,9 +8127,9 @@ pub fn xa_air_ra_build_simd_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val 
         m
     } else {
         let vr = al_vec_ref(vregs, i);
-        let rep = xa_air_ra_vreg_rep(vr);
+        let rep = vr[2];
         if (rep == "simd") {
-            xa_air_ra_build_simd_vrep_map(vregs, al_wrap((i + 1)), n, map_put(m, xa_air_ra_vreg_id(vr), rep))
+            xa_air_ra_build_simd_vrep_map(vregs, al_wrap((i + 1)), n, map_put(m, vr[0], rep))
         } else {
             xa_air_ra_build_simd_vrep_map(vregs, al_wrap((i + 1)), n, m)
         }
@@ -7849,7 +8140,7 @@ pub fn xa_air_ra_build_simd_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val 
 pub fn xa_air_ra_has_any_ecs_p(ord: Val, blks: Val) -> Val {
     if ord.is_none() {
         None
-    } else if (!(xa_air_ra_mblk_edge_copies(al_vec_ref(blks, head(ord)))).is_none()) {
+    } else if (!((al_vec_ref(blks, head(ord)))[6]).is_none()) {
         true
     } else {
         xa_air_ra_has_any_ecs_p(tail(ord), blks)
@@ -7862,7 +8153,7 @@ pub fn xa_air_ra_build_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val {
         m
     } else {
         let vr = al_vec_ref(vregs, i);
-        xa_air_ra_build_vrep_map(vregs, al_wrap((i + 1)), n, map_put(m, xa_air_ra_vreg_id(vr), xa_air_ra_vreg_rep(vr)))
+        xa_air_ra_build_vrep_map(vregs, al_wrap((i + 1)), n, map_put(m, vr[0], vr[2]))
     }
 }
 
@@ -7905,12 +8196,12 @@ pub fn xa_air_ra_save_group(ivs: Val, csp_m: Val, csp_v: Val, loc_map: Val, targ
         let iv = head(ivs);
         let xp0 = xa_air_ra_iv_xp(iv);
         let xp = (if al_eq(xp0, sym("crossed")) { None } else { xp0 });
-        let vid = xa_air_ra_iv_vid(iv);
+        let vid = iv[0];
         let loc = (if xp.is_none() { None } else { loc_map.get(vid) });
         if (stringp(loc) &&
             (al_truthy(xa_air_ra_tgt_is_scratch_p(target, loc)) ||
                 al_truthy(xa_air_ra_tgt_is_fp_p(target, loc)))) {
-            xa_air_ra_save_group(tail(ivs), csp_m, csp_v, loc_map, target, xa_air_ra_save_add(xa_air_ra_ranges_keep_across((if al_eq(xp, sym("span")) { xa_air_ra_span_csps(csp_v, xa_air_ra_iv_start(iv), xa_air_ra_iv_end(iv)) } else { (if al_eq(xp, sym("csp")) { xa_air_ra_xq_csps(xa_air_ra_iv_ranges(iv), csp_v, None) } else { xp }) }), xa_air_ra_iv_ranges(iv), None), csp_m, vec![vid, loc, xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv))], m))
+            xa_air_ra_save_group(tail(ivs), csp_m, csp_v, loc_map, target, xa_air_ra_save_add(xa_air_ra_ranges_keep_across((if al_eq(xp, sym("span")) { xa_air_ra_span_csps(csp_v, iv[2], iv[3]) } else { (if al_eq(xp, sym("csp")) { xa_air_ra_xq_csps(xa_air_ra_iv_ranges(iv), csp_v, None) } else { xp }) }), xa_air_ra_iv_ranges(iv), None), csp_m, vec![vid, loc, xa_air_ra_rep_kind(iv[1])], m))
         } else {
             xa_air_ra_save_group(tail(ivs), csp_m, csp_v, loc_map, target, m)
         }
@@ -8003,11 +8294,11 @@ pub fn xa_air_ra_finalize_frame_and_res_opts(mode: Val, mfn: Val, target: Val, o
 /// xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
 /// registers from `loc-map`).
 pub fn xa_air_ra_finalize_frame_and_res_used(mode: Val, mfn: Val, target: Val, order: Val, ivinfo: Val, ivs: Val, loc_map: Val, gc_next: Val, raw_next: Val, raw_sizes: Val, skip_parcopy_p: Val, need_moves_p: Val, used_mask: Val) -> Val {
-    let vregs = xa_air_ra_mfn_vregs(mfn);
+    let vregs = mfn[2];
     let nv = vregs.len();
-    let blks = xa_air_ra_mfn_blks(mfn);
-    let has_catch = (!xa_air_ra_mfn_has_catch(mfn).is_none());
-    let has_sp = if (!xa_air_ra_mfn_has_safepoint(mfn).is_none()) {
+    let blks = mfn[3];
+    let has_catch = (!mfn[5].is_none());
+    let has_sp = if (!mfn[4].is_none()) {
         true
     } else {
         if (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) {
@@ -8175,18 +8466,12 @@ pub fn xa_air_ra_scan_allocas(fn_: Val) -> Val {
 
 /// Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
 pub fn xa_air_ra_single_blk_p(mfn: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let blks = mfn[3];
     if (!(blks.len() == 1)) {
         None
     } else {
         let blk0 = blks[0];
-        (
-            xa_air_ra_mblk_succs(blk0).is_none() &&
-            (
-                xa_air_ra_mblk_edge_copies(blk0).is_none() &&
-                (xa_air_ra_mfn_has_catch(mfn).is_none() && (!al_truthy(xa_air_ra_mblk_handler_p(blk0))))
-            )
-        )
+        (blk0[5].is_none() && (blk0[6].is_none() && (mfn[5].is_none() && (!al_truthy(blk0[7])))))
     }
 }
 
@@ -8195,7 +8480,7 @@ pub fn xa_air_ra_uses_has_unfixed_p(uses: Val) -> Val {
     if uses.is_none() {
         None
     } else {
-        let con = xa_air_ra_opnd_con(head(uses));
+        let con = head(uses)[2];
         if (pairp(con) && al_eq(head(con), sym("fixed"))) {
             xa_air_ra_uses_has_unfixed_p(tail(uses))
         } else {
@@ -8210,14 +8495,14 @@ pub fn xa_air_ra_insts_may_stage_p(minsts: Val, i: Val, n: Val) -> Val {
         None
     } else {
         let mi = al_vec_ref(minsts, i);
-        let op = xa_air_ra_minst_op(mi);
-        let fl = xa_air_ra_minst_flags(mi);
+        let op = mi[0];
+        let fl = mi[4];
         if ((op == "tailcall.clo") ||
             ((op == "tailcall.rt") &&
-                ((!((fl & 1) == 0)) || al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi))))) ||
+                ((!((fl & 1) == 0)) || al_truthy(xa_air_ra_uses_has_unfixed_p(mi[1])))) ||
             ((op == "trap") && (!((fl & 1) == 0))) ||
             (op == "call.clo") ||
-            ((op == "call.rt") && al_truthy(xa_air_ra_uses_has_unfixed_p(xa_air_ra_minst_uses(mi)))) ||
+            ((op == "call.rt") && al_truthy(xa_air_ra_uses_has_unfixed_p(mi[1]))) ||
             (op == "h.mv.call") ||
             (op == "h.arena.exit") ||
             (op == "h.clo.new") ||
@@ -8235,7 +8520,7 @@ pub fn xa_air_ra_blks_may_stage_p(blks: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         None
     } else {
-        let minsts = xa_air_ra_mblk_minsts(al_vec_ref(blks, i));
+        let minsts = (al_vec_ref(blks, i))[4];
         if al_truthy(xa_air_ra_insts_may_stage_p(minsts, 0, minsts.len())) {
             true
         } else {
@@ -8246,7 +8531,7 @@ pub fn xa_air_ra_blks_may_stage_p(blks: Val, i: Val, n: Val) -> Val {
 
 /// Returns true if the MIR function contains ops that may stage through root-reserved areas.
 pub fn xa_air_ra_mfn_may_stage_p(mfn: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let blks = mfn[3];
     xa_air_ra_blks_may_stage_p(blks, 0, blks.len())
 }
 
@@ -8256,8 +8541,8 @@ pub fn xa_air_ra_minsts_no_live_in_p(minsts: Val, i: Val, n: Val, defs: Val) -> 
         true
     } else {
         let mi = al_vec_ref(minsts, i);
-        if al_truthy(xa_air_ra_opnds_defined_p(xa_air_ra_minst_uses(mi), defs)) {
-            xa_air_ra_minsts_no_live_in_p(minsts, al_wrap((i + 1)), n, xa_air_ra_opnds_add_defs(xa_air_ra_minst_defs(mi), defs))
+        if al_truthy(xa_air_ra_opnds_defined_p(mi[1], defs)) {
+            xa_air_ra_minsts_no_live_in_p(minsts, al_wrap((i + 1)), n, xa_air_ra_opnds_add_defs(mi[2], defs))
         } else {
             None
         }
@@ -8268,7 +8553,7 @@ pub fn xa_air_ra_minsts_no_live_in_p(minsts: Val, i: Val, n: Val, defs: Val) -> 
 pub fn xa_air_ra_opnds_defined_p(opnds: Val, defs: Val) -> Val {
     if opnds.is_none() {
         true
-    } else if defs.contains_key(xa_air_ra_opnd_vid(head(opnds))) {
+    } else if defs.contains_key(head(opnds)[1]) {
         xa_air_ra_opnds_defined_p(tail(opnds), defs)
     } else {
         None
@@ -8280,7 +8565,7 @@ pub fn xa_air_ra_opnds_add_defs(opnds: Val, defs: Val) -> Val {
     if opnds.is_none() {
         defs
     } else {
-        xa_air_ra_opnds_add_defs(tail(opnds), map_put(defs, xa_air_ra_opnd_vid(head(opnds)), true))
+        xa_air_ra_opnds_add_defs(tail(opnds), map_put(defs, head(opnds)[1], true))
     }
 }
 
@@ -8288,12 +8573,12 @@ pub fn xa_air_ra_opnds_add_defs(opnds: Val, defs: Val) -> Val {
 /// never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
 pub fn xa_air_ra_sinkable_exit_p(blk: Val, bid: Val, cold_v: Val) -> Val {
     if (!(bid == 0)) {
-        if xa_air_ra_mblk_succs(blk).is_none() {
-            if xa_air_ra_mblk_params(blk).is_none() {
-                if (!al_truthy(xa_air_ra_mblk_handler_p(blk))) {
+        if blk[5].is_none() {
+            if blk[3].is_none() {
+                if (!al_truthy(blk[7])) {
                     if al_truthy(al_vec_ref(cold_v, bid)) {
                         {
-                            let minsts = xa_air_ra_mblk_minsts(blk);
+                            let minsts = blk[4];
                             xa_air_ra_minsts_no_live_in_p(minsts, 0, minsts.len(), HashMap::new())
                         }
                     } else {
@@ -8334,7 +8619,7 @@ pub fn xa_air_ra_sink_exits_loop(ord: Val, blks: Val, cold_v: Val, keep: Val, si
 /// RA/emission block order: reverse postorder with use-free cold exits last (their calls leave hot intervals) and cold
 /// traps reading live values right after their only predecessor (e.g. a failed parameter guard ends its live range).
 pub fn xa_air_ra_lin_order(mfn: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let blks = mfn[3];
     let cold_v = xa_air_ra_rpo_cold_vec_loop(blks, 0, blks.len(), None);
     let ord0 = xa_air_ra_sink_exits_loop(xa_air_ra_rpo_order_cv(mfn, cold_v), blks, cold_v, None, None);
     let cands = xa_air_ra_trap_cands(ord0, blks, cold_v, HashMap::new());
@@ -8357,7 +8642,7 @@ pub fn xa_air_ra_unique_preds_loop(blks: Val, i: Val, n: Val, want: Val, m: Val)
     if (i >= n) {
         m
     } else {
-        xa_air_ra_unique_preds_loop(blks, al_wrap((i + 1)), n, want, xa_air_ra_unique_preds_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, i)), i, want, m))
+        xa_air_ra_unique_preds_loop(blks, al_wrap((i + 1)), n, want, xa_air_ra_unique_preds_succs((al_vec_ref(blks, i))[5], i, want, m))
     }
 }
 
@@ -8385,15 +8670,15 @@ pub fn xa_air_ra_trap_cands(ord: Val, blks: Val, cold_v: Val, m: Val) -> Val {
     } else {
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let nm = minsts.len();
         xa_air_ra_trap_cands(tail(ord), blks, cold_v, if ((!(bid == 0)) &&
                 (nm > 0) &&
                 al_truthy(al_vec_ref(cold_v, bid)) &&
-                xa_air_ra_mblk_succs(blk).is_none() &&
-                xa_air_ra_mblk_params(blk).is_none() &&
-                (!al_truthy(xa_air_ra_mblk_handler_p(blk))) &&
-                (xa_air_ra_minst_op(al_vec_ref(minsts, al_wrap((nm - 1)))) == "trap")) {
+                blk[5].is_none() &&
+                blk[3].is_none() &&
+                (!al_truthy(blk[7])) &&
+                ((al_vec_ref(minsts, al_wrap((nm - 1))))[0] == "trap")) {
             map_put(m, bid, true)
         } else {
             m
@@ -8404,16 +8689,16 @@ pub fn xa_air_ra_trap_cands(ord: Val, blks: Val, cold_v: Val, m: Val) -> Val {
 /// A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
 /// no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
 pub fn xa_air_ra_hoistable_trap_p(blk: Val, bid: Val, preds: Val, cold_v: Val) -> Val {
-    let minsts = xa_air_ra_mblk_minsts(blk);
+    let minsts = blk[4];
     let nm = minsts.len();
     let tm = (if (nm > 0) { al_vec_ref(minsts, al_wrap((nm - 1))) } else { None });
     let p = preds.get(bid);
     if (!(bid == 0)) {
         if (!tm.is_none()) {
-            if (xa_air_ra_minst_op(tm) == "trap") {
-                if xa_air_ra_mblk_succs(blk).is_none() {
-                    if xa_air_ra_mblk_params(blk).is_none() {
-                        if (!al_truthy(xa_air_ra_mblk_handler_p(blk))) {
+            if (tm[0] == "trap") {
+                if blk[5].is_none() {
+                    if blk[3].is_none() {
+                        if (!al_truthy(blk[7])) {
                             if al_truthy(al_vec_ref(cold_v, bid)) {
                                 (
                                     numberp(p) &&
@@ -8452,7 +8737,7 @@ pub fn xa_air_ra_hoistable_trap_p(blk: Val, bid: Val, preds: Val, cold_v: Val) -
 pub fn xa_air_ra_minsts_flag_p(minsts: Val, i: Val, n: Val, mask: Val) -> Val {
     if (i >= n) {
         None
-    } else if (!((xa_air_ra_minst_flags(al_vec_ref(minsts, i)) & mask) == 0)) {
+    } else if (!(((al_vec_ref(minsts, i))[4] & mask) == 0)) {
         true
     } else {
         xa_air_ra_minsts_flag_p(minsts, al_wrap((i + 1)), n, mask)
@@ -8499,7 +8784,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
         let sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"));
         let clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo));
         let allow_gc_p = (
-            (!xa_air_ra_mfn_has_safepoint(mfn).is_none()) ||
+            (!mfn[4].is_none()) ||
             ((!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) || (!xa_air_ra_ivinfo_csps(ivinfo).is_none()))
         );
         let allow_raw_root_p = ((!al_truthy(allow_gc_p)) && (!al_truthy(xa_air_ra_mfn_may_stage_p(mfn))));
@@ -8520,14 +8805,14 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
             let sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"));
             let clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo));
             let allow_gc_p = (
-                (!xa_air_ra_mfn_has_safepoint(mfn).is_none()) ||
+                (!mfn[4].is_none()) ||
                 (
-                    (!xa_air_ra_mfn_has_catch(mfn).is_none()) ||
+                    (!mfn[5].is_none()) ||
                     ((!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) || (!xa_air_ra_ivinfo_csps(ivinfo).is_none()))
                 )
             );
             let allow_raw_root_p = ((!al_truthy(allow_gc_p)) && (!al_truthy(xa_air_ra_mfn_may_stage_p(mfn))));
-            let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true), xa_air_ra_lx_init_st(target, vec![sym("lazy"), order, xa_air_ra_mfn_blks(mfn)]));
+            let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true), xa_air_ra_lx_init_st(target, vec![sym("lazy"), order, mfn[3], mfn[2]]));
             let homes = xa_air_ra_lx_spill_homes(st, allow_gc_p);
             xa_air_ra_finalize_frame_and_res_used(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4])
         }
@@ -8566,8 +8851,8 @@ pub fn xa_air_ra_fast_scan_uses(uses: Val, ipos: Val, bid: Val, sp_cnt: Val, cal
         vec![cross_m, sp_cross_m, call_cross_m, fixed_m, spans]
     } else {
         let u = head(uses);
-        let vid = xa_air_ra_opnd_vid(u);
-        let con = xa_air_ra_opnd_con(u);
+        let vid = u[1];
+        let con = u[2];
         let db = def_blk.get(vid);
         let cross_p = (db.is_none() || (!(db == bid)));
         let cm1 = (if al_truthy(cross_p) { map_put(cross_m, vid, true) } else { cross_m });
@@ -8595,8 +8880,8 @@ pub fn xa_air_ra_fast_scan_defs(defs: Val, ipos: Val, bid: Val, sp_cnt: Val, cal
         vec![def_blk, cross_m, def_sp_m, def_call_m, arena_m, fixed_m, spans]
     } else {
         let d = head(defs);
-        let vid = xa_air_ra_opnd_vid(d);
-        let con = xa_air_ra_opnd_con(d);
+        let vid = d[1];
+        let con = d[2];
         let dpos = (if al_eq(con, sym("early")) { ipos } else { al_wrap((ipos + 1)) });
         let cm1 = (if def_blk.contains_key(vid) { map_put(cross_m, vid, true) } else { cross_m });
         let db1 = map_put(def_blk, vid, bid);
@@ -8639,11 +8924,11 @@ pub fn xa_air_ra_fast_scan_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bi
     } else {
         let ipos = al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1))))));
         let mi = al_vec_ref(minsts, i);
-        let uses = xa_air_ra_minst_uses(mi);
-        let defs = xa_air_ra_minst_defs(mi);
-        let clobs = xa_air_ra_minst_clobbers(mi);
-        let fl = xa_air_ra_minst_flags(mi);
-        let tcall_p = (if ((fl & 3) == 0) { None } else { xa_air_v_tailcall_op_p(xa_air_ra_minst_op(mi)) });
+        let uses = mi[1];
+        let defs = mi[2];
+        let clobs = mi[3];
+        let fl = mi[4];
+        let tcall_p = (if ((fl & 3) == 0) { None } else { xa_air_v_tailcall_op_p(mi[0]) });
         let sp_p = ((!al_truthy(tcall_p)) && (!((fl & 1) == 0)));
         let call_p = ((!al_truthy(tcall_p)) && (!((fl & 2) == 0)));
         let fdef_p = (!((fl & 4) == 0));
@@ -8739,9 +9024,9 @@ pub fn xa_air_ra_fast_scan_blks(blks: Val, ord: Val, id_map: Val, arena_in: Val,
         let blk_start = cur_pos;
         let astk = arena_in.get(bid);
         let in_rid = (if pairp(astk) { head(astk) } else { None });
-        let pr = xa_air_ra_fast_scan_params(xa_air_ra_mblk_params(blk), bid, 0, 0, blk_start, in_rid, def_blk, cross_m, def_sp_m, def_call_m, arena_m, spans);
-        let cm1 = xa_air_ra_fast_mark_ecs(xa_air_ra_mblk_edge_copies(blk), nth(1, pr));
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let pr = xa_air_ra_fast_scan_params(blk[3], bid, 0, 0, blk_start, in_rid, def_blk, cross_m, def_sp_m, def_call_m, arena_m, spans);
+        let cm1 = xa_air_ra_fast_mark_ecs(blk[6], nth(1, pr));
+        let minsts = blk[4];
         let ir = xa_air_ra_fast_scan_insts(minsts, 0, minsts.len(), blk_start, bid, id_map, 0, 0, astk, None, nth(0, pr), cm1, sp_cross_m, call_cross_m, nth(2, pr), nth(3, pr), nth(4, pr), fixed_m, nth(5, pr), fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc);
         let blk_end = nth(0, ir);
         let bs1 = map_put(blk_spans, bid, cons(blk_start, blk_end));
@@ -8769,8 +9054,8 @@ pub fn xa_air_ra_fast_assign_safe(vregs: Val, i: Val, n: Val, target: Val, cross
         vec![loc_map, gc_next, raw_next, raw_sizes, reverse(iv_acc)]
     } else {
         let vr = al_vec_ref(vregs, i);
-        let vid = xa_air_ra_vreg_id(vr);
-        let rep = xa_air_ra_vreg_rep(vr);
+        let vid = vr[0];
+        let rep = vr[2];
         let rk = xa_air_ra_rep_kind(rep);
         let sph = spans.get(vid);
         let s = (if sph.is_none() { -1 } else { head(sph) });
@@ -8816,8 +9101,8 @@ pub fn xa_air_ra_fast_assign_safe(vregs: Val, i: Val, n: Val, target: Val, cross
 
 /// Strict O(N) fallback/sandbox register allocator requiring no backward liveness iteration while preserving all GC/ABI invariants.
 pub fn xa_air_ra_allocate_fast_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
-    let vregs = xa_air_ra_mfn_vregs(mfn);
+    let blks = mfn[3];
+    let vregs = mfn[2];
     let order = xa_air_ra_lin_order(mfn);
     let acfg = xa_air_ra_compute_arena_cfg(blks, order);
     let id_map = head(acfg);
@@ -8839,10 +9124,7 @@ pub fn xa_air_ra_allocate_fast_opts(mfn: Val, target: Val, need_moves_p: Val) ->
     let blk_spans = nth(13, scan);
     let clob_map = xa_air_ra_build_clob_map(target, sp_list, call_list, clob_list);
     let csps = xa_air_ra_csp_positions(order, blks, blk_spans, None);
-    let allow_gc_p = (
-        (!xa_air_ra_mfn_has_safepoint(mfn).is_none()) ||
-        ((!xa_air_ra_mfn_has_catch(mfn).is_none()) || ((!sp_list.is_none()) || (!csps.is_none())))
-    );
+    let allow_gc_p = ((!mfn[4].is_none()) || ((!mfn[5].is_none()) || ((!sp_list.is_none()) || (!csps.is_none()))));
     let ares = xa_air_ra_fast_assign_safe(vregs, 0, vregs.len(), target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, HashMap::new(), 0, 0, HashMap::new(), None, HashMap::new());
     let ivs = nth(4, ares);
     let ivinfo = vec![
@@ -8968,7 +9250,7 @@ pub fn xa_air_ra_chk_loc_vec(vregs: Val, i: Val, n: Val, loc_vec: Val, loc_map: 
     if (i >= n) {
         errs
     } else {
-        let vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i));
+        let vid = (al_vec_ref(vregs, i))[0];
         let mloc = loc_map.get(vid);
         let vloc = al_vec_ref(loc_vec, i);
         if (mloc == vloc) {
@@ -8985,13 +9267,13 @@ pub fn xa_air_ra_chk_ivs_loop(ivs: Val, loc_map: Val, target: Val, counted_p: Va
         vec![buckets, raw_sizes, errs]
     } else {
         let iv = head(ivs);
-        let vid = xa_air_ra_iv_vid(iv);
-        let rk = xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv));
-        let s = xa_air_ra_iv_start(iv);
-        let e = xa_air_ra_iv_end(iv);
-        let cross_sp = xa_air_ra_iv_crosses_sp(iv);
-        let cross_call = xa_air_ra_iv_crosses_call(iv);
-        let must_spill = xa_air_ra_iv_must_spill(iv);
+        let vid = iv[0];
+        let rk = xa_air_ra_rep_kind(iv[1]);
+        let s = iv[2];
+        let e = iv[3];
+        let cross_sp = iv[4];
+        let cross_call = iv[5];
+        let must_spill = iv[9];
         let loc = loc_map.get(vid);
         if loc.is_none() {
             xa_air_ra_chk_ivs_loop(tail(ivs), loc_map, target, counted_p, k_roots, n_gc_slots, saved_root_m, saved_raw_m, saved_fp_m, clob_map, buckets, raw_sizes, cons(concat("missing allocation for vreg ", vid.to_string()), errs))
@@ -9075,19 +9357,14 @@ pub fn xa_air_ra_chk_bucket_sorted(sorted_ivs: Val, prev_iv: Val, loc: Val, adj_
     } else {
         let cur = head(sorted_ivs);
         if ((!prev_iv.is_none()) &&
-            (xa_air_ra_iv_start(cur) <= xa_air_ra_iv_end(prev_iv)) &&
-            (!((xa_air_ra_iv_start(cur) == xa_air_ra_iv_end(prev_iv)) &&
-                adj_m.contains_key(cons(xa_air_ra_iv_vid(cur), xa_air_ra_iv_vid(prev_iv)))))) {
-            xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (if (xa_air_ra_iv_end(cur) >= xa_air_ra_iv_end(prev_iv)) { cur } else { prev_iv }), loc, adj_m, cons(
-                concat("overlap at loc ", concat(format_sexp(loc), concat(" between vregs ", concat(xa_air_ra_iv_vid(prev_iv).to_string(), concat(" and ", xa_air_ra_iv_vid(cur).to_string()))))),
+            (cur[2] <= prev_iv[3]) &&
+            (!((cur[2] == prev_iv[3]) && adj_m.contains_key(cons(cur[0], prev_iv[0]))))) {
+            xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (if (cur[3] >= prev_iv[3]) { cur } else { prev_iv }), loc, adj_m, cons(
+                concat("overlap at loc ", concat(format_sexp(loc), concat(" between vregs ", concat(prev_iv[0].to_string(), concat(" and ", cur[0].to_string()))))),
                 errs
             ))
         } else {
-            xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), if (prev_iv.is_none() || (xa_air_ra_iv_end(cur) >= xa_air_ra_iv_end(prev_iv))) {
-                cur
-            } else {
-                prev_iv
-            }, loc, adj_m, errs)
+            xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (if (prev_iv.is_none() || (cur[3] >= prev_iv[3])) { cur } else { prev_iv }), loc, adj_m, errs)
         }
     }
 }
@@ -9108,7 +9385,7 @@ pub fn xa_air_ra_chk_adj_blks(blks: Val, i: Val, n: Val, m: Val) -> Val {
     if (i >= n) {
         m
     } else {
-        xa_air_ra_chk_adj_blks(blks, al_wrap((i + 1)), n, xa_air_ra_chk_adj_ecs(xa_air_ra_mblk_edge_copies(al_vec_ref(blks, i)), m))
+        xa_air_ra_chk_adj_blks(blks, al_wrap((i + 1)), n, xa_air_ra_chk_adj_ecs((al_vec_ref(blks, i))[6], m))
     }
 }
 
@@ -9201,8 +9478,8 @@ pub fn xa_air_ra_chk_inst_uses_con(uses: Val, ipos: Val, loc_map: Val, mv_map: V
         errs
     } else {
         let u = head(uses);
-        let vid = xa_air_ra_opnd_vid(u);
-        let con = xa_air_ra_opnd_con(u);
+        let vid = u[1];
+        let con = u[2];
         if (pairp(con) && al_eq(head(con), sym("fixed"))) {
             let preg = nth(1, con);
             let loc = loc_map.get(vid);
@@ -9231,8 +9508,8 @@ pub fn xa_air_ra_chk_inst_defs_con(defs: Val, uses: Val, ipos: Val, loc_map: Val
         errs
     } else {
         let d = head(defs);
-        let dvid = xa_air_ra_opnd_vid(d);
-        let con = xa_air_ra_opnd_con(d);
+        let dvid = d[1];
+        let con = d[2];
         let dpos = (if al_eq(con, sym("early")) { ipos } else { al_wrap((ipos + 1)) });
         let dloc = loc_map.get(dvid);
         if (pairp(con) && al_eq(head(con), sym("fixed"))) {
@@ -9253,7 +9530,7 @@ pub fn xa_air_ra_chk_inst_defs_con(defs: Val, uses: Val, ipos: Val, loc_map: Val
         } else if (pairp(con) && al_eq(head(con), sym("tied")) && pairp(tail(con))) {
             let uidx = nth(1, con);
             if (numberp(uidx) && (uidx >= 0) && (uidx < xa_list_len(uses))) {
-                let uvid = xa_air_ra_opnd_vid(nth(uidx, uses));
+                let uvid = (nth(uidx, uses))[1];
                 let uloc = loc_map.get(uvid);
                 if (dloc == uloc) {
                     xa_air_ra_chk_inst_defs_con(tail(defs), uses, ipos, loc_map, mv_map, errs)
@@ -9284,8 +9561,8 @@ pub fn xa_air_ra_chk_constraints_insts(minsts: Val, i: Val, n: Val, bstart: Val,
     } else {
         let ipos = al_wrap((bstart + al_wrap((2 * al_wrap((i + 1))))));
         let mi = al_vec_ref(minsts, i);
-        let uses = xa_air_ra_minst_uses(mi);
-        let defs = xa_air_ra_minst_defs(mi);
+        let uses = mi[1];
+        let defs = mi[2];
         let __th_1 = errs;
         let __th_2 = xa_air_ra_chk_inst_uses_con(uses, ipos, loc_map, mv_map, __th_1);
         let __th_3 = xa_air_ra_chk_inst_defs_con(defs, uses, ipos, loc_map, mv_map, __th_2);
@@ -9302,7 +9579,7 @@ pub fn xa_air_ra_chk_constraints_blks(blks: Val, ord: Val, blk_spans: Val, loc_m
         let blk = al_vec_ref(blks, bid);
         let bh = blk_spans.get(bid);
         let bstart = (if bh.is_none() { 0 } else { head(bh) });
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         xa_air_ra_chk_constraints_blks(blks, tail(ord), blk_spans, loc_map, mv_map, xa_air_ra_chk_constraints_insts(minsts, 0, minsts.len(), bstart, loc_map, mv_map, errs))
     }
 }
@@ -9536,7 +9813,7 @@ pub fn xa_air_ra_chk_live_kill(opnds: Val, live: Val) -> Val {
     if opnds.is_none() {
         live
     } else {
-        xa_air_ra_chk_live_kill(tail(opnds), map_del(live, xa_air_ra_opnd_vid(head(opnds))))
+        xa_air_ra_chk_live_kill(tail(opnds), map_del(live, head(opnds)[1]))
     }
 }
 
@@ -9545,7 +9822,7 @@ pub fn xa_air_ra_chk_live_gen(opnds: Val, live: Val) -> Val {
     if opnds.is_none() {
         live
     } else {
-        xa_air_ra_chk_live_gen(tail(opnds), map_put(live, xa_air_ra_opnd_vid(head(opnds)), true))
+        xa_air_ra_chk_live_gen(tail(opnds), map_put(live, head(opnds)[1], true))
     }
 }
 
@@ -9554,7 +9831,7 @@ pub fn xa_air_ra_chk_cc_count_opnds(opnds: Val, m: Val) -> Val {
     if opnds.is_none() {
         m
     } else {
-        let v = xa_air_ra_opnd_vid(head(opnds));
+        let v = head(opnds)[1];
         let c = m.get(v);
         xa_air_ra_chk_cc_count_opnds(tail(opnds), map_put(m, v, (if c.is_none() { 1 } else { al_wrap((c + 1)) })))
     }
@@ -9575,7 +9852,7 @@ pub fn xa_air_ra_chk_cc_count_insts(minsts: Val, i: Val, n: Val, m: Val) -> Val 
     if (i >= n) {
         m
     } else {
-        xa_air_ra_chk_cc_count_insts(minsts, al_wrap((i + 1)), n, xa_air_ra_chk_cc_count_opnds(xa_air_ra_minst_defs(al_vec_ref(minsts, i)), m))
+        xa_air_ra_chk_cc_count_insts(minsts, al_wrap((i + 1)), n, xa_air_ra_chk_cc_count_opnds((al_vec_ref(minsts, i))[2], m))
     }
 }
 
@@ -9586,7 +9863,7 @@ pub fn xa_air_ra_chk_cc_count(ord: Val, blks: Val, m: Val) -> Val {
         m
     } else {
         let blk = al_vec_ref(blks, head(ord));
-        xa_air_ra_chk_cc_count(tail(ord), blks, xa_air_ra_chk_cc_count_insts(xa_air_ra_mblk_minsts(blk), 0, xa_air_ra_mblk_minsts(blk).len(), xa_air_ra_chk_cc_count_vids(xa_air_ra_mblk_params(blk), m)))
+        xa_air_ra_chk_cc_count(tail(ord), blks, xa_air_ra_chk_cc_count_insts(blk[4], 0, blk[4].len(), xa_air_ra_chk_cc_count_vids(blk[3], m)))
     }
 }
 
@@ -9596,16 +9873,16 @@ pub fn xa_air_ra_chk_cc_src_insts(minsts: Val, i: Val, n: Val, cnt: Val, m: Val)
         m
     } else {
         let mi = al_vec_ref(minsts, i);
-        let defs = xa_air_ra_minst_defs(mi);
-        let uses = xa_air_ra_minst_uses(mi);
-        let d = (if (pairp(defs) && tail(defs).is_none()) { xa_air_ra_opnd_vid(head(defs)) } else { None });
-        let u = (if (pairp(uses) && tail(uses).is_none()) { xa_air_ra_opnd_vid(head(uses)) } else { None });
+        let defs = mi[2];
+        let uses = mi[1];
+        let d = (if (pairp(defs) && tail(defs).is_none()) { head(defs)[1] } else { None });
+        let u = (if (pairp(uses) && tail(uses).is_none()) { head(uses)[1] } else { None });
         xa_air_ra_chk_cc_src_insts(minsts, al_wrap((i + 1)), n, cnt, if ((!d.is_none()) &&
                 (!u.is_none()) &&
                 (!(d == u)) &&
                 (cnt.get(d) == 1) &&
                 (cnt.get(u) == 1) &&
-                al_truthy(xa_air_ra_copy_op_p(xa_air_ra_minst_op(mi)))) {
+                al_truthy(xa_air_ra_copy_op_p(mi[0]))) {
             map_put(m, d, u)
         } else {
             m
@@ -9618,7 +9895,7 @@ pub fn xa_air_ra_chk_cc_src(ord: Val, blks: Val, cnt: Val, m: Val) -> Val {
     if ord.is_none() {
         m
     } else {
-        let minsts = xa_air_ra_mblk_minsts(al_vec_ref(blks, head(ord)));
+        let minsts = (al_vec_ref(blks, head(ord)))[4];
         xa_air_ra_chk_cc_src(tail(ord), blks, cnt, xa_air_ra_chk_cc_src_insts(minsts, 0, minsts.len(), cnt, m))
     }
 }
@@ -9646,7 +9923,7 @@ pub fn xa_air_ra_chk_cc_roots_loop(ds: Val, src: Val, m: Val) -> Val {
 
 /// The checker's copy-class root map of `mfn` over its linear block order `ord`.
 pub fn xa_air_ra_chk_cc_roots(mfn: Val, ord: Val) -> Val {
-    let blks = xa_air_ra_mfn_blks(mfn);
+    let blks = mfn[3];
     let src = xa_air_ra_chk_cc_src(ord, blks, xa_air_ra_chk_cc_count(ord, blks, HashMap::new()), HashMap::new());
     xa_air_ra_chk_cc_roots_loop(map_keys(src), src, HashMap::new())
 }
@@ -9692,7 +9969,7 @@ pub fn xa_air_ra_chk_def_interf(defs: Val, dset: Val, live: Val, occ: Val, loc_m
     if defs.is_none() {
         errs
     } else {
-        let d = xa_air_ra_opnd_vid(head(defs));
+        let d = head(defs)[1];
         let loc = loc_map.get(d);
         let w = if loc.is_none() {
             None
@@ -9714,8 +9991,7 @@ pub fn xa_air_ra_chk_def_interf(defs: Val, dset: Val, live: Val, occ: Val, loc_m
 pub fn xa_air_ra_chk_early_uses(d: Val, dloc: Val, uses: Val, loc_map: Val, ipos: Val, errs: Val) -> Val {
     if uses.is_none() {
         errs
-    } else if ((!(xa_air_ra_opnd_vid(head(uses)) == d)) &&
-        (loc_map.get(xa_air_ra_opnd_vid(head(uses))) == dloc)) {
+    } else if ((!(head(uses)[1] == d)) && (loc_map.get(head(uses)[1]) == dloc)) {
         xa_air_ra_chk_early_uses(d, dloc, tail(uses), loc_map, ipos, cons(
             concat("interference: early-clobber def of vreg ", concat(d.to_string(), concat(" shares a use location at pos ", ipos.to_string()))),
             errs
@@ -9730,9 +10006,8 @@ pub fn xa_air_ra_chk_early_interf(defs: Val, uses: Val, loc_map: Val, ipos: Val,
     if defs.is_none() {
         errs
     } else {
-        xa_air_ra_chk_early_interf(tail(defs), uses, loc_map, ipos, if (al_eq(xa_air_ra_opnd_con(head(defs)), sym("early")) &&
-                (!loc_map.get(xa_air_ra_opnd_vid(head(defs))).is_none())) {
-            xa_air_ra_chk_early_uses(xa_air_ra_opnd_vid(head(defs)), loc_map.get(xa_air_ra_opnd_vid(head(defs))), uses, loc_map, ipos, errs)
+        xa_air_ra_chk_early_interf(tail(defs), uses, loc_map, ipos, if (al_eq(head(defs)[2], sym("early")) && (!loc_map.get(head(defs)[1]).is_none())) {
+            xa_air_ra_chk_early_uses(head(defs)[1], loc_map.get(head(defs)[1]), uses, loc_map, ipos, errs)
         } else {
             errs
         })
@@ -9755,7 +10030,7 @@ pub fn xa_air_ra_chk_occ_kill(defs: Val, occ: Val, loc_map: Val) -> Val {
     if defs.is_none() {
         occ
     } else {
-        let d = xa_air_ra_opnd_vid(head(defs));
+        let d = head(defs)[1];
         let loc = loc_map.get(d);
         let ws = (if loc.is_none() { None } else { occ.get(loc) });
         xa_air_ra_chk_occ_kill(tail(defs), if ws.is_none() {
@@ -9804,7 +10079,7 @@ pub fn xa_air_ra_chk_opnd_vids(opnds: Val, acc: Val) -> Val {
     if opnds.is_none() {
         acc
     } else {
-        xa_air_ra_chk_opnd_vids(tail(opnds), cons(xa_air_ra_opnd_vid(head(opnds)), acc))
+        xa_air_ra_chk_opnd_vids(tail(opnds), cons(head(opnds)[1], acc))
     }
 }
 
@@ -9898,15 +10173,15 @@ pub fn xa_air_ra_chk_precise_insts(minsts: Val, i: Val, blk_start: Val, live: Va
     } else {
         let mi = al_vec_ref(minsts, i);
         let ipos = al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1))))));
-        let fl = xa_air_ra_minst_flags(mi);
-        let tcall_p = (if ((fl & 3) == 0) { None } else { xa_air_v_tailcall_op_p(xa_air_ra_minst_op(mi)) });
+        let fl = mi[4];
+        let tcall_p = (if ((fl & 3) == 0) { None } else { xa_air_v_tailcall_op_p(mi[0]) });
         let csp_p = (!((fl & 256) == 0));
         let sp_p = ((!al_truthy(tcall_p)) && ((!al_truthy(csp_p)) && (!((fl & 1) == 0))));
         let call_p = ((!al_truthy(tcall_p)) && (!((fl & 2) == 0)));
-        let clobs0 = xa_air_ra_minst_clobbers(mi);
+        let clobs0 = mi[3];
         let clobs = (if (al_truthy(call_p) || (al_truthy(sp_p) && clobs0.is_none())) { all_caller } else { clobs0 });
-        let defs = xa_air_ra_minst_defs(mi);
-        let uses = xa_air_ra_minst_uses(mi);
+        let defs = mi[2];
+        let uses = mi[1];
         let dset = xa_air_ra_chk_live_gen(defs, HashMap::new());
         let special_p = if (!clobs.is_none()) {
             true
@@ -9961,7 +10236,7 @@ pub fn xa_air_ra_chk_precise_blks(ord: Val, blks: Val, blk_spans: Val, live_out:
         let bid = head(ord);
         let bs = blk_spans.get(bid);
         let blk = al_vec_ref(blks, bid);
-        let minsts = xa_air_ra_mblk_minsts(blk);
+        let minsts = blk[4];
         let lo = (if (bid < live_out.len()) { al_vec_ref(live_out, bid) } else { None });
         if bs.is_none() {
             xa_air_ra_chk_precise_blks(tail(ord), blks, blk_spans, live_out, loc_map, vrep_m, target, counted_p, plan_m, ccm, ae_m, errs)
@@ -9969,7 +10244,7 @@ pub fn xa_air_ra_chk_precise_blks(ord: Val, blks: Val, blk_spans: Val, live_out:
             let live0 = xa_air_ra_wl_set_loop(lo, HashMap::new());
             let og = xa_air_ra_chk_occ_gen(lo, live0, HashMap::new(), loc_map, ccm, tail(bs), errs);
             let r = xa_air_ra_chk_precise_insts(minsts, al_wrap((minsts.len() - 1)), head(bs), live0, head(og), loc_map, vrep_m, target, counted_p, xa_air_ra_tgt_all_caller(target), plan_m, ccm, ae_m, tail(og));
-            let errs1 = xa_air_ra_chk_param_interf(xa_air_ra_mblk_params(blk), r[1], r[2], loc_map, ccm, HashMap::new(), head(bs), r[0]);
+            let errs1 = xa_air_ra_chk_param_interf(blk[3], r[1], r[2], loc_map, ccm, HashMap::new(), head(bs), r[0]);
             xa_air_ra_chk_precise_blks(tail(ord), blks, blk_spans, live_out, loc_map, vrep_m, target, counted_p, plan_m, ccm, r[3], errs1)
         }
     }
@@ -10040,7 +10315,7 @@ pub fn xa_air_ra_chk_owned_slots(vregs: Val, i: Val, n: Val, loc_map: Val, m: Va
     if (i >= n) {
         m
     } else {
-        let loc = loc_map.get(xa_air_ra_vreg_id(al_vec_ref(vregs, i)));
+        let loc = loc_map.get((al_vec_ref(vregs, i))[0]);
         xa_air_ra_chk_owned_slots(vregs, al_wrap((i + 1)), n, loc_map, (if al_truthy(xa_air_ra_any_slot_p(loc)) { map_put(m, loc, true) } else { m }))
     }
 }
@@ -10050,7 +10325,7 @@ pub fn xa_air_ra_chk_gc_floor(vregs: Val, i: Val, n: Val, loc_map: Val, floor: V
     if (i >= n) {
         floor
     } else {
-        let loc = loc_map.get(xa_air_ra_vreg_id(al_vec_ref(vregs, i)));
+        let loc = loc_map.get((al_vec_ref(vregs, i))[0]);
         xa_air_ra_chk_gc_floor(vregs, al_wrap((i + 1)), n, loc_map, if (al_truthy(xa_air_ra_gc_slot_p(loc)) && (nth(1, loc) >= floor)) {
             al_wrap((nth(1, loc) + 1))
         } else {
@@ -10080,7 +10355,7 @@ pub fn xa_air_ra_check_result(mfn: Val, target: Val, res: Val) -> Val {
     let ivinfo = xa_air_ra_build_intervals(mfn, order, nth(0, liv), nth(1, liv));
     let ivs = xa_air_ra_ivinfo_ivs(ivinfo);
     let clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo));
-    let vregs = xa_air_ra_mfn_vregs(mfn);
+    let vregs = mfn[2];
     let nv = vregs.len();
     let loc_map = xa_air_ra_res_loc_map(res);
     let loc_vec = xa_air_ra_res_loc_vec(res);
@@ -10096,8 +10371,8 @@ pub fn xa_air_ra_check_result(mfn: Val, target: Val, res: Val) -> Val {
     let raw_bytes = xa_air_ra_res_raw_bytes(res);
     let tot_bytes = xa_air_ra_res_total_frame_bytes(res);
     let align = xa_air_ra_tgt_stack_align(target);
-    let has_catch = (!xa_air_ra_mfn_has_catch(mfn).is_none());
-    let has_sp = if (!xa_air_ra_mfn_has_safepoint(mfn).is_none()) {
+    let has_catch = (!mfn[5].is_none());
+    let has_sp = if (!mfn[4].is_none()) {
         true
     } else {
         if (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) {
@@ -10166,16 +10441,16 @@ pub fn xa_air_ra_check_result(mfn: Val, target: Val, res: Val) -> Val {
     } else {
         errs9
     };
-    let errs11 = xa_air_ra_chk_all_buckets(map_keys(buckets), buckets, xa_air_ra_chk_adj_blks(xa_air_ra_mfn_blks(mfn), 0, xa_air_ra_mfn_blks(mfn).len(), HashMap::new()), errs10);
+    let errs11 = xa_air_ra_chk_all_buckets(map_keys(buckets), buckets, xa_air_ra_chk_adj_blks(mfn[3], 0, mfn[3].len(), HashMap::new()), errs10);
     let errs12 = xa_air_ra_chk_moves_flags(xa_air_ra_res_moves(res), xa_air_ra_ivinfo_flag_ranges(ivinfo), errs11);
     let errs13 = xa_air_ra_chk_flag_clobs(xa_air_ra_ivinfo_flag_clobs(ivinfo), errs12);
     let mv_map = xa_air_ra_chk_index_moves(xa_air_ra_res_moves(res), HashMap::new());
-    let errs14 = xa_air_ra_chk_constraints_blks(xa_air_ra_mfn_blks(mfn), order, xa_air_ra_ivinfo_blk_spans(ivinfo), loc_map, mv_map, errs13);
+    let errs14 = xa_air_ra_chk_constraints_blks(mfn[3], order, xa_air_ra_ivinfo_blk_spans(ivinfo), loc_map, mv_map, errs13);
     let errs15 = xa_air_ra_chk_parcopies(xa_air_ra_res_parcopies(res), errs14);
     let plan = xa_air_ra_res_save_plan(res);
     let owned_m = xa_air_ra_chk_owned_slots(vregs, 0, nv, loc_map, HashMap::new());
     let gc_floor = xa_air_ra_chk_gc_floor(vregs, 0, nv, loc_map, k_roots);
-    let prec = xa_air_ra_chk_precise_blks(order, xa_air_ra_mfn_blks(mfn), xa_air_ra_ivinfo_blk_spans(ivinfo), nth(1, liv), loc_map, xa_air_ra_build_vrep_map(vregs, 0, nv, HashMap::new()), target, counted_p, xa_air_ra_chk_plan_map(plan, HashMap::new()), xa_air_ra_chk_cc_roots(mfn, order), HashMap::new(), errs15);
+    let prec = xa_air_ra_chk_precise_blks(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), nth(1, liv), loc_map, xa_air_ra_build_vrep_map(vregs, 0, nv, HashMap::new()), target, counted_p, xa_air_ra_chk_plan_map(plan, HashMap::new()), xa_air_ra_chk_cc_roots(mfn, order), HashMap::new(), errs15);
     let errs16a = xa_air_ra_chk_arena_exits(xa_air_ra_ivinfo_arena_exits(ivinfo), xa_air_ra_res_scrub_plan(res), ivs, loc_map, target, tail(prec), head(prec));
     let acfg_chk = xa_air_ra_compute_arena_cfg(xa_air_ra_mfn_blks(mfn), order);
     let errs16 = if (head(acfg_chk).len() == 0) {
@@ -10183,7 +10458,7 @@ pub fn xa_air_ra_check_result(mfn: Val, target: Val, res: Val) -> Val {
     } else {
         xa_air_ra_chk_arena_cfg_blks(order, xa_air_ra_mfn_blks(mfn), xa_air_ra_mfn_blks(mfn).len(), head(acfg_chk), tail(acfg_chk), errs16a)
     };
-    let errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_wl_set_loop(xa_air_ra_csp_positions(order, xa_air_ra_mfn_blks(mfn), xa_air_ra_ivinfo_blk_spans(ivinfo), None), HashMap::new()), gc_floor, n_gc_slots, owned_m, target, errs16);
+    let errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_wl_set_loop(xa_air_ra_csp_positions(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), None), HashMap::new()), gc_floor, n_gc_slots, owned_m, target, errs16);
     let final_errs = reverse(errs18);
     vec![final_errs.is_none(), final_errs]
 }
@@ -10404,8 +10679,8 @@ pub fn xa_air_ra_bench_run(mfn: Val, target: Val) -> Val {
     vec![
         nth(0, c_full),
         nth(0, c_fast),
-        xa_air_ra_mfn_vregs(mfn).len(),
-        xa_air_ra_mfn_blks(mfn).len(),
+        mfn[2].len(),
+        mfn[3].len(),
         xa_air_ra_res_n_gc_slots(r_full),
         xa_air_ra_res_n_gc_slots(r_fast),
         xa_air_ra_res_raw_bytes(r_full),
@@ -10535,7 +10810,7 @@ pub fn xa_air_ra_chain_src(n: Val) -> Val {
 pub fn xa_air_ra_chain_cls_agree_p(ivs: Val, ccm: Val) -> Val {
     if ivs.is_none() {
         true
-    } else if (xa_air_ra_iv_class(head(ivs)) == xa_air_ra_chk_cls(xa_air_ra_iv_vid(head(ivs)), ccm)) {
+    } else if (xa_air_ra_iv_class(head(ivs)) == xa_air_ra_chk_cls(head(ivs)[0], ccm)) {
         xa_air_ra_chain_cls_agree_p(tail(ivs), ccm)
     } else {
         None
@@ -10885,7 +11160,7 @@ pub fn xa_air_ra_bench_suite() -> Val {
             (tc_ord == vec![0, 2, 1]) &&
             (
                 xa_air_ra_ivinfo_calls(xa_air_ra_res_ivinfo(rtc_x64)).is_none() &&
-                (xa_air_ra_iv_crosses_call(nth(1, tc_ivs))).is_none()
+                ((nth(1, tc_ivs))[5]).is_none()
             )
         )
     } else {
@@ -11090,7 +11365,7 @@ pub fn xa_air_ra_bench_suite() -> Val {
     let fast_ae_chk_a64 = xa_air_ra_check_result(fast_ae_mfn, ta64, fast_ae_a64);
     let fast_ae_iv = xa_air_ra_res_ivinfo(fast_ae_x64);
     let fast_ae_lin_plan = xa_air_ra_build_scrub_plan(xa_air_ra_ivinfo_arena_exits(fast_ae_iv), xa_air_ra_ivinfo_ivs(fast_ae_iv), xa_air_ra_res_loc_map(fast_ae_x64), tx64, None);
-    let fast_ae_b0_plan = xa_air_ra_build_scrub_plan_fast(xa_air_ra_ivinfo_arena_exits(fast_ae_iv), xa_air_ra_mfn_blks(fast_ae_mfn), xa_air_ra_res_order(fast_ae_x64), xa_air_ra_ivinfo_blk_spans(fast_ae_iv), xa_air_ra_ivinfo_ivs(fast_ae_iv), xa_air_ra_res_loc_map(fast_ae_x64), tx64, 0, 0, None);
+    let fast_ae_b0_plan = xa_air_ra_build_scrub_plan_fast(xa_air_ra_ivinfo_arena_exits(fast_ae_iv), fast_ae_mfn[3], xa_air_ra_res_order(fast_ae_x64), xa_air_ra_ivinfo_blk_spans(fast_ae_iv), xa_air_ra_ivinfo_ivs(fast_ae_iv), xa_air_ra_res_loc_map(fast_ae_x64), tx64, 0, 0, None);
     let fast_ae_ok = if (xa_air_ra_res_order(fast_ae_x64) == vec![0, 1, 3, 2]) {
         if (xa_air_ra_res_order(fast_ae_a64) == vec![0, 1, 3, 2]) {
             if al_truthy(nth(0, fast_ae_chk_x64)) {

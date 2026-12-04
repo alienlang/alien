@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1951 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1961 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -15288,6 +15288,93 @@ pub fn xa_ta_rw_bnd_lhs(b: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val) 
     }
 }
 
+/// Tests whether a binding list holds only proper untyped `(name init)` pairs, which `xa-ta-rw-expr-eval` rebuilds
+/// unchanged (a typed `((x T) init)` binder or any other shape may be rewritten or rejected).
+pub fn xa_ta_rw_bnds_plain_p(bnds: Val) -> Val {
+    if bnds.is_none() {
+        true
+    } else if pairp(bnds).is_none() {
+        None
+    } else {
+        let b = head(bnds);
+        if (pairp(b) &&
+            pairp(tail(b)) &&
+            tail(tail(b)).is_none() &&
+            (!(pairp(head(b)) && pairp(tail(head(b)))))) {
+            xa_ta_rw_bnds_plain_p(tail(bnds))
+        } else {
+            None
+        }
+    }
+}
+
+/// Compound-expression step of `xa-rw-need-loop` mode 1, dispatching on the head exactly as `xa-ta-rw-expr-eval` does
+/// (symbols are interned case-folded); every form that can carry a type (typed binders, `lambda`, `mv-let`, `bind`,
+/// `recv-match`) counts as needing the rewrite.
+pub fn xa_ta_rw_need_expr(x: Val, kind: Val, rest: Val, stk: Val) -> Val {
+    let hd = head(x);
+    let args = tail(x);
+    if symbolp(hd).is_none() {
+        xa_rw_need_loop(0, x, xa_rw_need_push(kind, rest, stk), 1)
+    } else {
+        let __xar_case_k = hd;
+        if __xar_case_k == sym("quote") || __xar_case_k == sym("quasiquote") {
+            xa_rw_need_loop(kind, rest, stk, 1)
+        } else if __xar_case_k == sym("let") || __xar_case_k == sym("let*") {
+            xa_ta_rw_need_let(args, kind, rest, stk)
+        } else if __xar_case_k == sym("par-let") {
+            if (pairp(args) && al_truthy(xa_mod_bnds_pair_list_p(head(args)))) {
+                xa_ta_rw_need_let(args, kind, rest, stk)
+            } else {
+                xa_rw_need_loop(0, args, xa_rw_need_push(kind, rest, stk), 1)
+            }
+        } else if __xar_case_k == sym("lambda") || __xar_case_k == sym("mv-let") || __xar_case_k == sym("bind") {
+            if pairp(args) {
+                true
+            } else {
+                xa_rw_need_loop(kind, rest, stk, 1)
+            }
+        } else if __xar_case_k == sym("cond") {
+            if args.is_none() {
+                xa_rw_need_loop(kind, rest, stk, 1)
+            } else {
+                xa_rw_need_loop(2, args, xa_rw_need_push(kind, rest, stk), 1)
+            }
+        } else if __xar_case_k == sym("case") || __xar_case_k == sym("match") {
+            if pairp(args) {
+                xa_rw_need_loop(4, args, xa_rw_need_push(kind, rest, stk), 1)
+            } else {
+                xa_rw_need_loop(kind, rest, stk, 1)
+            }
+        } else if __xar_case_k == sym("recv-match") {
+            true
+        } else {
+            let hn = hd.to_string();
+            if (hn == "__xa_vec_lit") {
+                xa_rw_need_loop(kind, rest, stk, 1)
+            } else if (hn == "__xa_setq") {
+                if pairp(args) {
+                    xa_rw_need_loop(0, tail(args), xa_rw_need_push(kind, rest, stk), 1)
+                } else {
+                    xa_rw_need_loop(kind, rest, stk, 1)
+                }
+            } else {
+                xa_rw_need_loop(0, args, xa_rw_need_push(kind, rest, stk), 1)
+            }
+        }
+    }
+}
+
+/// `let`/`let*`/`par-let` step of `xa-ta-rw-need-expr`: plain bindings are scanned (initializers, then the body),
+/// anything else needs the rewrite.
+pub fn xa_ta_rw_need_let(args: Val, kind: Val, rest: Val, stk: Val) -> Val {
+    if (pairp(args) && al_truthy(xa_ta_rw_bnds_plain_p(head(args)))) {
+        xa_rw_need_loop(1, head(args), xa_rw_need_push(0, tail(args), xa_rw_need_push(kind, rest, stk)), 1)
+    } else {
+        true
+    }
+}
+
 /// Explicit-stack expression walker expanding type aliases in typed `let`/`let*`/`par-let` bindings across function bodies.
 pub fn xa_ta_rw_expr_eval(expr: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, kstk: Val) -> Val {
     if pairp(expr).is_none() {
@@ -15605,7 +15692,12 @@ pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, tlim
                 let nret = (if al_truthy(hasret) { xa_ta_rw_ret(nth(1, sig), sub0, sdmap, tamap, tlim) } else { None });
                 let hascap = nth(2, sig);
                 let rawcap = nth(3, sig);
-                let nbody = xa_ta_rw_expr_list(nth(4, sig), sub0, sdmap, tamap, tlim, None);
+                let body = nth(4, sig);
+                let nbody = if al_truthy(xa_rw_need_loop(0, body, None, 1)) {
+                    xa_ta_rw_expr_list(body, sub0, sdmap, tamap, tlim, None)
+                } else {
+                    body
+                };
                 let withcap = (if al_truthy(hascap) { cons(rawcap, nbody) } else { nbody });
                 let nrest = (if al_truthy(hasret) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
                 xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, cons(nps, nrest))), acc))
@@ -22009,10 +22101,20 @@ pub fn xa_gtyp_uvs_from_tmap(tps: Val, tmap: Val, acc: Val) -> Val {
     }
 }
 
+/// Substitution key of unification variable id `id`: the fixnum itself (hashed and compared without building a
+/// string), else its printed form as before.
+pub fn xa_gtyp_uv_key(id: Val) -> Val {
+    if (numberp(id) && (!f64p(id))) {
+        id
+    } else {
+        id.to_string()
+    }
+}
+
 /// Follows unification-variable chains without a presence pair; a stored nil still means `any`.
 pub fn xa_gtyp_deref(tp: Val, subst: Val) -> Val {
     if (al_truthy(subst) && pairp(tp) && (head(tp) == "uv")) {
-        let key = (nth(1, tp)).to_string();
+        let key = xa_gtyp_uv_key(nth(1, tp));
         let val = subst.get(key);
         if al_truthy(val) {
             xa_gtyp_deref(val, subst)
@@ -22082,9 +22184,22 @@ pub fn xa_gtyp_size_n(stk: Val, subst: Val, n: Val, lim: Val) -> Val {
     }
 }
 
-/// Checker state slots: fn, funs, ft2, st0, mset, grtbl, isinf, skolem map, wlim, raw-signature index.
+/// Checker state slots: fn, funs, ft2, st0, mset, grtbl, isinf, skolem map, wlim, raw-signature index, and the
+/// `" ?strict_tc"` flag of `st0` (looked up once per state rather than at every call site).
 pub fn xa_gtyp_make_state(fn_: Val, funs: Val, ft2: Val, st0: Val, mset: Val, grtbl: Val, isinf: Val, sktmap: Val, wlim: Val) -> Val {
-    vec![fn_, funs, ft2, st0, mset, grtbl, isinf, sktmap, wlim, xa_sb_get_val(" ?gfn-index", st0)]
+    vec![
+        fn_,
+        funs,
+        ft2,
+        st0,
+        mset,
+        grtbl,
+        isinf,
+        sktmap,
+        wlim,
+        xa_sb_get_val(" ?gfn-index", st0),
+        ((!st0.is_none()) && (!(xa_sb_get_val(" ?strict_tc", st0)).is_none()))
+    ]
 }
 
 /// Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
@@ -22685,19 +22800,19 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
             if (pairp(t2) && (head(t2) == "uv") && (nth(1, t1) == nth(1, t2))) {
                 xa_gtyp_unify_loop_n(rem, subst, n)
             } else if (t2 == "__het__") {
-                xa_gtyp_unify_loop_n(rem, xa_avl_put((nth(1, t1)).to_string(), None, subst), n)
+                xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t1)), None, subst), n)
             } else if al_truthy(xa_gtyp_occurs_p(nth(1, t1), vec![t2], subst)) {
                 cons(None, subst)
             } else {
-                xa_gtyp_unify_loop_n(rem, xa_avl_put((nth(1, t1)).to_string(), xa_gtyp_strip_vec_tp(t2), subst), n)
+                xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t1)), xa_gtyp_strip_vec_tp(t2), subst), n)
             }
         } else if (pairp(t2) && (head(t2) == "uv")) {
             if (t1 == "__het__") {
-                xa_gtyp_unify_loop_n(rem, xa_avl_put((nth(1, t2)).to_string(), None, subst), n)
+                xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t2)), None, subst), n)
             } else if al_truthy(xa_gtyp_occurs_p(nth(1, t2), vec![t1], subst)) {
                 cons(None, subst)
             } else {
-                xa_gtyp_unify_loop_n(rem, xa_avl_put((nth(1, t2)).to_string(), xa_gtyp_strip_vec_tp(t1), subst), n)
+                xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t2)), xa_gtyp_strip_vec_tp(t1), subst), n)
             }
         } else if (t1 == "nil") {
             if ((t2 == "nil") || (t2 == "bool") || (t2 == "list")) {
@@ -25749,9 +25864,8 @@ pub fn xa_gtyp_has_uv_ge_p(stk: Val, min_gid: Val, subst: Val) -> Val {
 /// Tests whether the current function being checked has no declared parameter or return type annotations
 /// and `--strict-types` is not active (gradual untyped legacy mode).
 pub fn xa_gtyp_curfn_untyped_p(state: Val) -> Val {
-    let st0 = state[3];
     let fn_ = state[0];
-    if (st0.is_none() || (xa_sb_get_val(" ?strict_tc", st0)).is_none()) {
+    if state[10].is_none() {
         if (!(fn_ == "<top>")) {
             xa_gtyp_rawsig_untyped_p(xa_gtyp_raw_signature(fn_, state))
         } else {
@@ -26885,8 +26999,7 @@ pub fn xa_gtyp_unwrap_opt(t0: Val, subst: Val) -> Val {
 /// Enforces under `--strict-types` that any inline `(lambda ...)` call argument without concrete `(fn (E ...) R)`
 /// expected parameter types cannot omit explicit parameter type annotations.
 pub fn xa_gtyp_chk_strict_lam_args(args_orig: Val, exps: Val, state: Val, dyn_: Val) -> Val {
-    let st0 = state[3];
-    if (st0.is_none() || (xa_sb_get_val(" ?strict_tc", st0)).is_none() || args_orig.is_none()) {
+    if (state[10].is_none() || args_orig.is_none()) {
         true
     } else {
         let ao = head(args_orig);
@@ -28226,11 +28339,7 @@ pub fn xa_gtyp_cont_at(val: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> 
                 } else {
                     val
                 };
-                let st0 = state[3];
-                let strict_p = (
-                    ((!st0.is_none()) && (!(xa_sb_get_val(" ?strict_tc", st0)).is_none())) ||
-                    (al_eq(keep, sym("if2")) || (al_eq(keep, sym("or")) && todo.is_none()))
-                );
+                let strict_p = al_or(state[10], || (al_eq(keep, sym("if2")) || (al_eq(keep, sym("or")) && todo.is_none())));
                 let jr = xa_gtyp_join2_strict(fr[1], jval, dyn_, strict_p);
                 let nacc = head(jr);
                 let dyn1 = tail(jr);
@@ -28356,8 +28465,7 @@ pub fn xa_gtyp_cont_at(val: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> 
                 } else {
                     arms
                 };
-                let st0 = state[3];
-                let strict_p = ((!st0.is_none()) && (!(xa_sb_get_val(" ?strict_tc", st0)).is_none()));
+                let strict_p = state[10];
                 let dt = xa_gtyp_deref(xa_gtyp_primary_type(val, head(dyn_)), head(dyn_));
                 let vt0 = (if al_truthy(isdef) { "bool" } else { (if (pairp(dt) && (head(dt) == "?") && pairp(tail(dt))) { xa_gtyp_deref(nth(1, dt), head(dyn_)) } else { dt }) });
                 let jr = if (tonly.is_none() || ((!al_truthy(isdef)) && (vt0 == "nil"))) {
@@ -28491,8 +28599,7 @@ pub fn xa_gtyp_chk_ret(expr: Val, env: Val, exp: Val, state: Val, dyn_: Val) -> 
     } else {
         let dtr = xa_gtyp_deref(tr, head(dyn1));
         let dexp = xa_gtyp_deref(exp, head(dyn1));
-        let st0 = state[3];
-        let strict_p = ((!st0.is_none()) && (!(xa_sb_get_val(" ?strict_tc", st0)).is_none()));
+        let strict_p = state[10];
         let chk_tr = if (strict_p.is_none() &&
                 pairp(dtr) &&
                 (head(dtr) == "values") &&
@@ -28865,19 +28972,40 @@ pub fn xa_gtyp_alpha_eq_loop(stk: Val, m1: Val, m2: Val) -> Val {
     }
 }
 
+/// Tests whether a function last inferred at stamp `s` (`nil`: never) read a callee entry that changed after it: some
+/// callee in `cs` has a change stamp in `ctm` later than `s`.
+pub fn xa_gtyp_stale_p(cs: Val, ctm: Val, s: Val) -> Val {
+    if s.is_none() {
+        true
+    } else if cs.is_none() {
+        None
+    } else {
+        let c = ctm.get(head(cs));
+        if ((!c.is_none()) && (c > s)) {
+            true
+        } else {
+            xa_gtyp_stale_p(tail(cs), ctm, s)
+        }
+    }
+}
+
 /// Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations,
-/// returning `(grtbl w changed)`: an entry contradicted by this round (now `any`/bottom), or a self-recursive
+/// returning `(grtbl w changed clk itm ctm)`: an entry contradicted by this round (now `any`/bottom), or a self-recursive
 /// function whose new type is not a fixed point of its own body (polymorphic recursion), is widened to the sticky
 /// `"__any__"` sentinel; `changed` lists the names whose entry was added, altered (modulo uv renaming), or widened.
-/// With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions.
-pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: Val, msets: Val, selfs: Val, grtbl: Val, wlim: Val, w: Val, chg: Val) -> Val {
+/// With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions. Each inference is
+/// stamped from clock `clk` in `itm` and each entry change in `ctm`; unless `full`, a function none of whose `deps`
+/// callees changed after its last stamp is skipped, since re-inferring it from identical inputs yields an alpha-equal
+/// type (its own entry is settled by the self-recursion re-check), so `grtbl` and `changed` match a full round.
+pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: Val, msets: Val, selfs: Val, grtbl: Val, wlim: Val, w: Val, chg: Val, full: Val, deps: Val, clk: Val, itm: Val, ctm: Val) -> Val {
     if names.is_none() {
-        vec![grtbl, w, chg]
+        vec![grtbl, w, chg, clk, itm, ctm]
     } else {
         let fn_ = head(names);
         let old = xa_sb_get_val(fn_, grtbl);
-        if al_truthy(xa_gtyp_widened_p(old)) {
-            xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim, w, chg)
+        if (al_truthy(xa_gtyp_widened_p(old)) ||
+            (full.is_none() && (xa_gtyp_stale_p(deps.get(fn_), ctm, itm.get(fn_))).is_none())) {
+            xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim, w, chg, full, deps, clk, itm, ctm)
         } else {
             let frec = funs.get(fn_);
             let params = nth(2, frec);
@@ -28912,16 +29040,18 @@ pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: V
             } else {
                 inf1
             };
+            let itm1 = map_put(itm, fn_, clk);
+            let clk1 = al_wrap((clk + 1));
             if good.is_none() {
                 if old.is_none() {
-                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim, w1, chg)
+                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim, w1, chg, full, deps, clk1, itm1, ctm)
                 } else {
-                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, xa_sb_put(fn_, "__any__", grtbl), wlim, w1, cons(fn_, chg))
+                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, xa_sb_put(fn_, "__any__", grtbl), wlim, w1, cons(fn_, chg), full, deps, clk1, itm1, map_put(ctm, fn_, clk))
                 }
             } else if fresh.is_none() {
-                xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim, w1, chg)
+                xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim, w1, chg, full, deps, clk1, itm1, ctm)
             } else {
-                xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, xa_sb_put(fn_, inf, grtbl), wlim, w1, cons(fn_, chg))
+                xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, selfs, xa_sb_put(fn_, inf, grtbl), wlim, w1, cons(fn_, chg), full, deps, clk1, itm1, map_put(ctm, fn_, clk))
             }
         }
     }
@@ -28986,11 +29116,12 @@ pub fn xa_gtyp_infer_names(names: Val, funs: Val, st0: Val, has_gen: Val, acc: V
     }
 }
 
-/// Builds forward and reverse dependency maps, retaining all vertices that can affect the old postorder.
-/// A dependency on a declared function can still order inferred functions through its body.
-pub fn xa_gtyp_call_graph(ns: Val, nset: Val, funs: Val, deps: Val, rdeps: Val, selfs: Val) -> Val {
+/// Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
+/// A dependency on a declared function can still order inferred functions through its body; the reverse map is
+/// rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
+pub fn xa_gtyp_call_graph(ns: Val, nset: Val, funs: Val, deps: Val, selfs: Val) -> Val {
     if ns.is_none() {
-        vec![deps, rdeps, selfs]
+        cons(deps, selfs)
     } else {
         let fn_ = head(ns);
         let body = nth(3, funs.get(fn_));
@@ -29000,7 +29131,7 @@ pub fn xa_gtyp_call_graph(ns: Val, nset: Val, funs: Val, deps: Val, rdeps: Val, 
             None
         };
         let cs = (if rel.is_none() { None } else { tail(rel) });
-        xa_gtyp_call_graph(tail(ns), nset, funs, (if al_truthy(cs) { map_put(deps, fn_, cs) } else { deps }), xa_gtyp_add_callers(cs, fn_, rdeps), (if (al_truthy(rel) && al_truthy(head(rel))) { xa_sb_put(fn_, true, selfs) } else { selfs }))
+        xa_gtyp_call_graph(tail(ns), nset, funs, (if al_truthy(cs) { map_put(deps, fn_, cs) } else { deps }), (if (al_truthy(rel) && al_truthy(head(rel))) { xa_sb_put(fn_, true, selfs) } else { selfs }))
     }
 }
 
@@ -29010,6 +29141,16 @@ pub fn xa_gtyp_add_callers(cs: Val, fn_: Val, rdeps: Val) -> Val {
         rdeps
     } else {
         xa_gtyp_add_callers(tail(cs), fn_, xa_sb_put(head(cs), cons(fn_, xa_sb_get_val(head(cs), rdeps)), rdeps))
+    }
+}
+
+/// Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
+/// order so every callee's caller list matches an eager build.
+pub fn xa_gtyp_rdeps_loop(ns: Val, deps: Val, rdeps: Val) -> Val {
+    if ns.is_none() {
+        rdeps
+    } else {
+        xa_gtyp_rdeps_loop(tail(ns), deps, xa_gtyp_add_callers(deps.get(head(ns)), head(ns), rdeps))
     }
 }
 
@@ -29062,16 +29203,17 @@ pub fn xa_gtyp_widen_deps(work: Val, rdeps: Val, grtbl: Val, seen: Val) -> Val {
 
 /// Re-runs inference rounds (in call-graph postorder) from `grtbl` until a round changes nothing (a consistent fixed
 /// point, so no stale round-1 type survives a later widening); after `left` more rounds without convergence the last
-/// round's changes and their transitive dependents are widened. Returns `(grtbl . w)`.
-pub fn xa_gtyp_infer_fix(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: Val, msets: Val, selfs: Val, grtbl: Val, wlim: Val, w: Val, left: Val, rdeps: Val, chg: Val) -> Val {
+/// round's changes and their transitive dependents (through the reverse map of `deps` over `cgnames`) are widened.
+/// Rounds re-infer only stale functions unless `full`. Returns `(grtbl . w)`.
+pub fn xa_gtyp_infer_fix(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: Val, msets: Val, selfs: Val, grtbl: Val, wlim: Val, w: Val, left: Val, cgnames: Val, deps: Val, chg: Val, full: Val, clk: Val, itm: Val, ctm: Val) -> Val {
     if (left <= 0) {
-        cons(xa_gtyp_widen_deps(chg, rdeps, grtbl, None), w)
+        cons(xa_gtyp_widen_deps(chg, xa_gtyp_rdeps_loop(cgnames, deps, None), grtbl, None), w)
     } else {
-        let r = xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim, w, None);
+        let r = xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim, w, None, full, deps, clk, itm, ctm);
         if (nth(2, r)).is_none() {
             cons(nth(0, r), nth(1, r))
         } else {
-            xa_gtyp_infer_fix(names, funs, ft2, st0, has_gen, msets, selfs, nth(0, r), wlim, nth(1, r), (left - 1), rdeps, nth(2, r))
+            xa_gtyp_infer_fix(names, funs, ft2, st0, has_gen, msets, selfs, nth(0, r), wlim, nth(1, r), (left - 1), cgnames, deps, nth(2, r), full, nth(3, r), nth(4, r), nth(5, r))
         }
     }
 }
@@ -29168,24 +29310,30 @@ pub fn xa_gtyp_check_mod_lim(names: Val, funs: Val, tops: Val, ft2: Val, st0: Va
     }
 }
 
-/// Inference keeps the postorder of the full dependency graph, even through non-inferred definitions.
+/// Inference keeps the postorder of the full dependency graph, even through non-inferred definitions. Fixpoint rounds
+/// re-infer only stale functions (see `xa-gtyp-infer-round`) except under a sandbox work budget, whose clock must
+/// charge every body, or when two definitions share a case-folded name (the case-insensitive edges could then miss a
+/// read entry).
 pub fn xa_gtyp_infer_mod(names: Val, eligible: Val, funs: Val, ft2: Val, st0: Val, has_gen: Val, msets: Val, wlim: Val, f1: Val) -> Val {
-    let cg = xa_gtyp_call_graph(names, xa_gtyp_name_set(names, HashMap::new()), funs, HashMap::new(), None, None);
-    let active = if al_eq(eligible.len(), names.len()) {
+    let nset = xa_gtyp_name_set(names, HashMap::new());
+    let nn = names.len();
+    let cg = xa_gtyp_call_graph(names, nset, funs, HashMap::new(), None);
+    let deps = head(cg);
+    let selfs = tail(cg);
+    let full = ((!wlim.is_none()) || (!(nset.len() == nn)));
+    let active = if al_eq(eligible.len(), nn) {
         None
     } else {
         xa_gtyp_name_set_exact(eligible, HashMap::new())
     };
-    let inames = xa_gtyp_topo_loop(names, None, head(cg), HashMap::new(), active, None);
-    let rdeps = nth(1, cg);
-    let selfs = nth(2, cg);
-    let r1 = xa_gtyp_infer_round(inames, funs, ft2, st0, has_gen, msets, selfs, head(f1), wlim, tail(f1), None);
+    let inames = xa_gtyp_topo_loop(names, None, deps, HashMap::new(), active, None);
+    let r1 = xa_gtyp_infer_round(inames, funs, ft2, st0, has_gen, msets, selfs, head(f1), wlim, tail(f1), None, true, deps, 0, HashMap::new(), HashMap::new());
     let gr1 = nth(0, r1);
     let ch1 = nth(2, r1);
     let r2 = if (gr1.is_none() || (wlim.is_none() && ch1.is_none())) {
         cons(gr1, nth(1, r1))
     } else {
-        xa_gtyp_infer_fix(inames, funs, ft2, st0, has_gen, msets, selfs, gr1, wlim, nth(1, r1), 4, rdeps, ch1)
+        xa_gtyp_infer_fix(inames, funs, ft2, st0, has_gen, msets, selfs, gr1, wlim, nth(1, r1), 4, names, deps, ch1, full, nth(3, r1), nth(4, r1), nth(5, r1))
     };
     let gr2 = head(r2);
     let c2 = if (al_truthy(has_gen) && al_truthy(gr2)) {
@@ -29197,11 +29345,11 @@ pub fn xa_gtyp_infer_mod(names: Val, eligible: Val, funs: Val, ft2: Val, st0: Va
         r2
     } else {
         let f2 = xa_gtyp_flags_fix(c2, funs, ft2, st0, msets, xa_gtyp_flags_seed(c2, gr2), 0, wlim, tail(r2));
-        let r3a = xa_gtyp_infer_round(inames, funs, ft2, st0, has_gen, msets, selfs, head(f2), wlim, tail(f2), None);
+        let r3a = xa_gtyp_infer_round(inames, funs, ft2, st0, has_gen, msets, selfs, head(f2), wlim, tail(f2), None, true, deps, 0, HashMap::new(), HashMap::new());
         if (nth(2, r3a)).is_none() {
             cons(nth(0, r3a), nth(1, r3a))
         } else {
-            xa_gtyp_infer_fix(inames, funs, ft2, st0, has_gen, msets, selfs, nth(0, r3a), wlim, nth(1, r3a), 4, rdeps, nth(2, r3a))
+            xa_gtyp_infer_fix(inames, funs, ft2, st0, has_gen, msets, selfs, nth(0, r3a), wlim, nth(1, r3a), 4, names, deps, nth(2, r3a), full, nth(3, r3a), nth(4, r3a), nth(5, r3a))
         }
     }
 }
@@ -29734,14 +29882,138 @@ pub fn xa_strip_la_cont(val: Val, kstk: Val, st0: Val, tpset: Val) -> Val {
     }
 }
 
-/// Applies `xa-strip-la-list` across all module `defun` bodies so downstream `-O2` and codegen see clean guarded ASTs.
+/// Read-only mirror of an AST rewriter's traversal: walks the current item list `xs` of `kind` (0: expressions,
+/// 1: checked `let` bindings, 2: `cond` clauses, 3: `case` clauses, 4: a `case` scrutinee then its clauses) and the
+/// suspended `(kind . items)` frames in `stk`, dispatching heads as `xa-strip-la-eval` (mode 0) or
+/// `xa-ta-rw-expr-eval` (mode 1) does: returns t when the rewrite could rebuild a node differently (a form it rewrites,
+/// a shape it normalizes, or a malformed list it rejects).
+pub fn xa_rw_need_loop(kind: Val, xs: Val, stk: Val, mode: Val) -> Val {
+    if xs.is_none() {
+        if stk.is_none() {
+            None
+        } else {
+            let fr = head(stk);
+            xa_rw_need_loop(head(fr), tail(fr), tail(stk), mode)
+        }
+    } else if pairp(xs).is_none() {
+        true
+    } else {
+        let x = head(xs);
+        let rest = tail(xs);
+        if (kind == 1) {
+            xa_rw_need_step(head(tail(x)), 1, rest, stk, mode)
+        } else if (kind == 2) {
+            if x.is_none() {
+                xa_rw_need_loop(2, rest, stk, mode)
+            } else if pairp(x) {
+                xa_rw_need_loop(0, x, xa_rw_need_push(2, rest, stk), mode)
+            } else {
+                true
+            }
+        } else if (kind == 3) {
+            if pairp(x) {
+                xa_rw_need_loop(0, tail(x), xa_rw_need_push(3, rest, stk), mode)
+            } else {
+                true
+            }
+        } else if (kind == 4) {
+            xa_rw_need_step(x, 3, rest, stk, mode)
+        } else {
+            xa_rw_need_step(x, 0, rest, stk, mode)
+        }
+    }
+}
+
+/// Suspends the remaining items `rest` of `kind` on `stk` (an exhausted list needs no frame).
+pub fn xa_rw_need_push(kind: Val, rest: Val, stk: Val) -> Val {
+    if rest.is_none() {
+        stk
+    } else {
+        cons(cons(kind, rest), stk)
+    }
+}
+
+/// Examines one expression `x` for `xa-rw-need-loop`, then resumes with the remaining items `rest` of `kind`.
+pub fn xa_rw_need_step(x: Val, kind: Val, rest: Val, stk: Val, mode: Val) -> Val {
+    if pairp(x).is_none() {
+        xa_rw_need_loop(kind, rest, stk, mode)
+    } else if (mode == 0) {
+        xa_strip_la_need_expr(x, kind, rest, stk)
+    } else {
+        xa_ta_rw_need_expr(x, kind, rest, stk)
+    }
+}
+
+/// Compound-expression step of `xa-rw-need-loop` mode 0, dispatching on the head exactly as `xa-strip-la-eval` does
+/// (symbols are interned case-folded, so `case` keys match its name comparisons).
+pub fn xa_strip_la_need_expr(x: Val, kind: Val, rest: Val, stk: Val) -> Val {
+    let hd = head(x);
+    let args = tail(x);
+    if symbolp(hd).is_none() {
+        xa_rw_need_loop(0, x, xa_rw_need_push(kind, rest, stk), 0)
+    } else {
+        let __xar_case_k = hd;
+        if __xar_case_k == sym("quote") {
+            xa_rw_need_loop(kind, rest, stk, 0)
+        } else if __xar_case_k == sym("let") || __xar_case_k == sym("let*") {
+            if (pairp(args) && al_truthy(xa_mod_bnds_pair_list_p(head(args)))) {
+                xa_rw_need_loop(1, head(args), xa_rw_need_push(0, tail(args), xa_rw_need_push(kind, rest, stk)), 0)
+            } else {
+                true
+            }
+        } else if __xar_case_k == sym("cond") {
+            if args.is_none() {
+                xa_rw_need_loop(kind, rest, stk, 0)
+            } else {
+                xa_rw_need_loop(2, args, xa_rw_need_push(kind, rest, stk), 0)
+            }
+        } else if __xar_case_k == sym("case") {
+            if pairp(args) {
+                xa_rw_need_loop(4, args, xa_rw_need_push(kind, rest, stk), 0)
+            } else {
+                xa_rw_need_loop(kind, rest, stk, 0)
+            }
+        } else if __xar_case_k == sym("mv-let") {
+            if (pairp(args) && pairp(tail(args))) {
+                true
+            } else {
+                xa_rw_need_loop(kind, rest, stk, 0)
+            }
+        } else if __xar_case_k == sym("lambda") {
+            if pairp(args) {
+                true
+            } else {
+                xa_rw_need_loop(kind, rest, stk, 0)
+            }
+        } else {
+            let hn = hd.to_string();
+            if (hn == "__xa_vec_lit") {
+                xa_rw_need_loop(kind, rest, stk, 0)
+            } else if ((hn == "__xa_uniq") || (hn == "__xa_setq")) {
+                if pairp(tail(args)) {
+                    true
+                } else {
+                    xa_rw_need_loop(kind, rest, stk, 0)
+                }
+            } else {
+                xa_rw_need_loop(0, args, xa_rw_need_push(kind, rest, stk), 0)
+            }
+        }
+    }
+}
+
+/// Applies `xa-strip-la-list` across all module `defun` bodies so downstream `-O2` and codegen see clean guarded ASTs;
+/// a 4-slot record whose body stripping would rebuild unchanged (`xa-rw-need-loop` mode 0) is kept as is.
 pub fn xa_strip_la_defuns(names: Val, funs: Val, st0: Val) -> Val {
     if names.is_none() {
         funs
     } else {
         let fn_ = head(names);
         let frec = xa_sb_get_val(fn_, funs);
-        if (frec.is_none() || (nth(3, frec)).is_none()) {
+        if (frec.is_none() ||
+            (nth(3, frec)).is_none() ||
+            (tail(tail(tail(tail(frec)))).is_none() &&
+                (xa_rw_need_loop(0, nth(3, frec), None, 0)).is_none())) {
             xa_strip_la_defuns(tail(names), funs, st0)
         } else {
             let fntps = (if st0.is_none() { None } else { xa_sb_get_val(concat(" ?gfntp:", fn_), st0) });
@@ -29764,8 +30036,8 @@ pub fn xa_strip_let_ann_mod(mod_: Val) -> Val {
         let nfuns = xa_strip_la_defuns(names, xa_cmod_xcmfuns(mod_), st);
         let ntops = {
             let ts = xa_cmod_xcmtops(mod_);
-            if ts.is_none() {
-                None
+            if (ts.is_none() || (xa_rw_need_loop(0, ts, None, 0)).is_none()) {
+                ts
             } else {
                 xa_strip_la_list(ts, None, st, None)
             }
@@ -40523,8 +40795,9 @@ pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, t
     }
 }
 
-/// Top-level `-O2` AST optimization driver reusing precomputed `mres0`, optionally skipping redundant generic
-/// pre-check when callers already ran `xa-o2-precheck-types-with`, and returning `(list mod2 rwchg mres1)`.
+/// Top-level `-O2` AST optimization driver reusing precomputed `mres0` (also after a stripping pass that left the function
+/// table and order untouched), optionally skipping redundant generic pre-check when callers already ran
+/// `xa-o2-precheck-types-with`, and returning `(list mod2 rwchg mres1)`.
 pub fn xa_o2_transform_mod_mres_opts(mod0: Val, mres0: Val, skip_gchk: Val) -> Val {
     let tt0 = xa_cmod_typtbl(mod0);
     let st0 = (if tt0.is_none() { None } else { head(tail(tt0)) });
@@ -40563,7 +40836,9 @@ pub fn xa_o2_transform_mod_mres_opts(mod0: Val, mres0: Val, skip_gchk: Val) -> V
     let names = xa_cmod_xcmfunord(mod_);
     let funs0 = xa_cmod_xcmfuns(mod_);
     let sb = xa_cmod_sandbox_p(mod_);
-    let mr0 = if ((!mres0.is_none()) && al_eq(mod_, mod0)) {
+    let mr0 = if ((!mres0.is_none()) &&
+            (al_eq(mod_, mod0) ||
+                (al_eq(funs0, xa_cmod_xcmfuns(mod0)) && al_eq(names, xa_cmod_xcmfunord(mod0))))) {
         mres0
     } else {
         xa_o2_mres_build(names, funs0, None)

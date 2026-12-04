@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 529 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 533 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -639,27 +639,8 @@ function xaAirOptSubstInst(ins, subst) {
   if ((al_len(subst) === 0n)) {
     return ins;
   } else {
-    const op = xaAirInstOp(ins);
-    const opstr = (stringp(op) ? op : String(op));
     const args = xaAirInstArgs(ins);
-    const nargs = (
-      al_equal(opstr, "h.refine")
-        ? (
-          pairp(args)
-            ? (() => {
-              const a0 = head(args);
-              const r0 = xaAirOptSubstOp(a0, subst);
-              const na0 = (al_eq(xaAirVOpTag(r0), sym("var")) ? r0 : a0);
-              if (al_eq(r0, a0)) {
-                return xaAirOptSubstOpsIfChanged(args, args, subst);
-              } else {
-                return cons(na0, xaAirOptSubstOpsIfChanged(tail(args), tail(args), subst));
-              }
-            })()
-            : args
-        )
-        : xaAirOptSubstOpsIfChanged(args, args, subst)
-    );
+    const nargs = xaAirOptSubstOpsIfChanged(args, args, subst);
     const facts = xaAirInstFacts(ins);
     const nfacts = (
       (pairp(facts) && al_truthy(xaAirOptSubstFactsNeedP(facts, subst)))
@@ -669,7 +650,16 @@ function xaAirOptSubstInst(ins, subst) {
     if ((al_eq(nargs, args) && al_eq(nfacts, facts))) {
       return ins;
     } else {
-      return xaAirMkInst(xaAirInstDsts(ins), op, nargs, nfacts, xaAirInstSrc(ins), xaAirInstAttrs(ins));
+      const op = xaAirInstOp(ins);
+      const keptArgs = (
+        ((!(al_eq(args, nargs))) &&
+          pairp(nargs) &&
+          (al_equal(op, "h.refine") || al_eq(op, sym("h.refine"))) &&
+          (!(al_eq(xaAirVOpTag(head(nargs)), sym("var")))))
+          ? cons(head(args), tail(nargs))
+          : nargs
+      );
+      return xaAirMkInst(xaAirInstDsts(ins), op, keptArgs, nfacts, xaAirInstSrc(ins), xaAirInstAttrs(ins));
     }
   }
 }
@@ -3665,6 +3655,111 @@ function xaAirOptDceWithRpo(blocks, blkidx, rpoOpt) {
   }
 }
 
+/** Mark operands of a retained instruction or terminator in the reverse-SSA sweep. */
+// local
+function xaAirOptDceLiveOps(wl, live) {
+  if ((wl === null)) {
+    return live;
+  } else {
+    const op = head(wl);
+    const rem = tail(wl);
+    if ((!pairp(op))) {
+      return xaAirOptDceLiveOps(rem, live);
+    } else {
+      const tag = head(op);
+      if (al_eq(tag, sym("var"))) {
+        return xaAirOptDceLiveOps(rem, mapPut(live, head(tail(op)), 1n));
+      } else if (al_eq(tag, sym("blk-ref"))) {
+        const args = nth(2n, op);
+        return xaAirOptDceLiveOps(((rem === null) ? args : xaRevPrepend(args, rem)), live);
+      } else if (al_eq(tag, sym("sw-arm"))) {
+        const bref = nth(2n, op);
+        if ((pairp(bref) && al_eq(head(bref), sym("blk-ref")))) {
+          const args = nth(2n, bref);
+          return xaAirOptDceLiveOps(((rem === null) ? args : xaRevPrepend(args, rem)), live);
+        } else {
+          return xaAirOptDceLiveOps(rem, live);
+        }
+      } else {
+        return xaAirOptDceLiveOps(rem, live);
+      }
+    }
+  }
+}
+
+/** Sweep one block backwards, marking operands only for instructions that survive. */
+// local
+function xaAirOptDceLiveInsts(insts, i, live, acc, changed) {
+  if ((i < 0n)) {
+    return [(al_truthy(changed) ? xaAirListToVec(acc) : insts), live, changed];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    if (al_truthy(xaAirOptDceDroppableP(ins, live))) {
+      return xaAirOptDceLiveInsts(insts, al_wrap((i - 1n)), live, (
+        al_truthy(changed)
+          ? acc
+          : xaAirOptDceCopySuffix(insts, al_wrap((i + 1n)), al_wrap((al_len(insts) - 1n)), null)
+      ), true);
+    } else {
+      return xaAirOptDceLiveInsts(insts, al_wrap((i - 1n)), xaAirOptDceLiveOps(xaAirInstArgs(ins), live), (al_truthy(changed) ? cons(ins, acc) : null), changed);
+    }
+  }
+}
+
+/**
+ * In reverse RPO of reachable SSA, all uses of an instruction result have already been visited at its def.
+ * Block parameters are retained; all edge operands remain uses, including loop backedge arguments.
+ */
+// local
+function xaAirOptDceLiveBlks(revRpo, blocks, live, edits) {
+  if ((revRpo === null)) {
+    if ((al_len(edits) === 0n)) {
+      return cons(blocks, null);
+    } else {
+      return cons(xaAirOptHMergeBlks(blocks, 0n, al_len(blocks), edits, null), true);
+    }
+  } else {
+    const b = head(revRpo);
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const l1 = ((term === null) ? live : xaAirOptDceLiveOps(xaAirTermArgs(term), live));
+    const insts = xaAirBlkInsts(blk);
+    const n = al_len(insts);
+    if ((n === 0n)) {
+      return xaAirOptDceLiveBlks(tail(revRpo), blocks, l1, edits);
+    } else {
+      const r = xaAirOptDceLiveInsts(insts, al_wrap((n - 1n)), l1, null, null);
+      return xaAirOptDceLiveBlks(tail(revRpo), blocks, nth(1n, r), (
+        al_truthy(nth(2n, r))
+          ? mapPut(edits, b, xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirBlkParams(blk),
+            head(r),
+            term,
+            xaAirBlkAttrs(blk)
+          ))
+          : edits
+      ));
+    }
+  }
+}
+
+/** DCE after unreachable pruning. Keep use-count semantics on exceptional CFGs, or if no full RPO is available. */
+// local
+function xaAirOptDceAfterPrune(pr, exceptional) {
+  const blocks = nth(0n, pr);
+  const nb = al_len(blocks);
+  const rpo = nth(3n, pr);
+  if (((!al_truthy(exceptional)) && (nb === 1n))) {
+    return xaAirOptDceLiveBlks([0n], blocks, new Map(), new Map());
+  } else if (((!al_truthy(exceptional)) && pairp(rpo) && (xaListLen(rpo) === nb))) {
+    return xaAirOptDceLiveBlks(reverse(rpo), blocks, new Map(), new Map());
+  } else {
+    return xaAirOptDceWithRpo(blocks, nth(1n, pr), rpo);
+  }
+}
+
 /** Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`. */
 function xaAirOptDceCore(blocks, blkidx) {
   return xaAirOptDceWithRpo(blocks, blkidx, null);
@@ -4957,7 +5052,7 @@ function xaAirOptHFn(fn) {
   const gvRr = (al_truthy(preChg) ? null : nth(3n, gv));
   const cr = xaAirOptHCfoldWithRpo(preBlks, blkidx1, ((gvRr === null) ? null : head(gvRr)));
   const pr = xaAirOptPruneUnreachableWithRpo(head(cr), blkidx1, ((al_truthy(preChg) || al_truthy(tail(cr))) ? null : gvRr));
-  const dr = xaAirOptDceWithRpo(nth(0n, pr), nth(1n, pr), nth(3n, pr));
+  const dr = xaAirOptDceAfterPrune(pr, hasHnd);
   const rf = (
     (al_truthy(tail(pt)) ||
       al_truthy(nth(2n, gv)) ||
@@ -11018,7 +11113,7 @@ function xaAirOptLFn(fn) {
   const tr1 = (al_truthy(nth(2n, gv)) ? xaAirOptLJumpThreadCoreOpt(head(gv), hasHcase) : cons(head(gv), null));
   const fd = xaAirOptLFuseDiamondsCore(head(tr1), scBlkidx, hasHnd, hasHcase);
   const pr = xaAirOptPruneUnreachableWithRpo(head(fd), scBlkidx, ((al_truthy(tail(tr1)) || al_truthy(tail(fd))) ? null : nth(3n, gv)));
-  const dr = xaAirOptDceWithRpo(nth(0n, pr), nth(1n, pr), nth(3n, pr));
+  const dr = xaAirOptDceAfterPrune(pr, (al_truthy(hasHnd) ? hasHnd : hasHcase));
   const cr = xaAirOptLCoalesceBlks(head(dr), 0n, al_len(head(dr)), null, null);
   if ((al_truthy(srChg) ||
     al_truthy(tail(tr)) ||

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 470 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 458 fns, 0 structs | 28 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -150,6 +150,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -178,6 +179,8 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
 
 // Homogeneous list of strings (formatted tokens, function order, CLI args).
@@ -4998,7 +5001,7 @@ func xaireParseTerm(form any) XaaeParseRes {
 				} else if alTruthy(xaireErrP(cr)) {
 					return cr
 				} else {
-					return xaireOk([]any{alSym("term"), op, []any{alTail(cnd), alTail(b1), alTail(b2)}})
+					return xaireOk([]any{xaireInstTag(alHead(form), op), op, []any{alTail(cnd), alTail(b1), alTail(b2)}})
 				}
 			}
 		} else if alEqual(op, "jump") {
@@ -5029,7 +5032,7 @@ func xaireParseTerm(form any) XaaeParseRes {
 				} else if alTruthy(xaireErrP(cr)) {
 					return cr
 				} else {
-					return xaireOk([]any{alSym("term"), op, []any{alTail(br1)}, nth(2, alTail(cr))})
+					return xaireOk([]any{xaireInstTag(alHead(form), op), op, []any{alTail(br1)}, nth(2, alTail(cr))})
 				}
 			}
 		} else if alEqual(op, "switch") {
@@ -5053,7 +5056,13 @@ func xaireParseTerm(form any) XaaeParseRes {
 						} else if alTruthy(xaireErrP(dr)) {
 							return dr
 						} else {
-							return xaireOk([]any{alSym("term"), op, alCons(alTail(vr), xaireAppend(alTail(ar), []any{alTail(dr)}))})
+							return xaireOk(
+								[]any{
+									xaireInstTag(alHead(form), op),
+									op,
+									alCons(alTail(vr), xaireAppend(alTail(ar), []any{alTail(dr)})),
+								},
+							)
 						}
 					} else {
 						sr := xaireSplitSwitchFlat(rest, nil)
@@ -5068,7 +5077,13 @@ func xaireParseTerm(form any) XaaeParseRes {
 							} else if alTruthy(xaireErrP(dr)) {
 								return dr
 							} else {
-								return xaireOk([]any{alSym("term"), op, alCons(alTail(vr), xaireAppend(alTail(ar), []any{alTail(dr)}))})
+								return xaireOk(
+									[]any{
+										xaireInstTag(alHead(form), op),
+										op,
+										alCons(alTail(vr), xaireAppend(alTail(ar), []any{alTail(dr)})),
+									},
+								)
 							}
 						}
 					}
@@ -5083,7 +5098,7 @@ func xaireParseTerm(form any) XaaeParseRes {
 			} else if alTruthy(xaireErrP(cr)) {
 				return cr
 			} else {
-				return xaireOk([]any{alSym("term"), op, alTail(ar), nth(2, alTail(cr))})
+				return xaireOk([]any{xaireInstTag(alHead(form), op), op, alTail(ar), nth(2, alTail(cr))})
 			}
 		}
 	}
@@ -5516,116 +5531,139 @@ func xaireParseModule(src any) XaaeParseRes {
 type XaaeState = []any
 
 // Reads slot 0 of engine state: the currently executing function record.
-func xaireStFn(st XaaeState) XaaeAnyList {
-	return alVecRef(st, 0)
+// macro
+func xaireStFn(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 0))
 }
 
 // Reads slot 1 of engine state: the currently executing basic block record.
-func xaireStBlk(st XaaeState) XaaeAnyList {
-	return alVecRef(st, 1)
+// macro
+func xaireStBlk(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 1))
 }
 
 // Reads slot 2 of engine state: the instruction index within the current block.
-func xaireStPc(st XaaeState) int64 {
-	return alVecRef(st, 2)
+// macro
+func xaireStPc(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 2))
 }
 
 // Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-func xaireStEnv(st XaaeState) XaaeEnvMap {
-	return alVecRef(st, 3)
+// macro
+func xaireStEnv(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 3))
 }
 
 // Reads slot 4 of engine state: the explicit call-return frame stack.
+// local
 func xaireStCstk(st XaaeState) XaaeAnyList {
 	return alVecRef(st, 4)
 }
 
 // Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
+// local
 func xaireStKstk(st XaaeState) XaaeAnyList {
 	return alVecRef(st, 5)
 }
 
 // Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-func xaireStAstk(st XaaeState) XaaeArenaStack {
-	return alVecRef(st, 6)
+// macro
+func xaireStAstk(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 6))
 }
 
 // Reads slot 7 of engine state: the next monotonic arena generation counter.
-func xaireStNgen(st XaaeState) int64 {
-	return alVecRef(st, 7)
+// macro
+func xaireStNgen(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 7))
 }
 
 // Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-func xaireStDgen(st XaaeState) XaaeGenSet {
-	return alVecRef(st, 8)
+// macro
+func xaireStDgen(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 8))
 }
 
 // Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
+// local
 func xaireStAgen(st XaaeState) XaaeIntMap {
 	return alVecRef(st, 9)
 }
 
 // Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-func xaireStMem(st XaaeState) XaaeMemMap {
-	return alVecRef(st, 10)
+// macro
+func xaireStMem(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 10))
 }
 
 // Reads slot 11 of engine state: the virtual heap bump pointer.
+// local
 func xaireStHp(st XaaeState) any {
 	return alVecRef(st, 11)
 }
 
 // Reads slot 12 of engine state: the simulated Thread Context slot map.
-func xaireStTc(st XaaeState) XaaeMemMap {
-	return alVecRef(st, 12)
+// macro
+func xaireStTc(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 12))
 }
 
 // Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-func xaireStFuel(st XaaeState) any {
-	return alVecRef(st, 13)
+// macro
+func xaireStFuel(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 13))
 }
 
 // Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
+// local
 func xaireStCyc(st XaaeState) any {
 	return alVecRef(st, 14)
 }
 
 // Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-func xaireStData(st XaaeState) XaaeStrMap {
-	return alVecRef(st, 15)
+// macro
+func xaireStData(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 15))
 }
 
 // Reads slot 16 of engine state: the module function-name-to-record map.
-func xaireStFmap(st XaaeState) XaaeStrMap {
-	return alVecRef(st, 16)
+// macro
+func xaireStFmap(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 16))
 }
 
 // Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-func xaireStChkf(st XaaeState) bool {
-	return alVecRef(st, 17)
+// macro
+func xaireStChkf(st any) any {
+	return alQuasiquote(alList(alSym("vec-ref"), alUnquote(st), 17))
 }
 
 // Reads slot 18 of engine state: the next monotonic call frame id counter.
+// local
 func xaireStNfid(st XaaeState) int64 {
 	return alVecRef(st, 18)
 }
 
 // Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
+// local
 func xaireStCfid(st XaaeState) int64 {
 	return alVecRef(st, 19)
 }
 
 // Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
+// local
 func xaireStAsize(st XaaeState) XaaeIntMap {
 	return alVecRef(st, 20)
 }
 
 // Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
+// local
 func xaireStCurClo(st XaaeState) any {
 	return alVecRef(st, 21)
 }
 
 // Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
+// local
 func xaireStWithPc(st XaaeState, fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap) XaaeState {
 	return []any{
 		fn,
@@ -5654,6 +5692,7 @@ func xaireStWithPc(st XaaeState, fn XaaeAnyList, blk XaaeAnyList, pc int64, env 
 }
 
 // Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
+// local
 func xaireStWithMem(st XaaeState, pc int64, env XaaeEnvMap, agen XaaeIntMap, mem XaaeMemMap, hp any, tc XaaeMemMap, fuelCost any, asize XaaeIntMap) XaaeState {
 	return []any{
 		alVecRef(st, 0),
@@ -5701,44 +5740,52 @@ func xaireReqF64(v any, op string) (any, any) {
 	}
 }
 
-// Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment.
+// Marks a failed environment lookup without confusing it with a bound AIR nil value.
+// local
+func xaireMissingOperand() any {
+	return nil
+}
+
+// Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+// local
 func xaireEvalOp(op XaaeAnyList, env XaaeEnvMap, modData XaaeStrMap, valtypes XaaeStrMap) any {
-	tag := alHead(op)
-	if alEq(tag, alSym("var")) {
-		nm := nth(1, op)
-		v := alGet(env, nm)
-		if (alTruthy(v) || alHas(env, nm)) {
-			return alValues(true, v)
-		} else {
+	__xar_case_k := alHead(op)
+	switch __xar_case_k {
+	case alSym("var"):
+		nm := alHead(alTail(op))
+		v := alMapGetOr(env, nm, xaireMissingOperand)
+		if alEq(v, xaireMissingOperand) {
 			return alValues(nil, []any{alSym("trap"), "user", alCat("undefined SSA variable: ", nm)})
-		}
-	} else if alEq(tag, alSym("imm-i")) {
-		return alValues(true, xaireMkI64(nth(1, op)))
-	} else if alEq(tag, alSym("imm-f")) {
-		return alValues(true, xaireMkF64(nth(1, op)))
-	} else if alEq(tag, alSym("imm-nil")) {
-		return alValues(true, nil)
-	} else if alEq(tag, alSym("imm-t")) {
-		return alValues(true, true)
-	} else if alEq(tag, alSym("imm-sym")) {
-		return alValues(true, alSym(nth(1, op)))
-	} else if alEq(tag, alSym("imm-str")) {
-		return alValues(true, nth(1, op))
-	} else if alEq(tag, alSym("imm-quote")) {
-		return alValues(true, nth(1, op))
-	} else if alEq(tag, alSym("imm-data")) {
-		lbl := nth(1, op)
-		if alHas(modData, lbl) {
-			return alValues(true, alGet(modData, lbl))
 		} else {
-			return alValues(nil, []any{alSym("trap"), "user", alCat("unknown data label: ", lbl)})
+			return alValues(true, v)
 		}
-	} else {
+	case alSym("imm-i"):
+		return alValues(true, xaireMkI64(alHead(alTail(op))))
+	case alSym("imm-f"):
+		return alValues(true, xaireMkF64(alHead(alTail(op))))
+	case alSym("imm-nil"):
+		return alValues(true, nil)
+	case alSym("imm-t"):
+		return alValues(true, true)
+	case alSym("imm-sym"):
+		return alValues(true, alSym(alHead(alTail(op))))
+	case alSym("imm-str"), alSym("imm-quote"):
+		return alValues(true, alHead(alTail(op)))
+	case alSym("imm-data"):
+		lbl := alHead(alTail(op))
+		v := alMapGetOr(modData, lbl, xaireMissingOperand)
+		if alEq(v, xaireMissingOperand) {
+			return alValues(nil, []any{alSym("trap"), "user", alCat("unknown data label: ", lbl)})
+		} else {
+			return alValues(true, v)
+		}
+	default:
 		return alValues(nil, []any{alSym("trap"), "user", alCat("cannot evaluate operand ", formatSexp(op))})
 	}
 }
 
 // Collects long operand lists without growing the host stack, trapping at the first undefined operand.
+// local
 func xaireEvalOpsLoop(ops XaaeAnyList, env XaaeEnvMap, modData XaaeStrMap, valtypes XaaeStrMap, acc XaaeAnyList) (any, any) {
 	if (ops == nil) {
 		return true, reverse(acc)
@@ -5753,6 +5800,7 @@ func xaireEvalOpsLoop(ops XaaeAnyList, env XaaeEnvMap, modData XaaeStrMap, valty
 }
 
 // Build the common zero-, one- and two-operand lists directly, preserving left-to-right traps.
+// local
 func xaireEvalOps(ops XaaeAnyList, env XaaeEnvMap, modData XaaeStrMap, valtypes XaaeStrMap) (any, any) {
 	if (ops == nil) {
 		return true, nil
@@ -5796,6 +5844,7 @@ func xaireOpValType(op XaaeAnyList, valtypes XaaeStrMap) any {
 }
 
 // Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
+// local
 func xaireBindParamsEnv(params XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, ctx string) any {
 	if ((params == nil) && (vals == nil)) {
 		return alValues(true, env)
@@ -5850,6 +5899,7 @@ func xaireBindParamsLoop(params XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, c
 }
 
 // Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
+// local
 func xaireBindDstsLoop(dsts XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, facts XaaeAnyList, chkFacts bool, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) any {
 	if (dsts == nil) {
 		return alValues(true, env)
@@ -5857,18 +5907,23 @@ func xaireBindDstsLoop(dsts XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, facts
 		return alValues(nil, []any{alSym("trap"), "arity", alCat(ctx, ": missing return value")})
 	} else {
 		d := alHead(dsts)
-		nm := nth(0, d)
+		nm := alHead(d)
 		v := alHead(vals)
 		env1 := alPut(env, nm, v)
+		rest := alTail(dsts)
 		if (alTruthy(chkFacts) && (!(facts == nil))) {
 			ok, err := xaireCheckFactsList(v, facts, env1, deadGens, mem, alCat(ctx, " dst ", nm))
 			if (ok == nil) {
 				return alValues(nil, err)
+			} else if (rest == nil) {
+				return alValues(true, env1)
 			} else {
-				return xaireBindDstsLoop(alTail(dsts), alTail(vals), env1, nil, chkFacts, deadGens, mem, ctx)
+				return xaireBindDstsLoop(rest, alTail(vals), env1, nil, chkFacts, deadGens, mem, ctx)
 			}
+		} else if (rest == nil) {
+			return alValues(true, env1)
 		} else {
-			return xaireBindDstsLoop(alTail(dsts), alTail(vals), env1, nil, chkFacts, deadGens, mem, ctx)
+			return xaireBindDstsLoop(rest, alTail(vals), env1, nil, chkFacts, deadGens, mem, ctx)
 		}
 	}
 }
@@ -11338,6 +11393,7 @@ func xaireSaveCallResultCount(dsts XaaeAnyList, rvals XaaeAnyList, env XaaeEnvMa
 }
 
 // Returns engine state with its Thread Context slot map replaced, preserving all other fields.
+// local
 func xaireStWithTc(st XaaeState, ntc XaaeMemMap) XaaeState {
 	return []any{
 		alVecRef(st, 0),
@@ -11786,6 +11842,7 @@ func xaireFlattenApplyArgs(args XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, ac
 }
 
 // Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
+// local
 // !caps: (!io !try)
 func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 	dsts := nth(1, inst)
@@ -13751,6 +13808,7 @@ func xaireRetResultCount(attrs XaaeAnyList, env XaaeEnvMap) any {
 
 // Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 // `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
+// local
 // !caps: (!io !try)
 func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 	op := nth(1, term)
@@ -13763,7 +13821,9 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 	chkf := xaireStChkf(st)
 	mdata := xaireStData(st)
 	fmap := xaireStFmap(st)
-	if alEqual(op, "jump") {
+	__xar_case_k := alHead(term)
+	switch __xar_case_k {
+	case alSym("jump"):
 		if ((xaireListLen(args) < 1) || (!(alEq(alHead(nth(0, args)), alSym("blk-ref"))))) {
 			return alValues(nil, []any{alSym("trap"), "arity", "jump expects block ref"})
 		} else {
@@ -13787,7 +13847,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 			}()
 			return xaireJumpToBlk(nst, fn, bname, bargs)
 		}
-	} else if alEqual(op, "br") {
+	case alSym("br"):
 		if (xaireListLen(args) < 3) {
 			return alValues(nil, []any{alSym("trap"), "arity", "br expects cond and 2 targets"})
 		} else {
@@ -13799,7 +13859,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				return xaireJumpToBlk(st, fn, nth(1, bref), nth(2, bref))
 			}
 		}
-	} else if alEqual(op, "switch") {
+	case alSym("switch"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "switch expects scrutinee"})
 		} else {
@@ -13820,7 +13880,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "ret") {
+	case alSym("ret"):
 		ok, vals := xaireEvalOps(args, env, mdata, vt)
 		if (ok == nil) {
 			return alValues(nil, vals)
@@ -13909,7 +13969,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u")) {
+	case alSym("tailcall"), alSym("tailcall.u"):
 		if ((xaireListLen(args) < 1) || (nth(1, nth(0, args)) == nil)) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects callee")})
 		} else {
@@ -13927,7 +13987,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "tailcall.clo") {
+	case alSym("tailcall.clo"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "tailcall.clo expects closure"})
 		} else {
@@ -13939,7 +13999,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				return xaireExecCloCall(alHead(vals), alTail(vals), nil, true, xairePushTailRg(rg, st))
 			}
 		}
-	} else if alEqual(op, "tailcall.rt") {
+	case alSym("tailcall.rt"):
 		if ((xaireListLen(args) < 1) || (nth(1, nth(0, args)) == nil)) {
 			return alValues(nil, []any{alSym("trap"), "arity", "tailcall.rt expects runtime fn"})
 		} else {
@@ -13992,7 +14052,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.catch-ret") {
+	case alSym("h.catch-ret"):
 		if (xaireStKstk(st) == nil) {
 			return alValues(nil, []any{alSym("trap"), "user", "h.catch-ret with no active catch frame"})
 		} else {
@@ -14088,7 +14148,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "trap") {
+	case alSym("trap"):
 		kind := func() any { if (pairp(args) && stringp(nth(1, nth(0, args)))) { return nth(1, nth(0, args)) }; return "user" }()
 		ok, rvals := func() any { if pairp(args) { return xaireEvalOps(alTail(args), env, mdata, vt) }; return alValues(true, nil) }()
 		if (ok == nil) {
@@ -14103,7 +14163,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				return alValues(nil, []any{alSym("trap"), kind, xaireJoinSp(parts)})
 			}
 		}
-	} else if alEqual(op, "h.case") {
+	case alSym("h.case"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.case expects scrutinee"})
 		} else {
@@ -14124,9 +14184,9 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "unreachable") {
+	case alSym("unreachable"):
 		return alValues(nil, []any{alSym("trap"), "user", "reached unreachable"})
-	} else {
+	default:
 		return alValues(nil, []any{alSym("trap"), "user", alCat("unsupported terminator: ", op)})
 	}
 }
@@ -14168,6 +14228,7 @@ func xaireFmtTrapVals(vals XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, acc Xaa
 }
 
 // Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
+// local
 // !caps: (!io !try)
 func xaireStepLoop(st XaaeState) (any, any) {
 	if (xaireStFuel(st) <= 0) {
@@ -14451,6 +14512,7 @@ func xaireResOkStr(res XaaeAnyList) string {
 }
 
 // Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
+// local
 // !caps: (!io !try)
 func xaireStCheck(name string, src string, fn *string, args XaaeAnyList, fuel any, chk bool, expTag AlSym, expVal string, acc XaaeStList) XaaeStList {
 	res, _out := xaireRunSrcIo(src, fn, args, fuel, chk)
@@ -14472,6 +14534,7 @@ func xaireStCheck(name string, src string, fn *string, args XaaeAnyList, fuel an
 }
 
 // Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
+// local
 // !caps: (!io !try)
 func xaireStCheckIo(name string, src string, fn *string, args XaaeAnyList, fuel any, chk bool, expTag AlSym, expVal string, expOut string, acc XaaeStList) XaaeStList {
 	res, out := xaireRunSrcIo(src, fn, args, fuel, chk)

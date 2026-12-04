@@ -108,12 +108,52 @@ export function xaAirErrP(res: XaAirRes): boolean {
   return al_bool((head(res) === null));
 }
 
-/** Converts a Lisp list into a fixed-length vector, handling the empty-list case. */
+/**
+ * Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+ * vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
+ */
 export function xaAirListToVec(xs: readonly unknown[]): readonly unknown[] {
   if ((xs === null)) {
     return [];
   } else {
-    return vec(...xs);
+    const t1 = tail(xs);
+    if ((t1 === null)) {
+      return [head(xs)];
+    } else {
+      const t2 = tail(t1);
+      if ((t2 === null)) {
+        return [head(xs), head(t1)];
+      } else {
+        const t3 = tail(t2);
+        if ((t3 === null)) {
+          return [head(xs), head(t1), head(t2)];
+        } else {
+          const t4 = tail(t3);
+          if ((t4 === null)) {
+            return [head(xs), head(t1), head(t2), head(t3)];
+          } else {
+            const t5 = tail(t4);
+            if ((t5 === null)) {
+              return [head(xs), head(t1), head(t2), head(t3), head(t4)];
+            } else {
+              const t6 = tail(t5);
+              if ((t6 === null)) {
+                return [head(xs), head(t1), head(t2), head(t3), head(t4), head(t5)];
+              } else {
+                const t7 = tail(t6);
+                if ((t7 === null)) {
+                  return [head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6)];
+                } else if ((tail(t7) === null)) {
+                  return [head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6), head(t7)];
+                } else {
+                  return vec(...xs);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -261,7 +301,7 @@ export function xaAirModFuncs(m: unknown): unknown {
 
 /** Extracts the module-level attribute list from an air-mod record. */
 export function xaAirModAttrs(m: unknown): unknown {
-  return nth(4n, m);
+  return nth(3n, (pairp(m) ? tail(m) : null));
 }
 
 /** Function: (list 'air-fn name params rets effects caps blocks valtbl valord blkidx attrs) */
@@ -286,37 +326,64 @@ export function xaAirFnRets(f: unknown): unknown {
 
 /** Extracts the declared effect bitmask from an air-fn record. */
 export function xaAirFnEffects(f: unknown): unknown {
-  return nth(4n, f);
+  return nth(3n, (pairp(f) ? tail(f) : null));
 }
 
 /** Extracts the declared capability bitmask from an air-fn record. */
 export function xaAirFnCaps(f: unknown): unknown {
-  return nth(5n, f);
+  const t1 = (pairp(f) ? tail(f) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  return nth(3n, t2);
 }
 
 /** Extracts the ordered list of air-blk basic blocks from an air-fn record. */
 export function xaAirFnBlocks(f: unknown): unknown {
-  return nth(6n, f);
+  const t1 = (pairp(f) ? tail(f) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  const t3 = (pairp(t2) ? tail(t2) : null);
+  return nth(3n, t3);
 }
 
 /** Extracts the SSA value table mapping names to type and definition metadata. */
 export function xaAirFnValtbl(f: unknown): unknown {
-  return nth(7n, f);
+  const t1 = (pairp(f) ? tail(f) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  const t3 = (pairp(t2) ? tail(t2) : null);
+  const t4 = (pairp(t3) ? tail(t3) : null);
+  return nth(3n, t4);
 }
 
 /** Extracts the canonical definition-order list of SSA value names in a function. */
 export function xaAirFnValord(f: unknown): unknown {
-  return nth(8n, f);
+  const t1 = (pairp(f) ? tail(f) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  const t3 = (pairp(t2) ? tail(t2) : null);
+  const t4 = (pairp(t3) ? tail(t3) : null);
+  const t5 = (pairp(t4) ? tail(t4) : null);
+  return nth(3n, t5);
 }
 
 /** Extracts the block-name-to-index map used for fast CFG target lookups. */
 export function xaAirFnBlkidx(f: unknown): unknown {
-  return nth(9n, f);
+  const t1 = (pairp(f) ? tail(f) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  const t3 = (pairp(t2) ? tail(t2) : null);
+  const t4 = (pairp(t3) ? tail(t3) : null);
+  const t5 = (pairp(t4) ? tail(t4) : null);
+  const t6 = (pairp(t5) ? tail(t5) : null);
+  return nth(3n, t6);
 }
 
 /** Extracts the function-level attribute list from an air-fn record. */
 export function xaAirFnAttrs(f: unknown): unknown {
-  return nth(10n, f);
+  const t1 = (pairp(f) ? tail(f) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  const t3 = (pairp(t2) ? tail(t2) : null);
+  const t4 = (pairp(t3) ? tail(t3) : null);
+  const t5 = (pairp(t4) ? tail(t4) : null);
+  const t6 = (pairp(t5) ? tail(t5) : null);
+  const t7 = (pairp(t6) ? tail(t6) : null);
+  return nth(3n, t7);
 }
 
 /** Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail. */
@@ -344,17 +411,22 @@ export function xaAirBlkParams(b: unknown): unknown {
 
 /** Extracts the sequential air-inst instruction list from an air-blk record. */
 export function xaAirBlkInsts(b: unknown): unknown {
-  return nth(4n, b);
+  return nth(3n, (pairp(b) ? tail(b) : null));
 }
 
 /** Extracts the terminating air-term record that ends a basic block. */
 export function xaAirBlkTerm(b: unknown): unknown {
-  return nth(5n, b);
+  const t1 = (pairp(b) ? tail(b) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  return nth(3n, t2);
 }
 
 /** Extracts the block-level attribute list from an air-blk record. */
 export function xaAirBlkAttrs(b: unknown): unknown {
-  return nth(6n, b);
+  const t1 = (pairp(b) ? tail(b) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  const t3 = (pairp(t2) ? tail(t2) : null);
+  return nth(3n, t3);
 }
 
 /** Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails. */
@@ -380,17 +452,22 @@ export function xaAirInstArgs(ins: unknown): unknown {
 
 /** Extracts the refinement facts attached to an instruction's result. */
 export function xaAirInstFacts(ins: unknown): unknown {
-  return nth(4n, ins);
+  return nth(3n, (pairp(ins) ? tail(ins) : null));
 }
 
 /** Extracts the optional source-location span tag from an air-inst record. */
 export function xaAirInstSrc(ins: unknown): unknown {
-  return nth(5n, ins);
+  const t1 = (pairp(ins) ? tail(ins) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  return nth(3n, t2);
 }
 
 /** Extracts the trailing (key value) attribute alist from an air-inst record. */
 export function xaAirInstAttrs(ins: unknown): unknown {
-  return nth(6n, ins);
+  const t1 = (pairp(ins) ? tail(ins) : null);
+  const t2 = (pairp(t1) ? tail(t1) : null);
+  const t3 = (pairp(t2) ? tail(t2) : null);
+  return nth(3n, t3);
 }
 
 /** Term: (list 'air-term op args src attrs). Reuse absent metadata tails. */
@@ -416,7 +493,7 @@ export function xaAirTermSrc(tm: unknown): unknown {
 
 /** Extracts the trailing (key value) attribute alist from an air-term record. */
 export function xaAirTermAttrs(tm: unknown): unknown {
-  return nth(4n, tm);
+  return nth(3n, (pairp(tm) ? tail(tm) : null));
 }
 
 /** Maximum object byte size (32 KiB) eligible for young-generation nursery allocation. */
@@ -4392,19 +4469,23 @@ export function xaAirVOrderedVars(fn: unknown): unknown {
   }
 }
 
-/** Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl. */
+/** Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl (nil when absent or without a table). */
 export function xaAirVValEntry(vname: unknown, valtbl: unknown): unknown {
-  return xaSbGetVal(vname, valtbl);
+  if ((valtbl === null)) {
+    return null;
+  } else {
+    return valtbl.get(vname);
+  }
 }
 
 /** Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry. */
 export function xaAirVValType(vname: unknown, valtbl: unknown): unknown {
-  return nth(1n, xaAirVValEntry(vname, valtbl));
+  return nth(1n, ((valtbl === null) ? null : valtbl.get(vname)));
 }
 
 /** Looks up an SSA variable's declared refinement facts from valtbl. */
 export function xaAirVValFacts(vname: unknown, valtbl: unknown): unknown {
-  return nth(2n, xaAirVValEntry(vname, valtbl));
+  return nth(2n, ((valtbl === null) ? null : valtbl.get(vname)));
 }
 
 /** Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags. */
@@ -4653,8 +4734,13 @@ export function xaAirVTermVars(term: unknown): unknown {
 
 /** Extracts the flags bitmask (field 5) from an xa-air-op-info descriptor. */
 export function xaAirVOpFlags(info: unknown): unknown {
-  if ((pairp(info) && pairp(tail(tail(tail(tail(tail(info)))))))) {
-    return nth(5n, info);
+  if (pairp(info)) {
+    const t5 = tail(tail(tail(tail(tail(info)))));
+    if (pairp(t5)) {
+      return head(t5);
+    } else {
+      return 0n;
+    }
   } else {
     return 0n;
   }
@@ -4662,8 +4748,13 @@ export function xaAirVOpFlags(info: unknown): unknown {
 
 /** Extracts the default effect bitmask (field 4) from an xa-air-op-info descriptor. */
 export function xaAirVOpEff(info: unknown): unknown {
-  if ((pairp(info) && pairp(tail(tail(tail(tail(info))))))) {
-    return nth(4n, info);
+  if (pairp(info)) {
+    const t4 = tail(tail(tail(tail(info))));
+    if (pairp(t4)) {
+      return head(t4);
+    } else {
+      return 0n;
+    }
   } else {
     return 0n;
   }
@@ -4671,10 +4762,13 @@ export function xaAirVOpEff(info: unknown): unknown {
 
 /** Extracts an optional extra capability tag (field 6) from an op descriptor if present. */
 export function xaAirVOpExtraCap(info: unknown): unknown {
-  if ((pairp(info) &&
-    pairp(tail(tail(tail(tail(tail(info)))))) &&
-    pairp(tail(tail(tail(tail(tail(tail(info))))))))) {
-    return nth(6n, info);
+  if (pairp(info)) {
+    const t5 = tail(tail(tail(tail(tail(info)))));
+    if ((pairp(t5) && pairp(tail(t5)))) {
+      return head(tail(t5));
+    } else {
+      return null;
+    }
   } else {
     return null;
   }

@@ -41,9 +41,36 @@
 ;; Tests whether an AIR result pair represents an error (car is nil).
 (def xa-air-err-p ((res xa-air-res)) -> bool (null (car res)))
 
-;; Converts a Lisp list into a fixed-length vector, handling the empty-list case.
+;; Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+;; vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 (def xa-air-list-to-vec ((xs list)) -> vec
-  (if (null xs) (vec) (apply vec xs)))
+  (if (null xs)
+    (vec)
+    (let ((t1 (cdr xs)))
+      (if (null t1)
+        (vec (car xs))
+        (let ((t2 (cdr t1)))
+          (if (null t2)
+            (vec (car xs) (car t1))
+            (let ((t3 (cdr t2)))
+              (if (null t3)
+                (vec (car xs) (car t1) (car t2))
+                (let ((t4 (cdr t3)))
+                  (if (null t4)
+                    (vec (car xs) (car t1) (car t2) (car t3))
+                    (let ((t5 (cdr t4)))
+                      (if (null t5)
+                        (vec (car xs) (car t1) (car t2) (car t3) (car t4))
+                        (let ((t6 (cdr t5)))
+                          (if (null t6)
+                            (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5))
+                            (let ((t7 (cdr t6)))
+                              (cond
+                                ((null t7)
+                                 (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6)))
+                                ((null (cdr t7))
+                                 (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6) (car t7)))
+                                (t (apply vec xs))))))))))))))))))
 
 ;; Tail-recursively maps a unary function over a list into an accumulator, preserving order.
 (def (xa-air-map-list-loop a b) ((f (xa-air-mapper a b)) (xs (list a)) (acc (list b))) -> (list b)
@@ -123,6 +150,9 @@
 ;;; 1. Record Constructors & Accessors (plain lists)
 ;;; ============================================================================
 
+;; Fields past index 3 step through `pairp`-guarded `cdr`s before a final `(nth 3 ...)`: the backends open-code only a
+;; constant `nth` up to index 3 (a larger one calls the runtime), and a short or improper record still reads as nil.
+
 ;; Module: (list 'air-mod name data funcs attrs)
 (def xa-air-mk-mod (name data funcs attrs)
   (list 'air-mod name data funcs attrs))
@@ -137,7 +167,7 @@
 (def xa-air-mod-funcs (m) (nth 3 m))
 
 ;; Extracts the module-level attribute list from an air-mod record.
-(def xa-air-mod-attrs (m) (nth 4 m))
+(def xa-air-mod-attrs (m) (nth 3 (if (pairp m) (cdr m) nil)))
 
 ;; Function: (list 'air-fn name params rets effects caps blocks valtbl valord blkidx attrs)
 (def xa-air-mk-fn (name params rets effects caps blocks valtbl valord blkidx attrs)
@@ -153,25 +183,58 @@
 (def xa-air-fn-rets (f) (nth 3 f))
 
 ;; Extracts the declared effect bitmask from an air-fn record.
-(def xa-air-fn-effects (f) (nth 4 f))
+(def xa-air-fn-effects (f) (nth 3 (if (pairp f) (cdr f) nil)))
 
 ;; Extracts the declared capability bitmask from an air-fn record.
-(def xa-air-fn-caps (f) (nth 5 f))
+(def xa-air-fn-caps (f)
+  (let* ((t1 (if (pairp f) (cdr f) nil))
+         (t2 (if (pairp t1) (cdr t1) nil)))
+    (nth 3 t2)))
 
 ;; Extracts the ordered list of air-blk basic blocks from an air-fn record.
-(def xa-air-fn-blocks (f) (nth 6 f))
+(def xa-air-fn-blocks (f)
+  (let* ((t1 (if (pairp f) (cdr f) nil))
+         (t2 (if (pairp t1) (cdr t1) nil))
+         (t3 (if (pairp t2) (cdr t2) nil)))
+    (nth 3 t3)))
 
 ;; Extracts the SSA value table mapping names to type and definition metadata.
-(def xa-air-fn-valtbl (f) (nth 7 f))
+(def xa-air-fn-valtbl (f)
+  (let* ((t1 (if (pairp f) (cdr f) nil))
+         (t2 (if (pairp t1) (cdr t1) nil))
+         (t3 (if (pairp t2) (cdr t2) nil))
+         (t4 (if (pairp t3) (cdr t3) nil)))
+    (nth 3 t4)))
 
 ;; Extracts the canonical definition-order list of SSA value names in a function.
-(def xa-air-fn-valord (f) (nth 8 f))
+(def xa-air-fn-valord (f)
+  (let* ((t1 (if (pairp f) (cdr f) nil))
+         (t2 (if (pairp t1) (cdr t1) nil))
+         (t3 (if (pairp t2) (cdr t2) nil))
+         (t4 (if (pairp t3) (cdr t3) nil))
+         (t5 (if (pairp t4) (cdr t4) nil)))
+    (nth 3 t5)))
 
 ;; Extracts the block-name-to-index map used for fast CFG target lookups.
-(def xa-air-fn-blkidx (f) (nth 9 f))
+(def xa-air-fn-blkidx (f)
+  (let* ((t1 (if (pairp f) (cdr f) nil))
+         (t2 (if (pairp t1) (cdr t1) nil))
+         (t3 (if (pairp t2) (cdr t2) nil))
+         (t4 (if (pairp t3) (cdr t3) nil))
+         (t5 (if (pairp t4) (cdr t4) nil))
+         (t6 (if (pairp t5) (cdr t5) nil)))
+    (nth 3 t6)))
 
 ;; Extracts the function-level attribute list from an air-fn record.
-(def xa-air-fn-attrs (f) (nth 10 f))
+(def xa-air-fn-attrs (f)
+  (let* ((t1 (if (pairp f) (cdr f) nil))
+         (t2 (if (pairp t1) (cdr t1) nil))
+         (t3 (if (pairp t2) (cdr t2) nil))
+         (t4 (if (pairp t3) (cdr t3) nil))
+         (t5 (if (pairp t4) (cdr t4) nil))
+         (t6 (if (pairp t5) (cdr t5) nil))
+         (t7 (if (pairp t6) (cdr t6) nil)))
+    (nth 3 t7)))
 
 ;; Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
 (def xa-air-mk-blk (id name params insts term attrs)
@@ -188,13 +251,20 @@
 (def xa-air-blk-params (b) (nth 3 b))
 
 ;; Extracts the sequential air-inst instruction list from an air-blk record.
-(def xa-air-blk-insts (b) (nth 4 b))
+(def xa-air-blk-insts (b) (nth 3 (if (pairp b) (cdr b) nil)))
 
 ;; Extracts the terminating air-term record that ends a basic block.
-(def xa-air-blk-term (b) (nth 5 b))
+(def xa-air-blk-term (b)
+  (let* ((t1 (if (pairp b) (cdr b) nil))
+         (t2 (if (pairp t1) (cdr t1) nil)))
+    (nth 3 t2)))
 
 ;; Extracts the block-level attribute list from an air-blk record.
-(def xa-air-blk-attrs (b) (nth 6 b))
+(def xa-air-blk-attrs (b)
+  (let* ((t1 (if (pairp b) (cdr b) nil))
+         (t2 (if (pairp t1) (cdr t1) nil))
+         (t3 (if (pairp t2) (cdr t2) nil)))
+    (nth 3 t3)))
 
 ;; Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
 (def xa-air-mk-inst (dsts op args facts src attrs)
@@ -215,13 +285,20 @@
 (def xa-air-inst-args (ins) (nth 3 ins))
 
 ;; Extracts the refinement facts attached to an instruction's result.
-(def xa-air-inst-facts (ins) (nth 4 ins))
+(def xa-air-inst-facts (ins) (nth 3 (if (pairp ins) (cdr ins) nil)))
 
 ;; Extracts the optional source-location span tag from an air-inst record.
-(def xa-air-inst-src (ins) (nth 5 ins))
+(def xa-air-inst-src (ins)
+  (let* ((t1 (if (pairp ins) (cdr ins) nil))
+         (t2 (if (pairp t1) (cdr t1) nil)))
+    (nth 3 t2)))
 
 ;; Extracts the trailing (key value) attribute alist from an air-inst record.
-(def xa-air-inst-attrs (ins) (nth 6 ins))
+(def xa-air-inst-attrs (ins)
+  (let* ((t1 (if (pairp ins) (cdr ins) nil))
+         (t2 (if (pairp t1) (cdr t1) nil))
+         (t3 (if (pairp t2) (cdr t2) nil)))
+    (nth 3 t3)))
 
 ;; Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
 (def xa-air-mk-term (op args src attrs)
@@ -241,7 +318,7 @@
 (def xa-air-term-src (tm) (nth 3 tm))
 
 ;; Extracts the trailing (key value) attribute alist from an air-term record.
-(def xa-air-term-attrs (tm) (nth 4 tm))
+(def xa-air-term-attrs (tm) (nth 3 (if (pairp tm) (cdr tm) nil)))
 
 ;;; ============================================================================
 ;;; 2. Types, Constants, Effects, Capabilities, Traps, Orderings
@@ -2784,17 +2861,17 @@
 ;;; Section 2: Operand, Type, Refine-Chain & Op-Info Helpers
 ;;; ============================================================================
 
-;; Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl.
+;; Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl (nil when absent or without a table).
 (def xa-air-v-val-entry (vname valtbl)
-  (xa-sb-get-val vname valtbl))
+  (if (null valtbl) nil (get valtbl vname)))
 
 ;; Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
 (def xa-air-v-val-type (vname valtbl)
-  (nth 1 (xa-air-v-val-entry vname valtbl)))
+  (nth 1 (if (null valtbl) nil (get valtbl vname))))
 
 ;; Looks up an SSA variable's declared refinement facts from valtbl.
 (def xa-air-v-val-facts (vname valtbl)
-  (nth 2 (xa-air-v-val-entry vname valtbl)))
+  (nth 2 (if (null valtbl) nil (get valtbl vname))))
 
 ;; Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
 (def xa-air-v-op-type (op valtbl)
@@ -2972,18 +3049,23 @@
 
 ;; Extracts the flags bitmask (field 5) from an xa-air-op-info descriptor.
 (def xa-air-v-op-flags (info)
-  (if (and (pairp info) (pairp (cdr (cdr (cdr (cdr (cdr info))))))) (nth 5 info) 0))
+  (if (pairp info)
+    (let ((t5 (cdr (cdr (cdr (cdr (cdr info)))))))
+      (if (pairp t5) (car t5) 0))
+    0))
 
 ;; Extracts the default effect bitmask (field 4) from an xa-air-op-info descriptor.
 (def xa-air-v-op-eff (info)
-  (if (and (pairp info) (pairp (cdr (cdr (cdr (cdr info)))))) (nth 4 info) 0))
+  (if (pairp info)
+    (let ((t4 (cdr (cdr (cdr (cdr info))))))
+      (if (pairp t4) (car t4) 0))
+    0))
 
 ;; Extracts an optional extra capability tag (field 6) from an op descriptor if present.
 (def xa-air-v-op-extra-cap (info)
-  (if (and (pairp info)
-           (pairp (cdr (cdr (cdr (cdr (cdr info))))))
-           (pairp (cdr (cdr (cdr (cdr (cdr (cdr info))))))))
-    (nth 6 info)
+  (if (pairp info)
+    (let ((t5 (cdr (cdr (cdr (cdr (cdr info)))))))
+      (if (and (pairp t5) (pairp (cdr t5))) (car (cdr t5)) nil))
     nil))
 
 ;; Extracts the target function or runtime symbol name from the leading argument of a call op.
