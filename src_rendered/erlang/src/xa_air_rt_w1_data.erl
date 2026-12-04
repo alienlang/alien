@@ -9093,7 +9093,7 @@ xa_air_rt_w1d_slice_routines() ->
                     [
                         'let*',
                         [
-                            [out, val, [call, "rt_str_alloc", slen]],
+                            [out, val, [call, "rt_str_alloc_any", slen]],
                             [oo, i64, ['-', ['val->i64', out], 2]],
                             [sp, ptr, ['i64->ptr', ['-', ['val->i64', sl], 5]]],
                             [bstr, val, [load, val, sp, 8]],
@@ -9273,7 +9273,11 @@ xa_air_rt_w1d_slice_routines() ->
                         ['if', ['==', rlen, 0], [ret, [data, "rt_d_empty"]]],
                         [
                             'let*',
-                            [[out, val, [call, "rt_str_alloc", rlen]], [oo, i64, ['-', ['val->i64', out], 2]], [src, i64, 0]],
+                            [
+                                [out, val, [call, "rt_str_alloc_any", rlen]],
+                                [oo, i64, ['-', ['val->i64', out], 2]],
+                                [src, i64, 0]
+                            ],
                             [
                                 'if',
                                 ['==', is_slice, 0],
@@ -14780,7 +14784,7 @@ xa_air_rt_w1d_bytes_routines() ->
                     [
                         [wv, i64, ['val->i64', val_v]],
                         [uv, i64, ['if', ['==', ['and', wv, 7], 0], [sar, wv, 3], [call, "rt_w1d_val_to_low_u64", val_v]]],
-                        [out, val, [call, "rt_str_alloc", slen]],
+                        [out, val, [call, "rt_str_alloc_any", slen]],
                         [oo, i64, ['-', ['val->i64', out], 2]],
                         [os, i64, ['-', ['val->i64', s], 2]]
                     ],
@@ -18168,7 +18172,7 @@ xa_air_rt_w1d_poly_routines() ->
             [
                 'let*',
                 [
-                    [out, val, [call, "rt_str_alloc", sub_len]],
+                    [out, val, [call, "rt_str_alloc_any", sub_len]],
                     [oo, i64, ['-', ['val->i64', out], 2]],
                     [os, i64, ['-', ['val->i64', s], 2]]
                 ],
@@ -18579,11 +18583,11 @@ xa_air_rt_w1d_poly_routines() ->
                     [[la, i64, [load, i64, ['i64->ptr', wa], 6]], [lb, i64, [load, i64, ['i64->ptr', wb], 6]]],
                     ['if', ['==', la, 0], [ret, ['i64->val', wb]]],
                     ['if', ['==', lb, 0], [ret, ['i64->val', wa]]],
-                    ['if', ['or', ['u>', la, 67108864], ['u>', lb, 67108864]], [tailcall, "rt_prim_oob_val"]],
+                    ['if', ['or', ['u>', la, 67108864], ['u>', lb, 67108864]], [tailcall, "rt_err_str_big_val"]],
                     [
                         'let',
                         [[tot, i64, ['+', la, lb]]],
-                        ['if', ['u>', tot, 67108864], [tailcall, "rt_prim_oob_val"]],
+                        ['if', ['u>', tot, 67108864], [tailcall, "rt_err_str_big_val"]],
                         [
                             'let*',
                             [[totb, i64, ['and', ['+', tot, 24], -8]], [cur, i64, ['hp-get']], [nxt, i64, ['+', cur, totb]]],
@@ -18766,10 +18770,10 @@ xa_air_rt_w1d_poly_routines() ->
                         [
                             'let',
                             [[slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
-                            ['if', ['u>', slen, 67108864], [tailcall, "rt_prim_oob_val"]],
+                            ['if', ['u>', slen, 67108864], [tailcall, "rt_err_str_big_val"]],
                             ['if', ['u>', slen, 32], ['set!', big, 1]],
                             ['set!', tot, ['+', tot, slen]],
-                            ['if', ['u>', tot, 67108864], [tailcall, "rt_prim_oob_val"]]
+                            ['if', ['u>', tot, 67108864], [tailcall, "rt_err_str_big_val"]]
                         ]
                     ],
                     ['set!', i, ['+', i, 1]]
@@ -19053,10 +19057,10 @@ xa_air_rt_w1d_poly_routines() ->
                             [
                                 'let',
                                 [[elen, i64, [load, i64, ['i64->ptr', we], 6]]],
-                                ['if', ['u>', elen, 67108864], [tailcall, "rt_prim_oob_val"]],
+                                ['if', ['u>', elen, 67108864], [tailcall, "rt_err_str_big_val"]],
                                 ['if', ['u>', elen, 32], ['set!', big, 1]],
                                 ['set!', tot, ['+', tot, elen]],
-                                ['if', ['u>', tot, 67108864], [tailcall, "rt_prim_oob_val"]]
+                                ['if', ['u>', tot, 67108864], [tailcall, "rt_err_str_big_val"]]
                             ]
                         ],
                         ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]]
@@ -19254,10 +19258,10 @@ xa_air_rt_w1d_poly_routines() ->
                             [
                                 'let',
                                 [[elen, i64, [load, i64, ['i64->ptr', we], 6]]],
-                                ['if', ['u>', elen, 67108864], [tailcall, "rt_prim_oob_val"]],
+                                ['if', ['u>', elen, 67108864], [tailcall, "rt_err_str_big_val"]],
                                 ['if', ['u>', elen, 32], ['set!', big, 1]],
                                 ['set!', tot, ['+', ['+', tot, elen], 1]],
-                                ['if', ['u>', tot, 67108864], [tailcall, "rt_prim_oob_val"]]
+                                ['if', ['u>', tot, 67108864], [tailcall, "rt_err_str_big_val"]]
                             ]
                         ],
                         ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]]
@@ -19478,7 +19482,7 @@ xa_air_rt_w1d_poly_routines() ->
                         ]
                     ]
                 ],
-                ['if', ['u>', seplen, 67108864], [tailcall, "rt_prim_oob_val"]],
+                ['if', ['u>', seplen, 67108864], [tailcall, "rt_err_str_big_val"]],
                 [
                     'let',
                     [[c, i64, lw], [tot, i64, ['-', 0, seplen]], [big, i64, 0]],
@@ -19492,10 +19496,10 @@ xa_air_rt_w1d_poly_routines() ->
                             [
                                 'let',
                                 [[elen, i64, [load, i64, ['i64->ptr', we], 6]]],
-                                ['if', ['u>', elen, 67108864], [tailcall, "rt_prim_oob_val"]],
+                                ['if', ['u>', elen, 67108864], [tailcall, "rt_err_str_big_val"]],
                                 ['if', ['u>', elen, 32], ['set!', big, 1]],
                                 ['set!', tot, ['+', ['+', tot, elen], seplen]],
-                                ['if', ['>', tot, 67108864], [tailcall, "rt_prim_oob_val"]]
+                                ['if', ['>', tot, 67108864], [tailcall, "rt_err_str_big_val"]]
                             ]
                         ],
                         ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]]

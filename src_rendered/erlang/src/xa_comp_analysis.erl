@@ -4222,9 +4222,9 @@ xa_mac_data_build_vmeta_in(Tname, Vars, Base, Idx, Acc, Racc, Stbl, Tpset) ->
                         case ((Vname =:= "nil") orelse (Vname =:= "t") orelse (Vname =:= "_")) of
                             true -> error(("Data error: reserved variant name " ++ Vname));
                             false ->
-                                Fspecs = case is_atom(V) of
-                                    true -> nil;
-                                    false -> al_cdr(V)
+                                Fspecs = case (is_list(V) andalso V =/= []) of
+                                    true -> al_cdr(V);
+                                    false -> nil
                                 end,
                                 _Fchk = xa_mac_validate_fields(Fspecs, "Data error", (Tname ++ ("/" ++ Vname)), nil),
                                 Fnames = xa_mac_struct_fnames(Fspecs, nil),
@@ -10866,9 +10866,10 @@ xa_mod_check_no_slash_sym(Sym, What) ->
             end
     end.
 
-%% Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table.
+%% Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
+%% at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 xa_mod_add_struct_defs(Nstr, Fields, Defmap) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> Defmap;
         false ->
             Fnm = string:lowercase(al_str(xa_mac_field_name(al_car(Fields)))),
@@ -10878,18 +10879,20 @@ xa_mod_add_struct_defs(Nstr, Fields, Defmap) ->
             xa_mod_add_struct_defs(Nstr, al_cdr(Fields), _Th3)
     end.
 
-%% Registers generated `<variant>-<field>` accessor names in a module's definition table.
+%% Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
+%% tail so the post-expansion variant validator reports the malformed spec.
 xa_mod_add_data_var_defs(Vname, Fspecs, Defmap) ->
-    case (Fspecs =:= nil orelse Fspecs =:= []) of
+    case (not (is_list(Fspecs) andalso Fspecs =/= [])) of
         true -> Defmap;
         false ->
             Fnm = string:lowercase(al_str(xa_mac_field_name(al_car(Fspecs)))),
             xa_mod_add_data_var_defs(Vname, al_cdr(Fspecs), xa_avl_put((Vname ++ ("-" ++ Fnm)), true, Defmap))
     end.
 
-%% Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module.
+%% Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
+%% (an improper variant list is left to the post-expansion `data` validator).
 xa_mod_add_data_vars(Tname, Vars, Defmap, Adtset, Mname) ->
-    case (Vars =:= nil orelse Vars =:= []) of
+    case (not (is_list(Vars) andalso Vars =/= [])) of
         true -> al_cons(Defmap, Adtset);
         false ->
             V = al_car(Vars),
@@ -11235,6 +11238,10 @@ xa_mod_scan_body(Body, Mname, Exps, Defmap, Typmap, Adtset, FieldDecls, ModExpty
                                                         false -> true
                                                     end,
                                                     _Bchk = xa_mod_chk_type_name(Sname, Mname),
+                                                    _Pchk = case al_truthy(xa_proper_list_p(F)) of
+                                                        true -> true;
+                                                        false -> error("Struct error: malformed struct form")
+                                                    end,
                                                     Mp = xa_split_mod_prefix(Sname),
                                                     Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
                                                     Stbl = xa_mod_put_tdecls(xa_avl_keys_stk([Typmap], nil), Typmap, FieldDecls),
@@ -14031,46 +14038,53 @@ xa_mod_rw_ret_sig(Rawret, Lex, Env) ->
     end.
 
 %% Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
+%% Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
 xa_mod_rw_struct_fields(Fields, Tpset, Env, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> lists:reverse(Acc);
-        false ->
-            Sp = al_car(Fields),
+        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
+            true -> xa_rev_prepend(Acc, Fields);
+            false -> Sp = al_car(Fields),
             case ((is_list(Sp) andalso Sp =/= []) andalso al_pairp(al_cdr(Sp))) of
                 true ->
                     xa_mod_rw_struct_fields(
                         al_cdr(Fields),
                         Tpset,
                         Env,
-                        al_cons([al_car(Sp), xa_mod_rw_type(al_nth(1, Sp), Tpset, Env)], Acc)
+                        al_cons([al_car(Sp) | al_cons(xa_mod_rw_type(al_nth(1, Sp), Tpset, Env), al_cdr(al_cdr(Sp)))], Acc)
                     );
                 false -> xa_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, al_cons(Sp, Acc))
             end
+        end
     end.
 
-%% Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types.
+%% Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+%% keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
 xa_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> lists:reverse(Acc);
-        false ->
-            V = al_car(Vars),
+        false -> case (not (is_list(Vars) andalso Vars =/= [])) of
+            true -> xa_rev_prepend(Acc, Vars);
+            false -> V = al_car(Vars),
             case is_atom(V) of
-                true ->
-                    Vn = string:lowercase(al_str(V)),
-                    Nv = case (Curmod =:= nil orelse Curmod =:= []) of
-                        true -> V;
-                        false -> al_sym((Curmod ++ ("/" ++ Vn)))
-                    end,
-                    xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(Nv, Acc));
-                false ->
-                    Vn_1 = string:lowercase(al_str(al_car(V))),
+                true -> Vn = string:lowercase(al_str(V)),
+                Nv = case (Curmod =:= nil orelse Curmod =:= []) of
+                    true -> V;
+                    false -> al_sym((Curmod ++ ("/" ++ Vn)))
+                end,
+                xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(Nv, Acc));
+                false -> case (is_list(V) andalso V =/= []) of
+                    true -> Vn_1 = string:lowercase(al_str(al_car(V))),
                     Nv_1 = case (Curmod =:= nil orelse Curmod =:= []) of
                         true -> al_car(V);
                         false -> al_sym((Curmod ++ ("/" ++ Vn_1)))
                     end,
                     Rfs = xa_mod_rw_struct_fields(al_cdr(V), Tpset, Env, nil),
-                    xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(al_cons(Nv_1, Rfs), Acc))
+                    xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(al_cons(Nv_1, Rfs), Acc));
+                    false -> xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(V, Acc))
+                end
             end
+        end
     end.
 
 %% Qualifies a top-level `struct`/`data` header symbol (or generic `(Name T...)` head) with the current module prefix.
@@ -14373,6 +14387,10 @@ xa_mod_rw_top_list(GlobalDecls, Partial, Forms, Env, Stk, Acc) ->
                                         );
                                         false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
                                             true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
+                                            _Pchk = case al_truthy(xa_proper_list_p(F)) of
+                                                true -> true;
+                                                false -> error("Struct error: malformed struct form")
+                                            end,
                                             Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
                                             Alltypmap = xa_mod_all_types_env(Env),
                                             Alltyps = xa_mod_put_tdecls(
@@ -14381,6 +14399,11 @@ xa_mod_rw_top_list(GlobalDecls, Partial, Forms, Env, Stk, Acc) ->
                                                 xa_avl_put("__all_tparams", Tpset, GlobalDecls)
                                             ),
                                             Fields = xa_mac_struct_fields_in_with(F, Alltyps, Tpset),
+                                            Qname = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                true -> al_nth(0, Hinfo);
+                                                false -> (Curmod ++ ("/" ++ al_nth(0, Hinfo)))
+                                            end,
+                                            _Fchk = xa_mac_validate_fields(Fields, "Struct error", Qname, nil),
                                             Nhdr = xa_mod_rw_top_hdr(al_nth(1, F), Curmod),
                                             Nfs = xa_mod_rw_struct_fields(Fields, Tpset, Env, nil),
                                             xa_mod_rw_top_list(
@@ -14499,9 +14522,10 @@ xa_mod_ac_consume(Key, Acc) ->
         false -> al_cons(true, xa_avl_put(Key, (al_cdr(Hit) - 1), Acc))
     end.
 
-%% Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions.
+%% Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions
+%% (an improper tail is skipped: the expanded declaration is rejected later by the field validator).
 xa_mod_struct_field_keys(Sname, Fields, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> Acc;
         false ->
             Fnm = string:lowercase(al_str(xa_mac_field_name(al_car(Fields)))),
@@ -14519,24 +14543,26 @@ xa_mod_struct_gen_keys(Sname, Fields) ->
     Pr = ("fn:" ++ (Sname ++ "-p")),
     xa_mod_struct_field_keys(Sname, Fields, [Mk, Pr]).
 
-%% Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors.
+%% Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors, skipping an improper tail that the
+%% expanded `data` validator rejects.
 xa_mod_data_field_keys(Vname, Fspecs, Acc) ->
-    case (Fspecs =:= nil orelse Fspecs =:= []) of
+    case (not (is_list(Fspecs) andalso Fspecs =/= [])) of
         true -> Acc;
         false ->
             Fnm = string:lowercase(al_str(xa_mac_field_name(al_car(Fspecs)))),
             xa_mod_data_field_keys(Vname, al_cdr(Fspecs), al_cons(("fn:" ++ (Vname ++ ("-" ++ Fnm))), Acc))
     end.
 
-%% Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors.
+%% Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors, tolerating
+%% malformed variants (rejected later by the expanded `data` validator).
 xa_mod_data_var_keys(Vars, Acc) ->
-    case (Vars =:= nil orelse Vars =:= []) of
+    case (not (is_list(Vars) andalso Vars =/= [])) of
         true -> Acc;
         false ->
             V = al_car(Vars),
-            Vname = string:lowercase(al_str(case is_atom(V) of
-    true -> V;
-    false -> al_car(V)
+            Vname = string:lowercase(al_str(case (is_list(V) andalso V =/= []) of
+    true -> al_car(V);
+    false -> V
 end)),
             Fspecs = case is_atom(V) of
                 true -> nil;

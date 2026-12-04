@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Valid typed, generic, old-syntax and ADT declarations inside and beside a module keep compiling and evaluating
+;; after the module rewriter stopped truncating field specs.
+(module shapes
+  (export make-pt pt-x pt-y make-box box-v Circle Square area)
+  (struct Pt (x i64) (y i64))
+  (struct (Box a) (v a))
+  (data Shape (Circle (r i64)) (Square (s i64)))
+  ;; Area of a shape with an integer pi of 3.
+  (def area ((sh Shape)) -> i64
+    (match sh
+      ((Circle r) (* 3 (* r r)))
+      ((Square s) (* s s)))))
+(import shapes)
+(struct Old (u w))
+
+;; Exercise accessors, a generic struct, ADT constructors and an old-syntax struct.
+(def main ()
+  (list (pt-y (make-pt 1 2)) (box-v (make-box 7)) (area (Circle 2)) (area (Square 3)) (old-w (make-old 4 5))))

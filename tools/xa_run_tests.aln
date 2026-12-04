@@ -814,7 +814,7 @@
                        (xrt-combine-output (xrt-combine-output (at cr 1) (at cr 2)) (at rr 1))
                        (at rr 2)))))))))))
 
-;; Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES.
+;; Canonical ordered list of the 34 compiler modules matching Makefile COMPILER_MODULES.
 (def xrt-compiler-modules ()
   (list "src/xa_ir_asm.aln" "src/xa_rt_gc_io.aln" "src/xa_rt_num.aln" "src/xa_rt_prims.aln"
         "src/xa_rt_actors.aln" "src/xa_stdlib.aln" "src/xa_stdlib_embed.aln" "src/xa_air.aln"
@@ -824,8 +824,8 @@
         "src/xa_comp_expr.aln" "src/xa_comp_mod.aln"
         "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
         "src/xa_acr_links.aln" "src/xa_acr_runtime.aln" "src/xa_acr_dirty_io.aln"
-        "src/xa_acr_reactor.aln" "src/xa_acr_pass.aln" "src/xa_acr_compile.aln"
-        "src/xa_acr_compile_a64.aln"))
+        "src/xa_acr_reactor.aln" "src/xa_acr_par.aln" "src/xa_acr_pass.aln"
+        "src/xa_acr_compile.aln" "src/xa_acr_compile_a64.aln"))
 
 ;; Populate stub compiler module files under temp-dir/src for assemble atomicity verification.
 (def xrt-write-stub-modules (dir mods) !fs
@@ -1466,7 +1466,7 @@
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
                         "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln"
                         "tests/exp_sse_regress_test.aln" "tests/exp_jsonrpc_regress_test.aln"
-                        "tests/legacy_callgraph_check.aln")))
+                        "tests/exp_lib_fastpaths_test.aln" "tests/legacy_callgraph_check.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1566,6 +1566,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pure")) env-s wd nil)
       (xrt-cmd-job "exp-script-os-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "os")) env-s wd nil)
+      (xrt-cmd-job "exp-lib-fastpaths-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fastpaths")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-s-lowered-native-vs-vm" ""

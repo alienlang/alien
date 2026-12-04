@@ -4811,6 +4811,7 @@ xa_air_rt_core_data() ->
         [data, "rt_d_msg_not_vec", "string", "Expected vector\n"],
         [data, "rt_d_msg_div_zero", "string", "Division by zero\n"],
         [data, "rt_d_msg_oob", "string", "Index out of bounds\n"],
+        [data, "rt_d_msg_str_big", "string", "String length limit exceeded (limit 67108864 bytes)\n"],
         [data, "rt_d_msg_arity", "string", "Arity mismatch\n"],
         [data, "rt_d_msg_notfn", "string", "Not callable\n"],
         [
@@ -5253,6 +5254,25 @@ xa_air_rt_core_io_err_routines() ->
             [val],
             [attrs, noguard, noreturn],
             ['call-void', "rt_prim_oob"],
+            [ret, [nil]]
+        ],
+        [
+            routine,
+            "rt_err_str_big",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            [tailcall, "rt_fatal_str", [data, "rt_d_msg_str_big"]]
+        ],
+        [
+            routine,
+            "rt_err_str_big_val",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_err_str_big"],
             [ret, [nil]]
         ],
         [
@@ -6995,7 +7015,8 @@ xa_air_rt_core_list_routines() ->
             [val],
             [
                 'let',
-                [[cur, val, lst], [out, val, acc]],
+                [[cur, val, lst], [out, val, acc], [sb, i64, ['if', ['==', ['tc-load', sandbox], 2], 1, 0]]],
+                ['if', ['!=', sb, 0], ['call-void', "rt_sb_charge", 1]],
                 [
                     while,
                     ['==', ['and', ['val->i64', cur], 7], 1],
@@ -7007,7 +7028,8 @@ xa_air_rt_core_list_routines() ->
                         ],
                         ['set!', out, [call, "rt_b_cons", hd, out]],
                         ['set!', cur, tl]
-                    ]
+                    ],
+                    ['if', ['!=', sb, 0], ['call-void', "rt_sb_charge", 1]]
                 ],
                 [ret, out]
             ]
@@ -8106,7 +8128,12 @@ xa_air_rt_core_str_routines() ->
             [
                 'if',
                 ['u>', ['-', nbytes, 1], 67108863],
-                ['if', ['==', nbytes, 0], [ret, [data, "rt_d_empty"]], [tailcall, "rt_prim_oob_val"]]
+                [
+                    'if',
+                    ['==', nbytes, 0],
+                    [ret, [data, "rt_d_empty"]],
+                    ['if', ['<', nbytes, 0], [tailcall, "rt_prim_oob_val"], [tailcall, "rt_err_str_big_val"]]
+                ]
             ],
             [
                 'let*',
@@ -8122,6 +8149,17 @@ xa_air_rt_core_str_routines() ->
                     [ret, ['i64->val', ['or', cur, 2]]]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_str_alloc_any",
+            [[nbytes, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['u<=', nbytes, 67108864], [tailcall, "rt_str_alloc", nbytes]],
+            ['if', ['u>', nbytes, 536870888], [tailcall, "rt_prim_oob_val"]],
+            [tailcall, "rt_str_alloc_slow", nbytes, ['and', ['+', nbytes, 24], -8]]
         ],
         [
             routine,
@@ -9264,7 +9302,7 @@ xa_air_rt_core_str_routines() ->
                         [
                             'let*',
                             [
-                                [out, val, [call, "rt_str_alloc", sub_len]],
+                                [out, val, [call, "rt_str_alloc_any", sub_len]],
                                 [oo, i64, ['-', ['val->i64', out], 2]],
                                 [os, i64, ['-', ['val->i64', s], 2]]
                             ],
@@ -9352,7 +9390,7 @@ xa_air_rt_core_str_routines() ->
                     [
                         'let*',
                         [
-                            [out, val, [call, "rt_str_alloc", slen]],
+                            [out, val, [call, "rt_str_alloc_any", slen]],
                             [oo, i64, ['+', ['-', ['val->i64', out], 2], 16]],
                             [os, i64, ['+', ['-', ['val->i64', s], 2], 16]],
                             [m80, i64, -9187201950435737472],

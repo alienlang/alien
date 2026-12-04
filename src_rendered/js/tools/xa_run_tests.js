@@ -1243,7 +1243,7 @@ function xrtStage0VmSelftest(repoRoot, ccCmd, augPath) {
   }
 }
 
-/** Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES. */
+/** Canonical ordered list of the 34 compiler modules matching Makefile COMPILER_MODULES. */
 function xrtCompilerModules() {
   return [
     "src/xa_ir_asm.aln",
@@ -1276,6 +1276,7 @@ function xrtCompilerModules() {
     "src/xa_acr_runtime.aln",
     "src/xa_acr_dirty_io.aln",
     "src/xa_acr_reactor.aln",
+    "src/xa_acr_par.aln",
     "src/xa_acr_pass.aln",
     "src/xa_acr_compile.aln",
     "src/xa_acr_compile_a64.aln"
@@ -2090,6 +2091,7 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_sse_jsonrpc_test.aln",
     "tests/exp_sse_regress_test.aln",
     "tests/exp_jsonrpc_regress_test.aln",
+    "tests/exp_lib_fastpaths_test.aln",
     "tests/legacy_callgraph_check.aln"
   ];
   return append(
@@ -2164,6 +2166,7 @@ function xrtWave1Jobs(cfg, irvLog) {
     xrtCmdJob("exp-fs-safe-test", "", xrtAlnScript(repo, "tests/run_exp_fs_safe_test.aln", null), envS, wd, null),
     xrtCmdJob("exp-script-pure-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pure"]), envS, wd, null),
     xrtCmdJob("exp-script-os-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["os"]), envS, wd, null),
+    xrtCmdJob("exp-lib-fastpaths-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fastpaths"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-s-lowered-native-vs-vm", "", xrtShScript("tests/alien_s_gen_lowered.sh", ["--check"]), envS, wd, null),
