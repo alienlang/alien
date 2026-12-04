@@ -1,8 +1,8 @@
 ;;; tests/ml/m9_sampling_spec_test.aln -- Pure (--caps none) verification suite for M9-C sampling, JSON PDA, and speculative decoding
 ;;; Run from repo root:
 ;;;   build/alien -O1 --caps none --lib-dir lib --file tests/ml/m9_sampling_spec_test.aln --run main
-;;;   build/alien -O2 --lib-dir lib --file tests/ml/m9_sampling_spec_test.aln --run main
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/m9_sampling_spec_test.aln --run main
+;;;   build/alien -O2 --caps none --lib-dir lib --file tests/ml/m9_sampling_spec_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --caps none --lib-dir lib --file tests/ml/m9_sampling_spec_test.aln --run main
 
 (import exp.sjson :as sjson)
 (import exp.ml.num :as num)
@@ -193,6 +193,12 @@
   (let ((p-tiny (assert-ok "tiny temp finite"
                   (samp/sample-probs (list 10.0 12.0 11.0) (mk-cfg 1e-305 1) (map) nil))))
     (assert-near "tiny temp concentrates on max" 1.0 (list-nth p-tiny 1) 1e-12))
+  (let* ((hi 1.7976931348623157e308)
+         (cfg (samp/make-samplingconfig 1e-320 2 1.0 0.0 1.0 0.0 0.0 1 nil nil))
+         (p (assert-ok "rescale after actual overflow"
+              (samp/sample-probs (list hi (f64* -1.0 hi) hi hi) cfg (map) nil))))
+    (assert-eq "overflow fallback preserves top-k tie order and finite softmax"
+               (list 0.5 0.0 0.5 0.0) p))
 
   ;; Stage 9: Philox determinism across repeated calls.
   (let* ((scfg (mk-cfg 0.9 12345))
@@ -371,6 +377,178 @@
     ;; 50/50 random-seeded generations with rich budget (max_toks = 28) all decode cleanly via exp.sjson/decode!
     (run-json-trials-loop gs0 vocab-vec eos-id 0 50 28)))
 
+;; Verify trie terminals, token-spanning escapes, exact semantic budgets, and strict decoder compatibility.
+(def test-json-semantic-edges () -> bool
+  (let* ((vocab (list "<eos>" "{}" "{\"a\":1,\"\\u" "0061\":0}" "0062\":0}"
+                     "00" "61" "b\":0}" "\":0}" "{\"x\":\"\\uD83" "D\\uDE" "00\"} \t"
+                     "D\"}" "D\\uDB00\"}" "{\"x\":1e12" "3}" "999}" "{\"a\":1,\"a\":2}"
+                     "{\"a\":{\"a\":[\"\\u0061\",-0.25e+123]}}" "{}" "" "{\"a\":1,\"" "a"))
+         (start (assert-ok "semantic JSON init" (samp/grammar-json-init vocab 0 3 6 14 16)))
+         (first (cdr (samp/grammar-valid-mask start 8)))
+         (esc (assert-ok "split Unicode key" (samp/grammar-advance start 2)))
+         (pair0 (assert-ok "split high surrogate" (samp/grammar-advance start 9)))
+         (num (assert-ok "exponent prefix" (samp/grammar-advance start 14)))
+         (key0 (assert-ok "second key starts" (samp/grammar-advance start 21))))
+    (assert-true "both identical token spellings survive" (and (list-nth first 1) (list-nth first 19)))
+    (assert-eq "empty spelling is not a token" nil (list-nth first 20))
+    (assert-eq "duplicate keys inside one token are masked without prior history" nil (list-nth first 17))
+    (assert-err "duplicate keys inside one token are rejected on direct advance" (samp/grammar-advance start 17))
+    (assert-true "same key in distinct object frames is legal" (list-nth first 18))
+    (let ((m (cdr (samp/grammar-valid-mask esc 2))))
+      (assert-eq "escaped spelling equals earlier plain key" nil (list-nth m 3))
+      (assert-true "different escaped key can finish on the tight budget" (list-nth m 4)))
+    (assert-err "escaped duplicate is rejected on direct advance" (samp/grammar-advance esc 3))
+    (let* ((p1 (assert-ok "split low surrogate" (samp/grammar-advance pair0 10)))
+           (end (assert-ok "trailing whitespace inside final token" (samp/grammar-advance p1 11))))
+      (assert-err "lone high surrogate cannot close" (samp/grammar-advance pair0 12))
+      (assert-err "high surrogate cannot pair with itself" (samp/grammar-advance pair0 13))
+      (assert-true "surrogate pair and trailing whitespace reach ACCEPT" (samp/grammar-accept-p end))
+      (assert-ok "split surrogate pair accepted by sjson" (sjson/decode "{\"x\":\"\\uD83D\\uDE00\"} \t")))
+    (assert-eq "under-budget exponent cannot consume a token" nil
+      (list-nth (cdr (samp/grammar-valid-mask num 1)) 15))
+    (assert-true "third exponent digit is valid" (list-nth (cdr (samp/grammar-valid-mask num 2)) 15))
+    (assert-err "non-finite exponent cannot close" (samp/grammar-advance num 16))
+    (assert-true "tight budget allows duplicate prefix when a closing token extends it"
+      (list-nth (cdr (samp/grammar-valid-mask key0 3)) 22))
+    (let* ((e1 (assert-ok "first split digits" (samp/grammar-advance esc 5)))
+           (e2 (assert-ok "split digits yield duplicate prefix" (samp/grammar-advance e1 6)))
+           (m (cdr (samp/grammar-valid-mask e2 2))))
+      (assert-eq "can't close duplicate after split escape" nil (list-nth m 8))
+      (assert-true "can extend and close after split escape" (list-nth m 7))))
+  (let* ((vocab (list "<eos>" "{\"a\":1,\"a" "\":0}" "b" "{}"))
+         (g0 (assert-ok "semantic-distance init" (samp/grammar-json-init vocab 0 1 2 2 1)))
+         (g1 (assert-ok "semantic-distance prefix" (samp/grammar-advance g0 1)))
+         (tight (assert-ok "dead-end alternative init" (samp/grammar-json-init vocab 0 1 2 1 1)))
+         (dead (assert-ok "syntactically valid dead end" (samp/grammar-advance tight 1))))
+    (assert-eq "semantic distance exceeds structural reverse-BFS bound" 3 (samp/grammar-min-close g1))
+    (assert-eq "dead dynamic state has no viable completion" -1 (samp/grammar-min-close dead))
+    (assert-eq "no fallback even when all dynamic candidates fail" (list nil nil nil nil nil)
+      (cdr (samp/grammar-valid-mask dead 10)))
+    (assert-eq "root excludes prefix that cannot be completed" nil
+      (list-nth (cdr (samp/grammar-valid-mask tight 10)) 1)))
+  (assert-err "syntactically reachable but duplicate-only vocab fails initialization"
+    (samp/grammar-json-init (list "<eos>" "{\"a\":0,\"a\":0}") 0 1 2 1 1)))
+
+;; Keep the exact-mask contract on duplicate paths and pin argmax behavior for NaNs.
+(def test-sampling-audit-regressions () -> bool
+  (let ((nan (num/f64-nan)))
+    (assert-eq "NaN at index zero cannot win argmax" 1 (samp/probs-argmax (list nan 0.9 0.1)))
+    (assert-eq "skip leading and intervening NaNs; retain lowest tied ID" 2
+      (samp/probs-argmax (list nan nan 0.9 nan 0.9)))
+    (assert-eq "non-NaN negative infinity wins over NaNs" 1
+      (samp/probs-argmax (list nan (num/f64-ninf) nan)))
+    (assert-eq "all-NaN argmax has no comparable token" -1 (samp/probs-argmax (list nan nan)))
+    (assert-eq "empty argmax has no comparable token" -1 (samp/probs-argmax nil)))
+  (let* ((vocab (list "{\"" "a\":1,\"a\":2}" "a" "\":1" "}" "<eos>"))
+         (g (assert-ok "tight duplicate init" (samp/grammar-json-init vocab 5 1 2 1 1)))
+         (key (assert-ok "tight duplicate key prefix" (samp/grammar-advance g 0)))
+         (short (samp/grammar-valid-mask key 2))
+         (enough (cdr (samp/grammar-valid-mask (car short) 3))))
+    (assert-eq "duplicate terminal does not lower semantic distance" 3 (samp/grammar-min-close key))
+    (assert-eq "tight budget never re-enables duplicate fallback" (list nil nil nil nil nil nil) (cdr short))
+    (assert-eq "the only three-token completion starts with the empty-key suffix"
+      (list nil nil nil t nil nil) enough)
+    (assert-err "direct multi-field duplicate cannot advance to ACCEPT with stale keys" (samp/grammar-advance key 1))
+    (let* ((value (assert-ok "valid sibling after rejected duplicate" (samp/grammar-advance key 3)))
+           (end (assert-ok "valid sibling closes normally" (samp/grammar-advance value 4))))
+      (assert-true "valid sibling reaches ACCEPT" (samp/grammar-accept-p end))
+      (assert-eq "only EOS remains after the valid sibling" (list nil nil nil nil nil t)
+        (cdr (samp/grammar-valid-mask end 1)))))
+  (let* ((vocab (list "{\"a\":1" "," "\"a\":0" "}" "<eos>"))
+         (g (assert-ok "only-key init" (samp/grammar-json-init vocab 4 1 2 1 1)))
+         (used (assert-ok "consume only possible key" (samp/grammar-advance g 0)))
+         (g2 (assert-ok "distinct-key init"
+               (samp/grammar-json-init (append vocab (list "\"b\":0")) 4 1 2 1 1)))
+         (used2 (assert-ok "consume first of two keys" (samp/grammar-advance g2 0))))
+    (assert-eq "comma is masked after exhausting the key vocabulary" (list nil nil nil t nil)
+      (cdr (samp/grammar-valid-mask used 20)))
+    (assert-eq "comma is masked if the distinct-key suffix cannot fit" nil
+      (list-nth (cdr (samp/grammar-valid-mask used2 3)) 1))
+    (assert-true "comma is valid if the distinct-key suffix fits"
+      (list-nth (cdr (samp/grammar-valid-mask used2 4)) 1))))
+
+;; Exercise branching histories that previously explored tens of millions of impossible suffixes.
+(def test-json-search-pruning () -> bool
+  (let* ((vocab (list "<eos>" "{}" "{\"a\":1e99" "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "}"))
+         (g (assert-ok "branching exponent init" (samp/grammar-json-init vocab 0 1 1 1 16)))
+         (n (assert-ok "finite exponent prefix" (samp/grammar-advance g 2))))
+    (assert-eq "overflowing continuations are pruned; the finite number can close"
+      (list nil nil nil nil nil nil nil nil nil nil nil nil nil t)
+      (cdr (samp/grammar-valid-mask n 20)))
+    (assert-err "direct advance rejects an irreversibly overflowing prefix" (samp/grammar-advance n 3)))
+  (let* ((vocab (list "<eos>" "{}" "{\"a\":1,\"" "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "\":0,\"a\":0}"))
+         (g (assert-ok "branching duplicate init" (samp/grammar-json-init vocab 0 1 3 12 1)))
+         (bad (assert-ok "structural prefix is still a legal direct advance" (samp/grammar-advance g 2))))
+    (assert-eq "no extension can avoid the forced repeated key"
+      (list nil t nil nil nil nil nil nil nil nil nil nil nil nil)
+      (cdr (samp/grammar-valid-mask g 20)))
+    (assert-eq "forced duplicate has no semantic distance" -1 (samp/grammar-min-close bad))
+    (assert-err "detect forced duplicates even when the blocked key was inserted during the search"
+      (samp/grammar-json-init (cons (car vocab) (cdr (cdr vocab))) 0 1 3 12 1)))
+  (let* ((vocab (list "<eos>" "{}" "{\"a\":1,\"b" "{\"a\":1,\"c" "\":0,\"b\":0}"))
+         (g (assert-ok "fresh-key collision init" (samp/grammar-json-init vocab 0 1 3 1 1))))
+    (assert-eq "fresh prefixes cannot be merged for exact future duplicate checks"
+      (list nil t nil t nil) (cdr (samp/grammar-valid-mask g 8))))
+  (let* ((tens "9999999999")
+         (fifty (cat tens tens tens tens tens))
+         (mantissa (cat fifty fifty fifty fifty fifty fifty tens tens tens))
+         (prefix (cat "{\"a\":" mantissa "e-1"))
+         (vocab (list "<eos>" "{}" prefix "0" "}" "{\"a\":0e999" "{\"a\":1e-999"))
+         (g (assert-ok "recoverable negative exponent init" (samp/grammar-json-init vocab 0 1 1 1 340)))
+         (n0 (assert-ok "negative exponent can still recover" (samp/grammar-advance g 2)))
+         (n1 (assert-ok "still overflowing but recoverable" (samp/grammar-advance n0 3)))
+         (n2 (assert-ok "larger negative exponent is now finite" (samp/grammar-advance n1 3))))
+    (assert-eq "negative exponent recovery uses two digits, object close, and EOS" 4 (samp/grammar-min-close n0))
+    (assert-eq "unrecovered number cannot close" nil (list-nth (cdr (samp/grammar-valid-mask n1 8)) 4))
+    (assert-true "recovered number can close" (list-nth (cdr (samp/grammar-valid-mask n2 2)) 4))
+    (let ((m (cdr (samp/grammar-valid-mask g 8))))
+      (assert-true "zero mantissa and underflow are still finite" (and (list-nth m 5) (list-nth m 6))))))
+
+;; Build a false mask tail for fixture vocabularies of different sizes.
+(def- false-mask-tail ((n i64) (acc (list bool))) -> (list bool)
+  (if (fx<= n 0) acc (false-mask-tail (fx- n 1) (cons nil acc))))
+
+;; Assert the only completable root token is the empty object at a generous token budget.
+(def- assert-only-empty-json ((label str) (prefix str) (tails (list str))
+                              (fields i64) (max-str i64) (max-num i64)) -> bool
+  (let* ((v (append (list "<eos>" "{}" prefix "0" "1" "2" "3" "4" "5" "6" "7" "8" "9") tails))
+         (g (assert-ok label (samp/grammar-json-init v 0 1 fields max-str max-num)))
+         (m (cdr (samp/grammar-valid-mask g 22))))
+    (assert-eq label (cons nil (cons t (false-mask-tail (fx- (len v) 2) nil))) m)))
+
+;; Exercise huge equivalence classes without sacrificing valid decimals or distinct future keys.
+(def test-json-closure-audit () -> bool
+  (let* ((d "9999999999") (hundred (cat d d d d d d d d d d))
+         (big (cat hundred hundred hundred d))
+         (frac (cat "{\"a\":" big ".")))
+    (assert-only-empty-json "overflowing decimal without exponent" frac (list "}") 1 1 321)
+    (assert-only-empty-json "overflowing decimal with only nonnegative exponents"
+      frac (list "}" "e" "+") 1 1 321)
+    (assert-only-empty-json "overflowing decimal with an insufficient negative exponent"
+      frac (list "}" "e" "-1}") 1 1 321)
+    (let* ((v (list "<eos>" "{}" frac "0" "e" "-10" "}"))
+           (g (assert-ok "recoverable decimal init" (samp/grammar-json-init v 0 1 1 1 321)))
+           (n (assert-ok "pending huge decimal" (samp/grammar-advance g 2))))
+      (assert-eq "recovery path consumes five remaining tokens" 5 (samp/grammar-min-close n))
+      (assert-eq "negative exponent must fit the budget" nil
+        (list-nth (cdr (samp/grammar-valid-mask n 4)) 3))
+      (assert-true "negative exponent still recovers an oversized mantissa"
+        (list-nth (cdr (samp/grammar-valid-mask n 5)) 3)))
+    (let* ((v (list "<eos>" "{}" (cat frac "0e") "-10" "}"))
+           (g (assert-ok "embedded exponent marker init" (samp/grammar-json-init v 0 1 1 1 321))))
+      (assert-true "an already consumed exponent marker needs no standalone marker token"
+        (list-nth (cdr (samp/grammar-valid-mask g 4)) 2))))
+  (assert-only-empty-json "fresh key before two same-token duplicates"
+    "{\"" (list "\":0,\"z\":0,\"z\":0}") 3 10 1)
+  (assert-only-empty-json "fresh key before future duplicates spanning tokens"
+    "{\"a\":1,\"" (list "\":0,\"z\":0," "\"z\":0}") 4 10 1)
+  (assert-only-empty-json "any exact integer followed by a duplicate key"
+    "{\"a\":1" (list ",\"b\":0,\"b\":0}") 3 1 12)
+  (let* ((v (list "<eos>" "{}" "{\"a\":1,\"" "0" "\":0,\"z\":0," "\"y\":0}"))
+         (g (assert-ok "distinct future keys init" (samp/grammar-json-init v 0 1 4 10 1))))
+    (assert-true "fresh key followed by two distinct keys remains viable"
+      (list-nth (cdr (samp/grammar-valid-mask g 5)) 2))))
+
 ;; ---------------------------------------------------------------------------
 ;; Test Group D: Speculative Decoding Greedy (temp = 0, K = 4), KV parity, Rollback
 ;; ---------------------------------------------------------------------------
@@ -523,6 +701,9 @@
     (assert-eq (cat label " tokens==gold") gold (spec/specdecoderesult-tokens res))
     (assert-eq (cat label " draft_kv_len==target_kv_len") (len t-kv) (len d-kv))
     (assert-eq (cat label " draft_kv==target_kv") t-kv d-kv)
+    (let ((full (append prompt gold)))
+      (assert-eq (cat label " KV excludes only pending token")
+                 (list-take-loop full (fx- (len full) 1) nil) t-kv))
     res))
 
 ;; Run 10 prompts across aligned, partial-reject (every index i=1..4), adversarial, mid-EOS, and JSON rollback.
@@ -532,7 +713,8 @@
         (m5 (make-mock-stepper 'target 5 1 0))
         (gcfg (mk-cfg 0.0 1)))
     (assert-err "vocab mismatch" (spec/spec-decode-generate m4 m5 (list 0) gcfg nil 2 4))
-    (assert-err "k_draft < 1" (spec/spec-decode-generate m4 m4 (list 0) gcfg nil 0 4))
+    (assert-err "k_draft == 0" (spec/spec-decode-generate m4 m4 (list 0) gcfg nil 0 4))
+    (assert-err "prompt token outside shared vocab" (spec/spec-decode-generate m4 m4 (list 0 4) gcfg nil 2 4))
     (assert-err "empty prompt" (spec/spec-decode-generate m4 m4 nil gcfg nil 2 4))
     (assert-err "max_new < 0" (spec/spec-decode-generate m4 m4 (list 0) gcfg nil 2 -1))
     (let ((r0 (assert-ok "max_new==0" (spec/spec-decode-generate m4 m4 (list 0) gcfg nil 2 0))))
@@ -548,6 +730,12 @@
                    (fx<= (spec/specdecoderesult-rounds r1) 3))
       (assert-eq "P2 all drafted accepted" (spec/specdecoderesult-drafted-count r2)
                  (spec/specdecoderesult-accepted-count r2)))
+
+    ;; P2b terminates on the bonus. The last accepted draft token still belongs in both caches.
+    (let ((r (check-greedy-parity "P2b bonus at length limit" 'aligned 'target 8 120 -1
+                                 (list 1 4) gcfg nil 4 5)))
+      (assert-eq "P2b four accepted proposals before bonus" 4 (spec/specdecoderesult-accepted-count r))
+      (assert-eq "P2b one round" 1 (spec/specdecoderesult-rounds r)))
 
     ;; Prompts 3-6: Explicit rejection at EVERY draft index i = 1, 2, 3, 4 (with prompt len L=2, N=1).
     ;; Draft proposes at positions N+0=1 (x1, i=1), N+1=2 (x2, i=2), N+2=3 (x3, i=3), N+3=4 (x4, i=4).
@@ -591,7 +779,7 @@
                    (and (pairp jdec) (eq (car jdec) 'ok) (mapp (cdr jdec)))))))
 
 ;; ---------------------------------------------------------------------------
-;; Test Group E: Zero-sum residual fallback (p == q under forced reject trigger)
+;; Test Group E: Exact tiny residuals and the zero-mass fallback
 ;; ---------------------------------------------------------------------------
 
 ;; Static-logits stepper returning fixed logits regardless of input, used for residual and stochastic tests.
@@ -615,20 +803,27 @@
 (def fixed-trunc-fn ((st any) (new-len i64)) -> (pair sym any)
   (cons 'ok (make-fixedlogitstate (fixedlogitstate-logits st) new-len)))
 
-;; Verify zero-sum and sub-threshold residual fallback produces a valid token with zero NaN.
+;; Distinguish exactly zero mass from tiny positive mass and reject malformed distributions.
 (def test-zero-sum-residual () -> bool
   (let* ((p (list 0.1 0.3 0.4 0.2))
          ;; Exact p == q -> Z == 0.0 -> must fall back cleanly to p without NaN!
          (r0 (assert-ok "residual p==q u=0.05" (spec/spec-sample-residual p p 0.05)))
          (r1 (assert-ok "residual p==q u=0.55" (spec/spec-sample-residual p p 0.55)))
          (r2 (assert-ok "residual p==q u=0.95" (spec/spec-sample-residual p p 0.95)))
-         ;; Sub-1e-12 difference -> Z = 1e-15 <= 1e-12 -> falls back cleanly to p!
          (q-tiny (list 0.1 (f64+ 0.3 1e-15) (f64- 0.4 1e-15) 0.2))
-         (r3 (assert-ok "residual sub-threshold" (spec/spec-sample-residual p q-tiny 0.35))))
+         (r3 (assert-ok "positive sub-threshold residual" (spec/spec-sample-residual p q-tiny 0.35)))
+         (r4 (assert-ok "subnormal residual"
+               (spec/spec-sample-residual (list 1.0 5e-324) (list 1.0 0.0) 0.5))))
+    (assert-eq "subnormal residual is not rounded to zero" 1 r4)
     (assert-eq "fallback u=0.05 -> tok 0" 0 r0)
     (assert-eq "fallback u=0.55 -> tok 2" 2 r1)
     (assert-eq "fallback u=0.95 -> tok 3" 3 r2)
-    (assert-eq "sub-threshold fallback u=0.35 -> tok 1" 1 r3)
+    (assert-eq "positive residual below 1e-12 selects the only supported token" 2 r3)
+    (assert-err "residual vocab mismatch" (spec/spec-sample-residual p (list 1.0) 0.5))
+    (assert-err "NaN in q cannot silently become zero residual"
+      (spec/spec-sample-residual p (list 0.1 0.3 0.4 (num/f64-nan)) 0.05))
+    (assert-err "negative entries rejected even after selected index"
+      (spec/spec-sample-residual p (list 0.1 0.3 0.4 -0.1) 0.05))
     ;; Full spec-decode-generate with p == q under stochastic temp=0.8 completes cleanly.
     (let* ((m (spec/make-modelstepper 4 (make-fixedlogitstate (list 0.2 0.8 1.2 0.4) 0)
                                       fixed-step-fn fixed-trunc-fn))
@@ -704,6 +899,10 @@
   (test-sampling-validation)
   (test-sampling-stages)
   (test-grammars)
+  (test-json-semantic-edges)
+  (test-sampling-audit-regressions)
+  (test-json-search-pruning)
+  (test-json-closure-audit)
   (test-spec-greedy-and-kv)
   (test-zero-sum-residual)
   (test-spec-stochastic-tv)
