@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 42 fns, 0 structs | 6 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -310,7 +310,7 @@ def xa_acr_a64_cfg_split(xs, bid, icnt, jst, lbls_rev, lbl_map, raw_acc):
             al_eq(op, sym("tbnz-far"))):
             blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(3, ins), True, lbls_rev)
             return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
-        elif al_eq(op, sym("b")):
+        elif (al_eq(op, sym("b")) or al_eq(op, sym("b-far"))):
             blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jmp"), nth(1, ins), None, lbls_rev)
             return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
         elif al_eq(op, sym("ret")):
@@ -433,43 +433,70 @@ def xa_acr_a64_cfg_resolve(raw_vec, i, nb, lbl_map, jtbl_map, fn_name, ic_acc, s
         )((None if (jtbl_map is None) else xa_sb_get(targ, jtbl_map))) if al_eq(tkind, sym("jtbl")) else (cons(None, "indirect:br") if al_eq(tkind, sym("br-ind")) else raise_err(("acr-cfg-a64: unexpected terminator in " + fn_name)))))))))
         return xa_acr_a64_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, jtbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
 
-# Mark all successor block IDs in has-in as having an incoming edge in the poll-free CFG.
+# True iff an AArch64 label is function-local: a number or a ".L" string (as xa-be-a64-peep-local-lbl-p);
+# any other string label is global and can be entered from outside the function.
 # local
-def xa_acr_a64_mark_succs(succs, has_in):
-    if (succs is None):
-        return has_in
-    else:
-        return xa_acr_a64_mark_succs(tail(succs), xa_sb_put(head(succs), True, has_in))
+def xa_acr_a64_local_lbl_p(lbl):
+    return (True if numberp(lbl) else xa_acr_a64_starts_with_p(lbl, ".L"))
 
-# Collect in-degree presence map across all blocks in the poll-free CFG.
+# True iff a block's labels include a global entry label other than a jump-table target (xjta_/xjtd_ trampolines and
+# xjtb_ direct targets), which is entered only through a jtbl edge.
 # local
-def xa_acr_a64_collect_indeg(raw_vec, succs_v, i, nb, has_in):
-    if (i >= nb):
-        return has_in
+def xa_acr_a64_lbls_global_p(lbls):
+    if (lbls is None):
+        return None
+    elif ((not al_truthy(xa_acr_a64_local_lbl_p(head(lbls)))) and
+        (not al_truthy(xa_acr_a64_starts_with_p(head(lbls), "xjta_"))) and
+        (not al_truthy(xa_acr_a64_starts_with_p(head(lbls), "xjtd_"))) and
+        (not al_truthy(xa_acr_a64_starts_with_p(head(lbls), "xjtb_")))):
+        return True
     else:
-        rb = al_at(raw_vec, i)
-        has1 = (
-            xa_sb_put(al_wrap((i + 1)), True, has_in)
-            if (al_truthy(nth(2, rb)) and (al_wrap((i + 1)) < nb))
-            else has_in
-        )
-        return xa_acr_a64_collect_indeg(raw_vec, succs_v, al_wrap((i + 1)), nb, xa_acr_a64_mark_succs(al_at(succs_v, i), has1))
+        return xa_acr_a64_lbls_global_p(tail(lbls))
 
-# Collect entry roots (block 0 plus any other non-jtbl block with in-degree 0).
+# Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
+# adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
+# its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
 # local
-def xa_acr_a64_collect_roots(raw_vec, i, nb, has_in, acc):
+def xa_acr_a64_addr_refs(xs, refs):
+    if (xs is None):
+        return refs
+    else:
+        ins = head(xs)
+        op = (head(ins) if pairp(ins) else None)
+        if (al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add")) or al_eq(op, sym("adr-ldr-x"))):
+            return xa_acr_a64_addr_refs(tail(xs), xa_sb_put(nth(2, ins), True, refs))
+        elif al_eq(op, sym("adr-str-x")):
+            return xa_acr_a64_addr_refs(tail(xs), xa_sb_put(nth(3, ins), True, refs))
+        elif (al_eq(op, sym("u64-lbl")) or al_eq(op, sym("addr")) or al_eq(op, sym("bl"))):
+            return xa_acr_a64_addr_refs(tail(xs), xa_sb_put(nth(1, ins), True, refs))
+        else:
+            return xa_acr_a64_addr_refs(tail(xs), refs)
+
+# True iff any label in lbls is in the address-taken label set refs.
+# local
+def xa_acr_a64_lbls_in_refs_p(lbls, refs):
+    if (lbls is None):
+        return None
+    elif al_truthy(xa_sb_has_p(head(lbls), refs)):
+        return True
+    else:
+        return xa_acr_a64_lbls_in_refs_p(tail(lbls), refs)
+
+# Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+# address-taken label, regardless of incoming edges (an edge from a dead block or a polled path never shields a
+# landing pad that runtime unwind enters directly). An unreferenced local label never executes: not a root.
+# local
+def xa_acr_a64_collect_roots(raw_vec, i, nb, refs, acc):
     if (i >= nb):
         return reverse(acc)
     else:
         lbls = nth(6, al_at(raw_vec, i))
         if (al_num_eq(i, 0) or
-            ((not al_truthy(xa_sb_has_p(i, has_in))) and
-                (not (lbls is None)) and
-                (not al_truthy(xa_acr_a64_lbls_has_pfx_p(lbls, "xjta_"))) and
-                (not al_truthy(xa_acr_a64_lbls_has_pfx_p(lbls, "xjtd_"))))):
-            return xa_acr_a64_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, cons(i, acc))
+            al_truthy(xa_acr_a64_lbls_global_p(lbls)) or
+            al_truthy(xa_acr_a64_lbls_in_refs_p(lbls, refs))):
+            return xa_acr_a64_collect_roots(raw_vec, al_wrap((i + 1)), nb, refs, cons(i, acc))
         else:
-            return xa_acr_a64_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, acc)
+            return xa_acr_a64_collect_roots(raw_vec, al_wrap((i + 1)), nb, refs, acc)
 
 # Reject any path from an entry root to an external tail-jump without an intervening rt_acr_poll.
 # local
@@ -506,8 +533,7 @@ def xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, jtbl_map):
             icnt_v = nth(0, rr)
             succs_v = nth(1, rr)
             ext_v = nth(2, rr)
-            has_in = xa_acr_a64_collect_indeg(raw_vec, succs_v, 0, nb, {})
-            roots = xa_acr_a64_collect_roots(raw_vec, 0, nb, has_in, None)
+            roots = xa_acr_a64_collect_roots(raw_vec, 0, nb, xa_acr_a64_addr_refs(ir_list, {}), None)
             _e = xa_acr_a64_check_entry_tail(roots, {}, succs_v, ext_v, fn_name)
             mx = xa_acr_cfg_all_paths(
                 0,
@@ -843,7 +869,55 @@ def xa_acr_selftest_a64():
                 [sym("ret")]
             ])
             _m2 = xa_acr_a64_st_expect_cfg_err("unpolled-tail", "f_bad_tail", [[sym("lbl"), "f_bad_tail"], [sym("b"), "other_fn"]])
-            if (not (pairp(p_ok) and al_truthy(head(p_ok)))):
+            _m3 = xa_acr_a64_st_expect_cfg_err("shield-bypass-dead-edge-into-pad", "f_shield", [
+                [sym("lbl"), "f_shield"],
+                [sym("adr-lbl"), 0, 90000002],
+                [sym("bl"), "rt_acr_poll"],
+                [sym("ret")],
+                [sym("lbl"), 90000001],
+                [sym("b"), 90000002],
+                [sym("lbl"), 90000002],
+                [sym("b"), "other_fn"]
+            ])
+            _m4 = xa_acr_a64_st_expect_cfg_err("polled-edge-into-pad", "f_polled_pad", [
+                [sym("lbl"), "f_polled_pad"],
+                [sym("adr-lbl"), 0, 90000002],
+                [sym("bl"), "rt_acr_poll"],
+                [sym("b"), 90000002],
+                [sym("lbl"), 90000002],
+                [sym("b"), "other_fn"]
+            ])
+            dt_ok = xa_acr_verify_post_ra_cfg_a64("f_dead_tramp", [
+                [sym("lbl"), "f_dead_tramp"],
+                [sym("bl"), "rt_acr_poll"],
+                [sym("subs-i"), 0, 0, 7],
+                [sym("bcond"), "ne", 90000040],
+                [sym("b"), 90000042],
+                [sym("lbl"), 90000039],
+                [sym("b"), 90000040],
+                [sym("lbl"), 90000042],
+                [sym("b"), "other_fn"],
+                [sym("lbl"), 90000040],
+                [sym("bl"), "rt_b_map_get_raw"],
+                [sym("b"), 90000042]
+            ])
+            jt_ok = xa_acr_verify_post_ra_cfg_a64_opts("f_jt", [
+                [sym("lbl"), "f_jt"],
+                [sym("bl"), "rt_acr_poll"],
+                [sym("adr-lbl"), 16, "xjtbl_1"],
+                [sym("ldr-rx"), 16, 16, 0, 1],
+                [sym("br"), 16],
+                [sym("lbl"), "xjtb_2"],
+                [sym("b"), "other_fn"],
+                [sym("lbl"), "xjtb_3"],
+                [sym("ret")]
+            ], xa_sb_put("xjtbl_1", ["xjtb_2", "xjtb_3"], {}))
+            if (not (pairp(p_ok) and
+                al_truthy(head(p_ok)) and
+                pairp(dt_ok) and
+                al_truthy(head(dt_ok)) and
+                pairp(jt_ok) and
+                al_truthy(head(jt_ok)))):
                 raise RuntimeError("acr-a64-selftest: positive CFG check failed")
             else:
                 fg_ir = [

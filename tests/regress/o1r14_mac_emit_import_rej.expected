@@ -1,0 +1,1 @@
+COMPILE-ERROR: Macro expansion cannot emit (import ...) declarations

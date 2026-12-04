@@ -1689,7 +1689,14 @@ xa_acr_selftest_par() ->
             OptRforms = al_nth(1, Vv),
             OptSigs = al_nth(2, Vv),
             StockRaw = xa_air_rt_full_raw_and_lbl_map(),
-            MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
+            MergedSigs = begin
+                _Th1 = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
+                _Th2 = xa_sb_put("rt_acr_reactor_ensure", nil, _Th1),
+                _Th3 = xa_sb_put("rt_acr_node_send_remote", ["val"], _Th2),
+                _Th4 = xa_sb_put("rt_acr_node_send_mon_req", ["i64"], _Th3),
+                _Th5 = xa_sb_put("rt_acr_node_send_down_async", nil, _Th4),
+                xa_sb_put("rt_acr_node_send_demon_async", nil, _Th5)
+            end,
             OptFns0 = xa_air_rt_lower_routines(OptRforms, "x86-64", MergedSigs),
             OptFns = xa_air_l_fix_effects_opts(OptFns0, true),
             _AsmOk = xa_acr_check_asm_calls(OptFns, xa_acr_man_asm_roots(Man)),

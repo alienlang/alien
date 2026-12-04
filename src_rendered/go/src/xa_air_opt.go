@@ -15207,6 +15207,7 @@ func xaAirOptStW8FdJoinsKeptP(m any, names any) any {
 	}
 }
 
+// Filters a list of self-test check outcomes to collect only non-nil failure names.
 func xaAirOptStCollectFails(xs any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)

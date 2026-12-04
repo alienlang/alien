@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 40 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 42 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -352,7 +352,7 @@ function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc) {
       al_eq(op, sym("tbnz-far")))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("jcc"), nth(3n, ins), true, lblsRev);
       return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
-    } else if (al_eq(op, sym("b"))) {
+    } else if ((al_eq(op, sym("b")) || al_eq(op, sym("b-far")))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("jmp"), nth(1n, ins), null, lblsRev);
       return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
     } else if (al_eq(op, sym("ret"))) {
@@ -498,47 +498,86 @@ function xaAcrA64CfgResolve(rawVec, i, nb, lblMap, jtblMap, fnName, icAcc, scAcc
   }
 }
 
-/** Mark all successor block IDs in has-in as having an incoming edge in the poll-free CFG. */
+/**
+ * True iff an AArch64 label is function-local: a number or a ".L" string (as xa-be-a64-peep-local-lbl-p);
+ * any other string label is global and can be entered from outside the function.
+ */
 // local
-function xaAcrA64MarkSuccs(succs, hasIn) {
-  if ((succs === null)) {
-    return hasIn;
+function xaAcrA64LocalLblP(lbl) {
+  return (numberp(lbl) ? true : xaAcrA64StartsWithP(lbl, ".L"));
+}
+
+/**
+ * True iff a block's labels include a global entry label other than a jump-table target (xjta_/xjtd_ trampolines and
+ * xjtb_ direct targets), which is entered only through a jtbl edge.
+ */
+// local
+function xaAcrA64LblsGlobalP(lbls) {
+  if ((lbls === null)) {
+    return null;
+  } else if (((!al_truthy(xaAcrA64LocalLblP(head(lbls)))) &&
+    (!(al_truthy(xaAcrA64StartsWithP(head(lbls), "xjta_")))) &&
+    (!(al_truthy(xaAcrA64StartsWithP(head(lbls), "xjtd_")))) &&
+    (!(al_truthy(xaAcrA64StartsWithP(head(lbls), "xjtb_")))))) {
+    return true;
   } else {
-    return xaAcrA64MarkSuccs(tail(succs), xaSbPut(head(succs), true, hasIn));
+    return xaAcrA64LblsGlobalP(tail(lbls));
   }
 }
 
-/** Collect in-degree presence map across all blocks in the poll-free CFG. */
+/**
+ * Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
+ * adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
+ * its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
+ */
 // local
-function xaAcrA64CollectIndeg(rawVec, succsV, i, nb, hasIn) {
-  if ((i >= nb)) {
-    return hasIn;
+function xaAcrA64AddrRefs(xs, refs) {
+  if ((xs === null)) {
+    return refs;
   } else {
-    const rb = al_at(rawVec, i);
-    const has1 = (
-      (al_truthy(nth(2n, rb)) && (al_wrap((i + 1n)) < nb))
-        ? xaSbPut(al_wrap((i + 1n)), true, hasIn)
-        : hasIn
-    );
-    return xaAcrA64CollectIndeg(rawVec, succsV, al_wrap((i + 1n)), nb, xaAcrA64MarkSuccs(al_at(succsV, i), has1));
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if ((al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add")) || al_eq(op, sym("adr-ldr-x")))) {
+      return xaAcrA64AddrRefs(tail(xs), xaSbPut(nth(2n, ins), true, refs));
+    } else if (al_eq(op, sym("adr-str-x"))) {
+      return xaAcrA64AddrRefs(tail(xs), xaSbPut(nth(3n, ins), true, refs));
+    } else if ((al_eq(op, sym("u64-lbl")) || al_eq(op, sym("addr")) || al_eq(op, sym("bl")))) {
+      return xaAcrA64AddrRefs(tail(xs), xaSbPut(nth(1n, ins), true, refs));
+    } else {
+      return xaAcrA64AddrRefs(tail(xs), refs);
+    }
   }
 }
 
-/** Collect entry roots (block 0 plus any other non-jtbl block with in-degree 0). */
+/** True iff any label in lbls is in the address-taken label set refs. */
 // local
-function xaAcrA64CollectRoots(rawVec, i, nb, hasIn, acc) {
+function xaAcrA64LblsInRefsP(lbls, refs) {
+  if ((lbls === null)) {
+    return null;
+  } else if (al_truthy(xaSbHasP(head(lbls), refs))) {
+    return true;
+  } else {
+    return xaAcrA64LblsInRefsP(tail(lbls), refs);
+  }
+}
+
+/**
+ * Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+ * address-taken label, regardless of incoming edges (an edge from a dead block or a polled path never shields a
+ * landing pad that runtime unwind enters directly). An unreferenced local label never executes: not a root.
+ */
+// local
+function xaAcrA64CollectRoots(rawVec, i, nb, refs, acc) {
   if ((i >= nb)) {
     return reverse(acc);
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
     if (((i === 0n) ||
-      ((!(al_truthy(xaSbHasP(i, hasIn)))) &&
-        (!(lbls === null)) &&
-        (!(al_truthy(xaAcrA64LblsHasPfxP(lbls, "xjta_")))) &&
-        (!(al_truthy(xaAcrA64LblsHasPfxP(lbls, "xjtd_"))))))) {
-      return xaAcrA64CollectRoots(rawVec, al_wrap((i + 1n)), nb, hasIn, cons(i, acc));
+      al_truthy(xaAcrA64LblsGlobalP(lbls)) ||
+      al_truthy(xaAcrA64LblsInRefsP(lbls, refs)))) {
+      return xaAcrA64CollectRoots(rawVec, al_wrap((i + 1n)), nb, refs, cons(i, acc));
     } else {
-      return xaAcrA64CollectRoots(rawVec, al_wrap((i + 1n)), nb, hasIn, acc);
+      return xaAcrA64CollectRoots(rawVec, al_wrap((i + 1n)), nb, refs, acc);
     }
   }
 }
@@ -584,8 +623,7 @@ function xaAcrVerifyPostRaCfgA64Opts(fnName, irList, jtblMap) {
       const icntV = nth(0n, rr);
       const succsV = nth(1n, rr);
       const extV = nth(2n, rr);
-      const hasIn = xaAcrA64CollectIndeg(rawVec, succsV, 0n, nb, new Map());
-      const roots = xaAcrA64CollectRoots(rawVec, 0n, nb, hasIn, null);
+      const roots = xaAcrA64CollectRoots(rawVec, 0n, nb, xaAcrA64AddrRefs(irList, new Map()), null);
       const _e = xaAcrA64CheckEntryTail(roots, new Map(), succsV, extV, fnName);
       const mx = xaAcrCfgAllPaths(
         0n,
@@ -972,7 +1010,55 @@ function xaAcrSelftestA64() {
         [sym("ret")]
       ]);
       const _m2 = xaAcrA64StExpectCfgErr("unpolled-tail", "f_bad_tail", [[sym("lbl"), "f_bad_tail"], [sym("b"), "other_fn"]]);
-      if ((!(pairp(pOk) && al_truthy(head(pOk))))) {
+      const _m3 = xaAcrA64StExpectCfgErr("shield-bypass-dead-edge-into-pad", "f_shield", [
+        [sym("lbl"), "f_shield"],
+        [sym("adr-lbl"), 0n, 90000002n],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("ret")],
+        [sym("lbl"), 90000001n],
+        [sym("b"), 90000002n],
+        [sym("lbl"), 90000002n],
+        [sym("b"), "other_fn"]
+      ]);
+      const _m4 = xaAcrA64StExpectCfgErr("polled-edge-into-pad", "f_polled_pad", [
+        [sym("lbl"), "f_polled_pad"],
+        [sym("adr-lbl"), 0n, 90000002n],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("b"), 90000002n],
+        [sym("lbl"), 90000002n],
+        [sym("b"), "other_fn"]
+      ]);
+      const dtOk = xaAcrVerifyPostRaCfgA64("f_dead_tramp", [
+        [sym("lbl"), "f_dead_tramp"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("subs-i"), 0n, 0n, 7n],
+        [sym("bcond"), "ne", 90000040n],
+        [sym("b"), 90000042n],
+        [sym("lbl"), 90000039n],
+        [sym("b"), 90000040n],
+        [sym("lbl"), 90000042n],
+        [sym("b"), "other_fn"],
+        [sym("lbl"), 90000040n],
+        [sym("bl"), "rt_b_map_get_raw"],
+        [sym("b"), 90000042n]
+      ]);
+      const jtOk = xaAcrVerifyPostRaCfgA64Opts("f_jt", [
+        [sym("lbl"), "f_jt"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("adr-lbl"), 16n, "xjtbl_1"],
+        [sym("ldr-rx"), 16n, 16n, 0n, 1n],
+        [sym("br"), 16n],
+        [sym("lbl"), "xjtb_2"],
+        [sym("b"), "other_fn"],
+        [sym("lbl"), "xjtb_3"],
+        [sym("ret")]
+      ], xaSbPut("xjtbl_1", ["xjtb_2", "xjtb_3"], new Map()));
+      if ((!(pairp(pOk) &&
+        al_truthy(head(pOk)) &&
+        pairp(dtOk) &&
+        al_truthy(head(dtOk)) &&
+        pairp(jtOk) &&
+        al_truthy(head(jtOk))))) {
         throw new Error("acr-a64-selftest: positive CFG check failed");
       } else {
         const fgIr = [

@@ -12281,6 +12281,7 @@ export function xaAirOptStW8FdJoinsKeptP(m: unknown, names: unknown): unknown {
   }
 }
 
+/** Filters a list of self-test check outcomes to collect only non-nil failure names. */
 export function xaAirOptStCollectFails(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);

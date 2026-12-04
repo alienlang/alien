@@ -15030,6 +15030,7 @@
 ;;; ============================================================================
 ;;; Section 14b: Regression corpus (tests/regress/*.aln + NAME.expected)
 ;;;   First line of NAME.aln:  ;; regress: modes=o1,o2,gc64k,eval   (any subset)
+;;;   (`notc` reruns a value case with --no-typecheck at x86-64 and AArch64 -O1/-O2; see xat-rg-exec-notc)
 ;;;   NAME.expected: exact first output line of `bin --call main`, or
 ;;;   `COMPILE-ERROR: <substring>` (compilation must fail with that substring).
 ;;; ============================================================================
@@ -15109,7 +15110,7 @@
 
 ;;; ---- AArch64 parity mode (a64) ----
 ;;; A case header naming any x86-64 compiled mode (o1, o2, gc64k) and not a64 also runs a64 (cross-target parity is
-;;; the point); the pseudo-token `noa64` opts a case out.
+;;; the point); the pseudo-token `noa64` opts a case out. The a64 unit mirrors the header's o2 and gc64k modes.
 
 ;; Remove every occurrence of the pseudo-token `tok` from a parsed regression mode list.
 (def xat-rg-drop-tok (modes tok acc)
@@ -15129,28 +15130,46 @@
 (def xat-rg-timeout (secs argv)
   (cons "/usr/bin/timeout" (cons "-k" (cons "5" (cons secs argv)))))
 
-;; One a64 run: compile with the AArch64 entry the CLI uses for `--target aarch64-linux`, then run under qemu-aarch64.
-;; Unlinks bp immediately after execution. Returns nil on success, else an error string.
-(def xat-rg-run-a64 (comp qemu name lp bp exp cerr sub) (!fs !exec)
-  (let* ((label (cat "regress " name " [a64]"))
-         (r (sys-exec (xat-rg-timeout "300" (list comp "--call" "xa-compile-air-a64-to-elf-packed" "--aln-file-arg" lp
-                                                  "--out-elf" bp))
-                      ""))
-         (comb (cat (cadr r) (nth 2 r)))
-         (err
-           (cond
-             (cerr
-              (cond
-                ((fx= (car r) 0)
-                 (cat label " expected compile failure containing '" sub "' but compilation succeeded"))
-                ((xat-contains comb sub) nil)
-                (t (cat label " compile failed without '" sub "': " (xat-trunc comb 200)))))
-             ((not (fx= (car r) 0))
-              (cat label " compile failed rc=" (str (car r)) ": " (xat-trunc comb 200)))
-             (t
-              (xat-rg-expect-line (xat-rg-timeout "120" (list qemu bp "--call" "main")) exp label)))))
-    (xat-safe-unlink bp)
-    err))
+;; Compile a case for AArch64 with `entry`; returns (values err runnable), checking a COMPILE-ERROR case's substring.
+(def xat-rg-a64-build (comp entry lp bp label cerr sub) !exec
+  (let* ((r (sys-exec (xat-rg-timeout "300" (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp)) ""))
+         (comb (cat (cadr r) (nth 2 r))))
+    (cond
+      (cerr
+       (cond
+         ((fx= (car r) 0)
+          (values (cat label " expected compile failure containing '" sub "' but compilation succeeded") nil))
+         ((xat-contains comb sub) (values nil nil))
+         (t (values (cat label " compile failed without '" sub "': " (xat-trunc comb 200)) nil))))
+      ((not (fx= (car r) 0))
+       (values (cat label " compile failed rc=" (str (car r)) ": " (xat-trunc comb 200)) nil))
+      (t (values nil t)))))
+
+;; Run a built AArch64 binary under qemu-aarch64 on the default heap and, when `gc` is set, again on a 64 KiB heap.
+(def xat-rg-a64-exec (qemu bp exp label gc) !exec
+  (let ((e1 (xat-rg-expect-line (xat-rg-timeout "120" (list qemu bp "--call" "main")) exp label)))
+    (if (or (not (null e1)) (not gc))
+      e1
+      (xat-rg-expect-line (xat-rg-timeout "120" (list qemu bp "--gc-size" "65536" "--call" "main")) exp
+        (cat label " GC64K")))))
+
+;; Build and run one AArch64 optimization tier, unlinking bp afterwards. Returns nil on success, else an error string.
+(def xat-rg-run-a64-tier (comp qemu entry label lp bp exp cerr sub gc) (!fs !exec)
+  (bind (e runnable) (xat-rg-a64-build comp entry lp bp label cerr sub)
+    (let ((err (if (and (null e) runnable) (xat-rg-a64-exec qemu bp exp label gc) e)))
+      (xat-safe-unlink bp)
+      err)))
+
+;; One a64 unit: compile with the AArch64 entry the CLI uses for `--target aarch64-linux` and run under qemu-aarch64,
+;; mirroring the header's x86-64 modes (`gc64k` adds a 64 KiB heap run, `o2` adds the -O2 entry). Returns nil or an error.
+(def xat-rg-run-a64 (comp qemu name lp bp exp cerr sub modes) (!fs !exec)
+  (let* ((gc (xat-rg-has modes "gc64k"))
+         (e1 (xat-rg-run-a64-tier comp qemu "xa-compile-air-a64-to-elf-packed" (cat "regress " name " [a64]")
+               lp bp exp cerr sub gc)))
+    (if (or (not (null e1)) (not (xat-rg-has modes "o2")))
+      e1
+      (xat-rg-run-a64-tier comp qemu "xa-compile-air-a64-to-elf-o2" (cat "regress " name " [a64 -O2]")
+        lp bp exp cerr sub gc))))
 
 ;; Print the per-mode log lines of one case.
 (def xat-rg-print-lines (lines) !io
@@ -15190,9 +15209,10 @@
     (bind (left right) (xat-sort-strs-split xs (fx/ (xat-list-len xs) 2) nil)
       (xat-sort-strs-merge (xat-sort-strs left) (xat-sort-strs right) nil))))
 
-;; Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`).
+;; Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`, `notc`).
 (def xat-rg-mode-valid (m)
-  (or (equal m "o1") (equal m "o2") (equal m "gc64k") (equal m "eval") (equal m "a64") (equal m "noa64")))
+  (or (equal m "o1") (equal m "o2") (equal m "gc64k") (equal m "eval") (equal m "a64") (equal m "noa64")
+      (equal m "notc")))
 
 ;; Strict parse of "a,b,c": returns (err . modes); err non-nil on empty/unknown token or no mode.
 (def xat-rg-modes-loop (s acc)
@@ -15200,7 +15220,7 @@
          (tok (xat-trim (if (fx< c 0) s (sub s 0 c)))))
     (cond
       ((not (xat-rg-mode-valid tok))
-       (cons (cat "unknown or empty mode '" (xat-trunc tok 40) "' (valid: o1,o2,gc64k,eval,a64,noa64, lowercase)") nil))
+       (cons (cat "unknown or empty mode '" (xat-trunc tok 40) "' (valid: o1,o2,gc64k,eval,a64,noa64,notc, lowercase)") nil))
       ((fx< c 0) (cons nil (reverse (cons tok acc))))
       (t (xat-rg-modes-loop (sub s (fx+ c 1) (len s)) (cons tok acc))))))
 
@@ -15290,8 +15310,12 @@
                      (b4 (if has-o1
                            (xat-rg-push-bkt b3 (if heavy 6 12)
                              (vec 'rg (cat name ":o1") 'o1 name lp exp cerr sub modes))
-                           b3)))
-                (xat-rg-prepare-loop (cdr files) dir qemu (cons spec specs-rev) b4))))))))))
+                           b3))
+                     (b5 (if (xat-rg-has modes "notc")
+                           (xat-rg-push-bkt b4 (if heavy 2 8)
+                             (vec 'rg (cat name ":notc") 'notc name lp exp cerr sub modes))
+                           b4)))
+                (xat-rg-prepare-loop (cdr files) dir qemu (cons spec specs-rev) b5))))))))))
 
 ;; Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu).
 (def xat-rg-prepare (cfg td) (!fs !exec)
@@ -15384,6 +15408,40 @@
           (xat-safe-unlink b2)
           (values (list (cons "o2" (xat-rg-note-line name "O2" e2))) dmh))))))
 
+;; Compile a value case with `--no-typecheck` through compiler `entry`, run it (under `runner`, e.g. qemu-aarch64,
+;; when non-empty) and, when `gc` is set, again on a 64 KiB heap; unlinks `bp`. Returns nil or an error string.
+(def xat-rg-notc-tier (comp runner entry label lp bp exp gc) (!fs !exec)
+  (let* ((r (sys-exec (xat-rg-timeout "300" (list comp "--call" entry "--aln-file-arg" lp "--out-elf" bp "--no-typecheck"))
+                      ""))
+         (pre (if (equal runner "") (list bp) (list runner bp)))
+         (err (if (not (fx= (car r) 0))
+                (cat label " compile failed rc=" (str (car r)) ": " (xat-trunc (cat (cadr r) (nth 2 r)) 200))
+                (let ((e1 (xat-rg-expect-line (xat-rg-timeout "120" (append pre (list "--call" "main"))) exp label)))
+                  (if (or (not (null e1)) (not gc))
+                    e1
+                    (xat-rg-expect-line (xat-rg-timeout "120" (append pre (list "--gc-size" "65536" "--call" "main")))
+                      exp (cat label " GC64K")))))))
+    (xat-safe-unlink bp)
+    err))
+
+;; The notc unit reruns a value case with `--no-typecheck`, which skips static checking but keeps every runtime
+;; guard: x86-64 -O1 and -O2, then AArch64 -O1 and -O2 under qemu-aarch64 when present (`gc64k` in the header also
+;; runs each -O1 binary on a 64 KiB heap). Returns nil or the first error string.
+(def xat-rg-exec-notc (comp qemu td name lp exp cerr modes) (!fs !exec)
+  (let* ((gc (xat-rg-has modes "gc64k"))
+         (bp (xat-path-join td (cat "rg_" name "_notc")))
+         (lbl (cat "regress " name " [notc"))
+         (e1 (if cerr
+               (cat lbl "]: notc needs a value case (--no-typecheck turns static type errors into runtime traps)")
+               (xat-rg-notc-tier comp "" "xa-compile-air-m4b-elf-packed" (cat lbl " -O1]") lp bp exp gc)))
+         (e2 (if (not (null e1)) e1 (xat-rg-notc-tier comp "" "xa-compile-air-m4b-elf-o2" (cat lbl " -O2]") lp bp exp nil)))
+         (e3 (if (or (not (null e2)) (equal qemu ""))
+               e2
+               (xat-rg-notc-tier comp qemu "xa-compile-air-a64-to-elf-packed" (cat lbl " a64 -O1]") lp bp exp gc))))
+    (if (or (not (null e3)) (equal qemu ""))
+      e3
+      (xat-rg-notc-tier comp qemu "xa-compile-air-a64-to-elf-o2" (cat lbl " a64 -O2]") lp bp exp nil))))
+
 ;; Return true when a regression work unit (`'o1` or `'o2`) benefits from a warm x86-64 compiler daemon.
 (def xat-rg-unit-needs-dm-p (unit)
   (let ((k (at unit 2)))
@@ -15407,8 +15465,11 @@
       ((eq kind 'o2)
        (bind (ps h) (xat-rg-exec-o2 dm comp td name lp exp cerr sub)
          (cons ps h)))
+      ((eq kind 'notc)
+       (cons (list (cons "notc" (xat-rg-note-line name "notc" (xat-rg-exec-notc comp qemu td name lp exp cerr modes))))
+         (not (null dm))))
       (t
-       (let ((e (xat-rg-run-a64 comp qemu name lp (xat-path-join td (cat "rg_" name "_a64")) exp cerr sub)))
+       (let ((e (xat-rg-run-a64 comp qemu name lp (xat-path-join td (cat "rg_" name "_a64")) exp cerr sub modes)))
          (cons (list (cons "a64" (xat-rg-note-line name "a64" e))) (not (null dm))))))))
 
 ;; Record per-mode `(mode . result)` pairs from a completed regression unit into `res-map` keyed by `<name>:<mode>`.
@@ -15428,6 +15489,7 @@
        (let ((b (if (xat-rg-has modes "gc64k") (list (cons "gc64k" (cons msg nil))) nil)))
          (if (xat-rg-has modes "o1") (cons (cons "o1" (cons msg nil)) b) b)))
       ((eq kind 'o2) (list (cons "o2" (cons msg nil))))
+      ((eq kind 'notc) (list (cons "notc" (cons msg nil))))
       (t (list (cons "a64" (cons msg nil)))))))
 
 ;; Serial execution of all regress units with one warm daemon.
@@ -15527,11 +15589,12 @@
                (xat-rg-pool-loop (cdr rem-jobs) pending alive nmap (put active wpid (car rem-jobs)))))))
         (t (xat-rg-pool-loop rem-jobs pending alive res-map active))))))
 
-;; Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, then `a64` when qemu-aarch64 is
-;; present) for deterministic result reporting.
+;; Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, `notc`, then `a64` when
+;; qemu-aarch64 is present) for deterministic result reporting.
 (def xat-rg-display-modes (modes qemu)
   (let* ((tail (if (and (xat-rg-has modes "a64") (not (equal qemu ""))) (list "a64") nil))
-         (a (if (xat-rg-has modes "eval") (cons "eval" tail) tail))
+         (n (if (xat-rg-has modes "notc") (cons "notc" tail) tail))
+         (a (if (xat-rg-has modes "eval") (cons "eval" n) n))
          (b (if (xat-rg-has modes "gc64k") (cons "gc64k" a) a))
          (c (if (xat-rg-has modes "o2") (cons "o2" b) b)))
     (if (xat-rg-has modes "o1") (cons "o1" c) c)))
@@ -15569,11 +15632,19 @@
             (xat-rg-finish-specs (cdr specs) res-map qemu npass
               (cat errs (if (equal errs "") "" "\n") e))))))))
 
+;; True iff any prepared regression case lists the `notc` mode (whose AArch64 builds need qemu-aarch64).
+(def xat-rg-any-notc-p (specs)
+  (cond
+    ((null specs) nil)
+    ((xat-rg-has (at (car specs) 3) "notc") t)
+    (t (xat-rg-any-notc-p (cdr specs)))))
+
 ;; Aggregate Phase 23 results in deterministic sorted order, printing [SKIP] / lines / [PASS].
 (def xat-rg-aggregate (prep res-map td t0) (!io !fs)
   (let* ((specs (at prep 1))
          (qemu (at prep 3))
          (_qsk (if (equal qemu "") (xat-skip "qemu-aarch64" "regress a64" td) nil))
+         (_nsk (if (and (equal qemu "") (xat-rg-any-notc-p specs)) (xat-skip "qemu-aarch64" "regress notc a64" td) nil))
          (res (xat-rg-finish-specs specs res-map qemu 0 ""))
          (n (car res))
          (errs (nth 1 res)))
@@ -15583,7 +15654,7 @@
       (t
        (progn
          (print (cat "  [PASS] Regress (" (str (xat-ms-since t0)) " ms): "
-                     (str n) " tests/regress cases (-O1/-O2/GC64K/eval + a64 per header) OK"))
+                     (str n) " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"))
          nil)))))
 
 ;; Phase 23: run the `tests/regress/` corpus (sequentially or in parallel) across -O1, -O2, GC64K, eval and a64 modes.
