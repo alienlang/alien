@@ -4251,9 +4251,11 @@
          (pk (xa-pk-u32 rel)))
     (xa-stream-resolve-loop rem tbl (cons pk out))))
 
-;; Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+;; Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
+;; `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
 (def xa-stream-resolve-chunk-task (task)
-  (xa-stream-resolve-chunk (car task) (cdr task)))
+  (let ((el (car task)))
+    (xa-stream-resolve-rels (at el 2) (fx- (at el 1) 1) (at el 3) (cdr task) nil)))
 
 ;; Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
 (def xa-stream-collect-vec-tasks (revacc tbl cnt acc)
@@ -4268,7 +4270,8 @@
 (def xa-stream-tasks-to-vec (xs)
   (if (null xs) (vec) (apply vec xs)))
 
-;; Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+;; Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
+;; patching scalar rel32 refs.
 (def xa-stream-resolve-par-loop (revacc tbl res-vec vidx out)
   (if (null revacc)
     out
@@ -4282,7 +4285,7 @@
                 (pk (xa-pk-u32 rel)))
            (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec vidx (cons pk out))))
         ((vecp el)
-         (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec (fx+ vidx 1) (cons (at res-vec vidx) out)))
+         (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec (fx+ vidx 1) (cons (vec (at el 0) (at res-vec vidx)) out)))
         (t (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec vidx (cons el out)))))))
 
 ;; Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
@@ -4494,14 +4497,16 @@
       (case op
         (0 (xa-obj-x64-pass2-code (cdr insts) pos text-m data-m bss-m ext-m bytes-acc rels-acc))
         ((7 9) ;; jmp / call
-         (let ((lbl (nth 1 ins)))
-           (if (has text-m lbl)
-             (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
-               (xa-enc-rel5-dst (if (fx= op 9) 232 233) lbl (get text-m lbl) pos bytes-acc) rels-acc)
-             (if (has ext-m lbl)
+          (let ((lbl (nth 1 ins)))
+            (cond
+              ((has text-m lbl)
+               (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+                 (xa-enc-rel5-dst (if (fx= op 9) 232 233) lbl (get text-m lbl) pos bytes-acc) rels-acc))
+              ((has ext-m lbl)
                (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
                  (cons (xa-pk1-u32 (if (fx= op 9) 232 233) 0) bytes-acc)
-                 (cons (list (fx+ pos 1) 'x64-plt32 'ext lbl 0 (fx+ pos 5)) rels-acc))
+                 (cons (list (fx+ pos 1) 'x64-plt32 'ext lbl 0 (fx+ pos 5)) rels-acc)))
+              (t
                (error (cat "xa-emit-x64-obj-bundle: undefined call/jmp target: " lbl))))))
         ((5 6 8) ;; jcc / jcc-s / jmp-s (intra-.text)
          (let* ((lbl (if (fx= op 8) (nth 1 ins) (nth 2 ins)))

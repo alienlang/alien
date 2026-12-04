@@ -7679,9 +7679,11 @@ func xaStreamResolveRef(el any, rem any, tbl any, out any) any {
 	return xaStreamResolveLoop(rem, tbl, alCons(pk, out))
 }
 
-// Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+// Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
+// `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
 func xaStreamResolveChunkTask(task any) any {
-	return xaStreamResolveChunk(alHead(task), alTail(task))
+	el := alHead(task)
+	return xaStreamResolveRels(alAt(el, 2), alWrap((alAt(el, 1) - 1)), alAt(el, 3), alTail(task), nil)
 }
 
 // Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
@@ -7707,7 +7709,8 @@ func xaStreamTasksToVec(xs any) any {
 	}
 }
 
-// Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+// Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
+// patching scalar rel32 refs.
 func xaStreamResolveParLoop(revacc any, tbl any, resVec any, vidx any, out any) any {
 	if (revacc == nil) {
 		return out
@@ -7726,7 +7729,7 @@ func xaStreamResolveParLoop(revacc any, tbl any, resVec any, vidx any, out any) 
 				tbl,
 				resVec,
 				alWrap((vidx + 1)),
-				alCons(alAt(resVec, vidx), out),
+				alCons([]any{alAt(el, 0), alAt(resVec, vidx)}, out),
 			)
 		} else {
 			return xaStreamResolveParLoop(alTail(revacc), tbl, resVec, vidx, alCons(el, out))

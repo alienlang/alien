@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 861 fns, 0 structs | 101 effectful]
+# [Alien pure view (python) | 873 fns, 0 structs | 107 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1625,6 +1625,31 @@ def xa_par_merge_chunks_range(res_vec, idx, end_idx, mod1b, vbase, pos, gtbl, ac
 # Merge all parallel worker chunk outputs in `res-vec` into the master module.
 def xa_par_merge_chunks_opts(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, keep_vec_p):
     return xa_par_merge_chunks_range(res_vec, idx, al_len(res_vec), mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, keep_vec_p)
+
+# Whether `xa-o2-precheck-types-with` checks anything (it returns non-nil exactly then).
+def xa_o2_precheck_applies_p(mod):
+    return al_bool((not (al_truthy(xa_cmod_no_typecheck_p(mod)) or al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod))))))
+
+# Run a deferred frontend type check: `(o2pre mod mres)` (the `-O2` declared-type precheck) or `(gtyp names funs tops
+# ft2 st0 msets wlim)` (the generic checker over the pre-strip bodies). Both only validate, raising on a type error, so
+# this returns `t`.
+def xa_air_run_deferred_chk(chk):
+    if (chk is None):
+        return True
+    elif al_eq(head(chk), sym("o2pre")):
+        _m = xa_o2_precheck_types_with(nth(1, chk), nth(2, chk))
+        return True
+    else:
+        _g = xa_gtyp_check_mod_lim(
+            nth(1, chk),
+            nth(2, chk),
+            nth(3, chk),
+            nth(4, chk),
+            nth(5, chk),
+            nth(6, chk),
+            nth(7, chk)
+        )
+        return True
 
 # Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
 # reusing precomputed `mres-tbl` entries during fixparam inference.
@@ -9957,13 +9982,24 @@ def xa_air_check_dropped_user_fns(mod1u, mod1s):
             _ty = xa_infer_types_mod_opts(xa_cmod_with_v(mod1u, map_put(map_put(v, 1, dead), 4, None)), True, None)
             return True
 
+# Typecheck mode from process argv: `nil`, `t` (`--no-typecheck`) or `'strict` (`--strict-types`), rejecting both.
+# !caps: (!io !try)
+def xa_air_cli_tc_mode():
+    no_tc = xa_cli_no_typecheck_p()
+    strict_tc = xa_cli_strict_types_p()
+    if (al_truthy(no_tc) and al_truthy(strict_tc)):
+        raise RuntimeError("CLI error: --strict-types cannot be combined with --no-typecheck")
+    elif al_truthy(no_tc):
+        return True
+    elif al_truthy(strict_tc):
+        return sym("strict")
+    else:
+        return None
+
 # Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 # !caps: (!jit !io !try)
 def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p):
-    no_tc = xa_cli_no_typecheck_p()
-    strict_tc = xa_cli_strict_types_p()
-    tc_mode = (raise_err("CLI error: --strict-types cannot be combined with --no-typecheck") if (al_truthy(no_tc) and al_truthy(strict_tc)) else (True if al_truthy(no_tc) else (sym("strict") if al_truthy(strict_tc) else None)))
-    return xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, None)
+    return xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_air_cli_tc_mode(), None)
 
 # `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
 # instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
@@ -9975,6 +10011,21 @@ def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_f
 # (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only.
 # !caps: (!jit !try)
 def xa_air_prep_cmod_core(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, allow_stash):
+    hd = xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, allow_stash)
+    return xa_air_prep_cmod_canon_tail(al_at(hd, 0), al_at(hd, 1), o2)
+
+# Canonical frontend after `xa-air-prep-cmod-head`: the `-O2` declared-type precheck, then `-O2` precheck/transforms and
+# the final type pass with every check inline, in sequential order. Besides `xa-air-prep-cmod-core`, it is the fallback
+# that gives `xa-compile-air-m4b-elf-full-prof` its canonical errors.
+# !caps: (!jit !try)
+def xa_air_prep_cmod_canon_tail(mod1c, mres0, o2):
+    prety = (xa_o2_precheck_types_with(mod1c, mres0) if al_truthy(o2) else None)
+    return head(xa_air_prep_cmod_tail(mod1c, mres0, o2, al_bool((not (prety is None))), None))
+
+# Frontend through the caps check (plus the `-O2` `mres` table), returning `#(mod1c mres0)` for `xa-air-prep-cmod-tail`;
+# the declared-type `-O2` precheck sits between the two halves so a caller may run it later.
+# !caps: (!jit !try)
+def xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, allow_stash):
     cspec = xa_parse_caps_spec(caps_str)
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
     cflags0 = (
@@ -10025,14 +10076,18 @@ def xa_air_prep_cmod_core(forms, caps_str, shk, prof, pure, o2, contracts, trace
         if al_truthy(o2)
         else None
     )
-    prety = (xa_o2_precheck_types_with(mod1c, mres0) if al_truthy(o2) else None)
+    return [mod1c, mres0]
+
+# Frontend after the `-O2` declared-type precheck (`pre-done` tells whether it ran or is deferred): `-O2` precheck and
+# transforms, then the final type pass; returns `(module . deferred-check)`, where `defer-gtyp` hands back the
+# final pass's generic checker (see `xa-infer-types-mod-core`). A deferred check has not run yet when the annotation
+# strip and later steps here raise, so only a caller that falls back to the canonical order may defer.
+# !caps: (!jit !try)
+def xa_air_prep_cmod_tail(mod1c, mres0, o2, pre_done, defer_gtyp):
     mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
-    mod1t = (
-        nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, al_bool((not (prety is None)))))
-        if al_truthy(o2)
-        else mod1pre
-    )
-    return xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, al_bool((prety is None)), True))
+    mod1t = (nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, pre_done)) if al_truthy(o2) else mod1pre)
+    tr = xa_infer_types_mod_core(mod1t, al_bool((not al_truthy(pre_done))), True, defer_gtyp)
+    return cons(xa_trace_cache_retcounts(head(tr)), tail(tr))
 
 # Standard AIR frontend preparation wrapper with stdlib hooks enabled.
 # !caps: (!jit !io !try)
@@ -14809,9 +14864,33 @@ def xa_air_m4b_stage3_compile(lfuncs, fn_lbl_map, data_map, cmod0d, top_fn, sst2
 
 # Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime, honoring
 # `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
+# It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
+# pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
 # !caps: (!jit !io !try)
 def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
-    return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True), prof)
+    hd = xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True, xa_air_cli_tc_mode(), None, None)
+    mod1c = al_at(hd, 0)
+    mres0 = al_at(hd, 1)
+    r = xa_try((lambda : xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)))
+    if al_equal(al_at(r, 0), sym("ok")):
+        return al_at(r, 1)
+    else:
+        return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
+
+# Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
+# precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
+# more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
+# byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
+# !caps: (!jit !try)
+def xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof):
+    chk0 = (
+        [sym("o2pre"), mod1c, mres0]
+        if (al_truthy(o2) and al_truthy(xa_o2_precheck_applies_p(mod1c)))
+        else None
+    )
+    tl = xa_air_prep_cmod_tail(mod1c, mres0, o2, al_bool((not (chk0 is None))), al_bool((chk0 is None)))
+    chk = (tail(tl) if (chk0 is None) else chk0)
+    return xa_compile_air_m4b_cmod_elf_chk(head(tl), prof, chk)
 
 # Test whether a lowercased symbol name is one of the four JIT/sandbox builtins requiring the full runtime.
 def xa_air_m4b_jit_bi_name_p(nm):
@@ -15163,10 +15242,13 @@ def xa_comp_rt_par_full_worker(task):
         xa_air_rt_jit_syms_from(rt_fn_lbl_map)
     ]
 
-# Unified single-wave worker dispatching user def chunks, user AIR-H chunks, and the full RT worker in one `pmap-vec`.
+# Unified single-wave worker dispatching user def chunks, user AIR-H chunks, the full RT worker, and a deferred
+# frontend type check (`tychk`, see `xa-air-run-deferred-chk`) in one `pmap-vec`.
 def xa_air_m4b_unified_worker(task):
     tag = head(task)
-    if al_eq(tag, sym("rt-full")):
+    if al_eq(tag, sym("tychk")):
+        return xa_air_run_deferred_chk(tail(task))
+    elif al_eq(tag, sym("rt-full")):
         return xa_comp_rt_par_full_worker(tail(task))
     elif al_eq(tag, sym("rt")):
         return xa_comp_rt_par_tmpl_chunk(tail(task))
@@ -15203,17 +15285,67 @@ def xa_air_m4b_mk_hfn_tasks(chunks, k, id0, cmodw, data_kinds, fn_lbl_map, data_
         item = (raw if (tag is None) else cons(tag, raw))
         return xa_air_m4b_mk_hfn_tasks(tail(chunks), al_wrap((k + 1)), id0, cmodw, data_kinds, fn_lbl_map, data_map, top_fn, wopts, tag, cons(item, acc))
 
+# `pmap-vec` worker for a non-JIT fused wave that carries a deferred type check: `(tychk . chk)` runs the check,
+# `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk results.
+def xa_air_m4b_chk_wave_worker(task):
+    tag = head(task)
+    if al_eq(tag, sym("tychk")):
+        return xa_air_run_deferred_chk(tail(task))
+    elif al_eq(tag, sym("hfn")):
+        return xa_air_m4b_par_fused_hfunc_chunk(tail(task))
+    else:
+        return xa_air_m4b_par_fused_chunk(tail(task))
+
+# Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results).
+def xa_air_vec_from_loop(v, i, k, acc):
+    if (k <= i):
+        return xa_air_list_to_vec(acc)
+    else:
+        return xa_air_vec_from_loop(v, i, al_wrap((k - 1)), cons(al_at(v, al_wrap((k - 1))), acc))
+
+# Results of a fused wave `tasks` (`hfn` or `def` chunk tasks). A pending deferred type check `chk` runs as the last
+# task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
+# `xa-compile-air-m4b-elf-full-prof` to its canonical fallback, so a type error still outranks every codegen trap.
+def xa_air_m4b_pmap_fused(tasks, tag, chk):
+    if (not (chk is None)):
+        n = al_len(tasks)
+        tl = xa_air_m4b_tag_tasks_loop(tasks, tag, al_wrap((n - 1)), [cons(sym("tychk"), chk)])
+        rv = pmap_vec(xa_air_m4b_chk_wave_worker, xa_air_list_to_vec(tl))
+        return xa_air_vec_from_loop(rv, 0, n, None)
+    elif al_eq(tag, sym("hfn")):
+        return pmap_vec(xa_air_m4b_par_fused_hfunc_chunk, tasks)
+    else:
+        return pmap_vec(xa_air_m4b_par_fused_chunk, tasks)
+
+# Tag every task of `tasks[0..i]` with `tag`, preserving order.
+def xa_air_m4b_tag_tasks_loop(tasks, tag, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        return xa_air_m4b_tag_tasks_loop(tasks, tag, al_wrap((i - 1)), cons(cons(tag, al_at(tasks, i)), acc))
+
 # Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
 # hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
-def xa_air_m4b_finish_unified_jit(cmodp, top_fn, user_tasks, top_task, k_user, id_base):
+# A pending deferred type check `chk` rides the same wave as its last task (see `xa-air-m4b-pmap-fused`).
+def xa_air_m4b_finish_unified_jit(cmodp, top_fn, user_tasks, top_task, k_user, id_base, chk):
     has_top = al_bool((not (top_task is None)))
     rt_off = (al_wrap((k_user + 1)) if al_truthy(has_top) else k_user)
     cmodw_rt = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
     id_rt = (id_base + ((rt_off + 3) * 10000000))
     rt_task = cons(sym("rt-full"), [id_rt, cmodw_rt])
     tail_tasks = ([top_task, rt_task] if al_truthy(has_top) else [rt_task])
-    all_tasks = xa_air_list_to_vec(xa_append_fast(user_tasks, tail_tasks))
-    res_vec = pmap_vec(xa_air_m4b_unified_worker, all_tasks)
+    all_list = xa_append_fast(user_tasks, tail_tasks)
+    res_vec = (
+        pmap_vec(xa_air_m4b_unified_worker, xa_air_list_to_vec(all_list))
+        if (chk is None)
+        else (
+            lambda rv:
+                xa_air_vec_from_loop(rv, 0, al_wrap((al_len(rv) - 1)), None)
+        )(pmap_vec(
+                xa_air_m4b_unified_worker,
+                xa_air_list_to_vec(xa_append_fast(all_list, [cons(sym("tychk"), chk)]))
+            ))
+    )
     jit_note_p = xa_air_m4b_jit_note_p(True, cmodp)
     sst0 = xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176), None)
     sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0)
@@ -15250,8 +15382,9 @@ def xa_air_m4b_finish_unified_jit(cmodp, top_fn, user_tasks, top_task, k_user, i
         (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
     )
 
-# Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT).
-def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data):
+# Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
+# running a pending deferred type check `chk` inside the codegen wave.
+def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, 0)
     cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map, top_fn, cmod0)
@@ -15291,7 +15424,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data):
                 ]
             )
         )
-        return xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0)
+        return xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0, chk)
     else:
         u_tasks = xa_air_m4b_mk_hfn_tasks(u_chunks, 0, id0, cmodw, data_kinds, fn_lbl_map, data_map, top_fn, wopts, None, None)
         has_top = al_bool((not (top_hfns is None)))
@@ -15316,7 +15449,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data):
                 else u_tasks
             )
         )
-        raw_vec = pmap_vec(xa_air_m4b_par_fused_hfunc_chunk, all_tasks)
+        raw_vec = xa_air_m4b_pmap_fused(all_tasks, sym("hfn"), chk)
         top_raw = (al_at(raw_vec, k_user) if al_truthy(has_top) else None)
         unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, k_user, None, pre_jit_p, {}, None, {}, None, None)
         unp = (
@@ -15388,8 +15521,9 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data):
             (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
         )
 
-# Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once.
-def xa_air_m4b_o2_inline_single_pass(cmod, plan):
+# Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
+# (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+def xa_air_m4b_o2_inline_single_pass(cmod, plan, chk):
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
     sr = xa_air_l_scan_cmod(cmod, top_fn, None)
     sigs = (raise_err(tail(sr)) if al_truthy(xa_air_err_p(sr)) else nth(0, tail(sr)))
@@ -15439,8 +15573,9 @@ def xa_air_m4b_o2_inline_single_pass(cmod, plan):
     final_cmod = head(picked)
     final_fns = tail(picked)
     if (xa_list_len(final_fns) >= 16):
-        return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data)
+        return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
     else:
+        _c = xa_air_run_deferred_chk(chk)
         return xa_air_m4b_finish_hmod(final_cmod, top_fn, None, None, True, xa_air_mk_mod("module", data, final_fns, ["target-independent"]))
 
 # Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
@@ -15448,6 +15583,12 @@ def xa_air_m4b_o2_inline_single_pass(cmod, plan):
 # Uses single-pass AIR-H inlining + parallel fused codegen at `-O2` when private inline candidates exist.
 # !caps: (!jit !try)
 def xa_compile_air_m4b_cmod_elf(cmod, prof):
+    return xa_compile_air_m4b_cmod_elf_chk(cmod, prof, None)
+
+# `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
+# the parallel codegen wave, or before codegen on the sequential paths.
+# !caps: (!jit !try)
+def xa_compile_air_m4b_cmod_elf_chk(cmod, prof, chk):
     verify_p = al_or(xa_cmod_sandbox_p(cmod), lambda: al_bool((not (xa_cmod_caps(cmod) is None))))
     enabled = (
         (
@@ -15459,13 +15600,14 @@ def xa_compile_air_m4b_cmod_elf(cmod, prof):
     )
     plan = (xa_air_m4b_inline_plan(cmod) if al_truthy(enabled) else {})
     if (al_len(plan) > 0):
-        return xa_air_m4b_o2_inline_single_pass(cmod, plan)
+        return xa_air_m4b_o2_inline_single_pass(cmod, plan, chk)
     else:
-        return xa_compile_air_m4b_cmod_elf_plan(cmod, prof)
+        return xa_compile_air_m4b_cmod_elf_plan(cmod, prof, chk)
 
-# Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected.
+# Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
+# pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
 # !caps: (!jit !try)
-def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof):
+def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     sb = xa_cmod_sandbox_p(cmod0)
@@ -15515,7 +15657,7 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof):
                         ]
                     )
                 )
-                return xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0)
+                return xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0, chk)
             else:
                 u_tasks = xa_air_m4b_mk_def_tasks(u_chunks, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None, None)
                 has_top = al_bool((not (top_defs is None)))
@@ -15541,7 +15683,7 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof):
                         else u_tasks
                     )
                 )
-                raw_vec = pmap_vec(xa_air_m4b_par_fused_chunk, all_tasks)
+                raw_vec = xa_air_m4b_pmap_fused(all_tasks, sym("def"), chk)
                 top_raw = (al_at(raw_vec, k_user) if al_truthy(has_top) else None)
                 unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, k_user, None, pre_jit_p, {}, None, {}, None, None)
                 unp = (
@@ -15604,6 +15746,7 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof):
                     (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
                 )
     else:
+        _c = xa_air_run_deferred_chk(chk)
         lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
         hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
         return xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod)
@@ -16070,9 +16213,9 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         if al_truthy(lib_p)
         else cons("main", exp_csyms)
     )
-    opts = [cons(sym("lib-p"), lib_p), cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else ""))]
-    bundle = xa_emit_x64_obj_bundle(ncode, ndata, 0, gdefs, ext_syms, opts)
-    return xa_obj_elf_emit(bundle)
+    __th_1 = [cons(sym("lib-p"), lib_p), cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else ""))]
+    __th_2 = xa_emit_x64_obj_bundle(ncode, ndata, 0, gdefs, ext_syms, __th_1)
+    return xa_obj_elf_emit(__th_2)
 
 # Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, sdk, exps, exts, tgt_desc):
