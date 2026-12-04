@@ -17829,6 +17829,10 @@ func xaBeA64SysNum(sname any) any {
 		return 129
 	} else if alEqual(sname, "rt_sigaction") {
 		return 134
+	} else if alEqual(sname, "setpgid") {
+		return 154
+	} else if alEqual(sname, "waitid") {
+		return 95
 	} else if alEqual(sname, "getrlimit") {
 		return 163
 	} else if alEqual(sname, "umask") {

@@ -14814,6 +14814,10 @@ pub fn xa_be_a64_sys_num(sname: Val) -> Val {
         129
     } else if (sname == "rt_sigaction") {
         134
+    } else if (sname == "setpgid") {
+        154
+    } else if (sname == "waitid") {
+        95
     } else if (sname == "getrlimit") {
         163
     } else if (sname == "umask") {

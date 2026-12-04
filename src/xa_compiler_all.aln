@@ -11051,7 +11051,8 @@
       (equal sname "socket") (equal sname "connect") (equal sname "accept") (equal sname "sendto")
       (equal sname "recvfrom") (equal sname "shutdown") (equal sname "bind") (equal sname "listen")
       (equal sname "setsockopt") (equal sname "getsockopt") (equal sname "clone") (equal sname "fork")
-      (equal sname "execve") (equal sname "exit") (equal sname "wait4") (equal sname "kill")
+      (equal sname "execve") (equal sname "exit") (equal sname "wait4") (equal sname "waitid") (equal sname "kill")
+      (equal sname "setpgid")
       (equal sname "fcntl") (equal sname "flock") (equal sname "fsync") (equal sname "fdatasync")
       (equal sname "ftruncate") (equal sname "getcwd") (equal sname "chdir") (equal sname "rename")
       (equal sname "mkdir") (equal sname "rmdir") (equal sname "unlink") (equal sname "readlink")
@@ -93524,6 +93525,8 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((equal sname "getgid") 104)
     ((equal sname "geteuid") 107)
     ((equal sname "getegid") 108)
+    ((equal sname "setpgid") 109)
+    ((equal sname "waitid") 247)
     ((equal sname "getppid") 110)
     ((equal sname "prctl") 157)
     ((equal sname "arch_prctl") 158)
@@ -113714,6 +113717,8 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((equal sname "sched_yield") 124)
     ((equal sname "kill") 129)
     ((equal sname "rt_sigaction") 134)
+    ((equal sname "setpgid") 154)
+    ((equal sname "waitid") 95)
     ((equal sname "getrlimit") 163)
     ((equal sname "umask") 166)
     ((equal sname "prctl") 167)
@@ -171183,6 +171188,16 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             (if (!= (load-acq i64 (i64->ptr target) 88) 0)
               (progn
                 (store-rel i64 (i64->ptr target) 192 2)
+                ;; A dirty subprocess job publishes its stack frame in the stable actor TC and its child PID
+                ;; in job.done. mbox_lock keeps that frame pinned while we read it; SIGKILL unblocks pipe I/O
+                ;; and lets the dirty worker reap/close the process before handing the frame back.
+                (let ((tc i64 (load i64 (i64->ptr target) 32)))
+                  (if (!= tc 0)
+                    (let ((job i64 (load-acq i64 (i64->ptr (+ tc 122984)) 0)))
+                      (if (!= job 0)
+                        (let ((child_pid i64 (load-acq i64 (i64->ptr job) 120)))
+                          (if (> child_pid 1)
+                            (sys-void kill (- 0 child_pid) 9)))))))
                 (set! marked 1)
                 (set! widx (load-acq i64 (i64->ptr target) 8))
                 (if (>= widx 0)
@@ -172691,10 +172706,10 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                             (store-rel i64 (i64->ptr act) 8 (load i64 (i64->ptr cur_w) 72))
                             (store i64 (i64->ptr (+ (load i64 (i64->ptr act) 32) 122896)) 0 cur_w)
                             (xadd i64 (i64->ptr w) 56 -1)
-                            (xadd i64 (i64->ptr cur_w) 56 1)))
-                        (call-void "rt_spin_unlock" w)
-                        (set! w cur_w)
-                        (call-void "rt_spin_lock" w)
+                            (xadd i64 (i64->ptr cur_w) 56 1)
+                            (call-void "rt_spin_unlock" w)
+                            (set! w cur_w)
+                            (call-void "rt_spin_lock" w)))
                         (let ((old_next i64 (load i64 (i64->ptr w) 80)))
                           (if (!= old_next 0)
                             (call-void "rt_acr_runq_push_locked" w old_next))
@@ -172720,6 +172735,57 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           (if (!= need_wake 0) (sys-void futex (+ w 32) 129 1 0 0 0))
           (if (!= wake_peer 0) (call-void "rt_acr_wake_sleeping_peer" w))
           (ret 1))))
+
+    ;; Release the mailbox lock carried across a direct actor-to-actor recv handoff once the
+    ;; outgoing actor's stack is saved in act+24 and off-CPU (Linux finish_task_switch pattern).
+    (routine "rt_acr_finish_handoff" () -> ()
+      (attrs noguard)
+      (let ((w i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
+        (if (!= w 0)
+          (let ((prev i64 (load i64 (i64->ptr w) 96)))
+            (if (!= prev 0)
+              (progn
+                (store i64 (i64->ptr w) 96 0)
+                (call-void "rt_spin_unlock" (+ prev 64))))))))
+
+    ;; Park an untimed receiver and switch directly to its local runnext actor, bypassing the scheduler stack.
+    ;; Keeps act.mbox_lock held across rt_acr_ctx_switch (released on the incoming actor's stack via
+    ;; rt_acr_finish_handoff) so no other worker can wake and resume act before act+24 is saved.
+    (routine "rt_acr_try_recv_handoff" ((act i64)) -> (i64)
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (w i64 (load i64 (i64->ptr (+ tc 122896)) 0)))
+        (if (== w 0) (ret 0))
+        (let ((mlk i64 (+ act 64)))
+          (call-void "rt_spin_lock" mlk)
+          (if (or (!= (load i64 (i64->ptr act) 168) 0)
+                  (== (load-acq i64 (i64->ptr act) 192) 2))
+            (progn
+              (call-void "rt_spin_unlock" mlk)
+              (ret 0)))
+          (call-void "rt_spin_lock" w)
+          (let ((next i64 (load i64 (i64->ptr w) 80)))
+            (if (== next 0)
+              (progn
+                (call-void "rt_spin_unlock" w)
+                (call-void "rt_spin_unlock" mlk)
+                (ret 0)))
+            (let ((ntc i64 (load i64 (i64->ptr next) 32)))
+              (store i64 (i64->ptr w) 80 0)
+              (store-rel i64 (i64->ptr act) 16 4)
+              (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+              (store i64 (i64->ptr act) 128 0)
+              (store i64 (i64->ptr next) 16 1)
+              (store i64 (i64->ptr (+ ntc 122912)) 0 0)
+              (store i64 (i64->ptr (+ ntc 122928)) 0 0)
+              (if (== (load-acq i64 (i64->ptr next) 192) 2)
+                (store i64 (i64->ptr (+ ntc 122880)) 0 0))
+              (store i64 (i64->ptr w) 88 next)
+              (store i64 (i64->ptr w) 96 act)
+              (call-void "rt_spin_unlock" w)
+              (call-void "rt_acr_ctx_switch" (+ act 24) (load i64 (i64->ptr next) 24) ntc)
+              (call-void "rt_acr_finish_handoff")
+              (ret 1))))))
 
     ;; Off-stack reap of a terminated green actor running on worker w's OS stack & sched_tc.
     ;; Recycles (stack, tc) into w's freelist when enabled, unlinks hash entry, drains unread msgs,
@@ -172808,7 +172874,13 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                 (let ((wid i64 (load i64 (i64->ptr mc) 0))
                       (nxt i64 (load i64 (i64->ptr mc) 8)))
                   (call-void "rt_w2p_mon_free" mc)
-                  (let ((wact i64 (call "rt_acr_tbl_lookup" wid)))
+                  ;; The terminating actor normally sent its result to this watcher moments ago.
+                  ;; Borrow the worker's retained destination pin instead of relocking its table stripe.
+                  (let* ((cached i64 (load i64 (i64->ptr w) 104))
+                         (borrowed b1 (and (!= cached 0)
+                                           (== (load i64 (i64->ptr w) 112) wid)
+                                           (!= (load-acq i64 (i64->ptr cached) 88) 0)))
+                         (wact i64 (if borrowed cached (call "rt_acr_tbl_lookup" wid))))
                     (if (!= wact 0)
                       (let ((enc i64 (if (!= (load-acq i64 (i64->ptr wact) 88) 0)
                                        (call "rt_w2p_msg_alloc" 0) 0)))
@@ -172821,7 +172893,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                             (store i64 (i64->ptr enc) 16 (if (== is_err 0) 33 32))
                             (if (<= (call "rt_acr_deliver_msg" wact enc 0) 0)
                               (call-void "rt_w2p_msg_free" enc))))
-                        (call-void "rt_acr_desc_release" wact))))
+                        (if (not borrowed) (call-void "rt_acr_desc_release" wact)))))
                   (set! mc nxt)))))
           (call-void "rt_acr_desc_release" act))))
 
@@ -172946,7 +173018,17 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (store i64 (i64->ptr (+ atc 122880)) 0 budget)
               (store i64 (i64->ptr (+ atc 122912)) 0 0)
               (store i64 (i64->ptr (+ atc 122928)) 0 0)
+              (store i64 (i64->ptr w) 88 act)
               (call-void "rt_acr_ctx_switch" (+ w 40) (load i64 (i64->ptr act) 24) atc)
+              ;; Complete any pending handoff lock release if an actor returned immediately after handoff.
+              (let ((hprev i64 (load i64 (i64->ptr w) 96)))
+                (if (!= hprev 0)
+                  (progn
+                    (store i64 (i64->ptr w) 96 0)
+                    (call-void "rt_spin_unlock" (+ hprev 64)))))
+              ;; A direct actor-to-actor handoff may return a different actor to this scheduler frame.
+              (set! act (load i64 (i64->ptr w) 88))
+              (set! atc (load i64 (i64->ptr act) 32))
               ;; Back on worker stack & sched_tc after green actor yielded, parked, or exited.
               (let ((yk i64 (load i64 (i64->ptr (+ atc 122928)) 0)))
                 (if (== yk 1)
@@ -173049,7 +173131,8 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                  (sched_rsp i64 (load i64 (i64->ptr w) 40))
                  (sched_tc i64 (load i64 (i64->ptr w) 48)))
             (store i64 (i64->ptr (+ tc 122928)) 0 5)
-            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc))))
+            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+            (call-void "rt_acr_finish_handoff"))))
       ;; If a forced exit (act+192 == 2) arrived while parked in ST_WAITING_IO, force immediate check on next poll.
       (if (and (>= (load i64 (i64->ptr act) 8) 0) (== (load-acq i64 (i64->ptr act) 192) 2))
         (store i64 (i64->ptr (+ (tc-load base) 122880)) 0 0)))
@@ -173168,7 +173251,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                (stk_bytes i64 (+ (and (+ (* stk_kb 1024) 4095) -4096) guard_bytes))
                (max_live i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_live")) 19 100000 1 1000000))
                (max_mbox i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_mbox")) 19 1000000 1 100000000))
-               (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 64 0 256))
+               (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 256 0 256))
                (steal_en i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_work_steal")) 21 1 0 1))
                (fsgs_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_fsgsbase")) 19 1 0 1))
                (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0)))
@@ -173361,6 +173444,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ;; releases sbin/fut refs & private heap, and switches off-stack to scheduler for final reaping.
     (routine "rt_acr_actor_entry" () -> ()
       (attrs noguard noreturn)
+      (call-void "rt_acr_finish_handoff")
       (let* ((tc0 i64 (tc-load base))
              (act i64 (load i64 (i64->ptr (+ tc0 122888)) 0))
              (wclo val (i64->val (+ (sym-addr "acr_apply_list_clo") 4)))
@@ -173455,6 +173539,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           (store i64 (i64->ptr (+ tc 122912)) 0 0)
           (store i64 (i64->ptr (+ tc 122928)) 0 1)
           (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+          (call-void "rt_acr_finish_handoff")
           (ret))))
    ))
 
@@ -173512,6 +173597,9 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (if (== m 0)
                 (progn
                   (if (== dl_ns 0) (ret (nil) 0))
+                  (if (and (!= is_green 0) (< dl_ns 0)
+                           (!= (call "rt_acr_try_recv_handoff" act) 0))
+                    (continue))
                   (let ((now i64 0))
                     (if (> dl_ns 0)
                       (progn
@@ -173524,7 +173612,8 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                              (sched_tc i64 (load i64 (i64->ptr w) 48)))
                         (store i64 (i64->ptr (+ tc 122928)) 0 2)
                         (store i64 (i64->ptr (+ tc 122936)) 0 dl_ns)
-                        (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc))
+                        (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+                        (call-void "rt_acr_finish_handoff"))
                       ;; Native main first spins briefly for mail, so a reply that lands within microseconds is
                       ;; taken without a futex sleep/wake pair. Only then does it publish its sleeping flag (act+120,
                       ;; which only the worker park paths of green actors otherwise touch) with a full barrier;
@@ -173828,16 +173917,29 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                    (imm i64 (if (or (== (and mw 7) 0) (== (and mw 7) 3) (== mw 7) (== mw (val->i64 (true)))) 1 0))
                    ;; Raw sentinel 6 encodes t without sharing a heap pointer.
                    (enc i64 (if (!= imm 0) (if (== mw (val->i64 (true))) 6 mw) (call "rt_wire_encode" msg 256)))
-                   ;; The acquire-published native main is permanent. Other actors still require the
-                   ;; table lookup's pin, even if they were alive when the sender constructed the PID.
+                   ;; A worker retains one reference to its most recent local destination. Churn and
+                   ;; fan-in actors then bypass the contended table stripe on repeated sends.
+                   (cur_w i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0))
+                   (cached i64 (if (!= cur_w 0) (load i64 (i64->ptr cur_w) 104) 0))
+                   (cache_hit b1 (and (!= cached 0)
+                                      (== (load i64 (i64->ptr cur_w) 112) dst_local)
+                                      (!= (load-acq i64 (i64->ptr cached) 88) 0)))
+                   ;; The acquire-published native main is permanent. A cache miss retains the lookup
+                   ;; pin in the worker cache until its next distinct destination.
                    (is_main b1 (== dst_local 1))
                    (act i64 (if is_main (load-acq i64 (i64->ptr (sym-addr "acr_main_act")) 0)
-                              (call "rt_acr_tbl_lookup" dst_local)))
+                              (if cache_hit cached (call "rt_acr_tbl_lookup" dst_local))))
                    (dres i64 0))
               (if (!= act 0)
                 (progn
                   (set! dres (call "rt_acr_deliver_msg" act enc imm))
-                  (if (not is_main) (call-void "rt_acr_desc_release" act))))
+                  (if (and (not is_main) (not cache_hit))
+                    (if (!= cur_w 0)
+                      (let ((old_cached i64 (load i64 (i64->ptr cur_w) 104)))
+                        (store i64 (i64->ptr cur_w) 104 act)
+                        (store i64 (i64->ptr cur_w) 112 dst_local)
+                        (if (!= old_cached 0) (call-void "rt_acr_desc_release" old_cached)))
+                      (call-void "rt_acr_desc_release" act)))))
               (if (and (<= dres 0) (== imm 0)) (call-void "rt_w2p_msg_free" enc))
               (if (== dres -2) (progn (call-void "rt_gc_oom") (ret (nil))))
               (if (< dres 0) (progn (call-void "rt_fatal_str" (data "acr_d_msg_mbox_full")) (ret (nil))))
@@ -173985,6 +174087,8 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (list "rt_acr_current_actor" nil (list "i64"))
       (list "rt_acr_claim_worker_wake" (list "i64") (list "i64"))
       (list "rt_acr_deliver_msg" (list "i64" "i64" "i64") (list "i64"))
+      (list "rt_acr_finish_handoff" nil nil)
+      (list "rt_acr_try_recv_handoff" (list "i64") (list "i64"))
       (list "rt_acr_reap_actor" (list "i64" "i64" "i64") nil)
       (list "rt_acr_worker_entry" (list "i64") nil)
       (list "rt_acr_park_wait_io" (list "i64") nil)
@@ -174130,7 +174234,27 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (label "acr_dio_q_tail")
         (quad-data 0)
         (label "acr_dio_q_futex")
-        (quad-data 0))
+        (quad-data 0)
+        ;; 64 per-slot active dirty-I/O reference counts mirroring rt_proc_tab[0..63].
+        ;; Reaping (wait4) waits until slot refcount == 0 after waitid(WNOWAIT) so no concurrent
+        ;; proc-read-line/proc-write job can still advertise a reaped/reusable PID in job+120.
+        (label "acr_dio_proc_refs")
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0))
       (xa-rt-data-bclo "rt_acr_clo_io_read_file" "rt_acr_io_read_file" 1)
       (xa-rt-data-bclo "rt_acr_clo_io_write_file" "rt_acr_io_write_file" 2)
       (xa-rt-data-bclo "rt_acr_clo_io_append_file" "rt_acr_io_append_file" 2)
@@ -174154,6 +174278,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 (def xa-acr-dio-data-labels ()
   (list "acr_dio_inited" "acr_dio_init_lock" "acr_dio_nworkers"
     "acr_dio_q_lock" "acr_dio_q_head" "acr_dio_q_tail" "acr_dio_q_futex"
+    "acr_dio_proc_refs"
     "rt_acr_clo_io_read_file" "rt_acr_clo_io_write_file"
     "rt_acr_clo_io_append_file" "rt_acr_clo_io_bytes_write_file"
     "rt_acr_clo_io_sys_stat" "rt_acr_clo_io_sys_mkdir"
@@ -174692,6 +174817,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
                   (pbuf i64 (ptr->i64 (alloca 512))))
               (call-void "rt_w1s_sig_dfl_child")
+              (sys-void setpgid 0 0)
               (if (!= in_rd 0) (sys-void dup3 in_rd 0 0) (sys-void fcntl 0 2 0))
               (if (!= out_wr 1) (sys-void dup3 out_wr 1 0) (sys-void fcntl 1 2 0))
               (if (!= err_wr 2) (sys-void dup3 err_wr 2 0) (sys-void fcntl 2 2 0))
@@ -174721,6 +174847,10 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (call-void "rt_write_cstr" 2 (data "acr_d_dio_sexec_post")))
                 (call-void "rt_write_cstr" 2 (data "acr_d_dio_nl"))
                 (sys-void exit_group 127))))
+          ;; Both sides attempt setpgid so cancellation can safely signal the whole subprocess tree
+          ;; regardless of whether the parent or child runs first after clone.
+          (sys-void setpgid pid pid)
+          (call "rt_acr_dio_publish_child" job pid)
           (sys-void close in_rd)
           (sys-void close out_wr)
           (sys-void close err_wr)
@@ -174800,15 +174930,14 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             (if (!= err_open 0) (sys-void close err_rd))
             (if (< grow_rc 0)
               (progn
-                (sys-void kill pid 9)
-                (while (== (sys wait4 pid wst 0 0) -4) (set! grow_rc grow_rc))
+                (sys-void kill (- 0 pid) 9)
+                (call "rt_acr_dio_reap_child" job pid wst -1)
                 (if (> out_buf 0) (sys-void munmap out_buf out_cap))
                 (if (> err_buf 0) (sys-void munmap err_buf err_cap))
                 (store i64 (i64->ptr job) 88 (if (== grow_rc -2) 2 1))
                 (ret)))
             (store i64 (i64->ptr wst) 0 0)
-            (while (== (sys wait4 pid wst 0 0) -4)
-              (set! pid pid))
+            (call "rt_acr_dio_reap_child" job pid wst -1)
             (let* ((status i64 (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535))
                    (sig i64 (and status 127))
                    (code i64 (if (== sig 0) (and (shr status 8) 255) (- 0 sig))))
@@ -174820,6 +174949,55 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (store i64 (i64->ptr job) 96 err_buf)
               (store i64 (i64->ptr job) 104 err_used)
               (store i64 (i64->ptr job) 112 err_cap))))))
+
+    ;; Publish a dirty subprocess PID for forced-exit cancellation, killing it if the actor was already marked.
+    ;; The job completion word temporarily carries the PID (> 1); only the final value 1 releases the caller frame.
+    (routine "rt_acr_dio_publish_child" ((job i64) (pid i64)) -> (i64)
+      (attrs noguard)
+      (store-rel i64 (i64->ptr job) 120 pid)
+      (let ((act i64 (load i64 (i64->ptr job) 8)))
+        (if (== (load-acq i64 (i64->ptr act) 192) 2)
+          (progn
+            (sys-void kill (- 0 pid) 9)
+            (ret 1))))
+      (ret 0))
+
+    ;; Return 1 iff the dirty job's actor has a pending forced exit.
+    (routine "rt_acr_dio_cancelled" ((job i64)) -> (i64)
+      (attrs noguard)
+      (let ((act i64 (load i64 (i64->ptr job) 8)))
+        (ret (if (== (load-acq i64 (i64->ptr act) 192) 2) 1 0))))
+
+    ;; Clear job+120 and barrier on act.mbox_lock so no concurrent force_exit can read the old child PID.
+    (routine "rt_acr_dio_unpublish_child" ((job i64)) -> ()
+      (attrs noguard)
+      (store-rel i64 (i64->ptr job) 120 -1)
+      (let ((act i64 (load i64 (i64->ptr job) 8)))
+        (if (!= act 0)
+          (let ((mlk i64 (+ act 64)))
+            (call-void "rt_spin_lock" mlk)
+            (call-void "rt_spin_unlock" mlk)))))
+
+    ;; Wait until child pid exits (WNOWAIT keeps pid pinned as a non-reusable zombie), unpublish own job+120,
+    ;; wait for any concurrent proc-read-line/proc-write jobs on slot (if slot >= 0) to unpublish and drop
+    ;; their slot reference, then reap pid via wait4 with zero PID-reuse kill hazard.
+    (routine "rt_acr_dio_reap_child" ((job i64) (pid i64) (wst i64) (slot i64)) -> (i64)
+      (attrs noguard)
+      (let ((si i64 (ptr->i64 (alloca 128)))
+            (wrc i64 0))
+        (while (== (sys waitid 1 pid si 16777220 0) -4) (set! pid pid))
+        (call-void "rt_acr_dio_unpublish_child" job)
+        (if (>= slot 0)
+          (let ((ref_addr i64 (+ (sym-addr "acr_dio_proc_refs") (shl slot 3)))
+                (ts i64 (ptr->i64 (alloca 16))))
+            (store i64 (i64->ptr ts) 0 0)
+            (store i64 (i64->ptr ts) 8 1000000)
+            (while (> (load-acq i64 (i64->ptr ref_addr) 0) 0)
+              (sys-void nanosleep ts 0))))
+        (while (== 1 1)
+          (set! wrc (sys wait4 pid wst 0 0))
+          (if (!= wrc -4) (break)))
+        (ret wrc)))
 
     ;; Execute OP 16 (proc-spawn) on a dirty worker: allocate rt_proc_tab slot, create pipes, fork+exec.
     (routine "rt_acr_dio_exec_proc_spawn" ((job i64)) -> ()
@@ -174894,6 +175072,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                     (envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
                     (pbuf i64 (ptr->i64 (alloca 512))))
                 (call-void "rt_w1s_sig_dfl_child")
+                (sys-void setpgid 0 0)
                 (if (== in_rd 0)
                   (sys-void fcntl 0 2 0)
                   (sys-void dup3 in_rd 0 0))
@@ -174924,6 +175103,9 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                     (call-void "rt_write_cstr" 2 (data "acr_d_dio_sexec_post")))
                   (call-void "rt_write_cstr" 2 (data "acr_d_dio_nl"))
                   (sys-void exit_group 127))))
+            ;; Both sides attempt setpgid so cancellation can safely signal the whole subprocess tree
+            ;; regardless of whether the parent or child runs first after clone.
+            (sys-void setpgid pid pid)
             (sys-void close in_rd)
             (sys-void close out_wr)
             (call-void "rt_w1s_proc_lock")
@@ -174931,8 +175113,17 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (store i64 sp 8 pid)
               (store i64 sp 16 in_wr)
               (store i64 sp 24 out_rd)
-              (store i64 sp 0 handle_i))
+              (store i64 sp 0 handle_i)
+              (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot_idx 3))) 0 1))
             (call-void "rt_w1s_proc_unlock")
+            (call "rt_acr_dio_publish_child" job pid)
+            (call-void "rt_acr_dio_unpublish_child" job)
+            (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot_idx 3))) 0 -1)
+            (if (!= (call "rt_acr_dio_cancelled" job) 0)
+              (progn
+                (store i64 (i64->ptr job) 24 handle_i)
+                (call-void "rt_acr_dio_exec_proc_wait" job)
+                (ret)))
             (store i64 (i64->ptr job) 56 handle_i)
             (store i64 (i64->ptr job) 88 0)))))
 
@@ -174942,7 +175133,8 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (let* ((hi i64 (load i64 (i64->ptr job) 24))
              (dbuf i64 (load i64 (i64->ptr job) 32))
              (dlen i64 (load i64 (i64->ptr job) 40))
-             (sp_i i64 (+ (sym-addr "rt_proc_tab") (shl (and hi 63) 5))))
+             (slot i64 (and hi 63))
+             (sp_i i64 (+ (sym-addr "rt_proc_tab") (shl slot 5))))
         (if (< dlen 0)
           (progn
             (call-void "rt_w1s_proc_lock")
@@ -174963,18 +175155,30 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             (call-void "rt_w1s_proc_unlock")
             (store i64 (i64->ptr job) 88 5)
             (ret)))
-        (let ((fd i64 (load i64 (i64->ptr sp_i) 16)))
+        (let ((fd i64 (load i64 (i64->ptr sp_i) 16))
+              (pid i64 (load i64 (i64->ptr sp_i) 8)))
           (if (< fd 0)
             (progn
               (call-void "rt_w1s_proc_unlock")
               (store i64 (i64->ptr job) 88 1)
               (ret)))
           (let ((dupfd i64 (sys fcntl fd 1030 0)))
-            (call-void "rt_w1s_proc_unlock")
             (if (< dupfd 0)
-              (progn (store i64 (i64->ptr job) 88 1) (ret)))
+              (progn
+                (call-void "rt_w1s_proc_unlock")
+                (store i64 (i64->ptr job) 88 1)
+                (ret)))
+            (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 1)
+            (call-void "rt_w1s_proc_unlock")
+            (call "rt_acr_dio_publish_child" job pid)
             (let ((rc i64 (call "rt_w1s_write_all_chk" dupfd dbuf dlen)))
               (sys-void close dupfd)
+              (call-void "rt_acr_dio_unpublish_child" job)
+              (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
+              (if (!= (call "rt_acr_dio_cancelled" job) 0)
+                (progn
+                  (call-void "rt_acr_dio_exec_proc_wait" job)
+                  (ret)))
               (store i64 (i64->ptr job) 88 (if (< rc 0) 1 0)))))))
 
     ;; Execute OP 18 (proc-read-line) on a dirty worker: dup child stdout and read one line.
@@ -174982,14 +175186,16 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (attrs noguard)
       (let* ((hi i64 (load i64 (i64->ptr job) 24))
              (sb_rem i64 (load i64 (i64->ptr job) 32))
-             (sp_i i64 (+ (sym-addr "rt_proc_tab") (shl (and hi 63) 5))))
+             (slot i64 (and hi 63))
+             (sp_i i64 (+ (sym-addr "rt_proc_tab") (shl slot 5))))
         (call-void "rt_w1s_proc_lock")
         (if (!= (load i64 (i64->ptr sp_i) 0) hi)
           (progn
             (call-void "rt_w1s_proc_unlock")
             (store i64 (i64->ptr job) 88 5)
             (ret)))
-        (let ((fd i64 (load i64 (i64->ptr sp_i) 24)))
+        (let ((fd i64 (load i64 (i64->ptr sp_i) 24))
+              (pid i64 (load i64 (i64->ptr sp_i) 8)))
           (if (< fd 0)
             (progn
               (call-void "rt_w1s_proc_unlock")
@@ -175001,17 +175207,29 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (store i64 (i64->ptr job) 88 3)
               (ret)))
           (let ((dupfd i64 (sys fcntl fd 1030 0)))
-            (call-void "rt_w1s_proc_unlock")
             (if (< dupfd 0)
-              (progn (store i64 (i64->ptr job) 88 1) (ret)))
+              (progn
+                (call-void "rt_w1s_proc_unlock")
+                (store i64 (i64->ptr job) 88 1)
+                (ret)))
+            (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 1)
+            (call-void "rt_w1s_proc_unlock")
+            (call "rt_acr_dio_publish_child" job pid)
             (call-void "rt_acr_dio_fd_read_line" dupfd hi sb_rem job)
-            (sys-void close dupfd)))))
+            (sys-void close dupfd)
+            (call-void "rt_acr_dio_unpublish_child" job)
+            (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
+            (if (!= (call "rt_acr_dio_cancelled" job) 0)
+              (progn
+                (call-void "rt_acr_dio_exec_proc_wait" job)
+                (ret)))))))
 
     ;; Execute OP 19 (proc-wait) on a dirty worker: close stdin, drain stdout, wait4, free slot.
     (routine "rt_acr_dio_exec_proc_wait" ((job i64)) -> ()
       (attrs noguard)
       (let* ((hi i64 (load i64 (i64->ptr job) 24))
-             (sp_i i64 (+ (sym-addr "rt_proc_tab") (shl (and hi 63) 5))))
+             (slot i64 (and hi 63))
+             (sp_i i64 (+ (sym-addr "rt_proc_tab") (shl slot 5))))
         (call-void "rt_w1s_proc_lock")
         (if (!= (load i64 (i64->ptr sp_i) 0) hi)
           (progn
@@ -175027,6 +175245,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           (store i64 (i64->ptr sp_i) 16 -1)
           (store i64 (i64->ptr sp_i) 24 -1)
           (call-void "rt_w1s_proc_unlock")
+          (call "rt_acr_dio_publish_child" job pid)
           (if (>= in_w 0) (sys-void close in_w))
           (if (>= out_r 0)
             (let ((dbuf i64 (ptr->i64 (alloca 2048))))
@@ -175037,9 +175256,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           (let ((wst i64 (ptr->i64 (alloca 8)))
                 (wrc i64 0))
             (store i64 (i64->ptr wst) 0 0)
-            (while (== 1 1)
-              (set! wrc (sys wait4 pid wst 0 0))
-              (if (!= wrc -4) (break)))
+            (set! wrc (call "rt_acr_dio_reap_child" job pid wst slot))
             (if (>= out_r 0) (sys-void close out_r))
             (call-void "rt_w1s_proc_lock")
             (store i64 (i64->ptr sp_i) 0 0)
@@ -175345,6 +175562,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                 (sys-void futex qft 128 seq 0 0 0)
                 (continue)))
             (let ((act i64 (load i64 (i64->ptr job) 8)))
+              (store-rel i64 (i64->ptr job) 120 -1)
               (call-void "rt_acr_dio_exec_job" job)
               ;; Pin the parked submitter, then hand the stack-pinned job back by publishing done (+120):
               ;; past that store the submitter may return and reuse the job bytes, so never touch job again.
@@ -175409,6 +175627,15 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (store i64 (i64->ptr job) 8 act)
       (store i64 (i64->ptr job) 120 0)
       (store-rel i64 (i64->ptr act) 216 0)
+      ;; Publish the stack-pinned job through the actor TC. force_exit holds mbox_lock while reading it,
+      ;; and this routine clears it under the same lock before its frame can be reused.
+      (let ((mlk i64 (+ act 64))
+            (tc i64 0))
+        (call-void "rt_spin_lock" mlk)
+        (set! tc (load i64 (i64->ptr act) 32))
+        (if (!= tc 0)
+          (store-rel i64 (i64->ptr (+ tc 122984)) 0 job))
+        (call-void "rt_spin_unlock" mlk))
       (let ((qlk i64 (sym-addr "acr_dio_q_lock"))
             (qhd i64 (sym-addr "acr_dio_q_head"))
             (qtl i64 (sym-addr "acr_dio_q_tail"))
@@ -175425,8 +175652,16 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (xadd i64 (i64->ptr qft) 0 1)
         (call-void "rt_spin_unlock" qlk)
         (sys-void futex qft 129 1 0 0 0))
-      (while (== (load-acq i64 (i64->ptr job) 120) 0)
-        (call-void "rt_acr_park_wait_io" act)))
+      (while (!= (load-acq i64 (i64->ptr job) 120) 1)
+        (call-void "rt_acr_park_wait_io" act))
+      (let ((mlk i64 (+ act 64))
+            (tc i64 0))
+        (call-void "rt_spin_lock" mlk)
+        (set! tc (load i64 (i64->ptr act) 32))
+        (if (!= tc 0)
+          (if (== (load-acq i64 (i64->ptr (+ tc 122984)) 0) job)
+            (store-rel i64 (i64->ptr (+ tc 122984)) 0 0)))
+        (call-void "rt_spin_unlock" mlk)))
    ))
 
 ;; Return Alien-S v2 routines for epoll_wait_fd and the 8 nonblocking dirty-pool FS builtins.
@@ -176113,6 +176348,10 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     (list "rt_acr_dio_fd_read_line" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_dio_exec_readdir" (list "i64" "i64") nil)
     (list "rt_acr_dio_exec_sys_exec" (list "i64") nil)
+    (list "rt_acr_dio_publish_child" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_dio_cancelled" (list "i64") (list "i64"))
+    (list "rt_acr_dio_unpublish_child" (list "i64") nil)
+    (list "rt_acr_dio_reap_child" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_dio_exec_proc_spawn" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_write" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_read_line" (list "i64") nil)
@@ -177495,6 +177734,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ;; Borrow live handle h's OS fd for one operation. A CAS reference increment on +8 keeps the slot
     ;; and fd stable without taking a contended lock; post-CAS +0 re-check eliminates any 48-bit ABA window.
     ;; The caller MUST drop the reference with rt_acr_tcp_fd_put. Returns -1 for invalid/stale handles.
+    ;; Cap at 4294967294 (not 4294967295) so one ref is always reserved for the closer's rt_acr_tcp_fd_take.
     (routine "rt_acr_tcp_fd_get" ((h i64)) -> (i64)
       (attrs noguard)
       (if (or (< h 4096) (u>= h 1152921504606846976)) (ret -1))
@@ -177508,7 +177748,7 @@ cV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             (let ((st i64 (load-acq i64 (i64->ptr ep) 8)))
               (if (or (== (and st 131071) 0)
                       (!= (and st 131072) 0)
-                      (== (and (shr st 20) 4294967295) 4294967295))
+                      (>= (and (shr st 20) 4294967295) 4294967294))
                 (ret -1))
               (if (!= (load-acq i64 (i64->ptr ep) 0) want_gen)
                 (ret -1))
