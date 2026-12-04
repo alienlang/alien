@@ -1,0 +1,143 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Neon-4 R19: Cross-target x86-64/AArch64 Tier-1 sandbox security and fuel metering
+;; covering print/print-err capability checks, format-sexp (DAG/vec/raw-struct/str/sym),
+;; vec-set (boxed + raw-struct), slice-to-string, sub, map-from-pairs, map-merge, map-keys
+;; HAMT walk, format-program, >64-limb BigInt f64 unbox, and >64B symbol interning.
+
+(struct s32
+  (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f64_6 f64) (f7 f64)
+  (f8 f64) (f9 f64) (f10 f64) (f11 f64) (f12 f64) (f13 f64) (f14 f64) (f15 f64)
+  (f16 f64) (f17 f64) (f18 f64) (f19 f64) (f20 f64) (f21 f64) (f22 f64) (f23 f64)
+  (f24 f64) (f25 f64) (f26 f64) (f27 f64) (f28 f64) (f29 f64) (f30 f64) (f31 f64))
+
+;; Build an x86-64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Custom sandbox compiler hook resolving a named runtime entry point into an arch-appropriate trampoline.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+;; Run runtime entry nm (arity ar) on args inside a Tier-1 sandbox with caps="none" and the given fuel.
+(def- run-sb (nm ar args fuel) !jit
+  (xa-jit-sandbox (list nm ar) "run" args "none" 33554432 fuel))
+
+;; Classify a sandbox result into ok, fuel, cap, or other for concise cross-target checking.
+(def- kind (r)
+  (cond
+    ((and (vecp r) (eq (at r 0) 'ok)) 'ok)
+    ((and (vecp r) (eq (at r 0) 'err) (equal (at r 1) "Sandbox fuel limit exceeded")) 'fuel)
+    ((and (vecp r) (eq (at r 0) 'err) (equal (at r 1) "Capability violation")) 'cap)
+    (t (list 'other r))))
+
+;; Repeat string s by doubling n times.
+(def- rep-s (s n) (if (<= n 0) s (rep-s (cat s s) (- n 1))))
+
+;; Build a binary cons DAG of depth n.
+(def- mk-dag (n a) (if (<= n 0) a (mk-dag (- n 1) (cons a a))))
+
+;; Build a list of n copies of val.
+(def- mk-list (n v acc) (if (<= n 0) acc (mk-list (- n 1) v (cons v acc))))
+
+;; Build an association list ((1 . 1) .. (n . n)).
+(def- mk-pairs (n acc) (if (<= n 0) acc (mk-pairs (- n 1) (cons (cons n n) acc))))
+
+;; Build a BigInt of magnitude 10^(9*n).
+(def- mk-big (n acc) (if (<= n 0) acc (mk-big (- n 1) (* acc 1000000000))))
+
+;; Verify all unique Tier-1 print capability and O(N) runtime fuel metering paths.
+(def main () !jit
+  (let* ((big-str (rep-s "aaaaaaaaaaaaaaaa" 14))
+         (dag14 (mk-dag 14 1))
+         (v5k (apply vec (mk-list 5000 1 nil)))
+         (rs32 (make-s32 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0
+                 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0 25.0 26.0 27.0 28.0 29.0 30.0 31.0 32.0))
+         (sl (slice big-str 0 (len big-str)))
+         (b1 (mk-big 1200 1))
+         (pairs500 (mk-pairs 500 nil))
+         (m500 (map-from-pairs pairs500))
+         (sym1k (rep-s "abcd" 8))
+         (sym-val (sym sym1k))
+         (forms400 (mk-list 400 '(def f (x) (+ x 1)) nil)))
+    (list
+      ;; print / print-err capability checks (caps="none")
+      (kind (run-sb "rt_b_print" 2 (list 0 0) 1000))
+      (kind (run-sb "rt_b_print_err" 2 (list 0 0) 1000))
+      ;; format-sexp fuel metering: DAG, large vec, raw-f64 struct, large string, large symbol
+      (kind (run-sb "rt_b_format_sexp" 1 (list dag14) 200))
+      (kind (run-sb "rt_b_format_sexp" 1 (list v5k) 200))
+      (kind (run-sb "rt_b_format_sexp" 1 (list rs32) 10))
+      (kind (run-sb "rt_b_format_sexp" 1 (list big-str) 200))
+      (kind (run-sb "rt_b_format_sexp" 1 (list sym-val) 5))
+      (kind (run-sb "rt_b_format_sexp" 1 (list '(1 2 3)) 200))
+      ;; vec-set (boxed + raw-struct), slice-to-string, sub (rt_str_range_to_str)
+      (kind (run-sb "rt_b_vec_set" 3 (list v5k 0 99) 200))
+      (kind (run-sb "rt_b_vec_set" 3 (list v5k 0 99) 5000))
+      (kind (run-sb "rt_b_vec_set" 3 (list rs32 1 99.0) 2))
+      (kind (run-sb "rt_b_vec_set" 3 (list rs32 1 99.0) 500))
+      (kind (run-sb "rt_b_slice_to_string" 1 (list sl) 200))
+      (kind (run-sb "rt_b_slice_to_string" 1 (list sl) 20000))
+      (kind (run-sb "rt_str_range_to_str" 3 (list big-str 0 (len big-str)) 200))
+      (kind (run-sb "rt_str_range_to_str" 3 (list big-str 0 (len big-str)) 20000))
+      ;; map-from-pairs, map-merge, map-keys HAMT walk, format-program, >64-limb BigInt f64, >64B sym intern
+      (kind (run-sb "rt_b_map_from_pairs" 1 (list pairs500) 200))
+      (kind (run-sb "rt_b_map_from_pairs" 1 (list pairs500) 5000))
+      (kind (run-sb "rt_b_map_merge" 2 (list (put (map) 9999 1) m500) 200))
+      (kind (run-sb "rt_b_map_merge" 2 (list (put (map) 9999 1) m500) 5000))
+      (kind (run-sb "rt_b_map_keys" 1 (list m500) 200))
+      (kind (run-sb "rt_b_map_keys" 1 (list m500) 50000))
+      (kind (run-sb "rt_b_format_program" 1 (list forms400) 100))
+      (kind (run-sb "rt_b_format_program" 1 (list forms400) 50000))
+      (kind (run-sb "rt_b_f64" 1 (list b1) 2))
+      (kind (run-sb "rt_b_f64" 1 (list b1) 500))
+      (kind (run-sb "rt_b_string_to_symbol" 1 (list sym1k) 5))
+      (kind (run-sb "rt_b_string_to_symbol" 1 (list sym1k) 500)))))

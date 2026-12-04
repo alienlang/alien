@@ -343,7 +343,7 @@ Higher-order functions do not need `!dyn` to accept effectful callbacks safely:
 
 ### Runtime Capability Bitmask & Stack Red-Zone Guards
 
-- **Runtime capability bitmask**: Enforced via the per-thread context slot **`TC+496`** (`gs:` base on x86-64, `x28` on AArch64).
+- **Runtime capability bitmask**: Enforced via the per-thread context slot **`TC+496`** (`gs:` base on x86-64, `x28` on AArch64). Inside Tier 1 sandboxes, every effectful runtime entry checks its required capability bit even when a builtin closure (including `print` and `print-err`, which check bit 0 for `!io`) is passed as a host argument into a `caps="none"` sandbox.
 - **Stack red-zone guards**: Enforced via limit checks against **`TC+504`** backed by **`PROT_NONE`** guard pages:
   - **Main thread**: Limit derived from `RLIMIT_STACK`, capped at **1 GiB**.
   - **Actor & worker-pool threads**: Fixed **2 MiB** stack limit.
@@ -375,8 +375,9 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 ### Tier 1: Hardened In-Process Sandbox (`xa-jit-sandbox` / `xa-jit-sandbox-stats` / `--sandbox`)
 
 - **Strict W^X**: JIT code pages are never simultaneously writable and executable.
-- **Hard fuel metering (`max-steps`)**: Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt** and **SHA-256** metering, plus **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** charging **4 fuel units per key** upfront for HAMT traversal and running the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1334) copy. Every O(n) runtime walk is charged in proportion to its size, including map-key hashing (strings, slices, BigInts, maps and shared vector DAGs), structural `equal` on maps and packed vectors, and BigInt `=`/`<`/`>` comparisons.
-- **Cumulative memory limit (`max-bytes`)**: Bounds cumulative allocations across the **nursery + oldgen + `with-arena`** (CLI defaults: `4,194,304` bytes for `--sandbox`/`--safe-jit`, `1,048,576` bytes for `--eval-fast`). A new permanent symbol is charged its actual size, the string object plus its 32-byte table node.
+- **Hard fuel metering (`max-steps`)**: Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt** and **SHA-256** metering, plus **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** charging **4 fuel units per key** upfront for HAMT traversal and running the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1334) copy. Every O(n) runtime walk is charged in proportion to its size, including map-key hashing and comparisons (strings, slices, BigInts, maps and shared vector DAGs), HAMT traversal (`map-keys`, `map-merge`, `map-from-pairs`), structural `equal` on maps and packed vectors, `format-sexp` / `format-program`, `vec-set` / raw-struct `put`, `slice-to-string` / `sub`, `>64`-limb BigInt-to-`f64` conversion, `>64`-byte symbol interning, and BigInt `=`/`<`/`>` comparisons.
+- **Cumulative memory limit (`max-bytes`)**: Bounds cumulative allocations across the **nursery + oldgen + `with-arena`** (CLI defaults: `4,194,304` bytes for `--sandbox`/`--safe-jit`, `1,048,576` bytes for `--eval-fast`), including checking remaining budget before `unix-read-line-bounded` buffer mapping. A new permanent symbol is charged its actual size, the string object plus its 32-byte table node.
+- **Bounded error formatting**: Inside Tier 1 `xa-jit-sandbox`, `(error x)` returns `"Sandbox runtime error"` for compound or heap-allocated values (such as pairs, vectors, maps, or boxed floats like `(error 1.5)`) without expanding them via `format-sexp`, preventing exponential DAG-bomb DoS; strings, fixnums, symbols, and `nil` still format normally.
 - **Isolated sandbox stack**: Runs on a dedicated **16 MiB `mmap`** stack.
 - **Pre- and post-macro AST/expansion budgets**: Caps input and expanded ASTs at **`<= 10,000` pre-expansion**, **`<= 20,000` post-expansion**, and **`<= 64` `or`-branches**.
 - **Uniqueness entry guard**: Rejects affine unique (`!`) parameters on host-callable JIT/sandbox entry functions.

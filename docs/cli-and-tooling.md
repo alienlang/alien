@@ -376,7 +376,7 @@ Standalone ELF64 executables produced by Alien (for programs that do not define 
 | `--arg <str>` | String | Pass a single string argument. |
 | `--int-arg <n>` | Integer | Pass a single integer argument. |
 | `--bench <n>` | `0..4294967295` | Execute the call in a benchmark loop for `n` iterations. |
-| `--gc-size <bytes>`, `--gc-thresh <bytes>` | Decimal digits only, `0..4294967296` | Override semispace GC heap size/threshold in bytes; values below `65536` clamp up to the `65536`-byte minimum. |
+| `--gc-size <bytes>`, `--gc-thresh <bytes>` | Decimal digits only, `0..4294967296` | Override semispace GC heap size/threshold in bytes up to the full 4 GiB limit on both x86-64 and AArch64; values below `65536` clamp up to the `65536`-byte minimum, and if the OS rejects the initial heap mapping (e.g. under `RLIMIT_AS`), startup prints `Out of memory: cannot map the GC heap (try a smaller --gc-size)` to `stderr` and exits with status `1`. |
 | `--gc-stats` | *(flag)* | Print GC statistics on exit. |
 | `--profile` | *(flag)* | Print profiling summary (requires binary compiled with `--profile`; under `--profile`, [`apply`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) uses the ordinary call path). |
 | `--profile-json` | *(flag)* | Emit JSON profiling summary (requires binary compiled with `--profile-json`). |

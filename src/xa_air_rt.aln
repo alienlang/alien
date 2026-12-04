@@ -5667,6 +5667,7 @@
         (if (!= (and wi 7) 0) (progn (call-void "rt_prim_oob") (ret (nil))))
         (if (< i 0) (set! i (+ i n)))
         (if (or (< i 0) (>= i n)) (progn (call-void "rt_prim_oob") (ret (nil))))
+        (if (== (tc-load sandbox) 2) (call-void "rt_sb_charge" (+ (shr n 3) 1)))
         (if (> i 0)
           (if (== sub 152)
             (let-mv ((bits i64) (ok i64)) (call "rt_try_unbox_i64" replacement)
@@ -5834,6 +5835,9 @@
         (ret (data "rt_d_obj_str"))))
 
     (routine "rt_print_fd" ((fd i64) (argc i64) (argv ptr)) -> (val)
+      (if (== (tc-load sandbox) 2)
+        (if (== (and (tc-load caps-mask) 1) 0)
+          (progn (call-void "rt_sb_cap_err") (ret (nil)))))
       (let ((av i64 (ptr->i64 argv))
             (last val (nil))
             (i i64 0))

@@ -1,0 +1,125 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Neon-4 R19: End-to-end live regressions for:
+;; (1) Tier-1 print/print-err closure escape refusal with zero leaked stdout/stderr bytes,
+;; (2) Tier-2 xa-jit-sandbox-isolated string-source hl-clamp/GC64K soundness,
+;; (3) Closed-stdin/stdout/stderr sys-exec & proc-spawn in both stock and --acr runtimes,
+;; (4) >480-byte sys-exec argv[0] full-path slash detection,
+;; (5) Stock == ACR parity on unix-read-line-bounded partial EOF (rev-3 R20 MED-1 guard),
+;; (6) --gc-size 4 GiB pre-scan & OOM diagnostic (3 GB, 4 GiB, and >4 GiB invalid value).
+
+;; Build the JIT driver exercising Tier-1 print/print-err cap refusal and Tier-2 string-source sandbox.
+(def- mk-sb-driver-src ()
+  (string-join
+    (list
+      "(def run-sb-e2e () (!jit !io !dyn)"
+      "  (let* ((r-print (xa-jit-sandbox '((def f (k) (k \"LEAK-OUT\"))) \"f\" (list print) \"none\" 65536 10000))"
+      "         (r-perr (xa-jit-sandbox '((def f (k) (k \"LEAK-ERR\"))) \"f\" (list print-err) \"none\" 65536 10000))"
+      "         (r-iso-sm (xa-jit-sandbox-isolated"
+      "                     \"(def mk (n acc) (if (<= n 0) acc (mk (- n 1) (cons n acc)))) (def main () (len (mk 100 nil)))\""
+      "                     \"main\" nil \"none\" 3000 10000 5000))"
+      "         (r-iso-ok (xa-jit-sandbox-isolated"
+      "                     \"(def mk (n acc) (if (<= n 0) acc (mk (- n 1) (cons n acc)))) (def main () (len (mk 20 nil)))\""
+      "                     \"main\" nil \"none\" 65536 10000 5000))"
+      "         (r-iso-tmo (xa-jit-sandbox-isolated"
+      "                      '((def lp (n) (lp (+ n 1))) (def main () (lp 0)))"
+      "                      \"main\" nil \"none\" 65536 1000000000 150)))"
+      "    (list"
+      "      (equal r-print #(err \"Capability violation\"))"
+      "      (equal r-perr #(err \"Capability violation\"))"
+      "      (equal r-iso-sm #(err \"Sandbox memory limit exceeded\"))"
+      "      (equal r-iso-ok #(ok 20))"
+      "      (equal r-iso-tmo #(err \"Isolated sandbox timeout\")))))")
+    "\n"))
+
+;; Build a small probe program compiled under both stock and --acr for closed-stdio and unix-read-line parity.
+(def- mk-parity-probe-src ()
+  (string-join
+    (list
+      "(def child-closed-exec () !exec"
+      "  (sys-exec '(\"/bin/cat\") \"hello-closed-stdin\"))"
+      "(def child-closed-pspawn () !exec"
+      "  (let* ((h (proc-spawn '(\"/bin/cat\")))"
+      "         (_w (proc-write h \"hello-closed-pspawn\\n\"))"
+      "         (_e (proc-write h nil))"
+      "         (ln (proc-read-line h))"
+      "         (rc (proc-wait h)))"
+      "    (list ln rc)))"
+      "(def check-ux-eof (sock) (!net !fs)"
+      "  (let* ((lst (unix-listen sock))"
+      "         (cli (unix-connect sock))"
+      "         (srv (unix-accept lst))"
+      "         (_sw (unix-write-bounded cli (cat \"hi\" (bytes-byte 10) \"partial\") 1000))"
+      "         (line1 (unix-read-line-bounded srv 16 1000))"
+      "         (_cc (unix-close cli))"
+      "         (line2 (unix-read-line-bounded srv 16 1000)))"
+      "    (unix-close srv)"
+      "    (unix-close lst)"
+      "    (sys-unlink sock)"
+      "    (list line1 line2)))")
+    "\n"))
+
+;; Repeat string s by doubling n times.
+(def- rep-s (s n) (if (<= n 0) s (rep-s (cat s s) (- n 1))))
+
+;; Child entrypoint called with fd 0 closed to verify sys-exec clears FD_CLOEXEC on pipe stdin.
+(def child-closed-stdin () !exec
+  (sys-exec '("/bin/cat") "hello-closed-stdin"))
+
+;; Run all Neon-4 R19 live end-to-end regressions and clean up every temporary file.
+(def main () (!io !fs !net !exec)
+  (let* ((ts (str (sys-time-ns)))
+         (f-sb (cat "/tmp/alien_neon4_r19_sb_" ts ".aln"))
+         (f-pr (cat "/tmp/alien_neon4_r19_pr_" ts ".aln"))
+         (b-stk (cat "/tmp/alien_neon4_r19_stk_" ts))
+         (b-acr (cat "/tmp/alien_neon4_r19_acr_" ts))
+         (s-stk (cat "/tmp/alien_neon4_r19_uxs_" ts ".sock"))
+         (s-acr (cat "/tmp/alien_neon4_r19_uxa_" ts ".sock"))
+         (_w1 (write-file f-sb (mk-sb-driver-src)))
+         (_w2 (write-file f-pr (mk-parity-probe-src)))
+         (r-sb (sys-exec (list "./build/alien-compiler" "--jit-aln" f-sb "--call" "run-sb-e2e") ""))
+         (r-sb-gc (sys-exec (list "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" f-sb "--call" "run-sb-e2e") ""))
+         (c-stk (sys-exec (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" f-pr "--out-elf" b-stk) ""))
+         (c-acr (sys-exec (list "./build/alien-compiler" "--call" "xa-acr-compile-elf-packed" "--aln-file-arg" f-pr "--out-elf" b-acr) ""))
+         ;; Closed-stdin / closed-stdin+stderr sys-exec and proc-spawn in stock and --acr
+         (r-stk-ex (sys-exec (list "/bin/sh" "-c" "exec \"$1\" --call child-closed-exec <&-" "_" b-stk) ""))
+         (r-stk-ex2 (sys-exec (list "/bin/sh" "-c" "exec \"$1\" --call child-closed-exec <&- 2>&-" "_" b-stk) ""))
+         (r-stk-ps (sys-exec (list "/bin/sh" "-c" "exec \"$1\" --call child-closed-pspawn <&-" "_" b-stk) ""))
+         (r-acr-ex (sys-exec (list "/bin/sh" "-c" "exec \"$1\" --call child-closed-exec <&-" "_" b-acr) ""))
+         (r-acr-ps (sys-exec (list "/bin/sh" "-c" "exec \"$1\" --call child-closed-pspawn <&-" "_" b-acr) ""))
+         ;; Stock == ACR parity on unix-read-line-bounded partial EOF (MED-1 invariant)
+         (u-stk (sys-exec (list b-stk "--call" "check-ux-eof" "--arg" s-stk) ""))
+         (u-acr (sys-exec (list b-acr "--call" "check-ux-eof" "--arg" s-acr) ""))
+         ;; >480-byte path containing '/' after byte 480 must treat argv[0] as path, not bare name
+         (long-cmd (cat (rep-s "a" 9) "/nonexistent_bin"))
+         (r-long (sys-exec (list long-cmd) ""))
+         (long-ok (and (= (car r-long) 127)
+                       (>= (string-find (nth 2 r-long) "cannot exec" 0) 0)
+                       (< (string-find (nth 2 r-long) "not found in /usr/bin" 0) 0)))
+         ;; --gc-size 4 GiB pre-scan + OOM diagnostic (3 GB, 4 GiB, >4 GiB)
+         (self (sys-readlink "/proc/self/exe"))
+         (r-oom3 (sys-exec (list "/bin/sh" "-c" "ulimit -v 2000000; exec \"$1\" --gc-size 3000000000 --call child-closed-stdin" "_" self) ""))
+         (r-oom4 (sys-exec (list "/bin/sh" "-c" "ulimit -v 2000000; exec \"$1\" --gc-size 4294967296 --call child-closed-stdin" "_" self) ""))
+         (r-inv (sys-exec (list self "--gc-size" "17179869184" "--call" "child-closed-stdin") ""))
+         (_u1 (sys-unlink f-sb))
+         (_u2 (sys-unlink f-pr))
+         (_u3 (sys-unlink b-stk))
+         (_u4 (sys-unlink b-acr)))
+    (list
+      ;; Tier-1 print/print-err cap refusal (no leaked output) + Tier-2 string-source hl/GC64K
+      (and (= (car r-sb) 0) (equal (cadr r-sb) "(t t t t t)\n") (equal (nth 2 r-sb) ""))
+      (and (= (car r-sb-gc) 0) (equal (cadr r-sb-gc) "(t t t t t)\n") (equal (nth 2 r-sb-gc) ""))
+      ;; Stock & ACR closed-stdio sys-exec & proc-spawn
+      (and (= (car c-stk) 0) (= (car c-acr) 0))
+      (and (= (car r-stk-ex) 0) (equal (cadr r-stk-ex) "(0 \"hello-closed-stdin\" \"\")\n"))
+      (and (= (car r-stk-ex2) 0) (equal (cadr r-stk-ex2) "(0 \"hello-closed-stdin\" \"\")\n"))
+      (and (= (car r-stk-ps) 0) (equal (cadr r-stk-ps) "(\"hello-closed-pspawn\" 0)\n"))
+      (and (= (car r-acr-ex) 0) (equal (cadr r-acr-ex) "(0 \"hello-closed-stdin\" \"\")\n"))
+      (and (= (car r-acr-ps) 0) (equal (cadr r-acr-ps) "(\"hello-closed-pspawn\" 0)\n"))
+      ;; Stock == ACR parity on unix-read-line-bounded
+      (and (= (car u-stk) 0) (= (car u-acr) 0) (equal (cadr u-stk) (cadr u-acr)))
+      ;; >480B path slash scan
+      long-ok
+      ;; --gc-size 4 GiB pre-scan & OOM diagnostic
+      (and (= (car r-oom3) 1) (>= (string-find (nth 2 r-oom3) "cannot map the GC heap" 0) 0))
+      (and (= (car r-oom4) 1) (>= (string-find (nth 2 r-oom4) "cannot map the GC heap" 0) 0))
+      (and (= (car r-inv) 2) (>= (string-find (nth 2 r-inv) "invalid value" 0) 0)))))

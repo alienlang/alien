@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-4 R19: 5-mode differential parity (-O1, -O2, GC64K, alien-eval, AArch64) across
+;; >64-limb BigInt f64 conversion, format-sexp, format-program, vec-set (boxed + raw struct),
+;; slice-to-string, sub, map-from-pairs, map-merge, map-keys, >64B symbol interning, and sys-exec/proc-spawn.
+
+(struct p4 (a f64) (b f64) (c f64) (d f64))
+
+;; Repeat string s by doubling n times.
+(def- rep-s (s n) (if (<= n 0) s (rep-s (cat s s) (- n 1))))
+
+;; Build a BigInt of magnitude 10^(9*n).
+(def- mk-big (n acc) (if (<= n 0) acc (mk-big (- n 1) (* acc 1000000000))))
+
+;; Run all 5-mode differential parity checks for Neon-4 R19 touched runtime paths.
+(def main () (!fs !exec !try)
+  (let* ((big80 (mk-big 80 1))
+         (big-neg (- 0 big80))
+         (s256 (rep-s "abcd" 6))
+         (sl (slice s256 10 200))
+         (v0 #(1 2 3 4 5))
+         (v1 (vec-set v0 2 99))
+         (r0 (make-p4 1.5 2.5 3.5 4.5))
+         (r1 (vec-set r0 2 9.5))
+         (m1 (map-from-pairs '((b . 2) (a . 1) (c . 3))))
+         (m2 (map-merge m1 (map 'c 30 'd 40)))
+         (sym128 (sym (rep-s "xy" 6)))
+         (fs (format-sexp (list 1 "hi\n" v1 (list 'quote 'z))))
+         (fp (format-program '((def f (x) (+ x 1)))))
+         (r-ex (sys-exec '("/bin/cat") "parity-ok"))
+         (h (proc-spawn '("/bin/cat")))
+         (_pw (proc-write h "line-ok\n"))
+         (_pc (proc-write h nil))
+         (pl (proc-read-line h))
+         (ps (proc-wait h)))
+    (list
+      (equal (f64->str (f64 big80)) "inf")
+      (equal (f64->str (f64 big-neg)) "-inf")
+      (equal (slice-to-string sl) (sub s256 10 200))
+      (equal v1 #(1 2 99 4 5))
+      (and (equal (f64->str (at r1 2)) "9.5") (equal (f64->str (at r0 2)) "2.5"))
+      (equal (map-keys m2) '(a b c d))
+      (= (get m2 'c) 30)
+      (equal (str sym128) (rep-s "xy" 6))
+      (equal fs "(1 \"hi\\n\" #(1 2 99 4 5) 'z)")
+      (equal fp "(def f (x) (+ x 1))\n")
+      (equal r-ex '(0 "parity-ok" ""))
+      (equal (list pl ps) '("line-ok" 0)))))
