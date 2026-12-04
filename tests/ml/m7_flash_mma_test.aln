@@ -150,7 +150,7 @@
      (error (cat "ASSERTION FAILED in " name ": length mismatch")))
     (t
      (let ((d (abs-diff (car xs) (car ys))))
-       (if (not (f64> d tol))
+       (if (and (num/f64-finite-p d) (not (f64> d tol)))
          (assert-f32-close-loop name (cdr xs) (cdr ys) tol (fx+ idx 1))
          (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
                      ": expected " (str (car xs)) " got " (str (car ys))
@@ -335,7 +335,7 @@
             (q-off (fx+ bh-off (fx* i d)))
             (j-end (if causal-p (fx+ i 1) seq-len))
             (scores (sdpa-scores-loop qv kv bh-off q-off d scale 0 j-end (f64-vec-zeros j-end)))
-            (m (vec-max-loop scores 0 j-end -1.0e30))
+            (m (vec-max-loop scores 1 j-end (at scores 0)))
             (ep (softmax-exp-loop scores (f64-vec-zeros j-end) m 0 j-end 0.0))
             (sum-p (car ep))
             (probs (cdr ep))
@@ -444,6 +444,16 @@
     (assert-f32-close (cat lbl " out vs ref SDPA") ref-out sim-out 1.0e-4)
     (assert-f32-close (cat lbl " lse vs ref SDPA") ref-lse sim-lse 1.0e-4)
     (list spec k sim-out sim-lse)))
+
+;; Checks that all-negative finite scores still normalize, including partial causal tiles.
+(def test-flash-large-negative () -> bool
+  (let* ((score (num/f32-round -3.0e38))
+         (qs '(1.0 1.0 1.0))
+         (ks (list score score score))
+         (vs '(2.0 -4.0 8.0)))
+    (test-flash-fwd-one nil qs ks vs 1 3 2 2 1 1.0)
+    (test-flash-fwd-one t qs ks vs 1 3 2 2 1 1.0)
+    t))
 
 ;; Run FlashAttention-2 backward test for one causality mode; returns PTX spec.
 (def test-flash-bwd-one (causal-p q-list k-list v-list o-list do-list lse-list bh seq-len br bc d scale)
@@ -837,6 +847,7 @@
           (xa-try
             (lambda ()
               (print "M7b-1: BF16/F16 conversion ops (ptx_interp == simt_sim == bin_codec)...")
+              (test-flash-large-negative)
               (let* ((spec-cvt (test-cvt-ops))
                      (bh 2)
                      (seq-len 6)
