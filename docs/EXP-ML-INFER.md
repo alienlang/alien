@@ -1,6 +1,7 @@
 # EXP-ML-INFER (M9): Alien-ML Full-Stack Inference, Formally Verified PagedAttention, Quantized Decode, and Closed-Loop Online RLVR
 
 - **Status**: Approved v2.2 (Unanimous 3/3 APPROVE: Opus, Neon, Codex; 0 CRITICAL, 0 HIGH)
+- **Implemented surface**: The acceptance criteria below describe the design, not release status. Run `PATH="$PWD/build:$PATH" ./tests/ml/run_ml_tests.aln m9` from the repository root to exercise the landed RecSys, paging/proofs, quantization, sampling/speculative decoding, Round 4 regressions, and serving suites. The paging/proof suite checks 35 theorems (18 in `verify_paged_kv.aln` and 17 in `verify_infer.aln`) with native verification and real Lean 4. The standalone `verify` JSON certificate still covers the five M8 formal modules; Wave 3 RLVR and the expanded certificate are planned.
 - **Target Repo**: `yariv/alien` (strictly scoped to `lib/exp/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`, `bench/ml/`, `docs/`)
 - **Prerequisites (Already Landed on `origin/main`)**:
   - `M0-M7` + Perf R1 (`7f1fd30`..`9e480be`): Pure numeric/shape substrate, Alien-S-GPU / PTX 7.x / SIMT race sim, C11/CUDA/cuBLAS/NCCL runtime (`ext/ml/alien_ml_rt.c` with AVX-512F microkernels up to 233 GF/s, inline RPC, TSan/ASan hardened, `DT_U8` support), reverse-mode AD, fusion, GPT-2 (`hf_gpt2.aln`), Llama-3/Qwen (`hf_llama.aln`), BPE (`bpe.aln`), LoRA (`lora.aln`), `pytree_uniq.aln`, `defkernel.aln`, `triton.aln` (`deftile` certifying tile GPU DSL), and `M8` Full-Stack Verifiability (`0690563`, 123 Lean 4 `0 sorry` theorems, 1,066 VCs, 811 kernel certs, turnkey JSON proof certificate).
@@ -417,7 +418,7 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
     - `POST /v1/adapters` (disabled by default; enabled ONLY with `--allow-adapter-api --adapter-dir <dir>`, strictly rejecting `..`, symlinks/absolute escapes outside `<dir>`, and validating all tensor shapes before publishing!).
   - **Stop-String Trailing Byte Buffer**: Buffers up to `max_stop_bytes - 1` trailing UTF-8 bytes (never splitting a multi-byte UTF-8 sequence across chunks!) before emitting SSE deltas so multi-token stop strings are never partially leaked; matched stop text is stripped from output while `completion_tokens` counts all generated tokens consistently.
   - Emits standard `finish_reason` (`"stop"` | `"length"`), optional final usage chunk when `stream_options.include_usage == true`, and terminal `data: [DONE]\n\n` verified round-trip with `lib/exp/sse.aln`'s `parse-openai-stream`.
-- **`examples/ml/serve_llm.aln`** (`--acr`, `lib/acr_http.aln`):
+- **`examples/ml/serve_llm.aln`** (`--acr`, `lib/acr_http.aln`): The runnable example runs a real Coordinator Actor (bounded FCFS waiting queue with HTTP 429, per-token SSE through the UTF-8 stop-string buffer, acknowledged cancel on client disconnect, monitor-based cleanup of dead handler actors, and live `/health` counters) over a deterministic byte-level generator. It does not wire `infer_engine` into HTTP or expose `/v1/adapters`. The intended integration is:
   - **Coordinator Actor Protocol**:
     - Messages: `(:submit req_id params reply_pid)`, `(:cancel req_id)`, `(:publish_weights ...)`, `(:register_adapter ...)`, `(:shutdown reply_pid)`.
     - Idle -> blocking `receive`; active -> non-blocking mailbox drain before each `sched-step`.
