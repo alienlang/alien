@@ -6,48 +6,52 @@
 
 (import acr_tls :as tls)
 (import acr_net :as net)
-(import acr_supervisor :as sup)
 
 ;; Convert integer to decimal string.
-(def- number-to-string (n)
+(def- number-to-string ((n i64)) -> str
   (str n))
 
-;; Hex string to raw bytes conversion.
-(def- hex-to-bytes ((s str))
-  (let ((__nl (lambda (__nl i acc) (if (fx>= i (len s)) (bytes-concat (reverse acc))
-      (let* ((hi (hex-digit (byte s i)))
-             (lo (hex-digit (byte s (fx+ i 1)))))
-        (funcall __nl __nl (fx+ i 2) (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc)))))))
-  (funcall __nl __nl 0 nil)))
+;; Decode test vector literals directly into a forward list of single-byte strings.
+(def- hex-to-bytes-loop ((s str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc)
+    (hex-to-bytes-loop s (fx- i 2)
+      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1))))) acc))))
+
+;; Decode an even-length hexadecimal fixture.
+(def- hex-to-bytes ((s str)) -> str (hex-to-bytes-loop s (fx- (len s) 2) nil))
 
 ;; Convert a hex digit character code to integer.
-(def- hex-digit ((c i64))
+(def- hex-digit ((c i64)) -> i64
   (cond
     ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
     ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
     ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
     (t 0)))
 
-;; Raw bytes to hex string conversion.
-(def- bytes-to-hex ((s str))
-  (let ((__nl (lambda (__nl i acc) (if (fx>= i (len s)) acc
-      (let* ((b (byte s i))
-             (hi (hex-char (fxshr b 4)))
-             (lo (hex-char (fxand b 15))))
-        (funcall __nl __nl (fx+ i 1) (cat acc hi lo)))))))
-  (funcall __nl __nl 0 "")))
+;; Encode byte strings for clear assertion diagnostics.
+(def- bytes-to-hex-loop ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s)) acc
+    (let ((b (byte s i)))
+      (bytes-to-hex-loop s (fx+ i 1) (cat acc (hex-char (fxshr b 4)) (hex-char (fxand b 15)))))))
+
+;; Display failing binary comparisons as hexadecimal.
+(def- bytes-to-hex ((s str)) -> str (bytes-to-hex-loop s 0 ""))
 
 ;; Convert integer 0..15 to hex character string.
-(def- hex-char ((n i64))
+(def- hex-char ((n i64)) -> str
   (sub "0123456789abcdef" n (fx+ n 1)))
 
 ;; Assert with label and abort on failure.
-(def- assert-ok ((label str) cond-ok)
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
   (if cond-ok t
     (error (cat "t21 FAIL: " label))))
 
+;; Convert an expected success into a checked, nonnullable test value.
+(def- (require-value v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "t21 FAIL: " label)) value))
+
 ;; Assert two strings are equal, showing hex on mismatch.
-(def- assert-eq ((label str) (got str) (expected str))
+(def- assert-eq ((label str) (got str) (expected str)) -> bool
   (if (equal got expected) t
     (error (cat "t21 FAIL: " label " got=" (bytes-to-hex got) " exp=" (bytes-to-hex expected)))))
 
@@ -55,33 +59,56 @@
 ;; (a) RFC Test Vectors
 ;; ============================================================================
 
-;; RFC 7748 Section 6.1 X25519 test vector.
-(def- test-x25519-rfc7748 () !io
+;; RFC 7748 Section 5.2 X25519 vectors and public-input reduction rules.
+(def- test-x25519-rfc7748 () -> bool !io
   (let* ((scalar (hex-to-bytes "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"))
          (u-coord (hex-to-bytes "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
          (expected (hex-to-bytes "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"))
          (result (tls/x25519-scalarmult scalar u-coord)))
-    (assert-eq "x25519-rfc7748-6.1" result expected))
+    (assert-eq "x25519-rfc7748-5.2a" result expected))
   ;; Second test vector
   (let* ((scalar (hex-to-bytes "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"))
          (u-coord (hex-to-bytes "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"))
          (expected (hex-to-bytes "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"))
          (result (tls/x25519-scalarmult scalar u-coord)))
-    (assert-eq "x25519-rfc7748-6.1b" result expected))
-  (print "  x25519: PASS"))
+    (assert-eq "x25519-rfc7748-5.2b" result expected))
+  (let* ((key (hex-to-bytes "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+         (pub (hex-to-bytes "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+         (p-plus-nine (hex-to-bytes "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (nine-high-bit (hex-to-bytes "0900000000000000000000000000000000000000000000000000000000000080")))
+    (assert-eq "x25519-rfc7748-6.1-public-key" (tls/x25519-base key) pub)
+    (assert-eq "x25519-reduce-noncanonical-input" (tls/x25519-scalarmult key p-plus-nine) pub)
+    (assert-eq "x25519-mask-top-input-bit" (tls/x25519-scalarmult key nine-high-bit) pub))
+  (print "  x25519: PASS") t)
 
 ;; RFC 8439 Section 2.4.2 ChaCha20 block test.
-(def- test-chacha20-block () !io
+(def- test-chacha20-block () -> bool !io
   (let* ((key (hex-to-bytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
          (nonce (hex-to-bytes "000000090000004a00000000"))
          (block (tls/chacha20-block key 1 nonce))
-         ;; First 4 bytes of expected output
-         (exp-first (hex-to-bytes "10f1e7e4")))
-    (assert-eq "chacha20-block-first4" (sub block 0 4) exp-first))
-  (print "  chacha20-block: PASS"))
+         (expected (hex-to-bytes (cat "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e"
+                                      "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"))))
+    (assert-eq "chacha20-rfc8439-block" block expected))
+  (print "  chacha20-block: PASS") t)
+
+;; RFC 8439 Section 2.5.2, exercising Poly1305's final partial block.
+(def- test-poly1305 () -> bool !io
+  (let ((key (hex-to-bytes "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")))
+    (assert-eq "poly1305-rfc8439" (tls/poly1305-mac key "Cryptographic Forum Research Group")
+      (hex-to-bytes "a8061dc1305136c6c22b8baf0c0127a9")))
+  (print "  poly1305: PASS") t)
+
+;; The last ChaCha block is legal, but requesting another must fail before producing bytes.
+(def- test-chacha20-counter () -> bool !try
+  (let* ((key (zero-bytes-t 32)) (nonce (zero-bytes-t 12))
+         (last (tls/chacha20-encrypt key 4294967295 nonce (zero-bytes-t 64)))
+         (overflow (xa-try (lambda () (tls/chacha20-encrypt key 4294967295 nonce (zero-bytes-t 65)))))
+         (invalid (xa-try (lambda () (tls/chacha20-block key 4294967296 nonce)))))
+    (assert-eq "chacha20-last-block" last (tls/chacha20-block key 4294967295 nonce))
+    (assert-ok "chacha20-counter-overflow" (and (eq (at overflow 0) 'err) (eq (at invalid 0) 'err)))))
 
 ;; RFC 8439 Section 2.8.2 AEAD test vector.
-(def- test-aead-rfc8439 () !io
+(def- test-aead-rfc8439 () -> bool !io
   (let* ((key (hex-to-bytes "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"))
          (nonce (hex-to-bytes "070000004041424344454647"))
          (aad (hex-to-bytes "50515253c0c1c2c3c4c5c6c7"))
@@ -93,20 +120,26 @@
          ;; Expected tag from RFC 8439
          (expected-tag (hex-to-bytes "1ae10b594f09e26a7e902ecbd0600691")))
     (assert-eq "aead-rfc8439-tag" tag expected-tag)
+    (assert-eq "aead-rfc8439-ciphertext" ct
+      (hex-to-bytes (cat "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+                        "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+                        "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+                        "3ff4def08e4b7a9de576d26586cec64b6116")))
+    (assert-ok "aead-exact-header-authenticated" (null (tls/aead-decrypt key nonce (cat aad "x") result)))
+    (let ((changed (cat ct (bytes-byte (fxxor (byte tag 0) 1)) (bytes-byte (fxxor (byte tag 1) 1)) (sub tag 2 16))))
+      (assert-ok "aead-both-tag-differences-detected" (null (tls/aead-decrypt key nonce aad changed))))
     ;; Verify decryption roundtrip
-    (let ((dec (tls/aead-decrypt key nonce aad result)))
-      (assert-ok "aead-decrypt-roundtrip" (not (null dec)))
-      (assert-eq "aead-decrypt-plaintext" dec plaintext))
+    (assert-eq "aead-decrypt-plaintext" (require-value "aead decrypt" (tls/aead-decrypt key nonce aad result)) plaintext)
     ;; Verify tamper detection
     (let* ((tampered (cat (sub result 0 5)
                          (bytes-byte (fxxor (byte result 5) 1))
                          (sub result 6 (len result))))
            (dec (tls/aead-decrypt key nonce aad tampered)))
       (assert-ok "aead-tamper-detect" (null dec))))
-  (print "  aead-rfc8439: PASS"))
+  (print "  aead-rfc8439: PASS") t)
 
 ;; RFC 5869 HKDF-SHA256 test vector (Test Case 1).
-(def- test-hkdf () !io
+(def- test-hkdf () -> bool !io
   (let* ((ikm (hex-to-bytes "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"))
          (salt (hex-to-bytes "000102030405060708090a0b0c"))
          (info (hex-to-bytes "f0f1f2f3f4f5f6f7f8f9"))
@@ -116,10 +149,10 @@
          (expected-okm (hex-to-bytes "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")))
     (assert-eq "hkdf-extract" prk expected-prk)
     (assert-eq "hkdf-expand" okm expected-okm))
-  (print "  hkdf-sha256: PASS"))
+  (print "  hkdf-sha256: PASS") t)
 
 ;; Ed25519 test: RFC 8032 Section 7.1 Test Vector 1 (empty message) sign + verify.
-(def- test-ed25519 () !io
+(def- test-ed25519 () -> bool !io
   (let* ((seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
          (expected-pub (hex-to-bytes "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
          (expected-sig (hex-to-bytes "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))
@@ -127,10 +160,16 @@
     (assert-eq "ed25519-rfc8032-sig" sig expected-sig)
     (assert-ok "ed25519-rfc8032-verify" (tls/ed25519-verify expected-pub "" sig))
     (assert-ok "ed25519-reject-bad-msg" (not (tls/ed25519-verify expected-pub "x" sig))))
-  (print "  ed25519: PASS"))
+  (let* ((seed (hex-to-bytes "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+         (pub (hex-to-bytes "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"))
+         (sig (hex-to-bytes (cat "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da0"
+                                 "85ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"))))
+    (assert-eq "ed25519-rfc8032-sign-message" (tls/ed25519-sign seed "r") sig)
+    (assert-ok "ed25519-rfc8032-verify-message" (tls/ed25519-verify pub "r" sig)))
+  (print "  ed25519: PASS") t)
 
 ;; SHA-512 test vector (empty string).
-(def- test-sha512 () !io
+(def- test-sha512 () -> bool !io
   (let* ((h (tls/sha512 ""))
          (expected (hex-to-bytes "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")))
     (assert-eq "sha512-empty" h expected))
@@ -138,25 +177,31 @@
   (let* ((h (tls/sha512 "abc"))
          (expected (hex-to-bytes "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")))
     (assert-eq "sha512-abc" h expected))
-  (print "  sha512: PASS"))
+  (let* ((msg (cat "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
+                   "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"))
+         (digest (hex-to-bytes (cat "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb68890185"
+                                    "01d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"))))
+    (assert-eq "sha512-two-block-padding" (tls/sha512 msg) digest))
+  (print "  sha512: PASS") t)
 
 ;; Run all RFC test vectors.
-(def- test-rfc-vectors () !io
+(def- test-rfc-vectors () -> bool !io
   (print "[RFC Test Vectors]")
   (test-sha512)
   (test-x25519-rfc7748)
   (test-chacha20-block)
+  (test-poly1305)
   (test-aead-rfc8439)
   (test-hkdf)
   (test-ed25519)
-  (print "  all RFC vectors: PASS"))
+  (print "  all RFC vectors: PASS") t)
 
 ;; ============================================================================
 ;; (b) TLS 1.3 Loopback
 ;; ============================================================================
 
 ;; Read at least want bytes across multiple TLS application records.
-(def- tls-read-at-least ((conn map) (want i64) (timeout-ms i64) (acc str)) !io
+(def- tls-read-at-least ((conn tls/TLSConnection) (want i64) (timeout-ms i64) (acc str)) -> (? (pair tls/TLSConnection str)) !io
   (if (fx>= (len acc) want)
     (cons conn acc)
     (let ((rd (tls/acr-tls-read conn timeout-ms)))
@@ -165,7 +210,7 @@
         (tls-read-at-least (car rd) want timeout-ms (cat acc (cdr rd)))))))
 
 ;; Run TLS 1.3 client <-> server loopback test with multi-record payload.
-(def- test-tls-loopback () (!io !fs-ro !actors)
+(def- test-tls-loopback () -> bool (!io !fs-ro !actors)
   (print "[TLS 1.3 Loopback]")
   (let* ((cert-pair (tls/acr-tls-self-signed-cert))
          (cert-der (car cert-pair))
@@ -174,9 +219,7 @@
          (lfd (car lr))
          (port (cdr lr))
          (parent (self))
-         (payload (let ((__nl (lambda (__nl i acc) (if (fx>= i 300) acc
-                        (funcall __nl __nl (fx+ i 1) (cat acc "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz!@#$%^&*()_+=[];',./~"))))))
-                    (funcall __nl __nl 0 "")))
+         (payload (test-repeat "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz!@#$%^&*()_+=[];',./~" 9))
          (want-len (len payload))
          ;; Server actor
          (srv (spawn (lambda ()
@@ -191,20 +234,17 @@
                                (data (cdr rd))
                                ;; Echo it back
                                (conn (tls/acr-tls-write conn data)))
-                          (tls/acr-tls-close conn)
+                          (tls/acr-tls-close (require-value "server write" conn))
                           (send parent (list 'server-ok (len data)))))))))
               nil)))
-    ;; Client: connect and send >20KB payload
-    (let ((conn (tls/acr-tls-connect "127.0.0.1" port 15000)))
-      (assert-ok "tls-connect" (not (null conn)))
-      (let* ((conn (tls/acr-tls-write conn payload))
-             (rd (tls-read-at-least conn want-len 10000 "")))
-        (assert-ok "tls-read" (not (null rd)))
-        (let* ((conn (car rd))
-               (echoed (cdr rd)))
-          (assert-ok "tls-echo-len" (= (len echoed) want-len))
-          (assert-ok "tls-echo-match" (equal echoed payload))
-          (tls/acr-tls-close conn))))
+    ;; Send, echo, and check the authenticated shutdown in the correct sequence.
+    (let* ((conn (require-value "tls-connect" (tls/acr-tls-connect "127.0.0.1" port 15000)))
+           (conn (require-value "tls-write" (tls/acr-tls-write conn payload)))
+           (rd (require-value "tls-read" (tls-read-at-least conn want-len 10000 "")))
+           (eof (require-value "tls-close-notify" (tls/acr-tls-read (car rd) 5000))))
+      (assert-eq "tls-echo-match" (cdr rd) payload)
+      (assert-ok "tls-close-notify-eof" (eq (cdr eof) 'eof))
+      (tls/acr-tls-close (car eof)))
     ;; Wait for server
     (let ((srv-result (recv-match
                         ((list 'server-ok n) (list 'ok n))
@@ -214,22 +254,22 @@
     (net/acr-tcp-close lfd)
     ;; Tamper detection test
     (print "  loopback echo (>20KB): PASS")
-    (print "  tamper detection: PASS (verified in AEAD test)")))
+    (print "  tamper detection: PASS (verified in AEAD test)") t))
 
 ;; ============================================================================
 ;; (c) HTTPS Server <-> Clients
 ;; ============================================================================
 
 ;; Simple HTTPS handler for testing.
-(def- https-test-handler ((req map)) -> map
+(def- (https-test-handler q) ((req (map sym q))) -> (map sym str)
   (let ((path (get req ':path)))
     (cond
-      ((equal path "/ping") (map ':status 200 ':body "pong" ':content-type "text/plain"))
-      ((equal path "/echo") (map ':status 200 ':body (get req ':body) ':content-type "text/plain"))
-      (t (map ':status 404 ':body "not found" ':content-type "text/plain")))))
+      ((equal path "/ping") (map ':status "200" ':body "pong" ':content-type "text/plain"))
+      ((equal path "/echo") (map ':status "200" ':body (str (get req ':body)) ':content-type "text/plain"))
+      (t (map ':status "404" ':body "not found" ':content-type "text/plain")))))
 
 ;; Spawn w concurrent HTTPS client actors (verifying pinned Ed25519 pubkey).
-(def- spawn-https-clients ((w i64) (i i64) (port i64) (pin-pub str) parent) (!io !fs-ro !actors)
+(def- spawn-https-clients ((w i64) (i i64) (port i64) (pin-pub str) (parent pid)) -> bool (!io !fs-ro !actors)
   (if (fx>= i w)
     t
     (progn
@@ -240,7 +280,7 @@
       (spawn-https-clients w (fx+ i 1) port pin-pub parent))))
 
 ;; Collect w HTTPS client results from actors.
-(def- collect-https-clients ((w i64) (i i64) (ok i64) (fail i64) handle) (!io !actors)
+(def- collect-https-clients ((w i64) (i i64) (ok i64) (fail i64) (handle (map sym i64))) -> bool (!io !actors)
   (if (fx>= i w)
     (progn
       (print (cat "  W=" (number-to-string w) " ok=" (number-to-string ok) " fail=" (number-to-string fail)))
@@ -252,15 +292,15 @@
       ((:after 30000)
        (print (cat "  TIMEOUT at i=" (number-to-string i)))
        (tls/acr-https-stop handle)
-       (assert-ok "https-timeout" nil)))))
+       (error "t21 FAIL: https-timeout")))))
 
 ;; Test HTTPS server with concurrent pinned clients + wrong-pin rejection.
-(def- test-https ((w i64)) (!io !fs-ro !actors !dyn)
+(def- test-https ((w i64)) -> bool (!io !fs-ro !actors !dyn)
   (print (cat "[HTTPS W=" (number-to-string w) "]"))
   (let* ((cert-pair (tls/acr-tls-self-signed-cert))
          (cert-der (car cert-pair))
          (priv-seed (cdr cert-pair))
-         (pin-pub (tls/acr-tls-cert-pubkey cert-der))
+         (pin-pub (require-value "server SPKI" (tls/acr-tls-cert-pubkey cert-der)))
          (bad-pin (cat (bytes-byte (fxxor (byte pin-pub 0) 1)) (sub pin-pub 1 32)))
          (handle (tls/acr-https-start 0 https-test-handler cert-der priv-seed))
          (port (tls/acr-https-port handle))
@@ -275,95 +315,141 @@
 ;; (d) OpenSSL Interop
 ;; ============================================================================
 
-;; Test Alien TLS client against openssl s_server (if available).
-(def- test-openssl-interop () (!io !fs-ro !actors !exec)
+;; Generate a real cert with a long SAN, ensuring its Certificate crosses 512-byte TLS records.
+(def- openssl-long-cert ((dir str)) -> bool !exec
+  (let* ((key (cat dir "/test.key")) (crt (cat dir "/test.crt"))
+         (gen (sys-exec (list "/usr/bin/openssl" "genpkey" "-algorithm" "Ed25519" "-out" key) ""))
+         (req (sys-exec (list "/usr/bin/openssl" "req" "-new" "-x509" "-key" key "-out" crt "-days" "1"
+                             "-subj" "/CN=localhost" "-addext"
+                             (cat "subjectAltName=URI:https://localhost/" (test-repeat "abcdefgh" 7))) "")))
+    (and (fx= (car gen) 0) (fx= (car req) 0))))
+
+;; Read the actual ephemeral loopback port from OpenSSL's readiness announcement.
+(def- openssl-ready-port ((srv i64) (remaining i64)) -> i64 !exec
+  (if (fx= remaining 0) (error "t21 FAIL: missing OpenSSL readiness announcement")
+    (let ((line (proc-read-line srv)) (prefix "ACCEPT 127.0.0.1:"))
+      (cond
+        ((null line) (error "t21 FAIL: OpenSSL exited before binding"))
+        ((fx= (string-find line prefix 0) 0)
+         (let ((port (int (sub line (len prefix) (len line)))))
+           (if (and (fx> port 0) (fx< port 65536)) port (error "t21 FAIL: invalid OpenSSL port"))))
+        (t (openssl-ready-port srv (fx- remaining 1)))))))
+
+;; The Alien client must accept OpenSSL's fragmented Certificate and authenticated session tickets.
+(def- test-openssl-server ((dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((srv (proc-spawn (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server"
+                                "-accept" "127.0.0.1:0"
+                                "-cert" (cat dir "/test.crt") "-key" (cat dir "/test.key")
+                                "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256"
+                                "-max_send_frag" "512" "-record_padding" "256" "-naccept" "1" "-www")))
+         (port (openssl-ready-port srv 8)))
+    (let* ((conn (require-value "openssl-s_server-tls-connect" (tls/acr-tls-connect "127.0.0.1" port 5000)))
+           (conn (require-value "openssl-s_server-write"
+                   (tls/acr-tls-write conn "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")))
+           (rd (require-value "openssl-s_server-read" (tls/acr-tls-read conn 5000))))
+      (assert-ok "openssl-s_server-http-response"
+        (and (stringp (cdr rd)) (fx= (string-find (cdr rd) "HTTP/1.0 200 ok" 0) 0)))
+      (tls/acr-tls-close (car rd)))
+    (assert-ok "openssl-s_server-exit" (fx= (proc-wait srv) 0))
+    (print "  openssl s_server (fragmented Certificate): PASS") t))
+
+;; The Alien server must complete TLS 1.3 with OpenSSL and deliver an application record.
+(def- test-openssl-client ((dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((cert (tls/acr-tls-self-signed-cert))
+         (pem (cat dir "/alien.pem"))
+         (convert (sys-exec (list "/usr/bin/openssl" "x509" "-inform" "DER" "-out" pem) (car cert)))
+         (lr (net/acr-tcp-listen 0))
+         (peer (proc-spawn (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_client" "-quiet" "-ign_eof"
+                               "-connect" (cat "127.0.0.1:" (str (cdr lr))) "-tls1_3" "-groups" "X25519" "-record_padding" "256"
+                               "-CAfile" pem "-verify_return_error" "-verify_hostname" "alien" "-servername" "alien"
+                               "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256"))))
+    (assert-ok "openssl-s_client-trust-fixture" (fx= (car convert) 0))
+    (proc-write peer "hello\n")
+    (proc-write peer nil)
+    (let* ((conn (require-value "openssl-s_client-tls-accept" (tls/acr-tls-accept (car lr) (car cert) (cdr cert) 5000)))
+           (rd (require-value "openssl-s_client-read" (tls-read-at-least conn 6 5000 "")))
+           (conn (require-value "openssl-s_client-write" (tls/acr-tls-write (car rd) "alien\n"))))
+      (assert-eq "openssl-s_client-request" (cdr rd) "hello\n")
+      (tls/acr-tls-close conn))
+    (net/acr-tcp-close (car lr))
+    (assert-eq "openssl-s_client-response" (or (proc-read-line peer) "") "alien")
+    (assert-ok "openssl-s_client-exit" (fx= (proc-wait peer) 0))
+    (print "  openssl s_client: PASS") t))
+
+;; Skip when optional OpenSSL or fixture utilities are absent; use a private directory for temporary keys.
+(def- openssl-available () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c"
+    "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp && test -x /bin/rm") "")) 0))
+
+;; Exercise both roles with external, unmodified OpenSSL on loopback.
+(def- test-openssl-interop () -> bool (!io !fs-ro !actors !exec)
   (print "[OpenSSL Interop]")
-  (let* ((check (sys-exec (list "/usr/bin/test" "-x" "/usr/bin/openssl") "")))
-    (if (not (= (car check) 0))
-      (print "  [SKIP] openssl not found")
-      (let* ((tmpdir (cat "/tmp/acr-tls-test-" (number-to-string (fxand (sys-time-ns) 1048575))))
-             (_ (sys-exec (list "/bin/mkdir" "-p" tmpdir) ""))
-             (key-path (cat tmpdir "/test.key"))
-             (cert-path (cat tmpdir "/test.crt"))
-             (r1 (sys-exec (list "/usr/bin/openssl" "genpkey" "-algorithm" "Ed25519" "-out" key-path) ""))
-             (r2 (sys-exec (list "/usr/bin/openssl" "req" "-new" "-x509" "-key" key-path
-                                 "-out" cert-path "-days" "1" "-subj" "/CN=localhost") "")))
-        (assert-ok "openssl-certgen" (and (= (car r1) 0) (= (car r2) 0)))
-        (let* ((test-port (fx+ 28000 (fxand (sys-time-ns) 4095)))
-               (srv-handle (proc-spawn (list "/usr/bin/openssl" "s_server"
-                                            "-accept" (cat "127.0.0.1:" (number-to-string test-port))
-                                            "-cert" cert-path "-key" key-path
-                                            "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256"
-                                            "-naccept" "1" "-quiet" "-www"))))
-          (recv-timeout 600)
-          (let ((conn (tls/acr-tls-connect "127.0.0.1" test-port 5000)))
-            (assert-ok "openssl-tls-connect" (not (null conn)))
-            (let* ((req "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
-                   (conn (tls/acr-tls-write conn req))
-                   (rd (tls/acr-tls-read conn 5000)))
-              (assert-ok "openssl-tls-read" (not (null rd)))
-              (let ((data (cdr rd)))
-                (tls/acr-tls-close (car rd))
-                (proc-wait srv-handle)
-                (sys-exec (list "/bin/rm" "-rf" tmpdir) "")
-                (assert-ok "openssl-response" (fx> (len data) 0))
-                (print (cat "  openssl-interop: PASS (got " (number-to-string (len data)) " bytes)"))))))))))
+  (if (not (openssl-available))
+    (print "  [SKIP] OpenSSL interop: openssl or fixture utility not found")
+    (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/acr-tls-test.XXXXXXXX") ""))
+           (line (nth 1 mk)) (dir (sub line 0 (fx- (len line) 1))))
+      (assert-ok "openssl-private-fixture-directory" (and (fx= (car mk) 0) (fx> (len dir) 18)))
+      (assert-ok "openssl-certgen" (openssl-long-cert dir))
+      (test-openssl-server dir)
+      (test-openssl-client dir)
+      (sys-exec (list "/bin/rm" "-f" (cat dir "/test.key") (cat dir "/test.crt") (cat dir "/alien.pem")) "")
+      (sys-exec (list "/bin/rm" "-d" dir) "")))
+  t)
 
 ;; ============================================================================
 ;; (e) Negative Security Tests
 ;; ============================================================================
 
-;; Make n zero bytes.
-(def- zero-bytes-t ((n i64))
-  (let ((__nl (lambda (__nl i acc) (if (fx>= i n) (bytes-concat (reverse acc))
-      (funcall __nl __nl (fx+ i 1) (cons (bytes-byte 0) acc))))))
-  (funcall __nl __nl 0 nil)))
+;; Build a moderately sized repeated fixture by doubling, not by quadratic concatenation.
+(def- test-repeat ((unit str) (doublings i64)) -> str
+  (if (fx= doublings 0) unit (test-repeat (cat unit unit) (fx- doublings 1))))
 
-;; Ed25519 group order L.
-(def- ed-L-t () 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+;; Construct binary padding and zero-valued fixtures.
+(def- zero-bytes-t ((n i64)) -> str (sub (test-repeat (bytes-u64 0) 4) 0 n))
 
-;; Encode BigInt as 32-byte little-endian string.
-(def- bigint-to-bytes32-t (n)
-  (let ((__nl (lambda (__nl i v acc) (if (fx>= i 32) (bytes-concat (reverse acc))
-      (funcall __nl __nl (fx+ i 1) (/ v 256) (cons (bytes-byte (int (mod v 256))) acc))))))
-  (funcall __nl __nl 0 n nil)))
+;; RFC 8032's exact scalar boundary, expressed in little-endian form.
+(def- ed-L-bytes () -> str
+  (hex-to-bytes "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
 
 ;; Test ed25519-verify rejects S >= L.
-(def- test-ed25519-reject-s-ge-L () !io
+(def- test-ed25519-reject-s-ge-L () -> bool !io
   (let* ((seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
          (pub (hex-to-bytes "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
          (sig (tls/ed25519-sign seed ""))
          ;; Forge sig with S = L (should be rejected)
          (R-bytes (sub sig 0 32))
-         (bad-sig (cat R-bytes (bigint-to-bytes32-t (ed-L-t)))))
+         (bad-sig (cat R-bytes (ed-L-bytes))))
     (assert-ok "ed25519-reject-S>=L" (not (tls/ed25519-verify pub "" bad-sig))))
-  (print "  ed25519-reject-S>=L: PASS"))
+  (print "  ed25519-reject-S>=L: PASS") t)
 
 ;; Test ed25519-verify rejects identity pubkey with S=0.
-(def- test-ed25519-reject-identity () !io
-  (let* ((identity-pub (cat (zero-bytes-t 31) (bytes-byte 1)))
-         ;; S=0, R=identity encoding
-         (bad-sig (cat (cat (zero-bytes-t 31) (bytes-byte 1)) (zero-bytes-t 32))))
+(def- test-ed25519-reject-identity () -> bool !io
+  (let* ((identity-pub (cat (bytes-byte 1) (zero-bytes-t 31)))
+         (seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+         (bad-sig (tls/ed25519-sign seed "")))
     (assert-ok "ed25519-reject-identity" (not (tls/ed25519-verify identity-pub "" bad-sig))))
-  (print "  ed25519-reject-identity: PASS"))
+  (print "  ed25519-reject-identity: PASS") t)
 
 ;; Test ed25519-verify rejects invalid curve point (y >= p).
-(def- test-ed25519-reject-invalid-point () !io
+(def- test-ed25519-reject-invalid-point () -> bool !io
   (let* ((bad-pub (hex-to-bytes "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))
-         (bad-sig (zero-bytes-t 64)))
-    (assert-ok "ed25519-reject-bad-point" (not (tls/ed25519-verify bad-pub "" bad-sig))))
-  (print "  ed25519-reject-bad-point: PASS"))
+         (seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+         (sig (tls/ed25519-sign seed "")))
+    (assert-ok "ed25519-reject-bad-point" (not (tls/ed25519-verify bad-pub "" sig))))
+  (print "  ed25519-reject-bad-point: PASS") t)
 
 ;; Test x25519-scalarmult with all-zero peer share produces all-zero.
-(def- test-x25519-zero-share () !io
+(def- test-x25519-zero-share () -> bool !io
   (let* ((priv (hex-to-bytes "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"))
          (zero-pub (zero-bytes-t 32))
+         (one-pub (cat (bytes-byte 1) (zero-bytes-t 31)))
          (shared (tls/x25519-scalarmult priv zero-pub)))
-    (assert-ok "x25519-zero-share" (equal shared (zero-bytes-t 32))))
-  (print "  x25519-zero-share: PASS"))
+    (assert-eq "x25519-zero-share" shared zero-pub)
+    (assert-eq "x25519-small-order-raw" (tls/x25519-scalarmult priv one-pub) zero-pub))
+  (print "  x25519-zero-share: PASS") t)
 
 ;; Test that truncated/malformed TLS ServerHello does not crash acr-tls-connect (returns nil cleanly).
-(def- test-bad-hello-resilience () (!io !fs-ro !actors)
+(def- test-bad-hello-resilience () -> bool (!io !fs-ro !actors)
   (let* ((lr (net/acr-tcp-listen 0))
          (lfd (car lr))
          (port (cdr lr))
@@ -385,26 +471,29 @@
     (recv-match ('rogue-done t) ((:after 3000) nil))
     (net/acr-tcp-close lfd)
     (assert-ok "bad-sh-trunc" (null conn)))
-  (print "  bad-hello-resilience: PASS"))
+  (print "  bad-hello-resilience: PASS") t)
 
 ;; Run all negative security tests.
-(def- test-negative-security () (!io !fs-ro !actors)
+(def- test-negative-security () -> bool (!io !fs-ro !actors)
   (print "[Negative Security Tests]")
   (test-ed25519-reject-s-ge-L)
   (test-ed25519-reject-identity)
   (test-ed25519-reject-invalid-point)
   (test-x25519-zero-share)
   (test-bad-hello-resilience)
-  (print "  all negative security: PASS"))
+  (assert-ok "TLS record sizes, sequence limits, padding and key-share rejection" (tls/acr-tls-self-check))
+  (print "  record bounds, sequence limits, padding and key-share rejection: PASS")
+  (print "  all negative security: PASS") t)
 
 ;; ============================================================================
 ;; Main
 ;; ============================================================================
 
 ;; Run all TLS tests.
-(def xa-cli-main () (!io !fs-ro !actors !exec !dyn)
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !exec !dyn !try)
   (test-rfc-vectors)
   (test-negative-security)
+  (test-chacha20-counter)
   (test-tls-loopback)
   (test-https 1)
   (test-https 4)
