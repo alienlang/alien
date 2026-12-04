@@ -1,0 +1,198 @@
+;;; tests/acr/t_hunt_r29_cluster_hardening.aln -- Round 29 adversarial regressions for acr_cluster
+;;; Covers cluster-tls-listen 15-disconnect survival, HoL DoS isolation, invalid seed/port errors,
+;;; tls-read-frame shared deadline, trailing-byte rejection, self-peering guard, malformed wire
+;;; resilience, and deterministic conflict convergence on cluster-connect.
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_cluster :as cl)
+
+;; Abort with a focused diagnostic when ok is false.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_hunt_r29_cluster FAIL: " label))))
+
+;; Require a non-nil value or abort with label.
+(def- (require-val a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "t_hunt_r29_cluster FAIL: nil " label)) v))
+
+;; Open and immediately close n TCP connections to port to verify server survival.
+(def- spam-disconnects ((port i64) (n i64)) -> bool !io
+  (if (fx<= n 0)
+    t
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+      (if (not (null fd)) (net/acr-tcp-close fd) nil)
+      (spam-disconnects port (fx- n 1)))))
+
+;; Encode a 4-byte big-endian unsigned integer.
+(def- u32-be ((n i64)) -> str
+  (cat (bytes-byte (fxand (fxshr n 24) 255))
+       (bytes-byte (fxand (fxshr n 16) 255))
+       (bytes-byte (fxand (fxshr n 8) 255))
+       (bytes-byte (fxand n 255))))
+
+;; Trickle s one TLS application record per byte spaced by delay-ms.
+(def- trickle-tls ((conn tls/TLSConnection) (s str) (i i64) (delay-ms i64)) -> bool (!io !actors)
+  (if (fx>= i (len s))
+    (progn (tls/acr-tls-close conn) t)
+    (let ((c2 (tls/acr-tls-write conn (sub s i (fx+ i 1)))))
+      (if (null c2)
+        nil
+        (progn
+          (recv-match ((:after delay-ms) nil))
+          (trickle-tls c2 s (fx+ i 1) delay-ms))))))
+
+;; Verify cluster-tls-listen validation, rapid-disconnect survival, and HoL DoS isolation.
+(def- test-cluster-tls-server-hardening () -> bool (!io !fs-ro !actors !try !dyn)
+  (let* ((cert (tls/acr-tls-self-signed-cert))
+         (pub (require-val "cl-pub" (tls/acr-tls-cert-pubkey (car cert))))
+         (bad-seed (xa-try (lambda () (cl/cluster-tls-listen 0 (car cert) "short" (lambda ((s str)) s))))))
+    (assert-ok "bad-priv-seed-rejected" (and (vecp bad-seed) (eq (at bad-seed 0) 'err)))
+    (let* ((lst (cl/cluster-tls-listen 0 (car cert) (cdr cert) (lambda ((s str)) (cat "echo:" s))))
+           (port (cl/cluster-tls-port lst)))
+      ;; 1. 15 rapid TCP connect-and-close attempts must NOT kill tls-accept-loop.
+      (spam-disconnects port 15)
+      (recv-match ((:after 80) nil))
+      (let* ((c1 (require-val "survive-disconnects" (cl/cluster-tls-connect-pinned "127.0.0.1" port pub 2000)))
+             (r1 (require-val "survive-rpc" (cl/cluster-tls-send c1 "ping" 2000))))
+        (assert-ok "survive-rpc-body" (equal (cdr r1) "echo:ping"))
+        (cl/cluster-tls-close (car r1)))
+      ;; 2. An idle TCP client must NOT block a legitimate peer handshake (no 60s HoL DoS).
+      (let ((idle (require-val "idle-fd" (net/acr-tcp-connect-opt "127.0.0.1" port 1000))))
+        (recv-match ((:after 50) nil))
+        (let* ((t0 (sys-time-ns))
+               (c2 (require-val "hol-isolated" (cl/cluster-tls-connect-pinned "127.0.0.1" port pub 2000)))
+               (r2 (require-val "hol-rpc" (cl/cluster-tls-send c2 "fast" 2000)))
+               (ms (/ (- (sys-time-ns) t0) 1000000)))
+          (assert-ok "hol-rpc-body" (equal (cdr r2) "echo:fast"))
+          (assert-ok (cat "hol-prompt (" (str ms) " ms)") (< ms 1500))
+          (cl/cluster-tls-close (car r2)))
+        (net/acr-tcp-close idle))
+      (cl/cluster-tls-stop lst)))
+  (print "  cluster-tls-listen validation, disconnect survival & HoL isolation: PASS")
+  t)
+
+;; Verify cluster-tls-send fails closed on trailing reply bytes and enforces a single frame deadline.
+(def- test-cluster-tls-client-framing () -> bool (!io !fs-ro !actors)
+  (let* ((cert (tls/acr-tls-self-signed-cert))
+         (pub (require-val "cli-pub" (tls/acr-tls-cert-pubkey (car cert))))
+         (lr1 (require-val "trail-listen" (net/acr-tcp-listen-opt 0)))
+         (_s1 (spawn (lambda ()
+                       (let ((c (tls/acr-tls-accept (car lr1) (car cert) (cdr cert) 3000)))
+                         (if (null c)
+                           nil
+                           (let ((rd (tls/acr-tls-read c 2000)))
+                             (if (null rd)
+                               (tls/acr-tls-close c)
+                               (let ((c2 (tls/acr-tls-write (car rd) (cat (u32-be 2) "okEXTRA"))))
+                                 (if (null c2) nil (tls/acr-tls-close c2))))))))
+                     nil))
+         (conn1 (require-val "trail-conn" (cl/cluster-tls-connect-pinned "127.0.0.1" (cdr lr1) pub 2000))))
+    (assert-ok "trailing-reply-bytes-rejected" (null (cl/cluster-tls-send conn1 "q" 2000)))
+    (net/acr-tcp-close (car lr1)))
+
+  (let* ((cert (tls/acr-tls-self-signed-cert))
+         (pub (require-val "dl-pub" (tls/acr-tls-cert-pubkey (car cert))))
+         (lr2 (require-val "dl-listen" (net/acr-tcp-listen-opt 0)))
+         (_s2 (spawn (lambda ()
+                       (let ((c (tls/acr-tls-accept (car lr2) (car cert) (cdr cert) 3000)))
+                         (if (null c)
+                           nil
+                           (let ((rd (tls/acr-tls-read c 2000)))
+                             (if (null rd)
+                               (tls/acr-tls-close c)
+                               (trickle-tls (car rd) (cat (u32-be 10) "0123456789") 0 80))))))
+                     nil))
+         (conn2 (require-val "dl-conn" (cl/cluster-tls-connect-pinned "127.0.0.1" (cdr lr2) pub 2000)))
+         (t0 (sys-time-ns))
+         (res (cl/cluster-tls-send conn2 "q" 250))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (assert-ok "trickled-frame-times-out" (null res))
+    (assert-ok (cat "trickled-frame-bounded (" (str ms) " ms)") (< ms 900))
+    (net/acr-tcp-close (car lr2)))
+  (print "  cluster-tls-send trailing-byte rejection & shared frame deadline: PASS")
+  t)
+
+;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 for AArch64 ELFs on x86-64).
+(def- self-exec-prefix ((exe str)) -> (list str) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
+    (if is-a64
+      (list "/usr/local/bin/qemu-aarch64" exe)
+      (list exe))))
+
+;; Read remaining stdout lines from a child process handle until EOF.
+(def- drain-proc-loop ((h i64) (acc str)) -> str (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      acc
+      (drain-proc-loop h (cat acc ln "\n")))))
+
+;; Start cluster node on port (retrying +3 on bind collision).
+(def- cluster-start-retry ((nid i64) (port i64) (tries i64)) -> cl/ClusterNode (!net !actors !try !dyn)
+  (let ((r (xa-try (lambda () (cl/cluster-start nid port)))))
+    (cond
+      ((and (vecp r) (eq (at r 0) 'ok)) (at r 1))
+      ((fx> tries 1) (cluster-start-retry nid (fx+ port 3) (fx- tries 1)))
+      (t (cl/cluster-start nid port)))))
+
+;; Idle worker actor used for registry conflict convergence checks.
+(def- idle-svc () -> sym !actors
+  (recv)
+  'done)
+
+;; Verify self-peering rejection, malformed wire resilience, and deterministic conflict tie-breaking.
+(def- test-cluster-registry-hardening () -> bool (!io !net !actors !try !dyn)
+  (let* ((base-port (fx+ 29410 (fxmod (fxand (sys-time-ns) 1023) 500)))
+         (c1 (cluster-start-retry 1 base-port 12))
+         (reg1 (cl/cluster-reg-pid c1))
+         (w1 (spawn idle-svc nil))
+         (w2 (spawn idle-svc nil)))
+    ;; 1. Self-peering rejected; cluster-nodes stays (1).
+    (send reg1 (list 'cmd-add-peer (self) 1 "127.0.0.1" reg1))
+    (assert-ok "self-peer-rejected"
+      (recv-match ((list 'peer-connected ok) (null ok)) ((:after 2000) nil)))
+    (assert-ok "nodes-no-self-dup" (equal (cl/cluster-nodes c1) (list 1)))
+    ;; 2. Malformed remote wire messages must not crash the registry actor.
+    (send reg1 (list 'peer-reg 123 "not-a-pid"))
+    (send reg1 (list 'peer-unreg 456))
+    (send reg1 (list 'peer-hello 99))
+    (send reg1 (list 'peer-hello-ack 99))
+    (assert-ok "reg-alive-after-malformed" (cl/cluster-register c1 "conflict" w1))
+    (assert-ok "reg-whereis-w1" (equal (cl/cluster-whereis c1 "conflict") w1))
+    ;; 3. Deterministic conflict tie-breaking: higher node-id (node 2 > node 1) wins,
+    ;; while lower node-id (node 0 < node 1) does not overwrite local binding!
+    (send reg1 (list 'peer-hello-ack 0 reg1 (list (list "conflict" w2)) (self)))
+    (assert-ok "lower-nid-ack-delivered"
+      (recv-match ((list 'peer-connected ok) (not (null ok))) ((:after 2000) nil)))
+    (assert-ok "lower-nid-does-not-overwrite" (equal (cl/cluster-whereis c1 "conflict") w1))
+    (send reg1 (list 'peer-hello-ack 2 reg1 (list (list "conflict" w2)) (self)))
+    (assert-ok "higher-nid-ack-delivered"
+      (recv-match ((list 'peer-connected ok) (not (null ok))) ((:after 2000) nil)))
+    (assert-ok "higher-nid-wins-deterministically" (equal (cl/cluster-whereis c1 "conflict") w2))
+    (send w1 'quit)
+    (send w2 'quit)
+    (cl/cluster-stop c1))
+  (print "  cluster registry self-peer, malformed-wire & conflict tie-breaking: PASS")
+  t)
+
+;; Run all Round 29 acr_cluster adversarial regression tests (auto-bootstrapping ALIEN_NODE_COOKIE).
+(def xa-cli-main () -> i64 (!io !fs-ro !net !exec !actors !try !dyn)
+  (let* ((argv (sys-argv))
+         (exe (nth 0 argv))
+         (mode (if (fx> (len argv) 1) (nth 1 argv) "")))
+    (if (equal mode "--run")
+      (progn
+        (test-cluster-tls-server-hardening)
+        (test-cluster-tls-client-framing)
+        (test-cluster-registry-hardening)
+        (print "PASS t_hunt_r29_cluster_hardening")
+        0)
+      (let* ((pfx (self-exec-prefix exe))
+             (cmd (append (list "/usr/bin/env" "ALIEN_NODE_COOKIE=acr_r29_cluster_cookie_0123456789abcdef")
+                    (append pfx (list "--run"))))
+             (h (proc-spawn cmd))
+             (out (drain-proc-loop h ""))
+             (rc (proc-wait h)))
+        (if (fx> (len out) 0) (print out) nil)
+        rc))))

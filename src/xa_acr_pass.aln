@@ -50,6 +50,7 @@
         ((equal b "__acr_rt_udp_send_to") (list "rt_acr_udp_send_to" "io" 5))
         ((equal b "__acr_rt_udp_recv_from") (list "rt_acr_udp_recv_from" "io" 3))
         ((equal b "__acr_rt_udp_close") (list "rt_acr_udp_close" "io" 1))
+        ((equal b "__acr_rt_wall_time_sec") (list "rt_acr_wall_time_sec" "io" 0))
         (t nil)))))
 
 ;; Map a direct call/tailcall target to the hook triple of a stub that xa-acr-p-fn-name-set approved, or nil

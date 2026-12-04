@@ -527,16 +527,35 @@
   ;; 5. Buffered TCP Helpers for Handshake & RFC 6455 Framing
   ;; ---------------------------------------------------------------------------
 
-  ;; Read HTTP headers until "\r\n\r\n" (bounded by max-bytes), returning WsHdrReadRes.
-  (def- read-http-hdr-block ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (scan-from i64)) -> WsHdrReadRes !io
+  ;; Convert a caller timeout into an absolute sys-time-ns deadline (-1 infinite, 0 non-blocking, capped at 1 day).
+  (def- ws-deadline-ns ((timeout-ms i64)) -> i64 !io
+    (cond
+      ((fx< timeout-ms 0) -1)
+      ((fx= timeout-ms 0) 0)
+      (t (fx+ (sys-time-ns) (fx* (if (fx> timeout-ms 86400000) 86400000 timeout-ms) 1000000)))))
+
+  ;; Milliseconds remaining before deadline-ns: -1 forever, 0 non-blocking, -2 expired, else >= 1.
+  (def- ws-ms-left ((deadline-ns i64)) -> i64 !io
+    (cond
+      ((fx< deadline-ns 0) -1)
+      ((fx= deadline-ns 0) 0)
+      (t
+       (let ((left (fx- deadline-ns (sys-time-ns))))
+         (if (fx<= left 0) -2 (fx/ (fx+ left 999999) 1000000))))))
+
+  ;; Read HTTP headers until "\r\n\r\n" (bounded by max-bytes and one overall deadline-ns), returning WsHdrReadRes.
+  (def- read-http-hdr-block ((fd i64) (buf str) (max-bytes i64) (deadline-ns i64) (scan-from i64)) -> WsHdrReadRes !io
     (let ((blen (len buf)))
       (if (fx= blen 0)
-        (let* ((want (if (fx< max-bytes 4096) (fx+ max-bytes 4) 4096))
-               (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-          (cond
-            ((null chunk) (WsHdrErr 'timeout "header read timeout"))
-            ((fx= (len chunk) 0) (WsHdrErr 'eof "unexpected eof"))
-            (t (read-http-hdr-block fd chunk max-bytes timeout-ms 0))))
+        (let ((ms (ws-ms-left deadline-ns)))
+          (if (fx= ms -2)
+            (WsHdrErr 'timeout "header read timeout")
+            (let* ((want (if (fx< max-bytes 4096) (fx+ max-bytes 4) 4096))
+                   (chunk (net/acr-tcp-read-opt fd want ms)))
+              (cond
+                ((null chunk) (WsHdrErr 'timeout "header read timeout"))
+                ((fx= (len chunk) 0) (WsHdrErr 'eof "unexpected eof"))
+                (t (read-http-hdr-block fd chunk max-bytes deadline-ns 0))))))
         (let ((idx (string-find buf "\r\n\r\n" scan-from)))
           (cond
             ((fx>= idx 0)
@@ -547,45 +566,51 @@
             ((fx>= blen (fx+ max-bytes 4))
              (WsHdrErr 'too-large "header too large"))
             (t
-             (let* ((rem (fx- (fx+ max-bytes 4) blen))
-                    (want (if (fx< rem 4096) rem 4096))
-                    (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-               (cond
-                 ((null chunk) (WsHdrErr 'timeout "header read timeout"))
-                 ((fx= (len chunk) 0) (WsHdrErr 'eof "unexpected eof in headers"))
-                 (t
-                  (let ((next-buf (cat buf chunk))
-                        (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
-                    (read-http-hdr-block fd next-buf max-bytes timeout-ms next-scan)))))))))))
+             (let ((ms (ws-ms-left deadline-ns)))
+               (if (fx= ms -2)
+                 (WsHdrErr 'timeout "header read timeout")
+                 (let* ((rem (fx- (fx+ max-bytes 4) blen))
+                        (want (if (fx< rem 4096) rem 4096))
+                        (chunk (net/acr-tcp-read-opt fd want ms)))
+                   (cond
+                     ((null chunk) (WsHdrErr 'timeout "header read timeout"))
+                     ((fx= (len chunk) 0) (WsHdrErr 'eof "unexpected eof in headers"))
+                     (t
+                      (let ((next-buf (cat buf chunk))
+                            (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
+                        (read-http-hdr-block fd next-buf max-bytes deadline-ns next-scan)))))))))))))
 
-  ;; Read remaining bytes into reversed chunk list until at least want bytes have been gathered.
-  (def- read-exact-more ((fd i64) (want i64) (got i64) (timeout-ms i64) (chunks (list str))) -> WsExactRes !io
+  ;; Read remaining bytes into reversed chunk list until at least want bytes arrive before deadline-ns.
+  (def- read-exact-more ((fd i64) (want i64) (got i64) (deadline-ns i64) (chunks (list str))) -> WsExactRes !io
     (if (fx>= got want)
       (let* ((joined (bytes-concat (reverse chunks)))
              (jlen (len joined)))
         (WsExactOk (sub joined 0 want) (if (fx= jlen want) "" (sub joined want jlen))))
-      (let* ((rem (fx- want got))
-             (ask (cond ((fx< rem 4096) 4096) ((fx> rem 65536) 65536) (t rem)))
-             (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
-        (cond
-          ((null chunk)
-           (if (fx= got 0) (WsExactTimeout) (WsExactErr)))
-          ((fx= (len chunk) 0)
-           (WsExactErr))
-          (t
-           (read-exact-more fd want (fx+ got (len chunk)) timeout-ms (cons chunk chunks)))))))
+      (let ((ms (ws-ms-left deadline-ns)))
+        (if (fx= ms -2)
+          (if (fx= got 0) (WsExactTimeout) (WsExactErr))
+          (let* ((rem (fx- want got))
+                 (ask (cond ((fx< rem 4096) 4096) ((fx> rem 65536) 65536) (t rem)))
+                 (chunk (net/acr-tcp-read-opt fd ask ms)))
+            (cond
+              ((null chunk)
+               (if (fx= got 0) (WsExactTimeout) (WsExactErr)))
+              ((fx= (len chunk) 0)
+               (WsExactErr))
+              (t
+               (read-exact-more fd want (fx+ got (len chunk)) deadline-ns (cons chunk chunks)))))))))
 
-  ;; Read exact want bytes from buffered TCP stream (fd + buf), preserving excess bytes in rest.
-  (def- read-exact-buf ((fd i64) (buf str) (want i64) (timeout-ms i64)) -> WsExactRes !io
+  ;; Read exact want bytes from buffered TCP stream (fd + buf) before deadline-ns, preserving excess bytes.
+  (def- read-exact-buf ((fd i64) (buf str) (want i64) (deadline-ns i64)) -> WsExactRes !io
     (let ((blen (len buf)))
       (cond
         ((fx<= want 0) (WsExactOk "" buf))
         ((fx= blen want) (WsExactOk buf ""))
         ((fx> blen want) (WsExactOk (sub buf 0 want) (sub buf want blen)))
         ((fx= blen 0)
-         (read-exact-more fd want 0 timeout-ms nil))
+         (read-exact-more fd want 0 deadline-ns nil))
         (t
-         (read-exact-more fd want blen timeout-ms (list buf))))))
+         (read-exact-more fd want blen deadline-ns (list buf))))))
 
   ;; Write complete string data to fd within timeout-ms, returning t iff every byte was sent.
   (def- tcp-write-all ((fd i64) (data str) (timeout-ms i64)) -> bool !io
@@ -735,27 +760,27 @@
         (and (fx>= code 1012) (fx<= code 2999) (not (fx= code 1015)))
         (and (fx>= code 3000) (fx<= code 4999))))
 
-  ;; Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes.
+  ;; Read the payload (and optional 4-byte mask) of a validated frame header before deadline-ns.
   (def- read-frame-payload ((fd i64) (buf str) (fin bool) (rsv i64) (opcode i64)
-                            (masked bool) (plen i64) (timeout-ms i64)) -> WsFrameRes !io
+                            (masked bool) (plen i64) (deadline-ns i64)) -> WsFrameRes !io
     (if masked
-      (match (read-exact-buf fd buf 4 timeout-ms)
+      (match (read-exact-buf fd buf 4 deadline-ns)
         ((WsExactOk mask4 buf1)
-         (match (read-exact-buf fd buf1 plen timeout-ms)
+         (match (read-exact-buf fd buf1 plen deadline-ns)
            ((WsExactOk raw buf2)
             (WsFrameOk fin rsv opcode t (ws-xor-mask raw mask4) buf2))
            (_ (WsFrameEof))))
         (_ (WsFrameEof)))
-      (match (read-exact-buf fd buf plen timeout-ms)
+      (match (read-exact-buf fd buf plen deadline-ns)
         ((WsExactOk raw buf1)
          (WsFrameOk fin rsv opcode nil raw buf1))
         (_ (WsFrameEof)))))
 
-  ;; Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
+  ;; Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf) before deadline-ns.
   ;; Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
   ;; minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
-  (def- read-one-frame ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64) (timeout-ms i64)) -> WsFrameRes !io
-    (match (read-exact-buf fd buf 2 timeout-ms)
+  (def- read-one-frame ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64) (deadline-ns i64)) -> WsFrameRes !io
+    (match (read-exact-buf fd buf 2 deadline-ns)
       ((WsExactTimeout) (WsFrameTimeout))
       ((WsExactErr) (WsFrameEof))
       ((WsExactOk hdr2 buf1)
@@ -783,9 +808,9 @@
            ((fx<= len7 125)
             (if (fx> len7 max-frame-bytes)
               (WsFrameProtoErr 1009 "frame exceeds max-frame-bytes" buf1)
-              (read-frame-payload fd buf1 fin rsv opcode masked len7 timeout-ms)))
+              (read-frame-payload fd buf1 fin rsv opcode masked len7 deadline-ns)))
            ((fx= len7 126)
-            (match (read-exact-buf fd buf1 2 timeout-ms)
+            (match (read-exact-buf fd buf1 2 deadline-ns)
               ((WsExactOk ext2 buf2)
                (let ((plen (u16-be-at ext2 0)))
                  (cond
@@ -794,10 +819,10 @@
                    ((fx> plen max-frame-bytes)
                     (WsFrameProtoErr 1009 "frame exceeds max-frame-bytes" buf2))
                    (t
-                    (read-frame-payload fd buf2 fin rsv opcode masked plen timeout-ms)))))
+                    (read-frame-payload fd buf2 fin rsv opcode masked plen deadline-ns)))))
               (_ (WsFrameEof))))
            (t
-            (match (read-exact-buf fd buf1 8 timeout-ms)
+            (match (read-exact-buf fd buf1 8 deadline-ns)
               ((WsExactOk ext8 buf2)
                (let ((hi (u32-be-at ext8 0))
                      (lo (u32-be-at ext8 4))
@@ -812,7 +837,7 @@
                     (WsFrameProtoErr 1009 "frame exceeds max-frame-bytes" buf2))
                    (t
                     (let ((plen (fxor (fxshl hi 32) lo)))
-                      (read-frame-payload fd buf2 fin rsv opcode masked plen timeout-ms))))))
+                      (read-frame-payload fd buf2 fin rsv opcode masked plen deadline-ns))))))
               (_ (WsFrameEof)))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -883,94 +908,126 @@
         (_
          (ws-writer-loop fd is-client write-tmo close-sent fd-closed owner)))))
 
-  ;; Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
+  ;; Read one complete WebSocket message within deadline-ns, bounding control and zero-length continuation floods.
   (def- ws-read-message-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
-                              (timeout-ms i64) (writer (pid WsWriterCmd))
-                              (frag-op i64) (frag-len i64) (frag-parts (list str))) -> WsReadStep (!io !actors)
-    (match (read-one-frame fd buf is-client max-frame-bytes timeout-ms)
-      ((WsFrameTimeout)
-       (if (fx= frag-op 0)
-         (make-wsreadstep nil buf nil)
-         (make-wsreadstep nil "" t)))
-      ((WsFrameEof)
-       (make-wsreadstep nil "" t))
-      ((WsFrameProtoErr code detail buf1)
-       (writer-send-close writer code detail nil)
-       (make-wsreadstep (make-wsmessage 'error detail code) buf1 t))
-      ((WsFrameOk fin _rsv opcode _masked payload buf1)
-        (cond
-          ;; Ping (0x9): auto-reply Pong (0xA) with identical payload and continue reading.
-          ((fx= opcode 9)
-           (writer-send-frame writer 10 t payload)
-           (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer frag-op frag-len frag-parts))
-          ;; Pong (0xA): ignore inside fragmented message; deliver directly outside fragmentation.
-          ((fx= opcode 10)
-           (if (fx> frag-op 0)
-             (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer frag-op frag-len frag-parts)
-             (make-wsreadstep (make-wsmessage 'pong payload 0) buf1 nil)))
-          ;; Close (0x8): validate status code & UTF-8 reason, echo Close reply, and return 'close message.
-          ((fx= opcode 8)
-           (let ((plen (len payload)))
+                              (deadline-ns i64) (writer (pid WsWriterCmd))
+                              (frag-op i64) (frag-len i64) (frag-parts (list str)) (rem-ctrl i64)) -> WsReadStep (!io !actors)
+    (if (fx= (ws-ms-left deadline-ns) -2)
+      (if (fx= frag-op 0)
+        (make-wsreadstep nil buf nil)
+        (make-wsreadstep nil "" t))
+      (match (read-one-frame fd buf is-client max-frame-bytes deadline-ns)
+        ((WsFrameTimeout)
+         (if (fx= frag-op 0)
+           (make-wsreadstep nil buf nil)
+           (make-wsreadstep nil "" t)))
+        ((WsFrameEof)
+         (make-wsreadstep nil "" t))
+        ((WsFrameProtoErr code detail buf1)
+         (writer-send-close writer code detail nil)
+         (make-wsreadstep (make-wsmessage 'error detail code) buf1 t))
+        ((WsFrameOk fin _rsv opcode _masked payload buf1)
+          (cond
+            ;; Ping (0x9): auto-reply Pong (0xA) with identical payload and continue reading.
+            ((fx= opcode 9)
+             (if (fx<= rem-ctrl 0)
+               (progn
+                 (writer-send-close writer 1008 "control frame flood" nil)
+                 (make-wsreadstep (make-wsmessage 'error "control frame flood" 1008) buf1 t))
+               (progn
+                 (writer-send-frame writer 10 t payload)
+                 (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer
+                   frag-op frag-len frag-parts (fx- rem-ctrl 1)))))
+            ;; Pong (0xA): ignore inside fragmented message; deliver directly outside fragmentation.
+            ((fx= opcode 10)
+             (if (fx> frag-op 0)
+               (if (fx<= rem-ctrl 0)
+                 (progn
+                   (writer-send-close writer 1008 "control frame flood" nil)
+                   (make-wsreadstep (make-wsmessage 'error "control frame flood" 1008) buf1 t))
+                 (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer
+                   frag-op frag-len frag-parts (fx- rem-ctrl 1)))
+               (make-wsreadstep (make-wsmessage 'pong payload 0) buf1 nil)))
+            ;; Close (0x8): validate status code & UTF-8 reason, echo Close reply, and return 'close message.
+            ((fx= opcode 8)
+             (let ((plen (len payload)))
+               (cond
+                 ((fx= plen 0)
+                  (writer-send-close writer 0 "" nil)
+                  (make-wsreadstep (make-wsmessage 'close "" 1005) buf1 t))
+                 ((fx= plen 1)
+                  (writer-send-close writer 1002 "invalid close payload length" nil)
+                  (make-wsreadstep (make-wsmessage 'error "invalid close payload length" 1002) buf1 t))
+                 (t
+                  (let ((code (u16-be-at payload 0))
+                        (reason (if (fx> plen 2) (sub payload 2 plen) "")))
+                    (cond
+                      ((not (ws-valid-close-code-p code))
+                       (writer-send-close writer 1002 "invalid close status code" nil)
+                       (make-wsreadstep (make-wsmessage 'error "invalid close status code" 1002) buf1 t))
+                      ((not (ws-valid-utf8-p reason))
+                       (writer-send-close writer 1007 "invalid UTF-8 in close reason" nil)
+                       (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in close reason" 1007) buf1 t))
+                      (t
+                       (writer-send-close writer code reason nil)
+                       (make-wsreadstep (make-wsmessage 'close reason code) buf1 t))))))))
+            ;; Continuation (0x0): only valid when a fragmented message is in progress.
+            ((fx= opcode 0)
              (cond
-               ((fx= plen 0)
-                (writer-send-close writer 0 "" nil)
-                (make-wsreadstep (make-wsmessage 'close "" 1005) buf1 t))
-               ((fx= plen 1)
-                (writer-send-close writer 1002 "invalid close payload length" nil)
-                (make-wsreadstep (make-wsmessage 'error "invalid close payload length" 1002) buf1 t))
-               (t
-                (let ((code (u16-be-at payload 0))
-                      (reason (if (fx> plen 2) (sub payload 2 plen) "")))
-                  (cond
-                    ((not (ws-valid-close-code-p code))
-                     (writer-send-close writer 1002 "invalid close status code" nil)
-                     (make-wsreadstep (make-wsmessage 'error "invalid close status code" 1002) buf1 t))
-                    ((not (ws-valid-utf8-p reason))
-                     (writer-send-close writer 1007 "invalid UTF-8 in close reason" nil)
-                     (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in close reason" 1007) buf1 t))
-                    (t
-                     (writer-send-close writer code reason nil)
-                     (make-wsreadstep (make-wsmessage 'close reason code) buf1 t))))))))
-          ;; Continuation (0x0): only valid when a fragmented message is in progress.
-          ((fx= opcode 0)
-           (cond
-             ((fx= frag-op 0)
-              (progn
-                (writer-send-close writer 1002 "unexpected continuation frame" nil)
-                (make-wsreadstep (make-wsmessage 'error "unexpected continuation frame" 1002) buf1 t)))
-             ((fx> (len payload) (fx- max-frame-bytes frag-len))
-              (progn
-                (writer-send-close writer 1009 "fragmented message exceeds max-frame-bytes" nil)
-                (make-wsreadstep (make-wsmessage 'error "fragmented message exceeds max-frame-bytes" 1009) buf1 t)))
-             (t
-              (let ((parts1 (if (fx= (len payload) 0) frag-parts (cons payload frag-parts))))
-                (if fin
-                  (let ((full (bytes-concat (reverse parts1))))
-                    (if (and (fx= frag-op 1) (not (ws-valid-utf8-p full)))
-                      (progn
-                        (writer-send-close writer 1007 "invalid UTF-8 in text message" nil)
-                        (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text message" 1007) buf1 t))
-                      (let ((kind (if (fx= frag-op 1) 'text 'binary)))
-                        (make-wsreadstep (make-wsmessage kind full 0) buf1 nil))))
-                  (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer
-                    frag-op (fx+ frag-len (len payload)) parts1))))))
-          ;; Data frame (0x1 text or 0x2 binary): forbidden while a fragmented message is open.
-          (t
-           (cond
-             ((fx> frag-op 0)
-              (progn
-                (writer-send-close writer 1002 "data frame interleaved in fragmented message" nil)
-                (make-wsreadstep (make-wsmessage 'error "data frame interleaved in fragmented message" 1002) buf1 t)))
-             (fin
-              (if (and (fx= opcode 1) (not (ws-valid-utf8-p payload)))
+               ((fx= frag-op 0)
                 (progn
-                  (writer-send-close writer 1007 "invalid UTF-8 in text frame" nil)
-                  (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text frame" 1007) buf1 t))
-                (let ((kind (if (fx= opcode 1) 'text 'binary)))
-                  (make-wsreadstep (make-wsmessage kind payload 0) buf1 nil))))
-             (t
-              (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer
-                opcode (len payload) (if (fx= (len payload) 0) nil (list payload))))))))))
+                  (writer-send-close writer 1002 "unexpected continuation frame" nil)
+                  (make-wsreadstep (make-wsmessage 'error "unexpected continuation frame" 1002) buf1 t)))
+               ((fx> (len payload) (fx- max-frame-bytes frag-len))
+                (progn
+                  (writer-send-close writer 1009 "fragmented message exceeds max-frame-bytes" nil)
+                  (make-wsreadstep (make-wsmessage 'error "fragmented message exceeds max-frame-bytes" 1009) buf1 t)))
+               ((and (not fin) (fx= (len payload) 0) (fx<= rem-ctrl 0))
+                (progn
+                  (writer-send-close writer 1008 "empty continuation flood" nil)
+                  (make-wsreadstep (make-wsmessage 'error "empty continuation flood" 1008) buf1 t)))
+               (t
+                (let ((parts1 (if (fx= (len payload) 0) frag-parts (cons payload frag-parts))))
+                  (if fin
+                    (let ((full (bytes-concat (reverse parts1))))
+                      (if (and (fx= frag-op 1) (not (ws-valid-utf8-p full)))
+                        (progn
+                          (writer-send-close writer 1007 "invalid UTF-8 in text message" nil)
+                          (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text message" 1007) buf1 t))
+                        (let ((kind (if (fx= frag-op 1) 'text 'binary)))
+                          (make-wsreadstep (make-wsmessage kind full 0) buf1 nil))))
+                    (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer
+                      frag-op (fx+ frag-len (len payload)) parts1
+                      (if (fx= (len payload) 0) (fx- rem-ctrl 1) rem-ctrl)))))))
+            ;; Data frame (0x1 text or 0x2 binary): forbidden while a fragmented message is open.
+            (t
+             (cond
+               ((fx> frag-op 0)
+                (progn
+                  (writer-send-close writer 1002 "data frame interleaved in fragmented message" nil)
+                  (make-wsreadstep (make-wsmessage 'error "data frame interleaved in fragmented message" 1002) buf1 t)))
+               (fin
+                (if (and (fx= opcode 1) (not (ws-valid-utf8-p payload)))
+                  (progn
+                    (writer-send-close writer 1007 "invalid UTF-8 in text frame" nil)
+                    (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text frame" 1007) buf1 t))
+                  (let ((kind (if (fx= opcode 1) 'text 'binary)))
+                    (make-wsreadstep (make-wsmessage kind payload 0) buf1 nil))))
+               (t
+                (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer
+                  opcode (len payload) (if (fx= (len payload) 0) nil (list payload)) rem-ctrl)))))))))
+
+  ;; Drain peer frames within deadline-ns until a terminal Close, protocol error, EOF, or timeout arrives.
+  (def- ws-drain-close-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
+                             (deadline-ns i64) (writer (pid WsWriterCmd)) (rem-msgs i64)) -> (? WsMessage) (!io !actors)
+    (if (or (fx<= rem-msgs 0) (fx= (ws-ms-left deadline-ns) -2))
+      nil
+      (let* ((step (ws-read-message-loop fd buf is-client max-frame-bytes deadline-ns writer 0 0 nil 128))
+             (msg (wsreadstep-msg step)))
+        (if (or (wsreadstep-terminal step) (null msg))
+          msg
+          (ws-drain-close-loop fd (wsreadstep-next-buf step) is-client max-frame-bytes
+            deadline-ns writer (fx- rem-msgs 1))))))
 
   ;; Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
   ;; Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
@@ -985,7 +1042,8 @@
            (progn
              (send reply-to (WsReadAns rself nil))
              (ws-reader-loop fd "" is-client max-frame-bytes writer t owner))
-           (let* ((step (ws-read-message-loop fd buf is-client max-frame-bytes timeout-ms writer 0 0 nil))
+           (let* ((step (ws-read-message-loop fd buf is-client max-frame-bytes
+                          (ws-deadline-ns timeout-ms) writer 0 0 nil 512))
                   (msg (wsreadstep-msg step))
                   (buf1 (wsreadstep-next-buf step))
                   (is-term (wsreadstep-terminal step)))
@@ -996,8 +1054,9 @@
            (progn
              (send reply-to (WsReadAns rself nil))
              'stopped)
-           (let ((step (ws-read-message-loop fd buf is-client max-frame-bytes timeout-ms writer 0 0 nil)))
-             (send reply-to (WsReadAns rself (wsreadstep-msg step)))
+           (let ((msg (ws-drain-close-loop fd buf is-client max-frame-bytes
+                        (ws-deadline-ns timeout-ms) writer 32)))
+             (send reply-to (WsReadAns rself msg))
              'stopped)))
         ((WsReaderStop reply-to)
          (send reply-to (WsReadAns rself nil))
@@ -1066,7 +1125,7 @@
   (def- ws-upgrade-impl ((fd i64) (opts WsOpts) (owner (? (pid WsConnReply)))) -> (? WsConn) (!io !fs-ro !actors)
     (let ((rd-tmo (wsopts-read-timeout-ms opts))
           (wr-tmo (wsopts-write-timeout-ms opts)))
-      (match (read-http-hdr-block fd "" 16384 rd-tmo 0)
+      (match (read-http-hdr-block fd "" 16384 (ws-deadline-ns rd-tmo) 0)
         ((WsHdrErr _ _) nil)
         ((WsHdrOk block rest)
          (let* ((blen (len block))
@@ -1138,7 +1197,7 @@
                              "Sec-WebSocket-Version: 13\r\n\r\n")))
               (if (not (tcp-write-all fd req wr-tmo))
                 (progn (net/acr-tcp-close fd) nil)
-                (match (read-http-hdr-block fd "" 16384 rd-tmo 0)
+                (match (read-http-hdr-block fd "" 16384 (ws-deadline-ns rd-tmo) 0)
                   ((WsHdrErr _ _)
                    (net/acr-tcp-close fd)
                    nil)
@@ -1228,6 +1287,11 @@
                          ((:after 5000) 'timeout))))
           (if (eq w-state 'dead)
             (progn
+              (send reader (WsReaderStop me))
+              (recv-match
+                ((WsReadAns from _) :when (equal from reader) t)
+                ((list 'down p _) :when (equal p reader) t)
+                ((:after 200) t))
               (recv-match
                 ((list 'down p _) :when (equal p reader) t)
                 ((:after 50) t))

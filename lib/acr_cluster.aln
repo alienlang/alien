@@ -133,21 +133,27 @@
           (vec names2 (put rmon-names1 r name) (put name-rmons1 name r)))
         (vec names2 rmon-names1 name-rmons1))))
 
-  ;; Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
+  ;; Merge a synced (list (list name pid) ...) alist from peer from-nid into local registry state.
+  ;; Deterministic tie-breaking (higher node-id wins on conflicting existing names) prevents split-brain.
   (def- reg-merge-alist ((entries (list (pair str (list pid))))
+                         (from-nid i64)
+                         (my-nid i64)
                          (names (map str pid))
                          (rmon-names (map i64 str))
                          (name-rmons (map str i64)))
                         -> (tuple (map str pid) (map i64 str) (map str i64)) (!actors !dyn)
-    (if (null entries)
+    (if (not (pairp entries))
       (vec names rmon-names name-rmons)
       (let ((ent (car entries)))
         (if (and (pairp ent) (stringp (car ent)) (pairp (cdr ent)) (pidp (car (cdr ent))))
           (let* ((nm (car ent))
                  (tp (car (cdr ent)))
-                 (upd (reg-bind-name nm tp names rmon-names name-rmons)))
-            (reg-merge-alist (cdr entries) (at upd 0) (at upd 1) (at upd 2)))
-          (reg-merge-alist (cdr entries) names rmon-names name-rmons)))))
+                 (take (or (not (has names nm)) (equal (get names nm) tp) (fx> from-nid my-nid))))
+            (if take
+              (let ((upd (reg-bind-name nm tp names rmon-names name-rmons)))
+                (reg-merge-alist (cdr entries) from-nid my-nid (at upd 0) (at upd 1) (at upd 2)))
+              (reg-merge-alist (cdr entries) from-nid my-nid names rmon-names name-rmons)))
+          (reg-merge-alist (cdr entries) from-nid my-nid names rmon-names name-rmons)))))
 
   ;; Add or replace a peer registry actor entry, installing a remote monitor on peer-reg-pid.
   ;; Returns (vec peers2 peer-rmons2 node-rmons2).
@@ -232,68 +238,85 @@
              (let* ((reply-to (nth 1 msg))
                     (peer-nid (nth 2 msg))
                     (peer-host (nth 3 msg))
-                    (peer-reg (nth 4 msg))
-                    (pupd (reg-track-peer peer-nid peer-reg peers peer-rmons node-rmons))
-                    (peers2 (at pupd 0))
-                    (peer-rmons2 (at pupd 1))
-                    (node-rmons2 (at pupd 2)))
-               (xa-try (lambda ()
-                         (send peer-reg (list 'peer-hello my-nid peer-host my-port (self) (names-to-alist names) reply-to))))
-               (reg-loop my-nid my-port names peers2 rmon-names name-rmons peer-rmons2 node-rmons2)))
+                    (peer-reg (nth 4 msg)))
+               (if (fx= peer-nid my-nid)
+                 (progn
+                   (if (pidp reply-to) (send reply-to (list 'peer-connected nil)) nil)
+                   (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons))
+                 (let* ((pupd (reg-track-peer peer-nid peer-reg peers peer-rmons node-rmons))
+                        (peers2 (at pupd 0))
+                        (peer-rmons2 (at pupd 1))
+                        (node-rmons2 (at pupd 2)))
+                   (xa-try (lambda ()
+                             (send peer-reg (list 'peer-hello my-nid peer-host my-port (self) (names-to-alist names) reply-to))))
+                   (reg-loop my-nid my-port names peers2 rmon-names name-rmons peer-rmons2 node-rmons2)))))
 
             ;; Remote peer handshake: (peer-hello from-nid from-host from-port from-reg from-alist waiter-pid)
             ((eq tag 'peer-hello)
-             (let* ((from-nid (nth 1 msg))
-                    (from-host (nth 2 msg))
-                    (from-port (nth 3 msg))
-                    (from-reg (nth 4 msg))
-                    (from-alist (nth 5 msg))
-                    (waiter (nth 6 msg))
-                    (_conn (if (and (not (has peers from-nid)) (stringp from-host) (numberp from-port) (fx> from-port 0))
-                             (xa-try (lambda () (node-connect from-nid from-host from-port)))
-                             nil))
-                    (pupd (reg-track-peer from-nid from-reg peers peer-rmons node-rmons))
-                    (peers2 (at pupd 0))
-                    (peer-rmons2 (at pupd 1))
-                    (node-rmons2 (at pupd 2))
-                    (mupd (reg-merge-alist from-alist names rmon-names name-rmons))
-                    (names2 (at mupd 0))
-                    (rmon-names2 (at mupd 1))
-                    (name-rmons2 (at mupd 2)))
-               (xa-try (lambda ()
-                         (send from-reg (list 'peer-hello-ack my-nid (self) (names-to-alist names) waiter))))
-               (reg-loop my-nid my-port names2 peers2 rmon-names2 name-rmons2 peer-rmons2 node-rmons2)))
+             (if (fx< (len msg) 7)
+               (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)
+               (let* ((from-nid (nth 1 msg))
+                      (from-host (nth 2 msg))
+                      (from-port (nth 3 msg))
+                      (from-reg (nth 4 msg))
+                      (from-alist (nth 5 msg))
+                      (waiter (nth 6 msg)))
+                 (if (or (not (numberp from-nid)) (fx= from-nid my-nid) (not (pidp from-reg)))
+                   (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)
+                   (let* ((_conn (if (and (not (has peers from-nid)) (stringp from-host) (numberp from-port) (fx> from-port 0))
+                                   (xa-try (lambda () (node-connect from-nid from-host from-port)))
+                                   nil))
+                          (pupd (reg-track-peer from-nid from-reg peers peer-rmons node-rmons))
+                          (peers2 (at pupd 0))
+                          (peer-rmons2 (at pupd 1))
+                          (node-rmons2 (at pupd 2))
+                          (mupd (reg-merge-alist from-alist from-nid my-nid names rmon-names name-rmons))
+                          (names2 (at mupd 0))
+                          (rmon-names2 (at mupd 1))
+                          (name-rmons2 (at mupd 2)))
+                     (xa-try (lambda ()
+                               (send from-reg (list 'peer-hello-ack my-nid (self) (names-to-alist names) waiter))))
+                     (reg-loop my-nid my-port names2 peers2 rmon-names2 name-rmons2 peer-rmons2 node-rmons2))))))
 
             ;; Remote peer handshake ack: (peer-hello-ack from-nid from-reg from-alist waiter-pid)
             ((eq tag 'peer-hello-ack)
-             (let* ((from-alist (nth 3 msg))
-                    (waiter (nth 4 msg))
-                    (mupd (reg-merge-alist from-alist names rmon-names name-rmons))
-                    (names2 (at mupd 0))
-                    (rmon-names2 (at mupd 1))
-                    (name-rmons2 (at mupd 2)))
-               (if (pidp waiter) (send waiter (list 'peer-connected t)) nil)
-               (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons)))
+             (if (fx< (len msg) 5)
+               (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)
+               (let* ((from-nid (nth 1 msg))
+                      (from-alist (nth 3 msg))
+                      (waiter (nth 4 msg)))
+                 (if (or (not (numberp from-nid)) (fx= from-nid my-nid))
+                   (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)
+                   (let* ((mupd (reg-merge-alist from-alist from-nid my-nid names rmon-names name-rmons))
+                          (names2 (at mupd 0))
+                          (rmon-names2 (at mupd 1))
+                          (name-rmons2 (at mupd 2)))
+                     (if (pidp waiter) (send waiter (list 'peer-connected t)) nil)
+                     (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons))))))
 
             ;; Peer gossip register: (peer-reg name target-pid)
             ((eq tag 'peer-reg)
-             (let* ((nm (nth 1 msg))
-                    (tp (nth 2 msg))
-                    (upd (reg-bind-name nm tp names rmon-names name-rmons)))
-               (reg-loop my-nid my-port (at upd 0) peers (at upd 1) (at upd 2) peer-rmons node-rmons)))
+             (if (and (fx>= (len msg) 3) (stringp (nth 1 msg)) (pidp (nth 2 msg)))
+               (let* ((nm (nth 1 msg))
+                      (tp (nth 2 msg))
+                      (upd (reg-bind-name nm tp names rmon-names name-rmons)))
+                 (reg-loop my-nid my-port (at upd 0) peers (at upd 1) (at upd 2) peer-rmons node-rmons))
+               (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)))
 
             ;; Peer gossip unregister: (peer-unreg name target-pid)
             ((eq tag 'peer-unreg)
-             (let* ((nm (nth 1 msg))
-                    (tp (nth 2 msg))
-                    (matches (and (has names nm) (equal (get names nm) tp)))
-                    (had-r (and matches (has name-rmons nm)))
-                    (old-ref (if had-r (get name-rmons nm) 0))
-                    (_dm (if had-r (demonitor old-ref) nil))
-                    (names2 (if matches (del names nm) names))
-                    (rmon-names2 (if had-r (del rmon-names old-ref) rmon-names))
-                    (name-rmons2 (if had-r (del name-rmons nm) name-rmons)))
-               (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons)))
+             (if (and (fx>= (len msg) 3) (stringp (nth 1 msg)) (pidp (nth 2 msg)))
+               (let* ((nm (nth 1 msg))
+                      (tp (nth 2 msg))
+                      (matches (and (has names nm) (equal (get names nm) tp)))
+                      (had-r (and matches (has name-rmons nm)))
+                      (old-ref (if had-r (get name-rmons nm) 0))
+                      (_dm (if had-r (demonitor old-ref) nil))
+                      (names2 (if matches (del names nm) names))
+                      (rmon-names2 (if had-r (del rmon-names old-ref) rmon-names))
+                      (name-rmons2 (if had-r (del name-rmons nm) name-rmons)))
+                 (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons))
+               (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)))
 
             ;; Local actor exit notice: (down dead-pid reason)
             ((eq tag 'down)
@@ -415,42 +438,62 @@
         (fxor (fxshl (byte s 2) 8)
           (byte s 3)))))
 
-  ;; Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
-  ;; as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
-  (def- tls-read-chunks ((conn tls/TLSConnection) (want i64) (timeout-ms i64) (parts (list str)) (empty-left i64)) -> (? TlsReadChunk) !io
-    (let ((rd (tls/acr-tls-read conn timeout-ms)))
-      (cond
-        ((null rd) nil)
-        ((eq (cdr rd) 'eof) nil)
-        (t
-         (let* (((chunk str) (cdr rd))
-                (n (len chunk))
-                (next (car rd)))
-           (cond
-             ((fx= n 0)
-              (if (fx= empty-left 0) nil
-                (tls-read-chunks next want timeout-ms parts (fx- empty-left 1))))
-             ((fx< n want)
-              (tls-read-chunks next (fx- want n) timeout-ms (cons chunk parts) 16))
-             (t
-              (let* ((piece (if (fx= want n) chunk (sub chunk 0 want)))
-                     (rest (if (fx= want n) "" (sub chunk want n)))
-                     (payload (if (null parts) piece (bytes-concat (reverse (cons piece parts))))))
-                (cons next (cons payload rest))))))))))
+  ;; Convert a caller timeout into an absolute sys-time-ns deadline (-1 infinite, 0 non-blocking, capped at 1 day).
+  (def- cl-deadline-ns ((timeout-ms i64)) -> i64 !io
+    (cond
+      ((fx< timeout-ms 0) -1)
+      ((fx= timeout-ms 0) 0)
+      (t (fx+ (sys-time-ns) (fx* (if (fx> timeout-ms 86400000) 86400000 timeout-ms) 1000000)))))
+
+  ;; Milliseconds remaining before deadline-ns: -1 forever, 0 non-blocking, -2 expired, else >= 1.
+  (def- cl-ms-left ((deadline-ns i64)) -> i64 !io
+    (cond
+      ((fx< deadline-ns 0) -1)
+      ((fx= deadline-ns 0) 0)
+      (t
+       (let ((left (fx- deadline-ns (sys-time-ns))))
+         (if (fx<= left 0) -2 (fx/ (fx+ left 999999) 1000000))))))
+
+  ;; Gather decrypted records in reverse order under one shared deadline-ns, then join once.
+  ;; Keep only the final record's suffix as the next frame's buffer; bound consecutive empty records.
+  (def- tls-read-chunks ((conn tls/TLSConnection) (want i64) (deadline-ns i64) (parts (list str)) (empty-left i64)) -> (? TlsReadChunk) !io
+    (let ((ms (cl-ms-left deadline-ns)))
+      (if (fx= ms -2)
+        nil
+        (let ((rd (tls/acr-tls-read conn ms)))
+          (cond
+            ((null rd) nil)
+            ((eq (cdr rd) 'eof) nil)
+            (t
+             (let* (((chunk str) (cdr rd))
+                    (n (len chunk))
+                    (next (car rd)))
+               (cond
+                 ((fx= n 0)
+                  (if (fx= empty-left 0) nil
+                    (tls-read-chunks next want deadline-ns parts (fx- empty-left 1))))
+                 ((fx< n want)
+                  (tls-read-chunks next (fx- want n) deadline-ns (cons chunk parts) 16))
+                 (t
+                  (let* ((piece (if (fx= want n) chunk (sub chunk 0 want)))
+                         (rest (if (fx= want n) "" (sub chunk want n)))
+                         (payload (if (null parts) piece (bytes-concat (reverse (cons piece parts))))))
+                    (cons next (cons payload rest))))))))))))
 
   ;; Consume an already-buffered frame without joining or copying bytes beyond its end.
-  (def- tls-read-exact ((conn tls/TLSConnection) (want i64) (timeout-ms i64) (acc str)) -> (? TlsReadChunk) !io
+  (def- tls-read-exact ((conn tls/TLSConnection) (want i64) (deadline-ns i64) (acc str)) -> (? TlsReadChunk) !io
     (let ((n (len acc)))
       (cond
         ((fx= want n) (cons conn (cons acc "")))
         ((fx= want 0) (cons conn (cons "" acc)))
         ((fx< want n) (cons conn (cons (sub acc 0 want) (sub acc want n))))
-        (t (tls-read-chunks conn (fx- want n) timeout-ms (if (fx= n 0) nil (list acc)) 16)))))
+        (t (tls-read-chunks conn (fx- want n) deadline-ns (if (fx= n 0) nil (list acc)) 16)))))
 
-  ;; Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
+  ;; Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3 within one timeout-ms budget.
   ;; Caller retains ownership of conn on nil and must close it.
   (def- tls-read-frame ((conn tls/TLSConnection) (timeout-ms i64) (buf str)) -> (? TlsReadChunk) !io
-    (let ((hdr (tls-read-exact conn 4 timeout-ms buf)))
+    (let* ((deadline-ns (cl-deadline-ns timeout-ms))
+           (hdr (tls-read-exact conn 4 deadline-ns buf)))
       (if (null hdr)
         nil
         (let* ((conn1 (car hdr))
@@ -459,7 +502,7 @@
                (plen (tls-decode-u32-be hlen-str)))
           (if (or (fx< plen 0) (fx> plen 4194304))
             nil
-            (tls-read-exact conn1 plen timeout-ms rest1))))))
+            (tls-read-exact conn1 plen deadline-ns rest1))))))
 
   ;; Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
   ;; Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
@@ -491,46 +534,54 @@
                 nil
                 (tls-conn-loop conn2 handler rest))))))))
 
-  ;; Accept TLS 1.3 peer connections in a green actor loop and spawn a handler actor per tunnel.
-  ;; Continues accepting after client handshake failures (e.g. bad pin) and exits cleanly on 'stop or closed lfd.
-  (def- tls-accept-loop ((lfd i64) (cert-der str) (priv-seed str) (handler (fn (str) str)) (fast-errs i64)) -> bool (!io !fs-ro !actors !try !dyn)
+  ;; Perform the TLS 1.3 server handshake inside a per-connection green actor, then serve frames.
+  (def- tls-conn-actor ((cfd i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> bool (!io !fs-ro !try !dyn)
+    (let ((conn (tls/acr-tls-accept-fd cfd cert-der priv-seed 10000)))
+      (if (null conn)
+        nil
+        (tls-conn-loop conn handler ""))))
+
+  ;; Accept TCP connections in a green actor loop and spawn a per-connection handshake+RPC actor.
+  ;; Isolates handshake latency/failures from the accept loop and exits cleanly only on 'stop or closed lfd.
+  (def- tls-accept-loop ((lfd i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> bool (!io !fs-ro !actors !try !dyn)
     (let ((stop-msg (recv-timeout 0)))
       (if (and (pairp stop-msg) (eq (cdr stop-msg) 'stop))
         t
-        (let* ((t0 (sys-time-ns))
-               (conn (tls/acr-tls-accept lfd cert-der priv-seed 60000)))
-          (if (not (null conn))
-            (progn
-              (spawn (lambda () (tls-conn-loop conn handler "")) nil)
-              (tls-accept-loop lfd cert-der priv-seed handler 0))
-            (let ((stop2 (recv-timeout 0))
-                  (elapsed (fx- (sys-time-ns) t0)))
-              (cond
-                ((and (pairp stop2) (eq (cdr stop2) 'stop)) t)
-                ((and (fx< elapsed 5000000) (fx>= fast-errs 8)) nil)
-                (t (tls-accept-loop lfd cert-der priv-seed handler
-                     (if (fx< elapsed 5000000) (fx+ fast-errs 1) 0))))))))))
+        (let ((cfd (net/acr-tcp-accept-opt lfd -1)))
+          (cond
+            ((not (null cfd))
+             (progn
+               (spawn (lambda () (tls-conn-actor cfd cert-der priv-seed handler)) nil)
+               (tls-accept-loop lfd cert-der priv-seed handler)))
+            ((null (net/acr-tcp-read-opt lfd 0 0)) t)
+            (t
+             (let ((stop2 (recv-timeout 20)))
+               (if (and (pairp stop2) (eq (cdr stop2) 'stop))
+                 t
+                 (tls-accept-loop lfd cert-der priv-seed handler)))))))))
 
   ;; Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
   ;; handler maps each decrypted request payload string to its response payload string.
   (def cluster-tls-listen ((port i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> ClusterTlsListener (!io !fs-ro !actors !try !dyn)
     (let ((pub (tls/acr-tls-cert-pubkey cert-der)))
-      (if (or (null pub) (not (fx= (len pub) 32)))
-        (error "cluster-tls-listen: invalid Ed25519 certificate")
-        (let* ((lr (net/acr-tcp-listen port))
-               (lfd (car lr))
-               (actual-port (cdr lr))
-               (parent (self))
-               (spid (spawn (lambda ()
-                              (send parent (list 'tls-ready actual-port))
-                              (tls-accept-loop lfd cert-der priv-seed handler 0))
-                            nil)))
-          (recv-match
-            ((list 'tls-ready p)
-             (make-clustertlslistener lfd p cert-der pub spid))
-            ((:after 5000)
-             (net/acr-tcp-close lfd)
-             (error "cluster-tls-listen: startup timeout")))))))
+      (if (or (null pub) (not (fx= (len pub) 32)) (not (fx= (len priv-seed) 32)))
+        (error "cluster-tls-listen: invalid Ed25519 certificate or private seed")
+        (let ((lr (net/acr-tcp-listen-opt port)))
+          (if (null lr)
+            (error "cluster-tls-listen: cannot listen")
+            (let* ((lfd (car lr))
+                   (actual-port (cdr lr))
+                   (parent (self))
+                   (spid (spawn (lambda ()
+                                  (send parent (list 'tls-ready actual-port))
+                                  (tls-accept-loop lfd cert-der priv-seed handler))
+                                nil)))
+              (recv-match
+                ((list 'tls-ready p)
+                 (make-clustertlslistener lfd p cert-der pub spid))
+                ((:after 5000)
+                 (net/acr-tcp-close lfd)
+                 (error "cluster-tls-listen: startup timeout")))))))))
 
   ;; Return the bound TCP port of a running ClusterTlsListener.
   (def cluster-tls-port ((listener ClusterTlsListener)) -> i64
@@ -555,9 +606,9 @@
       (if (null conn1)
         nil
         (let ((fr (tls-read-frame conn1 timeout-ms "")))
-          (if (null fr)
+          (if (or (null fr) (not (equal (cdr (cdr fr)) "")))
             (progn
-              (tls/acr-tls-close conn1)
+              (tls/acr-tls-close (if (null fr) conn1 (car fr)))
               nil)
             (cons (car fr) (car (cdr fr))))))))
 

@@ -1667,6 +1667,17 @@
           (sys-void shutdown fd 2)
           (call-void "rt_acr_tcp_fd_put" th)
           (ret (true)))))
+
+    ;; Return current Unix wall-clock epoch seconds via Linux clock_gettime(CLOCK_REALTIME=0),
+    ;; or -1 on syscall failure. Requires the !io capability (bit 1) under sandbox.
+    (routine "rt_acr_wall_time_sec" () -> (val)
+      (call-void "rt_w1s_chk_cap" 1)
+      (let* ((ts ptr (alloca 16))
+             (rc i64 (sys clock_gettime 0 (ptr->i64 ts)))
+             (sec i64 (if (< rc 0) -1 (load i64 ts 0))))
+        (if (and (>= sec -1152921504606846976) (<= sec 1152921504606846975))
+          (ret (fix-word (shl sec 3))))
+        (ret (call "rt_i64_to_val" sec))))
    ))
 
 ;;; ============================================================================
@@ -3339,6 +3350,7 @@
     (list "rt_acr_tcp_read" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_write" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_close" (list "val") (list "val"))
+    (list "rt_acr_wall_time_sec" nil (list "val"))
     (list "rt_acr_parse_ipv6" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_fmt_ipv4" (list "i64") (list "val"))
     (list "rt_acr_fmt_ipv6" (list "i64") (list "val"))
