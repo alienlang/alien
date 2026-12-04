@@ -5633,7 +5633,7 @@ xae_collect_sym_strs(Xs, Acc) ->
         end
     end.
 
-%% Records generic struct/data type-parameter strings in smap under '__all_tparams (matching compiler legacy implicit scope).
+%% Records generic struct/data type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope).
 % -spec xae_smap_add_all_tparams(xae_sym_map(), xae_str_list()) -> xae_sym_map().
 xae_smap_add_all_tparams(Smap, Tps) ->
     case (Tps =:= nil orelse Tps =:= []) of
@@ -8539,7 +8539,7 @@ xae_b_recv_timeout(Args, Genv) ->
 %% Security: the interpreter delegates to the host runtime's node-listen / node-connect, so it speaks the identical
 %% authenticated transport: 127.0.0.1-only bind (opt-in ALIEN_NODE_BIND), mandatory env ALIEN_NODE_COOKIE (>= 16 bytes)
 %% and the mutual HMAC-SHA256 challenge-response handshake (the cookie never crosses the wire) before any frame
-%% (see src/xa_rt_actors.aln, rt_nsec_*); sha256 / hmac-sha256 are the same host builtins.
+%% (see src/xa_air_rt_w2_par.aln); sha256 / hmac-sha256 are the same host builtins.
 % !caps: !net
 xae_b_node_listen(Args, Genv) ->
     xae_arity2(Args, "node-listen"),

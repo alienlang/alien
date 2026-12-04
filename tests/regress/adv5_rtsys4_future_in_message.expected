@@ -1,1 +1,1 @@
-(t t t (ok 1 "two" 3))
+(nil nil nil (ok . #<future>))

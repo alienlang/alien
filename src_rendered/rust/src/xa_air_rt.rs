@@ -7358,16 +7358,13 @@ pub fn xa_air_rt_core_list_routines() -> Val {
                 vec![
                     vec![sym("cur"), sym("val"), sym("lst")],
                     vec![sym("out"), sym("val"), sym("acc")],
-                    vec![
-                        sym("sb"),
-                        sym("i64"),
-                        vec![sym("if"), vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2], 1, 0]
-                    ]
+                    vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]
                 ],
-                vec![sym("if"), vec![sym("!="), sym("sb"), 0], vec![sym("call-void"), "rt_sb_charge", 1]],
+                vec![sym("if"), vec![sym("=="), sym("sb"), 2], vec![sym("call-void"), "rt_sandbox_tick"]],
                 vec![
                     sym("while"),
                     vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("cur")], 7], 1],
+                    vec![sym("if"), vec![sym("=="), sym("sb"), 2], vec![sym("call-void"), "rt_sandbox_tick"]],
                     vec![
                         sym("let"),
                         vec![
@@ -7394,8 +7391,7 @@ pub fn xa_air_rt_core_list_routines() -> Val {
                         ],
                         vec![sym("set!"), sym("out"), vec![sym("call"), "rt_b_cons", sym("hd"), sym("out")]],
                         vec![sym("set!"), sym("cur"), sym("tl")]
-                    ],
-                    vec![sym("if"), vec![sym("!="), sym("sb"), 0], vec![sym("call-void"), "rt_sb_charge", 1]]
+                    ]
                 ],
                 vec![sym("ret"), sym("out")]
             ]
@@ -15298,7 +15294,7 @@ pub fn xa_air_rt_jit_syms_dedup(xs: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Emits the x86-64 O(1)-stack return-guard and MV-truncation trampoline (`rt_tail_guard`, `rt_tail_guard_ret`,
-/// `rt_tail_guard_chk`) onto an xa-asm accumulator, shared by portable AIR (m4b/m4a) and legacy ELF with zero legacy deps.
+/// `rt_tail_guard_chk`) onto an xa-asm accumulator.
 /// Entry (via jmp after caller epilogue): rdi..r9 = args 0..5, r10 = clo, r11 = target code addr,
 /// rax = guard code (0 = MV truncation only, 1..21 = primitive type guard + MV truncation).
 /// Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 45-bit exact-order guard state):

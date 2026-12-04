@@ -18,8 +18,8 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
 - **Tests & benchmarks**:
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln).
-- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock `air-m4b` if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L3411) sees no actor, import, parallelism, socket, or supported blocking-I/O markers. AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
-- **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock Stage 2a routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
+- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L3164) sees no actor, import, parallelism, socket, or supported blocking-I/O markers. AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
+- **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock runtime routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
 
 ## 2. Architecture and runtime design
 
@@ -81,10 +81,10 @@ ACR uses two I/O subsystems to park green actors waiting on supported kernel ope
 | `--acr` *(or `--runtime=acr`)* | Compile and link using the ACR M:N green-actor runtime (`--runtime=stock` is the default). |
 | `--acr-workers <N>` | Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`); not embedded in the output binary. |
 | `--acr-coop` | Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`. |
-| `--no-actor-fastpath` | Disable automatic stock `air-m4b` delegation for eligible actor-free x86-64 `--file` builds. |
+| `--no-actor-fastpath` | Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds. |
 | `--target <x86-64-linux\|aarch64-linux>` | Select x86-64 (default) or AArch64 ACR codegen and ELF64 output. |
 
-`--acr` fails closed (non-zero exit, no ELF) on compile flags its compile entries cannot honor: a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace`, and `--profile`/`--profile-json`. These used to be dropped silently, so an `--acr --caps none` build could still perform I/O. `--acr` is likewise rejected with `--jit-aln`, `--sandbox`/`--safe-jit`, a non-`air-m4b` `--backend`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes and non-compiling modes, and `--acr-coop` cannot be combined with `-O2`.
+`--acr` fails closed (non-zero exit, no ELF) on compile flags its compile entries cannot honor: a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace`, and `--profile`/`--profile-json`. Without this, an `--acr --caps none` build could still perform I/O. `--acr` is likewise rejected with `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes and non-compiling modes, and `--acr-coop` cannot be combined with `-O2`.
 
 If QEMU is installed outside `/usr/local/bin`, pass its path to the test runner and make sure `build/alien` can also find it on `PATH` for the module-importing examples:
 
@@ -121,20 +121,20 @@ These historical Linux x86-64 measurements were reported in `a0fb6f3`; they are 
 
 | Benchmark | Variant | Primary Metric | Wall (ms) | VmHWM / Notes |
 | --- | --- | --- | ---: | --- |
-| `examples/multicore_actors.aln` | stock `air-m4b -O2` | parity=ok (identical stdout) | 10 | 2,656 KB |
+| `examples/multicore_actors.aln` | stock `-O2` | parity=ok (identical stdout) | 10 | 2,656 KB |
 | `examples/multicore_actors.aln` | ACR `-O2` (`W=4`) | parity=ok (identical stdout) | 14 | 2,656 KB |
-| `pingpong 50000` | stock `air-m4b` | `8666 ns/hop` | 878 | -- |
+| `pingpong 50000` | stock | `8666 ns/hop` | 878 | -- |
 | `pingpong 50000` | ACR `W=1` (`FSGSBASE=0`) | `737 ns/hop` | 84 | `arch_prctl` fallback |
 | `pingpong 50000` | ACR `W=1` (`FSGSBASE=1`) | **`161 ns/hop` (53.8x faster)** | 16 | `wrgsbase` + Dekker futex skip |
 | `pingpong 50000` | ACR `W=4` (`FSGSBASE=1`) | **`161 ns/hop` (53.8x faster)** | 16 | `wrgsbase` + Dekker futex skip |
-| `churn 5000` | stock `air-m4b` | `255.20 us/actor` | 1,291 | -- |
+| `churn 5000` | stock | `255.20 us/actor` | 1,291 | -- |
 | `churn 5000` | ACR `POOL_CAP=0` | `23.04 us/actor` | 128 | 1,328 KB |
 | `churn 5000` | ACR `POOL_CAP=16` (`W=1`) | **`6.23 us/actor` (41.0x faster)** | 31 | Pooled `(stack, TC, nursery, remset)` |
 | [`acr_http_bench`](../bench/acr/acr_http_bench.aln) (`64` clients, `W=4`) | ACR HTTP/1.1 (`lib/acr_http.aln`) | **`14,388 req/sec`** keep-alive (`p50=987 us`) / **`6,391 req/sec`** fresh-conn | 444 / 250 | Supervised green-actor HTTP/1.1 + SSE |
-| `fanout 1000` | stock `air-m4b` | `254 ms` (1,001 OS threads) | 269 | 18,592 KB |
+| `fanout 1000` | stock | `254 ms` (1,001 OS threads) | 269 | 18,592 KB |
 | `fanout 1000` | ACR `W=4` | **`157 ms` (1.62x faster, 5 OS threads)** | 169 | 26,560 KB |
 | `fanout 10000` | ACR `W=4` | `1747 ms` (5 OS threads) | 1,756 | 306,768 KB |
 | `fanout 100000` | ACR `W=4` | **`23.25 s` (100k live actors, 5 OS threads)** | 23,289 | `VmHWM = 3.00 GiB` (~31.4 KB/actor); no stock run at this scale |
-| `hog 200` (CPU hog, `W=1`) | stock `air-m4b` | `p50=20 us`, `p99=52 us` | 12 | OS preemption |
+| `hog 200` (CPU hog, `W=1`) | stock | `p50=20 us`, `p99=52 us` | 12 | OS preemption |
 | `hog 200` (CPU hog, `W=1`) | ACR `--acr-coop` | starves `5011 ms` | -- | Cooperative baseline |
 | `hog 200` (CPU hog, `W=1`) | ACR preemptive | **`p50=10 us`, `p99=33 us`** | 15 | Preemptive reduction scheduling |

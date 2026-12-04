@@ -1,11 +1,10 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
-;; BE-4: backtraces include def- local functions and inline car/i64/div0 traps on legacy, --backend air, air-m4b, and aarch64-linux.
+;; regress: modes=o1,o2,gc64k,a64
+;; BE-4: backtraces include def- local functions and inline car/i64/div0 traps on x86-64 and aarch64-linux.
 (def- has-all (s toks)
-  (if (null toks)
-    t
-    (if (< (string-find s (car toks) 0) 0)
-      nil
-      (has-all s (cdr toks)))))
+  (cond
+    ((null toks) t)
+    ((< (string-find s (car toks) 0) 0) nil)
+    (t (has-all s (cdr toks)))))
 
 (def- run-self (fn) (!exec !io)
   (let* ((bin (car (sys-argv)))

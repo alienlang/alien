@@ -1,8 +1,8 @@
 ;; regress: modes=o1,o2,gc64k
 ;; Opus-1 R5: the AIR and AArch64 modes of this corpus run only at the default 32 MiB heap (alien-test phase 23
-;; never passes --gc-size), so collection-heavy arena, catch-return and multi-value paths were only ever exercised
-;; under GC64K on the legacy ELF backend. This case re-executes itself with --gc-size 65536, so every mode that
-;; runs it (air, air-o2, m4b, a64 included) also checks the same work with a 64 KiB nursery, where a minor GC lands
+;; never passes --gc-size), so collection-heavy arena, catch-return and multi-value paths were rarely exercised
+;; under GC64K. This case re-executes itself with --gc-size 65536, so every mode that
+;; runs it (a64 included) also checks the same work with a 64 KiB nursery, where a minor GC lands
 ;; inside almost every arena region and between every escape.
 ;; Covered: nested with-arena evacuation, catch-return/return-val escaping two arena frames, 8-value multi-value
 ;; returns through TC mv-roots (TC+232..263), and allocation churn that keeps older objects live across each step.

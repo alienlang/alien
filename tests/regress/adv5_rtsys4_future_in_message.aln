@@ -1,5 +1,6 @@
 ;; regress: modes=o1,o2,gc64k
-;; futures are not serializable: local send (bare or nested) and spawn arguments reject them with the legacy message; plain messages still work
+;; futures travel in local actor messages: a bare send, a nested send and a spawn argument all succeed (no
+;; Unserializable message value error), so the first message received is the bare future sent to self
 (def child ((p pid)) (!actors) (send p (recv)))
 (def unser (r) (and (equal (vec-ref r 0) (quote err)) (equal (substring (vec-ref r 1) 0 28) "Unserializable message value")))
 (def main () (!try !actors)

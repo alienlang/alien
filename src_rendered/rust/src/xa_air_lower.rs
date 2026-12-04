@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 782 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 789 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1070,9 +1070,132 @@ pub fn xa_air_l_emit_f64(f: Val, st: Val) -> Val {
     xa_air_l_emit1("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], tail(dr))
 }
 
+/// True when element x is a list headed by the reader's `__xa_vec_lit` vector-literal marker.
+pub fn xa_air_l_vec_lit_head_p(x: Val) -> bool {
+    if pairp(x) {
+        (if symbolp(head(x)) { xa_air_l_sym_eq(head(x), "__xa_vec_lit") } else { None })
+    } else {
+        None
+    }
+}
+
+/// Push every car of list spine x, then a non-nil improper tail, onto the element worklist.
+pub fn xa_air_l_ml_spine_push(x: Val, work: Val) -> Val {
+    if pairp(x) {
+        xa_air_l_ml_spine_push(tail(x), cons(head(x), work))
+    } else if x.is_none() {
+        work
+    } else {
+        cons(x, work)
+    }
+}
+
+/// Push the elements of vector v from index i onto acc (the result is the element list reversed).
+pub fn xa_air_l_ml_vec_rev(v: Val, i: i64, acc: Val) -> Val {
+    if (i >= v.len()) {
+        acc
+    } else {
+        xa_air_l_ml_vec_rev(v, al_wrap((i + 1)), cons(al_vec_ref(v, i), acc))
+    }
+}
+
+/// Scan a worklist of element-position values for a `(__xa_vec_lit ...)` form inside pairs or vectors.
+pub fn xa_air_l_has_vec_lit_loop(work: Val) -> bool {
+    if work.is_none() {
+        None
+    } else {
+        let x = head(work);
+        if al_truthy(xa_air_l_vec_lit_head_p(x)) {
+            true
+        } else if pairp(x) {
+            xa_air_l_has_vec_lit_loop(xa_air_l_ml_spine_push(x, tail(work)))
+        } else if vecp(x) {
+            xa_air_l_has_vec_lit_loop(xa_air_l_ml_vec_rev(x, 0, tail(work)))
+        } else {
+            xa_air_l_has_vec_lit_loop(tail(work))
+        }
+    }
+}
+
+/// Turn reversed elements into `(v e)` conversion items in source order ahead of work.
+pub fn xa_air_l_ml_push_rev(rev: Val, work: Val) -> Val {
+    if rev.is_none() {
+        work
+    } else {
+        xa_air_l_ml_push_rev(tail(rev), cons(vec![sym("v"), head(rev)], work))
+    }
+}
+
+/// Pop n converted values from vals onto acc (restoring source order); returns (acc . remaining-vals).
+pub fn xa_air_l_ml_pop(n: i64, vals: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        cons(acc, vals)
+    } else {
+        xa_air_l_ml_pop(al_wrap((n - 1)), tail(vals), cons(head(vals), acc))
+    }
+}
+
+/// Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail).
+pub fn xa_air_l_ml_spine(x: Val, rev: Val, n: i64) -> Val {
+    if pairp(x) {
+        xa_air_l_ml_spine(tail(x), cons(head(x), rev), al_wrap((n + 1)))
+    } else {
+        vec![rev, n, x]
+    }
+}
+
+/// Iterative post-order rebuild: `(v x)` converts an element, `(w n)` pops n values into a vector and
+/// `(l n tail?)` pops n cars (after the converted improper tail when tail? is set) into a list.
+pub fn xa_air_l_ml_loop(work: Val, vals: Val) -> Val {
+    if work.is_none() {
+        head(vals)
+    } else {
+        let it = head(work);
+        let rest = tail(work);
+        let tag = head(it);
+        if al_eq(tag, sym("v")) {
+            let x = nth(1, it);
+            if (al_truthy(xa_air_l_vec_lit_head_p(x)) && al_truthy(xa_air_proper_list_p(x))) {
+                xa_air_l_ml_loop(xa_air_l_ml_push_rev(reverse(tail(x)), cons(vec![sym("w"), xa_list_len(tail(x))], rest)), vals)
+            } else if pairp(x) {
+                let sp = xa_air_l_ml_spine(x, None, 0);
+                let tl = nth(2, sp);
+                let has_tl = (!tl.is_none());
+                let rev = (if al_truthy(has_tl) { cons(tl, head(sp)) } else { head(sp) });
+                xa_air_l_ml_loop(xa_air_l_ml_push_rev(rev, cons(vec![sym("l"), nth(1, sp), has_tl], rest)), vals)
+            } else if vecp(x) {
+                xa_air_l_ml_loop(xa_air_l_ml_push_rev(xa_air_l_ml_vec_rev(x, 0, None), cons(vec![sym("w"), x.len()], rest)), vals)
+            } else {
+                xa_air_l_ml_loop(rest, cons(x, vals))
+            }
+        } else if al_eq(tag, sym("w")) {
+            let pr = xa_air_l_ml_pop(nth(1, it), vals, None);
+            xa_air_l_ml_loop(rest, cons(xa_air_list_to_vec(head(pr)), tail(pr)))
+        } else {
+            let has_tl = nth(2, it);
+            let tl = (if al_truthy(has_tl) { head(vals) } else { None });
+            let vals1 = (if al_truthy(has_tl) { tail(vals) } else { vals });
+            let pr = xa_air_l_ml_pop(nth(1, it), vals1, tl);
+            xa_air_l_ml_loop(rest, cons(head(pr), tail(pr)))
+        }
+    }
+}
+
+/// Materialize every nested `(__xa_vec_lit ...)` form of quoted or vector literal data into a real vector (improper
+/// pairs preserved) so module data, `--emit-air` text and alien-air-eval agree with native code; marker-free data is
+/// returned unchanged.
+pub fn xa_air_l_materialize_vec_lits(x: Val) -> Val {
+    if al_truthy(xa_air_l_has_vec_lit_loop(vec![x])) {
+        xa_air_l_ml_loop(vec![vec![sym("v"), x]], None)
+    } else {
+        x
+    }
+}
+
 /// Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
 /// formatting on giant literal tables) and emit an `h.const` referencing its label.
-pub fn xa_air_l_emit_pair_data(p: Val, st: Val) -> Val {
+pub fn xa_air_l_emit_pair_data(p0: Val, st: Val) -> Val {
+    let p = xa_air_l_materialize_vec_lits(p0);
     let dr = if al_truthy(xa_air_l_small_sexp_p(p, None, 128)) {
         xa_air_l_intern_data("pair_", "pair", concat("P:", xa_std_format_sexp(p)), p, st)
     } else {
@@ -1083,7 +1206,8 @@ pub fn xa_air_l_emit_pair_data(p: Val, st: Val) -> Val {
 
 /// Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
 /// referencing its label.
-pub fn xa_air_l_emit_vec_data(v: Val, st: Val) -> Val {
+pub fn xa_air_l_emit_vec_data(v0: Val, st: Val) -> Val {
+    let v = xa_air_l_materialize_vec_lits(v0);
     let dr = if al_truthy(xa_air_l_small_sexp_p(v, None, 128)) {
         xa_air_l_intern_data("vec_", "vec", concat("V:", xa_std_format_sexp(v)), v, st)
     } else {
@@ -1769,11 +1893,10 @@ pub fn xa_air_l_infer_retcnt_loop(stk: Val, fn_ret_map: Val, has_mv: Val, max_cn
         } else {
             let hn = symbol_to_string(head(e));
             let args = tail(e);
-            if ((hn == "quote") || (hn == "lambda")) {
+            if ((hn == "quote") || (hn == "lambda") || (hn == "__xa_vec_lit")) {
                 let nc = (if (al_eq(mode, sym("tail")) && (max_cnt < 1)) { 1 } else { max_cnt });
                 xa_air_l_infer_retcnt_loop(rem, fn_ret_map, has_mv, nc)
-            } else if ((hn == "__xa_vec_lit") ||
-                (hn == "__xa_while") ||
+            } else if ((hn == "__xa_while") ||
                 (hn == "__xa_raw_f64_struct") ||
                 (hn == "__xa_raw_f64_ref") ||
                 (hn == "__xa_raw_i64_struct") ||
@@ -2082,10 +2205,9 @@ pub fn xa_air_l_expr_can_mv_loop(stk: Val, mv_set: Val, fn_ret_map: Val) -> Val 
         } else {
             let hn = symbol_to_string(head(e));
             let args = tail(e);
-            if ((hn == "quote") || (hn == "lambda")) {
+            if ((hn == "quote") || (hn == "lambda") || (hn == "__xa_vec_lit")) {
                 xa_air_l_expr_can_mv_loop(rem, mv_set, fn_ret_map)
-            } else if ((hn == "__xa_vec_lit") ||
-                (hn == "__xa_while") ||
+            } else if ((hn == "__xa_while") ||
                 (hn == "__xa_raw_f64_struct") ||
                 (hn == "__xa_raw_f64_ref") ||
                 (hn == "__xa_raw_i64_struct") ||
@@ -2634,51 +2756,6 @@ pub fn xa_air_l_validate_thread_steps(steps: Val) -> Val {
             xa_air_err("air-lower: invalid ->> step")
         }
     }
-}
-
-/// Iteratively fold nested `__xa_vec_lit` and quoted constants into a compile-time vector when all
-/// elements are constant.
-pub fn xa_air_l_const_vec_loop(stk: Val) -> Val {
-    if stk.is_none() {
-        None
-    } else {
-        let fr = head(stk);
-        let rem = tail(stk);
-        let todo = head(fr);
-        let acc = tail(fr);
-        if todo.is_none() {
-            let v = xa_air_list_to_vec(reverse(acc));
-            if rem.is_none() {
-                cons(true, v)
-            } else {
-                let pfr = head(rem);
-                xa_air_l_const_vec_loop(cons(cons(head(pfr), cons(v, tail(pfr))), tail(rem)))
-            }
-        } else {
-            let e = head(todo);
-            let rest = tail(todo);
-            if (e.is_none() || al_eq(e, true) || numberp(e) || f64p(e) || stringp(e) || vecp(e)) {
-                xa_air_l_const_vec_loop(cons(cons(rest, cons(e, acc)), rem))
-            } else if (pairp(e) && al_truthy(xa_air_proper_list_p(e)) && symbolp(head(e))) {
-                let hn = symbol_to_string(head(e));
-                let args = tail(e);
-                if ((hn == "quote") && (xa_list_len(args) == 1)) {
-                    xa_air_l_const_vec_loop(cons(cons(rest, cons(head(args), acc)), rem))
-                } else if (hn == "__xa_vec_lit") {
-                    xa_air_l_const_vec_loop(cons(cons(args, None), cons(cons(rest, acc), rem)))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Attempt to evaluate a `__xa_vec_lit` element list as a compile-time constant vector, or return nil if dynamic.
-pub fn xa_air_l_const_vec_elems(xs: Val) -> Val {
-    xa_air_l_const_vec_loop(vec![cons(xs, None)])
 }
 
 /// Lower a `quote` datum into an `h.const` immediate or interned module data reference.
@@ -4427,7 +4504,7 @@ pub fn xa_air_l_direct_callee_p(s: Val, env: Val, fn_sigs: Val) -> Val {
     )
 }
 
-/// Format a compile-time call arity mismatch error matching legacy compiler wording.
+/// Format a compile-time call arity mismatch error.
 pub fn xa_air_l_arity_err(name: Val, lo: Val, hi: Val, argc: Val) -> Val {
     xa_air_err(concat("Arity mismatch: ", concat(name, concat(" expects ", concat((if (lo == hi) { concat(number_to_string(lo), (if (lo == 1) { " argument" } else { " arguments" })) } else { (if (hi < 0) { concat("at least ", concat(number_to_string(lo), (if (lo == 1) { " argument" } else { " arguments" }))) } else { concat(number_to_string(lo), concat(" to ", concat(number_to_string(hi), " arguments"))) }) }), concat(", got ", number_to_string(argc)))))))
 }
@@ -4679,7 +4756,7 @@ pub fn xa_air_l_scan_setq_loop(stk: Val, acc: Val) -> Val {
         } else {
             let hn = symbol_to_string(head(e));
             let args = tail(e);
-            if ((hn == "quote") || (hn == "lambda")) {
+            if ((hn == "quote") || (hn == "lambda") || (hn == "__xa_vec_lit")) {
                 xa_air_l_scan_setq_loop(rem, acc)
             } else if (hn == "__xa_setq") {
                 let nm = (if (pairp(args) && symbolp(head(args))) { symbol_to_string(head(args)) } else { None });
@@ -4779,7 +4856,7 @@ pub fn xa_air_l_collect_mkeys_loop(stk: Val, env: Val, seen: Val, acc_rev: Val) 
         } else {
             let hn = symbol_to_string(head(e));
             let args = tail(e);
-            if ((hn == "quote") || (hn == "lambda")) {
+            if ((hn == "quote") || (hn == "lambda") || (hn == "__xa_vec_lit")) {
                 xa_air_l_collect_mkeys_loop(rem, env, seen, acc_rev)
             } else if (hn == "__xa_setq") {
                 let nm = (if (pairp(args) && symbolp(head(args))) { symbol_to_string(head(args)) } else { None });
@@ -4891,7 +4968,7 @@ pub fn xa_air_l_free_vars_loop(stk: Val, env: Val, st: Val, seen: Val, acc_rev: 
         } else {
             let hn = symbol_to_string(head(e));
             let args = tail(e);
-            if (hn == "quote") {
+            if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 xa_air_l_free_vars_loop(rem, env, st, seen, acc_rev)
             } else if (hn == "lambda") {
                 if (args.is_none() || (!al_truthy(xa_air_proper_list_p(head(args))))) {
@@ -5367,7 +5444,7 @@ pub fn xa_air_l_known_struct_map(kst: Val, env: Val, acc: Val) -> Val {
 }
 
 /// Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
-/// depth 0 (the legacy `__u:<param>` seeds).
+/// depth 0 (the `__u:<param>` seeds).
 pub fn xa_air_l_uniq_param_map(kst: Val, env: Val, acc: Val) -> Val {
     if kst.is_none() {
         acc
@@ -6528,13 +6605,8 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
                     xa_air_l_return(vec![sym("ok"), head(qr)], in_tail, want_mv, kstk, tail(qr))
                 }
             } else if (hn == "__xa_vec_lit") {
-                let cv = xa_air_l_const_vec_elems(args);
-                if (!cv.is_none()) {
-                    let r = xa_air_l_emit_vec_data(tail(cv), st);
-                    xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-                } else {
-                    xa_air_l_eval_args(args, env, sym("prim-h"), vec!["h.vec.new", in_tail, want_mv], kstk, st)
-                }
+                let r = xa_air_l_emit_vec_data(xa_air_list_to_vec(args), st);
+                xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
             } else if (hn == "__xa_uniq") {
                 if (argc < 2) {
                     xa_air_l_cont(vec![sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
@@ -6968,7 +7040,7 @@ pub fn xa_air_l_uniq_pend(st: Val, v: Val, base: Val) -> Val {
     xa_air_l_st_set_fbip_at(st, 4, xa_sb_put(v, cons(base, xa_air_l_st_adepth(st)), (if pm.is_none() { HashMap::new() } else { pm })))
 }
 
-/// Track unique ownership through a lexical binding of `nm` to `v`, mirroring the legacy `__u:` entries: binding a
+/// Track unique ownership through a lexical binding of `nm` to `v`, mirroring the `__u:` entries: binding a
 /// pending `__xa_uniq` result makes `nm` its owner; any other binding of `nm` to `v` drops a stale ownership.
 pub fn xa_air_l_uniq_bind(st: Val, nm: Val, v: Val) -> Val {
     let fb = xa_air_l_st_fbip(st);
@@ -10895,7 +10967,7 @@ pub fn xa_air_l_cw_ev_list(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val 
         } else if (hn == "quote") {
             xa_air_l_cw_run(ks, cons((if (argc == 1) { xa_air_l_cw_datum_kind(head(args)) } else { sym("none") }), vs), ctx)
         } else if (hn == "__xa_vec_lit") {
-            xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, "vec"], ks)), vs, ctx)
+            xa_air_l_cw_run(ks, cons("vec", vs), ctx)
         } else if (hn == "__xa_uniq") {
             if (argc >= 2) {
                 xa_air_l_cw_ev(nth(1, args), env, ks, vs, ctx)
@@ -11971,7 +12043,7 @@ pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, f
             let hn = xa_bi_name(hn0);
             let args = tail(e);
             let cls = xa_air_l_rcc_f64_op_class(hn, fn_sigs);
-            xa_air_l_rcc_uses_ok_p((if (hn0 == "quote") { rem } else { (if (hn0 == "if") { if pairp(args) {
+            xa_air_l_rcc_uses_ok_p((if ((hn0 == "quote") || (hn0 == "__xa_vec_lit")) { rem } else { (if (hn0 == "if") { if pairp(args) {
                 cons(cons(head(args), sym("none")), xa_air_l_rcc_push_none_ctx(tail(args), tl, rem))
             } else {
                 rem

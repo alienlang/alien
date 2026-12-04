@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Positive regression for CRITICAL-1, MEDIUM-1, LOW-2, and pfold empty-list nil.
 (struct t7-raw32
   (f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64) (f5 i64) (f6 i64) (f7 i64)

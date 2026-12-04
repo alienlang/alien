@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; P4-RT regression suite: inline bytes-u32-at/bytes-u64-at/bytes-i64-at (boundaries, OOB, type traps,
 ;; 61-bit fixnum/BigInt boundaries, call-free SWAR loops), frameless zero-copy/nursery sub & string-join/bytes-concat,
 ;; XMM-clean rt_memcpy_fast & rt_eqb_str across lengths 0..256, 8B/4B FNV-1a + slice/str hash parity + HAMT nursery

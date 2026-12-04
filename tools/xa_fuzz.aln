@@ -1284,12 +1284,12 @@
             (lp-opt (xaf-path-join td (cat case-id "_opt.aln")))
             (bp-opt (xaf-path-join td (cat case-id "_opt_o2"))))
         (bind (ok-c1 m-c1)
-          (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" lp "--out-elf" bp1)
+          (xaf-run-cmd (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" lp "--out-elf" bp1)
                        (cat case-id " compile -O1"))
           (if (null ok-c1)
             m-c1
             (bind (ok-c2 m-c2)
-              (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp "--out-elf" bp2)
+              (xaf-run-cmd (list comp "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" lp "--out-elf" bp2)
                            (cat case-id " compile -O2"))
               (if (null ok-c2)
                 m-c2
@@ -1321,7 +1321,7 @@
                                              (if (null oko)
                                                mo
                                                (bind (okco mco)
-                                                 (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp-opt "--out-elf" bp-opt)
+                                                 (xaf-run-cmd (list comp "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" lp-opt "--out-elf" bp-opt)
                                                               (cat case-id " compile opt-O2"))
                                                  (if (null okco)
                                                    mco
@@ -1351,8 +1351,8 @@
   (let ((comp (get cfg "compiler"))
         (eval-bin (get cfg "eval"))
         (opt-bin (get cfg "opt"))
-        (c-o1 (if (fx= mode 5) "xa-compile-to-elf-contracts" "xa-compile-to-elf-packed"))
-        (c-o2 (if (fx= mode 5) "xa-compile-to-elf-contracts-o2" "xa-compile-to-elf-o2"))
+        (c-o1 (if (fx= mode 5) "xa-compile-air-m4b-elf-contracts" "xa-compile-air-m4b-elf-packed"))
+        (c-o2 (if (fx= mode 5) "xa-compile-air-m4b-elf-contracts-o2" "xa-compile-air-m4b-elf-o2"))
         (bp1 (xaf-path-join td (cat case-id "_o1")))
         (bp2 (xaf-path-join td (cat case-id "_o2")))
         (lp-opt (xaf-path-join td (cat case-id "_opt.aln")))

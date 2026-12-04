@@ -149,7 +149,7 @@ def xa_acr_stock_rt_names():
 
 # Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
 def xa_acr_stock_data_names():
-    rt_d0 = xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data(None), {})
+    rt_d0 = xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data_opts(None, None), {})
     raw = xa_air_rt_full_raw_and_lbl_map()
     return xa_acr_collect_air_data_names(nth(0, raw), rt_d0)
 
@@ -607,7 +607,6 @@ def xa_acr_check_asm_blocks(bs, i, n, table, rets, roots):
             return xa_acr_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots)
 
 # Check all handwritten call boundaries before emitting native code.
-# local
 def xa_acr_check_asm_calls(fs, roots):
     if (fs is None):
         return True

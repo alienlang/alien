@@ -1003,35 +1003,54 @@
       (let ((v (rv-parse-nat-auto (sub str i ed))))
         (if (null v) nil (cons v ed))))))
 
-;; Extract all `(xa-rt-act-emit-iso-bpf-ins c jt jf k ...)` 4-tuples from comment-stripped src/xa_rt_actors.aln.
-(def rv-extract-rt-bpf-loop (code i n acc)
-  (let ((lp (bytes-find-byte code i 40)))
-    (if (fx< lp 0)
-      (reverse acc)
-      (let ((p0 (rv-skip-ws code (fx+ lp 1) n)))
-        (if (and (fx<= (fx+ p0 27) n)
-                 (string-eq-at code p0 "xa-rt-act-emit-iso-bpf-ins")
-                 (fx< (fx+ p0 26) n)
-                 (rv-ws-p (byte code (fx+ p0 26))))
-          (let* ((p1 (rv-skip-ws code (fx+ p0 26) n))
-                 (r1 (rv-read-nat-tok code p1 n)))
-            (if (null r1)
-              (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc)
-              (let* ((p2 (rv-skip-ws code (cdr r1) n))
-                     (r2 (if (fx> p2 (cdr r1)) (rv-read-nat-tok code p2 n) nil)))
-                (if (null r2)
-                  (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc)
-                  (let* ((p3 (rv-skip-ws code (cdr r2) n))
-                         (r3 (if (fx> p3 (cdr r2)) (rv-read-nat-tok code p3 n) nil)))
-                    (if (null r3)
-                      (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc)
-                      (let* ((p4 (rv-skip-ws code (cdr r3) n))
-                             (r4 (if (fx> p4 (cdr r3)) (rv-read-nat-tok code p4 n) nil)))
-                        (if (null r4)
-                          (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc)
-                          (rv-extract-rt-bpf-loop code (cdr r4) n
-                            (cons (vec (car r1) (car r2) (car r3) (car r4)) acc))))))))))
-          (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc))))))
+;; Return the comment-stripped source of the portable runtime's `rt_build_seccomp_bpf` routine (up to the next
+;; `(routine ` form), or nil when it is missing.
+(def rv-rt-bpf-routine-text (code)
+  (let ((st (string-find code "(routine \"rt_build_seccomp_bpf\"" 0)))
+    (if (fx< st 0)
+      nil
+      (let ((nx (string-find code "(routine " (fx+ st 9))))
+        (sub code st (if (fx< nx 0) (len code) nx))))))
+
+;; Split routine text into paren and word tokens.
+(def rv-bpf-tokens (text)
+  (s/split-ws (s/replace-all (s/replace-all text "(" " ( ") ")" " ) ")))
+
+;; Collect the x86-64 arm of every `(NAME i64 (if a64 A64 X64))` binding into name -> value.
+(def rv-bpf-x64-bindings (toks env)
+  (cond
+    ((null toks) env)
+    ((and (equal (car toks) "(") (pairp (cdr toks)) (pairp (cddr toks))
+          (equal (nth 2 toks) "i64") (equal (nth 3 toks) "(") (equal (nth 4 toks) "if")
+          (equal (nth 5 toks) "a64") (equal (nth 8 toks) ")"))
+     (let ((v (rv-parse-nat-auto (nth 7 toks))))
+       (rv-bpf-x64-bindings (cdr toks) (if (null v) env (put env (nth 1 toks) v)))))
+    (t (rv-bpf-x64-bindings (cdr toks) env))))
+
+;; Resolve one emitted BPF operand: a numeric literal or an x86-64-bound variable (nil when unresolvable).
+(def rv-bpf-operand (tok env)
+  (if (has env tok) (get env tok) (rv-parse-nat-auto tok)))
+
+;; Extract every `(call-void "rt_w2s_emit_bpf_ins" bi IDX CODE JT JF K)` as #(code jt jf k) for the x86-64 filter,
+;; requiring the emitted indices to run 0, 1, 2, ... in order; returns ('ok . insns) or ('err . msg).
+(def rv-extract-rt-bpf-loop (toks env idx acc)
+  (cond
+    ((null toks) (cons 'ok (reverse acc)))
+    ((and (equal (car toks) "(") (pairp (cdr toks)) (equal (nth 1 toks) "call-void")
+          (equal (nth 2 toks) "\"rt_w2s_emit_bpf_ins\""))
+     (let* ((i (rv-parse-nat-auto (nth 4 toks)))
+            (c (rv-bpf-operand (nth 5 toks) env))
+            (jt (rv-bpf-operand (nth 6 toks) env))
+            (jf (rv-bpf-operand (nth 7 toks) env))
+            (k (rv-bpf-operand (nth 8 toks) env)))
+       (cond
+         ((or (null i) (null c) (null jt) (null jf) (null k) (not (equal (nth 9 toks) ")")))
+          (cons 'err (cat "Live seccomp-bpf parity gate: unresolvable rt_w2s_emit_bpf_ins operands at index " (str idx))))
+         ((not (fx= i idx))
+          (cons 'err (cat "Live seccomp-bpf parity gate: rt_w2s_emit_bpf_ins index " (str i) " out of order (expected "
+                          (str idx) ")")))
+         (t (rv-extract-rt-bpf-loop (cdr toks) env (fx+ idx 1) (cons (vec c jt jf k) acc))))))
+    (t (rv-extract-rt-bpf-loop (cdr toks) env idx acc))))
 
 ;; Parse `abbrev <Name> : Nat := <val>` constants from stripped alien_security_invariants.lean lines.
 (def rv-extract-lean-nat-consts (lines cmap)
@@ -1149,17 +1168,25 @@
           acc
           (cons (cat "  [" (str idx) "] runtime=" (format-sexp r) " != lean=" (format-sexp l)) acc))))))
 
-;; Run the automated seccomp-bpf bytecode parity gate between src/xa_rt_actors.aln and alien_security_invariants.lean.
+;; Run the automated seccomp-bpf bytecode parity gate between the x86-64 arm of the portable runtime's
+;; `rt_build_seccomp_bpf` (src/xa_air_rt_w2_sb.aln) and alien_security_invariants.lean.
 (def rv-check-seccomp-bpf-parity (root sec-inv-stripped) (!fs-ro !try)
-  (let ((rt-rd (rv-try-read-file (sh/path-join root "src/xa_rt_actors.aln"))))
+  (let ((rt-rd (rv-try-read-file (sh/path-join root "src/xa_air_rt_w2_sb.aln"))))
     (if (not (car rt-rd))
-      (cons 'err (cat "Live seccomp-bpf parity gate: cannot read src/xa_rt_actors.aln: " (cdr rt-rd)))
-      (let* ((rt-code (rv-strip-lisp-line-comments (cdr rt-rd)))
-             (rt-bpf (rv-extract-rt-bpf-loop rt-code 0 (len rt-code) nil))
+      (cons 'err (cat "Live seccomp-bpf parity gate: cannot read src/xa_air_rt_w2_sb.aln: " (cdr rt-rd)))
+      (let* ((rt-text (rv-rt-bpf-routine-text (rv-strip-lisp-line-comments (cdr rt-rd))))
+             (toks (if (null rt-text) nil (rv-bpf-tokens rt-text)))
+             (rt-r (if (null rt-text)
+                     (cons 'err "Live seccomp-bpf parity gate: missing rt_build_seccomp_bpf in src/xa_air_rt_w2_sb.aln!")
+                     (rv-extract-rt-bpf-loop toks (rv-bpf-x64-bindings toks (map)) 0 nil)))
+             (rt-bpf (if (eq (car rt-r) 'ok) (cdr rt-r) nil))
              (cmap (rv-extract-lean-nat-consts (s/split-lines sec-inv-stripped) (map)))
              (body (rv-extract-lean-bpf-body sec-inv-stripped)))
-        (if (null body)
-          (cons 'err "Live seccomp-bpf parity gate: missing alienSeccompBpf definition in alien_security_invariants.lean!")
+        (cond
+          ((not (eq (car rt-r) 'ok)) rt-r)
+          ((null body)
+           (cons 'err "Live seccomp-bpf parity gate: missing alienSeccompBpf definition in alien_security_invariants.lean!"))
+          (t
           (let ((pr (rv-parse-lean-bpf-entries (s/split-char body ",") cmap nil)))
             (if (not (eq (car pr) 'ok))
               pr
@@ -1171,7 +1198,7 @@
                   ((not (equal rt-bpf lean-bpf))
                    (cons 'err (cat "Live seccomp-bpf parity gate MISMATCH:\n"
                                    (string-join (rv-diff-bpf-lists rt-bpf lean-bpf 0 nil) "\n"))))
-                  (t (cons 'ok (cons (length lean-bpf) (length rt-bpf)))))))))))))
+                  (t (cons 'ok (cons (length lean-bpf) (length rt-bpf))))))))))))))
 
 ;; Find `(def <fn-name><ws>` starting at or after pos, requiring whitespace after fn-name so prefix names never shadow.
 (def rv-find-def-header (code pos n needle nl)
@@ -1412,10 +1439,10 @@
       (let ((d0 (rv-scan-digits tr 16 n)))
         (if (not (and (fx> d0 16) (fx<= (fx+ d0 6) n) (string-eq-at tr d0 " ms): ")))
           nil
-          (let ((t-hit (string-find tr "targets=4x2 " (fx+ d0 6))))
+          (let ((t-hit (string-find tr "targets=5x2+4xO2 " (fx+ d0 6))))
             (if (fx< t-hit 0)
               nil
-              (let ((nr-hit (string-find tr "neg_rejected=" (fx+ t-hit 12))))
+              (let ((nr-hit (string-find tr "neg_rejected=" (fx+ t-hit 17))))
                 (if (fx< nr-hit 0)
                   nil
                   (let* ((ns1 (fx+ nr-hit 13))
@@ -1636,8 +1663,8 @@
                    ok))
              (ok (rv-st-check ok (car (rv-validate-lean-selftest-log (sh/path-join tdir "lean_ok")))
                    "valid --lean-selftest-log must pass"))
-             (irp "IR-VERIFY PASS (5 ms): targets=4x2 fns=1 insts=1 neg_rejected=40/40 sizes=\"OK:3412\" elf_vs_gas=3384/3384 exact_match=100%")
-             (irs "IR-VERIFY PASS (5 ms): targets=4x2 fns=1 insts=1 neg_rejected=40/40 sizes=\"OK:3412\" elf_vs_gas=SKIPPED(objdump not found)")
+             (irp "IR-VERIFY PASS (5 ms): targets=5x2+4xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=3384/3384 exact_match=100%")
+             (irs "IR-VERIFY PASS (5 ms): targets=5x2+4xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=SKIPPED(objdump not found)")
              (_ (rv-try-write-file (sh/path-join tdir "ir_ok") (cat irp "\n")))
              (_ (rv-try-write-file (sh/path-join tdir "ir_skip_ok") (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found\n" irs "\n")))
              (_ (rv-try-write-file (sh/path-join tdir "ir_fail") (cat "IR-VERIFY FAIL (10 ms): boom\n" irp "\n")))
@@ -2224,11 +2251,11 @@
                                                                 (vec "extracted" (list lean-bin "-j" hj "-o" extracted-olean "alien_extracted.lean") nil tmp-dir step-timeout)
                                                                 (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" tmp-dir "-o" opt-rules-olean opt-rules) nil nil step-timeout)
                                                                 (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (sh/path-join verify-dir "alien_gc_hamt_proofs.lean")) nil nil step-timeout)
-                                                                (vec "ir_o1_prep" (list compiler "--call" "xa-dump-ir-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
-                                                                (vec "ir_o2_prep" (list compiler "--call" "xa-dump-ir-lean-o2-to" "--aln-file-arg" verif-targets "--arg" ir-o2-lean) nil nil step-timeout)
+                                                                (vec "ir_o1_prep" (list compiler "--call" "xa-dump-air-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
+                                                                (vec "ir_o2_prep" (list compiler "--call" "xa-dump-air-lean-o2-to" "--aln-file-arg" verif-targets "--arg" ir-o2-lean) nil nil step-timeout)
                                                                 (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)
                                                                 (vec "c_proofs" (list lean-bin "-j" mj c-proofs) nil nil step-timeout)
-                                                                (vec "vtc" (list compiler "--call" "xa-compile-to-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
+                                                                (vec "vtc" (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
                                                                 (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)))
                                                      (w1-st (if (null lean-st-log)
                                                               (cons (vec "selftest" (list alien-lean "--self-test" "--lean" lean-bin "--jobs" (str st-jobs)) nil nil step-timeout) w1-core)
@@ -2294,9 +2321,9 @@
                                                                 ((not (fx= (at r-laws 1) 0))
                                                                  (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
                                                                 ((not (fx= (at r-ir1-p 1) 0))
-                                                                 (cons 'err (cat "xa-dump-ir-lean-to failed (exit " (str (at r-ir1-p 1)) "):\n" (at r-ir1-p 3))))
+                                                                 (cons 'err (cat "xa-dump-air-lean-to failed (exit " (str (at r-ir1-p 1)) "):\n" (at r-ir1-p 3))))
                                                                 ((not (fx= (at r-ir2-p 1) 0))
-                                                                 (cons 'err (cat "xa-dump-ir-lean-o2-to failed (exit " (str (at r-ir2-p 1)) "):\n" (at r-ir2-p 3))))
+                                                                 (cons 'err (cat "xa-dump-air-lean-o2-to failed (exit " (str (at r-ir2-p 1)) "):\n" (at r-ir2-p 3))))
                                                                 ((not (fx= (at r-oc-p 1) 0))
                                                                  (cons 'err (cat "alien-opt --emit-lean-proof failed (exit " (str (at r-oc-p 1)) "):\n" (at r-oc-p 3))))
                                                                 ((not (eq (car mac-pr-r) 'ok)) mac-pr-r)
@@ -2307,8 +2334,8 @@
                                                                 ((not (sh/file-p opt-rules-olean))
                                                                  (cons 'err "Missing precompiled alien_opt_rules.olean!"))
                                                                 (t
-                                                                 (let ((ir1-v (rv-validate-live-ir-prep ir-o1-lean "xa-dump-ir-lean-to"))
-                                                                       (ir2-v (rv-validate-live-ir-prep ir-o2-lean "xa-dump-ir-lean-o2-to"))
+                                                                 (let ((ir1-v (rv-validate-live-ir-prep ir-o1-lean "xa-dump-air-lean-to"))
+                                                                       (ir2-v (rv-validate-live-ir-prep ir-o2-lean "xa-dump-air-lean-o2-to"))
                                                                        (oc-v (rv-validate-opt-cert-prep oc-lean)))
                                                                    (cond
                                                                      ((not (eq (car ir1-v) 'ok)) ir1-v)
@@ -2794,7 +2821,7 @@
                                 (t
                                  (let* ((vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
                                         (vt-spec (vec "vtc"
-                                                      (list compiler "--call" "xa-compile-to-elf-packed"
+                                                      (list compiler "--call" "xa-compile-air-m4b-elf-packed"
                                                             "--aln-file-arg" (sh/path-join verify-dir "verif_targets.aln")
                                                             "--out-elf" vt-elf)
                                                       nil nil step-timeout))

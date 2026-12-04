@@ -1054,8 +1054,8 @@
          (erl (get tools "erl"))
          (erlc (get tools "erlc"))
          (sp0 (list
-                (vec "alien_pure" (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" s-aln "--out-elf" b-aln) b-aln nil)
-                (vec "alien_o2" (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" s-aln "--out-elf" b-o2) b-o2 nil)))
+                (vec "alien_pure" (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" s-aln "--out-elf" b-aln) b-aln nil)
+                (vec "alien_o2" (list comp "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" s-aln "--out-elf" b-o2) b-o2 nil)))
          (sp1 (if (not (null gcc))
                 (append sp0 (list
                               (vec "c_o0" (list gcc "-O0" "-std=c11" "-Wall" "-Wextra" "-pthread" s-c "-ldl" "-o" b-c0) b-c0 nil)
@@ -1299,7 +1299,7 @@
                 1)
               (let* ((comp-map1 (cdr cr))
                      (b-jit (get paths "bin_alien_jit"))
-                     (jr (time-cmd (list (get paths "comp") "--call" "xa-compile-to-elf-packed" "--aln-manifest" jit-man "--out-elf" b-jit) base-env 1)))
+                     (jr (time-cmd (list (get paths "comp") "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" jit-man "--out-elf" b-jit) base-env 1)))
                 (if (not (at jr 0))
                   (progn
                     (print-err (cat "ERROR: compile alien_jit_linked failed: " (at jr 4)))

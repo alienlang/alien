@@ -1350,11 +1350,11 @@ def xaf_verify_adv_case(cfg: XafzCfg, td: str, case_id: str, lp: str, src: str) 
         bp2 = xaf_path_join(td, (case_id + "_o2"))
         lp_opt = xaf_path_join(td, (case_id + "_opt.aln"))
         bp_opt = xaf_path_join(td, (case_id + "_opt_o2"))
-        ok_c1, m_c1 = xaf_run_cmd([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1], (case_id + " compile -O1"))
+        ok_c1, m_c1 = xaf_run_cmd([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1], (case_id + " compile -O1"))
         if (ok_c1 is None):
             return m_c1
         else:
-            ok_c2, m_c2 = xaf_run_cmd([comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2], (case_id + " compile -O2"))
+            ok_c2, m_c2 = xaf_run_cmd([comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2], (case_id + " compile -O2"))
             if (ok_c2 is None):
                 return m_c2
             else:
@@ -1398,7 +1398,7 @@ def xaf_verify_adv_case(cfg: XafzCfg, td: str, case_id: str, lp: str, src: str) 
                                                                     (outo if (okro is None) else (None if al_equal(xaf_trim(outo), exp) else (case_id + " adv OPT-O2 mismatch: expected=" + exp + " OPT=" + xaf_trim(outo))))
                                                             )(*(xaf_run_cmd([bp_opt, "--call", "fuzz-main"], (case_id + " run opt-O2"))))
                                                         )
-                                                )(*(xaf_run_cmd([comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lp_opt, "--out-elf", bp_opt], (case_id + " compile opt-O2"))))
+                                                )(*(xaf_run_cmd([comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lp_opt, "--out-elf", bp_opt], (case_id + " compile opt-O2"))))
                                             )
                                     )(*(xaf_run_cmd([opt_bin, "--file", lp, "--out", lp_opt], (case_id + " alien-opt"))))
                                 )
@@ -1424,8 +1424,8 @@ def xaf_verify_pure_case(cfg: XafzCfg, td: str, case_id: str, mode: int, lp: str
     comp = cfg.get("compiler")
     eval_bin = cfg.get("eval")
     opt_bin = cfg.get("opt")
-    c_o1 = ("xa-compile-to-elf-contracts" if al_num_eq(mode, 5) else "xa-compile-to-elf-packed")
-    c_o2 = ("xa-compile-to-elf-contracts-o2" if al_num_eq(mode, 5) else "xa-compile-to-elf-o2")
+    c_o1 = ("xa-compile-air-m4b-elf-contracts" if al_num_eq(mode, 5) else "xa-compile-air-m4b-elf-packed")
+    c_o2 = ("xa-compile-air-m4b-elf-contracts-o2" if al_num_eq(mode, 5) else "xa-compile-air-m4b-elf-o2")
     bp1 = xaf_path_join(td, (case_id + "_o1"))
     bp2 = xaf_path_join(td, (case_id + "_o2"))
     lp_opt = xaf_path_join(td, (case_id + "_opt.aln"))

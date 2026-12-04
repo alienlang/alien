@@ -9129,7 +9129,7 @@ func xaBeX64VFloatP(ety any) any {
 
 // Register-resident 32-byte `v.fma` (dst = a*b + c) as `vfmadd231` accumulating into the addend's register: the RA
 // ties dst to c, otherwise c is first copied into a distinct dst. The 231 form keeps the operand order of the
-// legacy kernels (and of their NaN-payload selection). When the RA gives dst a dying multiplicand's register
+// reference kernels (and of their NaN-payload selection). When the RA gives dst a dying multiplicand's register
 // instead (c stays live), `vfmadd213` computes the same single-rounding a*b + c in place.
 func xaBeX64VFastFma(args any, d0Xloc any, d0Ty any, locMap any, vmap any, fr any, st any) any {
 	vi := xaBeX64VecInfo(d0Ty)
@@ -13937,7 +13937,7 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 }
 
 // Fuse `t = v.load (vec f32 4)|(vec i32 4) base off` with a following `v.widen` to 32 bytes of t (t's only use)
-// into one widening load (vcvtps2pd / vpmovsxdq ymm, m128, as the legacy kernels do). Returns the new codegen state,
+// into one widening load (vcvtps2pd / vpmovsxdq ymm, m128). Returns the new codegen state,
 // or nil when the pair does not match or an operand is not register-resident (both are then lowered separately).
 func xaBeX64TryVloadWiden(ins0 any, ins1 any, ctx any, st any) any {
 	if (!(alEqual(alStr(xaAirInstOp(ins0)), "v.load") && alEqual(alStr(xaAirInstOp(ins1)), "v.widen"))) {

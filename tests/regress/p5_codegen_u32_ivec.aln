@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; P5 codegen regression suite: callsite-inlined typed bytes-u32-at (boundaries, constant & compound offsets,
 ;; wrong types, live r8/r9/r11 scratch regs + tail exit, live f64 XMM regs), zero-call typed u8/i32/i64-vec
 ;; negative wraparound & OOB, fixnum-direct i64-vec fx* consumers (61-bit fixnum vs BigInt trap parity and

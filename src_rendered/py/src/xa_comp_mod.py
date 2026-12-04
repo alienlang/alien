@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 950 fns, 0 structs | 142 effectful]
-# effects: sys-exec=2, xa-jit-call=2, io=8
+# [Alien pure view (python) | 704 fns, 0 structs | 94 effectful]
+# effects: sys-exec=2, xa-jit-call=2, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -69,1957 +69,6 @@ type XaCompFxAlist[V] = list[tuple[int, V]]
 
 # Checked unary predicate function type used by compiler-driver filters.
 type XaCompPred[A] = Callable[[A], bool]
-
-# Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
-def xa_assign_params(params, regs, boxed, slot, env, locs):
-    if (params is None):
-        return [env, reverse(locs), slot, regs]
-    else:
-        pname = str(head(params))
-        isbox = al_bool((al_bool((xa_avl_get(pname, boxed) is None)) is None))
-        if ((isbox is None) and (al_bool((regs is None)) is None)):
-            return xa_assign_param_reg(pname, head(regs), tail(params), tail(regs), boxed, slot, env, locs)
-        else:
-            boxflag = 0
-            if al_truthy(isbox):
-                return xa_assign_param_slot(pname, 1, tail(params), regs, boxed, slot, env, locs)
-            else:
-                return xa_assign_param_slot(pname, 0, tail(params), regs, boxed, slot, env, locs)
-
-# Bind one parameter to a GPR location (`kind 0`) and recurse on the remaining parameters.
-def xa_assign_param_reg(pname, reg, rem, rregs, boxed, slot, env, locs):
-    loc = [0, reg, 0]
-    nenv = cons(cons(pname, loc), env)
-    return xa_assign_params(rem, rregs, boxed, slot, nenv, cons(loc, locs))
-
-# Bind one parameter to a stack frame slot (`kind 1`, recording its boxed flag) and advance the slot counter.
-def xa_assign_param_slot(pname, bflag, rem, regs, boxed, slot, env, locs):
-    loc = [1, slot, bflag]
-    nenv = cons(cons(pname, loc), env)
-    return xa_assign_params(rem, regs, boxed, (slot + 1), nenv, cons(loc, locs))
-
-# Populate a lambda's initial lexical environment with closure-captured free-variable slots (`kind 2`).
-def xa_add_fvar_env(fspecs, idx, env):
-    if (fspecs is None):
-        return env
-    else:
-        sp = head(fspecs)
-        nm = head(sp)
-        box = tail(sp)
-        loc = [2, idx, box]
-        return xa_add_fvar_env(tail(fspecs), (idx + 1), cons(cons(nm, loc), env))
-
-# Emit a 3-bit low-tag runtime type check on `reg`, jumping to `rt_err_type` on mismatch.
-def xa_emit_tg_tag(reg, scr, tag, acc):
-    return xa_asm(acc, lea_rm(scr, reg, (0 - tag)), test_ri(scr, 7), jcc("ne", "rt_err_type"))
-
-# Emit a tag-5 heap object + header subtag type check on `reg`, jumping to `rt_err_type` on mismatch.
-def xa_emit_tg_box_sub(reg, scr, sub, acc):
-    return xa_asm(
-        acc,
-        xa_emit_tg_tag(reg, scr, 5),
-        mov_rm(scr, reg, -5),
-        and_ri(scr, 248),
-        cmp_ri(scr, sub),
-        jcc("ne", "rt_err_type")
-    )
-
-# Map a `struct:<name>` type string to its runtime tag symbol name (`__struct_<name>`).
-def xa_struct_tag_sym_name(pt):
-    low = string_downcase(pt)
-    if ((al_len(low) >= 7) and al_equal(al_sub(low, 0, 7), "struct:")):
-        return ("__struct_" + al_sub(low, 7, al_len(low)))
-    else:
-        return ("__struct_" + low)
-
-# Emit a struct-tag symbol pointer comparison at `off` against the interned `__struct_*` global slot.
-def xa_emit_tg_struct_tag(reg, scr, scr2, off, pt, mod, acc):
-    symnm = xa_struct_tag_sym_name(pt)
-    hit = xa_sb_get(symnm, xa_cmod_xcmsyms(mod))
-    if (hit is None):
-        return acc
-    else:
-        slbl = xa_obj_sym("xsym_", tail(hit), mod)
-        return xa_asm(
-            acc,
-            mov_rm(scr, reg, off),
-            mov_rrip(scr2, slbl),
-            cmp_rr(scr, scr2),
-            jcc("ne", "rt_err_type")
-        )
-
-# Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`) that also
-# enforces the `xa-pvec-ok-p` invariants (N-10): a forged pvec never passes a `(pvec T)` parameter/return guard.
-def xa_emit_tg_pvec(reg, scr, scr2, lok, mod, acc):
-    hit = (None if (mod is None) else xa_sb_get("__pvec", xa_cmod_xcmsyms(mod)))
-    b1 = xa_asm(
-        acc,
-        xa_emit_tg_box_sub(reg, scr, 104),
-        mov_rm(scr, reg, 3),
-        cmp_ri(scr, 5),
-        jcc("ne", "rt_err_type")
-    )
-    b2 = (
-        (
-            lambda slbl:
-                xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
-        )(xa_obj_sym("xsym_", tail(hit), mod))
-        if (not (hit is None))
-        else xa_asm(
-            b1,
-            mov_rm(scr, reg, 11),
-            lea_rm(scr2, scr, -3),
-            test_ri(scr2, 7),
-            jcc("ne", "rt_err_type"),
-            mov_rm(scr, scr, 5),
-            mov_rm(scr2, scr, 6),
-            cmp_ri(scr2, 6),
-            jcc("ne", "rt_err_type"),
-            mov_rm(scr2, scr, 14),
-            shl_ri(scr2, 16),
-            shr_ri(scr2, 16),
-            mov_ri(scr, 109287429922655),
-            cmp_rr(scr2, scr),
-            jcc("ne", "rt_err_type")
-        )
-    )
-    return xa_emit_tg_pvec_fields(reg, scr, scr2, lok, b2)
-
-# Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`.
-def xa_emit_tg_anyvec(reg, scr, lok, acc):
-    return xa_asm(
-        acc,
-        xa_emit_tg_tag(reg, scr, 5),
-        mov_rm(scr, reg, -5),
-        and_ri(scr, 248),
-        cmp_ri(scr, 104),
-        jcc("e", lok),
-        cmp_ri(scr, 120),
-        jcc("e", lok),
-        cmp_ri(scr, 152),
-        jcc("ne", "rt_err_type"),
-        label(lok)
-    )
-
-# Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
-# 32-slot vector and `root` nil or a 32-slot vector; any violation jumps to `rt_err_type`. Local labels derive from
-# the guard's unique label `lok` (a string or a numeric label id).
-def xa_emit_tg_pvec_fields(reg, scr, scr2, lok, acc):
-    base = (".Lpv" + str(lok))
-    ls = (base + "s")
-    lt = (base + "t")
-    lr = (base + "r")
-    lr1 = (base + "q")
-    b1 = xa_asm(
-        acc,
-        mov_rm(scr, reg, 19),
-        test_ri(scr, 7),
-        jcc("ne", "rt_err_type"),
-        test_rr(scr, scr),
-        jcc("s", "rt_err_type"),
-        mov_rm(scr, reg, 27)
-    )
-    b2 = xa_emit_tg_pvec_shift_loop(scr, 40, ls, b1)
-    return xa_asm(
-        b2,
-        jmp("rt_err_type"),
-        label(ls),
-        mov_rm(scr, reg, 43),
-        xa_emit_tg_anyvec(scr, scr2, lt),
-        mov_rm(scr2, scr, 3),
-        cmp_ri(scr2, 32),
-        jcc("ne", "rt_err_type"),
-        mov_rm(scr, reg, 35),
-        cmp_ri(scr, 7),
-        jcc("e", lr),
-        xa_emit_tg_anyvec(scr, scr2, lr1),
-        mov_rm(scr2, scr, 3),
-        cmp_ri(scr2, 32),
-        jcc("ne", "rt_err_type"),
-        label(lr)
-    )
-
-# Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5).
-def xa_emit_tg_pvec_shift_loop(scr, v, ls, acc):
-    if (v > 480):
-        return acc
-    else:
-        return xa_emit_tg_pvec_shift_loop(scr, (v + 40), ls, xa_asm(acc, cmp_ri(scr, v), jcc("e", ls)))
-
-# Emit runtime type guards for raw `f64`/`i64` structs, boxed structs (length + tag symbol), and ADTs (variant tag range).
-def xa_emit_tg_struct(reg, scr, scr2, pt, mod, acc):
-    nf = xa_typ_struct_nf(pt, mod)
-    if numberp(nf):
-        if al_truthy(xa_raw_f64_struct_p(pt, mod)):
-            return xa_asm(
-                acc,
-                xa_emit_tg_box_sub(reg, scr, 120),
-                mov_rm(scr, reg, -5),
-                shr_ri(scr, 8),
-                cmp_ri(scr, (16 + (nf * 8))),
-                jcc("ne", "rt_err_type"),
-                xa_emit_tg_struct_tag(reg, scr, scr2, 3, pt, mod)
-            )
-        elif al_truthy(xa_raw_i64_struct_p(pt, mod)):
-            return xa_asm(
-                acc,
-                xa_emit_tg_box_sub(reg, scr, 152),
-                mov_rm(scr, reg, -5),
-                shr_ri(scr, 8),
-                cmp_ri(scr, (16 + (nf * 8))),
-                jcc("ne", "rt_err_type"),
-                xa_emit_tg_struct_tag(reg, scr, scr2, 3, pt, mod)
-            )
-        else:
-            return xa_asm(
-                acc,
-                xa_emit_tg_box_sub(reg, scr, 104),
-                mov_rm(scr, reg, 3),
-                cmp_ri(scr, (nf + 1)),
-                jcc("ne", "rt_err_type"),
-                xa_emit_tg_struct_tag(reg, scr, scr2, 11, pt, mod)
-            )
-    elif al_truthy(xa_adt_type_p(pt, mod)):
-        b1 = xa_emit_tg_box_sub(reg, scr, 104, acc)
-        b2 = xa_asm(b1, mov_rm(scr, reg, 3))
-        b3 = xa_asm(b2, cmp_ri(scr, 1))
-        b4 = xa_asm(b3, jcc("b", "rt_err_type"))
-        drec = xa_typ_data_rec(pt, mod)
-        base = head(drec)
-        nvars = xa_list_len(nth(1, drec))
-        return xa_asm(
-            b4,
-            mov_rm(scr, reg, 11),
-            test_ri(scr, 7),
-            jcc("ne", "rt_err_type"),
-            cmp_ri(scr, (base * 8)),
-            jcc("l", "rt_err_type"),
-            cmp_ri(scr, ((base + nvars) * 8)),
-            jcc("ge", "rt_err_type")
-        )
-    else:
-        return acc
-
-# Parameter guard of a raw all-i64 struct constructor / -with- updater: the value must be a fixnum or a bignum that fits
-# in 64 bits. A non-integer raises the same "Type error: expected i64, got <type>" as every other typed i64 field
-# (rt_err_i64_r<reg>); a bignum outside the 64-bit range raises one "i64 overflow" message from every entry point.
-def xa_emit_raw_i64_guard(reg, scr, scr2, lok, acc):
-    errn = ("rt_err_i64_r" + str(reg))
-    lneg = (lok + "n")
-    return xa_asm(
-        acc,
-        test_ri(reg, 7),
-        jcc("e", lok),
-        lea_rm(scr, reg, -6),
-        test_ri(scr, 7),
-        jcc("ne", errn),
-        mov_rm(scr, reg, 10),
-        cmp_ri(scr, 2),
-        jcc("a", "rt_err_i64raw_ovf"),
-        jcc("b", lok),
-        mov_rm(scr, reg, 18),
-        mov_rm(scr2, reg, 2),
-        cmp_ri(scr2, 0),
-        jcc("l", lneg),
-        test_rr(scr, scr),
-        jcc("s", "rt_err_i64raw_ovf"),
-        jmp(lok),
-        label(lneg),
-        mov_ri(scr2, -9223372036854775808),
-        cmp_rr(scr, scr2),
-        jcc("a", "rt_err_i64raw_ovf"),
-        label(lok)
-    )
-
-# Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
-def xa_tg_parse_uint_loop(s, i, n, acc):
-    if (i >= n):
-        return acc
-    else:
-        c = al_at(s, i)
-        if ((c >= 48) and (c <= 57)):
-            return xa_tg_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
-        else:
-            return None
-
-# Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
-def xa_tg_parse_uint(s):
-    if (stringp(s) and (al_len(s) > 0)):
-        return xa_tg_parse_uint_loop(s, 0, al_len(s), 0)
-    else:
-        return None
-
-# Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
-def xa_tg_strip_opt_pfx(s):
-    if (stringp(s) and (al_len(s) >= 5) and al_equal(al_sub(s, 0, 4), "opt:")):
-        return xa_tg_strip_opt_pfx(al_sub(s, 4, al_len(s)))
-    else:
-        return s
-
-# Non-optional runtime type guard emitter for fixnums, raw i64s, primitives, futures, tuples, vectors, structs, and ADTs.
-def xa_emit_type_guard_nonopt(pt, reg, scr, scr2, lok, allowbig, mod, acc):
-    if ((pt is None) or al_equal(pt, 0) or al_equal(pt, "bool")):
-        return acc
-    elif al_equal(pt, 1):
-        if al_truthy(allowbig):
-            return xa_emit_raw_i64_guard(reg, scr, scr2, lok, acc)
-        else:
-            b1 = xa_asm(acc, test_ri(reg, 7))
-            return xa_asm(b1, jcc("ne", ("rt_err_i64_r" + str(reg))))
-    elif al_equal(pt, "f64"):
-        return xa_emit_tg_box_sub(reg, scr, 216, acc)
-    elif al_equal(pt, "str"):
-        return xa_emit_tg_tag(reg, scr, 2, acc)
-    elif al_equal(pt, "sym"):
-        return xa_emit_tg_tag(reg, scr, 3, acc)
-    elif al_equal(pt, "pair"):
-        return xa_emit_tg_tag(reg, scr, 1, acc)
-    elif al_equal(pt, "fn"):
-        return xa_emit_tg_tag(reg, scr, 4, acc)
-    elif al_equal(pt, "list"):
-        return xa_asm(acc, cmp_ri(reg, 7), jcc("e", lok), xa_emit_tg_tag(reg, scr, 1), label(lok))
-    elif al_equal(pt, "f64-vec"):
-        return xa_emit_tg_box_sub(reg, scr, 56, acc)
-    elif al_equal(pt, "i64-vec"):
-        return xa_emit_tg_box_sub(reg, scr, 136, acc)
-    elif al_equal(pt, "f32-vec"):
-        return xa_emit_tg_box_sub(reg, scr, 88, acc)
-    elif al_equal(pt, "i32-vec"):
-        return xa_emit_tg_box_sub(reg, scr, 184, acc)
-    elif al_equal(pt, "u8-vec"):
-        return xa_emit_tg_box_sub(reg, scr, 248, acc)
-    elif al_equal(pt, "map"):
-        return xa_emit_tg_box_sub(reg, scr, 168, acc)
-    elif al_equal(pt, "slice"):
-        return xa_emit_tg_box_sub(reg, scr, 200, acc)
-    elif al_equal(pt, "pid"):
-        return xa_emit_tg_box_sub(reg, scr, 72, acc)
-    elif al_equal(pt, "future"):
-        return xa_emit_tg_box_sub(reg, scr, 176, acc)
-    elif al_equal(pt, "vec"):
-        return xa_asm(
-            acc,
-            xa_emit_tg_tag(reg, scr, 5),
-            mov_rm(scr, reg, -5),
-            and_ri(scr, 248),
-            cmp_ri(scr, 104),
-            jcc("e", lok),
-            cmp_ri(scr, 120),
-            jcc("e", lok),
-            cmp_ri(scr, 152),
-            jcc("ne", "rt_err_type"),
-            label(lok)
-        )
-    elif al_equal(pt, "pvec"):
-        return xa_emit_tg_pvec(reg, scr, scr2, lok, mod, acc)
-    elif (stringp(pt) and (al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "tup:")):
-        n = xa_tg_parse_uint(al_sub(pt, 4, al_len(pt)))
-        if (n is None):
-            return acc
-        else:
-            return xa_asm(
-                acc,
-                xa_emit_tg_box_sub(reg, scr, 104),
-                mov_rm(scr, reg, 3),
-                cmp_ri(scr, n),
-                jcc("ne", "rt_err_type")
-            )
-    elif stringp(pt):
-        return xa_emit_tg_struct(reg, scr, scr2, pt, mod, acc)
-    else:
-        return acc
-
-# Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, futures, tuples, optionals, vectors, structs, and ADTs.
-def xa_emit_type_guard_core(pt, reg, scr, scr2, lok, allowbig, mod, acc):
-    if (stringp(pt) and (al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "opt:")):
-        inner = xa_tg_strip_opt_pfx(pt)
-        if (al_equal(inner, "") or al_equal(inner, "any") or al_equal(inner, "bool")):
-            return acc
-        else:
-            inner_pt = (1 if al_equal(inner, "i64") else inner)
-            inner_lok = ((lok + "o") if stringp(lok) else al_wrap((lok + 536870912)))
-            b1 = xa_asm(acc, cmp_ri(reg, 7), jcc("e", lok))
-            b2 = xa_emit_type_guard_nonopt(inner_pt, reg, scr, scr2, inner_lok, None, mod, b1)
-            return xa_asm(b2, label(lok))
-    else:
-        return xa_emit_type_guard_nonopt(pt, reg, scr, scr2, lok, allowbig, mod, acc)
-
-# Emit a labeled runtime type guard for a single function parameter at entry, choosing non-clobbering scratch registers.
-def xa_emit_param_type_guard(pt, reg, idx, flbl, allowbig, mod, acc):
-    if ((pt is None) or al_equal(pt, 0) or al_equal(pt, "bool")):
-        return acc
-    else:
-        scr = (11 if al_equal(reg, 0) else 0)
-        scr2 = (7 if al_equal(reg, 0) else 11)
-        lok = xa_cat3(flbl, "_tg", str(idx))
-        return xa_emit_type_guard_core(pt, reg, scr, scr2, lok, allowbig, mod, acc)
-
-# Detect whether a call-free `-O2` self-TCO function allocates parameters into caller-saved `r8`/`r9`/`r11` (and not leaf `r10`).
-def xa_parlocs_has_ext_nonleaf_p(parlocs, hasext, has10):
-    if (parlocs is None):
-        return (al_bool((has10 is None)) if al_truthy(hasext) else None)
-    else:
-        loc = head(parlocs)
-        if al_equal(head(loc), 0):
-            r = nth(1, loc)
-            nh10 = (has10 if al_truthy(has10) else al_equal(r, 10))
-            nhext = (hasext if al_truthy(hasext) else (al_equal(r, 8) or (al_equal(r, 9) or al_equal(r, 11))))
-            return xa_parlocs_has_ext_nonleaf_p(tail(parlocs), nhext, nh10)
-        else:
-            return xa_parlocs_has_ext_nonleaf_p(tail(parlocs), hasext, has10)
-
-# Run all parameter entry type guards on System V argument registers before moving arguments into their home locations.
-def xa_emit_param_guards_pass(ptypes, idx, flbl, allowbig, mod, acc, arity):
-    if (idx >= arity):
-        return acc
-    else:
-        pt = (0 if (ptypes is None) else head(ptypes))
-        rpt = (None if (ptypes is None) else tail(ptypes))
-        reg = xa_arg_reg(idx)
-        b1 = xa_emit_param_type_guard(pt, reg, idx, flbl, allowbig, mod, acc)
-        return xa_emit_param_guards_pass(rpt, (idx + 1), flbl, allowbig, mod, b1, arity)
-
-# Map parameter index to its staged source register (`r10` for arg 4, `rax` for arg 5) when `r8`/`r9` are used as parameter homes.
-def xa_cf_src_reg(idx):
-    if al_equal(idx, 4):
-        return 10
-    elif al_equal(idx, 5):
-        return 0
-    else:
-        return xa_arg_reg(idx)
-
-# Move staged arguments into their call-free extended parameter homes after preserving `r8`/`r9`.
-def xa_emit_param_stores_cf(parlocs, idx, acc):
-    if (parlocs is None):
-        return acc
-    else:
-        b1 = xa_emit_store_loc_acc(head(parlocs), xa_cf_src_reg(idx), acc)
-        return xa_emit_param_stores_cf(tail(parlocs), (idx + 1), b1)
-
-# Emit function-entry parameter type guards and stores from System V regs (0..5) and thread-local extra-arg slots (`gs:[512+]`).
-def xa_emit_param_entry_typed(parlocs, ptypes, idx, flbl, allowbig, mod, acc):
-    if (al_equal(idx, 0) and
-        (xa_list_len(parlocs) <= 6) and
-        al_truthy(xa_parlocs_has_ext_nonleaf_p(parlocs, None, None))):
-        arity = xa_list_len(parlocs)
-        b1 = xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, mod, acc, arity)
-        b2 = (xa_asm(b1, mov_rr(10, 8)) if (arity >= 5) else b1)
-        b3 = (xa_asm(b2, mov_rr(0, 9)) if (arity >= 6) else b2)
-        return xa_emit_param_stores_cf(parlocs, 0, b3)
-    elif (parlocs is None):
-        return acc
-    else:
-        loc = head(parlocs)
-        pt = (0 if (ptypes is None) else head(ptypes))
-        rpt = (None if (ptypes is None) else tail(ptypes))
-        if (idx < 6):
-            reg = xa_arg_reg(idx)
-            __th_1 = acc
-            __th_2 = xa_emit_param_type_guard(pt, reg, idx, flbl, allowbig, mod, __th_1)
-            __th_3 = xa_emit_store_loc_acc(loc, reg, __th_2)
-            return xa_emit_param_entry_typed(tail(parlocs), rpt, (idx + 1), flbl, allowbig, mod, __th_3)
-        else:
-            xidx = (idx - 6)
-            if (xidx >= 1024):
-                raise RuntimeError("Too many function parameters (max 1030)")
-            else:
-                x8 = (xidx * 8)
-                xoff = (512 + x8)
-                return xa_asm(
-                    acc,
-                    mov_rgs(11, 0),
-                    mov_rm(0, 11, xoff),
-                    xa_emit_param_type_guard(pt, 0, idx, flbl, allowbig, mod),
-                    xa_emit_store_loc_acc(loc, 0),
-                    xa_emit_param_entry_typed(tail(parlocs), rpt, (idx + 1), flbl, allowbig, mod)
-                )
-
-# Emit unchecked function-entry parameter stores (used by `$u` unchecked entries after guards already ran).
-def xa_emit_param_entry(parlocs, idx, acc):
-    return xa_emit_param_entry_typed(parlocs, None, idx, "", None, None, acc)
-
-# Append a single parameter-entry move into a GPR, unboxed XMM (`movsd [reg+3]`), `rsp`-relative slot, or `rbp` frame slot.
-def xa_emit_store_loc_acc(loc, reg, acc):
-    kind = head(loc)
-    idx = nth(1, loc)
-    if al_equal(kind, 0):
-        return xa_asm(acc, mov_rr(idx, reg))
-    elif al_equal(kind, 3):
-        return cons([95, idx, reg, 3], acc)
-    elif al_equal(kind, 4):
-        return xa_asm(acc, mov_mr(4, (idx * 8), reg))
-    else:
-        return xa_asm(acc, mov_mr(5, xa_slot_off(idx), reg))
-
-# Clear the thread-local extra-argument count (`gs:[200]`) after copying arguments beyond index 5.
-def xa_emit_reset_extra(arity, acc):
-    if (arity <= 6):
-        return acc
-    else:
-        buf = xa_asm(acc, mov_ri(0, 0))
-        return xa_asm(buf, mov_gsr(200, 0))
-
-# Look up a function's original uninstrumented body in the module table (used when `--trace` wraps the compiled body).
-def xa_orig_fn_body(fname, body, mod):
-    if al_equal(al_len(fname), 0):
-        return body
-    else:
-        fhit = xa_sb_get(fname, xa_cmod_xcmfuns(mod))
-        if (fhit is None):
-            return body
-        else:
-            return nth(3, tail(fhit))
-
-# Check whether a single-expression body is an internal `__xa_raw_i64_ref` getter (which may return a bignum outside fixnum range).
-def xa_body_is_raw_i64_ref_p(body):
-    if (pairp(body) and (tail(body) is None)):
-        e = head(body)
-        return (pairp(e) and (symbolp(head(e)) and al_equal(str(head(e)), "__xa_raw_i64_ref")))
-    else:
-        return None
-
-# Check whether a named function is a raw `i64` struct field getter whose return value can promote to a bignum.
-def xa_fn_returns_raw_i64_p(fname, mod):
-    fhit = xa_sb_get(fname, xa_cmod_xcmfuns(mod))
-    if (fhit is None):
-        return None
-    else:
-        return xa_body_is_raw_i64_ref_p(nth(3, tail(fhit)))
-
-# Identify generated raw `i64` struct constructors and `-with-` updaters whose `i64` parameters accept 64-bit bignums.
-def xa_body_is_raw_i64_ctor_p(fname, body, mod):
-    if (xa_raw_i64_struct_p(xa_typ_fn_ret(fname, mod), mod) is None):
-        return None
-    elif (pairp(body) and (tail(body) is None)):
-        e = head(body)
-        if (pairp(e) and symbolp(head(e))):
-            hn = str(head(e))
-            if al_equal(hn, "__xa_raw_i64_struct"):
-                return True
-            elif al_equal(hn, "vec-set"):
-                return (
-                    al_equal(xa_list_len(tail(e)), 3) and
-                    (symbolp(nth(1, e)) and (numberp(nth(2, e)) and symbolp(nth(3, e))))
-                )
-            else:
-                return None
-        else:
-            return None
-    else:
-        return None
-
-# Seed the initial static type/fixnum table for function parameters from inferred fixnum flags and declared parameter types.
-def xa_seed_param_fix_loop(pnames, flags, typs, mset, allowbig, acc):
-    if (pnames is None):
-        return acc
-    else:
-        pn = head(pnames)
-        fp_flag = (0 if (flags is None) else head(flags))
-        decl_type = (None if (typs is None) else head(typs))
-        rem_flags = (None if (flags is None) else tail(flags))
-        rem_typs = (None if (typs is None) else tail(typs))
-        ismut = al_bool((not (xa_avl_get(pn, mset) is None)))
-        val = (0 if al_truthy(ismut) else ((0 if (al_truthy(allowbig) and al_equal(decl_type, 1)) else decl_type) if ((not (decl_type is None)) and (not al_equal(decl_type, 0))) else (1 if (al_equal(fp_flag, 1) and (allowbig is None)) else 0)))
-        ent = cons(pn, val)
-        return xa_seed_param_fix_loop(tail(pnames), rem_flags, rem_typs, mset, allowbig, cons(ent, acc))
-
-# Seed initial FBIP unique-ownership entries (`__u:<param>`) at arena depth 0 for immutable `!`-annotated parameters.
-def xa_seed_uniq_param_fix_loop(pnames, puniqs, mset, acc):
-    if ((pnames is None) or (puniqs is None)):
-        return acc
-    else:
-        pn = head(pnames)
-        ub = head(puniqs)
-        nacc = (
-            cons(cons(("__u:" + pn), cons(ub, 0)), acc)
-            if ((not (ub is None)) and (xa_avl_get(pn, mset) is None))
-            else acc
-        )
-        return xa_seed_uniq_param_fix_loop(tail(pnames), tail(puniqs), mset, nacc)
-
-# Look up a function's uniqueness signature in `utbl` and add its unique-parameter entries to the initial fix map.
-def xa_seed_uniq_param_fix(fname, pnames, mset, mod, acc):
-    uhit = xa_uq_utbl_get(fname, xa_cmod_utbl(mod))
-    if ((uhit is None) or (tail(uhit) is None)):
-        return acc
-    else:
-        return xa_seed_uniq_param_fix_loop(pnames, head(tail(uhit)), mset, acc)
-
-# Build the complete initial flow-sensitive type and uniqueness fact table for compiling a function body.
-def xa_seed_param_fix(fname, pnames, mset, allowbig, mod):
-    if al_equal(al_len(fname), 0):
-        return None
-    else:
-        hit = xa_sb_get(fname, xa_cmod_xcmfixparams(mod))
-        flags = (None if (hit is None) else tail(hit))
-        typs = xa_typ_fn_params(fname, mod)
-        base = (
-            None
-            if ((flags is None) and (typs is None))
-            else xa_seed_param_fix_loop(pnames, flags, typs, mset, allowbig, None)
-        )
-        return xa_seed_uniq_param_fix(fname, pnames, mset, mod, base)
-
-# Construct a placeholder lexical environment for a parameter list to support static return-type and call-free pre-checks.
-def xa_mk_dummy_env(pnames, acc):
-    if (pnames is None):
-        return acc
-    else:
-        return xa_mk_dummy_env(tail(pnames), cons(cons(head(pnames), [0, 0, 0]), acc))
-
-# Determine whether a function needs a runtime return-type guard or whether static inference already proves its declared return type.
-def xa_fn_ret_guard_type(fname, params, body, origbody, mset, allowbig, mod):
-    if (al_equal(al_len(fname), 0) or (body is None)):
-        return None
-    else:
-        rt = xa_typ_fn_ret(fname, mod)
-        if ((rt is None) or al_equal(rt, 0) or al_equal(rt, "bool")):
-            return None
-        elif (al_equal(rt, 1) and al_truthy(xa_body_is_raw_i64_ref_p(origbody))):
-            return None
-        else:
-            pnames = xa_param_names_list(params, None)
-            pfix = xa_seed_param_fix(fname, pnames, mset, allowbig, mod)
-            env = xa_mk_dummy_env(pnames, None)
-            tctx = make_xa_fnctx(fname, "", env, None, 0, 0, None, None, pnames, mset, None, None, 0, pfix)
-            bty = xa_expr_type(xa_type_last_expr(body), tctx, mod)
-            if al_equal(bty, rt):
-                return None
-            else:
-                return rt
-
-# Predicate checking whether calling/inlining a function requires enforcing a runtime return-type guard.
-def xa_fn_needs_ret_guard_p(fname, mod):
-    rt = xa_typ_fn_ret(fname, mod)
-    if ((rt is None) or al_equal(rt, 0) or al_equal(rt, "bool")):
-        return None
-    else:
-        fhit = xa_sb_get(fname, xa_cmod_xcmfuns(mod))
-        if (fhit is None):
-            return None
-        else:
-            frec = tail(fhit)
-            params = nth(2, frec)
-            body = nth(3, frec)
-            mset = nth(2, xa_analyze_fn_body_with(params, body))
-            allowbig = xa_body_is_raw_i64_ctor_p(fname, body, mod)
-            return al_bool((not (xa_fn_ret_guard_type(fname, params, body, body, mset, allowbig, mod) is None)))
-
-# Emit function-entry profiling instrumentation incrementing the call counter and recording entry RDTSC at `[rsp]`.
-def xa_emit_prof_entry(fname, mod, acc):
-    if (xa_cmod_xcmprof(mod) is None):
-        return acc
-    elif al_equal(al_len(fname), 0):
-        return acc
-    else:
-        hit = xa_sb_get(fname, xa_cmod_xcmfuns(mod))
-        if (hit is None):
-            return acc
-        else:
-            fid = head(tail(hit))
-            clbl = xa_cat3("xpc_", str(fid), "_c")
-            return xa_asm(
-                acc,
-                mov_rrip(10, clbl),
-                add_ri(10, 1),
-                mov_ripr(clbl, 10),
-                rdtsc(),
-                shl_ri(2, 32),
-                or_rr(0, 2),
-                mov_mr(4, 0, 0)
-            )
-
-# Emit function-entry sandbox fuel decrement and stack-limit check into an accumulator.
-def xa_emit_sandbox_fuel(mod, acc):
-    if (xa_cmod_sandbox_p(mod) is None):
-        return acc
-    else:
-        return xa_asm(
-            acc,
-            mov_rgs(0, 328),
-            sub_ri(0, 1),
-            mov_gsr(328, 0),
-            jcc("l", "rt_sandbox_fuel_err"),
-            mov_rgs(0, 504),
-            cmp_rr(4, 0),
-            jcc("be", "rt_sb_stack_err")
-        )
-
-# Emit a non-sandbox stack-overflow check comparing `rsp` against `gs:[504]` at function entry.
-def xa_emit_prologue_stack_guard(mod, acc):
-    if al_truthy(xa_cmod_sandbox_p(mod)):
-        return acc
-    else:
-        return xa_asm(acc, mov_rgs(11, 504), cmp_rr(4, 11), jcc("be", "rt_sb_stack_err"))
-
-# Sandbox stack budget: reject huge frames (> 4096 slots) at compile time and before the frame
-# is built check that rsp minus the frame size stays above gs:[65472] (the 16 MiB sandbox stack
-# limit published by rt_b_xa_jit_sandbox); r11 is dead at function entry.
-def xa_emit_sandbox_stackchk(mod, nslots, acc):
-    if (xa_cmod_sandbox_p(mod) is None):
-        return acc
-    elif (nslots > 4096):
-        raise RuntimeError("Sandbox frame size limit exceeded")
-    else:
-        return xa_asm(
-            acc,
-            mov_rgs(11, 65472),
-            add_ri(11, (8 * (nslots + 4))),
-            cmp_rr(4, 11),
-            jcc("be", "rt_sb_stack_err")
-        )
-
-# Dispatch a non-leaf function or lambda to `xa-compile-fn-setup` (reserving frame slot 0 for a lambda's closure pointer).
-def xa_compile_fn_nonleaf(flbl, fname, params, body, fspecs, islam, boxed, cset, mset, mod):
-    if al_truthy(islam):
-        return xa_compile_fn_setup(flbl, fname, params, body, fspecs, True, boxed, cset, mset, 1, mod)
-    else:
-        return xa_compile_fn_setup(flbl, fname, params, body, fspecs, None, boxed, cset, mset, 0, mod)
-
-# Extract the list of captured free-variable names from a lambda's `(name . boxed)` free-variable spec list.
-def xa_fspecs_names(fspecs, acc):
-    if (fspecs is None):
-        return reverse(acc)
-    else:
-        return xa_fspecs_names(tail(fspecs), cons(head(head(fspecs)), acc))
-
-# Partition a `$f64` ABI function's parameters into GPR parameters and unboxed XMM `f64` parameters with their ABI indices.
-def xa_f64abi_split_params(params, ptypes, idx, gidx, fidx, gprs, f64s):
-    if (params is None):
-        return cons(reverse(gprs), reverse(f64s))
-    else:
-        pn = str(head(params))
-        pt = (0 if (ptypes is None) else head(ptypes))
-        rpt = (None if (ptypes is None) else tail(ptypes))
-        if al_equal(pt, "f64"):
-            return xa_f64abi_split_params(tail(params), rpt, (idx + 1), gidx, (fidx + 1), gprs, cons([pn, idx, fidx], f64s))
-        else:
-            return xa_f64abi_split_params(tail(params), rpt, (idx + 1), (gidx + 1), fidx, cons([pn, pt, idx, gidx], gprs), f64s)
-
-# Allocate `rsp`-relative slots for unboxed `f64` parameters and emit entry stores from `xmm0..k-1`.
-def xa_f64abi_bind_f64s(f64s, slot, env, fix, acc):
-    if (f64s is None):
-        return [env, fix, slot, acc]
-    else:
-        it = head(f64s)
-        pn = nth(0, it)
-        fidx = nth(2, it)
-        loc = [4, slot, 0]
-        nacc = xa_asm(acc, movsd_mx(4, (slot * 8), fidx))
-        return xa_f64abi_bind_f64s(tail(f64s), (slot + 1), cons(cons(pn, loc), env), cons(cons(pn, "f64"), fix), nacc)
-
-# Allocate `rsp`-relative slots for GPR parameters of a `$f64` ABI function and emit entry stores from System V regs.
-def xa_f64abi_bind_gprs(gprs, slot, env, fix, acc):
-    if (gprs is None):
-        return [env, fix, slot, acc]
-    else:
-        it = head(gprs)
-        pn = nth(0, it)
-        pt = nth(1, it)
-        gidx = nth(3, it)
-        loc = [4, slot, 0]
-        ft = (0 if ((pt is None) or al_equal(pt, 0) or al_equal(pt, "bool")) else pt)
-        nacc = xa_asm(acc, mov_mr(4, (slot * 8), xa_arg_reg(gidx)))
-        return xa_f64abi_bind_gprs(tail(gprs), (slot + 1), cons(cons(pn, loc), env), cons(cons(pn, ft), fix), nacc)
-
-# Build the parameter-location vector in source parameter order from a `$f64` ABI lexical environment.
-def xa_f64abi_order_parlocs(params, env, acc):
-    if (params is None):
-        return reverse(acc)
-    else:
-        loc = xa_lex_lookup(str(head(params)), env)
-        return xa_f64abi_order_parlocs(tail(params), env, cons(loc, acc))
-
-# Emit the boxed-wrapper stub instructions unboxing tagged `f64` arguments into `xmm0..k-1` before calling `$f64`.
-def xa_f64abi_emit_unbox_f64s(f64s, acc):
-    if (f64s is None):
-        return acc
-    else:
-        it = head(f64s)
-        oidx = nth(1, it)
-        fidx = nth(2, it)
-        return xa_f64abi_emit_unbox_f64s(tail(f64s), xa_asm(acc, movsd_xm(fidx, xa_arg_reg(oidx), 3)))
-
-# Compact remaining GPR arguments into contiguous System V registers for the boxed-to-`$f64` wrapper stub.
-def xa_f64abi_emit_pack_gprs(gprs, acc):
-    if (gprs is None):
-        return acc
-    else:
-        it = head(gprs)
-        oidx = nth(2, it)
-        gidx = nth(3, it)
-        nacc = (acc if al_equal(oidx, gidx) else xa_asm(acc, mov_rr(xa_arg_reg(gidx), xa_arg_reg(oidx))))
-        return xa_f64abi_emit_pack_gprs(tail(gprs), nacc)
-
-# Scan compiled `$f64` ABI IR for `call` instructions (opcode 9) to decide whether 16-byte stack alignment padding is needed.
-def xa_f64abi_ir_has_calls_p(insts):
-    if (insts is None):
-        return None
-    elif al_equal(head(head(insts)), 9):
-        return True
-    else:
-        return xa_f64abi_ir_has_calls_p(tail(insts))
-
-# Emit deferred tail-call trampolines that deallocate the frameless `$f64` stack frame before jumping to callee `$f64` entries.
-def xa_f64abi_emit_thunks(thunks, framesz, acc):
-    if (thunks is None):
-        return acc
-    else:
-        it = head(thunks)
-        b1 = xa_asm(acc, label(head(it)))
-        return xa_asm(
-            (xa_asm(b1, add_ri(4, framesz)) if (framesz > 0) else b1),
-            jmp(tail(it)),
-            xa_f64abi_emit_thunks(tail(thunks), framesz)
-        )
-
-# Compile an `-O2` dual-entry `$f64` function: guarded boxed wrapper (`flbl`/`flbl$u`) plus unboxed XMM body (`flbl$f64`).
-def xa_compile_f64abi_fn(flbl, fname, params, body, mod):
-    ptypes = xa_typ_fn_params(fname, mod)
-    arity = xa_list_len(params)
-    pnames = xa_param_names_list(params, None)
-    sp = xa_f64abi_split_params(params, ptypes, 0, 0, 0, None, None)
-    gprs = head(sp)
-    f64s = tail(sp)
-    bf = xa_f64abi_bind_f64s(f64s, 0, None, None, None)
-    bg = xa_f64abi_bind_gprs(gprs, nth(2, bf), nth(0, bf), nth(1, bf), nth(3, bf))
-    env1 = nth(0, bg)
-    pfix = xa_seed_uniq_param_fix(fname, pnames, None, mod, nth(1, bg))
-    nslot0 = nth(2, bg)
-    psavecode = reverse(nth(3, bg))
-    parlocs = xa_f64abi_order_parlocs(params, env1, None)
-    bodylbl = (flbl + "$f64_body")
-    retlbl = (flbl + "$f64_ret")
-    ctx0 = make_xa_fnctx(
-        fname,
-        bodylbl,
-        env1,
-        parlocs,
-        nslot0,
-        nslot0,
-        None,
-        None,
-        pnames,
-        None,
-        None,
-        None,
-        0,
-        pfix
-    )
-    savedcode = xa_cmod_xcmcode(mod)
-    savedcold = xa_cmod_xcmcold(mod)
-    bmod0 = xa_cmod_upd(mod, _code, None, _cold, None)
-    res = xa_cg_f64abi_fn(body, retlbl, ctx0, bmod0)
-    ctxf = head(res)
-    thunks = nth(1, res)
-    bmod1 = nth(2, res)
-    bodycode = reverse(xa_cmod_xcmcode(bmod1))
-    coldcode = reverse(xa_cmod_xcmcold(bmod1))
-    mx = xa_fnctx_xfcmaxslot(ctxf)
-    hascalls = al_or(xa_f64abi_ir_has_calls_p(bodycode), lambda: xa_f64abi_ir_has_calls_p(coldcode))
-    slots = ((mx + 1) if (al_truthy(hascalls) and al_equal((mx % 2), 0)) else mx)
-    framesz = (slots * 8)
-    f64lbl = (flbl + "$f64")
-    buf = xa_asm(savedcode, label(flbl))
-    buf_2 = xa_emit_param_guards_pass(ptypes, 0, flbl, None, bmod1, buf, arity)
-    buf_3 = xa_asm(buf_2, label((flbl + "$u")))
-    buf_4 = xa_f64abi_emit_unbox_f64s(f64s, buf_3)
-    buf_5 = xa_f64abi_emit_pack_gprs(gprs, buf_4)
-    buf_6 = xa_asm(buf_5, sub_ri(4, 8))
-    buf_7 = xa_asm(buf_6, call(f64lbl))
-    buf_8 = xa_asm(buf_7, add_ri(4, 8))
-    buf_9 = xa_asm(buf_8, jmp("rt_f64_box"))
-    buf_10 = xa_asm(buf_9, align16())
-    buf_11 = xa_asm(buf_10, label(f64lbl))
-    buf_12 = xa_emit_prologue_stack_guard(bmod1, buf_11)
-    buf_13 = (xa_asm(buf_12, sub_ri(4, framesz)) if (framesz > 0) else buf_12)
-    buf_14 = xa_rev_prepend(psavecode, buf_13)
-    buf_15 = xa_asm(buf_14, label(bodylbl))
-    buf_16 = xa_rev_prepend(bodycode, buf_15)
-    buf_17 = xa_asm(buf_16, label(retlbl))
-    buf_18 = (xa_asm(buf_17, add_ri(4, framesz)) if (framesz > 0) else buf_17)
-    buf_19 = xa_asm(buf_18, ret())
-    buf_20 = xa_f64abi_emit_thunks(reverse(thunks), framesz, buf_19)
-    buf_21 = xa_rev_prepend(coldcode, buf_20)
-    return xa_cmod_upd(bmod1, _code, buf_21, _cold, savedcold, _o2, xa_cmod_xcmo2(mod))
-
-# Top-level function/lambda compiler routing to charstr stubs, `$f64` dual-entry, leaf (`-O1`/`-O2`), or full frame setup.
-def xa_compile_fn_common(flbl, fname, params, body, fspecs, islam, mod):
-    if al_equal(fname, "xa-std-lparen"):
-        return xa_emit_charstr_fn(flbl, 33600, mod)
-    elif al_equal(fname, "xa-std-rparen"):
-        return xa_emit_charstr_fn(flbl, 33608, mod)
-    else:
-        fres = xa_analyze_fn_body_with(xa_append_fast(params, xa_fspecs_names(fspecs, None)), body)
-        boxed = head(fres)
-        cset = nth(1, fres)
-        mset = nth(2, fres)
-        if (al_bool((boxed is None)) is None):
-            raise RuntimeError("Pure error: TAG_CELL mutable closure box is not supported")
-        elif al_truthy(xa_cmod_sandbox_p(mod)):
-            return xa_compile_fn_nonleaf(flbl, fname, params, body, fspecs, islam, boxed, cset, mset, mod)
-        else:
-            profon = (al_bool((al_len(fname) > 0)) if al_truthy(xa_cmod_xcmprof(mod)) else None)
-            if ((profon is None) and
-                al_truthy(xa_cmod_o2_p(mod)) and
-                (islam is None) and
-                (boxed is None) and
-                (cset is None) and
-                al_equal(al_len(xa_cmod_xcmobjpfx(mod)), 0) and
-                (xa_cmod_retguard(mod) is None) and
-                (xa_cmod_contracts_p(mod) is None) and
-                al_truthy(xa_o2_fn_f64abi_p(fname, mod))):
-                return xa_compile_f64abi_fn(flbl, fname, params, body, mod)
-            else:
-                isxmm = xa_xmm_tco_eligible_p(fname, params, body, mset, boxed, mod)
-                if ((profon is None) and al_truthy(xa_cmod_o2_p(mod))):
-                    if ((isxmm is None) and
-                        al_truthy(xa_is_leaf_fn_o2_p(fname, params, body, mset, cset, islam, xa_cmod_xcmfuns(mod)))):
-                        return xa_compile_leaf_fn_o2(flbl, fname, params, body, mod)
-                    else:
-                        return xa_compile_fn_nonleaf(flbl, fname, params, body, fspecs, islam, boxed, cset, mset, mod)
-                else:
-                    isleaf = (
-                        (
-                            xa_is_leaf_fn_p(params, body, mset, cset, islam, xa_cmod_xcmfuns(mod))
-                            if (isxmm is None)
-                            else None
-                        )
-                        if (profon is None)
-                        else None
-                    )
-                    if al_truthy(isleaf):
-                        return xa_compile_leaf_fn(flbl, fname, params, body, mod)
-                    else:
-                        return xa_compile_fn_nonleaf(flbl, fname, params, body, fspecs, islam, boxed, cset, mset, mod)
-
-# Encode an optional return-type guard into the module's `o2` metadata word for expression codegen.
-def xa_o2_retguard_o2val(rg, mod):
-    if (rg is None):
-        return xa_cmod_xcmo2(mod)
-    else:
-        return xa_cmod_xcmo2(xa_cmod_set_retguard(mod, rg))
-
-# Compile a frameless `-O1` leaf function using scratch registers `r9`/`r10`/`r11` without building an `rbp` stack frame.
-def xa_compile_leaf_fn(flbl, fname, params, body, mod):
-    lregs = [9, 10, 11]
-    pas = xa_assign_params(params, lregs, None, 0, None, None)
-    env1 = head(pas)
-    parlocs = nth(1, pas)
-    pnames = xa_param_names_list(params, None)
-    origbody = xa_orig_fn_body(fname, body, mod)
-    allowbig = xa_body_is_raw_i64_ctor_p(fname, origbody, mod)
-    pfix = xa_seed_param_fix(fname, pnames, None, allowbig, mod)
-    rg = xa_fn_ret_guard_type(fname, params, body, origbody, None, allowbig, mod)
-    ctx0 = make_xa_fnctx(fname, "", env1, parlocs, 0, 0, None, None, pnames, None, True, None, 0, pfix)
-    savedcode = xa_cmod_xcmcode(mod)
-    savedcold = xa_cmod_xcmcold(mod)
-    bo2 = xa_o2_retguard_o2val(rg, mod)
-    bmod0 = xa_cmod_upd(mod, _code, None, _cold, None, _o2, bo2)
-    rb = xa_cg_seq(body, True, ctx0, bmod0)
-    bmod1 = tail(rb)
-    bodycode = reverse(xa_cmod_xcmcode(bmod1))
-    coldcode = reverse(xa_cmod_xcmcold(bmod1))
-    buf = xa_asm(savedcode, label(flbl))
-    buf_2 = xa_emit_param_entry_typed(parlocs, xa_typ_fn_params(fname, bmod1), 0, flbl, allowbig, bmod1, buf)
-    buf_3 = xa_rev_prepend(bodycode, buf_2)
-    buf_4 = xa_rev_prepend(coldcode, buf_3)
-    return xa_cmod_upd(bmod1, _code, buf_4, _cold, savedcold, _o2, xa_cmod_xcmo2(mod))
-
-# Decide whether to emit a dual unchecked `$u` entry point bypassing parameter type guards at `-O2`.
-def xa_fn_emit_u_entry_p(ptypes, arity, islam, mod):
-    return (
-        (
-            (
-                (
-                    (
-                        (xa_ptypes_has_guard_p(ptypes) if (xa_trace_active_p(mod) is None) else None)
-                        if (xa_cmod_sandbox_p(mod) is None)
-                        else None
-                    )
-                    if (xa_cmod_xcmprof(mod) is None)
-                    else None
-                )
-                if (arity <= 6)
-                else None
-            )
-            if (islam is None)
-            else None
-        )
-        if al_truthy(xa_cmod_o2_p(mod))
-        else None
-    )
-
-# Seed interprocedural `-O2` non-negativity (`>= 0`) BCE facts onto function parameters at function entry.
-def xa_seed_bce_ge0_loop(ge0s, fix, ctx):
-    if (ge0s is None):
-        return fix
-    else:
-        return xa_seed_bce_ge0_loop(tail(ge0s), xa_bce_add_ge0(head(ge0s), fix, ctx), ctx)
-
-# Seed interprocedural `-O2` `n <= len v` BCE facts onto function parameters at function entry.
-def xa_seed_bce_lelen_loop(pairs, fix, ctx):
-    if (pairs is None):
-        return fix
-    else:
-        p = head(pairs)
-        nnm = head(p)
-        vnm = tail(p)
-        nst = xa_bce_var_stamp(nnm, ctx)
-        nf = xa_bce_add_lelen(nnm, vnm, nst, fix, ctx)
-        return xa_seed_bce_lelen_loop(tail(pairs), nf, ctx)
-
-# Enrich a function's initial context with module-inferred interprocedural BCE parameter facts at `-O2`.
-def xa_seed_o2_bce_facts(fname, ctx, mod):
-    if ((xa_cmod_o2_p(mod) is None) or al_equal(al_len(fname), 0)):
-        return ctx
-    else:
-        facts = xa_o2_fn_bce_facts(fname, mod)
-        if (facts is None):
-            return ctx
-        else:
-            fix1 = xa_seed_bce_ge0_loop(head(facts), xa_fnctx_xfcfix(ctx), ctx)
-            fix2 = xa_seed_bce_lelen_loop(tail(facts), fix1, ctx)
-            return xa_ctx_with_fix(ctx, fix2)
-
-# Construct the self-TCO loop-target label (`<flbl>_body` or `xbody:<flbl>` in XAO object mode).
-def xa_fn_body_label(flbl, mod):
-    if al_equal(al_len(xa_cmod_xcmobjpfx(mod)), 0):
-        return (flbl + "_body")
-    else:
-        return ("xbody:" + flbl)
-
-# Compile a frameless `-O2` leaf function with scratch regs `r8..r11`, `$u` entry, interprocedural BCE, and tight-TCO unrolling.
-def xa_compile_leaf_fn_o2(flbl, fname, params, body, mod):
-    lregs = [8, 9, 10, 11]
-    pas = xa_assign_params(params, lregs, None, 0, None, None)
-    env1 = head(pas)
-    parlocs = nth(1, pas)
-    freeregs = nth(3, pas)
-    pnames = xa_param_names_list(params, None)
-    origbody = xa_orig_fn_body(fname, body, mod)
-    allowbig = xa_body_is_raw_i64_ctor_p(fname, origbody, mod)
-    pfix = xa_seed_param_fix(fname, pnames, None, allowbig, mod)
-    rg = xa_fn_ret_guard_type(fname, params, body, origbody, None, allowbig, mod)
-    bodylbl = (xa_fn_body_label(flbl, mod) if (al_len(fname) > 0) else "")
-    ctx00 = make_xa_fnctx(
-        fname,
-        bodylbl,
-        env1,
-        parlocs,
-        0,
-        0,
-        None,
-        None,
-        pnames,
-        None,
-        True,
-        freeregs,
-        0,
-        pfix
-    )
-    ctx0 = xa_seed_o2_bce_facts(fname, ctx00, mod)
-    savedcode = xa_cmod_xcmcode(mod)
-    savedcold = xa_cmod_xcmcold(mod)
-    bo2 = xa_o2_retguard_o2val(rg, mod)
-    bmod0 = xa_cmod_upd(mod, _code, None, _cold, None, _o2, bo2)
-    rb = xa_cg_tight_tco_seq(body, True, ctx0, bmod0)
-    bmod1 = tail(rb)
-    bodycode = reverse(xa_cmod_xcmcode(bmod1))
-    coldcode = reverse(xa_cmod_xcmcold(bmod1))
-    ptypes = xa_typ_fn_params(fname, bmod1)
-    arity = xa_list_len(params)
-    hasu = xa_fn_emit_u_entry_p(ptypes, arity, None, bmod1)
-    buf = xa_asm(savedcode, label(flbl))
-    buf_2 = (
-        xa_asm(
-            xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, bmod1, buf, arity),
-            label((flbl + "$u"))
-        )
-        if al_truthy(hasu)
-        else buf
-    )
-    buf_3 = (
-        xa_emit_param_entry(parlocs, 0, buf_2)
-        if al_truthy(hasu)
-        else xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod1, buf_2)
-    )
-    buf_4 = xa_emit_opt_label(bodylbl, buf_3)
-    buf_5 = xa_rev_prepend(bodycode, buf_4)
-    buf_6 = xa_rev_prepend(coldcode, buf_5)
-    return xa_cmod_upd(bmod1, _code, buf_6, _cold, savedcold, _o2, xa_cmod_xcmo2(mod))
-
-# Emit a tiny 3-instruction stub function returning the preallocated singleton `(` or `)` string from `xa_bss_base`.
-def xa_emit_charstr_fn(flbl, bssoff, mod):
-    return xa_emit(mod, label(flbl), lea_rip(0, "xa_bss_base"), mov_rm(0, 0, bssoff), ret())
-
-# Look up a parameter name in the `-O2` register-assignment alist.
-def xa_o2_alist_get(k, al):
-    if (al is None):
-        return None
-    elif al_equal(k, head(head(al))):
-        return head(al)
-    else:
-        return xa_o2_alist_get(k, tail(al))
-
-# Pair priority-ordered parameter names with available registers, returning the assignment alist and leftover registers.
-def xa_o2_build_regmap[A, B](names: list[A], regs: list[B], rmap: XaCompAlist[A, B]) -> tuple[XaCompAlist[A, B], list[B]]:
-    if ((names is None) or (regs is None)):
-        return cons(rmap, regs)
-    else:
-        return xa_o2_build_regmap(tail(names), tail(regs), cons(cons(head(names), head(regs)), rmap))
-
-# Assign parameters using the `-O2` hotness-ordered register map, spilling remaining or boxed parameters to frame slots.
-def xa_assign_params_o2(params, rmap, boxed, slot, env, locs, remregs):
-    if (params is None):
-        return [env, reverse(locs), slot, remregs]
-    else:
-        pname = str(head(params))
-        isbox = al_bool((al_bool((xa_avl_get(pname, boxed) is None)) is None))
-        hit = (None if al_truthy(isbox) else xa_o2_alist_get(pname, rmap))
-        if (al_bool((hit is None)) is None):
-            loc = [0, tail(hit), 0]
-            return xa_assign_params_o2(tail(params), rmap, boxed, slot, cons(cons(pname, loc), env), cons(loc, locs), remregs)
-        else:
-            bflag = (1 if al_truthy(isbox) else 0)
-            loc = [1, slot, bflag]
-            return xa_assign_params_o2(tail(params), rmap, boxed, (slot + 1), cons(cons(pname, loc), env), cons(loc, locs), remregs)
-
-# Order function parameters by `-O2` hotness/usage frequency and assign the hottest ones to available registers.
-def xa_assign_params_o2_entry(fname, params, body, regs, boxed, startslot, env0):
-    ordered = xa_o2_order_params(fname, params, body, boxed)
-    mp = xa_o2_build_regmap(ordered, regs, None)
-    return xa_assign_params_o2(params, head(mp), boxed, startslot, env0, None, tail(mp))
-
-# Filter out `f64`-typed parameters so GPR register prioritization runs only on non-`f64` parameters.
-def xa_filter_nonf64_params(params, ptypes, acc):
-    if (params is None):
-        return reverse(acc)
-    else:
-        pt = (0 if (ptypes is None) else head(ptypes))
-        rpt = (None if (ptypes is None) else tail(ptypes))
-        if al_equal(pt, "f64"):
-            return xa_filter_nonf64_params(tail(params), rpt, acc)
-        else:
-            return xa_filter_nonf64_params(tail(params), rpt, cons(head(params), acc))
-
-# Collect parameter names that do not require heap boxing for linear register assignment.
-def xa_filter_unboxed_names(params, boxed, acc):
-    if (params is None):
-        return reverse(acc)
-    else:
-        pn = str(head(params))
-        if (xa_avl_get(pn, boxed) is None):
-            return xa_filter_unboxed_names(tail(params), boxed, cons(pn, acc))
-        else:
-            return xa_filter_unboxed_names(tail(params), boxed, acc)
-
-# Assign `f64` parameters to unboxed `xmm8+` registers (`kind 3`) and remaining parameters to GPRs or frame slots.
-def xa_assign_params_xmm_loop(params, ptypes, rmap, boxed, slot, env, locs, xmmreg, remregs):
-    if (params is None):
-        return [env, reverse(locs), slot, remregs]
-    else:
-        pname = str(head(params))
-        pt = (0 if (ptypes is None) else head(ptypes))
-        rpt = (None if (ptypes is None) else tail(ptypes))
-        if al_equal(pt, "f64"):
-            loc = [3, xmmreg, 0]
-            return xa_assign_params_xmm_loop(tail(params), rpt, rmap, boxed, slot, cons(cons(pname, loc), env), cons(loc, locs), (xmmreg + 1), remregs)
-        else:
-            isbox = al_bool((al_bool((xa_avl_get(pname, boxed) is None)) is None))
-            hit = (None if al_truthy(isbox) else xa_o2_alist_get(pname, rmap))
-            if (al_bool((hit is None)) is None):
-                loc = [0, tail(hit), 0]
-                return xa_assign_params_xmm_loop(tail(params), rpt, rmap, boxed, slot, cons(cons(pname, loc), env), cons(loc, locs), xmmreg, remregs)
-            else:
-                bflag = (1 if al_truthy(isbox) else 0)
-                loc = [1, slot, bflag]
-                return xa_assign_params_xmm_loop(tail(params), rpt, rmap, boxed, (slot + 1), cons(cons(pname, loc), env), cons(loc, locs), xmmreg, remregs)
-
-# Entry point assigning mixed XMM (`f64`) and GPR/slot parameter locations for XMM-TCO functions.
-def xa_assign_params_xmm(fname, params, body, ptypes, regs, boxed, startslot, env0, mod):
-    nonf64 = xa_filter_nonf64_params(params, ptypes, None)
-    mp = (
-        xa_o2_build_regmap(xa_o2_order_params(fname, nonf64, body, boxed), regs, None)
-        if (al_truthy(xa_cmod_o2_p(mod)) and (xa_list_len(nonf64) > 3))
-        else xa_o2_build_regmap(xa_filter_unboxed_names(nonf64, boxed, None), regs, None)
-    )
-    return xa_assign_params_xmm_loop(params, ptypes, head(mp), boxed, startslot, env0, None, 8, tail(mp))
-
-# Determine whether a 4-6 arg self-TCO function is call-free and can safely use caller-saved `r11`/`r9`/`r8` as parameter homes.
-def xa_o2_cf_loop_regs(fname, params, body, mset, mod):
-    pnames = xa_param_names_list(params, None)
-    origbody = xa_orig_fn_body(fname, body, mod)
-    allowbig = xa_body_is_raw_i64_ctor_p(fname, origbody, mod)
-    pfix = xa_seed_param_fix(fname, pnames, mset, allowbig, mod)
-    env = xa_mk_dummy_env(pnames, None)
-    ctx0 = make_xa_fnctx(fname, "", env, None, 0, 0, None, None, pnames, mset, None, None, 0, pfix)
-    return xa_o2_cf_loop_ext_regs(fname, body, ctx0, mod)
-
-# Run `-O2` self-TCO LICM on a function body: collect hoistable candidates, emit preheader code, and rewrite the body.
-def xa_maybe_licm_fn(body, bodylbl, pnames, mset, boxed, ctx0, bmod0):
-    if ((xa_cmod_o2_p(bmod0) is None) or al_equal(al_len(bodylbl), 0)):
-        return [body, ctx0, None, None, bmod0]
-    elif (al_truthy(xa_str_is_licm_p(xa_fnctx_xfcfn(ctx0))) or
-        al_truthy(xa_str_list_mentions_licm_p(pnames)) or
-        al_truthy(xa_expr_mentions_licm_p(body))):
-        return [body, ctx0, None, None, bmod0]
-    else:
-        invset = xa_licm_inv_params(xa_fnctx_xfcfn(ctx0), pnames, mset, boxed, body)
-        if (invset is None):
-            return [body, ctx0, None, None, bmod0]
-        else:
-            cands = xa_licm_collect_cands(body, invset, ctx0, bmod0)
-            if (cands is None):
-                return [body, ctx0, None, None, bmod0]
-            else:
-                al = xa_licm_assign_locs(cands, 0, ctx0, None)
-                acands = head(al)
-                ctxa = tail(al)
-                pr = xa_licm_emit_preheader(acands, xa_fnctx_xfcslot(ctxa), ctxa, bmod0)
-                bm = tail(pr)
-                licmcode = reverse(xa_cmod_xcmcode(bm))
-                licmcold = reverse(xa_cmod_xcmcold(bm))
-                bmod1 = xa_cmod_upd(bm, _code, None, _cold, None)
-                ctx1 = xa_licm_bind_ctx(acands, 0, head(pr), bmod1)
-                compbody = xa_licm_subst_seq(body, xa_licm_extract_exprs(acands, None))
-                return [compbody, ctx1, licmcode, licmcold, bmod1]
-
-# Choose parameter register strategy (XMM-TCO, call-free extended regs, `-O2` hotness ordering, or default) and invoke body compilation.
-def xa_compile_fn_setup(flbl, fname, params, body, fspecs, islam, boxed, cset, mset, startslot, mod):
-    env0 = xa_add_fvar_env(fspecs, 0, None)
-    isxmm = xa_xmm_tco_eligible_p(fname, params, body, mset, boxed, mod)
-    arity = xa_list_len(params)
-    cfregs = (
-        xa_o2_cf_loop_regs(fname, params, body, mset, mod)
-        if (al_truthy(xa_cmod_o2_p(mod)) and
-            (islam is None) and
-            (cset is None) and
-            (mset is None) and
-            (boxed is None) and
-            (xa_cmod_xcmprof(mod) is None) and
-            (xa_cmod_sandbox_p(mod) is None) and
-            al_equal(xa_cmod_trace_fn(mod), None) and
-            (al_len(fname) > 0) and
-            (isxmm is None) and
-            (arity >= 4) and
-            (arity <= 6) and
-            al_truthy(xa_fn_has_self_tco(fname, arity, body)))
-        else None
-    )
-    regs = ([3, 14, 15] if (cfregs is None) else cfregs)
-    pas = (xa_assign_params_xmm(fname, params, body, xa_typ_fn_params(fname, mod), regs, boxed, startslot, env0, mod) if al_truthy(isxmm) else (xa_assign_params_o2_entry(fname, params, body, regs, boxed, startslot, env0) if (al_truthy(xa_cmod_o2_p(mod)) and (arity > 3)) else xa_assign_params(params, regs, boxed, startslot, env0, None)))
-    env1 = head(pas)
-    parlocs = nth(1, pas)
-    nextslot = nth(2, pas)
-    freeregs = nth(3, pas)
-    canself = (al_bool((islam is None)) and al_bool((cset is None)))
-    if al_truthy(canself):
-        return xa_compile_fn_body(flbl, fname, xa_fn_body_label(flbl, mod), params, body, islam, boxed, cset, mset, env1, parlocs, nextslot, freeregs, mod)
-    else:
-        return xa_compile_fn_body(flbl, fname, "", params, body, islam, boxed, cset, mset, env1, parlocs, nextslot, freeregs, mod)
-
-# Emit a streamlined `-O2` function prologue for proven non-allocating functions without zero-initializing GC spill slots.
-def xa_rt_pro_noalloc(nslots, acc):
-    buf = xa_asm(acc, push(5))
-    buf_2 = xa_asm(buf, mov_rr(5, 4))
-    buf_3 = xa_asm(buf_2, push_i(0))
-    buf_4 = xa_asm(buf_3, push(3))
-    buf_5 = xa_asm(buf_4, push(14))
-    buf_6 = xa_asm(buf_5, push(15))
-    extra = (nslots - 3)
-    if (extra > 0):
-        return xa_asm(buf_6, sub_ri(4, (extra * 8)))
-    else:
-        return buf_6
-
-# Check that a form or builtin name is not shadowed by function parameters, module functions, or globals for shrink-wrapping.
-def xa_sw_unshad_p(hn, pnames, mod):
-    low = string_downcase(hn)
-    return (
-        al_bool((xa_pnames_find_idx(hn, pnames, 0) is None)) and
-        (
-            al_bool((xa_pnames_find_idx(low, pnames, 0) is None)) and
-            (
-                al_bool((xa_sb_get(hn, xa_cmod_xcmfuns(mod)) is None)) and
-                (
-                    al_bool((xa_sb_get(low, xa_cmod_xcmfuns(mod)) is None)) and
-                    al_bool((xa_sb_get(low, xa_cmod_xcmglobs(mod)) is None))
-                )
-            )
-        )
-    )
-
-# Classify a quoted datum (`nil`, fixnum, or symbol) as a shrink-wrap fast-return atom descriptor.
-def xa_sw_qval_atom(qv):
-    if (qv is None):
-        return [sym("imm"), 7]
-    elif (numberp(qv) and al_truthy(xa_fixnum_fits(qv))):
-        return [sym("imm"), (qv * 8)]
-    elif symbolp(qv):
-        low = string_downcase(str(qv))
-        if al_equal(low, "t"):
-            return [sym("rt-t")]
-        else:
-            return [sym("sym"), low]
-    else:
-        return None
-
-# Classify a trivial expression (parameter register, `nil`, `t`, fixnum, or quoted atom) returnable without building a frame.
-def xa_sw_leaf_val(expr, pnames, mod):
-    if (expr is None):
-        return [sym("imm"), 7]
-    elif (numberp(expr) and al_truthy(xa_fixnum_fits(expr))):
-        return [sym("imm"), (expr * 8)]
-    elif symbolp(expr):
-        nm = str(expr)
-        pidx = xa_pnames_find_idx(nm, pnames, 0)
-        if (al_bool((pidx is None)) is None):
-            return [sym("reg"), xa_arg_reg(pidx)]
-        elif (al_equal(nm, "nil") and (xa_sb_get("nil", xa_cmod_xcmglobs(mod)) is None)):
-            return [sym("imm"), 7]
-        elif (al_equal(nm, "t") and (xa_sb_get("t", xa_cmod_xcmglobs(mod)) is None)):
-            return [sym("rt-t")]
-        else:
-            return None
-    elif (pairp(expr) and
-        symbolp(head(expr)) and
-        al_equal(str(head(expr)), "quote") and
-        pairp(tail(expr)) and
-        (tail(tail(expr)) is None)):
-        return xa_sw_qval_atom(nth(1, expr))
-    else:
-        return None
-
-# Match a shrink-wrap fixnum comparison operand (literal or unboxed fixnum-typed parameter register).
-def xa_sw_fx_operand(e, pnames, ctx, allowbig):
-    if (numberp(e) and al_truthy(xa_fixnum_fits(e))):
-        return [sym("imm"), (e * 8)]
-    elif symbolp(e):
-        nm = str(e)
-        pidx = xa_pnames_find_idx(nm, pnames, 0)
-        if ((al_bool((pidx is None)) is None) and
-            (allowbig is None) and
-            al_equal(xa_lex_lookup(nm, xa_fnctx_xfcfix(ctx)), 1)):
-            return [sym("reg"), xa_arg_reg(pidx)]
-        else:
-            return None
-    elif (pairp(e) and
-        symbolp(head(e)) and
-        al_equal(str(head(e)), "quote") and
-        pairp(tail(e)) and
-        (tail(tail(e)) is None) and
-        numberp(nth(1, e)) and
-        al_truthy(xa_fixnum_fits(nth(1, e)))):
-        return [sym("imm"), (nth(1, e) * 8)]
-    else:
-        return None
-
-# Match both operands of an `(eq a b)` shrink-wrap guard as register/immediate/symbol atoms.
-def xa_sw_match_eq_args(e1, e2, pnames, mod):
-    v1 = xa_sw_leaf_val(e1, pnames, mod)
-    if (v1 is None):
-        return None
-    else:
-        v2 = xa_sw_leaf_val(e2, pnames, mod)
-        if (v2 is None):
-            return None
-        else:
-            return cons(v1, v2)
-
-# Match both operands of a fixnum comparison shrink-wrap guard as fixnum literals or fixnum-typed parameters.
-def xa_sw_match_fx_args(e1, e2, pnames, ctx, allowbig):
-    v1 = xa_sw_fx_operand(e1, pnames, ctx, allowbig)
-    if (v1 is None):
-        return None
-    else:
-        v2 = xa_sw_fx_operand(e2, pnames, ctx, allowbig)
-        if (v2 is None):
-            return None
-        else:
-            return cons(v1, v2)
-
-# Map a low-tag predicate name (`pairp`/`stringp`/`symbolp`/`functionp`) to its 3-bit runtime tag for shrink-wrapping.
-def xa_sw_tag_of_pred(hn):
-    if al_equal(hn, "pairp"):
-        return 1
-    elif al_equal(hn, "stringp"):
-        return 2
-    elif al_equal(hn, "symbolp"):
-        return 3
-    elif al_equal(hn, "functionp"):
-        return 4
-    else:
-        return None
-
-# Map a fixnum comparison builtin name to its x86-64 condition code string for shrink-wrapping.
-def xa_sw_fxcmp_cc(hn):
-    if al_equal(hn, "fx<"):
-        return "l"
-    elif al_equal(hn, "fx<="):
-        return "le"
-    elif al_equal(hn, "fx>"):
-        return "g"
-    elif al_equal(hn, "fx>="):
-        return "ge"
-    elif al_equal(hn, "fx="):
-        return "e"
-    else:
-        return None
-
-# Push sub-conditions of `and`/`or` with incremented nesting depth onto the shrink-wrap guard validator worklist.
-def xa_sw_push_args_depth(args, depth, wl):
-    if (args is None):
-        return wl
-    else:
-        return xa_sw_push_args_depth(tail(args), depth, cons(cons(head(args), depth), wl))
-
-# Validate that an entry branch condition (up to depth 4) can execute framelessly using only argument registers and `r10`.
-def xa_sw_test_loop(wl, pnames, ctx, allowbig, mod):
-    if (wl is None):
-        return True
-    else:
-        it = head(wl)
-        rem = tail(wl)
-        expr = head(it)
-        depth = tail(it)
-        if (depth > 4):
-            return None
-        elif ((expr is None) or (numberp(expr) and al_truthy(xa_fixnum_fits(expr)))):
-            return xa_sw_test_loop(rem, pnames, ctx, allowbig, mod)
-        elif symbolp(expr):
-            nm = str(expr)
-            if ((al_bool((xa_pnames_find_idx(nm, pnames, 0) is None)) is None) or
-                ((al_equal(nm, "t") or al_equal(nm, "nil")) and
-                    (xa_sb_get(string_downcase(nm), xa_cmod_xcmglobs(mod)) is None))):
-                return xa_sw_test_loop(rem, pnames, ctx, allowbig, mod)
-            else:
-                return None
-        elif ((pairp(expr) is None) or (symbolp(head(expr)) is None)):
-            return None
-        else:
-            hn = str(head(expr))
-            args = tail(expr)
-            argc = xa_list_len(args)
-            if (xa_sw_unshad_p(hn, pnames, mod) is None):
-                return None
-            elif (al_equal(hn, "and") or al_equal(hn, "or")):
-                return xa_sw_test_loop(xa_sw_push_args_depth(args, (depth + 1), rem), pnames, ctx, allowbig, mod)
-            elif (al_equal(argc, 1) and (al_equal(hn, "null") or al_equal(hn, "not"))):
-                return xa_sw_test_loop(cons(cons(head(args), (depth + 1)), rem), pnames, ctx, allowbig, mod)
-            elif (al_equal(argc, 1) and (not (xa_sw_tag_of_pred(hn) is None))):
-                if (symbolp(head(args)) and (not (xa_pnames_find_idx(str(head(args)), pnames, 0) is None))):
-                    return xa_sw_test_loop(rem, pnames, ctx, allowbig, mod)
-                else:
-                    return None
-            elif (al_equal(argc, 1) and al_equal(hn, "numberp")):
-                if (symbolp(head(args)) and (not (xa_pnames_find_idx(str(head(args)), pnames, 0) is None))):
-                    return xa_sw_test_loop(rem, pnames, ctx, allowbig, mod)
-                else:
-                    return None
-            elif (al_equal(argc, 2) and al_equal(hn, "eq")):
-                if (al_bool((xa_sw_match_eq_args(head(args), nth(1, args), pnames, mod) is None)) is None):
-                    return xa_sw_test_loop(rem, pnames, ctx, allowbig, mod)
-                else:
-                    return None
-            elif (al_equal(argc, 2) and
-                (not (xa_sw_fxcmp_cc(hn) is None)) and
-                (al_bool((xa_sw_match_fx_args(head(args), nth(1, args), pnames, ctx, allowbig) is None)) is None)):
-                return xa_sw_test_loop(rem, pnames, ctx, allowbig, mod)
-            else:
-                return None
-
-# Recognize an unshadowed 3-argument `(if test then else)` form for shrink-wrap analysis.
-def xa_sw_is_if3_p(expr, pnames, mod):
-    return (
-        (
-            (
-                (xa_sw_unshad_p("if", pnames, mod) if al_equal(xa_list_len(tail(expr)), 3) else None)
-                if al_equal(str(head(expr)), "if")
-                else None
-            )
-            if symbolp(head(expr))
-            else None
-        )
-        if pairp(expr)
-        else None
-    )
-
-# Recognize a frameless leaf return or 1-level nested `(if ...)` with at least one frameless leaf arm for shrink-wrapping.
-def xa_sw_branch1(e, pnames, ctx, allowbig, mod):
-    lv = xa_sw_leaf_val(e, pnames, mod)
-    if (al_bool((lv is None)) is None):
-        return [sym("leaf"), lv]
-    elif al_truthy(xa_sw_is_if3_p(e, pnames, mod)):
-        tst = nth(1, e)
-        if (xa_sw_test_loop([cons(tst, 0)], pnames, ctx, allowbig, mod) is None):
-            return None
-        else:
-            l1 = xa_sw_leaf_val(nth(2, e), pnames, mod)
-            l2 = xa_sw_leaf_val(nth(3, e), pnames, mod)
-            if ((l1 is None) and (l2 is None)):
-                return None
-            else:
-                p1 = (None if (l1 is None) else [sym("leaf"), l1])
-                p2 = (None if (l2 is None) else [sym("leaf"), l2])
-                return [sym("if"), tst, p1, p2]
-    else:
-        return None
-
-# Analyze a function body for `-O2` shrink-wrapping: detect an entry `(if ...)` whose fast path returns without a stack frame.
-def xa_sw_analyze(body, pnames, ctx, allowbig, mod):
-    if ((pairp(body) is None) or (not (tail(body) is None))):
-        return None
-    else:
-        e0 = head(body)
-        if (xa_sw_is_if3_p(e0, pnames, mod) is None):
-            return None
-        else:
-            tst = nth(1, e0)
-            if (xa_sw_test_loop([cons(tst, 0)], pnames, ctx, allowbig, mod) is None):
-                return None
-            else:
-                tp = xa_sw_branch1(nth(2, e0), pnames, ctx, allowbig, mod)
-                ep = xa_sw_branch1(nth(3, e0), pnames, ctx, allowbig, mod)
-                if ((tp is None) and (ep is None)):
-                    return None
-                else:
-                    return [sym("if"), tst, tp, ep]
-
-# Emit frameless shrink-wrap code loading an atom descriptor (`reg`/`imm`/`rt-t`/`sym`) into a register.
-def xa_sw_emit_val_into(val, reg, mod):
-    k = head(val)
-    if al_eq(k, sym("reg")):
-        if al_equal(nth(1, val), reg):
-            return mod
-        else:
-            return xa_emit(mod, mov_rr(reg, nth(1, val)))
-    elif al_eq(k, sym("imm")):
-        return xa_emit(mod, mov_ri(reg, nth(1, val)))
-    elif al_eq(k, sym("rt-t")):
-        return xa_emit(mod, mov_rrip(reg, "rt_val_t"))
-    else:
-        pair = xa_cmod_intern_sym(nth(1, val), mod)
-        slbl = xa_obj_sym("xsym_", head(pair), tail(pair))
-        return xa_emit(tail(pair), mov_rrip(reg, slbl))
-
-# Swap `<`/`>` and `<=`/`>=` condition codes when commuting operands of a shrink-wrap comparison.
-def xa_sw_flip_cmp_cc(cc):
-    if al_equal(cc, "l"):
-        return "g"
-    elif al_equal(cc, "g"):
-        return "l"
-    elif al_equal(cc, "le"):
-        return "ge"
-    elif al_equal(cc, "ge"):
-        return "le"
-    else:
-        return cc
-
-# Emit a shrink-wrap comparison between an argument register and a register/immediate/symbol value followed by `jcc`.
-def xa_sw_emit_cmp_reg_val(reg, val, cc, lbl, mod):
-    k = head(val)
-    if al_eq(k, sym("reg")):
-        m1 = xa_emit(mod, cmp_rr(reg, nth(1, val)))
-        return xa_emit(m1, jcc(cc, lbl))
-    elif (al_eq(k, sym("imm")) and al_truthy(xa_i32_fits(nth(1, val)))):
-        m1 = xa_emit(mod, cmp_ri(reg, nth(1, val)))
-        return xa_emit(m1, jcc(cc, lbl))
-    else:
-        return xa_emit(mod, xa_sw_emit_val_into(val, 10), cmp_rr(reg, 10), jcc(cc, lbl))
-
-# Emit a frameless `(eq a b)` shrink-wrap conditional branch.
-def xa_sw_emit_eq(v1, v2, wanttrue, lbl, mod):
-    cc = ("e" if al_truthy(wanttrue) else "ne")
-    if al_eq(head(v1), sym("reg")):
-        return xa_sw_emit_cmp_reg_val(nth(1, v1), v2, cc, lbl, mod)
-    elif al_eq(head(v2), sym("reg")):
-        return xa_sw_emit_cmp_reg_val(nth(1, v2), v1, cc, lbl, mod)
-    else:
-        return xa_emit(mod, xa_sw_emit_val_into(v1, 0), xa_sw_emit_val_into(v2, 10), cmp_rr(0, 10), jcc(cc, lbl))
-
-# Emit a frameless fixnum comparison shrink-wrap conditional branch.
-def xa_sw_emit_fxcmp(v1, v2, cc, wanttrue, lbl, mod):
-    jcc = (cc if al_truthy(wanttrue) else xa_inv_cc(cc))
-    if al_eq(head(v1), sym("reg")):
-        return xa_sw_emit_cmp_reg_val(nth(1, v1), v2, jcc, lbl, mod)
-    elif al_eq(head(v2), sym("reg")):
-        return xa_sw_emit_cmp_reg_val(nth(1, v2), v1, xa_sw_flip_cmp_cc(jcc), lbl, mod)
-    else:
-        return xa_emit(mod, xa_sw_emit_val_into(v1, 0), xa_sw_emit_val_into(v2, 10), cmp_rr(0, 10), jcc(jcc, lbl))
-
-# Emit a frameless `numberp` (fixnum tag 0 or bignum tag 6) shrink-wrap conditional branch.
-def xa_sw_emit_nump(reg, wanttrue, lbl, mod):
-    if al_truthy(wanttrue):
-        return xa_emit(mod, test_ri(reg, 7), jcc("e", lbl), lea_rm(10, reg, -6), test_ri(10, 7), jcc("e", lbl))
-    else:
-        lp = xa_cmod_label(".Lsn", mod)
-        lok = head(lp)
-        return xa_emit(
-            xa_emit(tail(lp), test_ri(reg, 7)),
-            jcc("e", lok),
-            lea_rm(10, reg, -6),
-            test_ri(10, 7),
-            jcc("ne", lbl),
-            label(lok)
-        )
-
-# Push a sequence of short-circuit branch items onto the shrink-wrap branch emission stack.
-def xa_sw_push_chain_brs(revargs, lastwt, lastlbl, midwt, midlbl, rem):
-    if (revargs is None):
-        return rem
-    else:
-        it = [
-            sym("br"),
-            head(revargs),
-            (lastwt if (rem is None) else midwt),
-            (lastlbl if (rem is None) else midlbl)
-        ]
-        return xa_sw_push_chain_brs(tail(revargs), lastwt, lastlbl, midwt, midlbl, cons(it, rem))
-
-# Expand `and`/`or` into short-circuit branch items and optional skip labels for shrink-wrap emission.
-def xa_sw_push_andor(isand, args, wanttrue, lbl, rem, mod):
-    if (args is None):
-        hits = (wanttrue if al_truthy(isand) else al_bool((wanttrue is None)))
-        return cons((xa_emit(mod, jmp(lbl)) if al_truthy(hits) else mod), rem)
-    elif (tail(args) is None):
-        return cons(mod, cons([sym("br"), head(args), wanttrue, lbl], rem))
-    elif al_truthy((al_bool((wanttrue is None)) if al_truthy(isand) else wanttrue)):
-        return cons(mod, xa_sw_push_chain_brs(reverse(args), wanttrue, lbl, wanttrue, lbl, rem))
-    else:
-        lp = xa_cmod_label(".Lsws", mod)
-        lskip = head(lp)
-        nrem = cons([sym("lbl"), lskip], rem)
-        midwt = (None if al_truthy(isand) else True)
-        s1 = cons([sym("br"), head(reverse(args)), wanttrue, lbl], nrem)
-        return cons(tail(lp), xa_sw_push_chain_brs(tail(reverse(args)), midwt, lskip, midwt, lskip, s1))
-
-# Emit frameless shrink-wrap branch instructions for `and`/`or`/`not`/tag-pred/`numberp`/`eq`/`fx*` comparisons.
-def xa_sw_emit_br_head(expr, wanttrue, lbl, rem, pnames, ctx, allowbig, mod):
-    hn = str(head(expr))
-    args = tail(expr)
-    if al_equal(hn, "and"):
-        ar = xa_sw_push_andor(True, args, wanttrue, lbl, rem, mod)
-        return xa_sw_br_loop(tail(ar), pnames, ctx, allowbig, head(ar))
-    elif al_equal(hn, "or"):
-        ar = xa_sw_push_andor(None, args, wanttrue, lbl, rem, mod)
-        return xa_sw_br_loop(tail(ar), pnames, ctx, allowbig, head(ar))
-    elif (al_equal(hn, "null") or al_equal(hn, "not")):
-        return xa_sw_br_loop(cons([sym("br"), head(args), al_bool((wanttrue is None)), lbl], rem), pnames, ctx, allowbig, mod)
-    else:
-        tag = xa_sw_tag_of_pred(hn)
-        if (al_bool((tag is None)) is None):
-            reg = xa_arg_reg(xa_pnames_find_idx(str(head(args)), pnames, 0))
-            return xa_emit(
-                mod,
-                lea_rm(10, reg, (0 - tag)),
-                test_ri(10, 7),
-                jcc(("e" if al_truthy(wanttrue) else "ne"), lbl),
-                xa_sw_br_loop(rem, pnames, ctx, allowbig)
-            )
-        elif al_equal(hn, "numberp"):
-            reg = xa_arg_reg(xa_pnames_find_idx(str(head(args)), pnames, 0))
-            return xa_sw_br_loop(rem, pnames, ctx, allowbig, xa_sw_emit_nump(reg, wanttrue, lbl, mod))
-        elif al_equal(hn, "eq"):
-            ep = xa_sw_match_eq_args(head(args), nth(1, args), pnames, mod)
-            return xa_sw_br_loop(rem, pnames, ctx, allowbig, xa_sw_emit_eq(head(ep), tail(ep), wanttrue, lbl, mod))
-        else:
-            cc = xa_sw_fxcmp_cc(hn)
-            fp = xa_sw_match_fx_args(head(args), nth(1, args), pnames, ctx, allowbig)
-            return xa_sw_br_loop(rem, pnames, ctx, allowbig, xa_sw_emit_fxcmp(head(fp), tail(fp), cc, wanttrue, lbl, mod))
-
-# Worklist emitter lowering validated shrink-wrap test expressions into conditional branches without clobbering arg regs.
-def xa_sw_br_loop(stk, pnames, ctx, allowbig, mod):
-    if (stk is None):
-        return mod
-    else:
-        it = head(stk)
-        rem = tail(stk)
-        if al_eq(head(it), sym("lbl")):
-            return xa_sw_br_loop(rem, pnames, ctx, allowbig, xa_emit(mod, label(nth(1, it))))
-        else:
-            expr = nth(1, it)
-            wanttrue = nth(2, it)
-            lbl = nth(3, it)
-            if (expr is None):
-                m1 = (xa_emit(mod, jmp(lbl)) if (wanttrue is None) else mod)
-                return xa_sw_br_loop(rem, pnames, ctx, allowbig, m1)
-            elif numberp(expr):
-                m1 = (xa_emit(mod, jmp(lbl)) if al_truthy(wanttrue) else mod)
-                return xa_sw_br_loop(rem, pnames, ctx, allowbig, m1)
-            elif symbolp(expr):
-                nm = str(expr)
-                pidx = xa_pnames_find_idx(nm, pnames, 0)
-                if (al_bool((pidx is None)) is None):
-                    return xa_emit(
-                        mod,
-                        cmp_ri(xa_arg_reg(pidx), 7),
-                        jcc(("ne" if al_truthy(wanttrue) else "e"), lbl),
-                        xa_sw_br_loop(rem, pnames, ctx, allowbig)
-                    )
-                else:
-                    truthy = al_equal(nm, "t")
-                    m1 = (xa_emit(mod, jmp(lbl)) if al_equal(truthy, wanttrue) else mod)
-                    return xa_sw_br_loop(rem, pnames, ctx, allowbig, m1)
-            else:
-                return xa_sw_emit_br_head(expr, wanttrue, lbl, rem, pnames, ctx, allowbig, mod)
-
-# Lower a shrink-wrap decision tree into frameless fast-return `ret` paths and jumps to the heavy prologue label `lheavy`.
-def xa_sw_plan_loop(stk, lheavy, pnames, ctx, allowbig, mod):
-    if (stk is None):
-        return mod
-    else:
-        it = head(stk)
-        rem = tail(stk)
-        if al_eq(head(it), sym("lbl")):
-            return xa_sw_plan_loop(rem, lheavy, pnames, ctx, allowbig, xa_emit(mod, label(nth(1, it))))
-        else:
-            p = nth(1, it)
-            if (p is None):
-                return xa_sw_plan_loop(rem, lheavy, pnames, ctx, allowbig, xa_emit(mod, jmp(lheavy)))
-            elif al_eq(head(p), sym("leaf")):
-                m1 = xa_sw_emit_val_into(nth(1, p), 0, mod)
-                return xa_sw_plan_loop(rem, lheavy, pnames, ctx, allowbig, xa_emit(m1, ret()))
-            else:
-                tst = nth(1, p)
-                tp = nth(2, p)
-                ep = nth(3, p)
-                if (tp is None):
-                    m1 = xa_sw_br_loop([[sym("br"), tst, True, lheavy]], pnames, ctx, allowbig, mod)
-                    return xa_sw_plan_loop(cons([sym("plan"), ep], rem), lheavy, pnames, ctx, allowbig, m1)
-                elif (ep is None):
-                    m1 = xa_sw_br_loop([[sym("br"), tst, None, lheavy]], pnames, ctx, allowbig, mod)
-                    return xa_sw_plan_loop(cons([sym("plan"), tp], rem), lheavy, pnames, ctx, allowbig, m1)
-                else:
-                    lp = xa_cmod_label(".Lswe", mod)
-                    lels = head(lp)
-                    m1 = xa_sw_br_loop([[sym("br"), tst, None, lels]], pnames, ctx, allowbig, tail(lp))
-                    s1 = cons([sym("plan"), tp], cons([sym("lbl"), lels], cons([sym("plan"), ep], rem)))
-                    return xa_sw_plan_loop(s1, lheavy, pnames, ctx, allowbig, m1)
-
-# Attempt `-O2` shrink-wrapping on a function body, returning `(lheavy . swmod)` when a frameless fast path is emitted.
-def xa_maybe_emit_shrinkwrap(compbody, pnames, ctx0, allowbig, mod):
-    plan = xa_sw_analyze(compbody, pnames, ctx0, allowbig, mod)
-    if (plan is None):
-        return None
-    else:
-        swmod0 = xa_cmod_upd(mod, _code, None, _cold, None)
-        lp = xa_cmod_label(".LswH", swmod0)
-        lheavy = head(lp)
-        swmod1 = xa_sw_plan_loop([[sym("plan"), plan]], lheavy, pnames, ctx0, allowbig, tail(lp))
-        return cons(lheavy, swmod1)
-
-# Compile a full non-leaf function: LICM preheader, body + cold paths, `$u` entry, shrink-wrap prefix, prologue, and entry guards.
-def xa_compile_fn_body(flbl, fname, bodylbl, params, body, islam, boxed, cset, mset, env1, parlocs, nextslot, freeregs, mod):
-    pnames = xa_param_names_list(params, None)
-    origbody = xa_orig_fn_body(fname, body, mod)
-    allowbig = xa_body_is_raw_i64_ctor_p(fname, origbody, mod)
-    pfix = xa_seed_param_fix(fname, pnames, mset, allowbig, mod)
-    rg = xa_fn_ret_guard_type(fname, params, body, origbody, mset, allowbig, mod)
-    ctx00 = make_xa_fnctx(
-        fname,
-        bodylbl,
-        env1,
-        parlocs,
-        nextslot,
-        nextslot,
-        boxed,
-        cset,
-        pnames,
-        mset,
-        None,
-        freeregs,
-        0,
-        pfix
-    )
-    ctx0 = xa_seed_o2_bce_facts(fname, ctx00, mod)
-    savedcode = xa_cmod_xcmcode(mod)
-    savedcold = xa_cmod_xcmcold(mod)
-    bo2 = xa_o2_retguard_o2val(rg, mod)
-    bmod0 = xa_cmod_upd(mod, _code, None, _cold, None, _o2, bo2)
-    lr = xa_maybe_licm_fn(body, bodylbl, pnames, mset, boxed, ctx0, bmod0)
-    compbody = head(lr)
-    ctx_in = nth(1, lr)
-    licmcode = nth(2, lr)
-    licmcold = nth(3, lr)
-    bmod_in = nth(4, lr)
-    rb = xa_cg_tight_tco_seq(compbody, True, ctx_in, bmod_in)
-    ctxf = head(rb)
-    bmod1 = tail(rb)
-    bodycode = reverse(xa_cmod_xcmcode(bmod1))
-    coldcode = reverse(xa_cmod_xcmcold(bmod1))
-    nslots = (3 + xa_fnctx_xfcmaxslot(ctxf))
-    arity = xa_list_len(params)
-    profraw = xa_prof_raw_bytes(fname, bmod1)
-    ptypes = xa_typ_fn_params(fname, bmod1)
-    hasu = xa_fn_emit_u_entry_p(ptypes, arity, islam, bmod1)
-    cansw = (
-        (
-            al_bool((xa_cmod_xcmprof(bmod1) is None)) and
-            (
-                al_bool((xa_cmod_sandbox_p(bmod1) is None)) and
-                (
-                    al_bool((xa_trace_active_p(bmod1) is None)) and
-                    (
-                        al_bool((islam is None)) and
-                        (
-                            al_bool((boxed is None)) and
-                            (
-                                al_bool((cset is None)) and
-                                (
-                                    al_bool((xa_parlocs_has_kind3_p(parlocs) is None)) and
-                                    (al_bool((rg is None)) and al_bool((arity <= 6)))
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-        if al_truthy(xa_cmod_o2_p(bmod1))
-        else None
-    )
-    swres = (
-        xa_maybe_emit_shrinkwrap(compbody, pnames, ctx0, allowbig, bmod1)
-        if al_truthy(cansw)
-        else None
-    )
-    bmod2 = (bmod1 if (swres is None) else tail(swres))
-    buf = xa_asm(savedcode, label(flbl))
-    buf_2 = (
-        xa_asm(
-            xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, bmod2, buf, arity),
-            label((flbl + "$u"))
-        )
-        if al_truthy(hasu)
-        else buf
-    )
-    buf_3 = (
-        buf_2
-        if (swres is None)
-        else xa_asm(xa_rev_prepend(reverse(xa_cmod_xcmcode(bmod2)), buf_2), label(head(swres)))
-    )
-    isnoalloc = (
-        (
-            (
-                (
-                    (
-                        (
-                            (
-                                (
-                                    xa_o2_fn_noalloc_p(fname, bmod2)
-                                    if (not al_truthy(xa_trace_matches_p(xa_cmod_trace_fn(bmod2), fname)))
-                                    else None
-                                )
-                                if (xa_parlocs_has_kind3_p(parlocs) is None)
-                                else None
-                            )
-                            if (cset is None)
-                            else None
-                        )
-                        if (boxed is None)
-                        else None
-                    )
-                    if (islam is None)
-                    else None
-                )
-                if (xa_cmod_sandbox_p(bmod2) is None)
-                else None
-            )
-            if (xa_cmod_xcmprof(bmod2) is None)
-            else None
-        )
-        if al_truthy(xa_cmod_o2_p(bmod2))
-        else None
-    )
-    pfx = xa_emit_prologue_stack_guard(bmod2, None)
-    pfx_2 = xa_emit_lam_clo_save(islam, pfx)
-    pfx_3 = (
-        xa_emit_param_entry(parlocs, 0, pfx_2)
-        if al_truthy(hasu)
-        else xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod2, pfx_2)
-    )
-    pfx_4 = xa_emit_reset_extra(arity, pfx_3)
-    pfx_5 = xa_emit_prof_entry(fname, bmod2, pfx_4)
-    pfx_6 = xa_rev_prepend(licmcode, pfx_5)
-    pfx_7 = xa_emit_opt_label(bodylbl, pfx_6)
-    pfx_8 = xa_emit_sandbox_fuel(bmod2, pfx_7)
-    chunks = [reverse(pfx_8), bodycode, coldcode, licmcold]
-    dyn = (
-        None
-        if (al_truthy(isnoalloc) or (not al_truthy(xa_cmod_o2_p(bmod2))))
-        else xa_gcd_run(
-            chunks,
-            nslots,
-            3,
-            xa_cmod_xcmdata(bmod2),
-            xa_cmod_xcmdata(mod),
-            {},
-            al_wrap((al_len(head(chunks)) + al_len(bodycode)))
-        )
-    )
-    buf_4 = (xa_rt_pro_noalloc(nslots, buf_3) if al_truthy(isnoalloc) else (xa_rt_pro_with(nslots, profraw, xa_emit_sandbox_stackchk(bmod2, nslots, buf_3)) if (dyn is None) else xa_rt_pro_dyn(nslots, profraw, nth(2, dyn), head(dyn), xa_emit_sandbox_stackchk(bmod2, nslots, buf_3))))
-    buf_5 = (
-        xa_gcd_push_chunks(chunks, buf_4)
-        if (dyn is None)
-        else xa_gcd_rewrite(head(chunks), tail(chunks), 0, nth(1, dyn), buf_4)
-    )
-    return xa_cmod_upd(bmod2, _code, buf_5, _cold, savedcold, _o2, xa_cmod_xcmo2(mod))
-
-# Emit the counted-frame prologue of xa-gcd-run: push rbp, the initial count (3 = rbx/r14/r15 in running mode, the
-# largest needed count in static mode) and rbx/r14/r15, then reserve the other GC slots and raw scratch without
-# nil-filling them, nil-filling only the slots in INITMASK.
-def xa_rt_pro_dyn(nslots, rawb, count, initmask, acc):
-    buf = xa_asm(acc, push(5))
-    buf_2 = xa_asm(buf, mov_rr(5, 4))
-    buf_3 = xa_asm(buf_2, push_i(count))
-    buf_4 = xa_asm(buf_3, push(3))
-    buf_5 = xa_asm(buf_4, push(14))
-    buf_6 = xa_asm(buf_5, push(15))
-    sub = ((8 * (nslots - 3)) + rawb)
-    buf_7 = (xa_asm(buf_6, sub_ri(4, sub)) if (sub > 0) else buf_6)
-    return xa_gcd_emit_fills(initmask, 0, buf_7)
-
-# Reserve 8 raw stack bytes for the entry RDTSC timestamp when profiling a named function.
-def xa_prof_raw_bytes(fname, mod):
-    if (al_truthy(xa_cmod_xcmprof(mod)) and (al_len(fname) > 0)):
-        return 8
-    else:
-        return 0
-
-# Store a lambda's incoming closure pointer (`r10`) into frame slot 0 (`[rbp-40]`) at lambda entry.
-def xa_emit_lam_clo_save(islam, acc):
-    if (islam is None):
-        return acc
-    else:
-        return xa_asm(acc, mov_mr(5, -40, 10))
-
-# Emit a 16-byte-aligned label when non-empty (used for self-TCO loop headers).
-def xa_emit_opt_label(lbl, acc):
-    if al_equal(al_len(lbl), 0):
-        return acc
-    else:
-        buf = xa_asm(acc, align16())
-        return xa_asm(buf, label(lbl))
-
-# Convert a 0..15 nibble to its lowercase hexadecimal character for JSON string escaping.
-def xa_hex_digit(d):
-    return al_sub("0123456789abcdef", d, (d + 1))
-
-# Format a control character code (`< 32`) as a JSON `\u00xx` escape sequence.
-def xa_json_u00(c):
-    hi = al_div(c, 16)
-    lo = (c % 16)
-    return ("\\u00" + (xa_hex_digit(hi) + xa_hex_digit(lo)))
-
-# Iteratively escape quotes, backslashes, and control characters for `--trace` JSON output.
-def xa_json_esc_loop(s, i, n, acc):
-    if (i >= n):
-        return xa_join_rev(acc)
-    else:
-        c = al_at(s, i)
-        p = ("\\\"" if al_equal(c, 34) else ("\\\\" if al_equal(c, 92) else ("\\n" if al_equal(c, 10) else ("\\r" if al_equal(c, 13) else ("\\t" if al_equal(c, 9) else (xa_json_u00(c) if (c < 32) else al_sub(s, i, (i + 1))))))))
-        return xa_json_esc_loop(s, (i + 1), n, cons(p, acc))
 
 # Escape a string for embedding in a JSON literal (delegating to `xa-std-jx-loop`).
 def xa_json_esc_str(s):
@@ -2217,13 +266,6 @@ def xa_cflags_with_tc(cflags, no_tc, strict_tc):
             True
         ]
 
-# Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5, slot 7 (`pend`), and slot 8 (`strict-tc`).
-def xa_cflags_with_no_tc(cflags, no_tc):
-    if (no_tc is None):
-        return cflags
-    else:
-        return xa_cflags_with_tc(cflags, True, xa_nth_safe(8, cflags))
-
 # Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 def xa_cmod_no_typecheck_p(mod):
     return al_bool((not (xa_nth_safe(6, xa_cmod_cflags(mod)) is None)))
@@ -2321,68 +363,6 @@ def xa_maybe_trace_fn(fname, params, body, mod):
         return cons(tparams, xa_wrap_trace_body(fname, params, tparams, body, retcnt))
     else:
         return cons(params, body)
-
-# Compile every top-level function and its immediate lifted lambdas in module order into the module's IR buffer.
-def xa_compile_defuns_loop(names, mod):
-    if (names is None):
-        return mod
-    else:
-        fname = head(names)
-        frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod)))
-        fid = head(frec)
-        params = nth(2, frec)
-        body = nth(3, frec)
-        flbl = xa_fn_lbl_of(fid, fname, mod)
-        tr = xa_maybe_trace_fn(fname, params, body, mod)
-        __th_1 = mod
-        __th_2 = xa_compile_fn_common(flbl, fname, head(tr), tail(tr), None, None, __th_1)
-        __th_3 = xa_compile_lambdas_loop(__th_2)
-        return xa_compile_defuns_loop(tail(names), __th_3)
-
-# Drain and compile all lifted lambda bodies (including nested lambdas discovered during lambda compilation) until empty.
-def xa_compile_lambdas_loop(mod):
-    lams = xa_cmod_xcmlams(mod)
-    if (lams is None):
-        return mod
-    else:
-        __th_1 = xa_cmod_upd(mod, _lams, None)
-        __th_2 = xa_compile_lam_batch(reverse(lams), __th_1)
-        return xa_compile_lambdas_loop(__th_2)
-
-# Compile one batch of lifted `(lid params body fspecs)` lambda records into `xlam_*` functions.
-def xa_compile_lam_batch(lams, mod):
-    if (lams is None):
-        return mod
-    else:
-        lr = head(lams)
-        lid = head(lr)
-        ps = nth(1, lr)
-        body = nth(2, lr)
-        fspecs = nth(3, lr)
-        llbl = xa_obj_sym("xlam_", lid, mod)
-        mod2 = xa_compile_fn_common(llbl, "", ps, body, fspecs, True, mod)
-        return xa_compile_lam_batch(tail(lams), mod2)
-
-# Emit a fixed runtime-hook trampoline (`xfn___xa_*`) jumping to the stdlib implementation or `rt_err_type` if shaken out.
-def xa_emit_hook_alias(hlbl, fname, mod):
-    if al_truthy(xa_str_in_list_p(fname, xa_cmod_xcmfunord(mod))):
-        hit = xa_sb_get(fname, xa_cmod_xcmfuns(mod))
-        fid = head(tail(hit))
-        flbl = xa_fn_lbl_of(fid, fname, mod)
-        m1 = xa_emit(mod, label(hlbl))
-        return xa_emit(m1, jmp(flbl))
-    else:
-        m1 = xa_emit(mod, label(hlbl))
-        return xa_emit(m1, jmp("rt_err_type"))
-
-# Emit all fixed runtime-to-stdlib bridge hooks (`parse-lisp`, `format-sexp`, `format-program`, `sort-keys`, `f64-parse`).
-def xa_emit_stdlib_hooks_in(mod):
-    __th_1 = mod
-    __th_2 = xa_emit_hook_alias("xfn___xa_parse_lisp", "xa-std-parse-lisp", __th_1)
-    __th_3 = xa_emit_hook_alias("xfn___xa_format_sexp", "xa-std-format-sexp", __th_2)
-    __th_4 = xa_emit_hook_alias("xfn___xa_format_program", "xa-std-format-program", __th_3)
-    __th_5 = xa_emit_hook_alias("xfn___xa_sort_keys", "xa-std-sort-keys", __th_4)
-    return xa_emit_hook_alias("xfn___xa_f64_parse", "xa-std-f64-parse", __th_5)
 
 # Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
 def xa_obj_sym(pfx, id, mod):
@@ -2805,44 +785,6 @@ def xa_init_stream_par_quotes(wquos, totw, slot, o2p, mod, vbase, sst):
     res_vec = pmap_vec(xa_init_par_quote_chunk, tasks)
     return xa_init_merge_qchunks(res_vec, 0, al_len(res_vec), vbase, head(sst), nth(1, sst), nth(2, sst))
 
-# Emit startup code interning every module symbol literal via `rt_intern_buf` into its `xsym_*` global slot.
-def xa_init_syms_loop(symord, mod):
-    if (symord is None):
-        return mod
-    else:
-        ent = head(symord)
-        sid = head(ent)
-        nm = tail(ent)
-        slbl = xa_obj_sym("xsym_", sid, mod)
-        nlbl = xa_obj_sym("xsymn_", sid, mod)
-        return xa_emit(
-            mod,
-            lea_rip(7, nlbl),
-            mov_ri(6, al_len(nm)),
-            call("rt_intern_buf"),
-            mov_ripr(slbl, 0),
-            xa_init_syms_loop(tail(symord))
-        )
-
-# Emit startup code parsing every module bignum literal via `rt_cstr_to_num` into its `xbig_*` global slot.
-def xa_init_bigs_loop(bigord, mod):
-    if (bigord is None):
-        return mod
-    else:
-        ent = head(bigord)
-        bid = head(ent)
-        dec = tail(ent)
-        blbl = xa_obj_sym("xbig_", bid, mod)
-        nlbl = xa_obj_sym("xbign_", bid, mod)
-        return xa_emit(
-            mod,
-            lea_rip(7, nlbl),
-            mov_ri(6, al_len(dec)),
-            call("rt_cstr_to_num"),
-            mov_ripr(blbl, 0),
-            xa_init_bigs_loop(tail(bigord))
-        )
-
 # Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
 # An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
 def xa_init_build_qval(qv, ctx, mod):
@@ -2966,17 +908,6 @@ def xa_init_quotes_loop(quos, ctx, mod):
         m1 = xa_emit(tail(rr), mov_ripr(qlbl, 0))
         return xa_init_quotes_loop(tail(quos), ctx1, m1)
 
-# Emit startup code executing top-level expressions in source order (with sandbox fuel checks when sandboxed).
-def xa_init_tops_loop(tops, ctx, mod):
-    if (tops is None):
-        return cons(ctx, mod)
-    else:
-        saved = xa_fnctx_xfcslot(ctx)
-        m0 = xa_cg_emit_sandbox_fuel(mod)
-        rr = xa_cg_expr(head(tops), None, ctx, m0)
-        ctx1 = xa_ctx_restore_slot(saved, head(rr))
-        return xa_init_tops_loop(tail(tops), ctx1, tail(rr))
-
 # Append top-level expression code to the init function, skipping it in sandbox-worker child processes when `rt_opt_sbworker != 0`.
 def xa_emit_init_topcode(topcode, allowskip, mod, buf):
     if (topcode is None):
@@ -2992,81 +923,6 @@ def xa_emit_init_topcode(topcode, allowskip, mod, buf):
         b3 = cons([5, "ne", skiplbl], b2)
         b4 = xa_rev_prepend(topcode, b3)
         return cons(cons([0, skiplbl], b4), mod2)
-
-# Compile module initialization under `initlbl`; for XAO units, split top-level exprs into `xa_top_<objid>` so the linker freezes all units' constants first.
-def xa_compile_init_program_as(initlbl, mod):
-    fres = xa_analyze_fn_body_with(None, xa_cmod_xcmtops(mod))
-    boxed = head(fres)
-    cset = nth(1, fres)
-    mset = nth(2, fres)
-    if (al_truthy(xa_cmod_xcmpure(mod)) and (al_bool((boxed is None)) is None)):
-        raise RuntimeError("Pure mode forbids captured mutable cell")
-    else:
-        initregs = [3, 14, 15]
-        ctx0 = make_xa_fnctx("", "", None, None, 0, 0, boxed, cset, None, mset, None, initregs, 0, None)
-        savedcode = xa_cmod_xcmcode(mod)
-        tmod0 = xa_cmod_upd(mod, _code, None, _cold, None)
-        rtop = xa_init_tops_loop(xa_cmod_xcmtops(tmod0), ctx0, tmod0)
-        ctx1 = head(rtop)
-        tmod1 = tail(rtop)
-        topcode = reverse(xa_cmod_xcmcode(tmod1))
-        topcold = reverse(xa_cmod_xcmcold(tmod1))
-        has_tlam = (al_equal(initlbl, "xa_init_program") and al_bool((not (xa_cmod_xcmlams(tmod1) is None))))
-        tmod2 = xa_cmod_upd(
-            tmod1,
-            _code,
-            (cons([0, "xa_bt_top_bar"], savedcode) if al_truthy(has_tlam) else savedcode),
-            _cold,
-            None
-        )
-        tmod2b = (xa_cmod_emit_data([0, "xa_bt_top_bar_mark"], tmod2) if al_truthy(has_tlam) else tmod2)
-        tmod3 = xa_compile_lambdas_loop(tmod2b)
-        savedcode2 = xa_cmod_xcmcode(tmod3)
-        qmod0 = xa_cmod_upd(tmod3, _code, None)
-        rq = xa_init_quotes_loop(reverse(xa_cmod_xcmquos(qmod0)), ctx1, qmod0)
-        ctx2 = head(rq)
-        qmod1 = tail(rq)
-        quocode = reverse(xa_cmod_xcmcode(qmod1))
-        smod0 = xa_cmod_upd(qmod1, _code, None)
-        smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0)
-        smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1)
-        symbigcode = reverse(xa_cmod_xcmcode(smod2))
-        nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
-        nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
-        split_xao = (
-            al_bool((xa_cmod_sandbox_p(smod2) is None)) and
-            al_bool((not al_equal(initlbl, "xa_init_program")))
-        )
-        buf = xa_asm(savedcode2, label(initlbl))
-        buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf)
-        buf_3 = xa_rt_pro_with(nslots, 0, buf_2)
-        buf_4 = xa_rev_prepend(symbigcode, buf_3)
-        buf_5 = xa_rev_prepend(quocode, buf_4)
-        if al_truthy(split_xao):
-            buf1 = xa_rt_epi_onto(buf_5)
-            if (topcode is None):
-                return xa_cmod_upd(smod2, _code, buf1)
-            else:
-                toplbl = ("xa_top_" + xa_cmod_xcmobjpfx(smod2))
-                buf2 = xa_rt_pro_with(nslots, 0, xa_asm(buf1, label(toplbl)))
-                tpr = xa_emit_init_topcode(topcode, True, smod2, buf2)
-                smod2b = tail(tpr)
-                buf3 = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)))
-                return xa_cmod_upd(smod2b, _code, buf3)
-        else:
-            buf1 = (
-                xa_asm(buf_5, call("rt_freeze_const_globals"))
-                if ((xa_cmod_sandbox_p(smod2) is None) and al_equal(initlbl, "xa_init_program"))
-                else buf_5
-            )
-            tpr = xa_emit_init_topcode(topcode, al_bool((xa_cmod_sandbox_p(smod2) is None)), smod2, buf1)
-            smod2b = tail(tpr)
-            buf2 = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)))
-            return xa_cmod_upd(smod2b, _code, buf2)
-
-# Compile the standard standalone program entry initializer `xa_init_program`.
-def xa_compile_init_program(mod):
-    return xa_compile_init_program_as("xa_init_program", mod)
 
 # Reject any mutable top-level globals at data-emission time under Alien's strict purity guarantee.
 def xa_emit_data_globs(globord, mod, acc):
@@ -3236,10 +1092,6 @@ def xa_emit_data_exports_body(names, mod, acc):
             xa_emit_data_exports_body(tail(names), mod)
         )
 
-# Emit the function exports table entries followed by the three-qword zero terminator.
-def xa_emit_data_exports(names, mod, acc):
-    return xa_emit_exports_term_onto(xa_emit_data_exports_body(names, mod, acc))
-
 # Emit the three-qword zero terminator closing an exports or profiling table.
 def xa_emit_exports_term_onto(acc):
     return xa_asm(acc, quad_data(0), quad_data(0), quad_data(0))
@@ -3366,151 +1218,12 @@ def xa_build_user_data(mod):
     __th_7 = xa_emit_data_prof_table(mod, __th_6)
     return reverse(__th_7)
 
-# Pre-emit and relax the shared runtime code and data prefix once at virtual base `0x400000` for fast repeated compiles.
-def xa_rt_build_prefix():
-    rtcode = reverse(xa_rt_emit_all_code_onto(None))
-    rel = xa_relax_code_chunk(rtcode, 176, 4194304, None)
-    rtend = head(rel)
-    rttbl = nth(1, rel)
-    rtrcode = nth(2, rel)
-    rtdata = reverse(xa_rt_emit_all_data_onto(None))
-    return [rtrcode, rtend, rttbl, rtdata]
-
 # Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 def xa_peephole_for_mod(insts, mod):
     if al_truthy(xa_cmod_o2_p(mod)):
         return xa_peephole_o2(insts)
     else:
         return xa_peephole(insts)
-
-# Exclude functions matched by `--trace` from the inline table so traced calls are never silently inlined away.
-def xa_filter_untraced_names(names, tfn, acc):
-    if (names is None):
-        return reverse(acc)
-    else:
-        nm = head(names)
-        if al_truthy(xa_trace_matches_p(tfn, nm)):
-            return xa_filter_untraced_names(tail(names), tfn, acc)
-        else:
-            return xa_filter_untraced_names(tail(names), tfn, cons(nm, acc))
-
-# Build the module's function-inlining table (`-O1` or `-O2`), excluding traced functions.
-def xa_build_inline_tbl_mod(mod, o2):
-    tfn = xa_cmod_trace_fn(mod)
-    names = (
-        xa_cmod_xcmfunord(mod)
-        if ((tfn is None) or al_equal(al_len(tfn), 0))
-        else xa_filter_untraced_names(xa_cmod_xcmfunord(mod), tfn, None)
-    )
-    if al_truthy(o2):
-        return xa_build_inline_tbl_o2(names, xa_cmod_xcmfuns(mod), None)
-    else:
-        return xa_build_inline_tbl_loop(names, xa_cmod_xcmfuns(mod), None)
-
-# Compile user S-expression forms into `(code-ir . data-ir)` without tree-shaking.
-# !caps: (!jit !io !try)
-def xa_build_user_ir(forms):
-    return xa_build_user_ir_shk(forms, None)
-
-# Full non-streaming frontend+codegen pipeline compiling user forms (with optional tree-shaking) into `(code-ir . data-ir)`.
-# !caps: (!jit !io !try)
-def xa_build_user_ir_shk(forms, shk):
-    uforms = xa_expand_user_macros(forms)
-    pforms = xa_prep_forms(uforms)
-    no_tc = xa_cli_no_typecheck_p()
-    strict_tc = xa_cli_strict_types_p()
-    mod0a = xa_cmod_new()
-    mod0 = (
-        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
-        if (al_truthy(no_tc) or al_truthy(strict_tc))
-        else mod0a
-    )
-    mod1 = xa_scan_top_loop_pre(pforms, mod0)
-    mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), shk)
-    mod1f = xa_infer_fixparams(mod1s)
-    mod1ty = xa_infer_types_mod(mod1f)
-    inltbl = xa_build_inline_tbl_mod(mod1ty, None)
-    mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
-    mod2 = xa_compile_defuns_loop(xa_cmod_xcmfunord(mod1b), mod1b)
-    mod3 = xa_compile_lambdas_loop(mod2)
-    mod4 = xa_emit_stdlib_hooks_in(mod3)
-    mod5 = xa_compile_init_program(mod4)
-    optuser = xa_peephole_for_mod(reverse(xa_cmod_xcmcode(mod5)), mod5)
-    udata = xa_build_user_data(mod5)
-    return cons(optuser, udata)
-
-# Combine user-compiled IR with the full runtime code and data IR into a standalone `(fullcode . fulldata)` pair.
-# !caps: (!jit !io !try)
-def xa_build_module_ir(forms):
-    uir = xa_build_user_ir(forms)
-    rtcode = xa_rt_emit_all_code_onto(None)
-    fullcode = xa_rev_prepend(rtcode, head(uir))
-    rtdata = xa_rt_emit_all_data_onto(None)
-    fulldata = xa_rev_prepend(rtdata, tail(uir))
-    return cons(fullcode, fulldata)
-
-# Pre-stream the runtime code IR into a reusable streaming-assembler state paired with runtime data IR.
-def xa_rt_stream_prefix():
-    rtcode = reverse(xa_rt_emit_all_code_onto(None))
-    sst0 = xa_stream_new(176, None)
-    sst1 = xa_stream_add_ir(rtcode, 4194304, sst0)
-    rtdata = reverse(xa_rt_emit_all_data_onto(None))
-    return cons(sst1, rtdata)
-
-# Peephole-optimize and feed the module's accumulated code IR into the streaming assembler, then clear the buffer.
-def xa_stream_flush_mod(mod, vbase, sst):
-    raw = xa_cmod_xcmcode(mod)
-    if (raw is None):
-        return cons(mod, sst)
-    else:
-        opt = xa_peephole_for_mod(reverse(raw), mod)
-        nsst = xa_stream_add_ir(opt, vbase, sst)
-        mod2 = xa_cmod_upd(mod, _code, None)
-        return cons(mod2, nsst)
-
-# Compile and stream all lifted lambda bodies (including nested ones) into the streaming assembler.
-def xa_stream_compile_lambdas(mod, vbase, sst):
-    lams = xa_cmod_xcmlams(mod)
-    if (lams is None):
-        return cons(mod, sst)
-    else:
-        mod0 = xa_cmod_upd(mod, _lams, None)
-        pr = xa_stream_lam_batch(reverse(lams), mod0, vbase, sst)
-        return xa_stream_compile_lambdas(head(pr), vbase, tail(pr))
-
-# Compile and flush one batch of lifted lambda bodies into the streaming assembler.
-def xa_stream_lam_batch(lams, mod, vbase, sst):
-    if (lams is None):
-        return cons(mod, sst)
-    else:
-        lr = head(lams)
-        lid = head(lr)
-        ps = nth(1, lr)
-        body = nth(2, lr)
-        fspecs = nth(3, lr)
-        llbl = xa_obj_sym("xlam_", lid, mod)
-        m0 = xa_cmod_upd(mod, _code, None)
-        m1 = xa_compile_fn_common(llbl, "", ps, body, fspecs, True, m0)
-        fl = xa_stream_flush_mod(m1, vbase, sst)
-        return xa_stream_lam_batch(tail(lams), head(fl), vbase, tail(fl))
-
-# Compile each top-level function and its nested lambdas one at a time, streaming bytes incrementally to bound memory.
-def xa_stream_compile_defuns(names, mod, vbase, sst):
-    if (names is None):
-        return cons(mod, sst)
-    else:
-        fname = head(names)
-        frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod)))
-        fid = head(frec)
-        params = nth(2, frec)
-        body = nth(3, frec)
-        flbl = xa_fn_lbl_of(fid, fname, mod)
-        m0 = xa_cmod_upd(mod, _code, None)
-        tr = xa_maybe_trace_fn(fname, params, body, m0)
-        m1 = xa_compile_fn_common(flbl, fname, head(tr), tail(tr), None, None, m0)
-        fl = xa_stream_flush_mod(m1, vbase, sst)
-        lm = xa_stream_compile_lambdas(head(fl), vbase, tail(fl))
-        return xa_stream_compile_defuns(tail(names), head(lm), vbase, tail(lm))
 
 # Split a list into its first `k` elements and remaining tail for parallel chunk partitioning.
 def xa_take_drop(xs, k, acc):
@@ -3522,11 +1235,6 @@ def xa_take_drop(xs, k, acc):
 # Fast-clear the module's code buffer (`car`) without rebuilding the outer `cmod` tuple during parallel chunk compilation.
 def xa_par_reset_code(mod):
     return cons(None, tail(mod))
-
-# Clear the pending lambda list in `cmod` slot 5 during parallel chunk compilation.
-def xa_par_clear_lams(mod):
-    v = tail(tail(tail(mod)))
-    return xa_cmod_with_v(mod, map_put(v, 5, None))
 
 # Extract string-named label definitions and chunk-relative offsets from a compiled instruction sequence.
 def xa_par_collect_str_defs(insts, tbl, acc):
@@ -3597,60 +1305,6 @@ def xa_par_add_event_defs(evts, tbl, acc):
         else:
             return xa_par_add_event_defs(tail(evts), tbl, acc)
 
-# Peephole-optimize and assemble one function into a parallel worker's chunk stream, recording exported string label offsets.
-def xa_par_flush_ir(mod, sst, sdefs):
-    raw = xa_cmod_xcmcode(mod)
-    if (raw is None):
-        return [mod, sst, sdefs]
-    else:
-        opt = xa_peephole_for_mod(reverse(raw), mod)
-        out = xa_par_stream_fn(opt, sst, sdefs)
-        return [xa_par_reset_code(mod), head(out), tail(out)]
-
-# Compile and flush a batch of lifted lambdas inside a parallel chunk worker.
-def xa_par_lam_batch(lams, mod, sst, sdefs):
-    if (lams is None):
-        return [mod, sst, sdefs]
-    else:
-        lr = head(lams)
-        lid = head(lr)
-        ps = nth(1, lr)
-        body = nth(2, lr)
-        fspecs = nth(3, lr)
-        llbl = xa_obj_sym("xlam_", lid, mod)
-        m0 = xa_par_reset_code(mod)
-        m1 = xa_compile_fn_common(llbl, "", ps, body, fspecs, True, m0)
-        fl = xa_par_flush_ir(m1, sst, sdefs)
-        return xa_par_lam_batch(tail(lams), head(fl), nth(1, fl), nth(2, fl))
-
-# Drain and compile all lifted lambdas generated inside a parallel chunk worker.
-def xa_par_compile_lambdas(mod, sst, sdefs):
-    lams = xa_cmod_xcmlams(mod)
-    if (lams is None):
-        return [mod, sst, sdefs]
-    else:
-        mod0 = xa_par_clear_lams(mod)
-        pr = xa_par_lam_batch(reverse(lams), mod0, sst, sdefs)
-        return xa_par_compile_lambdas(head(pr), nth(1, pr), nth(2, pr))
-
-# Compile a worker's assigned slice of top-level functions and their lambdas into a relocatable chunk byte stream.
-def xa_par_compile_defuns_loop(names, mod, sst, sdefs):
-    if (names is None):
-        return [mod, sst, sdefs]
-    else:
-        fname = head(names)
-        frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod)))
-        fid = head(frec)
-        params = nth(2, frec)
-        body = nth(3, frec)
-        flbl = xa_fn_lbl_of(fid, fname, mod)
-        m0 = xa_par_reset_code(mod)
-        tr = xa_maybe_trace_fn(fname, params, body, m0)
-        m1 = xa_compile_fn_common(flbl, fname, head(tr), tail(tr), None, None, m0)
-        fl = xa_par_flush_ir(m1, sst, sdefs)
-        lm = xa_par_compile_lambdas(head(fl), nth(1, fl), nth(2, fl))
-        return xa_par_compile_defuns_loop(tail(names), head(lm), nth(1, lm), nth(2, lm))
-
 # Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 def xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd):
     if (cacc is None):
@@ -3668,55 +1322,6 @@ def xa_push_nops(n, acc):
         return acc
     else:
         return xa_push_nops(al_wrap((n - 1)), cons(xa_pk1(144), acc))
-
-# Parallel worker entry point compiling one slice of defuns into packed code bytes, relocations, label offsets, and interned tables.
-def xa_par_compile_chunk(task):
-    base_id = head(task)
-    chunk_names = nth(1, task)
-    mod1b = nth(2, task)
-    m0 = xa_cmod_upd(
-        mod1b,
-        _code,
-        None,
-        _cold,
-        None,
-        _id,
-        base_id,
-        _lams,
-        None,
-        _symord,
-        None,
-        _strord,
-        None,
-        _bigord,
-        None,
-        _quos,
-        None,
-        _data,
-        None
-    )
-    res = xa_par_compile_defuns_loop(chunk_names, m0, xa_stream_new(0, None), None)
-    mf = head(res)
-    csst = nth(1, res)
-    sdefs = nth(2, res)
-    cpos0 = head(csst)
-    cpad = xa_align16_pad(cpos0)
-    cpos = al_wrap((cpos0 + cpad))
-    cacc = xa_push_nops(cpad, nth(2, csst))
-    packed = xa_par_pack_cacc(cacc, 0, None, None)
-    return [
-        cpos,
-        nth(0, packed),
-        nth(1, packed),
-        nth(2, packed),
-        sdefs,
-        xa_cmod_xcmcold(mf),
-        xa_cmod_xcmsymord(mf),
-        xa_cmod_xcmstrord(mf),
-        xa_cmod_xcmbigord(mf),
-        xa_cmod_xcmquos(mf),
-        xa_cmod_xcmdata(mf)
-    ]
 
 # Relocate a worker chunk's label definitions by adding `chunk-vbase` into the global assembler label table.
 def xa_par_shift_defs(sdefs, chunk_vbase, gtbl):
@@ -3835,8 +1440,6 @@ def xa_par_preintern_node(cur, rem, mod):
         elif (al_equal(name, "case") and pairp(tl)):
             pr = xa_par_preintern_case_cls(tail(tl), mod, cons(head(tl), rem))
             return xa_par_preintern_loop(tail(pr), head(pr))
-        elif symbolp(hd):
-            return xa_par_preintern_node(tl, rem, mod)
         else:
             return xa_par_preintern_node(hd, cons(tl, rem), mod)
     elif vecp(cur):
@@ -3920,149 +1523,6 @@ def xa_par_merge_chunks_opts(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, s
         data1 = xa_append_fast(nth(10, cres), data)
         return xa_par_merge_chunks_opts(res_vec, (idx + 1), mod1b, vbase, al_wrap((pos + cpos)), gtbl1, acc1, cold1, syms1, symord1, strs1, strord1, bigs1, bigord1, quos1, data1, keep_vec_p)
 
-# Merge parallel worker chunks unpacking each chunk's `i64-vec` directly into the streaming code accumulator.
-def xa_par_merge_chunks(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data):
-    return xa_par_merge_chunks_opts(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, None)
-
-# Partition top-level function names into `nw` contiguous parallel codegen tasks with disjoint label ID ranges.
-def xa_par_mk_defun_tasks(names, idx, nw, q, r, id0, mod1p, acc):
-    if (idx >= nw):
-        return xa_air_list_to_vec(reverse(acc))
-    else:
-        sz = al_wrap((q + (1 if (idx < r) else 0)))
-        sp = xa_take_drop(names, sz, None)
-        base_id = (id0 + ((idx + 1) * 10000000))
-        return xa_par_mk_defun_tasks(tail(sp), al_wrap((idx + 1)), nw, q, r, id0, mod1p, cons([base_id, head(sp), mod1p], acc))
-
-# Compile top-level functions via parallel `pmap-vec` workers (16-way work-stealing for >=640 defs, 8-way for >=320, 4-way for >=160) when non-sandbox, else stream sequentially.
-def xa_par_compile_defuns(names, mod1b, vbase, sst0):
-    n_defuns = xa_list_len(names)
-    if ((n_defuns >= 160) and (xa_cmod_sandbox_p(mod1b) is None)):
-        mod1p = xa_par_preintern_defuns(names, mod1b)
-        nw = (16 if (n_defuns >= 640) else (8 if (n_defuns >= 320) else 4))
-        q = al_wrap((n_defuns // nw))
-        r = (n_defuns % nw)
-        tasks = xa_par_mk_defun_tasks(names, 0, nw, q, r, xa_cmod_xcmid(mod1p), mod1p, None)
-        res_vec = pmap_vec(xa_par_compile_chunk, tasks)
-        pos0 = head(sst0)
-        pad0 = xa_align16_pad(pos0)
-        pos0a = al_wrap((pos0 + pad0))
-        acc0a = xa_push_nops(pad0, nth(2, sst0))
-        return xa_par_merge_chunks_opts(res_vec, 0, mod1p, vbase, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(mod1p), xa_cmod_xcmsyms(mod1p), xa_cmod_xcmsymord(mod1p), xa_cmod_xcmstrs(mod1p), xa_cmod_xcmstrord(mod1p), xa_cmod_xcmbigs(mod1p), xa_cmod_xcmbigord(mod1p), xa_cmod_xcmquos(mod1p), xa_cmod_xcmdata(mod1p), True)
-    else:
-        return xa_stream_compile_defuns(names, mod1b, vbase, sst0)
-
-# Emit startup code setting `rt_flag_pure_binary = 1` in standalone `--pure` ELF binaries.
-def xa_emit_pure_flag(initlbl, vbase, mod, acc):
-    if (al_truthy(xa_cmod_xcmpure(mod)) and
-        (xa_cmod_sandbox_p(mod) is None) and
-        al_equal(initlbl, "xa_init_program") and
-        al_equal(vbase, 4194304)):
-        return xa_asm(acc, mov_ri(0, 1), mov_ripr("rt_flag_pure_binary", 0))
-    else:
-        return acc
-
-# Install the compiled `xa-std-sort-keys` function pointer into the sandbox TLS hook slot at sandbox unit initialization.
-def xa_emit_sb_sort_hook(mod, acc):
-    if (xa_cmod_sandbox_p(mod) is None):
-        return acc
-    else:
-        hit = xa_sb_get("xa-std-sort-keys", xa_cmod_xcmfuns(mod))
-        if (hit is None):
-            return acc
-        else:
-            flbl = xa_fn_lbl_of(head(tail(hit)), "xa-std-sort-keys", mod)
-            return xa_asm(acc, lea_rip(0, flbl), mov_gsr(xa_rt_tls_sortkeys_off(), 0))
-
-# Compile and stream the module init routine (`initlbl`) along with its lambdas, quotes, symbols, bignums, and top-level forms.
-def xa_stream_compile_init_as(initlbl, mod, vbase, sst):
-    fres = xa_analyze_fn_body_with(None, xa_cmod_xcmtops(mod))
-    boxed = head(fres)
-    cset = nth(1, fres)
-    mset = nth(2, fres)
-    if (al_truthy(xa_cmod_xcmpure(mod)) and (al_bool((boxed is None)) is None)):
-        raise RuntimeError("Pure mode forbids captured mutable cell")
-    else:
-        initregs = [3, 14, 15]
-        ctx0 = make_xa_fnctx("", "", None, None, 0, 0, boxed, cset, None, mset, None, initregs, 0, None)
-        tmod0 = xa_cmod_upd(mod, _code, None, _cold, None)
-        rtop = xa_init_tops_loop(xa_cmod_xcmtops(tmod0), ctx0, tmod0)
-        ctx1 = head(rtop)
-        tmod1 = tail(rtop)
-        topcode = reverse(xa_cmod_xcmcode(tmod1))
-        topcold = reverse(xa_cmod_xcmcold(tmod1))
-        tmod2 = xa_cmod_upd(tmod1, _code, None, _cold, None)
-        has_tlam = (al_equal(initlbl, "xa_init_program") and al_bool((not (xa_cmod_xcmlams(tmod2) is None))))
-        sst0b = (xa_stream_add_ir([[0, "xa_bt_top_bar"]], vbase, sst) if al_truthy(has_tlam) else sst)
-        tmod2b = (xa_cmod_emit_data([0, "xa_bt_top_bar_mark"], tmod2) if al_truthy(has_tlam) else tmod2)
-        lpr = xa_stream_compile_lambdas(tmod2b, vbase, sst0b)
-        tmod3 = head(lpr)
-        sst1 = tail(lpr)
-        qmod0 = xa_cmod_upd(tmod3, _code, None)
-        rquos = reverse(xa_cmod_xcmquos(qmod0))
-        allowskip = (
-            al_bool((xa_cmod_sandbox_p(qmod0) is None)) and
-            (al_equal(initlbl, "xa_init_program") and al_equal(vbase, 4194304))
-        )
-        if ((xa_cmod_sandbox_p(qmod0) is None) and al_equal(vbase, 4194304) and (xa_list_len(rquos) >= 16)):
-            pi = xa_init_preintern_quotes(rquos, xa_fnctx_xfcslot(ctx1), xa_fnctx_xfcmaxslot(ctx1), 0, None, qmod0)
-            maxs = nth(0, pi)
-            totw = nth(1, pi)
-            wquos = nth(2, pi)
-            smod2 = nth(3, pi)
-            nslots0 = (3 + maxs)
-            nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
-            objpfx = xa_cmod_xcmobjpfx(smod2)
-            pbuf0 = xa_asm(None, label(initlbl))
-            pbuf1 = xa_rt_pro_with(nslots, 0, pbuf0)
-            pbuf2 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag(initlbl, vbase, smod2, pbuf1))
-            pbuf3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, pbuf2)
-            pbuf4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, pbuf3)
-            sst2 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf4), smod2), vbase, sst1)
-            sst3 = xa_init_stream_par_quotes(wquos, totw, xa_fnctx_xfcslot(ctx1), xa_cmod_o2_p(smod2), smod2, vbase, sst2)
-            fbuf = (xa_asm(None, call("rt_freeze_const_globals")) if al_truthy(allowskip) else None)
-            tpr = xa_emit_init_topcode(topcode, allowskip, smod2, fbuf)
-            smod2b = tail(tpr)
-            tbuf = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)))
-            sst4 = xa_stream_add_ir(xa_peephole_for_mod(reverse(tbuf), smod2b), vbase, sst3)
-            smod3 = xa_cmod_upd(smod2b, _code, None)
-            return cons(smod3, sst4)
-        else:
-            rq = xa_init_quotes_loop(rquos, ctx1, qmod0)
-            ctx2 = head(rq)
-            qmod1 = tail(rq)
-            quocode = reverse(xa_cmod_xcmcode(qmod1))
-            smod2 = xa_cmod_upd(qmod1, _code, None)
-            objpfx = xa_cmod_xcmobjpfx(smod2)
-            nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
-            nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
-            buf = xa_asm(None, label(initlbl))
-            buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf)
-            buf_3 = xa_rt_pro_with(nslots, 0, buf_2)
-            buf_4 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag(initlbl, vbase, smod2, buf_3))
-            buf_5 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_4)
-            buf_6 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_5)
-            buf_7 = xa_rev_prepend(quocode, buf_6)
-            buf_8 = (xa_asm(buf_7, call("rt_freeze_const_globals")) if al_truthy(allowskip) else buf_7)
-            tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_8)
-            smod2b = tail(tpr)
-            buf_9 = xa_rt_epi_onto(head(tpr))
-            buf_10 = xa_rev_prepend(topcold, buf_9)
-            opt = xa_peephole_for_mod(reverse(buf_10), smod2b)
-            sst2 = xa_stream_add_ir(opt, vbase, sst1)
-            smod3 = xa_cmod_upd(smod2b, _code, None)
-            return cons(smod3, sst2)
-
-# Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
-# !caps: (!jit !io !try)
-def xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, cflags):
-    cf = xa_cflags_with_tc(cflags, al_or(xa_nth_safe(6, cflags), lambda: xa_cli_no_typecheck_p()), al_or(xa_nth_safe(8, cflags), lambda: xa_cli_strict_types_p()))
-    return xa_compile_stream_opts3_core(xa_expand_user_macros(forms), pfx, shk, prof, pure, o2, cf)
-
-# Compile pre-macro-expanded forms into a streaming ELF/JIT image with full option flags.
-def xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags):
-    return xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags)
-
 # Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
 # reusing precomputed `mres-tbl` entries during fixparam inference.
 def xa_o2_precheck_types_with(mod, mres_tbl):
@@ -4070,200 +1530,6 @@ def xa_o2_precheck_types_with(mod, mres_tbl):
         return None
     else:
         return xa_infer_types_mod_opts(xa_infer_fixparams_with(mod, mres_tbl), True, None)
-
-# Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
-def xa_o2_precheck_types(mod):
-    return xa_o2_precheck_types_with(mod, None)
-
-# Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI.
-def xa_o2_reuse_prety(mod1t, prety):
-    v = tail(tail(tail(mod1t)))
-    mod1f = xa_cmod_with_v(mod1t, map_put(v, 17, xa_cmod_xcmfixparams(prety)))
-    mod1ty = xa_cmod_set_typtbl(mod1f, xa_cmod_typtbl(prety))
-    return xa_o2_attach_f64abi(mod1ty)
-
-# Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference,
-# parallel codegen, and ELF finish (optionally allowing host stash ops in trusted evaluator builds).
-def xa_compile_stream_opts3_core_opts(forms, pfx, shk, prof, pure, o2, cflags, allow_stash):
-    pforms = xa_prep_forms_opts(forms, True, allow_stash)
-    mod0a = xa_cmod_new()
-    xcmo2 = ([o2, None, None, cflags] if (al_truthy(o2) or (not (cflags is None))) else None)
-    mod0 = xa_cmod_upd(mod0a, _prof, prof, _pure, True, _o2, xcmo2)
-    mod1 = xa_scan_top_loop_pre(pforms, mod0)
-    mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
-    mod1s = xa_shake_mod(mod1u, shk)
-    mod1c = xa_check_caps_mod(
-        (
-            mod1s
-            if ((shk is None) or (xa_cmod_caps(mod1s) is None))
-            else xa_check_fn_caps_mod(mod1s, True)
-        )
-    )
-    mres0 = (
-        xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None)
-        if al_truthy(o2)
-        else None
-    )
-    prety = (xa_o2_precheck_types_with(mod1c, mres0) if al_truthy(o2) else None)
-    mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
-    tr = (
-        xa_o2_transform_mod_mres_opts(mod1pre, mres0, al_bool((not (prety is None))))
-        if al_truthy(o2)
-        else [mod1pre, True, None]
-    )
-    mod1t = nth(0, tr)
-    rwchg = nth(1, tr)
-    mres1 = nth(2, tr)
-    mod1ty = (
-        xa_o2_reuse_prety(mod1t, prety)
-        if (al_truthy(o2) and (not (prety is None)) and (rwchg is None))
-        else xa_infer_types_mod_opts(xa_infer_fixparams_with(mod1t, mres1), al_bool((prety is None)), True)
-    )
-    inltbl = xa_build_inline_tbl_mod(mod1ty, o2)
-    mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
-    sst0 = head(pfx)
-    rtdata = tail(pfx)
-    dpr = xa_par_compile_defuns(xa_cmod_xcmfunord(mod1b), xa_trace_cache_retcounts(mod1b), 4194304, sst0)
-    mod2 = head(dpr)
-    sst1 = tail(dpr)
-    mod2c = xa_cmod_upd(mod2, _code, None)
-    hmod = xa_emit_stdlib_hooks_in(mod2c)
-    hpr = xa_stream_flush_mod(hmod, 4194304, sst1)
-    ipr = xa_stream_compile_init_as("xa_init_program", head(hpr), 4194304, tail(hpr))
-    modf = head(ipr)
-    sstf = tail(ipr)
-    udata = xa_build_user_data(modf)
-    return xa_stream_finish_elf(sstf, rtdata, udata, 180224)
-
-# Compile forms into a streaming ELF image with optional shaking, profiling, purity, and `-O2` (no extra `cflags`).
-# !caps: (!jit !io !try)
-def xa_compile_stream_opts2(forms, pfx, shk, prof, pure, o2):
-    return xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, None)
-
-# Compile forms into a streaming ELF image at `-O1` with shaking, profiling, and purity options.
-# !caps: (!jit !io !try)
-def xa_compile_stream_opts(forms, pfx, shk, prof, pure):
-    return xa_compile_stream_opts2(forms, pfx, shk, prof, pure, None)
-
-# Compile forms into a pure streaming ELF image at `-O1` using a pre-built runtime stream prefix.
-# !caps: (!jit !io !try)
-def xa_compile_stream_core(forms, pfx, shk, prof):
-    return xa_compile_stream_opts(forms, pfx, shk, prof, True)
-
-# Compile forms at `-O1` without shaking or profiling against a pre-built runtime stream prefix.
-# !caps: (!jit !io !try)
-def xa_stream_compile_pfx(forms, pfx):
-    return xa_compile_stream_core(forms, pfx, None, None)
-
-# Compile forms into GNU assembler (`.s`) text using the non-streaming full module IR builder.
-# !caps: (!jit !io !try)
-def xa_compile_to_gas(forms):
-    ir = xa_build_module_ir(forms)
-    code = head(ir)
-    data = tail(ir)
-    return xa_emit_gas(code, data, 180224)
-
-# Compile forms into a hex-encoded ELF64 binary string via the non-streaming module IR path.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_res(forms):
-    ir = xa_build_module_ir(forms)
-    code = head(ir)
-    data = tail(ir)
-    return xa_emit_elf_hex(code, data, 180224)
-
-# Core streaming compilation pipeline for normal user code (strict internal-op checks).
-def xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags):
-    return xa_compile_stream_opts3_core_opts(forms, pfx, shk, prof, pure, o2, cflags, None)
-
-# Compile forms at `-O1` into a packed `(size . byte-chunks)` ELF64 image with a fresh runtime stream prefix.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_packed(forms):
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_core(forms, pfx, None, None)
-
-# Compile trusted `tools/xa_eval_ext.aln` into a packed ELF64 image with host `TLS[65480]` stash ops enabled.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_eval(forms):
-    pfx = xa_rt_stream_prefix()
-    cf = xa_cflags_with_tc(None, xa_cli_no_typecheck_p(), xa_cli_strict_types_p())
-    return xa_compile_stream_opts3_core_opts(xa_expand_user_macros_opts(forms, True), pfx, None, None, None, None, cf, True)
-
-# Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_shaken(forms):
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_core(forms, pfx, True, None)
-
-# Compile forms at `-O2` without tree-shaking into a packed ELF64 image.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_o2(forms):
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_opts2(forms, pfx, None, None, None, True)
-
-# Compile forms at `-O2` with tree-shaking enabled into a packed ELF64 image.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_shaken_o2(forms):
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_opts2(forms, pfx, True, None, None, True)
-
-# Compile forms at `-O1` with `--profile` RDTSC instrumentation into a packed ELF64 image.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_profiled(forms):
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_core(forms, pfx, None, True)
-
-# Compile forms at `-O1` with both tree-shaking and `--profile` enabled into a packed ELF64 image.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_shaken_profiled(forms):
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_core(forms, pfx, True, True)
-
-# Compile forms at `-O1` with runtime `requires`/`ensures` contract checks enabled.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_contracts(forms):
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_opts3(forms, pfx, None, None, None, None, [True, None, None])
-
-# Compile forms at `-O2` with runtime `requires`/`ensures` contract checks enabled.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_contracts_o2(forms):
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_opts3(forms, pfx, None, None, None, True, [True, None, None])
-
-# Full-featured ELF64 entrypoint accepting capability specs, shaking, profiling, purity, `-O2`, contracts, and `--trace`.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
-    cspec = xa_parse_caps_spec(caps_str)
-    tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
-    cflags = (
-        [contracts, cspec, None, tfn]
-        if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None)))
-        else None
-    )
-    pfx = xa_rt_stream_prefix()
-    return xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, cflags)
-
-# ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, contracts, and `--trace` flags (profiling off).
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_full(forms, caps_str, shk, pure, o2, contracts, trace_fn):
-    return xa_compile_to_elf_full_prof(forms, caps_str, shk, None, pure, o2, contracts, trace_fn)
-
-# ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, and contracts flags (profiling and tracing off).
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_caps(forms, caps_str, shk, pure, o2, contracts):
-    return xa_compile_to_elf_full(forms, caps_str, shk, pure, o2, contracts, None)
-
-# Compile forms at `-O1` and serialize the resulting ELF64 image to a lowercase hex string.
-# !caps: (!jit !io !try)
-def xa_compile_to_elf_hex_str(forms):
-    packed = xa_compile_to_elf_packed(forms)
-    return xa_chunks_to_hex_loop(tail(packed), None)
-
-# Compile forms via non-streaming user IR against a pre-relaxed runtime prefix into an ELF64 image.
-# !caps: (!jit !io !try)
-def xa_compile_pfx(forms, pfx):
-    uir = xa_build_user_ir(forms)
-    return xa_emit_elf_pfx(pfx, head(uir), tail(uir), 180224)
 
 # Dispatch AArch64 W^X JIT compilation to the AIR AArch64 backend.
 # !caps: (!jit !io !try)
@@ -4285,14 +1551,14 @@ def xa_compile_air_x64_to_jit(forms, symalist, jitvbase):
 def xa_compile_air_x64_to_jit_sandbox(forms0, symalist, jitvbase, caps):
     return xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
 
-# Find the two runtime architecture markers without building a throwaway assembler label map.
-# AArch64 takes precedence if both markers are present, just as in the legacy table lookup.
+# Find the JIT host's runtime architecture marker in its `rt_jit_symtab` alist: `air-a64` (AArch64 takes precedence
+# if both markers are present), `air-x64`, or nil when the table carries neither marker.
 def xa_jit_host_kind(symalist, air_x64_p):
     if (symalist is None):
         if al_truthy(air_x64_p):
             return sym("air-x64")
         else:
-            return sym("legacy")
+            return None
     else:
         nm = head(head(symalist))
         if al_equal(nm, "__xa_arch_a64"):
@@ -4302,8 +1568,8 @@ def xa_jit_host_kind(symalist, air_x64_p):
         else:
             return xa_jit_host_kind(tail(symalist), air_x64_p)
 
-# Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
-# `rt_jit_symtab` marker. Only the legacy path needs an assembler label map here.
+# W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
+# with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
 # !caps: (!jit !io !try)
 def xa_jit_compile(forms, symalist, jitvbase):
     __xar_case_k = xa_jit_host_kind(symalist, None)
@@ -4312,30 +1578,7 @@ def xa_jit_compile(forms, symalist, jitvbase):
     elif al_equal(__xar_case_k, sym("air-x64")):
         return xa_be_x64_compile_jit(forms, symalist, jitvbase)
     else:
-        seedtbl = xa_build_sym_tbl_loop(symalist, None)
-        uforms = xa_expand_user_macros(forms)
-        mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p([uforms]))
-        no_tc = xa_cli_no_typecheck_p()
-        strict_tc = xa_cli_strict_types_p()
-        mod0a = xa_cmod_new()
-        mod0 = (
-            xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
-            if (al_truthy(no_tc) or al_truthy(strict_tc))
-            else mod0a
-        )
-        mod1 = xa_scan_top_loop_pre(mforms, mod0)
-        mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None)
-        mod1f = xa_infer_fixparams(mod1s)
-        mod1ty = xa_infer_types_mod(mod1f)
-        inltbl = xa_build_inline_tbl_mod(mod1ty, None)
-        mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
-        sst0 = xa_stream_new(0, seedtbl)
-        dpr = xa_stream_compile_defuns(xa_cmod_xcmfunord(mod1b), mod1b, jitvbase, sst0)
-        ipr = xa_stream_compile_init_as("xa_init_program", head(dpr), jitvbase, tail(dpr))
-        modf = head(ipr)
-        sstf = tail(ipr)
-        udata = xa_build_user_data(modf)
-        return xa_stream_finish_jit(sstf, udata, jitvbase)
+        raise RuntimeError("xa-jit-compile: the JIT host runtime carries no architecture marker")
 
 # Sandbox source shape/cost guard. Compilation runs before fuel applies and the compiler recurses over the
 # source shape, so hostile sources could (a) overflow the native stack of the host/daemon (nested ~10^5
@@ -4434,8 +1677,8 @@ def xa_sbx_check_depth(forms):
     else:
         return True
 
-# Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and
-# no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
+# Sandbox JIT entry the runtime looks up by name: the hardened AIR sandbox compile (AST shape/cost limits, purity,
+# capability isolation, fuel checks, no defmacro) for the host runtime's architecture, routed like `xa-jit-compile`.
 # !caps: !io
 def xa_jit_compile_sandbox(forms0, symalist, jitvbase, caps):
     __xar_case_k = xa_jit_host_kind(symalist, None)
@@ -4444,42 +1687,7 @@ def xa_jit_compile_sandbox(forms0, symalist, jitvbase, caps):
     elif al_equal(__xar_case_k, sym("air-x64")):
         return xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
     else:
-        seedtbl = xa_build_sym_tbl_loop(symalist, None)
-        forms = xa_norm_vec_lits(forms0)
-        _dchk = xa_sbx_check_depth(forms)
-        _chk = xa_check_no_internal_ops(forms)
-        _pchk = xa_check_pure_syntax(forms)
-        _sbok = xa_sb_validate_ast(forms)
-        _nchk = xa_mod_chk_nested_modimp(forms)
-        mforms = (xa_expand_modules(forms) if al_truthy(xa_mod_has_forms_p(forms)) else forms)
-        _nomac = (
-            raise_err("defmacro is not supported inside xa-jit-sandbox; pre-expand macros first")
-            if al_truthy(xa_umac_has_defmacro_p(mforms))
-            else True
-        )
-        expanded = xa_expand_macros_lim(mforms, 20000)
-        _dchk2 = xa_sbx_check_depth(expanded)
-        _nstd = xa_sb_check_no_std_redef(expanded)
-        pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded)
-        cspec = xa_sandbox_caps_spec(caps)
-        cf = xa_cflags_with_tc([None, cspec, True], xa_cli_no_typecheck_direct_p(), xa_cli_strict_types_direct_p())
-        mod0a = xa_cmod_new()
-        mod0 = xa_cmod_upd(mod0a, _pure, True, _o2, [None, None, None, cf])
-        mod1 = xa_scan_top_loop(pforms, mod0)
-        mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), True))
-        mod1s = xa_shake_mod(mod1u, None)
-        mod1c = xa_check_caps_mod(mod1s)
-        mod1f = xa_infer_fixparams(mod1c)
-        mod1ty = xa_infer_types_mod(mod1f)
-        inltbl = None
-        mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
-        sst0 = xa_stream_new(0, seedtbl)
-        dpr = xa_stream_compile_defuns(xa_cmod_xcmfunord(mod1b), mod1b, jitvbase, sst0)
-        ipr = xa_stream_compile_init_as("xa_init_program", head(dpr), jitvbase, tail(dpr))
-        modf = head(ipr)
-        sstf = tail(ipr)
-        udata = xa_build_user_data(modf)
-        return xa_stream_finish_jit(sstf, udata, jitvbase)
+        raise RuntimeError("xa-jit-compile-sandbox: the JIT host runtime carries no architecture marker")
 
 # Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 def xa_xao_text_rel5(opc, lbl, pos, rem, tbl, chs, defs, rels):
@@ -4938,19 +2146,6 @@ def xa_xao_ext_name(sym_2):
     else:
         return string_downcase(sym_2)
 
-# Emit stdlib runtime-bridge hooks into an XAO unit when forced or when the unit defines `xa-std-parse-lisp`.
-def xa_xao_opt_hooks(mod, force_2):
-    if al_truthy(force_2):
-        return xa_emit_stdlib_hooks_in(mod)
-    else:
-        hit = xa_sb_get("xa-std-parse-lisp", xa_cmod_xcmfuns(mod))
-        if (hit is None):
-            return mod
-        elif (head(tail(hit)) > 0):
-            return xa_emit_stdlib_hooks_in(mod)
-        else:
-            return mod
-
 # Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads.
 def xa_zero_bytes_loop(n, acc):
     if (n <= 0):
@@ -4994,49 +2189,6 @@ def xa_chunks_to_bytes_loop(xs, acc):
 # Entry point materializing an assembler chunk list into a contiguous raw binary string.
 def xa_chunks_to_bytes(xs):
     return xa_chunks_to_bytes_loop(xs, None)
-
-# Decode one ASCII hexadecimal character into its 0..15 nibble value.
-def xa_xao6_hex_nib(c):
-    if ((c >= 48) and (c <= 57)):
-        return al_wrap((c - 48))
-    elif ((c >= 97) and (c <= 102)):
-        return al_wrap((c - 87))
-    elif ((c >= 65) and (c <= 70)):
-        return al_wrap((c - 55))
-    else:
-        raise RuntimeError("Invalid hex digit in XAO7")
-
-# Decode the trailing `< 4` bytes of a hex string into raw bytes.
-def xa_xao6_hex_dec_tail(s, i, end, acc):
-    if (i >= end):
-        if (acc is None):
-            return ""
-        else:
-            return bytes_concat(reverse(acc))
-    else:
-        hi = xa_xao6_hex_nib(al_at(s, i))
-        lo = xa_xao6_hex_nib(al_at(s, al_wrap((i + 1))))
-        return xa_xao6_hex_dec_tail(s, al_wrap((i + 2)), end, cons(bytes_byte((al_wrap((hi << 4)) | lo)), acc))
-
-# Fast-path decode 8 hex characters at a time into little-endian 32-bit binary chunks.
-def xa_xao6_hex_dec_u32(s, i, lim, end, acc):
-    if (i > lim):
-        return xa_xao6_hex_dec_tail(s, i, end, acc)
-    else:
-        b0 = (al_wrap((xa_xao6_hex_nib(al_at(s, i)) << 4)) | xa_xao6_hex_nib(al_at(s, al_wrap((i + 1)))))
-        b1 = (al_wrap((xa_xao6_hex_nib(al_at(s, al_wrap((i + 2)))) << 4)) | xa_xao6_hex_nib(al_at(s, al_wrap((i + 3)))))
-        b2 = (al_wrap((xa_xao6_hex_nib(al_at(s, al_wrap((i + 4)))) << 4)) | xa_xao6_hex_nib(al_at(s, al_wrap((i + 5)))))
-        b3 = (al_wrap((xa_xao6_hex_nib(al_at(s, al_wrap((i + 6)))) << 4)) | xa_xao6_hex_nib(al_at(s, al_wrap((i + 7)))))
-        w = (b0 | (al_wrap((b1 << 8)) | (al_wrap((b2 << 16)) | al_wrap((b3 << 24)))))
-        return xa_xao6_hex_dec_u32(s, al_wrap((i + 8)), lim, end, cons(bytes_u32(w), acc))
-
-# Decode an even-length hexadecimal string into a raw byte string.
-def xa_xao6_hex_decode(s):
-    n = al_len(s)
-    if al_num_eq(n, 0):
-        return ""
-    else:
-        return xa_xao6_hex_dec_u32(s, 0, al_wrap((n - 8)), n, None)
 
 # Lexicographically compare two strings byte-by-byte up to `lim`.
 def xa_xao6_str_cmp_loop(a, b, i, lim):
@@ -5596,69 +2748,6 @@ def xa_xao7_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
         ]
     )
 
-# Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
-# !caps: (!jit !io !try)
-def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
-    ifm = xa_xif_pick_item_metas(ifitems, None)
-    mforms = xa_expand_program_if(forms0, ifm)
-    _pchk = xa_check_pure_syntax(mforms)
-    no_tc = xa_cli_no_typecheck_p()
-    strict_tc = xa_cli_strict_types_p()
-    mod0a = xa_cmod_new()
-    mod0b = (
-        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
-        if (al_truthy(no_tc) or al_truthy(strict_tc))
-        else mod0a
-    )
-    mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
-    mod0e = xa_xao_seed_externs(extalist, mod0)
-    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e)
-    mod1 = (
-        mod1a
-        if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
-        else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a)
-    )
-    mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
-    mod1s0 = xa_shake_mod(mod1u, None)
-    mod1s = (
-        mod1s0
-        if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u))
-        else xa_check_fn_caps_mod(mod1s0, None)
-    )
-    mod1f = xa_infer_fixparams(mod1s)
-    mod1ty = xa_infer_types_mod(mod1f)
-    inltbl = xa_build_inline_tbl_mod(mod1ty, None)
-    mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
-    mod2 = xa_compile_defuns_loop(xa_cmod_xcmfunord(mod1b), mod1b)
-    mod3 = xa_compile_lambdas_loop(mod2)
-    bt_end_lbl = (objid + "xbt_end")
-    mod3b = xa_emit(mod3, label(bt_end_lbl))
-    mod4 = xa_xao_opt_hooks(mod3b, forcehooks)
-    initlbl = ("xa_init_" + objid)
-    mod5 = xa_compile_init_program_as(initlbl, mod4)
-    optcode = xa_peephole_for_mod(reverse(xa_cmod_xcmcode(mod5)), mod5)
-    tres0 = (xa_xao_enc_text_bin(optcode) if al_truthy(xao7_p) else xa_xao_enc_text(optcode))
-    ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None)
-    user_text_end = head(ute_pr)
-    tres = [nth(0, tres0), nth(1, tres0), tail(ute_pr), nth(3, tres0)]
-    g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None)
-    g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2)
-    g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3)
-    gres = (xa_xao_enc_data_bin(reverse(g4)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(g4)))
-    m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None)
-    mres = (xa_xao_enc_data_bin(reverse(m1)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(m1)))
-    c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None)
-    c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1)
-    c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2)
-    c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3)
-    c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4)
-    cres = (xa_xao_enc_data_bin(reverse(c5)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(c5)))
-    expnames = xa_export_names_for(mod5)
-    if al_truthy(xao7_p):
-        return xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
-    else:
-        return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
-
 # Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
 def xa_xao_std_conflict(std, defs):
     if (std is None):
@@ -5710,46 +2799,6 @@ def xa_xao_has_xa_def_p(forms):
             return True
         else:
             return xa_xao_has_xa_def_p(tail(forms))
-
-# Compile one x86-64 module into text-format `XAO1` object representation.
-# !caps: (!jit !io !try)
-def xa_compile_xao_core(forms0, objid, extalist, forcehooks, ifitems):
-    return xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
-
-# Compile one x86-64 module into compact binary `XAO7` object representation.
-# !caps: (!jit !io !try)
-def xa_compile_xao7_core(forms0, objid, extalist, forcehooks, ifitems):
-    return xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True)
-
-# Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO1` text object.
-def xa_compile_rt_xao():
-    rtcode = reverse(xa_rt_emit_all_code_onto(None))
-    rtdata = reverse(xa_rt_emit_all_data_onto(None))
-    tres = xa_xao_enc_text(rtcode)
-    gres = [0, "", None, None]
-    mres = [0, "", None, None]
-    cres = xa_xao_enc_data(rtdata)
-    return xa_xao_format("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new(), 0)
-
-# Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO7` binary object.
-def xa_compile_rt_xao7():
-    rtcode = reverse(xa_rt_emit_all_code_onto(None))
-    rtdata = reverse(xa_rt_emit_all_data_onto(None))
-    tres = xa_xao_enc_text_bin(rtcode)
-    gres = [0, "", None, None]
-    mres = [0, "", None, None]
-    cres = xa_xao_enc_data_bin(rtdata)
-    return xa_xao7_format("_runtime", None, True, tres, gres, mres, cres, None, xa_cmod_new(), None, 0)
-
-# Compile the embedded standard library into a linkable `std_` `XAO1` text object with stdlib hooks enabled.
-# !caps: (!jit !io !try)
-def xa_compile_stdlib_xao():
-    return xa_compile_xao_core(xa_std_embedded_forms(), "std_", None, True, None)
-
-# Compile the embedded standard library into a linkable `std_` `XAO7` binary object with stdlib hooks enabled.
-# !caps: (!jit !io !try)
-def xa_compile_stdlib_xao7():
-    return xa_compile_xao7_core(xa_std_embedded_forms(), "std_", None, True, None)
 
 # Validate that every entry of an XAO externs alist is a well-formed `(name . arity|mask-spec)` pair.
 def xa_xao_chk_extalist(xs):
@@ -5871,18 +2920,6 @@ def xa_xao_unpack_extforms(extforms):
         return cons(head(extforms), head(tail(extforms)))
     else:
         raise RuntimeError("Malformed XAO extforms: unexpected trailing forms")
-
-# Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO1` text object.
-# !caps: (!jit !io !try)
-def xa_compile_xao(forms, objid, extforms):
-    u = xa_xao_unpack_extforms(extforms)
-    return xa_compile_xao_core(forms, objid, head(u), None, tail(u))
-
-# Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO7` binary object.
-# !caps: (!jit !io !try)
-def xa_compile_xao7(forms, objid, extforms):
-    u = xa_xao_unpack_extforms(extforms)
-    return xa_compile_xao7_core(forms, objid, head(u), None, tail(u))
 
 # Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines.
 def xa_xao_fmt_rels_a64(rels, acc):
@@ -6229,7 +3266,7 @@ def xa_air_xao_x64_flatten_irs(irs, mod, acc):
         return xa_air_xao_x64_flatten_irs(tail(irs), mod, xa_rev_prepend(opt, acc))
 
 # Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
-# accumulator, using M4b's buffer-based quote emitter so AIR XAO7 init never reaches the legacy code generator.
+# accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
 def xa_air_xao_x64_quotes_buf(wquos, qenv, acc):
     if (wquos is None):
         return acc
@@ -6991,7 +4028,7 @@ def xa_xif_chk_known_type(rawt, stypes, fntpset, name):
     else:
         raise RuntimeError(("Link error: interface of " + (name + (" references unknown type " + xa_std_format_sexp(rawt)))))
 
-# Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a legacy string-spelled type
+# Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
 # (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
 def xa_xif_sanitize_params(ps, stypes, fntpset, name, acc):
     if (ps is None):
@@ -7081,10 +4118,6 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
     else:
         return xa_scan_record_fneff(sname, fneff, fneffdecl, mod6)
 
-# Wrapper registering a single `xif-sig` stub without sibling type-alias metas.
-def xa_xif_apply_sig(name, stub, mod):
-    return xa_xif_apply_sig_if(name, stub, None, mod)
-
 # Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
 def xa_xif_put_extft(name, ptypes, rtype, hastyp, mod):
     if (al_truthy(hastyp) or (not al_equal(rtype, 0))):
@@ -7162,10 +4195,6 @@ def xa_xif_pre_mark_gen(items, ifm, mod):
         return xa_scan_pre_mark_gen(mod)
     else:
         return mod
-
-# Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
-def xa_xif_apply_sigs(items, mod):
-    return xa_xif_apply_sigs_loop(items, xa_xif_pick_item_metas(items, None), mod)
 
 # Expand built-in macros (`struct`/`data`/type aliases) against sibling metas, enforce reserved stdlib names on
 # expanded defs (unless compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
@@ -7302,30 +4331,14 @@ def xa_uxd_eval_caps_ok_p(caps):
 def xa_uxd_absolute_path_p(path):
     return (stringp(path) and (al_bool((al_len(path) > 0)) and al_equal(al_at(path, 0), 47)))
 
-# Backend a `compile-v2` request selects: its optional 15th element ("elf" or "air-m4b"), "elf" for the 13- and
-# 14-element forms, or nil for any other value.
-def xa_uxd_req_backend(req):
-    b = xa_nth_safe(14, req)
-    if ((b is None) or al_equal(b, "elf")):
-        return "elf"
-    elif al_equal(b, "air-m4b"):
-        return "air-m4b"
-    else:
-        return None
-
-# Validate a 13-, 14- or 15-element `compile-v2` daemon request (compiler binary fingerprint, a backend this daemon
-# serves: `elf` needs the legacy daemon, `legacy-p`) and read/parse its source or manifest.
+# Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
+# read/parse its source or manifest.
 # !caps: !fs
-def xa_uxd_read_compile_req(req, fingerprint, legacy_p):
+def xa_uxd_read_compile_req(req, fingerprint):
     rlen = xa_list_len(req)
-    backend = xa_uxd_req_backend(req)
-    if (((not al_equal(rlen, 13)) and (not al_equal(rlen, 14)) and (not al_equal(rlen, 15))) or
+    if (((not al_equal(rlen, 13)) and (not al_equal(rlen, 14))) or
         (not al_equal(nth(11, req), fingerprint))):
         return cons(None, "bad compile request or compiler identity mismatch")
-    elif (backend is None):
-        return cons(None, "unsupported compile backend")
-    elif (al_equal(backend, "elf") and (not al_truthy(legacy_p))):
-        return cons(None, "backend elf unavailable: this daemon serves --backend air-m4b only")
     else:
         src_path = nth(1, req)
         out_path = nth(2, req)
@@ -7341,34 +4354,8 @@ def xa_uxd_read_compile_req(req, fingerprint, legacy_p):
         else:
             return cons(True, xa_std_parse_lisp(read_file(src_path)))
 
-# Compile pre-macro-expanded forms for a daemon `compile-v2` request against the cached runtime prefix and write the ELF output.
-# !caps: !fs
-def xa_uxd_handle_compile_pre(forms, req, pfx):
-    out_path = nth(2, req)
-    caps = nth(3, req)
-    shk = nth(4, req)
-    pure = nth(5, req)
-    o2 = nth(6, req)
-    contracts = nth(7, req)
-    trace_fn = nth(8, req)
-    prof = nth(10, req)
-    tc_raw = xa_nth_safe(13, req)
-    strict_tc = al_eq(tc_raw, sym("strict"))
-    no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_raw is None))))
-    cspec = (None if (caps is None) else xa_parse_caps_spec(caps))
-    tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
-    cflags0 = (
-        [contracts, cspec, None, tfn]
-        if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None)))
-        else None
-    )
-    cflags = xa_cflags_with_tc(cflags0, no_tc, strict_tc)
-    packed = xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags)
-    _ = xa_write_elf_raw(out_path, packed)
-    return ("OK " + (str(head(packed)) + "\n"))
-
-# Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
-# shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien --backend air-m4b` build) and write the ELF.
+# Compile pre-macro-expanded forms for a daemon `compile-v2` request through the AIR x86-64 pipeline (request caps,
+# shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien` build) and write the ELF.
 # !caps: (!jit !try !fs)
 def xa_uxd_handle_compile_air(forms, req):
     caps = nth(3, req)
@@ -7392,7 +4379,7 @@ def xa_uxd_err_text(v):
 def xa_uxd_err_line(v):
     return ("ERR " + (xa_uxd_one_line(xa_uxd_err_text(v)) + "\n"))
 
-# Compile a prepared `air-m4b` request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+# Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
 # !caps: (!jit !try !fs)
 def xa_uxd_compile_air_reply(req, forms):
     res = xa_try((lambda : xa_uxd_handle_compile_air(forms, req)))
@@ -7400,20 +4387,6 @@ def xa_uxd_compile_air_reply(req, forms):
         return al_at(res, 1)
     else:
         return xa_uxd_err_line(al_at(res, 1))
-
-# Compile a prepared `elf` request against the legacy runtime prefix `pfx` (built under `xa-try` on the first `elf`
-# request), reply, and return the prefix boxed in a list so the daemon keeps it warm for later `elf` requests.
-# !caps: (!try !fs !net)
-def xa_uxd_compile_elf_reply(cfd, req, forms, pfx):
-    pres = (xa_try((lambda : xa_rt_stream_prefix())) if (pfx is None) else [sym("ok"), pfx])
-    if (not al_equal(al_at(pres, 0), sym("ok"))):
-        _ = xa_uxd_reply_close(cfd, xa_uxd_err_line(al_at(pres, 1)))
-        return [None]
-    else:
-        p = al_at(pres, 1)
-        res = xa_try((lambda : xa_uxd_handle_compile_pre(forms, req, p)))
-        _ = xa_uxd_reply_close(cfd, (al_at(res, 1) if al_equal(al_at(res, 0), sym("ok")) else xa_uxd_err_line(al_at(res, 1))))
-        return [p]
 
 # Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
 def xa_uxd_eval_parse(req):
@@ -7503,10 +4476,6 @@ def xa_uxd_eval_tc_mode(line: str):
         else:
             return None
 
-# Inspect a raw daemon `(eval ...)` wire line to check whether its optional 8th element requests `--no-typecheck`.
-def xa_uxd_eval_no_tc_p(line: str) -> bool:
-    return al_eq(xa_uxd_eval_tc_mode(line), True)
-
 # Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 # !caps: (!exec !net)
 def xa_uxd_handle_eval(cfd, line: str):
@@ -7519,10 +4488,10 @@ def xa_uxd_handle_eval(cfd, line: str):
     else:
         return xa_uxd_reply_close(cfd, "ERR eval worker failed or exceeded a resource limit\n")
 
-# Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try` (`legacy-p`: this
-# daemon also serves `elf`), read its sources and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+# Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
+# and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
 # !caps: (!try !fs !jit)
-def xa_uxd_prep_compile(line: str, fingerprint, legacy_p):
+def xa_uxd_prep_compile(line: str, fingerprint):
     pres = xa_std_parse_lisp_try(line)
     if (not al_eq(al_at(pres, 0), sym("ok"))):
         return cons(None, "parse error")
@@ -7534,7 +4503,7 @@ def xa_uxd_prep_compile(line: str, fingerprint, legacy_p):
             return cons(None, "bad compile request")
         else:
             req = head(parsed)
-            rres = xa_try((lambda : xa_uxd_read_compile_req(req, fingerprint, legacy_p)))
+            rres = xa_try((lambda : xa_uxd_read_compile_req(req, fingerprint)))
             if (not al_equal(al_at(rres, 0), sym("ok"))):
                 return cons(None, xa_uxd_err_text(al_at(rres, 1)))
             elif (head(al_at(rres, 1)) is None):
@@ -7546,19 +4515,15 @@ def xa_uxd_prep_compile(line: str, fingerprint, legacy_p):
                 else:
                     return cons(True, cons(req, tail(ures)))
 
-# Handle the backend-neutral daemon commands of one request line (`(ping)`, `(identity)`, `(flavor)` (the backend the
-# daemon compiles: "elf" or "air-m4b"), `(eval ...)`, oversized and unknown requests reply and return t; `(quit)`
-# replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+# Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
+# requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
 # !caps: (!exec !net)
-def xa_uxd_dispatch_control(cfd, line, fingerprint, flavor):
+def xa_uxd_dispatch_control(cfd, line, fingerprint):
     if al_equal(line, "(ping)"):
         _ = xa_uxd_reply_close(cfd, "PONG\n")
         return True
     elif al_equal(line, "(identity)"):
         _ = xa_uxd_reply_close(cfd, ("PONG " + (fingerprint + "\n")))
-        return True
-    elif al_equal(line, "(flavor)"):
-        _ = xa_uxd_reply_close(cfd, ("FLAVOR " + (flavor + "\n")))
         return True
     elif al_equal(line, "(quit)"):
         _ = xa_uxd_reply_close(cfd, "BYE\n")
@@ -7575,41 +4540,20 @@ def xa_uxd_dispatch_control(cfd, line, fingerprint, flavor):
         _ = xa_uxd_reply_close(cfd, "ERR unknown command\n")
         return True
 
-# Route one portable-daemon request: control and eval commands plus `air-m4b` compiles (an `elf` compile is refused,
-# so the client falls back to a cold compile); returns nil after `(quit)`.
+# Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`.
 # !caps: (!exec !net !try !fs !jit)
 def xa_uxd_dispatch_air(cfd, line, fingerprint):
-    ctl = xa_uxd_dispatch_control(cfd, line, fingerprint, "air-m4b")
+    ctl = xa_uxd_dispatch_control(cfd, line, fingerprint)
     if (not al_eq(ctl, sym("compile"))):
         return ctl
     else:
-        pr = xa_uxd_prep_compile(line, fingerprint, None)
+        pr = xa_uxd_prep_compile(line, fingerprint)
         _ = xa_uxd_reply_close(cfd, (
             xa_uxd_compile_air_reply(head(tail(pr)), tail(tail(pr)))
             if al_truthy(head(pr))
             else xa_uxd_err_line(tail(pr))
         ))
         return True
-
-# Route one legacy-daemon request like `xa-uxd-dispatch-air`, also serving `elf` compiles against the lazily built
-# legacy runtime prefix `pfx`; returns nil after `(quit)`, else the (possibly new) prefix boxed in a list.
-# !caps: (!exec !net !try !fs !jit)
-def xa_uxd_dispatch(cfd, line, pfx, fingerprint):
-    ctl = xa_uxd_dispatch_control(cfd, line, fingerprint, "elf")
-    if (ctl is None):
-        return None
-    elif (not al_eq(ctl, sym("compile"))):
-        return [pfx]
-    else:
-        pr = xa_uxd_prep_compile(line, fingerprint, True)
-        if (head(pr) is None):
-            _ = xa_uxd_reply_close(cfd, xa_uxd_err_line(tail(pr)))
-            return [pfx]
-        elif al_equal(xa_uxd_req_backend(head(tail(pr))), "air-m4b"):
-            _ = xa_uxd_reply_close(cfd, xa_uxd_compile_air_reply(head(tail(pr)), tail(tail(pr))))
-            return [pfx]
-        else:
-            return xa_uxd_compile_elf_reply(cfd, head(tail(pr)), tail(tail(pr)), pfx)
 
 # Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
 # !caps: (!net !fs)
@@ -7618,7 +4562,7 @@ def xa_uxd_shutdown(lfd, sock_path):
     _2 = sys_unlink(sock_path)
     return 0
 
-# Accept loop of the portable warm daemon: serve one bounded request line per connection until `(quit)`.
+# Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
 # !caps: (!exec !net !try !fs !jit)
 def xa_uxd_loop_air(lfd, sock_path, fingerprint):
     cfd = unix_accept(lfd)
@@ -7634,24 +4578,6 @@ def xa_uxd_loop_air(lfd, sock_path, fingerprint):
         else:
             return xa_uxd_shutdown(lfd, sock_path)
 
-# Accept loop of the legacy warm daemon, threading the lazily built legacy runtime prefix `pfx` between requests.
-# !caps: (!exec !net !try !fs !jit)
-def xa_uxd_loop(lfd, sock_path, pfx, fingerprint):
-    cfd = unix_accept(lfd)
-    if (cfd is None):
-        return xa_uxd_shutdown(lfd, sock_path)
-    else:
-        line = unix_read_line_bounded(cfd, 65535, 2000)
-        if ((line is None) or al_equal(al_len(line), 0)):
-            _ = unix_close(cfd)
-            return xa_uxd_loop(lfd, sock_path, pfx, fingerprint)
-        else:
-            st = xa_uxd_dispatch(cfd, line, pfx, fingerprint)
-            if (st is None):
-                return xa_uxd_shutdown(lfd, sock_path)
-            else:
-                return xa_uxd_loop(lfd, sock_path, head(st), fingerprint)
-
 # Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
 # !caps: !exec
 def xa_uxd_self_fingerprint():
@@ -7662,8 +4588,8 @@ def xa_uxd_self_fingerprint():
         fp = head(tail(identity))
         return al_sub(fp, 0, (al_len(fp) - 1))
 
-# Portable warm compiler daemon (`alien --backend air-m4b --daemon-start`): listens on `sock-path` and serves
-# `air-m4b` compiles, evals and control requests with zero legacy x86-64 codegen.
+# Warm compiler daemon (`alien --daemon-start`): listens on `sock-path` and serves AIR x86-64 compiles, evals and
+# control requests.
 # !caps: (!exec !net !try !fs !jit)
 def xa_unix_daemon_serve_air(sock_path):
     fingerprint = xa_uxd_self_fingerprint()
@@ -7672,44 +4598,6 @@ def xa_unix_daemon_serve_air(sock_path):
         raise RuntimeError(("unix-listen failed: " + sock_path))
     else:
         return xa_uxd_loop_air(lfd, sock_path, fingerprint)
-
-# Legacy warm compiler daemon (`alien --daemon-start`): like `xa-unix-daemon-serve-air`, plus `elf` compiles against
-# the legacy runtime prefix, built on the first `elf` request.
-# !caps: (!exec !net !try !fs !jit)
-def xa_unix_daemon_serve(sock_path):
-    fingerprint = xa_uxd_self_fingerprint()
-    lfd = unix_listen(sock_path)
-    if (lfd is None):
-        raise RuntimeError(("unix-listen failed: " + sock_path))
-    else:
-        return xa_uxd_loop(lfd, sock_path, None, fingerprint)
-
-# Tail-recursive generic list filter retaining elements satisfying `pred` in original order.
-def xa_comp_filter_list[A](pred: XaCompPred[A], xs: list[A], acc: list[A]) -> list[A]:
-    if (xs is None):
-        return reverse(acc)
-    else:
-        x = head(xs)
-        if al_truthy(pred(x)):
-            return xa_comp_filter_list(pred, tail(xs), cons(x, acc))
-        else:
-            return xa_comp_filter_list(pred, tail(xs), acc)
-
-# Predicate recognizing embedded `xa-std-*` stdlib function names.
-def xa_comp_std_funname_p(nm: str) -> bool:
-    return (al_bool((al_len(nm) >= 7)) and al_equal(al_sub(nm, 0, 7), "xa-std-"))
-
-# Predicate recognizing non-stdlib (user/compiler) function names.
-def xa_comp_user_funname_p(nm: str) -> bool:
-    return al_bool((not al_truthy(xa_comp_std_funname_p(nm))))
-
-# Filter module function names to exclude embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-def xa_filter_user_funnames(names: XaCompStrList, acc: XaCompStrList) -> XaCompStrList:
-    return xa_comp_filter_list(xa_comp_user_funname_p, names, acc)
-
-# Filter module function names to keep only embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-def xa_filter_std_funnames(names: XaCompStrList, acc: XaCompStrList) -> XaCompStrList:
-    return xa_comp_filter_list(xa_comp_std_funname_p, names, acc)
 
 # Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
 def xa_lean_nat(n):
@@ -7794,7 +4682,9 @@ def xa_lean_push_shiftimm(op, dst, imm, acc):
 def xa_lean_push_movimm(dst, imm, acc):
     return cons(xa_cat4(".movImm64 ", xa_lean_nat(dst), " ", xa_lean_int(imm)), acc)
 
-# Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations.
+# Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
+# (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
+# `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
 def xa_lean_inst_checks(ins, va, tbl, acc):
     op = head(ins)
     __xar_case_k = op
@@ -7805,11 +4695,11 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
             return xa_lean_push_invalid(47, acc)
         else:
             return acc
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 163):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 168):
         return xa_lean_push_regreg(op, nth(1, ins), nth(2, ins), acc)
-    elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 135):
+    elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
         return xa_lean_push_regmem(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 151):
+    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 151):
         return xa_lean_push_regmem(op, nth(3, ins), nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 4):
         return xa_lean_push_movimm(nth(1, ins), nth(2, ins), acc)
@@ -7833,11 +4723,11 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
     elif al_equal(__xar_case_k, 17):
         a1 = xa_lean_push_regreg(17, nth(2, ins), nth(2, ins), acc)
         return xa_lean_push_br(17, nth(1, ins), (va + 7), tbl, a1)
-    elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67):
+    elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 138):
         return xa_lean_push_regreg(op, nth(1, ins), nth(1, ins), acc)
     elif al_equal(__xar_case_k, 20):
         return xa_lean_push_aluimm(20, 0, nth(1, ins), acc)
-    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 137):
         return xa_lean_push_shiftimm(op, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 40):
         return xa_lean_push_sib(40, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
@@ -7855,8 +4745,10 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
         return xa_lean_push_sib(45, nth(3, ins), nth(1, ins), nth(2, ins), 3, xa_idx_disp(ins), acc)
     elif al_equal(__xar_case_k, 71):
         return xa_lean_push_aluimm(71, nth(2, ins), nth(1, ins), acc)
-    elif al_equal(__xar_case_k, 76):
-        return xa_lean_push_regreg(76, nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 145):
+        return xa_lean_push_regreg(op, nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 148):
+        return xa_lean_push_sib(148, nth(1, ins), nth(2, ins), nth(3, ins), nth(4, ins), nth(5, ins), acc)
     elif al_equal(__xar_case_k, 77):
         a1 = xa_lean_push_regreg(77, nth(1, ins), nth(2, ins), acc)
         return xa_lean_push_aluimm(77, nth(1, ins), nth(3, ins), a1)
@@ -7864,6 +4756,14 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
         return xa_lean_push_vex(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 157):
         return xa_lean_push_veximm(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 164):
+        return xa_lean_push_vex(164, nth(1, ins), nth(2, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 140):
+        return xa_lean_push_regreg(140, nth(2, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 141):
+        return xa_lean_push_regreg(141, nth(1, ins), nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 150):
+        return xa_lean_push_memimm(150, 0, nth(1, ins), nth(2, ins), acc)
     else:
         return xa_lean_push_invalid(op, acc)
 
@@ -7877,10 +4777,6 @@ def xa_lean_collect_ir_raw(insts, pos, vbase, tbl, acc):
         va = al_wrap((vbase + pos))
         nacc = xa_lean_inst_checks(ins, va, tbl, acc)
         return xa_lean_collect_ir_raw(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc)
-
-# Collect Lean 4 `RawEncCheck` items for an IR stream in forward instruction order.
-def xa_lean_collect_ir_loop(insts, pos, vbase, tbl, acc):
-    return reverse(xa_lean_collect_ir_raw(insts, pos, vbase, tbl, acc))
 
 # Collect Lean 4 `RawEncCheck` items for VEX/SIMD, SHA-NI, SIB, and extended runtime instructions emitted by the shared runtime.
 def xa_lean_collect_rt_vex_loop(insts, pos, vbase, tbl, acc):
@@ -7921,110 +4817,6 @@ def xa_lean_format_live_ir(items):
     body = xa_lean_fmt_checks(items)
     ftr = "\ntheorem live_ir_encoding_valid :\n    verifyRawIRStream liveIRChecks = true /\\\n    allRawEncBoundsOK liveIRChecks := by\n  have h : verifyRawIRStream liveIRChecks = true := by decide\n  exact And.intro h (verifyRawIRStream_sound liveIRChecks h)\n\n#print axioms live_ir_encoding_valid\n\nend AlienLiveIR\n"
     return xa_cat3(hdr, body, ftr)
-
-# Compile forms separating stdlib (`optstd`) and user (`optuser`) IR + `udata` for Lean 4 live-IR verification.
-# !caps: (!jit !io !try)
-def xa_build_user_ir_for_lean(forms, o2):
-    uforms = xa_expand_user_macros(forms)
-    pforms = xa_prep_forms(uforms)
-    no_tc = xa_cli_no_typecheck_p()
-    strict_tc = xa_cli_strict_types_p()
-    cflags = xa_cflags_with_tc(None, no_tc, strict_tc)
-    mod0a = xa_cmod_new()
-    xcmo2 = ([o2, None, None, cflags] if (al_truthy(o2) or (not (cflags is None))) else None)
-    mod0 = xa_cmod_upd(mod0a, _o2, xcmo2)
-    mod1 = xa_scan_top_loop_pre(pforms, mod0)
-    mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), None)
-    _prety = (xa_o2_precheck_types(mod1s) if al_truthy(o2) else None)
-    mod1t = (
-        nth(0, xa_o2_transform_mod_mres_opts(mod1s, None, al_bool((not (_prety is None)))))
-        if al_truthy(o2)
-        else mod1s
-    )
-    mod1f = xa_infer_fixparams(mod1t)
-    mod1ty = xa_infer_types_mod(mod1f)
-    inltbl = xa_build_inline_tbl_mod(mod1ty, o2)
-    mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
-    allnames = xa_cmod_xcmfunord(mod1b)
-    unames = xa_filter_user_funnames(allnames, None)
-    snames = (None if (unames is None) else xa_filter_std_funnames(allnames, None))
-    cnames = (allnames if (unames is None) else unames)
-    mods1 = xa_compile_defuns_loop(snames, mod1b)
-    mods2 = xa_compile_lambdas_loop(mods1)
-    mods3 = (mods2 if (snames is None) else xa_emit_stdlib_hooks_in(mods2))
-    rawstd = xa_append_fast(reverse(xa_cmod_xcmcode(mods3)), reverse(xa_cmod_xcmcold(mods3)))
-    optstd = xa_peephole_for_mod(rawstd, mods3)
-    modu0 = xa_cmod_upd(mods3, _code, None, _cold, None)
-    mod2 = xa_compile_defuns_loop(cnames, modu0)
-    mod3 = xa_compile_lambdas_loop(mod2)
-    mod3h = (xa_emit_stdlib_hooks_in(mod3) if (snames is None) else mod3)
-    mod4 = xa_compile_init_program(mod3h)
-    rawuser = xa_append_fast(reverse(xa_cmod_xcmcode(mod4)), reverse(xa_cmod_xcmcold(mod4)))
-    optuser = xa_peephole_for_mod(rawuser, mod4)
-    udata = xa_build_user_data(mod4)
-    return [optstd, optuser, udata]
-
-# Relax full runtime, stdlib, user code, and data sections to compute exact VAs and emit a Lean 4 verification file.
-# !caps: (!jit !io !try)
-def xa_dump_ir_lean_core(forms, o2):
-    pfx = xa_rt_build_prefix()
-    rtrcode = head(pfx)
-    rtend = nth(1, pfx)
-    rttbl = nth(2, pfx)
-    rtdata = nth(3, pfx)
-    uir = xa_build_user_ir_for_lean(forms, o2)
-    optstd = head(uir)
-    optuser = nth(1, uir)
-    udata = nth(2, uir)
-    srel = xa_relax_code_chunk(optstd, rtend, 4194304, rttbl)
-    stdend = head(srel)
-    tbls = nth(1, srel)
-    urel = xa_relax_code_chunk(optuser, stdend, 4194304, tbls)
-    codeend = head(urel)
-    tbl1 = nth(1, urel)
-    rcode = nth(2, urel)
-    rtnorm = xa_norm_insts(rtdata)
-    unorm = xa_norm_insts(udata)
-    dataoff = xa_page_align(codeend)
-    datavaddr = (4194304 + dataoff)
-    p1rd = xa_pass1_loop(rtnorm, 0, datavaddr, tbl1)
-    rtdsz = head(p1rd)
-    p1ud = xa_pass1_loop(unorm, rtdsz, datavaddr, tail(p1rd))
-    datasz = head(p1ud)
-    tbl2 = tail(p1ud)
-    bsspad = xa_align8_pad(datasz)
-    bssvaddr = ((datavaddr + datasz) + bsspad)
-    fulltbl = xa_lbl_put("xa_bss_base", bssvaddr, tbl2)
-    __th_1 = None
-    __th_2 = xa_lean_collect_rt_vex_loop(rtrcode, 176, 4194304, fulltbl, __th_1)
-    __th_3 = xa_lean_collect_ir_raw(rcode, stdend, 4194304, fulltbl, __th_2)
-    __th_4 = xa_lean_collect_ir_raw(unorm, rtdsz, datavaddr, fulltbl, __th_3)
-    __th_5 = reverse(__th_4)
-    return xa_lean_format_live_ir(__th_5)
-
-# Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O1`.
-# !caps: (!jit !io !try)
-def xa_dump_ir_lean(forms):
-    return xa_dump_ir_lean_core(forms, None)
-
-# Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O2`.
-# !caps: (!jit !io !try)
-def xa_dump_ir_lean_o2(forms):
-    return xa_dump_ir_lean_core(forms, True)
-
-# Compile forms at `-O1` and write the generated Lean 4 live-IR verification module to `out-path`.
-# !caps: (!fs-rw !jit !io !try)
-def xa_dump_ir_lean_to(forms, out_path):
-    src = xa_dump_ir_lean_core(forms, None)
-    _ = write_file(out_path, src)
-    return "OK"
-
-# Compile forms at `-O2` and write the generated Lean 4 live-IR verification module to `out-path`.
-# !caps: (!fs-rw !jit !io !try)
-def xa_dump_ir_lean_o2_to(forms, out_path):
-    src = xa_dump_ir_lean_core(forms, True)
-    _ = write_file(out_path, src)
-    return "OK"
 
 # Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions.
 def xa_ir_sexp_esc_loop(s, i, start, n, acc):
@@ -8112,31 +4904,6 @@ def xa_ir_sexp_list(insts):
         return "()"
     else:
         return xa_ir_sexp_list_loop(insts, cons("(\n", None))
-
-# Build `(xa-ir-dump <o2?> <std-ir> <user-ir>)` S-expression text for differential and encoder tooling.
-# !caps: (!jit !io !try)
-def xa_dump_ir_sexp_core(forms, o2):
-    uir = xa_build_user_ir_for_lean(forms, o2)
-    optstd = xa_norm_insts(head(uir))
-    optuser = xa_norm_insts(nth(1, uir))
-    flag = ("t" if al_truthy(o2) else "nil")
-    sstd = xa_ir_sexp_list(optstd)
-    susr = xa_ir_sexp_list(optuser)
-    return xa_cat5(xa_cat3("(xa-ir-dump ", flag, "\n"), sstd, "\n", susr, ")\n")
-
-# Dump `-O1` compiled IR as S-expressions to `out-path`.
-# !caps: (!fs-rw !jit !io !try)
-def xa_dump_ir_sexp_to(forms, out_path):
-    src = xa_dump_ir_sexp_core(forms, None)
-    _ = write_file(out_path, src)
-    return "OK"
-
-# Dump `-O2` compiled IR as S-expressions to `out-path`.
-# !caps: (!fs-rw !jit !io !try)
-def xa_dump_ir_sexp_o2_to(forms, out_path):
-    src = xa_dump_ir_sexp_core(forms, True)
-    _ = write_file(out_path, src)
-    return "OK"
 
 # Assemble a raw code-IR instruction list directly into a minimal packed ELF64 binary (used by encoder/oracle tests).
 def xa_assemble_raw_ir_elf(codeinsts):
@@ -8309,10 +5076,6 @@ def xa_umac_chk_no_xam_pre_only(stk):
             return xa_umac_chk_no_xam_pre_only(xa_umac_push_vec(e, 0, al_len(e), rem))
         else:
             return xa_umac_chk_no_xam_pre_only(rem)
-
-# Reject every `__xam_*` symbol anywhere in user source before macro expansion.
-def xa_umac_chk_no_xam_loop(stk):
-    return xa_umac_chk_no_xam_in(stk, None)
 
 # Recognize a capability annotation symbol starting with `!` (such as `!fs` or `!net`).
 def xa_umac_cap_atom_p(x):
@@ -8781,10 +5544,6 @@ def xa_umac_index_helpers_in(forms, vmap, tmap, allow_pre):
         else:
             return xa_umac_index_helpers_in(tail(forms), vmap, tmap, allow_pre)
 
-# Wrapper around `xa-umac-index-helpers-in` disallowing `__xam_p*` placeholder names.
-def xa_umac_index_helpers(forms, vmap):
-    return xa_umac_index_helpers_in(forms, vmap, None, None)
-
 # Add one parameter or binding symbol (ignoring `&rest`) into a lexical-shadowing AVL set for macro dependency analysis.
 def xa_umac_bind_one_avl(p, lex):
     s = (head(p) if pairp(p) else p)
@@ -8998,15 +5757,6 @@ def xa_umac_scan_eval_syms(stk, out):
                 return xa_umac_scan_eval_syms(xa_umac_scan_match_cls(args, True, lex, rem), out)
             else:
                 return xa_umac_scan_eval_syms(cons(cons(hd, lex), xa_umac_push_lex_list(args, lex, rem)), out)
-
-# Check whether any symbol in a list matches an active macro name in `mset`.
-def xa_umac_syms_hit_mset_p(syms, mset):
-    if (syms is None):
-        return None
-    elif (not (xa_avl_get(head(syms), mset) is None)):
-        return True
-    else:
-        return xa_umac_syms_hit_mset_p(tail(syms), mset)
 
 # Collect all symbols appearing anywhere (including inside quotes/types/vectors) in an AST subtree.
 def xa_umac_all_syms_loop(stk, out):
@@ -10131,20 +6881,6 @@ def xa_umac_run_pass_h(forms, start_id, pass_num, allow_pre, hset, left):
                 else:
                     return cons(True, cons(nforms, hset2))
 
-# Run macro-expansion waves returning `(t . expanded-forms)` or `(nil . err-msg)` without exposing the helper set.
-# !caps: !jit
-def xa_umac_run_pass_in(forms, start_id, pass_num, allow_pre, left):
-    r = xa_umac_run_pass_h(forms, start_id, pass_num, allow_pre, None, left)
-    if al_truthy(head(r)):
-        return cons(True, head(tail(r)))
-    else:
-        return r
-
-# Standard macro-expansion wave driver starting with the full per-compilation fuel budget.
-# !caps: !jit
-def xa_umac_run_pass(forms, start_id, pass_num):
-    return xa_umac_run_pass_in(forms, start_id, pass_num, None, xa_umac_total_fuel())
-
 # Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
 # !caps: (!try !jit)
 def xa_umac_run_pass_try_h(forms, start_id, pass_num, hset, left):
@@ -10182,15 +6918,6 @@ def xa_umac_run_pass_try_h(forms, start_id, pass_num, hset, left):
                         nforms = al_at(stry, 1)
                         nid = nth(1, bo)
                         return xa_umac_run_pass_try_h(nforms, nid, (pass_num + 1), hset2, nth(3, bo))
-
-# Exception-safe macro-expansion wave driver returning `(t . expanded-forms)` or `(nil . err-msg)`.
-# !caps: (!try !jit)
-def xa_umac_run_pass_try(forms, start_id, pass_num, left):
-    r = xa_umac_run_pass_try_h(forms, start_id, pass_num, None, left)
-    if al_truthy(head(r)):
-        return cons(True, head(tail(r)))
-    else:
-        return r
 
 # macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 # from the expanded program so the run-time code is exactly the module's own definitions
@@ -10247,11 +6974,6 @@ def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
             _chk = xa_check_no_internal_ops_opts(out1, allow_stash)
             out = xa_umac_prune_dead_helpers(out1, hset)
             return cons(True, out)
-
-# Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers.
-# !caps: !jit
-def xa_expand_user_macros_safe(forms0):
-    return xa_expand_user_macros_safe_opts(forms0, None, None)
 
 # Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
 # !caps: (!try !jit)
@@ -10478,13 +7200,6 @@ def xa_fmt_src_loop(stk, out, lp, rp):
                 return xa_fmt_src_pair(item, mode, rem, out, lp, rp)
             else:
                 return xa_fmt_src_loop(rem, cons(format_sexp(item), out), lp, rp)
-
-# Format a single expanded AST expression as Alien source text.
-def xa_fmt_src_sexp(val):
-    lp = xa_std_lparen()
-    rp = xa_std_rparen()
-    job = cons(1, cons(1, val))
-    return xa_fmt_src_loop([job], None, lp, rp)
 
 # Format a sequence of top-level expanded forms separated by blank lines into a source program string.
 def xa_fmt_src_prog_loop(forms, acc, lp, rp):
@@ -11814,56 +8529,6 @@ def xa_air_drv_join_errs(errs, acc):
         else:
             return xa_cat3(acc, "; ", s)
 
-# Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool/pvec/future/tup/opt) for AIR def reconstruction.
-def xa_air_type_code_to_sym(tc):
-    if ((tc is None) or
-        al_equal(tc, 0) or
-        al_equal(tc, "bool") or
-        al_equal(tc, "pvec") or
-        al_equal(tc, "future")):
-        return None
-    elif al_equal(tc, 1):
-        return sym("i64")
-    elif stringp(tc):
-        if (((al_len(tc) >= 7) and al_equal(al_sub(tc, 0, 7), "struct:")) or
-            ((al_len(tc) >= 4) and al_equal(al_sub(tc, 0, 4), "adt:")) or
-            ((al_len(tc) >= 5) and al_equal(al_sub(tc, 0, 4), "tup:")) or
-            ((al_len(tc) >= 5) and al_equal(al_sub(tc, 0, 4), "opt:"))):
-            return None
-        else:
-            return string_to_symbol(tc)
-    else:
-        return None
-
-# Linear membership test for a string in a capability list.
-def xa_air_in_str_list_p(s, xs):
-    if (xs is None):
-        return None
-    elif al_equal(s, head(xs)):
-        return True
-    else:
-        return xa_air_in_str_list_p(s, tail(xs))
-
-# Synthesize an explicit S-expression runtime type-check predicate for a struct, ADT, or `pvec` annotation lowered to AIR.
-def xa_air_struct_guard_expr(var_sym, pt, cmod):
-    return xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod)
-
-# Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
-def xa_air_body_expr(body):
-    return xa_air_l_cmod_body_expr(body)
-
-# Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
-def xa_air_wrap_ret_guard(body, rtype, cmod):
-    return xa_air_l_cmod_wrap_ret_guard(body, rtype, cmod)
-
-# Pair and reverse parameter names with their declared types for nested guard wrapping.
-def xa_air_rev_param_types(params, ptypes, pacc, tacc):
-    return xa_air_l_cmod_rev_param_types(params, ptypes, pacc, tacc)
-
-# Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
-def xa_air_wrap_param_guards_rev(rparams, rptypes, body, cmod):
-    return xa_air_l_cmod_wrap_param_guards_rev(rparams, rptypes, body, cmod)
-
 # Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
 def xa_air_pick_top_fn(funs, idx):
     cand = ("__air_top_init" if al_num_eq(idx, 0) else ("__air_top_init_" + str(idx)))
@@ -11880,128 +8545,6 @@ def xa_air_pick_top_fn_pfx(funs, ext_map, pfx, idx):
         return cand
     else:
         return xa_air_pick_top_fn_pfx(funs, ext_map, pfx, al_wrap((idx + 1)))
-
-# Reattach non-struct/non-ADT type annotations onto parameter names for AIR frontend reconstruction.
-def xa_air_rebuild_params(params, ptypes, allowbig, acc):
-    if (params is None):
-        return reverse(acc)
-    else:
-        p = head(params)
-        pt = (head(ptypes) if pairp(ptypes) else 0)
-        tsym = (None if (al_truthy(allowbig) and al_equal(pt, 1)) else xa_air_type_code_to_sym(pt))
-        item = (p if (tsym is None) else [p, tsym])
-        npt = (tail(ptypes) if pairp(ptypes) else None)
-        return xa_air_rebuild_params(tail(params), npt, allowbig, cons(item, acc))
-
-# Format a list of capability names as `!cap` or `(!cap ...)` syntax for AIR def reconstruction.
-def xa_air_caps_to_form(dcaps, acc):
-    if (dcaps is None):
-        cs = reverse(acc)
-        if (tail(cs) is None):
-            return head(cs)
-        else:
-            return cs
-    else:
-        return xa_air_caps_to_form(tail(dcaps), cons(string_to_symbol(("!" + head(dcaps))), acc))
-
-# Check whether any parameter type in `ptypes` needs a reconstructed struct, ADT, or `pvec` runtime guard.
-def xa_air_has_struct_param_p(ptypes, cmod):
-    if (ptypes is None):
-        return None
-    else:
-        pt = head(ptypes)
-        if (stringp(pt) and (not (xa_air_struct_guard_expr(sym("p"), pt, cmod) is None))):
-            return True
-        else:
-            return xa_air_has_struct_param_p(tail(ptypes), cmod)
-
-# Reconstruct a standalone typed, capability-annotated, guard-wrapped, optionally traced `(def ...)` form for AIR lowering.
-def xa_air_reconstruct_def(fname, frec, cmod):
-    if al_equal(fname, "xa-std-lparen"):
-        return [sym("def"), string_to_symbol(fname), None, xa_std_lparen()]
-    elif al_equal(fname, "xa-std-rparen"):
-        return [sym("def"), string_to_symbol(fname), None, xa_std_rparen()]
-    else:
-        oparams0 = nth(2, frec)
-        body0 = nth(3, frec)
-        obody1 = ([None] if (body0 is None) else body0)
-        tt = xa_cmod_typtbl(cmod)
-        ftypes = (None if (tt is None) else head(tt))
-        fthit = (None if (ftypes is None) else xa_sb_get(fname, ftypes))
-        ptypes = (None if (fthit is None) else head(tail(fthit)))
-        rtype = (0 if (fthit is None) else tail(tail(fthit)))
-        guard_p = al_or(
-            xa_air_l_cmod_has_struct_param_p(ptypes, cmod),
-            lambda: al_bool((not (xa_air_struct_guard_expr(sym("__air_ret"), rtype, cmod) is None)))
-        )
-        rename_p = (xa_air_l_cmod_any_reserved_param_p(oparams0) if al_truthy(guard_p) else None)
-        params0 = (xa_air_l_cmod_guard_fresh_params(oparams0, 0, None) if al_truthy(rename_p) else oparams0)
-        body1 = (
-            [cons(sym("let"), cons(xa_trace_param_bnds(oparams0, params0, None), obody1))]
-            if al_truthy(rename_p)
-            else obody1
-        )
-        body2 = xa_air_wrap_ret_guard(body1, rtype, cmod)
-        tfn = xa_cmod_trace_fn(cmod)
-        traced_p = xa_trace_matches_p(tfn, fname)
-        tr = (
-            xa_maybe_trace_fn(fname, params0, body2, cmod)
-            if al_truthy(traced_p)
-            else cons(params0, body2)
-        )
-        use_params = head(tr)
-        body3 = tail(tr)
-        body = (
-            body3
-            if (xa_air_l_cmod_has_struct_param_p(ptypes, cmod) is None)
-            else (
-                lambda rp:
-                    xa_air_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod)
-            )(xa_air_rev_param_types(use_params, ptypes, None, None))
-        )
-        allowbig = xa_body_is_raw_i64_ctor_p(fname, obody1, cmod)
-        tparams = xa_air_rebuild_params(use_params, ptypes, allowbig, None)
-        rsym = (None if (al_equal(rtype, 1) and al_truthy(xa_body_is_raw_i64_ref_p(obody1))) else (sym("any") if (al_equal(rtype, 0) and al_equal(xa_cmod_declared_retcnt(fname, cmod), 1)) else xa_air_type_code_to_sym(rtype)))
-        fncaps = xa_cmod_fncaps(cmod)
-        chit = (None if (fncaps is None) else xa_sb_get(fname, fncaps))
-        cspec = (None if ((chit is None) or (tail(chit) is None)) else tail(chit))
-        dcaps0 = (None if (cspec is None) else head(cspec))
-        need_io = (
-            (
-                traced_p
-                if al_truthy(traced_p)
-                else (al_bool((al_len(fname) < 7)) or al_bool((not al_equal(al_sub(fname, 0, 7), "xa-std-"))))
-            )
-            if (not (tfn is None))
-            else None
-        )
-        dcaps = (
-            cons("io", dcaps0)
-            if (al_truthy(need_io) and (xa_air_in_str_list_p("io", dcaps0) is None))
-            else dcaps0
-        )
-        tail1 = (body if (dcaps is None) else cons(xa_air_caps_to_form(dcaps, None), body))
-        tail2 = (tail1 if (rsym is None) else cons(sym("->"), cons(rsym, tail1)))
-        return cons(sym("def"), cons(string_to_symbol(fname), cons(tparams, tail2)))
-
-# Reconstruct all top-level function definitions from a scanned `cmod` in declaration order for AIR lowering.
-def xa_air_reconstruct_defs_loop(names, cmod, acc):
-    if (names is None):
-        return reverse(acc)
-    else:
-        fname = head(names)
-        fhit = xa_sb_get(fname, xa_cmod_xcmfuns(cmod))
-        if (fhit is None):
-            return xa_air_reconstruct_defs_loop(tail(names), cmod, acc)
-        else:
-            return xa_air_reconstruct_defs_loop(tail(names), cmod, cons(xa_air_reconstruct_def(fname, tail(fhit), cmod), acc))
-
-# Reconstruct the full list of top-level defs and init expressions from a `cmod` for AIR lowering.
-def xa_air_reconstruct_forms(cmod):
-    return xa_append_fast(
-        xa_air_reconstruct_defs_loop(xa_cmod_xcmfunord(cmod), cmod, None),
-        xa_cmod_xcmtops(cmod)
-    )
 
 # Build a map from function name to `(fn-label clo-label arity)` for AIR code generation.
 def xa_air_build_fn_lbl_map_loop(names, cmod, acc):
@@ -12083,7 +8626,8 @@ def xa_air_collect_user_roots(names, locals, acc):
         nm = head(names)
         return xa_air_collect_user_roots(tail(names), locals, (acc if al_truthy(xa_air_embedded_std_fn_p(nm, locals)) else cons(nm, acc)))
 
-# Set bit flags indicating which runtime-to-stdlib hooks (`parse-lisp`, `format-program`, `map-keys`, `eval`/`xa-jit-*`, `pvec`) a symbol needs.
+# Set bit flags indicating which runtime-to-stdlib hooks (`parse-lisp`, `format-program`, `map-keys`, `eval`/`xa-jit-*`, `pvec`) a
+# symbol needs; 64 marks a direct reference to an embedded stdlib function (`xa-std-*`), which needs the stdlib embedded.
 def xa_air_hook_mask_sym(sn0, mask):
     sn = xa_bi_name(sn0)
     if al_equal(sn, "parse-lisp"):
@@ -12102,6 +8646,8 @@ def xa_air_hook_mask_sym(sn0, mask):
         al_truthy(xa_air_extra_pub_std_p(sn)) or
         al_equal(sn, "unquote-splicing")):
         return (mask | 32)
+    elif ((al_len(sn) >= 7) and al_equal(al_sub(sn, 0, 7), "xa-std-")):
+        return (mask | 64)
     else:
         return mask
 
@@ -12123,7 +8669,7 @@ def xa_air_needed_hook_mask(forms, no_std_hooks_p, has_user_std):
     if al_truthy(has_user_std):
         return 0
     else:
-        return xa_air_hook_mask_walk(forms, None, 0, (32 if al_truthy(no_std_hooks_p) else 53))
+        return xa_air_hook_mask_walk(forms, None, 0, (96 if al_truthy(no_std_hooks_p) else 117))
 
 # Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
 def xa_air_std_roots(no_std_hooks_p, mask, tfn):
@@ -12243,6 +8789,12 @@ def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace
 # instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
 # !caps: (!jit !try)
 def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p):
+    return xa_air_prep_cmod_core(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, None)
+
+# AIR frontend preparation shared by every x86-64 / AArch64 build; `allow-stash` admits the host actor stash ops
+# (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only.
+# !caps: (!jit !try)
+def xa_air_prep_cmod_core(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, allow_stash):
     cspec = xa_parse_caps_spec(caps_str)
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
     cflags0 = (
@@ -12253,7 +8805,7 @@ def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_f
     strict_tc = al_eq(tc_mode, sym("strict"))
     no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_mode is None))))
     cflags = xa_cflags_with_tc(cflags0, no_tc, strict_tc)
-    uforms = (forms if al_truthy(pre_p) else xa_expand_user_macros(forms))
+    uforms = (forms if al_truthy(pre_p) else xa_expand_user_macros_opts(forms, allow_stash))
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std)
     need_embed = (
@@ -12262,10 +8814,10 @@ def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_f
         else (
             has_user_std
             if al_truthy(has_user_std)
-            else (al_bool((not (tfn is None))) or al_bool((not al_num_eq((hmask & 32), 0))))
+            else (al_bool((not (tfn is None))) or al_bool((not al_num_eq((hmask & 96), 0))))
         )
     )
-    pforms = xa_prep_forms_with(uforms, need_embed)
+    pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash)
     std_roots = xa_air_std_roots(no_std_hooks_p, hmask, tfn)
     mod0a = xa_cmod_new()
     xcmo2 = ([o2, None, None, cflags] if (al_truthy(o2) or (not (cflags is None))) else None)
@@ -12360,14 +8912,6 @@ def xa_air_opt_verify_hmod_opts(sb, hmod, no_inline_p):
 # Optimize, lower, and verify an AIR-H module with inlining enabled.
 def xa_air_opt_verify_hmod(sb, hmod):
     return xa_air_opt_verify_hmod_opts(sb, hmod, None)
-
-# Lower reconstructed forms into AIR-H and run verified H->L optimization for AIR text emission.
-def xa_air_lower_and_opt(cmod, rforms, top_fn):
-    lr = xa_air_lower_mod_forms_opts("module", rforms, top_fn, xa_air_l_cmod_pure_clo_p(cmod, True))
-    if al_truthy(xa_air_err_p(lr)):
-        raise RuntimeError(tail(lr))
-    else:
-        return xa_air_opt_verify_hmod(xa_cmod_sandbox_p(cmod), tail(lr))
 
 # Find the last index `<= i` in `s` whose byte equals `ch`, returning `-1` if absent.
 def xa_str_last_byte(s, ch, i):
@@ -12633,6 +9177,99 @@ def xa_dump_air_mir_o2_to(forms, out_path):
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_m4b_mir_to(forms, out_path):
     src = xa_dump_air_mir_sexp_core(forms, True, None)
+    _ = write_file(out_path, src)
+    return "OK"
+
+# Compile each AIR-L function through the x86-64 backend as the shipped build does (peephole, normalize), returning
+# the reversed list of per-function instruction chunks.
+def xa_air_lean_code_loop(funcs, fn_lbl_map, data_map, cmod, acc):
+    if (funcs is None):
+        return acc
+    else:
+        afn = head(funcs)
+        res = xa_be_x64_compile_fn_opts(afn, fn_lbl_map, data_map, cmod, None, True)
+        if al_truthy(xa_air_err_p(res)):
+            raise RuntimeError(tail(res))
+        else:
+            payload = tail(res)
+            new_cmod = nth(1, payload)
+            opt = xa_peephole_for_mod(nth(0, payload), new_cmod)
+            return xa_air_lean_code_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, cons(xa_norm_insts(opt), acc))
+
+# Concatenate reversed per-function chunks into one forward instruction stream.
+def xa_air_lean_concat_rev(chunks, acc):
+    if (chunks is None):
+        return acc
+    else:
+        return xa_air_lean_concat_rev(tail(chunks), xa_append_fast(head(chunks), acc))
+
+# Record every string operand of insts as a referenced name and every `(0 lbl)` as a defined label, returning
+# `(refs . defs)` sets (non-label strings such as condition codes are harmless extra references).
+def xa_air_lean_label_sets(insts, refs, defs):
+    if (insts is None):
+        return cons(refs, defs)
+    else:
+        ins = head(insts)
+        if (al_num_eq(head(ins), 0) and stringp(nth(1, ins))):
+            return xa_air_lean_label_sets(tail(insts), refs, xa_sb_put(nth(1, ins), True, defs))
+        else:
+            return xa_air_lean_label_sets(tail(insts), xa_air_lean_str_ops(tail(ins), refs), defs)
+
+# Add the string operands of one instruction to the reference set.
+def xa_air_lean_str_ops(ops, refs):
+    if (ops is None):
+        return refs
+    elif stringp(head(ops)):
+        return xa_air_lean_str_ops(tail(ops), xa_sb_put(head(ops), True, refs))
+    else:
+        return xa_air_lean_str_ops(tail(ops), refs)
+
+# Seed the label table with a distinct 16-byte-spaced address past the code region for every referenced name the
+# stream does not define (runtime routines, data and runtime-template labels), so external branches stay rel32.
+def xa_air_lean_seed_ext(names, defs, va, tbl):
+    if (names is None):
+        return tbl
+    elif al_truthy(xa_sb_has_p(head(names), defs)):
+        return xa_air_lean_seed_ext(tail(names), defs, va, tbl)
+    else:
+        return xa_air_lean_seed_ext(tail(names), defs, al_wrap((va + 16)), xa_lbl_put(head(names), va, tbl))
+
+# Lower forms through the shaken `air-m4b` x86-64 pipeline (`-O1` or `-O2`), relax the user code exactly like the
+# ELF writer, and render every MIR instruction as a Lean 4 `RawEncCheck` obligation (`.invalidOp` fails closed for
+# any opcode the model does not cover).
+# !caps: (!jit !io !try)
+def xa_dump_air_lean_core(forms, o2):
+    cmod0 = xa_air_prep_cmod_opts(forms, "all", True, None, True, o2, None, None, True)
+    top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
+    fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
+    lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
+    hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+    hfuncs0 = xa_air_mod_funcs(hmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
+    cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0)
+    data_map = xa_air_build_data_map_loop(xa_air_mod_data(hmod), {})
+    lmod = xa_air_opt_compile_hmod(None, hmod)
+    code = xa_air_lean_concat_rev(xa_air_lean_code_loop(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0b, None), None)
+    sets = xa_air_lean_label_sets(code, {}, {})
+    seed = xa_air_lean_seed_ext(map_keys(head(sets)), tail(sets), 71303168, None)
+    rel = xa_relax_code_chunk(code, 176, 4194304, seed)
+    tbl = nth(1, rel)
+    __th_1 = None
+    __th_2 = xa_lean_collect_ir_raw(nth(2, rel), 176, 4194304, tbl, __th_1)
+    __th_3 = reverse(__th_2)
+    return xa_lean_format_live_ir(__th_3)
+
+# Compile forms through AIR at `-O1` and write the generated Lean 4 live-IR verification module to `out-path`.
+# !caps: (!fs-rw !jit !io !try)
+def xa_dump_air_lean_to(forms, out_path):
+    src = xa_dump_air_lean_core(forms, None)
+    _ = write_file(out_path, src)
+    return "OK"
+
+# Compile forms through AIR at `-O2` and write the generated Lean 4 live-IR verification module to `out-path`.
+# !caps: (!fs-rw !jit !io !try)
+def xa_dump_air_lean_o2_to(forms, out_path):
+    src = xa_dump_air_lean_core(forms, True)
     _ = write_file(out_path, src)
     return "OK"
 
@@ -12953,69 +9590,6 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
             (None if (bclo_tbl is None) else xa_air_rt_fns_bclo_lists(fns, bclo_tbl, None))
         ]
 
-# Compile the AIR ELF `xa_init_program` routine initializing symbols, bignums, quotes, pure/sandbox hooks, and calling `top-fn`.
-def xa_air_compile_init_program(cmod, top_fn, sst):
-    initregs = [3, 14, 15]
-    ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None)
-    qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
-    rq = xa_init_quotes_loop(reverse(xa_cmod_xcmquos(qmod0)), ctx0, qmod0)
-    ctx2 = head(rq)
-    qmod1 = tail(rq)
-    quocode = reverse(xa_cmod_xcmcode(qmod1))
-    smod0 = xa_cmod_upd(qmod1, _code, None)
-    smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0)
-    smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1)
-    symbigcode = reverse(xa_cmod_xcmcode(smod2))
-    nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
-    nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
-    buf = xa_asm(None, label("xa_init_program"))
-    buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf)
-    buf_3 = xa_rt_pro_with(nslots, 0, buf_2)
-    buf_4 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag("xa_init_program", 4194304, smod2, buf_3))
-    buf_5 = xa_rev_prepend(symbigcode, buf_4)
-    buf_6 = xa_rev_prepend(quocode, buf_5)
-    allowskip = al_bool((xa_cmod_sandbox_p(smod2) is None))
-    buf_7 = (xa_asm(buf_6, call("rt_freeze_const_globals")) if al_truthy(allowskip) else buf_6)
-    topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
-    tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_7)
-    smod2b = tail(tpr)
-    buf_8 = xa_rt_epi_onto(head(tpr))
-    opt = xa_peephole_for_mod(reverse(buf_8), smod2b)
-    sst2 = xa_stream_add_ir(opt, 4194304, sst)
-    smod3 = xa_cmod_upd(smod2b, _code, None)
-    return cons(smod3, sst2)
-
-# Build a signature-only function header map (checking for duplicate names) for parallel per-function AIR verification.
-def xa_air_build_fn_hdr_map_loop(fns, fm, errs):
-    if (fns is None):
-        return cons(fm, errs)
-    else:
-        f = head(fns)
-        nm = xa_air_fn_name(f)
-        stub = xa_air_mk_fn(
-            nm,
-            xa_air_fn_params(f),
-            xa_air_fn_rets(f),
-            xa_air_fn_effects(f),
-            xa_air_fn_caps(f),
-            [],
-            {},
-            {},
-            {},
-            xa_air_fn_attrs(f)
-        )
-        if (not (xa_sb_get(nm, fm) is None)):
-            return xa_air_build_fn_hdr_map_loop(tail(fns), fm, cons(("Duplicate AIR function: " + nm), errs))
-        else:
-            return xa_air_build_fn_hdr_map_loop(tail(fns), xa_sb_put(nm, stub, fm), errs)
-
-# Concatenate a vector of worker-produced function lists back into a single flat list in chunk order.
-def xa_air_par_flatten_vec(v, idx, acc_rev):
-    if (idx >= al_len(v)):
-        return reverse(acc_rev)
-    else:
-        return xa_air_par_flatten_vec(v, al_wrap((idx + 1)), xa_rev_prepend(al_at(v, idx), acc_rev))
-
 # Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk of functions.
 def xa_air_par_vhl_list(fns, data_kinds, vctx, acc):
     if (fns is None):
@@ -13033,98 +9607,6 @@ def xa_air_par_vhl_list(fns, data_kinds, vctx, acc):
         afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds)
         afn3 = xa_air_opt_l_fn(afn2)
         return xa_air_par_vhl_list(tail(fns), data_kinds, vctx, cons(afn3, acc))
-
-# Parallel worker entrypoint running H-opt -> verify -> H2L -> L-opt on one slice of AIR functions.
-def xa_air_par_vhl_chunk(task):
-    fns = nth(1, task)
-    data_kinds = nth(2, task)
-    vctx = nth(3, task)
-    return xa_air_par_vhl_list(fns, data_kinds, vctx, None)
-
-# Worker inner loop verifying AIR-L functions (when `vctx` is set) and compiling them to x86-64 IR/bytes.
-def xa_air_par_opt_compile_chunk_loop(funcs, fn_lbl_map, data_map, vctx, mod, fast_ra_p, sst, sdefs, target):
-    if (funcs is None):
-        return [mod, sst, sdefs]
-    else:
-        afn = head(funcs)
-        _vr = (
-            None
-            if (vctx is None)
-            else (
-                lambda vr:
-                    (raise_err(xa_air_drv_join_errs(nth(1, vr), "")) if (head(vr) is None) else None)
-            )(xa_air_v_verify_fn_opts(afn, nth(0, vctx), nth(1, vctx), nth(2, vctx), None))
-        )
-        res = xa_be_x64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, mod, fast_ra_p, None, target)
-        if al_truthy(xa_air_err_p(res)):
-            raise RuntimeError(tail(res))
-        else:
-            payload = tail(res)
-            ir_list = nth(0, payload)
-            new_mod = nth(1, payload)
-            opt = (
-                xa_peephole_for_mod(ir_list, new_mod)
-                if al_truthy(xa_cmod_sandbox_p(new_mod))
-                else xa_peephole_o2(ir_list)
-            )
-            streamed = xa_par_stream_fn(opt, sst, sdefs)
-            nsst = head(streamed)
-            nsdefs = tail(streamed)
-            return xa_air_par_opt_compile_chunk_loop(tail(funcs), fn_lbl_map, data_map, vctx, xa_par_reset_code(new_mod), fast_ra_p, nsst, nsdefs, target)
-
-# Parallel worker entrypoint combining optional AIR-L verification with x86-64 backend compilation into a packed chunk.
-def xa_air_par_opt_compile_chunk(task):
-    base_id = nth(0, task)
-    chunk_funcs = nth(1, task)
-    mod1b = nth(2, task)
-    fn_lbl_map = nth(3, task)
-    data_map = nth(4, task)
-    vctx = nth(5, task)
-    fast_ra_p = nth(6, task)
-    m0 = xa_cmod_upd(
-        mod1b,
-        _code,
-        None,
-        _cold,
-        None,
-        _id,
-        base_id,
-        _lams,
-        None,
-        _symord,
-        None,
-        _strord,
-        None,
-        _bigord,
-        None,
-        _quos,
-        None,
-        _data,
-        None
-    )
-    target = xa_air_ra_target_x64()
-    res = xa_air_par_opt_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, vctx, m0, fast_ra_p, xa_stream_new(0, None), None, target)
-    mf = head(res)
-    csst = nth(1, res)
-    sdefs = nth(2, res)
-    cpos0 = head(csst)
-    cpad = xa_align16_pad(cpos0)
-    cpos = al_wrap((cpos0 + cpad))
-    cacc = xa_push_nops(cpad, nth(2, csst))
-    packed = xa_par_pack_cacc(cacc, 0, None, None)
-    return [
-        cpos,
-        nth(0, packed),
-        nth(1, packed),
-        nth(2, packed),
-        sdefs,
-        xa_cmod_xcmcold(mf),
-        xa_cmod_xcmsymord(mf),
-        xa_cmod_xcmstrord(mf),
-        xa_cmod_xcmbigord(mf),
-        xa_cmod_xcmquos(mf),
-        xa_cmod_xcmdata(mf)
-    ]
 
 # Partition `items` evenly across `nworkers` tasks with disjoint base IDs for `pmap-vec` execution.
 def xa_air_split_chunks_loop(items, k, nworkers, q, r, id0, id_step, a1, a2, a3, a4, a5, acc):
@@ -13159,45 +9641,6 @@ def xa_air_merge_lower_chunks(res_vec, idx, facc_rev, dacc_rev):
             payload = tail(cr)
             return xa_air_merge_lower_chunks(res_vec, al_wrap((idx + 1)), xa_rev_prepend(head(payload), facc_rev), xa_rev_prepend(tail(payload), dacc_rev))
 
-# Scan top-level forms and lower definitions in 8-way parallel into AIR-H, optionally running cross-function effect fixpoint.
-def xa_air_par_lower_mod_opts(rforms, top_fn, fix_eff_p):
-    sr = xa_air_l_scan_top_loop(rforms, {}, None, None, top_fn)
-    if al_truthy(xa_air_err_p(sr)):
-        raise RuntimeError(tail(sr))
-    else:
-        fn_sigs = nth(0, tail(sr))
-        defs = nth(1, tail(sr))
-        n_defs = xa_list_len(defs)
-        nworkers = 8
-        qd = al_div(n_defs, nworkers)
-        rd = (n_defs % nworkers)
-        tasks = xa_air_split_chunks_loop(defs, 0, nworkers, qd, rd, 0, 1000000, fn_sigs, top_fn, None, None, None, None)
-        res_vec = pmap_vec(xa_air_par_lower_chunk, tasks)
-        mpr = xa_air_merge_lower_chunks(res_vec, 0, None, None)
-        return cons((xa_air_l_fix_effects(head(mpr)) if al_truthy(fix_eff_p) else head(mpr)), tail(mpr))
-
-# Scan a compiled module (`cmod0`) directly and lower definitions in 8-way parallel into AIR-H with optional effect fixpoint.
-def xa_air_par_lower_cmod_opts(cmod0, top_fn, fix_eff_p):
-    sr = xa_air_l_scan_cmod(cmod0, top_fn, None)
-    if al_truthy(xa_air_err_p(sr)):
-        raise RuntimeError(tail(sr))
-    else:
-        fn_sigs = nth(0, tail(sr))
-        defs = nth(1, tail(sr))
-        pure_clo_p = xa_air_l_cmod_pure_clo_p(cmod0, True)
-        n_defs = xa_list_len(defs)
-        nworkers = 8
-        qd = al_div(n_defs, nworkers)
-        rd = (n_defs % nworkers)
-        tasks = xa_air_split_chunks_loop(defs, 0, nworkers, qd, rd, 0, 1000000, fn_sigs, top_fn, pure_clo_p, None, None, None)
-        res_vec = pmap_vec(xa_air_par_lower_chunk, tasks)
-        mpr = xa_air_merge_lower_chunks(res_vec, 0, None, None)
-        return cons((xa_air_l_fix_effects(head(mpr)) if al_truthy(fix_eff_p) else head(mpr)), tail(mpr))
-
-# Parallel AIR-H module lowering wrapper with cross-function effect fixpoint enabled.
-def xa_air_par_lower_mod(rforms, top_fn):
-    return xa_air_par_lower_mod_opts(rforms, top_fn, True)
-
 # Partition definitions into 8 fused worker tasks carrying disjoint code IDs and data-label ID ranges.
 def xa_air_rr_build_fused_loop(bmap, k, nworkers, id0, cmodp, fn_sigs, fn_lbl_map0, top_fn, prof, acc):
     if (k >= nworkers):
@@ -13220,105 +9663,6 @@ def xa_air_rr_build_fused_loop(bmap, k, nworkers, id0, cmodp, fn_sigs, fn_lbl_ma
 def xa_air_split_fused_chunks_loop(items, k, nworkers, q, r, id0, cmodp, fn_sigs, fn_lbl_map0, top_fn, prof, acc):
     bmap = xa_air_rr_deal_loop(items, 0, nworkers, {})
     return xa_air_rr_build_fused_loop(bmap, 0, nworkers, id0, cmodp, fn_sigs, fn_lbl_map0, top_fn, prof, None)
-
-# Inner loop of a fused worker: H-opt -> H2L -> L-opt -> optional prof-fid -> x86-64 codegen -> peephole -> stream.
-def xa_air_par_fused_chunk_loop(hfuncs, data_kinds, funs, top_fn, prof, fn_lbl_map, data_map, mod, sst, sdefs, target):
-    if (hfuncs is None):
-        return [mod, sst, sdefs]
-    else:
-        afn1 = xa_air_opt_h_fn(head(hfuncs))
-        afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds)
-        afn3 = xa_air_opt_l_fn(afn2)
-        afn4 = (afn3 if (prof is None) else xa_air_attach_prof_fid_one(afn3, funs, top_fn))
-        res = xa_be_x64_compile_fn_with_tgt(afn4, fn_lbl_map, data_map, mod, None, None, target)
-        if al_truthy(xa_air_err_p(res)):
-            raise RuntimeError(tail(res))
-        else:
-            payload = tail(res)
-            ir_list = nth(0, payload)
-            new_mod = nth(1, payload)
-            opt = (
-                xa_peephole_for_mod(ir_list, new_mod)
-                if al_truthy(xa_cmod_sandbox_p(new_mod))
-                else xa_peephole_o2(ir_list)
-            )
-            streamed = xa_par_stream_fn(opt, sst, sdefs)
-            nsst = head(streamed)
-            nsdefs = tail(streamed)
-            return xa_air_par_fused_chunk_loop(tail(hfuncs), data_kinds, funs, top_fn, prof, fn_lbl_map, data_map, xa_par_reset_code(new_mod), nsst, nsdefs, target)
-
-# Fused 8-way worker performing lowering, lifted-lambda registration, H/L optimization, and x86-64 codegen in one pass.
-def xa_air_par_fused_chunk(task):
-    k = nth(0, task)
-    base_id = nth(1, task)
-    base_did = nth(2, task)
-    chunk_defs = nth(3, task)
-    cmodp = nth(4, task)
-    fn_sigs = nth(5, task)
-    fn_lbl_map0 = nth(6, task)
-    top_fn = nth(7, task)
-    prof = nth(8, task)
-    st0 = xa_air_l_mk_st(fn_sigs, {}, None, base_did)
-    st0a = xa_air_l_st_set_opts(st0, xa_air_l_cmod_pure_clo_p(cmodp, True), None, None, top_fn)
-    lr = xa_air_l_lower_defs_loop(chunk_defs, st0a, None)
-    if al_truthy(xa_air_err_p(lr)):
-        raise RuntimeError(tail(lr))
-    else:
-        hfuncs = head(tail(lr))
-        chunk_data = tail(tail(lr))
-        data_map = xa_air_build_data_map_loop(chunk_data, {})
-        data_kinds = xa_air_h2l_build_data_kinds(chunk_data, {})
-        objpfx = xa_cat3("_c", str(k), "_")
-        fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs, fn_lbl_map0, objpfx, 0)
-        m0a = xa_cmod_upd(
-            cmodp,
-            _code,
-            None,
-            _cold,
-            None,
-            _id,
-            base_id,
-            _lams,
-            None,
-            _symord,
-            None,
-            _strord,
-            None,
-            _bigord,
-            None,
-            _quos,
-            None,
-            _data,
-            None
-        )
-        m0 = xa_cmod_upd(
-            m0a,
-            _data,
-            xa_air_emit_lam_clos_loop(hfuncs, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a))
-        )
-        target = xa_air_ra_target_x64()
-        res = xa_air_par_fused_chunk_loop(hfuncs, data_kinds, xa_cmod_xcmfuns(m0), top_fn, prof, fn_lbl_map, data_map, m0, xa_stream_new(0, None), None, target)
-        mf = head(res)
-        csst = nth(1, res)
-        sdefs = nth(2, res)
-        cpos0 = head(csst)
-        cpad = xa_align16_pad(cpos0)
-        cpos = al_wrap((cpos0 + cpad))
-        cacc = xa_push_nops(cpad, nth(2, csst))
-        packed = xa_par_pack_cacc(cacc, 0, None, None)
-        return [
-            cpos,
-            nth(0, packed),
-            nth(1, packed),
-            nth(2, packed),
-            sdefs,
-            xa_cmod_xcmcold(mf),
-            xa_cmod_xcmsymord(mf),
-            xa_cmod_xcmstrord(mf),
-            xa_cmod_xcmbigord(mf),
-            xa_cmod_xcmquos(mf),
-            xa_cmod_xcmdata(mf)
-        ]
 
 # Predicate recognizing the synthetic `top-fn` or its non-user-defined lifted lambdas so they emit after `xa_init_program`.
 def xa_air_top_fn_p(fname, top_fn, funs):
@@ -13435,801 +9779,6 @@ def xa_air_append_chunk_code(cres, vbase, sst):
     acc1 = (acc0a if al_num_eq(plen, 0) else cons([pvec, plen, rels, cvbase], acc0a))
     return [al_wrap((pos0a + cpos)), gtbl1, acc1]
 
-# Full x86-64 AIR-to-ELF64 compiler choosing fused parallel, split parallel-verified, or sequential pipelines with full flags.
-# !caps: (!jit !io !try)
-def xa_compile_air_to_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
-    cmod0 = xa_air_prep_cmod(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn)
-    top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
-    n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
-    fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
-    sb = xa_cmod_sandbox_p(cmod0)
-    verify_p = (sb if al_truthy(sb) else al_bool((not (xa_cmod_caps(cmod0) is None))))
-    par_lower_p = (al_bool((sb is None)) and al_bool((n_f0 >= 160)))
-    pfx = xa_rt_stream_prefix()
-    sst0 = head(pfx)
-    rtdata = tail(pfx)
-    fast_ra_p = sb
-    fpr = (
-        (
-            lambda sr:
-                (
-                    raise_err(tail(sr))
-                    if al_truthy(xa_air_err_p(sr))
-                    else (
-                        lambda fn_sigs:
-                            (
-                                lambda d_sp:
-                                    (
-                                        lambda defs:
-                                            (
-                                                lambda top_defs:
-                                                    (
-                                                        lambda n_defs:
-                                                            (
-                                                                lambda nworkers:
-                                                                    (
-                                                                        lambda qd:
-                                                                            (
-                                                                                lambda rd:
-                                                                                    (
-                                                                                        lambda cmodp:
-                                                                                            (
-                                                                                                lambda cmodw:
-                                                                                                    (
-                                                                                                        lambda id0:
-                                                                                                            (
-                                                                                                                lambda tasks:
-                                                                                                                    (
-                                                                                                                        lambda res_vec:
-                                                                                                                            (
-                                                                                                                                lambda top_cres:
-                                                                                                                                    (
-                                                                                                                                        lambda pos0:
-                                                                                                                                            (
-                                                                                                                                                lambda pad0:
-                                                                                                                                                    (
-                                                                                                                                                        lambda pos0a:
-                                                                                                                                                            (
-                                                                                                                                                                lambda acc0a:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda mpr:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda cm1:
-                                                                                                                                                                                    [cm1, tail(mpr), (None if (top_cres is None) else sym("chunk")), top_cres]
-                                                                                                                                                                            )((head(mpr) if (top_cres is None) else xa_air_merge_chunk_cmod(top_cres, head(mpr))))
-                                                                                                                                                                    )(xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), True))
-                                                                                                                                                            )(xa_push_nops(pad0, nth(2, sst0)))
-                                                                                                                                                    )(al_wrap((pos0 + pad0)))
-                                                                                                                                            )(xa_align16_pad(pos0))
-                                                                                                                                    )(head(sst0))
-                                                                                                                            )((
-                                                                                                                                    None
-                                                                                                                                    if (top_defs is None)
-                                                                                                                                    else xa_air_par_fused_chunk([
-                                                                                                                                        nworkers,
-                                                                                                                                        (id0 + ((nworkers + 1) * 10000000)),
-                                                                                                                                        ((nworkers + 1) * 1000000),
-                                                                                                                                        top_defs,
-                                                                                                                                        cmodw,
-                                                                                                                                        fn_sigs,
-                                                                                                                                        fn_lbl_map0,
-                                                                                                                                        top_fn,
-                                                                                                                                        prof
-                                                                                                                                    ])
-                                                                                                                                ))
-                                                                                                                    )(pmap_vec(xa_air_par_fused_chunk, tasks))
-                                                                                                            )(xa_air_split_fused_chunks_loop(defs, 0, nworkers, qd, rd, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, prof, None))
-                                                                                                    )(xa_cmod_xcmid(cmodp))
-                                                                                            )(xa_air_strip_cmod_worker(cmodp, prof))
-                                                                                    )(xa_par_preintern_loop(xa_cmod_xcmtops(cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(cmod0), cmod0)))
-                                                                            )((n_defs % nworkers))
-                                                                    )(al_div(n_defs, nworkers))
-                                                            )(8)
-                                                    )(xa_list_len(defs))
-                                            )(tail(d_sp))
-                                    )(head(d_sp))
-                            )(xa_air_split_top_defs(nth(1, tail(sr)), top_fn, None, None))
-                    )(nth(0, tail(sr)))
-                )
-        )(xa_air_l_scan_cmod(cmod0, top_fn, None))
-        if (al_truthy(par_lower_p) and (verify_p is None))
-        else (
-            lambda lres:
-                (
-                    lambda hmod:
-                        (
-                            lambda hfuncs0:
-                                (
-                                    lambda mod_data:
-                                        (
-                                            lambda n_air_fns:
-                                                (
-                                                    lambda fn_lbl_map:
-                                                        (
-                                                            lambda cmod0b:
-                                                                (
-                                                                    lambda data_map:
-                                                                        (
-                                                                            (
-                                                                                lambda mod_attrs:
-                                                                                    (
-                                                                                        lambda v_data_map:
-                                                                                            (
-                                                                                                lambda data_kinds:
-                                                                                                    (
-                                                                                                        lambda vctx_h:
-                                                                                                            (
-                                                                                                                lambda nworkers:
-                                                                                                                    (
-                                                                                                                        lambda q:
-                                                                                                                            (
-                                                                                                                                lambda r:
-                                                                                                                                    (
-                                                                                                                                        lambda t_vhl:
-                                                                                                                                            (
-                                                                                                                                                lambda lfuncs0:
-                                                                                                                                                    (
-                                                                                                                                                        lambda lfuncs:
-                                                                                                                                                            (
-                                                                                                                                                                lambda f_sp:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda vctx:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda cmodp:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda cmodw:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda id0:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda n_main:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda qm:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda rm:
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                lambda tasks:
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        lambda res_vec:
-                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                lambda top_cres:
-                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                        lambda pos0:
-                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                lambda pad0:
-                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                        lambda pos0a:
-                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                lambda acc0a:
-                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                        lambda mpr:
-                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                lambda cm1:
-                                                                                                                                                                                                                                                                                                    [cm1, tail(mpr), (None if (top_cres is None) else sym("chunk")), top_cres]
-                                                                                                                                                                                                                                                                                            )((head(mpr) if (top_cres is None) else xa_air_merge_chunk_cmod(top_cres, head(mpr))))
-                                                                                                                                                                                                                                                                                    )(xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), True))
-                                                                                                                                                                                                                                                                            )(xa_push_nops(pad0, nth(2, sst0)))
-                                                                                                                                                                                                                                                                    )(al_wrap((pos0 + pad0)))
-                                                                                                                                                                                                                                                            )(xa_align16_pad(pos0))
-                                                                                                                                                                                                                                                    )(head(sst0))
-                                                                                                                                                                                                                                            )((
-                                                                                                                                                                                                                                                    None
-                                                                                                                                                                                                                                                    if (tail(f_sp) is None)
-                                                                                                                                                                                                                                                    else xa_air_par_opt_compile_chunk([(id0 + ((nworkers + 1) * 10000000)), tail(f_sp), cmodw, fn_lbl_map, data_map, vctx, fast_ra_p])
-                                                                                                                                                                                                                                                ))
-                                                                                                                                                                                                                                    )(pmap_vec(xa_air_par_opt_compile_chunk, tasks))
-                                                                                                                                                                                                                            )(xa_air_split_chunks_loop(head(f_sp), 0, nworkers, qm, rm, id0, 10000000, cmodw, fn_lbl_map, data_map, vctx, fast_ra_p, None))
-                                                                                                                                                                                                                    )((n_main % nworkers))
-                                                                                                                                                                                                            )(al_div(n_main, nworkers))
-                                                                                                                                                                                                    )(xa_list_len(head(f_sp)))
-                                                                                                                                                                                            )(xa_cmod_xcmid(cmodp))
-                                                                                                                                                                                    )(xa_air_strip_cmod_worker(cmodp, prof))
-                                                                                                                                                                            )(xa_air_preintern_data_loop(mod_data, cmod0b))
-                                                                                                                                                                    )((
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda lfm_res:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        [mod_attrs, head(lfm_res), v_data_map]
-                                                                                                                                                                                        if (tail(lfm_res) is None)
-                                                                                                                                                                                        else raise_err(xa_air_drv_join_errs(reverse(tail(lfm_res)), ""))
-                                                                                                                                                                                    )
-                                                                                                                                                                            )(xa_air_build_fn_hdr_map_loop(lfuncs, {}, None))
-                                                                                                                                                                            if al_truthy(verify_p)
-                                                                                                                                                                            else None
-                                                                                                                                                                        ))
-                                                                                                                                                            )(xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None))
-                                                                                                                                                    )((
-                                                                                                                                                            lfuncs0
-                                                                                                                                                            if (prof is None)
-                                                                                                                                                            else xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, None)
-                                                                                                                                                        ))
-                                                                                                                                            )((
-                                                                                                                                                    lambda lf0:
-                                                                                                                                                        (xa_air_l_fix_effects(lf0) if al_truthy(verify_p) else lf0)
-                                                                                                                                                )(xa_air_par_flatten_vec(pmap_vec(xa_air_par_vhl_chunk, t_vhl), 0, None)))
-                                                                                                                                    )(xa_air_split_chunks_loop(hfuncs0, 0, nworkers, q, r, 0, 1, data_kinds, vctx_h, None, None, None, None))
-                                                                                                                            )((n_air_fns % nworkers))
-                                                                                                                    )(al_div(n_air_fns, nworkers))
-                                                                                                            )(8)
-                                                                                                    )((
-                                                                                                            (
-                                                                                                                lambda fm_res:
-                                                                                                                    (
-                                                                                                                        [mod_attrs, head(fm_res), v_data_map]
-                                                                                                                        if (tail(fm_res) is None)
-                                                                                                                        else raise_err(xa_air_drv_join_errs(reverse(tail(fm_res)), ""))
-                                                                                                                    )
-                                                                                                            )(xa_air_build_fn_hdr_map_loop(hfuncs0, {}, None))
-                                                                                                            if al_truthy(verify_p)
-                                                                                                            else None
-                                                                                                        ))
-                                                                                            )(xa_air_h2l_build_data_kinds(mod_data, {}))
-                                                                                    )((
-                                                                                            (
-                                                                                                lambda dm_res:
-                                                                                                    (
-                                                                                                        head(dm_res)
-                                                                                                        if (tail(dm_res) is None)
-                                                                                                        else raise_err(xa_air_drv_join_errs(reverse(tail(dm_res)), ""))
-                                                                                                    )
-                                                                                            )(xa_air_v_build_data_map(mod_data, {}, None))
-                                                                                            if al_truthy(verify_p)
-                                                                                            else None
-                                                                                        ))
-                                                                            )((["target-independent"] if al_truthy(verify_p) else None))
-                                                                            if ((sb is None) and (al_truthy(par_lower_p) or (n_air_fns >= 160)))
-                                                                            else (
-                                                                                lambda no_inl:
-                                                                                    (
-                                                                                        lambda lmod:
-                                                                                            (
-                                                                                                lambda lfuncs0:
-                                                                                                    (
-                                                                                                        lambda lfuncs:
-                                                                                                            (
-                                                                                                                lambda f_sp:
-                                                                                                                    (
-                                                                                                                        lambda mpr:
-                                                                                                                            (
-                                                                                                                                lambda tpr:
-                                                                                                                                    [head(tpr), tail(mpr), (None if (tail(tpr) is None) else sym("irs")), tail(tpr)]
-                                                                                                                            )(xa_air_compile_top_irs(tail(f_sp), fn_lbl_map, data_map, head(mpr), fast_ra_p, None))
-                                                                                                                    )(xa_air_compile_fns_loop(head(f_sp), fn_lbl_map, data_map, cmod0b, fast_ra_p, sst0))
-                                                                                                            )(xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None))
-                                                                                                    )((
-                                                                                                            lfuncs0
-                                                                                                            if (prof is None)
-                                                                                                            else xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, None)
-                                                                                                        ))
-                                                                                            )(xa_air_mod_funcs(lmod))
-                                                                                    )((
-                                                                                            xa_air_opt_verify_hmod_opts(sb, hmod, no_inl)
-                                                                                            if al_truthy(verify_p)
-                                                                                            else xa_air_opt_compile_hmod_opts(None, hmod, no_inl)
-                                                                                        ))
-                                                                            )(al_bool((not (prof is None))))
-                                                                        )
-                                                                )(xa_air_build_data_map_loop(mod_data, {}))
-                                                        )(xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0))
-                                                )(xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0))
-                                        )(xa_list_len(hfuncs0))
-                                )(nth(2, lres))
-                        )(nth(1, lres))
-                )(nth(0, lres))
-        )((
-                (lambda pr: [None, head(pr), tail(pr)])(xa_air_par_lower_cmod_opts(cmod0, top_fn, verify_p))
-                if al_truthy(par_lower_p)
-                else (
-                    lambda lr:
-                        (
-                            raise_err(tail(lr))
-                            if al_truthy(xa_air_err_p(lr))
-                            else (lambda hm: [hm, xa_air_mod_funcs(hm), xa_air_mod_data(hm)])(tail(lr))
-                        )
-                )(xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None]))
-            ))
-    )
-    cmod1 = xa_cmod_upd(nth(0, fpr), _code, None)
-    sst1 = nth(1, fpr)
-    top_kind = nth(2, fpr)
-    top_val = nth(3, fpr)
-    hmod_ir = xa_emit_stdlib_hooks_in(cmod1)
-    hpr = xa_stream_flush_mod(hmod_ir, 4194304, sst1)
-    ipr = xa_air_compile_init_program(head(hpr), top_fn, tail(hpr))
-    modf = head(ipr)
-    sst_init = tail(ipr)
-    sstf = (xa_air_append_chunk_code(top_val, 4194304, sst_init) if al_eq(top_kind, sym("chunk")) else (xa_air_stream_irs(top_val, sst_init) if al_eq(top_kind, sym("irs")) else sst_init))
-    udata = xa_build_user_data(modf)
-    return xa_stream_finish_elf(sstf, rtdata, udata, 180224)
-
-# x86-64 AIR-to-ELF64 entrypoint with caps, shaking, purity, `-O2`, contracts, and `--trace` (profiling off).
-# !caps: (!jit !io !try)
-def xa_compile_air_to_elf_full(forms, caps_str, shk, pure, o2, contracts, trace_fn):
-    return xa_compile_air_to_elf_full_prof(forms, caps_str, shk, None, pure, o2, contracts, trace_fn)
-
-# Default x86-64 AIR-to-ELF64 packed-binary entrypoint (`--caps all`, pure, `-O1`).
-# !caps: (!jit !io !try)
-def xa_compile_air_to_elf_packed(forms):
-    return xa_compile_air_to_elf_full(forms, "all", None, True, None, None, None)
-
-# Emit minimal static runtime `.data` symbols (`rt_str_empty`, `rt_val_empty_str`, `rt_val_t`) for M4a ELF binaries.
-def xa_air_m4a_rt_data():
-    return reverse(
-        (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (
-                                                            lambda __th_7:
-                                                                (
-                                                                    lambda __th_8:
-                                                                        (
-                                                                            lambda __th_9:
-                                                                                (
-                                                                                    lambda __th_10:
-                                                                                        (
-                                                                                            lambda __th_11:
-                                                                                                (
-                                                                                                    lambda __th_12:
-                                                                                                        (
-                                                                                                            lambda __th_13:
-                                                                                                                (lambda __th_14: xa_asm_m4a_tail(__th_14))(xa_rt_data_q("m4a_opt_profjson", 0, __th_13))
-                                                                                                        )(xa_rt_data_q("m4a_opt_profile", 0, __th_12))
-                                                                                                )(xa_rt_data_q("m4a_opt_call_cstr", 0, __th_11))
-                                                                                        )(xa_rt_data_q("rt_cli_envp", 0, __th_10))
-                                                                                )(xa_air_m4b_data_tstr("m4a_msg_bad_cli", "Invalid CLI option\n", __th_9))
-                                                                        )(xa_air_m4b_data_tstr("m4a_msg_bad_call", "Unknown exported function", __th_8))
-                                                                )(xa_air_m4b_data_tstr("m4a_msg_nl", "\n", __th_7))
-                                                        )(xa_rt_data_cstr("m4a_fl_profjson", "--profile-json", __th_6))
-                                                )(xa_rt_data_cstr("m4a_fl_profile", "--profile", __th_5))
-                                        )(xa_rt_data_cstr("m4a_fl_call", "--call", __th_4))
-                                )(xa_rt_data_cstr("m4a_fl_gcs", "-s", __th_3))
-                        )(xa_rt_data_cstr("m4a_fl_gcsize", "--gc-size", __th_2))
-                )(xa_rt_data_cstr("m4a_fl_dashdash", "--", __th_1))
-        )(xa_asm(None, align8(), label("m4a_str_t_raw"), ascii("t"), zero_bytes(7)))
-    )
-
-# Append the M4a static GC-root region (`rt_str_empty`, `rt_val_empty_str`, `m4a_static_roots_start`, `rt_val_t`).
-def xa_asm_m4a_tail(acc):
-    return xa_asm(
-        acc,
-        align8(),
-        label("rt_str_empty"),
-        quad_data(6160),
-        quad_data(0),
-        quad_data(0),
-        label("rt_val_empty_str"),
-        quad_data(7),
-        label("m4a_static_roots_start"),
-        label("rt_val_t"),
-        quad_data(7)
-    )
-
-# Emit the minimal M4a `_start` bootstrap (parsing `-s`/`--gc-size`, mmap TC+nursery, init, exit) and `rt_gc_entry`.
-def xa_air_m4a_trampoline_ir():
-    return reverse(
-        xa_asm(
-            None,
-            label("_start"),
-            mov_rm(14, 4, 0),
-            lea_rm(15, 4, 8),
-            mov_rr(2, 14),
-            add_ri(2, 1),
-            shl_ri(2, 3),
-            add_rr(2, 15),
-            mov_ripr("rt_cli_envp", 2),
-            and_ri(4, -16),
-            mov_ri(3, 4194304),
-            mov_ri(8, 1),
-            label(".Lm4a_arg_lp"),
-            cmp_rr(8, 14),
-            jcc("ge", ".Lm4a_arg_dn"),
-            mov_rx64(9, 15, 8),
-            cmp_ri(9, 0),
-            jcc("e", ".Lm4a_arg_dn"),
-            mov_rr(7, 9),
-            lea_rip(6, "m4a_fl_dashdash"),
-            call("m4a_cstr_eq"),
-            cmp_ri(0, 0),
-            jcc("ne", ".Lm4a_arg_dn"),
-            mov_rr(7, 9),
-            lea_rip(6, "m4a_fl_profile"),
-            call("m4a_cstr_eq"),
-            cmp_ri(0, 0),
-            jcc("e", ".Lm4a_arg_pj"),
-            mov_ri(0, 1),
-            mov_ripr("m4a_opt_profile", 0),
-            jmp(".Lm4a_arg_nx"),
-            label(".Lm4a_arg_pj"),
-            mov_rr(7, 9),
-            lea_rip(6, "m4a_fl_profjson"),
-            call("m4a_cstr_eq"),
-            cmp_ri(0, 0),
-            jcc("e", ".Lm4a_arg_cl"),
-            mov_ri(0, 1),
-            mov_ripr("m4a_opt_profile", 0),
-            mov_ripr("m4a_opt_profjson", 0),
-            jmp(".Lm4a_arg_nx"),
-            label(".Lm4a_arg_cl"),
-            mov_rr(7, 9),
-            lea_rip(6, "m4a_fl_call"),
-            call("m4a_cstr_eq"),
-            cmp_ri(0, 0),
-            jcc("e", ".Lm4a_arg_gc"),
-            add_ri(8, 1),
-            cmp_rr(8, 14),
-            jcc("ge", ".Lm4a_bad_cli"),
-            mov_rx64(0, 15, 8),
-            mov_ripr("m4a_opt_call_cstr", 0),
-            jmp(".Lm4a_arg_nx"),
-            label(".Lm4a_arg_gc"),
-            mov_rr(7, 9),
-            lea_rip(6, "m4a_fl_gcsize"),
-            call("m4a_cstr_eq"),
-            cmp_ri(0, 0),
-            jcc("ne", ".Lm4a_arg_sz"),
-            mov_rr(7, 9),
-            lea_rip(6, "m4a_fl_gcs"),
-            call("m4a_cstr_eq"),
-            cmp_ri(0, 0),
-            jcc("e", ".Lm4a_arg_nx"),
-            label(".Lm4a_arg_sz"),
-            add_ri(8, 1),
-            cmp_rr(8, 14),
-            jcc("ge", ".Lm4a_bad_cli"),
-            mov_rx64(9, 15, 8),
-            cmp_ri(9, 0),
-            jcc("e", ".Lm4a_arg_dn"),
-            mov_ri(0, 0),
-            mov_ri(1, 0),
-            label(".Lm4a_num_lp"),
-            movzx_rx8(2, 9, 1),
-            sub_ri(2, 48),
-            cmp_ri(2, 0),
-            jcc("l", ".Lm4a_num_dn"),
-            cmp_ri(2, 9),
-            jcc("g", ".Lm4a_num_dn"),
-            imul_rri(0, 0, 10),
-            add_rr(0, 2),
-            cmp_ri(0, 1073741824),
-            jcc("le", ".Lm4a_num_nx"),
-            mov_ri(0, 1073741824),
-            label(".Lm4a_num_nx"),
-            add_ri(1, 1),
-            jmp(".Lm4a_num_lp"),
-            label(".Lm4a_num_dn"),
-            cmp_ri(1, 0),
-            jcc("e", ".Lm4a_arg_nx"),
-            cmp_ri(0, 65536),
-            jcc("ae", ".Lm4a_num_ok"),
-            mov_ri(0, 65536),
-            label(".Lm4a_num_ok"),
-            add_ri(0, 4095),
-            and_ri(0, -4096),
-            mov_rr(3, 0),
-            label(".Lm4a_arg_nx"),
-            add_ri(8, 1),
-            jmp(".Lm4a_arg_lp"),
-            label(".Lm4a_arg_dn"),
-            mov_ri(7, 0),
-            mov_ri(6, 131072),
-            mov_ri(2, 3),
-            mov_ri(10, 34),
-            mov_ri(8, -1),
-            mov_ri(9, 0),
-            mov_ri(0, 9),
-            syscall(),
-            cmp_ri(0, 0),
-            jcc("le", ".Lm4a_oom"),
-            mov_rr(14, 0),
-            mov_ri(7, 4097),
-            mov_rr(6, 14),
-            mov_ri(0, 158),
-            syscall(),
-            cmp_ri(0, 0),
-            jcc("l", ".Lm4a_oom"),
-            mov_gsr(0, 14),
-            mov_ri(7, 0),
-            mov_rr(6, 3),
-            mov_ri(2, 3),
-            mov_ri(10, 34),
-            mov_ri(8, -1),
-            mov_ri(9, 0),
-            mov_ri(0, 9),
-            syscall(),
-            cmp_ri(0, 0),
-            jcc("le", ".Lm4a_oom"),
-            mov_rr(2, 0),
-            add_rr(2, 3),
-            mov_gsr(16, 0),
-            mov_gsr(24, 2),
-            mov_gsr(32, 3),
-            mov_rr(12, 0),
-            mov_rr(13, 2),
-            mov_rr(0, 4),
-            sub_ri(0, 6291456),
-            mov_gsr(504, 0),
-            lea_rip(0, "m4a_static_roots_start"),
-            mov_gsr(280, 0),
-            lea_rip(0, "xa_const_globals_end"),
-            mov_gsr(288, 0),
-            lea_rip(0, "rt_str_empty"),
-            add_ri(0, 2),
-            mov_ripr("rt_val_empty_str", 0),
-            mov_ri(5, 0),
-            mov_ri(3, 7),
-            mov_ri(14, 7),
-            mov_ri(15, 7),
-            call("rt_cli_env_telemetry"),
-            test_ri(0, 2),
-            jcc("e", ".Lm4a_env_noprof"),
-            mov_ri(1, 1),
-            mov_ripr("m4a_opt_profile", 1),
-            mov_ripr("m4a_opt_profjson", 1),
-            label(".Lm4a_env_noprof"),
-            lea_rip(7, "m4a_str_t_raw"),
-            mov_ri(6, 1),
-            call("rt_intern_buf"),
-            mov_ripr("rt_val_t", 0),
-            call("xa_init_program"),
-            mov_rrip(0, "m4a_opt_call_cstr"),
-            cmp_ri(0, 0),
-            jcc("e", ".Lm4a_after_call"),
-            call("m4a_run_call"),
-            label(".Lm4a_after_call"),
-            mov_rrip(0, "m4a_opt_profile"),
-            mov_rrip(1, "m4a_opt_profjson"),
-            or_rr(0, 1),
-            cmp_ri(0, 0),
-            jcc("e", ".Lm4a_exit0"),
-            mov_rr(7, 1),
-            call("rt_print_profile"),
-            label(".Lm4a_exit0"),
-            mov_ri(7, 0),
-            mov_ri(0, 231),
-            syscall(),
-            label(".Lm4a_bad_cli"),
-            mov_ri(7, 2),
-            lea_rip(6, "m4a_msg_bad_cli"),
-            add_ri(6, 16),
-            mov_ri(2, 19),
-            mov_ri(0, 1),
-            syscall(),
-            mov_ri(7, 2),
-            mov_ri(0, 231),
-            syscall(),
-            label(".Lm4a_oom"),
-            mov_ri(7, 1),
-            mov_ri(0, 231),
-            syscall(),
-            label("m4a_cstr_eq"),
-            mov_ri(2, 0),
-            label(".Lm4a_ce_lp"),
-            movzx_rx8(0, 7, 2),
-            movzx_rx8(1, 6, 2),
-            cmp_rr(0, 1),
-            jcc("ne", ".Lm4a_ce_no"),
-            cmp_ri(0, 0),
-            jcc("e", ".Lm4a_ce_yes"),
-            add_ri(2, 1),
-            jmp(".Lm4a_ce_lp"),
-            label(".Lm4a_ce_yes"),
-            mov_ri(0, 1),
-            ret(),
-            label(".Lm4a_ce_no"),
-            mov_ri(0, 0),
-            ret(),
-            label("m4a_run_call"),
-            push(5),
-            mov_rr(5, 4),
-            push_i(0),
-            sub_ri(4, 8),
-            lea_rip(8, "xa_exports_table"),
-            label(".Lm4a_fe_lp"),
-            mov_rm(7, 8, 0),
-            cmp_ri(7, 0),
-            jcc("e", ".Lm4a_fe_miss"),
-            mov_rrip(6, "m4a_opt_call_cstr"),
-            call("m4a_cstr_eq"),
-            cmp_ri(0, 0),
-            jcc("ne", ".Lm4a_fe_hit"),
-            add_ri(8, 24),
-            jmp(".Lm4a_fe_lp"),
-            label(".Lm4a_fe_miss"),
-            lea_rip(7, "m4a_msg_bad_call"),
-            add_ri(7, 2),
-            call("rt_fatal_str"),
-            label(".Lm4a_fe_hit"),
-            mov_rm(0, 8, 16),
-            cmp_ri(0, 0),
-            jcc("e", ".Lm4a_fe_ar_ok"),
-            call("rt_err_arity"),
-            label(".Lm4a_fe_ar_ok"),
-            mov_rm(10, 8, 8),
-            mov_rm(11, 10, 8),
-            add_ri(10, 4),
-            call_r(11),
-            mov_rr(7, 0),
-            call("rt_b_format_sexp"),
-            mov_ri(7, 1),
-            mov_rr(6, 0),
-            call("rt_write_cstr"),
-            mov_ri(7, 1),
-            lea_rip(6, "m4a_msg_nl"),
-            add_ri(6, 2),
-            call("rt_write_cstr"),
-            mov_rr(4, 5),
-            pop(5),
-            ret(),
-            label("rt_gc_entry"),
-            push(5),
-            mov_rr(5, 4),
-            push_i(3),
-            push(3),
-            push(14),
-            push(15),
-            call("rt_gc_run"),
-            pop(15),
-            pop(14),
-            pop(3),
-            add_ri(4, 8),
-            pop(5),
-            ret(),
-            xa_air_rt_emit_tail_guard_x64_onto
-        )
-    )
-
-# Peephole-optimize and stream compiled M4a AIR core-runtime IR lists into the streaming assembler.
-def xa_air_m4a_stream_rt_irs(irs, cmod, sst):
-    if (irs is None):
-        return cons(cmod, sst)
-    else:
-        opt = xa_peephole_for_mod(head(irs), cmod)
-        nsst = xa_stream_add_ir(opt, 4194304, sst)
-        return xa_air_m4a_stream_rt_irs(tail(irs), cmod, nsst)
-
-# Compile `xa_init_program` for M4a standalone AIR-runtime ELF binaries with odd-slot 16-byte stack alignment.
-def xa_air_m4a_compile_init_program(cmod, top_fn, sst):
-    initregs = [3, 14, 15]
-    ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None)
-    qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
-    rq = xa_init_quotes_loop(reverse(xa_cmod_xcmquos(qmod0)), ctx0, qmod0)
-    ctx2 = head(rq)
-    qmod1 = tail(rq)
-    quocode = reverse(xa_cmod_xcmcode(qmod1))
-    smod0 = xa_cmod_upd(qmod1, _code, None)
-    smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0)
-    smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1)
-    symbigcode = reverse(xa_cmod_xcmcode(smod2))
-    nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
-    nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
-    buf = xa_asm(None, label("xa_init_program"))
-    buf_2 = xa_rt_pro_with(nslots, 0, buf)
-    buf_3 = xa_rev_prepend(symbigcode, buf_2)
-    buf_4 = xa_rev_prepend(quocode, buf_3)
-    topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
-    tpr = xa_emit_init_topcode(topcode, None, smod2, buf_4)
-    smod2b = tail(tpr)
-    buf_5 = xa_rt_epi_onto(head(tpr))
-    opt = xa_peephole_for_mod(reverse(buf_5), smod2b)
-    sst2 = xa_stream_add_ir(opt, 4194304, sst)
-    smod3 = xa_cmod_upd(smod2b, _code, None)
-    return cons(smod3, sst2)
-
-# True if a relocation names a runtime symbol that the minimal M4a image does not define.
-def xa_air_m4a_missing_rt_label_p(lbl, tbl):
-    return (
-        stringp(lbl) and
-        (
-            al_bool((al_len(lbl) >= 3)) and
-            (al_equal(al_sub(lbl, 0, 3), "rt_") and al_bool((xa_lbl_get_val(lbl, tbl) is None)))
-        )
-    )
-
-# Scan the serial M4a code stream's deferred rel32/RIP-relative references.
-def xa_air_m4a_missing_code_rt_p(rev_code, tbl):
-    if (rev_code is None):
-        return None
-    else:
-        chunk = head(rev_code)
-        if (pairp(chunk) and al_truthy(xa_air_m4a_missing_rt_label_p(head(chunk), tbl))):
-            return True
-        else:
-            return xa_air_m4a_missing_code_rt_p(tail(rev_code), tbl)
-
-# Include absolute runtime relocations in static closure and export data.
-def xa_air_m4a_missing_data_rt_p(data, tbl):
-    if (data is None):
-        return None
-    else:
-        ins = head(data)
-        if (al_equal(head(ins), 47) and al_truthy(xa_air_m4a_missing_rt_label_p(nth(1, ins), tbl))):
-            return True
-        else:
-            return xa_air_m4a_missing_data_rt_p(tail(data), tbl)
-
-# Keep the historical small runtime for core-only binaries; link the shared full runtime on demand.
-# Inspect emitted relocations rather than maintaining a separate list of AIR-lowering dependencies.
-# !caps: (!jit !try)
-def xa_air_m4a_finish_elf(sst, rtdata, udata, cmod, prof):
-    rt = xa_norm_insts(rtdata)
-    user = xa_norm_insts(udata)
-    tbl = xa_air_m4b_collect_data_lbls(user, xa_air_m4b_collect_data_lbls(rt, nth(1, sst)))
-    if (al_truthy(xa_air_m4a_missing_code_rt_p(nth(2, sst), tbl)) or
-        al_truthy(xa_air_m4a_missing_data_rt_p(rt, tbl)) or
-        al_truthy(xa_air_m4a_missing_data_rt_p(user, tbl))):
-        return xa_compile_air_m4b_cmod_elf(cmod, prof)
-    else:
-        return xa_stream_finish_elf(sst, rt, user, 0)
-
-# Compile forms into a self-contained M4a x86-64 ELF64 binary, honoring
-# `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
-# !caps: (!jit !io !try)
-def xa_compile_air_m4a_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
-    cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True)
-    top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
-    fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
-    lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
-    hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-    hfuncs0 = xa_air_mod_funcs(hmod)
-    mod_data = xa_air_mod_data(hmod)
-    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
-    cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0)
-    data_map = xa_air_build_data_map_loop(mod_data, {})
-    sst0 = xa_stream_new(176, None)
-    sst1 = xa_stream_add_ir(xa_air_m4a_trampoline_ir(), 4194304, sst0)
-    rt_mod = xa_air_rt_core_mod("x86-64")
-    rt_fn_lbl_map = xa_air_rt_core_fn_lbl_map()
-    rt_res = xa_be_x64_compile_mod_full_opts(rt_mod, rt_fn_lbl_map, cmod0b, None, True, None, None)
-    rt_pl = (raise_err(tail(rt_res)) if al_truthy(xa_air_err_p(rt_res)) else tail(rt_res))
-    rt_irs = nth(0, rt_pl)
-    cmod0c = nth(1, rt_pl)
-    rpr = xa_air_m4a_stream_rt_irs(rt_irs, cmod0c, sst1)
-    cmod0d = head(rpr)
-    sst2 = tail(rpr)
-    rtdata = xa_air_m4a_rt_data()
-    no_inl = (al_bool((not (prof is None))) or al_bool((not (xa_cmod_trace_fn(cmod0) is None))))
-    lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl)
-    lfuncs0 = xa_air_mod_funcs(lmod)
-    lfuncs = (
-        lfuncs0
-        if (prof is None)
-        else xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0d), top_fn, None)
-    )
-    f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0d), None, None)
-    fpr = xa_air_compile_fns_loop(head(f_sp), fn_lbl_map, data_map, cmod0d, None, sst2)
-    cmod1 = xa_cmod_upd(head(fpr), _code, None)
-    sst3 = tail(fpr)
-    tpr = xa_air_compile_top_irs(tail(f_sp), fn_lbl_map, data_map, cmod1, None, None)
-    ipr = xa_air_m4a_compile_init_program(head(tpr), top_fn, sst3)
-    modf = head(ipr)
-    sstf = xa_air_stream_irs(tail(tpr), tail(ipr))
-    udata = xa_build_user_data(modf)
-    return xa_air_m4a_finish_elf(sstf, rtdata, udata, cmod0, prof)
-
-# Default-option M4a build (no profiling, contracts, or tracing).
-# !caps: (!jit !io !try)
-def xa_compile_air_m4a_elf_full(forms, caps_str, shk, pure, o2):
-    return xa_compile_air_m4a_elf_full_prof(forms, caps_str, shk, None, pure, o2, None, None)
-
-# Compile forms into a packed shaken M4a AIR-runtime ELF64 binary.
-# !caps: (!jit !io !try)
-def xa_compile_air_m4a_elf_packed(forms):
-    return xa_compile_air_m4a_elf_full(forms, "all", True, True, None)
-
-# Compile forms into a hex-encoded M4a AIR-runtime ELF64 binary.
-# !caps: (!jit !io !try)
-def xa_compile_air_m4a_elf(forms):
-    packed = xa_compile_air_m4a_elf_packed(forms)
-    return xa_chunks_to_hex_loop(tail(packed), None)
-
 # Compile forms through the AIR AArch64 backend with full flags plus `--profile`, `--check-contracts`, and `--trace`.
 # !caps: (!jit !io !try)
 def xa_compile_air_a64_to_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
@@ -14244,6 +9793,11 @@ def xa_compile_air_a64_to_elf_full(forms, caps_str, shk, pure, o2):
 # !caps: (!jit !io !try)
 def xa_compile_air_a64_to_elf_packed(forms):
     return xa_be_a64_compile_elf_packed(forms)
+
+# Compile forms at `-O2` through the AIR AArch64 backend into a packed shaken AArch64 ELF64 binary.
+# !caps: (!jit !io !try)
+def xa_compile_air_a64_to_elf_o2(forms):
+    return xa_compile_air_a64_to_elf_full(forms, "all", True, True, True)
 
 # Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
 # !caps: (!jit !io !try)
@@ -14429,7 +9983,7 @@ def xa_air_m4b_rt_jsym_ents(syms, idx, acc):
         return xa_asm(acc, quad_label(lbl), quad_label(head(syms)), xa_air_m4b_rt_jsym_ents(tail(syms), (idx + 1)))
 
 # Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
-# AIR x86-64 JIT, never the legacy codegen) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
+# AIR x86-64 JIT) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 def xa_air_m4b_rt_symtab_onto(jit_syms, acc):
     if (jit_syms is None):
         return xa_asm(acc, label("rt_jit_symtab"), quad_data(0), quad_data(0))
@@ -14510,10 +10064,6 @@ def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
     __th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), __th_3)
     __th_5 = xa_air_m4b_rt_symtab_onto(jit_syms, __th_4)
     return reverse(__th_5)
-
-# Assemble M4b runtime `.data` without a JIT symbol table.
-def xa_air_m4b_rt_data(bclo_refs):
-    return xa_air_m4b_rt_data_opts(bclo_refs, None)
 
 # Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 def xa_air_m4b_tramp_start_ir(acc):
@@ -16586,10 +12136,6 @@ def xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, uses_jit_p):
     )
     return xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, r2)
 
-# Wrapper returning M4b non-JIT runtime tree-shaking roots.
-def xa_air_m4b_extra_roots(cmod, bclo_refs, bclo_tbl):
-    return xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, None)
-
 # Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 # `rt-names` is the name -> t membership map of the kept runtime routines.
 def xa_air_m4b_nonjit_stubs_ir(rt_names):
@@ -16618,7 +12164,7 @@ def xa_air_m4b_jit_err_i64_stubs(i, acc):
     else:
         return xa_air_m4b_jit_err_i64_stubs((i + 1), xa_asm(acc, label(("rt_err_i64_r" + str(i))), jmp("rt_err_not_num")))
 
-# Emit legacy-JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
+# Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
 def xa_air_m4b_jit_compat_ir():
     return reverse(
         xa_air_m4b_jit_err_i64_stubs(0, xa_asm(
@@ -16706,7 +12252,7 @@ def xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bc
 def xa_air_m4b_no_inline_p(cmod, prof):
     return (prof if al_truthy(prof) else al_or(xa_cmod_trace_fn(cmod), lambda: xa_cmod_contracts_p(cmod)))
 
-# Find private inlinees using the legacy 95-node AST screen, without admitting a self-recursive peel.
+# Find private inlinees using the -O2 inliner's 95-node AST screen, without admitting a self-recursive peel.
 def xa_air_m4b_inline_candidates(names, funs, counts, utbl, acc):
     if (names is None):
         return acc
@@ -16732,7 +12278,7 @@ def xa_air_m4b_inline_candidates(names, funs, counts, utbl, acc):
             else acc
         ))
 
-# Reuse the legacy call-site cost estimate. Dead-definition removal separately proves there are no references.
+# Reuse the -O2 inliner's call-site cost estimate. Dead-definition removal separately proves there are no references.
 def xa_air_m4b_inline_plan(cmod):
     locals = xa_cmod_xcmlocals(cmod)
     names = xa_cmod_xcmfunord(cmod)
@@ -17473,12 +13019,8 @@ def xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, jit_note_p):
     )
     return xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, None, jit_note_p)
 
-# M4b Stage 2: select full or shaken AIR runtime, emit trampolines + compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
-def xa_air_m4b_stage2_rt(lmod, cmod0b, uses_jit_p, bclo_refs0):
-    return xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, None)
-
 # True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
-# so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+# so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
 # Get the named export's membership without rebuilding the full ordered exports list.
 def xa_air_m4b_jit_note_p(uses_jit_p, cmod):
     return (
@@ -17740,6 +13282,28 @@ def xa_compile_air_m4b_elf_full(forms, caps_str, shk, pure, o2):
 def xa_compile_air_m4b_elf_packed(forms):
     return xa_compile_air_m4b_elf_full(forms, "all", True, True, None)
 
+# Compile forms at `-O2` into a packed shaken M4b AIR-runtime ELF64 binary (the `alien -O2` build).
+# !caps: (!jit !io !try)
+def xa_compile_air_m4b_elf_o2(forms):
+    return xa_compile_air_m4b_elf_full(forms, "all", True, True, True)
+
+# Compile forms into a packed shaken M4b AIR-runtime ELF64 binary with runtime `requires`/`ensures` checks enabled.
+# !caps: (!jit !io !try)
+def xa_compile_air_m4b_elf_contracts(forms):
+    return xa_compile_air_m4b_elf_full_prof(forms, "all", True, None, True, None, True, None)
+
+# `-O2` twin of `xa-compile-air-m4b-elf-contracts` (runtime contract checks on the `-O2` build).
+# !caps: (!jit !io !try)
+def xa_compile_air_m4b_elf_contracts_o2(forms):
+    return xa_compile_air_m4b_elf_full_prof(forms, "all", True, None, True, True, True, None)
+
+# Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed M4b ELF64 binary with the host actor stash ops
+# (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+# !caps: (!jit !io !try)
+def xa_compile_air_m4b_elf_eval(forms):
+    tc_mode = (True if al_truthy(xa_cli_no_typecheck_p()) else (sym("strict") if al_truthy(xa_cli_strict_types_p()) else None))
+    return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_core(forms, "all", True, None, True, None, None, None, True, tc_mode, None, True), None)
+
 # Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
 # !caps: (!jit !io !try)
 def xa_compile_air_m4b_elf(forms):
@@ -17752,7 +13316,7 @@ def xa_daemon_prefix():
     return None
 
 # Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
-# prefix is unused), so a portable-runtime compiler's daemon never reaches the legacy x86-64 pipeline.
+# prefix is unused).
 # !caps: (!jit !io !try)
 def xa_daemon_compile(forms, _pfx):
     return xa_compile_air_m4b_elf_packed(forms)

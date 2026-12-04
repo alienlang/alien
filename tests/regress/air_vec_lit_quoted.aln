@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A vector literal is quoted data in every pipeline (like '#(...)): symbol, list and quote elements are never
+;; evaluated, nested #(...) literals stay vectors, and only quasiquote unquotes build vectors from runtime values.
+(def main ()
+  (let ((ok 5)
+        (b 7))
+    (list #(ok ok) #('a 1) #((+ 1 2) x) #(#(a b) 1) #(1 #(2 (3 #(4)))) `#(a ,b) `#(a b)
+          (match #(ok 1) (#(ok 1) 'hit) (_ 'miss)) (len #(a b c)) (equal #(ok ok) '#(ok ok)))))

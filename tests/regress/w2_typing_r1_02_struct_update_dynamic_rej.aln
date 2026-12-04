@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,m4b
+;; regress: modes=o1,o2,gc64k,noa64
 (struct (Box a) (val a))
 (def (id a) ((x a)) -> a x)
 (def take-box ((b (Box i64))) -> i64 (box-val b))

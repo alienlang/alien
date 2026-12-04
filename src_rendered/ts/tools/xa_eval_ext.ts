@@ -5905,7 +5905,7 @@ export function xaeCollectSymStrs(xs: unknown, acc: XaeStrList): XaeStrList {
   }
 }
 
-/** Records generic struct/data type-parameter strings in smap under '__all_tparams (matching compiler legacy implicit scope). */
+/** Records generic struct/data type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope). */
 export function xaeSmapAddAllTparams(smap: XaeSymMap, tps: XaeStrList): XaeSymMap {
   if ((tps === null)) {
     return smap;
@@ -9039,7 +9039,7 @@ xaeDefBCap(xaeBMonitor, "monitor", Bangactors, monitor, pid);
  * Security: the interpreter delegates to the host runtime's node-listen / node-connect, so it speaks the identical
  * authenticated transport: 127.0.0.1-only bind (opt-in ALIEN_NODE_BIND), mandatory env ALIEN_NODE_COOKIE (>= 16 bytes)
  * and the mutual HMAC-SHA256 challenge-response handshake (the cookie never crosses the wire) before any frame
- * (see src/xa_rt_actors.aln, rt_nsec_*); sha256 / hmac-sha256 are the same host builtins.
+ * (see src/xa_air_rt_w2_par.aln); sha256 / hmac-sha256 are the same host builtins.
  */
 /** @caps !net */
 export function xaeBNodeListen(args: unknown, genv: unknown): unknown {

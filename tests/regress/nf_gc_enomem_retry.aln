@@ -1,9 +1,8 @@
-;; regress: modes=o1,noair
-;; Fix-Neon-CompGC (review gcx #1, legacy side): a major GC for a large request maps a to-space with room for four
-;; such requests; under a finite RLIMIT_AS that mapping can fail although the collection itself fits. 0b76788 then
-;; died with "Out of memory"; the major GC now retries with the minimal to-space (live + nursery + request). The probe
-;; (10 MiB live, then a 60 MiB request) runs as a legacy -O1 binary under ulimit -v 260000 (KiB), where the 256 MiB
-;; to-space fails and the ~100 MiB minimal one fits.
+;; regress: modes=o1,noa64
+;; A major GC for a large request maps a to-space with room for four such requests; under a finite RLIMIT_AS that
+;; mapping can fail although the collection itself fits, so the major GC retries with the minimal to-space (live +
+;; nursery + request). The probe (10 MiB live, then a 60 MiB request) runs as an -O1 binary under ulimit -v 260000
+;; (KiB), where the 256 MiB to-space fails and the ~100 MiB minimal one fits.
 ;; Probe program source.
 (def er-src ()
   (string-join

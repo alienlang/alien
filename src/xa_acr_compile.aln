@@ -126,7 +126,7 @@
 ;;; ============================================================================
 
 ;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-(def- xa-acr-c-drop-dio-epoll-forms (forms acc)
+(def xa-acr-c-drop-dio-epoll-forms (forms acc)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms))
@@ -135,7 +135,7 @@
       (xa-acr-c-drop-dio-epoll-forms (cdr forms) (if is-ep acc (cons f acc))))))
 
 ;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-(def- xa-acr-c-drop-dio-epoll-sigs (sigs acc)
+(def xa-acr-c-drop-dio-epoll-sigs (sigs acc)
   (if (null sigs)
     (reverse acc)
     (let ((s (car sigs)))

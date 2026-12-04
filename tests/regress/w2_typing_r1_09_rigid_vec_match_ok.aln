@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,m4b
+;; regress: modes=o1,o2,gc64k,eval,noa64
 ;; Both `match` and a direct guard narrow a rigid parameter inside the vector arm only.
 (def (from-match a) ((x a)) -> i64 (match x ((vec y) y) (_ 0)))
 (def (from-guard a) ((x a)) -> i64 (if (vecp x) (vec-ref x 0) 0))

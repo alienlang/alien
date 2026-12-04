@@ -280,7 +280,7 @@
            (src (sh/path-join "tests/acr" (cat name ".aln")))
            (bin-s (sh/path-join work-dir (cat name "_stock_m4b")))
            (is-t03 (equal name "t03_forced_budget1_stress"))
-           (cs (tk/compile-aln stock-comp "air-m4b" nil src bin-s))
+           (cs (tk/compile-aln stock-comp "x86-64" nil src bin-s))
            (tly2 (if (not (fx= (at cs 0) 0))
                    (record-fail tly (cat "stock air-m4b compile: " name)
                      (cat "rc=" (str (at cs 0)) " " (short-diag (at cs 1) (at cs 2))))
