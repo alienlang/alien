@@ -1872,6 +1872,14 @@
     ((equal name "arena-depth")    (list 65496 nil))
     ((equal name "errbuf")         (list 65536 nil))
     ((equal name "efw")            (list 66560 nil))
+    ((equal name "ffi-saved-hp")   (list 70016 nil))
+    ((equal name "ffi-saved-hl")   (list 70024 nil))
+    ((equal name "ffi-host-gs")    (list 70032 nil))
+    ((equal name "ffi-depth")      (list 70040 nil))
+    ((equal name "ffi-last-err")   (list 70048 nil))
+    ((equal name "ffi-saved-fp")   (list 70056 nil))
+    ((equal name "ffi-cleanup-top") (list 70064 nil))
+    ((equal name "ffi-tramp-prev") (list 70072 nil))
     (t nil)))
 
 ;; Returns the qword array capacity of a named TC slot for bounds-checking indexed l.tc.load/l.tc.store.
@@ -2130,7 +2138,7 @@
          (tc (put tc 200 0))
          (tc (put tc 208 0))
          (tc (put tc 216 0))
-         (tc (put tc 496 511))
+         (tc (put tc 496 1023))
          (tc (put tc 65496 0))
          (tc (put tc -1 268500992))
          (tc (put tc -2 536870912)))
@@ -2666,6 +2674,7 @@
 ;; Identifies call, closure, CPU, syscall, symbol-address, and trap ops whose first operand is a bare symbol name.
 (def xaire-op-takes-sym0-p ((op str)) -> bool
   (or (equal op "call") (equal op "call.u") (equal op "call.rt")
+      (equal op "call.ext") (equal op "call.ext.raw")
       (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt")
       (equal op "h.clo.new") (equal op "l.cpu.has") (equal op "l.sys")
       (equal op "l.sym.addr") (equal op "trap")))
@@ -7917,6 +7926,15 @@
            (if (null ok)
              (values nil vals)
              (xaire-exec-clo-call (car vals) (cdr vals) dsts nil st)))))
+
+      ((call.ext call.ext.raw)
+       (if (or (< (xaire-list-len args) 2)
+               (not (eq (car (nth 0 args)) 'imm-sym))
+               (not (eq (car (nth 1 args)) 'imm-i))
+               (< (nth 1 (nth 1 args)) 0))
+         (values nil (list 'trap "arity" (cat op " expects (sym C_NAME) (i nfixed) metadata operands")))
+         (let ((cname (nth 1 (nth 0 args))))
+           (values nil (list 'trap "cap" (cat op " not supported in alien-air-eval interpreter: " cname))))))
 
       (call.rt
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))

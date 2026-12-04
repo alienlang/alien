@@ -311,6 +311,7 @@
            ((equal op "rep-movsq") 55)
            ((equal op "rdtsc") 68)
            ((equal op "ror-ri32") 137)
+           ((equal op "rdgsbase") 177)
            (t (xa-op-id-bad op))))
        (115 (xa-op-id-s op))
        (116
@@ -325,6 +326,7 @@
            ((equal op "unpckhpd-xx") 102)
            (t (xa-op-id-bad op))))
        (118 (xa-op-id-v op))
+       (119 (if (equal op "wrgsbase") 178 (xa-op-id-bad op)))
        (120
          (cond
            ((equal op "xor-rr") 27)
@@ -1253,10 +1255,10 @@
         79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102
         105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
         121 122 123 124 125 126 127 128 129 130 131 133 134 161 162
-        164 165 166 167 168 169 170 171 172 173 174 175 176)
+        164 165 166 167 168 169 170 171 172 173 174 175 176 178)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
-        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148 163)
+        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148 163 177)
        (fx= (nth 1 ins) reg))
       ((76 140 145)
        (fx= (nth 2 ins) reg))
@@ -1717,7 +1719,7 @@
   (case op
     ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 103 104 105 142 150) nil)
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 139 163) '(1 2))
-    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 138 141)
+    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 138 141 177 178)
      '(1))
     ((2 14 38 135 143) '(1))
     ((3 39 136 144 72 73 74) '(3))
@@ -2433,6 +2435,8 @@
       (174 (xa-gas-yyy "  vpor " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       (175 (xa-gas-yyy "  vfmadd213pd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       (176 (xa-gas-yyy "  vfmadd213ps " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+      (177 (xa-cat3 "  rdgsbase " (xa-reg-name (nth 1 ins)) "\n"))
+      (178 (xa-cat3 "  wrgsbase " (xa-reg-name (nth 1 ins)) "\n"))
       (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins)))))))
 
 ;; Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
@@ -2615,7 +2619,7 @@
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
     ((152 153 154 158 159 160)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
-    ((164 165 166 167 172 173 174 175 176) 5)
+    ((164 165 166 167 172 173 174 175 176 177 178) 5)
     (168 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     ((169 170) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
     (171 (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
@@ -2882,7 +2886,13 @@
       (174 (xa-enc-vex-yyy-pp-raw 1 1 0 235 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (175 (xa-enc-vex-yyy-raw 2 1 168 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (176 (xa-enc-vex-yyy-pp-raw 2 1 0 168 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (177 (xa-enc-gsbase-raw 1 (nth 1 ins) acc))
+      (178 (xa-enc-gsbase-raw 3 (nth 1 ins) acc))
       (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+
+;; Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
+(def xa-enc-gsbase-raw (ext r acc)
+  (cons (xa-pk5 243 (xa-rex-b (xa-reg-hi r)) 15 174 (xa-modrm 3 ext (xa-reg-lo r))) acc))
 
 ;; Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
 (def xa-enc-jmps-raw-to (lbl vaddr lbls acc)
@@ -4395,4 +4405,232 @@
   (if (null xs)
     (xa-join-rev acc)
     (xa-chunks-to-hex-loop (cdr xs) (cons (xa-chunk-to-hex (car xs)) acc))))
+
+;; Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.
+(def xa-obj-unpack-pk (val cnt acc)
+  (if (fx<= cnt 0)
+    acc
+    (xa-obj-unpack-pk (fxshr val 8) (fx- cnt 1) (cons (fxand val 255) acc))))
+
+;; Push n zero bytes onto reversed byte list acc.
+(def xa-obj-unpack-zeros (n acc)
+  (if (fx<= n 0)
+    acc
+    (xa-obj-unpack-zeros (fx- n 1) (cons 0 acc))))
+
+;; Push raw bytes of string s[i..lim) onto reversed byte list acc.
+(def xa-obj-unpack-str (s i lim acc)
+  (if (fx>= i lim)
+    acc
+    (xa-obj-unpack-str s (fx+ i 1) lim (cons (char-code-at s i) acc))))
+
+;; Convert a forward-ordered list of packed IR byte chunks into a forward byte list (0..255).
+(def xa-obj-unpack-chunks-loop (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ch (car xs)))
+      (xa-obj-unpack-chunks-loop (cdr xs)
+        (cond
+          ((stringp ch) (xa-obj-unpack-str ch 0 (len ch) acc))
+          ((< ch 0) (xa-obj-unpack-zeros (- 0 ch) acc))
+          (t (xa-obj-unpack-pk ch (fxshr ch 56) acc)))))))
+
+;; Return true when label string starts with '.' (compiler-internal basic-block label).
+(def xa-obj-dot-lbl-p (s)
+  (and (stringp s) (fx> (len s) 0) (fx= (char-code-at s 0) 46)))
+
+;; Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+(def xa-obj-x64-pass1 (insts pos lmap rev-ord)
+  (if (null insts)
+    (list pos lmap (reverse rev-ord))
+    (let* ((ins (car insts))
+           (op (car ins)))
+      (if (fx= op 0)
+        (let ((lbl (nth 1 ins)))
+          (xa-obj-x64-pass1 (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord)))
+        (xa-obj-x64-pass1 (cdr insts) (fx+ pos (xa-inst-size ins pos)) lmap rev-ord)))))
+
+;; Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
+(def xa-obj-x64-next-nondot-off (ord sec-end)
+  (cond
+    ((null ord) sec-end)
+    ((or (not (stringp (car (car ord)))) (xa-obj-dot-lbl-p (car (car ord))))
+     (xa-obj-x64-next-nondot-off (cdr ord) sec-end))
+    (t (cdr (car ord)))))
+
+;; Convert ordered (name . off) pairs into local symbol definitions with accurate function/object st_size.
+(def xa-obj-x64-mk-sec-syms (ord sec sec-end kind acc)
+  (if (null ord)
+    (reverse acc)
+    (let* ((cur (car ord))
+           (nm (car cur))
+           (off (cdr cur)))
+      (if (not (stringp nm))
+        (xa-obj-x64-mk-sec-syms (cdr ord) sec sec-end kind acc)
+        (let ((sz (cond
+                    ((xa-obj-dot-lbl-p nm) 0)
+                    ((eq kind 'func) (fx- (xa-obj-x64-next-nondot-off (cdr ord) sec-end) off))
+                    ((pairp (cdr ord)) (fx- (cdr (car (cdr ord))) off))
+                    (t (fx- sec-end off)))))
+          (xa-obj-x64-mk-sec-syms (cdr ord) sec sec-end kind
+            (cons (list nm sec off (if (fx< sz 0) 0 sz) kind) acc)))))))
+
+;; Look up which section symbol (text, data, bss, or ext) owns lbl, failing closed if undefined.
+(def xa-obj-x64-classify-lbl (lbl text-m data-m bss-m ext-m)
+  (cond
+    ((has text-m lbl) 'text)
+    ((has data-m lbl) 'data)
+    ((has bss-m lbl) 'bss)
+    ((has ext-m lbl) 'ext)
+    (t (error (cat "xa-emit-x64-obj-bundle: undefined symbol reference: " lbl)))))
+
+;; Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+(def xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
+  (if (null insts)
+    (cons (reverse bytes-acc) (reverse rels-acc))
+    (let* ((ins (car insts))
+           (op (car ins))
+           (sz (xa-inst-size ins pos)))
+      (case op
+        (0 (xa-obj-x64-pass2-code (cdr insts) pos text-m data-m bss-m ext-m bytes-acc rels-acc))
+        ((7 9) ;; jmp / call
+         (let ((lbl (nth 1 ins)))
+           (if (has text-m lbl)
+             (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+               (xa-enc-rel5-dst (if (fx= op 9) 232 233) lbl (get text-m lbl) pos bytes-acc) rels-acc)
+             (if (has ext-m lbl)
+               (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+                 (cons (xa-pk1-u32 (if (fx= op 9) 232 233) 0) bytes-acc)
+                 (cons (list (fx+ pos 1) 'x64-plt32 'ext lbl 0 (fx+ pos 5)) rels-acc))
+               (error (cat "xa-emit-x64-obj-bundle: undefined call/jmp target: " lbl))))))
+        ((5 6 8) ;; jcc / jcc-s / jmp-s (intra-.text)
+         (let* ((lbl (if (fx= op 8) (nth 1 ins) (nth 2 ins)))
+                (dst (get text-m lbl)))
+           (if (null dst)
+             (error (cat "xa-emit-x64-obj-bundle: undefined intra-text branch target: " lbl))
+             (let ((nb (case op
+                         (5 (xa-enc-jcc-dst (nth 1 ins) lbl dst pos bytes-acc))
+                         (6 (xa-enc-jccs-raw (nth 1 ins) lbl pos text-m bytes-acc))
+                         (else (xa-enc-jmps-raw-to lbl pos text-m bytes-acc)))))
+               (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb rels-acc)))))
+        ((15 16 17) ;; lea-rip, mov-rrip, mov-ripr -> x64-pc32
+         (let* ((lbl (if (fx= op 17) (nth 1 ins) (nth 2 ins)))
+                (r (if (fx= op 17) (nth 2 ins) (nth 1 ins)))
+                (opc (case op (15 141) (16 139) (else 137)))
+                (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
+                (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
+           (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr)))
+        (47 (error (cat "xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
+        (else
+         (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+           (xa-enc-inst-raw ins pos text-m bytes-acc) rels-acc))))))
+
+;; Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
+(def xa-obj-x64-pass2-data (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
+  (if (null insts)
+    (cons (reverse bytes-acc) (reverse rels-acc))
+    (let* ((ins (car insts))
+           (op (car ins))
+           (sz (xa-inst-size ins pos)))
+      (case op
+        (0 (xa-obj-x64-pass2-data (cdr insts) pos text-m data-m bss-m ext-m bytes-acc rels-acc))
+        (46 (xa-obj-x64-pass2-data (cdr insts) (fx+ pos 8) text-m data-m bss-m ext-m
+              (xa-push-data-u64-raw (nth 1 ins) bytes-acc) rels-acc))
+        (47
+         (let* ((lbl (nth 1 ins))
+                (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m)))
+           (xa-obj-x64-pass2-data (cdr insts) (fx+ pos 8) text-m data-m bss-m ext-m
+             (xa-push-zeros-raw 8 bytes-acc)
+             (cons (list pos skind lbl 0) rels-acc))))
+        (48
+         (let ((s (nth 1 ins)))
+           (xa-obj-x64-pass2-data (cdr insts) (fx+ pos (len s)) text-m data-m bss-m ext-m
+             (xa-push-ascii-raw s bytes-acc) rels-acc)))
+        (49
+         (let ((n (nth 1 ins)))
+           (xa-obj-x64-pass2-data (cdr insts) (fx+ pos n) text-m data-m bss-m ext-m
+             (xa-push-zeros-raw n bytes-acc) rels-acc)))
+        (50
+         (let ((pad (xa-align8-pad pos)))
+           (xa-obj-x64-pass2-data (cdr insts) (fx+ pos pad) text-m data-m bss-m ext-m
+             (xa-push-zeros-raw pad bytes-acc) rels-acc)))
+        (51
+         (let ((pad (xa-align16-pad pos)))
+           (xa-obj-x64-pass2-data (cdr insts) (fx+ pos pad) text-m data-m bss-m ext-m
+             (xa-push-zeros-raw pad bytes-acc) rels-acc)))
+        (else (error (cat "xa-emit-x64-obj-bundle: unsupported .data opcode: " (str op))))))))
+
+;; Build a lookup map from a list of string keys to t.
+(def xa-obj-x64-str-set (xs m)
+  (if (null xs) m (xa-obj-x64-str-set (cdr xs) (put m (car xs) t))))
+
+;; Build a lookup map from an alist of (name . off) pairs and produce corresponding .bss local symbol records.
+(def xa-obj-x64-index-bss (pairs m syms)
+  (if (null pairs)
+    (cons m (reverse syms))
+    (let* ((p (car pairs))
+           (nm (car p))
+           (off (cdr p)))
+      (xa-obj-x64-index-bss (cdr pairs) (put m nm off) (cons (list nm 'bss off 0 'obj) syms)))))
+
+;; Build a name -> sym-record lookup map from local symbol definitions.
+(def xa-obj-x64-sym-map (syms m)
+  (if (null syms) m (xa-obj-x64-sym-map (cdr syms) (put m (nth 0 (car syms)) (car syms)))))
+
+;; Resolve global-defs entries (either symbol name strings or prebuilt 5-tuple records) against local-defs.
+(def xa-obj-x64-resolve-globals (gdefs sym-m acc)
+  (if (null gdefs)
+    (reverse acc)
+    (let ((g (car gdefs)))
+      (if (pairp g)
+        (xa-obj-x64-resolve-globals (cdr gdefs) sym-m (cons g acc))
+        (let ((hit (get sym-m g)))
+          (if (null hit)
+            (error (cat "xa-emit-x64-obj-bundle: exported global symbol not defined: " (str g)))
+            (xa-obj-x64-resolve-globals (cdr gdefs) sym-m (cons hit acc))))))))
+
+;; Look up an optional key in opts alist, returning default when absent.
+(def xa-obj-x64-opt-get (opts key defval)
+  (cond
+    ((null opts) defval)
+    ((and (pairp (car opts)) (equal (car (car opts)) key)) (cdr (car opts)))
+    (t (xa-obj-x64-opt-get (cdr opts) key defval))))
+
+;; Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
+(def xa-emit-x64-obj-bundle (code-insts data-insts bss-size global-defs ext-syms opts)
+  (let* ((ncode (xa-norm-insts code-insts))
+         (ndata (xa-norm-insts data-insts))
+         (cp1 (xa-obj-x64-pass1 ncode 0 (map) nil))
+         (text-sz (nth 0 cp1))
+         (text-m (nth 1 cp1))
+         (text-ord (nth 2 cp1))
+         (dp1 (xa-obj-x64-pass1 ndata 0 (map) nil))
+         (data-sz (nth 0 dp1))
+         (data-m (nth 1 dp1))
+         (data-ord (nth 2 dp1))
+         (bss-pairs0 (xa-obj-x64-opt-get opts 'bss-labels nil))
+         (bss-pairs (if (null (assoc "xa_bss_base" bss-pairs0))
+                      (cons (cons "xa_bss_base" 0) bss-pairs0)
+                      bss-pairs0))
+         (bss-r (xa-obj-x64-index-bss bss-pairs (map) nil))
+         (bss-m (car bss-r))
+         (bss-syms (cdr bss-r))
+         (ext-m (xa-obj-x64-str-set ext-syms (map)))
+         (text-syms (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
+         (data-syms (xa-obj-x64-mk-sec-syms data-ord 'data data-sz 'obj nil))
+         (local-defs (append text-syms (append data-syms bss-syms)))
+         (sym-m (xa-obj-x64-sym-map local-defs (map)))
+         (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
+         (cp2 (xa-obj-x64-pass2-code ncode 0 text-m data-m bss-m ext-m nil nil))
+         (text-bytes (xa-obj-unpack-chunks-loop (car cp2) nil))
+         (trelocs (cdr cp2))
+         (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
+         (data-bytes (xa-obj-unpack-chunks-loop (car dp2) nil))
+         (drelocs (cdr dp2))
+         (lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
+         (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx "")))
+    (list "x86-64" "linux" "elf64" lib-p lib-pfx 0 0
+          text-bytes data-bytes bss-size
+          trelocs drelocs local-defs gdefs-resolved ext-syms)))
 

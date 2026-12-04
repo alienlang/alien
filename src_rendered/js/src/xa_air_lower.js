@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 859 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 867 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2644,7 +2644,20 @@ function xaAirLScanTopLoop(forms, fnSigs, defsRev, topsRev, topFnName) {
             return xaAirLScanTopLoop(rem, nsigs, cons(d, defsRev), topsRev, topFnName);
           }
         }
+      } else if (al_equal(hn, "extern-c")) {
+        const d = xaFfiParseExtern(f);
+        const anm = xaFfiExtAlienName(d);
+        const csym = xaFfiExtCSym(d);
+        const ps = xaFfiExtParams(d);
+        const rty = xaFfiExtRet(d);
+        if (al_truthy(xaSbHasP(anm, fnSigs))) {
+          return xaAirErr(("air-lower: duplicate function " + anm));
+        } else {
+          const nsigs = xaSbPut(anm, [xaFfiListLen(ps), 1n, 512n, null, null, null, sym("extern-c"), csym, ps, rty], fnSigs);
+          return xaAirLScanTopLoop(rem, nsigs, defsRev, topsRev, topFnName);
+        }
       } else if ((al_equal(hn, "export") ||
+        al_equal(hn, "export-c") ||
         al_equal(hn, "module") ||
         al_equal(hn, "import") ||
         al_equal(hn, "declare"))) {
@@ -2914,6 +2927,24 @@ function xaAirLRtBuiltinLo(hn) {
     return [2n, 2n, "rt_b_f64_eq", null];
   } else if (al_equal(hn, "format-sexp")) {
     return [1n, 1n, "rt_b_format_sexp", null];
+  } else if (al_equal(hn, "ffi-ptr-add")) {
+    return [2n, 2n, "rt_ffi_ptr_add", "ffi"];
+  } else if (al_equal(hn, "ffi-read-bytes")) {
+    return [2n, 2n, "rt_ffi_read_bytes", "ffi"];
+  } else if (al_equal(hn, "ffi-write-bytes")) {
+    return [3n, 3n, "rt_ffi_write_bytes", "ffi"];
+  } else if (al_equal(hn, "ffi-read-str")) {
+    return [2n, 2n, "rt_ffi_read_str", "ffi"];
+  } else if (al_equal(hn, "ffi-read-cstr")) {
+    return [2n, 2n, "rt_ffi_read_cstr", "ffi"];
+  } else if (al_equal(hn, "ffi-read-i64")) {
+    return [2n, 2n, "rt_ffi_read_i64", "ffi"];
+  } else if (al_equal(hn, "ffi-write-i64")) {
+    return [3n, 3n, "rt_ffi_write_i64", "ffi"];
+  } else if (al_equal(hn, "ffi-read-f64")) {
+    return [2n, 2n, "rt_ffi_read_f64", "ffi"];
+  } else if (al_equal(hn, "ffi-write-f64")) {
+    return [3n, 3n, "rt_ffi_write_f64", "ffi"];
   } else if (al_equal(hn, "cli-args")) {
     return [0n, 0n, "rt_b_cli_args", "io"];
   } else if (al_equal(hn, "append-file")) {
@@ -4543,6 +4574,32 @@ function xaAirLFinishArgs(tag, data, vnames, env, kstk, st) {
       const r = xaAirLEmit1Attrs("r", "val", "call.rt", callArgs, attrs, st1);
       return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
     }
+  } else if (al_eq(tag, sym("prim-ffi-null-ptr"))) {
+    const r = xaAirLEmitInt(0n, st);
+    return xaAirLReturn([sym("ok"), head(r)], nth(0n, data), nth(1n, data), kstk, tail(r));
+  } else if (al_eq(tag, sym("prim-ffi-ptr-null-p"))) {
+    const rz = xaAirLEmitInt(0n, st);
+    const rc = xaAirLEmit1("c", "b1", "h.eq", [[sym("var"), head(vnames)], [sym("var"), head(rz)]], tail(rz));
+    const rb = xaAirLB1ToVal(head(rc), tail(rc));
+    return xaAirLReturn([sym("ok"), head(rb)], nth(0n, data), nth(1n, data), kstk, tail(rb));
+  } else if (al_eq(tag, sym("call-ext"))) {
+    const csym = nth(0n, data);
+    const params = nth(1n, data);
+    const rty = nth(2n, data);
+    const inTail = nth(3n, data);
+    const wantMv = nth(4n, data);
+    const st0 = xaAirLStAddCap(st, 512n);
+    const mr = xaAirLExtMarshalArgs(vnames, params, null, 0n, st0);
+    const rawOps = nth(0n, mr);
+    const cstrCnt = nth(1n, mr);
+    const st1 = nth(2n, mr);
+    const cargs = cons([sym("imm-sym"), csym], cons([sym("imm-i"), 0n], rawOps));
+    const attrs = [["cap", "ffi"]];
+    const cr = xaAirLExtEmitCall(rty, cargs, attrs, st1);
+    const rawRet = head(cr);
+    const st2 = xaAirLExtEmitCleanups(cstrCnt, tail(cr));
+    const ur = xaAirLExtUnmarshalRet(rty, rawRet, st2);
+    return xaAirLReturn([sym("ok"), head(ur)], inTail, wantMv, kstk, tail(ur));
   } else if (al_eq(tag, sym("prim-error"))) {
     if ((vnames === null)) {
       const rm = xaAirLEmitStrConst("error", st);
@@ -4845,6 +4902,18 @@ function xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, 
     } else {
       return xaAirOk([sym("prim-map"), [inTail, wantMv]]);
     }
+  } else if (al_equal(fnName, "ffi-null-ptr")) {
+    if ((!(argc === 0n))) {
+      return xaAirLArityErr(fnName, 0n, 0n, argc);
+    } else {
+      return xaAirOk([sym("prim-ffi-null-ptr"), [inTail, wantMv]]);
+    }
+  } else if (al_equal(fnName, "ffi-ptr-null?")) {
+    if ((!(argc === 1n))) {
+      return xaAirLArityErr(fnName, 1n, 1n, argc);
+    } else {
+      return xaAirOk([sym("prim-ffi-ptr-null-p"), [inTail, wantMv]]);
+    }
   } else if ((al_equal(fnName, "error") || al_equal(fnName, "__xa_contract_fail"))) {
     return xaAirOk([sym("prim-error"), null]);
   } else if ((!(xaAirLRtBuiltin(fnName) === null))) {
@@ -4901,6 +4970,8 @@ function xaAirLPlanCallOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pur
     const fcaps = nth(2n, sig);
     if ((!(argc === arity))) {
       return xaAirLArityErr(fnName, arity, arity, argc);
+    } else if (((xaListLen(sig) > 6n) && al_eq(nth(6n, sig), sym("extern-c")))) {
+      return xaAirOk([sym("call-ext"), [nth(7n, sig), nth(8n, sig), nth(9n, sig), inTail, wantMv]]);
     } else if ((argc > 1030n)) {
       return xaAirErr("Too many call arguments (max 1030)");
     } else {
@@ -9632,6 +9703,127 @@ function xaAirLFixEffects(fns) {
   return xaAirLFixEffectsOpts(fns, null);
 }
 
+/** Marshal one evaluated Alien `val` argument into its raw C-ABI AIR scalar for `call.ext`. */
+function xaAirLExtMarshalOne(v, ty, st) {
+  if (al_equal(ty, "i64")) {
+    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i64"], [sym("var"), v]], st);
+  } else if ((al_equal(ty, "u64") || al_equal(ty, "c-ptr"))) {
+    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_u64"], [sym("var"), v]], st);
+  } else if (al_equal(ty, "i32")) {
+    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i32"], [sym("var"), v]], st);
+  } else if (al_equal(ty, "u32")) {
+    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_u32"], [sym("var"), v]], st);
+  } else if (al_equal(ty, "f64")) {
+    return xaAirLEmit1("fa", "f64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_f64"], [sym("var"), v]], st);
+  } else if (al_equal(ty, "f32")) {
+    return xaAirLEmit1("fa", "f32", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_f32"], [sym("var"), v]], st);
+  } else if (al_equal(ty, "bool")) {
+    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_bool"], [sym("var"), v]], st);
+  } else if (al_equal(ty, "c-str")) {
+    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_cstr_buf"], [sym("var"), v]], st);
+  } else {
+    return xaAirLEmit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i64"], [sym("var"), v]], st);
+  }
+}
+
+/** Tail-recursively marshal all evaluated Alien arguments of an `extern-c` call into raw AIR operands, counting `c-str` args. */
+function xaAirLExtMarshalArgs(vnames, params, acc, cstrCnt, st) {
+  if (((vnames === null) || (params === null))) {
+    return [reverse(acc), cstrCnt, st];
+  } else {
+    const ty = tail(head(params));
+    const r = xaAirLExtMarshalOne(head(vnames), ty, st);
+    const nc = (al_equal(ty, "c-str") ? al_wrap((cstrCnt + 1n)) : cstrCnt);
+    return xaAirLExtMarshalArgs(tail(vnames), tail(params), cons([sym("var"), head(r)], acc), nc, tail(r));
+  }
+}
+
+/** Emit the `call.ext` instruction with raw return type matching `rty` (or 0 dsts for `"void"`). */
+function xaAirLExtEmitCall(rty, cargs, attrs, st) {
+  if (al_equal(rty, "void")) {
+    return cons(null, xaAirLEmitInst(xaAirMkInst(null, "call.ext", cargs, null, null, attrs), st));
+  } else if (al_equal(rty, "f64")) {
+    return xaAirLEmit1Attrs("er", "f64", "call.ext", cargs, attrs, st);
+  } else if (al_equal(rty, "f32")) {
+    return xaAirLEmit1Attrs("er", "f32", "call.ext", cargs, attrs, st);
+  } else {
+    return xaAirLEmit1Attrs("er", "i64", "call.ext", cargs, attrs, st);
+  }
+}
+
+/** Emit `cnt` calls to `rt_ffi_cleanup_pop_one` to unwind temporary `c-str` argument buffers after `call.ext`. */
+function xaAirLExtEmitCleanups(cnt, st) {
+  if ((cnt <= 0n)) {
+    return st;
+  } else {
+    return xaAirLExtEmitCleanups(al_wrap((cnt - 1n)), xaAirLEmit0("call.rt", [[sym("imm-sym"), "rt_ffi_cleanup_pop_one"]], st));
+  }
+}
+
+/** Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`. */
+function xaAirLExtUnmarshalRet(rty, rawV, st) {
+  if (al_equal(rty, "void")) {
+    return xaAirLEmitNil(st);
+  } else if (al_equal(rty, "i64")) {
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_i64_to_val"], [sym("var"), rawV]], st);
+  } else if ((al_equal(rty, "u64") || al_equal(rty, "c-ptr"))) {
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), rawV]], st);
+  } else if (al_equal(rty, "i32")) {
+    const r1 = xaAirLEmit1("s1", "i64", "l.shl", [[sym("var"), rawV], [sym("imm-i"), 32n]], st);
+    const r2 = xaAirLEmit1("s2", "i64", "l.sar", [[sym("var"), head(r1)], [sym("imm-i"), 32n]], tail(r1));
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_i64_to_val"], [sym("var"), head(r2)]], tail(r2));
+  } else if (al_equal(rty, "u32")) {
+    const r1 = xaAirLEmit1("u1", "i64", "l.and", [[sym("var"), rawV], [sym("imm-i"), 4294967295n]], st);
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), head(r1)]], tail(r1));
+  } else if (al_equal(rty, "f64")) {
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), rawV]], st);
+  } else if (al_equal(rty, "f32")) {
+    const r1 = xaAirLEmit1("fd", "f64", "l.cvt.f64.f32", [[sym("var"), rawV]], st);
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), head(r1)]], tail(r1));
+  } else if (al_equal(rty, "bool")) {
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), rawV]], st);
+  } else {
+    return xaAirLEmitNil(st);
+  }
+}
+
+/** Test whether any signature entry in `fn-sigs` represents an `(extern-c ...)` declaration. */
+function xaAirLHasExternCSigsLoop(ks, fnSigs) {
+  if ((ks === null)) {
+    return null;
+  } else {
+    const sig = xaSbGetVal(head(ks), fnSigs);
+    if ((pairp(sig) && (xaListLen(sig) > 6n) && al_eq(nth(6n, sig), sym("extern-c")))) {
+      return true;
+    } else {
+      return xaAirLHasExternCSigsLoop(tail(ks), fnSigs);
+    }
+  }
+}
+
+/** Return true when `fn-sigs` contains at least one `(extern-c ...)` declaration. */
+function xaAirLHasExternCSigsP(fnSigs) {
+  if ((fnSigs === null)) {
+    return null;
+  } else {
+    return xaAirLHasExternCSigsLoop(mapKeys(fnSigs), fnSigs);
+  }
+}
+
+/** Seed `fn-sigs` with `(extern-c ...)` declarations collected on `cmod`. */
+function xaAirLCmodAddExterns(exts, fnSigs) {
+  if ((exts === null)) {
+    return fnSigs;
+  } else {
+    const d = head(exts);
+    const anm = xaFfiExtAlienName(d);
+    const csym = xaFfiExtCSym(d);
+    const ps = xaFfiExtParams(d);
+    const rty = xaFfiExtRet(d);
+    return xaAirLCmodAddExterns(tail(exts), xaSbPut(anm, [xaFfiListLen(ps), 1n, 512n, null, null, null, sym("extern-c"), csym, ps, rty], fnSigs));
+  }
+}
+
 /**
  * Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
  * pure-closure flag, and external function signatures.
@@ -9662,6 +9854,7 @@ function xaAirLowerModFormsExt(modName, forms, topFnName, pureCloVerified, extSi
     } else {
       const fnSigs = nth(0n, tail(sr));
       const defs = nth(1n, tail(sr));
+      const hasExt = xaAirLHasExternCSigsP(fnSigs);
       const st0 = xaAirLMkSt(fnSigs, new Map(), null, 0n);
       const st0a = xaAirLStSetOpts(st0, pureCloVerified, null, null, tfn);
       const lr = xaAirLLowerDefsLoop(defs, st0a, null);
@@ -9670,8 +9863,9 @@ function xaAirLowerModFormsExt(modName, forms, topFnName, pureCloVerified, extSi
       } else {
         const fns0 = head(tail(lr));
         const data = tail(tail(lr));
-        const fns = xaAirLFixEffects(fns0);
-        return xaAirOk(xaAirMkMod(mn, data, fns, ["target-independent"]));
+        const fns = xaAirLFixEffectsOpts(fns0, hasExt);
+        const mattrs = (al_truthy(hasExt) ? ["target-independent", "privileged"] : ["target-independent"]);
+        return xaAirOk(xaAirMkMod(mn, data, fns, mattrs));
       }
     }
   }
@@ -13169,7 +13363,10 @@ function xaAirLScanCmod(cmod0, topFn, extSigs) {
   })()));
   const tt = xaCmodTyptbl(cmod);
   const ftypes = ((tt === null) ? null : head(tt));
-  const dr = xaAirLCmodScanDefsLoop(xaCmodXcmfunord(cmod), xaCmodXcmfuns(cmod), cmod, ftypes, xaCmodFncaps(cmod), xaCmodTraceFn(cmod), ((extSigs === null) ? new Map() : extSigs), null);
+  const ffi = xaCmodFfi(cmod);
+  const exts = (pairp(ffi) ? head(ffi) : null);
+  const sigsSeed = xaAirLCmodAddExterns(exts, ((extSigs === null) ? new Map() : extSigs));
+  const dr = xaAirLCmodScanDefsLoop(xaCmodXcmfunord(cmod), xaCmodXcmfuns(cmod), cmod, ftypes, xaCmodFncaps(cmod), xaCmodTraceFn(cmod), sigsSeed, null);
   if (al_truthy(xaAirErrP(dr))) {
     return dr;
   } else {
@@ -13230,6 +13427,7 @@ function xaAirLLowerModCmodOpts(cmod, topFn, opts) {
   } else {
     const fnSigs = nth(0n, tail(sr));
     const defs = nth(1n, tail(sr));
+    const hasExt = xaAirLHasExternCSigsP(fnSigs);
     const st0 = xaAirLMkSt(fnSigs, new Map(), null, 0n);
     const st0a = xaAirLStSetOpts(st0, pureCloVerified, null, null, tfn);
     const lr = xaAirLLowerDefsLoop(defs, st0a, null);
@@ -13238,8 +13436,9 @@ function xaAirLLowerModCmodOpts(cmod, topFn, opts) {
     } else {
       const fns0 = head(tail(lr));
       const data = tail(tail(lr));
-      const fns = xaAirLFixEffects(fns0);
-      return xaAirOk(xaAirMkMod(mn, data, fns, ["target-independent"]));
+      const fns = xaAirLFixEffectsOpts(fns0, hasExt);
+      const mattrs = (al_truthy(hasExt) ? ["target-independent", "privileged"] : ["target-independent"]);
+      return xaAirOk(xaAirMkMod(mn, data, fns, mattrs));
     }
   }
 }
@@ -13276,7 +13475,8 @@ function xaAirLowerToText(modName, src) {
     return lr;
   } else {
     const mod = tail(lr);
-    const vr = xaAirVerifyMod(mod);
+    const privP = xaAirVHasAttrP(xaAirModAttrs(mod), "privileged");
+    const vr = xaAirVerifyModOpts(mod, privP);
     if ((head(vr) === null)) {
       return xaAirErr(xaAirLJoinErrs(nth(1n, vr), ""));
     } else {
@@ -19724,7 +19924,8 @@ function xaAirLowerToLModForms(modName, forms, topFnName) {
     return hr;
   } else {
     const hmod = tail(hr);
-    const vr1 = xaAirVerifyMod(hmod);
+    const privP = xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged");
+    const vr1 = xaAirVerifyModOpts(hmod, privP);
     if ((head(vr1) === null)) {
       return xaAirErr(xaAirLJoinErrs(nth(1n, vr1), ""));
     } else {
@@ -19733,7 +19934,7 @@ function xaAirLowerToLModForms(modName, forms, topFnName) {
         return lr;
       } else {
         const lmod = tail(lr);
-        const vr2 = xaAirVerifyMod(lmod);
+        const vr2 = xaAirVerifyModOpts(lmod, privP);
         if ((head(vr2) === null)) {
           return xaAirErr(xaAirLJoinErrs(nth(1n, vr2), ""));
         } else {

@@ -1604,7 +1604,17 @@
                      (xa-air-err (cat "air-lower: duplicate function " fnm))
                      (let ((nsigs (xa-sb-put fnm (list (xa-list-len (nth 1 d)) (nth 2 d) (nth 3 d) (nth 7 d)) fn-sigs)))
                        (xa-air-l-scan-top-loop rem nsigs (cons d defs-rev) tops-rev top-fn-name)))))))
-            ((or (equal hn "export") (equal hn "module") (equal hn "import") (equal hn "declare"))
+            ((equal hn "extern-c")
+             (let* ((d (xa-ffi-parse-extern f))
+                    (anm (xa-ffi-ext-alien-name d))
+                    (csym (xa-ffi-ext-c-sym d))
+                    (ps (xa-ffi-ext-params d))
+                    (rty (xa-ffi-ext-ret d)))
+               (if (xa-sb-has-p anm fn-sigs)
+                 (xa-air-err (cat "air-lower: duplicate function " anm))
+                 (let ((nsigs (xa-sb-put anm (list (xa-ffi-list-len ps) 1 512 nil nil nil 'extern-c csym ps rty) fn-sigs)))
+                   (xa-air-l-scan-top-loop rem nsigs defs-rev tops-rev top-fn-name)))))
+            ((or (equal hn "export") (equal hn "export-c") (equal hn "module") (equal hn "import") (equal hn "declare"))
              (xa-air-l-scan-top-loop rem fn-sigs defs-rev tops-rev top-fn-name))
             (t
              (xa-air-l-scan-top-loop rem fn-sigs defs-rev (cons f tops-rev) top-fn-name))))
@@ -1761,6 +1771,15 @@
     ((equal hn "f64>")             (list 2 2  "rt_b_f64_gt" nil))
     ((equal hn "f64=")             (list 2 2  "rt_b_f64_eq" nil))
     ((equal hn "format-sexp")      (list 1 1  "rt_b_format_sexp" nil))
+    ((equal hn "ffi-ptr-add")      (list 2 2  "rt_ffi_ptr_add" "ffi"))
+    ((equal hn "ffi-read-bytes")   (list 2 2  "rt_ffi_read_bytes" "ffi"))
+    ((equal hn "ffi-write-bytes")  (list 3 3  "rt_ffi_write_bytes" "ffi"))
+    ((equal hn "ffi-read-str")     (list 2 2  "rt_ffi_read_str" "ffi"))
+    ((equal hn "ffi-read-cstr")    (list 2 2  "rt_ffi_read_cstr" "ffi"))
+    ((equal hn "ffi-read-i64")     (list 2 2  "rt_ffi_read_i64" "ffi"))
+    ((equal hn "ffi-write-i64")    (list 3 3  "rt_ffi_write_i64" "ffi"))
+    ((equal hn "ffi-read-f64")     (list 2 2  "rt_ffi_read_f64" "ffi"))
+    ((equal hn "ffi-write-f64")    (list 3 3  "rt_ffi_write_f64" "ffi"))
     ((equal hn "cli-args")         (list 0 0  "rt_b_cli_args" "io"))
     ((equal hn "append-file")      (list 2 2  "rt_b_append_file" "fs-rw"))
     ((equal hn "__xa_b_f64")       (list 1 1  "rt_b_f64" nil))
@@ -3008,6 +3027,33 @@
          (t
           (let ((r (xa-air-l-emit1-attrs "r" "val" "call.rt" call-args attrs st1)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r)))))))
+    ((eq tag 'prim-ffi-null-ptr)
+     (let ((r (xa-air-l-emit-int 0 st)))
+       (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
+    ((eq tag 'prim-ffi-ptr-null-p)
+     (let* ((rz (xa-air-l-emit-int 0 st))
+            (rc (xa-air-l-emit1 "c" "b1" "h.eq"
+                  (list (list 'var (car vnames)) (list 'var (car rz))) (cdr rz)))
+            (rb (xa-air-l-b1-to-val (car rc) (cdr rc))))
+       (xa-air-l-return (list 'ok (car rb)) (nth 0 data) (nth 1 data) kstk (cdr rb))))
+    ((eq tag 'call-ext)
+     (let* ((csym (nth 0 data))
+            (params (nth 1 data))
+            (rty (nth 2 data))
+            (in-tail (nth 3 data))
+            (want-mv (nth 4 data))
+            (st0 (xa-air-l-st-add-cap st 512))
+            (mr (xa-air-l-ext-marshal-args vnames params nil 0 st0))
+            (raw-ops (nth 0 mr))
+            (cstr-cnt (nth 1 mr))
+            (st1 (nth 2 mr))
+            (cargs (cons (list 'imm-sym csym) (cons (list 'imm-i 0) raw-ops)))
+            (attrs (list (list "cap" "ffi")))
+            (cr (xa-air-l-ext-emit-call rty cargs attrs st1))
+            (raw-ret (car cr))
+            (st2 (xa-air-l-ext-emit-cleanups cstr-cnt (cdr cr)))
+            (ur (xa-air-l-ext-unmarshal-ret rty raw-ret st2)))
+       (xa-air-l-return (list 'ok (car ur)) in-tail want-mv kstk (cdr ur))))
     ((eq tag 'prim-error)
      (if (null vnames)
        (let* ((rm (xa-air-l-emit-str-const "error" st))
@@ -3273,6 +3319,14 @@
      (if (not (fx= (mod argc 2) 0))
        (xa-air-err "air-lower: map literal requires even number of args")
        (xa-air-ok (list 'prim-map (list in-tail want-mv)))))
+    ((equal fn-name "ffi-null-ptr")
+     (if (not (fx= argc 0))
+       (xa-air-l-arity-err fn-name 0 0 argc)
+       (xa-air-ok (list 'prim-ffi-null-ptr (list in-tail want-mv)))))
+    ((equal fn-name "ffi-ptr-null?")
+     (if (not (fx= argc 1))
+       (xa-air-l-arity-err fn-name 1 1 argc)
+       (xa-air-ok (list 'prim-ffi-ptr-null-p (list in-tail want-mv)))))
     ((or (equal fn-name "error") (equal fn-name "__xa_contract_fail"))
      (xa-air-ok (list 'prim-error nil)))
     ((not (null (xa-air-l-rt-builtin fn-name)))
@@ -3315,7 +3369,7 @@
      (if (fx> argc 1030)
        (xa-air-err "Too many call arguments (max 1030)")
        (xa-air-ok (list 'call-clo-sym (list in-tail want-mv)))))
-    ;; 2. User-defined functions shadow builtins
+    ;; 2. User-defined functions and extern-c declarations shadow builtins
     ((xa-sb-has-p fn-name fn-sigs)
      (let* ((sig (xa-sb-get-val fn-name fn-sigs))
             (arity (nth 0 sig))
@@ -3324,6 +3378,8 @@
        (cond
          ((not (fx= argc arity))
           (xa-air-l-arity-err fn-name arity arity argc))
+         ((and (fx> (xa-list-len sig) 6) (eq (nth 6 sig) 'extern-c))
+          (xa-air-ok (list 'call-ext (list (nth 7 sig) (nth 8 sig) (nth 9 sig) in-tail want-mv))))
          ((fx> argc 1030)
           (xa-air-err "Too many call arguments (max 1030)"))
          (t
@@ -7122,6 +7178,107 @@
 ;;; 7. Public Entry Points (AST -> AIR-H)
 ;;; ============================================================================
 
+;; Marshal one evaluated Alien `val` argument into its raw C-ABI AIR scalar for `call.ext`.
+(def xa-air-l-ext-marshal-one (v ty st)
+  (cond
+    ((equal ty "i64")
+     (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v)) st))
+    ((or (equal ty "u64") (equal ty "c-ptr"))
+     (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_u64") (list 'var v)) st))
+    ((equal ty "i32")
+     (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_i32") (list 'var v)) st))
+    ((equal ty "u32")
+     (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_u32") (list 'var v)) st))
+    ((equal ty "f64")
+     (xa-air-l-emit1 "fa" "f64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_f64") (list 'var v)) st))
+    ((equal ty "f32")
+     (xa-air-l-emit1 "fa" "f32" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_f32") (list 'var v)) st))
+    ((equal ty "bool")
+     (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_bool") (list 'var v)) st))
+    ((equal ty "c-str")
+     (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_cstr_buf") (list 'var v)) st))
+    (t
+     (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v)) st))))
+
+;; Tail-recursively marshal all evaluated Alien arguments of an `extern-c` call into raw AIR operands, counting `c-str` args.
+(def xa-air-l-ext-marshal-args (vnames params acc cstr-cnt st)
+  (if (or (null vnames) (null params))
+    (list (reverse acc) cstr-cnt st)
+    (let* ((ty (cdr (car params)))
+           (r (xa-air-l-ext-marshal-one (car vnames) ty st))
+           (nc (if (equal ty "c-str") (fx+ cstr-cnt 1) cstr-cnt)))
+      (xa-air-l-ext-marshal-args (cdr vnames) (cdr params) (cons (list 'var (car r)) acc) nc (cdr r)))))
+
+;; Emit the `call.ext` instruction with raw return type matching `rty` (or 0 dsts for `"void"`).
+(def xa-air-l-ext-emit-call (rty cargs attrs st)
+  (cond
+    ((equal rty "void")
+     (cons nil (xa-air-l-emit-inst (xa-air-mk-inst nil "call.ext" cargs nil nil attrs) st)))
+    ((equal rty "f64")
+     (xa-air-l-emit1-attrs "er" "f64" "call.ext" cargs attrs st))
+    ((equal rty "f32")
+     (xa-air-l-emit1-attrs "er" "f32" "call.ext" cargs attrs st))
+    (t
+     (xa-air-l-emit1-attrs "er" "i64" "call.ext" cargs attrs st))))
+
+;; Emit `cnt` calls to `rt_ffi_cleanup_pop_one` to unwind temporary `c-str` argument buffers after `call.ext`.
+(def xa-air-l-ext-emit-cleanups (cnt st)
+  (if (fx<= cnt 0)
+    st
+    (xa-air-l-ext-emit-cleanups (fx- cnt 1)
+      (xa-air-l-emit-0 "call.rt" (list (list 'imm-sym "rt_ffi_cleanup_pop_one")) st))))
+
+;; Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+(def xa-air-l-ext-unmarshal-ret (rty raw-v st)
+  (cond
+    ((equal rty "void") (xa-air-l-emit-nil st))
+    ((equal rty "i64")
+     (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_i64_to_val") (list 'var raw-v)) st))
+    ((or (equal rty "u64") (equal rty "c-ptr"))
+     (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_u64_to_val") (list 'var raw-v)) st))
+    ((equal rty "i32")
+     (let* ((r1 (xa-air-l-emit1 "s1" "i64" "l.shl" (list (list 'var raw-v) (list 'imm-i 32)) st))
+            (r2 (xa-air-l-emit1 "s2" "i64" "l.sar" (list (list 'var (car r1)) (list 'imm-i 32)) (cdr r1))))
+       (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_i64_to_val") (list 'var (car r2))) (cdr r2))))
+    ((equal rty "u32")
+     (let ((r1 (xa-air-l-emit1 "u1" "i64" "l.and" (list (list 'var raw-v) (list 'imm-i 4294967295)) st)))
+       (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_u64_to_val") (list 'var (car r1))) (cdr r1))))
+    ((equal rty "f64")
+     (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_box_f64") (list 'var raw-v)) st))
+    ((equal rty "f32")
+     (let ((r1 (xa-air-l-emit1 "fd" "f64" "l.cvt.f64.f32" (list (list 'var raw-v)) st)))
+       (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_box_f64") (list 'var (car r1))) (cdr r1))))
+    ((equal rty "bool")
+     (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_bool_to_val") (list 'var raw-v)) st))
+    (t (xa-air-l-emit-nil st))))
+
+;; Test whether any signature entry in `fn-sigs` represents an `(extern-c ...)` declaration.
+(def xa-air-l-has-extern-c-sigs-loop (ks fn-sigs)
+  (if (null ks)
+    nil
+    (let ((sig (xa-sb-get-val (car ks) fn-sigs)))
+      (if (and (pairp sig) (fx> (xa-list-len sig) 6) (eq (nth 6 sig) 'extern-c))
+        t
+        (xa-air-l-has-extern-c-sigs-loop (cdr ks) fn-sigs)))))
+
+;; Return true when `fn-sigs` contains at least one `(extern-c ...)` declaration.
+(def xa-air-l-has-extern-c-sigs-p (fn-sigs)
+  (if (null fn-sigs)
+    nil
+    (xa-air-l-has-extern-c-sigs-loop (map-keys fn-sigs) fn-sigs)))
+
+;; Seed `fn-sigs` with `(extern-c ...)` declarations collected on `cmod`.
+(def xa-air-l-cmod-add-externs (exts fn-sigs)
+  (if (null exts)
+    fn-sigs
+    (let* ((d (car exts))
+           (anm (xa-ffi-ext-alien-name d))
+           (csym (xa-ffi-ext-c-sym d))
+           (ps (xa-ffi-ext-params d))
+           (rty (xa-ffi-ext-ret d)))
+      (xa-air-l-cmod-add-externs (cdr exts)
+        (xa-sb-put anm (list (xa-ffi-list-len ps) 1 512 nil nil nil 'extern-c csym ps rty) fn-sigs)))))
+
 ;; Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 ;; pure-closure flag, and external function signatures.
 (def xa-air-lower-mod-forms-ext (mod-name forms top-fn-name pure-clo-verified ext-sigs)
@@ -7140,6 +7297,7 @@
           sr
           (let* ((fn-sigs (nth 0 (cdr sr)))
                  (defs (nth 1 (cdr sr)))
+                 (has-ext (xa-air-l-has-extern-c-sigs-p fn-sigs))
                  (st0 (xa-air-l-mk-st fn-sigs (map) nil 0))
                  (st0a (xa-air-l-st-set-opts st0 pure-clo-verified nil nil tfn))
                  (lr (xa-air-l-lower-defs-loop defs st0a nil)))
@@ -7147,8 +7305,9 @@
               lr
               (let* ((fns0 (car (cdr lr)))
                      (data (cdr (cdr lr)))
-                     (fns (xa-air-l-fix-effects fns0)))
-                (xa-air-ok (xa-air-mk-mod mn data fns (list "target-independent")))))))))))
+                     (fns (xa-air-l-fix-effects-opts fns0 has-ext))
+                     (mattrs (if has-ext (list "target-independent" "privileged") (list "target-independent"))))
+                (xa-air-ok (xa-air-mk-mod mn data fns mattrs))))))))))
 
 ;; Internal wrapper forwarding module-form lowering with no external signatures.
 (def xa-air-l-lower-mod-forms-opts (mod-name forms top-fn-name pure-clo-verified)
@@ -9385,10 +9544,13 @@
                    (if (stringp ts) ts "xa_main")))))
          (tt (xa-cmod-typtbl cmod))
          (ftypes (if (null tt) nil (car tt)))
+         (ffi (xa-cmod-ffi cmod))
+         (exts (if (pairp ffi) (car ffi) nil))
+         (sigs-seed (xa-air-l-cmod-add-externs exts (if (null ext-sigs) (map) ext-sigs)))
          (dr (xa-air-l-cmod-scan-defs-loop
                (xa-cmod-xcmfunord cmod) (xa-cmod-xcmfuns cmod) cmod
                ftypes (xa-cmod-fncaps cmod) (xa-cmod-trace-fn cmod)
-               (if (null ext-sigs) (map) ext-sigs) nil)))
+               sigs-seed nil)))
     (if (xa-air-err-p dr)
       dr
       (let* ((fn-sigs0 (car (cdr dr)))
@@ -9428,6 +9590,7 @@
       sr
       (let* ((fn-sigs (nth 0 (cdr sr)))
              (defs (nth 1 (cdr sr)))
+             (has-ext (xa-air-l-has-extern-c-sigs-p fn-sigs))
              (st0 (xa-air-l-mk-st fn-sigs (map) nil 0))
              (st0a (xa-air-l-st-set-opts st0 pure-clo-verified nil nil tfn))
              (lr (xa-air-l-lower-defs-loop defs st0a nil)))
@@ -9435,8 +9598,9 @@
           lr
           (let* ((fns0 (car (cdr lr)))
                  (data (cdr (cdr lr)))
-                 (fns (xa-air-l-fix-effects fns0)))
-            (xa-air-ok (xa-air-mk-mod mn data fns (list "target-independent")))))))))
+                 (fns (xa-air-l-fix-effects-opts fns0 has-ext))
+                 (mattrs (if has-ext (list "target-independent" "privileged") (list "target-independent"))))
+            (xa-air-ok (xa-air-mk-mod mn data fns mattrs))))))))
 
 ;; Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
 (def xa-air-lower-mod-forms-opts (mod-name forms top-fn-name pure-clo-verified)
@@ -9463,7 +9627,8 @@
     (if (xa-air-err-p lr)
       lr
       (let* ((mod (cdr lr))
-             (vr (xa-air-verify-mod mod)))
+             (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs mod) "privileged"))
+             (vr (xa-air-verify-mod-opts mod priv-p)))
         (if (null (car vr))
           (xa-air-err (xa-air-l-join-errs (nth 1 vr) ""))
           (xa-air-ok (xa-air-print-mod mod)))))))
@@ -13997,14 +14162,15 @@
     (if (xa-air-err-p hr)
       hr
       (let* ((hmod (cdr hr))
-             (vr1 (xa-air-verify-mod hmod)))
+             (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "privileged"))
+             (vr1 (xa-air-verify-mod-opts hmod priv-p)))
         (if (null (car vr1))
           (xa-air-err (xa-air-l-join-errs (nth 1 vr1) ""))
           (let ((lr (xa-air-h2l-mod hmod)))
             (if (xa-air-err-p lr)
               lr
               (let* ((lmod (cdr lr))
-                     (vr2 (xa-air-verify-mod lmod)))
+                     (vr2 (xa-air-verify-mod-opts lmod priv-p)))
                 (if (null (car vr2))
                   (xa-air-err (xa-air-l-join-errs (nth 1 vr2) ""))
                   (xa-air-ok lmod))))))))))

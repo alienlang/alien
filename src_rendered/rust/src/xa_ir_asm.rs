@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 355 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 373 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -553,6 +553,8 @@ pub fn xa_op_id(op: Val) -> i64 {
                     68
                 } else if (op == "ror-ri32") {
                     137
+                } else if (op == "rdgsbase") {
+                    177
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -582,6 +584,13 @@ pub fn xa_op_id(op: Val) -> i64 {
             }
             118 => {
                 xa_op_id_v(op)
+            }
+            119 => {
+                if (op == "wrgsbase") {
+                    178
+                } else {
+                    xa_op_id_bad(op)
+                }
             }
             120 => {
                 if (op == "xor-rr") {
@@ -2125,10 +2134,10 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, rem: Val) ->
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
             (nth(1, ins) == reg)
         }
         76 | 140 | 145 => {
@@ -2933,7 +2942,7 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 139 | 163 => {
             vec![1, 2]
         }
-        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 138 | 141 => {
+        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 138 | 141 | 177 | 178 => {
             vec![1]
         }
         2 | 14 | 38 | 135 | 143 => {
@@ -4309,6 +4318,12 @@ pub fn xa_gas_inst(ins: Val) -> Val {
         176 => {
             xa_gas_yyy("  vfmadd213ps ", nth(1, ins), nth(2, ins), nth(3, ins))
         }
+        177 => {
+            xa_cat3("  rdgsbase ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        178 => {
+            xa_cat3("  wrgsbase ", xa_reg_name(nth(1, ins)), "\n")
+        }
         _ => {
             xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
         }
@@ -4692,7 +4707,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 4
             }
         }
-        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 => {
+        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 => {
             5
         }
         168 => {
@@ -5413,10 +5428,21 @@ pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         176 => {
             xa_enc_vex_yyy_pp_raw(2, 1, 0, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
+        177 => {
+            xa_enc_gsbase_raw(1, nth(1, ins), acc)
+        }
+        178 => {
+            xa_enc_gsbase_raw(3, nth(1, ins), acc)
+        }
         _ => {
             xa_enc_unary_raw(op, nth(1, ins), acc)
         }
     }
+}
+
+/// Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
+pub fn xa_enc_gsbase_raw(ext: Val, r: Val, acc: Val) -> Val {
+    cons(xa_pk5(243, xa_rex_b(xa_reg_hi(r)), 15, 174, xa_modrm(3, ext, xa_reg_lo(r))), acc)
 }
 
 /// Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
@@ -7527,5 +7553,338 @@ pub fn xa_chunks_to_hex_loop(xs: Vec<Val>, acc: XaIrStrList) -> String {
     } else {
         xa_chunks_to_hex_loop(tail(xs), cons(xa_chunk_to_hex(head(xs)), acc))
     }
+}
+
+/// Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.
+pub fn xa_obj_unpack_pk(val: Val, cnt: Val, acc: Val) -> Val {
+    if (cnt <= 0) {
+        acc
+    } else {
+        xa_obj_unpack_pk((val >> 8), al_wrap((cnt - 1)), cons((val & 255), acc))
+    }
+}
+
+/// Push n zero bytes onto reversed byte list acc.
+pub fn xa_obj_unpack_zeros(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_obj_unpack_zeros(al_wrap((n - 1)), cons(0, acc))
+    }
+}
+
+/// Push raw bytes of string s[i..lim) onto reversed byte list acc.
+pub fn xa_obj_unpack_str(s: Val, i: Val, lim: Val, acc: Val) -> Val {
+    if (i >= lim) {
+        acc
+    } else {
+        xa_obj_unpack_str(s, al_wrap((i + 1)), lim, cons(al_at(s, i), acc))
+    }
+}
+
+/// Convert a forward-ordered list of packed IR byte chunks into a forward byte list (0..255).
+pub fn xa_obj_unpack_chunks_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ch = head(xs);
+        xa_obj_unpack_chunks_loop(tail(xs), (if stringp(ch) { xa_obj_unpack_str(ch, 0, ch.len(), acc) } else { (if (ch < 0) { xa_obj_unpack_zeros((0 - ch), acc) } else { xa_obj_unpack_pk(ch, (ch >> 56), acc) }) }))
+    }
+}
+
+/// Return true when label string starts with '.' (compiler-internal basic-block label).
+pub fn xa_obj_dot_lbl_p(s: Val) -> Val {
+    (stringp(s) && ((s.len() > 0) && (al_at(s, 0) == 46)))
+}
+
+/// Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+pub fn xa_obj_x64_pass1(insts: Val, pos: Val, lmap: Val, rev_ord: Val) -> Val {
+    if insts.is_none() {
+        vec![pos, lmap, reverse(rev_ord)]
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        if (op == 0) {
+            let lbl = nth(1, ins);
+            xa_obj_x64_pass1(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord))
+        } else {
+            xa_obj_x64_pass1(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), lmap, rev_ord)
+        }
+    }
+}
+
+/// Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
+pub fn xa_obj_x64_next_nondot_off(ord: Val, sec_end: Val) -> Val {
+    if ord.is_none() {
+        sec_end
+    } else if ((!stringp(head(head(ord)))) || al_truthy(xa_obj_dot_lbl_p(head(head(ord))))) {
+        xa_obj_x64_next_nondot_off(tail(ord), sec_end)
+    } else {
+        tail(head(ord))
+    }
+}
+
+/// Convert ordered (name . off) pairs into local symbol definitions with accurate function/object st_size.
+pub fn xa_obj_x64_mk_sec_syms(ord: Val, sec: Val, sec_end: Val, kind: Val, acc: Val) -> Val {
+    if ord.is_none() {
+        reverse(acc)
+    } else {
+        let cur = head(ord);
+        let nm = head(cur);
+        let off = tail(cur);
+        if (!stringp(nm)) {
+            xa_obj_x64_mk_sec_syms(tail(ord), sec, sec_end, kind, acc)
+        } else {
+            let sz = (if al_truthy(xa_obj_dot_lbl_p(nm)) { 0 } else { (if al_eq(kind, sym("func")) { al_wrap((xa_obj_x64_next_nondot_off(tail(ord), sec_end) - off)) } else { (if pairp(tail(ord)) { al_wrap((tail(head(tail(ord))) - off)) } else { al_wrap((sec_end - off)) }) }) });
+            xa_obj_x64_mk_sec_syms(tail(ord), sec, sec_end, kind, cons(vec![nm, sec, off, (if (sz < 0) { 0 } else { sz }), kind], acc))
+        }
+    }
+}
+
+/// Look up which section symbol (text, data, bss, or ext) owns lbl, failing closed if undefined.
+pub fn xa_obj_x64_classify_lbl(lbl: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val) -> Val {
+    if text_m.contains_key(lbl) {
+        sym("text")
+    } else if data_m.contains_key(lbl) {
+        sym("data")
+    } else if bss_m.contains_key(lbl) {
+        sym("bss")
+    } else if ext_m.contains_key(lbl) {
+        sym("ext")
+    } else {
+        panic!("{}", concat("xa-emit-x64-obj-bundle: undefined symbol reference: ", lbl));
+    }
+}
+
+/// Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+pub fn xa_obj_x64_pass2_code(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val) -> Val {
+    if insts.is_none() {
+        cons(reverse(bytes_acc), reverse(rels_acc))
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        let sz = xa_inst_size(ins, pos);
+        match op {
+            0 => {
+                xa_obj_x64_pass2_code(tail(insts), pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc)
+            }
+            7 | 9 => {
+                let lbl = nth(1, ins);
+                if text_m.contains_key(lbl) {
+                    xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, xa_enc_rel5_dst((if (op == 9) { 232 } else { 233 }), lbl, text_m.get(lbl), pos, bytes_acc), rels_acc)
+                } else if ext_m.contains_key(lbl) {
+                    xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, cons(xa_pk1_u32((if (op == 9) { 232 } else { 233 }), 0), bytes_acc), cons(vec![al_wrap((pos + 1)), sym("x64-plt32"), sym("ext"), lbl, 0, al_wrap((pos + 5))], rels_acc))
+                } else {
+                    panic!("{}", concat("xa-emit-x64-obj-bundle: undefined call/jmp target: ", lbl));
+                }
+            }
+            5 | 6 | 8 => {
+                let lbl = (if (op == 8) { nth(1, ins) } else { nth(2, ins) });
+                let dst = text_m.get(lbl);
+                if dst.is_none() {
+                    panic!("{}", concat("xa-emit-x64-obj-bundle: undefined intra-text branch target: ", lbl));
+                } else {
+                    let nb = {
+                        match op {
+                            5 => {
+                                xa_enc_jcc_dst(nth(1, ins), lbl, dst, pos, bytes_acc)
+                            }
+                            6 => {
+                                xa_enc_jccs_raw(nth(1, ins), lbl, pos, text_m, bytes_acc)
+                            }
+                            _ => {
+                                xa_enc_jmps_raw_to(lbl, pos, text_m, bytes_acc)
+                            }
+                        }
+                    };
+                    xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, rels_acc)
+                }
+            }
+            15 | 16 | 17 => {
+                let lbl = (if (op == 17) { nth(1, ins) } else { nth(2, ins) });
+                let r = (if (op == 17) { nth(2, ins) } else { nth(1, ins) });
+                let opc = {
+                    match op {
+                        15 => {
+                            141
+                        }
+                        16 => {
+                            139
+                        }
+                        _ => {
+                            137
+                        }
+                    }
+                };
+                let skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m);
+                let nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), 0), bytes_acc);
+                let nr = cons(vec![al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc);
+                xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr)
+            }
+            47 => {
+                panic!("{}", concat("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: ", (nth(1, ins)).to_string()));
+            }
+            _ => {
+                xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, xa_enc_inst_raw(ins, pos, text_m, bytes_acc), rels_acc)
+            }
+        }
+    }
+}
+
+/// Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
+pub fn xa_obj_x64_pass2_data(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val) -> Val {
+    if insts.is_none() {
+        cons(reverse(bytes_acc), reverse(rels_acc))
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        let sz = xa_inst_size(ins, pos);
+        match op {
+            0 => {
+                xa_obj_x64_pass2_data(tail(insts), pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc)
+            }
+            46 => {
+                xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + 8)), text_m, data_m, bss_m, ext_m, xa_push_data_u64_raw(nth(1, ins), bytes_acc), rels_acc)
+            }
+            47 => {
+                let lbl = nth(1, ins);
+                let skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m);
+                xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + 8)), text_m, data_m, bss_m, ext_m, xa_push_zeros_raw(8, bytes_acc), cons(vec![pos, skind, lbl, 0], rels_acc))
+            }
+            48 => {
+                let s = nth(1, ins);
+                xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + s.len())), text_m, data_m, bss_m, ext_m, xa_push_ascii_raw(s, bytes_acc), rels_acc)
+            }
+            49 => {
+                let n = nth(1, ins);
+                xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + n)), text_m, data_m, bss_m, ext_m, xa_push_zeros_raw(n, bytes_acc), rels_acc)
+            }
+            50 => {
+                let pad = xa_align8_pad(pos);
+                xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + pad)), text_m, data_m, bss_m, ext_m, xa_push_zeros_raw(pad, bytes_acc), rels_acc)
+            }
+            51 => {
+                let pad = xa_align16_pad(pos);
+                xa_obj_x64_pass2_data(tail(insts), al_wrap((pos + pad)), text_m, data_m, bss_m, ext_m, xa_push_zeros_raw(pad, bytes_acc), rels_acc)
+            }
+            _ => {
+                panic!("{}", concat("xa-emit-x64-obj-bundle: unsupported .data opcode: ", op.to_string()));
+            }
+        }
+    }
+}
+
+/// Build a lookup map from a list of string keys to t.
+pub fn xa_obj_x64_str_set(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        xa_obj_x64_str_set(tail(xs), map_put(m, head(xs), true))
+    }
+}
+
+/// Build a lookup map from an alist of (name . off) pairs and produce corresponding .bss local symbol records.
+pub fn xa_obj_x64_index_bss(pairs: Val, m: Val, syms: Val) -> Val {
+    if pairs.is_none() {
+        cons(m, reverse(syms))
+    } else {
+        let p = head(pairs);
+        let nm = head(p);
+        let off = tail(p);
+        xa_obj_x64_index_bss(tail(pairs), map_put(m, nm, off), cons(vec![nm, sym("bss"), off, 0, sym("obj")], syms))
+    }
+}
+
+/// Build a name -> sym-record lookup map from local symbol definitions.
+pub fn xa_obj_x64_sym_map(syms: Val, m: Val) -> Val {
+    if syms.is_none() {
+        m
+    } else {
+        xa_obj_x64_sym_map(tail(syms), map_put(m, nth(0, head(syms)), head(syms)))
+    }
+}
+
+/// Resolve global-defs entries (either symbol name strings or prebuilt 5-tuple records) against local-defs.
+pub fn xa_obj_x64_resolve_globals(gdefs: Val, sym_m: Val, acc: Val) -> Val {
+    if gdefs.is_none() {
+        reverse(acc)
+    } else {
+        let g = head(gdefs);
+        if pairp(g) {
+            xa_obj_x64_resolve_globals(tail(gdefs), sym_m, cons(g, acc))
+        } else {
+            let hit = sym_m.get(g);
+            if hit.is_none() {
+                panic!("{}", concat("xa-emit-x64-obj-bundle: exported global symbol not defined: ", g.to_string()));
+            } else {
+                xa_obj_x64_resolve_globals(tail(gdefs), sym_m, cons(hit, acc))
+            }
+        }
+    }
+}
+
+/// Look up an optional key in opts alist, returning default when absent.
+pub fn xa_obj_x64_opt_get(opts: Val, key: Val, defval: Val) -> Val {
+    if opts.is_none() {
+        defval
+    } else if (pairp(head(opts)) && (head(head(opts)) == key)) {
+        tail(head(opts))
+    } else {
+        xa_obj_x64_opt_get(tail(opts), key, defval)
+    }
+}
+
+/// Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
+pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val) -> Val {
+    let ncode = xa_norm_insts(code_insts);
+    let ndata = xa_norm_insts(data_insts);
+    let cp1 = xa_obj_x64_pass1(ncode, 0, HashMap::new(), None);
+    let text_sz = nth(0, cp1);
+    let text_m = nth(1, cp1);
+    let text_ord = nth(2, cp1);
+    let dp1 = xa_obj_x64_pass1(ndata, 0, HashMap::new(), None);
+    let data_sz = nth(0, dp1);
+    let data_m = nth(1, dp1);
+    let data_ord = nth(2, dp1);
+    let bss_pairs0 = xa_obj_x64_opt_get(opts, sym("bss-labels"), None);
+    let bss_pairs = if (assoc("xa_bss_base", bss_pairs0)).is_none() {
+        cons(cons("xa_bss_base", 0), bss_pairs0)
+    } else {
+        bss_pairs0
+    };
+    let bss_r = xa_obj_x64_index_bss(bss_pairs, HashMap::new(), None);
+    let bss_m = head(bss_r);
+    let bss_syms = tail(bss_r);
+    let ext_m = xa_obj_x64_str_set(ext_syms, HashMap::new());
+    let text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None);
+    let data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None);
+    let local_defs = append(text_syms, append(data_syms, bss_syms));
+    let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());
+    let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);
+    let cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None);
+    let text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None);
+    let trelocs = tail(cp2);
+    let dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None);
+    let data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None);
+    let drelocs = tail(dp2);
+    let lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None);
+    let lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "");
+    vec![
+        "x86-64",
+        "linux",
+        "elf64",
+        lib_p,
+        lib_pfx,
+        0,
+        0,
+        text_bytes,
+        data_bytes,
+        bss_size,
+        trelocs,
+        drelocs,
+        local_defs,
+        gdefs_resolved,
+        ext_syms
+    ]
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2125 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2134 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -463,9 +463,9 @@ export function xaCmodUtbl(mod: unknown): unknown {
   }
 }
 
-/** Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps`. */
+/** Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps` and `ffi`. */
 export function xaCmodSetUtbl(mod: unknown, utbl: unknown): unknown {
-  return xaCmodSetExtra(mod, [utbl, xaCmodFncaps(mod)]);
+  return xaCmodSetExtra(mod, [utbl, xaCmodFncaps(mod), xaCmodFfi(mod)]);
 }
 
 /** Extracts the per-function capability table from slot 1 of the module's extra payload. */
@@ -478,9 +478,24 @@ export function xaCmodFncaps(mod: unknown): unknown {
   }
 }
 
-/** Updates the per-function capability table in the module's extra payload while keeping `utbl`. */
+/** Updates the per-function capability table in the module's extra payload while keeping `utbl` and `ffi`. */
 export function xaCmodSetFncaps(mod: unknown, fncaps: unknown): unknown {
-  return xaCmodSetExtra(mod, [xaCmodUtbl(mod), fncaps]);
+  return xaCmodSetExtra(mod, [xaCmodUtbl(mod), fncaps, xaCmodFfi(mod)]);
+}
+
+/** Extracts the FFI declarations pair `(externs . exports)` from slot 2 of the module's extra payload. */
+export function xaCmodFfi(mod: unknown): unknown {
+  const ex = xaCmodExtra(mod);
+  if ((pairp(ex) && pairp(tail(ex)) && pairp(tail(tail(ex))))) {
+    return head(tail(tail(ex)));
+  } else {
+    return null;
+  }
+}
+
+/** Updates the FFI declarations pair `(externs . exports)` in the module's extra payload while keeping `utbl` and `fncaps`. */
+export function xaCmodSetFfi(mod: unknown, ffi: unknown): unknown {
+  return xaCmodSetExtra(mod, [xaCmodUtbl(mod), xaCmodFncaps(mod), ffi]);
 }
 
 /** Constructs the 14-slot per-function codegen context tracking stack layout, lexical env, TCO/leaf state, and regs. */
@@ -1088,12 +1103,45 @@ export function xaBuiltinInfoF32(name: unknown): unknown {
   }
 }
 
-/** Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, function/future/format/force). */
+/** Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives. */
+export function xaBuiltinInfoFfi(name: unknown): unknown {
+  if (al_equal(name, "ffi-null-ptr")) {
+    return [0n, "rt_ffi_null_ptr", "rt_clo_ffi_null_ptr"];
+  } else if (al_equal(name, "ffi-ptr-null?")) {
+    return [1n, "rt_ffi_ptr_null_p", "rt_clo_ffi_ptr_null_p"];
+  } else if (al_equal(name, "ffi-ptr-add")) {
+    return [2n, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"];
+  } else if (al_equal(name, "ffi-read-bytes")) {
+    return [2n, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"];
+  } else if (al_equal(name, "ffi-write-bytes")) {
+    return [3n, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"];
+  } else if (al_equal(name, "ffi-read-str")) {
+    return [2n, "rt_ffi_read_str", "rt_clo_ffi_read_str"];
+  } else if (al_equal(name, "ffi-read-cstr")) {
+    return [2n, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"];
+  } else if (al_equal(name, "ffi-read-i64")) {
+    return [2n, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"];
+  } else if (al_equal(name, "ffi-write-i64")) {
+    return [3n, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"];
+  } else if (al_equal(name, "ffi-read-f64")) {
+    return [2n, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
+  } else if (al_equal(name, "ffi-write-f64")) {
+    return [3n, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
+  } else {
+    return null;
+  }
+}
+
+/** Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force). */
 export function xaBuiltinInfoF(name: unknown): unknown {
   if ((al_len(name) < 2n)) {
     return null;
   } else {
     switch (al_at(name, 1n)) {
+      case 102n:
+      {
+        return xaBuiltinInfoFfi(name);
+      }
       case 120n:
       {
         return xaBuiltinInfoFx(name);
@@ -3033,20 +3081,26 @@ export function xaTypStructAllI64P(st: unknown, mod: unknown): unknown {
 
 /** Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity. */
 export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
-  if (al_equal(argc, 1n)) {
+  if (al_equal(argc, 0n)) {
+    if (al_equal(hname, "ffi-null-ptr")) {
+      return 1n;
+    } else {
+      return 0n;
+    }
+  } else if (al_equal(argc, 1n)) {
     if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes"))) {
       return 1n;
     } else {
       return 0n;
@@ -3059,7 +3113,7 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 export function xaTypBuiltinRetBool(hname: unknown, argc: unknown): unknown {
   if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close"))) {
+    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?"))) {
       return "bool";
     } else {
       return 0n;
@@ -3086,7 +3140,7 @@ export function xaTypBuiltinRetStr(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
-    if (al_truthy(xaStrIn(hname, "hmac-sha256", "string-ref"))) {
+    if (al_truthy(xaStrIn(hname, "hmac-sha256", "string-ref", "ffi-read-str"))) {
       return "str";
     } else {
       return 0n;
@@ -3118,7 +3172,7 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
       } else if (((al_equal(argc, 1n) &&
           al_truthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
         (al_equal(argc, 2n) &&
-          al_truthy(xaStrIn(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot"))))) {
+          al_truthy(xaStrIn(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))))) {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
@@ -3138,9 +3192,11 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 3n) && al_equal(hname, "i32-vec-set")))) {
         return "i32-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "u8-vec-from-list")) ||
-        (al_equal(argc, 2n) && al_equal(hname, "u8-vec-make")) ||
+        (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
         (al_equal(argc, 3n) && al_equal(hname, "u8-vec-set")))) {
         return "u8-vec";
+      } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {
+        return "opt:str";
       } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hname, "string-to-symbol", "slice-to-symbol", "sym")))) {
         return "sym";
       } else if ((al_equal(argc, 3n) && al_equal(hname, "slice"))) {
@@ -3723,7 +3779,7 @@ export function xaSplitRetRefinementIn(rawret: unknown, stbl: unknown, isstypes:
 
 /**
  * Whitelist of valid capability annotation names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`,
- * `jit`, `try`, `dyn`).
+ * `jit`, `try`, `dyn`, `ffi`).
  */
 export function xaCapNameValidP(low: unknown): unknown {
   return (
@@ -3740,7 +3796,10 @@ export function xaCapNameValidP(low: unknown): unknown {
               al_equal(low, "exec") ||
               (
                 al_equal(low, "actors") ||
-                (al_equal(low, "jit") || (al_equal(low, "try") || al_equal(low, "dyn")))
+                (
+                  al_equal(low, "jit") ||
+                  (al_equal(low, "try") || (al_equal(low, "dyn") || al_equal(low, "ffi")))
+                )
               )
             )
           )
@@ -4458,7 +4517,7 @@ export function xaMacTopNeedsP(forms: unknown): unknown {
         al_equal(hn, "__xa_mod_priv_meta") ||
         al_equal(hn, "__xa_mod_top"))) {
         return true;
-      } else if (al_equal(hn, "export")) {
+      } else if ((al_equal(hn, "export") || al_equal(hn, "extern-c") || al_equal(hn, "export-c"))) {
         return xaMacTopNeedsP(tail(forms));
       } else if ((al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
@@ -8782,7 +8841,11 @@ export function xaMacExpandTopCounted(forms: unknown, stbl: unknown, gid: unknow
         return xaMacTopNext(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc), acc, lim, cnt);
       } else if (al_equal(hn, "data")) {
         return xaMacTopNext(rem, stbl, gid, xaMacExpandData(f, stbl, acc), acc, lim, cnt);
-      } else if ((al_equal(hn, "export") || al_equal(hn, "__xa_mod_priv_meta") || al_equal(hn, "__xa_type_meta"))) {
+      } else if ((al_equal(hn, "export") ||
+        al_equal(hn, "extern-c") ||
+        al_equal(hn, "export-c") ||
+        al_equal(hn, "__xa_mod_priv_meta") ||
+        al_equal(hn, "__xa_type_meta"))) {
         return xaMacTopNext(rem, stbl, gid, cons(f, acc), acc, lim, cnt);
       } else if (al_equal(hn, "__xa_mod_top")) {
         const inner = nth(2n, f);
@@ -10053,6 +10116,9 @@ export function xaChkInternalFormB(hd: unknown, hn: unknown, args: unknown, isto
     return xaCheckInternalLoop(rem, allowStash);
   } else if ((al_truthy(istop) && al_equal(hn, "export"))) {
     return xaCheckInternalLoop(xaChkSymsOrExprs(args, null, rem), allowStash);
+  } else if ((al_truthy(istop) && (al_equal(hn, "extern-c") || al_equal(hn, "export-c")))) {
+    const _dok = xaChkDeclLoop(xaChkPushList(args, null));
+    return xaCheckInternalLoop(rem, allowStash);
   } else if ((al_truthy(istop) && al_equal(hn, "module") && pairp(args) && al_truthy(xaProperListP(args)))) {
     return xaCheckInternalLoop(cons(cons(head(args), null), xaChkPushExprs(tail(args), true, rem)), allowStash);
   } else {
@@ -10944,18 +11010,24 @@ export function xaPureTopSkipP(hn: unknown): unknown {
     (
       al_equal(hn, "export") ||
       (
-        al_equal(hn, "defstruct") ||
+        al_equal(hn, "extern-c") ||
         (
-          al_equal(hn, "struct") ||
+          al_equal(hn, "export-c") ||
           (
-            al_equal(hn, "data") ||
+            al_equal(hn, "defstruct") ||
             (
-              al_equal(hn, "type") ||
+              al_equal(hn, "struct") ||
               (
-                al_equal(hn, "__xa_struct_meta") ||
+                al_equal(hn, "data") ||
                 (
-                  al_equal(hn, "__xa_data_meta") ||
-                  (al_equal(hn, "__xa_type_meta") || al_equal(hn, "__xa_mod_priv_meta"))
+                  al_equal(hn, "type") ||
+                  (
+                    al_equal(hn, "__xa_struct_meta") ||
+                    (
+                      al_equal(hn, "__xa_data_meta") ||
+                      (al_equal(hn, "__xa_type_meta") || al_equal(hn, "__xa_mod_priv_meta"))
+                    )
+                  )
                 )
               )
             )
@@ -16919,6 +16991,8 @@ export function xaTaRwTopLoop(forms: unknown, sdmap: unknown, declstbl: unknown,
       if ((al_equal(hn, "type") || al_equal(hn, "__xa_type_meta"))) {
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, acc);
       } else if ((al_equal(hn, "export") ||
+        al_equal(hn, "extern-c") ||
+        al_equal(hn, "export-c") ||
         al_equal(hn, "__xa_mod_priv_meta") ||
         al_equal(hn, "__xa_struct_meta") ||
         al_equal(hn, "__xa_data_meta"))) {
@@ -18365,6 +18439,9 @@ export function xaFeScanFormB(hd: unknown, hn: unknown, args: unknown, istop: un
   } else if ((al_truthy(istop) && al_equal(hn, "export"))) {
     const f1 = xaFeFlagSet(flags, 1n, (al_equal((flags & 1n), 0n) ? xaNvlHasVec(args) : null));
     return xaFeScanLoop(xaChkSymsOrExprs(args, null, rem), f1);
+  } else if ((al_truthy(istop) && (al_equal(hn, "extern-c") || al_equal(hn, "export-c")))) {
+    const _dok = xaChkDeclLoop(xaChkPushList(args, null));
+    return xaFeScanLoop(rem, flags);
   } else if ((al_truthy(istop) &&
     (al_equal(hn, "defun") ||
       al_equal(hn, "defun-local") ||
@@ -19219,11 +19296,13 @@ export function xaScanTopLoopPre(forms: unknown, mod: unknown): unknown {
   return xaScanTopRaw(forms, xaScanPreMetas(forms, mod));
 }
 
-/** Walks already-expanded top-level forms to register functions, exports, and top-level expressions in `xa-cmod`. */
+/** Walks already-expanded top-level forms to register functions, exports, FFI declarations, and top-level expressions in `xa-cmod`. */
 export function xaScanTopRaw(forms: unknown, mod: unknown): unknown {
   if ((forms === null)) {
     const v = tail(tail(tail(mod)));
-    const mod1 = xaCmodWithV(mod, mapPut(mapPut(mapPut(v, 1n, reverse(al_at(v, 1n))), 4n, reverse(al_at(v, 4n))), 16n, reverse(al_at(v, 16n))));
+    const ffi0 = xaCmodFfi(mod);
+    const mod0 = xaCmodWithV(mod, mapPut(mapPut(mapPut(v, 1n, reverse(al_at(v, 1n))), 4n, reverse(al_at(v, 4n))), 16n, reverse(al_at(v, 16n))));
+    const mod1 = (pairp(ffi0) ? xaCmodSetFfi(mod0, cons(reverse(head(ffi0)), reverse(tail(ffi0)))) : mod0);
     return xaScanFinishPendingContracts(mod1);
   } else {
     const f = head(forms);
@@ -19245,6 +19324,10 @@ export function xaScanTopRaw(forms: unknown, mod: unknown): unknown {
       return xaScanDefun(f, true, rem, mod);
     } else if ((pairp(f) && al_equal(head(f), sym("export")))) {
       return xaScanExport(tail(f), rem, mod);
+    } else if ((pairp(f) && al_equal(head(f), sym("extern-c")))) {
+      return xaScanExternC(f, rem, mod);
+    } else if ((pairp(f) && al_equal(head(f), sym("export-c")))) {
+      return xaScanExportC(f, rem, mod);
     } else if ((pairp(f) && al_equal(head(f), sym("defvar")))) {
       return xaScanDefvar(f, rem, mod);
     } else {
@@ -19253,6 +19336,48 @@ export function xaScanTopRaw(forms: unknown, mod: unknown): unknown {
       return xaScanTopRaw(rem, mod2);
     }
   }
+}
+
+/** Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`. */
+export function xaScanFfiParamNorms(ps: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xaScanFfiParamNorms(tail(ps), cons(xaFfiTypeToAlienNorm(tail(head(ps))), acc));
+  }
+}
+
+/** Parses and registers a top-level `(extern-c ...)` declaration in `xa-cmod`'s FFI list, `ftypes`, and `stypes`. */
+export function xaScanExternC(f: unknown, rem: unknown, mod: unknown): unknown {
+  const decl = xaFfiParseExtern(f);
+  const anm = xaFfiExtAlienName(decl);
+  const ps = xaFfiExtParams(decl);
+  const rty = xaFfiExtRet(decl);
+  const ffi0 = xaCmodFfi(mod);
+  const exts0 = (pairp(ffi0) ? head(ffi0) : null);
+  const exps0 = (pairp(ffi0) ? tail(ffi0) : null);
+  const mod1 = xaCmodSetFfi(mod, cons(cons(decl, exts0), exps0));
+  const pnorms = xaScanFfiParamNorms(ps, null);
+  const rnorm = xaFfiTypeToAlienNorm(rty);
+  const mod2 = xaScanRecordFntype(anm, pnorms, rnorm, true, mod1);
+  const tt = xaCmodTyptbl(mod2);
+  const ft = ((tt === null) ? null : head(tt));
+  const st = ((tt === null) ? null : head(tail(tt)));
+  const mod3 = xaCmodSetTyptbl(mod2, [ft, xaSbPut((" ?extern_c:" + anm), true, st)]);
+  return xaScanTopRaw(rem, mod3);
+}
+
+/** Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots. */
+export function xaScanExportC(f: unknown, rem: unknown, mod: unknown): unknown {
+  const decl = xaFfiParseExport(f);
+  const afn = xaFfiExpAlienFn(decl);
+  const ffi0 = xaCmodFfi(mod);
+  const exts0 = (pairp(ffi0) ? head(ffi0) : null);
+  const exps0 = (pairp(ffi0) ? tail(ffi0) : null);
+  const mod1 = xaCmodSetFfi(mod, cons(exts0, cons(decl, exps0)));
+  const v = tail(tail(tail(mod1)));
+  const mod2 = xaCmodWithV(mod1, mapPut(v, 16n, cons(afn, al_at(v, 16n))));
+  return xaScanTopRaw(rem, mod2);
 }
 
 /** Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference. */
@@ -19466,18 +19591,39 @@ export function xaScanRecordFneff(fname: unknown, fneffparams: unknown, fneffdec
   }
 }
 
-/** Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..8 (`no-tc`, `pend`, `strict-tc`). */
+/** Records raw parameter and return type annotations under `" ?ffi_raw:<name>"` in `stypes` for exact `export-c` checking. */
+export function xaScanRecordFfiRawFntype(fname: unknown, rawptypes: unknown, rawrtype: unknown, hasret: unknown, mod: unknown): unknown {
+  const tt = xaCmodTyptbl(mod);
+  const ft = ((tt === null) ? null : head(tt));
+  const st = ((tt === null) ? null : head(tail(tt)));
+  const nst = xaSbPut((" ?ffi_raw:" + fname), cons(rawptypes, (al_truthy(hasret) ? rawrtype : null)), st);
+  return xaCmodSetTyptbl(mod, [ft, nst]);
+}
+
+/** Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`). */
 export function xaScanRecordDeclaredRetcnt(fname: unknown, hasret: unknown, rawret: unknown, mod: unknown): unknown {
   const cf = xaCmodCflags(mod);
   const declared = xaNthSafe(5n, cf);
   const pend = xaNthSafe(7n, cf);
   const strict = xaNthSafe(8n, cf);
+  const mt = xaNthSafe(9n, cf);
   if (((hasret === null) && (!(al_truthy(xaSbHasP(fname, declared)))))) {
     return mod;
   } else {
     const arity = (al_truthy(hasret) ? xaAirLRetCountFromType(rawret) : null);
     const updated = xaSbPut(fname, arity, declared);
-    const ncf = ((!(strict === null)) ? [
+    const ncf = ((!(mt === null)) ? [
+      xaNthSafe(0n, cf),
+      xaNthSafe(1n, cf),
+      xaNthSafe(2n, cf),
+      xaNthSafe(3n, cf),
+      null,
+      updated,
+      xaNthSafe(6n, cf),
+      pend,
+      strict,
+      mt
+    ] : ((!(strict === null)) ? [
       xaNthSafe(0n, cf),
       xaNthSafe(1n, cf),
       xaNthSafe(2n, cf),
@@ -19504,44 +19650,52 @@ export function xaScanRecordDeclaredRetcnt(fname: unknown, hasret: unknown, rawr
       null,
       updated,
       xaNthSafe(6n, cf)
-    ]));
+    ])));
     return xaCmodSetCflags(mod, ncf);
   }
 }
 
-/** Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slot 8 (`strict-tc`). */
+/** Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`). */
 export function xaScanRecordPendingContract(fname: unknown, spec: unknown, mod: unknown): unknown {
   const cf = xaCmodCflags(mod);
   const pend = xaNthSafe(7n, cf);
   const strict = xaNthSafe(8n, cf);
+  const mt = xaNthSafe(9n, cf);
   if (((spec === null) && ((pend === null) || (!(al_truthy(xaSbHasP(fname, pend))))))) {
     return mod;
   } else {
     const updated = xaSbPut(fname, spec, pend);
-    return xaCmodSetCflags(mod, (
-      (!(strict === null))
-        ? [
-          xaNthSafe(0n, cf),
-          xaNthSafe(1n, cf),
-          xaNthSafe(2n, cf),
-          xaNthSafe(3n, cf),
-          xaNthSafe(4n, cf),
-          xaNthSafe(5n, cf),
-          xaNthSafe(6n, cf),
-          updated,
-          strict
-        ]
-        : [
-          xaNthSafe(0n, cf),
-          xaNthSafe(1n, cf),
-          xaNthSafe(2n, cf),
-          xaNthSafe(3n, cf),
-          xaNthSafe(4n, cf),
-          xaNthSafe(5n, cf),
-          xaNthSafe(6n, cf),
-          updated
-        ]
-    ));
+    return xaCmodSetCflags(mod, ((!(mt === null)) ? [
+      xaNthSafe(0n, cf),
+      xaNthSafe(1n, cf),
+      xaNthSafe(2n, cf),
+      xaNthSafe(3n, cf),
+      xaNthSafe(4n, cf),
+      xaNthSafe(5n, cf),
+      xaNthSafe(6n, cf),
+      updated,
+      strict,
+      mt
+    ] : ((!(strict === null)) ? [
+      xaNthSafe(0n, cf),
+      xaNthSafe(1n, cf),
+      xaNthSafe(2n, cf),
+      xaNthSafe(3n, cf),
+      xaNthSafe(4n, cf),
+      xaNthSafe(5n, cf),
+      xaNthSafe(6n, cf),
+      updated,
+      strict
+    ] : [
+      xaNthSafe(0n, cf),
+      xaNthSafe(1n, cf),
+      xaNthSafe(2n, cf),
+      xaNthSafe(3n, cf),
+      xaNthSafe(4n, cf),
+      xaNthSafe(5n, cf),
+      xaNthSafe(6n, cf),
+      updated
+    ])));
   }
 }
 
@@ -19744,7 +19898,12 @@ export function xaScanDefun(f: unknown, isloc: unknown, rem: unknown, mod: unkno
   const mod0r = xaScanRecordRawI64Fn(fname, realBody, rtype, mod0a);
   const mod0g = xaScanRecordFneff(fname, fneffparams, fneffdecl, xaScanRecordFntparams(fname, fntparams, mod0r));
   const mod0b = xaScanRecordRawFntype(fname, rawptypes, rawret, head(sig), xaScanRecordRest(fname, nth(2n, f), mod0g));
-  const mod0t = xaScanRecordDeclaredRetcnt(fname, head(sig), rawret, mod0b);
+  const mod0f = (
+    (al_truthy(hastyp) || al_truthy(head(sig)))
+      ? xaScanRecordFfiRawFntype(fname, rawptypes, rawret, head(sig), mod0b)
+      : mod0b
+  );
+  const mod0t = xaScanRecordDeclaredRetcnt(fname, head(sig), rawret, mod0f);
   const mod0p = xaScanRecordPendingContract(fname, (al_truthy(deferEns) ? [reqs, enss, decs, puniq, runiq] : null), mod0t);
   const mod0 = xaScanRecordFnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0p);
   const hit = xaSbGet(fname, xaCmodXcmfuns(mod0));
@@ -20295,6 +20454,22 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           return null;
         }
       }
+      case 102n:
+      {
+        if ((al_equal(nm, "ffi-ptr-add") ||
+          al_equal(nm, "ffi-read-bytes") ||
+          al_equal(nm, "ffi-write-bytes") ||
+          al_equal(nm, "ffi-read-str") ||
+          al_equal(nm, "ffi-read-cstr") ||
+          al_equal(nm, "ffi-read-i64") ||
+          al_equal(nm, "ffi-write-i64") ||
+          al_equal(nm, "ffi-read-f64") ||
+          al_equal(nm, "ffi-write-f64"))) {
+          return "ffi";
+        } else {
+          return null;
+        }
+      }
       case 109n:
       {
         if (al_equal(nm, "mmap-file")) {
@@ -20410,14 +20585,11 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
   }
 }
 
-/**
- * A sandbox can never be granted "jit": xa-jit-call / nested xa-jit-sandbox would compile code outside the
- * sandbox's caps + pure + fuel/memory limits (they are also refused at runtime while sandboxed code runs).
- */
+/** A sandbox can never be granted "jit" or "ffi": both escape sandbox containment. */
 export function xaCapsDropJit(xs: XaCompAnaStrList, acc: XaCompAnaStrList): XaCompAnaStrList {
   if ((xs === null)) {
     return reverse(acc);
-  } else if (al_equal(head(xs), "jit")) {
+  } else if ((al_equal(head(xs), "jit") || al_equal(head(xs), "ffi"))) {
     return xaCapsDropJit(tail(xs), acc);
   } else {
     return xaCapsDropJit(tail(xs), cons(head(xs), acc));
@@ -20732,16 +20904,40 @@ export function xaCapCheckFuns(names: unknown, funs: unknown, allowed: unknown):
   }
 }
 
-/** Module-level static `--caps` gate checking `--trace` (`io`), all functions, and top-level forms. */
+/** Compute an allowlist of all non-denied capabilities from a target `deny-mask` (10-bit mask 0..1023). */
+export function xaCapsFromDenyMask(denyMask: unknown): unknown {
+  return xaMaskToCaps((1023n & (1023n ^ denyMask)));
+}
+
+/** Module-level static `--caps`, target-denied capability, and FFI validation gate. */
 export function xaCheckCapsMod(mod: unknown): unknown {
+  const _fok = xaFfiValidateMod(mod);
+  const td = xaCmodTargetDesc(mod);
+  const denyMask = xaTgtCapsDeny(td);
+  const outObjP = xaCmodOutObjP(mod);
+  const effDeny = (al_truthy(outObjP) ? denyMask : (denyMask | 512n));
+  const _tok = (
+    (effDeny === 0n)
+      ? true
+      : (() => {
+        const tallow = xaCapsFromDenyMask(effDeny);
+        const _t1 = xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), tallow);
+        const _t2 = xaCapCheckLoop(xaPushExprsWith(null, null, xaCmodXcmtops(mod)), tallow, "<top-level>");
+        return true;
+      })()
+  );
   const cspec = xaCmodCaps(mod);
   if ((cspec === null)) {
     return mod;
   } else {
     const allowed = tail(cspec);
     const tfn = xaCmodTraceFn(mod);
+    const ffi = xaCmodFfi(mod);
+    const hasExts = (pairp(ffi) && al_bool((!(head(ffi) === null))));
     if (((!(tfn === null)) && (xaCapAllowedP("io", allowed) === null))) {
       throw new Error("Capability error: --trace requires capability io");
+    } else if ((al_truthy(hasExts) && (xaCapAllowedP("ffi", allowed) === null))) {
+      throw new Error("Capability error: extern-c requires capability ffi");
     } else {
       const ok1 = xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), allowed);
       const ok2 = xaCapCheckLoop(xaPushExprsWith(null, null, xaCmodXcmtops(mod)), allowed, "<top-level>");
@@ -44955,13 +45151,27 @@ export function xaO2PreCheckDefunsWith(names: unknown, funs: unknown, globs: unk
   }
 }
 
+/** Seed -O2 pre-check function table with (extern-c ...) declarations so FFI calls validate arity cleanly. */
+export function xaO2PreSeedFfiExterns(exts: unknown, funs: unknown): unknown {
+  if ((exts === null)) {
+    return funs;
+  } else {
+    const d = head(exts);
+    const anm = xaFfiExtAlienName(d);
+    const ar = xaFfiListLen(xaFfiExtParams(d));
+    return xaO2PreSeedFfiExterns(tail(exts), xaSbPut(anm, [null, ar], funs));
+  }
+}
+
 /** Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`. */
 export function xaO2PrecheckModWith(mod: unknown, mresTbl: unknown): unknown {
   const gord = xaCmodXcmglobord(mod);
   if ((!(gord === null))) {
     throw new Error(("Pure error: mutable globals are not supported: " + tail(head(gord))));
   } else {
-    const funs = xaCmodXcmfuns(mod);
+    const ffi = xaCmodFfi(mod);
+    const exts = (pairp(ffi) ? head(ffi) : null);
+    const funs = xaO2PreSeedFfiExterns(exts, xaCmodXcmfuns(mod));
     const globs = xaCmodXcmglobs(mod);
     const cspec = xaCmodCaps(mod);
     const _ok1 = xaO2PreCheckDefunsWith(xaCmodXcmfunord(mod), funs, globs, cspec, mresTbl);
@@ -46045,10 +46255,10 @@ export function xaO2FunctionSingleRetP(callee: unknown, funs: unknown, globs: un
 
 /**
  * Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
- * `actors`=32, `jit`=64, `try`=128, `dyn`=256).
+ * `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
  */
 export function xaCapOneMask(c: unknown): unknown {
-  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), t(0n));
+  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), t(0n));
 }
 
 /** Folds a list of capability names into a combined capability bitmask. */
@@ -46067,7 +46277,8 @@ export function xaCapsToMask(caps: unknown): unknown {
 
 /** Decodes a capability bitmask back into its ordered list of capability name strings. */
 export function xaMaskToCaps(mask: unknown): unknown {
-  const c8 = ((!(al_equal((mask & 256n), 0n))) ? ["dyn"] : null);
+  const c9 = ((!(al_equal((mask & 512n), 0n))) ? ["ffi"] : null);
+  const c8 = ((!(al_equal((mask & 256n), 0n))) ? cons("dyn", c9) : c9);
   const c7 = ((!(al_equal((mask & 128n), 0n))) ? cons("try", c8) : c8);
   const c6 = ((!(al_equal((mask & 64n), 0n))) ? cons("jit", c7) : c7);
   const c5 = ((!(al_equal((mask & 32n), 0n))) ? cons("actors", c6) : c6);
@@ -47123,7 +47334,15 @@ export function xaFncapScanCall(hn: unknown, args: unknown, bnd: unknown, rem: u
             ? rem
             : s1
         );
-        return xaFncapScanLoop(s2, funs, xaFncapStCap(st, xaOpRequiredCap(hn)), effctx);
+        const rc = al_or(
+          xaOpRequiredCap(hn),
+          () => (
+            ((!(nth(0n, effctx) === null)) && al_truthy(xaSbHasP((" ?extern_c:" + hn), nth(0n, effctx))))
+              ? "ffi"
+              : null
+          )
+        );
+        return xaFncapScanLoop(s2, funs, xaFncapStCap(st, rc), effctx);
       }
     }
   }

@@ -1032,6 +1032,8 @@ func xafThreadBadHeadP(hn any) any {
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
+		alEqual(hn, "extern-c") ||
+		alEqual(hn, "export-c") ||
 		alEqual(hn, "setq") ||
 		alEqual(hn, "defvar") ||
 		alEqual(hn, "while") ||
@@ -1890,7 +1892,7 @@ func xafParLetSeqSafeP(bitems any, bound any) any {
 	}
 }
 
-// Distinguish effect capability markers (`!io`, `!fs`, etc.) from linear/unique `!Type` annotations.
+// Distinguish effect capability markers (`!io`, `!fs`, `!ffi`, etc.) from linear/unique `!Type` annotations.
 func xafCapSymP(s any) any {
 	return (alEqual(s, "!io") ||
 		alEqual(s, "!fs") ||
@@ -1902,6 +1904,7 @@ func xafCapSymP(s any) any {
 		alEqual(s, "!jit") ||
 		alEqual(s, "!try") ||
 		alEqual(s, "!dyn") ||
+		alEqual(s, "!ffi") ||
 		alEqual(s, "!pure"))
 }
 
@@ -4501,6 +4504,8 @@ func xafT2BadTmplHeadP(hd any) any {
 											alEqual(hn, "module") ||
 											alEqual(hn, "import") ||
 											alEqual(hn, "export") ||
+											alEqual(hn, "extern-c") ||
+											alEqual(hn, "export-c") ||
 											alEqual(hn, "quote") ||
 											alEqual(hn, "quasiquote") ||
 											alEqual(hn, "unquote") ||
@@ -6091,6 +6096,8 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 				alEqual(hn, "data") ||
 				alEqual(hn, "export") ||
 				alEqual(hn, "import") ||
+				alEqual(hn, "extern-c") ||
+				alEqual(hn, "export-c") ||
 				alEqual(hn, "law") ||
 				alEqual(hn, "bidi-law") ||
 				alEqual(hn, "verify-theorem") ||
@@ -7571,39 +7578,49 @@ func xafDiscSkipFormP(hn any, bound any) any {
 																						alEqual(hn, "import"),
 																						func() any {
 																							return alOr(
-																								alEqual(hn, "law"),
+																								alEqual(hn, "extern-c"),
 																								func() any {
 																									return alOr(
-																										alEqual(hn, "bidi-law"),
+																										alEqual(hn, "export-c"),
 																										func() any {
 																											return alOr(
-																												alEqual(hn, "verify-theorem"),
+																												alEqual(hn, "law"),
 																												func() any {
 																													return alOr(
-																														alEqual(hn, "requires"),
+																														alEqual(hn, "bidi-law"),
 																														func() any {
 																															return alOr(
-																																alEqual(hn, "ensures"),
+																																alEqual(hn, "verify-theorem"),
 																																func() any {
 																																	return alOr(
-																																		alEqual(hn, "decreases"),
+																																		alEqual(hn, "requires"),
 																																		func() any {
 																																			return alOr(
-																																				alEqual(hn, "invariant"),
+																																				alEqual(hn, "ensures"),
 																																				func() any {
 																																					return alOr(
-																																						alEqual(hn, "def"),
+																																						alEqual(hn, "decreases"),
 																																						func() any {
 																																							return alOr(
-																																								alEqual(hn, "defun"),
+																																								alEqual(hn, "invariant"),
 																																								func() any {
 																																									return alOr(
-																																										alEqual(hn, "def-"),
+																																										alEqual(hn, "def"),
 																																										func() any {
 																																											return alOr(
-																																												alEqual(hn, "defun-local"),
+																																												alEqual(hn, "defun"),
 																																												func() any {
-																																													return alOr(xafIsUserMacP(hn, bound), func() any { return xafIsT1ActiveHeadP(hn, bound) })
+																																													return alOr(
+																																														alEqual(hn, "def-"),
+																																														func() any {
+																																															return alOr(
+																																																alEqual(hn, "defun-local"),
+																																																func() any {
+																																																	return alOr(xafIsUserMacP(hn, bound), func() any { return xafIsT1ActiveHeadP(hn, bound) })
+																																																},
+																																															)
+																																														},
+																																													)
 																																												},
 																																											)
 																																										},
@@ -11046,6 +11063,11 @@ func xafRunWaveT7SelfTests() any {
 		xafStUnchanged(
 			"w8-fmt2-generic-type-alias-mod-local-no-fold",
 			"(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n",
+			allFold,
+		),
+		xafStUnchanged(
+			"ffi-extern-c-export-c-cap-preserve",
+			"(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n",
 			allFold,
 		),
 	)

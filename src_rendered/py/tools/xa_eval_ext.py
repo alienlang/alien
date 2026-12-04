@@ -4687,7 +4687,10 @@ def xae_cap_name_valid_p(low):
                             al_equal(low, "exec") or
                             (
                                 al_equal(low, "actors") or
-                                (al_equal(low, "jit") or (al_equal(low, "try") or al_equal(low, "dyn")))
+                                (
+                                    al_equal(low, "jit") or
+                                    (al_equal(low, "try") or (al_equal(low, "dyn") or al_equal(low, "ffi")))
+                                )
                             )
                         )
                     )
@@ -6738,6 +6741,21 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
     elif al_equal(__xar_case_k, sym("export")):
         xae_check_sym_list(args, "export")
         return (None, genv)
+    elif al_equal(__xar_case_k, sym("extern-c")):
+        if (not (pairp(args) and symbolp(head(args)) and pairp(tail(args)) and stringp(head(tail(args))))):
+            return xae_raise("FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)")
+        else:
+            aname = head(args)
+            csym = head(tail(args))
+            msg = ("FFI error: cannot execute extern-c function '" + str(aname) + "' (\"" + csym + "\") in alien-eval interpreter (compile with --out-obj)")
+            clo = xae_make_clo_tr([sym("_ffi_args")], [[sym("error"), msg]], None, genv, str(aname), None, None, None, None, None, 0)
+            ng = xae_env_define_global(aname, clo, genv)
+            return (aname, ng)
+    elif al_equal(__xar_case_k, sym("export-c")):
+        if (not (pairp(args) and stringp(head(args)) and pairp(tail(args)) and symbolp(head(tail(args))))):
+            return xae_raise("FFI error: malformed export-c form; expected (export-c \"c_sym\" alien-fn ((p ty) ...) -> ret)")
+        else:
+            return (None, genv)
     elif al_equal(__xar_case_k, sym("defstruct")) or al_equal(__xar_case_k, sym("struct")):
         return xae_eval_defstruct(args, genv)
     elif al_equal(__xar_case_k, sym("data")):
@@ -13963,7 +13981,9 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
                 al_equal(hn, "defstruct") or
                 al_equal(hn, "data") or
                 al_equal(hn, "type") or
-                al_equal(hn, "export")):
+                al_equal(hn, "export") or
+                al_equal(hn, "extern-c") or
+                al_equal(hn, "export-c")):
                 return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
             elif (not al_truthy(xae_mac_uses_any([f], mmap))):
                 return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
@@ -15890,6 +15910,8 @@ def xae_smv_top_form(f, tbl):
         al_equal(hn, "data") or
         al_equal(hn, "export") or
         al_equal(hn, "type") or
+        al_equal(hn, "extern-c") or
+        al_equal(hn, "export-c") or
         al_equal(hn, "defmacro") or
         al_equal(hn, "__xa_mod_priv_meta") or
         al_equal(hn, "__xa_type_meta")):
@@ -17220,6 +17242,14 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
         return xae_b_xa_std_parse_lisp_try(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("futurep")):
         return xae_b_futurep(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("ffi-null-ptr")):
+        xae_arity0(arg_vals, "ffi-null-ptr")
+        return 0
+    elif al_equal(__xar_case_k, sym("ffi-ptr-null?")):
+        p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?")
+        return al_bool(al_num_eq(p, 0))
+    elif al_equal(__xar_case_k, sym("ffi-ptr-add")) or al_equal(__xar_case_k, sym("ffi-read-bytes")) or al_equal(__xar_case_k, sym("ffi-write-bytes")) or al_equal(__xar_case_k, sym("ffi-read-str")) or al_equal(__xar_case_k, sym("ffi-read-cstr")) or al_equal(__xar_case_k, sym("ffi-read-i64")) or al_equal(__xar_case_k, sym("ffi-write-i64")) or al_equal(__xar_case_k, sym("ffi-read-f64")) or al_equal(__xar_case_k, sym("ffi-write-f64")):
+        return xae_raise(("FFI error: cannot execute foreign memory builtin '" + str(bname) + "' in alien-eval interpreter (compile with --out-obj)"))
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
 
@@ -17772,7 +17802,18 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("vec-get-or"),
         sym("pvec-get-or"),
         sym("list-head-or"),
-        sym("try-parse-lisp")
+        sym("try-parse-lisp"),
+        sym("ffi-null-ptr"),
+        sym("ffi-ptr-null?"),
+        sym("ffi-ptr-add"),
+        sym("ffi-read-bytes"),
+        sym("ffi-write-bytes"),
+        sym("ffi-read-str"),
+        sym("ffi-read-cstr"),
+        sym("ffi-read-i64"),
+        sym("ffi-write-i64"),
+        sym("ffi-read-f64"),
+        sym("ffi-write-f64")
     ])
     return [
         m2,
@@ -17841,7 +17882,16 @@ def xae_make_pure_env() -> list[Any]:
         sym("proc-write"),
         sym("proc-read-line"),
         sym("proc-wait"),
-        sym("xa-try")
+        sym("xa-try"),
+        sym("ffi-ptr-add"),
+        sym("ffi-read-bytes"),
+        sym("ffi-write-bytes"),
+        sym("ffi-read-str"),
+        sym("ffi-read-cstr"),
+        sym("ffi-read-i64"),
+        sym("ffi-write-i64"),
+        sym("ffi-read-f64"),
+        sym("ffi-write-f64")
     ])
     return map_put(xae_genv_with_bindings(env, bm), 7, cons(sym("pure-env"), None))
 

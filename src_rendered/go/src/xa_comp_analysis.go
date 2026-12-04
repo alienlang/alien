@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2125 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2134 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -542,9 +542,9 @@ func xaCmodUtbl(mod any) any {
 	}
 }
 
-// Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps`.
+// Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps` and `ffi`.
 func xaCmodSetUtbl(mod any, utbl any) any {
-	return xaCmodSetExtra(mod, []any{utbl, xaCmodFncaps(mod)})
+	return xaCmodSetExtra(mod, []any{utbl, xaCmodFncaps(mod), xaCmodFfi(mod)})
 }
 
 // Extracts the per-function capability table from slot 1 of the module's extra payload.
@@ -557,9 +557,24 @@ func xaCmodFncaps(mod any) any {
 	}
 }
 
-// Updates the per-function capability table in the module's extra payload while keeping `utbl`.
+// Updates the per-function capability table in the module's extra payload while keeping `utbl` and `ffi`.
 func xaCmodSetFncaps(mod any, fncaps any) any {
-	return xaCmodSetExtra(mod, []any{xaCmodUtbl(mod), fncaps})
+	return xaCmodSetExtra(mod, []any{xaCmodUtbl(mod), fncaps, xaCmodFfi(mod)})
+}
+
+// Extracts the FFI declarations pair `(externs . exports)` from slot 2 of the module's extra payload.
+func xaCmodFfi(mod any) any {
+	ex := xaCmodExtra(mod)
+	if (pairp(ex) && pairp(alTail(ex)) && pairp(alTail(alTail(ex)))) {
+		return alHead(alTail(alTail(ex)))
+	} else {
+		return nil
+	}
+}
+
+// Updates the FFI declarations pair `(externs . exports)` in the module's extra payload while keeping `utbl` and `fncaps`.
+func xaCmodSetFfi(mod any, ffi any) any {
+	return xaCmodSetExtra(mod, []any{xaCmodUtbl(mod), xaCmodFncaps(mod), ffi})
 }
 
 // Constructs the 14-slot per-function codegen context tracking stack layout, lexical env, TCO/leaf state, and regs.
@@ -1198,13 +1213,44 @@ func xaBuiltinInfoF32(name any) any {
 	}
 }
 
-// Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, function/future/format/force).
+// Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
+func xaBuiltinInfoFfi(name any) any {
+	if alEqual(name, "ffi-null-ptr") {
+		return []any{0, "rt_ffi_null_ptr", "rt_clo_ffi_null_ptr"}
+	} else if alEqual(name, "ffi-ptr-null?") {
+		return []any{1, "rt_ffi_ptr_null_p", "rt_clo_ffi_ptr_null_p"}
+	} else if alEqual(name, "ffi-ptr-add") {
+		return []any{2, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"}
+	} else if alEqual(name, "ffi-read-bytes") {
+		return []any{2, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"}
+	} else if alEqual(name, "ffi-write-bytes") {
+		return []any{3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"}
+	} else if alEqual(name, "ffi-read-str") {
+		return []any{2, "rt_ffi_read_str", "rt_clo_ffi_read_str"}
+	} else if alEqual(name, "ffi-read-cstr") {
+		return []any{2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"}
+	} else if alEqual(name, "ffi-read-i64") {
+		return []any{2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"}
+	} else if alEqual(name, "ffi-write-i64") {
+		return []any{3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"}
+	} else if alEqual(name, "ffi-read-f64") {
+		return []any{2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"}
+	} else if alEqual(name, "ffi-write-f64") {
+		return []any{3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"}
+	} else {
+		return nil
+	}
+}
+
+// Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
 func xaBuiltinInfoF(name any) any {
 	if (alLen(name) < 2) {
 		return nil
 	} else {
 		__xar_case_k := alAt(name, 1)
 		switch __xar_case_k {
+		case 102:
+			return xaBuiltinInfoFfi(name)
 		case 120:
 			return xaBuiltinInfoFx(name)
 		case 54:
@@ -3259,7 +3305,13 @@ func xaTypStructAllI64P(st any, mod any) any {
 
 // Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 func xaTypBuiltinRetFix(hname any, argc any) any {
-	if alEqual(argc, 1) {
+	if alEqual(argc, 0) {
+		if alEqual(hname, "ffi-null-ptr") {
+			return 1
+		} else {
+			return 0
+		}
+	} else if alEqual(argc, 1) {
 		if alTruthy(xaStrIn(
 			hname,
 			"fx-",
@@ -3302,13 +3354,15 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"slice-ref",
 			"i32-vec-ref",
 			"u8-vec-ref",
+			"ffi-ptr-add",
+			"ffi-read-i64",
 		)) {
 			return 1
 		} else {
 			return 0
 		}
 	} else if alEqual(argc, 3) {
-		if alTruthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find")) {
+		if alTruthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
 			return 1
 		} else {
 			return 0
@@ -3343,6 +3397,7 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 			"functionp",
 			"futurep",
 			"unix-close",
+			"ffi-ptr-null?",
 		)) {
 			return "bool"
 		} else {
@@ -3402,7 +3457,7 @@ func xaTypBuiltinRetStr(hname any, argc any) any {
 			return 0
 		}
 	} else if alEqual(argc, 2) {
-		if alTruthy(xaStrIn(hname, "hmac-sha256", "string-ref")) {
+		if alTruthy(xaStrIn(hname, "hmac-sha256", "string-ref", "ffi-read-str")) {
 			return "str"
 		} else {
 			return 0
@@ -3443,6 +3498,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 						"f64-vec-dot",
 						"f32-vec-ref",
 						"f32-vec-dot",
+						"ffi-read-f64",
 					)))) {
 				return "f64"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f64-vec-from-list")) ||
@@ -3462,9 +3518,11 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 3) && alEqual(hname, "i32-vec-set"))) {
 				return "i32-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "u8-vec-from-list")) ||
-				(alEqual(argc, 2) && alEqual(hname, "u8-vec-make")) ||
+				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
 				(alEqual(argc, 3) && alEqual(hname, "u8-vec-set"))) {
 				return "u8-vec"
+			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-cstr")) {
+				return "opt:str"
 			} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hname, "string-to-symbol", "slice-to-symbol", "sym"))) {
 				return "sym"
 			} else if (alEqual(argc, 3) && alEqual(hname, "slice")) {
@@ -4056,7 +4114,7 @@ func xaSplitRetRefinementIn(rawret any, stbl any, isstypes any) any {
 }
 
 // Whitelist of valid capability annotation names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`,
-// `jit`, `try`, `dyn`).
+// `jit`, `try`, `dyn`, `ffi`).
 func xaCapNameValidP(low any) any {
 	return (alEqual(low, "io") ||
 		alEqual(low, "fs-ro") ||
@@ -4067,7 +4125,8 @@ func xaCapNameValidP(low any) any {
 		alEqual(low, "actors") ||
 		alEqual(low, "jit") ||
 		alEqual(low, "try") ||
-		alEqual(low, "dyn"))
+		alEqual(low, "dyn") ||
+		alEqual(low, "ffi"))
 }
 
 // Formats a list of capability symbols into `(!c1 !c2)` syntax for diagnostics and metadata.
@@ -4865,7 +4924,7 @@ func xaMacTopNeedsP(forms any) any {
 				alEqual(hn, "__xa_mod_priv_meta") ||
 				alEqual(hn, "__xa_mod_top")) {
 				return true
-			} else if alEqual(hn, "export") {
+			} else if (alEqual(hn, "export") || alEqual(hn, "extern-c") || alEqual(hn, "export-c")) {
 				return xaMacTopNeedsP(alTail(forms))
 			} else if (alEqual(hn, "defun") || alEqual(hn, "defun-local")) {
 				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
@@ -9617,7 +9676,11 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 				return xaMacTopNext(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc), acc, lim, cnt)
 			} else if alEqual(hn, "data") {
 				return xaMacTopNext(rem, stbl, gid, xaMacExpandData(f, stbl, acc), acc, lim, cnt)
-			} else if (alEqual(hn, "export") || alEqual(hn, "__xa_mod_priv_meta") || alEqual(hn, "__xa_type_meta")) {
+			} else if (alEqual(hn, "export") ||
+				alEqual(hn, "extern-c") ||
+				alEqual(hn, "export-c") ||
+				alEqual(hn, "__xa_mod_priv_meta") ||
+				alEqual(hn, "__xa_type_meta")) {
 				return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 			} else if alEqual(hn, "__xa_mod_top") {
 				inner := nth(2, f)
@@ -10925,6 +10988,9 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any, allowStash
 		return xaCheckInternalLoop(rem, allowStash)
 	} else if (alTruthy(istop) && alEqual(hn, "export")) {
 		return xaCheckInternalLoop(xaChkSymsOrExprs(args, nil, rem), allowStash)
+	} else if (alTruthy(istop) && (alEqual(hn, "extern-c") || alEqual(hn, "export-c"))) {
+		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
+		return xaCheckInternalLoop(rem, allowStash)
 	} else if (alTruthy(istop) && alEqual(hn, "module") && pairp(args) && alTruthy(xaProperListP(args))) {
 		return xaCheckInternalLoop(
 			alCons(alCons(alHead(args), nil), xaChkPushExprs(alTail(args), true, rem)),
@@ -11849,6 +11915,8 @@ func xaPurePushMatch(cls any, bnd any, isrecv any, stk any) any {
 func xaPureTopSkipP(hn any) any {
 	return (alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
+		alEqual(hn, "extern-c") ||
+		alEqual(hn, "export-c") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "struct") ||
 		alEqual(hn, "data") ||
@@ -18246,6 +18314,8 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 			if (alEqual(hn, "type") || alEqual(hn, "__xa_type_meta")) {
 				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, acc)
 			} else if (alEqual(hn, "export") ||
+				alEqual(hn, "extern-c") ||
+				alEqual(hn, "export-c") ||
 				alEqual(hn, "__xa_mod_priv_meta") ||
 				alEqual(hn, "__xa_struct_meta") ||
 				alEqual(hn, "__xa_data_meta")) {
@@ -19591,6 +19661,9 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 	} else if (alTruthy(istop) && alEqual(hn, "export")) {
 		f1 := xaFeFlagSet(flags, 1, alAnd(alEqual((flags & 1), 0), func() any { return xaNvlHasVec(args) }))
 		return xaFeScanLoop(xaChkSymsOrExprs(args, nil, rem), f1)
+	} else if (alTruthy(istop) && (alEqual(hn, "extern-c") || alEqual(hn, "export-c"))) {
+		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
+		return xaFeScanLoop(rem, flags)
 	} else if (alTruthy(istop) &&
 		(alEqual(hn, "defun") ||
 			alEqual(hn, "defun-local") ||
@@ -20446,14 +20519,16 @@ func xaScanTopLoopPre(forms any, mod any) any {
 	return xaScanTopRaw(forms, xaScanPreMetas(forms, mod))
 }
 
-// Walks already-expanded top-level forms to register functions, exports, and top-level expressions in `xa-cmod`.
+// Walks already-expanded top-level forms to register functions, exports, FFI declarations, and top-level expressions in `xa-cmod`.
 func xaScanTopRaw(forms any, mod any) any {
 	if (forms == nil) {
 		v := alTail(alTail(alTail(mod)))
-		mod1 := xaCmodWithV(
+		ffi0 := xaCmodFfi(mod)
+		mod0 := xaCmodWithV(
 			mod,
 			alPut(alPut(alPut(v, 1, reverse(alAt(v, 1))), 4, reverse(alAt(v, 4))), 16, reverse(alAt(v, 16))),
 		)
+		mod1 := func() any { if pairp(ffi0) { return xaCmodSetFfi(mod0, alCons(reverse(alHead(ffi0)), reverse(alTail(ffi0)))) }; return mod0 }()
 		return xaScanFinishPendingContracts(mod1)
 	} else {
 		f := alHead(forms)
@@ -20475,6 +20550,10 @@ func xaScanTopRaw(forms any, mod any) any {
 			return xaScanDefun(f, true, rem, mod)
 		} else if (pairp(f) && alEqual(alHead(f), alSym("export"))) {
 			return xaScanExport(alTail(f), rem, mod)
+		} else if (pairp(f) && alEqual(alHead(f), alSym("extern-c"))) {
+			return xaScanExternC(f, rem, mod)
+		} else if (pairp(f) && alEqual(alHead(f), alSym("export-c"))) {
+			return xaScanExportC(f, rem, mod)
 		} else if (pairp(f) && alEqual(alHead(f), alSym("defvar"))) {
 			return xaScanDefvar(f, rem, mod)
 		} else {
@@ -20483,6 +20562,48 @@ func xaScanTopRaw(forms any, mod any) any {
 			return xaScanTopRaw(rem, mod2)
 		}
 	}
+}
+
+// Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
+func xaScanFfiParamNorms(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaScanFfiParamNorms(alTail(ps), alCons(xaFfiTypeToAlienNorm(alTail(alHead(ps))), acc))
+	}
+}
+
+// Parses and registers a top-level `(extern-c ...)` declaration in `xa-cmod`'s FFI list, `ftypes`, and `stypes`.
+func xaScanExternC(f any, rem any, mod any) any {
+	decl := xaFfiParseExtern(f)
+	anm := xaFfiExtAlienName(decl)
+	ps := xaFfiExtParams(decl)
+	rty := xaFfiExtRet(decl)
+	ffi0 := xaCmodFfi(mod)
+	exts0 := func() any { if pairp(ffi0) { return alHead(ffi0) }; return nil }()
+	exps0 := func() any { if pairp(ffi0) { return alTail(ffi0) }; return nil }()
+	mod1 := xaCmodSetFfi(mod, alCons(alCons(decl, exts0), exps0))
+	pnorms := xaScanFfiParamNorms(ps, nil)
+	rnorm := xaFfiTypeToAlienNorm(rty)
+	mod2 := xaScanRecordFntype(anm, pnorms, rnorm, true, mod1)
+	tt := xaCmodTyptbl(mod2)
+	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	mod3 := xaCmodSetTyptbl(mod2, []any{ft, xaSbPut(alCat(" ?extern_c:", anm), true, st)})
+	return xaScanTopRaw(rem, mod3)
+}
+
+// Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
+func xaScanExportC(f any, rem any, mod any) any {
+	decl := xaFfiParseExport(f)
+	afn := xaFfiExpAlienFn(decl)
+	ffi0 := xaCmodFfi(mod)
+	exts0 := func() any { if pairp(ffi0) { return alHead(ffi0) }; return nil }()
+	exps0 := func() any { if pairp(ffi0) { return alTail(ffi0) }; return nil }()
+	mod1 := xaCmodSetFfi(mod, alCons(exts0, alCons(decl, exps0)))
+	v := alTail(alTail(alTail(mod1)))
+	mod2 := xaCmodWithV(mod1, alPut(v, 16, alCons(afn, alAt(v, 16))))
+	return xaScanTopRaw(rem, mod2)
 }
 
 // Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference.
@@ -20711,19 +20832,46 @@ func xaScanRecordFneff(fname any, fneffparams any, fneffdecl any, mod any) any {
 	}
 }
 
-// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..8 (`no-tc`, `pend`, `strict-tc`).
+// Records raw parameter and return type annotations under `" ?ffi_raw:<name>"` in `stypes` for exact `export-c` checking.
+func xaScanRecordFfiRawFntype(fname any, rawptypes any, rawrtype any, hasret any, mod any) any {
+	tt := xaCmodTyptbl(mod)
+	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	nst := xaSbPut(
+		alCat(" ?ffi_raw:", fname),
+		alCons(rawptypes, func() any { if alTruthy(hasret) { return rawrtype }; return nil }()),
+		st,
+	)
+	return xaCmodSetTyptbl(mod, []any{ft, nst})
+}
+
+// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
 func xaScanRecordDeclaredRetcnt(fname any, hasret any, rawret any, mod any) any {
 	cf := xaCmodCflags(mod)
 	declared := xaNthSafe(5, cf)
 	pend := xaNthSafe(7, cf)
 	strict := xaNthSafe(8, cf)
+	mt := xaNthSafe(9, cf)
 	if ((hasret == nil) && (!(alTruthy(xaSbHasP(fname, declared))))) {
 		return mod
 	} else {
 		arity := func() any { if alTruthy(hasret) { return xaAirLRetCountFromType(rawret) }; return nil }()
 		updated := xaSbPut(fname, arity, declared)
 		ncf := func() any {
-			if (!(strict == nil)) {
+			if (!(mt == nil)) {
+				return []any{
+					xaNthSafe(0, cf),
+					xaNthSafe(1, cf),
+					xaNthSafe(2, cf),
+					xaNthSafe(3, cf),
+					nil,
+					updated,
+					xaNthSafe(6, cf),
+					pend,
+					strict,
+					mt,
+				}
+			} else if (!(strict == nil)) {
 				return []any{
 					xaNthSafe(0, cf),
 					xaNthSafe(1, cf),
@@ -20762,11 +20910,12 @@ func xaScanRecordDeclaredRetcnt(fname any, hasret any, rawret any, mod any) any 
 	}
 }
 
-// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slot 8 (`strict-tc`).
+// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
 func xaScanRecordPendingContract(fname any, spec any, mod any) any {
 	cf := xaCmodCflags(mod)
 	pend := xaNthSafe(7, cf)
 	strict := xaNthSafe(8, cf)
+	mt := xaNthSafe(9, cf)
 	if ((spec == nil) && ((pend == nil) || (!(alTruthy(xaSbHasP(fname, pend)))))) {
 		return mod
 	} else {
@@ -20774,7 +20923,20 @@ func xaScanRecordPendingContract(fname any, spec any, mod any) any {
 		return xaCmodSetCflags(
 			mod,
 			func() any {
-				if (!(strict == nil)) {
+				if (!(mt == nil)) {
+					return []any{
+						xaNthSafe(0, cf),
+						xaNthSafe(1, cf),
+						xaNthSafe(2, cf),
+						xaNthSafe(3, cf),
+						xaNthSafe(4, cf),
+						xaNthSafe(5, cf),
+						xaNthSafe(6, cf),
+						updated,
+						strict,
+						mt,
+					}
+				} else if (!(strict == nil)) {
 					return []any{
 						xaNthSafe(0, cf),
 						xaNthSafe(1, cf),
@@ -21053,7 +21215,8 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 		alHead(sig),
 		xaScanRecordRest(fname, nth(2, f), mod0g),
 	)
-	mod0t := xaScanRecordDeclaredRetcnt(fname, alHead(sig), rawret, mod0b)
+	mod0f := func() any { if (alTruthy(hastyp) || alTruthy(alHead(sig))) { return xaScanRecordFfiRawFntype(fname, rawptypes, rawret, alHead(sig), mod0b) }; return mod0b }()
+	mod0t := xaScanRecordDeclaredRetcnt(fname, alHead(sig), rawret, mod0f)
 	mod0p := xaScanRecordPendingContract(
 		fname,
 		func() any { if alTruthy(deferEns) { return []any{reqs, enss, decs, puniq, runiq} }; return nil }(),
@@ -21589,6 +21752,20 @@ func xaOpRequiredCap(hname0 any) any {
 			} else {
 				return nil
 			}
+		case 102:
+			if (alEqual(nm, "ffi-ptr-add") ||
+				alEqual(nm, "ffi-read-bytes") ||
+				alEqual(nm, "ffi-write-bytes") ||
+				alEqual(nm, "ffi-read-str") ||
+				alEqual(nm, "ffi-read-cstr") ||
+				alEqual(nm, "ffi-read-i64") ||
+				alEqual(nm, "ffi-write-i64") ||
+				alEqual(nm, "ffi-read-f64") ||
+				alEqual(nm, "ffi-write-f64")) {
+				return "ffi"
+			} else {
+				return nil
+			}
 		case 109:
 			if alEqual(nm, "mmap-file") {
 				return "fs-ro"
@@ -21686,12 +21863,11 @@ func xaOpRequiredCap(hname0 any) any {
 	}
 }
 
-// A sandbox can never be granted "jit": xa-jit-call / nested xa-jit-sandbox would compile code outside the
-// sandbox's caps + pure + fuel/memory limits (they are also refused at runtime while sandboxed code runs).
+// A sandbox can never be granted "jit" or "ffi": both escape sandbox containment.
 func xaCapsDropJit(xs XaCompAnaStrList, acc XaCompAnaStrList) XaCompAnaStrList {
 	if (xs == nil) {
 		return reverse(acc)
-	} else if alEqual(alHead(xs), "jit") {
+	} else if (alEqual(alHead(xs), "jit") || alEqual(alHead(xs), "ffi")) {
 		return xaCapsDropJit(alTail(xs), acc)
 	} else {
 		return xaCapsDropJit(alTail(xs), alCons(alHead(xs), acc))
@@ -22014,16 +22190,40 @@ func xaCapCheckFuns(names any, funs any, allowed any) any {
 	}
 }
 
-// Module-level static `--caps` gate checking `--trace` (`io`), all functions, and top-level forms.
+// Compute an allowlist of all non-denied capabilities from a target `deny-mask` (10-bit mask 0..1023).
+func xaCapsFromDenyMask(denyMask any) any {
+	return xaMaskToCaps((1023 & (1023 ^ denyMask)))
+}
+
+// Module-level static `--caps`, target-denied capability, and FFI validation gate.
 func xaCheckCapsMod(mod any) any {
+	_fok := xaFfiValidateMod(mod)
+	td := xaCmodTargetDesc(mod)
+	denyMask := xaTgtCapsDeny(td)
+	outObjP := xaCmodOutObjP(mod)
+	effDeny := func() any { if alTruthy(outObjP) { return denyMask }; return (denyMask | 512) }()
+	_tok := func() any {
+		if (effDeny == 0) {
+			return true
+		} else {
+			tallow := xaCapsFromDenyMask(effDeny)
+			_t1 := xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), tallow)
+			_t2 := xaCapCheckLoop(xaPushExprsWith(nil, nil, xaCmodXcmtops(mod)), tallow, "<top-level>")
+			return true
+		}
+	}()
 	cspec := xaCmodCaps(mod)
 	if (cspec == nil) {
 		return mod
 	} else {
 		allowed := alTail(cspec)
 		tfn := xaCmodTraceFn(mod)
+		ffi := xaCmodFfi(mod)
+		hasExts := (pairp(ffi) && (!(alHead(ffi) == nil)))
 		if ((!(tfn == nil)) && (xaCapAllowedP("io", allowed) == nil)) {
 			panic("Capability error: --trace requires capability io")
+		} else if (alTruthy(hasExts) && (xaCapAllowedP("ffi", allowed) == nil)) {
+			panic("Capability error: extern-c requires capability ffi")
 		} else {
 			ok1 := xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), allowed)
 			ok2 := xaCapCheckLoop(xaPushExprsWith(nil, nil, xaCmodXcmtops(mod)), allowed, "<top-level>")
@@ -50035,13 +50235,27 @@ func xaO2PreCheckDefunsWith(names any, funs any, globs any, cspec any, mresTbl a
 	}
 }
 
+// Seed -O2 pre-check function table with (extern-c ...) declarations so FFI calls validate arity cleanly.
+func xaO2PreSeedFfiExterns(exts any, funs any) any {
+	if (exts == nil) {
+		return funs
+	} else {
+		d := alHead(exts)
+		anm := xaFfiExtAlienName(d)
+		ar := xaFfiListLen(xaFfiExtParams(d))
+		return xaO2PreSeedFfiExterns(alTail(exts), xaSbPut(anm, []any{nil, ar}, funs))
+	}
+}
+
 // Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`.
 func xaO2PrecheckModWith(mod any, mresTbl any) any {
 	gord := xaCmodXcmglobord(mod)
 	if (!(gord == nil)) {
 		panic(alCat("Pure error: mutable globals are not supported: ", alTail(alHead(gord))))
 	} else {
-		funs := xaCmodXcmfuns(mod)
+		ffi := xaCmodFfi(mod)
+		exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
+		funs := xaO2PreSeedFfiExterns(exts, xaCmodXcmfuns(mod))
 		globs := xaCmodXcmglobs(mod)
 		cspec := xaCmodCaps(mod)
 		_ok1 := xaO2PreCheckDefunsWith(xaCmodXcmfunord(mod), funs, globs, cspec, mresTbl)
@@ -51413,7 +51627,7 @@ func xaO2FunctionSingleRetP(callee any, funs any, globs any, retcnts any) any {
 }
 
 // Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-// `actors`=32, `jit`=64, `try`=128, `dyn`=256).
+// `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
 func xaCapOneMask(c any) any {
 	return xaStrCase(
 		c,
@@ -51427,6 +51641,7 @@ func xaCapOneMask(c any) any {
 		"jit"(64),
 		"try"(128),
 		"dyn"(256),
+		"ffi"(512),
 		t(0),
 	)
 }
@@ -51447,7 +51662,8 @@ func xaCapsToMask(caps any) any {
 
 // Decodes a capability bitmask back into its ordered list of capability name strings.
 func xaMaskToCaps(mask any) any {
-	c8 := func() any { if (!(alEqual((mask & 256), 0))) { return []any{"dyn"} }; return nil }()
+	c9 := func() any { if (!(alEqual((mask & 512), 0))) { return []any{"ffi"} }; return nil }()
+	c8 := func() any { if (!(alEqual((mask & 256), 0))) { return alCons("dyn", c9) }; return c9 }()
 	c7 := func() any { if (!(alEqual((mask & 128), 0))) { return alCons("try", c8) }; return c8 }()
 	c6 := func() any { if (!(alEqual((mask & 64), 0))) { return alCons("jit", c7) }; return c7 }()
 	c5 := func() any { if (!(alEqual((mask & 32), 0))) { return alCons("actors", c6) }; return c6 }()
@@ -52566,7 +52782,13 @@ func xaFncapScanCall(hn any, args any, bnd any, rem any, funs any, st any, effct
 						return s1
 					}
 				}()
-				return xaFncapScanLoop(s2, funs, xaFncapStCap(st, xaOpRequiredCap(hn)), effctx)
+				rc := alOr(
+					xaOpRequiredCap(hn),
+					func() any {
+						return func() any { if ((!(nth(0, effctx) == nil)) && alTruthy(xaSbHasP(alCat(" ?extern_c:", hn), nth(0, effctx)))) { return "ffi" }; return nil }()
+					},
+				)
+				return xaFncapScanLoop(s2, funs, xaFncapStCap(st, rc), effctx)
 			}
 		}
 	}

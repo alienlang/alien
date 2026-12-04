@@ -757,20 +757,26 @@ def xaf_thread_bad_head_p(hn):
                                                                                                                         (
                                                                                                                             al_equal(hn, "export") or
                                                                                                                             (
-                                                                                                                                al_equal(hn, "setq") or
+                                                                                                                                al_equal(hn, "extern-c") or
                                                                                                                                 (
-                                                                                                                                    al_equal(hn, "defvar") or
+                                                                                                                                    al_equal(hn, "export-c") or
                                                                                                                                     (
-                                                                                                                                        al_equal(hn, "while") or
+                                                                                                                                        al_equal(hn, "setq") or
                                                                                                                                         (
-                                                                                                                                            al_equal(hn, "with-arena") or
+                                                                                                                                            al_equal(hn, "defvar") or
                                                                                                                                             (
-                                                                                                                                                al_equal(hn, "catch-return") or
+                                                                                                                                                al_equal(hn, "while") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(hn, "return-val") or
+                                                                                                                                                    al_equal(hn, "with-arena") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(hn, "values") or
-                                                                                                                                                        (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>")))
+                                                                                                                                                        al_equal(hn, "catch-return") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(hn, "return-val") or
+                                                                                                                                                            (
+                                                                                                                                                                al_equal(hn, "values") or
+                                                                                                                                                                (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>")))
+                                                                                                                                                            )
+                                                                                                                                                        )
                                                                                                                                                     )
                                                                                                                                                 )
                                                                                                                                             )
@@ -1595,7 +1601,7 @@ def xaf_par_let_seq_safe_p(bitems, bound):
     else:
         return xaf_par_let_seq_safe_loop(bitems, {}, bound)
 
-# Distinguish effect capability markers (`!io`, `!fs`, etc.) from linear/unique `!Type` annotations.
+# Distinguish effect capability markers (`!io`, `!fs`, `!ffi`, etc.) from linear/unique `!Type` annotations.
 def xaf_cap_sym_p(s):
     return (
         al_equal(s, "!io") or
@@ -1611,7 +1617,10 @@ def xaf_cap_sym_p(s):
                             al_equal(s, "!exec") or
                             (
                                 al_equal(s, "!actors") or
-                                (al_equal(s, "!jit") or (al_equal(s, "!try") or (al_equal(s, "!dyn") or al_equal(s, "!pure"))))
+                                (
+                                    al_equal(s, "!jit") or
+                                    (al_equal(s, "!try") or (al_equal(s, "!dyn") or (al_equal(s, "!ffi") or al_equal(s, "!pure"))))
+                                )
                             )
                         )
                     )
@@ -4083,8 +4092,14 @@ def xaf_t2_bad_tmpl_head_p(hd):
                                                                         (
                                                                             al_equal(hn, "export") or
                                                                             (
-                                                                                al_equal(hn, "quote") or
-                                                                                (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))
+                                                                                al_equal(hn, "extern-c") or
+                                                                                (
+                                                                                    al_equal(hn, "export-c") or
+                                                                                    (
+                                                                                        al_equal(hn, "quote") or
+                                                                                        (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))
+                                                                                    )
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -5380,6 +5395,8 @@ def xaf_xform_node_inner(nd, bound, flags):
                 al_equal(hn, "data") or
                 al_equal(hn, "export") or
                 al_equal(hn, "import") or
+                al_equal(hn, "extern-c") or
+                al_equal(hn, "export-c") or
                 al_equal(hn, "law") or
                 al_equal(hn, "bidi-law") or
                 al_equal(hn, "verify-theorem") or
@@ -6601,38 +6618,46 @@ def xaf_disc_skip_form_p(hn, bound):
                                                 if al_equal(hn, "import")
                                                 else (
                                                     True
-                                                    if al_equal(hn, "law")
+                                                    if al_equal(hn, "extern-c")
                                                     else (
                                                         True
-                                                        if al_equal(hn, "bidi-law")
+                                                        if al_equal(hn, "export-c")
                                                         else (
                                                             True
-                                                            if al_equal(hn, "verify-theorem")
+                                                            if al_equal(hn, "law")
                                                             else (
                                                                 True
-                                                                if al_equal(hn, "requires")
+                                                                if al_equal(hn, "bidi-law")
                                                                 else (
                                                                     True
-                                                                    if al_equal(hn, "ensures")
+                                                                    if al_equal(hn, "verify-theorem")
                                                                     else (
                                                                         True
-                                                                        if al_equal(hn, "decreases")
+                                                                        if al_equal(hn, "requires")
                                                                         else (
                                                                             True
-                                                                            if al_equal(hn, "invariant")
+                                                                            if al_equal(hn, "ensures")
                                                                             else (
                                                                                 True
-                                                                                if al_equal(hn, "def")
+                                                                                if al_equal(hn, "decreases")
                                                                                 else (
                                                                                     True
-                                                                                    if al_equal(hn, "defun")
+                                                                                    if al_equal(hn, "invariant")
                                                                                     else (
                                                                                         True
-                                                                                        if al_equal(hn, "def-")
+                                                                                        if al_equal(hn, "def")
                                                                                         else (
                                                                                             True
-                                                                                            if al_equal(hn, "defun-local")
-                                                                                            else al_or(xaf_is_user_mac_p(hn, bound), lambda: xaf_is_t1_active_head_p(hn, bound))
+                                                                                            if al_equal(hn, "defun")
+                                                                                            else (
+                                                                                                True
+                                                                                                if al_equal(hn, "def-")
+                                                                                                else (
+                                                                                                    True
+                                                                                                    if al_equal(hn, "defun-local")
+                                                                                                    else al_or(xaf_is_user_mac_p(hn, bound), lambda: xaf_is_t1_active_head_p(hn, bound))
+                                                                                                )
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -8951,7 +8976,7 @@ def xaf_run_wave_t7_self_tests():
                         else (print(("[FAIL] t7-typed-lambda-skip-discover:\n" + out)), None)[-1]
                     )
             )(*(xaf_discover_sources([cons("t7.aln", s_disc)], dcfg_low)))
-    )(("(def f ()\n" + "  (list\n" + "    (lambda ((a i64)) -> (tuple i64 str) #(a \"a\"))\n" + "    (lambda ((b str)) -> (tuple i64 str) #(1 b))\n" + "    (lambda ((c i64) (d str)) -> (tuple i64 str) #(c d))\n" + "    (lambda () -> (tuple i64 str) #(0 \"\"))))\n")), xaf_st_case("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xaf_st_case("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xaf_st_unchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-mod-local-struct-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-compound-mod-local-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt2-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n", all_fold), xaf_st_unchanged("w8-fmt2-generic-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n", all_fold))
+    )(("(def f ()\n" + "  (list\n" + "    (lambda ((a i64)) -> (tuple i64 str) #(a \"a\"))\n" + "    (lambda ((b str)) -> (tuple i64 str) #(1 b))\n" + "    (lambda ((c i64) (d str)) -> (tuple i64 str) #(c d))\n" + "    (lambda () -> (tuple i64 str) #(0 \"\"))))\n")), xaf_st_case("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xaf_st_case("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xaf_st_unchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-mod-local-struct-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-compound-mod-local-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt2-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n", all_fold), xaf_st_unchanged("w8-fmt2-generic-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n", all_fold), xaf_st_unchanged("ffi-extern-c-export-c-cap-preserve", "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n", all_fold))
 
 # Self-test suite covering Wave-T9A typing features: closed unions `(or ...)`, typed actors `(pid M)`,
 # and typed `&rest` parameters across idempotent formatting, folding, discovery, and Tier-2 safety.
