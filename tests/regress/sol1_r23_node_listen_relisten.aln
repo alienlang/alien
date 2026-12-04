@@ -1,0 +1,50 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sol-1 R23: a second stock node-listen with another node id silently re-identified a listening node (opening yet
+;; another listener), so every pid minted under the first id (its spawned actors, its own (self)) turned remote: sends to
+;; them raised Actor network error (or, with a peer connected as that id, went to the peer). Like --acr, a repeat call is t
+;; only for the same node id with port 0 or the same port and raises "already listening" otherwise, leaving the identity
+;; and every pid intact. Needs ALIEN_NODE_COOKIE (alien-test / build/alien-runner set it).
+
+;; Classify an xa-try result as ok, relisten (the already-listening error) or err (any other error).
+(def classify (r)
+  (cond
+    ((eq (at r 0) 'ok) 'ok)
+    ((and (stringp (at r 1)) (>= (string-find (at r 1) "already listening" 0) 0)) 'relisten)
+    (t 'err)))
+
+;; Bind a candidate port as node nid, trying the next candidate on failure.
+(def listen-port ((nid i64) (start i64) (attempt i64)) (!net !actors !try)
+  (let* ((port (+ 30120 (mod (+ start attempt) 400)))
+         (res (xa-try (lambda () (node-listen nid port)))))
+    (cond
+      ((eq (at res 0) 'ok) port)
+      ((< attempt 31) (listen-port nid start (+ attempt 1)))
+      (t (error (at res 1))))))
+
+;; Answers 'ping with 'pong until 'stop.
+(def worker (parent) !actors
+  (recv-match
+    ('ping (send parent 'pong) (worker parent))
+    ('stop 'stopped)))
+
+;; Listen as node 3, then repeat node-listen with other ids and ports; pids minted before stay routable.
+(def main () (!io !net !actors !try)
+  (let* ((w (spawn worker (list (self))))
+         (port (listen-port 3 (mod (sys-time-ns) 400) 0))
+         (s1 (self))
+         (w2 (spawn worker (list s1)))
+         (r-other (classify (xa-try (lambda () (node-listen 4 port)))))
+         (r-other2 (classify (xa-try (lambda () (node-listen 4 0)))))
+         (r-port (classify (xa-try (lambda () (node-listen 3 (+ 30520 (mod port 7)))))))
+         (r-same (classify (xa-try (lambda () (node-listen 3 port)))))
+         (r-zero (classify (xa-try (lambda () (node-listen 3 0)))))
+         (s2 (self))
+         (_p (send w 'ping))
+         (pong (recv-match ('pong 'pong) ((:after 5000) 'no-pong)))
+         (_q (send w2 'ping))
+         (pong2 (recv-match ('pong 'pong) ((:after 5000) 'no-pong)))
+         (sr (classify (xa-try (lambda () (send s1 'to-self)))))
+         (own (recv-match ('to-self 'to-self) ((:after 5000) 'lost))))
+    (send w 'stop)
+    (send w2 'stop)
+    (list r-other r-other2 r-port r-same r-zero (equal s1 s2) (format-sexp s2) pong pong2 sr own)))

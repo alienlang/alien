@@ -7016,7 +7016,7 @@
                         "rt_pool_l1_inline_job" "rt_pool_fut_lock" "rt_pool_fut_ring"
                         "rt_pool_fut_head" "rt_pool_fut_tail" "rt_peer_lock"
                         "rt_peer_buckets" "rt_listen_fd" "rt_listen_port"
-                        "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next"
+                        "rt_tcp_conn_cnt" "rt_remote_pend" "rt_remote_sym_bytes" "rt_cpend_next"
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
                         "rt_ux_fd_generation" "rt_unix_fd_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab"

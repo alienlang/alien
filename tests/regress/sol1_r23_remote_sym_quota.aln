@@ -1,0 +1,77 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-1 R23: the portable runtime dropped the documented 8 MiB remote-symbol interning quota (the legacy runtime's
+;; rt_remote_symbol_bytes): every new symbol a peer sent was interned permanently, so an authenticated peer could
+;; grow the node's symbol table without bound (60 frames of 1000 unique 4000-byte symbols: +235 MiB RSS). Now new
+;; symbols from remote frames are charged align8(len + 24) + 32 bytes each and a frame needing more than the quota
+;; is dropped, while frames whose symbols already exist keep decoding. The peer is this binary re-run as
+;; `--call sol1-r23-flood` (under qemu-aarch64 for an AArch64 build). Needs ALIEN_NODE_COOKIE (alien-test /
+;; build/alien-runner set it; the peer inherits it).
+
+;; Bind a candidate port as node nid, trying the next candidate on failure.
+(def listen-port ((nid i64) (start i64) (attempt i64)) (!net !actors !try)
+  (let* ((port (+ 31140 (mod (+ start attempt) 400)))
+         (res (xa-try (lambda () (node-listen nid port)))))
+    (cond
+      ((eq (at res 0) 'ok) port)
+      ((< attempt 31) (listen-port nid start (+ attempt 1)))
+      (t (error (at res 1))))))
+
+;; The unique 4000-byte symbol j of flood message i (6 digits, then 3994 x's): each charges 4056 quota bytes.
+(def flood-sym ((i i64) (j i64) (pad str)) -> sym
+  (sym (cat (str (+ 100000 (+ (* i 1000) j))) pad)))
+
+;; A list of the 200 unique symbols of flood message i.
+(def flood-msg ((i i64) (j i64) (pad str) (acc list)) -> list
+  (if (= j 200) acc (flood-msg i (+ j 1) pad (cons (flood-sym i j pad) acc))))
+
+;; Send flood messages i..n-1 to dst.
+(def send-floods ((dst pid) (i i64) (n i64) (pad str)) !actors
+  (if (< i n)
+    (progn (send dst (flood-msg i 0 pad nil)) (send-floods dst (+ i 1) n pad))
+    'sent))
+
+;; A string of n x's.
+(def pad-x ((n i64) (acc str)) -> str
+  (if (= n 0) acc (pad-x (- n 1) (cat acc "x"))))
+
+;; Peer entry: connect to node 3 and send 14 floods (811,200 quota bytes each: only 10 fit in 8 MiB), then (fin 14) whose
+;; symbol the receiver already knows.
+(def sol1-r23-flood ((port i64)) (!net !actors)
+  (let ((dst (make-pid 3 1)))
+    (node-connect 3 "127.0.0.1" port)
+    (send-floods dst 0 14 (pad-x 3994 ""))
+    (send dst (list 'fin 14))
+    'done))
+
+;; Count delivered flood messages until (fin n) arrives (or a 60 s gap).
+(def count-floods ((got i64)) (!actors)
+  (recv-match
+    ((list 'fin n) (list got n))
+    (m (count-floods (+ got 1)))
+    ((:after 60000) (list got 'timeout))))
+
+;; First existing qemu-aarch64 among the system dirs alien-test probes, else nil (left to PATH via /usr/bin/env).
+(def qemu-path (dirs) !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((not (null (sys-stat (cat (car dirs) "/qemu-aarch64")))) (cat (car dirs) "/qemu-aarch64"))
+    (t (qemu-path (cdr dirs)))))
+
+;; argv prefix re-running this binary: under qemu-aarch64 when it is an AArch64 ELF (e_machine 183), else directly.
+(def self-exec-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (a64 (and (eq (at r 0) 'ok) (stringp (at r 1)) (>= (len (at r 1)) 20) (= (byte (at r 1) 18) 183)))
+         (q (if a64 (qemu-path (list "/usr/bin" "/bin" "/usr/local/bin")) nil)))
+    (cond
+      ((not a64) (list exe))
+      ((null q) (list "/usr/bin/env" "qemu-aarch64" exe))
+      (t (list q exe)))))
+
+;; Listen as node 3, run the flooding peer, and report delivered floods plus the trailing known-symbol message.
+(def main () (!io !fs-ro !net !exec !actors !try)
+  (let* ((port (listen-port 3 (mod (sys-time-ns) 400) 0))
+         (h (proc-spawn (append (self-exec-prefix (car (sys-argv)))
+                          (list "--call" "sol1-r23-flood" "--args" (cat "(" (str port) ")")))))
+         (r (count-floods 0)))
+    (proc-write h nil)
+    (list r (proc-wait h))))

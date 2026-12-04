@@ -1,0 +1,64 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-1 R23: a stock node-listen whose bind failed (port held by another process) still switched the node's identity
+;; to the requested id: (self) became #<pid:7.1>, so once the node listened under its real id that pid (like any other
+;; minted in between) named a node that does not exist and sends to it raised Actor network error. Like --acr, the
+;; failed call must leave the identity untouched, so the node can still listen under another id and keep routing to every
+;; pid it minted. The port holder is this binary re-run as `--call sol1-r23-holder` (under qemu-aarch64 for an AArch64
+;; build). Needs ALIEN_NODE_COOKIE (alien-test / build/alien-runner set it; the holder inherits it).
+
+;; Bind a candidate port as node nid, trying the next candidate on failure.
+(def listen-port ((nid i64) (start i64) (attempt i64)) (!net !actors !try)
+  (let* ((port (+ 30540 (mod (+ start attempt) 400)))
+         (res (xa-try (lambda () (node-listen nid port)))))
+    (cond
+      ((eq (at res 0) 'ok) port)
+      ((< attempt 31) (listen-port nid start (+ attempt 1)))
+      (t (error (at res 1))))))
+
+;; Port holder entry: listen as node 5, report the port on stdout, then exit once stdin closes.
+(def sol1-r23-holder () (!io !net !actors !try)
+  (let ((port (listen-port 5 (mod (sys-time-ns) 400) 0)))
+    (print port)
+    (read-line)
+    0))
+
+;; First existing qemu-aarch64 among the system dirs alien-test probes, else nil (left to PATH via /usr/bin/env).
+(def qemu-path (dirs) !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((not (null (sys-stat (cat (car dirs) "/qemu-aarch64")))) (cat (car dirs) "/qemu-aarch64"))
+    (t (qemu-path (cdr dirs)))))
+
+;; argv prefix re-running this binary: under qemu-aarch64 when it is an AArch64 ELF (e_machine 183), else directly.
+(def self-exec-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (a64 (and (eq (at r 0) 'ok) (stringp (at r 1)) (>= (len (at r 1)) 20) (= (byte (at r 1) 18) 183)))
+         (q (if a64 (qemu-path (list "/usr/bin" "/bin" "/usr/local/bin")) nil)))
+    (cond
+      ((not a64) (list exe))
+      ((null q) (list "/usr/bin/env" "qemu-aarch64" exe))
+      (t (list q exe)))))
+
+;; Answers 'ping with 'pong until 'stop.
+(def worker (parent) !actors
+  (recv-match
+    ('ping (send parent 'pong) (worker parent))
+    ('stop 'stopped)))
+
+;; Fail to listen on the holder's port as node 7, then listen as node 3 elsewhere and use the earlier pids.
+(def main () (!io !fs-ro !net !exec !actors !try)
+  (let* ((s0 (self))
+         (w (spawn worker (list s0)))
+         (h (proc-spawn (append (self-exec-prefix (car (sys-argv))) (list "--call" "sol1-r23-holder"))))
+         (busy (int (proc-read-line h)))
+         (r1 (xa-try (lambda () (node-listen 7 busy))))
+         (s1 (self))
+         (port (listen-port 3 (+ (mod busy 400) 13) 0))
+         (s2 (self))
+         (_p (send w 'ping))
+         (pong (recv-match ('pong 'pong) ((:after 5000) 'no-pong)))
+         (sr (xa-try (lambda () (send s1 'to-self))))
+         (own (recv-match ('to-self 'to-self) ((:after 5000) 'lost))))
+    (send w 'stop)
+    (proc-write h nil)
+    (list (at r1 0) (format-sexp s1) (format-sexp s2) (= port busy) pong (at sr 0) own (proc-wait h))))

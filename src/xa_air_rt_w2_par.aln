@@ -158,6 +158,7 @@
     (data "rt_d_w2p_msg_nc_rst" "string" "node-connect: network error while reading the listener's handshake greeting (connection reset)\n")
     (data "rt_d_w2p_msg_auth" "string" "node-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n")
     (data "rt_d_w2p_msg_id0" "string" "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n")
+    (data "rt_d_w2p_msg_relisten" "string" "node-listen: this node is already listening (a repeat call needs the same node-id and port 0 or the bound port)\n")
     (data "rt_d_w2p_msg_xfer_big" "string" "Task value too large to transfer between threads (over 512 MiB)\n")
     (data "rt_d_w2p_msg_xfer_cell" "string" "Task value holds a mutable cell and cannot be transferred between threads\n")
     (data "rt_d_w2p_msg_xfer_bad" "string" "Task value has a corrupt object header\n")
@@ -410,7 +411,24 @@
       (let ((os3 i64 (- (val->i64 s) 2)))
         (tailcall "rt_w2p_perm_sym_str_ptr" (+ os3 16) slen)))
 
-    ;; Slow path for symbol interning on bucket miss (lock-free CAS prepend under multicore)
+    ;; Admits a new permanent symbol of nb bytes. Outside a remote wire decode (TC+432 bit 128 clear) it always returns 1;
+    ;; inside one it charges nb to the process-wide 8 MiB remote-symbol quota (rt_remote_sym_bytes, never refunded since
+    ;; symbols are permanent) and returns 0 once that would exceed it, so peers cannot grow the symbol table unboundedly.
+    (routine "rt_w2p_rsym_gate" ((nb i64)) -> (i64)
+      (attrs noguard)
+      (if (== (and (load i64 (i64->ptr (+ (tc-load base) 432)) 0) 128) 0)
+        (ret 1))
+      (let ((qp ptr (i64->ptr (sym-addr "rt_remote_sym_bytes"))))
+        (while (== 1 1)
+          (let* ((cur i64 (load-acq i64 qp 0))
+                 (nxt i64 (+ cur nb)))
+            (if (u> nxt 8388608) (ret 0))
+            (let-mv ((old i64) (ok b1)) (cas i64 qp 0 cur nxt)
+              (if ok (ret 1)))))
+        (ret 0)))
+
+    ;; Slow path for symbol interning on bucket miss (lock-free CAS prepend under multicore). Returns nil only when
+    ;; rt_w2p_rsym_gate refuses a new permanent symbol during a remote wire decode (no name interns to nil).
     (routine "rt_intern_buf_miss" ((buf i64) (n i64) (bkt i64) (h i64)) -> (val)
       (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
         (let* ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
@@ -420,7 +438,7 @@
             (let ((found val (call "rt_w2p_sym_find_range" head0 0 buf n h 1)))
               (if (!= (val->i64 found) 7) (ret found))))
           (let* ((stot i64 (and (+ (+ 16 n) 8) -8))
-                 (np i64 (call "rt_perm_alloc" (+ 32 stot))))
+                 (np i64 (if (== (call "rt_w2p_rsym_gate" (+ 32 stot)) 0) 0 (call "rt_perm_alloc" (+ 32 stot)))))
             (if (== np 0) (ret (nil)))
             (let ((sp i64 (+ np 32)))
               (store i64 (i64->ptr sp) 0 (or (shl stot 8) 16))
@@ -445,7 +463,7 @@
               (ret (nil))))))
       (if (> (tc-load arena-depth) 0)
         (let* ((stot i64 (and (+ (+ 16 n) 8) -8))
-               (np i64 (call "rt_perm_alloc" (+ 32 stot))))
+               (np i64 (if (== (call "rt_w2p_rsym_gate" (+ 32 stot)) 0) 0 (call "rt_perm_alloc" (+ 32 stot)))))
           (if (== np 0) (ret (nil)))
           (let* ((sp i64 (+ np 32))
                  (spp ptr (i64->ptr sp))
@@ -1750,6 +1768,13 @@
           (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err")))
         (ret (nil))))
 
+    ;; Decoder symbol: interns the n-byte name at buf. A nil result (rt_intern_buf_miss refusing a new symbol over the
+    ;; remote-symbol quota of rt_w2p_rsym_gate) fails the frame like any other malformed field.
+    (routine "rt_w2p_dec_sym" ((cst i64) (buf i64) (n i64)) -> (val)
+      (let ((s val (call "rt_intern_buf_ptr" buf n)))
+        (if (== (val->i64 s) 7) (ret (call "rt_w2p_dec_fail" cst)))
+        (ret s)))
+
     (routine "rt_w2p_dec_val" ((cst i64) (depth i64)) -> (val)
       (if (> depth 256) (ret (call "rt_w2p_dec_fail" cst)))
       (if (== (tc-load sandbox) 2) (call-void "rt_w1s_sb_tick"))
@@ -1798,7 +1823,7 @@
                               (if (and (u<= slen 4096) (u<= (+ p0 slen) e0))
                                 (progn
                                   (store i64 (i64->ptr cst) 0 (+ p0 slen))
-                                  (set! el (call "rt_intern_buf_ptr" p0 slen))
+                                  (set! el (call "rt_w2p_dec_sym" cst p0 slen))
                                   (set! fast 1))))
                             (if (and (== eop 3) (u<= (+ c0 5) e0))
                               (let ((slen i64 (zext i64 (load i32 (i64->ptr c0) 1)))
@@ -1867,7 +1892,7 @@
                 (if (or (u> slen 4096) (u> (+ p0 slen) end))
                   (ret (call "rt_w2p_dec_fail" cst)))
                 (store i64 cp 0 (+ p0 slen))
-                (ret (call "rt_intern_buf_ptr" p0 slen)))))
+                (ret (call "rt_w2p_dec_sym" cst p0 slen)))))
           (if (== op 6)
             (progn
               (if (u> (+ cur 4) end) (ret (call "rt_w2p_dec_fail" cst)))
@@ -1904,7 +1929,7 @@
                                   (if (and (u<= slen 4096) (u<= (+ sp0 slen) e0))
                                     (progn
                                       (store i64 (i64->ptr cst) 0 (+ sp0 slen))
-                                      (set! el (call "rt_intern_buf_ptr" sp0 slen))
+                                      (set! el (call "rt_w2p_dec_sym" cst sp0 slen))
                                       (set! fast 2))))
                                 (if (and (== eop 3) (u<= (+ c0 5) e0))
                                   (let ((slen i64 (zext i64 (load i32 (i64->ptr c0) 1)))
@@ -1953,7 +1978,7 @@
                               (if (and (u<= slen 4096) (u<= (+ kp0 slen) e0))
                                 (progn
                                   (store i64 (i64->ptr cst) 0 (+ kp0 slen))
-                                  (set! mk (call "rt_intern_buf_ptr" kp0 slen))
+                                  (set! mk (call "rt_w2p_dec_sym" cst kp0 slen))
                                   (set! kfast 1))))
                             (if (and (== kop 1) (u<= (+ c0 9) e0))
                               (let ((xv i64 (load i64 (i64->ptr c0) 1)))
@@ -1997,7 +2022,7 @@
                                       (if (and (u<= slen 4096) (u<= (+ vp0 slen) e1))
                                         (progn
                                           (store i64 (i64->ptr cst) 0 (+ vp0 slen))
-                                          (set! mv (call "rt_intern_buf_ptr" vp0 slen))
+                                          (set! mv (call "rt_w2p_dec_sym" cst vp0 slen))
                                           (set! vfast 1))))))))))
                         (if (== vfast 0)
                           (progn
@@ -2164,12 +2189,15 @@
         (store i64 cp 8 end)
         (store i64 cp 16 1)
         (store i64 cp 24 is_rem)
-        (let* ((v val (call "rt_w2p_dec_val" cst 0))
-               (cp2 ptr (i64->ptr cst))
-               (ok i64 (load i64 cp2 16)))
-          (if (and (!= ok 0) (!= is_rem 0) (!= (load i64 cp2 0) (load i64 cp2 8)))
-            (set! ok 0))
-          (ret (if (!= ok 0) v (nil)) ok))))
+        ;; TC+432 bit 128 marks a remote decode so rt_w2p_rsym_gate charges its new symbols (an unwind clears TC+432).
+        (if (!= is_rem 0) (call-void "rt_w2p_tc_lock_set" 128))
+        (let ((v val (call "rt_w2p_dec_val" cst 0)))
+          (if (!= is_rem 0) (call-void "rt_w2p_tc_lock_clr" 128))
+          (let* ((cp2 ptr (i64->ptr cst))
+                 (ok i64 (load i64 cp2 16)))
+            (if (and (!= ok 0) (!= is_rem 0) (!= (load i64 cp2 0) (load i64 cp2 8)))
+              (set! ok 0))
+            (ret (if (!= ok 0) v (nil)) ok)))))
 
     (routine "rt_xheap_copy" ((v val)) -> (val)
       (let ((msg i64 (call "rt_wire_encode" v 0)))
@@ -6716,7 +6744,11 @@
 
     ;; node-listen(node_id, port). Node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (the
     ;; unroutable node a remote node-0 pid decodes to) are reserved, exactly as under --acr: a listener with id
-    ;; 4294967295 would take replies to an anonymous peer's pids as its own local actors.
+    ;; 4294967295 would take replies to an anonymous peer's pids as its own local actors. As under --acr, the node's
+    ;; identity changes only once its listener is up: rt_listen_fd claims the single listener (-1 free, -2 while one
+    ;; call sets it up, else the listening fd), a failed socket/bind/listen/thread start releases the claim with
+    ;; rt_node_id untouched, and a repeat call is t only for the same node id with port 0 or the requested port (any
+    ;; other raises), so pids minted under the current id never turn remote or point at another node.
     (routine "rt_b_node_listen" ((node_id val) (port val)) -> (val)
       (call-void "rt_w1s_chk_cap" 8)
       (if (== (tc-load sandbox) 2)
@@ -6734,16 +6766,31 @@
           (let-mv ((ck_p i64) (ck_l i64)) (call "rt_w2p_cookie_get")
             (if (== ck_p 0)
               (progn (call-void "rt_fatal_str" (data "rt_d_w2p_msg_cookie")) (ret (nil)))))
-          (let ((baddr i64 (call "rt_w2p_bind_addr")))
+          (let ((baddr i64 (call "rt_w2p_bind_addr"))
+                (lfd_a i64 (sym-addr "rt_listen_fd"))
+                (wts i64 (ptr->i64 (alloca 16)))
+                (spins i64 0))
             (call-void "rt_w2p_enter_multicore")
             (call "rt_w2p_actor_ensure_self")
-            (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 ni)
-            (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 pi)
-            (let ((lid i64 (and (tc-load thread-kind) 4294967295)))
-              (tc-store thread-kind (or (shl ni 32) lid)))
+            (store i64 (i64->ptr wts) 0 0)
+            (store i64 (i64->ptr wts) 8 100000)
+            (while (== 1 1)
+              (let-mv ((old_fd i64) (claimed b1)) (cas i64 (i64->ptr lfd_a) 0 -1 -2)
+                (if claimed (break))
+                (if (>= old_fd 0)
+                  (if (and (== ni (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
+                           (or (== pi 0) (== pi (load-acq i64 (i64->ptr (sym-addr "rt_listen_port")) 0))))
+                    (ret (true))
+                    (progn (call-void "rt_fatal_str" (data "rt_d_w2p_msg_relisten")) (ret (nil)))))
+                ;; Another thread is setting up the listener (-2): wait for its outcome instead of failing.
+                (set! spins (+ spins 1))
+                (if (> spins 100000)
+                  (progn (call-void "rt_fatal_str" (data "rt_d_w2p_msg_relisten")) (ret (nil))))
+                (sys-void nanosleep wts 0)))
             (let ((fd i64 (sys socket 2 524289 0)))
               (if (< fd 0)
-                (progn (call-void "rt_fatal_str" (data "rt_d_w2p_msg_net_err")) (ret (nil))))
+                (progn (store-rel i64 (i64->ptr lfd_a) 0 -1)
+                       (call-void "rt_fatal_str" (data "rt_d_w2p_msg_net_err")) (ret (nil))))
               (let ((one ptr (alloca 4))
                     (sa ptr (alloca 16)))
                 (store i32 one 0 (trunc i32 1))
@@ -6755,25 +6802,39 @@
                 (store i32 sa 4 (trunc i32 baddr))
                 (if (< (sys bind fd (ptr->i64 sa) 16) 0)
                   (progn (sys-void close fd)
+                         (store-rel i64 (i64->ptr lfd_a) 0 -1)
                          (call-void "rt_fatal_str" (data "rt_d_w2p_msg_net_err")) (ret (nil))))
                 (if (< (sys listen fd 64) 0)
                   (progn (sys-void close fd)
+                         (store-rel i64 (i64->ptr lfd_a) 0 -1)
                          (call-void "rt_fatal_str" (data "rt_d_w2p_msg_net_err")) (ret (nil))))
-                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
                 (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
                   (if (or (<= stk 0) (u> stk -4096))
                     (progn (sys-void close fd)
+                           (store-rel i64 (i64->ptr lfd_a) 0 -1)
                            (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil))))
                   (sys-void mprotect stk 4096 0)
+                  ;; Publish the identity before the accept thread (whose TC+8 carries it) can route a frame by it.
+                  (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 ni)
+                  (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 pi)
                   ;; TCP accept thread (kind=3) is infrastructure, not an actor; pass local_id=0 so first spawned actor gets PID 2.
                   (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 131072) 0 0 0)))
                     (if (== tc 0)
-                      (progn (sys-void munmap stk 2097152) (sys-void close fd)
+                      (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
+                             (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0)
+                             (sys-void munmap stk 2097152) (sys-void close fd)
+                             (store-rel i64 (i64->ptr lfd_a) 0 -1)
                              (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil))))
                     (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_w2p_tcp_accept_loop") fd (+ stk 2097136) tc)))
                       (if (< tid 0)
-                        (progn (sys-void munmap tc 131072) (sys-void munmap stk 2097152) (sys-void close fd)
+                        (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
+                               (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0)
+                               (sys-void munmap tc 131072) (sys-void munmap stk 2097152) (sys-void close fd)
+                               (store-rel i64 (i64->ptr lfd_a) 0 -1)
                                (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil))))))
+                  (let ((lid i64 (and (tc-load thread-kind) 4294967295)))
+                    (tc-store thread-kind (or (shl ni 32) lid)))
+                  (store-rel i64 (i64->ptr lfd_a) 0 fd)
                   (ret (true)))))))))
 
     ;; node-connect(node_id, host, port). Refuses the reserved node ids 0 and 4294967295 like node-listen, so no peer

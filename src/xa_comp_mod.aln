@@ -8974,6 +8974,7 @@
     (xa-rt-data-q "rt_listen_port" 0)
     (xa-rt-data-q "rt_tcp_conn_cnt" 0)
     (xa-rt-data-q "rt_remote_pend" 0)
+    (xa-rt-data-q "rt_remote_sym_bytes" 0)
     (xa-rt-data-q "rt_cpend_next" 0)
     (xa-rt-data-q "rt_hs_next" 0)
     (xa-rt-data-q "rt_ux_fd_lock" 0)
