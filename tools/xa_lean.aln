@@ -466,9 +466,9 @@
 (def xal-builtin-arity-range (op)
   (case op
     ((/ mod fx+ fx* fx/ fxmod fxand fxor fxxor fxshl fxshr < > <= >= = fx< fx> fx<= fx>= fx= eq equal cons nth assoc member vec-ref i64-vec-make i64-vec-ref f32-vec-make f32-vec-ref f32-vec-add f32-vec-scale i32-vec-make i32-vec-ref i32-vec-add i32-vec-dot u8-vec-make u8-vec-ref map-get map-has map-del get has del char-code-at byte at list-head-or) (cons 2 2))
-    ((car cdr cadr cddr caar cdar reverse length null not pairp numberp symbolp stringp vecp mapp pidp i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp vec-len i64-vec-from-list i64-vec-len i64-vec-sum f32-vec-from-list f32-vec-len i32-vec-from-list i32-vec-len i32-vec-sum u8-vec-from-list u8-vec-len u8-vec-sum map-len string-length symbol-to-string string-to-symbol sym number-to-string str string-to-number int len) (cons 1 1))
+    ((car cdr cadr cddr caar cdar reverse length null not pairp numberp symbolp stringp vecp mapp pidp i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp vec-len i64-vec-from-list i64-vec-len i64-vec-sum f32-vec-from-list f32-vec-len i32-vec-from-list i32-vec-len i32-vec-sum u8-vec-from-list u8-vec-len u8-vec-sum map-len string-length symbol-to-string string-to-symbol sym number-to-string str string-to-number int len ffi-ptr-null?) (cons 1 1))
     ((vec-set i64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-find map-put put substring sub map-get-or get-or vec-get-or) (cons 3 3))
-    (make-map (cons 0 0))
+    ((make-map ffi-null-ptr) (cons 0 0))
     (- (cons 1 -1))
     (fx- (cons 1 2))
     (else nil)))
@@ -526,6 +526,7 @@
     (symbol-to-string t) (string-to-symbol t) (sym t)
     (number-to-string t) (str t) (string-to-number t) (int t)
     (len t) (at t)
+    (ffi-null-ptr t) (ffi-ptr-null? t)
     (else nil)))
 
 ;; Recognizes the variadic `&rest` parameter delimiter symbol (case-insensitively).
@@ -3783,6 +3784,7 @@
       "@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)\n"
       "@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil\n"
       "@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil\n"
+      "@[simp] def aFfiPtrNullP : AVal -> AVal | AVal.int 0 => aTrue | AVal.int _ => AVal.nil | _ => AVal.err \"ffi-ptr-null?\"\n"
       "@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil\n"
       "@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil\n"
       "@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | AVal.rawStruct _ _ _ => aTrue | _ => AVal.nil\n"
@@ -4431,7 +4433,7 @@
       "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq "
       "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons "
       "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot "
-      "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP "
+      "aPairp aNumP aFfiPtrNullP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP "
       "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList "
       "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr "
       "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen "
@@ -5301,7 +5303,7 @@
 (def xal-builtin-unary (op)
   (case op
     (car "aCar") (cdr "aCdr") (cadr "aCadr") (cddr "aCddr") (caar "aCaar") (cdar "aCdar")
-    (null "aNull") (not "aNot") (pairp "aPairp") (numberp "aNumP")
+    (null "aNull") (not "aNot") (pairp "aPairp") (numberp "aNumP") (ffi-ptr-null? "aFfiPtrNullP")
     (symbolp "aSymP") (stringp "aStrP") (vecp "aVecP") (mapp "aMapP")
     (reverse "aReverse") (length "aLength") (vec-len "aVecLen") (map-len "aMapLen") (len "aLen")
     (string-length "aStrLen") (symbol-to-string "aSymToStr")
@@ -5541,6 +5543,7 @@
          ((eq hd 'i64-vec-set)
           (let ((es (xal-emit-expr-list args nf int-vars tenv bvars nil)))
             (cat "(aI64VecSet " (xal-join es " ") ")")))
+         ((and (eq hd 'ffi-null-ptr) (null args)) "(AVal.int 0)")
          ((and (eq hd 'pidp) (fx= (xal-proper-list-len args) 1))
           (cat "(if aIsPid " (xal-emit-expr (car args) nf int-vars tenv bvars) " then aTrue else AVal.nil)"))
          ((and (not (null (xal-builtin-unary hd))) (fx= (xal-proper-list-len args) 1))
@@ -8726,6 +8729,10 @@
             (smap (xal-tenv-smap tenv))
             (dmap (xal-tenv-dmap tenv)))
        (cond
+         ((and (eq hd 'ffi-null-ptr) (fx= len 0))
+          (cons 'int "0"))
+         ((and (eq hd 'ffi-ptr-null?) (fx= len 1))
+          (xal-typed-expr (list '= (car args) 0) vt tsigs tenv prop-ctx expected-k))
          ((not (null aop))
           (cond
             ((or (equal aop "Int.fdiv") (equal aop "Int.fmod"))
@@ -9580,6 +9587,10 @@
             (smap (xal-tenv-smap tenv))
             (dmap (xal-tenv-dmap tenv)))
        (cond
+         ((and (eq hd 'ffi-null-ptr) (fx= len 0))
+          (cons 'int "0"))
+         ((and (eq hd 'ffi-ptr-null?) (fx= len 1))
+          (xal-contract-term (list '= (car args) 0) vt tsigs tenv expected-k))
          ((not (null aop))
           (cond
             ((or (equal aop "Int.fdiv") (equal aop "Int.fmod"))

@@ -1403,6 +1403,9 @@
        (values 0 0
                (fxor (xav-bit (nth 1 ins)) (fxor (xav-bit (nth 2 ins)) (xav-bit (nth 3 ins))))
                (xav-bit (nth 1 ins))))
+      ;; 177 rdgsbase r (writes GPR r), 178 wrgsbase r (reads GPR r)
+      (177 (values 0 (xav-bit (nth 1 ins)) 0 0))
+      (178 (values (xav-bit (nth 1 ins)) 0 0 0))
       (else (values 0 0 0 0)))))
 
 ;; Find first set bit index in 16-bit mask (for diagnostic reporting)
@@ -2563,7 +2566,10 @@
       (xav-gen-cross 172 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 174 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 175 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
-      (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15))))))
+      (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
+      ;; FSGSBASE opcodes 177 (rdgsbase) and 178 (wrgsbase) across all 16 GPRs
+      (xav-gen-cross 177 (list regs16))
+      (xav-gen-cross 178 (list regs16)))))
 
 ;; Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
 ;; reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
@@ -3972,6 +3978,72 @@
 (def xav-air-index-blks-m ((blks list) (m xai-inst-map)) -> xai-inst-map
   (if (null blks) m (xav-air-index-blks-m (cdr blks) (put m (nth 0 (car blks)) (car blks)))))
 
+;; Return true iff `ty` is an allowed raw C-ABI scalar type for `call.ext` / `call.ext.raw` (`i64`, `ptr`, `f64`, `f32`).
+(def xav-air-cabi-raw-ty-p ((ty (? str))) -> bool
+  (and (not (null ty))
+       (or (equal ty "i64") (equal ty "ptr") (equal ty "f64") (equal ty "f32"))))
+
+;; Infer the AIR scalar type of a `call.ext` / `call.ext.raw` operand from `val-ty` or literal syntax.
+(def xav-air-call-ext-opnd-ty (opnd (val-ty xai-str-str-map)) -> (? str)
+  (cond
+    ((symbolp opnd) (get-or val-ty (str opnd) nil))
+    ((and (pairp opnd) (pairp (cdr opnd)))
+     (let ((tag (xav-air-id (car opnd))))
+       (cond
+         ((equal tag "i") "i64")
+         ((equal tag "f") "f64")
+         ((equal tag "f32") "f32")
+         ((or (equal tag "nil") (equal tag "true") (equal tag "sym") (equal tag "str") (equal tag "data")) "val")
+         (t nil))))
+    (t nil)))
+
+;; Validate every call argument of `call.ext` / `call.ext.raw`: raw C-ABI types only, and promoted variadic tail args.
+(def xav-air-check-call-ext-cargs ((cargs list) (idx i64) (nfixed i64) (val-ty xai-str-str-map) (op str) (fn-name str) (bname str)) -> (? str)
+  (if (null cargs)
+    nil
+    (let ((ty (xav-air-call-ext-opnd-ty (car cargs) val-ty)))
+      (cond
+        ((not (xav-air-cabi-raw-ty-p ty))
+         (cat fn-name "/" bname ": " op " argument #" (str idx)
+              " must have raw C-ABI type (i64/ptr/f64/f32), got " (if (null ty) "unknown" ty)))
+        ((and (fx> nfixed 0) (fx>= idx nfixed) (equal ty "f32"))
+         (cat fn-name "/" bname ": " op " variadic tail argument #" (str idx)
+              " must be promoted (i64/ptr/f64), not f32"))
+        (t (xav-air-check-call-ext-cargs (cdr cargs) (fx+ idx 1) nfixed val-ty op fn-name bname))))))
+
+;; Validate `call.ext` and `call.ext.raw` return count, return type, and argument types across one block's instructions.
+(def xav-air-check-call-ext-insts ((insts list) (val-ty xai-str-str-map) (fn-name str) (bname str)) -> (? str)
+  (if (null insts)
+    nil
+    (let* ((ins (car insts))
+           (dsts (nth 0 ins))
+           (op (nth 1 ins))
+           (args (nth 2 ins)))
+      (if (not (or (equal op "call.ext") (equal op "call.ext.raw")))
+        (xav-air-check-call-ext-insts (cdr insts) val-ty fn-name bname)
+        (let ((nd (xav-list-len dsts))
+              (nfixed (nth 1 (nth 1 args))))
+          (cond
+            ((fx> nd 1)
+             (cat fn-name "/" bname ": " op " supports at most 1 return value, got " (str nd)))
+            ((and (fx= nd 1) (not (xav-air-cabi-raw-ty-p (cdr (car dsts)))))
+             (cat fn-name "/" bname ": " op " return must have raw C-ABI type (i64/ptr/f64/f32), got " (cdr (car dsts))))
+            (t
+             (let ((ae (xav-air-check-call-ext-cargs (cddr args) 0 nfixed val-ty op fn-name bname)))
+               (if (not (null ae))
+                 ae
+                 (xav-air-check-call-ext-insts (cdr insts) val-ty fn-name bname))))))))))
+
+;; Validate `call.ext` / `call.ext.raw` ABI type invariants across all blocks of a function.
+(def xav-air-check-all-call-ext ((blks list) (val-ty xai-str-str-map) (fn-name str)) -> (? str)
+  (if (null blks)
+    nil
+    (let* ((b (car blks))
+           (e (xav-air-check-call-ext-insts (nth 3 b) val-ty fn-name (nth 1 b))))
+      (if (not (null e))
+        e
+        (xav-air-check-all-call-ext (cdr blks) val-ty fn-name)))))
+
 ;; Verify a single parsed AIR (func ...) form
 (def xav-air-verify-fn-form (fform (fn-eff-map xai-str-set))
   (if (not (and (pairp fform) (equal (xav-air-id (car fform)) "func") (fx>= (xav-list-len fform) 6)))
@@ -4017,14 +4089,17 @@
                                      (let ((dom-err (xav-air-check-all-dom blks reach dom-m def-blk def-pos fn-name)))
                                        (if (not (null dom-err))
                                          (values nil dom-err)
-                                         (let* ((blk-m (xav-air-index-blks-m blks (map)))
-                                                (e-defd (xav-air-p1-add-param-ptrs fparams (map)))
-                                                (in0 (put (map) 0 (list e-defd (map) (map))))
-                                                (p1-err (xav-air-p1-wl-loop (list 0) blk-m b2i fn-eff-map in0 fn-name
-                                                          (xav-air-p1-step-bound (xav-list-len blks)))))
-                                           (if (not (null p1-err))
-                                             (values nil p1-err)
-                                             (values t "OK"))))))))))))))))))))))))
+                                         (let ((ce-err (xav-air-check-all-call-ext blks val-ty fn-name)))
+                                           (if (not (null ce-err))
+                                             (values nil ce-err)
+                                             (let* ((blk-m (xav-air-index-blks-m blks (map)))
+                                                    (e-defd (xav-air-p1-add-param-ptrs fparams (map)))
+                                                    (in0 (put (map) 0 (list e-defd (map) (map))))
+                                                    (p1-err (xav-air-p1-wl-loop (list 0) blk-m b2i fn-eff-map in0 fn-name
+                                                              (xav-air-p1-step-bound (xav-list-len blks)))))
+                                               (if (not (null p1-err))
+                                                 (values nil p1-err)
+                                                 (values t "OK"))))))))))))))))))))))))))
 
 ;; Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
 (def xav-air-p1-add-param-ptrs-all ((ps xai-str-pair-list) (m xai-str-set)) -> xai-str-set
@@ -4169,15 +4244,19 @@
 ;;; Section 9: AIR-Lowered x86-64 MIR CFG & R1-R4 Frame/GC-Root Verifier
 ;;; ============================================================================
 
-;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
+;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178).
 (def xav-amir-check-inst-bounds (ins (fn-name str) (idx i64) (local-lbls xai-str-set) (fn-entries xai-str-set))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
       (cond
-        ((or (not (numberp op)) (< op 0) (> op 176) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..176: " (str op)))
+        ((or (not (numberp op)) (< op 0) (> op 178) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..178: " (str op)))
+        ;; FSGSBASE 177 (rdgsbase r) / 178 (wrgsbase r)
+        ((or (fx= op 177) (fx= op 178))
+         (if (and (fx= alen 2) (xav-reg-ok-p (nth 1 ins)))
+           nil (cat fn-name "@" (str idx) ": invalid rdgsbase/wrgsbase operand in op " (str op))))
         ;; AIR SIMD 164..170, 173: (op dst src) register forms; 172: (op ydst y1 y2); 171: (op ydst base disp)
         ((or (and (fx>= op 164) (fx<= op 170)) (fx= op 173))
          (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
@@ -5872,7 +5951,7 @@
                  (cat (str (nth 0 fe)) ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): "
                       (str ngc)))
                 (t
-                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 176)))
+                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 178)))
                    (cond
                      ((not (null ie)) ie)
                      ((fx= flen 6) (xav-amir-jtbls-shape-err (nth 5 fe) (str (nth 0 fe))))

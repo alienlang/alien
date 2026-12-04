@@ -551,5 +551,131 @@
            (r-ur (e2e-must-ok "rt2-unit-run" (list unit-bin "--call" "main")))
            (st16 (e2e-check st15 "RT2-M1-local-plt32-and-RT2-M2-apple-svc-reject"
                    (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0)
-                        (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK")))))
-      (e2e-summary "e2e_multi_target_test" st16))))
+                        (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK"))))
+           ;; --- 10. R30 Adversarial Audit Regressions (arch_prctl ARCH_GET_GS, standalone export-c, dirty bool,
+           ;;         first-class ffi-* closures, xa-try c-str VMA unwind, >64 MiB ffi-read-str, C++20 alt-op kw) ---
+           (r30-aln (cat tmp "/r30_lib.aln"))
+           (r30-o (cat tmp "/r30_lib.o"))
+           (r30-h (cat tmp "/r30_lib.h"))
+           (r30-c (cat tmp "/r30_host.c"))
+           (r30-cpp (cat tmp "/r30_host.cpp"))
+           (r30-exe (cat tmp "/r30_host_exe"))
+           (_wr30a (write-file r30-aln
+                     (cat "(extern-c c-prctl-cb \"c_prctl_cb\" () -> i64)\n"
+                          "(extern-c c-dirty-false \"c_dirty_false\" () -> bool)\n"
+                          "(extern-c c-dirty-true \"c_dirty_true\" () -> bool)\n"
+                          "(extern-c c-two \"c_two\" ((s c-str) (x i32)) -> i64)\n"
+                          "(c-prctl-cb)\n"
+                          "(def run-cb () -> i64 !ffi (c-prctl-cb))\n"
+                          "(def test-df () -> bool !ffi (c-dirty-false))\n"
+                          "(def test-dt () -> bool !ffi (c-dirty-true))\n"
+                          "(def call-fn (f x) !dyn (funcall f x))\n"
+                          "(def test-bclo ((p any)) -> any (!ffi !dyn)\n"
+                          "  (let* ((f0 ffi-null-ptr) (f1 ffi-ptr-null?) (f2 ffi-ptr-add)\n"
+                          "         (f3 ffi-read-i64) (f4 ffi-write-i64)\n"
+                          "         (z (funcall f0)) (is0 (call-fn f1 z)) (p2 (funcall f2 p 8))\n"
+                          "         (_w (funcall f4 p2 0 123456)) (v (funcall f3 p2 0)))\n"
+                          "    (if is0 v -1)))\n"
+                          "(def loop-try ((n i64)) -> i64 (!ffi !try)\n"
+                          "  (if (<= n 0) 0\n"
+                          "    (progn (xa-try (lambda () (c-two \"hello-world\" 999999999999)))\n"
+                          "           (loop-try (- n 1)))))\n"
+                          "(def read-big ((p any) (n i64)) -> i64 !ffi (len (ffi-read-str p n)))\n"
+                          "(def kw-fn ((a i64) (b i64) (c bool) (d i64) (e i64)) -> i64 (+ a b))\n"
+                          "(export-c \"r30_run_cb\" run-cb () -> i64)\n"
+                          "(export-c \"r30_df\" test-df () -> bool)\n"
+                          "(export-c \"r30_dt\" test-dt () -> bool)\n"
+                          "(export-c \"r30_bclo\" test-bclo ((p c-ptr)) -> i64)\n"
+                          "(export-c \"r30_loop_try\" loop-try ((n i64)) -> i64)\n"
+                          "(export-c \"r30_read_big\" read-big ((p c-ptr) (n i64)) -> i64)\n"
+                          "(export-c \"r30_cppkw\" kw-fn ((and i64) (or i64) (not bool) (xor i64) (constexpr i64)) -> i64)\n")))
+           (_wr30c (write-file r30-c
+                     (cat "#define _GNU_SOURCE\n"
+                          "#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n"
+                          "#include <assert.h>\n#include <unistd.h>\n#include <sys/syscall.h>\n#include <asm/prctl.h>\n"
+                          "#include \"r30_lib.h\"\n"
+                          "unsigned long getauxval(unsigned long type) { (void)type; return 0; }\n"
+                          "static uintptr_t host_gs_slot = 0x1122334455667788ULL;\n"
+                          "static int cb_count = 0;\n"
+                          "int64_t c_prctl_cb(void) {\n"
+                          "  unsigned long g = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &g);\n"
+                          "  assert(g == (unsigned long)&host_gs_slot);\n"
+                          "  return ++cb_count;\n"
+                          "}\n"
+                          "uint64_t c_dirty_false(void) { return 0xdeadbeef00ULL; }\n"
+                          "uint64_t c_dirty_true(void)  { return 0xdeadbeef01ULL; }\n"
+                          "int64_t c_two(const char *s, int32_t x) { return (int64_t)strlen(s) + x; }\n"
+                          "static long get_vmsize_kb(void) {\n"
+                          "  FILE *f = fopen(\"/proc/self/status\", \"r\"); char line[256]; long kb = -1;\n"
+                          "  while (f && fgets(line, sizeof(line), f)) { if (sscanf(line, \"VmSize: %ld kB\", &kb) == 1) break; }\n"
+                          "  if (f) fclose(f); return kb;\n"
+                          "}\n"
+                          "int main(void) {\n"
+                          "  unsigned long orig_gs = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &orig_gs);\n"
+                          "  assert(syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)&host_gs_slot) == 0);\n"
+                          "  assert(alien_lib_init() == 0);\n"
+                          "  unsigned long g1 = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &g1);\n"
+                          "  assert(g1 == (unsigned long)&host_gs_slot);\n"
+                          "  assert(r30_run_cb() == 2);\n"
+                          "  unsigned long g2 = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &g2);\n"
+                          "  assert(g2 == (unsigned long)&host_gs_slot);\n"
+                          "  assert(r30_df() == false && r30_dt() == true);\n"
+                          "  int64_t buf[4] = {0, 0, 0, 0};\n"
+                          "  assert(r30_bclo(buf) == 123456 && buf[1] == 123456);\n"
+                          "  r30_loop_try(10);\n"
+                          "  long v0 = get_vmsize_kb(); r30_loop_try(300); long v1 = get_vmsize_kb();\n"
+                          "  assert(v1 - v0 < 64);\n"
+                          "  size_t bn = 68ULL * 1024 * 1024; char *big = malloc(bn); assert(big != NULL);\n"
+                          "  memset(big, 'A', bn); assert(r30_read_big(big, (int64_t)bn) == (int64_t)bn);\n"
+                          "  assert(alien_last_error() == NULL); free(big);\n"
+                          "  assert(r30_cppkw(10, 20, true, 0, 0) == 30);\n"
+                          "  alien_lib_thread_detach(); assert(alien_lib_shutdown() == 0);\n"
+                          "  syscall(SYS_arch_prctl, ARCH_SET_GS, orig_gs);\n"
+                          "  printf(\"R30_LIB_OK\\n\"); return 0;\n"
+                          "}\n")))
+           (_wr30cpp (write-file r30-cpp "#include \"r30_lib.h\"\nint main() { return 0; }\n"))
+           (r-r30-obj (e2e-must-ok "r30-lib-obj"
+                        (list alien "--target" "x86-64-linux" "--out-obj" r30-o "--lib" "--emit-header" r30-h "--file" r30-aln)))
+           (r-r30-cc (e2e-must-ok "r30-host-gcc" (list "gcc" "-O2" "-I" tmp r30-c r30-o "-pthread" "-o" r30-exe)))
+           (r-r30-run (e2e-must-ok "r30-host-run" (list r30-exe)))
+           (r-r30-cpp (e2e-must-ok "r30-hdr-cpp20" (list "g++" "-std=c++20" "-Wall" "-Wextra" "-Werror" "-I" tmp "-c" r30-cpp "-o" (cat tmp "/r30_cpp.o"))))
+           (st17 (e2e-check st16 "R30-prctl-gs-bool-bclo-try-bigstr-cpp20"
+                   (and (fx= (nth 0 r-r30-obj) 0) (fx= (nth 0 r-r30-cc) 0)
+                        (fx= (nth 0 r-r30-run) 0) (s/contains (nth 1 r-r30-run) "R30_LIB_OK")
+                        (fx= (nth 0 r-r30-cpp) 0))))
+           ;; --- 11. Standalone --out-obj (non---lib) with export-c callback + host gs: preservation ---
+           (sa-cb-aln (cat tmp "/r30_sa_cb.aln"))
+           (sa-cb-c (cat tmp "/r30_sa_cb.c"))
+           (sa-cb-co (cat tmp "/r30_sa_cb_c.o"))
+           (sa-cb-o (cat tmp "/r30_sa_cb.o"))
+           (sa-cb-exe (cat tmp "/r30_sa_cb_exe"))
+           (_wsa1 (write-file sa-cb-aln
+                    (cat "(extern-c c-invoke \"c_invoke_sa\" ((x i64)) -> i64)\n"
+                         "(def cb-add ((x i64)) -> i64 (+ x 100))\n"
+                         "(export-c \"al_sa_cb\" cb-add ((x i64)) -> i64)\n"
+                         "(def main () -> i64 (!ffi !io) (if (= (c-invoke 23) 123) 0 1))\n")))
+           (_wsa2 (write-file sa-cb-c
+                    (cat "#define _GNU_SOURCE\n"
+                         "#include <stdint.h>\n#include <assert.h>\n#include <unistd.h>\n"
+                         "#include <sys/syscall.h>\n#include <asm/prctl.h>\n"
+                         "extern int64_t al_sa_cb(int64_t x);\n"
+                         "static uintptr_t exp_gs = 0;\n"
+                         "__attribute__((constructor)) static void init_gs(void) {\n"
+                         "  static uintptr_t slot = 0xfeedfaceULL; exp_gs = (uintptr_t)&slot;\n"
+                         "  syscall(SYS_arch_prctl, ARCH_SET_GS, exp_gs);\n"
+                         "}\n"
+                         "int64_t c_invoke_sa(int64_t x) {\n"
+                         "  unsigned long g0 = 0, g1 = 0;\n"
+                         "  syscall(SYS_arch_prctl, ARCH_GET_GS, &g0); assert(g0 == (unsigned long)exp_gs);\n"
+                         "  int64_t r = al_sa_cb(x);\n"
+                         "  syscall(SYS_arch_prctl, ARCH_GET_GS, &g1); assert(g1 == (unsigned long)exp_gs);\n"
+                         "  return r;\n"
+                         "}\n")))
+           (r-sacc (e2e-must-ok "r30-sa-c" (list "gcc" "-c" "-O2" sa-cb-c "-o" sa-cb-co)))
+           (r-sao (e2e-must-ok "r30-sa-obj" (list alien "--target" "x86-64-linux" "--out-obj" sa-cb-o "--file" sa-cb-aln)))
+           (r-salk (e2e-must-ok "r30-sa-link" (list "gcc" "-O2" sa-cb-o sa-cb-co "-pthread" "-o" sa-cb-exe)))
+           (r-sarn (e2e-must-ok "r30-sa-run" (list sa-cb-exe)))
+           (st18 (e2e-check st17 "R30-standalone-export-c-callback-and-host-gs"
+                   (and (fx= (nth 0 r-sacc) 0) (fx= (nth 0 r-sao) 0)
+                        (fx= (nth 0 r-salk) 0) (fx= (nth 0 r-sarn) 0)))))
+      (e2e-summary "e2e_multi_target_test" st18))))

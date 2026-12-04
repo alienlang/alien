@@ -828,7 +828,8 @@
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
       (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "module")
-      (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
+      (equal hn "import") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
+      (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
       (equal hn "map") (equal hn "->>") (equal hn "quasiquote") (equal hn "unquote")
@@ -1056,7 +1057,8 @@
                 (let ((hn (string-downcase (str (car f)))))
                   (cond
                     ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data")
-                         (equal hn "type") (equal hn "import") (equal hn "export"))
+                         (equal hn "type") (equal hn "import") (equal hn "export")
+                         (equal hn "extern-c") (equal hn "export-c"))
                      nil)
                     ((and (equal hn "module") (pairp (cdr f)))
                      (xao-check-thread-top (cddr f) macros))
@@ -1111,7 +1113,8 @@
         (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
         (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
         (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data")
-        (equal hn "module") (equal hn "import") (equal hn "export") (equal hn "law")
+        (equal hn "module") (equal hn "import") (equal hn "export") (equal hn "extern-c")
+        (equal hn "export-c") (equal hn "law")
         (equal hn "bidi-law") (equal hn "verify-theorem") (equal hn "requires")
         (equal hn "ensures") (equal hn "decreases") (equal hn "setq") (equal hn "defvar")
         (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
@@ -2050,7 +2053,7 @@
 (def xao-cap-name-valid-p (low)
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw") (equal low "fs")
       (equal low "net") (equal low "exec") (equal low "actors") (equal low "jit")
-      (equal low "try") (equal low "dyn")))
+      (equal low "try") (equal low "dyn") (equal low "ffi")))
 
 ;; Validate a single capability symbol such as !io, !fs-ro, or !dyn.
 (def xao-valid-cap-sym-p (sym) -> bool
@@ -6407,6 +6410,8 @@
             ((and (xao-defun-head-p hd) (xao-fn-hdr-valid-p (cadr f)))
              (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (xao-fn-hdr-name (cadr f)))))
             ((and (eq hd 'defvar) (symbolp (cadr f)))
+             (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (cadr f))))
+            ((and (eq hd 'extern-c) (symbolp (cadr f)))
              (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (cadr f))))
             ((or (eq hd 'defstruct) (eq hd 'struct))
              (let ((sn-sym (xao-type-hdr-name (cadr f))))
@@ -11048,7 +11053,8 @@
 ;; then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
 (def xao-mg-decl-head-p ((hd sym)) -> bool
   (or (xao-defun-head-p hd) (eq hd 'defmacro) (eq hd 'defstruct) (eq hd 'struct) (eq hd 'data)
-      (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)))
+      (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)
+      (eq hd 'extern-c) (eq hd 'export-c)))
 
 ;; Test whether a form mentions a given symbol anywhere in its tree, vectors included (used to spot macro-generating
 ;; macros).

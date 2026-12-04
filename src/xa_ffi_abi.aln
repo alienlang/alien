@@ -47,11 +47,10 @@
 
 ;; Return true when `s` is a non-empty string matching `^[A-Za-z_][A-Za-z0-9_]*$`.
 (def xa-ffi-c-ident-p (s)
-  (if (or (null (stringp s)) (fx= (len s) 0))
-    nil
-    (if (xa-ffi-c-ident-start-p (at s 0))
-      (xa-ffi-c-ident-loop s 1 (len s))
-      nil)))
+  (cond
+    ((or (null (stringp s)) (fx= (len s) 0)) nil)
+    ((xa-ffi-c-ident-start-p (at s 0)) (xa-ffi-c-ident-loop s 1 (len s)))
+    (t nil)))
 
 ;; Return true when `--lib-prefix` is empty or a valid C identifier.
 (def xa-ffi-lib-prefix-valid-p (pfx)
@@ -354,6 +353,8 @@
             ((let ((rc (xa-cmod-declared-retcnt afn mod)))
                (and (numberp rc) (not (fx= rc 1))))
              (error (cat "FFI error in export-c " (cat csym (cat ": target function " (cat afn " cannot return multiple values"))))))
+            ((not (null (xa-sb-get-val (cat " ?rest:" afn) stypes)))
+             (error (cat "FFI error in export-c " (cat csym (cat ": target function " (cat afn " cannot be variadic"))))))
             ((not (fx= (nth 1 frec) (xa-ffi-list-len ps)))
              (error (cat "FFI error in export-c " (cat csym (cat ": arity mismatch for " (cat afn (cat " (expected " (cat (str (nth 1 frec)) (cat ", got " (cat (str (xa-ffi-list-len ps)) ")"))))))))))
             ((not (null (xa-sb-get-val afn utbl)))
@@ -472,7 +473,7 @@
     ((equal ty "void") "void")
     (t (error (cat "FFI error: unknown FFI type for C99 header: " (str ty))))))
 
-;; Test whether `s` is a C99 or C++ keyword that cannot be used bare as a parameter name in a header.
+;; Test whether `s` is a C99/C11/C++20 keyword or C++ alternative operator token forbidden as a bare parameter name.
 (def xa-ffi-c-keyword-p (s)
   (xa-ffi-str-in-p s
     (list "auto" "break" "case" "char" "const" "continue" "default" "do" "double" "else"
@@ -480,7 +481,14 @@
           "restrict" "return" "short" "signed" "sizeof" "static" "struct" "switch"
           "typedef" "union" "unsigned" "void" "volatile" "while" "bool" "true" "false"
           "class" "namespace" "template" "typename" "new" "delete" "operator" "private"
-          "protected" "public" "virtual" "this" "try" "catch" "throw" "using" "nullptr")))
+          "protected" "public" "virtual" "this" "try" "catch" "throw" "using" "nullptr"
+          "and" "and_eq" "bitand" "bitor" "compl" "not" "not_eq" "or" "or_eq" "xor" "xor_eq"
+          "alignas" "alignof" "asm" "char8_t" "char16_t" "char32_t" "co_await" "co_return"
+          "co_yield" "concept" "const_cast" "consteval" "constexpr" "constinit" "decltype"
+          "dynamic_cast" "explicit" "export" "friend" "mutable" "noexcept" "reinterpret_cast"
+          "requires" "static_assert" "static_cast" "thread_local" "typeid" "wchar_t"
+          "_Alignas" "_Alignof" "_Atomic" "_Bool" "_Complex" "_Generic" "_Imaginary"
+          "_Noreturn" "_Static_assert" "_Thread_local")))
 
 ;; Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
 (def xa-ffi-sanitize-param-loop (s i n acc)

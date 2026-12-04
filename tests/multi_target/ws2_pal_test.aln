@@ -9,19 +9,17 @@
 
 ;; Find a function by name in an AIR module's function list.
 (def ws2-find-fn (fns nm)
-  (if (null fns)
-    nil
-    (if (equal (xa-air-fn-name (car fns)) nm)
-      (car fns)
-      (ws2-find-fn (cdr fns) nm))))
+  (cond
+    ((null fns) nil)
+    ((equal (xa-air-fn-name (car fns)) nm) (car fns))
+    (t (ws2-find-fn (cdr fns) nm))))
 
 ;; Scan instructions in a single block vector for a predicate (fn (inst) -> bool).
 (def ws2-insts-any-p (insts i n pred)
-  (if (fx>= i n)
-    nil
-    (if (funcall pred (at insts i))
-      t
-      (ws2-insts-any-p insts (fx+ i 1) n pred))))
+  (cond
+    ((fx>= i n) nil)
+    ((funcall pred (at insts i)) t)
+    (t (ws2-insts-any-p insts (fx+ i 1) n pred))))
 
 ;; Scan all blocks in a function for any instruction matching pred.
 (def ws2-fn-inst-any-p (fn pred)
@@ -41,11 +39,10 @@
 
 ;; Scan all functions in a module for any instruction matching pred; returns matching fn name or nil.
 (def ws2-mod-find-inst (fns pred)
-  (if (null fns)
-    nil
-    (if (ws2-fn-inst-any-p (car fns) pred)
-      (xa-air-fn-name (car fns))
-      (ws2-mod-find-inst (cdr fns) pred))))
+  (cond
+    ((null fns) nil)
+    ((ws2-fn-inst-any-p (car fns) pred) (xa-air-fn-name (car fns)))
+    (t (ws2-mod-find-inst (cdr fns) pred))))
 
 ;; Check whether an instruction is a raw Linux l.sys op.
 (def ws2-inst-is-sys-p (ins)
@@ -268,6 +265,37 @@
       "x86-64-linux rt_lib_shutdown calls pthread_key_delete")
     (ws2-assert (ws2-fn-calls-ext-p (ws2-find-fn fns-darw "rt_lib_shutdown") "pthread_key_delete" 0)
       "darwin rt_lib_shutdown calls pthread_key_delete")
+    ;; Verify Darwin 32-bit int sign-extension on open/socket/close, Apple readdir opendir/readdir/closedir,
+    ;; getsockopt Apple PAL mapping, rt_ffi_bool_to_val low-8-bit mask, and rt_ffi_read_str large-string path.
+    (ws2-assert (ws2-fn-inst-any-p (ws2-find-fn fns-darw "rt_pal_open")
+                  (lambda (ins) (equal (xa-air-inst-op ins) "l.sext")))
+      "darwin rt_pal_open sign-extends 32-bit int fd return")
+    (ws2-assert (ws2-fn-inst-any-p (ws2-find-fn fns-darw "rt_pal_socket")
+                  (lambda (ins) (equal (xa-air-inst-op ins) "l.sext")))
+      "darwin rt_pal_socket sign-extends 32-bit int fd return")
+    (ws2-assert (ws2-fn-calls-ext-p (ws2-find-fn fns-darw "rt_b_sys_readdir") "opendir" 0)
+      "darwin rt_b_sys_readdir calls opendir")
+    (ws2-assert (ws2-fn-calls-ext-p (ws2-find-fn fns-darw "rt_b_sys_readdir") "readdir" 0)
+      "darwin rt_b_sys_readdir calls readdir")
+    (ws2-assert (ws2-fn-calls-ext-p (ws2-find-fn fns-darw "rt_b_sys_readdir") "closedir" 0)
+      "darwin rt_b_sys_readdir calls closedir")
+    (ws2-assert (equal (xa-air-rt-apple-sys-pal-name "getsockopt") "rt_pal_getsockopt")
+      "apple getsockopt maps to rt_pal_getsockopt")
+    (ws2-assert (ws2-fn-inst-any-p (ws2-find-fn fns-x64l "rt_ffi_bool_to_val")
+                  (lambda (ins) (equal (xa-air-inst-op ins) "l.and")))
+      "rt_ffi_bool_to_val masks low 8 bits per C ABI")
+    (ws2-assert (ws2-fn-inst-any-p (ws2-find-fn fns-x64l "rt_ffi_read_str")
+                  (lambda (ins)
+                    (and (or (equal (xa-air-inst-op ins) "call")
+                             (equal (xa-air-inst-op ins) "call.rt"))
+                         (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1s_str_alloc_large"))))
+      "rt_ffi_read_str supports >64 MiB strings via rt_w1s_str_alloc_large")
+    (ws2-assert (not (null (ws2-find-fn fns-x64l "rt_ffi_null_ptr")))
+      "rt_ffi_null_ptr present for first-class closure")
+    (ws2-assert (not (null (ws2-find-fn fns-x64l "rt_ffi_ptr_null_p")))
+      "rt_ffi_ptr_null_p present for first-class closure")
+    (ws2-assert (not (null (ws2-find-fn fns-x64l "rt_lib_register_main_tc")))
+      "rt_lib_register_main_tc present for standalone export-c")
     ;; Verify Alien-S v2 call-ext (safepoint) lowering & AIR-L verifier acceptance.
     (let* ((ce-forms '((routine "ws2_ce_test" ((x i64) (y i64)) -> (i64)
                          (attrs noguard)

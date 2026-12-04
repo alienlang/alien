@@ -52,7 +52,7 @@ The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly 
 
 ;; Export a pure or effectful Alien function with a C-ABI trampoline
 (def my-compute ((a i64) (b f64)) -> f64
-  (+ (* (int->f64 a) 2.0) b))
+  (f64+ (f64* (f64 a) 2.0) b))
 
 (export-c "exact_compute" my-compute ((a i64) (b f64)) -> f64)
 ```
@@ -74,18 +74,18 @@ Static validation rules:
 
 ### Closed v1 FFI Type Subset
 
-Alien's source `i64` type is a **61-bit signed fixnum** (`[-2^60, 2^60 - 1]`), while `int` represents arbitrary-precision integers (61-bit fixnum fast path plus BigInt promotion). The v1 FFI table maps them without silent truncation:
+Alien's source `i64` type (and its alias `int`) enforces a **61-bit signed fixnum** guard (`[-2^60, 2^60 - 1]`), while gradual `any` (or unannotated params/returns) admits arbitrary-precision integers (61-bit fixnum fast path plus BigInt promotion). Use `any` (or omit type annotations) on `export-c` targets that accept or return full 64-bit values outside `[-2^60, 2^60 - 1]` (such as `INT64_MAX`, `UINT64_MAX`, or 64-bit pointers with top bits / ARM64 TBI/PAC). The v1 FFI table maps them without silent truncation:
 
 | FFI Type | C99 Type (`--emit-header`) | Permitted Alien Type(s) | Positions | Marshaling Contract |
 |---|---|---|---|---|
-| `i64` | `int64_t` | `int` *(full 64-bit)* or `i64` *(61-bit checked)* | param, return | `int`: exact signed 64-bit (fixnum or 2-limb BigInt; outbound traps outside `[-2^63, 2^63-1]`). `i64`: 61-bit fixnum; inbound outside `[-2^60, 2^60-1]` traps cleanly. |
-| `u64` | `uint64_t` | `int` | param, return | Exact unsigned 64-bit (outbound traps if `< 0` or `>= 2^64`). |
-| `i32` | `int32_t` | `i64` or `int` | param, return | Inbound sign-extended; outbound checked in `[-2^31, 2^31-1]`. |
-| `u32` | `uint32_t` | `i64` or `int` | param, return | Inbound zero-extended; outbound checked in `[0, 2^32-1]`. |
-| `f64` | `double` | `f64` | param, return | Direct IEEE-754 double (`xmm0..7` / `d0..7`). |
-| `f32` | `float` | `f64` | param, return | Widened `f32 -> f64` on entry; narrowed `f64 -> f32` on exit. |
-| `bool` | `bool` | `bool` | param, return | `0` <-> `nil`, non-zero <-> `t` (returns `0`/`1`). |
-| `c-ptr` | `void *` | `int` *(opaque 64-bit address)* | param, return | Bit-preserving unsigned 64-bit address (preserves ARM64 TBI/PAC top bits; never traced by GC). |
+| `i64` | `int64_t` | `any` *(full 64-bit)*, `int`, or `i64` *(61-bit checked)* | param, return | `any`: exact signed 64-bit (fixnum or 2-limb BigInt; outbound traps outside `[-2^63, 2^63-1]`). `i64`/`int`: 61-bit fixnum guard traps outside `[-2^60, 2^60-1]`. |
+| `u64` | `uint64_t` | `any` *(full 64-bit)* or `int` *(61-bit checked)* | param, return | Exact unsigned 64-bit (outbound traps if `< 0` or `>= 2^64`). Use `any` for values `>= 2^60`. |
+| `i32` | `int32_t` | `i64`, `int`, or `any` | param, return | Inbound sign-extended; outbound checked in `[-2^31, 2^31-1]`. |
+| `u32` | `uint32_t` | `i64`, `int`, or `any` | param, return | Inbound zero-extended; outbound checked in `[0, 2^32-1]`. |
+| `f64` | `double` | `f64` or `any` | param, return | Direct IEEE-754 double (`xmm0..7` / `d0..7`). |
+| `f32` | `float` | `f64` or `any` | param, return | Widened `f32 -> f64` on entry; narrowed `f64 -> f32` on exit. |
+| `bool` | `bool` | `bool` or `any` | param, return | `0` <-> `nil`, non-zero <-> `t` (returns `0`/`1`). |
+| `c-ptr` | `void *` | `any` *(full 64-bit address)* or `int` | param, return | Bit-preserving unsigned 64-bit address (preserves ARM64 TBI/PAC top bits; never traced by GC). Use `any` when addresses may be `>= 2^60`. |
 | `c-str` | `const char *` | `str` | **param only** | `export-c`: rejects `NULL`, bounded `strnlen` up to 16 MiB, copies into immutable Alien `str`. `extern-c`: rejects interior NUL bytes, copies to NUL-terminated temp buffer freed on return or unwind. Disallowed as return type in v1. |
 | `void` | `void` | any | **return only** | Discards Alien return value. |
 
@@ -169,7 +169,7 @@ Save the Alien library as `calc.aln`:
 
 ```lisp
 (def add-scaled ((a i64) (b f64)) -> f64
-  (+ (* (int->f64 a) 10.0) b))
+  (f64+ (f64* (f64 a) 10.0) b))
 
 (def greet-len ((s str)) -> i64
   (len s))
