@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 533 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 536 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -187,7 +187,26 @@ export function xaAirOptAttrsDelLoop(attrs: readonly unknown[], key: string, acc
     return reverse(acc);
   } else {
     const it = head(attrs);
-    if ((al_equal(String(it), key) || (pairp(it) && al_equal(String(head(it)), key)))) {
+    if (al_truthy((
+      pairp(it)
+        ? (
+          al_equal(String(head(it)), key)
+            ? true
+            : (
+              (al_len(key) > 0n)
+                ? (
+                  al_truthy((() => {
+                    const c = al_at(key, 0n);
+                    return (al_bool((c === 40n)) || al_bool((c === 39n)));
+                  })())
+                    ? al_equal(String(it), key)
+                    : null
+                )
+                : null
+            )
+        )
+        : al_equal(String(it), key)
+    ))) {
       return xaAirOptAttrsDelLoop(tail(attrs), key, acc);
     } else {
       return xaAirOptAttrsDelLoop(tail(attrs), key, cons(it, acc));
@@ -911,43 +930,79 @@ export function xaAirOptBuildRpoNum(rpo: unknown, idx: unknown, m: unknown): unk
   }
 }
 
-/** Iterative postorder DFS over block successors to produce a reverse-postorder (RPO) list. */
-export function xaAirOptRpoDfsLoopOpt(stk: unknown, visited: unknown, post: unknown, blocks: unknown, blkidx: unknown, scanInstsP: unknown): unknown {
-  if ((stk === null)) {
-    return post;
-  } else {
-    const top = head(stk);
-    const b = head(top);
-    const remS = tail(top);
-    if ((remS === null)) {
-      return xaAirOptRpoDfsLoopOpt(tail(stk), visited, cons(b, post), blocks, blkidx, scanInstsP);
+/**
+ * Iterative postorder DFS with dense visitation marks. The current cursor stays in arguments;
+ * a saved frame whose last successor is being visited needs only its block ID.
+ */
+// local
+/** @unique seen: !i64-vec */
+function xaAirOptRpoDfsDense(b: unknown, edges: unknown, parents: unknown, seen: bigint[], post: unknown, blocks: unknown, blkidx: unknown, scanInstsP: unknown, succs: unknown): unknown {
+  if ((edges === null)) {
+    const next = cons(b, post);
+    if ((parents === null)) {
+      return next;
     } else {
-      const s = head(remS);
-      const tailS = tail(remS);
-      if ((!visited.has(s))) {
-        const ss = xaAirOptBlkSuccsOpt(al_vec_ref(blocks, s), blkidx, scanInstsP);
-        const nstk = cons(cons(b, tailS), tail(stk));
-        return xaAirOptRpoDfsLoopOpt(cons(cons(s, ss), nstk), mapPut(visited, s, true), post, blocks, blkidx, scanInstsP);
-      } else if ((tailS === null)) {
-        return xaAirOptRpoDfsLoopOpt(tail(stk), visited, cons(b, post), blocks, blkidx, scanInstsP);
+      const frame = head(parents);
+      if (pairp(frame)) {
+        return xaAirOptRpoDfsDense(head(frame), tail(frame), tail(parents), seen, next, blocks, blkidx, scanInstsP, succs);
       } else {
-        return xaAirOptRpoDfsLoopOpt(cons(cons(b, tailS), tail(stk)), visited, post, blocks, blkidx, scanInstsP);
+        return xaAirOptRpoDfsDense(frame, null, tail(parents), seen, next, blocks, blkidx, scanInstsP, succs);
       }
+    }
+  } else {
+    const s = head(edges);
+    const more = tail(edges);
+    if ((al_vec_ref(seen, s) === 0n)) {
+      const ss = (
+        (succs === null)
+          ? xaAirOptBlkSuccsOpt(al_vec_ref(blocks, s), blkidx, scanInstsP)
+          : succs.get(s)
+      );
+      return xaAirOptRpoDfsDense(s, ss, cons(((more === null) ? b : cons(b, more)), parents), i64VecSet(seen, s, 1n), post, blocks, blkidx, scanInstsP, succs);
+    } else {
+      return xaAirOptRpoDfsDense(b, more, parents, seen, post, blocks, blkidx, scanInstsP, succs);
     }
   }
 }
 
-/** Compatibility wrapper running full instruction-scanning RPO DFS. */
-export function xaAirOptRpoDfsLoop(stk: unknown, visited: unknown, post: unknown, blocks: unknown, blkidx: unknown): unknown {
-  return xaAirOptRpoDfsLoopOpt(stk, visited, post, blocks, blkidx, true);
+/** For large CFGs, build a sparse successor table instead of copying a large visitation vector in Stage 0. */
+// local
+function xaAirOptRpoSuccs(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, scanInstsP: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const ss = xaAirOptBlkSuccsOpt(al_vec_ref(blocks, b), blkidx, scanInstsP);
+    return xaAirOptRpoSuccs(blocks, al_wrap((b + 1n)), nb, blkidx, scanInstsP, ((ss === null) ? acc : mapPut(acc, b, ss)));
+  }
+}
+
+/** Start RPO at entry, with bounded dense scratch space and a sparse fallback for large CFGs. */
+// local
+function xaAirOptRpoDense(blocks: unknown, blkidx: unknown, scanInstsP: unknown, succs: unknown): unknown {
+  const s0 = (
+    (succs === null)
+      ? xaAirOptBlkSuccsOpt(al_vec_ref(blocks, 0n), blkidx, scanInstsP)
+      : succs.get(0n)
+  );
+  const nb = al_len(blocks);
+  if ((s0 === null)) {
+    return [0n];
+  } else if ((nb <= 256n)) {
+    return xaAirOptRpoDfsDense(0n, s0, null, i64VecSet(new Array(al_idx(nb)).fill(0n), 0n, 1n), null, blocks, blkidx, scanInstsP, succs);
+  } else {
+    const sm = (
+      (succs === null)
+        ? xaAirOptRpoSuccs(blocks, 1n, nb, blkidx, scanInstsP, mapPut(new Map(), 0n, s0))
+        : succs
+    );
+    return xaAirVDfsRpoLoop([cons(0n, s0)], mapPut(new Map(), 0n, true), null, sm);
+  }
 }
 
 /** Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists. */
 export function xaAirOptBlksRpoOpt(blocks: unknown, blkidx: unknown, hasHnd: unknown): unknown {
-  const s0 = xaAirOptBlkSuccsOpt(al_vec_ref(blocks, 0n), blkidx, hasHnd);
-  const rpo = xaAirOptRpoDfsLoopOpt([cons(0n, s0)], mapPut(new Map(), 0n, true), null, blocks, blkidx, hasHnd);
-  const rpoNum = xaAirOptBuildRpoNum(rpo, 0n, new Map());
-  return cons(rpo, rpoNum);
+  const rpo = xaAirOptRpoDense(blocks, blkidx, hasHnd, null);
+  return cons(rpo, xaAirOptBuildRpoNum(rpo, 0n, new Map()));
 }
 
 /** Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0 without full CFG/idom. */
@@ -1738,17 +1793,30 @@ export function xaAirOptHSeedParams(params: unknown, fm: unknown): unknown {
   }
 }
 
-/** Filters a block's predecessors down to deduplicated reachable blocks present in the RPO rank map. */
-export function xaAirOptHFilterRpreds(preds: unknown, rpoNum: unknown, acc: unknown): unknown {
+/** Filter unreachable predecessors only when the rank map is supplied. The CFG already deduplicates edges. */
+// local
+function xaAirOptHFilterRpreds(preds: unknown, rpoNum: unknown, acc: unknown): unknown {
   if ((preds === null)) {
     return reverse(acc);
   } else {
     const p = head(preds);
-    if ((rpoNum.has(p) && (!(al_truthy(xaAirVInListP(p, acc)))))) {
-      return xaAirOptHFilterRpreds(tail(preds), rpoNum, cons(p, acc));
+    return xaAirOptHFilterRpreds(tail(preds), rpoNum, (rpoNum.has(p) ? cons(p, acc) : acc));
+  }
+}
+
+/** The common fully reachable CFG can share its predecessor list directly. */
+// local
+function xaAirOptHRpreds(preds: unknown, rpoNum: unknown): unknown {
+  if (((rpoNum === null) || (preds === null))) {
+    return preds;
+  } else if ((tail(preds) === null)) {
+    if (rpoNum.has(head(preds))) {
+      return preds;
     } else {
-      return xaAirOptHFilterRpreds(tail(preds), rpoNum, acc);
+      return null;
     }
+  } else {
+    return xaAirOptHFilterRpreds(preds, rpoNum, null);
   }
 }
 
@@ -1763,23 +1831,34 @@ export function xaAirOptHAllDoneP(preds: unknown, doneM: unknown): unknown {
   }
 }
 
+/** Read a saved block exit or pre-catch field. An unprocessed predecessor has no snapshot. */
+// local
+function xaAirOptHExitField(exits: unknown, block: unknown, field: unknown): unknown {
+  const snapshot = exits.get(block);
+  if ((snapshot === null)) {
+    return null;
+  } else {
+    return al_vec_ref(snapshot, field);
+  }
+}
+
 /** Intersects exit fact-maps across all reachable predecessors of a CFG merge block. */
 export function xaAirOptHInterPredsFm(preds: unknown, exitM: unknown, acc: unknown): unknown {
   if ((preds === null)) {
     return acc;
   } else {
-    const pf = exitM.get(head(preds));
+    const pf = xaAirOptHExitField(exitM, head(preds), 0n);
     return xaAirOptHInterPredsFm(tail(preds), exitM, xaAirOptFmapInter(acc, pf));
   }
 }
 
 /** Intersects exit checked-value maps across all reachable predecessors so reused checks dominate the join. */
-export function xaAirOptHInterPredsChk(preds: unknown, exitChkM: unknown, acc: unknown): unknown {
+export function xaAirOptHInterPredsChk(preds: unknown, exits: unknown, acc: unknown): unknown {
   if ((preds === null)) {
     return acc;
   } else {
-    const pc = exitChkM.get(head(preds));
-    return xaAirOptHInterPredsChk(tail(preds), exitChkM, xaAirOptFmapInter(acc, pc));
+    const pc = xaAirOptHExitField(exits, head(preds), 1n);
+    return xaAirOptHInterPredsChk(tail(preds), exits, xaAirOptFmapInter(acc, pc));
   }
 }
 
@@ -1825,7 +1904,7 @@ export function xaAirOptHCollectInParamFacts(inEdges: unknown, bparams: unknown,
     const pred = head(ed);
     const argOps = nth(1n, ed);
     const handlerP = nth(2n, ed);
-    const pfm = exitM.get(pred);
+    const pfm = xaAirOptHExitField(exitM, pred, 0n);
     if ((al_truthy(handlerP) || (argOps === null))) {
       return new Map();
     } else if ((pfm === null)) {
@@ -2210,15 +2289,15 @@ export function xaAirOptHInterSb(m1: unknown, m2: unknown): unknown {
 }
 
 /** Intersects (cint-m . shr1-m) fixnum-range metadata pairs across all reachable predecessors. */
-export function xaAirOptHInterPredsMeta(rpreds: unknown, exitMetaM: unknown, cur: unknown): unknown {
+export function xaAirOptHInterPredsMeta(rpreds: unknown, exits: unknown, cur: unknown): unknown {
   if ((rpreds === null)) {
     return cur;
   } else {
-    const pm = exitMetaM.get(head(rpreds));
+    const pm = xaAirOptHExitField(exits, head(rpreds), 2n);
     if ((pm === null)) {
       return cons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty());
     } else {
-      return xaAirOptHInterPredsMeta(tail(rpreds), exitMetaM, cons(xaAirOptPmapInter(head(cur), head(pm)), xaAirOptPmapInter(tail(cur), tail(pm))));
+      return xaAirOptHInterPredsMeta(tail(rpreds), exits, cons(xaAirOptPmapInter(head(cur), head(pm)), xaAirOptPmapInter(tail(cur), tail(pm))));
     }
   }
 }
@@ -2829,7 +2908,7 @@ export function xaAirOptHLhScanInsts(insts: unknown, i: unknown, n: unknown, fm:
 }
 
 /** Single RPO pass of the loop-header fact-only fixpoint computing block exit fact maps. */
-export function xaAirOptHLhScanRpo(rpo: unknown, blocks: unknown, predsM: unknown, inEdgesM: unknown, rpoNum: unknown, idom: unknown, lhPfacts: unknown, exitM: unknown, preM: unknown, condM: unknown, carcdrM: unknown): unknown {
+export function xaAirOptHLhScanRpo(rpo: unknown, blocks: unknown, predsM: unknown, inEdgesM: unknown, rpoNum: unknown, idom: unknown, lhPfacts: unknown, exitM: unknown, condM: unknown, carcdrM: unknown): unknown {
   if ((rpo === null)) {
     return exitM;
   } else {
@@ -2843,11 +2922,7 @@ export function xaAirOptHLhScanRpo(rpo: unknown, blocks: unknown, predsM: unknow
       xaAirOptHHasHandlerInEdgeP(inEdges),
       () => xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")
     );
-    const rpreds = (
-      ((b === 0n) || al_truthy(isHandler))
-        ? null
-        : xaAirOptHFilterRpreds(predsM.get(b), rpoNum, null)
-    );
+    const rpreds = (((b === 0n) || al_truthy(isHandler)) ? null : xaAirOptHRpreds(predsM.get(b), rpoNum));
     const allDone = ((rpreds === null) ? null : xaAirOptHAllDoneP(rpreds, exitM));
     const inFm = ((b === 0n) ? xaAirOptHSeedParams(bparams, xaAirOptFmapEmpty()) : (al_truthy(isHandler) ? (() => {
       const epf = xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, new Map(), null);
@@ -2855,7 +2930,7 @@ export function xaAirOptHLhScanRpo(rpo: unknown, blocks: unknown, predsM: unknow
       return xaAirOptHSeedParams(bparams, pfm);
     })() : ((pairp(rpreds) && (tail(rpreds) === null) && al_truthy(allDone)) ? (() => {
       const p = head(rpreds);
-      const pfm = exitM.get(p);
+      const pfm = xaAirOptHExitField(exitM, p, 0n);
       const pfm1 = xaAirOptHBranchEdgeFact(al_vec_ref(blocks, p), bname, condM, carcdrM, pfm);
       const epf = (
         (bparams === null)
@@ -2870,7 +2945,7 @@ export function xaAirOptHLhScanRpo(rpo: unknown, blocks: unknown, predsM: unknow
       }
     })() : ((pairp(rpreds) && al_truthy(allDone)) ? (() => {
       const p0 = head(rpreds);
-      const fm0 = exitM.get(p0);
+      const fm0 = xaAirOptHExitField(exitM, p0, 0n);
       const fm1 = xaAirOptHInterPredsFm(tail(rpreds), exitM, fm0);
       const epf = (
         (bparams === null)
@@ -2886,8 +2961,8 @@ export function xaAirOptHLhScanRpo(rpo: unknown, blocks: unknown, predsM: unknow
     })() : (() => {
       const dh = xaSbGet(b, idom);
       const dom = ((dh === null) ? 0n : tail(dh));
-      const pfm = preM.get(dom);
-      const fm1 = ((!(pfm === null)) ? pfm : exitM.get(dom));
+      const pfm = xaAirOptHExitField(exitM, dom, 3n);
+      const fm1 = ((!(pfm === null)) ? pfm : xaAirOptHExitField(exitM, dom, 0n));
       const fm0 = ((fm1 === null) ? xaAirOptFmapEmpty() : fm1);
       const lpm = lhPfacts.get(b);
       const epf = ((!(lpm === null)) ? lpm : ((bparams === null) ? new Map() : xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, new Map(), null)));
@@ -2902,8 +2977,8 @@ export function xaAirOptHLhScanRpo(rpo: unknown, blocks: unknown, predsM: unknow
     const efm = nth(0n, sr);
     const ncond = nth(1n, sr);
     const ncarcdr = nth(4n, sr);
-    const npre = (al_truthy(nth(3n, sr)) ? mapPut(preM, b, nth(2n, sr)) : preM);
-    return xaAirOptHLhScanRpo(tail(rpo), blocks, predsM, inEdgesM, rpoNum, idom, lhPfacts, mapPut(exitM, b, efm), npre, ncond, ncarcdr);
+    const pre = (al_truthy(nth(3n, sr)) ? nth(2n, sr) : null);
+    return xaAirOptHLhScanRpo(tail(rpo), blocks, predsM, inEdgesM, rpoNum, idom, lhPfacts, mapPut(exitM, b, [efm, null, null, pre]), ncond, ncarcdr);
   }
 }
 
@@ -2939,7 +3014,7 @@ export function xaAirOptHLhFixpoint(lhs: unknown, rpo: unknown, blocks: unknown,
   if ((rem <= 0n)) {
     return new Map();
   } else {
-    const exitM = xaAirOptHLhScanRpo(rpo, blocks, predsM, inEdgesM, rpoNum, idom, curM, new Map(), new Map(), new Map(), new Map());
+    const exitM = xaAirOptHLhScanRpo(rpo, blocks, predsM, inEdgesM, rpoNum, idom, curM, new Map(), new Map(), new Map());
     const ur = xaAirOptHLhUpdateAll(lhs, blocks, inEdgesM, exitM, curM, new Map(), null);
     if ((tail(ur) === null)) {
       return head(ur);
@@ -3023,8 +3098,9 @@ export function xaAirOptHDecidedSucc(term: unknown, condM: unknown): unknown {
  * and falling back to pre-catch immediate-dominator facts at loop headers. Value, parameter and fixnum facts join
  * only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
  * reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
+ * A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
  */
-export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unknown, inEdgesM: unknown, rpoNum: unknown, idom: unknown, lhPfacts: unknown, exitM: unknown, exitChkM: unknown, exitMetaM: unknown, preM: unknown, preChkM: unknown, condM: unknown, carcdrM: unknown, subst: unknown, blksM: unknown, liveM: unknown): unknown {
+export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unknown, inEdgesM: unknown, rpoNum: unknown, idom: unknown, lhPfacts: unknown, exitM: unknown, condM: unknown, carcdrM: unknown, subst: unknown, blksM: unknown, liveM: unknown): unknown {
   if ((rpo === null)) {
     return [subst, blksM];
   } else {
@@ -3046,11 +3122,7 @@ export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unk
       xaAirOptHHasHandlerInEdgeP(inEdges0),
       () => xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")
     );
-    const rpreds = (
-      ((b === 0n) || al_truthy(isHandler))
-        ? null
-        : xaAirOptHFilterRpreds(predsM.get(b), rpoNum, null)
-    );
+    const rpreds = (((b === 0n) || al_truthy(isHandler)) ? null : xaAirOptHRpreds(predsM.get(b), rpoNum));
     const allDone = ((rpreds === null) ? null : xaAirOptHAllDoneP(rpreds, exitM));
     const lpreds = (
       (al_truthy(allDone) && (al_len(liveM) > 0n))
@@ -3061,18 +3133,18 @@ export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unk
     const fpreds = ((al_truthy(deadP) || al_eq(lpreds, rpreds)) ? rpreds : ((xaListLen(lpreds) === xaListLen(rpreds)) ? rpreds : lpreds));
     const inEdges = (al_eq(fpreds, rpreds) ? inEdges0 : xaAirOptHLiveInEdges(inEdges0, liveM, bname, null));
     const inMeta = (((b === 0n) || al_truthy(isHandler)) ? cons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty()) : ((pairp(fpreds) && (tail(fpreds) === null) && al_truthy(allDone)) ? (() => {
-      const pm = exitMetaM.get(head(fpreds));
+      const pm = xaAirOptHExitField(exitM, head(fpreds), 2n);
       if ((pm === null)) {
         return cons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty());
       } else {
         return pm;
       }
     })() : ((pairp(fpreds) && al_truthy(allDone)) ? (() => {
-      const pm0 = exitMetaM.get(head(fpreds));
+      const pm0 = xaAirOptHExitField(exitM, head(fpreds), 2n);
       if ((pm0 === null)) {
         return cons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty());
       } else {
-        return xaAirOptHInterPredsMeta(tail(fpreds), exitMetaM, pm0);
+        return xaAirOptHInterPredsMeta(tail(fpreds), exitM, pm0);
       }
     })() : cons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty()))));
     const inRes = ((b === 0n) ? cons(xaAirOptHSeedParams(bparams, xaAirOptFmapEmpty()), xaAirOptFmapEmpty()) : (al_truthy(isHandler) ? (() => {
@@ -3081,11 +3153,11 @@ export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unk
       return cons(xaAirOptHSeedParams(bparams, pfm), xaAirOptFmapEmpty());
     })() : ((pairp(fpreds) && (tail(fpreds) === null) && al_truthy(allDone)) ? (() => {
       const p = head(fpreds);
-      const pfm = exitM.get(p);
+      const pfm = xaAirOptHExitField(exitM, p, 0n);
       const pchk = (
         (tail(rpreds) === null)
-          ? exitChkM.get(p)
-          : xaAirOptHInterPredsChk(tail(rpreds), exitChkM, exitChkM.get(head(rpreds)))
+          ? xaAirOptHExitField(exitM, p, 1n)
+          : xaAirOptHInterPredsChk(tail(rpreds), exitM, xaAirOptHExitField(exitM, head(rpreds), 1n))
       );
       const pfm1 = xaAirOptHBranchEdgeFact(al_vec_ref(blocks, p), bname, condM, carcdrM, pfm);
       const epf = (
@@ -3097,9 +3169,9 @@ export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unk
       return cons(((bparams === null) ? pfm2 : xaAirOptHSeedParams(bparams, pfm2)), pchk);
     })() : ((pairp(fpreds) && al_truthy(allDone)) ? (() => {
       const p0 = head(fpreds);
-      const fm0 = exitM.get(p0);
+      const fm0 = xaAirOptHExitField(exitM, p0, 0n);
       const fm1 = xaAirOptHInterPredsFm(tail(fpreds), exitM, fm0);
-      const ck1 = xaAirOptHInterPredsChk(tail(rpreds), exitChkM, exitChkM.get(head(rpreds)));
+      const ck1 = xaAirOptHInterPredsChk(tail(rpreds), exitM, xaAirOptHExitField(exitM, head(rpreds), 1n));
       const epf = (
         (bparams === null)
           ? new Map()
@@ -3110,10 +3182,9 @@ export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unk
     })() : (() => {
       const dh = xaSbGet(b, idom);
       const dom = ((dh === null) ? 0n : tail(dh));
-      const pfm = preM.get(dom);
-      const pck = preChkM.get(dom);
-      const fm1 = ((!(pfm === null)) ? pfm : exitM.get(dom));
-      const ck1 = ((!(pck === null)) ? pck : exitChkM.get(dom));
+      const snapshot = exitM.get(dom);
+      const fm1 = ((snapshot === null) ? null : al_or(al_vec_ref(snapshot, 3n), () => al_vec_ref(snapshot, 0n)));
+      const ck1 = ((snapshot === null) ? null : al_or(al_vec_ref(snapshot, 4n), () => al_vec_ref(snapshot, 1n)));
       const fm0 = ((fm1 === null) ? xaAirOptFmapEmpty() : fm1);
       const ck0 = ((ck1 === null) ? xaAirOptFmapEmpty() : ck1);
       return cons(((bparams === null) ? fm0 : xaAirOptHSeedParams(bparams, fm0)), ck0);
@@ -3129,8 +3200,6 @@ export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unk
     const ichg = nth(7n, ir);
     const hasCe = nth(10n, ir);
     const ncarcdr = nth(11n, ir);
-    const npreM = (al_truthy(hasCe) ? mapPut(preM, b, nth(8n, ir)) : preM);
-    const npreChkM = (al_truthy(hasCe) ? mapPut(preChkM, b, nth(9n, ir)) : preChkM);
     const term0 = xaAirBlkTerm(blk);
     const nterm = xaAirOptSubstTerm(term0, nsubst);
     const bchg = (al_truthy(pchg) ? pchg : (al_truthy(ichg) ? ichg : al_bool((!(al_eq(nterm, term0))))));
@@ -3151,7 +3220,13 @@ export function xaAirOptHFactsRpoLoop(rpo: unknown, blocks: unknown, predsM: unk
           }
         })()
     );
-    return xaAirOptHFactsRpoLoop(tail(rpo), blocks, predsM, inEdgesM, rpoNum, idom, lhPfacts, mapPut(exitM, b, efm), mapPut(exitChkM, b, echk), mapPut(exitMetaM, b, cons(ecint, eshr1)), npreM, npreChkM, ncond, ncarcdr, nsubst, nblksM, nlive);
+    return xaAirOptHFactsRpoLoop(tail(rpo), blocks, predsM, inEdgesM, rpoNum, idom, lhPfacts, mapPut(exitM, b, [
+      efm,
+      echk,
+      cons(ecint, eshr1),
+      (al_truthy(hasCe) ? nth(8n, ir) : null),
+      (al_truthy(hasCe) ? nth(9n, ir) : null)
+    ]), ncond, ncarcdr, nsubst, nblksM, nlive);
   }
 }
 
@@ -3216,19 +3291,12 @@ export function xaAirOptHFactsWithRpo(blocks: unknown, blkidx: unknown): unknown
         ? null
         : xaAirOptHCfgLoop(blocks, 0n, nb, blkidx, hasHnd, new Map(), new Map(), new Map())
     );
-    const rpo = (
-      (nb === 1n)
-        ? [0n]
-        : (() => {
-          const succsM = nth(0n, hcfg);
-          return xaAirVDfsRpoLoop([cons(0n, succsM.get(0n))], mapPut(new Map(), 0n, true), null, succsM);
-        })()
-    );
+    const rpo = ((nb === 1n) ? [0n] : xaAirOptRpoDense(blocks, blkidx, hasHnd, nth(0n, hcfg)));
     const rpoNum = ((nb === 1n) ? mapPut(new Map(), 0n, 0n) : xaAirOptBuildRpoNum(rpo, 0n, new Map()));
     const rpoPair = cons(rpo, rpoNum);
     const rr = (
       (nb === 1n)
-        ? xaAirOptHFactsRpoLoop([0n], blocks, new Map(), new Map(), new Map(), new Map(), null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map())
+        ? xaAirOptHFactsRpoLoop([0n], blocks, new Map(), new Map(), new Map(), new Map(), null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map())
         : (() => {
           const predsM = nth(1n, hcfg);
           const inEdgesM = nth(2n, hcfg);
@@ -3248,7 +3316,7 @@ export function xaAirOptHFactsWithRpo(blocks: unknown, blkidx: unknown): unknown
               ? null
               : xaAirOptHLhFixpoint(lhs, rpo, blocks, predsM, inEdgesM, rpoNum, idom, new Map(), 3n)
           );
-          return xaAirOptHFactsRpoLoop(rpo, blocks, predsM, inEdgesM, rpoNum, idom, lhPfacts, new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
+          return xaAirOptHFactsRpoLoop(rpo, blocks, predsM, inEdgesM, ((al_len(rpoNum) === nb) ? null : rpoNum), idom, lhPfacts, new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
         })()
     );
     const subst = nth(0n, rr);

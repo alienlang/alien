@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Lifted lambdas must infer return lanes from the current signature table, including dynamic tail results.
+
+;; Supply two lanes to direct, funcall, and apply tail calls.
+(def two (n) (values n (+ n 1)))
+
+;; Forward however many values arrive through a closure.
+(def forward (f n) (f n))
+
+;; Compare known and dynamic direct callees with a lexical callee shadowing a top-level signature.
+(def main ()
+  (let ((direct (lambda (n) (two n)))
+        (called (lambda (n) (funcall two n)))
+        (applied (lambda (n) (apply two (list n))))
+        (dynamic (lambda (n) (forward two n)))
+        (shadowed (lambda (two n) (two n))))
+    (list (bind (a b) (direct 1) (list a b))
+          (bind (a b) (called 3) (list a b))
+          (bind (a b) (applied 5) (list a b))
+          (bind (a b) (dynamic 7) (list a b))
+          (bind (a b c) (shadowed (lambda (n) (values n (+ n 1) (+ n 2))) 9) (list a b c)))))
