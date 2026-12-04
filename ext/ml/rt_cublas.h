@@ -64,6 +64,9 @@ static bool rt_cublas_init(RtState *st) {
     ok = ok && rt_cublas_load_sym(h, "cublasDgemmStridedBatched", &cb.cublasDgemmStridedBatched);
     /* Only enable the fast path when we can request pedantic IEEE FP32 math. */
     (void)rt_cublas_load_sym(h, "cublasSetMathMode", &cb.cublasSetMathMode);
+    /* Optional: Tensor Core mixed-precision GEMM / StridedBatched GEMM */
+    (void)rt_cublas_load_sym(h, "cublasGemmEx", &cb.cublasGemmEx);
+    (void)rt_cublas_load_sym(h, "cublasGemmStridedBatchedEx", &cb.cublasGemmStridedBatchedEx);
 
     if (!ok) {
         dlclose(h);
@@ -105,9 +108,11 @@ static void rt_cublas_shutdown(RtState *st) {
     st->cublas.loaded = false;
 }
 
-static bool rt_cublas_zero_slot(RtState *st, RtSlot *C, char *errbuf, size_t errsz) {
-    if (C->nbytes == 0) return true;
-    CUresult r = st->cu.cuMemsetD8Async(C->dev_ptr, 0, C->nbytes, st->cu.stream);
+static bool rt_cublas_zero_slot(RtState *st, RtSlot *C, size_t zero_bytes,
+                                char *errbuf, size_t errsz) {
+    if (zero_bytes > C->nbytes) zero_bytes = C->nbytes;
+    if (zero_bytes == 0) return true;
+    CUresult r = st->cu.cuMemsetD8Async(C->dev_ptr, 0, zero_bytes, st->cu.stream);
     if (r != CUDA_SUCCESS) {
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuMemsetD8Async zeroing C failed: %d", r);
         return false;
@@ -127,8 +132,12 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
         return false;
     }
     if (A->dtype != B->dtype || A->dtype != C->dtype ||
-        (A->dtype != DT_F32 && A->dtype != DT_F64)) {
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM requires matching f32 or f64 dtypes");
+        (A->dtype != DT_F32 && A->dtype != DT_F64 && A->dtype != DT_F16 && A->dtype != DT_BF16)) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM requires matching f32, f64, f16, or bf16 dtypes");
+        return false;
+    }
+    if ((A->dtype == DT_F16 || A->dtype == DT_BF16) && !st->cublas.cublasGemmEx) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cublasGemmEx not available for f16/bf16 GEMM");
         return false;
     }
     if (M < 0 || N < 0 || K < 0 ||
@@ -149,7 +158,12 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
         return true;
     }
     if (K == 0) {
-        return rt_cublas_zero_slot(st, C, errbuf, errsz);
+        size_t elem_bytes = rt_dtype_size(C->dtype);
+        size_t zero_bytes = 0;
+        if (__builtin_mul_overflow((size_t)mn, elem_bytes, &zero_bytes)) {
+            zero_bytes = C->nbytes;
+        }
+        return rt_cublas_zero_slot(st, C, zero_bytes, errbuf, errsz);
     }
 
     /* Row-major C[M, N] = op(A)[M, K] @ op(B)[K, N]
@@ -174,7 +188,7 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
             (const float *)(uintptr_t)A->dev_ptr, lda,
             &beta,
             (float *)(uintptr_t)C->dev_ptr, ldc);
-    } else {
+    } else if (A->dtype == DT_F64) {
         double alpha = 1.0;
         double beta = 0.0;
         status = st->cublas.cublasDgemm_v2(
@@ -184,6 +198,19 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
             (const double *)(uintptr_t)A->dev_ptr, lda,
             &beta,
             (double *)(uintptr_t)C->dev_ptr, ldc);
+    } else {
+        cudaDataType_t dt_cu = (A->dtype == DT_F16) ? CUDA_R_16F : CUDA_R_16BF;
+        float alpha = 1.0f;
+        float beta = 0.0f;
+        status = st->cublas.cublasGemmEx(
+            st->cublas.handle, opB, opA, m, n, k,
+            &alpha,
+            (const void *)(uintptr_t)B->dev_ptr, dt_cu, ldb,
+            (const void *)(uintptr_t)A->dev_ptr, dt_cu, lda,
+            &beta,
+            (void *)(uintptr_t)C->dev_ptr, dt_cu, ldc,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
 
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -206,8 +233,12 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
         return false;
     }
     if (A->dtype != B->dtype || A->dtype != C->dtype ||
-        (A->dtype != DT_F32 && A->dtype != DT_F64)) {
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM requires matching f32 or f64 dtypes");
+        (A->dtype != DT_F32 && A->dtype != DT_F64 && A->dtype != DT_F16 && A->dtype != DT_BF16)) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM requires matching f32, f64, f16, or bf16 dtypes");
+        return false;
+    }
+    if ((A->dtype == DT_F16 || A->dtype == DT_BF16) && !st->cublas.cublasGemmStridedBatchedEx) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cublasGemmStridedBatchedEx not available for f16/bf16 BMM");
         return false;
     }
     if (batch < 0 || M < 0 || N < 0 || K < 0 ||
@@ -228,7 +259,12 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
         return true;
     }
     if (K == 0) {
-        return rt_cublas_zero_slot(st, C, errbuf, errsz);
+        size_t elem_bytes = rt_dtype_size(C->dtype);
+        size_t zero_bytes = 0;
+        if (__builtin_mul_overflow((size_t)bmn, elem_bytes, &zero_bytes)) {
+            zero_bytes = C->nbytes;
+        }
+        return rt_cublas_zero_slot(st, C, zero_bytes, errbuf, errsz);
     }
 
     cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -255,7 +291,7 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
             &beta,
             (float *)(uintptr_t)C->dev_ptr, ldc, strideC,
             (int)batch);
-    } else {
+    } else if (A->dtype == DT_F64) {
         double alpha = 1.0;
         double beta = 0.0;
         status = st->cublas.cublasDgemmStridedBatched(
@@ -266,6 +302,20 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
             &beta,
             (double *)(uintptr_t)C->dev_ptr, ldc, strideC,
             (int)batch);
+    } else {
+        cudaDataType_t dt_cu = (A->dtype == DT_F16) ? CUDA_R_16F : CUDA_R_16BF;
+        float alpha = 1.0f;
+        float beta = 0.0f;
+        status = st->cublas.cublasGemmStridedBatchedEx(
+            st->cublas.handle, opB, opA, m, n, k,
+            &alpha,
+            (const void *)(uintptr_t)B->dev_ptr, dt_cu, ldb, strideB,
+            (const void *)(uintptr_t)A->dev_ptr, dt_cu, lda, strideA,
+            &beta,
+            (void *)(uintptr_t)C->dev_ptr, dt_cu, ldc, strideC,
+            (int)batch,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
 
     if (status != CUBLAS_STATUS_SUCCESS) {

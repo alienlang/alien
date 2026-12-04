@@ -549,6 +549,21 @@
               (err (cat (str op) " invalid operand type: " (str at)))
               (ok (list pre (ir/e-unop at op ae) nid1))))))))
 
+  ;; Lowers a unary conversion operator requiring exact operand type src-ty and producing dst-ty.
+  (def- lower-cvt-unop ((ctx any) (env any) (nid i64) (op sym) (src-ty sym) (dst-ty sym) (args any)) -> (pair sym any)
+    (if (not (fx= (length args) 1))
+      (err (cat (str op) " requires 1 argument"))
+      (let ((r (lower-expr ctx env nid (nth 0 args) src-ty)))
+        (if (not (ok-p r))
+          r
+          (let* ((pre (nth 0 (cdr r)))
+                 (ae (nth 1 (cdr r)))
+                 (nid1 (nth 2 (cdr r)))
+                 (at (ir/expr-ty ae)))
+            (if (not (eq at src-ty))
+              (err (cat (str op) " requires " (str src-ty) " operand, got " (str at)))
+              (ok (list pre (ir/e-unop dst-ty op ae) nid1))))))))
+
   ;; Lowers (fma a b c) with bidirectional float type inference.
   (def- lower-fma ((ctx any) (env any) (nid i64) (args any) (exp-ty any)) -> (pair sym any)
     (if (not (fx= (length args) 3))
@@ -965,6 +980,10 @@
             ((eq hd 'rsqrt-approx) (lower-unop ctx env nid 'rsqrt-approx 'float args exp-ty))
             ((eq hd 'exp2-approx) (lower-unop ctx env nid 'exp2-approx 'float args exp-ty))
             ((eq hd 'log2-approx) (lower-unop ctx env nid 'log2-approx 'float args exp-ty))
+            ((eq hd 'f32-to-bf16-u32) (lower-cvt-unop ctx env nid 'f32-to-bf16-u32 'f32 'u32 args))
+            ((eq hd 'bf16-u32-to-f32) (lower-cvt-unop ctx env nid 'bf16-u32-to-f32 'u32 'f32 args))
+            ((eq hd 'f32-to-f16-u32) (lower-cvt-unop ctx env nid 'f32-to-f16-u32 'f32 'u32 args))
+            ((eq hd 'f16-u32-to-f32) (lower-cvt-unop ctx env nid 'f16-u32-to-f32 'u32 'f32 args))
             ((eq hd 'fma) (lower-fma ctx env nid args exp-ty))
             ((eq hd '=) (lower-cmp-binop ctx env nid 'eq t args))
             ((eq hd '!=) (lower-cmp-binop ctx env nid 'ne t args))
@@ -1116,6 +1135,129 @@
                                                 (put seen vname t)
                                                 (append acc-stmts (append pre (list s)))))))))))))))))
 
+  ;; Binds every non-literal expression in es into a fresh __seq_N temp appended to pre.
+  (def- bind-exprs-non-lit ((ctx any) (nid i64) (pre any) (es any) (acc any)) -> (list any)
+    (if (null es)
+      (list pre (reverse acc) nid)
+      (let ((b (bind-if-non-lit ctx nid pre (car es))))
+        (bind-exprs-non-lit ctx (nth 2 b) (nth 0 b) (cdr es) (cons (nth 1 b) acc)))))
+
+  ;; Lowers a fixed-length list of typed expressions left-to-right with strict sequencing.
+  (def- lower-typed-exprs ((ctx any) (env any) (nid i64) (forms any) (tys any) (op-name str)
+                           (acc-pre any) (acc-es any)) -> (pair sym any)
+    (if (null forms)
+      (ok (list acc-pre (reverse acc-es) nid))
+      (let* ((exp-ty (car tys))
+             (r (lower-expr ctx env nid (car forms) exp-ty)))
+        (if (not (ok-p r))
+          r
+          (let* ((cur-pre (nth 0 (cdr r)))
+                 (cur-e (nth 1 (cdr r)))
+                 (nid1 (nth 2 (cdr r))))
+            (cond
+              ((not (eq (ir/expr-ty cur-e) exp-ty))
+               (err (cat op-name ": expected " (str exp-ty) ", got " (str (ir/expr-ty cur-e)))))
+              ((or (null cur-pre) (null acc-es))
+               (lower-typed-exprs ctx env nid1 (cdr forms) (cdr tys) op-name
+                                  (append acc-pre cur-pre) (cons cur-e acc-es)))
+              (t
+               (let ((bb (bind-exprs-non-lit ctx nid1 acc-pre (reverse acc-es) nil)))
+                 (lower-typed-exprs ctx env (nth 2 bb) (cdr forms) (cdr tys) op-name
+                                    (append (nth 0 bb) cur-pre)
+                                    (cons cur-e (reverse (nth 1 bb))))))))))))
+
+  ;; Resolves 4 distinct mutable f32 local variable symbols for mma-bf16-m16n8k16! outputs.
+  (def- resolve-mma-out-vars ((env any) (syms any) (seen any) (acc any)) -> (pair sym any)
+    (if (null syms)
+      (ok (reverse acc))
+      (let ((vsym (car syms)))
+        (if (not (ident-sym-p vsym))
+          (err (cat "mma-bf16-m16n8k16! output must be a variable name: " (format-sexp vsym)))
+          (let ((vname (str vsym)))
+            (if (not (has env vname))
+              (err (cat "mma-bf16-m16n8k16! output variable is undeclared: " vname))
+              (let ((entry (get env vname)))
+                (cond
+                  ((not (eq (nth 0 entry) 'local))
+                   (err (cat "mma-bf16-m16n8k16! cannot write to immutable parameter: " vname)))
+                  ((not (eq (nth 2 entry) 'f32))
+                   (err (cat "mma-bf16-m16n8k16! output variable must have type f32: " vname)))
+                  ((has seen (nth 1 entry))
+                   (err (cat "mma-bf16-m16n8k16! output variables must be distinct: " vname)))
+                  (t
+                   (resolve-mma-out-vars env (cdr syms)
+                                         (put seen (nth 1 entry) t)
+                                         (cons (nth 1 entry) acc)))))))))))
+
+  ;; Lowers (mma-bf16-m16n8k16! a0 a1 a2 a3 b0 b1 c0 c1 c2 c3 d0 d1 d2 d3).
+  (def- lower-mma-m16n8k16 ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
+    (if (not (fx= (length args) 14))
+      (err "mma-bf16-m16n8k16! requires 14 arguments: a0..a3 (u32), b0..b1 (u32), c0..c3 (f32), d0..d3 (f32 local vars)")
+      (let* ((in-forms (list (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)
+                             (nth 4 args) (nth 5 args)
+                             (nth 6 args) (nth 7 args) (nth 8 args) (nth 9 args)))
+             (in-tys (list 'u32 'u32 'u32 'u32 'u32 'u32 'f32 'f32 'f32 'f32))
+             (out-syms (list (nth 10 args) (nth 11 args) (nth 12 args) (nth 13 args)))
+             (ro (resolve-mma-out-vars env out-syms (map) nil)))
+        (if (not (ok-p ro))
+          ro
+          (let ((ri (lower-typed-exprs ctx env nid in-forms in-tys "mma-bf16-m16n8k16!" nil nil)))
+            (if (not (ok-p ri))
+              ri
+              (let* ((pre (nth 0 (cdr ri)))
+                     (es (nth 1 (cdr ri)))
+                     (nid1 (nth 2 (cdr ri)))
+                     (a-es (list (nth 0 es) (nth 1 es) (nth 2 es) (nth 3 es)))
+                     (b-es (list (nth 4 es) (nth 5 es)))
+                     (c-es (list (nth 6 es) (nth 7 es) (nth 8 es) (nth 9 es)))
+                     (stmt (ir/s-mma-m16n8k16 a-es b-es c-es (cdr ro))))
+                (ok (list (append pre (list stmt)) nid1)))))))))
+
+  ;; Lowers (cp-async smem-name smem-idx gmem-param gmem-idx).
+  (def- lower-cp-async ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
+    (if (not (fx= (length args) 4))
+      (err "cp-async requires 4 arguments: (cp-async smem smem-idx gmem gmem-idx)")
+      (let ((sr (lookup-smem ctx (nth 0 args) "cp-async")))
+        (if (not (ok-p sr))
+          sr
+          (let ((pr (lookup-global-slice ctx (nth 2 args) "cp-async")))
+            (if (not (ok-p pr))
+              pr
+              (let* ((sm (cdr sr))
+                     (gp (cdr pr))
+                     (sty (ir/girsmem-elem-ty sm))
+                     (gty (ir/girparam-elem-ty gp)))
+                (cond
+                  ((not (eq sty gty))
+                   (err (cat "cp-async element type mismatch: shared " (str sty) " vs global " (str gty))))
+                  ((not (fx= (ir/ty-bytes sty) 4))
+                   (err (cat "cp-async requires 4-byte element type (f32, i32, u32), got " (str sty))))
+                  (t
+                   (let ((rsi (lower-expr ctx env nid (nth 1 args) 'i32)))
+                     (if (not (ok-p rsi))
+                       rsi
+                       (let* ((si-pre (nth 0 (cdr rsi)))
+                              (si-e (nth 1 (cdr rsi)))
+                              (nid1 (nth 2 (cdr rsi))))
+                         (if (not (eq (ir/expr-ty si-e) 'i32))
+                           (err (cat "cp-async shared index must be i32, got " (str (ir/expr-ty si-e))))
+                           (let ((rgi (lower-expr ctx env nid1 (nth 3 args) 'i64)))
+                             (if (not (ok-p rgi))
+                               rgi
+                               (let* ((gi-pre (nth 0 (cdr rgi)))
+                                      (gi-e (nth 1 (cdr rgi)))
+                                      (nid2 (nth 2 (cdr rgi))))
+                                 (if (not (eq (ir/expr-ty gi-e) 'i64))
+                                   (err (cat "cp-async global index must be i64, got " (str (ir/expr-ty gi-e))))
+                                   (let ((sb (seq-bind-before ctx nid2 si-pre si-e gi-pre)))
+                                     (ok (list (append (nth 0 sb)
+                                                       (list (ir/s-cp-async (ir/girsmem-name sm)
+                                                                            sty
+                                                                            (nth 1 sb)
+                                                                            (ir/girparam-name gp)
+                                                                            gi-e)))
+                                               (nth 2 sb)))))))))))))))))))))
+
   ;; Lowers a list of statements in sequence into (ok (list stmts next-id)).
   (def- lower-stmt-list ((ctx any) (env any) (nid i64) (forms any) (acc any)) -> (pair sym any)
     (if (null forms)
@@ -1265,6 +1407,21 @@
                                                                (nth 3 parts)
                                                                (nth 4 parts))))
                            (nth 5 parts)))))))
+          ((eq hd 'cp-async)
+           (lower-cp-async ctx env nid args))
+          ((eq hd 'cp-async-commit)
+           (if (null args)
+             (ok (list (list (ir/s-cp-async-commit)) nid))
+             (err "cp-async-commit takes 0 arguments")))
+          ((eq hd 'cp-async-wait)
+           (if (not (fx= (length args) 1))
+             (err "cp-async-wait requires 1 non-negative integer literal argument")
+             (let ((nv (nth 0 args)))
+               (if (and (i32-int-p nv) (>= nv 0) (<= nv 16))
+                 (ok (list (list (ir/s-cp-async-wait nv)) nid))
+                 (err (cat "cp-async-wait count must be an integer in [0, 16], got " (format-sexp nv)))))))
+          ((eq hd 'mma-bf16-m16n8k16!)
+           (lower-mma-m16n8k16 ctx env nid args))
           ((eq hd 'sync-threads)
            (if (null args)
              (ok (list (list (ir/s-sync)) nid))

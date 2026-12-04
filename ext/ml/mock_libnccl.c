@@ -30,6 +30,122 @@ static size_t mock_dtype_size(ncclDataType_t dt) {
     }
 }
 
+static float mock_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t exp = ((uint32_t)h >> 10) & 0x1fu;
+    uint32_t mant = (uint32_t)h & 0x03ffu;
+    uint32_t u;
+    if (exp == 0x1fu) {
+        if (mant == 0u) {
+            u = sign | 0x7f800000u;
+        } else {
+            u = sign | 0x7fc00000u | (mant << 13);
+        }
+    } else if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t f32_exp = 113u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                f32_exp--;
+            }
+            mant &= 0x03ffu;
+            u = sign | (f32_exp << 23) | (mant << 13);
+        }
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static uint16_t mock_f32_to_f16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    uint16_t sign16 = (uint16_t)((u >> 16) & 0x8000u);
+    uint32_t exp32 = (u >> 23) & 0xffu;
+    uint32_t mant23 = u & 0x7fffffu;
+    if (exp32 == 0xffu) {
+        if (mant23 == 0u) {
+            return (uint16_t)(sign16 | 0x7c00u);
+        }
+        return (uint16_t)(sign16 | 0x7e00u | (uint16_t)(mant23 >> 13));
+    }
+    if (exp32 == 0u) {
+        return sign16;
+    }
+    int32_t e = (int32_t)exp32 - 127;
+    if (e > 15) {
+        return (uint16_t)(sign16 | 0x7c00u);
+    }
+    if (e < -25) {
+        return sign16;
+    }
+    uint32_t sig24 = 0x00800000u | mant23;
+    if (e >= -14) {
+        uint32_t q = sig24 >> 13;
+        uint32_t rem = sig24 & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (q & 1u) != 0u)) {
+            q++;
+        }
+        if (q == 2048u) {
+            e++;
+            if (e > 15) {
+                return (uint16_t)(sign16 | 0x7c00u);
+            }
+            return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10));
+        }
+        return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10) | (uint16_t)(q & 0x03ffu));
+    } else {
+        uint32_t shift = (uint32_t)(-1 - e);
+        uint32_t q = sig24 >> shift;
+        uint32_t half = 1u << (shift - 1u);
+        uint32_t rem = sig24 & ((1u << shift) - 1u);
+        if (rem > half || (rem == half && (q & 1u) != 0u)) {
+            q++;
+        }
+        return (uint16_t)(sign16 | (uint16_t)q);
+    }
+}
+
+static float mock_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float out;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static uint16_t mock_f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return (uint16_t)((u >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    uint32_t rounding_bias = 0x7fffu + lsb;
+    return (uint16_t)((u + rounding_bias) >> 16);
+}
+
+static void mock_reduce_f16_bf16(const uint16_t *sb, uint16_t *rb, size_t count,
+                                 ncclDataType_t datatype, ncclRedOp_t op, int nranks) {
+    if (nranks < 1) nranks = 1;
+    for (size_t i = 0; i < count; ++i) {
+        float v = (datatype == 6) ? mock_f16_to_f32(sb[i]) : mock_bf16_to_f32(sb[i]);
+        float acc = 0.0f;
+        if (op == 0) { /* ncclSum */
+            for (int r = 0; r < nranks; ++r) acc += v;
+        } else if (op == 4) { /* ncclAvg */
+            for (int r = 0; r < nranks; ++r) acc += v;
+            acc /= (float)nranks;
+        } else {
+            acc = v;
+        }
+        rb[i] = (datatype == 6) ? mock_f32_to_f16(acc) : mock_f32_to_bf16(acc);
+    }
+}
+
 static void mock_log(const char *msg) {
     const char *path = getenv("ALIEN_ML_MOCK_NCCL_LOG");
     if (!path || path[0] == '\0') return;
@@ -75,13 +191,18 @@ ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId,
 
 ncclResult_t ncclAllReduce(const void *sendbuff, void *recvbuff, size_t count,
                            ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream) {
-    (void)comm;
     (void)stream;
+    MockComm *mc = (MockComm *)comm;
+    int nranks = (mc && mc->nranks > 0) ? mc->nranks : 1;
     size_t es = mock_dtype_size(datatype);
     size_t nbytes = 0;
     if (es == 0 || __builtin_mul_overflow(count, es, &nbytes)) return ncclInvalidArgument;
-    if (sendbuff && recvbuff && sendbuff != recvbuff && nbytes > 0) {
-        memmove(recvbuff, sendbuff, nbytes);
+    if (sendbuff && recvbuff && nbytes > 0) {
+        if ((datatype == 6 || datatype == 9) && (op == 0 || op == 4)) {
+            mock_reduce_f16_bf16((const uint16_t *)sendbuff, (uint16_t *)recvbuff, count, datatype, op, nranks);
+        } else if (sendbuff != recvbuff) {
+            memmove(recvbuff, sendbuff, nbytes);
+        }
     }
     char buf[128];
     snprintf(buf, sizeof(buf), "ncclAllReduce count=%zu datatype=%d op=%d", count, datatype, op);
@@ -114,13 +235,20 @@ ncclResult_t ncclAllGather(const void *sendbuff, void *recvbuff, size_t sendcoun
 
 ncclResult_t ncclReduceScatter(const void *sendbuff, void *recvbuff, size_t recvcount,
                                ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream) {
-    (void)comm;
     (void)stream;
+    MockComm *mc = (MockComm *)comm;
+    int nranks = (mc && mc->nranks > 0) ? mc->nranks : 1;
+    int rank = (mc && mc->rank >= 0 && mc->rank < nranks) ? mc->rank : 0;
     size_t es = mock_dtype_size(datatype);
     size_t nbytes = 0;
     if (es == 0 || __builtin_mul_overflow(recvcount, es, &nbytes)) return ncclInvalidArgument;
-    if (sendbuff && recvbuff && sendbuff != recvbuff && nbytes > 0) {
-        memmove(recvbuff, sendbuff, nbytes);
+    if (sendbuff && recvbuff && nbytes > 0) {
+        const uint8_t *src = (const uint8_t *)sendbuff + (size_t)rank * nbytes;
+        if ((datatype == 6 || datatype == 9) && (op == 0 || op == 4)) {
+            mock_reduce_f16_bf16((const uint16_t *)src, (uint16_t *)recvbuff, recvcount, datatype, op, nranks);
+        } else if (src != (const uint8_t *)recvbuff) {
+            memmove(recvbuff, src, nbytes);
+        }
     }
     char buf[128];
     snprintf(buf, sizeof(buf), "ncclReduceScatter recvcount=%zu datatype=%d op=%d", recvcount, datatype, op);

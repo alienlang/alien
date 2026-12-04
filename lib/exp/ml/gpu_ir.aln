@@ -28,6 +28,7 @@
           e-shfl-down e-shfl-xor e-atomic-add
           expr-tag expr-ty expr-pure-non-trapping-p
           s-let s-set s-store-global s-store-shared s-atomic-add-void
+          s-cp-async s-cp-async-commit s-cp-async-wait s-mma-m16n8k16
           s-sync s-if s-while s-return stmt-tag
           gir-format)
 
@@ -78,7 +79,9 @@
   ;; Returns t iff op is a valid GPU IR unary operator symbol.
   (def unop-valid-p ((op sym)) -> bool
     (or (eq op 'neg) (eq op 'abs) (eq op 'not) (eq op 'bit-not)
-        (eq op 'sqrt) (eq op 'rsqrt-approx) (eq op 'exp2-approx) (eq op 'log2-approx)))
+        (eq op 'sqrt) (eq op 'rsqrt-approx) (eq op 'exp2-approx) (eq op 'log2-approx)
+        (eq op 'f32-to-bf16-u32) (eq op 'bf16-u32-to-f32)
+        (eq op 'f32-to-f16-u32) (eq op 'f16-u32-to-f32)))
 
   ;; Returns t iff op is a valid GPU IR binary operator symbol.
   (def binop-valid-p ((op sym)) -> bool
@@ -282,6 +285,22 @@
   (def s-atomic-add-void ((sname str) (ty sym) (idx-e any) (val-e any)) -> (list any)
     (list 's-atomic-add-void sname ty idx-e val-e))
 
+  ;; Constructs an async global-to-shared 4-byte copy statement node.
+  (def s-cp-async ((smem-name str) (ty sym) (smem-idx-e any) (gmem-name str) (gmem-idx-e any)) -> (list any)
+    (list 's-cp-async smem-name ty smem-idx-e gmem-name gmem-idx-e))
+
+  ;; Constructs a cp.async.commit_group statement node.
+  (def s-cp-async-commit () -> (list any)
+    (list 's-cp-async-commit))
+
+  ;; Constructs a cp.async.wait_group statement node with pending group count n.
+  (def s-cp-async-wait ((n i64)) -> (list any)
+    (list 's-cp-async-wait n))
+
+  ;; Constructs a warp-level Tensor Core MMA m16n8k16 bf16->f32 statement node.
+  (def s-mma-m16n8k16 ((a-es (list any)) (b-es (list any)) (c-es (list any)) (d-vars (list str))) -> (list any)
+    (list 's-mma-m16n8k16 a-es b-es c-es d-vars))
+
   ;; Constructs a block-level barrier synchronization statement node.
   (def s-sync () -> (list any)
     (list 's-sync))
@@ -362,6 +381,12 @@
       (string-join (reverse acc) "\n")
       (fmt-stmts (cdr ss) indent (cons (fmt-stmt (car ss) indent) acc))))
 
+  ;; Formats a list of IR expressions separated by spaces.
+  (def- fmt-expr-list ((es (list any)) (acc (list str))) -> str
+    (if (null es)
+      (string-join (reverse acc) " ")
+      (fmt-expr-list (cdr es) (cons (fmt-expr (car es)) acc))))
+
   ;; Formats a single IR statement node at the given indentation depth.
   (def- fmt-stmt ((s any) (indent i64)) -> str
     (let ((pad (make-indent indent ""))
@@ -377,6 +402,18 @@
           (cat pad "(store-shared " (nth 1 s) " " (str (nth 2 s)) " " (fmt-expr (nth 3 s)) " " (fmt-expr (nth 4 s)) ")"))
         ((eq tag 's-atomic-add-void)
           (cat pad "(atomic-add-void " (nth 1 s) " " (str (nth 2 s)) " " (fmt-expr (nth 3 s)) " " (fmt-expr (nth 4 s)) ")"))
+        ((eq tag 's-cp-async)
+          (cat pad "(cp-async " (nth 1 s) " " (str (nth 2 s)) " " (fmt-expr (nth 3 s))
+               " " (nth 4 s) " " (fmt-expr (nth 5 s)) ")"))
+        ((eq tag 's-cp-async-commit)
+          (cat pad "(cp-async-commit)"))
+        ((eq tag 's-cp-async-wait)
+          (cat pad "(cp-async-wait " (str (nth 1 s)) ")"))
+        ((eq tag 's-mma-m16n8k16)
+          (cat pad "(mma-m16n8k16 (" (fmt-expr-list (nth 1 s) nil) ") ("
+               (fmt-expr-list (nth 2 s) nil) ") ("
+               (fmt-expr-list (nth 3 s) nil) ") ("
+               (string-join (nth 4 s) " ") "))"))
         ((eq tag 's-sync)
           (cat pad "(sync)"))
         ((eq tag 's-return)
