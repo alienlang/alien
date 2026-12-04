@@ -67,10 +67,12 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
     const char *mock_lib = getenv("ALIEN_ML_CUDA_LIB");
     const char *lib_path = "libcuda.so.1";
+    bool is_mock = false;
 
     if (allow_mock && strcmp(allow_mock, "1") == 0 && mock_lib && mock_lib[0] != '\0') {
         fprintf(stderr, "[alien-ml-rt] WARNING: loading test mock CUDA lib: %s\n", mock_lib);
         lib_path = mock_lib;
+        is_mock = true;
     }
 
     void *h = dlopen(lib_path, RTLD_NOW);
@@ -87,6 +89,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     CudaApi cu;
     memset(&cu, 0, sizeof(cu));
     cu.dl_handle = h;
+    cu.is_mock = is_mock;
 
     bool ok = true;
     ok = ok && rt_cuda_load_sym(h, "cuInit", &cu.cuInit, errbuf, errsz);
@@ -125,6 +128,13 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuMemcpyDtoD_v2", &cu.cuMemcpyDtoD_v2);
     rt_cuda_load_opt_sym(h, "cuMemcpyHtoDAsync_v2", &cu.cuMemcpyHtoDAsync_v2);
     rt_cuda_load_opt_sym(h, "cuMemcpyDtoHAsync_v2", &cu.cuMemcpyDtoHAsync_v2);
+    rt_cuda_load_opt_sym(h, "cuMemcpyDtoDAsync_v2", &cu.cuMemcpyDtoDAsync_v2);
+    rt_cuda_load_opt_sym(h, "cuStreamBeginCapture_v2", &cu.cuStreamBeginCapture_v2);
+    rt_cuda_load_opt_sym(h, "cuStreamEndCapture", &cu.cuStreamEndCapture);
+    rt_cuda_load_opt_sym(h, "cuGraphInstantiateWithFlags", &cu.cuGraphInstantiateWithFlags);
+    rt_cuda_load_opt_sym(h, "cuGraphLaunch", &cu.cuGraphLaunch);
+    rt_cuda_load_opt_sym(h, "cuGraphExecDestroy", &cu.cuGraphExecDestroy);
+    rt_cuda_load_opt_sym(h, "cuGraphDestroy", &cu.cuGraphDestroy);
 
     if (!ok) {
         dlclose(h);
@@ -219,6 +229,17 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         return !require_cuda;
     }
 
+    /* Pre-create reusable batch timing events once per session (destroyed in rt_cuda_shutdown). */
+    if (cu.cuEventCreate && cu.cuEventRecord && cu.cuEventDestroy_v2) {
+        if (cu.cuEventCreate(&cu.ev_start, 0) == CUDA_SUCCESS &&
+            cu.cuEventCreate(&cu.ev_stop, 0) == CUDA_SUCCESS) {
+            cu.has_batch_events = true;
+        } else {
+            if (cu.ev_start) { cu.cuEventDestroy_v2(cu.ev_start); cu.ev_start = NULL; }
+            if (cu.ev_stop) { cu.cuEventDestroy_v2(cu.ev_stop); cu.ev_stop = NULL; }
+        }
+    }
+
     cu.loaded = true;
     st->cu = cu;
     st->is_cuda = true;
@@ -238,6 +259,41 @@ static void rt_cuda_shutdown(RtState *st) {
     if (st->cu.loaded) {
         if (st->cu.stream) (void)rt_cuda_sync(st);
         rt_cublas_shutdown(st);
+
+        if (st->cu.half_mod) {
+            st->cu.cuModuleUnload(st->cu.half_mod);
+            st->cu.half_mod = NULL;
+        }
+        if (st->cu.recsys_mod) {
+            st->cu.cuModuleUnload(st->cu.recsys_mod);
+            st->cu.recsys_mod = NULL;
+        }
+        for (int g = 1; g < RT_MAX_CGRAPHS; ++g) {
+            if (st->cgraphs[g].in_use) {
+                if (st->cgraphs[g].exec && st->cu.cuGraphExecDestroy) {
+                    st->cu.cuGraphExecDestroy(st->cgraphs[g].exec);
+                }
+                for (int p = 0; p < st->cgraphs[g].n_pinned_pool; ++p) {
+                    if (st->cgraphs[g].pinned_pool[p].dev_ptr && st->cu.cuMemFree_v2) {
+                        st->cu.cuMemFree_v2(st->cgraphs[g].pinned_pool[p].dev_ptr);
+                    }
+                }
+                free(st->cgraphs[g].pinned_pool);
+                st->cgraphs[g].pinned_pool = NULL;
+                st->cgraphs[g].n_pinned_pool = 0;
+                st->cgraphs[g].exec = NULL;
+                st->cgraphs[g].in_use = false;
+            }
+        }
+        if (st->cu.ev_start) {
+            st->cu.cuEventDestroy_v2(st->cu.ev_start);
+            st->cu.ev_start = NULL;
+        }
+        if (st->cu.ev_stop) {
+            st->cu.cuEventDestroy_v2(st->cu.ev_stop);
+            st->cu.ev_stop = NULL;
+        }
+        st->cu.has_batch_events = false;
 
         for (int i = 1; i < RT_MAX_KERNELS; ++i) {
             if (st->kernels[i].in_use && st->kernels[i].is_ptx && st->kernels[i].cu_mod) {
@@ -1054,6 +1110,331 @@ static void rt_kernels_cleanup(RtState *st) {
             st->kernels[i].in_use = false;
         }
     }
+}
+
+/* -------------------------------------------------------------------------
+ * Built-in PTX 7.0 Half-Precision (bf16/f16) Cast & Strided-Copy Kernels
+ * ------------------------------------------------------------------------- */
+
+static const char RT_CUDA_HALF_PTX[] =
+    ".version 7.0\n"
+    ".target sm_80\n"
+    ".address_size 64\n"
+    "\n"
+    ".visible .entry alien_f32_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd0, %rd4; ld.global.f32 %f0, [%rd5];\n"
+    "  cvt.rn.bf16.f32 %h0, %f0;\n"
+    "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_bf16_to_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .u16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16;\n"
+    "  shl.b64 %rd6, %rd3, 2; add.u64 %rd7, %rd1, %rd6; st.global.u32 [%rd7], %r5;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_f32_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd0, %rd4; ld.global.f32 %f0, [%rd5];\n"
+    "  cvt.rn.f16.f32 %h0, %f0;\n"
+    "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_f16_to_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  cvt.f32.f16 %f0, %h0;\n"
+    "  shl.b64 %rd6, %rd3, 2; add.u64 %rd7, %rd1, %rd6; st.global.f32 [%rd7], %f0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_f64_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 3; add.u64 %rd5, %rd0, %rd4; ld.global.f64 %fd0, [%rd5];\n"
+    "  cvt.rn.f32.f64 %f0, %fd0; cvt.rn.bf16.f32 %h0, %f0;\n"
+    "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_bf16_to_f64(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .f64 %fd<2>; .reg .u16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16; mov.b32 %f0, %r5; cvt.f64.f32 %fd0, %f0;\n"
+    "  shl.b64 %rd6, %rd3, 3; add.u64 %rd7, %rd1, %rd6; st.global.f64 [%rd7], %fd0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_f64_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 3; add.u64 %rd5, %rd0, %rd4; ld.global.f64 %fd0, [%rd5];\n"
+    "  cvt.rn.f32.f64 %f0, %fd0; cvt.rn.f16.f32 %h0, %f0;\n"
+    "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_f16_to_f64(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .f64 %fd<2>; .reg .b16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  cvt.f32.f16 %f0, %h0; cvt.f64.f32 %fd0, %f0;\n"
+    "  shl.b64 %rd6, %rd3, 3; add.u64 %rd7, %rd1, %rd6; st.global.f64 [%rd7], %fd0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_bf16_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .u16 %h<2>; .reg .b16 %hb<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16; mov.b32 %f0, %r5; cvt.rn.f16.f32 %hb0, %f0;\n"
+    "  add.u64 %rd7, %rd1, %rd4; st.global.u16 [%rd7], %hb0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_f16_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  cvt.f32.f16 %f0, %h0; cvt.rn.bf16.f32 %h1, %f0;\n"
+    "  add.u64 %rd7, %rd1, %rd4; st.global.u16 [%rd7], %h1;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_copy_u16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .u16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  add.u64 %rd7, %rd1, %rd4; st.global.u16 [%rd7], %h0;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_copy_strided_u16(\n"
+    "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_n,\n"
+    "  .param .s64 p_in_off, .param .s64 p_out_off, .param .s32 p_rank,\n"
+    "  .param .align 8 .b8 p_dims[64], .param .align 8 .b8 p_ist[64], .param .align 8 .b8 p_ost[64]\n"
+    ") {\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<5>; .reg .s32 %rs<4>; .reg .s64 %sd<12>; .reg .u64 %rd<10>; .reg .u16 %h<2>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  ld.param.s64 %sd0, [p_in_off]; ld.param.s64 %sd1, [p_out_off]; ld.param.s32 %rs0, [p_rank];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
+    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
+    "  mov.s64 %sd2, %rd3; mov.s64 %sd3, %sd0; mov.s64 %sd4, %sd1; sub.s32 %rs1, %rs0, 1;\n"
+    "L_LOOP:\n"
+    "  setp.lt.s32 %p1, %rs1, 0; @%p1 bra L_DONE;\n"
+    "  cvt.s64.s32 %sd5, %rs1; shl.b64 %rd4, %sd5, 3;\n"
+    "  mov.u64 %rd5, p_dims; add.u64 %rd5, %rd5, %rd4; ld.param.s64 %sd6, [%rd5];\n"
+    "  mov.u64 %rd5, p_ist;  add.u64 %rd5, %rd5, %rd4; ld.param.s64 %sd7, [%rd5];\n"
+    "  mov.u64 %rd5, p_ost;  add.u64 %rd5, %rd5, %rd4; ld.param.s64 %sd8, [%rd5];\n"
+    "  rem.s64 %sd9, %sd2, %sd6; div.s64 %sd2, %sd2, %sd6;\n"
+    "  mad.lo.s64 %sd3, %sd9, %sd7, %sd3; mad.lo.s64 %sd4, %sd9, %sd8, %sd4;\n"
+    "  sub.s32 %rs1, %rs1, 1; bra L_LOOP;\n"
+    "L_DONE:\n"
+    "  shl.b64 %rd5, %sd3, 1; add.u64 %rd6, %rd0, %rd5; ld.global.u16 %h0, [%rd6];\n"
+    "  shl.b64 %rd7, %sd4, 1; add.u64 %rd8, %rd1, %rd7; st.global.u16 [%rd8], %h0;\n"
+    "L_END: ret;\n"
+    "}\n";
+
+static bool rt_cuda_ensure_half_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.half_mod) return true;
+    if (!st->is_cuda || !st->cu.loaded) {
+        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
+        return false;
+    }
+    CUmodule mod = NULL;
+    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_HALF_PTX, 0, NULL, NULL);
+    if (r != CUDA_SUCCESS || !mod) {
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(half_ops) failed: %d", r);
+        return false;
+    }
+    bool ok = true;
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f32_to_bf16, mod, "alien_f32_to_bf16") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_bf16_to_f32, mod, "alien_bf16_to_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f32_to_f16,  mod, "alien_f32_to_f16")  == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f16_to_f32,  mod, "alien_f16_to_f32")  == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f64_to_bf16, mod, "alien_f64_to_bf16") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_bf16_to_f64, mod, "alien_bf16_to_f64") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f64_to_f16,  mod, "alien_f64_to_f16")  == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f16_to_f64,  mod, "alien_f16_to_f64")  == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_bf16_to_f16, mod, "alien_bf16_to_f16") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f16_to_bf16, mod, "alien_f16_to_bf16") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_copy_u16,     mod, "alien_copy_u16")     == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_copy_strided_u16, mod, "alien_copy_strided_u16") == CUDA_SUCCESS);
+    if (!ok) {
+        st->cu.cuModuleUnload(mod);
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(half_ops) failed");
+        return false;
+    }
+    st->cu.half_mod = mod;
+    return true;
+}
+
+static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, RtSlot *src,
+                              uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!src || !src->is_cuda) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half cast requires CUDA slot");
+        return false;
+    }
+    if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
+    CUfunction fn = NULL;
+    if (src->dtype == DT_F32 && dst_dt == DT_BF16) fn = st->cu.fn_f32_to_bf16;
+    else if (src->dtype == DT_BF16 && dst_dt == DT_F32) fn = st->cu.fn_bf16_to_f32;
+    else if (src->dtype == DT_F32 && dst_dt == DT_F16)  fn = st->cu.fn_f32_to_f16;
+    else if (src->dtype == DT_F16 && dst_dt == DT_F32)  fn = st->cu.fn_f16_to_f32;
+    else if (src->dtype == DT_F64 && dst_dt == DT_BF16) fn = st->cu.fn_f64_to_bf16;
+    else if (src->dtype == DT_BF16 && dst_dt == DT_F64) fn = st->cu.fn_bf16_to_f64;
+    else if (src->dtype == DT_F64 && dst_dt == DT_F16)  fn = st->cu.fn_f64_to_f16;
+    else if (src->dtype == DT_F16 && dst_dt == DT_F64)  fn = st->cu.fn_f16_to_f64;
+    else if (src->dtype == DT_BF16 && dst_dt == DT_F16) fn = st->cu.fn_bf16_to_f16;
+    else if (src->dtype == DT_F16 && dst_dt == DT_BF16) fn = st->cu.fn_f16_to_bf16;
+    else if ((src->dtype == DT_BF16 && dst_dt == DT_BF16) ||
+             (src->dtype == DT_F16  && dst_dt == DT_F16)) fn = st->cu.fn_copy_u16;
+    else {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA half cast dtypes");
+        return false;
+    }
+    int out_slot = rt_alloc_slot(st, dst_dt, src->numel, out_h, errbuf, errsz);
+    if (out_slot < 0) {
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    if (src->numel == 0) return true;
+    uint64_t n = (uint64_t)src->numel;
+    CUdeviceptr in_p = src->dev_ptr;
+    CUdeviceptr out_p = st->slots[out_slot].dev_ptr;
+    void *params[3] = { &in_p, &out_p, &n };
+    unsigned int bx = 256u;
+    unsigned int gx = (unsigned int)((n + bx - 1u) / bx);
+    CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half cast launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_t in_off,
+                                      const int64_t *shape, const int64_t *in_st,
+                                      int64_t out_numel, int64_t out_off, const int64_t *out_st,
+                                      uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!src || !src->is_cuda || (src->dtype != DT_BF16 && src->dtype != DT_F16)) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half copy_strided requires bf16/f16 CUDA slot");
+        return false;
+    }
+    if (rank < 1 || rank > 8 || out_numel < 0) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA half copy_strided rank/numel");
+        return false;
+    }
+    int64_t iter_n = 1;
+    int64_t dims[8] = {0}, ist[8] = {0}, ost[8] = {0};
+    for (int d = 0; d < rank; ++d) {
+        if (shape[d] < 0) {
+            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "negative dim in copy_strided");
+            return false;
+        }
+        dims[d] = shape[d];
+        ist[d] = in_st[d];
+        ost[d] = out_st[d];
+        if (__builtin_mul_overflow(iter_n, shape[d], &iter_n)) {
+            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided numel overflow");
+            return false;
+        }
+    }
+    if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
+    int out_slot = rt_alloc_slot(st, src->dtype, out_numel, out_h, errbuf, errsz);
+    if (out_slot < 0) {
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    if (iter_n == 0) return true;
+    /* Validate min/max index bounds against src->numel and out_numel before launching. */
+    int64_t in_min = in_off, in_max = in_off, out_min = out_off, out_max = out_off;
+    for (int d = 0; d < rank; ++d) {
+        int64_t span = dims[d] - 1;
+        if (span > 0) {
+            int64_t di = 0, do_ = 0;
+            if (__builtin_mul_overflow(span, ist[d], &di) ||
+                __builtin_mul_overflow(span, ost[d], &do_)) {
+                rt_free_slot_idx(st, out_slot);
+                *out_h = 0;
+                if (errcode) strcpy(errcode, "ERR_BOUNDS");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided stride overflow");
+                return false;
+            }
+            if (di < 0) in_min += di; else in_max += di;
+            if (do_ < 0) out_min += do_; else out_max += do_;
+        }
+    }
+    if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= out_numel) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_BOUNDS");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided index out of bounds");
+        return false;
+    }
+    uint64_t n = (uint64_t)iter_n;
+    CUdeviceptr in_p = src->dev_ptr;
+    CUdeviceptr out_p = st->slots[out_slot].dev_ptr;
+    int32_t rk32 = (int32_t)rank;
+    void *params[9] = { &in_p, &out_p, &n, &in_off, &out_off, &rk32, dims, ist, ost };
+    unsigned int bx = 256u;
+    unsigned int gx = (unsigned int)((n + bx - 1u) / bx);
+    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_copy_strided_u16, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half copy_strided launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_KERNELS_H */
