@@ -24994,7 +24994,7 @@ function xaBeX64CompileJitFromCmod(cmod0, symalist, jitvbase) {
 /** @caps (!jit !io !try) */
 function xaBeX64CompileJit(forms, symalist, jitvbase) {
   const uforms = xaExpandUserMacros(forms);
-  const mforms = xaPrepFormsWith(uforms, xaFormsUseStdP([uforms]));
+  const mforms = xaPrepFormsWith(uforms, al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms)));
   const noTc = xaCliNoTypecheckP();
   const strictTc = xaCliStrictTypesP();
   const mod0a = xaCmodNew();
@@ -25003,7 +25003,8 @@ function xaBeX64CompileJit(forms, symalist, jitvbase) {
       ? xaCmodSetO2(mod0a, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
-  const mod1 = xaScanTopLoopPre(mforms, mod0);
+  const mod1r = xaScanTopLoopPre(mforms, mod0);
+  const mod1 = xaRstlLowerCmod(mod1r);
   const mod1s = xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), null)), null);
   const mod1f = xaInferFixparams(mod1s);
   const mod1ty = xaInferTypesMod(mod1f);
@@ -25036,7 +25037,7 @@ function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const cf = xaCflagsWithTc([null, cspec, true], xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP());
   const mod0a = xaCmodNew();
   const mod0 = xaBeX64CmodSetPureO2(mod0a, [null, null, null, cf]);
-  const mod1 = xaScanTopLoop(pforms, mod0);
+  const mod1 = xaRstlLowerCmod(xaScanTopLoop(pforms, mod0));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true));
   const mod1s = xaShakeMod(mod1u, null);
   const mod1c = xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true));

@@ -5,7 +5,7 @@ package acr_cluster
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -154,10 +154,10 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 type ClusterNode struct {
 	NodeId int64
 	Port int64
-	RegPid AlPid
+	RegPid AlPid[any]
 }
 
-func makeClusternode(nodeId int64, port int64, regPid AlPid) ClusterNode {
+func makeClusternode(nodeId int64, port int64, regPid AlPid[any]) ClusterNode {
 	return ClusterNode{NodeId: nodeId, Port: port, RegPid: regPid}
 }
 
@@ -167,10 +167,10 @@ type ClusterTlsListener struct {
 	Port int64
 	CertDer string
 	PubKey string
-	SrvPid AlPid
+	SrvPid AlPid[any]
 }
 
-func makeClustertlslistener(lfd int64, port int64, certDer string, pubKey string, srvPid AlPid) ClusterTlsListener {
+func makeClustertlslistener(lfd int64, port int64, certDer string, pubKey string, srvPid AlPid[any]) ClusterTlsListener {
 	return ClusterTlsListener{Lfd: lfd, Port: port, CertDer: certDer, PubKey: pubKey, SrvPid: srvPid}
 }
 
@@ -198,7 +198,7 @@ func demonitor(ref int64) bool {
 
 // Convert a name->pid registry map into a serializable list of (list name pid) entries.
 // local
-func namesToAlistLoop(ks []string, names map[string]AlPid, acc []struct{ Head string; Tail []AlPid }) []struct{ Head string; Tail []AlPid } {
+func namesToAlistLoop(ks []string, names map[string]AlPid[any], acc []struct{ Head string; Tail []AlPid[any] }) []struct{ Head string; Tail []AlPid[any] } {
 	if (ks == nil) {
 		return acc
 	} else {
@@ -213,14 +213,14 @@ func namesToAlistLoop(ks []string, names map[string]AlPid, acc []struct{ Head st
 
 // Serialize all active registry name bindings for initial peer synchronization.
 // local
-func namesToAlist(names map[string]AlPid) []struct{ Head string; Tail []AlPid } {
+func namesToAlist(names map[string]AlPid[any]) []struct{ Head string; Tail []AlPid[any] } {
 	return namesToAlistLoop(mapKeys(names), names, nil)
 }
 
 // Broadcast a wire message to every connected peer registry actor in peers.
 // local
 // !caps: (!actors !try)
-func broadcastPeersLoop[M any](ks []int64, peers map[int64]AlPid, msg M) bool {
+func broadcastPeersLoop[M any](ks []int64, peers map[int64]AlPid[any], msg M) bool {
 	if (ks == nil) {
 		return true
 	} else {
@@ -240,7 +240,7 @@ func broadcastPeersLoop[M any](ks []int64, peers map[int64]AlPid, msg M) bool {
 // Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
 // local
 // !caps: (!actors !try)
-func broadcastPeers[M any](peers map[int64]AlPid, msg M) bool {
+func broadcastPeers[M any](peers map[int64]AlPid[any], msg M) bool {
 	return broadcastPeersLoop(mapKeys(peers), peers, msg)
 }
 
@@ -276,7 +276,7 @@ func demonitorI64Refs(ks []int64, m map[int64]int64) bool {
 
 // Collect all registered names currently bound to target-pid.
 // local
-func findNamesForPid(ks []string, names map[string]AlPid, target AlPid, acc []string) []string {
+func findNamesForPid(ks []string, names map[string]AlPid[any], target AlPid[any], acc []string) []string {
 	if (ks == nil) {
 		return acc
 	} else {
@@ -292,7 +292,7 @@ func findNamesForPid(ks []string, names map[string]AlPid, target AlPid, acc []st
 // Remove a list of names from names and broadcast peer-unreg notices for dead-pid.
 // local
 // !caps: (!actors !try)
-func evictNamesLoop(ks []string, names map[string]AlPid, peers map[int64]AlPid, deadPid AlPid) map[string]AlPid {
+func evictNamesLoop(ks []string, names map[string]AlPid[any], peers map[int64]AlPid[any], deadPid AlPid[any]) map[string]AlPid[any] {
 	if (ks == nil) {
 		return names
 	} else {
@@ -306,7 +306,7 @@ func evictNamesLoop(ks []string, names map[string]AlPid, peers map[int64]AlPid, 
 // Returns (vec names2 rmon-names2 name-rmons2).
 // local
 // !caps: (!actors !dyn)
-func regBindName(name string, target AlPid, names map[string]AlPid, rmonNames map[int64]string, nameRmons map[string]int64) []any {
+func regBindName(name string, target AlPid[any], names map[string]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64) []any {
 	hadOld := alHas(nameRmons, name)
 	oldRef := func() any { if alTruthy(hadOld) { return alGet(nameRmons, name) }; return 0 }()
 	_dm := func() any { if alTruthy(hadOld) { return demonitor(oldRef) }; return nil }()
@@ -325,7 +325,7 @@ func regBindName(name string, target AlPid, names map[string]AlPid, rmonNames ma
 // Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
 // local
 // !caps: (!actors !dyn)
-func regMergeAlist(entries []struct{ Head string; Tail []AlPid }, names map[string]AlPid, rmonNames map[int64]string, nameRmons map[string]int64) []any {
+func regMergeAlist(entries []struct{ Head string; Tail []AlPid[any] }, names map[string]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64) []any {
 	if (entries == nil) {
 		return []any{names, rmonNames, nameRmons}
 	} else {
@@ -348,7 +348,7 @@ func regMergeAlist(entries []struct{ Head string; Tail []AlPid }, names map[stri
 // Returns (vec peers2 peer-rmons2 node-rmons2).
 // local
 // !caps: (!actors !dyn)
-func regTrackPeer(peerNid int64, peerReg AlPid, peers map[int64]AlPid, peerRmons map[int64]int64, nodeRmons map[int64]int64) []any {
+func regTrackPeer(peerNid int64, peerReg AlPid[any], peers map[int64]AlPid[any], peerRmons map[int64]int64, nodeRmons map[int64]int64) []any {
 	hadOld := alHas(nodeRmons, peerNid)
 	oldRef := func() any { if alTruthy(hadOld) { return alGet(nodeRmons, peerNid) }; return 0 }()
 	_dm := func() any { if alTruthy(hadOld) { return demonitor(oldRef) }; return nil }()
@@ -367,7 +367,7 @@ func regTrackPeer(peerNid int64, peerReg AlPid, peers map[int64]AlPid, peerRmons
 // Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
 // local
 // !caps: (!net !actors !try !dyn)
-func regLoop(myNid int64, myPort int64, names map[string]AlPid, peers map[int64]AlPid, rmonNames map[int64]string, nameRmons map[string]int64, peerRmons map[int64]int64, nodeRmons map[int64]int64) AlSym {
+func regLoop(myNid int64, myPort int64, names map[string]AlPid[any], peers map[int64]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64, peerRmons map[int64]int64, nodeRmons map[int64]int64) AlSym {
 	msg := recv()
 	if (!pairp(msg)) {
 		return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
@@ -557,13 +557,13 @@ func clusterStart(nodeId int64, port int64) ClusterNode {
 }
 
 // Return the registry coordinator actor pid of a running ClusterNode.
-func clusterRegPid(cluster ClusterNode) AlPid {
+func clusterRegPid(cluster ClusterNode) AlPid[any] {
 	return clusternodeRegPid(cluster)
 }
 
 // Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
 // !caps: (!net !actors !dyn)
-func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort int64, peerRegPid AlPid) bool {
+func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort int64, peerRegPid AlPid[any]) bool {
 	nodeConnect(peerNodeId, host, peerPort)
 	send(
 		clusternodeRegPid(cluster),
@@ -587,7 +587,7 @@ func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort
 
 // Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
 // !caps: (!actors !dyn)
-func clusterRegister(cluster ClusterNode, name string, targetPid AlPid) bool {
+func clusterRegister(cluster ClusterNode, name string, targetPid AlPid[any]) bool {
 	send(clusternodeRegPid(cluster), []any{alSym("cmd-register"), self(), name, targetPid})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
@@ -607,7 +607,7 @@ func clusterRegister(cluster ClusterNode, name string, targetPid AlPid) bool {
 
 // Look up the live pid (local or remote) registered under name across the cluster, or return nil.
 // !caps: (!actors !dyn)
-func clusterWhereis(cluster ClusterNode, name string) *AlPid {
+func clusterWhereis(cluster ClusterNode, name string) *AlPid[any] {
 	send(clusternodeRegPid(cluster), []any{alSym("cmd-whereis"), self(), name})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A merge review C3: `(pid M)` is invariant for every compound `M`, so a `(pid i64)` cannot be
+;; smuggled into a `(pid (? i64))` sink that is allowed to send `nil`.
+(def sink ((p (pid (? i64)))) -> i64 !actors
+  (progn (send p nil) 0))
+
+(def smuggle ((p (pid i64))) -> i64 !actors
+  (sink p))
+
+(def main () -> i64 0)

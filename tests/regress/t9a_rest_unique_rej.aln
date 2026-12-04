@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; A `&rest` parameter can never be unique.
+(def bad ((a i64) &rest (xs !vec)) -> i64 a)
+
+(def main () -> i64 0)

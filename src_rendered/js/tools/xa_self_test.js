@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 646 fns, 0 structs | 317 effectful]
+// [Alien pure view (js) | 652 fns, 0 structs | 317 effectful]
 // effects: sys-exec=118, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -45,6 +45,10 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
   if (typeof x === "bigint") return x;
@@ -1495,6 +1499,55 @@ function xatAddStructFieldArities(nstr, fields, arities, names) {
   }
 }
 
+/** Recognize the `&rest` marker introducing a function's rest parameter (never a bound variable, never counted in arity). */
+function xatRestMarkerP(p) {
+  return (al_bool((!(p === null))) && (symbolp(p) && al_equal(stringDowncase(String(p)), "&rest")));
+}
+
+/** Count a parameter list's declared arity, skipping the `&rest` marker so `(a &rest (xs (list T)))` stays arity 2. */
+function xatParamsArity(ps, acc) {
+  if ((pairp(ps) === null)) {
+    return acc;
+  } else {
+    return xatParamsArity(tail(ps), (al_truthy(xatRestMarkerP(head(ps))) ? acc : al_wrap((acc + 1n))));
+  }
+}
+
+/**
+ * Count only the fixed leading parameters, stopping at `&rest`, and report whether the list declares
+ * a variadic tail, so `(a &rest (xs (list T)))` is 1 fixed parameter plus any number of rest arguments.
+ */
+function xatParamsFixedArity(ps, acc) {
+  if ((pairp(ps) === null)) {
+    return [acc, null];
+  } else if (al_truthy(xatRestMarkerP(head(ps)))) {
+    return [acc, true];
+  } else {
+    return xatParamsFixedArity(tail(ps), al_wrap((acc + 1n)));
+  }
+}
+
+/**
+ * Symbol-table key marking a collected function as variadic, kept out of the function namespace by
+ * the embedded space (every auditable definition is a single `xa-` prefixed token).
+ */
+function xatVarfnKey(nm) {
+  return ("&rest " + nm);
+}
+
+/**
+ * Check a call's argument count against the collected arity table: a variadic `&rest` callee accepts
+ * its fixed leading parameters plus any number of rest arguments, a fixed callee an exact match.
+ */
+function xatArityCallOkP(nm, got, arities) {
+  const exp = arities.get(nm);
+  if (arities.has(xatVarfnKey(nm))) {
+    return al_bool((got >= exp));
+  } else {
+    return al_bool((got === exp));
+  }
+}
+
 /** Extract the parameter symbol from either a bare parameter or typed `(name Type [pred])` form, or nil if invalid. */
 function xatParamSym(p) {
   if (((!(p === null)) && symbolp(p))) {
@@ -1656,10 +1709,11 @@ function xatCollectAritiesLoop(forms, arities, names, tdecls) {
       if ((al_truthy(xatIsDefunHead(head(f))) && pairp(tail(f)) && pairp(tail(tail(f))))) {
         const hsym = xatDefHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
+          const [ar, isVar] = xatParamsFixedArity(nth(2n, f), 0n);
           const nm = String(hsym);
-          const ps = nth(2n, f);
-          const ar = xatListLen(ps);
-          return xatCollectAritiesLoop(tail(forms), mapPut(arities, nm, ar), cons(nm, names), tdecls);
+          const a1 = mapPut(arities, nm, ar);
+          const a2 = (al_truthy(isVar) ? mapPut(a1, xatVarfnKey(nm), true) : a1);
+          return xatCollectAritiesLoop(tail(forms), a2, cons(nm, names), tdecls);
         } else {
           return xatCollectAritiesLoop(tail(forms), arities, names, tdecls);
         }
@@ -1740,6 +1794,8 @@ function xatAuditParams(params, bmap, fn, issues) {
     return [bmap, issues];
   } else if ((pairp(params) === null)) {
     return [bmap, cons((fn + ":bad_params"), issues)];
+  } else if (al_truthy(xatRestMarkerP(head(params)))) {
+    return xatAuditParams(tail(params), bmap, fn, issues);
   } else {
     const ps = xatParamSym(head(params));
     if ((ps === null)) {
@@ -1825,12 +1881,17 @@ function xatAuditCasePush(cls, bmap, stk) {
   }
 }
 
-/** Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope. */
+/**
+ * Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope,
+ * passing over the `&rest` marker so only its trailing binder enters the lambda's lexical scope.
+ */
 function xatAuditLamParams(params, bmap, seen, fn, issues) {
   if ((params === null)) {
     return [bmap, issues];
   } else if ((pairp(params) === null)) {
     return [bmap, cons((fn + ":bad_lambda"), issues)];
+  } else if (al_truthy(xatRestMarkerP(head(params)))) {
+    return xatAuditLamParams(tail(params), bmap, seen, fn, issues);
   } else {
     const ps = xatLamBindSym(head(params));
     if ((ps === null)) {
@@ -1989,7 +2050,7 @@ function xatAuditThreadSteps(fn, steps, bound, arities, builtins, stk, issues) {
     const st = head(steps);
     if (symbolp(st)) {
       const sh = String(st);
-      const iss1 = (((st === null) || al_truthy(xatThreadBadHeadP(sh))) ? cons((fn + ":bad_thread:" + sh), issues) : (bound.has(sh) ? cons((fn + ":call_local:" + sh), issues) : (arities.has(sh) ? ((arities.get(sh) === 1n) ? issues : cons((fn + ":arity:" + sh), issues)) : (builtins.has(sh) ? issues : cons((fn + ":unknown:" + sh), issues)))));
+      const iss1 = (((st === null) || al_truthy(xatThreadBadHeadP(sh))) ? cons((fn + ":bad_thread:" + sh), issues) : (bound.has(sh) ? cons((fn + ":call_local:" + sh), issues) : (arities.has(sh) ? (al_truthy(xatArityCallOkP(sh, 1n, arities)) ? issues : cons((fn + ":arity:" + sh), issues)) : (builtins.has(sh) ? issues : cons((fn + ":unknown:" + sh), issues)))));
       return xatAuditThreadSteps(fn, tail(steps), bound, arities, builtins, stk, iss1);
     } else if ((pairp(st) && al_truthy(xatProperListP(st)))) {
       const shd = head(st);
@@ -1998,15 +2059,11 @@ function xatAuditThreadSteps(fn, steps, bound, arities, builtins, stk, issues) {
         return xatAuditThreadSteps(fn, tail(steps), bound, arities, builtins, xatPushSameBound(sargs, bound, stk), cons((fn + ":non_sym_head"), issues));
       } else {
         const sh = String(shd);
-        const iss1 = (((shd === null) || al_truthy(xatThreadBadHeadP(sh))) ? cons((fn + ":bad_thread:" + sh), issues) : (bound.has(sh) ? cons((fn + ":call_local:" + sh), issues) : (arities.has(sh) ? (() => {
-          const exp = arities.get(sh);
-          const got = al_wrap((xatListLen(sargs) + 1n));
-          if ((got === exp)) {
-            return issues;
-          } else {
-            return cons((fn + ":arity:" + sh), issues);
-          }
-        })() : (builtins.has(sh) ? issues : cons((fn + ":unknown:" + sh), issues)))));
+        const iss1 = (((shd === null) || al_truthy(xatThreadBadHeadP(sh))) ? cons((fn + ":bad_thread:" + sh), issues) : (bound.has(sh) ? cons((fn + ":call_local:" + sh), issues) : (arities.has(sh) ? (
+          al_truthy(xatArityCallOkP(sh, al_wrap((xatListLen(sargs) + 1n)), arities))
+            ? issues
+            : cons((fn + ":arity:" + sh), issues)
+        ) : (builtins.has(sh) ? issues : cons((fn + ":unknown:" + sh), issues)))));
         return xatAuditThreadSteps(fn, tail(steps), bound, arities, builtins, xatPushSameBound(sargs, bound, stk), iss1);
       }
     } else {
@@ -2149,7 +2206,11 @@ function xatAuditWalk(fn, stk, arities, builtins, specials, issues) {
           return xatAuditWalk(fn, xatPushSameBound(args, bound, rem), arities, builtins, specials, issues);
         } else {
           const arity = arities.get(h);
-          const iss1 = (bound.has(h) ? cons((fn + ":call_local:" + h), issues) : ((!(arity === null)) ? ((xatListLen(args) === arity) ? issues : cons((fn + ":arity:" + h), issues)) : (builtins.has(h) ? issues : cons((fn + ":unknown:" + h), issues))));
+          const iss1 = (bound.has(h) ? cons((fn + ":call_local:" + h), issues) : ((!(arity === null)) ? (
+            al_truthy(xatArityCallOkP(h, xatListLen(args), arities))
+              ? issues
+              : cons((fn + ":arity:" + h), issues)
+          ) : (builtins.has(h) ? issues : cons((fn + ":unknown:" + h), issues))));
           return xatAuditWalk(fn, xatPushSameBound(args, bound, rem), arities, builtins, specials, iss1);
         }
       }
@@ -2804,6 +2865,59 @@ function xatPhase0T7Selfcheck() {
   }
 }
 
+/**
+ * Verify the Phase 0 auditor reads Wave-T9A forms (typed &rest binders, typed actors (pid M), closed unions)
+ * cleanly: no false static issues, arity counts only the fixed leading parameters, a variadic call with
+ * any number of rest arguments passes, and under-application plus bad rest/lambda shapes are still caught.
+ */
+function xatPhase0T9aSelfcheck() {
+  const okSrc = ("(type xa-t9a-u (or i64 str))\n" + "(type xa-t9a-ou (? (or i64 str)))\n" + "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n" + "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n" + "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n" + "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n" + "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n" + "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n" + "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n" + "    (fx+ (xa-t9a-rest n)\n" + "         (fx+ (xa-t9a-rest n n n)\n" + "              (fx+ (xa-t9a-rest-bare n n)\n" + "                   (fx+ (funcall f n n n)\n" + "                        (len (list (xa-t9a-pick n)\n" + "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n");
+  const okForms = xaStdParseLisp(okSrc);
+  const okTnames = xatCollectTypeNamesLoop(okForms, null);
+  const okTdecls = xatMapPutList(new Map(), okTnames);
+  const badForms = xaStdParseLisp(("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n" + "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n"));
+  const badArityForms = xaStdParseLisp(("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n" + "(def xa-t9a-f1 ((a i64)) -> i64 a)\n" + "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n" + "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n" + "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n" + "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n"));
+  const [okAr, okNames] = xatCollectAritiesLoop(okForms, new Map(), null, okTdecls);
+  const [badAr, _bn] = xatCollectAritiesLoop(badForms, new Map(), null, new Map());
+  const [baAr, _ban] = xatCollectAritiesLoop(badArityForms, new Map(), null, new Map());
+  const okIss = xatStaticAudit(okForms, okAr);
+  const okTr = xatAuditTailRec(okForms);
+  const okNs = xatAppendList(xatCheckNsLoop(okNames, null), xatCheckTypeNsLoop(okTnames, null));
+  const badIss = xatStaticAudit(badForms, badAr);
+  const baIss = xatStaticAudit(badArityForms, baAr);
+  if ((!(okIss === null))) {
+    return ("t9a positive static issues: " + stringJoin(okIss, ", "));
+  } else if ((!(okTr === null))) {
+    return ("t9a positive false non-tail: " + head(okTr));
+  } else if ((!(okNs === null))) {
+    return ("t9a positive false ns: " + head(okNs));
+  } else if ((!(al_map_get_or(okAr, "xa-t9a-rest", -1n) === 1n))) {
+    return "t9a &rest arity must count only the fixed leading parameters";
+  } else if ((!(al_map_get_or(okAr, "xa-t9a-rest-bare", -1n) === 1n))) {
+    return "t9a bare &rest arity must count only the fixed leading parameters";
+  } else if ((!okAr.has(xatVarfnKey("xa-t9a-rest")))) {
+    return "t9a arity table lost the variadic marker for a typed &rest def";
+  } else if ((!okAr.has(xatVarfnKey("xa-t9a-rest-bare")))) {
+    return "t9a arity table lost the variadic marker for a bare &rest def";
+  } else if (okAr.has(xatVarfnKey("xa-t9a-pick"))) {
+    return "t9a marked a fixed-arity def as variadic";
+  } else if ((member("xa-t9a-bad-lu:bad_lambda", badIss) === null)) {
+    return "t9a missed a !unique typed &rest lambda binder";
+  } else if ((member("xa-t9a-bad-ub:unbound:qq", badIss) === null)) {
+    return "t9a missed an unbound variable in a typed &rest def body";
+  } else if ((!(member("xa-t9a-call3:arity:xa-t9a-r2", baIss) === null))) {
+    return "t9a flagged a valid variadic call with two rest arguments as over-application";
+  } else if ((!(member("xa-t9a-call1:arity:xa-t9a-r2", baIss) === null))) {
+    return "t9a flagged a valid variadic call with zero rest arguments as an arity error";
+  } else if ((member("xa-t9a-call0:arity:xa-t9a-r2", baIss) === null)) {
+    return "t9a missed an under-applied call to a typed &rest def";
+  } else if ((member("xa-t9a-call2:arity:xa-t9a-f1", baIss) === null)) {
+    return "t9a missed an over-applied call to a fixed-arity def";
+  } else {
+    return null;
+  }
+}
+
 /** Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
 /** @caps (!io !fs-ro !exec) */
 function xatRunPhase0(cfg) {
@@ -2870,9 +2984,18 @@ function xatRunPhase0(cfg) {
           const dups = xatFindCollisionsLoop(names, sibMap, null);
           const w12Sc = xatPhase0Wave12Selfcheck();
           const t7Sc = xatPhase0T7Selfcheck();
-          const objErr = ((al_truthy(dups) || al_truthy(w12Sc) || al_truthy(t7Sc)) ? null : xatObjdumpSelfcheck());
+          const t9aSc = xatPhase0T9aSelfcheck();
+          const objErr = (
+            (al_truthy(dups) || al_truthy(w12Sc) || al_truthy(t7Sc) || al_truthy(t9aSc))
+              ? null
+              : xatObjdumpSelfcheck()
+          );
           const embedErr = (
-            (al_truthy(dups) || al_truthy(w12Sc) || al_truthy(t7Sc) || al_truthy(objErr))
+            (al_truthy(dups) ||
+              al_truthy(w12Sc) ||
+              al_truthy(t7Sc) ||
+              al_truthy(t9aSc) ||
+              al_truthy(objErr))
               ? null
               : xatCheckStdEmbedParity(dir)
           );
@@ -2883,6 +3006,8 @@ function xatRunPhase0(cfg) {
             return ("Phase 0 Wave 1+2 auditor self-check: " + w12Sc);
           } else if ((!(t7Sc === null))) {
             return ("Phase 0 Wave T7 auditor self-check: " + t7Sc);
+          } else if ((!(t9aSc === null))) {
+            return ("Phase 0 Wave T9A auditor self-check: " + t9aSc);
           } else if (al_truthy(objErr)) {
             return ("Phase 0 objdump sanity self-check: " + objErr);
           } else if (al_truthy(embedErr)) {
@@ -8035,7 +8160,11 @@ function xatRtfixErrCases() {
       "(addi 1152921504606846975 (hide 1))",
       "i64 overflow: value is outside the 61-bit i64 range"
     ],
-    ["jit-call", "(xa-jit-call \"(def f () 1)\" \"f\" nil)", "JIT compiler not available in binary"],
+    [
+      "jit-call",
+      "(xa-jit-call \"(def f () 1)\" \"f\" nil)",
+      "JIT compiler is not available in this binary"
+    ],
     ["funcall-arity", "(funcall (hide sq) 1)", "Arity mismatch: sq expects 2 arguments, got 1"],
     ["apply-arity", "(apply (hide sq) (list 1 2 3))", "Arity mismatch: sq expects 2 arguments, got 3"],
     [
