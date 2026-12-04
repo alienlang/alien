@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 825 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 827 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -592,37 +592,7 @@ func xaAirLStPushInst(st any, ins any) any {
 // Update the next basic-block ID counter in the cold lowering state.
 func xaAirLStSetBid(st any, bid any) any {
 	c := alVecRef(st, 4)
-	return xaAirLStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			bid,
-			alVecRef(c, 8),
-			alVecRef(c, 9),
-			alVecRef(c, 10),
-			alVecRef(c, 11),
-			alVecRef(c, 12),
-			alVecRef(c, 13),
-			alVecRef(c, 14),
-			alVecRef(c, 15),
-			alVecRef(c, 16),
-			alVecRef(c, 17),
-			alVecRef(c, 18),
-			alVecRef(c, 19),
-			alVecRef(c, 20),
-			alVecRef(c, 21),
-			alVecRef(c, 22),
-			alVecRef(c, 23),
-			alVecRef(c, 24),
-			alVecRef(c, 25),
-		},
-	)
+	return xaAirLStWithCold(st, vecSet(c, 7, bid))
 }
 
 // Update the module interned-data lookup table, reversed entry list, and next data ID counter.
@@ -664,109 +634,19 @@ func xaAirLStSetData(st any, dataTbl any, dataRev any, dataId any) any {
 // Mark the current function as having a self-tail-call back-edge so its target block gets `loop-header`.
 func xaAirLStSetLoophdr(st any) any {
 	c := alVecRef(st, 4)
-	return xaAirLStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			alVecRef(c, 7),
-			alVecRef(c, 8),
-			true,
-			alVecRef(c, 10),
-			alVecRef(c, 11),
-			alVecRef(c, 12),
-			alVecRef(c, 13),
-			alVecRef(c, 14),
-			alVecRef(c, 15),
-			alVecRef(c, 16),
-			alVecRef(c, 17),
-			alVecRef(c, 18),
-			alVecRef(c, 19),
-			alVecRef(c, 20),
-			alVecRef(c, 21),
-			alVecRef(c, 22),
-			alVecRef(c, 23),
-			alVecRef(c, 24),
-			alVecRef(c, 25),
-		},
-	)
+	return xaAirLStWithCold(st, vecSet(c, 9, true))
 }
 
 // Update the active `with-arena` nesting depth in the lowering state.
 func xaAirLStSetAdepth(st any, ad any) any {
 	c := alVecRef(st, 4)
-	return xaAirLStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			alVecRef(c, 7),
-			alVecRef(c, 8),
-			alVecRef(c, 9),
-			ad,
-			alVecRef(c, 11),
-			alVecRef(c, 12),
-			alVecRef(c, 13),
-			alVecRef(c, 14),
-			alVecRef(c, 15),
-			alVecRef(c, 16),
-			alVecRef(c, 17),
-			alVecRef(c, 18),
-			alVecRef(c, 19),
-			alVecRef(c, 20),
-			alVecRef(c, 21),
-			alVecRef(c, 22),
-			alVecRef(c, 23),
-			alVecRef(c, 24),
-			alVecRef(c, 25),
-		},
-	)
+	return xaAirLStWithCold(st, vecSet(c, 10, ad))
 }
 
 // Replace the active lexical `catch-return` handler stack in the lowering state.
 func xaAirLStSetCstack(st any, cs any) any {
 	c := alVecRef(st, 4)
-	return xaAirLStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			alVecRef(c, 7),
-			alVecRef(c, 8),
-			alVecRef(c, 9),
-			alVecRef(c, 10),
-			cs,
-			alVecRef(c, 12),
-			alVecRef(c, 13),
-			alVecRef(c, 14),
-			alVecRef(c, 15),
-			alVecRef(c, 16),
-			alVecRef(c, 17),
-			alVecRef(c, 18),
-			alVecRef(c, 19),
-			alVecRef(c, 20),
-			alVecRef(c, 21),
-			alVecRef(c, 22),
-			alVecRef(c, 23),
-			alVecRef(c, 24),
-			alVecRef(c, 25),
-		},
-	)
+	return xaAirLStWithCold(st, vecSet(c, 11, cs))
 }
 
 // Bitwise-OR a required capability bitmask into the current function's observed capability set.
@@ -775,37 +655,7 @@ func xaAirLStAddCap(st any, capBit any) any {
 	if ((alVecRef(c, 12) & capBit) == capBit) {
 		return st
 	} else {
-		return xaAirLStWithCold(
-			st,
-			[]any{
-				alVecRef(c, 0),
-				alVecRef(c, 1),
-				alVecRef(c, 2),
-				alVecRef(c, 3),
-				alVecRef(c, 4),
-				alVecRef(c, 5),
-				alVecRef(c, 6),
-				alVecRef(c, 7),
-				alVecRef(c, 8),
-				alVecRef(c, 9),
-				alVecRef(c, 10),
-				alVecRef(c, 11),
-				(alVecRef(c, 12) | capBit),
-				alVecRef(c, 13),
-				alVecRef(c, 14),
-				alVecRef(c, 15),
-				alVecRef(c, 16),
-				alVecRef(c, 17),
-				alVecRef(c, 18),
-				alVecRef(c, 19),
-				alVecRef(c, 20),
-				alVecRef(c, 21),
-				alVecRef(c, 22),
-				alVecRef(c, 23),
-				alVecRef(c, 24),
-				alVecRef(c, 25),
-			},
-		)
+		return xaAirLStWithCold(st, vecSet(c, 12, (alVecRef(c, 12) | capBit)))
 	}
 }
 
@@ -849,37 +699,7 @@ func xaAirLStSetOpts(st any, pureCloP any, isMainP any, setqNames any, rootFn an
 // Set the current function's FBIP linear-ownership SSA variable maps `(rlin mlin vlin)`.
 func xaAirLStSetFbip(st any, fbipVars any) any {
 	c := alVecRef(st, 4)
-	return xaAirLStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			alVecRef(c, 7),
-			alVecRef(c, 8),
-			alVecRef(c, 9),
-			alVecRef(c, 10),
-			alVecRef(c, 11),
-			alVecRef(c, 12),
-			alVecRef(c, 13),
-			alVecRef(c, 14),
-			alVecRef(c, 15),
-			alVecRef(c, 16),
-			alVecRef(c, 17),
-			alVecRef(c, 18),
-			alVecRef(c, 19),
-			alVecRef(c, 20),
-			alVecRef(c, 21),
-			alVecRef(c, 22),
-			alVecRef(c, 23),
-			alVecRef(c, 24),
-			fbipVars,
-		},
-	)
+	return xaAirLStWithCold(st, vecSet(c, 25, fbipVars))
 }
 
 // Update the SSA mutable-variable threading state (key order, key-to-SSA map, and key counter).
@@ -1991,6 +1811,23 @@ func xaAirLRetcntCapacity(rc any) any {
 	}
 }
 
+// Query either the scalar arities used during the module fixpoint or a read-only signature table view.
+// The latter avoids projecting the whole module before inferring each lambda or return-val expression.
+// local
+func xaAirLRetcntGet(name any, arities any) any {
+	if pairp(arities) {
+		return nth(1, xaSbGetVal(name, alHead(arities)))
+	} else {
+		return xaSbGetVal(name, arities)
+	}
+}
+
+// Test membership independently of the result count, preserving catch-return's unknown-callee rules.
+// local
+func xaAirLRetcntHasP(name any, arities any) any {
+	return xaSbHasP(name, func() any { if pairp(arities) { return alHead(arities) }; return arities }())
+}
+
 // Look up the inferred return-value count of a call target, returning -1 for dynamic/higher-order callees.
 func xaAirLInferCallRetcnt(hn any, env any, fnRetMap any) any {
 	aliasP := alAnd((!(hn == nil)), func() any { return xaBiAliasP(hn) })
@@ -2001,7 +1838,7 @@ func xaAirLInferCallRetcnt(hn any, env any, fnRetMap any) any {
 			return alAnd((!(name == nil)), func() any { return xaSbHasP(name, env) })
 		},
 	)
-	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaSbGetVal(name, fnRetMap) }()
+	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaAirLRetcntGet(name, fnRetMap) }()
 	if (!(rc == nil)) {
 		return rc
 	} else if ((name == nil) || alTruthy(lexicalP) || alEqual(name, "funcall") || alEqual(name, "apply")) {
@@ -2021,7 +1858,7 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 			return alAnd((!(name == nil)), func() any { return xaSbHasP(name, env) })
 		},
 	)
-	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaSbGetVal(name, fnRetMap) }()
+	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaAirLRetcntGet(name, fnRetMap) }()
 	if (!(rc == nil)) {
 		return rc
 	} else if ((!alTruthy(lexicalP)) && (alEqual(name, "funcall") || alEqual(name, "apply"))) {
@@ -2036,8 +1873,8 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 				return -1
 			} else if ((!alTruthy(tAlias)) && alTruthy(xaSbHasP(tBase, env))) {
 				return -1
-			} else if ((!alTruthy(tAlias)) && alTruthy(xaSbHasP(tBase, fnRetMap))) {
-				return xaSbGetVal(tBase, fnRetMap)
+			} else if ((!alTruthy(tAlias)) && alTruthy(xaAirLRetcntHasP(tBase, fnRetMap))) {
+				return xaAirLRetcntGet(tBase, fnRetMap)
 			} else if alTruthy(xaAirLBuiltinSymP(tBase)) {
 				return 1
 			} else {
@@ -2295,7 +2132,10 @@ func xaAirLInferRetcntLoop(stk any, fnRetMap any, hasMv any, maxCnt any) any {
 				rc := xaAirLInferCallRetcntArgs(hn, args, env, fnRetMap)
 				bn := func() any { if alTruthy(xaBiAliasP(hn)) { return xaBiName(hn) }; return hn }()
 				if (alTruthy(inCatch) &&
-					((rc < 0) || alTruthy(xaSbHasP(hn, fnRetMap)) || alEqual(bn, "funcall") || alEqual(bn, "apply"))) {
+					((rc < 0) ||
+						alTruthy(xaAirLRetcntHasP(hn, fnRetMap)) ||
+						alEqual(bn, "funcall") ||
+						alEqual(bn, "apply"))) {
 					return -1
 				} else if (!(alEq(mode, alSym("tail")))) {
 					return xaAirLInferRetcntLoop(s1, fnRetMap, hasMv, maxCnt)
@@ -6395,7 +6235,7 @@ func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
 				lnr := xaAirLFreshLamName(root0, xaAirLStLamid(st), fnSigs0)
 				lamName := alHead(lnr)
 				nlamId := alTail(lnr)
-				retcnt := func() any { if (!(lamRetGk == nil)) { return 1 }; return xaAirLInferFnRetcnt(body, xaAppendFast(rawPnames, caps), xaAirLFnsigsToRetmap(fnSigs0)) }()
+				retcnt := func() any { if (!(lamRetGk == nil)) { return 1 }; return xaAirLInferFnRetcnt(body, xaAppendFast(rawPnames, caps), alCons(fnSigs0, true)) }()
 				rguards := func() any {
 					if ((lamRetGk == nil) || alEqual(lamRetGk, "any")) {
 						return nil
@@ -9155,8 +8995,7 @@ func xaAirLEvalCall(expr any, env any, inTail any, wantMv any, kstk any, st any)
 					cmv := nth(2, alHead(cs))
 					return xaAirLEval(alHead(args), env, nil, cmv, alCons([]any{alSym("ret-val-done")}, kstk), st)
 				} else {
-					retm := xaAirLFnsigsToRetmap(fnSigs)
-					rmv := xaAirLRetcntCapacity(xaAirLInferExprRetcnt(alHead(args), env, retm))
+					rmv := xaAirLRetcntCapacity(xaAirLInferExprRetcnt(alHead(args), env, alCons(fnSigs, true)))
 					if (rmv > 8) {
 						return xaAirLCont([]any{alSym("err"), "air-lower: return-val exceeds max 8 return values"}, kstk, st)
 					} else {
@@ -16316,22 +16155,7 @@ func xaAirH2lStSetSrc(st any, src any) any {
 	if alEq(alVecRef(c, 3), src) {
 		return st
 	} else {
-		return xaAirH2lStWithCold(
-			st,
-			[]any{
-				alVecRef(c, 0),
-				alVecRef(c, 1),
-				alVecRef(c, 2),
-				src,
-				alVecRef(c, 4),
-				alVecRef(c, 5),
-				alVecRef(c, 6),
-				alVecRef(c, 7),
-				alVecRef(c, 8),
-				alVecRef(c, 9),
-				alVecRef(c, 10),
-			},
-		)
+		return xaAirH2lStWithCold(st, vecSet(c, 3, src))
 	}
 }
 
@@ -16362,65 +16186,20 @@ func xaAirH2lStSetF64map(st any, f64map any) any {
 	if alEq(alVecRef(c, 6), f64map) {
 		return st
 	} else {
-		return xaAirH2lStWithCold(
-			st,
-			[]any{
-				alVecRef(c, 0),
-				alVecRef(c, 1),
-				alVecRef(c, 2),
-				alVecRef(c, 3),
-				alVecRef(c, 4),
-				alVecRef(c, 5),
-				f64map,
-				alVecRef(c, 7),
-				alVecRef(c, 8),
-				alVecRef(c, 9),
-				alVecRef(c, 10),
-			},
-		)
+		return xaAirH2lStWithCold(st, vecSet(c, 6, f64map))
 	}
 }
 
 // Install the precomputed set of f64 destinations whose heap boxing can be elided.
 func xaAirH2lStSetElidebox(st any, elidebox any) any {
 	c := alVecRef(st, 5)
-	return xaAirH2lStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			elidebox,
-			alVecRef(c, 8),
-			alVecRef(c, 9),
-			alVecRef(c, 10),
-		},
-	)
+	return xaAirH2lStWithCold(st, vecSet(c, 7, elidebox))
 }
 
 // Update the shared trap-block registry (or set `'no-share` for functions containing regions).
 func xaAirH2lStSetTraptype(st any, tt any) any {
 	c := alVecRef(st, 5)
-	return xaAirH2lStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			alVecRef(c, 7),
-			tt,
-			alVecRef(c, 9),
-			alVecRef(c, 10),
-		},
-	)
+	return xaAirH2lStWithCold(st, vecSet(c, 8, tt))
 }
 
 // Read the set of block-local `h.f64.unbox` results.
@@ -16431,22 +16210,7 @@ func xaAirH2lStLocalf(st any) any {
 // Install the set of block-local `h.f64.unbox` results.
 func xaAirH2lStSetLocalf(st any, m any) any {
 	c := alVecRef(st, 5)
-	return xaAirH2lStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			alVecRef(c, 7),
-			alVecRef(c, 8),
-			alVecRef(c, 9),
-			m,
-		},
-	)
+	return xaAirH2lStWithCold(st, vecSet(c, 10, m))
 }
 
 // Replace the substitution map (block-local renames are added and dropped around one block).
@@ -16455,22 +16219,7 @@ func xaAirH2lStSetSubst(st any, subst any) any {
 	if alEq(alVecRef(c, 2), subst) {
 		return st
 	} else {
-		return xaAirH2lStWithCold(
-			st,
-			[]any{
-				alVecRef(c, 0),
-				alVecRef(c, 1),
-				subst,
-				alVecRef(c, 3),
-				alVecRef(c, 4),
-				alVecRef(c, 5),
-				alVecRef(c, 6),
-				alVecRef(c, 7),
-				alVecRef(c, 8),
-				alVecRef(c, 9),
-				alVecRef(c, 10),
-			},
-		)
+		return xaAirH2lStWithCold(st, vecSet(c, 2, subst))
 	}
 }
 
@@ -16482,22 +16231,7 @@ func xaAirH2lStVs(st any) any {
 // Replace the vector shape facts.
 func xaAirH2lStSetVs(st any, vs any) any {
 	c := alVecRef(st, 5)
-	return xaAirH2lStWithCold(
-		st,
-		[]any{
-			alVecRef(c, 0),
-			alVecRef(c, 1),
-			alVecRef(c, 2),
-			alVecRef(c, 3),
-			alVecRef(c, 4),
-			alVecRef(c, 5),
-			alVecRef(c, 6),
-			alVecRef(c, 7),
-			alVecRef(c, 8),
-			vs,
-			alVecRef(c, 10),
-		},
-	)
+	return xaAirH2lStWithCold(st, vecSet(c, 9, vs))
 }
 
 // Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.

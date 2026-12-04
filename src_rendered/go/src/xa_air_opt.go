@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 533 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 536 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -257,7 +257,31 @@ func xaAirOptAttrsDelLoop(attrs []any, key string, acc []any) []any {
 		return reverse(acc)
 	} else {
 		it := alHead(attrs)
-		if (alEqual(alStr(it), key) || (pairp(it) && alEqual(alStr(alHead(it)), key))) {
+		if alTruthy(func() any {
+			if pairp(it) {
+				return alOr(
+					alEqual(alStr(alHead(it)), key),
+					func() any {
+						return alAnd(
+							(alLen(key) > 0),
+							func() any {
+								return alAnd(
+									func() any {
+										c := alAt(key, 0)
+										return ((c == 40) || (c == 39))
+									}(),
+									func() any {
+										return alEqual(alStr(it), key)
+									},
+								)
+							},
+						)
+					},
+				)
+			} else {
+				return alEqual(alStr(it), key)
+			}
+		}()) {
 			return xaAirOptAttrsDelLoop(alTail(attrs), key, acc)
 		} else {
 			return xaAirOptAttrsDelLoop(alTail(attrs), key, alCons(it, acc))
@@ -1048,64 +1072,102 @@ func xaAirOptBuildRpoNum(rpo any, idx any, m any) any {
 	}
 }
 
-// Iterative postorder DFS over block successors to produce a reverse-postorder (RPO) list.
-func xaAirOptRpoDfsLoopOpt(stk any, visited any, post any, blocks any, blkidx any, scanInstsP any) any {
-	if (stk == nil) {
-		return post
-	} else {
-		top := alHead(stk)
-		b := alHead(top)
-		remS := alTail(top)
-		if (remS == nil) {
-			return xaAirOptRpoDfsLoopOpt(alTail(stk), visited, alCons(b, post), blocks, blkidx, scanInstsP)
+// Iterative postorder DFS with dense visitation marks. The current cursor stays in arguments;
+// a saved frame whose last successor is being visited needs only its block ID.
+// local
+// !unique: seen: !i64-vec
+func xaAirOptRpoDfsDense(b any, edges any, parents any, seen []int64, post any, blocks any, blkidx any, scanInstsP any, succs any) any {
+	if (edges == nil) {
+		next := alCons(b, post)
+		if (parents == nil) {
+			return next
 		} else {
-			s := alHead(remS)
-			tailS := alTail(remS)
-			if (!(alHas(visited, s))) {
-				ss := xaAirOptBlkSuccsOpt(alVecRef(blocks, s), blkidx, scanInstsP)
-				nstk := alCons(alCons(b, tailS), alTail(stk))
-				return xaAirOptRpoDfsLoopOpt(
-					alCons(alCons(s, ss), nstk),
-					alPut(visited, s, true),
-					post,
+			frame := alHead(parents)
+			if pairp(frame) {
+				return xaAirOptRpoDfsDense(
+					alHead(frame),
+					alTail(frame),
+					alTail(parents),
+					seen,
+					next,
 					blocks,
 					blkidx,
 					scanInstsP,
+					succs,
 				)
-			} else if (tailS == nil) {
-				return xaAirOptRpoDfsLoopOpt(alTail(stk), visited, alCons(b, post), blocks, blkidx, scanInstsP)
 			} else {
-				return xaAirOptRpoDfsLoopOpt(
-					alCons(alCons(b, tailS), alTail(stk)),
-					visited,
-					post,
-					blocks,
-					blkidx,
-					scanInstsP,
-				)
+				return xaAirOptRpoDfsDense(frame, nil, alTail(parents), seen, next, blocks, blkidx, scanInstsP, succs)
 			}
+		}
+	} else {
+		s := alHead(edges)
+		more := alTail(edges)
+		if (alVecRef(seen, s) == 0) {
+			ss := func() any { if (succs == nil) { return xaAirOptBlkSuccsOpt(alVecRef(blocks, s), blkidx, scanInstsP) }; return alGet(succs, s) }()
+			return xaAirOptRpoDfsDense(
+				s,
+				ss,
+				alCons(func() any { if (more == nil) { return b }; return alCons(b, more) }(), parents),
+				i64VecSet(seen, s, 1),
+				post,
+				blocks,
+				blkidx,
+				scanInstsP,
+				succs,
+			)
+		} else {
+			return xaAirOptRpoDfsDense(b, more, parents, seen, post, blocks, blkidx, scanInstsP, succs)
 		}
 	}
 }
 
-// Compatibility wrapper running full instruction-scanning RPO DFS.
-func xaAirOptRpoDfsLoop(stk any, visited any, post any, blocks any, blkidx any) any {
-	return xaAirOptRpoDfsLoopOpt(stk, visited, post, blocks, blkidx, true)
+// For large CFGs, build a sparse successor table instead of copying a large visitation vector in Stage 0.
+// local
+func xaAirOptRpoSuccs(blocks any, b any, nb any, blkidx any, scanInstsP any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		ss := xaAirOptBlkSuccsOpt(alVecRef(blocks, b), blkidx, scanInstsP)
+		return xaAirOptRpoSuccs(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			blkidx,
+			scanInstsP,
+			func() any { if (ss == nil) { return acc }; return alPut(acc, b, ss) }(),
+		)
+	}
+}
+
+// Start RPO at entry, with bounded dense scratch space and a sparse fallback for large CFGs.
+// local
+func xaAirOptRpoDense(blocks any, blkidx any, scanInstsP any, succs any) any {
+	s0 := func() any { if (succs == nil) { return xaAirOptBlkSuccsOpt(alVecRef(blocks, 0), blkidx, scanInstsP) }; return alGet(succs, 0) }()
+	nb := alLen(blocks)
+	if (s0 == nil) {
+		return []any{0}
+	} else if (nb <= 256) {
+		return xaAirOptRpoDfsDense(
+			0,
+			s0,
+			nil,
+			i64VecSet(i64VecMake(nb, 0), 0, 1),
+			nil,
+			blocks,
+			blkidx,
+			scanInstsP,
+			succs,
+		)
+	} else {
+		sm := func() any { if (succs == nil) { return xaAirOptRpoSuccs(blocks, 1, nb, blkidx, scanInstsP, alPut(map[any]any{}, 0, s0)) }; return succs }()
+		return xaAirVDfsRpoLoop([]any{alCons(0, s0)}, alPut(map[any]any{}, 0, true), nil, sm)
+	}
 }
 
 // Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
 func xaAirOptBlksRpoOpt(blocks any, blkidx any, hasHnd any) any {
-	s0 := xaAirOptBlkSuccsOpt(alVecRef(blocks, 0), blkidx, hasHnd)
-	rpo := xaAirOptRpoDfsLoopOpt(
-		[]any{alCons(0, s0)},
-		alPut(map[any]any{}, 0, true),
-		nil,
-		blocks,
-		blkidx,
-		hasHnd,
-	)
-	rpoNum := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
-	return alCons(rpo, rpoNum)
+	rpo := xaAirOptRpoDense(blocks, blkidx, hasHnd, nil)
+	return alCons(rpo, xaAirOptBuildRpoNum(rpo, 0, map[any]any{}))
 }
 
 // Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0 without full CFG/idom.
@@ -1942,17 +2004,34 @@ func xaAirOptHSeedParams(params any, fm any) any {
 	}
 }
 
-// Filters a block's predecessors down to deduplicated reachable blocks present in the RPO rank map.
+// Filter unreachable predecessors only when the rank map is supplied. The CFG already deduplicates edges.
+// local
 func xaAirOptHFilterRpreds(preds any, rpoNum any, acc any) any {
 	if (preds == nil) {
 		return reverse(acc)
 	} else {
 		p := alHead(preds)
-		if (alHas(rpoNum, p) && (!(alTruthy(xaAirVInListP(p, acc))))) {
-			return xaAirOptHFilterRpreds(alTail(preds), rpoNum, alCons(p, acc))
+		return xaAirOptHFilterRpreds(
+			alTail(preds),
+			rpoNum,
+			func() any { if alHas(rpoNum, p) { return alCons(p, acc) }; return acc }(),
+		)
+	}
+}
+
+// The common fully reachable CFG can share its predecessor list directly.
+// local
+func xaAirOptHRpreds(preds any, rpoNum any) any {
+	if ((rpoNum == nil) || (preds == nil)) {
+		return preds
+	} else if (alTail(preds) == nil) {
+		if alHas(rpoNum, alHead(preds)) {
+			return preds
 		} else {
-			return xaAirOptHFilterRpreds(alTail(preds), rpoNum, acc)
+			return nil
 		}
+	} else {
+		return xaAirOptHFilterRpreds(preds, rpoNum, nil)
 	}
 }
 
@@ -1967,23 +2046,34 @@ func xaAirOptHAllDoneP(preds any, doneM any) any {
 	}
 }
 
+// Read a saved block exit or pre-catch field. An unprocessed predecessor has no snapshot.
+// local
+func xaAirOptHExitField(exits any, block any, field any) any {
+	snapshot := alGet(exits, block)
+	if (snapshot == nil) {
+		return nil
+	} else {
+		return alVecRef(snapshot, field)
+	}
+}
+
 // Intersects exit fact-maps across all reachable predecessors of a CFG merge block.
 func xaAirOptHInterPredsFm(preds any, exitM any, acc any) any {
 	if (preds == nil) {
 		return acc
 	} else {
-		pf := alGet(exitM, alHead(preds))
+		pf := xaAirOptHExitField(exitM, alHead(preds), 0)
 		return xaAirOptHInterPredsFm(alTail(preds), exitM, xaAirOptFmapInter(acc, pf))
 	}
 }
 
 // Intersects exit checked-value maps across all reachable predecessors so reused checks dominate the join.
-func xaAirOptHInterPredsChk(preds any, exitChkM any, acc any) any {
+func xaAirOptHInterPredsChk(preds any, exits any, acc any) any {
 	if (preds == nil) {
 		return acc
 	} else {
-		pc := alGet(exitChkM, alHead(preds))
-		return xaAirOptHInterPredsChk(alTail(preds), exitChkM, xaAirOptFmapInter(acc, pc))
+		pc := xaAirOptHExitField(exits, alHead(preds), 1)
+		return xaAirOptHInterPredsChk(alTail(preds), exits, xaAirOptFmapInter(acc, pc))
 	}
 }
 
@@ -2039,7 +2129,7 @@ func xaAirOptHCollectInParamFacts(inEdges any, bparams any, exitM any, cur any, 
 		pred := alHead(ed)
 		argOps := nth(1, ed)
 		handlerP := nth(2, ed)
-		pfm := alGet(exitM, pred)
+		pfm := xaAirOptHExitField(exitM, pred, 0)
 		if (alTruthy(handlerP) || (argOps == nil)) {
 			return map[any]any{}
 		} else if (pfm == nil) {
@@ -2440,17 +2530,17 @@ func xaAirOptHInterSb(m1 any, m2 any) any {
 }
 
 // Intersects (cint-m . shr1-m) fixnum-range metadata pairs across all reachable predecessors.
-func xaAirOptHInterPredsMeta(rpreds any, exitMetaM any, cur any) any {
+func xaAirOptHInterPredsMeta(rpreds any, exits any, cur any) any {
 	if (rpreds == nil) {
 		return cur
 	} else {
-		pm := alGet(exitMetaM, alHead(rpreds))
+		pm := xaAirOptHExitField(exits, alHead(rpreds), 2)
 		if (pm == nil) {
 			return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
 		} else {
 			return xaAirOptHInterPredsMeta(
 				alTail(rpreds),
-				exitMetaM,
+				exits,
 				alCons(xaAirOptPmapInter(alHead(cur), alHead(pm)), xaAirOptPmapInter(alTail(cur), alTail(pm))),
 			)
 		}
@@ -3180,7 +3270,7 @@ func xaAirOptHLhScanInsts(insts any, i any, n any, fm any, condM any, carcdrM an
 }
 
 // Single RPO pass of the loop-header fact-only fixpoint computing block exit fact maps.
-func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, preM any, condM any, carcdrM any) any {
+func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, condM any, carcdrM any) any {
 	if (rpo == nil) {
 		return exitM
 	} else {
@@ -3196,7 +3286,7 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 				return xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")
 			},
 		)
-		rpreds := func() any { if ((b == 0) || alTruthy(isHandler)) { return nil }; return xaAirOptHFilterRpreds(alGet(predsM, b), rpoNum, nil) }()
+		rpreds := func() any { if ((b == 0) || alTruthy(isHandler)) { return nil }; return xaAirOptHRpreds(alGet(predsM, b), rpoNum) }()
 		allDone := func() any { if (rpreds == nil) { return nil }; return xaAirOptHAllDoneP(rpreds, exitM) }()
 		inFm := func() any {
 			if (b == 0) {
@@ -3207,7 +3297,7 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 				return xaAirOptHSeedParams(bparams, pfm)
 			} else if (pairp(rpreds) && (alTail(rpreds) == nil) && alTruthy(allDone)) {
 				p := alHead(rpreds)
-				pfm := alGet(exitM, p)
+				pfm := xaAirOptHExitField(exitM, p, 0)
 				pfm1 := xaAirOptHBranchEdgeFact(alVecRef(blocks, p), bname, condM, carcdrM, pfm)
 				epf := func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }()
 				pfm2 := func() any { if (bparams == nil) { return pfm1 }; return xaAirOptHApplyEdgePfacts(bparams, epf, pfm1) }()
@@ -3218,7 +3308,7 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 				}
 			} else if (pairp(rpreds) && alTruthy(allDone)) {
 				p0 := alHead(rpreds)
-				fm0 := alGet(exitM, p0)
+				fm0 := xaAirOptHExitField(exitM, p0, 0)
 				fm1 := xaAirOptHInterPredsFm(alTail(rpreds), exitM, fm0)
 				epf := func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }()
 				fm2 := func() any { if (bparams == nil) { return fm1 }; return xaAirOptHApplyEdgePfacts(bparams, epf, fm1) }()
@@ -3230,8 +3320,8 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 			} else {
 				dh := xaSbGet(b, idom)
 				dom := func() any { if (dh == nil) { return 0 }; return alTail(dh) }()
-				pfm := alGet(preM, dom)
-				fm1 := func() any { if (!(pfm == nil)) { return pfm }; return alGet(exitM, dom) }()
+				pfm := xaAirOptHExitField(exitM, dom, 3)
+				fm1 := func() any { if (!(pfm == nil)) { return pfm }; return xaAirOptHExitField(exitM, dom, 0) }()
 				fm0 := func() any { if (fm1 == nil) { return xaAirOptFmapEmpty() }; return fm1 }()
 				lpm := alGet(lhPfacts, b)
 				epf := func() any {
@@ -3255,7 +3345,7 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 		efm := nth(0, sr)
 		ncond := nth(1, sr)
 		ncarcdr := nth(4, sr)
-		npre := func() any { if alTruthy(nth(3, sr)) { return alPut(preM, b, nth(2, sr)) }; return preM }()
+		pre := func() any { if alTruthy(nth(3, sr)) { return nth(2, sr) }; return nil }()
 		return xaAirOptHLhScanRpo(
 			alTail(rpo),
 			blocks,
@@ -3264,8 +3354,7 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 			rpoNum,
 			idom,
 			lhPfacts,
-			alPut(exitM, b, efm),
-			npre,
+			alPut(exitM, b, []any{efm, nil, nil, pre}),
 			ncond,
 			ncarcdr,
 		)
@@ -3324,7 +3413,6 @@ func xaAirOptHLhFixpoint(lhs any, rpo any, blocks any, predsM any, inEdgesM any,
 			rpoNum,
 			idom,
 			curM,
-			map[any]any{},
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},
@@ -3427,7 +3515,8 @@ func xaAirOptHDecidedSucc(term any, condM any) any {
 // and falling back to pre-catch immediate-dominator facts at loop headers. Value, parameter and fixnum facts join
 // only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
 // reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
-func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, exitChkM any, exitMetaM any, preM any, preChkM any, condM any, carcdrM any, subst any, blksM any, liveM any) any {
+// A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
+func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, condM any, carcdrM any, subst any, blksM any, liveM any) any {
 	if (rpo == nil) {
 		return []any{subst, blksM}
 	} else {
@@ -3447,7 +3536,7 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 				return xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")
 			},
 		)
-		rpreds := func() any { if ((b == 0) || alTruthy(isHandler)) { return nil }; return xaAirOptHFilterRpreds(alGet(predsM, b), rpoNum, nil) }()
+		rpreds := func() any { if ((b == 0) || alTruthy(isHandler)) { return nil }; return xaAirOptHRpreds(alGet(predsM, b), rpoNum) }()
 		allDone := func() any { if (rpreds == nil) { return nil }; return xaAirOptHAllDoneP(rpreds, exitM) }()
 		lpreds := func() any { if (alTruthy(allDone) && (alLen(liveM) > 0)) { return xaAirOptHLivePreds(rpreds, liveM, bname, nil) }; return rpreds }()
 		deadP := alAnd(allDone, func() any { return (lpreds == nil) })
@@ -3465,18 +3554,18 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 			if ((b == 0) || alTruthy(isHandler)) {
 				return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
 			} else if (pairp(fpreds) && (alTail(fpreds) == nil) && alTruthy(allDone)) {
-				pm := alGet(exitMetaM, alHead(fpreds))
+				pm := xaAirOptHExitField(exitM, alHead(fpreds), 2)
 				if (pm == nil) {
 					return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
 				} else {
 					return pm
 				}
 			} else if (pairp(fpreds) && alTruthy(allDone)) {
-				pm0 := alGet(exitMetaM, alHead(fpreds))
+				pm0 := xaAirOptHExitField(exitM, alHead(fpreds), 2)
 				if (pm0 == nil) {
 					return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
 				} else {
-					return xaAirOptHInterPredsMeta(alTail(fpreds), exitMetaM, pm0)
+					return xaAirOptHInterPredsMeta(alTail(fpreds), exitM, pm0)
 				}
 			} else {
 				return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
@@ -3491,27 +3580,26 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 				return alCons(xaAirOptHSeedParams(bparams, pfm), xaAirOptFmapEmpty())
 			} else if (pairp(fpreds) && (alTail(fpreds) == nil) && alTruthy(allDone)) {
 				p := alHead(fpreds)
-				pfm := alGet(exitM, p)
-				pchk := func() any { if (alTail(rpreds) == nil) { return alGet(exitChkM, p) }; return xaAirOptHInterPredsChk(alTail(rpreds), exitChkM, alGet(exitChkM, alHead(rpreds))) }()
+				pfm := xaAirOptHExitField(exitM, p, 0)
+				pchk := func() any { if (alTail(rpreds) == nil) { return xaAirOptHExitField(exitM, p, 1) }; return xaAirOptHInterPredsChk(alTail(rpreds), exitM, xaAirOptHExitField(exitM, alHead(rpreds), 1)) }()
 				pfm1 := xaAirOptHBranchEdgeFact(alVecRef(blocks, p), bname, condM, carcdrM, pfm)
 				epf := func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }()
 				pfm2 := func() any { if (bparams == nil) { return pfm1 }; return xaAirOptHApplyEdgePfacts(bparams, epf, pfm1) }()
 				return alCons(func() any { if (bparams == nil) { return pfm2 }; return xaAirOptHSeedParams(bparams, pfm2) }(), pchk)
 			} else if (pairp(fpreds) && alTruthy(allDone)) {
 				p0 := alHead(fpreds)
-				fm0 := alGet(exitM, p0)
+				fm0 := xaAirOptHExitField(exitM, p0, 0)
 				fm1 := xaAirOptHInterPredsFm(alTail(fpreds), exitM, fm0)
-				ck1 := xaAirOptHInterPredsChk(alTail(rpreds), exitChkM, alGet(exitChkM, alHead(rpreds)))
+				ck1 := xaAirOptHInterPredsChk(alTail(rpreds), exitM, xaAirOptHExitField(exitM, alHead(rpreds), 1))
 				epf := func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }()
 				fm2 := func() any { if (bparams == nil) { return fm1 }; return xaAirOptHApplyEdgePfacts(bparams, epf, fm1) }()
 				return alCons(func() any { if (bparams == nil) { return fm2 }; return xaAirOptHSeedParams(bparams, fm2) }(), ck1)
 			} else {
 				dh := xaSbGet(b, idom)
 				dom := func() any { if (dh == nil) { return 0 }; return alTail(dh) }()
-				pfm := alGet(preM, dom)
-				pck := alGet(preChkM, dom)
-				fm1 := func() any { if (!(pfm == nil)) { return pfm }; return alGet(exitM, dom) }()
-				ck1 := func() any { if (!(pck == nil)) { return pck }; return alGet(exitChkM, dom) }()
+				snapshot := alGet(exitM, dom)
+				fm1 := func() any { if (snapshot == nil) { return nil }; return alOr(alVecRef(snapshot, 3), func() any { return alVecRef(snapshot, 0) }) }()
+				ck1 := func() any { if (snapshot == nil) { return nil }; return alOr(alVecRef(snapshot, 4), func() any { return alVecRef(snapshot, 1) }) }()
 				fm0 := func() any { if (fm1 == nil) { return xaAirOptFmapEmpty() }; return fm1 }()
 				ck0 := func() any { if (ck1 == nil) { return xaAirOptFmapEmpty() }; return ck1 }()
 				return alCons(func() any { if (bparams == nil) { return fm0 }; return xaAirOptHSeedParams(bparams, fm0) }(), ck0)
@@ -3544,8 +3632,6 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 		ichg := nth(7, ir)
 		hasCe := nth(10, ir)
 		ncarcdr := nth(11, ir)
-		npreM := func() any { if alTruthy(hasCe) { return alPut(preM, b, nth(8, ir)) }; return preM }()
-		npreChkM := func() any { if alTruthy(hasCe) { return alPut(preChkM, b, nth(9, ir)) }; return preChkM }()
 		term0 := xaAirBlkTerm(blk)
 		nterm := xaAirOptSubstTerm(term0, nsubst)
 		bchg := alOr(pchg, func() any { return alOr(ichg, func() any { return (!(alEq(nterm, term0))) }) })
@@ -3570,11 +3656,13 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 			rpoNum,
 			idom,
 			lhPfacts,
-			alPut(exitM, b, efm),
-			alPut(exitChkM, b, echk),
-			alPut(exitMetaM, b, alCons(ecint, eshr1)),
-			npreM,
-			npreChkM,
+			alPut(exitM, b, []any{
+				efm,
+				echk,
+				alCons(ecint, eshr1),
+				func() any { if alTruthy(hasCe) { return nth(8, ir) }; return nil }(),
+				func() any { if alTruthy(hasCe) { return nth(9, ir) }; return nil }(),
+			}),
 			ncond,
 			ncarcdr,
 			nsubst,
@@ -3654,14 +3742,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 	} else {
 		hasHnd := func() any { if (nb == 1) { return nil }; return xaAirOptHasHandlerP(blocks, 0, nb) }()
 		hcfg := func() any { if (nb == 1) { return nil }; return xaAirOptHCfgLoop(blocks, 0, nb, blkidx, hasHnd, map[any]any{}, map[any]any{}, map[any]any{}) }()
-		rpo := func() any {
-			if (nb == 1) {
-				return []any{0}
-			} else {
-				succsM := nth(0, hcfg)
-				return xaAirVDfsRpoLoop([]any{alCons(0, alGet(succsM, 0))}, alPut(map[any]any{}, 0, true), nil, succsM)
-			}
-		}()
+		rpo := func() any { if (nb == 1) { return []any{0} }; return xaAirOptRpoDense(blocks, blkidx, hasHnd, nth(0, hcfg)) }()
 		rpoNum := func() any { if (nb == 1) { return alPut(map[any]any{}, 0, 0) }; return xaAirOptBuildRpoNum(rpo, 0, map[any]any{}) }()
 		rpoPair := alCons(rpo, rpoNum)
 		rr := func() any {
@@ -3674,10 +3755,6 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 					map[any]any{},
 					map[any]any{},
 					nil,
-					map[any]any{},
-					map[any]any{},
-					map[any]any{},
-					map[any]any{},
 					map[any]any{},
 					map[any]any{},
 					map[any]any{},
@@ -3697,13 +3774,9 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 					blocks,
 					predsM,
 					inEdgesM,
-					rpoNum,
+					func() any { if (alLen(rpoNum) == nb) { return nil }; return rpoNum }(),
 					idom,
 					lhPfacts,
-					map[any]any{},
-					map[any]any{},
-					map[any]any{},
-					map[any]any{},
 					map[any]any{},
 					map[any]any{},
 					map[any]any{},

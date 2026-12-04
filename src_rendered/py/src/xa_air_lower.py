@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 825 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 827 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -436,34 +436,7 @@ def xa_air_l_st_push_inst(st, ins):
 # Update the next basic-block ID counter in the cold lowering state.
 def xa_air_l_st_set_bid(st, bid):
     c = st[4]
-    return xa_air_l_st_with_cold(st, [
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        bid,
-        c[8],
-        c[9],
-        c[10],
-        c[11],
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        c[25]
-    ])
+    return xa_air_l_st_with_cold(st, vec_set(c, 7, bid))
 
 # Update the module interned-data lookup table, reversed entry list, and next data ID counter.
 def xa_air_l_st_set_data(st, data_tbl, data_rev, data_id):
@@ -500,98 +473,17 @@ def xa_air_l_st_set_data(st, data_tbl, data_rev, data_id):
 # Mark the current function as having a self-tail-call back-edge so its target block gets `loop-header`.
 def xa_air_l_st_set_loophdr(st):
     c = st[4]
-    return xa_air_l_st_with_cold(st, [
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        True,
-        c[10],
-        c[11],
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        c[25]
-    ])
+    return xa_air_l_st_with_cold(st, vec_set(c, 9, True))
 
 # Update the active `with-arena` nesting depth in the lowering state.
 def xa_air_l_st_set_adepth(st, ad):
     c = st[4]
-    return xa_air_l_st_with_cold(st, [
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        c[9],
-        ad,
-        c[11],
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        c[25]
-    ])
+    return xa_air_l_st_with_cold(st, vec_set(c, 10, ad))
 
 # Replace the active lexical `catch-return` handler stack in the lowering state.
 def xa_air_l_st_set_cstack(st, cs):
     c = st[4]
-    return xa_air_l_st_with_cold(st, [
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        c[9],
-        c[10],
-        cs,
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        c[25]
-    ])
+    return xa_air_l_st_with_cold(st, vec_set(c, 11, cs))
 
 # Bitwise-OR a required capability bitmask into the current function's observed capability set.
 def xa_air_l_st_add_cap(st, cap_bit):
@@ -599,34 +491,7 @@ def xa_air_l_st_add_cap(st, cap_bit):
     if al_num_eq((c[12] & cap_bit), cap_bit):
         return st
     else:
-        return xa_air_l_st_with_cold(st, [
-            c[0],
-            c[1],
-            c[2],
-            c[3],
-            c[4],
-            c[5],
-            c[6],
-            c[7],
-            c[8],
-            c[9],
-            c[10],
-            c[11],
-            (c[12] | cap_bit),
-            c[13],
-            c[14],
-            c[15],
-            c[16],
-            c[17],
-            c[18],
-            c[19],
-            c[20],
-            c[21],
-            c[22],
-            c[23],
-            c[24],
-            c[25]
-        ])
+        return xa_air_l_st_with_cold(st, vec_set(c, 12, (c[12] | cap_bit)))
 
 # Configure per-function lowering options: immutable module-wide pure-closure mode, entry-function flag, `setq` set,
 # and root function name.
@@ -664,34 +529,7 @@ def xa_air_l_st_set_opts(st, pure_clo_p, is_main_p, setq_names, root_fn):
 # Set the current function's FBIP linear-ownership SSA variable maps `(rlin mlin vlin)`.
 def xa_air_l_st_set_fbip(st, fbip_vars):
     c = st[4]
-    return xa_air_l_st_with_cold(st, [
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        c[9],
-        c[10],
-        c[11],
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        fbip_vars
-    ])
+    return xa_air_l_st_with_cold(st, vec_set(c, 25, fbip_vars))
 
 # Update the SSA mutable-variable threading state (key order, key-to-SSA map, and key counter).
 def xa_air_l_st_set_mut(st, mut_keys, mut_vals, mut_id):
@@ -1650,6 +1488,20 @@ def xa_air_l_retcnt_capacity(rc):
     else:
         return rc
 
+# Query either the scalar arities used during the module fixpoint or a read-only signature table view.
+# The latter avoids projecting the whole module before inferring each lambda or return-val expression.
+# local
+def xa_air_l_retcnt_get(name, arities):
+    if pairp(arities):
+        return nth(1, xa_sb_get_val(name, head(arities)))
+    else:
+        return xa_sb_get_val(name, arities)
+
+# Test membership independently of the result count, preserving catch-return's unknown-callee rules.
+# local
+def xa_air_l_retcnt_has_p(name, arities):
+    return xa_sb_has_p(name, (head(arities) if pairp(arities) else arities))
+
 # Look up the inferred return-value count of a call target, returning -1 for dynamic/higher-order callees.
 def xa_air_l_infer_call_retcnt(hn, env, fn_ret_map):
     alias_p = (xa_bi_alias_p(hn) if (not (hn is None)) else None)
@@ -1662,7 +1514,7 @@ def xa_air_l_infer_call_retcnt(hn, env, fn_ret_map):
     rc = (
         None
         if (al_truthy(alias_p) or al_truthy(lexical_p) or (name is None))
-        else xa_sb_get_val(name, fn_ret_map)
+        else xa_air_l_retcnt_get(name, fn_ret_map)
     )
     if (not (rc is None)):
         return rc
@@ -1683,7 +1535,7 @@ def xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map):
     rc = (
         None
         if (al_truthy(alias_p) or al_truthy(lexical_p) or (name is None))
-        else xa_sb_get_val(name, fn_ret_map)
+        else xa_air_l_retcnt_get(name, fn_ret_map)
     )
     if (not (rc is None)):
         return rc
@@ -1699,8 +1551,8 @@ def xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map):
                 return -1
             elif ((not al_truthy(t_alias)) and al_truthy(xa_sb_has_p(t_base, env))):
                 return -1
-            elif ((not al_truthy(t_alias)) and al_truthy(xa_sb_has_p(t_base, fn_ret_map))):
-                return xa_sb_get_val(t_base, fn_ret_map)
+            elif ((not al_truthy(t_alias)) and al_truthy(xa_air_l_retcnt_has_p(t_base, fn_ret_map))):
+                return xa_air_l_retcnt_get(t_base, fn_ret_map)
             elif al_truthy(xa_air_l_builtin_sym_p(t_base)):
                 return 1
             else:
@@ -1894,7 +1746,7 @@ def xa_air_l_infer_retcnt_loop(stk, fn_ret_map, has_mv, max_cnt):
                 bn = (xa_bi_name(hn) if al_truthy(xa_bi_alias_p(hn)) else hn)
                 if (al_truthy(in_catch) and
                     ((rc < 0) or
-                        al_truthy(xa_sb_has_p(hn, fn_ret_map)) or
+                        al_truthy(xa_air_l_retcnt_has_p(hn, fn_ret_map)) or
                         al_equal(bn, "funcall") or
                         al_equal(bn, "apply"))):
                     return -1
@@ -4701,7 +4553,7 @@ def xa_air_l_lower_lambda(pforms, body0, env, st):
                 retcnt = (
                     1
                     if (not (lam_ret_gk is None))
-                    else xa_air_l_infer_fn_retcnt(body, xa_append_fast(raw_pnames, caps), xa_air_l_fnsigs_to_retmap(fn_sigs0))
+                    else xa_air_l_infer_fn_retcnt(body, xa_append_fast(raw_pnames, caps), cons(fn_sigs0, True))
                 )
                 rguards = (
                     None
@@ -6354,8 +6206,7 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                     cmv = nth(2, head(cs))
                     return xa_air_l_eval(head(args), env, None, cmv, cons([sym("ret-val-done")], kstk), st)
                 else:
-                    retm = xa_air_l_fnsigs_to_retmap(fn_sigs)
-                    rmv = xa_air_l_retcnt_capacity(xa_air_l_infer_expr_retcnt(head(args), env, retm))
+                    rmv = xa_air_l_retcnt_capacity(xa_air_l_infer_expr_retcnt(head(args), env, cons(fn_sigs, True)))
                     if (rmv > 8):
                         return xa_air_l_cont([sym("err"), "air-lower: return-val exceeds max 8 return values"], kstk, st)
                     else:
@@ -11646,7 +11497,7 @@ def xa_air_h2l_st_set_src(st, src):
     if al_eq(c[3], src):
         return st
     else:
-        return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], src, c[4], c[5], c[6], c[7], c[8], c[9], c[10]])
+        return xa_air_h2l_st_with_cold(st, vec_set(c, 3, src))
 
 # Install the precomputed SSA `kind-map` and module `data-kind-map` into the H->L state.
 def xa_air_h2l_st_set_kinds(st, kind_map, data_map):
@@ -11659,17 +11510,17 @@ def xa_air_h2l_st_set_f64map(st, f64map):
     if al_eq(c[6], f64map):
         return st
     else:
-        return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], f64map, c[7], c[8], c[9], c[10]])
+        return xa_air_h2l_st_with_cold(st, vec_set(c, 6, f64map))
 
 # Install the precomputed set of f64 destinations whose heap boxing can be elided.
 def xa_air_h2l_st_set_elidebox(st, elidebox):
     c = st[5]
-    return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], c[6], elidebox, c[8], c[9], c[10]])
+    return xa_air_h2l_st_with_cold(st, vec_set(c, 7, elidebox))
 
 # Update the shared trap-block registry (or set `'no-share` for functions containing regions).
 def xa_air_h2l_st_set_traptype(st, tt):
     c = st[5]
-    return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], tt, c[9], c[10]])
+    return xa_air_h2l_st_with_cold(st, vec_set(c, 8, tt))
 
 # Read the set of block-local `h.f64.unbox` results.
 def xa_air_h2l_st_localf(st):
@@ -11678,7 +11529,7 @@ def xa_air_h2l_st_localf(st):
 # Install the set of block-local `h.f64.unbox` results.
 def xa_air_h2l_st_set_localf(st, m):
     c = st[5]
-    return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], m])
+    return xa_air_h2l_st_with_cold(st, vec_set(c, 10, m))
 
 # Replace the substitution map (block-local renames are added and dropped around one block).
 def xa_air_h2l_st_set_subst(st, subst):
@@ -11686,7 +11537,7 @@ def xa_air_h2l_st_set_subst(st, subst):
     if al_eq(c[2], subst):
         return st
     else:
-        return xa_air_h2l_st_with_cold(st, [c[0], c[1], subst, c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]])
+        return xa_air_h2l_st_with_cold(st, vec_set(c, 2, subst))
 
 # Read the per-function vector shape facts (`xa-air-h2l-vs-analyze`), or nil when disabled.
 def xa_air_h2l_st_vs(st):
@@ -11695,7 +11546,7 @@ def xa_air_h2l_st_vs(st):
 # Replace the vector shape facts.
 def xa_air_h2l_st_set_vs(st, vs):
     c = st[5]
-    return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], vs, c[10]])
+    return xa_air_h2l_st_with_cold(st, vec_set(c, 9, vs))
 
 # Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 def xa_air_h2l_fresh_val(st):

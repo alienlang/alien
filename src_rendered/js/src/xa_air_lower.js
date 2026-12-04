@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 825 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 827 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -532,34 +532,7 @@ function xaAirLStPushInst(st, ins) {
 /** Update the next basic-block ID counter in the cold lowering state. */
 function xaAirLStSetBid(st, bid) {
   const c = al_vec_ref(st, 4n);
-  return xaAirLStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    bid,
-    al_vec_ref(c, 8n),
-    al_vec_ref(c, 9n),
-    al_vec_ref(c, 10n),
-    al_vec_ref(c, 11n),
-    al_vec_ref(c, 12n),
-    al_vec_ref(c, 13n),
-    al_vec_ref(c, 14n),
-    al_vec_ref(c, 15n),
-    al_vec_ref(c, 16n),
-    al_vec_ref(c, 17n),
-    al_vec_ref(c, 18n),
-    al_vec_ref(c, 19n),
-    al_vec_ref(c, 20n),
-    al_vec_ref(c, 21n),
-    al_vec_ref(c, 22n),
-    al_vec_ref(c, 23n),
-    al_vec_ref(c, 24n),
-    al_vec_ref(c, 25n)
-  ]);
+  return xaAirLStWithCold(st, vecSet(c, 7n, bid));
 }
 
 /** Update the module interned-data lookup table, reversed entry list, and next data ID counter. */
@@ -598,100 +571,19 @@ function xaAirLStSetData(st, dataTbl, dataRev, dataId) {
 /** Mark the current function as having a self-tail-call back-edge so its target block gets `loop-header`. */
 function xaAirLStSetLoophdr(st) {
   const c = al_vec_ref(st, 4n);
-  return xaAirLStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    al_vec_ref(c, 7n),
-    al_vec_ref(c, 8n),
-    true,
-    al_vec_ref(c, 10n),
-    al_vec_ref(c, 11n),
-    al_vec_ref(c, 12n),
-    al_vec_ref(c, 13n),
-    al_vec_ref(c, 14n),
-    al_vec_ref(c, 15n),
-    al_vec_ref(c, 16n),
-    al_vec_ref(c, 17n),
-    al_vec_ref(c, 18n),
-    al_vec_ref(c, 19n),
-    al_vec_ref(c, 20n),
-    al_vec_ref(c, 21n),
-    al_vec_ref(c, 22n),
-    al_vec_ref(c, 23n),
-    al_vec_ref(c, 24n),
-    al_vec_ref(c, 25n)
-  ]);
+  return xaAirLStWithCold(st, vecSet(c, 9n, true));
 }
 
 /** Update the active `with-arena` nesting depth in the lowering state. */
 function xaAirLStSetAdepth(st, ad) {
   const c = al_vec_ref(st, 4n);
-  return xaAirLStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    al_vec_ref(c, 7n),
-    al_vec_ref(c, 8n),
-    al_vec_ref(c, 9n),
-    ad,
-    al_vec_ref(c, 11n),
-    al_vec_ref(c, 12n),
-    al_vec_ref(c, 13n),
-    al_vec_ref(c, 14n),
-    al_vec_ref(c, 15n),
-    al_vec_ref(c, 16n),
-    al_vec_ref(c, 17n),
-    al_vec_ref(c, 18n),
-    al_vec_ref(c, 19n),
-    al_vec_ref(c, 20n),
-    al_vec_ref(c, 21n),
-    al_vec_ref(c, 22n),
-    al_vec_ref(c, 23n),
-    al_vec_ref(c, 24n),
-    al_vec_ref(c, 25n)
-  ]);
+  return xaAirLStWithCold(st, vecSet(c, 10n, ad));
 }
 
 /** Replace the active lexical `catch-return` handler stack in the lowering state. */
 function xaAirLStSetCstack(st, cs) {
   const c = al_vec_ref(st, 4n);
-  return xaAirLStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    al_vec_ref(c, 7n),
-    al_vec_ref(c, 8n),
-    al_vec_ref(c, 9n),
-    al_vec_ref(c, 10n),
-    cs,
-    al_vec_ref(c, 12n),
-    al_vec_ref(c, 13n),
-    al_vec_ref(c, 14n),
-    al_vec_ref(c, 15n),
-    al_vec_ref(c, 16n),
-    al_vec_ref(c, 17n),
-    al_vec_ref(c, 18n),
-    al_vec_ref(c, 19n),
-    al_vec_ref(c, 20n),
-    al_vec_ref(c, 21n),
-    al_vec_ref(c, 22n),
-    al_vec_ref(c, 23n),
-    al_vec_ref(c, 24n),
-    al_vec_ref(c, 25n)
-  ]);
+  return xaAirLStWithCold(st, vecSet(c, 11n, cs));
 }
 
 /** Bitwise-OR a required capability bitmask into the current function's observed capability set. */
@@ -700,34 +592,7 @@ function xaAirLStAddCap(st, capBit) {
   if (((al_vec_ref(c, 12n) & capBit) === capBit)) {
     return st;
   } else {
-    return xaAirLStWithCold(st, [
-      al_vec_ref(c, 0n),
-      al_vec_ref(c, 1n),
-      al_vec_ref(c, 2n),
-      al_vec_ref(c, 3n),
-      al_vec_ref(c, 4n),
-      al_vec_ref(c, 5n),
-      al_vec_ref(c, 6n),
-      al_vec_ref(c, 7n),
-      al_vec_ref(c, 8n),
-      al_vec_ref(c, 9n),
-      al_vec_ref(c, 10n),
-      al_vec_ref(c, 11n),
-      (al_vec_ref(c, 12n) | capBit),
-      al_vec_ref(c, 13n),
-      al_vec_ref(c, 14n),
-      al_vec_ref(c, 15n),
-      al_vec_ref(c, 16n),
-      al_vec_ref(c, 17n),
-      al_vec_ref(c, 18n),
-      al_vec_ref(c, 19n),
-      al_vec_ref(c, 20n),
-      al_vec_ref(c, 21n),
-      al_vec_ref(c, 22n),
-      al_vec_ref(c, 23n),
-      al_vec_ref(c, 24n),
-      al_vec_ref(c, 25n)
-    ]);
+    return xaAirLStWithCold(st, vecSet(c, 12n, (al_vec_ref(c, 12n) | capBit)));
   }
 }
 
@@ -770,34 +635,7 @@ function xaAirLStSetOpts(st, pureCloP, isMainP, setqNames, rootFn) {
 /** Set the current function's FBIP linear-ownership SSA variable maps `(rlin mlin vlin)`. */
 function xaAirLStSetFbip(st, fbipVars) {
   const c = al_vec_ref(st, 4n);
-  return xaAirLStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    al_vec_ref(c, 7n),
-    al_vec_ref(c, 8n),
-    al_vec_ref(c, 9n),
-    al_vec_ref(c, 10n),
-    al_vec_ref(c, 11n),
-    al_vec_ref(c, 12n),
-    al_vec_ref(c, 13n),
-    al_vec_ref(c, 14n),
-    al_vec_ref(c, 15n),
-    al_vec_ref(c, 16n),
-    al_vec_ref(c, 17n),
-    al_vec_ref(c, 18n),
-    al_vec_ref(c, 19n),
-    al_vec_ref(c, 20n),
-    al_vec_ref(c, 21n),
-    al_vec_ref(c, 22n),
-    al_vec_ref(c, 23n),
-    al_vec_ref(c, 24n),
-    fbipVars
-  ]);
+  return xaAirLStWithCold(st, vecSet(c, 25n, fbipVars));
 }
 
 /** Update the SSA mutable-variable threading state (key order, key-to-SSA map, and key counter). */
@@ -1915,6 +1753,25 @@ function xaAirLRetcntCapacity(rc) {
   }
 }
 
+/**
+ * Query either the scalar arities used during the module fixpoint or a read-only signature table view.
+ * The latter avoids projecting the whole module before inferring each lambda or return-val expression.
+ */
+// local
+function xaAirLRetcntGet(name, arities) {
+  if (pairp(arities)) {
+    return nth(1n, xaSbGetVal(name, head(arities)));
+  } else {
+    return xaSbGetVal(name, arities);
+  }
+}
+
+/** Test membership independently of the result count, preserving catch-return's unknown-callee rules. */
+// local
+function xaAirLRetcntHasP(name, arities) {
+  return xaSbHasP(name, (pairp(arities) ? head(arities) : arities));
+}
+
 /** Look up the inferred return-value count of a call target, returning -1 for dynamic/higher-order callees. */
 function xaAirLInferCallRetcnt(hn, env, fnRetMap) {
   const aliasP = ((!(hn === null)) ? xaBiAliasP(hn) : null);
@@ -1923,7 +1780,7 @@ function xaAirLInferCallRetcnt(hn, env, fnRetMap) {
   const rc = (
     (al_truthy(aliasP) || al_truthy(lexicalP) || (name === null))
       ? null
-      : xaSbGetVal(name, fnRetMap)
+      : xaAirLRetcntGet(name, fnRetMap)
   );
   if ((!(rc === null))) {
     return rc;
@@ -1942,7 +1799,7 @@ function xaAirLInferCallRetcntArgs(hn, args, env, fnRetMap) {
   const rc = (
     (al_truthy(aliasP) || al_truthy(lexicalP) || (name === null))
       ? null
-      : xaSbGetVal(name, fnRetMap)
+      : xaAirLRetcntGet(name, fnRetMap)
   );
   if ((!(rc === null))) {
     return rc;
@@ -1955,8 +1812,8 @@ function xaAirLInferCallRetcntArgs(hn, args, env, fnRetMap) {
         return -1n;
       } else if (((!al_truthy(tAlias)) && al_truthy(xaSbHasP(tBase, env)))) {
         return -1n;
-      } else if (((!al_truthy(tAlias)) && al_truthy(xaSbHasP(tBase, fnRetMap)))) {
-        return xaSbGetVal(tBase, fnRetMap);
+      } else if (((!al_truthy(tAlias)) && al_truthy(xaAirLRetcntHasP(tBase, fnRetMap)))) {
+        return xaAirLRetcntGet(tBase, fnRetMap);
       } else if (al_truthy(xaAirLBuiltinSymP(tBase))) {
         return 1n;
       } else {
@@ -2176,7 +2033,7 @@ function xaAirLInferRetcntLoop(stk, fnRetMap, hasMv, maxCnt) {
         const bn = (al_truthy(xaBiAliasP(hn)) ? xaBiName(hn) : hn);
         if ((al_truthy(inCatch) &&
           ((rc < 0n) ||
-            al_truthy(xaSbHasP(hn, fnRetMap)) ||
+            al_truthy(xaAirLRetcntHasP(hn, fnRetMap)) ||
             al_equal(bn, "funcall") ||
             al_equal(bn, "apply")))) {
           return -1n;
@@ -5353,7 +5210,7 @@ function xaAirLLowerLambda(pforms, body0, env, st) {
         const retcnt = (
           (!(lamRetGk === null))
             ? 1n
-            : xaAirLInferFnRetcnt(body, xaAppendFast(rawPnames, caps), xaAirLFnsigsToRetmap(fnSigs0))
+            : xaAirLInferFnRetcnt(body, xaAppendFast(rawPnames, caps), cons(fnSigs0, true))
         );
         const rguards = (
           ((lamRetGk === null) || al_equal(lamRetGk, "any"))
@@ -7129,8 +6986,7 @@ function xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st) {
           const cmv = nth(2n, head(cs));
           return xaAirLEval(head(args), env, null, cmv, cons([sym("ret-val-done")], kstk), st);
         } else {
-          const retm = xaAirLFnsigsToRetmap(fnSigs);
-          const rmv = xaAirLRetcntCapacity(xaAirLInferExprRetcnt(head(args), env, retm));
+          const rmv = xaAirLRetcntCapacity(xaAirLInferExprRetcnt(head(args), env, cons(fnSigs, true)));
           if ((rmv > 8n)) {
             return xaAirLCont([sym("err"), "air-lower: return-val exceeds max 8 return values"], kstk, st);
           } else {
@@ -13260,19 +13116,7 @@ function xaAirH2lStSetSrc(st, src) {
   if (al_eq(al_vec_ref(c, 3n), src)) {
     return st;
   } else {
-    return xaAirH2lStWithCold(st, [
-      al_vec_ref(c, 0n),
-      al_vec_ref(c, 1n),
-      al_vec_ref(c, 2n),
-      src,
-      al_vec_ref(c, 4n),
-      al_vec_ref(c, 5n),
-      al_vec_ref(c, 6n),
-      al_vec_ref(c, 7n),
-      al_vec_ref(c, 8n),
-      al_vec_ref(c, 9n),
-      al_vec_ref(c, 10n)
-    ]);
+    return xaAirH2lStWithCold(st, vecSet(c, 3n, src));
   }
 }
 
@@ -13300,56 +13144,20 @@ function xaAirH2lStSetF64map(st, f64map) {
   if (al_eq(al_vec_ref(c, 6n), f64map)) {
     return st;
   } else {
-    return xaAirH2lStWithCold(st, [
-      al_vec_ref(c, 0n),
-      al_vec_ref(c, 1n),
-      al_vec_ref(c, 2n),
-      al_vec_ref(c, 3n),
-      al_vec_ref(c, 4n),
-      al_vec_ref(c, 5n),
-      f64map,
-      al_vec_ref(c, 7n),
-      al_vec_ref(c, 8n),
-      al_vec_ref(c, 9n),
-      al_vec_ref(c, 10n)
-    ]);
+    return xaAirH2lStWithCold(st, vecSet(c, 6n, f64map));
   }
 }
 
 /** Install the precomputed set of f64 destinations whose heap boxing can be elided. */
 function xaAirH2lStSetElidebox(st, elidebox) {
   const c = al_vec_ref(st, 5n);
-  return xaAirH2lStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    elidebox,
-    al_vec_ref(c, 8n),
-    al_vec_ref(c, 9n),
-    al_vec_ref(c, 10n)
-  ]);
+  return xaAirH2lStWithCold(st, vecSet(c, 7n, elidebox));
 }
 
 /** Update the shared trap-block registry (or set `'no-share` for functions containing regions). */
 function xaAirH2lStSetTraptype(st, tt) {
   const c = al_vec_ref(st, 5n);
-  return xaAirH2lStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    al_vec_ref(c, 7n),
-    tt,
-    al_vec_ref(c, 9n),
-    al_vec_ref(c, 10n)
-  ]);
+  return xaAirH2lStWithCold(st, vecSet(c, 8n, tt));
 }
 
 /** Read the set of block-local `h.f64.unbox` results. */
@@ -13360,19 +13168,7 @@ function xaAirH2lStLocalf(st) {
 /** Install the set of block-local `h.f64.unbox` results. */
 function xaAirH2lStSetLocalf(st, m) {
   const c = al_vec_ref(st, 5n);
-  return xaAirH2lStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    al_vec_ref(c, 7n),
-    al_vec_ref(c, 8n),
-    al_vec_ref(c, 9n),
-    m
-  ]);
+  return xaAirH2lStWithCold(st, vecSet(c, 10n, m));
 }
 
 /** Replace the substitution map (block-local renames are added and dropped around one block). */
@@ -13381,19 +13177,7 @@ function xaAirH2lStSetSubst(st, subst) {
   if (al_eq(al_vec_ref(c, 2n), subst)) {
     return st;
   } else {
-    return xaAirH2lStWithCold(st, [
-      al_vec_ref(c, 0n),
-      al_vec_ref(c, 1n),
-      subst,
-      al_vec_ref(c, 3n),
-      al_vec_ref(c, 4n),
-      al_vec_ref(c, 5n),
-      al_vec_ref(c, 6n),
-      al_vec_ref(c, 7n),
-      al_vec_ref(c, 8n),
-      al_vec_ref(c, 9n),
-      al_vec_ref(c, 10n)
-    ]);
+    return xaAirH2lStWithCold(st, vecSet(c, 2n, subst));
   }
 }
 
@@ -13405,19 +13189,7 @@ function xaAirH2lStVs(st) {
 /** Replace the vector shape facts. */
 function xaAirH2lStSetVs(st, vs) {
   const c = al_vec_ref(st, 5n);
-  return xaAirH2lStWithCold(st, [
-    al_vec_ref(c, 0n),
-    al_vec_ref(c, 1n),
-    al_vec_ref(c, 2n),
-    al_vec_ref(c, 3n),
-    al_vec_ref(c, 4n),
-    al_vec_ref(c, 5n),
-    al_vec_ref(c, 6n),
-    al_vec_ref(c, 7n),
-    al_vec_ref(c, 8n),
-    vs,
-    al_vec_ref(c, 10n)
-  ]);
+  return xaAirH2lStWithCold(st, vecSet(c, 9n, vs));
 }
 
 /** Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function. */

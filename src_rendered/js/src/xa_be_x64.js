@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 738 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 743 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3735,8 +3735,14 @@ function xaBeX64MirBuildDefs(dvids, idx, vrepM, opstr, target, callP, retP, tied
  */
 function xaBeX64MirInst(ins, vmap, vrepM, target, allCallerClobs) {
   const op0 = xaAirInstOp(ins);
-  const opstr = (stringp(op0) ? op0 : (symbolp(op0) ? symbolToString(op0) : String(op0)));
+  const opstr = (stringp(op0) ? op0 : String(op0));
   const c0 = ((al_len(opstr) > 0n) ? al_at(opstr, 0n) : 0n);
+  return xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs);
+}
+
+/** Lower an instruction using the opcode already decoded by the MIR block walk. */
+// local
+function xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs) {
   const rawArgs = xaAirInstArgs(ins);
   const dsts = xaAirInstDsts(ins);
   const defVids = ((dsts === null) ? null : ((tail(dsts) === null) ? (() => {
@@ -3925,13 +3931,25 @@ function xaBeX64MirInstsLoop(insts, i, n, vmap, vrepM, target, allCallerClobs, a
   }
 }
 
-/** Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask. */
+/**
+ * Collect per-block facts while constructing MIR, so normal blocks need no separate cold-call or h.case scan.
+ * Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
+ */
+// local
 function xaBeX64MirInstsRev(insts, i, n, vmap, vrepM, target, allCallerClobs, acc, fmask) {
   if ((i >= n)) {
     return cons(acc, fmask);
   } else {
-    const mi = xaBeX64MirInst(xaAirVInstAt(insts, i), vmap, vrepM, target, allCallerClobs);
-    return xaBeX64MirInstsRev(insts, al_wrap((i + 1n)), n, vmap, vrepM, target, allCallerClobs, cons(mi, acc), (fmask | xaAirRaMinstFlags(mi)));
+    const ins = xaAirVInstAt(insts, i);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : String(op0));
+    const c0 = ((al_len(op) > 0n) ? al_at(op, 0n) : 0n);
+    const mi = xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs);
+    const extra = (((c0 === 104n) && al_equal(op, "h.case")) ? 512n : (((c0 === 99n) &&
+      ((fmask & 3072n) === 0n) &&
+      (al_equal(op, "call.rt") || al_equal(op, "call") || al_equal(op, "call.u")) &&
+      al_truthy(xaBeX64NoreturnRtP(xaAirVCalleeName(xaAirInstArgs(ins))))) ? 1024n : 0n));
+    return xaBeX64MirInstsRev(insts, al_wrap((i + 1n)), n, vmap, vrepM, target, allCallerClobs, cons(mi, acc), (fmask | (xaAirRaMinstFlags(mi) | extra)));
   }
 }
 
@@ -3941,47 +3959,31 @@ function xaBeX64MirInstsRev(insts, i, n, vmap, vrepM, target, allCallerClobs, ac
  */
 function xaBeX64NoreturnRtP(nm) {
   return (
-    stringp(nm) &&
-    (
-      (al_bool((al_len(nm) > 7n)) && al_equal(al_sub(nm, 0n, 7n), "rt_err_")) ||
-      (
-        al_equal(nm, "rt_prim_oob") ||
-        (
-          al_equal(nm, "rt_prim_oob_val") ||
+    stringp(nm)
+      ? al_or(
+        ((al_len(nm) > 7n) ? stringEqAt(nm, 0n, "rt_err_") : null),
+        () => (
+          al_equal(nm, "rt_prim_oob") ||
           (
-            al_equal(nm, "rt_div_zero") ||
+            al_equal(nm, "rt_prim_oob_val") ||
             (
-              al_equal(nm, "rt_fatal_str") ||
+              al_equal(nm, "rt_div_zero") ||
               (
-                al_equal(nm, "rt_gc_oom") ||
+                al_equal(nm, "rt_fatal_str") ||
                 (
-                  al_equal(nm, "rt_sb_stack_err") ||
-                  (al_equal(nm, "rt_b_error") || al_equal(nm, "rt_sandbox_fuel_err"))
+                  al_equal(nm, "rt_gc_oom") ||
+                  (
+                    al_equal(nm, "rt_sb_stack_err") ||
+                    (al_equal(nm, "rt_b_error") || al_equal(nm, "rt_sandbox_fuel_err"))
+                  )
                 )
               )
             )
           )
         )
       )
-    )
+      : null
   );
-}
-
-/** True when an AIR block calls a never-returning runtime routine (so the RA lays it out and weighs it as cold). */
-function xaBeX64BlkNoreturnCallP(insts, i, n) {
-  if ((i >= n)) {
-    return null;
-  } else {
-    const ins = xaAirVInstAt(insts, i);
-    const op0 = xaAirInstOp(ins);
-    const op = (stringp(op0) ? op0 : String(op0));
-    if (((al_equal(op, "call.rt") || al_equal(op, "call") || al_equal(op, "call.u")) &&
-      al_truthy(xaBeX64NoreturnRtP(xaAirVCalleeName(xaAirInstArgs(ins)))))) {
-      return true;
-    } else {
-      return xaBeX64BlkNoreturnCallP(insts, al_wrap((i + 1n)), n);
-    }
-  }
 }
 
 /**
@@ -3997,16 +3999,14 @@ function xaBeX64MirBlocksLoop(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdgesM
     const battrs = xaAirBlkAttrs(blk);
     const insts = xaAirBlkInsts(blk);
     const ni = xaAirVNinsts(insts);
-    const coldP = al_or(
-      (pairp(battrs) ? xaAirVHasAttrP(battrs, "cold") : null),
-      () => ((i > 0n) ? xaBeX64BlkNoreturnCallP(insts, 0n, ni) : null)
-    );
+    const coldSeed = ((pairp(battrs) && al_truthy(xaAirVHasAttrP(battrs, "cold"))) ? 1024n : ((i === 0n) ? 2048n : 0n));
     const handlerP = (pairp(battrs) ? xaAirVHasAttrP(battrs, "handler") : null);
     const params0 = al_vec_ref(bpvids, i);
     const params = (((i === 0n) && pairp(cloSelfVids)) ? xaAppendFast(params0, cloSelfVids) : params0);
-    const miRes = xaBeX64MirInstsRev(insts, 0n, ni, vmap, vrepM, target, allCallerClobs, null, 0n);
+    const miRes = xaBeX64MirInstsRev(insts, 0n, ni, vmap, vrepM, target, allCallerClobs, null, coldSeed);
     const minstsRev = head(miRes);
     const bodyFmask = tail(miRes);
+    const coldP = al_bool((!((bodyFmask & 1024n) === 0n)));
     const tm = xaAirBlkTerm(blk);
     const tmOp0 = xaAirTermOp(tm);
     const tmOp = (stringp(tmOp0) ? tmOp0 : String(tmOp0));
@@ -4038,7 +4038,11 @@ function xaBeX64MirBlocksLoop(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdgesM
     const tmMinst = xaAirRaMkMinst(tmOp, tmUses, null, null, tmFlags);
     const minsts = reverse(cons(tmMinst, minstsRev));
     const allFmask = (bodyFmask | tmFlags);
-    const hcaseRefs = xaAirRaBridgeHcaseRefsInsts(insts, 0n, ni, bmap, bpvids, vmap, null, null);
+    const hcaseRefs = (
+      ((bodyFmask & 512n) === 0n)
+        ? cons(null, null)
+        : xaAirRaBridgeHcaseRefsInsts(insts, 0n, ni, bmap, bpvids, vmap, null, null)
+    );
     const trefs = xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null);
     const abnSuccs = abnEdgesM.get(i);
     const succs = xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(head(hcaseRefs), head(trefs))));
@@ -7106,7 +7110,7 @@ function xaBeX64EmitArenaExit(dsts, args, ipos, raRes, locMap, vmap, fr, dataMap
 function xaBeX64EmitCatchEnter(args, blkLblMap, bmap, st) {
   const bref = head(args);
   const hbid = bmap.get(xaAirVOpArg1(bref));
-  const hlbl = blkLblMap.get(hbid);
+  const hlbl = xaBeX64BlockLabel(blkLblMap, hbid);
   const lzR = xaBeX64NewLbl(".Lctz_", st);
   const lzer = head(lzR);
   const lpR = xaBeX64NewLbl(".Lctp_", tail(lzR));
@@ -9495,11 +9499,18 @@ function xaBeX64EmitCas64Core(d0Xloc, opBase, opOff, opOld, opNew, locMap, vmap,
   }
 }
 
-/** Fast first-char dispatch in main per-instruction lowering dispatcher */
+/** Lower a single instruction for callers that do not already have its decoded opcode. */
 function xaBeX64LowerInst(ins, ipos, airFn, ctx, st) {
   const op0 = xaAirInstOp(ins);
   const opstr = (stringp(op0) ? op0 : String(op0));
   const c0 = ((al_len(opstr) > 0n) ? al_at(opstr, 0n) : 0n);
+  return xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0);
+}
+
+/** Dispatch on the first opcode byte without re-reading the AIR instruction in the block hot loop. */
+// local
+/** @param {readonly unknown[]} ctx */
+function xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0) {
   const args = xaAirInstArgs(ins);
   const dsts = xaAirInstDsts(ins);
   const fnLblMap = al_at(ctx, 0n);
@@ -10815,7 +10826,7 @@ function xaBeX64EmitJumpToBref(srcBid, bref0, nextBid, airFn, ctx, st) {
   const bref = ((bjoinM === null) ? bref0 : xaBeX64ResolveBref(bref0, bjoinM, 6n));
   const bname = xaAirVOpArg1(bref);
   const dstBid = (al_at(ctx, 7n)).get(bname);
-  const dstLbl = (al_at(ctx, 6n)).get(dstBid);
+  const dstLbl = xaBeX64BlockLabel(al_at(ctx, 6n), dstBid);
   const st1 = xaBeX64EmitEdgeCopies(srcBid, bref, airFn, ctx, st);
   if (((!(nextBid === null)) && (dstBid === nextBid))) {
     return st1;
@@ -11188,7 +11199,7 @@ function xaBeX64EmitSwitchArms(srcBid, opScrut, scrutValP, arms, defBref, nextBi
     const bref = xaAirVOpArg2(arm);
     const bname = xaAirVOpArg1(bref);
     const dstBid = (al_at(ctx, 7n)).get(bname);
-    const dstLbl = (al_at(ctx, 6n)).get(dstBid);
+    const dstLbl = xaBeX64BlockLabel(al_at(ctx, 6n), dstBid);
     const fr = al_at(ctx, 4n);
     const locMap = al_at(ctx, 2n);
     const vmap = al_at(ctx, 3n);
@@ -11347,7 +11358,7 @@ function xaBeX64JtblPrepArms(srcBid, arms, kmap, tramps, airFn, ctx, st) {
       const bref = ((bjoinM === null) ? bref0 : xaBeX64ResolveBref(bref0, bjoinM, 6n));
       const bname = xaAirVOpArg1(bref);
       const dstBid = (al_at(ctx, 7n)).get(bname);
-      const dstLbl = (al_at(ctx, 6n)).get(dstBid);
+      const dstLbl = xaBeX64BlockLabel(al_at(ctx, 6n), dstBid);
       const jbl = (((al_len(ctx) > 12n) && (!(al_at(ctx, 12n) === null))) ? (al_at(ctx, 12n)).get(dstBid) : null);
       const movs = xaBeX64BrefEdgeMovs(bref, airFn, ctx);
       const hasEc = al_or(xaBeX64EdgeHasConstP(xaAirVOpArg2(bref)), () => pairp(movs));
@@ -11411,7 +11422,7 @@ function xaBeX64EmitSwitchJtbl(srcBid, info, nextBid, airFn, ctx, st) {
   const bmap = al_at(ctx, 7n);
   const blkLblMap = al_at(ctx, 6n);
   const defBid = bmap.get(xaAirVOpArg1(defBref));
-  const defLbl = blkLblMap.get(defBid);
+  const defLbl = xaBeX64BlockLabel(blkLblMap, defBid);
   const defJbl = (((al_len(ctx) > 12n) && (!(al_at(ctx, 12n) === null))) ? (al_at(ctx, 12n)).get(defBid) : null);
   const defHasEc = xaBeX64BrefHasCopiesP(defBref, airFn, ctx);
   const sg = (
@@ -11617,8 +11628,8 @@ function xaBeX64EmitCcBr(cc, bid, tbref0, fbref0, nextBid, airFn, ctx, st) {
   const fbref = ((bjoinM === null) ? fbref0 : xaBeX64ResolveBref(fbref0, bjoinM, 6n));
   const tbid = bmap.get(xaAirVOpArg1(tbref));
   const fbid = bmap.get(xaAirVOpArg1(fbref));
-  const tlbl = blkLblMap.get(tbid);
-  const flbl = blkLblMap.get(fbid);
+  const tlbl = xaBeX64BlockLabel(blkLblMap, tbid);
+  const flbl = xaBeX64BlockLabel(blkLblMap, fbid);
   const tmovs = xaBeX64BrefEdgeMovs(tbref, airFn, ctx);
   const fmovs = xaBeX64BrefEdgeMovs(fbref, airFn, ctx);
   const tecP = al_or(xaBeX64EdgeHasConstP(xaAirVOpArg2(tbref)), () => pairp(tmovs));
@@ -11698,8 +11709,8 @@ function xaBeX64EmitFcmp2Br(pred, bid, tbref0, fbref0, nextBid, airFn, ctx, st) 
   const fbref = ((bjoinM === null) ? fbref0 : xaBeX64ResolveBref(fbref0, bjoinM, 6n));
   const tbid = bmap.get(xaAirVOpArg1(tbref));
   const fbid = bmap.get(xaAirVOpArg1(fbref));
-  const tlbl = blkLblMap.get(tbid);
-  const flbl = blkLblMap.get(fbid);
+  const tlbl = xaBeX64BlockLabel(blkLblMap, tbid);
+  const flbl = xaBeX64BlockLabel(blkLblMap, fbid);
   const tmovs = xaBeX64BrefEdgeMovs(tbref, airFn, ctx);
   const fmovs = xaBeX64BrefEdgeMovs(fbref, airFn, ctx);
   const tecP = al_or(xaBeX64EdgeHasConstP(xaAirVOpArg2(tbref)), () => pairp(tmovs));
@@ -11762,7 +11773,7 @@ function xaBeX64EmitFcmp2Br(pred, bid, tbref0, fbref0, nextBid, airFn, ctx, st) 
   }
 }
 
-/** Tail-recursive flat counter for vreg uses inside a `blk-ref` or `sw-arm` argument list (zero worklist consing). */
+/** Count vreg uses inside a `blk-ref` or `sw-arm` without allocating a worklist. */
 function xaBeX64CountBargs(ops, m) {
   if ((ops === null)) {
     return m;
@@ -11778,7 +11789,7 @@ function xaBeX64CountBargs(ops, m) {
   }
 }
 
-/** Direct 100%-tail-recursive traversal counting vreg occurrences across operands, block refs, and switch arms. */
+/** Direct traversal counting vreg occurrences across operands, block refs, and switch arms. */
 function xaBeX64CountOpsWl(wl, m) {
   if ((wl === null)) {
     return m;
@@ -13108,7 +13119,7 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st) {
   } else {
     const ins = xaAirVInstAt(insts, i);
     const op0Raw = xaAirInstOp(ins);
-    const opstr = (stringp(op0Raw) ? op0Raw : (symbolp(op0Raw) ? symbolToString(op0Raw) : String(op0Raw)));
+    const opstr = (stringp(op0Raw) ? op0Raw : String(op0Raw));
     const oplen = al_len(opstr);
     const c0 = ((oplen > 0n) ? al_at(opstr, 0n) : 0n);
     const c2 = ((oplen > 2n) ? al_at(opstr, 2n) : 0n);
@@ -13166,7 +13177,7 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st) {
                   const d0Xloc = xaBeX64VregLoc(xaAirVDstName(d0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
                   return xaBeX64EmitFma(d0Xloc, xaAirVDstType(d0), nth(0n, args), nth(1n, args), nth(2n, args), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st);
                 })()
-                : xaBeX64LowerInst(ins, ipos, airFn, ctx, st)
+                : xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0)
             );
             return xaBeX64LowerBlkInsts(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, st1);
           }
@@ -13414,7 +13425,7 @@ function xaBeX64LowerBlksLoop(ord, airFn, ctx, st) {
     const bid = head(ord);
     const nextBid = (pairp(tail(ord)) ? head(tail(ord)) : null);
     const blk = xaAirVBlkAt(xaAirFnBlocks(airFn), bid);
-    const blbl = (al_at(ctx, 6n)).get(bid);
+    const blbl = xaBeX64BlockLabel(al_at(ctx, 6n), bid);
     const ivinfo = xaAirRaResIvinfo(al_at(ctx, 5n));
     const bsh = xaAirRaIvinfoBlkSpans(ivinfo).get(bid);
     const bstart = ((bsh === null) ? 0n : head(bsh));
@@ -13491,13 +13502,26 @@ function xaBeX64PartitionColdOrder(ord, blks, hotAcc, coldAcc) {
   return xaBeX64PartitionColdOrderEx(ord, blks, null, hotAcc, coldAcc);
 }
 
-/** Pre-allocate a unique `.Lb_*` code label for every block id in the function. */
-function xaBeX64AllocBlkLbls(i, n, lblMap, cmod) {
-  if ((i >= n)) {
-    return cons(lblMap, cmod);
+/** Reserve one contiguous label range in block order, exactly as advancing xa-cmod-label once per block. */
+// local
+function xaBeX64ReserveBlkLbls(n, cmod) {
+  const rest = tail(cmod);
+  const ids = tail(rest);
+  const base = head(ids);
+  return cons(base, cons(head(cmod), cons(head(rest), cons(al_wrap((base + n)), tail(ids)))));
+}
+
+/** Resolve a block id by addition on the native path; direct emitter fixtures may pass a label map. */
+// local
+function xaBeX64BlockLabel(labels, bid) {
+  if (numberp(labels)) {
+    if ((bid === null)) {
+      return null;
+    } else {
+      return al_wrap((labels + bid));
+    }
   } else {
-    const lp = xaCmodLabel(".Lb_", cmod);
-    return xaBeX64AllocBlkLbls(al_wrap((i + 1n)), n, mapPut(lblMap, i, head(lp)), tail(lp));
+    return labels.get(bid);
   }
 }
 
@@ -14378,82 +14402,92 @@ function xaBeX64PeepLocalLblP(lbl) {
   );
 }
 
+/** Record a predecessor fact once. Any disagreement (including an unknown input) is absorbing. */
+// local
+function xaBeX64PeepNotePred(m, lbl, fact) {
+  const old = m.get(lbl);
+  if (al_eq(old, sym("bad"))) {
+    return m;
+  } else if ((old === null)) {
+    return mapPut(m, lbl, fact);
+  } else if (al_equal(old, fact)) {
+    return m;
+  } else {
+    return mapPut(m, lbl, sym("bad"));
+  }
+}
+
+/** A single predecessor can supply either a slot store or a register copy, never both. */
+// local
+function xaBeX64PeepPredFact(ins) {
+  if ((ins === null)) {
+    return sym("bad");
+  } else if (((head(ins) === 3n) &&
+    (head(tail(ins)) === 5n) &&
+    (nth(2n, ins) < 0n) &&
+    (!(nth(3n, ins) === 5n)))) {
+    return cons(sym("slot"), cons(nth(2n, ins), nth(3n, ins)));
+  } else if ((head(ins) === 1n)) {
+    const d = head(tail(ins));
+    const src = nth(2n, ins);
+    if (((d === src) || (d === 4n) || (d === 5n) || (src === 4n) || (src === 5n))) {
+      return sym("bad");
+    } else {
+      return cons(sym("copy"), cons(d, src));
+    }
+  } else {
+    return sym("bad");
+  }
+}
+
 /**
- * Single-pass IR label scan collecting referenced labels (`ref-m`), flag-discarding label entries (`flag-m`),
- * backward/indirect targets (`back-m`), and uniform jump-predecessor store/copy invariants (`pre-slot-m`/`pre-copy-m`)
- * so cold-stub merges can still prove `[rbp+off]==reg` or `d==s` across all incoming edges.
+ * Collect refs, flags, back edges, and a uniform predecessor fact for each local target.
+ * A target with mixed or unknown inputs gets no fact, just as with separate store/copy tables.
  */
-function xaBeX64PeepLabelInfoR2(xs, refM, flagM, seen, backM, preSlotM, preCopyM, prevIns) {
+// local
+function xaBeX64PeepLabelInfoR2(xs, refM, flagM, seen, backM, predM, prevIns) {
   if ((xs === null)) {
-    return [refM, flagM, backM, preSlotM, preCopyM];
+    return [refM, flagM, backM, predM];
   } else {
     const ins = head(xs);
+    const rest = tail(xs);
     const op = head(ins);
     switch (op) {
       case 0n:
       {
-        const l = nth(1n, ins);
-        return xaBeX64PeepLabelInfoR2(tail(xs), refM, (al_truthy(xaBeX64PeepFlagsDeadNextP(tail(xs), null, 8n)) ? mapPut(flagM, l, true) : flagM), mapPut(seen, l, true), backM, preSlotM, preCopyM, null);
+        const l = head(tail(ins));
+        return xaBeX64PeepLabelInfoR2(rest, refM, (al_truthy(xaBeX64PeepFlagsDeadNextP(rest, null, 8n)) ? mapPut(flagM, l, true) : flagM), mapPut(seen, l, true), backM, predM, null);
       }
       case 51n:
       {
-        return xaBeX64PeepLabelInfoR2(tail(xs), refM, flagM, seen, backM, preSlotM, preCopyM, prevIns);
+        return xaBeX64PeepLabelInfoR2(rest, refM, flagM, seen, backM, predM, prevIns);
       }
       case 5n:
       case 6n:
-      {
-        const l = nth(2n, ins);
-        return xaBeX64PeepLabelInfoR2(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, seen, (seen.has(l) ? mapPut(backM, l, true) : backM), mapPut(preSlotM, l, sym("bad")), mapPut(preCopyM, l, sym("bad")), null);
-      }
       case 7n:
       case 8n:
       {
-        const l = nth(1n, ins);
-        const ps = (
-          (pairp(prevIns) &&
-            (head(prevIns) === 3n) &&
-            (nth(1n, prevIns) === 5n) &&
-            (nth(2n, prevIns) < 0n) &&
-            (!(nth(3n, prevIns) === 5n)))
-            ? cons(nth(2n, prevIns), nth(3n, prevIns))
-            : null
+        const jcc = al_bool((op <= 6n));
+        const l = (al_truthy(jcc) ? nth(2n, ins) : head(tail(ins)));
+        const pred1 = (
+          al_truthy(xaBeX64PeepLocalLblP(l))
+            ? xaBeX64PeepNotePred(predM, l, (al_truthy(jcc) ? sym("bad") : xaBeX64PeepPredFact(prevIns)))
+            : predM
         );
-        const psm1 = ((ps === null) ? mapPut(preSlotM, l, sym("bad")) : ((!preSlotM.has(l)) ? mapPut(preSlotM, l, ps) : (al_equal(preSlotM.get(l), ps) ? preSlotM : mapPut(preSlotM, l, sym("bad")))));
-        const pc = (
-          (pairp(prevIns) &&
-            (head(prevIns) === 1n) &&
-            al_truthy((() => {
-              const d = nth(1n, prevIns);
-              const s = nth(2n, prevIns);
-              return (
-                al_bool((!(d === s))) &&
-                (
-                  al_bool((!(d === 4n))) &&
-                  (al_bool((!(d === 5n))) && (al_bool((!(s === 4n))) && al_bool((!(s === 5n)))))
-                )
-              );
-            })()))
-            ? cons(nth(1n, prevIns), nth(2n, prevIns))
-            : null
-        );
-        const pcm1 = ((pc === null) ? mapPut(preCopyM, l, sym("bad")) : ((!preCopyM.has(l)) ? mapPut(preCopyM, l, pc) : (al_equal(preCopyM.get(l), pc) ? preCopyM : mapPut(preCopyM, l, sym("bad")))));
-        return xaBeX64PeepLabelInfoR2(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, seen, (seen.has(l) ? mapPut(backM, l, true) : backM), psm1, pcm1, null);
+        return xaBeX64PeepLabelInfoR2(rest, (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, seen, (seen.has(l) ? mapPut(backM, l, true) : backM), pred1, null);
       }
       case 15n:
       case 16n:
-      {
-        const l = nth(2n, ins);
-        return xaBeX64PeepLabelInfoR2(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, seen, mapPut(backM, l, true), mapPut(preSlotM, l, sym("bad")), mapPut(preCopyM, l, sym("bad")), null);
-      }
       case 17n:
       case 47n:
       {
-        const l = nth(1n, ins);
-        return xaBeX64PeepLabelInfoR2(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, seen, mapPut(backM, l, true), mapPut(preSlotM, l, sym("bad")), mapPut(preCopyM, l, sym("bad")), null);
+        const l = ((op <= 16n) ? nth(2n, ins) : head(tail(ins)));
+        const pred1 = (al_truthy(xaBeX64PeepLocalLblP(l)) ? xaBeX64PeepNotePred(predM, l, sym("bad")) : predM);
+        return xaBeX64PeepLabelInfoR2(rest, (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, seen, mapPut(backM, l, true), pred1, null);
       }
       default:
       {
-        return xaBeX64PeepLabelInfoR2(tail(xs), refM, flagM, seen, backM, preSlotM, preCopyM, ins);
+        return xaBeX64PeepLabelInfoR2(rest, refM, flagM, seen, backM, predM, ins);
       }
     }
   }
@@ -14464,7 +14498,7 @@ function xaBeX64PeepLabelInfoR2(xs, refM, flagM, seen, backM, preSlotM, preCopyM
  * targets (`back-m`), returning `(list ref-m flag-m back-m)` so forward-only labels can safely intersect `copy-m`.
  */
 function xaBeX64PeepLabelInfoEx(xs, refM, flagM, seen, backM) {
-  const r = xaBeX64PeepLabelInfoR2(xs, refM, flagM, seen, backM, new Map(), new Map(), null);
+  const r = xaBeX64PeepLabelInfoR2(xs, refM, flagM, seen, backM, new Map(), null);
   return [nth(0n, r), nth(1n, r), nth(2n, r)];
 }
 
@@ -15331,7 +15365,7 @@ function xaBeX64PeepCopyIsect(cm1, cm2, acc) {
   return xaBeX64PeepAlIsect(cm1, cm2, acc);
 }
 
-/** Extract the back-edge map from `cfg-m` (either a bare map/nil or a `#(back-m pre-slot-m pre-copy-m ref0)` vector). */
+/** Extract the back-edge map from a bare map/nil or the peephole configuration vector. */
 function xaBeX64PeepCfgBm(cfg) {
   if (vecp(cfg)) {
     return al_vec_ref(cfg, 0n);
@@ -15345,15 +15379,17 @@ function xaBeX64PeepRecordEdgeEx(tgt, copyM, slotM, constM, backM, edgeCm) {
   const bm = xaBeX64PeepCfgBm(backM);
   if (((bm === null) || (!al_truthy(xaBeX64PeepLocalLblP(tgt))) || bm.has(tgt))) {
     return edgeCm;
-  } else if (edgeCm.has(tgt)) {
-    const prev = edgeCm.get(tgt);
-    return mapPut(edgeCm, tgt, [
-      xaBeX64PeepAlIsect(nth(0n, prev), copyM, null),
-      xaBeX64PeepAlIsect(nth(1n, prev), slotM, null),
-      xaBeX64PeepAlIsect(nth(2n, prev), constM, null)
-    ]);
   } else {
-    return mapPut(edgeCm, tgt, [copyM, slotM, constM]);
+    const prev = edgeCm.get(tgt);
+    return mapPut(edgeCm, tgt, (
+      (prev === null)
+        ? [copyM, slotM, constM]
+        : [
+          xaBeX64PeepAlIsect(head(prev), copyM, null),
+          xaBeX64PeepAlIsect(head(tail(prev)), slotM, null),
+          xaBeX64PeepAlIsect(nth(2n, prev), constM, null)
+        ]
+    ));
   }
 }
 
@@ -15541,7 +15577,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
     switch (op) {
       case 0n:
       {
-        const lbl = nth(1n, ins);
+        const lbl = head(tail(ins));
         const fallP = (
           pairp(acc)
             ? (() => {
@@ -15563,10 +15599,9 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
           const smIn = (al_truthy(fallP) ? xaBeX64PeepAlIsect(slotM, ecSm, null) : ecSm);
           const kmIn = (al_truthy(fallP) ? xaBeX64PeepAlIsect(constM, ecKm, null) : ecKm);
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cmIn, null, smIn, kmIn, null, backM, edgeCm, cons(ins, acc1));
-        } else if ((vecp(backM) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && (!(al_vec_ref(backM, 3n)).has(lbl)))) {
-          const psm = al_vec_ref(backM, 1n);
-          const pcm = al_vec_ref(backM, 2n);
-          const ps = psm.get(lbl);
+        } else if ((vecp(backM) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && (!(al_vec_ref(backM, 2n)).has(lbl)))) {
+          const fact = (al_vec_ref(backM, 1n)).get(lbl);
+          const ps = ((pairp(fact) && al_eq(head(fact), sym("slot"))) ? tail(fact) : null);
           const smIn = (
             (pairp(ps) &&
               (head(ps) >= safeSlotMin) &&
@@ -15578,7 +15613,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
               ? [ps]
               : null
           );
-          const pc = pcm.get(lbl);
+          const pc = ((pairp(fact) && al_eq(head(fact), sym("copy"))) ? tail(fact) : null);
           const cmIn = (
             (pairp(pc) &&
               ((!al_truthy(fallP)) ||
@@ -15604,7 +15639,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 1n:
       {
-        const d = nth(1n, ins);
+        const d = head(tail(ins));
         const s = nth(2n, ins);
         const sc = ((constM === null) ? null : xaBeX64PeepAlGet(s, constM));
         const fcl = (
@@ -15753,7 +15788,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 2n:
       {
-        const r = nth(1n, ins);
+        const r = head(tail(ins));
         const base = nth(2n, ins);
         const off = nth(3n, ins);
         if (((base === 5n) && (off < 0n) && (off >= safeSlotMin))) {
@@ -15786,7 +15821,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 3n:
       {
-        const base = nth(1n, ins);
+        const base = head(tail(ins));
         const off = nth(2n, ins);
         const r = nth(3n, ins);
         if ((!(base === 5n))) {
@@ -15812,7 +15847,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 4n:
       {
-        const r = nth(1n, ins);
+        const r = head(tail(ins));
         const imm = nth(2n, ins);
         const curK = ((constM === null) ? null : xaBeX64PeepAlGet(r, constM));
         if (((!(curK === null)) && al_equal(curK, imm))) {
@@ -15832,7 +15867,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 5n:
       {
-        const cc = nth(1n, ins);
+        const cc = head(tail(ins));
         const tgt = nth(2n, ins);
         const jtblFnP = (
           al_truthy(hasJtblP)
@@ -15841,16 +15876,16 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
               (
                 vecp(backM)
                   ? (
-                    (al_len(backM) > 3n)
+                    (al_len(backM) > 2n)
                       ? (() => {
-                        const r0 = al_vec_ref(backM, 3n);
+                        const r0 = al_vec_ref(backM, 2n);
                         return (al_bool((!(r0 === null))) && al_bool((al_len(r0) > 0n)));
                       })()
                       : null
                   )
                   : null
               ),
-              () => (vecp(backM) && (al_bool((al_len(backM) > 5n)) && al_bool((!(al_vec_ref(backM, 5n) === null)))))
+              () => (vecp(backM) && (al_bool((al_len(backM) > 4n)) && al_bool((!(al_vec_ref(backM, 4n) === null)))))
             )
         );
         const stJcc = (
@@ -15900,28 +15935,28 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 7n:
       {
-        if (al_truthy(xaBeX64PeepLeadingLblP(r1, nth(1n, ins)))) {
+        if (al_truthy(xaBeX64PeepLeadingLblP(r1, head(tail(ins))))) {
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
         } else if ((pairp(acc) &&
           (head(head(acc)) === 5n) &&
-          al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))) &&
+          al_truthy(xaBeX64PeepLocalLblP(head(tail(ins)))) &&
           al_truthy(xaBeX64PeepLeadingLblP(r1, nth(2n, head(acc)))))) {
-          const inv = [5n, xaBeX64InvertCc(nth(1n, head(acc))), nth(1n, ins)];
-          const ecm1 = xaBeX64PeepRecordEdgeEx(nth(1n, ins), copyM, slotM, constM, backM, edgeCm);
+          const inv = [5n, xaBeX64InvertCc(nth(1n, head(acc))), head(tail(ins))];
+          const ecm1 = xaBeX64PeepRecordEdgeEx(head(tail(ins)), copyM, slotM, constM, backM, edgeCm);
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, null, null, null, null, null, backM, ecm1, cons(inv, tail(acc)));
         } else {
-          const ecm1 = xaBeX64PeepRecordEdgeEx(nth(1n, ins), copyM, slotM, constM, backM, edgeCm);
+          const ecm1 = xaBeX64PeepRecordEdgeEx(head(tail(ins)), copyM, slotM, constM, backM, edgeCm);
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, null, null, null, null, null, backM, ecm1, cons(ins, acc));
         }
       }
       case 8n:
       {
-        const ecm1 = xaBeX64PeepRecordEdgeEx(nth(1n, ins), copyM, slotM, constM, backM, edgeCm);
+        const ecm1 = xaBeX64PeepRecordEdgeEx(head(tail(ins)), copyM, slotM, constM, backM, edgeCm);
         return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, null, null, null, null, null, backM, ecm1, cons(ins, acc));
       }
       case 10n:
       {
-        const r = nth(1n, ins);
+        const r = head(tail(ins));
         const imm = nth(2n, ins);
         if (((!(lastFlags === null)) &&
           al_eq(head(lastFlags), sym("cmp-ri")) &&
@@ -15934,7 +15969,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 13n:
       {
-        const r = nth(1n, ins);
+        const r = head(tail(ins));
         const imm = nth(2n, ins);
         if (((!(lastFlags === null)) &&
           al_eq(head(lastFlags), sym("test-ri")) &&
@@ -15947,7 +15982,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 22n:
       {
-        const a = nth(1n, ins);
+        const a = head(tail(ins));
         const b = nth(2n, ins);
         const bc = ((constM === null) ? null : xaBeX64PeepAlGet(b, constM));
         if ((numberp(bc) && al_truthy(xaBeX64I32Fits(bc)))) {
@@ -15963,7 +15998,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 28n:
       {
-        const a = nth(1n, ins);
+        const a = head(tail(ins));
         const b = nth(2n, ins);
         if (((!(lastFlags === null)) &&
           (a === b) &&
@@ -15981,7 +16016,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 15n:
       {
-        const r = nth(1n, ins);
+        const r = head(tail(ins));
         const lbl = nth(2n, ins);
         if ((pairp(r1) &&
           (head(head(r1)) === 2n) &&
@@ -16024,7 +16059,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
           return xaBeX64PeepRunEx(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(folded, acc));
         } else if ((pairp(r1) &&
           al_truthy((() => {
-            const d = nth(1n, ins);
+            const d = head(tail(ins));
             const base = nth(2n, ins);
             const ins1 = head(r1);
             return (
@@ -16056,7 +16091,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
                 : null
             );
           })()))) {
-          const d = nth(1n, ins);
+          const d = head(tail(ins));
           const base = nth(2n, ins);
           const ins1 = head(r1);
           const sum_2 = (nth(3n, ins) + ((head(ins1) === 11n) ? nth(2n, ins1) : al_wrap((0n - nth(2n, ins1)))));
@@ -16071,9 +16106,9 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
           }
         } else if ((pairp(r1) &&
           (head(head(r1)) === 23n) &&
-          (nth(1n, head(r1)) === nth(1n, ins)) &&
+          (nth(1n, head(r1)) === head(tail(ins))) &&
           al_truthy((() => {
-            const d = nth(1n, ins);
+            const d = head(tail(ins));
             const base = nth(2n, ins);
             const rawR2 = nth(2n, head(r1));
             const cmD = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
@@ -16116,7 +16151,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
                 : null
             );
           })()))) {
-          const d = nth(1n, ins);
+          const d = head(tail(ins));
           const base = nth(2n, ins);
           const cmD = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
           const r2 = xaBeX64PeepCopyRoot(nth(2n, head(r1)), cmD, 4n);
@@ -16125,7 +16160,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
           const li = (al_truthy(swp) ? base : r2);
           return xaBeX64PeepRunEx(cons([148n, d, lb, li, 0n, nth(3n, ins)], tail(r1)), refM, safeSlotMin, hasJtblP, cmD, andM, slotM, constM, null, backM, edgeCm, acc);
         } else {
-          const d = nth(1n, ins);
+          const d = head(tail(ins));
           const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
           const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
           const sm1 = (((nth(2n, ins) === 5n) && (nth(3n, ins) < 0n)) ? null : ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null)));
@@ -16146,7 +16181,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
           const lf1 = xaBeX64PeepFlagsOnDef(lastFlags, r);
           return xaBeX64PeepRunEx(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf1, backM, edgeCm, cons(fls, acc));
         } else {
-          const d = nth(1n, ins);
+          const d = head(tail(ins));
           const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
           const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
           const sm1 = (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n)) ? null : ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null)));
@@ -16157,7 +16192,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 145n:
       {
-        if (((nth(1n, ins) === 8n) &&
+        if (((head(tail(ins)) === 8n) &&
           (nth(2n, ins) === nth(3n, ins)) &&
           pairp(r1) &&
           (head(head(r1)) === 31n) &&
@@ -16197,14 +16232,14 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
           (nth(1n, head(r1)) === d) &&
           (!(d === 4n)) &&
           (!(d === 5n)))) {
-          return xaBeX64PeepRunEx(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, [sym("setcc"), lf0, d, nth(1n, ins)], backM, edgeCm, cons(head(r1), cons(ins, acc)));
+          return xaBeX64PeepRunEx(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, [sym("setcc"), lf0, d, head(tail(ins))], backM, edgeCm, cons(head(r1), cons(ins, acc)));
         } else {
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, km1, lf0, backM, edgeCm, cons(ins, acc));
         }
       }
       case 150n:
       {
-        const off = nth(1n, ins);
+        const off = head(tail(ins));
         const imm = nth(2n, ins);
         if (((off === 224n) && al_equal(imm, 0n))) {
           if ((!(xaBeX64PeepAlGet(-1n, constM) === null))) {
@@ -16221,7 +16256,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 71n:
       {
-        const off = nth(1n, ins);
+        const off = head(tail(ins));
         const r = nth(2n, ins);
         if (((off === 224n) && (!(constM === null)) && al_equal(xaBeX64PeepAlGet(r, constM), 0n))) {
           const km1 = ((!(xaBeX64PeepAlGet(-1n, constM) === null)) ? constM : cons(cons(-1n, true), constM));
@@ -16255,7 +16290,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       case 45n:
       {
         const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(-1n, constM, null));
-        if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
+        if (((head(tail(ins)) === 5n) || (nth(2n, ins) === 5n))) {
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, null, km1, lastFlags, backM, edgeCm, cons(ins, acc));
         } else {
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, km1, lastFlags, backM, edgeCm, cons(ins, acc));
@@ -16263,7 +16298,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 142n:
       {
-        const base = nth(1n, ins);
+        const base = head(tail(ins));
         const off = nth(2n, ins);
         if ((!(base === 5n))) {
           const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(-1n, constM, null));
@@ -16282,7 +16317,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       case 98n:
       case 115n:
       {
-        if ((!(nth(1n, ins) === 5n))) {
+        if ((!(head(tail(ins)) === 5n))) {
           const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(-1n, constM, null));
           return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, km1, lastFlags, backM, edgeCm, cons(ins, acc));
         } else {
@@ -16296,7 +16331,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       case 32n:
       case 33n:
       {
-        const d = nth(1n, ins);
+        const d = head(tail(ins));
         const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
         const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
         const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
@@ -16308,7 +16343,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       case 11n:
       case 12n:
       {
-        const d = nth(1n, ins);
+        const d = head(tail(ins));
         const dRoot = (((copyM === null) || (d === 4n) || (d === 5n)) ? d : xaBeX64PeepCopyRoot(d, copyM, 4n));
         const disp0 = ((op === 11n) ? nth(2n, ins) : al_wrap((0n - nth(2n, ins))));
         if (((!(d === 4n)) &&
@@ -16367,7 +16402,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       case 141n:
       case 143n:
       {
-        const d = nth(1n, ins);
+        const d = head(tail(ins));
         const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
         const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
         const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
@@ -16377,7 +16412,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 77n:
       {
-        const d = nth(1n, ins);
+        const d = head(tail(ins));
         const s = nth(2n, ins);
         const imm = nth(3n, ins);
         const sc = (
@@ -16420,7 +16455,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       case 139n:
       case 163n:
       {
-        const d = nth(1n, ins);
+        const d = head(tail(ins));
         const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
         const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
         const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
@@ -16434,15 +16469,15 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
       }
       case 9n:
       {
-        const tgt = nth(1n, ins);
+        const tgt = head(tail(ins));
         const svHit = al_or(
           xaBeX64PeepRtSvP(tgt),
           () => (
             vecp(backM)
               ? (
-                (al_len(backM) > 4n)
+                (al_len(backM) > 3n)
                   ? (() => {
-                    const svm = al_vec_ref(backM, 4n);
+                    const svm = al_vec_ref(backM, 3n);
                     return (al_bool((!(svm === null))) && al_bool(svm.has(tgt)));
                   })()
                   : null
@@ -16607,15 +16642,12 @@ function xaBeX64LvArityUseMask(k) {
 
 /** Return the exact conservative GPR use mask read by a direct call to `tgt` (using `call-arity-m` and known RT ABIs). */
 function xaBeX64LvCallUseMask(tgt, callArityM) {
+  const arity = ((callArityM === null) ? null : callArityM.get(tgt));
   if ((al_equal(tgt, "rt_tail_guard_chk") || al_equal(tgt, "rt_tail_guard"))) {
     return 65535n;
-  } else if (((!(callArityM === null)) && callArityM.has(tgt))) {
-    return xaBeX64LvArityUseMask(callArityM.get(tgt));
-  } else if ((stringp(tgt) &&
-    (al_len(tgt) >= 4n) &&
-    (al_at(tgt, 0n) === 114n) &&
-    (al_at(tgt, 1n) === 116n) &&
-    (al_at(tgt, 2n) === 95n))) {
+  } else if ((!(arity === null))) {
+    return xaBeX64LvArityUseMask(arity);
+  } else if ((stringp(tgt) && (al_len(tgt) >= 4n) && al_truthy(stringEqAt(tgt, 0n, "rt_")))) {
     if ((al_equal(tgt, "rt_prim_oob") ||
       al_equal(tgt, "rt_prim_oob_val") ||
       al_equal(tgt, "rt_gc_oom") ||
@@ -16680,7 +16712,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 7n:
     case 8n:
     {
-      const tgt = nth(1n, ins);
+      const tgt = head(tail(ins));
       const tbid = lblToBid.get(tgt);
       if ((!(tbid === null))) {
         const tr = liveInM.get(tbid);
@@ -16703,7 +16735,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     }
     case 9n:
     {
-      const tgt = nth(1n, ins);
+      const tgt = head(tail(ins));
       if (al_equal(tgt, "rt_tail_guard_chk")) {
         return 65535n;
       } else {
@@ -16712,11 +16744,11 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     }
     case 59n:
     {
-      return ((live & 61496n) | (63486n | al_wrap((1n << (nth(1n, ins) & 63n)))));
+      return ((live & 61496n) | (63486n | al_wrap((1n << (head(tail(ins)) & 63n)))));
     }
     case 1n:
     {
-      return ((live & (131071n ^ al_wrap((1n << (nth(1n, ins) & 63n))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
+      return ((live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
     case 2n:
     case 14n:
@@ -16724,14 +16756,14 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 135n:
     case 143n:
     {
-      return ((live & (131071n ^ al_wrap((1n << (nth(1n, ins) & 63n))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
+      return ((live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
     case 3n:
     case 39n:
     case 136n:
     case 144n:
     {
-      return (live | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+      return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
     case 4n:
     case 15n:
@@ -16742,12 +16774,12 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 93n:
     case 132n:
     {
-      return (live & (131071n ^ al_wrap((1n << (nth(1n, ins) & 63n)))));
+      return (live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n)))));
     }
     case 10n:
     case 13n:
     {
-      return ((live & 65535n) | al_wrap((1n << (nth(1n, ins) & 63n))));
+      return ((live & 65535n) | al_wrap((1n << (head(tail(ins)) & 63n))));
     }
     case 11n:
     case 12n:
@@ -16755,7 +16787,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 32n:
     case 33n:
     {
-      const db = al_wrap((1n << (nth(1n, ins) & 63n)));
+      const db = al_wrap((1n << (head(tail(ins)) & 63n)));
       if (al_truthy(xaPeepNopP(ins))) {
         return (live | db);
       } else {
@@ -16771,11 +16803,11 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     }
     case 18n:
     {
-      return (live | (16n | al_wrap((1n << (nth(1n, ins) & 63n)))));
+      return (live | (16n | al_wrap((1n << (head(tail(ins)) & 63n)))));
     }
     case 19n:
     {
-      return ((live & (131071n ^ al_wrap((1n << (nth(1n, ins) & 63n))))) | 16n);
+      return ((live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n))))) | 16n);
     }
     case 20n:
     {
@@ -16784,19 +16816,19 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 22n:
     case 28n:
     {
-      return ((live & 65535n) | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))));
+      return ((live & 65535n) | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))));
     }
     case 23n:
     case 24n:
     case 25n:
     case 26n:
     {
-      return ((live & 65535n) | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))));
+      return ((live & 65535n) | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))));
     }
     case 27n:
     case 163n:
     {
-      const d = nth(1n, ins);
+      const d = head(tail(ins));
       const s = nth(2n, ins);
       if ((d === s)) {
         return (live & (131071n ^ (65536n | al_wrap((1n << (d & 63n))))));
@@ -16807,7 +16839,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 29n:
     case 30n:
     {
-      return (live | (65536n | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))));
+      return (live | (65536n | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))));
     }
     case 34n:
     case 35n:
@@ -16818,11 +16850,11 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 138n:
     case 141n:
     {
-      return (live | al_wrap((1n << (nth(1n, ins) & 63n))));
+      return (live | al_wrap((1n << (head(tail(ins)) & 63n))));
     }
     case 37n:
     {
-      return (live | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))));
+      return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))));
     }
     case 40n:
     case 42n:
@@ -16830,13 +16862,13 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 120n:
     case 148n:
     {
-      return ((live & (131071n ^ al_wrap((1n << (nth(1n, ins) & 63n))))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+      return ((live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n))))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
     case 41n:
     case 43n:
     case 45n:
     {
-      return (live | (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))));
+      return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))));
     }
     case 52n:
     {
@@ -16852,23 +16884,23 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 78n:
     case 139n:
     {
-      return ((live & (131071n ^ al_wrap((1n << (nth(1n, ins) & 63n))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
+      return ((live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
     case 57n:
     case 58n:
     case 67n:
     {
-      return (live | (2n | al_wrap((1n << (nth(1n, ins) & 63n)))));
+      return (live | (2n | al_wrap((1n << (head(tail(ins)) & 63n)))));
     }
     case 63n:
     case 64n:
     {
-      return ((live & (131071n ^ 5n)) | (1n | al_wrap((1n << (nth(1n, ins) & 63n)))));
+      return ((live & (131071n ^ 5n)) | (1n | al_wrap((1n << (head(tail(ins)) & 63n)))));
     }
     case 65n:
     case 66n:
     {
-      return (live | (5n | al_wrap((1n << (nth(1n, ins) & 63n)))));
+      return (live | (5n | al_wrap((1n << (head(tail(ins)) & 63n)))));
     }
     case 68n:
     {
@@ -16876,16 +16908,16 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     }
     case 69n:
     {
-      return ((live & (131071n ^ (65536n | al_wrap((1n << (nth(1n, ins) & 63n)))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
+      return ((live & (131071n ^ (65536n | al_wrap((1n << (head(tail(ins)) & 63n)))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
     case 72n:
     case 73n:
     {
-      return (live | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+      return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
     case 74n:
     {
-      return ((live & 65535n) | (1n | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))));
+      return ((live & 65535n) | (1n | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))));
     }
     case 76n:
     {
@@ -16897,7 +16929,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     }
     case 142n:
     {
-      return (live | al_wrap((1n << (nth(1n, ins) & 63n))));
+      return (live | al_wrap((1n << (head(tail(ins)) & 63n))));
     }
     case 145n:
     {
@@ -16933,7 +16965,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 128n:
     case 151n:
     {
-      return (live | al_wrap((1n << (nth(1n, ins) & 63n))));
+      return (live | al_wrap((1n << (head(tail(ins)) & 63n))));
     }
     case 82n:
     case 83n:
@@ -17073,7 +17105,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       }
       case 9n:
       {
-        const tgt = nth(1n, ins);
+        const tgt = head(tail(ins));
         if (al_equal(tgt, "rt_tail_guard_chk")) {
           return xaBeX64LvBodyUd(rem, 65535n, (k | 65536n), callArityM);
         } else {
@@ -17082,7 +17114,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       }
       case 59n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 61496n) | (63486n | al_wrap((1n << (nth(1n, ins) & 63n))))), (k | 69575n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & 61496n) | (63486n | al_wrap((1n << (head(tail(ins)) & 63n))))), (k | 69575n), callArityM);
       }
       case 1n:
       case 2n:
@@ -17095,7 +17127,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 139n:
       case 143n:
       {
-        const db = al_wrap((1n << (nth(1n, ins) & 63n)));
+        const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(2n, ins) & 63n)))), (k | db), callArityM);
       }
       case 3n:
@@ -17105,7 +17137,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 72n:
       case 73n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM);
       }
       case 4n:
       case 15n:
@@ -17116,13 +17148,13 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 93n:
       case 132n:
       {
-        const db = al_wrap((1n << (nth(1n, ins) & 63n)));
+        const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         return xaBeX64LvBodyUd(rem, (u & (131071n ^ db)), (k | db), callArityM);
       }
       case 10n:
       case 13n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 65535n) | al_wrap((1n << (nth(1n, ins) & 63n)))), (k | 65536n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & 65535n) | al_wrap((1n << (head(tail(ins)) & 63n)))), (k | 65536n), callArityM);
       }
       case 11n:
       case 12n:
@@ -17130,7 +17162,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 32n:
       case 33n:
       {
-        const db = al_wrap((1n << (nth(1n, ins) & 63n)));
+        const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         if (al_truthy(xaPeepNopP(ins))) {
           return xaBeX64LvBodyUd(rem, (u | db), k, callArityM);
         } else {
@@ -17146,11 +17178,11 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       }
       case 18n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (16n | al_wrap((1n << (nth(1n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (16n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM);
       }
       case 19n:
       {
-        const db = al_wrap((1n << (nth(1n, ins) & 63n)));
+        const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | 16n), (k | db), callArityM);
       }
       case 20n:
@@ -17164,12 +17196,12 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 26n:
       case 28n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 65535n) | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), (k | 65536n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & 65535n) | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), (k | 65536n), callArityM);
       }
       case 27n:
       case 163n:
       {
-        const d = nth(1n, ins);
+        const d = head(tail(ins));
         const s = nth(2n, ins);
         if ((d === s)) {
           const db = (65536n | al_wrap((1n << (d & 63n))));
@@ -17181,7 +17213,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 29n:
       case 30n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (65536n | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (65536n | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))))), k, callArityM);
       }
       case 34n:
       case 35n:
@@ -17191,11 +17223,11 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 137n:
       case 138n:
       {
-        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (nth(1n, ins) & 63n)))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM);
       }
       case 141n:
       {
-        const d = nth(1n, ins);
+        const d = head(tail(ins));
         if ((pairp(rem) && (head(head(rem)) === 140n) && (nth(2n, head(rem)) === d))) {
           const db = al_wrap((1n << (d & 63n)));
           return xaBeX64LvBodyUd(tail(rem), ((u & (131071n ^ db)) | 65536n), (k | db), callArityM);
@@ -17212,11 +17244,11 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 128n:
       case 151n:
       {
-        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (nth(1n, ins) & 63n)))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM);
       }
       case 37n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM);
       }
       case 40n:
       case 42n:
@@ -17224,14 +17256,14 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 120n:
       case 148n:
       {
-        const db = al_wrap((1n << (nth(1n, ins) & 63n)));
+        const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), (k | db), callArityM);
       }
       case 41n:
       case 43n:
       case 45n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), k, callArityM);
       }
       case 52n:
       {
@@ -17246,17 +17278,17 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 58n:
       case 67n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (2n | al_wrap((1n << (nth(1n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (2n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM);
       }
       case 63n:
       case 64n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ 5n)) | (1n | al_wrap((1n << (nth(1n, ins) & 63n))))), (k | 5n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ 5n)) | (1n | al_wrap((1n << (head(tail(ins)) & 63n))))), (k | 5n), callArityM);
       }
       case 65n:
       case 66n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (5n | al_wrap((1n << (nth(1n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (5n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM);
       }
       case 68n:
       {
@@ -17264,12 +17296,12 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       }
       case 69n:
       {
-        const db = (65536n | al_wrap((1n << (nth(1n, ins) & 63n))));
+        const db = (65536n | al_wrap((1n << (head(tail(ins)) & 63n))));
         return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(2n, ins) & 63n)))), (k | db), callArityM);
       }
       case 74n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 65535n) | (1n | (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), (k | 65536n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & 65535n) | (1n | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), (k | 65536n), callArityM);
       }
       case 76n:
       {
@@ -19130,64 +19162,79 @@ function xaBeX64StubRewrite(xs, dropM, redirM, spliceM, acc) {
   }
 }
 
-/** Collect jump targets `(5/6/7/8)` and address-taken labels `(15/16)` into `(cons all-ref-m addr-ref-m)`. */
-function xaBeX64DdbCollectRefs(xs, allM, addrM) {
+/**
+ * Collect branch/address references and the only label shapes that may need CFG cleanup.
+ * Keep candidate trampolines until all RIP-relative references are known, including forward ones.
+ */
+// local
+function xaBeX64DdbIndex(xs, afterTerm, allM, addrM, dead, tramps) {
   if ((xs === null)) {
-    return cons(allM, addrM);
+    return [allM, addrM, dead, tramps];
   } else {
     const ins = head(xs);
+    const rest = tail(xs);
     const op = head(ins);
     switch (op) {
+      case 0n:
+      {
+        const l = nth(1n, ins);
+        if (al_truthy(xaBeX64PeepLocalLblP(l))) {
+          const next = ((rest === null) ? null : head(rest));
+          const dst = ((pairp(next) && (head(next) === 7n)) ? nth(1n, next) : null);
+          return xaBeX64DdbIndex(rest, afterTerm, allM, addrM, ((al_truthy(afterTerm) && (!allM.has(l))) ? cons(l, dead) : dead), (
+            ((!(dst === null)) && al_truthy(xaBeX64PeepLocalLblP(dst)) && (!(al_equal(l, dst))))
+              ? mapPut(tramps, l, dst)
+              : tramps
+          ));
+        } else {
+          return xaBeX64DdbIndex(rest, afterTerm, allM, addrM, dead, tramps);
+        }
+      }
       case 5n:
       case 6n:
       {
-        const t1 = nth(2n, ins);
-        return xaBeX64DdbCollectRefs(tail(xs), (allM.has(t1) ? allM : mapPut(allM, t1, true)), addrM);
+        const l = nth(2n, ins);
+        return xaBeX64DdbIndex(rest, null, (allM.has(l) ? allM : mapPut(allM, l, true)), addrM, dead, tramps);
       }
       case 7n:
       case 8n:
       {
-        const t1 = nth(1n, ins);
-        return xaBeX64DdbCollectRefs(tail(xs), (allM.has(t1) ? allM : mapPut(allM, t1, true)), addrM);
+        const l = nth(1n, ins);
+        return xaBeX64DdbIndex(rest, true, (allM.has(l) ? allM : mapPut(allM, l, true)), addrM, dead, tramps);
       }
       case 15n:
       case 16n:
       {
-        const t1 = nth(2n, ins);
-        return xaBeX64DdbCollectRefs(tail(xs), (allM.has(t1) ? allM : mapPut(allM, t1, true)), (addrM.has(t1) ? addrM : mapPut(addrM, t1, true)));
+        const l = nth(2n, ins);
+        return xaBeX64DdbIndex(rest, null, (allM.has(l) ? allM : mapPut(allM, l, true)), (addrM.has(l) ? addrM : mapPut(addrM, l, true)), dead, tramps);
+      }
+      case 21n:
+      case 60n:
+      case 75n:
+      {
+        return xaBeX64DdbIndex(rest, true, allM, addrM, dead, tramps);
+      }
+      case 51n:
+      {
+        return xaBeX64DdbIndex(rest, afterTerm, allM, addrM, dead, tramps);
       }
       default:
       {
-        return xaBeX64DdbCollectRefs(tail(xs), allM, addrM);
+        return xaBeX64DdbIndex(rest, null, allM, addrM, dead, tramps);
       }
     }
   }
 }
 
-/**
- * Fast O(N) prescan returning true iff `xs` contains an unreferenced local label immediately after an unconditional
- * terminator (so unreachable local-block DCE only allocates when a dead block actually exists).
- */
-function xaBeX64DdbHasDeadP(xs, afterTerm, refM) {
-  if ((xs === null)) {
+/** If every candidate is referenced, no local block can trigger dead-block reachability. */
+// local
+function xaBeX64DdbUnreferencedP(candidates, refs) {
+  if ((candidates === null)) {
     return null;
+  } else if ((!refs.has(head(candidates)))) {
+    return true;
   } else {
-    const ins = head(xs);
-    const op = head(ins);
-    if ((op === 0n)) {
-      const l = nth(1n, ins);
-      if ((al_truthy(afterTerm) && al_truthy(xaBeX64PeepLocalLblP(l)) && (!refM.has(l)))) {
-        return true;
-      } else {
-        return xaBeX64DdbHasDeadP(tail(xs), afterTerm, refM);
-      }
-    } else if ((op === 51n)) {
-      return xaBeX64DdbHasDeadP(tail(xs), afterTerm, refM);
-    } else if (((op === 7n) || (op === 8n) || (op === 21n) || (op === 60n) || (op === 75n))) {
-      return xaBeX64DdbHasDeadP(tail(xs), true, refM);
-    } else {
-      return xaBeX64DdbHasDeadP(tail(xs), null, refM);
-    }
+    return xaBeX64DdbUnreferencedP(tail(candidates), refs);
   }
 }
 
@@ -19270,26 +19317,14 @@ function xaBeX64DdbEmit(blks, i, nb, reach, acc) {
   }
 }
 
-/**
- * Collect empty local trampolines `(0 L1) (7 L2)` where `L1` and `L2` are distinct local labels and `L1` is not
- * address-taken or in `root-m`, so `L1` can be threaded and deleted before downstream `xa-peephole-o2` orphans it.
- */
-function xaBeX64DdbTramps(xs, rootM, m) {
-  if (((xs === null) || (tail(xs) === null))) {
-    return m;
+/** Exclude address-taken trampoline labels and caller-supplied roots from threading. */
+// local
+function xaBeX64DdbPruneTramps(labels, rootM, tramps) {
+  if ((labels === null)) {
+    return tramps;
   } else {
-    const i0 = head(xs);
-    const i1 = head(tail(xs));
-    if (((head(i0) === 0n) &&
-      al_truthy(xaBeX64PeepLocalLblP(nth(1n, i0))) &&
-      (!(rootM.has(nth(1n, i0)))) &&
-      (head(i1) === 7n) &&
-      al_truthy(xaBeX64PeepLocalLblP(nth(1n, i1))) &&
-      (!(al_equal(nth(1n, i0), nth(1n, i1)))))) {
-      return xaBeX64DdbTramps(tail(xs), rootM, mapPut(m, nth(1n, i0), nth(1n, i1)));
-    } else {
-      return xaBeX64DdbTramps(tail(xs), rootM, m);
-    }
+    const l = head(labels);
+    return xaBeX64DdbPruneTramps(tail(labels), rootM, (rootM.has(l) ? mapDel(tramps, l) : tramps));
   }
 }
 
@@ -19344,12 +19379,13 @@ function xaBeX64DropDeadBlks(ir, ref0) {
     return ir;
   } else {
     const r0 = ((ref0 === null) ? new Map() : ref0);
-    const rr0 = xaBeX64DdbCollectRefs(ir, r0, r0);
-    const tm = xaBeX64DdbTramps(ir, tail(rr0), new Map());
+    const idx = xaBeX64DdbIndex(ir, null, r0, r0, null, new Map());
+    const tm0 = nth(3n, idx);
+    const tm = ((al_len(tm0) === 0n) ? tm0 : xaBeX64DdbPruneTramps(mapKeys(tm0), nth(1n, idx), tm0));
     const tr = ((al_len(tm) === 0n) ? cons(ir, null) : xaBeX64DdbApplyTramps(ir, tm, null, null));
     const ir1 = head(tr);
-    const rr = (al_truthy(tail(tr)) ? xaBeX64DdbCollectRefs(ir1, r0, r0) : rr0);
-    if ((!(al_truthy(xaBeX64DdbHasDeadP(ir1, null, head(rr)))))) {
+    const rr = (al_truthy(tail(tr)) ? xaBeX64DdbIndex(ir1, null, r0, r0, null, new Map()) : idx);
+    if ((!(al_truthy(xaBeX64DdbUnreferencedP(nth(2n, rr), nth(0n, rr)))))) {
       return ir1;
     } else {
       const sp = xaBeX64LvSplit(ir1, null, null, 0n, null, null, null, null, null, new Map());
@@ -19360,7 +19396,7 @@ function xaBeX64DropDeadBlks(ir, ref0) {
       } else {
         const blks = xaAirListToVec(blksRaw);
         const nb = al_len(blks);
-        const sd = xaBeX64DdbSeed(blks, 0n, nb, tail(rr), null, new Map());
+        const sd = xaBeX64DdbSeed(blks, 0n, nb, nth(1n, rr), null, new Map());
         const reach = xaBeX64DdbBfs(blks, nb, l2b, head(sd), tail(sd));
         if ((al_len(reach) === nb)) {
           return ir1;
@@ -20217,54 +20253,61 @@ function xaBeX64MvPrescan(xs, cnt) {
 function xaBeX64MvUserCallP(tgt) {
   return (
     stringp(tgt)
-      ? (
-        ((al_len(tgt) >= 4n) &&
-          (al_at(tgt, 0n) === 120n) &&
-          (al_at(tgt, 1n) === 102n) &&
-          (al_at(tgt, 2n) === 110n) &&
-          (al_at(tgt, 3n) === 95n))
-          ? true
-          : al_or(
-            xaBeX64PeepRtSvP(tgt),
-            () => (() => {
-              switch (tgt) {
-                case "rt_cmp_i":
-                case "rt_alloc":
-                case "rt_alloc_clo":
-                case "rt_f64_box":
-                case "rt_f64_box_slow":
-                case "rt_f64_unbox":
-                case "rt_i64_to_val":
-                case "rt_u64_to_val":
-                case "rt_val_to_i64":
-                case "rt_rem_slot":
-                case "rt_b_map_has":
-                case "rt_b_lt":
-                case "rt_b_gt":
-                case "rt_b_le":
-                case "rt_b_ge":
-                case "rt_b_num_eq":
-                case "rt_b_add":
-                case "rt_b_sub":
-                case "rt_b_mul":
-                case "rt_b_vec_set":
-                case "rt_b_vec_len":
-                case "rt_b_append":
-                case "rt_b_assoc":
-                case "rt_b_member":
-                {
-                  return true;
-                }
-                default:
-                {
-                  return null;
-                }
+      ? al_or(
+        stringEqAt(tgt, 0n, "xfn_"),
+        () => al_or(
+          xaBeX64PeepRtSvP(tgt),
+          () => (() => {
+            switch (tgt) {
+              case "rt_cmp_i":
+              case "rt_alloc":
+              case "rt_alloc_clo":
+              case "rt_f64_box":
+              case "rt_f64_box_slow":
+              case "rt_f64_unbox":
+              case "rt_i64_to_val":
+              case "rt_u64_to_val":
+              case "rt_val_to_i64":
+              case "rt_rem_slot":
+              case "rt_b_map_has":
+              case "rt_b_lt":
+              case "rt_b_gt":
+              case "rt_b_le":
+              case "rt_b_ge":
+              case "rt_b_num_eq":
+              case "rt_b_add":
+              case "rt_b_sub":
+              case "rt_b_mul":
+              case "rt_b_vec_set":
+              case "rt_b_vec_len":
+              case "rt_b_append":
+              case "rt_b_assoc":
+              case "rt_b_member":
+              {
+                return true;
               }
-            })()
-          )
+              default:
+              {
+                return null;
+              }
+            }
+          })()
+        )
       )
       : null
   );
+}
+
+/** Classify a direct call as forcing the marker live, killing it, or passing through its liveness. */
+// local
+function xaBeX64MvCallEffect(tgt, svM) {
+  if ((!al_truthy(xaBeX64MvUserCallP(tgt)))) {
+    return sym("live");
+  } else if ((al_truthy(xaBeX64PeepRtSvP(tgt)) || ((!(svM === null)) && svM.has(tgt)))) {
+    return sym("dead");
+  } else {
+    return sym("pass");
+  }
 }
 
 /**
@@ -20306,14 +20349,19 @@ function xaBeX64MvStep(ins, live, lblToBid, liveInM, svM) {
     }
     case 9n:
     {
-      const tgt = nth(1n, ins);
-      if ((al_truthy(xaBeX64MvUserCallP(tgt)) &&
-        (al_truthy(xaBeX64PeepRtSvP(tgt)) || ((!(svM === null)) && svM.has(tgt))))) {
-        return null;
-      } else if (al_truthy(xaBeX64MvUserCallP(tgt))) {
-        return live;
-      } else {
-        return true;
+      switch (xaBeX64MvCallEffect(head(tail(ins)), svM)) {
+        case sym("live"):
+        {
+          return true;
+        }
+        case sym("dead"):
+        {
+          return null;
+        }
+        default:
+        {
+          return live;
+        }
       }
     }
     case 7n:
@@ -20339,47 +20387,146 @@ function xaBeX64MvStep(ins, live, lblToBid, liveInM, svM) {
   }
 }
 
-/** Walk a block's reversed instructions backward to compute its 1-bit `gs:[224]` MV-marker live-in. */
-function xaBeX64MvBlkIn(revInsts, live, lblToBid, liveInM, svM) {
+/**
+ * Summarize MV live-in as true or the OR of a list of successor block ids (nil means false).
+ * Writes discard the downstream expression; reads and unknown exits replace it with true.
+ */
+// local
+function xaBeX64MvBlkDeps(revInsts, deps, lblToBid, svM) {
   if ((revInsts === null)) {
-    return live;
+    return deps;
   } else {
-    return xaBeX64MvBlkIn(tail(revInsts), xaBeX64MvStep(head(revInsts), live, lblToBid, liveInM, svM), lblToBid, liveInM, svM);
+    const ins = head(revInsts);
+    const op = head(ins);
+    const deps1 = (() => {
+      switch (op) {
+        case 150n:
+        {
+          if (((head(tail(ins)) === 224n) && al_equal(nth(2n, ins), 0n))) {
+            return null;
+          } else {
+            return deps;
+          }
+        }
+        case 71n:
+        {
+          if ((head(tail(ins)) === 224n)) {
+            return null;
+          } else {
+            return deps;
+          }
+        }
+        case 70n:
+        {
+          if ((nth(2n, ins) === 224n)) {
+            return true;
+          } else {
+            return deps;
+          }
+        }
+        case 21n:
+        case 59n:
+        case 60n:
+        {
+          return true;
+        }
+        case 9n:
+        {
+          switch (xaBeX64MvCallEffect(head(tail(ins)), svM)) {
+            case sym("live"):
+            {
+              return true;
+            }
+            case sym("dead"):
+            {
+              return null;
+            }
+            default:
+            {
+              return deps;
+            }
+          }
+        }
+        case 7n:
+        case 8n:
+        {
+          const bid = lblToBid.get(head(tail(ins)));
+          if ((bid === null)) {
+            return true;
+          } else {
+            return [bid];
+          }
+        }
+        case 5n:
+        case 6n:
+        {
+          if (al_eq(deps, true)) {
+            return true;
+          } else {
+            const bid = lblToBid.get(nth(2n, ins));
+            if ((bid === null)) {
+              return true;
+            } else {
+              return cons(bid, deps);
+            }
+          }
+        }
+        default:
+        {
+          return deps;
+        }
+      }
+    })();
+    return xaBeX64MvBlkDeps(tail(revInsts), deps1, lblToBid, svM);
   }
 }
 
-/** One backward sweep of 1-bit `gs:[224]` MV-marker liveness across blocks `nb-1 .. 0`. */
-function xaBeX64MvSweep(blks, i, nb, lblToBid, liveInM, svM, chg) {
+/** Decode MV block dependencies once rather than interpreting the whole IR on every sweep. */
+// local
+function xaBeX64MvDepsVec(blks, i, nb, lblToBid, svM, acc) {
   if ((i < 0n)) {
-    return cons(liveInM, chg);
+    return xaAirListToVec(acc);
   } else {
     const blk = al_vec_ref(blks, i);
-    const ftP = al_at(blk, 3n);
-    const ftIn = (
-      al_truthy(ftP)
-        ? (al_bool((al_wrap((i + 1n)) < nb)) && al_bool((!(liveInM.get(al_wrap((i + 1n))) === null))))
-        : null
-    );
-    const oldIn = al_bool((!(liveInM.get(i) === null)));
-    const newIn = xaBeX64MvBlkIn(al_at(blk, 2n), ftIn, lblToBid, liveInM, svM);
-    if (al_eq(newIn, oldIn)) {
-      return xaBeX64MvSweep(blks, al_wrap((i - 1n)), nb, lblToBid, liveInM, svM, chg);
-    } else {
-      return xaBeX64MvSweep(blks, al_wrap((i - 1n)), nb, lblToBid, mapPut(liveInM, i, newIn), svM, true);
-    }
+    const next = al_wrap((i + 1n));
+    const ft = ((al_truthy(al_vec_ref(blk, 3n)) && (next < nb)) ? [next] : null);
+    const deps = xaBeX64MvBlkDeps(al_vec_ref(blk, 2n), ft, lblToBid, svM);
+    return xaBeX64MvDepsVec(blks, al_wrap((i - 1n)), nb, lblToBid, svM, cons(deps, acc));
   }
 }
 
-/** Iterate 1-bit `gs:[224]` MV-marker backward liveness to a fixed point (bounded at 24 passes). */
-function xaBeX64MvSolve(blks, nb, lblToBid, liveInM, svM, iter) {
-  if ((iter >= 24n)) {
+/** Evaluate the summary on the current sweep's live-in values. */
+// local
+function xaBeX64MvDepsLiveP(deps, liveInM) {
+  if (al_eq(deps, true)) {
+    return true;
+  } else if ((deps === null)) {
     return null;
+  } else if (al_truthy(liveInM.get(head(deps)))) {
+    return true;
   } else {
-    const sr = xaBeX64MvSweep(blks, al_wrap((nb - 1n)), nb, lblToBid, liveInM, svM, null);
-    if (al_truthy(tail(sr))) {
-      return xaBeX64MvSolve(blks, nb, lblToBid, head(sr), svM, al_wrap((iter + 1n)));
+    return xaBeX64MvDepsLiveP(tail(deps), liveInM);
+  }
+}
+
+/** Iterate MV-marker liveness backwards with the original 24-sweep fail-closed cap. */
+// local
+function xaBeX64MvSolve(depVec, i, last, liveInM, iter, chg) {
+  if ((i < 0n)) {
+    if ((!al_truthy(chg))) {
+      return liveInM;
+    } else if ((iter >= 23n)) {
+      return null;
     } else {
-      return head(sr);
+      return xaBeX64MvSolve(depVec, last, last, liveInM, al_wrap((iter + 1n)), null);
+    }
+  } else {
+    const oldIn = al_bool((!(liveInM.get(i) === null)));
+    const newIn = xaBeX64MvDepsLiveP(al_vec_ref(depVec, i), liveInM);
+    if (al_eq(newIn, oldIn)) {
+      return xaBeX64MvSolve(depVec, al_wrap((i - 1n)), last, liveInM, iter, chg);
+    } else {
+      return xaBeX64MvSolve(depVec, al_wrap((i - 1n)), last, mapPut(liveInM, i, newIn), iter, true);
     }
   }
 }
@@ -20402,23 +20549,21 @@ function xaBeX64MvRwBlk(revInsts, live, lblToBid, liveInM, svM, out) {
   }
 }
 
-/** Concatenate rewritten blocks after dead `(150 224 0)` elimination. */
-function xaBeX64MvEmitBlks(blks, i, nb, lblToBid, liveInM, svM, acc) {
-  if ((i >= nb)) {
-    return reverse(acc);
+/** Prepend the rewritten reversed blocks directly onto their final suffix. */
+// local
+function xaBeX64MvEmitBlks(blks, i, nb, lblToBid, liveInM, svM, out) {
+  if ((i < 0n)) {
+    return out;
   } else {
     const blk = al_vec_ref(blks, i);
-    const ftP = al_at(blk, 3n);
+    const ftP = al_vec_ref(blk, 3n);
     const ftIn = (
       al_truthy(ftP)
         ? (al_bool((al_wrap((i + 1n)) < nb)) && al_bool((!(liveInM.get(al_wrap((i + 1n))) === null))))
         : null
     );
-    const rw = xaBeX64MvRwBlk(al_at(blk, 2n), ftIn, lblToBid, liveInM, svM, null);
-    const __th_1 = acc;
-    const __th_2 = xaRevPrepend(al_at(blk, 1n), __th_1);
-    const __th_3 = xaRevPrepend(rw, __th_2);
-    return xaBeX64MvEmitBlks(blks, al_wrap((i + 1n)), nb, lblToBid, liveInM, svM, __th_3);
+    const rw = xaBeX64MvRwBlk(al_vec_ref(blk, 2n), ftIn, lblToBid, liveInM, svM, out);
+    return xaBeX64MvEmitBlks(blks, al_wrap((i - 1n)), nb, lblToBid, liveInM, svM, xaAppendFast(al_vec_ref(blk, 1n), rw));
   }
 }
 
@@ -20440,11 +20585,13 @@ function xaBeX64DeadMvClear(ir, fr, svM) {
     } else {
       const blks = xaAirListToVec(blksRaw);
       const nb = al_len(blks);
-      const liveInM = xaBeX64MvSolve(blks, nb, lblToBid, new Map(), svM, 0n);
+      const last = al_wrap((nb - 1n));
+      const deps = xaBeX64MvDepsVec(blks, last, nb, lblToBid, svM, null);
+      const liveInM = xaBeX64MvSolve(deps, last, last, new Map(), 0n, null);
       if ((liveInM === null)) {
         return ir;
       } else {
-        return xaBeX64MvEmitBlks(blks, 0n, nb, lblToBid, liveInM, svM, null);
+        return xaBeX64MvEmitBlks(blks, last, nb, lblToBid, liveInM, svM, null);
       }
     }
   }
@@ -20464,9 +20611,9 @@ function xaBeX64PeepholeSv(irList, fr, hasJtblP, hasFpGetP, cmodIn, cmodOut, col
         ? xaBeX64PeepCollectDataLbls(xaCmodXcmdata(cmodOut), ((cmodIn === null) ? null : xaCmodXcmdata(cmodIn)), new Map())
         : new Map()
     );
-    const li = xaBeX64PeepLabelInfoR2(irList, ref0, new Map(), new Map(), ref0, new Map(), new Map(), null);
+    const li = xaBeX64PeepLabelInfoR2(irList, ref0, new Map(), new Map(), ref0, new Map(), null);
     const refM = cons(nth(0n, li), nth(1n, li));
-    const cfgM = [nth(2n, li), nth(3n, li), nth(4n, li), ref0, svM, hasJtblP];
+    const cfgM = [nth(2n, li), nth(3n, li), ref0, svM, hasJtblP];
     const safeSlotMin = (al_truthy(hasFpGetP) ? 0n : ((xaBeX64FrAllocaBase(fr) < 0n) ? xaBeX64FrTmp3(fr) : -1000000000n));
     const p1 = xaBeX64PeepRunEx(irList, refM, safeSlotMin, null, null, null, null, null, null, cfgM, new Map(), null);
     const pre = xaBeX64LlPrescan(p1, 2n, null, new Map());
@@ -22603,7 +22750,7 @@ function xaBeX64ColdLblSet(ord, blks, bjoinM, blkLblMap, m) {
         )
         : null
     );
-    return xaBeX64ColdLblSet(tail(ord), blks, bjoinM, blkLblMap, (al_truthy(coldP) ? mapPut(m, blkLblMap.get(bid), true) : new Map()));
+    return xaBeX64ColdLblSet(tail(ord), blks, bjoinM, blkLblMap, (al_truthy(coldP) ? mapPut(m, xaBeX64BlockLabel(blkLblMap, bid), true) : new Map()));
   }
 }
 
@@ -23769,8 +23916,9 @@ function xaBeX64EmitFnBodySv(airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMap,
   const st1 = xaBeX64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0);
   const st2 = xaBeX64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1);
   const st3 = xaBeX64LowerBlksLoop(head(layout), airLFn, ctx, st2);
-  const irRaw = xaAppendFast(reverse(nth(0n, st3)), reverse(nth(1n, st3)));
-  const coldFirst = xaBeX64GcdLast(nth(1n, st3));
+  const coldIr = reverse(nth(1n, st3));
+  const irRaw = xaRevPrepend(nth(0n, st3), coldIr);
+  const coldFirst = ((coldIr === null) ? null : head(coldIr));
   const coldSet0 = xaBeX64ColdLblSet(head(layout), blks, bjoinM, blkLblMap, new Map());
   const gcdColdM = (
     (pairp(coldFirst) && (head(coldFirst) === 0n))
@@ -24148,17 +24296,6 @@ function xaBeX64Gcd(ir, fr, cmodIn, cmodOut, coldFirst) {
   }
 }
 
-/** Last element of a list (the first instruction of a reversed cold-code accumulator), or nil. */
-function xaBeX64GcdLast(xs) {
-  if ((xs === null)) {
-    return null;
-  } else if ((tail(xs) === null)) {
-    return head(xs);
-  } else {
-    return xaBeX64GcdLast(tail(xs));
-  }
-}
-
 /**
  * Index in XS of the first label instruction matching COLD-SPEC (a single `(0 lbl)` instruction or a map of cold
  * label names -> t) that starts the out-of-line cold code, or a huge index when absent.
@@ -24349,7 +24486,7 @@ function xaBeX64CompileFnRaSv(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, 
     const entryAliases = xaBeX64FnEntryAliases(fattrs, null);
     const blks = xaAirFnBlocks(airLFn);
     const nblks = xaAirVNblks(blks);
-    const blRes = xaBeX64AllocBlkLbls(0n, nblks, new Map(), cmod);
+    const blRes = xaBeX64ReserveBlkLbls(nblks, cmod);
     const blkLblMap = head(blRes);
     const cmod1 = tail(blRes);
     const locMap = xaAirRaResLocMap(raRes);
@@ -27732,6 +27869,16 @@ function xaBeX64Selftest() {
   const p2DropInv = xaBeX64Peephole([[0n, "xfn_drop_inv"], [10n, 7n, 0n], [5n, "e", 10n], [7n, 10n], [0n, 10n], [1n, 0n, 7n], [21n]], sxSpFr, null, null);
   const p2SvOnlyM = mapPut(new Map(), "xfn_sv", true);
   const p2DdbRes = xaBeX64DropDeadBlks([[0n, "xfn_ddb"], [4n, 0n, 1n], [21n], [0n, 99n], [7n, "xfn_98"]], null);
+  const p2DdbAddr = [
+    [0n, "xfn_ddb_addr"],
+    [5n, "e", 99n],
+    [21n],
+    [0n, 99n],
+    [7n, 100n],
+    [0n, 100n],
+    [15n, 0n, 99n],
+    [21n]
+  ];
   const p2JtblNostatic = xaBeX64PeepRunEx([
     [0n, "xfn_jtbl_ns"],
     [4n, 7n, 0n],
@@ -27742,7 +27889,7 @@ function xaBeX64Selftest() {
     [0n, 10n],
     [4n, 0n, 99n],
     [21n]
-  ], cons(mapPut(new Map(), 10n, true), new Map()), -1000000000n, null, null, null, null, null, null, [new Map(), new Map(), new Map(), mapPut(new Map(), "xjta_0", true), null, true], new Map(), null);
+  ], cons(mapPut(new Map(), 10n, true), new Map()), -1000000000n, null, null, null, null, null, null, [new Map(), new Map(), mapPut(new Map(), "xjta_0", true), null, true], new Map(), null);
   const p2CcwRax = xaBeX64CcwScanHot([[2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]], [cons(3n, -16n)], -16n, new Map(), new Map(), 0n, new Map(), new Map());
   const p2ExtTg = xaBeX64ExtTailLbls([[0n, 10n], [7n, "rt_tail_guard"], [0n, 20n], [7n, "xfn_other"]], new Map());
   const peep2Ok = (
@@ -27774,86 +27921,90 @@ function xaBeX64Selftest() {
                                                       ? (
                                                         (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbRes, [0n, 99n]))))
                                                           ? (
-                                                            al_truthy(xaBeX64IrHasExactOpP(p2JtblNostatic, [5n, "e", 10n]))
+                                                            al_equal(xaBeX64DropDeadBlks(p2DdbAddr, null), p2DdbAddr)
                                                               ? (
-                                                                (!(p2CcwRax === null))
+                                                                al_truthy(xaBeX64IrHasExactOpP(p2JtblNostatic, [5n, "e", 10n]))
                                                                   ? (
-                                                                    (!((nth(0n, p2CcwRax) & 1n) === 0n))
+                                                                    (!(p2CcwRax === null))
                                                                       ? (
-                                                                        (!p2ExtTg.has(10n))
+                                                                        (!((nth(0n, p2CcwRax) & 1n) === 0n))
                                                                           ? (
-                                                                            p2ExtTg.has(20n)
+                                                                            (!p2ExtTg.has(10n))
                                                                               ? (
-                                                                                al_truthy(xaBeX64IrHasOpP(p2Cs, 76n))
+                                                                                p2ExtTg.has(20n)
                                                                                   ? (
-                                                                                    (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 140n))))
+                                                                                    al_truthy(xaBeX64IrHasOpP(p2Cs, 76n))
                                                                                       ? (
-                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 141n))))
+                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 140n))))
                                                                                           ? (
-                                                                                            al_truthy(xaBeX64IrHasOpP(p2Sl, 44n))
+                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 141n))))
                                                                                               ? (
-                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2Sl, 34n))))
+                                                                                                al_truthy(xaBeX64IrHasOpP(p2Sl, 44n))
                                                                                                   ? (
-                                                                                                    al_truthy(xaBeX64IrHasOpP(p2Ng, 61n))
+                                                                                                    (!(al_truthy(xaBeX64IrHasOpP(p2Sl, 34n))))
                                                                                                       ? (
-                                                                                                        (xaBeX64IrCountOp(p2DupCmp, 10n, 0n) === 1n)
+                                                                                                        al_truthy(xaBeX64IrHasOpP(p2Ng, 61n))
                                                                                                           ? (
-                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2Lr, [16n, 0n, "g_sym"]))
+                                                                                                            (xaBeX64IrCountOp(p2DupCmp, 10n, 0n) === 1n)
                                                                                                               ? (
-                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Lr, [44n, 1n, 2n, 3n, 8n]))
+                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Lr, [16n, 0n, "g_sym"]))
                                                                                                                   ? (
-                                                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2Lv, [1n, 8n, 7n]))))
+                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lr, [44n, 1n, 2n, 3n, 8n]))
                                                                                                                       ? (
-                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2Lv, 140n))))
+                                                                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2Lv, [1n, 8n, 7n]))))
                                                                                                                           ? (
-                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2Lv, [5n, "b", 1n]))
+                                                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2Lv, 140n))))
                                                                                                                               ? (
-                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Lv, [14n, 0n, 7n, 8n]))
+                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Lv, [5n, "b", 1n]))
                                                                                                                                   ? (
-                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lv, [163n, 0n, 0n]))
+                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lv, [14n, 0n, 7n, 8n]))
                                                                                                                                       ? (
-                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [10n, 7n, 7n]))
+                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Lv, [163n, 0n, 0n]))
                                                                                                                                           ? (
-                                                                                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [1n, 1n, 7n]))))
+                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [10n, 7n, 7n]))
                                                                                                                                               ? (
-                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [10n, 1n, 0n]))
+                                                                                                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [1n, 1n, 7n]))))
                                                                                                                                                   ? (
-                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [1n, 1n, 7n]))
+                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [10n, 1n, 0n]))
                                                                                                                                                       ? (
-                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2DblMov, [148n, 0n, 8n, 7n, 0n, 0n]))
+                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [1n, 1n, 7n]))
                                                                                                                                                           ? (
-                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2DblLea, [148n, 0n, 8n, 8n, 0n, 0n]))
+                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2DblMov, [148n, 0n, 8n, 7n, 0n, 0n]))
                                                                                                                                                               ? (
-                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Boom5, [148n, 0n, 8n, 8n, 0n, 0n]))
+                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2DblLea, [148n, 0n, 8n, 8n, 0n, 0n]))
                                                                                                                                                                   ? (
-                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Jmps, [1n, 0n, 1n]))
+                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Boom5, [148n, 0n, 8n, 8n, 0n, 0n]))
                                                                                                                                                                       ? (
-                                                                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2RiprR11, 17n))))
+                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Jmps, [1n, 0n, 1n]))
                                                                                                                                                                           ? (
-                                                                                                                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprMv11, [17n, "ext_g", 11n]))))
+                                                                                                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2RiprR11, 17n))))
                                                                                                                                                                               ? (
-                                                                                                                                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprChain11, [17n, "ext_g", 11n]))))
+                                                                                                                                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprMv11, [17n, "ext_g", 11n]))))
                                                                                                                                                                                   ? (
-                                                                                                                                                                                    pairp(nth(0n, p2RiprJitMv))
+                                                                                                                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprChain11, [17n, "ext_g", 11n]))))
                                                                                                                                                                                       ? (
-                                                                                                                                                                                        pairp(nth(0n, p2RiprJitCh))
+                                                                                                                                                                                        pairp(nth(0n, p2RiprJitMv))
                                                                                                                                                                                           ? (
-                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [140n, "l", 8n]))
+                                                                                                                                                                                            pairp(nth(0n, p2RiprJitCh))
                                                                                                                                                                                               ? (
-                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [141n, 8n]))
+                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [140n, "l", 8n]))
                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [6n, "ge", 10n]))
+                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [141n, 8n]))
                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2SetccLive, 10n))))
+                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [6n, "ge", 10n]))
                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2SetccLive, 10n))))
                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                        (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
-                                                                                                                                                                                                                          ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
+                                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                            (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
+                                                                                                                                                                                                                              ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
+                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                          )
                                                                                                                                                                                                                           : null
                                                                                                                                                                                                                       )
                                                                                                                                                                                                                       : null
