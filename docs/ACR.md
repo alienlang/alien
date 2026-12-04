@@ -15,6 +15,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
   - `lib/acr_supervisor.aln` (`(import acr_supervisor)`): `link`, `unlink`, `trap-exit`, `exit-actor`, `start-supervisor`, `start-supervisor-opts` (`one-for-one`, `one-for-all`, `rest-for-one`, sliding restart-intensity windows `max-restarts` within `max-seconds`).
   - [`lib/acr_net.aln`](../lib/acr_net.aln) (`(import acr_net)`): TCP over IPv4/IPv6, UDP over IPv4/IPv6, and DNS (A and AAAA queries).
   - [`lib/acr_http.aln`](../lib/acr_http.aln) (`(import acr_http)`): HTTP/1.1 client and supervised server, keep-alive, routing, chunked output, and Server-Sent Events (SSE).
+  - [`lib/acr_tls.aln`](../lib/acr_tls.aln) (`(import acr_tls)`): Zero-dependency pure-Alien RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, HKDF-SHA256, SHA-512, Ed25519, structural X.509 SPKI key pinning, OpenSSL 3.x interop) and HTTPS client/server.
 - **Tests & benchmarks**:
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln).
@@ -67,7 +68,7 @@ ACR uses two I/O subsystems to park green actors waiting on supported kernel ope
 
 `src/xa_acr_pass.aln` runs on AIR-L after Stage 1 optimization and before register allocation (on both x86-64 via `src/xa_acr_compile.aln` and AArch64 via `src/xa_acr_compile_a64.aln`):
 
-1. **Static feature audit (fail-closed)**: Walks user `call.rt`, `tailcall.rt`, `h.clo.new`, `l.sym.addr`, quotes, data, and `bclo-refs`. Rejects distributed TCP nodes (`node-listen`, `node-connect`), in-process JIT and its sandboxes (`xa-jit-call`, `xa-jit-sandbox*`), and `mmap-file`.
+1. **Static feature audit (fail-closed)**: Walks user `call.rt`, `tailcall.rt`, `h.clo.new`, `l.sym.addr`, quotes, data, and `bclo-refs`. Rejects in-process JIT and its sandboxes (`xa-jit-call`, `xa-jit-sandbox*`) and `mmap-file` (distributed TCP nodes `node-listen`/`node-connect` are rewritten onto non-blocking ACR dirty-I/O + HMAC-SHA256 peer transport).
 2. **Runtime rewriting**: Rewrites stock actor and parallel builtins (including first-class closures), routes `unix-*` and `acr_net` hooks to the `epoll` reactor, and routes supported filesystem, stdin and subprocess operations to the dirty pool. Supervision and networking hooks lower directly to `call.rt` or `tailcall.rt`.
 3. **Preemption checkpoint insertion**: Finds every AIR-L cycle header via 3-color DFS, verifies no cycle header takes raw `ptr` block parameters, inserts ordinary GC-safepoint `(call.rt (sym rt_acr_poll))` at entry block 0 and every cycle header (omitted only when `--acr-coop` is explicitly requested), and verifies the module with `xa-air-verify-mod-opts`. On x86-64, the `rt_acr_poll` fast path is 3 instructions (`sub qword ptr gs:[122880], 1; jle rt_acr_poll_slow; ret`).
 4. **Post-RA CFG verification**: Runs `xa-acr-verify-post-ra-cfg` after register allocation and peephole optimization on every user function, verifying complete jump-table target coverage (`xjta_*`/`xjtd_*`), zero poll-free cycles, zero unpolled external or indirect tail-jumps from entry or labeled 0-indegree roots, and a finite straight-line bound (`<= 100000` instructions).
@@ -112,12 +113,12 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 
 ### Test gates (`make test-acr`, `make test-acr-a64`)
 
-- **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln))**: **92/92 passed, 0 failures, 0 skips**. The fixture matrix covers `-O1`/`-O2` and `W=1`/`W=4`; the suite also covers fairness, work stealing, pooling, 10,000 live actors (`--scale-100k` selects 100,000), stock parity, fail-closed rejections (including CLI flags ACR cannot honor), and actor lifecycle and I/O regressions.
-- **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln))**: **22/22 passed, 0 failures**. Includes supervision, TCP and Unix socket I/O, killing actors during I/O, structured parallelism, HTTP/SSE, UDP/IPv6/DNS, subprocess and stdin offload, and reactor-close and self-kill regressions.
+- **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln))**: **111/111 passed, 0 failures, 0 skips**. The fixture matrix covers `-O1`/`-O2` and `W=1`/`W=4`; the suite also covers fairness, work stealing, pooling, 10,000 live actors (`--scale-100k` selects 100,000), stock parity, fail-closed rejections (including CLI flags ACR cannot honor), distributed multi-process `node-listen`/`node-connect` (`t20_acr_dist_nodes`), pure-Alien TLS 1.3 & OpenSSL 3.x interop (`t21_acr_tls_https`), Wave-T7 `--strict-types` interop (`t22_acr_wave_t7_types`), and actor lifecycle, hardening, and I/O regressions.
+- **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln))**: **27/27 passed, 0 failures**. Includes supervision, TCP/UDP/IPv6/DNS and Unix socket I/O, killing actors during I/O, structured parallelism, HTTP/SSE, pure-Alien TLS 1.3 + OpenSSL interop, distributed multi-process nodes, Wave-T7 `--strict-types`, subprocess and stdin offload, and reactor-close, hardening, and self-kill regressions.
 
 ### Head-to-head benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 
-These historical Linux x86-64 measurements were reported in `a0fb6f3`; they are not pass thresholds. Re-run `make bench-acr` for the stock-versus-ACR actor workloads. The harness requires GNU `/usr/bin/time`; its stock `fanout 1000` run also requires capacity for 1,001 OS threads. Work-stealing and reactor checks run in the ACR test suites. The [HTTP benchmark](../bench/acr/acr_http_bench.aln) runs separately and reports ACR throughput, with no stock baseline.
+These Linux x86-64 measurements were recorded on `ee7c314`; they are not pass thresholds. Re-run `make bench-acr` for the stock-versus-ACR actor workloads. The harness requires GNU `/usr/bin/time`; its stock `fanout 1000` run also requires capacity for 1,001 OS threads. Work-stealing and reactor checks run in the ACR test suites. The [HTTP benchmark](../bench/acr/acr_http_bench.aln) runs separately and reports ACR throughput, with no stock baseline.
 
 | Benchmark | Variant | Primary Metric | Wall (ms) | VmHWM / Notes |
 | --- | --- | --- | ---: | --- |
@@ -125,12 +126,12 @@ These historical Linux x86-64 measurements were reported in `a0fb6f3`; they are 
 | `examples/multicore_actors.aln` | ACR `-O2` (`W=4`) | parity=ok (identical stdout) | 14 | 2,656 KB |
 | `pingpong 50000` | stock | `8666 ns/hop` | 878 | -- |
 | `pingpong 50000` | ACR `W=1` (`FSGSBASE=0`) | `737 ns/hop` | 84 | `arch_prctl` fallback |
-| `pingpong 50000` | ACR `W=1` (`FSGSBASE=1`) | **`161 ns/hop` (53.8x faster)** | 16 | `wrgsbase` + Dekker futex skip |
-| `pingpong 50000` | ACR `W=4` (`FSGSBASE=1`) | **`161 ns/hop` (53.8x faster)** | 16 | `wrgsbase` + Dekker futex skip |
+| `pingpong 50000` | ACR `W=1` (`FSGSBASE=1`) | **`149-231 ns/hop` (37-58x faster)** | 14-23 | `wrgsbase` + Dekker futex skip |
+| `pingpong 50000` | ACR `W=4` (`FSGSBASE=1`) | **`151-194 ns/hop` (44-57x faster)** | 15-19 | `wrgsbase` + Dekker futex skip + adaptive spin |
 | `churn 5000` | stock | `255.20 us/actor` | 1,291 | -- |
 | `churn 5000` | ACR `POOL_CAP=0` | `23.04 us/actor` | 128 | 1,328 KB |
-| `churn 5000` | ACR `POOL_CAP=16` (`W=1`) | **`6.23 us/actor` (41.0x faster)** | 31 | Pooled `(stack, TC, nursery, remset)` |
-| [`acr_http_bench`](../bench/acr/acr_http_bench.aln) (`64` clients, `W=4`) | ACR HTTP/1.1 (`lib/acr_http.aln`) | **`14,388 req/sec`** keep-alive (`p50=987 us`) / **`6,391 req/sec`** fresh-conn | 444 / 250 | Supervised green-actor HTTP/1.1 + SSE |
+| `churn 5000` | ACR `POOL_CAP=32` (`W=1` / `W=4`) | **`1.65 us/actor` (`W=1`, 154x faster) / `3.83 us/actor` (`W=4`)** | 8 / 19 | Selective TC clear + pooled `(stack, TC, nursery, remset)` |
+| [`acr_http_bench`](../bench/acr/acr_http_bench.aln) (`64` clients, `W=4`) | ACR HTTP/1.1 (`lib/acr_http.aln`) | **`20,146-56,977 req/sec`** keep-alive (`p50=636 us`) / **`5,777-11,209 req/sec`** fresh-conn | 112-317 / 142-276 | Supervised green-actor HTTP/1.1 + SSE (persistent ET epoll) |
 | `fanout 1000` | stock | `254 ms` (1,001 OS threads) | 269 | 18,592 KB |
 | `fanout 1000` | ACR `W=4` | **`157 ms` (1.62x faster, 5 OS threads)** | 169 | 26,560 KB |
 | `fanout 10000` | ACR `W=4` | `1747 ms` (5 OS threads) | 1,756 | 306,768 KB |
