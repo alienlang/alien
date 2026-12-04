@@ -5,7 +5,7 @@ package acr_tls
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -5685,7 +5685,7 @@ func httpsMaxHeader() int64 {
 // Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 // local
 // !caps: (!io !fs-ro !actors !dyn)
-func httpsConnActor[R any](fd int64, certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, reaper AlPid) bool {
+func httpsConnActor[R any](fd int64, certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, reaper AlPid[any]) bool {
 	acrHttpsHandleConn(fd, certDer, privSeed, handler)
 	send(reaper, []any{alSym("closed"), self()})
 	return true
@@ -5696,7 +5696,7 @@ func httpsConnActor[R any](fd int64, certDer string, privSeed string, handler fu
 // After 'stop it exits once every worker has finished.
 // local
 // !caps: (!io !fs-ro !actors !dyn)
-func httpsReaper[R any](certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, active map[AlPid]int64, stopping bool) bool {
+func httpsReaper[R any](certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, active map[AlPid[any]]int64, stopping bool) bool {
 	if (alTruthy(stopping) && (alLen(active) == 0)) {
 		return true
 	} else {
@@ -5732,7 +5732,7 @@ func httpsReaper[R any](certDer string, privSeed string, handler func(map[AlSym]
 // silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
 // local
 // !caps: (!io !actors)
-func acrHttpsAcceptLoop(lfd int64, reaper AlPid) bool {
+func acrHttpsAcceptLoop(lfd int64, reaper AlPid[any]) bool {
 	fd := acrTcpAccept(lfd, -1)
 	if (!(fd == nil)) {
 		send(reaper, []any{alSym("accept"), fd})

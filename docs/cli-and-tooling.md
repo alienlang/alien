@@ -371,7 +371,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9035)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9126)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
@@ -497,6 +497,7 @@ build/alien --file your_app.aln --render compact --render-out app_compact.aln  #
 
 # Standalone alien-render
 build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --stats
+build/alien-render --file app.aln --lang cpp --out app_review.cpp   # C++20 is standalone only
 ```
 
 ### Supported Targets & Options
@@ -508,21 +509,23 @@ build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --s
   - `rust` (`rs`): Rust-style view
   - `go` (`golang`): `gofmt`-clean Go with sealed-interface ADTs, generics, and multi-value returns
   - `erl` (`erlang`): Idiomatic Erlang with `-module`/`-export`/`-record`, tagged-tuple ADTs, single-assignment scoping, and native `spawn`/`!`/`receive ... after` actors
+  - `cpp` (`c++`, `cxx`): C++20 with `::` namespaces, `std::variant` ADTs, `std::optional`, `std::get_if` matching, and a selective `AlVal`/`AlSym`/`AlPid` prelude. Available on `alien-render --lang` only, not on the `alien --render` flag
   - `compact` (`alien`): Canonical 1-token Alien (`--render compact` only canonicalizes provably identical aliases)
-- **Docblock preservation**: All six human targets automatically preserve contiguous Alien `;;` docblock comments directly above top-level and module-level declarations as native doc comments (`#` in Python, `/** ... */` in JS/TS, `///` in Rust, `//` in Go, `%%` in Erlang), while ignoring file banners and `;;; ====` section dividers.
-- **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `% Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, `gofmt -e`, `erlc` (when present), structural Erlang, docblock, and compact round-trip checks (skipping missing optional tools with `[SKIP]`).
+- **Docblock preservation**: All seven human targets automatically preserve contiguous Alien `;;` docblock comments directly above top-level and module-level declarations as native doc comments (`#` in Python, `/** ... */` in JS/TS, `///` in Rust and C++20, `//` in Go, `%%` in Erlang), while ignoring file banners and `;;; ====` section dividers.
+- **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `% Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, `gofmt -e`, `erlc` and `g++ -std=c++20 -fsyntax-only` (when present), structural Erlang, docblock, and compact round-trip checks (skipping missing optional tools with `[SKIP]`).
 
 ### Semantics-Preserving Review Helpers
 
-Rendered Python/JS/TS/Rust/Go/Erlang (plus `compact`, all 7 targets) preserves Alien's exact evaluation semantics and complete typing syntax for code review, including generic `data`/`struct`, `(pvec T)`, `(!vec T)`, `(!map K V)`, nullable `(? T)` (`T | null` in TS, `Option<T>` in Rust), fixed-arity `(tuple T1 T2 ...)`, parameterized `(future T)`, multi-value `(values T1 T2 ...)` and typed `bind`/`mv-let`, typed `lambda` parameters and `-> RetType`, explicit function-level type and effect parameters `(def (name a b !e) ... !e)`, 3-arg `(fn (A ...) R eff)` function types, `(type ...)` aliases, inline modules, `par-let`/`future`/`pmap-vec`/`pfold`, `!caps`/`!dyn`/`!unique`, inline refinements, and contracts:
+Rendered Python/JS/TS/Rust/Go/Erlang/C++20 (plus `compact`, all 8 targets) preserves Alien's exact evaluation semantics and complete typing syntax for code review, including generic `data`/`struct`, `(pvec T)`, `(!vec T)`, `(!map K V)`, nullable `(? T)` (`T | null` in TS, `Option<T>` in Rust), fixed-arity `(tuple T1 T2 ...)`, parameterized `(future T)`, multi-value `(values T1 T2 ...)` and typed `bind`/`mv-let`, typed `lambda` parameters and `-> RetType`, explicit function-level type and effect parameters `(def (name a b !e) ... !e)`, 3-arg `(fn (A ...) R eff)` function types, `(type ...)` aliases, inline modules, `par-let`/`future`/`pmap-vec`/`pfold`, `!caps`/`!dyn`/`!unique`, inline refinements, and contracts:
 
-- **Safe stdlib lookup helpers ([`al_map_get_or`](../tools/xa_render.aln#L3305), [`al_vec_get_or`](../tools/xa_render.aln#L3309), [`al_list_head_or`](../tools/xa_render.aln#L3315))**: Emitted for the 6 pure stdlib helpers ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) with runtime container/index type guards matching Alien's strict error semantics (preserving `nil` values when a map key is present and supporting negative vector indices).
+- **Safe stdlib lookup helpers ([`al_map_get_or`](../tools/xa_render.aln#L3596), [`al_vec_get_or`](../tools/xa_render.aln#L3600), [`al_list_head_or`](../tools/xa_render.aln#L3606))**: Emitted for the 6 pure stdlib helpers ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) with runtime container/index type guards matching Alien's strict error semantics (preserving `nil` values when a map key is present and supporting negative vector indices).
 
-- **Truthiness ([`al_truthy`](../tools/xa_render.aln#L3241) / [`alTruthy`](../tools/xa_render.aln#L12355))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
-- **Floored integer division ([`al_div`](../tools/xa_render.aln#L3269), [`al_mod`](../tools/xa_render.aln#L3423))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
-- **Structural equality ([`al_equal`](../tools/xa_render.aln#L3254))**: Preserves structural [`equal`](api-reference.md#predicates--equality-9) comparisons.
+- **Truthiness ([`al_truthy`](../tools/xa_render.aln#L3532) / [`alTruthy`](../tools/xa_render.aln#L12746))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Floored integer division ([`al_div`](../tools/xa_render.aln#L3560), [`al_mod`](../tools/xa_render.aln#L3714))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
+- **Structural equality ([`al_equal`](../tools/xa_render.aln#L3545))**: Preserves structural [`equal`](api-reference.md#predicates--equality-9) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.
-- **61-bit fixnum wrap ([`al_wrap`](../tools/xa_render.aln#L3320))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-15), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
+- **61-bit fixnum wrap ([`al_wrap`](../tools/xa_render.aln#L3611))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-15), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
+- **Closed unions, typed actors, and typed `&rest`**: `(or T1 T2 ...)` renders as PEP 604 `T1 | T2` in Python, parenthesized JSDoc alternatives, a TypeScript union, Rust `AlienVal<(T1, T2)>`, an Erlang `-type`, and `any`/`AlVal` plus a `/* T1 | T2 */` alternatives comment in Go and C++20 (nested unions flatten, because block comments do not nest). `(pid M)` keeps its message type as `Pid[M]`/`Pid<M>`/`AlPid[M]`/`AlPid<M>` and erases to `pid()` in Erlang. A typed `&rest (xs (list T))` becomes the target's own variadic (`*xs: T`, `...xs`, `xs ...T`) and collapses into one tail argument where the target has none (`Vec<T>` in Rust, `const std::vector<T>&` in C++20, a single list in Erlang), with call sites packing the trailing arguments to match.
 - **Collision-free identifiers**: Distinct Alien identifiers never collapse under sanitization (e.g. `foo-bar` and `foo_bar` render as `foo_bar` and `foo_bar_2`).
 - **Float literals**: Rendered as native host float literals in `py`/`js`/`ts`/`rust`/`go`/`erl` (with helper constants for non-finite values where required) and preserved verbatim in `compact`.
 

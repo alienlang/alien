@@ -961,7 +961,7 @@
     (print "  --verify-native           Verify pure compilation + zero-dep native certifying verifier (alien-verify)")
     (print "  --native                  Use native verifier backend with --verify (alias for --verify-native)")
     (print "  --lean                    Extract pure Alien --file to Lean 4 via alien-lean")
-    (print "  --render <py|js|ts|rust|go|erl|compact>")
+    (print "  --render <py|js|ts|rust|go|erl|cpp|compact>")
     (print "                            Render Alien --file to human-readable or compact Alien syntax via alien-render")
     (print "  --fmt                     Format/flatten Alien --file (let->let*, ->>, cond, and/or) via alien-fmt")
     (print "  --fmt-in-place, -i        Format --file in place (implies --fmt; requires regular file)")
@@ -1124,7 +1124,7 @@
         (t
          (cons nil (cat "invalid --target value: " tgt " (expected x86-64-linux or aarch64-linux)")))))))
 
-;; Validate a --render target language alias (py, js, ts, rust, go, erl, compact/alien).
+;; Validate a --render target language alias (py, js, ts, rust, go, erl, cpp/c++/cxx, compact/alien).
 (def xac-valid-render-lang-p ((raw str)) -> bool
   (let ((low (string-downcase raw)))
     (or (equal low "py") (equal low "python")
@@ -1133,16 +1133,17 @@
         (equal low "rust") (equal low "rs")
         (equal low "go") (equal low "golang")
         (equal low "erl") (equal low "erlang")
+        (equal low "cpp") (equal low "c++") (equal low "cxx")
         (equal low "compact") (equal low "alien"))))
 
 ;; Consume and validate the --render language option.
 (def xac-take-render ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
   (if (null rest)
-    (cons nil "missing value for --render (expected py, js, ts, rust, go, erl, or compact)")
+    (cons nil "missing value for --render (expected py, js, ts, rust, go, erl, cpp, or compact)")
     (let ((lang (car rest)))
       (if (xac-valid-render-lang-p lang)
         (xac-parse-args-loop (cdr rest) (put opts "render" lang))
-        (cons nil (cat "invalid --render value: " lang " (expected py, js, ts, rust, go, erl, or compact)"))))))
+        (cons nil (cat "invalid --render value: " lang " (expected py, js, ts, rust, go, erl, cpp, or compact)"))))))
 
 ;; Normalize a --setup-git-diff language alias to its canonical short name (py, js, ts, rust, go, erl).
 (def xac-normalize-git-diff-lang ((raw str)) -> any
@@ -2987,7 +2988,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (xac-cleanup-bundle bpair)
                rc))))))))
 
-;; Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, or compact syntax.
+;; Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, go, erl, cpp, or compact syntax.
 (def xac-run-render-on ((opts xac-Opts) (self-dir str) (src-path str) (orig-path str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "render" e 1 t0))
     ((render-bin (xac-resolve-render-bin opts self-dir)))
@@ -4818,6 +4819,20 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
      (xac-type-expr-list-p (cdr xs) tmap))
     (t nil)))
 
+;; Check closed-union members, where the nullable `nil` member is legal beside ordinary type expressions.
+(def xac-union-member-list-p ((xs any) (tmap xac-StrIntMap)) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (or (null (car xs)) (xac-type-expr-p (car xs) tmap)))
+     (xac-union-member-list-p (cdr xs) tmap))
+    (t nil)))
+
+;; Recognize a well-formed closed union so `(list (or i64 str))` is read as a type, never as a refinement predicate.
+(def xac-or-type-expr-p ((p0 any) (tmap xac-StrIntMap)) -> bool
+  (and (pairp p0) (symbolp (car p0)) (not (null (car p0)))
+       (equal (string-downcase (str (car p0))) "or")
+       (xac-type-expr-p p0 tmap)))
+
 ;; Check whether an AST node is a syntactically valid `!cap` or `!e` effect symbol inside a 3-arg `fn` type.
 (def xac-fn-eff-sym-p ((x any) (allow-pure bool)) -> bool
   (if (not (symbolp x))
@@ -4870,6 +4885,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
           (and (fx= n 1) (xac-type-expr-p (car args) tmap)))
          ((or (equal hs "pair") (equal s "map"))
           (and (fx= n 2) (xac-type-expr-list-p args tmap)))
+         ((equal hs "pid")
+          (and (fx= n 1) (xac-type-expr-p (car args) tmap)))
+         ((equal hs "or")
+          (and (fx>= n 2) (xac-union-member-list-p args tmap)))
          ((equal hs "values") (xac-type-expr-list-p args tmap))
          ((equal hs "tuple")
           (and (fx>= n 1) (xac-type-expr-list-p args tmap)))
@@ -4933,11 +4952,15 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
              ((or (equal ts "values") (equal ts "fn") (equal ts "struct")
                   (equal ts "?") (equal ts "tuple"))
               nil)
+             ;; `(pid M)` / `(or T1 T2)` are types, not `(T0 P0)` refinements, but only when the whole form really
+             ;; parses as a type (otherwise stay conservative and keep counting it as a contract).
+             ((or (equal ts "or") (equal ts "pid"))
+              (not (xac-type-expr-p rawret tmap)))
              ;; A declared type with type parameters splits only when P0 mentions `result`; arity 0 always splits.
              ((fx> ar 0) ment)
              ((or (equal ts "list") (equal ts "vec") (equal ts "pvec")
                   (equal ts "!vec") (equal ts "future"))
-              (or ment (xac-ret-pred-head-p p0)))
+              (or ment (and (xac-ret-pred-head-p p0) (not (xac-or-type-expr-p p0 tmap)))))
              (t t))))))
     nil))
 
@@ -5611,6 +5634,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 ;; Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
 (def xac-prelude-thm-p ((tname str)) -> bool
   (or (equal tname "aTruth_aBool")
+    (equal tname "aTruth_if_true_nil")
     (equal tname "aMapGetList_remove_ne")
     (equal tname "aMapGetOrList_remove_ne")
     (equal tname "aMapHasList_put_eq")

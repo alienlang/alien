@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A merge review C2: `-> (<container> (or ...))` is a parameterized return type, not a
+;; `(Type (pred result ...))` refinement, so the element type is still enforced instead of being
+;; silently erased to a bare container.
+(def mk () -> (list (or i64 str)) (list 3.14))
+
+(def main () -> i64 0)

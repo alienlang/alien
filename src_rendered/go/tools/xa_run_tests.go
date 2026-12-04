@@ -5,7 +5,7 @@ package alien
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -174,10 +174,10 @@ type XrtIdxJob = []any
 type XrtStrSet = map[string]bool
 
 // Map from worker actor PID to boolean live-monitor membership.
-type XrtPidSet = map[AlPid]bool
+type XrtPidSet = map[AlPid[any]]bool
 
 // Map from worker actor PID to its active indexed job item.
-type XrtActiveMap = map[AlPid]XrtIdxJob
+type XrtActiveMap = map[AlPid[any]]XrtIdxJob
 
 // Map from 0-based submission index to settled timed job result.
 type XrtResMap = map[int64]XrtJobRes
@@ -1960,7 +1960,7 @@ func xrtRecordShResults(st XrtState, jobs []XrtJob, results any) XrtState {
 
 // OS-thread worker actor loop executing heterogeneous wave jobs until receiving a nil shutdown sentinel.
 // !caps: (!io !fs !exec !actors !try)
-func xrtWaveWorkerLoop(parent AlPid) any {
+func xrtWaveWorkerLoop(parent AlPid[any]) any {
 	msg := recv()
 	if (msg == nil) {
 		return nil
@@ -1984,7 +1984,7 @@ func xrtIndexJobs(jobs []XrtJob, idx int64, acc []XrtIdxJob) (int64, []XrtIdxJob
 
 // Spawn and monitor nw bounded OS-thread worker actors reporting back to parent.
 // !caps: (!io !fs !exec !actors !try)
-func xrtSpawnWorkers(parent AlPid, nw int64, acc []AlPid) []AlPid {
+func xrtSpawnWorkers(parent AlPid[any], nw int64, acc []AlPid[any]) []AlPid[any] {
 	if (nw <= 0) {
 		return acc
 	} else {
@@ -1995,7 +1995,7 @@ func xrtSpawnWorkers(parent AlPid, nw int64, acc []AlPid) []AlPid {
 }
 
 // Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been drained.
-func xrtInitLive(pids []AlPid, acc XrtPidSet) XrtPidSet {
+func xrtInitLive(pids []AlPid[any], acc XrtPidSet) XrtPidSet {
 	if (pids == nil) {
 		return acc
 	} else {
@@ -2005,7 +2005,7 @@ func xrtInitLive(pids []AlPid, acc XrtPidSet) XrtPidSet {
 
 // Dispatch one initial job to each worker actor and return (values rem-jobs pending active-map).
 // !caps: !actors
-func xrtDispatchInit(pids []AlPid, items []XrtIdxJob, pending int64, active XrtActiveMap) ([]XrtIdxJob, int64, XrtActiveMap) {
+func xrtDispatchInit(pids []AlPid[any], items []XrtIdxJob, pending int64, active XrtActiveMap) ([]XrtIdxJob, int64, XrtActiveMap) {
 	if ((pids == nil) || (items == nil)) {
 		return items, pending, active
 	} else {

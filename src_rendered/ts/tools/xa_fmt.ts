@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 416 fns, 0 structs | 23 effectful]
+// [Alien pure view (ts) | 418 fns, 0 structs | 24 effectful]
 // effects: sys-exec=24, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1930,20 +1930,23 @@ export function xafIsBuiltinTypeNameP(s: unknown): unknown {
                                                               (
                                                                 al_equal(s, "?") ||
                                                                 (
-                                                                  al_equal(s, "tuple") ||
+                                                                  al_equal(s, "or") ||
                                                                   (
-                                                                    al_equal(s, "future") ||
+                                                                    al_equal(s, "tuple") ||
                                                                     (
-                                                                      al_equal(s, "fn") ||
+                                                                      al_equal(s, "future") ||
                                                                       (
-                                                                        al_equal(s, "function") ||
+                                                                        al_equal(s, "fn") ||
                                                                         (
-                                                                          al_equal(s, "values") ||
+                                                                          al_equal(s, "function") ||
                                                                           (
-                                                                            al_equal(s, "struct") ||
+                                                                            al_equal(s, "values") ||
                                                                             (
-                                                                              al_equal(s, "data") ||
-                                                                              (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                              al_equal(s, "struct") ||
+                                                                              (
+                                                                                al_equal(s, "data") ||
+                                                                                (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                              )
                                                                             )
                                                                           )
                                                                         )
@@ -2012,8 +2015,11 @@ export function xafTypeAliasArgTopP(ebody: unknown, etps: unknown, ntmap: unknow
     } else {
       const hs = al_at(hd, 2n);
       return (
-        al_bool((!al_truthy(xafIsBuiltinTypeNameP(hs)))) &&
-        al_bool((!((!(ntmap === null)) && al_eq(ntmap.get(hs), sym("nominal")))))
+        al_equal(hs, "or") ||
+        (
+          al_bool((!al_truthy(xafIsBuiltinTypeNameP(hs)))) &&
+          al_bool((!((!(ntmap === null)) && al_eq(ntmap.get(hs), sym("nominal")))))
+        )
       );
     }
   } else {
@@ -2100,7 +2106,7 @@ export function xafNodeHasBangTypeLoop(stk: unknown, allTmaps: unknown, hasExtIm
             (!al_truthy(xafIsBuiltinTypeNameP(hs))))) {
             return true;
           } else {
-            return xafNodeHasBangTypeLoop(xafPushTypeItems(args, tmap, tps, null, rem), allTmaps, hasExtImp, seen);
+            return xafNodeHasBangTypeLoop(xafPushTypeItems(args, tmap, tps, (al_equal(hs, "or") ? topP : null), rem), allTmaps, hasExtImp, seen);
           }
         }
       }
@@ -2182,7 +2188,14 @@ export function xafBindParamsMap(pitems: unknown, bmap: unknown): unknown {
       }
     })() : ((al_eq(al_at(pn, 0n), sym("list")) &&
       pairp(al_at(pn, 1n)) &&
-      al_truthy(xafIsSymNode(xafItemNode(head(al_at(pn, 1n)))))) ? al_at(xafItemNode(head(al_at(pn, 1n))), 2n) : null));
+      al_truthy(xafIsSymNode(xafItemNode(head(al_at(pn, 1n)))))) ? (() => {
+      const s = al_at(xafItemNode(head(al_at(pn, 1n))), 2n);
+      if (al_equal(s, "&rest")) {
+        return null;
+      } else {
+        return s;
+      }
+    })() : null));
     const tag = (al_truthy(xafLhsIsUniqP(pn, bmap)) ? sym("uniq") : true);
     return xafBindParamsMap(tail(pitems), ((nm === null) ? bmap : mapPut(bmap, nm, tag)));
   }
@@ -4240,23 +4253,18 @@ export function xafT2ValidateLetBnds(bitems: unknown, pset: unknown, gsScope: un
           return xafT2ValidateLetBnds(tail(bitems), pset, (al_truthy(seqP) ? cons(gs, gsScope) : gsScope), seqP, u1, cons(gs, seenLhs), cons(gs, newGs), fctx);
         }
       } else {
-        const bnm = xafBndLhsSym(bnd);
-        if (((xafUnqInner(lhs) === null) && (!(bnm === null)) && al_truthy(xafBinderModUnsafeP(bnm, fctx)))) {
+        const [ok2, u2] = xafT2ValidateBinderNode(lhs, pset, gsScope, u1, fctx);
+        if ((ok2 === null)) {
           return [null, null, null];
         } else {
-          const [ok2, u2] = xafT2ValidateTmpl(lhs, pset, gsScope, u1, fctx);
-          if ((ok2 === null)) {
-            return [null, null, null];
-          } else {
-            return xafT2ValidateLetBnds(tail(bitems), pset, gsScope, seqP, u2, seenLhs, newGs, fctx);
-          }
+          return xafT2ValidateLetBnds(tail(bitems), pset, gsScope, seqP, u2, seenLhs, newGs, fctx);
         }
       }
     }
   }
 }
 
-/** Verify that a list of CST items inside a Tier-2 `lambda` return-type header is static and module-safe. */
+/** Verify that a list of CST items inside a Tier-2 static type position is static and module-safe. */
 export function xafT2StaticTypeItemsOkP(items: unknown, fctx: unknown): unknown {
   if ((items === null)) {
     return true;
@@ -4268,8 +4276,8 @@ export function xafT2StaticTypeItemsOkP(items: unknown, fctx: unknown): unknown 
 }
 
 /**
- * Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``,
- * or `x#`) and contains no module-unsafe type symbol that macro expansion could qualify differently.
+ * Verify that a Tier-2 template static type CST node (lambda return type or typed binder annotation)
+ * is purely static (no `,`, `,@`, `` ` ``, `'`, `(quote ...)`, or `x#`) and has no module-unsafe symbols.
  */
 export function xafT2StaticTypeOkP(nd: unknown, fctx: unknown): unknown {
   if ((!(xafUnqInner(nd) === null))) {
@@ -4288,7 +4296,13 @@ export function xafT2StaticTypeOkP(nd: unknown, fctx: unknown): unknown {
     } else {
       return true;
     }
-  } else if ((al_eq(al_at(nd, 0n), sym("list")) || al_eq(al_at(nd, 0n), sym("vec")))) {
+  } else if (al_eq(al_at(nd, 0n), sym("list"))) {
+    if (al_equal(xafListHeadLow(nd), "quote")) {
+      return null;
+    } else {
+      return xafT2StaticTypeItemsOkP(al_at(nd, 1n), fctx);
+    }
+  } else if (al_eq(al_at(nd, 0n), sym("vec"))) {
     return xafT2StaticTypeItemsOkP(al_at(nd, 1n), fctx);
   } else if (al_eq(al_at(nd, 0n), sym("dot"))) {
     return (
@@ -4301,30 +4315,67 @@ export function xafT2StaticTypeOkP(nd: unknown, fctx: unknown): unknown {
   }
 }
 
-/** Validate `lambda`/`bind` parameter lists in a Tier 2 template for unique gensyms and safe literal binders. */
-export function xafT2ValidateSymBinders(vitems: unknown, pset: unknown, gsScope: unknown, used: unknown, seenLhs: unknown, newGs: unknown, fctx: unknown): unknown {
+/** Validate a non-gensym, non-&rest Tier-2 binder (unquoted param, plain sym, or typed `(var Type)` with static type). */
+// local
+function xafT2ValidateBinderNode(nd: unknown, pset: unknown, gsScope: unknown, used: unknown, fctx: unknown): unknown {
+  if ((!(xafUnqInner(nd) === null))) {
+    return xafT2ValidateTmpl(nd, pset, gsScope, used, fctx);
+  } else if (al_truthy(xafIsSymNode(nd))) {
+    const bnm = al_at(nd, 2n);
+    if ((al_truthy(xafValidMacroBinderP(bnm)) &&
+      (!al_truthy(xafHasTrailingHashP(bnm))) &&
+      (!(al_truthy(xafBinderModUnsafeP(bnm, fctx)))) &&
+      (!(al_truthy(xafTmplSymModUnsafeP(bnm, fctx)))))) {
+      return [true, used];
+    } else {
+      return [null, null];
+    }
+  } else if ((al_eq(al_at(nd, 0n), sym("list")) && pairp(al_at(nd, 1n)) && pairp(tail(al_at(nd, 1n))))) {
+    const v0 = xafItemNode(head(al_at(nd, 1n)));
+    if ((!al_truthy(xafIsSymNode(v0)))) {
+      return [null, null];
+    } else {
+      const bnm = al_at(v0, 2n);
+      if ((al_truthy(xafValidMacroBinderP(bnm)) &&
+        (!al_truthy(xafHasTrailingHashP(bnm))) &&
+        (!(al_truthy(xafBinderModUnsafeP(bnm, fctx)))) &&
+        (!(al_truthy(xafTmplSymModUnsafeP(bnm, fctx)))) &&
+        al_truthy(xafT2StaticTypeItemsOkP(tail(al_at(nd, 1n)), fctx)))) {
+        return [true, used];
+      } else {
+        return [null, null];
+      }
+    }
+  } else {
+    return [null, null];
+  }
+}
+
+/** Validate `lambda`/`bind` parameter lists in a Tier 2 template for unique gensyms, static typed binders, and trailing `&rest`. */
+export function xafT2ValidateSymBinders(vitems: unknown, pset: unknown, gsScope: unknown, used: unknown, seenLhs: unknown, newGs: unknown, fctx: unknown, allowRest: unknown): unknown {
   if ((vitems === null)) {
     return [true, used, xafAppend(newGs, gsScope)];
   } else {
     const vnd = xafItemNode(head(vitems));
-    if (al_truthy(xafIsGsNodeP(vnd))) {
+    if ((al_truthy(xafIsSymNode(vnd)) && al_equal(al_at(vnd, 2n), "&rest"))) {
+      if ((al_truthy(allowRest) && pairp(tail(vitems)) && (tail(tail(vitems)) === null))) {
+        return xafT2ValidateSymBinders(tail(vitems), pset, gsScope, used, seenLhs, newGs, fctx, null);
+      } else {
+        return [null, null, null];
+      }
+    } else if (al_truthy(xafIsGsNodeP(vnd))) {
       const gs = al_at(vnd, 2n);
       if ((al_truthy(xafListMemStr(gsScope, gs)) || al_truthy(xafListMemStr(seenLhs, gs)))) {
         return [null, null, null];
       } else {
-        return xafT2ValidateSymBinders(tail(vitems), pset, gsScope, used, cons(gs, seenLhs), cons(gs, newGs), fctx);
+        return xafT2ValidateSymBinders(tail(vitems), pset, gsScope, used, cons(gs, seenLhs), cons(gs, newGs), fctx, allowRest);
       }
     } else {
-      const bnm = xafParamLhsSym(vnd);
-      if (((xafUnqInner(vnd) === null) && (!(bnm === null)) && al_truthy(xafBinderModUnsafeP(bnm, fctx)))) {
+      const [ok1, u1] = xafT2ValidateBinderNode(vnd, pset, gsScope, used, fctx);
+      if ((ok1 === null)) {
         return [null, null, null];
       } else {
-        const [ok1, u1] = xafT2ValidateTmpl(vnd, pset, gsScope, used, fctx);
-        if ((ok1 === null)) {
-          return [null, null, null];
-        } else {
-          return xafT2ValidateSymBinders(tail(vitems), pset, gsScope, u1, seenLhs, newGs, fctx);
-        }
+        return xafT2ValidateSymBinders(tail(vitems), pset, gsScope, u1, seenLhs, newGs, fctx, allowRest);
       }
     }
   }
@@ -4484,7 +4535,7 @@ export function xafT2ValidateTmpl(nd: unknown, pset: unknown, gsScope: unknown, 
         } else if ((al_equal(hn, "lambda") &&
           (xafListLen(items) >= 3n) &&
           al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
-          const [okp, up, gs2] = xafT2ValidateSymBinders(al_at(xafItemNode(head(tail(items))), 1n), pset, gsScope, used, null, null, fctx);
+          const [okp, up, gs2] = xafT2ValidateSymBinders(al_at(xafItemNode(head(tail(items))), 1n), pset, gsScope, used, null, null, fctx, true);
           if ((okp === null)) {
             return [null, null];
           } else {
@@ -4502,7 +4553,7 @@ export function xafT2ValidateTmpl(nd: unknown, pset: unknown, gsScope: unknown, 
           if ((okpr === null)) {
             return [null, null];
           } else {
-            const [okv, uv, gs2] = xafT2ValidateSymBinders(al_at(xafItemNode(head(tail(items))), 1n), pset, gsScope, upr, null, null, fctx);
+            const [okv, uv, gs2] = xafT2ValidateSymBinders(al_at(xafItemNode(head(tail(items))), 1n), pset, gsScope, upr, null, null, fctx, null);
             if ((okv === null)) {
               return [null, null];
             } else {
@@ -4963,7 +5014,13 @@ export function xafMatchLiteralBinderNode(tlhs: unknown, nlhs: unknown, evalMenv
     const fctx = al_at(evalMenv, 1n);
     if (((al_truthy(xafValidMacroBinderP(name)) && (!al_truthy(xafHasTrailingHashP(name)))) ||
       (al_eq(al_at(nlhs, 0n), sym("list")) &&
-        al_truthy(xafParamLhsSym(nlhs)) &&
+        pairp(al_at(nlhs, 1n)) &&
+        pairp(tail(al_at(nlhs, 1n))) &&
+        al_truthy((() => {
+          const pnm = xafParamLhsSym(nlhs);
+          return (al_truthy(xafValidMacroBinderP(pnm)) ? al_bool((!al_truthy(xafHasTrailingHashP(pnm)))) : null);
+        })()) &&
+        al_truthy(xafT2StaticTypeItemsOkP(tail(al_at(nlhs, 1n)), fctx)) &&
         (al_at(fctx, 4n) === null) &&
         (al_at(fctx, 7n) === null) &&
         (mapKeys(al_at(fctx, 5n)) === null) &&
@@ -4978,10 +5035,11 @@ export function xafMatchLiteralBinderNode(tlhs: unknown, nlhs: unknown, evalMenv
     pairp(al_at(nlhs, 1n)) &&
     (xafListLen(al_at(tlhs, 1n)) === xafListLen(al_at(nlhs, 1n))))) {
     const mst1 = xafMatchTmpl(xafItemNode(head(al_at(tlhs, 1n))), xafItemNode(head(al_at(nlhs, 1n))), evalMenv, mst, null);
-    if ((mst1 === null)) {
-      return null;
+    if (((!(mst1 === null)) &&
+      al_truthy(xafNodeStructEqList(tail(al_at(tlhs, 1n)), tail(al_at(nlhs, 1n)))))) {
+      return mst1;
     } else {
-      return xafMatchTmplItems(tail(al_at(tlhs, 1n)), tail(al_at(nlhs, 1n)), evalMenv, mst1);
+      return null;
     }
   } else {
     return xafMatchTmpl(tlhs, nlhs, evalMenv, mst, null);
@@ -5066,7 +5124,7 @@ export function xafMatchLetBnds(titems: unknown, nitems: unknown, outerMenv: unk
 }
 
 /** Unify `lambda`/`mv-let`/`bind` parameter lists between a Tier 2 template and candidate AST. */
-export function xafMatchSymBinders(titems: unknown, nitems: unknown, outerMenv: unknown, curMenv: unknown, mst: unknown, newGs: unknown, seenPar: unknown): unknown {
+export function xafMatchSymBinders(titems: unknown, nitems: unknown, outerMenv: unknown, curMenv: unknown, mst: unknown, newGs: unknown, seenPar: unknown, allowRest: unknown): unknown {
   if (((titems === null) && (nitems === null))) {
     const cbound = al_at(curMenv, 0n);
     const fctx = al_at(curMenv, 1n);
@@ -5077,41 +5135,57 @@ export function xafMatchSymBinders(titems: unknown, nitems: unknown, outerMenv: 
   } else {
     const tn = xafItemNode(head(titems));
     const nn = xafItemNode(head(nitems));
-    const bnm = xafParamLhsSym(nn);
-    const cbound = al_at(curMenv, 0n);
-    const fctx = al_at(curMenv, 1n);
-    const cgs = al_at(curMenv, 2n);
-    const ctloc = al_at(curMenv, 3n);
-    if (((!(bnm === null)) && seenPar.has(bnm))) {
-      return [null, null];
-    } else {
-      const seenPar2 = ((bnm === null) ? seenPar : mapPut(seenPar, bnm, true));
-      if (al_truthy(xafIsGsNodeP(tn))) {
-        const [ok1, g1, r1, ng1] = xafMatchGsBinder(al_at(tn, 2n), nn, al_at(mst, 1n), al_at(mst, 2n), newGs);
-        if ((ok1 === null)) {
-          return [null, null];
-        } else {
-          const mst1 = [al_at(mst, 0n), g1, r1];
-          const cbound2 = ((bnm === null) ? cbound : mapPut(cbound, bnm, true));
-          const cur2 = [cbound2, fctx, cgs, ctloc];
-          return xafMatchSymBinders(tail(titems), tail(nitems), outerMenv, cur2, mst1, ng1, seenPar2);
-        }
+    const tRest = (al_truthy(xafIsSymNode(tn)) ? al_equal(al_at(tn, 2n), "&rest") : null);
+    const nRest = (al_truthy(xafIsSymNode(nn)) ? al_equal(al_at(nn, 2n), "&rest") : null);
+    if ((al_truthy(tRest) || al_truthy(nRest))) {
+      if ((al_truthy(allowRest) &&
+        al_truthy(tRest) &&
+        al_truthy(nRest) &&
+        pairp(tail(titems)) &&
+        (tail(tail(titems)) === null) &&
+        pairp(tail(nitems)) &&
+        (tail(tail(nitems)) === null))) {
+        return xafMatchSymBinders(tail(titems), tail(nitems), outerMenv, curMenv, mst, newGs, seenPar, null);
       } else {
-        const tbnm = xafParamLhsSym(tn);
-        if ((((xafUnqInner(tn) === null) && (!(tbnm === null)) && al_truthy(xafBinderModUnsafeP(tbnm, fctx))) ||
-          ((!(xafUnqInner(tn) === null)) &&
-            (!(bnm === null)) &&
-            al_truthy(xafBinderModUnsafeP(bnm, fctx))))) {
-          return [null, null];
-        } else {
-          const mst1 = xafMatchLiteralBinderNode(tn, nn, outerMenv, mst);
-          if ((mst1 === null)) {
+        return [null, null];
+      }
+    } else {
+      const bnm = xafParamLhsSym(nn);
+      const cbound = al_at(curMenv, 0n);
+      const fctx = al_at(curMenv, 1n);
+      const cgs = al_at(curMenv, 2n);
+      const ctloc = al_at(curMenv, 3n);
+      if (((!(bnm === null)) && seenPar.has(bnm))) {
+        return [null, null];
+      } else {
+        const seenPar2 = ((bnm === null) ? seenPar : mapPut(seenPar, bnm, true));
+        if (al_truthy(xafIsGsNodeP(tn))) {
+          const [ok1, g1, r1, ng1] = xafMatchGsBinder(al_at(tn, 2n), nn, al_at(mst, 1n), al_at(mst, 2n), newGs);
+          if ((ok1 === null)) {
             return [null, null];
           } else {
+            const mst1 = [al_at(mst, 0n), g1, r1];
             const cbound2 = ((bnm === null) ? cbound : mapPut(cbound, bnm, true));
-            const ctloc2 = (((xafUnqInner(tn) === null) && (!(tbnm === null))) ? mapPut(ctloc, tbnm, true) : ctloc);
-            const cur2 = [cbound2, fctx, cgs, ctloc2];
-            return xafMatchSymBinders(tail(titems), tail(nitems), outerMenv, cur2, mst1, newGs, seenPar2);
+            const cur2 = [cbound2, fctx, cgs, ctloc];
+            return xafMatchSymBinders(tail(titems), tail(nitems), outerMenv, cur2, mst1, ng1, seenPar2, allowRest);
+          }
+        } else {
+          const tbnm = xafParamLhsSym(tn);
+          if ((((xafUnqInner(tn) === null) && (!(tbnm === null)) && al_truthy(xafBinderModUnsafeP(tbnm, fctx))) ||
+            ((!(xafUnqInner(tn) === null)) &&
+              (!(bnm === null)) &&
+              al_truthy(xafBinderModUnsafeP(bnm, fctx))))) {
+            return [null, null];
+          } else {
+            const mst1 = xafMatchLiteralBinderNode(tn, nn, outerMenv, mst);
+            if ((mst1 === null)) {
+              return [null, null];
+            } else {
+              const cbound2 = ((bnm === null) ? cbound : mapPut(cbound, bnm, true));
+              const ctloc2 = (((xafUnqInner(tn) === null) && (!(tbnm === null))) ? mapPut(ctloc, tbnm, true) : ctloc);
+              const cur2 = [cbound2, fctx, cgs, ctloc2];
+              return xafMatchSymBinders(tail(titems), tail(nitems), outerMenv, cur2, mst1, newGs, seenPar2, allowRest);
+            }
           }
         }
       }
@@ -5360,7 +5434,7 @@ export function xafMatchTmpl(tnd: unknown, nd: unknown, menv: unknown, mst: unkn
               if ((!(al_truthy(xafNodeStructEqList(lhdrT, lhdrN))))) {
                 return null;
               } else {
-                const [mst2, bmenv] = xafMatchSymBinders(al_at(xafItemNode(head(tail(tits))), 1n), al_at(xafItemNode(head(tail(nits))), 1n), menv, menv, mst1, null, new Map());
+                const [mst2, bmenv] = xafMatchSymBinders(al_at(xafItemNode(head(tail(tits))), 1n), al_at(xafItemNode(head(tail(nits))), 1n), menv, menv, mst1, null, new Map(), true);
                 if ((mst2 === null)) {
                   return null;
                 } else {
@@ -5376,7 +5450,7 @@ export function xafMatchTmpl(tnd: unknown, nd: unknown, menv: unknown, mst: unkn
               if ((mst2 === null)) {
                 return null;
               } else {
-                const [mst3, bmenv] = xafMatchSymBinders(al_at(xafItemNode(head(tail(tits))), 1n), al_at(xafItemNode(head(tail(nits))), 1n), menv, menv, mst2, null, new Map());
+                const [mst3, bmenv] = xafMatchSymBinders(al_at(xafItemNode(head(tail(tits))), 1n), al_at(xafItemNode(head(tail(nits))), 1n), menv, menv, mst2, null, new Map(), null);
                 if ((mst3 === null)) {
                   return null;
                 } else {
@@ -7183,7 +7257,7 @@ export function xafDiscAlphaNode(nd: unknown, rmap: unknown, usedOrig: unknown, 
       const hn = xafSymLow(xafItemNode(head(items)));
       if (al_equal(hn, "quote")) {
         return [xafDiscStripSpans(nd), usedOrig, gcnt];
-      } else if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const [b2, r2, u1, g1] = xafDiscAlphaLetBnds(al_at(xafItemNode(head(tail(items))), 1n), rmap, rmap, usedOrig, gcnt, al_equal(hn, "let*"), null);
@@ -7769,7 +7843,7 @@ export function xafDiscSkel(nd: unknown, d: unknown, exactLitP: unknown): unknow
         } else {
           return "'_";
         }
-      } else if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const bs = xafDiscSkelLetBnds(al_at(xafItemNode(head(tail(items))), 1n), d, exactLitP, null, null);
@@ -7798,7 +7872,7 @@ export function xafDiscSkelCoarse(nd: unknown): unknown {
   const hd = xafItemNode(head(items));
   const hn = xafSymLow(hd);
   const n = xafListLen(items);
-  if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+  if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
     (n >= 3n) &&
     al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
     const bs = xafDiscSkelLetBnds(al_at(xafItemNode(head(tail(items))), 1n), 1n, null, true, null);
@@ -7823,7 +7897,7 @@ export function xafDiscSkelExtra(nd: unknown): unknown {
   const hd = xafItemNode(head(items));
   const hn = xafSymLow(hd);
   const n = xafListLen(items);
-  if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+  if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
     (n >= 3n) &&
     al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
     const bs = xafDiscSkelLetBnds(al_at(xafItemNode(head(tail(items))), 1n), 1n, null, true, null);
@@ -8111,7 +8185,7 @@ export function xafDiscSanitizeInit(nd: unknown, hcnt: unknown): unknown {
         } else {
           return [[sym("hole"), hcnt], al_wrap((hcnt + 1n))];
         }
-      } else if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const [okb, b2, hc1] = xafDiscSanitizeLetBnds(al_at(xafItemNode(head(tail(items))), 1n), hcnt, null);
@@ -8294,7 +8368,7 @@ export function xafDiscLggPair(a: unknown, b: unknown, hcnt: unknown): unknown {
         } else {
           return [[sym("hole"), hcnt], al_wrap((hcnt + 1n))];
         }
-      } else if (((al_equal(ahn, "let") || al_equal(ahn, "let*")) &&
+      } else if (((al_equal(ahn, "let") || al_equal(ahn, "let*") || al_equal(ahn, "par-let")) &&
         (xafListLen(aitems) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(aitems))), 0n), sym("list")) &&
         al_eq(al_at(xafItemNode(head(tail(bitems))), 0n), sym("list")))) {
@@ -8563,7 +8637,7 @@ export function xafDiscExtractHoles(tnd: unknown, nd: unknown, gsMap: unknown, c
       const thn = xafSymLow(xafItemNode(head(tits)));
       if (al_equal(thn, "quote")) {
         return [true, hmap];
-      } else if (((al_equal(thn, "let") || al_equal(thn, "let*")) &&
+      } else if (((al_equal(thn, "let") || al_equal(thn, "let*") || al_equal(thn, "par-let")) &&
         (xafListLen(tits) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(tits))), 0n), sym("list")) &&
         al_eq(al_at(xafItemNode(head(tail(nits))), 0n), sym("list")))) {
@@ -8846,7 +8920,7 @@ export function xafDiscRenumGs(nd: unknown, ren: unknown, gcnt: unknown): unknow
       const hn = xafSymLow(xafItemNode(head(items)));
       if (al_equal(hn, "quote")) {
         return [nd, gcnt];
-      } else if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const [b2, ren2, g1] = xafDiscRenumLetBnds(al_at(xafItemNode(head(tail(items))), 1n), ren, ren, gcnt, al_equal(hn, "let*"), null);
@@ -8962,7 +9036,7 @@ export function xafDiscTmplFreeSyms(nd: unknown, tloc: unknown, acc: unknown): u
       const hn = xafSymLow(xafItemNode(head(items)));
       if (al_equal(hn, "quote")) {
         return acc;
-      } else if (((al_equal(hn, "let") || al_equal(hn, "let*")) &&
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const [tloc2, acc1] = xafDiscTmplFreeLetBnds(al_at(xafItemNode(head(tail(items))), 1n), tloc, tloc, al_equal(hn, "let*"), acc);
@@ -10011,6 +10085,31 @@ export function xafRunWaveT7SelfTests(): unknown {
   })(), xafStCase("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xafStCase("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xafStUnchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", allFold), xafStUnchanged("w8-fmt1-lambda-ret-mod-local-struct-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n", allFold), xafStUnchanged("w8-fmt1-lambda-ret-compound-mod-local-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n", allFold), xafStUnchanged("w8-fmt2-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n", allFold), xafStUnchanged("w8-fmt2-generic-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n", allFold));
 }
 
+/**
+ * Self-test suite covering Wave-T9A typing features: closed unions `(or ...)`, typed actors `(pid M)`,
+ * and typed `&rest` parameters across idempotent formatting, folding, discovery, and Tier-2 safety.
+ */
+/** @caps (!io !fs !exec) */
+export function xafRunWaveT9aSelfTests(): unknown {
+  const all = [true, true, true, true, null, null];
+  const allFold = [true, true, true, true, true, null];
+  const foldDisc = [null, null, null, null, true, true];
+  const dcfgLow = [true, "auto-mac-", 1n, 15n, null];
+  const dcfgHo = [true, "auto-mac-", 1n, 15n, true];
+  return xafAllPass(xafStCmtOk("t9a-idempotent-unions-pids-rest", (";; Leading doc for union type\n" + "(type IntOrStr (or i64 str))\n" + "(type NestedUnion (or i64 ; int arm\n" + "                      (or str bool) ; nested arm\n" + "                      (pid (or i64 str))))\n" + "(type ComplexU (list (map str (? (fn ((pid (or i64 str))) (or bool str))))))\n" + "(def tell ((p (pid i64)) (n i64)) -> bool !actors\n" + "  (pidp p))\n" + "(def sum-all\n" + "  ((a i64) ; first param\n" + "   ;; rest marker\n" + "   &rest ; eol on rest\n" + "   (xs (list (or i64 (or str bool))))) ; eol on rest param\n" + "  ;; lead before arrow\n" + "  -> (or i64\n" + "         (or str (pid (or i64 bool))))\n" + "  (let ((x a))\n" + "    (let ((y (len xs)))\n" + "      (or x (or y 0)))))\n" + "(def- priv-rest ((x (or i64 str)) &rest (xs (list (pid (or i64 str))))) -> (pid (or i64 str))\n" + "  (car xs))\n" + "(defun old-rest ((a i64) &rest (xs (list i64))) -> i64\n" + "  (let ((s a)) (let ((n (len xs))) (+ s n))))\n" + "(defun-local old-local ((p (pid (or i64 str))) &rest (rs (list (or i64 str)))) -> (or i64 str)\n" + "  (funcall (lambda ((k (or i64 (or str bool))) &rest (ys (list i64))) -> (or i64 str)\n" + "             (or k (or (car ys) 0)))\n" + "    (car rs)))\n" + "(defmacro with-rest (a &rest body)\n" + "  `(let ((x# ,a)) ,@body))\n"), all), xafStCase("t9a-or-type-preserved-vs-value-flattened", ("(type NestedU (or i64 (or str bool)))\n" + "(struct Box (v (or i64 (or str bool))) (p (pid (or i64 (or str bool)))))\n" + "(data Msg (Ping (v (or i64 (or str bool)))))\n" + "(def f ((x (or i64 (or str bool))) &rest (xs (list (or i64 (or str bool))))) -> (or i64 (or str bool))\n" + "  (let (((y (or i64 (or str bool))) (or x (or 1 2))))\n" + "    (par-let (((z (or i64 (or str bool))) (or y (or 3 4))))\n" + "      (bind ((w (or i64 (or str bool))) (p (pid (or i64 (or str bool))))) (values z (self))\n" + "        (funcall\n" + "          (lambda ((k (or i64 (or str bool))) &rest (rs (list (or i64 (or str bool))))) -> (or i64 (or str bool))\n" + "            (or k (or w (car rs))))\n" + "          w)))))\n"), ("(type NestedU (or i64 (or str bool)))\n" + "(struct Box (v (or i64 (or str bool))) (p (pid (or i64 (or str bool)))))\n" + "(data Msg (Ping (v (or i64 (or str bool)))))\n" + "(def f ((x (or i64 (or str bool))) &rest (xs (list (or i64 (or str bool))))) -> (or i64 (or str bool))\n" + "  (let (((y (or i64 (or str bool))) (or x 1 2)))\n" + "    (par-let (((z (or i64 (or str bool))) (or y 3 4)))\n" + "      (bind ((w (or i64 (or str bool))) (p (pid (or i64 (or str bool)))))\n" + "        (values z (self))\n" + "        (funcall\n" + "          (lambda ((k (or i64 (or str bool))) &rest (rs (list (or i64 (or str bool))))) -> (or i64 (or str bool))\n" + "            (or k w (car rs)))\n" + "          w)))))\n"), all), xafStCase("t9a-no-false-fold-macros", ("(defmacro wrap-or (x) `(or ,x str bool))\n" + "(defmacro wrap-pid (m) `(pid (or ,m str)))\n" + "(defmacro wrap-list (ty) `(list (or ,ty str)))\n" + "(type U1 (or i64 str bool))\n" + "(type P1 (pid (or i64 str)))\n" + "(type L1 (list (or i64 str)))\n" + "(def f ((x (or i64 str bool)) (p (pid (or i64 str))) &rest (xs (list (or i64 str)))) -> (or i64 str bool)\n" + "  (let (((y (or i64 str bool)) x))\n" + "    (bind ((z (or i64 str bool)) (q (pid (or i64 str)))) (values y p)\n" + "      (funcall\n" + "        (lambda ((k (or i64 str bool)) &rest (rs (list (or i64 str)))) -> (pid (or i64 str))\n" + "          (or k str bool))\n" + "        z))))\n"), ("(defmacro wrap-or (x) `(or ,x str bool))\n" + "(defmacro wrap-pid (m) `(pid (or ,m str)))\n" + "(defmacro wrap-list (ty) `(list (or ,ty str)))\n" + "(type U1 (or i64 str bool))\n" + "(type P1 (pid (or i64 str)))\n" + "(type L1 (list (or i64 str)))\n" + "(def f ((x (or i64 str bool)) (p (pid (or i64 str))) &rest (xs (list (or i64 str)))) -> (or i64 str bool)\n" + "  (let (((y (or i64 str bool)) x))\n" + "    (bind ((z (or i64 str bool)) (q (pid (or i64 str)))) (values y p)\n" + "      (funcall\n" + "        (lambda ((k (or i64 str bool)) &rest (rs (list (or i64 str)))) -> (pid (or i64 str))\n" + "          (wrap-or k))\n" + "        z))))\n"), allFold), xafStUnchanged("t9a-no-false-fold-discovered", ("(defmacro wrap-or (x) `(or ,x (or str bool)))\n" + "(defmacro wrap-pid (m) `(pid (or ,m str)))\n" + "(defmacro wrap-list (ty) `(list (or ,ty str)))\n" + "(type U1 (or i64 (or str bool)))\n" + "(type P1 (pid (or i64 str)))\n" + "(def f ((x (or i64 (or str bool))) (p (pid (or i64 str))) &rest (xs (list (or i64 str)))) -> (or i64 (or str bool))\n" + "  (let (((y (or i64 (or str bool))) x))\n" + "    (bind ((z (or i64 (or str bool))) (q (pid (or i64 str)))) (values y p)\n" + "      (funcall\n" + "        (lambda ((k (or i64 (or str bool))) &rest (rs (list (or i64 str)))) -> (pid (or i64 str))\n" + "          q)\n" + "        z))))\n"), foldDisc), (() => {
+    const sDisc = ("(type U1 (or i64 (or str (pid (or bool i64)))))\n" + "(type U2 (or i64 (or str (pid (or bool i64)))))\n" + "(type U3 (or i64 (or str (pid (or bool i64)))))\n" + "(type U4 (or i64 (or str (pid (or bool i64)))))\n" + "(def f1 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n" + "(def f2 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n" + "(def f3 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n" + "(def f4 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n" + "(def g (p)\n" + "  (list\n" + "    (lambda ((a (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) a)\n" + "    (lambda ((b (or i64 (or str (pid bool)))) &rest (ys (list (or i64 str)))) -> (or i64 (pid str)) b)\n" + "    (lambda ((c (or i64 (or str (pid bool)))) &rest (zs (list (or i64 str)))) -> (or i64 (pid str)) c)\n" + "    (lambda ((d (or i64 (or str (pid bool)))) &rest (ws (list (or i64 str)))) -> (or i64 (pid str)) d)\n" + "    (let (((a (or i64 (or str (pid bool)))) 1)) a)\n" + "    (let (((b (or i64 (or str (pid bool)))) 2)) b)\n" + "    (let (((c (or i64 (or str (pid bool)))) 3)) c)\n" + "    (let (((d (or i64 (or str (pid bool)))) 4)) d)\n" + "    (par-let (((x (or i64 str)) 1) ((y (pid i64)) 2)) (+ x 10))\n" + "    (par-let (((x (or i64 bool)) 1) ((y (pid i64)) 2)) (+ x 10))\n" + "    (par-let (((x (or i64 f64)) 1) ((y (pid i64)) 2)) (+ x 10))\n" + "    (par-let (((x (or i64 sym)) 1) ((y (pid i64)) 2)) (+ x 10))\n" + "    (bind ((a (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 1 p) a)\n" + "    (bind ((b (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 2 p) b)\n" + "    (bind ((c (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 3 p) c)\n" + "    (bind ((d (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 4 p) d)))\n");
+    const [ok1, out1, top1] = xafDiscoverSources([cons("t9a.aln", sDisc)], dcfgLow);
+    const [ok2, out2, top2] = xafDiscoverSources([cons("t9a.aln", sDisc)], dcfgHo);
+    if ((al_truthy(ok1) && (top1 === null) && al_truthy(ok2) && (top2 === null))) {
+      print("  [PASS] t9a-no-false-discover-macros-and-ho");
+      return true;
+    } else {
+      print(("[FAIL] t9a-no-false-discover-macros-and-ho:\n" + out1 + "\n" + out2));
+      return null;
+    }
+  })(), xafStUnchanged("t9a-t2-reject-unquoted-and-modlocal-types", ("(module m\n" + "  (export run)\n" + "  (type MyTy str)\n" + "  (defmacro m-unq-param (ty v) `(lambda ((x (or i64 ,ty))) (+ (+ x 1) (+ ,v 2))))\n" + "  (defmacro m-unq-let (ty v) `(let (((x (or i64 ,ty)) ,v)) (+ (+ x 1) 2)))\n" + "  (defmacro m-unq-rest (ty v) `(lambda ((a i64) &rest (xs (list ,ty))) (+ (+ a (len xs)) (+ ,v 2))))\n" + "  (defmacro m-unq-ret-or (ty v) `(lambda (x) -> (or i64 ,ty) (+ (+ x 1) (+ ,v 2))))\n" + "  (defmacro m-unq-ret-pid (ty v) `(lambda (x) -> (pid ,ty) (+ (+ x 1) (+ ,v 2))))\n" + "  (defmacro m-mod-or (v) `(lambda ((x (or MyTy i64))) (+ (+ x 1) (+ ,v 2))))\n" + "  (defmacro m-mod-pid (v) `(lambda ((p (pid MyTy))) (+ (+ (pidp p) 1) (+ ,v 2))))\n" + "  (defmacro m-mod-rest (v) `(lambda ((a i64) &rest (xs (list MyTy))) (+ (+ a (len xs)) (+ ,v 2))))\n" + "  (def (run MyTy) ((p MyTy)) -> i64\n" + "    (list\n" + "      (lambda ((x (or i64 MyTy))) (+ (+ x 1) (+ 9 2)))\n" + "      (let (((x (or i64 MyTy)) 10)) (+ (+ x 1) 2))\n" + "      (lambda ((a i64) &rest (xs (list MyTy))) (+ (+ a (len xs)) (+ 9 2)))\n" + "      (lambda (x) -> (or i64 MyTy) (+ (+ x 1) (+ 9 2)))\n" + "      (lambda (x) -> (pid MyTy) (+ (+ x 1) (+ 9 2)))\n" + "      (lambda ((x (or MyTy i64))) (+ (+ x 1) (+ 9 2)))\n" + "      (lambda ((p (pid MyTy))) (+ (+ (pidp p) 1) (+ 9 2))))))\n"), allFold), xafStUnchanged("t9a-t2-reject-invalid-rest-positions", ("(defmacro m-bind-rest (v) `(bind ((a i64) &rest (xs (list i64))) (values 1 2) (+ (+ a (len xs)) (+ ,v 2))))\n" + "(defmacro m-bad-rest-pos (v) `(lambda (&rest (xs (list i64)) (a i64)) (+ (+ a (len xs)) (+ ,v 2))))\n" + "(defmacro m-dangling-rest (v) `(lambda ((a i64) &rest) (+ (+ a 1) (+ ,v 2))))\n" + "(defmacro m-unq-match-rest (r v) `(lambda ((a i64) ,r) (+ (+ a 1) (+ ,v 2))))\n" + "(def f ()\n" + "  (list\n" + "    (bind ((a i64) &rest (xs (list i64))) (values 1 2) (+ (+ a (len xs)) (+ 9 2)))\n" + "    (lambda (&rest (xs (list i64)) (a i64)) (+ (+ a (len xs)) (+ 9 2)))\n" + "    (lambda ((a i64) &rest) (+ (+ a 1) (+ 9 2)))\n" + "    (lambda ((a i64) &rest) (+ (+ a 1) (+ 8 2)))))\n"), allFold), xafStCase("t9a-t2-allow-valid-static-union-pid-rest", ("(defmacro mk-or (v) `(lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ ,v 2))))\n" + "(defmacro mk-pid (v) `(lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p ,v)))\n" + "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n" + "(def f (or pid q)\n" + "  (list\n" + "    (lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ 9 2)))\n" + "    (lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p q))\n" + "    (lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ 9 2)))))\n"), ("(defmacro mk-or (v) `(lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ ,v 2))))\n" + "(defmacro mk-pid (v) `(lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p ,v)))\n" + "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n" + "(def f (or pid q)\n" + "  (list (mk-or 9) (mk-pid q) (mk-rest 9)))\n"), allFold), xafStCase("t9a-ext-import-union-pid-rest-thread", ("(import ext)\n" + "(type (OrStr a) (or a str))\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def f-or ((x (or i64 str))) -> (or i64 str)\n" + "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n" + "(def f-or-ext ((x (or ExtU str))) -> (or ExtU str)\n" + "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n" + "(def f-or-alias-ext ((x (OrStr ExtU))) -> (OrStr ExtU)\n" + "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n" + "(def f-or-uniq ((x (or (!vec i64) str))) -> (or (!vec i64) str)\n" + "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n" + "(def f-pid ((p (pid i64))) -> (pid i64)\n" + "  (let* ((a (step1 p)) (b (step2 a))) (step3 b)))\n" + "(def f-rest ((a i64) &rest (xs (list i64))) -> (list i64)\n" + "  (let* ((p (step1 xs)) (q (step2 p))) (step3 q)))\n"), ("(import ext)\n" + "(type (OrStr a) (or a str))\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def f-or ((x (or i64 str))) -> (or i64 str)\n" + "  (->> x\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-or-ext ((x (or ExtU str))) -> (or ExtU str)\n" + "  (->> (step1 x)\n" + "    step2\n" + "    step3))\n" + "(def f-or-alias-ext ((x (OrStr ExtU))) -> (OrStr ExtU)\n" + "  (->> (step1 x)\n" + "    step2\n" + "    step3))\n" + "(def f-or-uniq ((x (or (!vec i64) str))) -> (or (!vec i64) str)\n" + "  (->> (step1 x)\n" + "    step2\n" + "    step3))\n" + "(def f-pid ((p (pid i64))) -> (pid i64)\n" + "  (->> p\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-rest ((a i64) &rest (xs (list i64))) -> (list i64)\n" + "  (->> xs\n" + "    step1\n" + "    step2\n" + "    step3))\n"), all), xafStUnchanged("t9a-typed-rest-shadowing-safe", ("(def f-t ((a i64) &rest (t (list i64))) -> i64\n" + "  (if (= a 1) 10 (if (= a 2) 20 (len t))))\n" + "(def f-or ((a i64) &rest (or (list i64))) -> i64\n" + "  (or a (or 1 2)))\n" + "(def f-lam (a b)\n" + "  (lambda ((x i64) &rest (t (list i64))) -> i64\n" + "    (if a 1 (if b 2 (len t)))))\n"), all));
+}
+
 /** Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery. */
 /** @caps (!io !fs !exec !try) */
 export function xafRunSelfTest(): unknown {
@@ -10168,9 +10267,9 @@ export function xafRunSelfTest(): unknown {
           : null
       )
       : null
-  ), xafStAtomicGuards(), xafStShebangEofStdout(), xafStCliDiscoveryModes(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests(), xafRunWave2TypingSelfTests(), xafRunN08N09SelfTests(), xafRunWaveT7SelfTests());
+  ), xafStAtomicGuards(), xafStShebangEofStdout(), xafStCliDiscoveryModes(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests(), xafRunWave2TypingSelfTests(), xafRunN08N09SelfTests(), xafRunWaveT7SelfTests(), xafRunWaveT9aSelfTests());
   if (al_truthy(ok)) {
-    print("[PASS] alien-fmt self-test: 181/181 cases passed");
+    print("[PASS] alien-fmt self-test: 191/191 cases passed");
     return 0n;
   } else {
     print("[FAIL] alien-fmt self-test failed");

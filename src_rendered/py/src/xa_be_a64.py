@@ -27726,7 +27726,10 @@ def xa_be_a64_compile_jit_from_cmod(cmod0, symalist, jitvbase):
 # !caps: (!jit !io !try)
 def xa_be_a64_compile_jit(forms, symalist, jitvbase):
     uforms = xa_expand_user_macros(forms)
-    mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p([uforms]))
+    mforms = xa_prep_forms_with(
+        uforms,
+        al_or(xa_forms_use_std_p([uforms]), lambda: xa_air_rest_apply_plp_p(uforms))
+    )
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = xa_cli_strict_types_p()
     mod0a = xa_cmod_new()
@@ -27735,7 +27738,7 @@ def xa_be_a64_compile_jit(forms, symalist, jitvbase):
         if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
-    mod1 = xa_scan_top_loop(mforms, mod0)
+    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop(mforms, mod0))
     mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None)
     mod1f = xa_infer_fixparams(mod1s)
     mod1ty = xa_infer_types_mod(mod1f)
@@ -27768,7 +27771,7 @@ def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     )
     mod0a = xa_cmod_new()
     mod0 = xa_cmod_upd(mod0a, _pure, True, _o2, [None, None, None, cf])
-    mod1 = xa_scan_top_loop(pforms, mod0)
+    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop(pforms, mod0))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), True))
     mod1s = xa_shake_mod(mod1u, None)
     mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(mod1s, True))
