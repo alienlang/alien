@@ -1,7 +1,8 @@
-% [Alien pure view (erlang) | 36 fns, 2 structs | 29 effectful]
+% [Alien pure view (erlang) | 44 fns, 2 structs | 37 effectful]
 % effects: spawn=3
 -module(acr_cluster).
 -export([demonitor_2/1, cluster_start/2, cluster_reg_pid/1, cluster_connect/5, cluster_register/3, cluster_whereis/2, cluster_unregister/2, cluster_nodes/1, cluster_stop/1, cluster_tls_listen/4, cluster_tls_port/1, cluster_tls_stop/1, cluster_tls_connect_pinned/4, cluster_tls_send/3, cluster_tls_close/1]).
+-export_type([servicepid/0, namesnapshot/0, registrypid/0, tlscursor/0, registrynames/0]).
 
 %% Handle to a running local ACR cluster registry node.
 -record(clusternode, {node_id, port, reg_pid}).
@@ -9,8 +10,24 @@
 %% Handle to a running TLS 1.3 encrypted inter-node RPC listener.
 -record(clustertlslistener, {lfd, port, cert_der, pub_key, srv_pid}).
 
-%% Frame read result pairing the updated TLS connection with payload and buffered tail bytes.
-%% -type tlsreadchunk() :: {acr_tls:tlsconnection(), {string(), string()}}.
+%% Opaque handles in registry snapshots are monitored, not sent service messages.
+-type servicepid() :: pid().
+
+%% Wire snapshots carry rows of the form (name target-pid).
+-type namesnapshot() :: list({string(), list(servicepid())}).
+
+%% Registry lists are a fixed-arity protocol between trusted cookie-sharing nodes.
+%% Embedded handles are erased on the wire and recovered at the receiving boundary.
+-type registrypid() :: pid().
+
+%% Keep a cursor into the last decrypted record so pipelined frames do not copy its suffix.
+-type tlscursor() :: {string(), integer()}.
+
+%% Frame read result pairing updated TLS state and payload with the next record cursor.
+%% -type tlsreadchunk() :: {acr_tls:tlsconnection(), {string(), tlscursor()}}.
+
+%% Keep the name table and both directions of the remote-monitor index in step.
+-type registrynames() :: {#{string() => servicepid()}, #{integer() => string()}, #{string() => integer()}}.
 
 % module acr_cluster
 
@@ -56,7 +73,7 @@ demonitor_2(Ref) ->
 
 %% Convert a name->pid registry map into a serializable list of (list name pid) entries.
 % local
-% -spec names_to_alist_loop(list(string()), #{string() => pid()}, list({string(), list(pid())})) -> list({string(), list(pid())}).
+% -spec names_to_alist_loop(list(string()), #{string() => servicepid()}, namesnapshot()) -> namesnapshot().
 names_to_alist_loop(Ks, Names, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -70,23 +87,41 @@ names_to_alist_loop(Ks, Names, Acc) ->
 
 %% Serialize all active registry name bindings for initial peer synchronization.
 % local
-% -spec names_to_alist(#{string() => pid()}) -> list({string(), list(pid())}).
+% -spec names_to_alist(#{string() => servicepid()}) -> namesnapshot().
 names_to_alist(Names) ->
     names_to_alist_loop(maps:keys(Names), Names, nil).
 
+%% Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
+% local
+% !caps: (!actors !dyn)
+% -spec send_wire(pid(), N) -> boolean().
+send_wire(P, Msg) ->
+    Wire = case (0 =:= 1) of
+        true -> wire;
+        false -> Msg
+    end,
+    (P ! Wire),
+    true.
+
+%% Keep a failed asynchronous reply or gossip send from taking down the registry.
+% local
+% !caps: (!actors !try !dyn)
+% -spec reg_send(pid(), N) -> boolean().
+reg_send(P, Msg) ->
+    Res = al_try(fun() -> send_wire(P, Msg) end),
+    (al_at(Res, 0) =:= ok).
+
 %% Broadcast a wire message to every connected peer registry actor in peers.
 % local
-% !caps: (!actors !try)
-% -spec broadcast_peers_loop(list(integer()), #{integer() => pid()}, M) -> boolean().
+% !caps: (!actors !try !dyn)
+% -spec broadcast_peers_loop(list(integer()), #{integer() => registrypid()}, M) -> boolean().
 broadcast_peers_loop(Ks, Peers, Msg) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
         false ->
             Nid = al_car(Ks),
             case maps:is_key(Nid, Peers) of
-                true ->
-                    Pp = maps:get(Nid, Peers, nil),
-                    al_try(fun() -> (Pp ! Msg) end);
+                true -> reg_send(maps:get(Nid, Peers, nil), Msg);
                 false -> nil
             end,
             broadcast_peers_loop(al_cdr(Ks), Peers, Msg)
@@ -94,8 +129,8 @@ broadcast_peers_loop(Ks, Peers, Msg) ->
 
 %% Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
 % local
-% !caps: (!actors !try)
-% -spec broadcast_peers(#{integer() => pid()}, M) -> boolean().
+% !caps: (!actors !try !dyn)
+% -spec broadcast_peers(#{integer() => registrypid()}, M) -> boolean().
 broadcast_peers(Peers, Msg) ->
     broadcast_peers_loop(maps:keys(Peers), Peers, Msg).
 
@@ -133,7 +168,7 @@ demonitor_i64_refs(Ks, M) ->
 
 %% Collect all registered names currently bound to target-pid.
 % local
-% -spec find_names_for_pid(list(string()), #{string() => pid()}, pid(), list(string())) -> list(string()).
+% -spec find_names_for_pid(list(string()), #{string() => servicepid()}, servicepid(), list(string())) -> list(string()).
 find_names_for_pid(Ks, Names, Target, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -145,64 +180,79 @@ find_names_for_pid(Ks, Names, Target, Acc) ->
             end
     end.
 
-%% Remove a list of names from names and broadcast peer-unreg notices for dead-pid.
+%% Remove a binding and retire both sides of its remote-monitor index together.
 % local
-% !caps: (!actors !try)
-% -spec evict_names_loop(list(string()), #{string() => pid()}, #{integer() => pid()}, pid()) -> #{string() => pid()}.
-evict_names_loop(Ks, Names, Peers, DeadPid) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Names;
+% !caps: !actors
+% -spec reg_unbind_name(string(), #{string() => servicepid()}, #{integer() => string()}, #{string() => integer()}) -> registrynames().
+reg_unbind_name(Name, Names, RmonNames, NameRmons) ->
+    Ref = al_map_get_or(NameRmons, Name, 0),
+    case (Ref =:= 0) of
+        true -> al_vec([maps:remove(Name, Names), RmonNames, NameRmons]);
         false ->
-            K = al_car(Ks),
-            broadcast_peers(Peers, ['peer-unreg', K, DeadPid]),
-            evict_names_loop(al_cdr(Ks), maps:remove(K, Names), Peers, DeadPid)
+            erlang:demonitor(Ref),
+            al_vec([maps:remove(Name, Names), maps:remove(Ref, RmonNames), maps:remove(Name, NameRmons)])
     end.
 
-%% Install a monitor on target-pid (local or remote) and update name/monitor tracking maps.
-%% Returns (vec names2 rmon-names2 name-rmons2).
+%% Retire all bindings for an exited local actor, including any monitor index entries.
+% local
+% !caps: (!actors !try !dyn)
+% -spec evict_names_loop(list(string()), #{string() => servicepid()}, #{integer() => registrypid()}, servicepid(), #{integer() => string()}, #{string() => integer()}) -> registrynames().
+evict_names_loop(Ks, Names, Peers, DeadPid, RmonNames, NameRmons) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_vec([Names, RmonNames, NameRmons]);
+        false ->
+            K = al_car(Ks),
+            Upd = reg_unbind_name(K, Names, RmonNames, NameRmons),
+            broadcast_peers(Peers, ['peer-unreg', K, DeadPid]),
+            evict_names_loop(al_cdr(Ks), al_at(Upd, 0), Peers, DeadPid, al_at(Upd, 1), al_at(Upd, 2))
+    end.
+
+%% Replace a binding and rearm remote monitors across reconnects. An unchanged local binding
+%% already has a runtime watcher, which cannot be explicitly cancelled by reference.
 % local
 % !caps: (!actors !dyn)
-% -spec reg_bind_name(string(), pid(), #{string() => pid()}, #{integer() => string()}, #{string() => integer()}) -> {#{string() => pid()}, #{integer() => string()}, #{string() => integer()}}.
+% -spec reg_bind_name(string(), servicepid(), #{string() => servicepid()}, #{integer() => string()}, #{string() => integer()}) -> registrynames().
 reg_bind_name(Name, Target, Names, RmonNames, NameRmons) ->
-    HadOld = maps:is_key(Name, NameRmons),
-    OldRef = case al_truthy(HadOld) of
-        true -> maps:get(Name, NameRmons, nil);
-        false -> 0
-    end,
-    _Dm = case al_truthy(HadOld) of
-        true -> erlang:demonitor(OldRef);
-        false -> nil
-    end,
-    RmonNames1 = case al_truthy(HadOld) of
-        true -> maps:remove(OldRef, RmonNames);
-        false -> RmonNames
-    end,
-    NameRmons1 = case al_truthy(HadOld) of
-        true -> maps:remove(Name, NameRmons);
-        false -> NameRmons
-    end,
-    Mref = erlang:monitor(process, Target),
-    Names2 = al_put(Names, Name, Target),
-    case is_number(Mref) of
-        true ->
-            R = al_wrap((Mref + 0)),
-            al_vec([Names2, al_put(RmonNames1, R, Name), al_put(NameRmons1, Name, R)]);
-        false -> al_vec([Names2, RmonNames1, NameRmons1])
+    OldRef = al_map_get_or(NameRmons, Name, 0),
+    case ((OldRef =:= 0) andalso (al_map_get_or(Names, Name, nil) =:= Target)) of
+        true -> al_vec([Names, RmonNames, NameRmons]);
+        false ->
+            _Dm = case (OldRef > 0) of
+                true -> erlang:demonitor(OldRef);
+                false -> nil
+            end,
+            RmonNames1 = case (OldRef > 0) of
+                true -> maps:remove(OldRef, RmonNames);
+                false -> RmonNames
+            end,
+            NameRmons1 = case (OldRef > 0) of
+                true -> maps:remove(Name, NameRmons);
+                false -> NameRmons
+            end,
+            Mref = erlang:monitor(process, Target),
+            Names2 = al_put(Names, Name, Target),
+            case is_number(Mref) of
+                true ->
+                    R = al_wrap((Mref + 0)),
+                    al_vec([Names2, al_put(RmonNames1, R, Name), al_put(NameRmons1, Name, R)]);
+                false -> al_vec([Names2, RmonNames1, NameRmons1])
+            end
     end.
 
 %% Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
 % local
 % !caps: (!actors !dyn)
-% -spec reg_merge_alist(list({string(), list(pid())}), #{string() => pid()}, #{integer() => string()}, #{string() => integer()}) -> {#{string() => pid()}, #{integer() => string()}, #{string() => integer()}}.
+% -spec reg_merge_alist(namesnapshot(), #{string() => servicepid()}, #{integer() => string()}, #{string() => integer()}) -> registrynames().
 reg_merge_alist(Entries, Names, RmonNames, NameRmons) ->
-    case (Entries =:= nil orelse Entries =:= []) of
+    case (not (is_list(Entries) andalso Entries =/= [])) of
         true -> al_vec([Names, RmonNames, NameRmons]);
         false ->
             Ent = al_car(Entries),
             case ((is_list(Ent) andalso Ent =/= []) andalso
                 is_list(al_car(Ent)) andalso
                 al_pairp(al_cdr(Ent)) andalso
-                is_pid(al_car(al_cdr(Ent)))) of
+                is_pid(al_car(al_cdr(Ent))) andalso
+                al_null(al_cdr(al_cdr(Ent)))) of
                 true ->
                     Nm = al_car(Ent),
                     Tp = al_car(al_cdr(Ent)),
@@ -216,7 +266,7 @@ reg_merge_alist(Entries, Names, RmonNames, NameRmons) ->
 %% Returns (vec peers2 peer-rmons2 node-rmons2).
 % local
 % !caps: (!actors !dyn)
-% -spec reg_track_peer(integer(), pid(), #{integer() => pid()}, #{integer() => integer()}, #{integer() => integer()}) -> {#{integer() => pid()}, #{integer() => integer()}, #{integer() => integer()}}.
+% -spec reg_track_peer(integer(), registrypid(), #{integer() => registrypid()}, #{integer() => integer()}, #{integer() => integer()}) -> {#{integer() => registrypid()}, #{integer() => integer()}, #{integer() => integer()}}.
 reg_track_peer(PeerNid, PeerReg, Peers, PeerRmons, NodeRmons) ->
     HadOld = maps:is_key(PeerNid, NodeRmons),
     OldRef = case al_truthy(HadOld) of
@@ -244,239 +294,809 @@ reg_track_peer(PeerNid, PeerReg, Peers, PeerRmons, NodeRmons) ->
         false -> al_vec([Peers1, PeerRmons1, NodeRmons1])
     end.
 
+%% Bound dynamic wire integers before passing them to fixnum operations.
+% local
+% !caps: !dyn
+% -spec wire_id_ok(A, integer(), integer()) -> boolean().
+wire_id_ok(Field, MinVal, MaxVal) ->
+    N = case (0 =:= 1) of
+        true -> wire;
+        false -> Field
+    end,
+    (is_number(N) andalso (N >= MinVal) andalso (N =< MaxVal)).
+
 %% Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
 % local
 % !caps: (!net !actors !try !dyn)
-% -spec reg_loop(integer(), integer(), #{string() => pid()}, #{integer() => pid()}, #{integer() => string()}, #{string() => integer()}, #{integer() => integer()}, #{integer() => integer()}) -> atom().
+% -spec reg_loop(integer(), integer(), #{string() => servicepid()}, #{integer() => registrypid()}, #{integer() => string()}, #{string() => integer()}, #{integer() => integer()}, #{integer() => integer()}) -> atom().
 reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons) ->
-    Msg = receive AlMsg_1 -> AlMsg_1 end,
-    case (not (is_list(Msg) andalso Msg =/= [])) of
-        true -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons);
-        false ->
-            Tag = al_car(Msg),
-            case (Tag =:= 'cmd-register') of
-                true -> ReplyTo = al_nth(1, Msg),
-                Nm = al_nth(2, Msg),
-                Tp = al_nth(3, Msg),
-                Upd = reg_bind_name(Nm, Tp, Names, RmonNames, NameRmons),
-                Names2 = al_at(Upd, 0),
-                RmonNames2 = al_at(Upd, 1),
-                NameRmons2 = al_at(Upd, 2),
-                broadcast_peers(Peers, ['peer-reg', Nm, Tp]),
-                (ReplyTo ! ['reg-ok', true]),
-                reg_loop(MyNid, MyPort, Names2, Peers, RmonNames2, NameRmons2, PeerRmons, NodeRmons);
-                false -> case (Tag =:= 'cmd-whereis') of
-                    true -> ReplyTo_1 = al_nth(1, Msg),
-                    Nm_1 = al_nth(2, Msg),
-                    Res = case maps:is_key(Nm_1, Names) of
-                        true -> maps:get(Nm_1, Names, nil);
+    case receive AlMsg_1 -> AlMsg_1 end of
+        ['cmd-register', ReplyTo, Nm, Tp] when (is_pid(ReplyTo) andalso is_list(Nm) andalso is_pid(Tp)) -> Upd = reg_bind_name(Nm, Tp, Names, RmonNames, NameRmons),
+        Names2 = al_at(Upd, 0),
+        RmonNames2 = al_at(Upd, 1),
+        NameRmons2 = al_at(Upd, 2),
+        broadcast_peers(Peers, ['peer-reg', Nm, Tp]),
+        reg_send(ReplyTo, ['reg-ok', true]),
+        reg_loop(MyNid, MyPort, Names2, Peers, RmonNames2, NameRmons2, PeerRmons, NodeRmons);
+        ['cmd-whereis', ReplyTo_1, Nm_1] when (is_pid(ReplyTo_1) andalso is_list(Nm_1)) -> Res = al_map_get_or(Names, Nm_1, nil),
+        reg_send(ReplyTo_1, ['whereis-reply', Res]),
+        reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons);
+        ['cmd-unregister', ReplyTo_2, Nm_2] when (is_pid(ReplyTo_2) andalso is_list(Nm_2)) -> OldPid = al_map_get_or(Names, Nm_2, nil),
+        Upd_1 = reg_unbind_name(Nm_2, Names, RmonNames, NameRmons),
+        case is_pid(OldPid) of
+            true -> broadcast_peers(Peers, ['peer-unreg', Nm_2, OldPid]);
+            false -> nil
+        end,
+        reg_send(ReplyTo_2, ['unreg-ok', is_pid(OldPid)]),
+        reg_loop(
+            MyNid,
+            MyPort,
+            al_at(Upd_1, 0),
+            Peers,
+            al_at(Upd_1, 1),
+            al_at(Upd_1, 2),
+            PeerRmons,
+            NodeRmons
+        );
+        ['cmd-nodes', ReplyTo_3] when is_pid(ReplyTo_3) -> reg_send(ReplyTo_3, ['nodes-reply', al_cons(MyNid, maps:keys(Peers))]),
+        reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons);
+        ['cmd-add-peer', ReplyTo_4, PeerNid, PeerHost, PeerReg] = AlVal_1 ->
+            case (is_pid(ReplyTo_4) andalso
+    al_truthy(wire_id_ok(PeerNid, 1, 4294967294)) andalso
+    (not (PeerNid =:= MyNid)) andalso
+    is_list(PeerHost) andalso
+    is_pid(PeerReg)) of
+                true -> case al_truthy(reg_send(PeerReg, ['peer-hello', MyNid, PeerHost, MyPort, self(), names_to_alist(Names), ReplyTo_4])) of
+                true ->
+                    Pupd = reg_track_peer(PeerNid, PeerReg, Peers, PeerRmons, NodeRmons),
+                    reg_loop(MyNid, MyPort, Names, al_at(Pupd, 0), RmonNames, NameRmons, al_at(Pupd, 1), al_at(Pupd, 2));
+                false ->
+                    reg_send(ReplyTo_4, ['peer-connected', nil]),
+                    reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+            end;
+                false -> case AlVal_1 of
+                ['peer-hello', FromNid, FromHost, FromPort, FromReg, FromAlist, Waiter] = AlVal_2 ->
+                    case (al_truthy(wire_id_ok(FromNid, 1, 4294967294)) andalso
+    (not (FromNid =:= MyNid)) andalso
+    is_list(FromHost) andalso
+    al_truthy(wire_id_ok(FromPort, 0, 65535)) andalso
+    is_pid(FromReg) andalso
+    ((is_list(FromAlist) andalso FromAlist =/= []) orelse
+        (FromAlist =:= nil orelse FromAlist =:= [])) andalso
+    is_pid(Waiter)) of
+                        true -> case ((not maps:is_key(FromNid, Peers)) andalso (FromPort > 0)) of
+                        true -> al_try(fun() -> node_connect(FromNid, FromHost, FromPort) end);
                         false -> nil
                     end,
-                    (ReplyTo_1 ! ['whereis-reply', Res]),
-                    reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons);
-                    false -> case (Tag =:= 'cmd-unregister') of
-                        true -> ReplyTo_2 = al_nth(1, Msg),
-                        Nm_2 = al_nth(2, Msg),
-                        Had = maps:is_key(Nm_2, Names),
-                        OldPid = case al_truthy(Had) of
-                            true -> maps:get(Nm_2, Names, nil);
-                            false -> self()
-                        end,
-                        HadR = maps:is_key(Nm_2, NameRmons),
-                        OldRef = case al_truthy(HadR) of
-                            true -> maps:get(Nm_2, NameRmons, nil);
-                            false -> 0
-                        end,
-                        _Dm = case al_truthy(HadR) of
-                            true -> erlang:demonitor(OldRef);
-                            false -> nil
-                        end,
-                        Names2_1 = case al_truthy(Had) of
-                            true -> maps:remove(Nm_2, Names);
-                            false -> Names
-                        end,
-                        RmonNames2_1 = case al_truthy(HadR) of
-                            true -> maps:remove(OldRef, RmonNames);
+                    case al_truthy(reg_send(FromReg, ['peer-hello-ack', MyNid, self(), names_to_alist(Names), Waiter])) of
+                        true ->
+                            Pupd_1 = reg_track_peer(FromNid, FromReg, Peers, PeerRmons, NodeRmons),
+                            Mupd = reg_merge_alist(FromAlist, Names, RmonNames, NameRmons),
+                            reg_loop(
+                                MyNid,
+                                MyPort,
+                                al_at(Mupd, 0),
+                                al_at(Pupd_1, 0),
+                                al_at(Mupd, 1),
+                                al_at(Mupd, 2),
+                                al_at(Pupd_1, 1),
+                                al_at(Pupd_1, 2)
+                            );
+                        false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                    end;
+                        false -> case AlVal_2 of
+                        ['peer-hello-ack', FromNid_1, FromReg_1, FromAlist_1, Waiter_1] = AlVal_3 ->
+                            case (al_truthy(wire_id_ok(FromNid_1, 1, 4294967294)) andalso
+    is_pid(FromReg_1) andalso
+    maps:is_key(FromNid_1, Peers) andalso
+    (FromReg_1 =:= maps:get(FromNid_1, Peers, nil)) andalso
+    ((is_list(FromAlist_1) andalso FromAlist_1 =/= []) orelse
+        (FromAlist_1 =:= nil orelse FromAlist_1 =:= [])) andalso
+    is_pid(Waiter_1)) of
+                                true -> Mupd_1 = reg_merge_alist(FromAlist_1, Names, RmonNames, NameRmons),
+                            Names2_1 = al_at(Mupd_1, 0),
+                            RmonNames2_1 = al_at(Mupd_1, 1),
+                            NameRmons2_1 = al_at(Mupd_1, 2),
+                            reg_send(Waiter_1, ['peer-connected', true]),
+                            reg_loop(MyNid, MyPort, Names2_1, Peers, RmonNames2_1, NameRmons2_1, PeerRmons, NodeRmons);
+                                false -> case AlVal_3 of
+                                ['peer-reg', Nm_3, Tp_1] when (is_list(Nm_3) andalso is_pid(Tp_1)) -> Upd_2 = reg_bind_name(Nm_3, Tp_1, Names, RmonNames, NameRmons),
+                                reg_loop(
+                                    MyNid,
+                                    MyPort,
+                                    al_at(Upd_2, 0),
+                                    Peers,
+                                    al_at(Upd_2, 1),
+                                    al_at(Upd_2, 2),
+                                    PeerRmons,
+                                    NodeRmons
+                                );
+                                ['peer-unreg', Nm_4, Tp_2] when (is_list(Nm_4) andalso is_pid(Tp_2)) -> case (al_map_get_or(Names, Nm_4, nil) =:= Tp_2) of
+                                    true ->
+                                        Upd_3 = reg_unbind_name(Nm_4, Names, RmonNames, NameRmons),
+                                        reg_loop(
+                                            MyNid,
+                                            MyPort,
+                                            al_at(Upd_3, 0),
+                                            Peers,
+                                            al_at(Upd_3, 1),
+                                            al_at(Upd_3, 2),
+                                            PeerRmons,
+                                            NodeRmons
+                                        );
+                                    false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                                end;
+                                [down, DeadPid, _Reason] when is_pid(DeadPid) -> Victims = find_names_for_pid(maps:keys(Names), Names, DeadPid, nil),
+                                Upd_4 = evict_names_loop(Victims, Names, Peers, DeadPid, RmonNames, NameRmons),
+                                reg_loop(
+                                    MyNid,
+                                    MyPort,
+                                    al_at(Upd_4, 0),
+                                    Peers,
+                                    al_at(Upd_4, 1),
+                                    al_at(Upd_4, 2),
+                                    PeerRmons,
+                                    NodeRmons
+                                );
+                                [':down', Ref, DeadPid_1, _Reason_1] when (is_number(Ref) andalso is_pid(DeadPid_1)) -> Nm_5 = al_map_get_or(RmonNames, Ref, ""),
+                                EvictNm = (maps:is_key(Ref, RmonNames) andalso
+                                    (al_map_get_or(NameRmons, Nm_5, nil) =:= Ref) andalso
+                                    (al_map_get_or(Names, Nm_5, nil) =:= DeadPid_1)),
+                                RmonNames1 = case al_truthy(EvictNm) of
+                                    true -> maps:remove(Ref, RmonNames);
+                                    false -> RmonNames
+                                end,
+                                Names1 = case al_truthy(EvictNm) of
+                                    true -> maps:remove(Nm_5, Names);
+                                    false -> Names
+                                end,
+                                NameRmons1 = case al_truthy(EvictNm) of
+                                    true -> maps:remove(Nm_5, NameRmons);
+                                    false -> NameRmons
+                                end,
+                                Pnid = al_map_get_or(PeerRmons, Ref, -1),
+                                EvictPeer = ((Pnid >= 0) andalso
+                                    (al_map_get_or(NodeRmons, Pnid, nil) =:= Ref) andalso
+                                    (al_map_get_or(Peers, Pnid, nil) =:= DeadPid_1)),
+                                PeerRmons1 = case al_truthy(EvictPeer) of
+                                    true -> maps:remove(Ref, PeerRmons);
+                                    false -> PeerRmons
+                                end,
+                                Peers1 = case al_truthy(EvictPeer) of
+                                    true -> maps:remove(Pnid, Peers);
+                                    false -> Peers
+                                end,
+                                NodeRmons1 = case al_truthy(EvictPeer) of
+                                    true -> maps:remove(Pnid, NodeRmons);
+                                    false -> NodeRmons
+                                end,
+                                reg_loop(MyNid, MyPort, Names1, Peers1, RmonNames1, NameRmons1, PeerRmons1, NodeRmons1);
+                                ['cmd-stop', ReplyTo_5] when is_pid(ReplyTo_5) -> demonitor_str_refs(maps:keys(NameRmons), NameRmons),
+                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                reg_send(ReplyTo_5, [stopped, true]),
+                                stopped;
+                                _ -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                            end
+                            end;
+                        ['peer-reg', Nm_6, Tp_3] when (is_list(Nm_6) andalso is_pid(Tp_3)) -> Upd_5 = reg_bind_name(Nm_6, Tp_3, Names, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_5, 0),
+                            Peers,
+                            al_at(Upd_5, 1),
+                            al_at(Upd_5, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                        ['peer-unreg', Nm_7, Tp_4] when (is_list(Nm_7) andalso is_pid(Tp_4)) -> case (al_map_get_or(Names, Nm_7, nil) =:= Tp_4) of
+                            true ->
+                                Upd_6 = reg_unbind_name(Nm_7, Names, RmonNames, NameRmons),
+                                reg_loop(
+                                    MyNid,
+                                    MyPort,
+                                    al_at(Upd_6, 0),
+                                    Peers,
+                                    al_at(Upd_6, 1),
+                                    al_at(Upd_6, 2),
+                                    PeerRmons,
+                                    NodeRmons
+                                );
+                            false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                        end;
+                        [down, DeadPid_2, _Reason_2] when is_pid(DeadPid_2) -> Victims_1 = find_names_for_pid(maps:keys(Names), Names, DeadPid_2, nil),
+                        Upd_7 = evict_names_loop(Victims_1, Names, Peers, DeadPid_2, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_7, 0),
+                            Peers,
+                            al_at(Upd_7, 1),
+                            al_at(Upd_7, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                        [':down', Ref_1, DeadPid_3, _Reason_3] when (is_number(Ref_1) andalso is_pid(DeadPid_3)) -> Nm_8 = al_map_get_or(RmonNames, Ref_1, ""),
+                        EvictNm_1 = (maps:is_key(Ref_1, RmonNames) andalso
+                            (al_map_get_or(NameRmons, Nm_8, nil) =:= Ref_1) andalso
+                            (al_map_get_or(Names, Nm_8, nil) =:= DeadPid_3)),
+                        RmonNames1_1 = case al_truthy(EvictNm_1) of
+                            true -> maps:remove(Ref_1, RmonNames);
                             false -> RmonNames
                         end,
-                        NameRmons2_1 = case al_truthy(HadR) of
-                            true -> maps:remove(Nm_2, NameRmons);
+                        Names1_1 = case al_truthy(EvictNm_1) of
+                            true -> maps:remove(Nm_8, Names);
+                            false -> Names
+                        end,
+                        NameRmons1_1 = case al_truthy(EvictNm_1) of
+                            true -> maps:remove(Nm_8, NameRmons);
                             false -> NameRmons
                         end,
-                        case al_truthy(Had) of
-                            true -> broadcast_peers(Peers, ['peer-unreg', Nm_2, OldPid]);
-                            false -> nil
+                        Pnid_1 = al_map_get_or(PeerRmons, Ref_1, -1),
+                        EvictPeer_1 = ((Pnid_1 >= 0) andalso
+                            (al_map_get_or(NodeRmons, Pnid_1, nil) =:= Ref_1) andalso
+                            (al_map_get_or(Peers, Pnid_1, nil) =:= DeadPid_3)),
+                        PeerRmons1_1 = case al_truthy(EvictPeer_1) of
+                            true -> maps:remove(Ref_1, PeerRmons);
+                            false -> PeerRmons
                         end,
-                        (ReplyTo_2 ! ['unreg-ok', Had]),
-                        reg_loop(MyNid, MyPort, Names2_1, Peers, RmonNames2_1, NameRmons2_1, PeerRmons, NodeRmons);
-                        false -> case (Tag =:= 'cmd-nodes') of
-                            true -> ReplyTo_3 = al_nth(1, Msg),
-                            (ReplyTo_3 ! ['nodes-reply', al_cons(MyNid, maps:keys(Peers))]),
-                            reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons);
-                            false -> case (Tag =:= 'cmd-add-peer') of
-                                true -> ReplyTo_4 = al_nth(1, Msg),
-                                PeerNid = al_nth(2, Msg),
-                                PeerHost = al_nth(3, Msg),
-                                PeerReg = al_nth(4, Msg),
-                                Pupd = reg_track_peer(PeerNid, PeerReg, Peers, PeerRmons, NodeRmons),
-                                Peers2 = al_at(Pupd, 0),
-                                PeerRmons2 = al_at(Pupd, 1),
-                                NodeRmons2 = al_at(Pupd, 2),
-                                al_try(fun() -> (PeerReg ! ['peer-hello', MyNid, PeerHost, MyPort, self(), names_to_alist(Names), ReplyTo_4]) end),
-                                reg_loop(MyNid, MyPort, Names, Peers2, RmonNames, NameRmons, PeerRmons2, NodeRmons2);
-                                false -> case (Tag =:= 'peer-hello') of
-                                    true -> FromNid = al_nth(1, Msg),
-                                    FromHost = al_nth(2, Msg),
-                                    FromPort = al_nth(3, Msg),
-                                    FromReg = al_nth(4, Msg),
-                                    FromAlist = al_nth(5, Msg),
-                                    Waiter = al_nth(6, Msg),
-                                    _Conn = case ((not maps:is_key(FromNid, Peers)) andalso
-                                        is_list(FromHost) andalso
-                                        is_number(FromPort) andalso
-                                        (FromPort > 0)) of
-                                        true -> al_try(fun() -> node_connect(FromNid, FromHost, FromPort) end);
-                                        false -> nil
-                                    end,
-                                    Pupd_1 = reg_track_peer(FromNid, FromReg, Peers, PeerRmons, NodeRmons),
-                                    Peers2_1 = al_at(Pupd_1, 0),
-                                    PeerRmons2_1 = al_at(Pupd_1, 1),
-                                    NodeRmons2_1 = al_at(Pupd_1, 2),
-                                    Mupd = reg_merge_alist(FromAlist, Names, RmonNames, NameRmons),
-                                    Names2_2 = al_at(Mupd, 0),
-                                    RmonNames2_2 = al_at(Mupd, 1),
-                                    NameRmons2_2 = al_at(Mupd, 2),
-                                    al_try(fun() -> (FromReg ! ['peer-hello-ack', MyNid, self(), names_to_alist(Names), Waiter]) end),
-                                    reg_loop(MyNid, MyPort, Names2_2, Peers2_1, RmonNames2_2, NameRmons2_2, PeerRmons2_1, NodeRmons2_1);
-                                    false -> case (Tag =:= 'peer-hello-ack') of
-                                        true -> FromAlist_1 = al_nth(3, Msg),
-                                        Waiter_1 = al_nth(4, Msg),
-                                        Mupd_1 = reg_merge_alist(FromAlist_1, Names, RmonNames, NameRmons),
-                                        Names2_3 = al_at(Mupd_1, 0),
-                                        RmonNames2_3 = al_at(Mupd_1, 1),
-                                        NameRmons2_3 = al_at(Mupd_1, 2),
-                                        case is_pid(Waiter_1) of
-                                            true -> (Waiter_1 ! ['peer-connected', true]);
-                                            false -> nil
-                                        end,
-                                        reg_loop(MyNid, MyPort, Names2_3, Peers, RmonNames2_3, NameRmons2_3, PeerRmons, NodeRmons);
-                                        false -> case (Tag =:= 'peer-reg') of
-                                            true -> Nm_3 = al_nth(1, Msg),
-                                            Tp_1 = al_nth(2, Msg),
-                                            Upd_1 = reg_bind_name(Nm_3, Tp_1, Names, RmonNames, NameRmons),
-                                            reg_loop(
-                                                MyNid,
-                                                MyPort,
-                                                al_at(Upd_1, 0),
-                                                Peers,
-                                                al_at(Upd_1, 1),
-                                                al_at(Upd_1, 2),
-                                                PeerRmons,
-                                                NodeRmons
-                                            );
-                                            false -> case (Tag =:= 'peer-unreg') of
-                                                true -> Nm_4 = al_nth(1, Msg),
-                                                Tp_2 = al_nth(2, Msg),
-                                                Matches = (maps:is_key(Nm_4, Names) andalso (maps:get(Nm_4, Names, nil) =:= Tp_2)),
-                                                HadR_1 = case al_truthy(Matches) of true -> maps:is_key(Nm_4, NameRmons); false -> nil end,
-                                                OldRef_1 = case al_truthy(HadR_1) of
-                                                    true -> maps:get(Nm_4, NameRmons, nil);
-                                                    false -> 0
-                                                end,
-                                                _Dm_1 = case al_truthy(HadR_1) of
-                                                    true -> erlang:demonitor(OldRef_1);
-                                                    false -> nil
-                                                end,
-                                                Names2_4 = case al_truthy(Matches) of
-                                                    true -> maps:remove(Nm_4, Names);
-                                                    false -> Names
-                                                end,
-                                                RmonNames2_4 = case al_truthy(HadR_1) of
-                                                    true -> maps:remove(OldRef_1, RmonNames);
-                                                    false -> RmonNames
-                                                end,
-                                                NameRmons2_4 = case al_truthy(HadR_1) of
-                                                    true -> maps:remove(Nm_4, NameRmons);
-                                                    false -> NameRmons
-                                                end,
-                                                reg_loop(MyNid, MyPort, Names2_4, Peers, RmonNames2_4, NameRmons2_4, PeerRmons, NodeRmons);
-                                                false -> case (Tag =:= down) of
-                                                    true -> DeadPid = al_nth(1, Msg),
-                                                    Victims = case is_pid(DeadPid) of
-                                                        true -> find_names_for_pid(maps:keys(Names), Names, DeadPid, nil);
-                                                        false -> nil
-                                                    end,
-                                                    Names2_5 = case (Victims =:= nil orelse Victims =:= []) of
-                                                        true -> Names;
-                                                        false -> evict_names_loop(Victims, Names, Peers, DeadPid)
-                                                    end,
-                                                    reg_loop(MyNid, MyPort, Names2_5, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons);
-                                                    false -> case (Tag =:= ':down') of
-                                                        true -> Ref = al_nth(1, Msg),
-                                                        DeadPid_1 = al_nth(2, Msg),
-                                                        IsName = (is_number(Ref) andalso maps:is_key(Ref, RmonNames)),
-                                                        Nm_5 = case al_truthy(IsName) of
-                                                            true -> maps:get(Ref, RmonNames, nil);
-                                                            false -> ""
-                                                        end,
-                                                        RmonNames1 = case al_truthy(IsName) of
-                                                            true -> maps:remove(Ref, RmonNames);
-                                                            false -> RmonNames
-                                                        end,
-                                                        EvictNm = case al_truthy(IsName) of
-                                                            true ->
-                                                                (maps:is_key(Nm_5, Names) andalso (maps:get(Nm_5, Names, nil) =:= DeadPid_1));
-                                                            false -> nil
-                                                        end,
-                                                        Names1 = case al_truthy(EvictNm) of
-                                                            true -> maps:remove(Nm_5, Names);
-                                                            false -> Names
-                                                        end,
-                                                        NameRmons1 = case al_truthy(EvictNm) of
-                                                            true -> maps:remove(Nm_5, NameRmons);
-                                                            false -> NameRmons
-                                                        end,
-                                                        IsPeer = (is_number(Ref) andalso maps:is_key(Ref, PeerRmons)),
-                                                        Pnid = case al_truthy(IsPeer) of
-                                                            true -> maps:get(Ref, PeerRmons, nil);
-                                                            false -> -1
-                                                        end,
-                                                        PeerRmons1 = case al_truthy(IsPeer) of
-                                                            true -> maps:remove(Ref, PeerRmons);
-                                                            false -> PeerRmons
-                                                        end,
-                                                        Peers1 = case (al_truthy(IsPeer) andalso
-                                                            maps:is_key(Pnid, Peers) andalso
-                                                            (maps:get(Pnid, Peers, nil) =:= DeadPid_1)) of
-                                                            true -> maps:remove(Pnid, Peers);
-                                                            false -> Peers
-                                                        end,
-                                                        NodeRmons1 = case (al_truthy(IsPeer) andalso
-                                                            maps:is_key(Pnid, NodeRmons) andalso
-                                                            (maps:get(Pnid, NodeRmons, nil) =:= Ref)) of
-                                                            true -> maps:remove(Pnid, NodeRmons);
-                                                            false -> NodeRmons
-                                                        end,
-                                                        reg_loop(MyNid, MyPort, Names1, Peers1, RmonNames1, NameRmons1, PeerRmons1, NodeRmons1);
-                                                        false -> case (Tag =:= 'cmd-stop') of
-                                                            true -> ReplyTo_5 = al_nth(1, Msg),
-                                                            demonitor_str_refs(maps:keys(NameRmons), NameRmons),
-                                                            demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
-                                                            (ReplyTo_5 ! [stopped, true]),
-                                                            stopped;
-                                                            false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
+                        Peers1_1 = case al_truthy(EvictPeer_1) of
+                            true -> maps:remove(Pnid_1, Peers);
+                            false -> Peers
+                        end,
+                        NodeRmons1_1 = case al_truthy(EvictPeer_1) of
+                            true -> maps:remove(Pnid_1, NodeRmons);
+                            false -> NodeRmons
+                        end,
+                        reg_loop(MyNid, MyPort, Names1_1, Peers1_1, RmonNames1_1, NameRmons1_1, PeerRmons1_1, NodeRmons1_1);
+                        ['cmd-stop', ReplyTo_6] when is_pid(ReplyTo_6) -> demonitor_str_refs(maps:keys(NameRmons), NameRmons),
+                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        reg_send(ReplyTo_6, [stopped, true]),
+                        stopped;
+                        _ -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
                     end
-                end
+                    end;
+                ['peer-hello-ack', FromNid_2, FromReg_2, FromAlist_2, Waiter_2] = AlVal_4 ->
+                    case (al_truthy(wire_id_ok(FromNid_2, 1, 4294967294)) andalso
+    is_pid(FromReg_2) andalso
+    maps:is_key(FromNid_2, Peers) andalso
+    (FromReg_2 =:= maps:get(FromNid_2, Peers, nil)) andalso
+    ((is_list(FromAlist_2) andalso FromAlist_2 =/= []) orelse
+        (FromAlist_2 =:= nil orelse FromAlist_2 =:= [])) andalso
+    is_pid(Waiter_2)) of
+                        true -> Mupd_2 = reg_merge_alist(FromAlist_2, Names, RmonNames, NameRmons),
+                    Names2_2 = al_at(Mupd_2, 0),
+                    RmonNames2_2 = al_at(Mupd_2, 1),
+                    NameRmons2_2 = al_at(Mupd_2, 2),
+                    reg_send(Waiter_2, ['peer-connected', true]),
+                    reg_loop(MyNid, MyPort, Names2_2, Peers, RmonNames2_2, NameRmons2_2, PeerRmons, NodeRmons);
+                        false -> case AlVal_4 of
+                        ['peer-reg', Nm_9, Tp_5] when (is_list(Nm_9) andalso is_pid(Tp_5)) -> Upd_8 = reg_bind_name(Nm_9, Tp_5, Names, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_8, 0),
+                            Peers,
+                            al_at(Upd_8, 1),
+                            al_at(Upd_8, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                        ['peer-unreg', Nm_10, Tp_6] when (is_list(Nm_10) andalso is_pid(Tp_6)) -> case (al_map_get_or(Names, Nm_10, nil) =:= Tp_6) of
+                            true ->
+                                Upd_9 = reg_unbind_name(Nm_10, Names, RmonNames, NameRmons),
+                                reg_loop(
+                                    MyNid,
+                                    MyPort,
+                                    al_at(Upd_9, 0),
+                                    Peers,
+                                    al_at(Upd_9, 1),
+                                    al_at(Upd_9, 2),
+                                    PeerRmons,
+                                    NodeRmons
+                                );
+                            false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                        end;
+                        [down, DeadPid_4, _Reason_4] when is_pid(DeadPid_4) -> Victims_2 = find_names_for_pid(maps:keys(Names), Names, DeadPid_4, nil),
+                        Upd_10 = evict_names_loop(Victims_2, Names, Peers, DeadPid_4, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_10, 0),
+                            Peers,
+                            al_at(Upd_10, 1),
+                            al_at(Upd_10, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                        [':down', Ref_2, DeadPid_5, _Reason_5] when (is_number(Ref_2) andalso is_pid(DeadPid_5)) -> Nm_11 = al_map_get_or(RmonNames, Ref_2, ""),
+                        EvictNm_2 = (maps:is_key(Ref_2, RmonNames) andalso
+                            (al_map_get_or(NameRmons, Nm_11, nil) =:= Ref_2) andalso
+                            (al_map_get_or(Names, Nm_11, nil) =:= DeadPid_5)),
+                        RmonNames1_2 = case al_truthy(EvictNm_2) of
+                            true -> maps:remove(Ref_2, RmonNames);
+                            false -> RmonNames
+                        end,
+                        Names1_2 = case al_truthy(EvictNm_2) of
+                            true -> maps:remove(Nm_11, Names);
+                            false -> Names
+                        end,
+                        NameRmons1_2 = case al_truthy(EvictNm_2) of
+                            true -> maps:remove(Nm_11, NameRmons);
+                            false -> NameRmons
+                        end,
+                        Pnid_2 = al_map_get_or(PeerRmons, Ref_2, -1),
+                        EvictPeer_2 = ((Pnid_2 >= 0) andalso
+                            (al_map_get_or(NodeRmons, Pnid_2, nil) =:= Ref_2) andalso
+                            (al_map_get_or(Peers, Pnid_2, nil) =:= DeadPid_5)),
+                        PeerRmons1_2 = case al_truthy(EvictPeer_2) of
+                            true -> maps:remove(Ref_2, PeerRmons);
+                            false -> PeerRmons
+                        end,
+                        Peers1_2 = case al_truthy(EvictPeer_2) of
+                            true -> maps:remove(Pnid_2, Peers);
+                            false -> Peers
+                        end,
+                        NodeRmons1_2 = case al_truthy(EvictPeer_2) of
+                            true -> maps:remove(Pnid_2, NodeRmons);
+                            false -> NodeRmons
+                        end,
+                        reg_loop(MyNid, MyPort, Names1_2, Peers1_2, RmonNames1_2, NameRmons1_2, PeerRmons1_2, NodeRmons1_2);
+                        ['cmd-stop', ReplyTo_7] when is_pid(ReplyTo_7) -> demonitor_str_refs(maps:keys(NameRmons), NameRmons),
+                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        reg_send(ReplyTo_7, [stopped, true]),
+                        stopped;
+                        _ -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                    end
+                    end;
+                ['peer-reg', Nm_12, Tp_7] when (is_list(Nm_12) andalso is_pid(Tp_7)) -> Upd_11 = reg_bind_name(Nm_12, Tp_7, Names, RmonNames, NameRmons),
+                reg_loop(
+                    MyNid,
+                    MyPort,
+                    al_at(Upd_11, 0),
+                    Peers,
+                    al_at(Upd_11, 1),
+                    al_at(Upd_11, 2),
+                    PeerRmons,
+                    NodeRmons
+                );
+                ['peer-unreg', Nm_13, Tp_8] when (is_list(Nm_13) andalso is_pid(Tp_8)) -> case (al_map_get_or(Names, Nm_13, nil) =:= Tp_8) of
+                    true ->
+                        Upd_12 = reg_unbind_name(Nm_13, Names, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_12, 0),
+                            Peers,
+                            al_at(Upd_12, 1),
+                            al_at(Upd_12, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                    false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                end;
+                [down, DeadPid_6, _Reason_6] when is_pid(DeadPid_6) -> Victims_3 = find_names_for_pid(maps:keys(Names), Names, DeadPid_6, nil),
+                Upd_13 = evict_names_loop(Victims_3, Names, Peers, DeadPid_6, RmonNames, NameRmons),
+                reg_loop(
+                    MyNid,
+                    MyPort,
+                    al_at(Upd_13, 0),
+                    Peers,
+                    al_at(Upd_13, 1),
+                    al_at(Upd_13, 2),
+                    PeerRmons,
+                    NodeRmons
+                );
+                [':down', Ref_3, DeadPid_7, _Reason_7] when (is_number(Ref_3) andalso is_pid(DeadPid_7)) -> Nm_14 = al_map_get_or(RmonNames, Ref_3, ""),
+                EvictNm_3 = (maps:is_key(Ref_3, RmonNames) andalso
+                    (al_map_get_or(NameRmons, Nm_14, nil) =:= Ref_3) andalso
+                    (al_map_get_or(Names, Nm_14, nil) =:= DeadPid_7)),
+                RmonNames1_3 = case al_truthy(EvictNm_3) of
+                    true -> maps:remove(Ref_3, RmonNames);
+                    false -> RmonNames
+                end,
+                Names1_3 = case al_truthy(EvictNm_3) of
+                    true -> maps:remove(Nm_14, Names);
+                    false -> Names
+                end,
+                NameRmons1_3 = case al_truthy(EvictNm_3) of
+                    true -> maps:remove(Nm_14, NameRmons);
+                    false -> NameRmons
+                end,
+                Pnid_3 = al_map_get_or(PeerRmons, Ref_3, -1),
+                EvictPeer_3 = ((Pnid_3 >= 0) andalso
+                    (al_map_get_or(NodeRmons, Pnid_3, nil) =:= Ref_3) andalso
+                    (al_map_get_or(Peers, Pnid_3, nil) =:= DeadPid_7)),
+                PeerRmons1_3 = case al_truthy(EvictPeer_3) of
+                    true -> maps:remove(Ref_3, PeerRmons);
+                    false -> PeerRmons
+                end,
+                Peers1_3 = case al_truthy(EvictPeer_3) of
+                    true -> maps:remove(Pnid_3, Peers);
+                    false -> Peers
+                end,
+                NodeRmons1_3 = case al_truthy(EvictPeer_3) of
+                    true -> maps:remove(Pnid_3, NodeRmons);
+                    false -> NodeRmons
+                end,
+                reg_loop(MyNid, MyPort, Names1_3, Peers1_3, RmonNames1_3, NameRmons1_3, PeerRmons1_3, NodeRmons1_3);
+                ['cmd-stop', ReplyTo_8] when is_pid(ReplyTo_8) -> demonitor_str_refs(maps:keys(NameRmons), NameRmons),
+                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                reg_send(ReplyTo_8, [stopped, true]),
+                stopped;
+                _ -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
             end
+            end;
+        ['peer-hello', FromNid_3, FromHost_1, FromPort_1, FromReg_3, FromAlist_3, Waiter_3] = AlVal_5 ->
+            case (al_truthy(wire_id_ok(FromNid_3, 1, 4294967294)) andalso
+    (not (FromNid_3 =:= MyNid)) andalso
+    is_list(FromHost_1) andalso
+    al_truthy(wire_id_ok(FromPort_1, 0, 65535)) andalso
+    is_pid(FromReg_3) andalso
+    ((is_list(FromAlist_3) andalso FromAlist_3 =/= []) orelse
+        (FromAlist_3 =:= nil orelse FromAlist_3 =:= [])) andalso
+    is_pid(Waiter_3)) of
+                true -> case ((not maps:is_key(FromNid_3, Peers)) andalso (FromPort_1 > 0)) of
+                true -> al_try(fun() -> node_connect(FromNid_3, FromHost_1, FromPort_1) end);
+                false -> nil
+            end,
+            case al_truthy(reg_send(FromReg_3, ['peer-hello-ack', MyNid, self(), names_to_alist(Names), Waiter_3])) of
+                true ->
+                    Pupd_2 = reg_track_peer(FromNid_3, FromReg_3, Peers, PeerRmons, NodeRmons),
+                    Mupd_3 = reg_merge_alist(FromAlist_3, Names, RmonNames, NameRmons),
+                    reg_loop(
+                        MyNid,
+                        MyPort,
+                        al_at(Mupd_3, 0),
+                        al_at(Pupd_2, 0),
+                        al_at(Mupd_3, 1),
+                        al_at(Mupd_3, 2),
+                        al_at(Pupd_2, 1),
+                        al_at(Pupd_2, 2)
+                    );
+                false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+            end;
+                false -> case AlVal_5 of
+                ['peer-hello-ack', FromNid_4, FromReg_4, FromAlist_4, Waiter_4] = AlVal_6 ->
+                    case (al_truthy(wire_id_ok(FromNid_4, 1, 4294967294)) andalso
+    is_pid(FromReg_4) andalso
+    maps:is_key(FromNid_4, Peers) andalso
+    (FromReg_4 =:= maps:get(FromNid_4, Peers, nil)) andalso
+    ((is_list(FromAlist_4) andalso FromAlist_4 =/= []) orelse
+        (FromAlist_4 =:= nil orelse FromAlist_4 =:= [])) andalso
+    is_pid(Waiter_4)) of
+                        true -> Mupd_4 = reg_merge_alist(FromAlist_4, Names, RmonNames, NameRmons),
+                    Names2_3 = al_at(Mupd_4, 0),
+                    RmonNames2_3 = al_at(Mupd_4, 1),
+                    NameRmons2_3 = al_at(Mupd_4, 2),
+                    reg_send(Waiter_4, ['peer-connected', true]),
+                    reg_loop(MyNid, MyPort, Names2_3, Peers, RmonNames2_3, NameRmons2_3, PeerRmons, NodeRmons);
+                        false -> case AlVal_6 of
+                        ['peer-reg', Nm_15, Tp_9] when (is_list(Nm_15) andalso is_pid(Tp_9)) -> Upd_14 = reg_bind_name(Nm_15, Tp_9, Names, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_14, 0),
+                            Peers,
+                            al_at(Upd_14, 1),
+                            al_at(Upd_14, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                        ['peer-unreg', Nm_16, Tp_10] when (is_list(Nm_16) andalso is_pid(Tp_10)) -> case (al_map_get_or(Names, Nm_16, nil) =:= Tp_10) of
+                            true ->
+                                Upd_15 = reg_unbind_name(Nm_16, Names, RmonNames, NameRmons),
+                                reg_loop(
+                                    MyNid,
+                                    MyPort,
+                                    al_at(Upd_15, 0),
+                                    Peers,
+                                    al_at(Upd_15, 1),
+                                    al_at(Upd_15, 2),
+                                    PeerRmons,
+                                    NodeRmons
+                                );
+                            false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                        end;
+                        [down, DeadPid_8, _Reason_8] when is_pid(DeadPid_8) -> Victims_4 = find_names_for_pid(maps:keys(Names), Names, DeadPid_8, nil),
+                        Upd_16 = evict_names_loop(Victims_4, Names, Peers, DeadPid_8, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_16, 0),
+                            Peers,
+                            al_at(Upd_16, 1),
+                            al_at(Upd_16, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                        [':down', Ref_4, DeadPid_9, _Reason_9] when (is_number(Ref_4) andalso is_pid(DeadPid_9)) -> Nm_17 = al_map_get_or(RmonNames, Ref_4, ""),
+                        EvictNm_4 = (maps:is_key(Ref_4, RmonNames) andalso
+                            (al_map_get_or(NameRmons, Nm_17, nil) =:= Ref_4) andalso
+                            (al_map_get_or(Names, Nm_17, nil) =:= DeadPid_9)),
+                        RmonNames1_4 = case al_truthy(EvictNm_4) of
+                            true -> maps:remove(Ref_4, RmonNames);
+                            false -> RmonNames
+                        end,
+                        Names1_4 = case al_truthy(EvictNm_4) of
+                            true -> maps:remove(Nm_17, Names);
+                            false -> Names
+                        end,
+                        NameRmons1_4 = case al_truthy(EvictNm_4) of
+                            true -> maps:remove(Nm_17, NameRmons);
+                            false -> NameRmons
+                        end,
+                        Pnid_4 = al_map_get_or(PeerRmons, Ref_4, -1),
+                        EvictPeer_4 = ((Pnid_4 >= 0) andalso
+                            (al_map_get_or(NodeRmons, Pnid_4, nil) =:= Ref_4) andalso
+                            (al_map_get_or(Peers, Pnid_4, nil) =:= DeadPid_9)),
+                        PeerRmons1_4 = case al_truthy(EvictPeer_4) of
+                            true -> maps:remove(Ref_4, PeerRmons);
+                            false -> PeerRmons
+                        end,
+                        Peers1_4 = case al_truthy(EvictPeer_4) of
+                            true -> maps:remove(Pnid_4, Peers);
+                            false -> Peers
+                        end,
+                        NodeRmons1_4 = case al_truthy(EvictPeer_4) of
+                            true -> maps:remove(Pnid_4, NodeRmons);
+                            false -> NodeRmons
+                        end,
+                        reg_loop(MyNid, MyPort, Names1_4, Peers1_4, RmonNames1_4, NameRmons1_4, PeerRmons1_4, NodeRmons1_4);
+                        ['cmd-stop', ReplyTo_9] when is_pid(ReplyTo_9) -> demonitor_str_refs(maps:keys(NameRmons), NameRmons),
+                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        reg_send(ReplyTo_9, [stopped, true]),
+                        stopped;
+                        _ -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                    end
+                    end;
+                ['peer-reg', Nm_18, Tp_11] when (is_list(Nm_18) andalso is_pid(Tp_11)) -> Upd_17 = reg_bind_name(Nm_18, Tp_11, Names, RmonNames, NameRmons),
+                reg_loop(
+                    MyNid,
+                    MyPort,
+                    al_at(Upd_17, 0),
+                    Peers,
+                    al_at(Upd_17, 1),
+                    al_at(Upd_17, 2),
+                    PeerRmons,
+                    NodeRmons
+                );
+                ['peer-unreg', Nm_19, Tp_12] when (is_list(Nm_19) andalso is_pid(Tp_12)) -> case (al_map_get_or(Names, Nm_19, nil) =:= Tp_12) of
+                    true ->
+                        Upd_18 = reg_unbind_name(Nm_19, Names, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_18, 0),
+                            Peers,
+                            al_at(Upd_18, 1),
+                            al_at(Upd_18, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                    false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                end;
+                [down, DeadPid_10, _Reason_10] when is_pid(DeadPid_10) -> Victims_5 = find_names_for_pid(maps:keys(Names), Names, DeadPid_10, nil),
+                Upd_19 = evict_names_loop(Victims_5, Names, Peers, DeadPid_10, RmonNames, NameRmons),
+                reg_loop(
+                    MyNid,
+                    MyPort,
+                    al_at(Upd_19, 0),
+                    Peers,
+                    al_at(Upd_19, 1),
+                    al_at(Upd_19, 2),
+                    PeerRmons,
+                    NodeRmons
+                );
+                [':down', Ref_5, DeadPid_11, _Reason_11] when (is_number(Ref_5) andalso is_pid(DeadPid_11)) -> Nm_20 = al_map_get_or(RmonNames, Ref_5, ""),
+                EvictNm_5 = (maps:is_key(Ref_5, RmonNames) andalso
+                    (al_map_get_or(NameRmons, Nm_20, nil) =:= Ref_5) andalso
+                    (al_map_get_or(Names, Nm_20, nil) =:= DeadPid_11)),
+                RmonNames1_5 = case al_truthy(EvictNm_5) of
+                    true -> maps:remove(Ref_5, RmonNames);
+                    false -> RmonNames
+                end,
+                Names1_5 = case al_truthy(EvictNm_5) of
+                    true -> maps:remove(Nm_20, Names);
+                    false -> Names
+                end,
+                NameRmons1_5 = case al_truthy(EvictNm_5) of
+                    true -> maps:remove(Nm_20, NameRmons);
+                    false -> NameRmons
+                end,
+                Pnid_5 = al_map_get_or(PeerRmons, Ref_5, -1),
+                EvictPeer_5 = ((Pnid_5 >= 0) andalso
+                    (al_map_get_or(NodeRmons, Pnid_5, nil) =:= Ref_5) andalso
+                    (al_map_get_or(Peers, Pnid_5, nil) =:= DeadPid_11)),
+                PeerRmons1_5 = case al_truthy(EvictPeer_5) of
+                    true -> maps:remove(Ref_5, PeerRmons);
+                    false -> PeerRmons
+                end,
+                Peers1_5 = case al_truthy(EvictPeer_5) of
+                    true -> maps:remove(Pnid_5, Peers);
+                    false -> Peers
+                end,
+                NodeRmons1_5 = case al_truthy(EvictPeer_5) of
+                    true -> maps:remove(Pnid_5, NodeRmons);
+                    false -> NodeRmons
+                end,
+                reg_loop(MyNid, MyPort, Names1_5, Peers1_5, RmonNames1_5, NameRmons1_5, PeerRmons1_5, NodeRmons1_5);
+                ['cmd-stop', ReplyTo_10] when is_pid(ReplyTo_10) -> demonitor_str_refs(maps:keys(NameRmons), NameRmons),
+                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                reg_send(ReplyTo_10, [stopped, true]),
+                stopped;
+                _ -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+            end
+            end;
+        ['peer-hello-ack', FromNid_5, FromReg_5, FromAlist_5, Waiter_5] = AlVal_7 ->
+            case (al_truthy(wire_id_ok(FromNid_5, 1, 4294967294)) andalso
+    is_pid(FromReg_5) andalso
+    maps:is_key(FromNid_5, Peers) andalso
+    (FromReg_5 =:= maps:get(FromNid_5, Peers, nil)) andalso
+    ((is_list(FromAlist_5) andalso FromAlist_5 =/= []) orelse
+        (FromAlist_5 =:= nil orelse FromAlist_5 =:= [])) andalso
+    is_pid(Waiter_5)) of
+                true -> Mupd_5 = reg_merge_alist(FromAlist_5, Names, RmonNames, NameRmons),
+            Names2_4 = al_at(Mupd_5, 0),
+            RmonNames2_4 = al_at(Mupd_5, 1),
+            NameRmons2_4 = al_at(Mupd_5, 2),
+            reg_send(Waiter_5, ['peer-connected', true]),
+            reg_loop(MyNid, MyPort, Names2_4, Peers, RmonNames2_4, NameRmons2_4, PeerRmons, NodeRmons);
+                false -> case AlVal_7 of
+                ['peer-reg', Nm_21, Tp_13] when (is_list(Nm_21) andalso is_pid(Tp_13)) -> Upd_20 = reg_bind_name(Nm_21, Tp_13, Names, RmonNames, NameRmons),
+                reg_loop(
+                    MyNid,
+                    MyPort,
+                    al_at(Upd_20, 0),
+                    Peers,
+                    al_at(Upd_20, 1),
+                    al_at(Upd_20, 2),
+                    PeerRmons,
+                    NodeRmons
+                );
+                ['peer-unreg', Nm_22, Tp_14] when (is_list(Nm_22) andalso is_pid(Tp_14)) -> case (al_map_get_or(Names, Nm_22, nil) =:= Tp_14) of
+                    true ->
+                        Upd_21 = reg_unbind_name(Nm_22, Names, RmonNames, NameRmons),
+                        reg_loop(
+                            MyNid,
+                            MyPort,
+                            al_at(Upd_21, 0),
+                            Peers,
+                            al_at(Upd_21, 1),
+                            al_at(Upd_21, 2),
+                            PeerRmons,
+                            NodeRmons
+                        );
+                    false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+                end;
+                [down, DeadPid_12, _Reason_12] when is_pid(DeadPid_12) -> Victims_6 = find_names_for_pid(maps:keys(Names), Names, DeadPid_12, nil),
+                Upd_22 = evict_names_loop(Victims_6, Names, Peers, DeadPid_12, RmonNames, NameRmons),
+                reg_loop(
+                    MyNid,
+                    MyPort,
+                    al_at(Upd_22, 0),
+                    Peers,
+                    al_at(Upd_22, 1),
+                    al_at(Upd_22, 2),
+                    PeerRmons,
+                    NodeRmons
+                );
+                [':down', Ref_6, DeadPid_13, _Reason_13] when (is_number(Ref_6) andalso is_pid(DeadPid_13)) -> Nm_23 = al_map_get_or(RmonNames, Ref_6, ""),
+                EvictNm_6 = (maps:is_key(Ref_6, RmonNames) andalso
+                    (al_map_get_or(NameRmons, Nm_23, nil) =:= Ref_6) andalso
+                    (al_map_get_or(Names, Nm_23, nil) =:= DeadPid_13)),
+                RmonNames1_6 = case al_truthy(EvictNm_6) of
+                    true -> maps:remove(Ref_6, RmonNames);
+                    false -> RmonNames
+                end,
+                Names1_6 = case al_truthy(EvictNm_6) of
+                    true -> maps:remove(Nm_23, Names);
+                    false -> Names
+                end,
+                NameRmons1_6 = case al_truthy(EvictNm_6) of
+                    true -> maps:remove(Nm_23, NameRmons);
+                    false -> NameRmons
+                end,
+                Pnid_6 = al_map_get_or(PeerRmons, Ref_6, -1),
+                EvictPeer_6 = ((Pnid_6 >= 0) andalso
+                    (al_map_get_or(NodeRmons, Pnid_6, nil) =:= Ref_6) andalso
+                    (al_map_get_or(Peers, Pnid_6, nil) =:= DeadPid_13)),
+                PeerRmons1_6 = case al_truthy(EvictPeer_6) of
+                    true -> maps:remove(Ref_6, PeerRmons);
+                    false -> PeerRmons
+                end,
+                Peers1_6 = case al_truthy(EvictPeer_6) of
+                    true -> maps:remove(Pnid_6, Peers);
+                    false -> Peers
+                end,
+                NodeRmons1_6 = case al_truthy(EvictPeer_6) of
+                    true -> maps:remove(Pnid_6, NodeRmons);
+                    false -> NodeRmons
+                end,
+                reg_loop(MyNid, MyPort, Names1_6, Peers1_6, RmonNames1_6, NameRmons1_6, PeerRmons1_6, NodeRmons1_6);
+                ['cmd-stop', ReplyTo_11] when is_pid(ReplyTo_11) -> demonitor_str_refs(maps:keys(NameRmons), NameRmons),
+                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                reg_send(ReplyTo_11, [stopped, true]),
+                stopped;
+                _ -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+            end
+            end;
+        ['peer-reg', Nm_24, Tp_15] when (is_list(Nm_24) andalso is_pid(Tp_15)) -> Upd_23 = reg_bind_name(Nm_24, Tp_15, Names, RmonNames, NameRmons),
+        reg_loop(
+            MyNid,
+            MyPort,
+            al_at(Upd_23, 0),
+            Peers,
+            al_at(Upd_23, 1),
+            al_at(Upd_23, 2),
+            PeerRmons,
+            NodeRmons
+        );
+        ['peer-unreg', Nm_25, Tp_16] when (is_list(Nm_25) andalso is_pid(Tp_16)) -> case (al_map_get_or(Names, Nm_25, nil) =:= Tp_16) of
+            true ->
+                Upd_24 = reg_unbind_name(Nm_25, Names, RmonNames, NameRmons),
+                reg_loop(
+                    MyNid,
+                    MyPort,
+                    al_at(Upd_24, 0),
+                    Peers,
+                    al_at(Upd_24, 1),
+                    al_at(Upd_24, 2),
+                    PeerRmons,
+                    NodeRmons
+                );
+            false -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
+        end;
+        [down, DeadPid_14, _Reason_14] when is_pid(DeadPid_14) -> Victims_7 = find_names_for_pid(maps:keys(Names), Names, DeadPid_14, nil),
+        Upd_25 = evict_names_loop(Victims_7, Names, Peers, DeadPid_14, RmonNames, NameRmons),
+        reg_loop(
+            MyNid,
+            MyPort,
+            al_at(Upd_25, 0),
+            Peers,
+            al_at(Upd_25, 1),
+            al_at(Upd_25, 2),
+            PeerRmons,
+            NodeRmons
+        );
+        [':down', Ref_7, DeadPid_15, _Reason_15] when (is_number(Ref_7) andalso is_pid(DeadPid_15)) -> Nm_26 = al_map_get_or(RmonNames, Ref_7, ""),
+        EvictNm_7 = (maps:is_key(Ref_7, RmonNames) andalso
+            (al_map_get_or(NameRmons, Nm_26, nil) =:= Ref_7) andalso
+            (al_map_get_or(Names, Nm_26, nil) =:= DeadPid_15)),
+        RmonNames1_7 = case al_truthy(EvictNm_7) of
+            true -> maps:remove(Ref_7, RmonNames);
+            false -> RmonNames
+        end,
+        Names1_7 = case al_truthy(EvictNm_7) of
+            true -> maps:remove(Nm_26, Names);
+            false -> Names
+        end,
+        NameRmons1_7 = case al_truthy(EvictNm_7) of
+            true -> maps:remove(Nm_26, NameRmons);
+            false -> NameRmons
+        end,
+        Pnid_7 = al_map_get_or(PeerRmons, Ref_7, -1),
+        EvictPeer_7 = ((Pnid_7 >= 0) andalso
+            (al_map_get_or(NodeRmons, Pnid_7, nil) =:= Ref_7) andalso
+            (al_map_get_or(Peers, Pnid_7, nil) =:= DeadPid_15)),
+        PeerRmons1_7 = case al_truthy(EvictPeer_7) of
+            true -> maps:remove(Ref_7, PeerRmons);
+            false -> PeerRmons
+        end,
+        Peers1_7 = case al_truthy(EvictPeer_7) of
+            true -> maps:remove(Pnid_7, Peers);
+            false -> Peers
+        end,
+        NodeRmons1_7 = case al_truthy(EvictPeer_7) of
+            true -> maps:remove(Pnid_7, NodeRmons);
+            false -> NodeRmons
+        end,
+        reg_loop(MyNid, MyPort, Names1_7, Peers1_7, RmonNames1_7, NameRmons1_7, PeerRmons1_7, NodeRmons1_7);
+        ['cmd-stop', ReplyTo_12] when is_pid(ReplyTo_12) -> demonitor_str_refs(maps:keys(NameRmons), NameRmons),
+        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+        reg_send(ReplyTo_12, [stopped, true]),
+        stopped;
+        _ -> reg_loop(MyNid, MyPort, Names, Peers, RmonNames, NameRmons, PeerRmons, NodeRmons)
     end.
 
 %% Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
@@ -494,27 +1114,31 @@ cluster_start(NodeId, Port) ->
     end.
 
 %% Return the registry coordinator actor pid of a running ClusterNode.
-% -spec cluster_reg_pid(clusternode()) -> pid().
+% -spec cluster_reg_pid(clusternode()) -> registrypid().
 cluster_reg_pid(Cluster) ->
     clusternode_reg_pid(Cluster).
 
 %% Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
 % !caps: (!net !actors !dyn)
-% -spec cluster_connect(clusternode(), integer(), string(), integer(), pid()) -> boolean().
+% -spec cluster_connect(clusternode(), integer(), string(), integer(), registrypid()) -> boolean().
 cluster_connect(Cluster, PeerNodeId, Host, PeerPort, PeerRegPid) ->
-    node_connect(PeerNodeId, Host, PeerPort),
-    (clusternode_reg_pid(Cluster) ! ['cmd-add-peer', self(), PeerNodeId, Host, PeerRegPid]),
-    receive
-        ['peer-connected', Ok] -> (not (Ok =:= nil orelse Ok =:= []))
-    after 5000 ->
-        nil
+    case (PeerNodeId =:= clusternode_node_id(Cluster)) of
+        true -> nil;
+        false ->
+            node_connect(PeerNodeId, Host, PeerPort),
+            send_wire(clusternode_reg_pid(Cluster), ['cmd-add-peer', self(), PeerNodeId, Host, PeerRegPid]),
+            receive
+                ['peer-connected', Ok] -> (not (Ok =:= nil orelse Ok =:= []))
+            after 5000 ->
+                nil
+            end
     end.
 
 %% Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
 % !caps: (!actors !dyn)
 % -spec cluster_register(clusternode(), string(), pid()) -> boolean().
 cluster_register(Cluster, Name, TargetPid) ->
-    (clusternode_reg_pid(Cluster) ! ['cmd-register', self(), Name, TargetPid]),
+    send_wire(clusternode_reg_pid(Cluster), ['cmd-register', self(), Name, TargetPid]),
     receive
         ['reg-ok', Ok] -> (not (Ok =:= nil orelse Ok =:= []))
     after 5000 ->
@@ -525,7 +1149,7 @@ cluster_register(Cluster, Name, TargetPid) ->
 % !caps: (!actors !dyn)
 % -spec cluster_whereis(clusternode(), string()) -> pid() | nil.
 cluster_whereis(Cluster, Name) ->
-    (clusternode_reg_pid(Cluster) ! ['cmd-whereis', self(), Name]),
+    send_wire(clusternode_reg_pid(Cluster), ['cmd-whereis', self(), Name]),
     receive
         ['whereis-reply', Res] -> case is_pid(Res) of
             true -> Res;
@@ -539,7 +1163,7 @@ cluster_whereis(Cluster, Name) ->
 % !caps: (!actors !dyn)
 % -spec cluster_unregister(clusternode(), string()) -> boolean().
 cluster_unregister(Cluster, Name) ->
-    (clusternode_reg_pid(Cluster) ! ['cmd-unregister', self(), Name]),
+    send_wire(clusternode_reg_pid(Cluster), ['cmd-unregister', self(), Name]),
     receive
         ['unreg-ok', Ok] -> (not (Ok =:= nil orelse Ok =:= []))
     after 5000 ->
@@ -550,7 +1174,7 @@ cluster_unregister(Cluster, Name) ->
 % !caps: (!actors !dyn)
 % -spec cluster_nodes(clusternode()) -> list(integer()).
 cluster_nodes(Cluster) ->
-    (clusternode_reg_pid(Cluster) ! ['cmd-nodes', self()]),
+    send_wire(clusternode_reg_pid(Cluster), ['cmd-nodes', self()]),
     receive
         ['nodes-reply', Ns] -> Ns
     after 5000 ->
@@ -561,32 +1185,79 @@ cluster_nodes(Cluster) ->
 % !caps: (!actors !dyn)
 % -spec cluster_stop(clusternode()) -> boolean().
 cluster_stop(Cluster) ->
-    (clusternode_reg_pid(Cluster) ! ['cmd-stop', self()]),
+    send_wire(clusternode_reg_pid(Cluster), ['cmd-stop', self()]),
     receive
         [stopped, Ok] -> (not (Ok =:= nil orelse Ok =:= []))
     after 5000 ->
         nil
     end.
 
-%% Encode an unsigned 32-bit frame length in big-endian byte order.
+%% Reverse the low four bytes for big-endian frame lengths using one word read or write.
 % local
-% -spec tls_encode_u32_be(integer()) -> string().
-tls_encode_u32_be(N) ->
-    (bytes_byte(((N bsr 24) band 255)) ++ bytes_byte(((N bsr 16) band 255)) ++ bytes_byte(((N bsr 8) band 255)) ++ bytes_byte((N band 255))).
+% -spec tls_swap_u32(integer()) -> integer().
+tls_swap_u32(N) ->
+    (al_wrap(((N band 255) bsl 24)) bor (al_wrap(((N band 65280) bsl 8)) bor (((N bsr 8) band 65280) bor (N bsr 24)))).
 
-%% Decode a 4-byte big-endian unsigned integer from the front of s.
+%% Share one monotonic budget across the header and all payload fragments.
 % local
-% -spec tls_decode_u32_be(string()) -> integer().
-tls_decode_u32_be(S) ->
-    (al_wrap((al_at(S, 0) bsl 24)) bor (al_wrap((al_at(S, 1) bsl 16)) bor (al_wrap((al_at(S, 2) bsl 8)) bor al_at(S, 3)))).
+% !caps: !io
+% -spec tls_frame_deadline(integer()) -> integer().
+tls_frame_deadline(TimeoutMs) ->
+    case (TimeoutMs =< 0) of
+        true -> TimeoutMs;
+        false ->
+            al_wrap((sys_time_ns() + al_wrap((case (TimeoutMs > 86400000) of
+    true -> 86400000;
+    false -> TimeoutMs
+end * 1000000))))
+    end.
 
-%% Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
-%% as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+%% Round positive remaining time up for TLS reads, preserving poll and unlimited modes.
+% local
+% !caps: !io
+% -spec tls_frame_ms_left(integer()) -> integer().
+tls_frame_ms_left(Deadline) ->
+    case (Deadline =< 0) of
+        true -> Deadline;
+        false ->
+            Left = al_wrap((Deadline - sys_time_ns())),
+            case (Left =< 0) of
+                true -> 0;
+                false -> al_wrap((al_wrap(al_div(al_wrap((Left - 1)), 1000000)) + 1))
+            end
+    end.
+
+%% Read one application record without restarting the frame's timeout budget.
+% local
+% !caps: !io
+% -spec tls_read_before(acr_tls:tlsconnection(), integer()) -> a__p().
+tls_read_before(Conn, Deadline) ->
+    Result_1 = begin
+        Ms = tls_frame_ms_left(Deadline),
+        case ((Deadline > 0) andalso (Ms =:= 0)) of
+            true -> nil;
+            false -> acr_tls:acr_tls_read(Conn, Ms)
+        end
+    end,
+    al_assert(al_truthy(pair('tls/tlsconnection', r)), "ensures"),
+    Result_1.
+
+%% Keep the last decrypted record only if it contains unread bytes.
+% local
+% -spec tls_cursor(string(), integer(), integer()) -> tlscursor().
+tls_cursor(Buf, Off, N) ->
+    case (Off =:= N) of
+        true -> ["" | 0];
+        false -> al_cons(Buf, Off)
+    end.
+
+%% Gather decrypted records in reverse order, then join once. Bound consecutive empty records,
+%% which do not advance the frame.
 % local
 % !caps: !io
 % -spec tls_read_chunks(acr_tls:tlsconnection(), integer(), integer(), list(string()), integer()) -> tlsreadchunk() | nil.
-tls_read_chunks(Conn, Want, TimeoutMs, Parts, EmptyLeft) ->
-    Rd = acr_tls:acr_tls_read(Conn, TimeoutMs),
+tls_read_chunks(Conn, Want, Deadline, Parts, EmptyLeft) ->
+    Rd = tls_read_before(Conn, Deadline),
     case (Rd =:= nil orelse Rd =:= []) of
         true -> nil;
         false -> case (al_cdr(Rd) =:= eof) of
@@ -597,73 +1268,92 @@ tls_read_chunks(Conn, Want, TimeoutMs, Parts, EmptyLeft) ->
             case (N =:= 0) of
                 true -> case (EmptyLeft =:= 0) of
                     true -> nil;
-                    false -> tls_read_chunks(Next, Want, TimeoutMs, Parts, al_wrap((EmptyLeft - 1)))
+                    false -> tls_read_chunks(Next, Want, Deadline, Parts, al_wrap((EmptyLeft - 1)))
                 end;
                 false -> case (N < Want) of
-                    true -> tls_read_chunks(Next, al_wrap((Want - N)), TimeoutMs, al_cons(Chunk, Parts), 16);
+                    true -> tls_read_chunks(Next, al_wrap((Want - N)), Deadline, al_cons(Chunk, Parts), 16);
                     false -> Piece = case (Want =:= N) of
                         true -> Chunk;
                         false -> al_sub(Chunk, 0, Want)
-                    end,
-                    Rest = case (Want =:= N) of
-                        true -> "";
-                        false -> al_sub(Chunk, Want, N)
                     end,
                     Payload = case (Parts =:= nil orelse Parts =:= []) of
                         true -> Piece;
                         false -> bytes_concat(lists:reverse(al_cons(Piece, Parts)))
                     end,
-                    [Next | al_cons(Payload, Rest)]
+                    [Next | al_cons(Payload, tls_cursor(Chunk, Want, N))]
                 end
             end
         end
     end.
 
-%% Consume an already-buffered frame without joining or copying bytes beyond its end.
+%% Validate the decoded length before accumulating any payload. Consume buffered data in place.
 % local
 % !caps: !io
-% -spec tls_read_exact(acr_tls:tlsconnection(), integer(), integer(), string()) -> tlsreadchunk() | nil.
-tls_read_exact(Conn, Want, TimeoutMs, Acc) ->
-    N = al_len(Acc),
-    case (Want =:= N) of
-        true -> [Conn | al_cons(Acc, "")];
-        false -> case (Want =:= 0) of
-            true -> [Conn | al_cons("", Acc)];
-            false -> case (Want < N) of
-                true -> [Conn | al_cons(al_sub(Acc, 0, Want), al_sub(Acc, Want, N))];
-                false -> tls_read_chunks(
-                    Conn,
-                    al_wrap((Want - N)),
-                    TimeoutMs,
-                    case (N =:= 0) of
-                        true -> nil;
-                        false -> [Acc]
-                    end,
-                    16
-                )
+% -spec tls_frame_payload(acr_tls:tlsconnection(), integer(), integer(), string(), integer()) -> tlsreadchunk() | nil.
+tls_frame_payload(Conn, Deadline, Want, Buf, Off) ->
+    N = al_len(Buf),
+    End = al_wrap((Off + Want)),
+    case (Want > 4194304) of
+        true -> nil;
+        false -> case (End =< N) of
+            true -> [Conn | al_cons(case (Want =:= 0) of
+    true -> "";
+    false -> al_sub(Buf, Off, End)
+end, tls_cursor(Buf, End, N))];
+            false -> tls_read_chunks(
+                Conn,
+                al_wrap((End - N)),
+                Deadline,
+                case (Off =:= N) of
+                    true -> nil;
+                    false -> [al_sub(Buf, Off, N)]
+                end,
+                16
+            )
+        end
+    end.
+
+%% Read the length at the cursor, assembling a separate header only if split across records.
+% local
+% !caps: !io
+% -spec tls_frame_in_buffer(acr_tls:tlsconnection(), integer(), string(), integer(), integer()) -> tlsreadchunk() | nil.
+tls_frame_in_buffer(Conn, Deadline, Buf, Off, EmptyLeft) ->
+    N = al_len(Buf),
+    Have = al_wrap((N - Off)),
+    case (Have >= 4) of
+        true -> tls_frame_payload(Conn, Deadline, tls_swap_u32(bytes_u32_at(Buf, Off)), Buf, al_wrap((Off + 4)));
+        false -> case (Have > 0) of
+            true -> Header = tls_read_chunks(Conn, al_wrap((4 - Have)), Deadline, [al_sub(Buf, Off, N)], 16),
+            case (Header =:= nil orelse Header =:= []) of
+                true -> nil;
+                false ->
+                    Data = al_cdr(Header),
+                    Cursor = al_cdr(Data),
+                    tls_frame_payload(
+                        al_car(Header),
+                        Deadline,
+                        tls_swap_u32(bytes_u32_at(al_car(Data), 0)),
+                        al_car(Cursor),
+                        al_cdr(Cursor)
+                    )
+            end;
+            false -> case (EmptyLeft =:= 0) of
+                true -> nil;
+                false -> Rd = tls_read_before(Conn, Deadline),
+                case ((Rd =:= nil orelse Rd =:= []) orelse (al_cdr(Rd) =:= eof)) of
+                    true -> nil;
+                    false -> tls_frame_in_buffer(al_car(Rd), Deadline, al_cdr(Rd), 0, al_wrap((EmptyLeft - 1)))
+                end
             end
         end
     end.
 
-%% Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
-%% Caller retains ownership of conn on nil and must close it.
+%% Bound the entire frame read; nil is terminal and the caller must release the socket.
 % local
 % !caps: !io
-% -spec tls_read_frame(acr_tls:tlsconnection(), integer(), string()) -> tlsreadchunk() | nil.
-tls_read_frame(Conn, TimeoutMs, Buf) ->
-    Hdr = tls_read_exact(Conn, 4, TimeoutMs, Buf),
-    case (Hdr =:= nil orelse Hdr =:= []) of
-        true -> nil;
-        false ->
-            Conn1 = al_car(Hdr),
-            HlenStr = al_car(al_cdr(Hdr)),
-            Rest1 = al_cdr(al_cdr(Hdr)),
-            Plen = tls_decode_u32_be(HlenStr),
-            case ((Plen < 0) orelse (Plen > 4194304)) of
-                true -> nil;
-                false -> tls_read_exact(Conn1, Plen, TimeoutMs, Rest1)
-            end
-    end.
+% -spec tls_read_frame(acr_tls:tlsconnection(), integer(), tlscursor()) -> tlsreadchunk() | nil.
+tls_read_frame(Conn, TimeoutMs, Cursor) ->
+    tls_frame_in_buffer(Conn, tls_frame_deadline(TimeoutMs), al_car(Cursor), al_cdr(Cursor), 16).
 
 %% Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
 %% Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
@@ -676,16 +1366,16 @@ tls_write_frame(Conn, Payload) ->
         true ->
             acr_tls:acr_tls_close(Conn),
             nil;
-        false -> acr_tls:acr_tls_write(Conn, (tls_encode_u32_be(Plen) ++ Payload))
+        false -> acr_tls:acr_tls_write(Conn, (bytes_u32(tls_swap_u32(Plen)) ++ Payload))
     end.
 
 %% Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
 %% Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
 % local
 % !caps: (!io !try !dyn)
-% -spec tls_conn_loop(acr_tls:tlsconnection(), fun((string()) -> string()), string()) -> boolean().
-tls_conn_loop(Conn, Handler, Buf) ->
-    Fr = tls_read_frame(Conn, 30000, Buf),
+% -spec tls_conn_loop(acr_tls:tlsconnection(), fun((string()) -> string()), tlscursor()) -> boolean().
+tls_conn_loop(Conn, Handler, Cursor) ->
+    Fr = tls_read_frame(Conn, 30000, Cursor),
     case (Fr =:= nil orelse Fr =:= []) of
         true -> acr_tls:acr_tls_close(Conn);
         false ->
@@ -723,7 +1413,7 @@ tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, FastErrs) ->
             Conn = acr_tls:acr_tls_accept(Lfd, CertDer, PrivSeed, 60000),
             case (not (Conn =:= nil orelse Conn =:= [])) of
                 true ->
-                    spawn(fun() -> al_apply(fun() -> tls_conn_loop(Conn, Handler, "") end, nil) end),
+                    spawn(fun() -> al_apply(fun() -> tls_conn_loop(Conn, Handler, ["" | 0]) end, nil) end),
                     tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, 0);
                 false ->
                     Stop2 = receive AlMsg_2 -> AlMsg_2 after 0 -> nil end,
@@ -802,12 +1492,20 @@ cluster_tls_send(Conn, Payload, TimeoutMs) ->
         case (Conn1 =:= nil orelse Conn1 =:= []) of
             true -> nil;
             false ->
-                Fr = tls_read_frame(Conn1, TimeoutMs, ""),
+                Fr = tls_read_frame(Conn1, TimeoutMs, ["" | 0]),
                 case (Fr =:= nil orelse Fr =:= []) of
                     true ->
                         acr_tls:acr_tls_close(Conn1),
                         nil;
-                    false -> al_cons(al_car(Fr), al_car(al_cdr(Fr)))
+                    false ->
+                        Data = al_cdr(Fr),
+                        Cursor = al_cdr(Data),
+                        case (al_car(Cursor) =:= "") of
+                            true -> al_cons(al_car(Fr), al_car(Data));
+                            false ->
+                                acr_tls:acr_tls_close(al_car(Fr)),
+                                nil
+                        end
                 end
         end
     end,
@@ -832,6 +1530,15 @@ al_assert(Cond, Kind) ->
         false -> erlang:error({contract_failed, Kind})
     end.
 
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
@@ -846,6 +1553,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
@@ -862,13 +1576,6 @@ al_len(B) when is_binary(B) -> byte_size(B).
 
 al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
 al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
-
-al_nth(I, L) when is_list(L), I >= 0 ->
-    case I < length(L) of
-        true -> lists:nth(I + 1, L);
-        false -> nil
-    end;
-al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
@@ -888,4 +1595,8 @@ al_try(Thunk) ->
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

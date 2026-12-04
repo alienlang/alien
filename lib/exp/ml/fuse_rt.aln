@@ -719,8 +719,13 @@
             (eq op 'reshape)))
       nil))
 
+  ;; Returns the message of a value caught by xa-try.
+  (def- caught-msg ((e any)) -> str
+    (if (stringp e) e (format-sexp e)))
+
   ;; Binds a Tensor (rt-handle or cpu-pure) to node-idx in ExecState, uploading if needed.
-  (def- bind-tensor-to-node! ((sess rt/RtSession) (nidx i64) (t ten/Tensor) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+  (def- bind-tensor-to-node-raw! ((sess rt/RtSession) (nidx i64) (t ten/Tensor) (st ExecState))
+    -> (pair sym any) (!io !fs !net !try)
     (if (ten/tensor-is-rt-p t)
       (let ((href (cat "h:" (str (ten/tensor-rt-handle t)))))
         (if (and (ten/tensor-contiguous-p t)
@@ -747,6 +752,16 @@
                  (href (cat "h:" (str h)))
                  (st1 (add-temp-h (bind-node st nidx href) h)))
             (cons 'ok st1))))))
+
+  ;; Binds t like bind-tensor-to-node-raw!, but returns (err msg . st) when binding throws (a lazy
+  ;; input that fails to evaluate during upload, or a transport error): the caller keeps st's earlier
+  ;; temporary uploads and frees them instead of losing them to the unwinding exception.
+  (def- bind-tensor-to-node! ((sess rt/RtSession) (nidx i64) (t ten/Tensor) (st ExecState))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((r (xa-try (lambda () (bind-tensor-to-node-raw! sess nidx t st)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (cons 'err (cons (caught-msg (at r 1)) st)))))
 
   ;; Pre-binds pre-extracted input nodes using O(1) vector indexing instead of nth.
   (def- prebind-input-nodes! ((sess rt/RtSession)
@@ -2011,15 +2026,38 @@
              (in-pos (gr/mlnode-attrs nd)))
         (prebind-plan-inputs (cdr in-nodes) (bind-node st nidx (cat "p:" (str in-pos)))))))
 
-  ;; Returns (cons t val) iff pure tensor t has all elements equal (or numel == 1), else (cons nil 0).
+  ;; Returns t iff x and v0 fill to the same bits: equal values with the same zero sign (equal alone
+  ;; treats -0.0 and 0.0 as one value, which would fold [0.0, -0.0] into a single +0.0 FILL).
+  (def- same-const-p ((x any) (v0 any)) -> bool
+    (and (equal x v0)
+         (or (not (f64p x)) (not (f64p v0)) (not (f64= x 0.0))
+             (f64= (f64/ 1.0 x) (f64/ 1.0 v0)))))
+
+  ;; Returns t iff every element of xs is the same FILL constant as v0.
   (def- uniform-const-val-loop ((xs (list any)) (v0 any)) -> bool
     (cond
       ((null xs) t)
-      ((equal (car xs) v0) (uniform-const-val-loop (cdr xs) v0))
+      ((same-const-p (car xs) v0) (uniform-const-val-loop (cdr xs) v0))
       (t nil)))
+
+  ;; Returns (ok . "FILL <dtype> <n> <wire>") when const tensor ct holds one repeated value (up to 4096
+  ;; elements), else (err . reason).
+  (def- plan-const-fill-line ((ct ten/Tensor)) -> (pair sym any)
+    (let* ((dt (ten/tensor-dtype ct))
+           (n (ten/tensor-numel ct))
+           (vals (if (and (ten/tensor-is-pure-p ct) (fx> n 0) (fx<= n 4096))
+                   (ten/tensor-to-list ct)
+                   nil))
+           (rf (if (and (pairp vals) (uniform-const-val-loop (cdr vals) (car vals)))
+                 (format-wire-scalar dt (car vals))
+                 (cons 'err "non-uniform"))))
+      (if (eq (car rf) 'ok)
+        (cons 'ok (cat "FILL " (str dt) " " (str n) " " (cdr rf)))
+        rf)))
 
   ;; Emits FILL ops for uniform/scalar const nodes inside a daemon plan (zero persistent handles).
   ;; When allow-upload-p is true, uploads non-uniform const tensors once and records handles in temp-hs.
+  ;; A const whose classification throws ends the scan as (err msg . st), keeping earlier uploads.
   (def- prebind-plan-consts! ((sess rt/RtSession)
                               (const-nodes (list gr/MlNode))
                               (allow-upload-p bool)
@@ -2029,17 +2067,11 @@
       (let* ((nd (car const-nodes))
              (nidx (gr/mlnode-idx nd))
              (ct (gr/mlnode-const-tensor nd))
-             (dt (ten/tensor-dtype ct))
-             (n (ten/tensor-numel ct))
-             (vals (if (and (ten/tensor-is-pure-p ct) (fx> n 0) (fx<= n 4096))
-                     (ten/tensor-to-list ct)
-                     nil))
-             (rf (if (and (pairp vals) (uniform-const-val-loop (cdr vals) (car vals)))
-                   (format-wire-scalar dt (car vals))
-                   (cons 'err "non-uniform"))))
+             (r (xa-try (lambda () (plan-const-fill-line ct)))))
         (cond
-          ((eq (car rf) 'ok)
-           (let* ((em (emit-op st (cat "FILL " (str dt) " " (str n) " " (cdr rf))))
+          ((not (eq (at r 0) 'ok)) (cons 'err (cons (caught-msg (at r 1)) st)))
+          ((eq (car (at r 1)) 'ok)
+           (let* ((em (emit-op st (cdr (at r 1))))
                   (st1 (bind-node (cdr em) nidx (car em))))
              (prebind-plan-consts! sess (cdr const-nodes) allow-upload-p st1)))
           (allow-upload-p
@@ -2049,48 +2081,57 @@
                (prebind-plan-consts! sess (cdr const-nodes) allow-upload-p (cdr rb)))))
           (t (cons 'err (cons "non-uniform const requires upload" st)))))))
 
+  ;; Lowers plan steps from prebound state st1 and registers the daemon plan, returning
+  ;; (ok plan-id . temp-handles) or (err . temp-handles) so the caller can free uploads on failure.
+  (def- plan-lower-create! ((sess rt/RtSession) (plan fu/FusedPlan) (sk any) (st1 ExecState))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((g (fu/fusedplan-graph plan))
+           (node-map (get sk "__plan:node-map"))
+           (rl (lower-steps-loop! sess (fu/fusedplan-steps plan) sk node-map st1)))
+      (if (eq (car rl) 'err)
+        (cons 'err (execstate-temp-hs (cdr (cdr rl))))
+        (let ((re (ensure-output-regs! sess (gr/mlgraph-output-idxs g) node-map (map) (cdr rl) nil)))
+          (if (eq (car re) 'err)
+            (cons 'err (execstate-temp-hs (cdr (cdr re))))
+            (let* ((st3 (cdr (cdr re)))
+                   (rp (rt/rt-plan-create sess (length (gr/mlgraph-input-specs g)) (car (cdr re))
+                                          (reverse (execstate-ops st3)))))
+              (if (eq (car rp) 'err)
+                (cons 'err (execstate-temp-hs st3))
+                (cons 'ok (cons (cdr rp) (execstate-temp-hs st3))))))))))
+
+  ;; Frees handles on a best-effort basis; a failing daemon must not turn cleanup into a new error.
+  (def- free-handles-quietly! ((sess rt/RtSession) (hs (list i64))) -> any (!io !net !try)
+    (xa-try (lambda () (free-handles-loop! sess hs))))
+
   ;; Lowers a FusedPlan once with p:<idx> inputs and registers it as a daemon-side RtCompiledPlan.
-  ;; Returns updated step-kids map with "__plan:id" and "__plan:const-hs" on success, or original step-kids on fallback.
+  ;; Returns step-kids with "__plan:id" and "__plan:const-hs" on success, or the original step-kids on
+  ;; fallback; const uploads are freed on every failed path, including a phase that throws.
   (def- attach-daemon-plan! ((sess rt/RtSession)
                              (plan fu/FusedPlan)
                              (sk any)
                              (allow-upload-p bool)) -> any (!io !fs !net !try)
-    (let ((tr
-            (xa-try
-              (lambda ()
-                (let* ((g (fu/fusedplan-graph plan))
-                       (n-inputs (length (gr/mlgraph-input-specs g)))
-                       (out-idxs (gr/mlgraph-output-idxs g))
-                       (node-map (get sk "__plan:node-map"))
-                       (in-nodes (get sk "__plan:in-nodes"))
-                       (const-nodes (get sk "__plan:const-nodes"))
-                       (is-cuda (equal (rt/rtsession-backend sess) "cuda"))
-                       (has-cublas (if is-cuda (map-get-or sk "__cuda:has-cublas" nil) nil))
-                       (cuda-arch (if is-cuda (map-get-or sk "__cuda:arch" 'sm_80) 'sm_80))
-                       (st0 (prebind-plan-inputs in-nodes (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch sk)))
-                       (rc (prebind-plan-consts! sess const-nodes allow-upload-p st0)))
-                  (if (eq (car rc) 'err)
-                    (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rc))))))
-                      sk)
-                    (let* ((st1 (cdr rc))
-                           (rl (lower-steps-loop! sess (fu/fusedplan-steps plan) sk node-map st1)))
-                      (if (eq (car rl) 'err)
-                        (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rl))))))
-                          sk)
-                        (let* ((st2 (cdr rl))
-                               (re (ensure-output-regs! sess out-idxs node-map (map) st2 nil)))
-                          (if (eq (car re) 'err)
-                            (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr re))))))
-                              sk)
-                            (let* ((out-regs (car (cdr re)))
-                                   (st3 (cdr (cdr re)))
-                                   (rp (rt/rt-plan-create sess n-inputs out-regs (reverse (execstate-ops st3)))))
-                              (if (eq (car rp) 'err)
-                                (let ((_fr (free-handles-loop! sess (execstate-temp-hs st3))))
-                                  sk)
-                                (put (put sk "__plan:id" (cdr rp))
-                                     "__plan:const-hs" (execstate-temp-hs st3))))))))))))))
-      (if (eq (at tr 0) 'ok) (at tr 1) sk)))
+    (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
+           (has-cublas (if is-cuda (map-get-or sk "__cuda:has-cublas" nil) nil))
+           (cuda-arch (if is-cuda (map-get-or sk "__cuda:arch" 'sm_80) 'sm_80))
+           (pre (xa-try
+                  (lambda ()
+                    (let ((st0 (prebind-plan-inputs (get sk "__plan:in-nodes")
+                                                    (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch sk))))
+                      (prebind-plan-consts! sess (get sk "__plan:const-nodes") allow-upload-p st0))))))
+      (cond
+        ((not (eq (at pre 0) 'ok)) sk)
+        ((eq (car (at pre 1)) 'err)
+         (let ((_fr (free-handles-quietly! sess (execstate-temp-hs (cdr (cdr (at pre 1)))))))
+           sk))
+        (t
+         (let* ((st1 (cdr (at pre 1)))
+                (tr (xa-try (lambda () (plan-lower-create! sess plan sk st1))))
+                (res (if (eq (at tr 0) 'ok) (at tr 1) (cons 'err (execstate-temp-hs st1)))))
+           (if (eq (car res) 'ok)
+             (put (put sk "__plan:id" (car (cdr res))) "__plan:const-hs" (cdr (cdr res)))
+             (let ((_fr (free-handles-quietly! sess (cdr res))))
+               sk)))))))
 
   ;; Builds a direct rt-op FusedPlan (skipping small-cluster C11 software-SIMT kernels on CPU).
   (def- build-direct-steps-loop ((nodes (list gr/MlNode)) (sidx i64) (acc (list fu/FusedStep))) -> (list fu/FusedStep)
@@ -2140,6 +2181,27 @@
                  (not (is-view-op-node-p (ten/tensor-node t))))
           (collect-fast-input-hs (cdr ts) (cons (ten/tensor-rt-handle t) acc))
           nil))))
+
+  ;; Lowers every plan step from prebound state st1 into one BATCH_RUN, freeing temporary uploads on
+  ;; every returned path, and wraps the returned handles as output Tensors.
+  (def- exec-batch-lowered! ((sess rt/RtSession) (plan fu/FusedPlan) (sk any) (node-map any)
+                             (out-idxs (list i64)) (donate-hs (list i64)) (st1 ExecState))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rl (lower-steps-loop! sess (fu/fusedplan-steps plan) sk node-map st1)))
+      (if (eq (car rl) 'err)
+        (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rl))))))
+          (cons 'err (car (cdr rl))))
+        (let ((re (ensure-output-regs! sess out-idxs node-map (map) (cdr rl) nil)))
+          (if (eq (car re) 'err)
+            (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr re))))))
+              (cons 'err (car (cdr re))))
+            (let* ((out-regs (car (cdr re)))
+                   (st3 (cdr (cdr re)))
+                   (rb (rt/rt-batch-run sess donate-hs out-regs (reverse (execstate-ops st3))))
+                   (_fr (free-handles-loop! sess (execstate-temp-hs st3))))
+              (if (eq (car rb) 'err)
+                rb
+                (cons 'ok (wrap-output-tensors out-idxs node-map (cdr rb) nil)))))))))
 
   ;; Executes a precompiled CompiledGraph via daemon PLAN_RUN (fast path) or BATCH_RUN fallback.
   (def ml-exec-compiled! ((sess rt/RtSession)
@@ -2198,23 +2260,9 @@
                     (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rp))))))
                       (cons 'err (car (cdr rp))))
                     (let* ((st1 (cdr rp))
-                           (rl (lower-steps-loop! sess
-                                                  (fu/fusedplan-steps plan)
-                                                  sk
-                                                  node-map
-                                                  st1)))
-                      (if (eq (car rl) 'err)
-                        (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rl))))))
-                          (cons 'err (car (cdr rl))))
-                        (let* ((st2 (cdr rl))
-                               (re (ensure-output-regs! sess out-idxs node-map (map) st2 nil)))
-                          (if (eq (car re) 'err)
-                            (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr re))))))
-                              (cons 'err (car (cdr re))))
-                            (let* ((out-regs (car (cdr re)))
-                                   (st3 (cdr (cdr re)))
-                                   (rb (rt/rt-batch-run sess donate-hs out-regs (reverse (execstate-ops st3))))
-                                   (_fr (free-handles-loop! sess (execstate-temp-hs st3))))
-                              (if (eq (car rb) 'err)
-                                rb
-                                (cons 'ok (wrap-output-tensors out-idxs node-map (cdr rb) nil))))))))))))))))))
+                           (tr (xa-try (lambda () (exec-batch-lowered! sess plan sk node-map out-idxs donate-hs st1)))))
+                      (if (eq (at tr 0) 'ok)
+                        (at tr 1)
+                        ;; A throwing phase lost its state: free the uploads made before it.
+                        (let ((_fr (free-handles-quietly! sess (execstate-temp-hs st1))))
+                          (cons 'err (caught-msg (at tr 1))))))))))))))))

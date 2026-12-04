@@ -334,40 +334,46 @@
                   (num/hash120-eq taga tagb))))
           (t (attrs-eq-p na nb))))))
 
-  ;; Visits every input in DFS order. The map is both the visited set and the collision witness.
-  (def- topo-visit-list ((ts (list ten/Tensor)) (trace-tag Id120) (leaf-id-set any)
-                         (id->node any) (topo-rev (list ten/Tensor))) -> (pair any (list ten/Tensor))
-    (if (null ts)
-      (cons id->node topo-rev)
-      (let ((res (topo-visit (car ts) trace-tag leaf-id-set id->node topo-rev)))
-        (topo-visit-list (cdr ts) trace-tag leaf-id-set (car res) (cdr res)))))
+  ;; Returns the nodes a topological visit must emit before x: its op inputs, or a foreign TagLeaf's
+  ;; primal. A TagLeaf of this invocation's trace-tag is a leaf and must be one of its stamped params.
+  (def- topo-children ((x ten/Tensor) (trace-tag Id120) (leaf-id-set any)) -> (list ten/Tensor)
+    (let ((node (ten/tensor-node x)))
+      (cond
+        ((and (pairp node) (eq (car node) 'tag-leaf))
+         (cond
+           ((not (num/hash120-eq (car (cdr (cdr (cdr node)))) trace-tag)) (list (car (cdr node))))
+           ((has leaf-id-set (ten/tensor-id x)) nil)
+           (t (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))))
+        ((and (pairp node) (eq (car node) 'op)) (car (cdr (cdr node))))
+        (t nil))))
 
-  ;; Visits a node once and checks its shallow structure on every repeated ID.
-  (def- topo-visit ((x ten/Tensor) (trace-tag Id120) (leaf-id-set any)
-                    (id->node any) (topo-rev (list ten/Tensor))) -> (pair any (list ten/Tensor))
-    (let* ((tid (ten/tensor-id x))
-           (seen (get-or id->node tid nil)))
-      (if (not (null seen))
-        (if (shallow-node-eq-p seen x)
-          (cons id->node topo-rev)
-          (error "autograd: 120-bit tensor ID hash collision detected"))
-        (let* ((id->node1 (put id->node tid x))
-               (node (ten/tensor-node x)))
-          (cond
-            ((and (pairp node) (eq (car node) 'tag-leaf))
-             (let* ((primal (car (cdr node)))
-                    (tag (car (cdr (cdr (cdr node))))))
-               (if (num/hash120-eq tag trace-tag)
-                 (if (has leaf-id-set tid)
-                   (cons id->node1 (cons x topo-rev))
-                   (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))
-                 (let ((res (topo-visit primal trace-tag leaf-id-set id->node1 topo-rev)))
-                   (cons (car res) (cons x (cdr res)))))))
-            ((and (pairp node) (eq (car node) 'op))
-             (let ((res (topo-visit-list (car (cdr (cdr node))) trace-tag leaf-id-set id->node1 topo-rev)))
-               (cons (car res) (cons x (cdr res)))))
-            (t
-             (cons id->node1 (cons x topo-rev))))))))
+  ;; Iterative DFS over (node . unvisited-children) frames, so graph depth never grows the native
+  ;; stack. A node is recorded in id->node when first reached (every repeated ID is checked for a
+  ;; shallow structural match) and emitted after all of its children: topo-rev ends newest first.
+  (def- topo-loop ((stack (list (pair ten/Tensor (list ten/Tensor)))) (trace-tag Id120) (leaf-id-set any)
+                   (id->node !map) (topo-rev (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null stack)
+      topo-rev
+      (let* ((frame (car stack))
+             (kids (cdr frame)))
+        (if (null kids)
+          (topo-loop (cdr stack) trace-tag leaf-id-set id->node (cons (car frame) topo-rev))
+          (let* ((c (car kids))
+                 (rest (cons (cons (car frame) (cdr kids)) (cdr stack)))
+                 (tid (ten/tensor-id c))
+                 (seen (get-or id->node tid nil)))
+            (cond
+              ((null seen)
+               (topo-loop (cons (cons c (topo-children c trace-tag leaf-id-set)) rest)
+                          trace-tag leaf-id-set (put id->node tid c) topo-rev))
+              ((shallow-node-eq-p seen c) (topo-loop rest trace-tag leaf-id-set id->node topo-rev))
+              (t (error "autograd: 120-bit tensor ID hash collision detected"))))))))
+
+  ;; Returns every node reachable from root in reverse topological order (root first).
+  (def- topo-sort ((root ten/Tensor) (trace-tag Id120) (leaf-id-set any)) -> (list ten/Tensor)
+    (let (((seen !map) (map)))
+      (topo-loop (list (cons root (topo-children root trace-tag leaf-id-set)))
+                 trace-tag leaf-id-set (put seen (ten/tensor-id root) root) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Phase 2: Forward active propagation
@@ -779,7 +785,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Accumulates a single cotangent din into grads[tid] if tid is active.
-  (def- accum-grad ((grads any) (active any) (in-t ten/Tensor) (din ten/Tensor)) -> any
+  (def- accum-grad ((grads !map) (active any) (in-t ten/Tensor) (din ten/Tensor)) -> !map
     (let* ((tid (ten/tensor-id in-t)))
       (cond
         ((not (has active tid)) grads)
@@ -787,14 +793,14 @@
         (t (put grads tid din)))))
 
   ;; Accumulates a list of (input . dinput) pairs into grads.
-  (def- accum-grad-list ((grads any) (active any) (pairs (list (pair ten/Tensor ten/Tensor)))) -> any
+  (def- accum-grad-list ((grads !map) (active any) (pairs (list (pair ten/Tensor ten/Tensor)))) -> !map
     (if (null pairs)
       grads
       (let* ((p (car pairs)))
         (accum-grad-list (accum-grad grads active (car p) (cdr p)) active (cdr pairs)))))
 
   ;; Walks reverse topological order to accumulate cotangents into active nodes.
-  (def- backward-loop ((topo-rev (list ten/Tensor)) (trace-tag Id120) (active any) (grads any)) -> any
+  (def- backward-loop ((topo-rev (list ten/Tensor)) (trace-tag Id120) (active any) (grads !map)) -> !map
     (if (null topo-rev)
       grads
       (let* ((cur (car topo-rev))
@@ -816,20 +822,19 @@
                       (inputs (car (cdr (cdr node))))
                       (attrs (car (cdr (cdr (cdr node)))))
                       (pairs (vjp-op op cur inputs attrs dout active))
-                      (grads1 (accum-grad-list grads active pairs)))
+                      ((grads1 !map) (accum-grad-list grads active pairs)))
                  (backward-loop (cdr topo-rev) trace-tag active grads1)))
               (t
                (backward-loop (cdr topo-rev) trace-tag active grads))))))))
 
   ;; Runs O(V+E) two-phase active-marked reverse-mode AD from scalar loss.
   (def- backward ((loss ten/Tensor) (trace-tag Id120) (leaf-id-set any)) -> any
-    (let* ((topo-res (topo-visit loss trace-tag leaf-id-set (map) '()))
-           (topo-rev (cdr topo-res))
+    (let* ((topo-rev (topo-sort loss trace-tag leaf-id-set))
            (topo-fwd (reverse topo-rev))
            (active (mark-active-loop topo-fwd trace-tag leaf-id-set (map)))
            (seed (ten/tensor-ones (ten/tensor-shape loss) (ten/tensor-dtype loss)))
-           (grads0 (put (map) (ten/tensor-id loss) seed)))
-      (backward-loop topo-rev trace-tag active grads0)))
+           ((grads0 !map) (map)))
+      (backward-loop topo-rev trace-tag active (put grads0 (ten/tensor-id loss) seed))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public reverse-mode AD API

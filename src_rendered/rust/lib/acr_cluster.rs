@@ -1,27 +1,38 @@
-// [Alien pure view (rust) | 36 fns, 2 structs | 29 effectful]
+// [Alien pure view (rust) | 44 fns, 2 structs | 37 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_cluster {
-    // export: clusternode, clustertlslistener, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
+    // export: clusternode, clustertlslistener, registrypid, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
 
     use acr_net as net;
 
     use acr_tls as tls;
 
+    /// Opaque handles in registry snapshots are monitored, not sent service messages.
+    pub type ServicePid = Pid<Symbol>;
+
+    /// Wire snapshots carry rows of the form (name target-pid).
+    pub type NameSnapshot = Vec<(String, Vec<ServicePid>)>;
+
+    /// Registry lists are a fixed-arity protocol between trusted cookie-sharing nodes.
+    /// Embedded handles are erased on the wire and recovered at the receiving boundary.
+    pub type RegistryPid = Pid<Vec<AlienVal<(Symbol, String, i64, ServicePid, NameSnapshot)>>>;
+
     /// Handle to a running local ACR cluster registry node.
     pub struct ClusterNode {
         pub node_id: i64,
         pub port: i64,
-        pub reg_pid: Pid,
+        pub reg_pid: RegistryPid,
     }
 
-    pub fn make_clusternode(node_id: i64, port: i64, reg_pid: Pid) -> ClusterNode {
+    pub fn make_clusternode(node_id: i64, port: i64, reg_pid: RegistryPid) -> ClusterNode {
         ClusterNode { node_id, port, reg_pid }
     }
 
@@ -31,15 +42,21 @@ pub mod acr_cluster {
         pub port: i64,
         pub cert_der: String,
         pub pub_key: String,
-        pub srv_pid: Pid,
+        pub srv_pid: Pid<Symbol>,
     }
 
-    pub fn make_clustertlslistener(lfd: i64, port: i64, cert_der: String, pub_key: String, srv_pid: Pid) -> ClusterTlsListener {
+    pub fn make_clustertlslistener(lfd: i64, port: i64, cert_der: String, pub_key: String, srv_pid: Pid<Symbol>) -> ClusterTlsListener {
         ClusterTlsListener { lfd, port, cert_der, pub_key, srv_pid }
     }
 
-    /// Frame read result pairing the updated TLS connection with payload and buffered tail bytes.
-    pub type TlsReadChunk = (tls::Tlsconnection, (String, String));
+    /// Keep a cursor into the last decrypted record so pipelined frames do not copy its suffix.
+    pub type TlsCursor = (String, i64);
+
+    /// Frame read result pairing updated TLS state and payload with the next record cursor.
+    pub type TlsReadChunk = (tls::Tlsconnection, (String, TlsCursor));
+
+    /// Keep the name table and both directions of the remote-monitor index in step.
+    pub type RegistryNames = (HashMap<String, ServicePid>, HashMap<i64, String>, HashMap<String, i64>);
 
     /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
     /// Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -62,7 +79,7 @@ pub mod acr_cluster {
 
     /// Convert a name->pid registry map into a serializable list of (list name pid) entries.
     // local
-    fn names_to_alist_loop(ks: Vec<String>, names: HashMap<String, Pid>, acc: Vec<(String, Vec<Pid>)>) -> Vec<(String, Vec<Pid>)> {
+    fn names_to_alist_loop(ks: Vec<String>, names: HashMap<String, ServicePid>, acc: NameSnapshot) -> NameSnapshot {
         if ks.is_none() {
             acc
         } else {
@@ -77,25 +94,41 @@ pub mod acr_cluster {
 
     /// Serialize all active registry name bindings for initial peer synchronization.
     // local
-    fn names_to_alist(names: HashMap<String, Pid>) -> Vec<(String, Vec<Pid>)> {
+    fn names_to_alist(names: HashMap<String, ServicePid>) -> NameSnapshot {
         names_to_alist_loop(map_keys(names), names, None)
+    }
+
+    /// Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
+    // local
+    // !caps: (!actors !dyn)
+    fn send_wire<M, N>(p: Pid<M>, msg: N) -> bool {
+        let wire = (if (0 == 1) { sym("wire") } else { msg });
+        send(p, wire);
+        true
+    }
+
+    /// Keep a failed asynchronous reply or gossip send from taking down the registry.
+    // local
+    // !caps: (!actors !try !dyn)
+    fn reg_send<M, N>(p: Pid<M>, msg: N) -> bool {
+        let res = xa_try(
+            (|| {
+                send_wire(p, msg)
+            })
+        );
+        al_eq(al_at(res, 0), sym("ok"))
     }
 
     /// Broadcast a wire message to every connected peer registry actor in peers.
     // local
-    // !caps: (!actors !try)
-    fn broadcast_peers_loop<M>(ks: Vec<i64>, peers: HashMap<i64, Pid>, msg: M) -> bool {
+    // !caps: (!actors !try !dyn)
+    fn broadcast_peers_loop<M>(ks: Vec<i64>, peers: HashMap<i64, RegistryPid>, msg: M) -> bool {
         if ks.is_none() {
             true
         } else {
             let nid = head(ks);
             if peers.contains_key(nid) {
-                let pp = peers.get(nid);
-                xa_try(
-                    (|| {
-                        send(pp, msg)
-                    })
-                );
+                reg_send(peers.get(nid), msg);
             }
             broadcast_peers_loop(tail(ks), peers, msg)
         }
@@ -103,8 +136,8 @@ pub mod acr_cluster {
 
     /// Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
     // local
-    // !caps: (!actors !try)
-    fn broadcast_peers<M>(peers: HashMap<i64, Pid>, msg: M) -> bool {
+    // !caps: (!actors !try !dyn)
+    fn broadcast_peers<M>(peers: HashMap<i64, RegistryPid>, msg: M) -> bool {
         broadcast_peers_loop(map_keys(peers), peers, msg)
     }
 
@@ -140,7 +173,7 @@ pub mod acr_cluster {
 
     /// Collect all registered names currently bound to target-pid.
     // local
-    fn find_names_for_pid(ks: Vec<String>, names: HashMap<String, Pid>, target: Pid, acc: Vec<String>) -> Vec<String> {
+    fn find_names_for_pid(ks: Vec<String>, names: HashMap<String, ServicePid>, target: ServicePid, acc: Vec<String>) -> Vec<String> {
         if ks.is_none() {
             acc
         } else {
@@ -153,48 +186,69 @@ pub mod acr_cluster {
         }
     }
 
-    /// Remove a list of names from names and broadcast peer-unreg notices for dead-pid.
+    /// Remove a binding and retire both sides of its remote-monitor index together.
     // local
-    // !caps: (!actors !try)
-    fn evict_names_loop(ks: Vec<String>, names: HashMap<String, Pid>, peers: HashMap<i64, Pid>, dead_pid: Pid) -> HashMap<String, Pid> {
-        if ks.is_none() {
-            names
+    // !caps: !actors
+    fn reg_unbind_name(name: String, names: HashMap<String, ServicePid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> RegistryNames {
+        let ref_ = al_map_get_or(name_rmons, name, 0);
+        if (ref_ == 0) {
+            vec![map_del(names, name), rmon_names, name_rmons]
         } else {
-            let k = head(ks);
-            broadcast_peers(peers, vec![sym("peer-unreg"), k, dead_pid]);
-            evict_names_loop(tail(ks), map_del(names, k), peers, dead_pid)
+            demonitor(ref_);
+            vec![map_del(names, name), map_del(rmon_names, ref_), map_del(name_rmons, name)]
         }
     }
 
-    /// Install a monitor on target-pid (local or remote) and update name/monitor tracking maps.
-    /// Returns (vec names2 rmon-names2 name-rmons2).
+    /// Retire all bindings for an exited local actor, including any monitor index entries.
+    // local
+    // !caps: (!actors !try !dyn)
+    fn evict_names_loop(ks: Vec<String>, names: HashMap<String, ServicePid>, peers: HashMap<i64, RegistryPid>, dead_pid: ServicePid, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> RegistryNames {
+        if ks.is_none() {
+            vec![names, rmon_names, name_rmons]
+        } else {
+            let k = head(ks);
+            let upd = reg_unbind_name(k, names, rmon_names, name_rmons);
+            broadcast_peers(peers, vec![sym("peer-unreg"), k, dead_pid]);
+            evict_names_loop(tail(ks), al_at(upd, 0), peers, dead_pid, al_at(upd, 1), al_at(upd, 2))
+        }
+    }
+
+    /// Replace a binding and rearm remote monitors across reconnects. An unchanged local binding
+    /// already has a runtime watcher, which cannot be explicitly cancelled by reference.
     // local
     // !caps: (!actors !dyn)
-    fn reg_bind_name(name: String, target: Pid, names: HashMap<String, Pid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> (HashMap<String, Pid>, HashMap<i64, String>, HashMap<String, i64>) {
-        let had_old = name_rmons.contains_key(name);
-        let old_ref = (if al_truthy(had_old) { name_rmons.get(name) } else { 0 });
-        let _dm = (if al_truthy(had_old) { demonitor(old_ref) } else { None });
-        let rmon_names1 = (if al_truthy(had_old) { map_del(rmon_names, old_ref) } else { rmon_names });
-        let name_rmons1 = (if al_truthy(had_old) { map_del(name_rmons, name) } else { name_rmons });
-        let mref = monitor(target);
-        let names2 = map_put(names, name, target);
-        if numberp(mref) {
-            let r: i64 = al_wrap((mref + 0));
-            vec![names2, map_put(rmon_names1, r, name), map_put(name_rmons1, name, r)]
+    fn reg_bind_name(name: String, target: ServicePid, names: HashMap<String, ServicePid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> RegistryNames {
+        let old_ref = al_map_get_or(name_rmons, name, 0);
+        if ((old_ref == 0) && (al_map_get_or(names, name, None) == target)) {
+            vec![names, rmon_names, name_rmons]
         } else {
-            vec![names2, rmon_names1, name_rmons1]
+            let _dm = (if (old_ref > 0) { demonitor(old_ref) } else { None });
+            let rmon_names1 = (if (old_ref > 0) { map_del(rmon_names, old_ref) } else { rmon_names });
+            let name_rmons1 = (if (old_ref > 0) { map_del(name_rmons, name) } else { name_rmons });
+            let mref = monitor(target);
+            let names2 = map_put(names, name, target);
+            if numberp(mref) {
+                let r: i64 = al_wrap((mref + 0));
+                vec![names2, map_put(rmon_names1, r, name), map_put(name_rmons1, name, r)]
+            } else {
+                vec![names2, rmon_names1, name_rmons1]
+            }
         }
     }
 
     /// Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
     // local
     // !caps: (!actors !dyn)
-    fn reg_merge_alist(entries: Vec<(String, Vec<Pid>)>, names: HashMap<String, Pid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> (HashMap<String, Pid>, HashMap<i64, String>, HashMap<String, i64>) {
-        if entries.is_none() {
+    fn reg_merge_alist(entries: NameSnapshot, names: HashMap<String, ServicePid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> RegistryNames {
+        if (!pairp(entries)) {
             vec![names, rmon_names, name_rmons]
         } else {
             let ent = head(entries);
-            if (pairp(ent) && stringp(head(ent)) && pairp(tail(ent)) && al_truthy(pidp(head(tail(ent))))) {
+            if (pairp(ent) &&
+                stringp(head(ent)) &&
+                pairp(tail(ent)) &&
+                al_truthy(pidp(head(tail(ent)))) &&
+                tail(tail(ent)).is_none()) {
                 let nm = head(ent);
                 let tp = head(tail(ent));
                 let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
@@ -209,7 +263,7 @@ pub mod acr_cluster {
     /// Returns (vec peers2 peer-rmons2 node-rmons2).
     // local
     // !caps: (!actors !dyn)
-    fn reg_track_peer(peer_nid: i64, peer_reg: Pid, peers: HashMap<i64, Pid>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> (HashMap<i64, Pid>, HashMap<i64, i64>, HashMap<i64, i64>) {
+    fn reg_track_peer(peer_nid: i64, peer_reg: RegistryPid, peers: HashMap<i64, RegistryPid>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> (HashMap<i64, RegistryPid>, HashMap<i64, i64>, HashMap<i64, i64>) {
         let had_old = node_rmons.contains_key(peer_nid);
         let old_ref = (if al_truthy(had_old) { node_rmons.get(peer_nid) } else { 0 });
         let _dm = (if al_truthy(had_old) { demonitor(old_ref) } else { None });
@@ -225,172 +279,173 @@ pub mod acr_cluster {
         }
     }
 
+    /// Bound dynamic wire integers before passing them to fixnum operations.
+    // local
+    // !caps: !dyn
+    fn wire_id_ok<A>(field: A, min_val: i64, max_val: i64) -> bool {
+        let n = (if (0 == 1) { sym("wire") } else { field });
+        (numberp(n) && ((n >= min_val) && (n <= max_val)))
+    }
+
     /// Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
     // local
     // !caps: (!net !actors !try !dyn)
-    fn reg_loop(my_nid: i64, my_port: i64, names: HashMap<String, Pid>, peers: HashMap<i64, Pid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> Symbol {
-        let msg = recv();
-        if (!pairp(msg)) {
+    fn reg_loop(my_nid: i64, my_port: i64, names: HashMap<String, ServicePid>, peers: HashMap<i64, RegistryPid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> Symbol {
+        let __xar_m = recv();
+        if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-register")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
+            (|reply_to, nm, tp| (al_truthy(pidp(reply_to)) && stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
+            let reply_to = head(tail(__xar_m));
+            let nm = head(tail(tail(__xar_m)));
+            let tp = head(tail(tail(tail(__xar_m))));
+            let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
+            let names2 = al_at(upd, 0);
+            let rmon_names2 = al_at(upd, 1);
+            let name_rmons2 = al_at(upd, 2);
+            broadcast_peers(peers, vec![sym("peer-reg"), nm, tp]);
+            reg_send(reply_to, vec![sym("reg-ok"), true]);
+            reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-whereis")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+            (|reply_to, nm| (al_truthy(pidp(reply_to)) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            let reply_to = head(tail(__xar_m));
+            let nm = head(tail(tail(__xar_m)));
+            let res = al_map_get_or(names, nm, None);
+            reg_send(reply_to, vec![sym("whereis-reply"), res]);
             reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
-        } else {
-            let tag = head(msg);
-            if al_eq(tag, sym("cmd-register")) {
-                let reply_to = nth(1, msg);
-                let nm = nth(2, msg);
-                let tp = nth(3, msg);
-                let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
-                let names2 = al_at(upd, 0);
-                let rmon_names2 = al_at(upd, 1);
-                let name_rmons2 = al_at(upd, 2);
-                broadcast_peers(peers, vec![sym("peer-reg"), nm, tp]);
-                send(reply_to, vec![sym("reg-ok"), true]);
-                reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("cmd-whereis")) {
-                let reply_to = nth(1, msg);
-                let nm = nth(2, msg);
-                let res = (if names.contains_key(nm) { names.get(nm) } else { None });
-                send(reply_to, vec![sym("whereis-reply"), res]);
-                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("cmd-unregister")) {
-                let reply_to = nth(1, msg);
-                let nm = nth(2, msg);
-                let had = names.contains_key(nm);
-                let old_pid = (if al_truthy(had) { names.get(nm) } else { self_() });
-                let had_r = name_rmons.contains_key(nm);
-                let old_ref = (if al_truthy(had_r) { name_rmons.get(nm) } else { 0 });
-                let _dm = (if al_truthy(had_r) { demonitor(old_ref) } else { None });
-                let names2 = (if al_truthy(had) { map_del(names, nm) } else { names });
-                let rmon_names2 = (if al_truthy(had_r) { map_del(rmon_names, old_ref) } else { rmon_names });
-                let name_rmons2 = (if al_truthy(had_r) { map_del(name_rmons, nm) } else { name_rmons });
-                if al_truthy(had) {
-                    broadcast_peers(peers, vec![sym("peer-unreg"), nm, old_pid]);
-                }
-                send(reply_to, vec![sym("unreg-ok"), had]);
-                reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("cmd-nodes")) {
-                let reply_to = nth(1, msg);
-                send(reply_to, vec![sym("nodes-reply"), cons(my_nid, map_keys(peers))]);
-                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("cmd-add-peer")) {
-                let reply_to = nth(1, msg);
-                let peer_nid = nth(2, msg);
-                let peer_host = nth(3, msg);
-                let peer_reg = nth(4, msg);
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-unregister")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+            (|reply_to, nm| (al_truthy(pidp(reply_to)) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            let reply_to = head(tail(__xar_m));
+            let nm = head(tail(tail(__xar_m)));
+            let old_pid = al_map_get_or(names, nm, None);
+            let upd = reg_unbind_name(nm, names, rmon_names, name_rmons);
+            if al_truthy(pidp(old_pid)) {
+                broadcast_peers(peers, vec![sym("peer-unreg"), nm, old_pid]);
+            }
+            reg_send(reply_to, vec![sym("unreg-ok"), pidp(old_pid)]);
+            reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-nodes")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+            (|reply_to| al_truthy(pidp(reply_to)))(head(tail(__xar_m)))) {
+            let reply_to = head(tail(__xar_m));
+            reg_send(reply_to, vec![sym("nodes-reply"), cons(my_nid, map_keys(peers))]);
+            reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-add-peer")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && tail(tail(tail(tail(tail(__xar_m))))).is_none()))))) &&
+            (|reply_to, peer_nid, peer_host, peer_reg| (al_truthy(pidp(reply_to)) &&
+                al_truthy(wire_id_ok(peer_nid, 1, 4294967294)) &&
+                (!(peer_nid == my_nid)) &&
+                stringp(peer_host) &&
+                al_truthy(pidp(peer_reg))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
+            let reply_to = head(tail(__xar_m));
+            let peer_nid = head(tail(tail(__xar_m)));
+            let peer_host = head(tail(tail(tail(__xar_m))));
+            let peer_reg = head(tail(tail(tail(tail(__xar_m)))));
+            if al_truthy(reg_send(peer_reg, vec![sym("peer-hello"), my_nid, peer_host, my_port, self_(), names_to_alist(names), reply_to])) {
                 let pupd = reg_track_peer(peer_nid, peer_reg, peers, peer_rmons, node_rmons);
-                let peers2 = al_at(pupd, 0);
-                let peer_rmons2 = al_at(pupd, 1);
-                let node_rmons2 = al_at(pupd, 2);
+                reg_loop(my_nid, my_port, names, al_at(pupd, 0), rmon_names, name_rmons, al_at(pupd, 1), al_at(pupd, 2))
+            } else {
+                reg_send(reply_to, vec![sym("peer-connected"), None]);
+                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+            }
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-hello")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && (is_pair(tail(tail(tail(tail(tail(__xar_m)))))) && (is_pair(tail(tail(tail(tail(tail(tail(__xar_m))))))) && tail(tail(tail(tail(tail(tail(tail(__xar_m))))))).is_none()))))))) &&
+            (|from_nid, from_host, from_port, from_reg, from_alist, waiter| (al_truthy(wire_id_ok(from_nid, 1, 4294967294)) &&
+                (!(from_nid == my_nid)) &&
+                stringp(from_host) &&
+                al_truthy(wire_id_ok(from_port, 0, 65535)) &&
+                al_truthy(pidp(from_reg)) &&
+                (pairp(from_alist) || from_alist.is_none()) &&
+                al_truthy(pidp(waiter))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))), head(tail(tail(tail(tail(tail(__xar_m)))))), head(tail(tail(tail(tail(tail(tail(__xar_m))))))))) {
+            let from_nid = head(tail(__xar_m));
+            let from_host = head(tail(tail(__xar_m)));
+            let from_port = head(tail(tail(tail(__xar_m))));
+            let from_reg = head(tail(tail(tail(tail(__xar_m)))));
+            let from_alist = head(tail(tail(tail(tail(tail(__xar_m))))));
+            let waiter = head(tail(tail(tail(tail(tail(tail(__xar_m)))))));
+            if ((!peers.contains_key(from_nid)) && (from_port > 0)) {
                 xa_try(
                     (|| {
-                        send(
-                            peer_reg,
-                            vec![sym("peer-hello"), my_nid, peer_host, my_port, self_(), names_to_alist(names), reply_to]
-                        )
+                        node_connect(from_nid, from_host, from_port)
                     })
                 );
-                reg_loop(my_nid, my_port, names, peers2, rmon_names, name_rmons, peer_rmons2, node_rmons2)
-            } else if al_eq(tag, sym("peer-hello")) {
-                let from_nid = nth(1, msg);
-                let from_host = nth(2, msg);
-                let from_port = nth(3, msg);
-                let from_reg = nth(4, msg);
-                let from_alist = nth(5, msg);
-                let waiter = nth(6, msg);
-                let _conn = if ((!peers.contains_key(from_nid)) && stringp(from_host) && numberp(from_port) && (from_port > 0)) {
-                    xa_try(
-                        (|| {
-                            node_connect(from_nid, from_host, from_port)
-                        })
-                    )
-                } else {
-                    None
-                };
+            }
+            if al_truthy(reg_send(from_reg, vec![sym("peer-hello-ack"), my_nid, self_(), names_to_alist(names), waiter])) {
                 let pupd = reg_track_peer(from_nid, from_reg, peers, peer_rmons, node_rmons);
-                let peers2 = al_at(pupd, 0);
-                let peer_rmons2 = al_at(pupd, 1);
-                let node_rmons2 = al_at(pupd, 2);
                 let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
-                let names2 = al_at(mupd, 0);
-                let rmon_names2 = al_at(mupd, 1);
-                let name_rmons2 = al_at(mupd, 2);
-                xa_try(
-                    (|| {
-                        send(from_reg, vec![sym("peer-hello-ack"), my_nid, self_(), names_to_alist(names), waiter])
-                    })
-                );
-                reg_loop(my_nid, my_port, names2, peers2, rmon_names2, name_rmons2, peer_rmons2, node_rmons2)
-            } else if al_eq(tag, sym("peer-hello-ack")) {
-                let from_alist = nth(3, msg);
-                let waiter = nth(4, msg);
-                let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
-                let names2 = al_at(mupd, 0);
-                let rmon_names2 = al_at(mupd, 1);
-                let name_rmons2 = al_at(mupd, 2);
-                if al_truthy(pidp(waiter)) {
-                    send(waiter, vec![sym("peer-connected"), true]);
-                }
-                reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("peer-reg")) {
-                let nm = nth(1, msg);
-                let tp = nth(2, msg);
-                let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
-                reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("peer-unreg")) {
-                let nm = nth(1, msg);
-                let tp = nth(2, msg);
-                let matches = (names.contains_key(nm) && (names.get(nm) == tp));
-                let had_r = (if al_truthy(matches) { name_rmons.contains_key(nm) } else { None });
-                let old_ref = (if al_truthy(had_r) { name_rmons.get(nm) } else { 0 });
-                let _dm = (if al_truthy(had_r) { demonitor(old_ref) } else { None });
-                let names2 = (if al_truthy(matches) { map_del(names, nm) } else { names });
-                let rmon_names2 = (if al_truthy(had_r) { map_del(rmon_names, old_ref) } else { rmon_names });
-                let name_rmons2 = (if al_truthy(had_r) { map_del(name_rmons, nm) } else { name_rmons });
-                reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("down")) {
-                let dead_pid = nth(1, msg);
-                let victims = if al_truthy(pidp(dead_pid)) {
-                    find_names_for_pid(map_keys(names), names, dead_pid, None)
-                } else {
-                    None
-                };
-                let names2 = (if victims.is_none() { names } else { evict_names_loop(victims, names, peers, dead_pid) });
-                reg_loop(my_nid, my_port, names2, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym(":down")) {
-                let ref_ = nth(1, msg);
-                let dead_pid = nth(2, msg);
-                let is_name = (numberp(ref_) && rmon_names.contains_key(ref_));
-                let nm = (if al_truthy(is_name) { rmon_names.get(ref_) } else { "" });
-                let rmon_names1 = (if al_truthy(is_name) { map_del(rmon_names, ref_) } else { rmon_names });
-                let evict_nm = if al_truthy(is_name) {
-                    (names.contains_key(nm) && (names.get(nm) == dead_pid))
-                } else {
-                    None
-                };
-                let names1 = (if al_truthy(evict_nm) { map_del(names, nm) } else { names });
-                let name_rmons1 = (if al_truthy(evict_nm) { map_del(name_rmons, nm) } else { name_rmons });
-                let is_peer = (numberp(ref_) && peer_rmons.contains_key(ref_));
-                let pnid = (if al_truthy(is_peer) { peer_rmons.get(ref_) } else { -1 });
-                let peer_rmons1 = (if al_truthy(is_peer) { map_del(peer_rmons, ref_) } else { peer_rmons });
-                let peers1 = if (al_truthy(is_peer) && peers.contains_key(pnid) && (peers.get(pnid) == dead_pid)) {
-                    map_del(peers, pnid)
-                } else {
-                    peers
-                };
-                let node_rmons1 = if (al_truthy(is_peer) && node_rmons.contains_key(pnid) && (node_rmons.get(pnid) == ref_)) {
-                    map_del(node_rmons, pnid)
-                } else {
-                    node_rmons
-                };
-                reg_loop(my_nid, my_port, names1, peers1, rmon_names1, name_rmons1, peer_rmons1, node_rmons1)
-            } else if al_eq(tag, sym("cmd-stop")) {
-                let reply_to = nth(1, msg);
-                demonitor_str_refs(map_keys(name_rmons), name_rmons);
-                demonitor_i64_refs(map_keys(node_rmons), node_rmons);
-                send(reply_to, vec![sym("stopped"), true]);
-                sym("stopped")
+                reg_loop(my_nid, my_port, al_at(mupd, 0), al_at(pupd, 0), al_at(mupd, 1), al_at(mupd, 2), al_at(pupd, 1), al_at(pupd, 2))
             } else {
                 reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
             }
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-hello-ack")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && tail(tail(tail(tail(tail(__xar_m))))).is_none()))))) &&
+            (|from_nid, from_reg, from_alist, waiter| (al_truthy(wire_id_ok(from_nid, 1, 4294967294)) &&
+                al_truthy(pidp(from_reg)) &&
+                peers.contains_key(from_nid) &&
+                (from_reg == peers.get(from_nid)) &&
+                (pairp(from_alist) || from_alist.is_none()) &&
+                al_truthy(pidp(waiter))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
+            let from_nid = head(tail(__xar_m));
+            let from_reg = head(tail(tail(__xar_m)));
+            let from_alist = head(tail(tail(tail(__xar_m))));
+            let waiter = head(tail(tail(tail(tail(__xar_m)))));
+            let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
+            let names2 = al_at(mupd, 0);
+            let rmon_names2 = al_at(mupd, 1);
+            let name_rmons2 = al_at(mupd, 2);
+            reg_send(waiter, vec![sym("peer-connected"), true]);
+            reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-reg")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+            (|nm, tp| (stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            let nm = head(tail(__xar_m));
+            let tp = head(tail(tail(__xar_m)));
+            let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
+            reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-unreg")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+            (|nm, tp| (stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            let nm = head(tail(__xar_m));
+            let tp = head(tail(tail(__xar_m)));
+            if (al_map_get_or(names, nm, None) == tp) {
+                let upd = reg_unbind_name(nm, names, rmon_names, name_rmons);
+                reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
+            } else {
+                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+            }
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+            (|dead_pid, _reason| al_truthy(pidp(dead_pid)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            let dead_pid = head(tail(__xar_m));
+            let _reason = head(tail(tail(__xar_m)));
+            let victims = find_names_for_pid(map_keys(names), names, dead_pid, None);
+            let upd = evict_names_loop(victims, names, peers, dead_pid, rmon_names, name_rmons);
+            reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym(":down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
+            (|ref_, dead_pid, _reason| (numberp(ref_) && al_truthy(pidp(dead_pid))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
+            let ref_ = head(tail(__xar_m));
+            let dead_pid = head(tail(tail(__xar_m)));
+            let _reason = head(tail(tail(tail(__xar_m))));
+            let nm = al_map_get_or(rmon_names, ref_, "");
+            let evict_nm = (
+                rmon_names.contains_key(ref_) &&
+                ((al_map_get_or(name_rmons, nm, None) == ref_) && (al_map_get_or(names, nm, None) == dead_pid))
+            );
+            let rmon_names1 = (if al_truthy(evict_nm) { map_del(rmon_names, ref_) } else { rmon_names });
+            let names1 = (if al_truthy(evict_nm) { map_del(names, nm) } else { names });
+            let name_rmons1 = (if al_truthy(evict_nm) { map_del(name_rmons, nm) } else { name_rmons });
+            let pnid = al_map_get_or(peer_rmons, ref_, -1);
+            let evict_peer = (
+                (pnid >= 0) &&
+                (
+                    (al_map_get_or(node_rmons, pnid, None) == ref_) &&
+                    (al_map_get_or(peers, pnid, None) == dead_pid)
+                )
+            );
+            let peer_rmons1 = (if al_truthy(evict_peer) { map_del(peer_rmons, ref_) } else { peer_rmons });
+            let peers1 = (if al_truthy(evict_peer) { map_del(peers, pnid) } else { peers });
+            let node_rmons1 = (if al_truthy(evict_peer) { map_del(node_rmons, pnid) } else { node_rmons });
+            reg_loop(my_nid, my_port, names1, peers1, rmon_names1, name_rmons1, peer_rmons1, node_rmons1)
+        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-stop")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+            (|reply_to| al_truthy(pidp(reply_to)))(head(tail(__xar_m)))) {
+            let reply_to = head(tail(__xar_m));
+            demonitor_str_refs(map_keys(name_rmons), name_rmons);
+            demonitor_i64_refs(map_keys(node_rmons), node_rmons);
+            reg_send(reply_to, vec![sym("stopped"), true]);
+            sym("stopped")
+        } else {
+            reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
         }
     }
 
@@ -423,29 +478,30 @@ pub mod acr_cluster {
     }
 
     /// Return the registry coordinator actor pid of a running ClusterNode.
-    pub fn cluster_reg_pid(cluster: ClusterNode) -> Pid {
+    pub fn cluster_reg_pid(cluster: ClusterNode) -> RegistryPid {
         clusternode_reg_pid(cluster)
     }
 
     /// Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
     // !caps: (!net !actors !dyn)
-    pub fn cluster_connect(cluster: ClusterNode, peer_node_id: i64, host: String, peer_port: i64, peer_reg_pid: Pid) -> bool {
-        node_connect(peer_node_id, host, peer_port);
-        send(
-            clusternode_reg_pid(cluster),
-            vec![sym("cmd-add-peer"), self_(), peer_node_id, host, peer_reg_pid]
-        );
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if (is_pair(__xar_m) && (head(__xar_m) == sym("peer-connected")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
-                    let ok = head(tail(__xar_m));
-                    (!ok.is_none())
-                } else {
+    pub fn cluster_connect(cluster: ClusterNode, peer_node_id: i64, host: String, peer_port: i64, peer_reg_pid: RegistryPid) -> bool {
+        if (peer_node_id == clusternode_node_id(cluster)) {
+            None
+        } else {
+            node_connect(peer_node_id, host, peer_port);
+            send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-add-peer"), self_(), peer_node_id, host, peer_reg_pid]);
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
                     None
+                }
+                Some(__xar_m) => {
+                    if (is_pair(__xar_m) && (head(__xar_m) == sym("peer-connected")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
+                        let ok = head(tail(__xar_m));
+                        (!ok.is_none())
+                    } else {
+                        None
+                    }
                 }
             }
         }
@@ -453,8 +509,8 @@ pub mod acr_cluster {
 
     /// Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
     // !caps: (!actors !dyn)
-    pub fn cluster_register(cluster: ClusterNode, name: String, target_pid: Pid) -> bool {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-register"), self_(), name, target_pid]);
+    pub fn cluster_register<M>(cluster: ClusterNode, name: String, target_pid: Pid<M>) -> bool {
+        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-register"), self_(), name, target_pid]);
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -473,8 +529,8 @@ pub mod acr_cluster {
 
     /// Look up the live pid (local or remote) registered under name across the cluster, or return nil.
     // !caps: (!actors !dyn)
-    pub fn cluster_whereis(cluster: ClusterNode, name: String) -> Option<Pid> {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-whereis"), self_(), name]);
+    pub fn cluster_whereis<M>(cluster: ClusterNode, name: String) -> Option<Pid<M>> {
+        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-whereis"), self_(), name]);
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -498,7 +554,7 @@ pub mod acr_cluster {
     /// Remove name from the cluster registry and propagate unregistration to connected peers.
     // !caps: (!actors !dyn)
     pub fn cluster_unregister(cluster: ClusterNode, name: String) -> bool {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-unregister"), self_(), name]);
+        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-unregister"), self_(), name]);
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -518,7 +574,7 @@ pub mod acr_cluster {
     /// Return the list of currently connected live cluster node IDs (including this node).
     // !caps: (!actors !dyn)
     pub fn cluster_nodes(cluster: ClusterNode) -> Vec<i64> {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-nodes"), self_()]);
+        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-nodes"), self_()]);
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -538,7 +594,7 @@ pub mod acr_cluster {
     /// Cleanly stop the local cluster registry actor and cancel its active remote monitors.
     // !caps: (!actors !dyn)
     pub fn cluster_stop(cluster: ClusterNode) -> bool {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-stop"), self_()]);
+        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-stop"), self_()]);
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -555,24 +611,71 @@ pub mod acr_cluster {
         }
     }
 
-    /// Encode an unsigned 32-bit frame length in big-endian byte order.
+    /// Reverse the low four bytes for big-endian frame lengths using one word read or write.
     // local
-    fn tls_encode_u32_be(n: i64) -> String {
-        concat(bytes_byte(((n >> 24) & 255)), bytes_byte(((n >> 16) & 255)), bytes_byte(((n >> 8) & 255)), bytes_byte((n & 255)))
+    fn tls_swap_u32(n: i64) -> i64 {
+        (al_wrap(((n & 255) << 24)) | (al_wrap(((n & 65280) << 8)) | (((n >> 8) & 65280) | (n >> 24))))
     }
 
-    /// Decode a 4-byte big-endian unsigned integer from the front of s.
-    // local
-    fn tls_decode_u32_be(s: String) -> i64 {
-        (al_wrap((al_at(s, 0) << 24)) | (al_wrap((al_at(s, 1) << 16)) | (al_wrap((al_at(s, 2) << 8)) | al_at(s, 3))))
-    }
-
-    /// Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
-    /// as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+    /// Share one monotonic budget across the header and all payload fragments.
     // local
     // !caps: !io
-    fn tls_read_chunks(conn: tls::Tlsconnection, want: i64, timeout_ms: i64, parts: Vec<String>, empty_left: i64) -> Option<TlsReadChunk> {
-        let rd = tls::acr_tls_read(conn, timeout_ms);
+    fn tls_frame_deadline(timeout_ms: i64) -> i64 {
+        if (timeout_ms <= 0) {
+            timeout_ms
+        } else {
+            al_wrap((sys_time_ns() + al_wrap(((if (timeout_ms > 86400000) { 86400000 } else { timeout_ms }) * 1000000))))
+        }
+    }
+
+    /// Round positive remaining time up for TLS reads, preserving poll and unlimited modes.
+    // local
+    // !caps: !io
+    fn tls_frame_ms_left(deadline: i64) -> i64 {
+        if (deadline <= 0) {
+            deadline
+        } else {
+            let left = al_wrap((deadline - sys_time_ns()));
+            if (left <= 0) {
+                0
+            } else {
+                al_wrap((al_wrap(al_div(al_wrap((left - 1)), 1000000)) + 1))
+            }
+        }
+    }
+
+    /// Read one application record without restarting the frame's timeout budget.
+    // local
+    // !caps: !io
+    fn tls_read_before<R>(conn: tls::Tlsconnection, deadline: i64) -> P {
+        let result = {
+            let ms = tls_frame_ms_left(deadline);
+            if ((deadline > 0) && (ms == 0)) {
+                None
+            } else {
+                tls::acr_tls_read(conn, ms)
+            }
+        };
+        debug_assert!(al_truthy(pair(tls::tlsconnection, r)));
+        result
+    }
+
+    /// Keep the last decrypted record only if it contains unread bytes.
+    // local
+    fn tls_cursor(buf: String, off: i64, n: i64) -> TlsCursor {
+        if (off == n) {
+            cons("", 0)
+        } else {
+            cons(buf, off)
+        }
+    }
+
+    /// Gather decrypted records in reverse order, then join once. Bound consecutive empty records,
+    /// which do not advance the frame.
+    // local
+    // !caps: !io
+    fn tls_read_chunks(conn: tls::Tlsconnection, want: i64, deadline: i64, parts: Vec<String>, empty_left: i64) -> Option<TlsReadChunk> {
+        let rd = tls_read_before(conn, deadline);
         if rd.is_none() {
             None
         } else if al_eq(tail(rd), sym("eof")) {
@@ -585,68 +688,85 @@ pub mod acr_cluster {
                 if (empty_left == 0) {
                     None
                 } else {
-                    tls_read_chunks(next, want, timeout_ms, parts, al_wrap((empty_left - 1)))
+                    tls_read_chunks(next, want, deadline, parts, al_wrap((empty_left - 1)))
                 }
             } else if (n < want) {
-                tls_read_chunks(next, al_wrap((want - n)), timeout_ms, cons(chunk, parts), 16)
+                tls_read_chunks(next, al_wrap((want - n)), deadline, cons(chunk, parts), 16)
             } else {
                 let piece = if (want == n) {
                     chunk
                 } else {
                     (&chunk[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 };
-                let rest = if (want == n) {
-                    ""
-                } else {
-                    (&chunk[want..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                };
                 let payload = (if parts.is_none() { piece } else { bytes_concat(reverse(cons(piece, parts))) });
-                cons(next, cons(payload, rest))
+                cons(next, cons(payload, tls_cursor(chunk, want, n)))
             }
         }
     }
 
-    /// Consume an already-buffered frame without joining or copying bytes beyond its end.
+    /// Validate the decoded length before accumulating any payload. Consume buffered data in place.
     // local
     // !caps: !io
-    fn tls_read_exact(conn: tls::Tlsconnection, want: i64, timeout_ms: i64, acc: String) -> Option<TlsReadChunk> {
-        let n = acc.len();
-        if (want == n) {
-            cons(conn, cons(acc, ""))
-        } else if (want == 0) {
-            cons(conn, cons("", acc))
-        } else if (want < n) {
+    fn tls_frame_payload(conn: tls::Tlsconnection, deadline: i64, want: i64, buf: String, off: i64) -> Option<TlsReadChunk> {
+        let n = buf.len();
+        let end = al_wrap((off + want));
+        if (want > 4194304) {
+            None
+        } else if (end <= n) {
             cons(
                 conn,
                 cons(
-                    (&acc[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    (&acc[want..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    if (want == 0) {
+                        ""
+                    } else {
+                        (&buf[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    },
+                    tls_cursor(buf, end, n)
                 )
             )
         } else {
-            tls_read_chunks(conn, al_wrap((want - n)), timeout_ms, (if (n == 0) { None } else { vec![acc] }), 16)
+            tls_read_chunks(conn, al_wrap((end - n)), deadline, if (off == n) {
+                None
+            } else {
+                vec![(&buf[off..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)]
+            }, 16)
         }
     }
 
-    /// Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
-    /// Caller retains ownership of conn on nil and must close it.
+    /// Read the length at the cursor, assembling a separate header only if split across records.
     // local
     // !caps: !io
-    fn tls_read_frame(conn: tls::Tlsconnection, timeout_ms: i64, buf: String) -> Option<TlsReadChunk> {
-        let hdr = tls_read_exact(conn, 4, timeout_ms, buf);
-        if hdr.is_none() {
-            None
-        } else {
-            let conn1 = head(hdr);
-            let hlen_str = head(tail(hdr));
-            let rest1 = tail(tail(hdr));
-            let plen = tls_decode_u32_be(hlen_str);
-            if ((plen < 0) || (plen > 4194304)) {
+    fn tls_frame_in_buffer(conn: tls::Tlsconnection, deadline: i64, buf: String, off: i64, empty_left: i64) -> Option<TlsReadChunk> {
+        let n = buf.len();
+        let have = al_wrap((n - off));
+        if (have >= 4) {
+            tls_frame_payload(conn, deadline, tls_swap_u32(bytes_u32_at(buf, off)), buf, al_wrap((off + 4)))
+        } else if (have > 0) {
+            let header = tls_read_chunks(conn, al_wrap((4 - have)), deadline, vec![(&buf[off..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)], 16);
+            if header.is_none() {
                 None
             } else {
-                tls_read_exact(conn1, plen, timeout_ms, rest1)
+                let data = tail(header);
+                let cursor = tail(data);
+                tls_frame_payload(head(header), deadline, tls_swap_u32(bytes_u32_at(head(data), 0)), head(cursor), tail(cursor))
+            }
+        } else if (empty_left == 0) {
+            None
+        } else {
+            let rd = tls_read_before(conn, deadline);
+            if (rd.is_none() || al_eq(tail(rd), sym("eof"))) {
+                None
+            } else {
+                tls_frame_in_buffer(head(rd), deadline, tail(rd), 0, al_wrap((empty_left - 1)))
             }
         }
+    }
+
+    /// Bound the entire frame read; nil is terminal and the caller must release the socket.
+    // local
+    // !caps: !io
+    fn tls_read_frame(conn: tls::Tlsconnection, timeout_ms: i64, cursor: TlsCursor) -> Option<TlsReadChunk> {
+        tls_frame_in_buffer(conn, tls_frame_deadline(timeout_ms), head(cursor), tail(cursor), 16)
     }
 
     /// Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
@@ -659,7 +779,7 @@ pub mod acr_cluster {
             tls::acr_tls_close(conn);
             None
         } else {
-            tls::acr_tls_write(conn, concat(tls_encode_u32_be(plen), payload))
+            tls::acr_tls_write(conn, concat(bytes_u32(tls_swap_u32(plen)), payload))
         }
     }
 
@@ -667,8 +787,8 @@ pub mod acr_cluster {
     /// Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
     // local
     // !caps: (!io !try !dyn)
-    fn tls_conn_loop(conn: tls::Tlsconnection, handler: impl Fn(String) -> String, buf: String) -> bool {
-        let fr = tls_read_frame(conn, 30000, buf);
+    fn tls_conn_loop(conn: tls::Tlsconnection, handler: impl Fn(String) -> String, cursor: TlsCursor) -> bool {
+        let fr = tls_read_frame(conn, 30000, cursor);
         if fr.is_none() {
             tls::acr_tls_close(conn)
         } else {
@@ -709,7 +829,7 @@ pub mod acr_cluster {
             if (!conn.is_none()) {
                 spawn(
                     (|| {
-                        tls_conn_loop(conn, handler, "")
+                        tls_conn_loop(conn, handler, cons("", 0))
                     }),
                     None
                 );
@@ -797,12 +917,19 @@ pub mod acr_cluster {
             if conn1.is_none() {
                 None
             } else {
-                let fr = tls_read_frame(conn1, timeout_ms, "");
+                let fr = tls_read_frame(conn1, timeout_ms, cons("", 0));
                 if fr.is_none() {
                     tls::acr_tls_close(conn1);
                     None
                 } else {
-                    cons(head(fr), head(tail(fr)))
+                    let data = tail(fr);
+                    let cursor = tail(data);
+                    if (head(cursor) == "") {
+                        cons(head(fr), head(data))
+                    } else {
+                        tls::acr_tls_close(head(fr));
+                        None
+                    }
                 }
             }
         };

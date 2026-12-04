@@ -4,6 +4,9 @@
 ;;;   1. Tiled online-softmax FlashAttention-2 forward (O, L in O(N) memory)
 ;;;   2. Tiled recomputation FlashAttention-2 backward (dQ, dK, dV in O(N) memory)
 ;;;   3. Ampere/Hopper cp.async + mma.sync.aligned.m16n8k16 BF16 Tensor Core matmul
+;;;
+;;; Q, K, V, O, dO, dQ, dK, and dV are dense [BH, S, D] row-major with one shared head count
+;;; (expand grouped K/V heads before launch); the backward kernel accumulates into a zeroed dQ.
 
 (module exp.ml.flash_attn
   (export flash-attn-fwd-kernel
@@ -33,13 +36,20 @@
   (def- smem-row-stride ((head-dim i64)) -> i64
     (if (fx= (fxand head-dim 1) 0) (fx+ head-dim 1) head-dim))
 
+  ;; Returns the batch*head grid extent. The kernels index Q/K/V/O by bid-y without a bound, so
+  ;; clamping bh <= 0 to one block would read and write rows of empty buffers; reject it instead.
+  (def- grid-bh ((bh i64)) -> i64
+    (if (fx<= bh 0)
+      (error "flash_attn: bh (batch * heads) must be positive")
+      bh))
+
   ;; Computes the 3D launch grid (grid-x grid-y grid-z) for flash-attn-fwd-kernel.
   (def flash-attn-fwd-grid ((bh i64) (seq-len i64) (br i64)) -> (list i64)
-    (list (ceil-div seq-len br) (if (fx<= bh 0) 1 bh) 1))
+    (list (ceil-div seq-len br) (grid-bh bh) 1))
 
   ;; Computes the 3D launch grid (grid-x grid-y grid-z) for flash-attn-bwd-kernel.
   (def flash-attn-bwd-grid ((bh i64) (seq-len i64) (bc i64)) -> (list i64)
-    (list (ceil-div seq-len bc) (if (fx<= bh 0) 1 bh) 1))
+    (list (ceil-div seq-len bc) (grid-bh bh) 1))
 
   ;; Builds the Alien-S-GPU AST for tiled online-softmax FlashAttention-2 forward (O, L in O(N) memory).
   (def flash-attn-fwd-kernel ((br i64) (bc i64) (head-dim i64) (causal-p bool)) -> any

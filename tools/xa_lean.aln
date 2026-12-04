@@ -3489,10 +3489,11 @@
   (let ((ps (xal-decaval-fragments (xal-aval-ctor-pats) nil)))
     (xal-decaval-offdiag-loop ps ps nil)))
 
-;; Emits the shared Lean 4 core prelude body (AVal, decidable equality, runtime helpers, and map lemmas) with zero sorry.
-(def xal-emit-prelude-body ()
-  (bytes-concat
-    (list
+;; Generate one source of truth for standalone extraction and the self-test module build.
+;; Chunks carry their self-test module suffix, but standalone extraction concatenates them in source order.
+(def- xal-emit-prelude-parts () -> (list (pair str str))
+  (list
+    (cons "Core" (bytes-concat (list
       "set_option linter.unusedVariables false\n\n"
       "inductive AVal where\n"
       "  | nil : AVal\n"
@@ -3510,7 +3511,8 @@
       "  | u8vec : List Int -> AVal\n"
       "  | map : List (AVal × AVal) -> AVal\n"
       "  | err : String -> AVal\n"
-      "  deriving Repr, BEq\n\n"
+      "  deriving Repr, BEq\n\n")))
+    (cons "Dec" (bytes-concat (list
       "mutual\n"
       "def decAVal : (a b : AVal) -> Decidable (a = b)\n"
       "  | .nil, .nil => isTrue rfl\n"
@@ -3564,7 +3566,8 @@
       "    | _, _, isFalse hr => isFalse (by intro he; cases he; exact hr rfl)\n"
       "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n"
       "end\n\n"
-      "instance : DecidableEq AVal := decAVal\n\n"
+      "instance : DecidableEq AVal := decAVal\n\n")))
+    (cons "Core" (bytes-concat (list
       "instance : Inhabited AVal := ⟨AVal.nil⟩\n"
       "-- Kernel-opaque marker for results the model cannot represent faithfully (e.g. the runtime returns a\n"
       "-- byte string that is not valid UTF-8, or prints a float). The kernel cannot unfold it, so no theorem\n"
@@ -3582,7 +3585,8 @@
       "@[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil\n"
       "@[simp] def aTruth : AVal -> Bool | AVal.nil => false | _ => true\n"
       "@[simp] def aIsErr : AVal -> Bool | AVal.err _ => true | _ => false\n"
-      "@[simp] theorem aTruth_aBool (b : Bool) : aTruth (aBool b) = b := by cases b <;> rfl\n\n"
+      "@[simp] theorem aTruth_aBool (b : Bool) : aTruth (aBool b) = b := by cases b <;> rfl\n\n")))
+    (cons "Numbers" (bytes-concat (list
       "@[simp] def aAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a + b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a + Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n"
       "@[simp] def aSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a - b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a - Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n"
       "@[simp] def aMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a * b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a * Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n"
@@ -3644,7 +3648,8 @@
       "  | AVal.nil, _ | _, AVal.nil | AVal.sym _, _ | _, AVal.sym _ => AVal.nil\n"
       "  | AVal.int a, _ => if aIsFix a then AVal.nil else AVal.err \"eq-bigint\"\n"
       "  | _, AVal.int b => if aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n"
-      "  | _, _ => AVal.err \"eq-heap\"\n"
+      "  | _, _ => AVal.err \"eq-heap\"\n")))
+    (cons "Equality" (bytes-concat (list
       "@[simp] def aPairListAny (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n"
       "  | [] => false\n"
       "  | hd :: tl => p hd || aPairListAny p tl\n"
@@ -3718,11 +3723,13 @@
       "@[simp] def aHasNaNPairs : List (AVal × AVal) -> Bool\n"
       "  | [] => false\n"
       "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n"
-      "end\n"
+      "end\n")))
+    (cons "Core" (bytes-concat (list
       "@[simp] def aIsDataTagStr (s : String) : Bool :=\n"
       "  match s.toList with\n"
       "  | '_' :: '_' :: 'd' :: 'a' :: 't' :: 'a' :: '_' :: _ => true\n"
-      "  | _ => false\n"
+      "  | _ => false\n")))
+    (cons "Equality" (bytes-concat (list
       "mutual\n"
       "@[simp] def aHasDataTagIntCmp : AVal -> AVal -> Bool\n"
       "  | .err s, .int _ => aIsDataTagStr s\n"
@@ -3856,7 +3863,8 @@
       "    obtain ⟨k, v⟩ := hd\n"
       "    cases hk : aKeyEq k1 k with\n"
       "    | false => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, ih]\n"
-      "    | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]\n"
+      "    | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]\n")))
+    (cons "Shape" (bytes-concat (list
       "-- aVecRaw: raw element read (used only by data-constructor tag tests). A data-constructor tag is a runtime-assigned\n"
       "-- numeric id (compilation dependent, printed as a number), modelled by the err marker `AVal.err tag`; aVecRef therefore\n"
       "-- returns the kernel-opaque aUnmodelled for any err element (a data tag, or the product of a trap).\n"
@@ -3924,8 +3932,10 @@
       "  | _ => aUnmodelled tag (AVal.pair x v)\n"
       "-- Keep unknown runtime predicates kernel-stuck through the same unmodelled primitive as unknown values.\n"
       "-- Distinct fixed tags keep predicate results independent of other unmodelled operations.\n"
-      "def aIsPid (v : AVal) : Bool := aTruth (aUnmodelled \"__xal_pid_test\" v)\n"
-      "@[simp] theorem aTruth_if_true_nil (b : Bool) : (match (if b = true then aTrue else AVal.nil) with | AVal.nil => false | _ => true) = b := by cases b <;> rfl\n"
+      "def aIsPid (v : AVal) : Bool := aTruth (aUnmodelled \"__xal_pid_test\" v)\n")))
+    (cons "Core" (bytes-concat (list
+      "@[simp] theorem aTruth_if_true_nil (b : Bool) : (match (if b = true then aTrue else AVal.nil) with | AVal.nil => false | _ => true) = b := by cases b <;> rfl\n")))
+    (cons "Shape" (bytes-concat (list
       "def aIsUnmodelledTag (tag : String) (v : AVal) : Bool :=\n"
       "  aTruth (aUnmodelled \"__xal_tag_test\" (AVal.pair (AVal.str tag) v))\n"
       "@[simp] def aIsBoolMember : AVal -> Bool\n"
@@ -3982,7 +3992,8 @@
       "  | _ => false\n"
       "@[simp] def aIsDataTag (tag : String) (arity : Nat) : AVal -> Bool\n"
       "  | AVal.vec (AVal.err t :: rest) => decide (t = tag ∧ rest.length = arity)\n"
-      "  | _ => false\n"
+      "  | _ => false\n")))
+    (cons "Vectors" (bytes-concat (list
       "@[simp] def aI64VecMake : AVal -> AVal -> AVal\n"
       "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i64vec (List.replicate n.toNat v)\n"
       "  | _, _ => AVal.err \"type\"\n"
@@ -4215,7 +4226,8 @@
       "@[simp] def aF32VecDotTyped (xs ys : List Float) : Float :=\n"
       "  List.foldl (fun acc p => acc + (p.1.toFloat32.toFloat * p.2.toFloat32.toFloat)) 0.0 (xs.zip ys)\n"
       "@[simp] def aF32VecSumTyped (xs : List Float) : Float :=\n"
-      "  xs.foldl (fun acc x => acc + x.toFloat32.toFloat) 0.0\n"
+      "  xs.foldl (fun acc x => acc + x.toFloat32.toFloat) 0.0\n")))
+    (cons "Equality" (bytes-concat (list
       "@[simp] def aAppend : AVal -> AVal -> AVal | AVal.pair h t, b => AVal.pair h (aAppend t b) | _, b => b\n"
       "@[simp] def aRevAcc : AVal -> AVal -> AVal | AVal.pair h t, acc => aRevAcc t (AVal.pair h acc) | _, acc => acc\n"
       "@[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil\n"
@@ -4239,7 +4251,8 @@
       "  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMemberList x t\n"
       "  | _ => AVal.nil\n"
       "@[simp] def aMember (x xs : AVal) : AVal :=\n"
-      "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n"
+      "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n")))
+    (cons "Text" (bytes-concat (list
       "@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.err \"not-str\"\n"
       "@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err \"not-str\"\n"
       "-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).\n"
@@ -4270,7 +4283,8 @@
       "    if ridx < 0 then AVal.nil\n"
       "    else if h : ridx.toNat < bs.size then AVal.int (Int.ofNat (bs.get ridx.toNat h).toNat)\n"
       "    else AVal.nil\n"
-      "  | _, _ => AVal.nil\n"
+      "  | _, _ => AVal.nil\n")))
+    (cons "" (bytes-concat (list
       "@[simp] def aLen : AVal -> AVal\n"
       "  | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)\n"
       "  | AVal.vec xs => AVal.int xs.length\n"
@@ -4307,7 +4321,8 @@
       "  | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v\n"
       "  | AVal.i32vec xs, AVal.int i, v => aI32VecSet (AVal.i32vec xs) (AVal.int i) v\n"
       "  | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v\n"
-      "  | _, k, v => AVal.map [(k, v)]\n"
+      "  | _, k, v => AVal.map [(k, v)]\n")))
+    (cons "Text" (bytes-concat (list
       "-- Runtime printer (str of compound values). Escapes only \\t \\n \\r \" \\ inside strings; (quote x) prints as 'x;\n"
       "-- vectors nested deeper than 256 print as \"...\"; typed vectors / maps print as #<kind:N>.\n"
       "@[simp] def aEscList : List Char -> List Char\n"
@@ -4409,7 +4424,11 @@
       "  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s.toList))\n"
       "  | AVal.float b => aUnmodelled \"int-float\" (AVal.float b)\n"
       "  | _ => AVal.err \"not-num\"\n"
-      "\n")))
+      "\n")))))
+
+;; Emit the full prelude in its original declaration order for ordinary extraction.
+(def xal-emit-prelude-body () -> str
+  (bytes-concat (xal-list-map (lambda ((p (pair str str))) -> str (cdr p)) (xal-emit-prelude-parts))))
 
 ;; Alien's Minimal Formal Core Prelude (pure Lean 4 Init only, ZERO Mathlib, ZERO sorry, exact DecidableEq)
 (def xal-emit-prelude (mod-name)
@@ -13688,53 +13707,286 @@
         ((xal-executable-p "/usr/bin/lean") "/usr/bin/lean")
         (t nil)))))
 
-;; Executes the Lean 4 kernel on a generated self-test file with bounded worker threads and optional LEAN_PATH for precompiled AlienPrelude.olean.
-(def xal-st-run-lean-opts (lean-bin tmp-dir path threads use-pre) !exec
-  (let ((tstr (str threads)))
-    (if use-pre
-      (sys-exec (list "/bin/sh" "-c" "LEAN_PATH=\"$1\" exec -- \"$2\" -j \"$3\" \"--root=$4\" \"$5\""
-                      "_" tmp-dir lean-bin tstr tmp-dir path) "")
-      (sys-exec (list lean-bin "-j" tstr (cat "--root=" tmp-dir) path) ""))))
+;; Skip a nested Lean block comment, returning -1 if its closing delimiter is missing.
+(def- xal-st-lean-comment-end ((src str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx= depth 0) i)
+    ((fx>= i n) -1)
+    ((string-eq-at src i "/-") (xal-st-lean-comment-end src (fx+ i 2) n (fx+ depth 1)))
+    ((string-eq-at src i "-/") (xal-st-lean-comment-end src (fx+ i 2) n (fx- depth 1)))
+    (t (xal-st-lean-comment-end src (fx+ i 1) n depth))))
 
-;; Executes the Lean 4 kernel on a generated self-test file rooted in a private temp directory.
-(def xal-st-run-lean (lean-bin tmp-dir path) !exec
-  (xal-st-run-lean-opts lean-bin tmp-dir path 4 nil))
+;; Skip a generated Lean string or character literal, honoring escaped delimiters.
+(def- xal-st-lean-quote-end ((src str) (i i64) (n i64) (quote-byte i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte src i) quote-byte) (fx+ i 1))
+    ((fx= (byte src i) 92) (xal-st-lean-quote-end src (fx+ i 2) n quote-byte))
+    (t (xal-st-lean-quote-end src (fx+ i 1) n quote-byte))))
 
-;; Precompiles the exact shared AlienPrelude body once into tmp-dir/AlienPrelude.olean with zero sorry and zero warnings.
-(def xal-st-build-prelude (lean-bin tmp-dir threads) (!io !fs !exec)
-  (let* ((pre-lean (cat tmp-dir "/AlienPrelude.lean"))
-         (pre-olean (cat tmp-dir "/AlienPrelude.olean"))
-         (src (bytes-concat
-                (list
-                  "-- Precompiled Alien Lean 4 Core Prelude (for --self-test)\n"
-                  "namespace AlienPrelude\n\n"
-                  (xal-emit-prelude-body)
-                  "end AlienPrelude\n")))
-         (_w (write-file pre-lean src))
-         (ex (sys-exec (list lean-bin "-j" (str threads) (cat "--root=" tmp-dir) "-o" pre-olean pre-lean) ""))
-         (rc (nth 0 ex))
+;; Find the opening quote of a raw string after its optional hashes, or the first non-hash byte.
+(def- xal-st-lean-raw-start ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (byte src i) 35))
+    (xal-st-lean-raw-start src (fx+ i 1) n)
+    i))
+
+;; Decode a scalar for Lean identifier boundaries. The emitted prelude is UTF-8.
+(def- xal-st-lean-scalar ((src str) (i i64) (n i64)) -> (pair i64 i64)
+  (let* ((b (byte src i))
+         (width (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))
+         (end (fx+ i width)))
+    (cond
+      ((fx> end n) (cons b (fx+ i 1)))
+      ((fx= width 1) (cons b end))
+      (t (xal-st-lean-scalar-rest src (fx+ i 1) end (fxand b (fx- (fxshl 1 (fx- 7 width)) 1)))))))
+
+;; Accumulate the remaining six-bit UTF-8 continuation payloads.
+(def- xal-st-lean-scalar-rest ((src str) (i i64) (end i64) (cp i64)) -> (pair i64 i64)
+  (if (fx>= i end)
+    (cons cp end)
+    (xal-st-lean-scalar-rest src (fx+ i 1) end (fx+ (fxshl cp 6) (fxand (byte src i) 63)))))
+
+;; Match Lean's Unicode letter-like identifier ranges (Init.Meta.Defs.isLetterLike).
+(def- xal-st-lean-letterlike-p ((cp i64)) -> bool
+  (or (and (fx>= cp 945) (fx<= cp 969) (not (fx= cp 955)))
+      (and (fx>= cp 913) (fx<= cp 937) (not (or (fx= cp 928) (fx= cp 931))))
+      (and (fx>= cp 970) (fx<= cp 1019))
+      (and (fx>= cp 7936) (fx<= cp 8190))
+      (and (fx>= cp 8448) (fx<= cp 8527))
+      (and (fx>= cp 119964) (fx<= cp 120223))
+      (and (fx>= cp 192) (fx<= cp 255) (not (or (fx= cp 215) (fx= cp 247))))
+      (and (fx>= cp 256) (fx<= cp 383))))
+
+;; Include Unicode subscript letters and numbers after the first identifier character.
+(def- xal-st-lean-unicode-rest-p ((cp i64)) -> bool
+  (or (xal-st-lean-letterlike-p cp)
+      (and (fx>= cp 8320) (fx<= cp 8329))
+      (and (fx>= cp 8336) (fx<= cp 8348))
+      (and (fx>= cp 7522) (fx<= cp 7530))
+      (fx= cp 11388)))
+
+;; A Lean name component may start with a letter or underscore, but not with a numeral.
+(def- xal-st-lean-id-first-p ((cp i64)) -> bool
+  (or (and (xal-is-ident-char cp) (not (xal-st-digit-p cp)))
+      (xal-st-lean-letterlike-p cp)))
+
+;; Follow a dot only when it starts another valid name component, not a numeric projection.
+(def- xal-st-lean-qualified-end ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (byte src i) 46))
+    (let* ((start (fx+ i 1))
+           (ed (xal-st-lean-name-end src start n)))
+      (if (fx= ed start) i ed))
+    i))
+
+;; Consume a name component and any qualified tail. An escaped component ends exactly at its closing ».
+(def- xal-st-lean-name-end ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte src i)))
+      (if (fx< c 128)
+        (if (xal-st-lean-id-first-p c) (xal-st-lean-word-end src (fx+ i 1) n) i)
+        (let* ((scalar (xal-st-lean-scalar src i n))
+               (cp (car scalar))
+               (next (cdr scalar)))
+          (cond
+            ((fx= cp 171)
+             (let ((ed (string-find src "»" next)))
+               (if (fx< ed 0) -1 (xal-st-lean-qualified-end src (fx+ ed 2) n))))
+            ((xal-st-lean-id-first-p cp) (xal-st-lean-word-end src next n))
+            (t i)))))))
+
+;; Advance through the continuation characters of an unescaped name component.
+(def- xal-st-lean-word-end ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte src i)))
+      (cond
+        ((or (xal-is-ident-char c) (fx= c 39) (fx= c 33) (fx= c 63))
+         (xal-st-lean-word-end src (fx+ i 1) n))
+        ((fx>= c 128)
+         (let ((scalar (xal-st-lean-scalar src i n)))
+           (if (xal-st-lean-unicode-rest-p (car scalar))
+             (xal-st-lean-word-end src (cdr scalar) n)
+             i)))
+        (t (xal-st-lean-qualified-end src i n))))))
+
+;; Skip whitespace and comments between tokens; return -1 for an unclosed block comment.
+(def- xal-st-lean-trivia-end ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((or (fx< i 0) (fx>= i n)) i)
+    ((string-eq-at src i "--")
+     (let ((nl (bytes-find-byte src (fx+ i 2) 10)))
+       (if (fx< nl 0) n (xal-st-lean-trivia-end src (fx+ nl 1) n))))
+    ((string-eq-at src i "/-")
+     (xal-st-lean-trivia-end src (xal-st-lean-comment-end src (fx+ i 2) n 1) n))
+    (t
+     (let ((c (byte src i)))
+       (if (or (fx= c 32) (and (fx>= c 9) (fx<= c 13)))
+         (xal-st-lean-trivia-end src (fx+ i 1) n)
+         i)))))
+
+;; A bang-suffixed name followed by a string can introduce interpolation even with intervening trivia.
+(def- xal-st-lean-bang-string-p ((src str) (ed i64) (n i64)) -> bool
+  (and (fx= (byte src (fx- ed 1)) 33)
+       (let ((j (xal-st-lean-trivia-end src ed n)))
+         (or (fx< j 0) (and (fx< j n) (fx= (byte src j) 34))))))
+
+;; Allow the generated signature with either LF or CRLF, but no trailing declaration body.
+(def- xal-st-lean-aunmodelled-p ((src str) (i i64)) -> bool
+  (let* ((signature "opaque aUnmodelled (tag : String) (v : AVal) : AVal")
+         (ed (fx+ i (len signature))))
+    (and (string-eq-at src i signature)
+         (or (string-eq-at src ed "\n") (string-eq-at src ed "\r\n")))))
+
+;; Count real `opaque` keyword tokens in the generated prelude, recording the exact allowed declaration.
+;; This scanner is for generated Lean, not arbitrary Lean macro syntax. Reject interpolation rather than hide its code.
+(def- xal-st-lean-opaques ((src str) (i i64) (n i64) (count i64) (allowed bool)) -> (pair i64 bool)
+  (cond
+    ((fx< i 0) (cons -1 nil))
+    ((fx>= i n) (cons count allowed))
+    ((or (string-eq-at src i "--") (string-eq-at src i "/-"))
+     (xal-st-lean-opaques src (xal-st-lean-trivia-end src i n) n count allowed))
+    (t
+     (let* ((c (byte src i))
+            (next (fx+ i 1))
+            (raw (if (fx= c 114) (xal-st-lean-raw-start src next n) n)))
+       (cond
+         ((or (fx= c 34) (fx= c 39))
+          (xal-st-lean-opaques src (xal-st-lean-quote-end src next n c) n count allowed))
+         ((and (fx< raw n) (fx= (byte src raw) 34))
+          (let* ((close (cat "\"" (sub src next raw)))
+                 (ed (string-find src close (fx+ raw 1))))
+            (xal-st-lean-opaques src (if (fx< ed 0) -1 (fx+ ed (len close))) n count allowed)))
+         (t
+          (let* ((base (if (or (fx= c 46) (fx= c 96)) next i))
+                 (ed (xal-st-lean-name-end src base n)))
+            (cond
+              ((fx< ed 0) (cons -1 nil))
+              ((fx= ed base)
+               (xal-st-lean-opaques src (if (fx< c 128) next (cdr (xal-st-lean-scalar src i n))) n count allowed))
+              ((xal-st-lean-bang-string-p src ed n) (cons -1 nil))
+              ((and (fx= base i) (fx= ed (fx+ i 6)) (string-eq-at src i "opaque"))
+               (xal-st-lean-opaques src ed n (fx+ count 1) (or allowed (xal-st-lean-aunmodelled-p src i))))
+              (t (xal-st-lean-opaques src ed n count allowed))))))))))
+
+;; Allow exactly the one kernel-opaque result marker, even if no Lean binary is installed.
+(def- xal-st-prelude-opaque-ok-p ((src str)) -> bool
+  (let ((tokens (xal-st-lean-opaques src 0 (len src) 0 nil)))
+    (and (fx= (car tokens) 1) (cdr tokens))))
+
+;; Check how many tokens a fragment contributes; -1 means the scanner rejects the syntax.
+(def- xal-st-lean-opaque-count ((src str)) -> i64
+  (car (xal-st-lean-opaques src 0 (len src) 0 nil)))
+
+;; Exercise the real prelude, lexical boundaries, and the extra declaration Lean itself would accept.
+(def- xal-st-prelude-opaque () -> bool !io
+  (let* ((src (xal-emit-prelude-body))
+         (decoys (cat "\n-- opaque\n/- opaque /- opaque -/ -/\n"
+                      "def opaqueSuffix := \"\\\"opaque\"\n"
+                      "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n"
+                      "def opaque? := Prefix.opaque\n"
+                      "def βopaque := true\ndef opaque₁ := false\n"
+                      "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n"))
+         (extra (list "\nprivate opaque reviewExtra : Bool := false\n"
+                      "\np.1opaque reviewExtra : Bool := false\n"
+                      "\n1.0opaque reviewExtra : Bool := false\n"
+                      "\nA.«x»opaque reviewExtra : Bool := false\n"
+                      "\n«x»opaque reviewExtra : Bool := false\n"))
+         (interpolated (list "s!\"{ '\"' }\""
+                             "s! \t\"{ '\"' }\""
+                             "s! /- outer /- nested -/ -/ \"{ '\"' }\""
+                             "s! -- comment\r\n\"{ '\"' }\""))
+         (ok (and (xal-st-prelude-opaque-ok-p src)
+                  (xal-st-prelude-opaque-ok-p (cat src decoys))
+                  (fx= (xal-st-lean-opaque-count decoys) 0)
+                  (xal-st-prelude-opaque-ok-p "opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n")
+                  (not (xal-st-prelude-opaque-ok-p "opaque reviewExtra : Bool := false\n"))
+                  (xal-list-all-p (lambda ((suffix str)) -> bool
+                                    (let ((mutant (cat src suffix)))
+                                      (and (fx= (xal-st-lean-opaque-count mutant) 2)
+                                           (not (xal-st-prelude-opaque-ok-p mutant))))) extra)
+                  (xal-list-all-p (lambda ((term str)) -> bool
+                                    (fx= (xal-st-lean-opaque-count term) -1)) interpolated))))
+    (xal-st-report "prelude-single-opaque" ok
+      (if ok "only aUnmodelled; extra opaque and lexer edge cases checked" "expected one opaque keyword for aUnmodelled and rejection of extra declarations and interpolation"))))
+
+;; Run Lean with bounded threads and no caller-supplied package search path.
+;; An output path requests an .olean for a prelude module, never for a verification-job result.
+(def xal-st-run-lean-opts (lean-bin tmp-dir path threads use-pre output) !exec
+  (let* ((args (list lean-bin "-j" (str threads) (cat "--root=" tmp-dir)))
+         (cmd (append args (if (null output) (list path) (list "-o" output path))))
+         (lp (if use-pre tmp-dir "")))
+    (sys-exec (append (list "/bin/sh" "-c"
+                       "if [ -n \"$1\" ]; then LEAN_PATH=\"$1\"; export LEAN_PATH; else unset LEAN_PATH; fi; shift; exec -- \"$@\""
+                       "_" lp) cmd) "")))
+
+;; Precompile a private Lean module, rejecting sorry in source before starting the kernel.
+(def- xal-st-prelude-job ((tmp-dir str) (suffix str) (imports (list str)) (body str)) -> (list str) !fs
+  (let* ((mod-name (cat "AlienPrelude" suffix))
+         (pre-lean (cat tmp-dir "/" mod-name ".lean"))
+         (pre-olean (cat tmp-dir "/" mod-name ".olean"))
+         (src (cat (bytes-concat (xal-list-map (lambda ((dep str)) -> str (cat "import AlienPrelude" dep "\n")) imports))
+                   "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" body "end AlienPrelude\n")))
+    (if (xal-str-contains-p src "sorry")
+      (error (cat mod-name ": forbidden sorry/sorryAx in prelude source"))
+      nil)
+    (write-file pre-lean src)
+    (list mod-name pre-lean pre-olean)))
+
+;; Demand a fresh .olean and reject all warnings and sorryAx before dependent files may import it.
+(def- xal-st-check-prelude-result (job ex) -> bool (!io !fs-ro)
+  (let* ((rc (nth 0 ex))
          (out (nth 1 ex))
          (err (nth 2 ex))
-         (no-sorry (and (not (xal-str-contains-p src "sorry"))
-                        (not (xal-str-contains-p out "sorryAx"))
-                        (not (xal-str-contains-p err "sorryAx"))
-                        (not (xal-str-contains-p out "uses 'sorry'"))
-                        (not (xal-str-contains-p err "uses 'sorry'"))
-                        (not (xal-str-contains-p out "uses `sorry`"))
-                        (not (xal-str-contains-p err "uses `sorry`"))))
-         (no-warn (and (not (xal-str-contains-p out "warning:"))
-                       (not (xal-str-contains-p err "warning:"))))
-         (has-olean (xal-regular-file-p pre-olean))
-         (ok (and (fx= rc 0) no-sorry no-warn has-olean)))
-    (if ok
+         (has-olean (xal-regular-file-p (nth 2 job))))
+    (if (and (fx= rc 0) (xal-st-no-sorry-ax-p out err) (xal-st-no-warn-p out err) has-olean)
       t
-      (progn
-        (print (cat "[FAIL] alien-prelude-olean -- rc=" (str rc)
-                    " olean=" (if has-olean "t" "nil")
-                    " no_sorry=" (if no-sorry "t" "nil")
-                    " no_warn=" (if no-warn "t" "nil")
-                    " err=" err " out=" out))
-        nil))))
+      (xal-st-report (car job) nil
+        (cat "Lean prelude build: rc=" (str rc) " olean=" (if has-olean "t" "nil") "\n" out err)))))
+
+;; Compile a prelude stage that is alone on the critical path.
+(def- xal-st-run-prelude-job (lean-bin tmp-dir job threads import-p) -> bool (!io !fs-ro !exec)
+  (xal-st-check-prelude-result job
+    (xal-st-run-lean-opts lean-bin tmp-dir (cadr job) threads import-p (nth 2 job))))
+
+;; Concatenate fragments assigned to one module in their original order.
+(def- xal-st-prelude-module-body ((parts (list (pair str str))) (suffix str) (acc (list str))) -> str
+  (if (null parts)
+    (bytes-concat (reverse acc))
+    (let ((part (car parts)))
+      (xal-st-prelude-module-body (cdr parts) suffix
+        (if (equal (car part) suffix) (cons (cdr part) acc) acc)))))
+
+;; Prepare sibling modules that depend only on the core AVal definitions.
+(def- xal-st-prelude-sibling-jobs ((tmp-dir str) (parts (list (pair str str))) (names (list str)) (acc (list (list str)))) -> (list (list str)) !fs
+  (if (null names)
+    (reverse acc)
+    (let ((name (car names)))
+      (xal-st-prelude-sibling-jobs tmp-dir parts (cdr names)
+        (cons (xal-st-prelude-job tmp-dir name (list "Core") (xal-st-prelude-module-body parts name nil)) acc)))))
+
+;; Validate every sibling artifact before the aggregate module imports any of them.
+(def- xal-st-prelude-siblings-ok-p (jobs results) -> bool (!io !fs-ro)
+  (or (null jobs)
+      (let* ((job (car jobs))
+             (ex (get-or results (car job) (list -1 "" "missing prelude worker result"))))
+        (and (xal-st-check-prelude-result job ex) (xal-st-prelude-siblings-ok-p (cdr jobs) results)))))
+
+;; Build the same prelude from scratch on every run, independent modules in parallel on wide hosts.
+;; The final module imports all siblings and owns the last generic operations, which depend on them.
+(def xal-st-build-prelude (lean-bin tmp-dir jobs threads) (!io !fs !exec !actors !try)
+  (if (fx< jobs 6)
+    (xal-st-run-prelude-job lean-bin tmp-dir
+      (xal-st-prelude-job tmp-dir "" nil (xal-emit-prelude-body)) threads nil)
+    (let* ((parts (xal-emit-prelude-parts))
+           (names (list "Equality" "Text" "Vectors" "Shape" "Numbers" "Dec"))
+           (core (xal-st-prelude-job tmp-dir "Core" nil (xal-st-prelude-module-body parts "Core" nil))))
+      (and (xal-st-run-prelude-job lean-bin tmp-dir core threads nil)
+           (let* ((siblings (xal-st-prelude-sibling-jobs tmp-dir parts names nil))
+                  (results (xal-st-run-lean-pool lean-bin tmp-dir siblings jobs threads t)))
+             (and (xal-st-prelude-siblings-ok-p siblings results)
+                  (xal-st-run-prelude-job lean-bin tmp-dir
+                    (xal-st-prelude-job tmp-dir "" names (xal-st-prelude-module-body parts "" nil)) threads t)))))))
 
 ;; Prints a standardized `[PASS]` or `[FAIL]` self-test line with optional diagnostic detail.
 (def xal-st-report (name ok detail) !io
@@ -13870,10 +14122,14 @@
       (if pass (cat "rejected " (str (length bad-srcs)) " impure or unmodeled cases + float literals (fail closed); accepted quoted symbols")
         "FAILED strict purity/validation check"))))
 
-;; Confirms Lean's `#print axioms` output contains no `sorryAx` dependency.
+;; Reject any sorryAx dependency or declaration-uses-sorry diagnostic on either stream.
 (def xal-st-no-sorry-ax-p (out err)
   (and (not (xal-str-contains-p out "sorryAx"))
-       (not (xal-str-contains-p err "sorryAx"))))
+       (not (xal-str-contains-p err "sorryAx"))
+       (not (xal-str-contains-p out "uses 'sorry'"))
+       (not (xal-str-contains-p err "uses 'sorry'"))
+       (not (xal-str-contains-p out "uses `sorry`"))
+       (not (xal-str-contains-p err "uses `sorry`"))))
 
 ;; Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr.
 (def xal-st-no-warn-p (out err)
@@ -13882,9 +14138,9 @@
 
 ;; Returns a precomputed Lean kernel result from the parallel pool map, or runs Lean serially with optional precompiled prelude.
 (def xal-st-get-lean-res (lean-bin tmp-dir res-map key path use-pre) !exec
-  (if (and (not (null res-map)) (has res-map key))
-    (get res-map key)
-    (xal-st-run-lean-opts lean-bin tmp-dir path 4 use-pre)))
+  (if (null res-map)
+    (xal-st-run-lean-opts lean-bin tmp-dir path 1 use-pre nil)
+    (get-or res-map key (list -1 "" (cat "missing Lean worker result for " key)))))
 
 ;; Actor worker loop executing queued Lean kernel verification jobs under `xa-try` and replying to the pool coordinator.
 (def xal-st-lean-worker (parent lean-bin tmp-dir threads use-pre) (!actors !exec !try)
@@ -13892,7 +14148,8 @@
                 (nil nil)
                 (job (let* ((key (car job))
                             (path (cadr job))
-                            (tr (xa-try (lambda () (xal-st-run-lean-opts lean-bin tmp-dir path threads use-pre))))
+                            (obj (if (pairp (cddr job)) (nth 2 job) nil))
+                            (tr (xa-try (lambda () (xal-st-run-lean-opts lean-bin tmp-dir path threads use-pre obj))))
                             (ex (if (and (vecp tr) (eq (at tr 0) 'ok))
                                   (at tr 1)
                                   (list -1 "" (cat "lean worker exception: " (str (at tr 1)))))))
@@ -14549,7 +14806,10 @@
               (err (nth 2 ex))
               (bex (xal-st-get-lean-res lean-bin tmp-dir res-map "decreases_invalid" bpath use-pre))
               (brc (nth 0 bex))
-              (buggy-rejected (not (fx= brc 0)))
+              (bdiag (cat (nth 1 bex) "\n" (nth 2 bex)))
+              (buggy-rejected (and (fx= brc 1)
+                                   (xal-str-contains-p bdiag "could not synthesize default value for parameter '_h_req0'")
+                                   (not (null (xal-st-err-lines bdiag)))))
               (no-sorry-ax (xal-st-no-sorry-ax-p out err))
               (pass (and (fx= rc 0) has-term has-sum has-dbl has-fact no-sorry-src no-sorry-ax buggy-rejected)))
          (xal-st-report "recursive-decreases-lean4" pass
@@ -16180,7 +16440,7 @@
 (def- xal-st-prep-neg-batches ((srcs (list str)) (tmp-dir str) (prefix str) (idx i64) (jobs (list (list str))) (keys (list any))) -> (pair list list) !fs
   (if (null srcs)
     (cons (reverse jobs) (reverse keys))
-    (let ((chunk (xal-st-neg-chunk srcs prefix idx 6 3 nil nil)))
+    (let ((chunk (xal-st-neg-chunk srcs prefix idx 10 3 nil nil)))
       (if (null chunk)
         (cons nil (list nil))
         (let* ((key (cat prefix (str idx)))
@@ -17199,8 +17459,8 @@
                   " err=" err " out=" out))))))))
 
 ;; Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
-(def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec)
-  (let* ((pre-ok (if (null lean-bin) t (xal-st-build-prelude lean-bin tmp-dir 4)))
+(def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec !actors !try)
+  (let* ((pre-ok (if (null lean-bin) t (xal-st-build-prelude lean-bin tmp-dir 1 1)))
          (use-pre (and (not (null lean-bin)) pre-ok)))
     (if (not pre-ok)
       nil
@@ -17226,10 +17486,9 @@
              (k20 (xal-st-finish-t9a-types lean-bin tmp-dir (xal-st-prep-t9a-types lean-bin tmp-dir use-pre) nil use-pre)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20)))))
 
-;; Precompiles AlienPrelude.olean once, prepares all Lean self-test files, verifies them concurrently via bounded-thread workers, and reports in order.
-(def xal-run-self-test-parallel (lean-bin tmp-dir njobs) (!io !fs !exec !actors !try)
-  (let* ((pre-ok (xal-st-build-prelude lean-bin tmp-dir 4))
-         (wthreads (if (fx<= njobs 4) 2 1)))
+;; Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
+(def xal-run-self-test-parallel (lean-bin tmp-dir njobs threads) (!io !fs !exec !actors !try)
+  (let ((pre-ok (xal-st-build-prelude lean-bin tmp-dir njobs threads)))
     (if (not pre-ok)
       nil
       (let* ((k1 (xal-st-purity-reject))
@@ -17250,8 +17509,8 @@
              (p19 (xal-st-prep-w8 lean-bin tmp-dir t))
              (p20 (xal-st-prep-t9a-types lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (all-jobs (xal-st-collect-jobs (list p8 p15 p9 p12 p3 p4 p7 p16 p17 p19 p20 p6 p2 p5 p13 p18) nil))
-             (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs wthreads t))
+             (all-jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p15 p4 p7 p17 p6 p2 p5 p13 p18) nil))
+             (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs threads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
              (k3 (xal-st-finish-typed lean-bin tmp-dir p3 res-map t))
              (k4 (xal-st-finish-contracts lean-bin tmp-dir p4 res-map t))
@@ -17273,14 +17532,28 @@
              (k20 (xal-st-finish-t9a-types lean-bin tmp-dir p20 res-map t)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20)))))
 
+;; Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
+(def- xal-st-cpus () -> i64 (!fs-ro !exec)
+  (if (not (xal-executable-p "/usr/bin/nproc"))
+    1
+    (let* ((ex (sys-exec (list "/bin/sh" "-c" "unset OMP_NUM_THREADS OMP_THREAD_LIMIT; exec /usr/bin/nproc") ""))
+           (raw (xal-trim-right (nth 1 ex)))
+           (nbytes (len raw)))
+      (if (and (fx= (car ex) 0) (fx> nbytes 0) (fx<= nbytes 9) (xal-all-digits raw 0 nbytes))
+        (let ((n (int raw))) (if (fx> n 0) n 1))
+        1))))
+
 ;; Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time.
 (def xal-run-self-test-in ((opts (map str any)) (tmp-dir str)) -> i64 (!io !fs !exec !actors !try)
   (let* ((t0 (sys-time-ns))
          (lean-bin (xal-resolve-lean (get-or opts "lean" nil)))
-         (njobs (get-or opts "jobs" 6))
-         (all-ok (if (or (null lean-bin) (fx<= njobs 1))
-                   (xal-run-self-test-serial lean-bin tmp-dir)
-                   (xal-run-self-test-parallel lean-bin tmp-dir njobs)))
+         (cpus (if (null lean-bin) 1 (xal-st-cpus)))
+         (njobs (xal-min2 cpus (xal-min2 8 (get-or opts "jobs" 8))))
+         (threads (xal-min2 3 (fx/ cpus njobs)))
+         (all-ok (and (xal-st-prelude-opaque)
+                      (if (or (null lean-bin) (fx<= njobs 1))
+                        (xal-run-self-test-serial lean-bin tmp-dir)
+                        (xal-run-self-test-parallel lean-bin tmp-dir njobs threads))))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 16 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
@@ -17316,15 +17589,15 @@
     (print "  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     (print "  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     (print "  --lean <path>        Explicit lean4 binary path for --self-test")
-    (print "  --jobs <N>           Parallel lean workers for --self-test (1..16, default: 6)")
+    (print "  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 and CPU affinity)")
     (print "  --stats              Print LEAN stats line")
     (print "  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
     (print "  --help, -h           Show this help message")
     0))
 
-;; Builds the default CLI options map (`module="AlienExtracted"`, `jobs=6`).
+;; Build the default CLI options map with an affinity-bounded eight-worker request.
 (def xal-default-opts () -> (map str any)
-  (put (put (map) "module" "AlienExtracted") "jobs" 6))
+  (put (put (map) "module" "AlienExtracted") "jobs" 8))
 
 ;; Consumes a required string argument following a CLI flag and resumes argument parsing.
 (def xal-take-str ((flag str) (rest xal-StrList) (opts (map str any)) (key str)) -> xal-ResPair
