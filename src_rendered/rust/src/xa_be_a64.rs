@@ -6648,6 +6648,9 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
                             }
                             115 => {
                                 match n {
+                                    10 => {
+                                        (lbl == "rt_shm_tab")
+                                    }
                                     11 => {
                                         (lbl == "rt_sym_lock")
                                     }
@@ -6656,6 +6659,9 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
                                     }
                                     14 => {
                                         (lbl == "rt_sym_buckets")
+                                    }
+                                    17 => {
+                                        (lbl == "rt_shm_generation")
                                     }
                                     19 => {
                                         (lbl == "rt_static_roots_end")
@@ -9928,7 +9934,7 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
             )
         }
         19 => {
-            (rt_name == "rt_b_recv_stash_put")
+            ((rt_name == "rt_b_recv_stash_put") || (rt_name == "rt_b_shm_ring_close"))
         }
         20 => {
             (
@@ -9937,7 +9943,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                     (rt_name == "rt_b_map_get_sym_raw") ||
                     (
                         (rt_name == "rt_b_map_has_sym_raw") ||
-                        ((rt_name == "rt_b_bytes_find_byte") || (rt_name == "rt_b_recv_stash_take"))
+                        (
+                            (rt_name == "rt_b_bytes_find_byte") ||
+                            ((rt_name == "rt_b_recv_stash_take") || (rt_name == "rt_b_shm_ring_attach"))
+                        )
                     )
                 )
             )
@@ -10275,6 +10284,8 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_f64_vec_scale") ||
                 (rt_name == "rt_b_write_elf_raw")) {
                 2
+            } else if (rt_name == "rt_b_shm_ring_call") {
+                3
             } else {
                 -1
             }
@@ -10284,6 +10295,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 (rt_name == "rt_b_map_from_pairs") ||
                 (rt_name == "rt_b_proc_read_line") ||
                 (rt_name == "rt_b_recv_stash_put") ||
+                (rt_name == "rt_b_shm_ring_close") ||
                 (rt_name == "rt_b_unix_read_line")) {
                 1
             } else if ((rt_name == "rt_str_range_to_str") || (rt_name == "rt_str_range_to_sym")) {
@@ -10297,7 +10309,8 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
         20 => {
             if (rt_name == "rt_b_recv_stash_take") {
                 0
-            } else if ((rt_name == "rt_b_slice_to_string") ||
+            } else if ((rt_name == "rt_b_shm_ring_attach") ||
+                (rt_name == "rt_b_slice_to_string") ||
                 (rt_name == "rt_b_slice_to_symbol") ||
                 (rt_name == "rt_b_string_downcase")) {
                 1
@@ -27491,6 +27504,10 @@ pub fn xa_be_a64_rt_data_globals_base() -> Val {
         vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_unix_fd_tab"],
         vec![sym("zeros"), 32768],
+        vec![sym("lbl"), "rt_shm_generation"],
+        vec![sym("u64"), 0],
+        vec![sym("lbl"), "rt_shm_tab"],
+        vec![sym("zeros"), 2048],
         vec![sym("lbl"), "rt_proc_lock"],
         vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_proc_generation"],

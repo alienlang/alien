@@ -1603,6 +1603,34 @@
     (if (fx= m 1) t (assert-ok "free expanded bias" (rt/rt-free sess expanded)))
     (free-hs-loop! sess (list y want got))))
 
+;; Checks Q4 m>=4,n>=4 AVX-512 path does not overflow q * scale before dot accumulation.
+(def- test-quant-q4-large-scale-batch-parity! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* (((a4 !f32-vec) (f32-vec-make 128 0.0))
+         (a4-1 (put a4 0 1e-38))
+         ((a1 !f32-vec) (f32-vec-make 32 0.0))
+         (a1-1 (put a1 0 1e-38))
+         (sc (f32-vec-make 4 1e38))
+         (b16 (bytes-concat (list (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                                  (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                                  (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                                  (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255))))
+         (qw-raw (bytes-concat (list b16 b16 b16 b16)))
+         (a4-h (assert-ok "q4 large-scale a4" (rt/rt-upload-f32 sess a4-1)))
+         (a1-h (assert-ok "q4 large-scale a1" (rt/rt-upload-f32 sess a1-1)))
+         (qw-h (assert-ok "q4 large-scale qw" (rt/rt-upload-bytes sess 'u8 64 qw-raw)))
+         (sc-h (assert-ok "q4 large-scale sc" (rt/rt-upload-f32 sess sc)))
+         (y4-h (assert-ok "q4 large-scale m=4" (rt/rt-qgemm! sess 'q4_g32 a4-h qw-h sc-h 4 4 32)))
+         (y1-h (assert-ok "q4 large-scale m=1" (rt/rt-qgemm! sess 'q4_g32 a1-h qw-h sc-h 1 4 32)))
+         (y4 (assert-ok "q4 large-scale dl m=4" (rt/rt-download-f32 sess y4-h)))
+         (y1 (assert-ok "q4 large-scale dl m=1" (rt/rt-download-f32 sess y1-h))))
+    (assert-f32-bits-eq "q4 large-scale m=4 row0 matches m=1"
+      (list (f32-vec-ref y1 0) (f32-vec-ref y1 1) (f32-vec-ref y1 2) (f32-vec-ref y1 3))
+      (list (f32-vec-ref y4 0) (f32-vec-ref y4 1) (f32-vec-ref y4 2) (f32-vec-ref y4 3)))
+    (assert-f32-bits-eq "q4 large-scale m=4 zero row stays 0.0"
+      '(0.0 0.0 0.0 0.0)
+      (list (f32-vec-ref y4 4) (f32-vec-ref y4 5) (f32-vec-ref y4 6) (f32-vec-ref y4 7)))
+    (free-hs-loop! sess (list a4-h a1-h qw-h sc-h y4-h y1-h))))
+
 ;; Exercises arithmetic edges and checks that success and error paths leave no live handles.
 (def- test-quant-edges! ((rt-bin str)) -> bool (!io !fs !net !exec !try)
   (let* ((sess (assert-ok "start quant edges" (rt/rt-start rt-bin "cpu")))
@@ -1616,6 +1644,7 @@
                 (test-quant-nonfinite! sess (num/f64-nan))
                 (test-quant-nonfinite! sess (num/f64-inf))
                 (test-quant-nonfinite! sess (num/f64-ninf))
+                (test-quant-q4-large-scale-batch-parity! sess)
                 (let* ((w (assert-ok "weights" (rt/rt-arange sess 'f32 6)))
                        (x1 (assert-ok "one activation row" (rt/rt-arange sess 'f32 3)))
                        (x3 (assert-ok "three activation rows" (rt/rt-arange sess 'f32 9)))

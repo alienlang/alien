@@ -119,16 +119,27 @@
     ((fx= b 39) "&#39;")
     (t nil)))
 
-;; Accumulates untouched slices and XML entity escapes in a single O(n) pass.
+;; Accumulates untouched slices and XML entity escapes in a single O(n) pass, returning txt unchanged when clean.
 (def- xesc-loop (txt i n seg acc)
   (if (fx>= i n)
-    (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
-      (bytes-concat (reverse acc2)))
-    (let ((rep (xesc-byte (byte txt i))))
-      (if (null rep)
+    (if (fx= seg 0)
+      txt
+      (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+        (bytes-concat (reverse acc2))))
+    (let ((b (byte txt i)))
+      (if (and (fx> b 62))
         (xesc-loop txt (fx+ i 1) n seg acc)
-        (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
-          (xesc-loop txt (fx+ i 1) n (fx+ i 1) (cons rep acc2)))))))
+        (let ((rep (cond
+                     ((fx= b 38) "&amp;")
+                     ((fx= b 60) "&lt;")
+                     ((fx= b 62) "&gt;")
+                     ((fx= b 34) "&quot;")
+                     ((fx= b 39) "&#39;")
+                     (t nil))))
+          (if (null rep)
+            (xesc-loop txt (fx+ i 1) n seg acc)
+            (let ((acc2 (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+              (xesc-loop txt (fx+ i 1) n (fx+ i 1) (cons rep acc2)))))))))
 
 ;; Escapes &, <, >, ", and ' for safe XML text and attribute interpolation.
 (def- xesc (txt)
@@ -284,29 +295,50 @@
       fv
       (error "int too large to convert to float"))))
 
-;; Rounds non-negative finite ax * 10^decimals to the nearest exact integer with IEEE ties-to-even.
+;; Exact dyadic-rational IEEE ties-to-even rounding of ax * 10^decimals for arbitrary finite positive f64.
+(def- f64-scaled-round-even-pos-exact (ax decimals)
+  (let* ((me (f64-decompose-pos ax))
+         (m (car me))
+         (e (cdr me))
+         (p (+ e decimals)))
+    (if (>= p 0)
+      (* (* m (int-pow 5 decimals)) (int-pow 2 p))
+      (let ((k (- 0 p)))
+        (if (>= k (+ 55 (* 3 decimals)))
+          0
+          (let* ((num (* m (int-pow 5 decimals)))
+                 (den (int-pow 2 k))
+                 (q (/ num den))
+                 (r (mod num den))
+                 (r2 (* 2 r)))
+            (cond
+              ((> r2 den) (+ q 1))
+              ((< r2 den) q)
+              ((= (mod q 2) 1) (+ q 1))
+              (t q))))))))
+
+;; Rounds non-negative finite ax * 10^decimals with exact IEEE ties-to-even; uses provably exact f64 fast path away from half-ties.
 (def- f64-scaled-round-even-pos (ax decimals)
-  (if (f64= ax 0.0)
-    0
-    (let* ((me (f64-decompose-pos ax))
-           (m (car me))
-           (e (cdr me))
-           (p (+ e decimals)))
-      (if (>= p 0)
-        (* (* m (int-pow 5 decimals)) (int-pow 2 p))
-        (let ((k (- 0 p)))
-          (if (>= k (+ 55 (* 3 decimals)))
-            0
-            (let* ((num (* m (int-pow 5 decimals)))
-                   (den (int-pow 2 k))
-                   (q (/ num den))
-                   (r (mod num den))
-                   (r2 (* 2 r)))
-              (cond
-                ((> r2 den) (+ q 1))
-                ((< r2 den) q)
-                ((= (mod q 2) 1) (+ q 1))
-                (t q)))))))))
+  (cond
+    ((f64= ax 0.0) 0)
+    ((and (f64< ax 1.0e9) (or (fx= decimals 0) (fx= decimals 1) (fx= decimals 2)))
+     (let* ((sc (cond ((fx= decimals 0) 1.0) ((fx= decimals 1) 10.0) (t 100.0)))
+            (sv (f64* ax sc))
+            (iv (f64->int sv))
+            (fr (f64- sv (f64 iv))))
+       (cond
+         ((f64< fr 0.4999) iv)
+         ((f64> fr 0.5001) (fx+ iv 1))
+         (t (f64-scaled-round-even-pos-exact ax decimals)))))
+    ((and (f64< ax 1.0e5) (fx= decimals 6))
+     (let* ((sv (f64* ax 1000000.0))
+            (iv (f64->int sv))
+            (fr (f64- sv (f64 iv))))
+       (cond
+         ((f64< fr 0.4999) iv)
+         ((f64> fr 0.5001) (fx+ iv 1))
+         (t (f64-scaled-round-even-pos-exact ax decimals)))))
+    (t (f64-scaled-round-even-pos-exact ax decimals))))
 
 ;; Rounds a finite f64 (or int) to an exact integer using IEEE round-half-to-even, matching Python round(x).
 (def- round-even-int (x)
@@ -320,23 +352,40 @@
             (r (f64-scaled-round-even-pos ax 0)))
        (if neg (- 0 r) r)))))
 
+;; Formats an exact non-negative integer with optional thousand-separator commas, skipping work below 1,000.
+(def- fmt-uint-opt-commas (n use-commas)
+  (if (and use-commas (>= n 1000))
+    (s/fmt-commas n)
+    (str n)))
+
 ;; Formats a finite numeric value with exact Python round-half-to-even decimal formatting and optional commas.
 (def- fmt-f64-dec (x decimals use-commas)
   (let ((v (if (numberp x) (int->finite-f64 x) x)))
     (if (not (f64-finite-p v))
       (error (cat "cannot format non-finite float: " (f64->str v)))
-      (let* ((neg (or (f64< v 0.0) (s/starts-with (f64->str v) "-")))
+      (let* ((neg (or (f64< v 0.0) (and (f64= v 0.0) (f64< (f64/ 1.0 v) 0.0))))
              (ax (if (f64< v 0.0) (f64- 0.0 v) v))
              (scaled (f64-scaled-round-even-pos ax decimals))
              (sign (if neg "-" "")))
-        (if (fx= decimals 0)
-          (cat sign (if use-commas (s/fmt-commas scaled) (str scaled)))
-          (let* ((scale (int-pow 10 decimals))
-                 (whole (/ scaled scale))
-                 (frac (mod scaled scale))
-                 (wstr (if use-commas (s/fmt-commas whole) (str whole)))
-                 (fstr (s/pad-left (str frac) decimals "0")))
-            (cat sign wstr "." fstr)))))))
+        (cond
+          ((fx= decimals 0)
+           (cat sign (fmt-uint-opt-commas scaled use-commas)))
+          ((and (fx= decimals 1) (< scaled 1000000000000))
+           (let ((whole (fx/ scaled 10))
+                 (frac (fxmod scaled 10)))
+             (cat sign (fmt-uint-opt-commas whole use-commas) "." (str frac))))
+          ((and (fx= decimals 2) (< scaled 1000000000000))
+           (let ((whole (fx/ scaled 100))
+                 (frac (fxmod scaled 100)))
+             (cat sign (fmt-uint-opt-commas whole use-commas)
+                  (if (fx< frac 10) ".0" ".") (str frac))))
+          (t
+           (let* ((scale (int-pow 10 decimals))
+                  (whole (/ scaled scale))
+                  (frac (mod scaled scale))
+                  (wstr (fmt-uint-opt-commas whole use-commas))
+                  (fstr (s/pad-left (str frac) decimals "0")))
+             (cat sign wstr "." fstr))))))))
 
 ;; Rounds a finite f64 to decimals places and parses back to f64, matching Python round(v, decimals).
 (def- round-even-f64 (x decimals)
@@ -520,6 +569,22 @@
       ((j/json-false-p v) 'false)
       (t nil))))
 
+;; Tests whether byte b may appear in interpolated JSON metadata: printable ASCII minus | ` < > \ (table, code-span, marker, and escape breakers).
+(def- meta-safe-byte-p (b)
+  (and (fx>= b 32) (fx<= b 126)
+       (not (fx= b 124)) (not (fx= b 96)) (not (fx= b 60)) (not (fx= b 62)) (not (fx= b 92))))
+
+;; Tail-recursively tests whether every byte of txt[i..n) is a safe metadata byte.
+(def- meta-safe-loop (txt i n)
+  (cond
+    ((fx>= i n) t)
+    ((meta-safe-byte-p (byte txt i)) (meta-safe-loop txt (fx+ i 1) n))
+    (t nil)))
+
+;; Tests whether a metadata string (versions, ldd, commit) is 1..40 safe bytes, so it cannot break Markdown tables, BENCH markers, SVG XML, or the chart footer width.
+(def- meta-safe-p (txt)
+  (and (stringp txt) (fx> (len txt) 0) (fx<= (len txt) 40) (meta-safe-loop txt 0 (len txt))))
+
 ;; Formats an optional millisecond value with commas and decimals, or "n/a" when invalid.
 (def- fmt-ms (val decimals)
   (let ((f (valid-nonneg-float val)))
@@ -620,11 +685,14 @@
     (scan-alpha-under txt (fx+ i 1) n)
     i))
 
-;; Advances index i across consecutive [0-9] bytes in txt[i..n).
+;; Advances index i across consecutive [0-9] bytes in txt[i..n) with inlined range check.
 (def- scan-digits (txt i n)
-  (if (and (fx< i n) (ascii-digit-p (byte txt i)))
-    (scan-digits txt (fx+ i 1) n)
-    i))
+  (if (fx>= i n)
+    i
+    (let ((b (byte txt i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (scan-digits txt (fx+ i 1) n)
+        i))))
 
 ;; Advances index i across consecutive ASCII whitespace bytes in txt[i..n).
 (def- scan-ws (txt i n)
@@ -694,15 +762,16 @@
   (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
     (if (mapp entry) (valid-nonneg-int (jget-raw entry "bin_bytes")) nil)))
 
-;; Returns sanitized dependency/runtime label for arm with +meta suffixes removed.
+;; Returns sanitized dependency/runtime label for arm with +meta suffixes removed, or default when blank or unsafe (meta-safe-p).
 (def- get-compile-ldd (results arm default)
   (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
     (if (not (mapp entry))
       default
       (let ((v (jget-raw entry "ldd")))
         (if (and (stringp v) (not (s/blank-p v)))
-          (let ((tr (s/trim v)))
-            (strip-plus-meta-loop tr 0 (len tr) 0 nil))
+          (let* ((tr (s/trim v))
+                 (stripped (strip-plus-meta-loop tr 0 (len tr) 0 nil)))
+            (if (meta-safe-p stripped) stripped default))
           default)))))
 
 ;; Scans raw Go version string for \b(go\d+\.\d+(?:\.\d+)?)\b with backtracking on optional .patch.
@@ -2025,18 +2094,23 @@
 ;; Chart 7: 5-Language ACR Concurrency Comparison (2x2 Grid)
 ;; ===========================================================================
 
-;; Reads a trimmed non-blank metadata string from conc.meta, or returns default.
-(def- get-conc-meta-str (conc key default)
-  (let* ((meta (j/jget-map conc "meta" (map)))
-         (v (jget-raw meta key)))
-    (if (and (stringp v) (not (s/blank-p v))) (s/trim v) default)))
+;; Returns the trimmed string v when it passes meta-safe-p, or default for non-strings, blanks, and unsafe text.
+(def- conc-safe-str (v default)
+  (if (stringp v)
+    (let ((tr (s/trim v)))
+      (if (meta-safe-p tr) tr default))
+    default))
 
-;; Reads a short language version string from conc.meta.versions, or returns default.
+;; Reads a trimmed safe (meta-safe-p) metadata string from conc.meta, or returns default.
+(def- get-conc-meta-str (conc key default)
+  (let ((meta (j/jget-map conc "meta" (map))))
+    (conc-safe-str (jget-raw meta key) default)))
+
+;; Reads a short safe (meta-safe-p) language version string from conc.meta.versions, or returns default.
 (def- get-conc-ver (conc key default)
   (let* ((meta (j/jget-map conc "meta" (map)))
-         (vers (j/jget-map meta "versions" (map)))
-         (v (jget-raw vers key)))
-    (if (and (stringp v) (not (s/blank-p v))) (s/trim v) default)))
+         (vers (j/jget-map meta "versions" (map))))
+    (conc-safe-str (jget-raw vers key) default)))
 
 ;; Reads a positive integer workload parameter from conc.workloads.<wkey>.params, or default.
 (def- get-conc-param-int (conc wkey pkey default)
@@ -2061,34 +2135,61 @@
 (def- get-conc-nonneg-int (conc wkey lkey fkey)
   (valid-nonneg-int (jget-raw (get-conc-result conc wkey lkey) fkey)))
 
-;; Formats an extreme positive float (>= 1e9) in compact scientific notation for SVG labels.
+;; Tests whether every listed language result of workload wkey reports exactly its expected checksum (OS-limited fanout rows use os-chk).
+(def- conc-wl-checksums-ok-p (conc wkey langs exp-chk os-chk)
+  (if (null langs)
+    t
+    (let* ((res (get-conc-result conc wkey (car langs)))
+           (want (if (eq (jget-bool-tri res "os_thread_limit") 'true) os-chk exp-chk))
+           (got (valid-nonneg-int (jget-raw res "checksum"))))
+      (if (and (pos-int-p want) (not (null got)) (= got want))
+        (conc-wl-checksums-ok-p conc wkey (cdr langs) exp-chk os-chk)
+        nil))))
+
+;; Tests whether the checksum-parity claim holds: meta.checksum_parity_verified is true and all 25 results carry their expected checksums.
+(def- conc-checksums-verified-p (conc)
+  (let ((meta (j/jget-map conc "meta" (map)))
+        (langs (list "alien" "go" "erl" "c" "rust")))
+    (and (eq (jget-bool-tri meta "checksum_parity_verified") 'true)
+         (conc-wl-checksums-ok-p conc "pingpong" langs (get-conc-param-int conc "pingpong" "expected_checksum" 0) 0)
+         (conc-wl-checksums-ok-p conc "ring" langs (get-conc-param-int conc "ring" "expected_checksum" 0) 0)
+         (conc-wl-checksums-ok-p conc "fanout" langs
+           (get-conc-param-int conc "fanout" "expected_green_checksum" 0)
+           (get-conc-param-int conc "fanout" "expected_os_checksum" 0))
+         (conc-wl-checksums-ok-p conc "churn" langs (get-conc-param-int conc "churn" "expected_checksum" 0) 0)
+         (conc-wl-checksums-ok-p conc "http_ka" langs (get-conc-param-int conc "http_ka" "expected_checksum" 0) 0))))
+
+;; Formats an extreme positive float in compact scientific notation, renormalizing a mantissa that rounds to 10.0 (9.96e9 -> "1.0e10").
 (def- conc-fmt-sci (v unit)
   (let* ((e (f64-floor-log10 v))
-         (m (f64/ v (f64-pow10 e))))
-    (cat (fmt1 m) "e" (str e) " " unit)))
+         (ms (fmt1 (f64/ v (f64-pow10 e)))))
+    (if (equal ms "10.0")
+      (cat "1.0e" (str (+ e 1)) " " unit)
+      (cat ms "e" (str e) " " unit))))
 
-;; Formats a nanosecond latency figure cleanly (1 decimal under 1,000 ns, comma integer under 1e9).
+;; Formats a nanosecond latency (1 decimal, comma integer once that rounds to 1,000, scientific once the integer rounds to 1e9).
 (def- conc-fmt-ns (v)
   (cond
     ((null v) "n/a")
-    ((f64-ge v 1.0e9) (conc-fmt-sci v "ns"))
-    ((f64-ge v 1000.0) (cat (fmt-f64-dec v 0 t) " ns"))
+    ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "ns"))
+    ((f64-ge (round-even-f64 v 1) 1000.0) (cat (fmt-f64-dec v 0 t) " ns"))
     (t (cat (fmt1 v) " ns"))))
 
-;; Formats a microsecond latency figure cleanly (2 decimals under 1,000 us, comma integer under 1e9).
+;; Formats a microsecond latency (2 decimals, comma integer once that rounds to 1,000, scientific once the integer rounds to 1e9).
 (def- conc-fmt-us (v)
   (cond
     ((null v) "n/a")
-    ((f64-ge v 1.0e9) (conc-fmt-sci v "us"))
-    ((f64-ge v 1000.0) (cat (fmt-f64-dec v 0 t) " us"))
+    ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "us"))
+    ((f64-ge (round-even-f64 v 2) 1000.0) (cat (fmt-f64-dec v 0 t) " us"))
     (t (cat (fmt2 v) " us"))))
 
-;; Formats HTTP throughput in compact req/s notation (1-decimal k suffix at or above 1,000).
+;; Formats HTTP throughput as req/s, k req/s, M req/s, or scientific, promoting a tier whenever rounding would print 1000 of it.
 (def- conc-fmt-rps (v)
   (cond
     ((null v) "n/a")
-    ((f64-ge v 1.0e9) (conc-fmt-sci v "req/s"))
-    ((f64-ge v 1000.0) (cat (fmt1 (f64/ v 1000.0)) "k req/s"))
+    ((f64-ge (round-even-f64 (f64/ v 1000000.0) 1) 1000.0) (conc-fmt-sci v "req/s"))
+    ((f64-ge (round-even-f64 (f64/ v 1000.0) 1) 1000.0) (cat (fmt1 (f64/ v 1000000.0)) "M req/s"))
+    ((f64-ge (round-even-f64 v 0) 1000.0) (cat (fmt1 (f64/ v 1000.0)) "k req/s"))
     (t (cat (fmt0 v) " req/s"))))
 
 ;; Tests whether num/den is a finite ratio at least 1.0051 (displaying >= 1.01x).
@@ -2241,7 +2342,7 @@
          (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
          (runs (if (pos-int-p runs-v) runs-v 3))
          (commit (get-conc-meta-str conc "alien_commit" ""))
-         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (chk-ok (conc-checksums-verified-p conc))
          (go-ver (get-conc-ver conc "go" ""))
          (erl-ver (get-conc-ver conc "erlang" ""))
          (lang-specs (list
@@ -2354,36 +2455,28 @@
 (def- xml-ws-p (b)
   (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
 
-;; Advances index i across XML 1.0 whitespace bytes in txt[i..n).
+;; Advances index i across XML 1.0 whitespace bytes (SP, TAB, LF, CR) using SIMD bytes-skip-ws.
 (def- scan-xml-ws (txt i n)
-  (if (and (fx< i n) (xml-ws-p (byte txt i)))
-    (scan-xml-ws txt (fx+ i 1) n)
-    i))
+  (let ((j (bytes-skip-ws txt i)))
+    (if (fx> j n) n j)))
 
-;; Tests whether all bytes in txt[i..n) are strict XML 1.0 whitespace.
-(def- xml-blank-loop (txt i n)
-  (cond
-    ((fx>= i n) t)
-    ((xml-ws-p (byte txt i)) (xml-blank-loop txt (fx+ i 1) n))
-    (t nil)))
-
-;; Returns t iff txt contains only strict XML 1.0 whitespace bytes.
+;; Tests whether all bytes in txt[i..n) are strict XML 1.0 whitespace using SIMD bytes-skip-ws.
 (def- xml-blank-p (txt)
-  (xml-blank-loop txt 0 (len txt)))
+  (fx>= (bytes-skip-ws txt 0) (len txt)))
 
-;; Tests whether byte b is an illegal XML 1.0 C0 control byte (0x00..0x08, 0x0B, 0x0C, 0x0E..0x1F).
-(def- xml-illegal-byte-p (b)
-  (and (fx< b 32)
-       (not (fx= b 9))
-       (not (fx= b 10))
-       (not (fx= b 13))))
-
-;; Scans txt[i..n) for the first illegal XML 1.0 control byte, returning its offset or -1.
+;; Scans txt[i..n) for the first illegal XML 1.0 control byte using 4-byte SWAR fast-skip, returning offset or -1.
 (def- find-xml-illegal-byte (txt i n)
   (cond
     ((fx>= i n) -1)
-    ((xml-illegal-byte-p (byte txt i)) i)
-    (t (find-xml-illegal-byte txt (fx+ i 1) n))))
+    ((and (fx<= (fx+ i 4) n)
+          (let ((w (bytes-u32-at txt i)))
+            (fx= (fxand (fx+ (fxand (fxshr w 5) 117901063) 2139062143) 2155905152) 2155905152)))
+     (find-xml-illegal-byte txt (fx+ i 4) n))
+    (t
+     (let ((b (byte txt i)))
+       (if (and (fx< b 32) (not (fx= b 9)) (not (fx= b 10)) (not (fx= b 13)))
+         i
+         (find-xml-illegal-byte txt (fx+ i 1) n))))))
 
 ;; Tests whether a Unicode codepoint is legal under XML 1.0 Char production (excluding controls/surrogates/nonchars).
 (def- xml-valid-cp-p (cp)
@@ -2418,11 +2511,20 @@
       (fx= b 46)
       (fx= b 58)))
 
-;; Advances index i across XML name continuation bytes in txt[i..n).
+;; Advances index i across XML name continuation bytes ([A-Za-z0-9_.:-]) in txt[i..n) with inlined range checks.
 (def- scan-xml-name (txt i n)
-  (if (and (fx< i n) (xml-name-char-p (byte txt i)))
-    (scan-xml-name txt (fx+ i 1) n)
-    i))
+  (if (fx>= i n)
+    i
+    (let ((b (byte txt i)))
+      (if (or (and (fx>= b 97) (fx<= b 122))
+              (fx= b 45)
+              (and (fx>= b 65) (fx<= b 90))
+              (and (fx>= b 48) (fx<= b 57))
+              (fx= b 95)
+              (fx= b 58)
+              (fx= b 46))
+        (scan-xml-name txt (fx+ i 1) n)
+        i))))
 
 ;; Validates that an XML QName has at most one colon with valid non-empty prefix and local name.
 (def- xml-qname-valid-p (name)
@@ -2572,16 +2674,51 @@
                (scan-xml-text txt nxt n nxt (cons dec acc2))))))
         (t (scan-xml-text txt (fx+ i 1) n seg acc))))))
 
-;; Parses zero or more XML attributes up to '>' or '/>', using strict XML 1.0 whitespace and duplicate checks.
-(def- parse-xml-attrs-loop (txt i n need-ws attrs)
-  (let* ((p (scan-xml-ws txt i n))
+;; Scans quoted XML attribute text using SIMD quote jump when free of '&' and '<', falling back to entity decoding.
+(def- scan-xml-attr-val-fast (txt i n q next-amp)
+  (let ((qend (bytes-find-byte txt i q)))
+    (if (fx< qend 0)
+      (cons 'err "unterminated XML attribute value")
+      (let* ((lt (bytes-find-byte txt i 60))
+             (amp1 (if (or (fx< next-amp 0) (fx>= next-amp i)) next-amp (bytes-find-byte txt i 38))))
+        (if (and (or (fx< lt 0) (fx>= lt qend))
+                 (or (fx< amp1 0) (fx>= amp1 qend)))
+          (cons 'ok (vec (sub txt i qend) (fx+ qend 1) amp1))
+          (let ((vr (scan-xml-attr-val txt i n q i nil)))
+            (if (not (eq (car vr) 'ok))
+              vr
+              (let* ((nxt (cdr (cdr vr)))
+                     (amp2 (if (or (fx< amp1 0) (fx>= amp1 nxt)) amp1 (bytes-find-byte txt nxt 38))))
+                (cons 'ok (vec (car (cdr vr)) nxt amp2))))))))))
+
+;; Scans XML character data using SIMD '<' jump when free of '&' and ']', falling back to entity/']]>' decoding.
+(def- scan-xml-text-fast (txt i n next-amp next-rb)
+  (let* ((lt (bytes-find-byte txt i 60))
+         (end (if (fx< lt 0) n lt))
+         (amp1 (if (or (fx< next-amp 0) (fx>= next-amp i)) next-amp (bytes-find-byte txt i 38)))
+         (rb1 (if (or (fx< next-rb 0) (fx>= next-rb i)) next-rb (bytes-find-byte txt i 93))))
+    (if (and (or (fx< amp1 0) (fx>= amp1 end))
+             (or (fx< rb1 0) (fx>= rb1 end)))
+      (cons 'ok (vec (sub txt i end) end amp1 rb1))
+      (let ((tr (scan-xml-text txt i n i nil)))
+        (if (not (eq (car tr) 'ok))
+          tr
+          (let* ((nxt (cdr (cdr tr)))
+                 (amp2 (if (or (fx< amp1 0) (fx>= amp1 nxt)) amp1 (bytes-find-byte txt nxt 38)))
+                 (rb2 (if (or (fx< rb1 0) (fx>= rb1 nxt)) rb1 (bytes-find-byte txt nxt 93))))
+            (cons 'ok (vec (car (cdr tr)) nxt amp2 rb2))))))))
+
+;; Parses zero or more XML attributes up to '>' or '/>', tracking colon presence and cached '&' offset.
+(def- parse-xml-attrs-loop (txt i n need-ws attrs has-colon next-amp)
+  (let* ((p0 (bytes-skip-ws txt i))
+         (p (if (fx> p0 n) n p0))
          (had-ws (fx> p i)))
     (cond
       ((fx>= p n) (cons 'err "unterminated XML start tag"))
       ((and (fx= (byte txt p) 47) (fx< (fx+ p 1) n) (fx= (byte txt (fx+ p 1)) 62))
-       (cons 'ok (vec t attrs (fx+ p 2))))
+       (cons 'ok (vec t attrs (fx+ p 2) has-colon next-amp)))
       ((fx= (byte txt p) 62)
-       (cons 'ok (vec nil attrs (fx+ p 1))))
+       (cons 'ok (vec nil attrs (fx+ p 1) has-colon next-amp)))
       ((and need-ws (not had-ws))
        (cons 'err (cat "missing whitespace before XML attribute at offset " (str p))))
       ((not (xml-name-start-p (byte txt p)))
@@ -2589,25 +2726,30 @@
       (t
        (let* ((aend (scan-xml-name txt (fx+ p 1) n))
               (aname (sub txt p aend))
-              (p1 (scan-xml-ws txt aend n)))
+              (p10 (bytes-skip-ws txt aend))
+              (p1 (if (fx> p10 n) n p10)))
          (cond
            ((has attrs aname)
             (cons 'err (cat "duplicate XML attribute '" aname "' at offset " (str p))))
            ((or (fx>= p1 n) (not (fx= (byte txt p1) 61)))
             (cons 'err (cat "expected '=' after XML attribute '" aname "' at offset " (str p1))))
            (t
-            (let ((p2 (scan-xml-ws txt (fx+ p1 1) n)))
+            (let* ((p20 (bytes-skip-ws txt (fx+ p1 1)))
+                   (p2 (if (fx> p20 n) n p20)))
               (if (or (fx>= p2 n) (and (not (fx= (byte txt p2) 34)) (not (fx= (byte txt p2) 39))))
                 (cons 'err (cat "expected quoted value for XML attribute '" aname "' at offset " (str p2)))
-                (let ((vr (scan-xml-attr-val txt (fx+ p2 1) n (byte txt p2) (fx+ p2 1) nil)))
+                (let ((vr (scan-xml-attr-val-fast txt (fx+ p2 1) n (byte txt p2) next-amp)))
                   (if (not (eq (car vr) 'ok))
                     vr
-                    (let ((aval (car (cdr vr)))
-                          (nxt (cdr (cdr vr))))
-                      (parse-xml-attrs-loop txt nxt n t (put attrs aname aval))))))))))))))
+                    (let* ((vv (cdr vr))
+                           (aval (at vv 0))
+                           (nxt (at vv 1))
+                           (amp2 (at vv 2))
+                           (hc2 (or has-colon (fx>= (bytes-find-byte aname 0 58) 0))))
+                      (parse-xml-attrs-loop txt nxt n t (put attrs aname aval) hc2 amp2)))))))))))))
 
 ;; Tail-recursively parses an XML document, checking nesting, namespaces, CDATA/comments/PIs, and collecting nodes.
-(def- parse-xml-loop (txt i n stack root-tag root-attrs texts rects)
+(def- parse-xml-loop (txt i n stack root-tag root-attrs texts rects next-amp next-rb)
   (cond
     ((fx>= i n)
      (cond
@@ -2626,7 +2768,7 @@
             (let ((cbody (sub txt (fx+ i 4) cend)))
               (if (or (s/contains cbody "--") (s/ends-with cbody "-"))
                 (cons 'err (cat "invalid '--' inside XML comment at offset " (str i)))
-                (parse-xml-loop txt (fx+ cend 3) n stack root-tag root-attrs texts rects))))))
+                (parse-xml-loop txt (fx+ cend 3) n stack root-tag root-attrs texts rects next-amp next-rb))))))
        ((and (fx<= (fx+ i 9) n) (string-eq-at txt i "<![CDATA["))
         (if (null stack)
           (cons 'err (cat "CDATA section outside XML root at offset " (str i)))
@@ -2639,7 +2781,7 @@
                                 (if (fx> (len chunk) 0) (cons chunk (at top 2)) (at top 2))
                                 (at top 3))))
                 (parse-xml-loop txt (fx+ cdend 3) n (cons top2 (cdr stack))
-                  root-tag root-attrs texts rects))))))
+                  root-tag root-attrs texts rects next-amp next-rb))))))
        ((and (fx<= (fx+ i 2) n) (string-eq-at txt i "<?"))
         (let ((pend (string-find txt "?>" (fx+ i 2))))
           (if (fx< pend 0)
@@ -2658,14 +2800,15 @@
                     ((and (equal low-target "xml")
                           (or (not (fx= i 0)) (not (equal target "xml"))))
                      (cons 'err (cat "invalid or misplaced XML declaration at offset " (str i))))
-                    (t (parse-xml-loop txt (fx+ pend 2) n stack root-tag root-attrs texts rects)))))))))
+                    (t (parse-xml-loop txt (fx+ pend 2) n stack root-tag root-attrs texts rects next-amp next-rb)))))))))
        ((and (fx< (fx+ i 1) n) (fx= (byte txt (fx+ i 1)) 47))
         (let ((tstart (fx+ i 2)))
           (if (or (fx>= tstart n) (not (xml-name-start-p (byte txt tstart))))
             (cons 'err (cat "invalid XML closing tag at offset " (str i)))
             (let* ((tend (scan-xml-name txt (fx+ tstart 1) n))
                    (tname (sub txt tstart tend))
-                   (p1 (scan-xml-ws txt tend n)))
+                   (p10 (bytes-skip-ws txt tend))
+                   (p1 (if (fx> p10 n) n p10)))
               (cond
                 ((not (xml-qname-valid-p tname))
                  (cons 'err (cat "invalid XML closing QName </" tname ">")))
@@ -2690,7 +2833,7 @@
                                   (cons (vec (at pf 0) (at pf 1) (cons ftxt (at pf 2)) (at pf 3))
                                         (cdr rest-stk)))
                                 rest-stk)))
-                   (parse-xml-loop txt (fx+ p1 1) n stk2 root-tag root-attrs texts2 rects))))))))
+                   (parse-xml-loop txt (fx+ p1 1) n stk2 root-tag root-attrs texts2 rects next-amp next-rb))))))))
        (t
         (let ((tstart (fx+ i 1)))
           (cond
@@ -2703,18 +2846,20 @@
                     (tname (sub txt tstart tend)))
                (if (not (xml-qname-valid-p tname))
                  (cons 'err (cat "invalid XML tag QName <" tname ">"))
-                 (let ((ar (parse-xml-attrs-loop txt tend n t (map))))
+                 (let ((ar (parse-xml-attrs-loop txt tend n t (map) nil next-amp)))
                    (if (not (eq (car ar) 'ok))
                      ar
                      (let* ((av (cdr ar))
                             (self-close (at av 0))
                             (attrs (at av 1))
                             (nxt (at av 2))
+                            (has-colon (at av 3))
+                            (amp2 (at av 4))
                             (cur-ns (if (null stack)
                                       (put (put (map) "xml" t) "xmlns" t)
                                       (at (car stack) 3)))
-                            (ns2 (collect-xmlns-prefixes (map-keys attrs) cur-ns))
-                            (aq-r (validate-attr-qnames (map-keys attrs) ns2))
+                            (ns2 (if has-colon (collect-xmlns-prefixes (map-keys attrs) cur-ns) cur-ns))
+                            (aq-r (if has-colon (validate-attr-qnames (map-keys attrs) ns2) (cons 'ok t)))
                             (tpfx (xml-prefix-of tname)))
                        (cond
                          ((not (eq (car aq-r) 'ok)) aq-r)
@@ -2730,25 +2875,28 @@
                               (let ((texts2 (if (equal lname "text")
                                               (cons (vec attrs "") texts)
                                               texts)))
-                                (parse-xml-loop txt nxt n stack rtag2 rattrs2 texts2 rects2))
+                                (parse-xml-loop txt nxt n stack rtag2 rattrs2 texts2 rects2 amp2 next-rb))
                               (parse-xml-loop txt nxt n (cons (vec tname attrs nil ns2) stack)
-                                rtag2 rattrs2 texts rects2))))))))))))))))
+                                rtag2 rattrs2 texts rects2 amp2 next-rb))))))))))))))))
     (t
-     (let ((tr (scan-xml-text txt i n i nil)))
+     (let ((tr (scan-xml-text-fast txt i n next-amp next-rb)))
        (if (not (eq (car tr) 'ok))
          tr
-         (let ((chunk (car (cdr tr)))
-               (nxt (cdr (cdr tr))))
+         (let* ((tv (cdr tr))
+                (chunk (at tv 0))
+                (nxt (at tv 1))
+                (amp2 (at tv 2))
+                (rb2 (at tv 3)))
            (if (null stack)
              (if (xml-blank-p chunk)
-               (parse-xml-loop txt nxt n stack root-tag root-attrs texts rects)
+               (parse-xml-loop txt nxt n stack root-tag root-attrs texts rects amp2 rb2)
                (cons 'err (cat "stray text outside XML root at offset " (str i))))
              (let* ((top (car stack))
                     (top2 (vec (at top 0) (at top 1)
                                (if (fx> (len chunk) 0) (cons chunk (at top 2)) (at top 2))
                                (at top 3))))
                (parse-xml-loop txt nxt n (cons top2 (cdr stack))
-                 root-tag root-attrs texts rects)))))))))
+                 root-tag root-attrs texts rects amp2 rb2)))))))))
 
 ;; Validates optional float exponent suffix [eE][+-]?digits reaching end of string.
 (def- valid-xml-f64-exp-p (raw i n)
@@ -2768,7 +2916,12 @@
 
 ;; Strictly parses an XML numeric attribute string into a finite f64 or returns (err . msg).
 (def- parse-xml-f64 (raw label)
-  (let* ((tr (s/trim raw))
+  (let* ((rn (len raw))
+         (tr (if (and (fx> rn 0)
+                      (fx> (byte raw 0) 32)
+                      (fx> (byte raw (fx- rn 1)) 32))
+               raw
+               (s/trim raw)))
          (n (len tr)))
     (if (fx= n 0)
       (cons 'err (cat "invalid float for " label ": " raw))
@@ -2779,19 +2932,23 @@
                  nil
                  (let ((c (byte tr p0)))
                    (cond
-                     ((ascii-digit-p c)
+                     ((and (fx>= c 48) (fx<= c 57))
                       (let ((p1 (scan-digits tr (fx+ p0 1) n)))
-                        (if (and (fx< p1 n) (fx= (byte tr p1) 46))
-                          (let ((pf (fx+ p1 1)))
-                            (and (fx< pf n)
-                                 (ascii-digit-p (byte tr pf))
-                                 (valid-xml-f64-exp-p tr (scan-digits tr (fx+ pf 1) n) n)))
-                          (valid-xml-f64-exp-p tr p1 n))))
+                        (cond
+                          ((fx>= p1 n) t)
+                          ((fx= (byte tr p1) 46)
+                           (let ((pf (fx+ p1 1)))
+                             (if (and (fx< pf n) (let ((bf (byte tr pf))) (and (fx>= bf 48) (fx<= bf 57))))
+                               (let ((p2 (scan-digits tr (fx+ pf 1) n)))
+                                 (or (fx>= p2 n) (valid-xml-f64-exp-p tr p2 n)))
+                               nil)))
+                          (t (valid-xml-f64-exp-p tr p1 n)))))
                      ((fx= c 46)
                       (let ((pf (fx+ p0 1)))
                         (and (fx< pf n)
-                             (ascii-digit-p (byte tr pf))
-                             (valid-xml-f64-exp-p tr (scan-digits tr (fx+ pf 1) n) n))))
+                             (let ((bf (byte tr pf))) (and (fx>= bf 48) (fx<= bf 57)))
+                             (let ((p2 (scan-digits tr (fx+ pf 1) n)))
+                               (or (fx>= p2 n) (valid-xml-f64-exp-p tr p2 n))))))
                      (t nil))))))
         (if (not ok-syntax)
           (cons 'err (cat "invalid float for " label ": " raw))
@@ -2891,10 +3048,13 @@
 
 ;; Validates SVG XML 1.0 well-formedness, viewBox/size, forbidden tokens, and text/rect bounds.
 (def- validate-svg (svg-text name)
-  (let ((bad-ctrl (find-xml-illegal-byte svg-text 0 (len svg-text))))
+  (let* ((nsvg (len svg-text))
+         (bad-ctrl (find-xml-illegal-byte svg-text 0 nsvg)))
     (if (fx>= bad-ctrl 0)
       (cons 'err (cat name ": malformed XML: illegal control byte at offset " (str bad-ctrl)))
-      (let ((pr (parse-xml-loop svg-text 0 (len svg-text) nil nil nil nil nil)))
+      (let* ((amp0 (bytes-find-byte svg-text 0 38))
+             (rb0 (bytes-find-byte svg-text 0 93))
+             (pr (parse-xml-loop svg-text 0 nsvg nil nil nil nil nil amp0 rb0)))
         (if (not (eq (car pr) 'ok))
           (cons 'err (cat name ": malformed XML: " (cdr pr)))
           (let* ((doc (cdr pr))
@@ -3947,10 +4107,10 @@
           rps-fmt
           (cat rps-fmt " (" (string-join parts ", ") ")"))))))
 
-;; Formats a compact integer speedup ratio ("85x" at or above 10, else "2.47x") for prose.
+;; Formats a compact speedup ratio for prose: integer "85x" once 2-decimal rounding reaches 10.00, else "2.47x".
 (def- conc-fmt-speedup (num den)
   (let ((r (f64/ num den)))
-    (if (f64-ge r 10.0)
+    (if (f64-ge (round-even-f64 r 2) 10.0)
       (cat (fmt0 r) "x")
       (cat (fmt2 r) "x"))))
 
@@ -3962,7 +4122,7 @@
          (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
          (runs (if (pos-int-p runs-v) runs-v 3))
          (commit (get-conc-meta-str conc "alien_commit" ""))
-         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (chk-ok (conc-checksums-verified-p conc))
          (go-ver (get-conc-ver conc "go" ""))
          (erl-ver (get-conc-ver conc "erlang" ""))
          (go-hdr (if (fx> (len go-ver) 0) (cat "Go (`" go-ver "`)") "Go"))
@@ -4079,7 +4239,7 @@
          (workers (if (pos-int-p workers-v) workers-v 4))
          (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
          (runs (if (pos-int-p runs-v) runs-v 3))
-         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (chk-ok (conc-checksums-verified-p conc))
          (pp-a (get-conc-float conc "pingpong" "alien" "ns_per_hop"))
          (pp-g (get-conc-float conc "pingpong" "go" "ns_per_hop"))
          (pp-e (get-conc-float conc "pingpong" "erl" "ns_per_hop"))
@@ -4147,8 +4307,10 @@
                                       " with full actor-per-connection isolation)"))))
                     (cat "delivers **" (conc-fmt-rps ht-a) "** on HTTP/1.1 keep-alive" win-s))
                   nil))
-         (rg-beats-erl (and (pos-f64-p rg-a) (pos-f64-p rg-e) (f64> rg-e rg-a)))
-         (ch-beats-erl (and (pos-f64-p ch-a) (pos-f64-p ch-e) (f64> ch-e ch-a)))
+         (rg-beats-erl (and (pos-f64-p rg-a) (pos-f64-p rg-e)
+                            (f64> (round-even-f64 rg-e 1) (round-even-f64 rg-a 1))))
+         (ch-beats-erl (and (pos-f64-p ch-a) (pos-f64-p ch-e)
+                            (f64> (round-even-f64 ch-e 2) (round-even-f64 ch-a 2))))
          (rc-has-rg (pos-f64-p rg-a))
          (rc-has-ch (pos-f64-p ch-a))
          (erl-in-verb (cond
@@ -4260,25 +4422,36 @@
 ;; Marker Block Replacement, Safe Confinement, Atomic Write & Diff Reporting
 ;; ===========================================================================
 
-;; Replaces the unique <!-- BENCH:NAME:START --> ... <!-- BENCH:NAME:END --> block in text.
+;; Replaces the unique <!-- BENCH:NAME:START --> ... <!-- BENCH:NAME:END --> block in text, failing closed on
+;; missing, duplicate, misordered, or nested markers and on a generated body that itself contains a BENCH marker.
 (def- replace-marker-block (text name body path-str)
   (let* ((start-tag (cat "<!-- BENCH:" name ":START -->"))
          (end-tag (cat "<!-- BENCH:" name ":END -->"))
          (st-pos (string-find text start-tag 0)))
-    (if (fx< st-pos 0)
-      (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag))
-      (let* ((after-start (fx+ st-pos (len start-tag)))
-             (en-pos (string-find text end-tag after-start)))
-        (if (fx< en-pos 0)
-          (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag))
-          (let ((dup-st (string-find text start-tag after-start)))
-            (if (fx>= dup-st 0)
-              (cons 'err (cat path-str ": duplicate marker block " start-tag))
-              (let ((after-end (fx+ en-pos (len end-tag))))
-                (cons 'ok
-                  (cat (sub text 0 st-pos)
-                       start-tag "\n" body "\n" end-tag
-                       (sub text after-end (len text))))))))))))
+    (cond
+      ((fx>= (string-find body "<!-- BENCH:" 0) 0)
+       (cons 'err (cat path-str ": generated " name " block contains a BENCH marker comment")))
+      ((fx< st-pos 0)
+       (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
+      (t
+       (let* ((after-start (fx+ st-pos (len start-tag)))
+              (en-pos (string-find text end-tag after-start)))
+         (cond
+           ((fx< en-pos 0)
+            (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
+           ((fx>= (string-find text start-tag after-start) 0)
+            (cons 'err (cat path-str ": duplicate marker block " start-tag)))
+           ((fx< (string-find text end-tag 0) st-pos)
+            (cons 'err (cat path-str ": stray " end-tag " before " start-tag)))
+           ((fx>= (string-find text end-tag (fx+ en-pos (len end-tag))) 0)
+            (cons 'err (cat path-str ": duplicate marker block " end-tag)))
+           ((fx< (string-find text "<!-- BENCH:" after-start) en-pos)
+            (cons 'err (cat path-str ": nested BENCH marker inside " start-tag " ... " end-tag)))
+           (t
+            (cons 'ok
+              (cat (sub text 0 st-pos)
+                   start-tag "\n" body "\n" end-tag
+                   (sub text (fx+ en-pos (len end-tag)) (len text)))))))))))
 
 ;; Applies a sequence of marker block replacements to Markdown text, stopping on first error.
 (def- apply-marker-blocks (text bnames blocks path-str)
@@ -4483,26 +4656,56 @@
         (sh/dirname (if (car rp) (cdr rp) argv0)))
       nil)))
 
+;; Scans NUL-delimited KEY=VAL records in /proc/self/environ for an exact variable name match without forking.
+(def- proc-env-find-loop (buf pos n prefix plen)
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (vpos (fx+ pos plen)))
+      (if (and (fx<= vpos end) (string-eq-at buf pos prefix))
+        (sub buf vpos end)
+        (proc-env-find-loop buf (fx+ end 1) n prefix plen)))))
+
+;; Reads an environment variable via /proc/self/environ (zero forks), falling back to exp.sh/getenv if unreadable.
+(def- getenv-fast (name) (!fs-ro !exec !try)
+  (let ((tr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (and (eq (at tr 0) 'ok) (stringp (at tr 1)))
+      (let* ((buf (at tr 1))
+             (pfx (cat name "=")))
+        (proc-env-find-loop buf 0 (len buf) pfx (len pfx)))
+      (sh/getenv name))))
+
 ;; Resolves the parent directory of ALIEN_SCRIPT_PATH canonically via exp.fs_safe/realpath-m, or nil if unset.
 (def- resolved-script-dir () (!fs-ro !exec !try)
-  (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
+  (let ((sp (getenv-fast "ALIEN_SCRIPT_PATH")))
     (if (and (stringp sp) (fx> (len sp) 0))
       (let ((rp (fs/realpath-m sp)))
         (sh/dirname (if (car rp) (cdr rp) sp)))
       nil)))
 
-;; Resolves the default --root preferring dirs with bench/results.json (CWD, ALIEN_SCRIPT_PATH, then argv[0]), else README+benchmarks, else CWD.
+;; Resolves the default --root lazily, preferring dirs with bench/results.json (CWD, ALIEN_SCRIPT_PATH, then argv[0]), else README+benchmarks, else CWD.
 (def- find-default-root () (!io !fs-ro !exec !try)
   (let* ((cwd (sys-getcwd))
-         (script-dir (resolved-script-dir))
-         (bin-dir (resolved-argv0-dir))
-         (r1 (walk-up-results-root cwd))
-         (r2 (if (null r1) (walk-up-results-root script-dir) r1))
-         (r3 (if (null r2) (walk-up-results-root bin-dir) r2))
-         (r4 (if (null r3) (walk-up-repo cwd) r3))
-         (r5 (if (null r4) (walk-up-repo script-dir) r4))
-         (r6 (if (null r5) (walk-up-repo bin-dir) r5)))
-    (if (not (null r6)) r6 cwd)))
+         (r1 (walk-up-results-root cwd)))
+    (if (not (null r1))
+      r1
+      (let* ((script-dir (resolved-script-dir))
+             (r2 (walk-up-results-root script-dir)))
+        (if (not (null r2))
+          r2
+          (let* ((bin-dir (resolved-argv0-dir))
+                 (r3 (walk-up-results-root bin-dir)))
+            (if (not (null r3))
+              r3
+              (let ((r4 (walk-up-repo cwd)))
+                (if (not (null r4))
+                  r4
+                  (let ((r5 (walk-up-repo script-dir)))
+                    (if (not (null r5))
+                      r5
+                      (let ((r6 (walk-up-repo bin-dir)))
+                        (if (not (null r6)) r6 cwd)))))))))))))
 
 ;; Resolves path p canonically via exp.fs_safe/realpath-m, returning (ok . canon) or (err . msg).
 (def- resolve-path-strict (p) (!fs-ro !try)

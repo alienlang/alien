@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2134 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2139 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1379,7 +1379,7 @@ export function xaBuiltinInfoSl(name: unknown): unknown {
   }
 }
 
-/** Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `sub`, `spawn`, `self`, `send`). */
+/** Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `shm-ring-*`, `sub`, `spawn`, `self`, `send`). */
 export function xaBuiltinInfoS(name: unknown): unknown {
   if ((al_len(name) < 2n)) {
     return null;
@@ -1393,6 +1393,12 @@ export function xaBuiltinInfoS(name: unknown): unknown {
       {
         if (al_equal(name, "sha256")) {
           return [1n, "rt_b_sha256", "rt_clo_sha256"];
+        } else if (al_equal(name, "shm-ring-attach")) {
+          return [1n, "rt_b_shm_ring_attach", "rt_clo_shm_ring_attach"];
+        } else if (al_equal(name, "shm-ring-call")) {
+          return [3n, "rt_b_shm_ring_call", "rt_clo_shm_ring_call"];
+        } else if (al_equal(name, "shm-ring-close")) {
+          return [1n, "rt_b_shm_ring_close", "rt_clo_shm_ring_close"];
         } else {
           return null;
         }
@@ -3113,7 +3119,7 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 export function xaTypBuiltinRetBool(hname: unknown, argc: unknown): unknown {
   if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?"))) {
+    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
       return "bool";
     } else {
       return 0n;
@@ -20533,6 +20539,10 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           return "exec";
         } else if ((al_equal(nm, "spawn") || al_equal(nm, "self") || al_equal(nm, "send"))) {
           return "actors";
+        } else if ((al_equal(nm, "shm-ring-attach") ||
+          al_equal(nm, "shm-ring-call") ||
+          al_equal(nm, "shm-ring-close"))) {
+          return "net";
         } else {
           return null;
         }
@@ -36908,7 +36918,7 @@ export function xaO2CseOccursLoop(stk: unknown, rhs: unknown, watched: unknown):
     const shad = tail(top);
     if (((pairp(expr) === null) || al_truthy(xaO2CseAnyShadP(watched, shad)))) {
       return xaO2CseOccursLoop(rem, rhs, watched);
-    } else if (al_equal(expr, rhs)) {
+    } else if (al_truthy(xaAstEqualP(expr, rhs))) {
       return true;
     } else {
       const hd = head(expr);
@@ -36990,7 +37000,7 @@ export function xaO2CseRwLetstar(bnds: unknown, body: unknown, shad: unknown, ks
 export function xaO2CseRwEval(expr: unknown, shad: unknown, kstk: unknown, rhs: unknown, repl: unknown, watched: unknown): unknown {
   if (((pairp(expr) === null) || al_truthy(xaO2CseAnyShadP(watched, shad)))) {
     return xaO2CseRwCont(expr, kstk, rhs, repl, watched);
-  } else if (al_equal(expr, rhs)) {
+  } else if (al_truthy(xaAstEqualP(expr, rhs))) {
     return xaO2CseRwCont(repl, kstk, rhs, repl, watched);
   } else {
     const hd = head(expr);
@@ -39303,7 +39313,7 @@ export function xaO2TryExpandCtorCall(hn: unknown, args: unknown, shad: unknown,
 export function xaO2RwFixptPseed(body: unknown, pseed: unknown, funs: unknown, mset: unknown, globs: unknown, ctxinfo: unknown, tenv0: unknown, sfenv0: unknown, iter: unknown, chg: unknown): unknown {
   const nshad = xaO2BshadLoop(body, pseed);
   const nbody = xaO2RwList(body, nshad, tenv0, sfenv0, null, null, mset, globs, ctxinfo);
-  if (al_equal(nbody, body)) {
+  if (al_truthy(xaAstEqualP(nbody, body))) {
     return cons(nbody, chg);
   } else if ((iter >= 4n)) {
     return cons(nbody, true);
@@ -44364,6 +44374,91 @@ export function xaAstExceedsDepthP(x: unknown, lim: unknown): unknown {
   }
 }
 
+/** Pushes element pairs of two equal-length vectors onto the AST equality worklist. */
+export function xaAstEqualPushVec(a: unknown, b: unknown, i: unknown, stk: unknown): unknown {
+  if ((i < 0n)) {
+    return stk;
+  } else {
+    return xaAstEqualPushVec(a, b, al_wrap((i - 1n)), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), stk));
+  }
+}
+
+/** Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap. */
+export function xaAstEqualStep(a: unknown, b: unknown, stk: unknown): unknown {
+  if (al_eq(a, b)) {
+    if (f64p(a)) {
+      if (al_equal(a, b)) {
+        if ((stk === null)) {
+          return true;
+        } else {
+          return xaAstEqualStep(head(head(stk)), tail(head(stk)), tail(stk));
+        }
+      } else {
+        return null;
+      }
+    } else if ((stk === null)) {
+      return true;
+    } else {
+      return xaAstEqualStep(head(head(stk)), tail(head(stk)), tail(stk));
+    }
+  } else if ((pairp(a) && pairp(b))) {
+    const ha = head(a);
+    const hb = head(b);
+    const ta = tail(a);
+    const tb = tail(b);
+    if (al_eq(ha, hb)) {
+      if (f64p(ha)) {
+        if (al_equal(ha, hb)) {
+          return xaAstEqualStep(ta, tb, stk);
+        } else {
+          return null;
+        }
+      } else {
+        return xaAstEqualStep(ta, tb, stk);
+      }
+    } else if (((pairp(ha) && pairp(hb)) || (vecp(ha) && vecp(hb)))) {
+      if (((ta === null) && (tb === null))) {
+        return xaAstEqualStep(ha, hb, stk);
+      } else {
+        return xaAstEqualStep(ha, hb, cons(cons(ta, tb), stk));
+      }
+    } else if ((pairp(ha) || pairp(hb) || vecp(ha) || vecp(hb))) {
+      return null;
+    } else if (al_equal(ha, hb)) {
+      return xaAstEqualStep(ta, tb, stk);
+    } else {
+      return null;
+    }
+  } else if ((vecp(a) && vecp(b))) {
+    const na = al_len(a);
+    if ((!(na === al_len(b)))) {
+      return null;
+    } else {
+      const nstk = xaAstEqualPushVec(a, b, al_wrap((na - 1n)), stk);
+      if ((nstk === null)) {
+        return true;
+      } else {
+        return xaAstEqualStep(head(head(nstk)), tail(head(nstk)), tail(nstk));
+      }
+    }
+  } else if ((pairp(a) || pairp(b) || vecp(a) || vecp(b))) {
+    return null;
+  } else if (al_equal(a, b)) {
+    if ((stk === null)) {
+      return true;
+    } else {
+      return xaAstEqualStep(head(head(stk)), tail(head(stk)), tail(stk));
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Structural equality for AST expressions and bodies of arbitrary depth without hitting `equal`'s 512-level cap. */
+export function xaAstEqualP(a: unknown, b: unknown): unknown {
+  return xaAstEqualStep(a, b, null);
+}
+
 /**
  * Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
  * so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
@@ -45334,15 +45429,80 @@ export function xaO2F64abiGprArgOkP(arg: unknown, pt: unknown, kenv: unknown, te
   }
 }
 
+/** Pushes a list of subexpressions onto the `$f64` ABI check worklist without native recursion. */
+export function xaO2F64abiPushExprs(xs: unknown, stk: unknown): unknown {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaO2F64abiPushExprs(tail(xs), cons(head(xs), stk));
+  }
+}
+
+/** Explicit-stack verifier confirming every queued expression evaluates to an unboxed `f64` under `$f64` ABI rules. */
+export function xaO2F64abiAllF64Loop(stk: unknown, kenv: unknown, tenv: unknown, ftypes: unknown, stypes: unknown, funs: unknown, fn: unknown, curset: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const expr = head(stk);
+    const rem = tail(stk);
+    if (symbolp(expr)) {
+      if (al_eq(tail(xaAvlGet(String(expr), kenv)), sym("f64"))) {
+        return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset);
+      } else {
+        return null;
+      }
+    } else if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
+      return null;
+    } else {
+      const hn = String(head(expr));
+      const args = tail(expr);
+      const argc = xaListLen(args);
+      if ((!(xaSbHasP(hn, kenv) === null))) {
+        return null;
+      } else if ((al_equal(hn, "progn") || al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "cond"))) {
+        if (al_equal(xaO2F64abiExprTyp(expr, tenv, ftypes, stypes, funs, fn), "f64")) {
+          return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset);
+        } else {
+          return null;
+        }
+      } else if ((al_equal(hn, "if") && al_equal(argc, 3n))) {
+        return xaO2F64abiAllF64Loop(xaO2F64abiPushExprs(tail(args), rem), kenv, tenv, ftypes, stypes, funs, fn, curset);
+      } else {
+        const frec = xaSbGetVal(hn, funs);
+        if ((!(frec === null))) {
+          if ((al_equal(argc, nth(1n, frec)) &&
+            (al_truthy(xaSbHasP(hn, curset)) ||
+              (!(xaO2F64abiRawAccFnInfo(hn, funs, ftypes, stypes) === null))))) {
+            return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset);
+          } else {
+            return null;
+          }
+        } else if (((argc >= 2n) &&
+          (al_equal(hn, "+") || al_equal(hn, "-") || al_equal(hn, "*") || al_equal(hn, "/")))) {
+          return xaO2F64abiAllF64Loop(xaO2F64abiPushExprs(args, rem), kenv, tenv, ftypes, stypes, funs, fn, curset);
+        } else if (((al_equal(argc, 1n) && (al_equal(hn, "f64") || al_equal(hn, "f64sqrt"))) ||
+          (al_equal(argc, 2n) &&
+            (al_equal(hn, "f64+") || al_equal(hn, "f64-") || al_equal(hn, "f64*") || al_equal(hn, "f64/"))) ||
+          (al_equal(argc, 2n) &&
+            al_equal(hn, "__xa_raw_f64_ref") &&
+            numberp(nth(1n, args)) &&
+            (nth(1n, args) >= 1n) &&
+            (nth(1n, args) <= xaO2F64abiStRawF64Nf(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), stypes))) ||
+          (al_equal(argc, 2n) &&
+            (al_equal(hn, "f64-vec-ref") || al_equal(hn, "at")) &&
+            al_equal(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), "f64-vec")))) {
+          return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
 /** Verifies every expression in an argument list evaluates to an unboxed `f64` under `$f64` ABI rules. */
 export function xaO2F64abiAllF64P(args: unknown, kenv: unknown, tenv: unknown, ftypes: unknown, stypes: unknown, funs: unknown, fn: unknown, curset: unknown): unknown {
-  if ((args === null)) {
-    return true;
-  } else if (al_truthy(xaO2F64abiIsF64ExprP(head(args), kenv, tenv, ftypes, stypes, funs, fn, curset))) {
-    return xaO2F64abiAllF64P(tail(args), kenv, tenv, ftypes, stypes, funs, fn, curset);
-  } else {
-    return null;
-  }
+  return xaO2F64abiAllF64Loop(args, kenv, tenv, ftypes, stypes, funs, fn, curset);
 }
 
 /**
@@ -45377,67 +45537,7 @@ export function xaO2F64abiNonrawVecP(at: unknown, stypes: unknown, hasraw: unkno
 
 /** Decides whether an expression produces an unboxed `f64` (`xmm`) value under the `$f64` ABI rules. */
 export function xaO2F64abiIsF64ExprP(expr: unknown, kenv: unknown, tenv: unknown, ftypes: unknown, stypes: unknown, funs: unknown, fn: unknown, curset: unknown): unknown {
-  if (symbolp(expr)) {
-    return al_eq(tail(xaAvlGet(String(expr), kenv)), sym("f64"));
-  } else if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
-    return null;
-  } else {
-    const hn = String(head(expr));
-    const args = tail(expr);
-    const argc = xaListLen(args);
-    if ((!(xaSbHasP(hn, kenv) === null))) {
-      return null;
-    } else if ((al_equal(hn, "progn") || al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "cond"))) {
-      return al_equal(xaO2F64abiExprTyp(expr, tenv, ftypes, stypes, funs, fn), "f64");
-    } else if ((al_equal(hn, "if") && al_equal(argc, 3n))) {
-      return xaO2F64abiAllF64P(tail(args), kenv, tenv, ftypes, stypes, funs, fn, curset);
-    } else {
-      const frec = xaSbGetVal(hn, funs);
-      if ((!(frec === null))) {
-        return (
-          al_equal(argc, nth(1n, frec))
-            ? al_or(
-              xaSbHasP(hn, curset),
-              () => al_bool((!(xaO2F64abiRawAccFnInfo(hn, funs, ftypes, stypes) === null)))
-            )
-            : null
-        );
-      } else {
-        return (
-          (al_equal(argc, 1n) && (al_equal(hn, "f64") || al_equal(hn, "f64sqrt")))
-            ? true
-            : (
-              (al_equal(argc, 2n) &&
-                (al_equal(hn, "f64+") || al_equal(hn, "f64-") || al_equal(hn, "f64*") || al_equal(hn, "f64/")))
-                ? true
-                : (
-                  (al_equal(argc, 2n) &&
-                    al_equal(hn, "__xa_raw_f64_ref") &&
-                    numberp(nth(1n, args)) &&
-                    (nth(1n, args) >= 1n) &&
-                    (nth(1n, args) <= xaO2F64abiStRawF64Nf(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), stypes)))
-                    ? true
-                    : (
-                      (al_equal(argc, 2n) &&
-                        (al_equal(hn, "f64-vec-ref") || al_equal(hn, "at")) &&
-                        al_equal(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), "f64-vec"))
-                        ? true
-                        : (
-                          (argc >= 2n)
-                            ? (
-                              (al_equal(hn, "+") || al_equal(hn, "-") || al_equal(hn, "*") || al_equal(hn, "/"))
-                                ? xaO2F64abiAllF64P(args, kenv, tenv, ftypes, stypes, funs, fn, curset)
-                                : null
-                            )
-                            : null
-                        )
-                    )
-                )
-            )
-        );
-      }
-    }
-  }
+  return xaO2F64abiAllF64Loop([expr], kenv, tenv, ftypes, stypes, funs, fn, curset);
 }
 
 /** Builtins that execute strictly in GPRs without boxing or clobbering `$f64` dual-entry invariants. */

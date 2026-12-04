@@ -5193,12 +5193,16 @@
             (cat "Compiler produced empty .xao for " label))
           (let ((raw (read-file tmp-xao1)))
             (if (and (fx>= (len raw) 92) (string-eq-at raw 0 "XAO7"))
-              (if (and (sys-rename tmp-xao1 out-xao2)
-                       (xal-atomic-write-ts (hmac-sha256 key (xal-mac-msg out-xao2 raw)) (xal-mac-path out-xao2) 384 (cat tag "m") ts))
-                nil
-                (progn
-                  (sys-unlink tmp-xao1)
-                  (cat "Failed writing XAO2 for " label)))
+              ;; Validate before authenticating: a malformed object must never be HMAC-signed into the cache,
+              ;; where every later build would load it as a hit and fail (the raise unwinds to the job's xa-try).
+              (progn
+                (xal-decode-xao2 raw)
+                (if (and (sys-rename tmp-xao1 out-xao2)
+                         (xal-atomic-write-ts (hmac-sha256 key (xal-mac-msg out-xao2 raw)) (xal-mac-path out-xao2) 384 (cat tag "m") ts))
+                  nil
+                  (progn
+                    (sys-unlink tmp-xao1)
+                    (cat "Failed writing XAO2 for " label))))
               (progn
                 (sys-unlink tmp-xao1)
                 (bind (obj perr) (xal-parse-xao1 raw)
@@ -5254,9 +5258,12 @@
                 (progn (sys-unlink out-tmp) (cat "Compiler produced empty interface for " orig-path))
                 (let ((txt (read-file out-tmp)))
                   (sys-unlink out-tmp)
-                  (if (xal-atomic-write-auth-ts (at job 7) txt out 420 (cat "xif" (str idx)) ts)
-                    nil
-                    (cat "Failed writing interface for " orig-path)))))))))))
+                  ;; Never sign a malformed interface into the cache: it would fail every later build as a hit.
+                  (bind (_rec perr) (xal-xif-parse txt)
+                    (cond
+                      (perr (cat "Compiler produced malformed interface for " orig-path ": " perr))
+                      ((xal-atomic-write-auth-ts (at job 7) txt out 420 (cat "xif" (str idx)) ts) nil)
+                      (t (cat "Failed writing interface for " orig-path)))))))))))))
 
 ;; Execute an 'mexp' job: verify source and HMAC-authenticated macro prelude, run xa-xao-expand-unit, and cache .xme.
 (def xal-exec-mexp-job-nt ((job vec) (ts str)) (!io !fs !exec)
@@ -5306,9 +5313,12 @@
                  (progn (sys-unlink out-tmp) (cat "Compiler produced no macro expansion output for " src-path))
                  (let ((txt (if (fx= (car st) 0) "" (read-file out-tmp))))
                    (sys-unlink out-tmp)
-                   (if (xal-atomic-write-auth-ts secret txt out 420 (cat "xme" (str idx)) ts)
-                     nil
-                     (cat "Failed writing macro expansion for " src-path))))))))))))
+                   ;; Never sign an unparsable (e.g. truncated) expansion into the cache, where it would be a permanent hit.
+                   (cond
+                     ((not (eq (at (try-parse-lisp txt) 0) 'ok))
+                      (cat "Compiler produced malformed macro expansion for " src-path))
+                     ((xal-atomic-write-auth-ts secret txt out 420 (cat "xme" (str idx)) ts) nil)
+                     (t (cat "Failed writing macro expansion for " src-path)))))))))))))
 
 ;; Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 (def xal-exec-compile-job-xao-nt ((job vec) (ts str)) (!io !fs !exec)
@@ -7351,9 +7361,13 @@
                           (vec 'ok "")
                           (xa-try (lambda () (read-file pre-tmp))))))
                 (sys-unlink pre-tmp)
-                (if (not (eq (at rd 0) 'ok))
-                  (values nil (cat "Failed reading macro prelude output: " (at rd 1)))
-                  (values (at rd 1) nil))))))))))
+                (cond
+                  ((not (eq (at rd 0) 'ok))
+                   (values nil (cat "Failed reading macro prelude output: " (at rd 1))))
+                  ;; The prelude is memoized (.xmq) and signed (.xmp): reject unparsable output before either.
+                  ((not (eq (at (try-parse-lisp (at rd 1)) 0) 'ok))
+                   (values nil "Compiler produced malformed manifest macro prelude"))
+                  (t (values (at rd 1) nil)))))))))))
 
 ;; Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel.
 (def xal-macro-fstats-from-prelude ((pre-txt str) (user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str)) (!io !fs !exec !actors !try)
@@ -10316,6 +10330,65 @@
         ((not (null (at r 1))) "moved-plan self-test: accepted plan referencing a foreign cache directory")
         (t nil)))))
 
+;; Return a fake compiler script that exits 0 after writing malformed XAO7, XIF1, macro-expansion, or prelude output to --out.
+(def xal-st-bad-comp-script () -> str
+  (cat "#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n"
+       "case \" $* \" in\n"
+       "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n"
+       "  *\" xa-xao-expand-unit \"*) printf '(def main () (* 2' > \"$out\";;\n"
+       "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n"
+       "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n"
+       "esac\nexit 0\n"))
+
+;; Test that path p and its HMAC sidecar are both absent (nothing was signed into the cache).
+(def xal-st-unsigned-p ((p str)) -> bool !fs-ro
+  (and (null (sys-stat p)) (null (sys-stat (xal-mac-path p)))))
+
+;; A compiler that exits 0 but emits malformed XAO7, XIF1, macro-expansion, or prelude output must fail the job
+;; without HMAC-signing it into the cache, where every later build would load it as a hit and fail.
+(def xal-st-compiler-output-check ((td str)) (!io !fs !exec !try)
+  (let* ((comp (xal-path-join td "bad_out_comp.sh"))
+         (wc (xa-try (lambda () (bytes-write-file (xal-st-bad-comp-script) comp 448))))
+         (key "st-key")
+         (src (xal-path-join td "bad_out_u.aln"))
+         (src-txt "(def main () 0)\n")
+         (ws (xa-try (lambda () (bytes-write-file src-txt src 384))))
+         (obj (xal-path-join td (cat "u_" (xal-hash16 "bad-xao7") ".xao2")))
+         (rx (xa-try (lambda () (xal-compile-one-xao-nt (list comp "--call" "xa-compile-xao-air-x64")
+                                  obj "bad (bad.aln)" td "u0" key "1"))))
+         (xif (xal-path-join td "xif_bad.xif"))
+         (ri (xa-try (lambda () (xal-exec-iface-job-nt
+                                  (vec 'iface comp src nil (vec td 0 (xal-hash16 src-txt) src) xif 0 key) "2"))))
+         (pre (xal-path-join td "xmp_bad.xmp"))
+         (pre-txt "(defmacro twice (x) (list (quote *) 2 x))\n")
+         (wp (xal-atomic-write-auth key pre-txt pre 384 "xmp"))
+         (ck "st-comp-key")
+         (xme (xal-path-join td "xme_bad.xme"))
+         (rm (xa-try (lambda () (xal-exec-mexp-job-nt
+                                  (vec 'mexp comp src pre
+                                       (vec td 0 (xal-hash16 src-txt) (xal-sha256-hex src-txt)
+                                            (xal-sha256-multi-hex (list ck "xmac2" pre-txt)) ck)
+                                       xme 0 key)
+                                  "3"))))
+         (rp (bind (ptxt perr) (xal-extract-macro-prelude (list src-txt) comp td "4") (vec ptxt perr))))
+    (cond
+      ((not (and (eq (at wc 0) 'ok) (eq (at ws 0) 'ok) wp)) "compiler-output self-test: cannot create fixtures")
+      ((and (eq (at rx 0) 'ok) (null (at rx 1)))
+       "compiler-output self-test: malformed compiler XAO7 was accepted into the cache")
+      ((and (eq (at rx 0) 'err) (fx< (string-find (str (at rx 1)) "Malformed XAO7" 0) 0))
+       (cat "compiler-output self-test: unexpected XAO7 error: " (str (at rx 1))))
+      ((not (and (eq (at ri 0) 'ok) (stringp (at ri 1))
+                 (fx>= (string-find (at ri 1) "malformed interface" 0) 0)))
+       (cat "compiler-output self-test: malformed XIF1 interface was not rejected: " (str (at ri 1))))
+      ((not (and (eq (at rm 0) 'ok) (stringp (at rm 1))
+                 (fx>= (string-find (at rm 1) "malformed macro expansion" 0) 0)))
+       (cat "compiler-output self-test: truncated macro expansion was not rejected: " (str (at rm 1))))
+      ((not (and (null (at rp 0)) (stringp (at rp 1)) (fx>= (string-find (at rp 1) "malformed manifest macro prelude" 0) 0)))
+       "compiler-output self-test: truncated macro prelude was not rejected")
+      ((not (and (xal-st-unsigned-p obj) (xal-st-unsigned-p xif) (xal-st-unsigned-p xme)))
+       "compiler-output self-test: malformed compiler output left a signed cache artifact")
+      (t nil))))
+
 ;; Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 (def xal-st-cache-checks () (!io !fs !exec !actors !try)
   (let ((e1 (xal-st-cache-checks-1)))
@@ -10327,7 +10400,8 @@
           (let* ((e2a (xal-st-cache-dir-checks td))
                  (e2c (if e2a e2a (xal-st-cache-entry-checks td)))
                  (e2m (if e2c e2c (xal-st-moved-plan-check td)))
-                 (e2b (if e2m e2m (xal-st-refused-dir-check td)))
+                 (e2v (if e2m e2m (xal-st-compiler-output-check td)))
+                 (e2b (if e2v e2v (xal-st-refused-dir-check td)))
                  (e2 (if e2b e2b (xal-st-cache-alias-checks td))))
             (xal-rm-temp-dir td)
             e2))))))
