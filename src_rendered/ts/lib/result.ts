@@ -25,6 +25,12 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_int(x: any): any { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+  if (typeof x === "bigint") return x;
+  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
+  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
+  throw new TypeError("int: unsupported operand");
+}
 
 export namespace result {
   // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
@@ -186,13 +192,14 @@ export namespace result {
     }
   }
 
-  /** Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index. */
-  export function vecGetOpt<A>(v: readonly A[], i: unknown): Option<A> {
+  /** Checks a generic index without narrowing exact BigInts to fixnums at the function boundary. */
+  export function vecGetOpt<A, Index>(v: readonly A[], i: Index): Option<A> {
     if ((numberp(i) === null)) {
       throw new Error("vec-get-opt: expected integer index");
     } else {
       const n = al_len(v);
-      const idx = ((i < 0n) ? (i + n) : i);
+      const pos = al_int(i);
+      const idx = ((pos < 0n) ? (pos + n) : pos);
       if (((idx < 0n) || (idx >= n))) {
         return None();
       } else {
@@ -205,12 +212,13 @@ export namespace result {
    * Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
    * Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
    */
-  export function pvecGetOpt<A>(pv: readonly A[], i: unknown): Option<A> {
+  export function pvecGetOpt<A, Index>(pv: readonly A[], i: Index): Option<A> {
     if ((numberp(i) === null)) {
       throw new Error("pvec-get-opt: expected integer index");
     } else {
       const n = xaPvecLen(pv);
-      const idx = ((i < 0n) ? (i + n) : i);
+      const pos = al_int(i);
+      const idx = ((pos < 0n) ? (pos + n) : pos);
       if (((idx < 0n) || (idx >= n))) {
         return None();
       } else {

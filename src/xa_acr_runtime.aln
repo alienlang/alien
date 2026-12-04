@@ -535,7 +535,7 @@
 ;; lazy scheduler startup, green-actor entry/catch, and preemption slow path.
 (def- xa-acr-rt-sched-routines ()
   '(
-    ;; Deliver under mailbox -> worker lock order. Hold a caller pin through the wake.
+    ;; Deliver under mailbox -> worker lock order (native main: xadd its wake seq +152; wake only if +120 set).
     ;; Returns 1 (delivered), 0 (dead), -1 (full) or -2 (OOM); rejected wire nodes remain owned by caller.
     (routine "rt_acr_deliver_msg" ((act i64) (payload i64) (immediate i64)) -> (i64)
       (attrs noguard)
@@ -586,10 +586,10 @@
           (store i64 (i64->ptr act) 168 (+ mlen 1)))
         (if (< (load i64 (i64->ptr act) 8) 0)
           (progn
-            (if (!= notify 0)
-              (store i64 (i64->ptr act) 152 (+ (load i64 (i64->ptr act) 152) 1)))
+            (if (!= notify 0) (xadd i64 (i64->ptr act) 152 1))
             (call-void "rt_spin_unlock" mlk)
-            (if (!= notify 0) (sys-void futex (+ act 152) 129 1 0 0 0))
+            (if (and (!= notify 0) (!= (load-acq i64 (i64->ptr act) 120) 0))
+              (sys-void futex (+ act 152) 129 1 0 0 0))
             (ret 1)))
         ;; Only the park commit can enter state 4, while holding this mailbox lock.
         ;; A timer can move the actor out first, so recheck under the worker lock.
@@ -783,8 +783,8 @@
             ;; Work-stealing: when local runq is empty, try non-blocking trylock on victim workers.
             (if (== act 0)
               (set! act (call "rt_acr_try_steal" w)))
-            ;; Brief adaptive spin before committing to futex_wait when nw > 1 so bursty spawns/replies avoid kernel sleep/wake.
-            (if (and (== act 0) (> (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0) 1))
+            ;; Brief adaptive spin (W=1 too: native main is its own thread) before committing to futex_wait.
+            (if (== act 0)
               (let ((sp i64 0))
                 (while (< sp 4096)
                   (if (!= (load-acq i64 (i64->ptr w) 8) 0) (break))
@@ -1409,15 +1409,27 @@
                         (store i64 (i64->ptr (+ tc 122928)) 0 2)
                         (store i64 (i64->ptr (+ tc 122936)) 0 dl_ns)
                         (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc))
-                      (if (> dl_ns 0)
-                        (let* ((rem i64 (- dl_ns now))
-                               (sec i64 (udiv rem 1000000000))
-                               (nsec i64 (- rem (* sec 1000000000)))
-                               (tsp ptr (i64->ptr ts_i)))
-                          (store i64 tsp 0 sec)
-                          (store i64 tsp 8 nsec)
-                          (sys-void futex (+ act 152) 128 mseq ts_i 0 0))
-                        (sys-void futex (+ act 152) 128 mseq 0 0 0))))
+                      ;; Native main first spins briefly for mail, so a reply that lands within microseconds is
+                      ;; taken without a futex sleep/wake pair. Only then does it publish its sleeping flag (act+120,
+                      ;; which only the worker park paths of green actors otherwise touch) with a full barrier;
+                      ;; rt_acr_deliver_msg bumps the wake sequence with xadd and issues FUTEX_WAKE only when the
+                      ;; flag is set, so a busy main never costs its senders a syscall.
+                      (let ((sp i64 0))
+                        (while (and (< sp 4096) (== (load-acq i64 (i64->ptr act) 168) 0))
+                          (set! sp (+ sp 1)))
+                        (if (>= sp 4096)
+                          (progn
+                            (xchg i64 (i64->ptr act) 120 1)
+                            (if (> dl_ns 0)
+                              (let* ((rem i64 (- dl_ns now))
+                                     (sec i64 (udiv rem 1000000000))
+                                     (nsec i64 (- rem (* sec 1000000000)))
+                                     (tsp ptr (i64->ptr ts_i)))
+                                (store i64 tsp 0 sec)
+                                (store i64 tsp 8 nsec)
+                                (sys-void futex (+ act 152) 128 mseq ts_i 0 0))
+                              (sys-void futex (+ act 152) 128 mseq 0 0 0))
+                            (store-rel i64 (i64->ptr act) 120 0))))))
                   (continue)))
               ;; The remaining node is detached and contains a wire payload.
               (let-mv ((mv val) (ok i64)) (call "rt_wire_decode" m)
