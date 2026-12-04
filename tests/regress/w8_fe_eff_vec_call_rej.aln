@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Calling a first-class (fn (i64) i64 !io) retrieved from a vector inside a pure function must fail.
+(def noisy ((x i64)) -> i64 !io (print x) (+ x 1))
+(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> i64 ((at fs 0) 41))
+(def main () -> i64 !io (pure-bad (vec noisy)))
