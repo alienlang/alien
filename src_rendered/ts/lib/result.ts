@@ -251,8 +251,12 @@ export namespace result {
     }
   }
 
-  /** Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs. */
-  export function fromTry(r: unknown): Result<unknown, string> {
+  /**
+   * Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
+   * The input stays an unconstrained type parameter so any runtime value still reaches the Err path
+   * instead of a parameter type guard, and the Ok payload type b is chosen by the caller's context.
+   */
+  export function fromTry<A, B>(r: A): Result<B, string> {
     if ((vecp(r) && (al_len(r) === 2n))) {
       const tag = al_vec_ref(r, 0n);
       if (al_eq(tag, sym("ok"))) {
@@ -270,9 +274,9 @@ export namespace result {
 
   /**
    * Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
-   * private reader core so a user try-parse-lisp override cannot hijack it.
+   * private reader core so a user try-parse-lisp override cannot hijack it. The form payload stays generic.
    */
-  export function parseLispResult(src: string): Result<unknown, string> {
+  export function parseLispResult<A>(src: string): Result<A, string> {
     return fromTry(xaStdParseLispTry(src));
   }
 

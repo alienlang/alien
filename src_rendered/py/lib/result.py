@@ -196,7 +196,9 @@ def result__list_head_opt[A](xs: list[A]) -> Result__Option[A]:
         return Result__None()
 
 # Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
-def result__from_try(r) -> Result__Result[Any, str]:
+# The input stays an unconstrained type parameter so any runtime value still reaches the Err path
+# instead of a parameter type guard, and the Ok payload type b is chosen by the caller's context.
+def result__from_try[A, B](r: A) -> Result__Result[B, str]:
     if (vecp(r) and al_num_eq(al_len(r), 2)):
         tag = r[0]
         if al_eq(tag, sym("ok")):
@@ -210,7 +212,7 @@ def result__from_try(r) -> Result__Result[Any, str]:
         return Result__Err("from-try: invalid try result")
 
 # Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
-# private reader core so a user try-parse-lisp override cannot hijack it.
-def result__parse_lisp_result(src: str) -> Result__Result[Any, str]:
+# private reader core so a user try-parse-lisp override cannot hijack it. The form payload stays generic.
+def result__parse_lisp_result[A](src: str) -> Result__Result[A, str]:
     return result__from_try(xa_std_parse_lisp_try(src))
 

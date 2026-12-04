@@ -265,8 +265,12 @@ function result__listHeadOpt(xs) {
   }
 }
 
-/** Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs. */
-/** @returns {Result__Result<unknown, string>} */
+/**
+ * Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
+ * The input stays an unconstrained type parameter so any runtime value still reaches the Err path
+ * instead of a parameter type guard, and the Ok payload type b is chosen by the caller's context.
+ */
+/** @template A, B @param {A} r @returns {Result__Result<B, string>} */
 function result__fromTry(r) {
   if ((vecp(r) && (al_len(r) === 2n))) {
     const tag = al_vec_ref(r, 0n);
@@ -285,9 +289,9 @@ function result__fromTry(r) {
 
 /**
  * Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
- * private reader core so a user try-parse-lisp override cannot hijack it.
+ * private reader core so a user try-parse-lisp override cannot hijack it. The form payload stays generic.
  */
-/** @param {string} src @returns {Result__Result<unknown, string>} */
+/** @template A @param {string} src @returns {Result__Result<A, string>} */
 function result__parseLispResult(src) {
   return result__fromTry(xaStdParseLispTry(src));
 }
