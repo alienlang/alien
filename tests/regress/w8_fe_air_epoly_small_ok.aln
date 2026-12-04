@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Effect-polymorphic call.clo in a module with an escaping !dyn sibling must verify cleanly in AIR without propagating !dyn to callers.
+(def (serve-e !e) ((h (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e)
+  (let ((r (h x)))
+    (if nil (print r) nil)
+    r))
+(def mk-dyn () -> (fn (i64) i64) (!io !dyn)
+  (lambda ((x i64)) -> i64 (if nil (print x) nil) (+ x 10)))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def main () -> i64 !io (serve-e inc 41))

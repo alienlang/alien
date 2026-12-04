@@ -1378,6 +1378,33 @@
              (let ((p2 (xal-btbl-field-end bin p1 n clen 1)))
                (and (fx>= p2 0) (xal-validate-btbl-bin bin p2 n clen))))))))))
 
+;; Accept only CAP_CHECKED masks built from defined capability bits (0..8 = 511) plus optional verified
+;; effect-poly closure bit 16, which is meaningless without a non-zero capability mask. BigInt-safe range
+;; guards run first so a forged 64-bit word can never reach `fxand`.
+(def xal-cchk-mask-valid-p (v) -> bool
+  (and (>= v 0)
+       (<= v 131071)
+       (fx= (fxand v 66047) v)
+       (or (fx= (fxand v 65536) 0) (fx> (fxand v 511) 0))))
+
+;; Walk a packed CAP_CHECKED section ([u32 slen, name, u64 cmask]*) rejecting bad framing, a non-zero mask
+;; high word, and any mask bit the linker never validated, so a stale or forged .xao2 cannot smuggle one in.
+(def xal-validate-cchk-bin ((bin str) (pos i64) (end i64)) -> bool
+  (cond
+    ((fx>= pos end) (fx= pos end))
+    ((fx> (fx+ pos 4) end) nil)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> slen (fx- end (fx+ pos 4))))
+         nil
+         (let* ((vpos (fx+ (fx+ pos 4) slen))
+                (npos (fx+ vpos 8)))
+           (if (fx> npos end)
+             nil
+             (and (fx= (bytes-u32-at bin (fx+ vpos 4)) 0)
+                  (xal-cchk-mask-valid-p (bytes-u32-at bin vpos))
+                  (xal-validate-cchk-bin bin npos end)))))))))
+
 ;; Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
 (def xal-decode-xao2 ((raw str))
   (let ((n (len raw)))
@@ -1436,6 +1463,8 @@
           ((and (not (null ute))
                 (or (fx< ute 0) (fx> ute l-tb) (and is-a64 (not (fx= (fxand ute 3) 0)))))
            (error "Malformed XAO7 user_text_end"))
+          ((not (xal-validate-cchk-bin raw p18 p19))
+           (error "Malformed XAO7 cchk section"))
           ((not (xal-validate-btbl-bin raw p19 p20 l-cb))
            (error "Malformed XAO7 btbl section"))
           (t
@@ -2061,7 +2090,7 @@
              (values nil nil (cat "Line " (str lineno) ": malformed CAP_EXPORT")))))
         ((equal tag "CAP_CHECKED")
          (bind (nm cm ok) (xal-parse-uniq-args text r0 l1)
-           (if ok
+           (if (and ok (xal-cchk-mask-valid-p cm))
              (values (put st 20 (put (at st 20) (string-downcase nm) cm)) nil nil)
              (values nil nil (cat "Line " (str lineno) ": malformed CAP_CHECKED")))))
         ((equal tag "EFF_ESCAPE")
@@ -2324,7 +2353,7 @@
 
 ;; Check whether the signature scanner state is currently inspecting a defun's return-type or capability header.
 (def xal-scan-in-hdr-p ((hst i64)) -> bool
-  (or (fx= hst 9) (fx= hst 10) (fx= hst 12) (fx= hst 13) (fx= hst 14)))
+  (or (fx= hst 9) (fx= hst 10) (fx= hst 12) (fx= hst 13) (fx= hst 14) (fx= hst 17)))
 
 ;; Single-pass tail-recursive Lisp scanner collecting defun arities, module exports, imports, refs, decl hashes, and !unique/cap masks.
 (def xal-scan-loop ((s str) (i i64) (n i64) (depth i64) (tq bool) (hst i64) (hkind i64) (hname str) (pc i64) (defuns xal-IntMap) (ldefuns xal-IntMap) (top-ord (list xal-StrIntPair)) (refs xal-UniqStrSet) (mst vec)) -> vec
@@ -2354,8 +2383,10 @@
              (cond
                ((fx= depth bdepth)
                 (xal-scan-loop s ni n depth nil 0 0 "" 0 defuns ldefuns top-ord refs mst))
+               ((fx= hst 10)
+                (xal-scan-loop s ni n depth nil 12 hkind hname pc defuns ldefuns top-ord refs mst))
                ((xal-scan-in-hdr-p hst)
-                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) (if (fx= hst 14) (at mst 10) 0) mst defuns ldefuns top-ord)
+                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) (if (or (fx= hst 14) (fx= hst 17)) (at mst 10) 0) mst defuns ldefuns top-ord)
                   (xal-scan-loop s ni n depth nil 0 0 "" 0 d2 ld2 to2 refs nmst)))
                (t
                 (let* ((nmst0 (if (or (fx= hst 8) (fx= hst 7))
@@ -2395,7 +2426,7 @@
                ((fx= depth bdepth)
                 (xal-scan-loop s ni n depth (or (fx= c 39) (fx= c 96)) 0 0 "" 0 defuns ldefuns top-ord nrefs mst-s))
                ((xal-scan-in-hdr-p hst)
-                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-s 7) (if (fx= hst 14) (at mst-s 10) 0) mst-s defuns ldefuns top-ord)
+                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-s 7) (if (or (fx= hst 14) (fx= hst 17)) (at mst-s 10) 0) mst-s defuns ldefuns top-ord)
                   (xal-scan-loop s ni n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst)))
                (t
                 (let* ((nmst0 (if (or (fx= hst 8) (fx= hst 7))
@@ -2414,7 +2445,7 @@
              ((fx= depth bdepth)
               (xal-scan-loop s (fx+ i 2) n (fx+ depth 1) nil 0 0 "" 0 defuns ldefuns top-ord refs mst))
              ((xal-scan-in-hdr-p hst)
-              (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) 0 mst defuns ldefuns top-ord)
+              (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) (if (fx= hst 17) (at mst 10) 0) mst defuns ldefuns top-ord)
                 (xal-scan-loop s (fx+ i 2) n (fx+ depth 1) nil 0 0 "" 0 d2 ld2 to2 refs nmst)))
              (t
               (let* ((nmst0 (if (or (fx= hst 7) (fx= hst 8))
@@ -2444,8 +2475,8 @@
               (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 13 hkind hname pc defuns ldefuns top-ord refs (put mst 10 0)))
              ((and (fx= depth (fx+ bdepth 1)) (fx= hst 10))
               (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 11 hkind hname pc defuns ldefuns top-ord refs mst))
-             ((or (fx= hst 13) (fx= hst 14))
-              (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) 0 mst defuns ldefuns top-ord)
+             ((or (fx= hst 13) (fx= hst 14) (fx= hst 17))
+              (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) (if (fx= hst 17) (at mst 10) 0) mst defuns ldefuns top-ord)
                 (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 0 0 "" 0 d2 ld2 to2 refs nmst)))
              (t
               (let* ((nmst0 (if (or (fx= hst 7) (fx= hst 8))
@@ -2473,13 +2504,15 @@
              ((and (fx= depth (fx+ bdepth 2)) (fx= hst 4))
               (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 9 hkind hname pc defuns ldefuns top-ord refs (put mst 10 0)))
              ((and (fx= depth (fx+ bdepth 1))
-                (or (fx= hst 9) (fx= hst 10) (fx= hst 12)))
+                (or (fx= hst 9) (fx= hst 10) (fx= hst 12) (fx= hst 17)))
               (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) 0 mst defuns ldefuns top-ord)
                 (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 0 0 "" 0 d2 ld2 to2 refs nmst)))
              ((and (fx= depth (fx+ bdepth 2)) (or (fx= hst 13) (fx= hst 14)))
               (let ((cm (if (fx= hst 14) (at mst 10) 0)))
-                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) cm mst defuns ldefuns top-ord)
-                  (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 0 0 "" 0 d2 ld2 to2 refs nmst))))
+                (if (fx> cm 0)
+                  (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 17 hkind hname pc defuns ldefuns top-ord refs (put mst 10 cm))
+                  (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) 0 mst defuns ldefuns top-ord)
+                    (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 0 0 "" 0 d2 ld2 to2 refs nmst)))))
              (t
               (let* ((nd (fx- depth 1))
                      (in-decl (or (fx= hst 6) (fx= hst 7) (fx= hst 8)))
@@ -2594,16 +2627,20 @@
                   (if (and is-sym (equal tok "->"))
                     (xal-scan-loop s e n depth nil 10 hkind hname pc defuns ldefuns top-ord nrefs mst-tr)
                     (let ((cm (if is-sym (xal-cap-tok-mask tok) 0)))
-                      (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-tr 7) cm mst-tr defuns ldefuns top-ord)
-                        (xal-scan-loop s e n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst)))))
+                      (if (fx> cm 0)
+                        (xal-scan-loop s e n depth nil 17 hkind hname pc defuns ldefuns top-ord nrefs (put mst-tr 10 cm))
+                        (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-tr 7) 0 mst-tr defuns ldefuns top-ord)
+                          (xal-scan-loop s e n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst))))))
                  ((fx= hst 10)
                   (xal-scan-loop s e n depth nil 12 hkind hname pc defuns ldefuns top-ord nrefs mst-tr))
                  ((fx= hst 11)
                   (xal-scan-loop s e n depth nil 11 hkind hname pc defuns ldefuns top-ord nrefs mst-tr))
                  ((fx= hst 12)
                   (let ((cm (if is-sym (xal-cap-tok-mask tok) 0)))
-                    (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-tr 7) cm mst-tr defuns ldefuns top-ord)
-                      (xal-scan-loop s e n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst))))
+                    (if (fx> cm 0)
+                      (xal-scan-loop s e n depth nil 17 hkind hname pc defuns ldefuns top-ord nrefs (put mst-tr 10 cm))
+                      (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-tr 7) 0 mst-tr defuns ldefuns top-ord)
+                        (xal-scan-loop s e n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst)))))
                  ((fx= hst 13)
                   (let ((cm (if (and is-sym (fx>= (len tok) 2) (fx= (at tok 0) 33))
                               (xal-cap-tok-mask tok)
@@ -2623,6 +2660,9 @@
                   (if is-sym
                     (xal-scan-loop s e n depth nil 16 hkind hname 0 defuns ldefuns top-ord nrefs mst-tr)
                     (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))
+                 ((fx= hst 17)
+                  (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-tr 7) (at mst-tr 10) mst-tr defuns ldefuns top-ord)
+                    (xal-scan-loop s e n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst)))
                  (t
                   (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))))))))))
 
@@ -2681,7 +2721,7 @@
 ;;; Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
 ;;; 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 ;; Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
-(def xal-sig-scanner-ver () -> str "xsg8-scan-v2")
+(def xal-sig-scanner-ver () -> str "xsg8-scan-v3")
 
 ;; Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 (def xal-sig-entry-hash ((src-hash16 str)) -> str
@@ -4473,23 +4513,28 @@
       (xal-collect-cap-info (cdr iobjs) nce nee npic))))
 
 ;; Verify one external call or closure reference against the global CAP_EXPORT masks. A cross-unit reference must
-;; carry the target's exact mask in CAP_CHECKED (the unit was compiled against it, so the effect was charged).
-;; Whether a closure escapes is the compiler's per-unit decision, exported as EFF_ESCAPE for the global
-;; EFF_ESCAPE/PURE_IND_CALL rule: a closure passed to a typed-effect `(fn ... eff)` parameter or used as a
-;; `spawn` target is charged to its caller like a direct call (the callee flags any escape of it), so it needs
-;; neither EFF_ESCAPE nor !dyn, exactly as in a whole-program build. An effectful closure taken without a
-;; CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted escape and fails closed.
+;; carry the target's exact mask in CAP_CHECKED (the unit was compiled against it, so the effect was charged), and a
+;; CAP_CHECKED word built from undefined bits fails closed before any ownership test. Whether a closure escapes is
+;; the compiler's per-unit decision, exported as EFF_ESCAPE for the global EFF_ESCAPE/PURE_IND_CALL rule: a closure
+;; passed to a typed-effect `(fn ... eff)` parameter or used as a `spawn` target is charged to its caller like a
+;; direct call (the callee flags any escape of it), so it needs neither EFF_ESCAPE nor !dyn, exactly as in a
+;; whole-program build. An effectful closure taken without a CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted
+;; escape and fails closed.
 (def xal-check-one-cap ((kind sym) (fn str) (oi i64) (obj-ee bool) (obj-cchk xal-IntMap) (all-cexp xal-OwnerMaskMap))
-  (let ((exp (get all-cexp fn)))
-    (if (or (null exp) (fx= (car exp) oi))
-      nil
-      (let ((cmask (cdr exp))
-            (got (get obj-cchk fn)))
-        (cond
-          ((equal got cmask) nil)
-          ((and (eq kind 'clo) (null got) (not obj-ee) (fx> cmask 0))
-           (cat "Link error: effectful function " fn " cannot escape as closure across .xao2 without !dyn"))
-          (t (cat "Link error: cross-unit capability mismatch for " fn)))))))
+  (let ((exp (get all-cexp fn))
+        (raw (get obj-cchk fn)))
+    (cond
+      ((and (not (null raw)) (not (xal-cchk-mask-valid-p raw)))
+       (cat "Link error: invalid CAP_CHECKED mask for " fn))
+      ((or (null exp) (fx= (car exp) oi)) nil)
+      (t
+       (let ((cmask (cdr exp))
+             (got (if (null raw) nil (fxand raw 65535))))
+         (cond
+           ((equal got cmask) nil)
+           ((and (eq kind 'clo) (null got) (not obj-ee) (fx> cmask 0))
+            (cat "Link error: effectful function " fn " cannot escape as closure across .xao2 without !dyn"))
+           (t (cat "Link error: cross-unit capability mismatch for " fn))))))))
 
 ;; Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
 (def xal-check-obj-cap-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj-ee bool) (obj-cchk xal-IntMap) (all-cexp xal-OwnerMaskMap))
@@ -5023,14 +5068,38 @@
     ((equal fn "xa-compile-rt-xao-air-x64") "xa-compile-rt-xao7-air-x64")
     (t nil)))
 
+;; Return whether a compiler argv token consumes the following argument as its value.
+(def- xal-xao6-val-flag-p ((a str)) -> bool
+  (or (equal a "--arg") (equal a "--args") (equal a "--int-arg")
+      (equal a "--file-arg") (equal a "--file-arg2") (equal a "--aln-file-arg")
+      (equal a "--aln-manifest") (equal a "--out") (equal a "--out-elf")
+      (equal a "--out-elf-hex") (equal a "--out-elf-raw") (equal a "--jit-aln")
+      (equal a "--gc-size") (equal a "--gc-thresh") (equal a "-s") (equal a "--bench")))
+
+;; Scan compiler argv tokens after argv[0] for `--call <fn>` and rewrite `<fn>` to its direct XAO7 entrypoint.
+(def- xal-xao6-cmd-loop ((args xal-StrList) (rev-pfx xal-StrList)) -> xal-StrList
+  (if (null args)
+    nil
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal a "--") nil)
+        ((and (equal a "--call") (pairp rest))
+         (let ((x6 (xal-xao6-entry-name (car rest))))
+           (if x6
+             (append (reverse rev-pfx) (cons "--call" (cons x6 (cdr rest))))
+             nil)))
+        ((and (xal-xao6-val-flag-p a) (pairp rest))
+         (xal-xao6-cmd-loop (cdr rest) (cons (car rest) (cons a rev-pfx))))
+        (t
+         (xal-xao6-cmd-loop rest (cons a rev-pfx)))))))
+
 ;; Rewrite a compiler argv list to try the direct binary XAO7 entrypoint when available.
 (def xal-xao6-cmd ((cmd xal-StrList)) -> xal-StrList
-  (if (and (pairp cmd) (pairp (cdr cmd)) (pairp (cdr (cdr cmd))) (equal (cadr cmd) "--call"))
-    (let ((x6 (xal-xao6-entry-name (nth 2 cmd))))
-      (if x6
-        (cons (car cmd) (cons "--call" (cons x6 (cdr (cdr (cdr cmd))))))
-        nil))
-    nil))
+  (if (null (pairp cmd))
+    nil
+    (let ((tail (xal-xao6-cmd-loop (cdr cmd) nil)))
+      (if tail (cons (car cmd) tail) nil))))
 
 ;; Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO7 entrypoints.
 (def xal-xao6-missing-err-p ((out-s str) (err-s str)) -> bool
@@ -5210,6 +5279,7 @@
              (idx (at meta 3))
              (orig-path (vec-get-or meta 5 src-path))
              (mode-tag (vec-get-or meta 6 nil))
+             (tc-mode (vec-get-or meta 7 ""))
              (call-fn (cond
                         ((or (eq mode-tag t) (equal mode-tag "aarch64-linux")) "xa-compile-xao-a64")
                         (t "xa-compile-xao-air-x64")))
@@ -5217,14 +5287,18 @@
              (tag (cat "u" (str idx)))
              (suffix (cat tag "_" ts "_" obj-id stem ".aln"))
              (ext-tmp (xal-path-join cdir (cat ".tmp_ext_" suffix)))
-             (src-tmp (xal-path-join cdir (cat ".tmp_source_" suffix))))
+             (src-tmp (xal-path-join cdir (cat ".tmp_source_" suffix)))
+             (tc-argv (cond
+                        ((equal tc-mode "strict") (list comp "--call" call-fn "--strict-types" "--aln-file-arg" src-tmp "--arg" obj-id "--aln-file-arg" ext-tmp))
+                        ((equal tc-mode "notc") (list comp "--call" call-fn "--no-typecheck" "--aln-file-arg" src-tmp "--arg" obj-id "--aln-file-arg" ext-tmp))
+                        (t (list comp "--call" call-fn "--aln-file-arg" src-tmp "--arg" obj-id "--aln-file-arg" ext-tmp)))))
         (if (null source)
           (cat "Source changed during XAO build: " orig-path)
           (progn
             (bytes-write-file ext-b ext-tmp 420)
             (bytes-write-file source src-tmp 420)
             (let ((err (xal-compile-one-xao-nt
-                     (list comp "--call" call-fn "--aln-file-arg" src-tmp "--arg" obj-id "--aln-file-arg" ext-tmp)
+                     tc-argv
                      out-xao2
                      (cat stem " (" orig-path ")")
                      cdir
@@ -5406,9 +5480,19 @@
     "_sigs_v8.bin"
     (cat "_sigs_v8_" target ".bin")))
 
+;; Single source of truth for the .xao2 cache format version; bump whenever cached object metadata changes
+;; meaning (CAP_CHECKED bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
+(def xal-cache-format-ver () -> str "private-xao-v8")
+
 ;; Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
 (def xal-compiler-cache-key ((target str) (comp-bytes str)) -> str
-  (xal-hash16-multi (list "private-xao-v7" target (sha256 comp-bytes))))
+  (xal-hash16-multi (list (xal-cache-format-ver) target (sha256 comp-bytes))))
+
+;; Derive the compiler coherence key with optional typecheck mode isolation (`""`, `"strict"`, `"notc"`).
+(def xal-compiler-cache-key-tc ((target str) (tc-mode str) (comp-bytes str)) -> str
+  (if (or (null tc-mode) (equal tc-mode ""))
+    (xal-compiler-cache-key target comp-bytes)
+    (xal-hash16-multi (list (xal-cache-format-ver) target (cat "tc:" tc-mode) (sha256 comp-bytes)))))
 
 ;; Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash.
 (def xal-manifest-key-loop ((fstats xal-VecList) (acc xal-StrList)) -> str
@@ -5986,6 +6070,7 @@
          (let ((e (bytes-scan-atom s (fx+ i 1))))
            (cond
              ((and (or (fx= c 100) (fx= c 68)) (xal-mac-match-at-p s i n)) t)
+             ((and (fx= (fx- e i) 6) (or (fx= c 118) (fx= c 86)) (equal (string-downcase (sub s i e)) "values")) t)
              ((fx= hst 1)
               (let ((tok (string-downcase (sub s i e))))
                 (cond
@@ -6129,6 +6214,8 @@
                        (and (fx< (at s e) 32) (not (or (fx= (at s e) 9) (fx= (at s e) 10) (fx= (at s e) 13))))))
               (values nil t))
              ((and (or (fx= c 100) (fx= c 68)) (xal-mac-match-at-p s i n))
+              (values nil t))
+             ((and (fx= (fx- e i) 6) (or (fx= c 118) (fx= c 86)) (equal (string-downcase (sub s i e)) "values"))
               (values nil t))
              ((fx= depth bdepth)
               (xal-iface-hdr-loop s e n depth bdepth 0 may-if acc))
@@ -7209,7 +7296,9 @@
           (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (cdr sums) (fx+ idx 1)
           compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx tgt-tag nused
           (cons x2path x2paths-rev) jobs-rev (fx+ uhits 1) umisses (put raws-map x2path raw-hit))
-        (let ((job (vec 'user compiler-bin src-path obj-id (vec stem ext-bytes cache-dir idx src-h16 orig-path tgt-tag) x2path src-sz secret)))
+        (let* ((tc-mode (if (pairp tgt-tag) (cdr tgt-tag) ""))
+               (real-tgt (if (pairp tgt-tag) (car tgt-tag) tgt-tag))
+               (job (vec 'user compiler-bin src-path obj-id (vec stem ext-bytes cache-dir idx src-h16 orig-path real-tgt tc-mode) x2path src-sz secret)))
           (xal-plan-user-objs
             (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (cdr sums) (fx+ idx 1)
             compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx tgt-tag nused
@@ -8072,9 +8161,10 @@
        (cat "Cannot access XAO cache directory (permission denied): " cache-dir))
       (t nil))))
 
-;; Top-level incremental manifest builder: check aliases natively, run single-stat preflight (with fallback), retain compiler bytes in RAM, and run the build pipeline.
-(def xal-build-manifest-target (manifest-path out-elf compiler-bin cache-dir wb-pair target) (!io !fs !exec !actors !try)
+;; Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
+(def xal-build-manifest-target-tc (manifest-path out-elf compiler-bin cache-dir wb-pair target tc-mode) (!io !fs !exec !actors !try)
   (let ((ntgt (xal-norm-target (if (or (null target) (equal target "")) "x86_64-linux" target)))
+        (tcm (if (or (null tc-mode) (equal tc-mode "")) "" tc-mode))
         (cacc (if (or (null cache-dir) (equal cache-dir "")) nil (xal-cache-dir-access-err cache-dir))))
     (cond
       ((null ntgt)
@@ -8109,11 +8199,11 @@
                              ((eq pstat 'bad-out)
                               (values nil "Cannot stage XAO output under an untrusted or inaccessible directory"))
                              ((eq pstat 'ok)
-                              (let ((key (xal-compiler-cache-key ntgt bytes))
+                              (let ((key (xal-compiler-cache-key-tc ntgt tcm bytes))
                                     (sdir (if (and sinfo (eq (at sinfo 0) 'stage)) (at sinfo 1) nil)))
                                 (xal-build-manifest-private
                                   manifest-path out-elf
-                                  (vec nil key compiler-bin sec ntgt kp sdir bytes sinfo upaths)
+                                  (vec nil key compiler-bin sec ntgt kp sdir bytes sinfo upaths tcm)
                                   pdir wb-pair)))
                              (t
                               (let ((private-dir (xal-prepare-cache-dir cache-dir)))
@@ -8122,11 +8212,15 @@
                                   (bind (secret key-path serr) (xal-resolve-cache-secret-with-path)
                                     (if serr
                                       (values nil serr)
-                                      (let ((key (xal-compiler-cache-key ntgt bytes)))
+                                      (let ((key (xal-compiler-cache-key-tc ntgt tcm bytes)))
                                         (xal-build-manifest-private
                                           manifest-path out-elf
-                                          (vec nil key compiler-bin secret ntgt key-path nil bytes nil upaths)
+                                          (vec nil key compiler-bin secret ntgt key-path nil bytes nil upaths tcm)
                                           private-dir wb-pair)))))))))))))))))))))))
+
+;; Top-level incremental manifest builder defaulting to normal typechecking.
+(def xal-build-manifest-target (manifest-path out-elf compiler-bin cache-dir wb-pair target) (!io !fs !exec !actors !try)
+  (xal-build-manifest-target-tc manifest-path out-elf compiler-bin cache-dir wb-pair target ""))
 
 ;; Incremental manifest builder entrypoint defaulting to x86_64-linux.
 (def xal-build-manifest ((manifest-path str) (out-elf str) (compiler-bin str) (cache-dir str) (wb-pair xal-IntPair)) (!io !fs !exec !actors !try)
@@ -8147,7 +8241,7 @@
 ;; Execute the full incremental cache-miss pipeline: macro expansion, XSG8 sig scan, overlapped _stdlib + XIF1 interfaces, and parallel user .xao2 builds.
 (def xal-incr-pipeline (user-paths fstats src-map rt-x2 rt-hit rt-raw rt-seq-job
                         manifest-path out-elf compiler-bin comp-key compiler-label
-                        secret target is-a64 cache-dir nw bss-size t-scan0) (!io !fs !exec !actors !try)
+                        secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode) (!io !fs !exec !actors !try)
   (let ((n-user (xal-list-len user-paths)))
     ;; Full incremental path: cross-file macro expansion + _sigs_v8.bin + parallel scan + parallel compile
     (bind (eff-paths eff-fstats eff-src-map mac-err)
@@ -8224,7 +8318,7 @@
                                               (bind (user-x2s comp-jobs uhits umisses raws-map)
                                                       (xal-plan-all-objs
                                                         user-paths eff-paths hashes sizes sums
-                                                        (vec compiler-bin comp-key cache-dir gmap umap cmap secret ictx target)
+                                                        (vec compiler-bin comp-key cache-dir gmap umap cmap secret ictx (cons target tc-mode))
                                                         raws0)
                                                 (let ((uerr (xal-run-compile-jobs comp-jobs nw)))
                                                   (if uerr
@@ -8242,7 +8336,7 @@
 ;; Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
 (def xal-run-miss-build (user-paths fstats src-map mkey plan-path manifest-path out-elf
                          compiler-bin comp-key compiler-label secret target is-a64
-                         cache-dir nw bss-size t-tot0 t-scan0 stage-info) (!io !fs !exec !actors !try)
+                         cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
   (let* ((rt-x2 (xal-path-join cache-dir (cat "_runtime_" comp-key ".xao2")))
          (rt-raw (xal-read-authentic secret rt-x2))
          (rt-hit (not (null rt-raw)))
@@ -8259,7 +8353,7 @@
          (pres (xal-incr-pipeline
                  user-paths fstats src-map rt-x2 rt-hit rt-raw rt-seq-job
                  manifest-path out-elf compiler-bin comp-key compiler-label
-                 secret target is-a64 cache-dir nw bss-size t-scan0))
+                 secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode))
          (rt-err (xal-join-rt-actor rt-pid))
          (pipe-err (at pres 4)))
     (cond
@@ -8293,12 +8387,12 @@
 ;; Materialize the in-memory compiler bytes into a persistent content-addressed cache snapshot (or staging fallback) on plan miss, then run the build.
 (def xal-run-miss-with-compiler (user-paths fstats src-map mkey plan-path manifest-path out-elf
                                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info) (!io !fs !exec !actors !try)
+                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
   (cond
     ((not (null compiler-bin))
      (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
        compiler-bin comp-key compiler-label secret target is-a64
-       cache-dir nw bss-size t-tot0 t-scan0 stage-info))
+       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode))
     ((null comp-bytes)
      (progn (xal-cleanup-stage-info stage-info) (values nil "Cannot write the native compiler snapshot")))
     (t
@@ -8306,7 +8400,7 @@
        (if cached-snap
          (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
            cached-snap comp-key compiler-label secret target is-a64
-           cache-dir nw bss-size t-tot0 t-scan0 stage-info)
+           cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
          (bind (dir err) (xal-output-staging out-elf)
            (if err
              (progn (xal-cleanup-stage-info stage-info) (values nil err))
@@ -8316,7 +8410,7 @@
                  (bind (stats build-err)
                      (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
                        snapshot comp-key compiler-label secret target is-a64
-                       cache-dir nw bss-size t-tot0 t-scan0 stage-info)
+                       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
                    (xal-rm-temp-dir dir)
                    (values stats build-err))
                  (progn
@@ -8339,6 +8433,7 @@
          (comp-bytes (vec-get-or compiler 7 nil))
          (stage-info (vec-get-or compiler 8 nil))
          (pre-upaths (vec-get-or compiler 9 nil))
+         (tc-mode (vec-get-or compiler 10 ""))
          (target (xal-norm-target (if (or (null raw-target) (equal raw-target "")) "x86_64-linux" raw-target)))
          (is-a64 (equal target "aarch64-linux")))
     (cond
@@ -8388,7 +8483,7 @@
                                    (xal-run-miss-with-compiler
                                      user-paths fstats src-map mkey plan-path manifest-path out-elf
                                      compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-                                     cache-dir nw bss-size t-tot0 t-scan0 stage-info))))))))))))))))))))
+                                     cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode))))))))))))))))))))
 
 ;;; ============================================================================
 ;;; 10. Built-in Self-Test (--self-test: XAO1 + XAO2 + ELF64 + rc==42 + Sig Scan)
@@ -8535,10 +8630,10 @@
             (bind (_ov ok-ov) (xal-parse-int-slice "99999999999999999999" 0 20)
               (if ok-ov
                 "Self-test failed: integer overflow was not rejected"
-                (bind (_o1 e-w) (xal-parse-cli '("--workers" "65") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
+                (bind (_o1 e-w) (xal-parse-cli '("--workers" "65") (xal-default-cli-opts))
                   (if (null e-w)
                     "Self-test failed: --workers 65 was not rejected"
-                    (bind (_o2 e-b) (xal-parse-cli '("--bss-size" "268435457") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
+                    (bind (_o2 e-b) (xal-parse-cli '("--bss-size" "268435457") (xal-default-cli-opts))
                       (if (null e-b)
                         "Self-test failed: --bss-size > 256MiB was not rejected"
                         (let ((xif-err (let ((e1 (xal-run-self-test-xif))) (if e1 e1 (xal-run-self-test-xif-closure)))))
@@ -8789,7 +8884,83 @@
                        "Self-test failed: xal-iface-header-key missed apply-e !e -> (!io !e) invalidation")
                       ((or (not mn1) (not mn2) (equal kn1 kn2))
                        "Self-test failed: xal-iface-header-key missed no-ret apply-e !e -> (!io !e) invalidation")
-                      (t nil))))))))))))
+                      (t (xal-run-self-test-w8-fixes)))))))))))))
+
+;; Verify W8 linker fixes: string return type + !io cap scanning, sole-body !io/(!io) not misparsed as caps,
+;; untyped (values ...) XIF1 trigger, bit-16 clo-ok verification, CAP_CHECKED high-bit rejection at the
+;; XAO1, binary cchk, and link-check boundaries, the private-xao-v8 cache key bump, and the tc CLI flags.
+(def xal-run-self-test-w8-fixes ()
+  (let* ((s-str (xal-scan-sigs "(def f () -> \"i64\" !io (print 1))\n"))
+         (s-sb1 (xal-scan-sigs "(def f (!io) !io)\n"))
+         (s-sb2 (xal-scan-sigs "(def f () (!io))\n"))
+         (cm-str (at s-str 9))
+         (cm-sb1 (at s-sb1 9))
+         (cm-sb2 (at s-sb2 9))
+         (mv-src "(def get-p () (values 1 2))\n")
+         (base-opts (xal-default-cli-opts))
+         (x6-after (xal-xao6-cmd (list "comp" "--call" "xa-compile-xao-air-x64" "--strict-types" "--arg" "u0")))
+         (x6-notc (xal-xao6-cmd (list "comp" "--call" "xa-compile-xao-a64" "--no-typecheck" "--arg" "u0")))
+         (x6-before (xal-xao6-cmd (list "comp" "--strict-types" "--call" "xa-compile-xao-air-x64" "--arg" "u0")))
+         (x6-val-skip (xal-xao6-cmd (list "comp" "--arg" "--call" "xa-compile-xao-air-x64")))
+         (cchk-ok (put (map) "noisy" 65537))
+         (cchk-hi (put (map) "noisy" 131073))
+         (cchk-hi-clo (put (map) "noisy" 196609))
+         (cchk-mid (put (map) "noisy" 513))
+         (cchk-bare (put (map) "noisy" 65536))
+         (cchk-neg (put (map) "noisy" -1))
+         (cexp-io (put (map) "noisy" (cons 1 1)))
+         (want-bad "Link error: invalid CAP_CHECKED mask for noisy")
+         (bin-ok (bytes-concat (list (bytes-u32 5) "noisy" (bytes-u32 65537) (bytes-u32 0))))
+         (bin-hi17 (bytes-concat (list (bytes-u32 5) "noisy" (bytes-u32 131073) (bytes-u32 0))))
+         (bin-hi63 (bytes-concat (list (bytes-u32 5) "noisy" (bytes-u32 1) (bytes-u32 2147483648))))
+         (bin-short (bytes-concat (list (bytes-u32 5) "noisy" (bytes-u32 65537))))
+         (xao1-hi "XAO1 o_hi_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED noisy 131073\nEND\n")
+         (key-v7 (xal-hash16-multi (list "private-xao-v7" "x86_64-linux" (sha256 "same"))))
+         (key-v8 (xal-compiler-cache-key "x86_64-linux" "same"))
+         (key-strict (xal-compiler-cache-key-tc "x86_64-linux" "strict" "same"))
+         (key-notc (xal-compiler-cache-key-tc "x86_64-linux" "notc" "same")))
+    (bind (kmv mmv) (xal-iface-header-key mv-src "mv1")
+      (bind (op1 e1) (xal-parse-cli (list "--strict-types") base-opts)
+        (bind (op2 e2) (xal-parse-cli (list "--strict-types" "--no-typecheck") base-opts)
+          (bind (op3 e3) (xal-parse-cli (list "--no-typecheck") base-opts)
+            (bind (_op4 e4) (xal-parse-cli (list "--no-typecheck" "--strict-types") base-opts)
+              (bind (_xo e-xao1-hi) (xal-parse-xao1 xao1-hi)
+                (cond
+                  ((not (fx= (get cm-str "f") 1))
+                   "Self-test failed: XSG8 missed !io after string literal return type")
+                  ((or (has cm-sb1 "f") (has cm-sb2 "f"))
+                   "Self-test failed: XSG8 misparsed sole-body !io or (!io) as capability clause")
+                  ((or (not (xal-unit-may-have-iface-p mv-src)) (not mmv) (not (equal kmv "mv1")))
+                   "Self-test failed: untyped (values ...) must trigger XIF1 extraction")
+                  ((not (null (xal-check-one-cap 'clo "noisy" 0 nil cchk-ok cexp-io)))
+                   "Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass")
+                  ((or (not (equal (xal-check-one-cap 'clo "noisy" 0 nil cchk-hi cexp-io) want-bad))
+                       (not (equal (xal-check-one-cap 'clo "noisy" 0 nil cchk-hi-clo cexp-io) want-bad))
+                       (not (equal (xal-check-one-cap 'fn "noisy" 0 nil cchk-mid cexp-io) want-bad))
+                       (not (equal (xal-check-one-cap 'clo "noisy" 0 nil cchk-bare cexp-io) want-bad))
+                       (not (equal (xal-check-one-cap 'fn "noisy" 1 nil cchk-neg cexp-io) want-bad)))
+                   "Self-test failed: xal-check-one-cap did not reject unvalidated CAP_CHECKED bits")
+                  ((null e-xao1-hi)
+                   "Self-test failed: xal-parse-xao1 did not reject high-bit CAP_CHECKED")
+                  ((or (not (xal-validate-cchk-bin bin-ok 0 (len bin-ok)))
+                       (xal-validate-cchk-bin bin-hi17 0 (len bin-hi17))
+                       (xal-validate-cchk-bin bin-hi63 0 (len bin-hi63))
+                       (xal-validate-cchk-bin bin-short 0 (len bin-short)))
+                   "Self-test failed: xal-validate-cchk-bin did not reject high-bit, u64-hi, or truncated CAP_CHECKED")
+                  ((or (equal key-v8 key-v7) (equal key-v8 key-strict)
+                       (equal key-v8 key-notc) (equal key-strict key-notc))
+                   "Self-test failed: private-xao-v8 cache key did not invalidate v7 or isolate tc-mode")
+                  ((or (not (equal x6-after (list "comp" "--call" "xa-compile-xao7-air-x64" "--strict-types" "--arg" "u0")))
+                       (not (equal x6-notc (list "comp" "--call" "xa-compile-xao7-a64" "--no-typecheck" "--arg" "u0")))
+                       (not (equal x6-before (list "comp" "--strict-types" "--call" "xa-compile-xao7-air-x64" "--arg" "u0")))
+                       (not (null x6-val-skip)))
+                   "Self-test failed: xal-xao6-cmd did not preserve XAO7 fast path with tc flags")
+                  ((or e1 (not (equal (at op1 9) "strict"))
+                       e3 (not (equal (at op3 9) "notc")))
+                   "Self-test failed: xal-parse-cli did not accept --strict-types / --no-typecheck")
+                  ((or (null e2) (null e4))
+                   "Self-test failed: xal-parse-cli did not reject --strict-types with --no-typecheck")
+                  (t nil))))))))))
 
 ;; Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
 ;; pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips
@@ -9297,56 +9468,72 @@
 ;;; 11. CLI Argument Parsing & Exported Entry Point (xa-cli-main)
 ;;; ============================================================================
 
-;;; Options vec (9 slots):
-;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target
-;; Parse alien-link CLI flags into the 9-slot options vector, validating target, worker count (0..64), and BSS size.
+;;; Options vec (10 slots):
+;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
+;; Construct the default 10-slot CLI options vector expected by xal-parse-cli.
+(def- xal-default-cli-opts () -> vec
+  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
+
+;; Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode.
 (def xal-parse-cli ((args xal-StrList) (opts vec))
-  (if (null args)
-    (values opts nil)
-    (let ((flag (car args))
-          (rem (cdr args)))
-      (cond
-        ((or (equal flag "--help") (equal flag "-h"))
-         (values 'help nil))
-        ((equal flag "--self-test")
-         (xal-parse-cli rem (put opts 7 t)))
-        ((equal flag "--json")
-         (xal-parse-cli rem (put opts 6 t)))
-        ((equal flag "--manifest")
-         (if (null rem) (values nil "Missing value for --manifest")
-           (xal-parse-cli (cdr rem) (put opts 0 (car rem)))))
-        ((equal flag "--out-elf")
-         (if (null rem) (values nil "Missing value for --out-elf")
-           (xal-parse-cli (cdr rem) (put opts 1 (car rem)))))
-        ((equal flag "--compiler")
-         (if (null rem) (values nil "Missing value for --compiler")
-           (xal-parse-cli (cdr rem) (put opts 2 (car rem)))))
-        ((equal flag "--cache-dir")
-         (if (null rem) (values nil "Missing value for --cache-dir")
-           (xal-parse-cli (cdr rem) (put opts 3 (car rem)))))
-        ((equal flag "--target")
-         (if (null rem)
-           (values nil "Missing value for --target")
-           (let ((ntgt (xal-norm-target (car rem))))
-             (if ntgt
-               (xal-parse-cli (cdr rem) (put opts 8 ntgt))
-               (values nil (cat "Invalid --target (expected x86_64-linux or aarch64-linux): " (car rem)))))))
-        ((equal flag "--workers")
-         (if (null rem)
-           (values nil "Missing value for --workers")
-           (bind (w ok) (xal-parse-int-slice (car rem) 0 (len (car rem)))
-             (if (and ok (fx>= w 0) (fx<= w 64))
-               (xal-parse-cli (cdr rem) (put opts 4 w))
-               (values nil (cat "Invalid --workers (must be 0..64): " (car rem)))))))
-        ((equal flag "--bss-size")
-         (if (null rem)
-           (values nil "Missing value for --bss-size")
-           (bind (b ok) (xal-parse-int-slice (car rem) 0 (len (car rem)))
-             (if (and ok (fx>= b 0) (fx<= b 268435456))
-               (xal-parse-cli (cdr rem) (put opts 5 b))
-               (values nil (cat "Invalid --bss-size (must be 0..268435456): " (car rem)))))))
-        (t
-         (values nil (cat "Unknown argument: " flag)))))))
+  (cond
+    ((fx< (len opts) 10)
+     (values nil "Internal error: xal-parse-cli requires a 10-slot options vector"))
+    ((null args)
+     (values opts nil))
+    (t
+     (let ((flag (car args))
+           (rem (cdr args)))
+       (cond
+         ((or (equal flag "--help") (equal flag "-h"))
+          (values 'help nil))
+         ((equal flag "--self-test")
+          (xal-parse-cli rem (put opts 7 t)))
+         ((equal flag "--json")
+          (xal-parse-cli rem (put opts 6 t)))
+         ((equal flag "--strict-types")
+          (if (equal (at opts 9) "notc")
+            (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")
+            (xal-parse-cli rem (put opts 9 "strict"))))
+         ((equal flag "--no-typecheck")
+          (if (equal (at opts 9) "strict")
+            (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")
+            (xal-parse-cli rem (put opts 9 "notc"))))
+         ((equal flag "--manifest")
+          (if (null rem) (values nil "Missing value for --manifest")
+            (xal-parse-cli (cdr rem) (put opts 0 (car rem)))))
+         ((equal flag "--out-elf")
+          (if (null rem) (values nil "Missing value for --out-elf")
+            (xal-parse-cli (cdr rem) (put opts 1 (car rem)))))
+         ((equal flag "--compiler")
+          (if (null rem) (values nil "Missing value for --compiler")
+            (xal-parse-cli (cdr rem) (put opts 2 (car rem)))))
+         ((equal flag "--cache-dir")
+          (if (null rem) (values nil "Missing value for --cache-dir")
+            (xal-parse-cli (cdr rem) (put opts 3 (car rem)))))
+         ((equal flag "--target")
+          (if (null rem)
+            (values nil "Missing value for --target")
+            (let ((ntgt (xal-norm-target (car rem))))
+              (if ntgt
+                (xal-parse-cli (cdr rem) (put opts 8 ntgt))
+                (values nil (cat "Invalid --target (expected x86_64-linux or aarch64-linux): " (car rem)))))))
+         ((equal flag "--workers")
+          (if (null rem)
+            (values nil "Missing value for --workers")
+            (bind (w ok) (xal-parse-int-slice (car rem) 0 (len (car rem)))
+              (if (and ok (fx>= w 0) (fx<= w 64))
+                (xal-parse-cli (cdr rem) (put opts 4 w))
+                (values nil (cat "Invalid --workers (must be 0..64): " (car rem)))))))
+         ((equal flag "--bss-size")
+          (if (null rem)
+            (values nil "Missing value for --bss-size")
+            (bind (b ok) (xal-parse-int-slice (car rem) 0 (len (car rem)))
+              (if (and ok (fx>= b 0) (fx<= b 268435456))
+                (xal-parse-cli (cdr rem) (put opts 5 b))
+                (values nil (cat "Invalid --bss-size (must be 0..268435456): " (car rem)))))))
+         (t
+          (values nil (cat "Unknown argument: " flag))))))))
 
 ;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte for JSON escaping.
 (def xalj-hex-nibble ((v i64)) -> str
@@ -10073,10 +10260,10 @@
                            (k-x64 (xal-compiler-cache-key "x86_64-linux" "same"))
                            (k-a64 (xal-compiler-cache-key "aarch64-linux" "same"))
                            (fake-fs (list (vec 0 "a.aln" 1 0 (xal-hash16 "x")))))
-                      (bind (cli-a64 cli-err1) (xal-parse-cli '("--target" "arm64-linux") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
-                        (bind (_cli-bad cli-err2) (xal-parse-cli '("--target" "riscv64-linux") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
-                          (bind (_cli-be cli-err3) (xal-parse-cli '("--backend" "elf") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
-                            (bind (_cli-xa cli-err4) (xal-parse-cli '("--target" "x86_64-linux-air") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
+                      (bind (cli-a64 cli-err1) (xal-parse-cli '("--target" "arm64-linux") (xal-default-cli-opts))
+                        (bind (_cli-bad cli-err2) (xal-parse-cli '("--target" "riscv64-linux") (xal-default-cli-opts))
+                          (bind (_cli-be cli-err3) (xal-parse-cli '("--backend" "elf") (xal-default-cli-opts))
+                            (bind (_cli-xa cli-err4) (xal-parse-cli '("--target" "x86_64-linux-air") (xal-default-cli-opts))
                                 (cond
                                   ((not (fx= w-far-bl 2483027972))
                                    (cat "a64 veneer bl mismatch: " (str w-far-bl)))
@@ -10721,7 +10908,7 @@
 
 ;; Return the single-line CLI usage string for alien-link.
 (def xal-usage-line () -> str
-  "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help")
+  "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help")
 
 ;; Check whether the leading CLI argument requests help (--help or -h).
 (def xal-help-arg-p ((cli-args xal-StrList)) -> bool
@@ -10734,7 +10921,7 @@
          (cli-args (if (null argv) nil (cdr argv))))
     (if (xal-help-arg-p cli-args)
       (progn (print (xal-usage-line)) 0)
-      (bind (opts perr) (xal-parse-cli cli-args (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
+      (bind (opts perr) (xal-parse-cli cli-args (xal-default-cli-opts))
         (cond
           (perr (progn (print (cat "ERROR: " perr)) 1))
           ((eq opts 'help) (progn (print (xal-usage-line)) 0))
@@ -10762,6 +10949,7 @@
                   (workers (at opts 4))
                   (bss-sz (at opts 5))
                   (as-json (at opts 6))
+                  (tc-mode (at opts 9))
                   (target (at opts 8)))
              (cond
                ((or (equal man "") (equal out-elf "") (equal comp ""))
@@ -10770,7 +10958,7 @@
                   1))
                (t
                 (let ((cdir (if (equal cdir0 "") (xal-path-join (xal-path-dirname out-elf) ".xao_cache") cdir0)))
-                  (bind (st berr) (xal-build-manifest-target man out-elf comp cdir (cons workers bss-sz) target)
+                  (bind (st berr) (xal-build-manifest-target-tc man out-elf comp cdir (cons workers bss-sz) target tc-mode)
                     (if berr
                       (progn (print (cat "ERROR: " berr)) 1)
                       (progn

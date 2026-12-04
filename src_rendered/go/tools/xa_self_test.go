@@ -9302,7 +9302,7 @@ func xatRtfixErrCases() any {
 		[]any{
 			"jit-call",
 			"(xa-jit-call \"(def f () 1)\" \"f\" nil)",
-			"JIT compiler is not available in this binary",
+			"JIT compiler not available in binary",
 		},
 		[]any{"funcall-arity", "(funcall (hide sq) 1)", "Arity mismatch: sq expects 2 arguments, got 1"},
 		[]any{
