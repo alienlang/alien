@@ -9250,6 +9250,10 @@ function xaBeA64PeepAligned8LblP(lbl) {
               case 115n:
               {
                 switch (n) {
+                  case 10n:
+                  {
+                    return al_equal(lbl, "rt_shm_tab");
+                  }
                   case 11n:
                   {
                     return al_equal(lbl, "rt_sym_lock");
@@ -9261,6 +9265,10 @@ function xaBeA64PeepAligned8LblP(lbl) {
                   case 14n:
                   {
                     return al_equal(lbl, "rt_sym_buckets");
+                  }
+                  case 17n:
+                  {
+                    return al_equal(lbl, "rt_shm_generation");
                   }
                   case 19n:
                   {
@@ -13527,7 +13535,7 @@ function xaBeA64RtNogcP(rtName) {
     }
     case 19n:
     {
-      return al_equal(rtName, "rt_b_recv_stash_put");
+      return (al_equal(rtName, "rt_b_recv_stash_put") || al_equal(rtName, "rt_b_shm_ring_close"));
     }
     case 20n:
     {
@@ -13537,7 +13545,10 @@ function xaBeA64RtNogcP(rtName) {
           al_equal(rtName, "rt_b_map_get_sym_raw") ||
           (
             al_equal(rtName, "rt_b_map_has_sym_raw") ||
-            (al_equal(rtName, "rt_b_bytes_find_byte") || al_equal(rtName, "rt_b_recv_stash_take"))
+            (
+              al_equal(rtName, "rt_b_bytes_find_byte") ||
+              (al_equal(rtName, "rt_b_recv_stash_take") || al_equal(rtName, "rt_b_shm_ring_attach"))
+            )
           )
         )
       );
@@ -13897,6 +13908,8 @@ function xaBeA64RtFixedArity1(rtName) {
         al_equal(rtName, "rt_b_f64_vec_scale") ||
         al_equal(rtName, "rt_b_write_elf_raw"))) {
         return 2n;
+      } else if (al_equal(rtName, "rt_b_shm_ring_call")) {
+        return 3n;
       } else {
         return -1n;
       }
@@ -13907,6 +13920,7 @@ function xaBeA64RtFixedArity1(rtName) {
         al_equal(rtName, "rt_b_map_from_pairs") ||
         al_equal(rtName, "rt_b_proc_read_line") ||
         al_equal(rtName, "rt_b_recv_stash_put") ||
+        al_equal(rtName, "rt_b_shm_ring_close") ||
         al_equal(rtName, "rt_b_unix_read_line"))) {
         return 1n;
       } else if ((al_equal(rtName, "rt_str_range_to_str") || al_equal(rtName, "rt_str_range_to_sym"))) {
@@ -13921,7 +13935,8 @@ function xaBeA64RtFixedArity1(rtName) {
     {
       if (al_equal(rtName, "rt_b_recv_stash_take")) {
         return 0n;
-      } else if ((al_equal(rtName, "rt_b_slice_to_string") ||
+      } else if ((al_equal(rtName, "rt_b_shm_ring_attach") ||
+        al_equal(rtName, "rt_b_slice_to_string") ||
         al_equal(rtName, "rt_b_slice_to_symbol") ||
         al_equal(rtName, "rt_b_string_downcase"))) {
         return 1n;
@@ -33256,6 +33271,10 @@ function xaBeA64RtDataGlobalsBase() {
     [sym("u64"), 0n],
     [sym("lbl"), "rt_unix_fd_tab"],
     [sym("zeros"), 32768n],
+    [sym("lbl"), "rt_shm_generation"],
+    [sym("u64"), 0n],
+    [sym("lbl"), "rt_shm_tab"],
+    [sym("zeros"), 2048n],
     [sym("lbl"), "rt_proc_lock"],
     [sym("u64"), 0n],
     [sym("lbl"), "rt_proc_generation"],

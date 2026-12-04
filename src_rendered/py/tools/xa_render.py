@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1462 fns, 0 structs | 105 effectful]
+# [Alien pure view (python) | 1468 fns, 0 structs | 105 effectful]
 # effects: sys-exec=53, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -791,6 +791,42 @@ def xar_atom_end(s, i, n, from_):
     else:
         return bytes_scan_atom(s, from_)
 
+# Skip a balanced S-expression body (starting with `depth >= 1` inside `(`) using native scanners.
+# local
+def xar_fast_skip_sexpr(src: str, idx: int, n: int, depth: int) -> int:
+    p = bytes_skip_ws(src, idx)
+    if (p >= n):
+        return n
+    else:
+        cc = al_at(src, p)
+        if al_num_eq(cc, 41):
+            if (depth <= 1):
+                return al_wrap((p + 1))
+            else:
+                return xar_fast_skip_sexpr(src, al_wrap((p + 1)), n, al_wrap((depth - 1)))
+        elif al_num_eq(cc, 40):
+            return xar_fast_skip_sexpr(src, al_wrap((p + 1)), n, al_wrap((depth + 1)))
+        elif al_num_eq(cc, 59):
+            nl = bytes_find_byte(src, al_wrap((p + 1)), 10)
+            if (nl < 0):
+                return n
+            else:
+                return xar_fast_skip_sexpr(src, al_wrap((nl + 1)), n, depth)
+        elif al_num_eq(cc, 34):
+            return xar_fast_skip_sexpr(src, xar_cs_skip_str(src, al_wrap((p + 1)), n), n, depth)
+        elif al_num_eq(cc, 124):
+            return xar_fast_skip_sexpr(src, xar_bar_end(src, al_wrap((p + 1)), n), n, depth)
+        elif (al_num_eq(cc, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
+            return xar_fast_skip_sexpr(src, al_wrap((p + 2)), n, al_wrap((depth + 1)))
+        elif (al_num_eq(cc, 39) or al_num_eq(cc, 96)):
+            return xar_fast_skip_sexpr(src, al_wrap((p + 1)), n, depth)
+        elif al_num_eq(cc, 44):
+            step = (2 if ((al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 64)) else 1)
+            return xar_fast_skip_sexpr(src, al_wrap((p + step)), n, depth)
+        else:
+            end = bytes_scan_atom(src, al_wrap((p + 1)))
+            return xar_fast_skip_sexpr(src, (al_wrap((p + 1)) if (end <= p) else end), n, depth)
+
 # Reader: the compiler's own builtin parse-lisp (authoritative). The only adaptation is the renderer's AST convention for
 # vector literals: #(a b) is carried as (__xa_vec_lit a b).
 # Tail-recursively rewrite vector literals inside a cons list (preserving dotted tails) into
@@ -826,18 +862,17 @@ def xar_lc_first(msg):
         return msg
 
 # Zero-allocation check: does parsed AST contain any vector literal #( ... )?
-def xar_has_vec_loop(stk):
-    if (stk is None):
-        return None
-    else:
-        x = head(stk)
-        rem = tail(stk)
-        if vecp(x):
+def xar_has_vec_loop(x):
+    if pairp(x):
+        a = head(x)
+        if (vecp(a) or (pairp(a) and al_truthy(xar_has_vec_loop(a)))):
             return True
-        elif pairp(x):
-            return xar_has_vec_loop(cons(head(x), cons(tail(x), rem)))
         else:
-            return xar_has_vec_loop(rem)
+            return xar_has_vec_loop(tail(x))
+    elif vecp(x):
+        return True
+    else:
+        return None
 
 # Parse Alien source via pure `try-parse-lisp`, normalizing vector literals and
 # lower-casing error text.
@@ -849,7 +884,7 @@ def xar_parse_lisp(src: str) -> XarParseRes:
             True,
             (
                 ast
-                if ((string_find(src, "#(", 0) < 0) or (not al_truthy(xar_has_vec_loop([ast]))))
+                if ((string_find(src, "#(", 0) < 0) or (not al_truthy(xar_has_vec_loop(ast))))
                 else xar_vl(ast)
             )
         )
@@ -3344,11 +3379,17 @@ def xar_scan_decl_cases_loop(src: str, idx: int, n: int, depth: int, kind: int, 
             )
             return xar_scan_decl_cases_loop(src, end, n, depth, nkind, inmod, None, cases)
         elif (al_num_eq(cc, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
-            nkind = (0 if al_num_eq(depth, 0) else (6 if (al_num_eq(depth, d_top) and al_num_eq(kind, 4)) else (0 if (al_num_eq(depth, d_top) and (al_num_eq(kind, 1) or al_num_eq(kind, 2) or al_num_eq(kind, 3))) else kind)))
-            return xar_scan_decl_cases_loop(src, al_wrap((p + 2)), n, al_wrap((depth + 1)), nkind, inmod, None, cases)
+            if al_num_eq(depth, 0):
+                return xar_scan_decl_cases_loop(src, xar_fast_skip_sexpr(src, al_wrap((p + 2)), n, 1), n, 0, 0, None, None, cases)
+            else:
+                nkind = (6 if (al_num_eq(depth, d_top) and al_num_eq(kind, 4)) else (0 if (al_num_eq(depth, d_top) and (al_num_eq(kind, 1) or al_num_eq(kind, 2) or al_num_eq(kind, 3))) else kind))
+                return xar_scan_decl_cases_loop(src, al_wrap((p + 2)), n, al_wrap((depth + 1)), nkind, inmod, None, cases)
         elif al_num_eq(cc, 40):
-            nkind = ((0 if al_truthy(quoted) else 1) if al_num_eq(depth, 0) else (1 if (al_num_eq(depth, 1) and al_num_eq(kind, 11)) else (7 if (al_num_eq(depth, d_top) and al_num_eq(kind, 2)) else (8 if (al_num_eq(depth, d_top) and al_num_eq(kind, 3)) else (5 if (al_num_eq(depth, d_top) and al_num_eq(kind, 4)) else (0 if (al_num_eq(depth, d_top) and (al_num_eq(kind, 1) or al_num_eq(kind, 2) or al_num_eq(kind, 3))) else (6 if (al_num_eq(depth, d_hdr) and al_num_eq(kind, 5)) else kind)))))))
-            return xar_scan_decl_cases_loop(src, al_wrap((p + 1)), n, al_wrap((depth + 1)), nkind, inmod, None, cases)
+            if (al_num_eq(depth, 0) and al_truthy(quoted)):
+                return xar_scan_decl_cases_loop(src, xar_fast_skip_sexpr(src, al_wrap((p + 1)), n, 1), n, 0, 0, None, None, cases)
+            else:
+                nkind = (1 if al_num_eq(depth, 0) else (1 if (al_num_eq(depth, 1) and al_num_eq(kind, 11)) else (7 if (al_num_eq(depth, d_top) and al_num_eq(kind, 2)) else (8 if (al_num_eq(depth, d_top) and al_num_eq(kind, 3)) else (5 if (al_num_eq(depth, d_top) and al_num_eq(kind, 4)) else (0 if (al_num_eq(depth, d_top) and (al_num_eq(kind, 1) or al_num_eq(kind, 2) or al_num_eq(kind, 3))) else (6 if (al_num_eq(depth, d_hdr) and al_num_eq(kind, 5)) else kind)))))))
+                return xar_scan_decl_cases_loop(src, al_wrap((p + 1)), n, al_wrap((depth + 1)), nkind, inmod, None, cases)
         elif al_num_eq(cc, 41):
             if (depth <= 0):
                 return xar_scan_decl_cases_loop(src, al_wrap((p + 1)), n, 0, 0, None, None, cases)
@@ -3365,17 +3406,20 @@ def xar_scan_decl_cases_loop(src: str, idx: int, n: int, depth: int, kind: int, 
             if (al_num_eq(depth, d_top) and al_num_eq(kind, 1)):
                 low = string_downcase(al_sub(src, p, end))
                 nk = (2 if al_equal(low, "data") else (3 if (al_equal(low, "struct") or al_equal(low, "defstruct") or al_equal(low, "type")) else (10 if (al_num_eq(depth, 1) and al_equal(low, "module")) else 0)))
-                return xar_scan_decl_cases_loop(src, end, n, depth, nk, inmod, None, cases)
+                if al_num_eq(nk, 0):
+                    return xar_scan_decl_cases_loop(src, xar_fast_skip_sexpr(src, end, n, 1), n, (1 if al_truthy(inmod) else 0), (11 if al_truthy(inmod) else 0), inmod, None, cases)
+                else:
+                    return xar_scan_decl_cases_loop(src, end, n, depth, nk, inmod, None, cases)
             elif (al_num_eq(depth, 1) and al_num_eq(kind, 10)):
                 return xar_scan_decl_cases_loop(src, end, n, depth, 11, True, None, cases)
             elif (al_num_eq(depth, d_top) and al_num_eq(kind, 2)):
                 return xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_top) and al_num_eq(kind, 3)):
-                return xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, xar_decl_case_put(src, p, end, cases))
+                return xar_scan_decl_cases_loop(src, xar_fast_skip_sexpr(src, end, n, 1), n, (1 if al_truthy(inmod) else 0), (11 if al_truthy(inmod) else 0), inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_hdr) and al_num_eq(kind, 7)):
                 return xar_scan_decl_cases_loop(src, end, n, depth, 9, inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_hdr) and al_num_eq(kind, 8)):
-                return xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, xar_decl_case_put(src, p, end, cases))
+                return xar_scan_decl_cases_loop(src, xar_fast_skip_sexpr(src, end, n, 2), n, (1 if al_truthy(inmod) else 0), (11 if al_truthy(inmod) else 0), inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_top) and al_num_eq(kind, 4)):
                 return xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, xar_decl_case_put(src, p, end, cases))
             elif (al_num_eq(depth, d_hdr) and al_num_eq(kind, 5)):
@@ -3533,20 +3577,27 @@ def xar_scan_docblocks_loop(src, idx, n, depth, mod_st, top_idx, sub_idx, quoted
             nsub = (al_wrap((sub_idx + 1)) if (al_num_eq(depth, 1) and al_num_eq(mod_st, 3)) else sub_idx)
             return xar_scan_docblocks_loop(src, nxt, n, depth, nmod, ntop, nsub, None, None, None, docmap)
         elif (al_num_eq(cc, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
-            nmod = (0 if al_num_eq(depth, 0) else (0 if (al_num_eq(depth, 1) and (al_num_eq(mod_st, 1) or al_num_eq(mod_st, 2))) else mod_st))
-            return xar_scan_docblocks_loop(src, al_wrap((p + 2)), n, al_wrap((depth + 1)), nmod, top_idx, sub_idx, None, None, None, docmap)
+            if al_num_eq(depth, 0):
+                return xar_scan_docblocks_loop(src, xar_fast_skip_sexpr(src, al_wrap((p + 2)), n, 1), n, 0, 0, al_wrap((top_idx + 1)), 0, None, None, None, docmap)
+            elif (al_num_eq(depth, 1) and al_num_eq(mod_st, 3)):
+                return xar_scan_docblocks_loop(src, xar_fast_skip_sexpr(src, al_wrap((p + 2)), n, 1), n, 1, 3, top_idx, al_wrap((sub_idx + 1)), None, None, None, docmap)
+            else:
+                nmod = (0 if (al_num_eq(depth, 1) and (al_num_eq(mod_st, 1) or al_num_eq(mod_st, 2))) else mod_st)
+                return xar_scan_docblocks_loop(src, al_wrap((p + 2)), n, al_wrap((depth + 1)), nmod, top_idx, sub_idx, None, None, None, docmap)
         elif al_num_eq(cc, 40):
             if al_num_eq(depth, 0):
-                dm2 = (docmap if al_truthy(quoted) else xar_doc_put(docmap, ("t:" + str(top_idx)), pend))
-                nmod = (0 if al_truthy(quoted) else 1)
-                return xar_scan_docblocks_loop(src, al_wrap((p + 1)), n, 1, nmod, top_idx, 0, None, None, None, dm2)
+                if al_truthy(quoted):
+                    return xar_scan_docblocks_loop(src, xar_fast_skip_sexpr(src, al_wrap((p + 1)), n, 1), n, 0, 0, al_wrap((top_idx + 1)), 0, None, None, None, docmap)
+                else:
+                    dm2 = xar_doc_put(docmap, ("t:" + str(top_idx)), pend)
+                    return xar_scan_docblocks_loop(src, al_wrap((p + 1)), n, 1, 1, top_idx, 0, None, None, None, dm2)
             elif (al_num_eq(depth, 1) and al_num_eq(mod_st, 3)):
                 dm2 = (
                     docmap
                     if al_truthy(quoted)
                     else xar_doc_put(docmap, ("m:" + str(top_idx) + ":" + str(sub_idx)), pend)
                 )
-                return xar_scan_docblocks_loop(src, al_wrap((p + 1)), n, 2, 3, top_idx, sub_idx, None, None, None, dm2)
+                return xar_scan_docblocks_loop(src, xar_fast_skip_sexpr(src, al_wrap((p + 1)), n, 1), n, 1, 3, top_idx, al_wrap((sub_idx + 1)), None, None, None, dm2)
             else:
                 nmod = (0 if (al_num_eq(depth, 1) and (al_num_eq(mod_st, 1) or al_num_eq(mod_st, 2))) else mod_st)
                 return xar_scan_docblocks_loop(src, al_wrap((p + 1)), n, al_wrap((depth + 1)), nmod, top_idx, sub_idx, None, None, None, docmap)
@@ -3567,8 +3618,10 @@ def xar_scan_docblocks_loop(src, idx, n, depth, mod_st, top_idx, sub_idx, quoted
             elif (al_num_eq(depth, 1) and al_num_eq(mod_st, 1)):
                 tok = al_sub(src, p, end)
                 low = string_downcase(tok)
-                nmod = (2 if (al_equal(low, "module") or al_equal(tok, "|module|")) else 0)
-                return xar_scan_docblocks_loop(src, end, n, 1, nmod, top_idx, 0, None, None, None, docmap)
+                if (al_equal(low, "module") or al_equal(tok, "|module|")):
+                    return xar_scan_docblocks_loop(src, end, n, 1, 2, top_idx, 0, None, None, None, docmap)
+                else:
+                    return xar_scan_docblocks_loop(src, xar_fast_skip_sexpr(src, end, n, 1), n, 0, 0, al_wrap((top_idx + 1)), 0, None, None, None, docmap)
             elif (al_num_eq(depth, 1) and al_num_eq(mod_st, 2)):
                 return xar_scan_docblocks_loop(src, end, n, 1, 3, top_idx, 0, None, None, None, docmap)
             elif (al_num_eq(depth, 1) and al_num_eq(mod_st, 3)):
@@ -11646,18 +11699,23 @@ def xar_cs_apply_pending(pending, fq, qq):
         return xar_cs_apply_pending_loop(reverse(pending), fq, qq)
 
 # Increment a parser-stack frame's element index and clear transient `ret-ty` state after consuming
-# one form.
+# one form, reusing the frame untouched once `expr` argument index >= 1 or in `raw` mode.
 def xar_cs_bump(fr):
+    fk = al_at(fr, 0)
+    fidx = al_at(fr, 1)
     ctx = al_at(fr, 5)
-    return [
-        al_at(fr, 0),
-        al_wrap((al_at(fr, 1) + 1)),
-        al_at(fr, 2),
-        al_at(fr, 3),
-        al_at(fr, 4),
-        (None if al_eq(ctx, sym("ret-ty")) else ctx),
-        al_at(fr, 6)
-    ]
+    if ((ctx is None) and (al_eq(fk, sym("raw")) or (al_eq(fk, sym("expr")) and (fidx >= 1)))):
+        return fr
+    else:
+        return [
+            fk,
+            al_wrap((fidx + 1)),
+            al_at(fr, 2),
+            al_at(fr, 3),
+            al_at(fr, 4),
+            (None if al_eq(ctx, sym("ret-ty")) else ctx),
+            al_at(fr, 6)
+        ]
 
 # Pop a completed S-expression frame in the source rewriter and propagate bound variables (`params`,
 # `bnds`, `pat`) into its parent.
@@ -11671,29 +11729,40 @@ def xar_cs_close_frame(stk):
             return None
         else:
             fk = al_at(fr, 0)
-            fextra = al_at(fr, 4)
             par = head(rem)
             pk = al_at(par, 0)
-            pidx = al_wrap((al_at(par, 1) + 1))
-            pq = al_at(par, 2)
-            pbound = al_at(par, 3)
-            pextra = al_at(par, 4)
-            pctx = (None if al_eq(al_at(par, 5), sym("ret-ty")) else al_at(par, 5))
-            pqq = al_at(par, 6)
-            npar = ((
-                [pk, pidx, pq, pbound, fextra, pctx, pqq]
-                if al_eq(pk, sym("bind"))
-                else [pk, pidx, pq, fextra, pextra, pctx, pqq]
-            ) if al_eq(fk, sym("params")) else ((
-                [pk, pidx, pq, pbound, fextra, pctx, pqq]
-                if (al_eq(pk, sym("params")) or al_eq(pk, sym("bnd")))
-                else [pk, pidx, pq, pbound, pextra, pctx, pqq]
-            ) if al_eq(fk, sym("param-pair")) else (([pk, pidx, pq, pbound, fextra, pctx, pqq] if al_eq(pk, sym("bnds")) else ([pk, pidx, pq, fextra, fextra, pctx, pqq] if al_eq(pk, sym("bnds-star")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])) if al_eq(fk, sym("bnd")) else ((
-                [pk, pidx, pq, fextra, pextra, pctx, pqq]
-                if (al_eq(pk, sym("let")) or al_eq(pk, sym("par-let")) or al_eq(pk, sym("let*")))
-                else [pk, pidx, pq, pbound, pextra, pctx, pqq]
-            ) if (al_eq(fk, sym("bnds")) or al_eq(fk, sym("bnds-star"))) else (([pk, pidx, pq, fextra, pextra, pctx, pqq] if al_eq(pk, sym("match-cl")) else ([pk, pidx, pq, pbound, fextra, pctx, pqq] if al_eq(pk, sym("pat")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])) if al_eq(fk, sym("pat")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])))))
-            return cons(npar, tail(rem))
+            if (al_eq(pk, sym("expr")) and
+                (al_at(par, 1) >= 1) and
+                (al_at(par, 5) is None) and
+                (not (al_eq(fk, sym("params")) or
+                    al_eq(fk, sym("param-pair")) or
+                    al_eq(fk, sym("bnd")) or
+                    al_eq(fk, sym("bnds")) or
+                    al_eq(fk, sym("bnds-star")) or
+                    al_eq(fk, sym("pat"))))):
+                return rem
+            else:
+                fextra = al_at(fr, 4)
+                pidx = al_wrap((al_at(par, 1) + 1))
+                pq = al_at(par, 2)
+                pbound = al_at(par, 3)
+                pextra = al_at(par, 4)
+                pctx = (None if al_eq(al_at(par, 5), sym("ret-ty")) else al_at(par, 5))
+                pqq = al_at(par, 6)
+                npar = ((
+                    [pk, pidx, pq, pbound, fextra, pctx, pqq]
+                    if al_eq(pk, sym("bind"))
+                    else [pk, pidx, pq, fextra, pextra, pctx, pqq]
+                ) if al_eq(fk, sym("params")) else ((
+                    [pk, pidx, pq, pbound, fextra, pctx, pqq]
+                    if (al_eq(pk, sym("params")) or al_eq(pk, sym("bnd")))
+                    else [pk, pidx, pq, pbound, pextra, pctx, pqq]
+                ) if al_eq(fk, sym("param-pair")) else (([pk, pidx, pq, pbound, fextra, pctx, pqq] if al_eq(pk, sym("bnds")) else ([pk, pidx, pq, fextra, fextra, pctx, pqq] if al_eq(pk, sym("bnds-star")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])) if al_eq(fk, sym("bnd")) else ((
+                    [pk, pidx, pq, fextra, pextra, pctx, pqq]
+                    if (al_eq(pk, sym("let")) or al_eq(pk, sym("par-let")) or al_eq(pk, sym("let*")))
+                    else [pk, pidx, pq, pbound, pextra, pctx, pqq]
+                ) if (al_eq(fk, sym("bnds")) or al_eq(fk, sym("bnds-star"))) else (([pk, pidx, pq, fextra, pextra, pctx, pqq] if al_eq(pk, sym("match-cl")) else ([pk, pidx, pq, pbound, fextra, pctx, pqq] if al_eq(pk, sym("pat")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])) if al_eq(fk, sym("pat")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])))))
+                return cons(npar, tail(rem))
 
 # Push a context-typed frame (`expr`, `params`, `bnds`, `pat`, `raw`, etc.) on `(` to track lexical
 # scope and quote nesting.
@@ -11734,162 +11803,169 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
         return (None, span_start, out)
     else:
         fr = head(stk)
-        rem = tail(stk)
         fk = al_at(fr, 0)
         fidx = al_at(fr, 1)
         fq = al_at(fr, 2)
-        fbound = al_at(fr, 3)
-        fextra = al_at(fr, 4)
-        fctx = al_at(fr, 5)
         fqq = al_at(fr, 6)
-        afq, aqq = xar_cs_apply_pending(pending, fq, fqq)
-        if (not (pending is None)):
-            return (cons(xar_cs_bump(fr), rem), span_start, out)
-        elif (afq > 0):
-            if (al_eq(fk, sym("params")) or (al_eq(fk, sym("param-pair")) and al_num_eq(fidx, 0))):
-                nm = xar_cs_bindable_sym(src, i, end)
-                if (nm is None):
-                    return (cons(xar_cs_bump(fr), rem), span_start, out)
-                else:
-                    return (cons([fk, al_wrap((fidx + 1)), fq, fbound, map_put(fextra, nm, True), fctx, fqq], rem), span_start, out)
-            elif (al_eq(fk, sym("bnds")) or al_eq(fk, sym("bnds-star"))):
-                nm = xar_cs_bindable_sym(src, i, end)
-                if (nm is None):
-                    return (cons(xar_cs_bump(fr), rem), span_start, out)
-                else:
-                    nextra = map_put(fextra, nm, True)
-                    nbound = (nextra if al_eq(fk, sym("bnds-star")) else fbound)
-                    return (cons([fk, al_wrap((fidx + 1)), fq, nbound, nextra, fctx, fqq], rem), span_start, out)
-            elif al_eq(fk, sym("pat")):
-                if al_num_eq(fidx, 0):
-                    hn = xar_cs_decode_sym(src, i, end)
-                    nctx = (
-                        sym("no-bind")
-                        if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, ":after"))
-                        else fctx
-                    )
-                    return (cons([fk, 1, fq, fbound, fextra, nctx, fqq], rem), span_start, out)
-                elif (not al_eq(fctx, sym("no-bind"))):
+        if ((pending is None) and
+            al_eq(fk, sym("expr")) and
+            (fidx >= 1) and
+            al_num_eq(fq, 0) and
+            al_num_eq(fqq, 0)):
+            return (stk, span_start, out)
+        else:
+            rem = tail(stk)
+            fbound = al_at(fr, 3)
+            fextra = al_at(fr, 4)
+            fctx = al_at(fr, 5)
+            afq, aqq = xar_cs_apply_pending(pending, fq, fqq)
+            if (not (pending is None)):
+                return (cons(xar_cs_bump(fr), rem), span_start, out)
+            elif (afq > 0):
+                if (al_eq(fk, sym("params")) or (al_eq(fk, sym("param-pair")) and al_num_eq(fidx, 0))):
                     nm = xar_cs_bindable_sym(src, i, end)
                     if (nm is None):
                         return (cons(xar_cs_bump(fr), rem), span_start, out)
                     else:
                         return (cons([fk, al_wrap((fidx + 1)), fq, fbound, map_put(fextra, nm, True), fctx, fqq], rem), span_start, out)
+                elif (al_eq(fk, sym("bnds")) or al_eq(fk, sym("bnds-star"))):
+                    nm = xar_cs_bindable_sym(src, i, end)
+                    if (nm is None):
+                        return (cons(xar_cs_bump(fr), rem), span_start, out)
+                    else:
+                        nextra = map_put(fextra, nm, True)
+                        nbound = (nextra if al_eq(fk, sym("bnds-star")) else fbound)
+                        return (cons([fk, al_wrap((fidx + 1)), fq, nbound, nextra, fctx, fqq], rem), span_start, out)
+                elif al_eq(fk, sym("pat")):
+                    if al_num_eq(fidx, 0):
+                        hn = xar_cs_decode_sym(src, i, end)
+                        nctx = (
+                            sym("no-bind")
+                            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, ":after"))
+                            else fctx
+                        )
+                        return (cons([fk, 1, fq, fbound, fextra, nctx, fqq], rem), span_start, out)
+                    elif (not al_eq(fctx, sym("no-bind"))):
+                        nm = xar_cs_bindable_sym(src, i, end)
+                        if (nm is None):
+                            return (cons(xar_cs_bump(fr), rem), span_start, out)
+                        else:
+                            return (cons([fk, al_wrap((fidx + 1)), fq, fbound, map_put(fextra, nm, True), fctx, fqq], rem), span_start, out)
+                    else:
+                        return (cons(xar_cs_bump(fr), rem), span_start, out)
                 else:
                     return (cons(xar_cs_bump(fr), rem), span_start, out)
-            else:
+            elif (aqq > 0):
+                if (al_eq(fk, sym("expr")) and al_num_eq(fidx, 0)):
+                    hn = xar_cs_decode_sym(src, i, end)
+                    if al_equal(hn, "quasiquote"):
+                        return (cons([sym("qq"), 1, 0, fbound, fextra, None, al_wrap((fqq + 1))], rem), span_start, out)
+                    elif (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")):
+                        return (cons([sym("uq"), 1, 0, fbound, fextra, None, al_wrap((fqq - 1))], rem), span_start, out)
+                    else:
+                        return (cons(xar_cs_bump(fr), rem), span_start, out)
+                else:
+                    return (cons(xar_cs_bump(fr), rem), span_start, out)
+            elif (al_eq(fk, sym("bnd")) and al_num_eq(fidx, 0)):
+                nm = xar_cs_bindable_sym(src, i, end)
+                if (nm is None):
+                    return (cons(xar_cs_bump(fr), rem), span_start, out)
+                else:
+                    return (cons([fk, 1, 0, fbound, map_put(fextra, nm, True), fctx, 0], rem), span_start, out)
+            elif (al_eq(fk, sym("match-cl")) and al_num_eq(fidx, 0)):
+                nm = xar_cs_bindable_sym(src, i, end)
+                if (nm is None):
+                    return (cons(xar_cs_bump(fr), rem), span_start, out)
+                else:
+                    return (cons([fk, 1, 0, map_put(fbound, nm, True), fextra, fctx, 0], rem), span_start, out)
+            elif (al_eq(fk, sym("case-cl")) and al_num_eq(fidx, 0)):
                 return (cons(xar_cs_bump(fr), rem), span_start, out)
-        elif (aqq > 0):
-            if (al_eq(fk, sym("expr")) and al_num_eq(fidx, 0)):
+            elif ((al_eq(fk, sym("defun")) or al_eq(fk, sym("lambda"))) and al_eq(fctx, sym("ret-ty"))):
+                return (cons([fk, al_wrap((fidx + 1)), 0, fbound, fextra, None, 0], rem), span_start, out)
+            elif ((al_eq(fk, sym("defun")) or al_eq(fk, sym("lambda"))) and
+                al_num_eq(fidx, (3 if al_eq(fk, sym("defun")) else 2))):
+                if al_equal(xar_cs_decode_sym(src, i, end), "->"):
+                    return (cons([fk, al_wrap((fidx + 1)), 0, fbound, fextra, sym("ret-ty"), 0], rem), span_start, out)
+                else:
+                    return (cons(xar_cs_bump(fr), rem), span_start, out)
+            elif (al_eq(fk, sym("expr")) and al_num_eq(fidx, 0)):
                 hn = xar_cs_decode_sym(src, i, end)
-                if al_equal(hn, "quasiquote"):
-                    return (cons([sym("qq"), 1, 0, fbound, fextra, None, al_wrap((fqq + 1))], rem), span_start, out)
-                elif (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")):
-                    return (cons([sym("uq"), 1, 0, fbound, fextra, None, al_wrap((fqq - 1))], rem), span_start, out)
+                is_bar = xar_cs_bar_tok_p(src, i, end)
+                if (al_equal(hn, "quote") or al_equal(hn, "export") or al_equal(hn, "import")):
+                    return (cons([fk, 1, 1, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "quasiquote"):
+                    return (cons([sym("qq"), 1, 0, fbound, fextra, None, 1], rem), span_start, out)
+                elif al_truthy(xar_str_eq2(hn, "defun", "def")):
+                    nfr = [sym("defun"), 1, 0, fbound, fextra, None, 0]
+                    if ((not al_truthy(is_bar)) and al_equal(hn, "defun")):
+                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "def", out))
+                    else:
+                        return (cons(nfr, rem), span_start, out)
+                elif al_truthy(xar_str_eq2(hn, "defun-local", "def-")):
+                    nfr = [sym("defun"), 1, 0, fbound, fextra, None, 0]
+                    if ((not al_truthy(is_bar)) and al_equal(hn, "defun-local")):
+                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "def-", out))
+                    else:
+                        return (cons(nfr, rem), span_start, out)
+                elif al_equal(hn, "defmacro"):
+                    return (cons([sym("defun"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "lambda"):
+                    return (cons([sym("lambda"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "let"):
+                    return (cons([sym("let"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "par-let"):
+                    return (cons([sym("par-let"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "let*"):
+                    return (cons([sym("let*"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_truthy(xar_str_eq2(hn, "mv-let", "bind")):
+                    nfr = [sym("bind"), 1, 0, fbound, fbound, None, 0]
+                    if ((not al_truthy(is_bar)) and al_equal(hn, "mv-let")):
+                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "bind", out))
+                    else:
+                        return (cons(nfr, rem), span_start, out)
+                elif al_equal(hn, "case"):
+                    return (cons([sym("case"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "match"):
+                    return (cons([sym("match"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "recv-match"):
+                    return (cons([sym("recv-match"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_truthy(xar_str_eq2(hn, "defstruct", "struct")):
+                    nfr = [sym("struct"), 1, 1, fbound, fextra, None, 0]
+                    if ((not al_truthy(is_bar)) and al_equal(hn, "defstruct")):
+                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "struct", out))
+                    else:
+                        return (cons(nfr, rem), span_start, out)
+                elif al_equal(hn, "data"):
+                    return (cons([sym("struct"), 1, 1, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "type"):
+                    return (cons([sym("struct"), 1, 1, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "make-map"):
+                    nfr = [sym("expr"), 1, 0, fbound, fextra, None, 0]
+                    if ((not al_truthy(is_bar)) and
+                        (not ("make-map" in fbound)) and
+                        (not ("make-map" in topfns)) and
+                        (not ("map" in fbound)) and
+                        (not ("map" in topfns)) and
+                        al_truthy((
+                            lambda nxt:
+                                (al_bool((nxt < n)) and al_bool(al_num_eq(al_at(src, nxt), 41)))
+                        )(xar_skip_ws(src, end, n)))):
+                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "map", out))
+                    else:
+                        return (cons(nfr, rem), span_start, out)
                 else:
-                    return (cons(xar_cs_bump(fr), rem), span_start, out)
+                    nfr = [sym("expr"), 1, 0, fbound, fextra, None, 0]
+                    rep = (None if al_truthy(is_bar) else xar_cs_rename_builtin(hn))
+                    if ((not (rep is None)) and
+                        (not (hn in fbound)) and
+                        (not (hn in topfns)) and
+                        (not (rep in fbound)) and
+                        (not (rep in topfns))):
+                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, rep, out))
+                    else:
+                        return (cons(nfr, rem), span_start, out)
             else:
                 return (cons(xar_cs_bump(fr), rem), span_start, out)
-        elif (al_eq(fk, sym("bnd")) and al_num_eq(fidx, 0)):
-            nm = xar_cs_bindable_sym(src, i, end)
-            if (nm is None):
-                return (cons(xar_cs_bump(fr), rem), span_start, out)
-            else:
-                return (cons([fk, 1, 0, fbound, map_put(fextra, nm, True), fctx, 0], rem), span_start, out)
-        elif (al_eq(fk, sym("match-cl")) and al_num_eq(fidx, 0)):
-            nm = xar_cs_bindable_sym(src, i, end)
-            if (nm is None):
-                return (cons(xar_cs_bump(fr), rem), span_start, out)
-            else:
-                return (cons([fk, 1, 0, map_put(fbound, nm, True), fextra, fctx, 0], rem), span_start, out)
-        elif (al_eq(fk, sym("case-cl")) and al_num_eq(fidx, 0)):
-            return (cons(xar_cs_bump(fr), rem), span_start, out)
-        elif ((al_eq(fk, sym("defun")) or al_eq(fk, sym("lambda"))) and al_eq(fctx, sym("ret-ty"))):
-            return (cons([fk, al_wrap((fidx + 1)), 0, fbound, fextra, None, 0], rem), span_start, out)
-        elif ((al_eq(fk, sym("defun")) or al_eq(fk, sym("lambda"))) and
-            al_num_eq(fidx, (3 if al_eq(fk, sym("defun")) else 2))):
-            if al_equal(xar_cs_decode_sym(src, i, end), "->"):
-                return (cons([fk, al_wrap((fidx + 1)), 0, fbound, fextra, sym("ret-ty"), 0], rem), span_start, out)
-            else:
-                return (cons(xar_cs_bump(fr), rem), span_start, out)
-        elif (al_eq(fk, sym("expr")) and al_num_eq(fidx, 0)):
-            hn = xar_cs_decode_sym(src, i, end)
-            is_bar = xar_cs_bar_tok_p(src, i, end)
-            if (al_equal(hn, "quote") or al_equal(hn, "export") or al_equal(hn, "import")):
-                return (cons([fk, 1, 1, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "quasiquote"):
-                return (cons([sym("qq"), 1, 0, fbound, fextra, None, 1], rem), span_start, out)
-            elif al_truthy(xar_str_eq2(hn, "defun", "def")):
-                nfr = [sym("defun"), 1, 0, fbound, fextra, None, 0]
-                if ((not al_truthy(is_bar)) and al_equal(hn, "defun")):
-                    return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "def", out))
-                else:
-                    return (cons(nfr, rem), span_start, out)
-            elif al_truthy(xar_str_eq2(hn, "defun-local", "def-")):
-                nfr = [sym("defun"), 1, 0, fbound, fextra, None, 0]
-                if ((not al_truthy(is_bar)) and al_equal(hn, "defun-local")):
-                    return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "def-", out))
-                else:
-                    return (cons(nfr, rem), span_start, out)
-            elif al_equal(hn, "defmacro"):
-                return (cons([sym("defun"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "lambda"):
-                return (cons([sym("lambda"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "let"):
-                return (cons([sym("let"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "par-let"):
-                return (cons([sym("par-let"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "let*"):
-                return (cons([sym("let*"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_truthy(xar_str_eq2(hn, "mv-let", "bind")):
-                nfr = [sym("bind"), 1, 0, fbound, fbound, None, 0]
-                if ((not al_truthy(is_bar)) and al_equal(hn, "mv-let")):
-                    return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "bind", out))
-                else:
-                    return (cons(nfr, rem), span_start, out)
-            elif al_equal(hn, "case"):
-                return (cons([sym("case"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "match"):
-                return (cons([sym("match"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "recv-match"):
-                return (cons([sym("recv-match"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_truthy(xar_str_eq2(hn, "defstruct", "struct")):
-                nfr = [sym("struct"), 1, 1, fbound, fextra, None, 0]
-                if ((not al_truthy(is_bar)) and al_equal(hn, "defstruct")):
-                    return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "struct", out))
-                else:
-                    return (cons(nfr, rem), span_start, out)
-            elif al_equal(hn, "data"):
-                return (cons([sym("struct"), 1, 1, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "type"):
-                return (cons([sym("struct"), 1, 1, fbound, fextra, None, 0], rem), span_start, out)
-            elif al_equal(hn, "make-map"):
-                nfr = [sym("expr"), 1, 0, fbound, fextra, None, 0]
-                if ((not al_truthy(is_bar)) and
-                    (not ("make-map" in fbound)) and
-                    (not ("make-map" in topfns)) and
-                    (not ("map" in fbound)) and
-                    (not ("map" in topfns)) and
-                    al_truthy((
-                        lambda nxt:
-                            (al_bool((nxt < n)) and al_bool(al_num_eq(al_at(src, nxt), 41)))
-                    )(xar_skip_ws(src, end, n)))):
-                    return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "map", out))
-                else:
-                    return (cons(nfr, rem), span_start, out)
-            else:
-                nfr = [sym("expr"), 1, 0, fbound, fextra, None, 0]
-                rep = (None if al_truthy(is_bar) else xar_cs_rename_builtin(hn))
-                if ((not (rep is None)) and
-                    (not (hn in fbound)) and
-                    (not (hn in topfns)) and
-                    (not (rep in fbound)) and
-                    (not (rep in topfns))):
-                    return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, rep, out))
-                else:
-                    return (cons(nfr, rem), span_start, out)
-        else:
-            return (cons(xar_cs_bump(fr), rem), span_start, out)
 
 # Single-pass streaming source rewriter preserving comments, whitespace, and indentation while
 # canonicalizing exact aliases and optionally emitting `; Alien:` annotations before top-level forms.
@@ -12288,9 +12364,46 @@ def xar_mnorm_patch(forms, edits: list[tuple[Any, Any]], acc: list[Any]):
     else:
         return xar_mnorm_patch(tail(forms), edits, cons(head(forms), acc))
 
+# Zero-allocation check whether an AST subtree contains any unquoted `match` or `recv-match` form.
+# local
+def xar_mnorm_has_match_p(x) -> bool:
+    if (not pairp(x)):
+        return None
+    else:
+        a = head(x)
+        if (al_eq(a, sym("quote")) or al_eq(a, sym("__xa_vec_lit")) or al_eq(a, sym("quasiquote"))):
+            return None
+        elif (al_eq(a, sym("match")) or al_eq(a, sym("recv-match"))):
+            return True
+        elif (pairp(a) and al_truthy(xar_mnorm_has_match_p(a))):
+            return True
+        else:
+            return xar_mnorm_has_match_p(tail(x))
+
+# Normalize top-level forms, running the continuation-passing rewriter only on forms containing `match`/`recv-match`.
+# local
+def xar_mnorm_top_loop(forms, vars, lang, acc, chg):
+    if (forms is None):
+        if al_truthy(chg):
+            return reverse(acc)
+        else:
+            return None
+    else:
+        f = head(forms)
+        nf = (xar_mnorm_eval(f, vars, lang, None) if al_truthy(xar_mnorm_has_match_p(f)) else f)
+        return xar_mnorm_top_loop(tail(forms), vars, lang, cons(nf, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nf, f)))))
+
 # Normalizes every match clause pattern of a program before rendering it in `lang`.
 def xar_mnorm_forms(forms, lang):
-    return xar_mnorm_eval(forms, xar_mnorm_variants(forms, {}), lang, None)
+    if (not al_truthy(xar_mnorm_has_match_p(forms))):
+        return forms
+    else:
+        vars = xar_mnorm_variants(forms, {})
+        res = xar_mnorm_top_loop(forms, vars, lang, None, None)
+        if (res is None):
+            return forms
+        else:
+            return res
 
 # Return true when every byte in `s[i..end)` is a Python ASCII identifier character (`[A-Za-z0-9_]`).
 def xar_py_ident_span_p(s, i, end):
@@ -12770,7 +12883,10 @@ def xar_go_sanitize_ident_base(raw, kw):
         n = al_len(raw)
         sl = (
             -1
-            if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
+            if (al_equal(raw, "/") or
+                al_equal(raw, "fx/") or
+                al_equal(raw, "f64/") or
+                (bytes_find_byte(raw, 0, 47) < 0))
             else xar_last_slash_loop(raw, 0, n, -1)
         )
         if ((sl > 0) and
@@ -12782,14 +12898,21 @@ def xar_go_sanitize_ident_base(raw, kw):
         else:
             return xar_go_fix_head(xar_go_san_loop(raw, 0, n, None, None), kw)
 
-# Look up the injective mangled Go identifier for a symbol, falling back to base sanitization when uncollided.
+# Look up the injective mangled Go identifier via `scache` fast path, `mg:` override, or base sanitization.
 def xar_go_sanitize_ident(raw, kw):
     if al_equal(raw, "_"):
         return "_"
-    elif (not (kw.get(("mg: " + raw)) is None)):
-        return kw.get(("mg: " + raw))
     else:
-        return xar_go_sanitize_ident_base(raw, kw)
+        sc = kw.get(sym("scache"))
+        hit = (None if (sc is None) else sc.get(raw))
+        if (not (hit is None)):
+            return hit
+        else:
+            mg = kw.get(("mg: " + raw))
+            if (not (mg is None)):
+                return mg
+            else:
+                return xar_go_sanitize_ident_base(raw, kw)
 
 # Convert a raw Alien name to a keyword-safe PascalCase Go identifier for types and generic parameters.
 def xar_go_pascal_ident(raw, kw):
@@ -12839,40 +12962,43 @@ def xar_go_user_defs_loop(stk, acc):
         else:
             return xar_go_user_defs_loop(rest, acc)
 
-# Precompute the set of base Go identifiers in a program so collision suffixes never clash with existing symbols.
-def xar_go_mangle_bases(names, kw, acc):
+# Precompute base Go identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols.
+def xar_go_mangle_bases_and_map(names, kw, bases, bmap):
     if (names is None):
-        return acc
-    else:
-        return xar_go_mangle_bases(tail(names), kw, map_put(acc, xar_go_sanitize_ident_base(head(names), kw), True))
-
-# Assign unique Go identifiers across all symbols, suffixing collisions while allowing unshadowed internal references.
-def xar_go_mangle_assign(names, kw, bases, taken, ov, udefs):
-    if (names is None):
-        return (taken, ov)
+        return (bases, bmap)
     else:
         raw = head(names)
         b = xar_go_sanitize_ident_base(raw, kw)
+        return xar_go_mangle_bases_and_map(tail(names), kw, map_put(bases, b, True), map_put(bmap, raw, b))
+
+# Assign unique Go identifiers across all symbols while populating the `scache` memo table for slash-free names.
+def xar_go_mangle_assign2(names, kw, bases, bmap, taken, ov, scache, udefs):
+    if (names is None):
+        return (taken, ov, scache)
+    else:
+        raw = head(names)
+        b = bmap.get(raw)
         owner_ok = (al_equal(taken.get(b), sym("internal")) and al_bool((udefs.get(raw) is None)))
+        cacheable = al_bool((bytes_find_byte(raw, 0, 47) < 0))
         if (al_equal(raw, "_") or (not (b in taken)) or al_truthy(owner_ok)):
-            return xar_go_mangle_assign(tail(names), kw, bases, map_put(taken, b, raw), ov, udefs)
+            return xar_go_mangle_assign2(tail(names), kw, bases, bmap, map_put(taken, b, raw), ov, (map_put(scache, raw, b) if al_truthy(cacheable) else scache), udefs)
         else:
             cand = xar_mangle_fresh(b, 2, taken, bases)
-            return xar_go_mangle_assign(tail(names), kw, bases, map_put(taken, cand, raw), map_put(ov, ("mg: " + raw), cand), udefs)
+            return xar_go_mangle_assign2(tail(names), kw, bases, bmap, map_put(taken, cand, raw), map_put(ov, ("mg: " + raw), cand), (map_put(scache, raw, cand) if al_truthy(cacheable) else scache), udefs)
 
-# Build the per-program Go keyword and injective mangling map preventing symbol, builtin, and helper collisions.
+# Build the per-program Go keyword, `scache`, and injective mangling map preventing symbol, builtin, and helper collisions.
 def xar_go_build_mangle(forms, stbl):
     kw00 = map_put(xar_go_kw_map(), "qm-on", True)
     kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, {})))
     names = xar_collect_syms(forms, None, {}, None)
-    bases = xar_go_mangle_bases(names, kw0, {})
     udefs = xar_go_user_defs_loop(forms, {})
     inames = xar_go_internal_names()
     res0 = map_put(xar_list_to_set(xar_go_helper_names()), "_", True)
     taken0 = xar_mark_internal(map_keys(inames), res0)
     kw1 = xar_mangle_marks_pfx(map_keys(inames), "int: ", kw0)
-    taken, ov = xar_go_mangle_assign(names, kw0, bases, taken0, {}, udefs)
-    return xar_mangle_marks(map_keys(taken), xar_merge_map(kw1, ov))
+    bases, bmap = xar_go_mangle_bases_and_map(names, kw0, {}, {})
+    taken, ov, scache = xar_go_mangle_assign2(names, kw0, bases, bmap, taken0, {}, {}, udefs)
+    return map_put(xar_mangle_marks(map_keys(taken), xar_merge_map(kw1, ov)), sym("scache"), scache)
 
 # Fetch the prebuilt Go mangling/keyword table from the symbol table, falling back to the base keyword set.
 def xar_go_stbl_kw(stbl):
@@ -15178,13 +15304,13 @@ def xar_go_bind_params_loop(ps, is_macro, env, stbl, acc_n, acc_t, acc_p, acc_u)
     else:
         return (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
 
-# Bind a parameter list in a fresh local used-set before merging top-level reservations so parameters
-# shadow globals cleanly (honoring `&rest` only when `is-macro` is true).
+# Bind a parameter list in a fresh local used-set and merge those few param names into `top-used`
+# (O(|params|) instead of O(|globals|), honoring `&rest` only when `is-macro` is true).
 def xar_go_bind_params(params, is_macro, env0, stbl):
     top_used = xar_env_used(env0)
     param_env0 = xar_env_with_used(env0, {})
     pnames, ptypes, has_rest, preqs, uniq_ps, env1_raw = xar_go_bind_params_loop(params, is_macro, param_env0, stbl, None, None, None, None)
-    env1 = xar_env_with_used(env1_raw, xar_merge_used_loop(map_keys(top_used), xar_env_used(env1_raw)))
+    env1 = xar_env_with_used(env1_raw, xar_merge_used_loop(map_keys(xar_env_used(env1_raw)), top_used))
     return (pnames, ptypes, has_rest, preqs, uniq_ps, env1)
 
 # Record rendered Go parameter types in the function-local symbol table so `match` can recognize
@@ -16252,27 +16378,29 @@ def xar_erl_mod_atom(mraw, kw):
     segs = xar_split_dot_loop(mraw, 0, al_len(mraw), 0, None)
     return xar_erl_mod_segs_loop(segs, kw, None)
 
-# Injective Erlang identifier mangling: never collapses distinct symbols (foo-bar vs foo_bar)
-def xar_erl_mangle_bases(names, kw, acc):
+# Precompute base Erlang atom identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols.
+def xar_erl_mangle_bases_and_map(names, kw, bases, bmap):
     if (names is None):
-        return acc
-    else:
-        return xar_erl_mangle_bases(tail(names), kw, map_put(acc, xar_erl_san_atom_base(head(names), kw), True))
-
-# Assign unique Erlang atom identifiers across all program symbols, suffixing collisions while leaving unshadowed BIFs intact.
-def xar_erl_mangle_assign(names, kw, bases, taken, ov, udefs):
-    if (names is None):
-        return (taken, ov)
+        return (bases, bmap)
     else:
         raw = head(names)
         b = xar_erl_san_atom_base(raw, kw)
+        return xar_erl_mangle_bases_and_map(tail(names), kw, map_put(bases, b, True), map_put(bmap, raw, b))
+
+# Assign unique Erlang atom identifiers across all symbols while populating the `scache` memo table.
+def xar_erl_mangle_assign2(names, kw, bases, bmap, taken, ov, scache, udefs):
+    if (names is None):
+        return (taken, ov, scache)
+    else:
+        raw = head(names)
+        b = bmap.get(raw)
         hit = taken.get(b)
         bif_ok = (al_equal(hit, sym("bif")) and al_bool((udefs.get(raw) is None)))
         if (al_equal(raw, "_") or (hit is None) or al_truthy(bif_ok)):
-            return xar_erl_mangle_assign(tail(names), kw, bases, map_put(taken, b, raw), ov, udefs)
+            return xar_erl_mangle_assign2(tail(names), kw, bases, bmap, map_put(taken, b, raw), ov, map_put(scache, raw, b), udefs)
         else:
             cand = xar_mangle_fresh(b, 2, taken, bases)
-            return xar_erl_mangle_assign(tail(names), kw, bases, map_put(taken, cand, raw), map_put(ov, ("mg: " + raw), cand), udefs)
+            return xar_erl_mangle_assign2(tail(names), kw, bases, bmap, map_put(taken, cand, raw), map_put(ov, ("mg: " + raw), cand), map_put(scache, raw, cand), udefs)
 
 # Seed the Erlang mangling table with auto-imported BIF names marked `'bif` so only user-defined functions of the same name get suffixed.
 def xar_erl_mark_bifs(ks, taken):
@@ -16307,25 +16435,30 @@ def xar_erl_collect_all_udefs(stk, acc):
         else:
             return xar_erl_collect_all_udefs(rest, acc)
 
-# Build the per-program Erlang keyword and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
+# Build the per-program Erlang keyword, `scache`, and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
 def xar_erl_build_mangle(forms, stbl):
     kw00 = map_put(xar_erl_kw(), "qm-on", True)
     kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, {})))
     names = xar_collect_syms(forms, None, {}, None)
-    bases = xar_erl_mangle_bases(names, kw0, {})
     udefs = xar_erl_collect_all_udefs(forms, {})
     bifs = xar_erl_bifs()
     taken0 = xar_erl_mark_bifs(map_keys(bifs), xar_list_to_set(xar_erl_helper_names()))
-    taken, ov = xar_erl_mangle_assign(names, kw0, bases, taken0, {}, udefs)
-    return xar_mangle_marks(map_keys(taken), xar_merge_map(kw0, ov))
+    bases, bmap = xar_erl_mangle_bases_and_map(names, kw0, {}, {})
+    taken, ov, scache = xar_erl_mangle_assign2(names, kw0, bases, bmap, taken0, {}, {}, udefs)
+    return map_put(xar_mangle_marks(map_keys(taken), xar_merge_map(kw0, ov)), sym("scache"), scache)
 
-# Look up the injective mangled Erlang atom for a symbol, falling back to base atom sanitization when uncollided.
+# Look up the injective mangled Erlang atom via `scache` fast path, `mg:` override, or base atom sanitization.
 def xar_erl_atom_ident(raw, kw):
-    hit = kw.get(("mg: " + raw))
-    if (not (hit is None)):
-        return hit
+    sc = kw.get(sym("scache"))
+    shit = (None if (sc is None) else sc.get(raw))
+    if (not (shit is None)):
+        return shit
     else:
-        return xar_erl_san_atom_base(raw, kw)
+        hit = kw.get(("mg: " + raw))
+        if (not (hit is None)):
+            return hit
+        else:
+            return xar_erl_san_atom_base(raw, kw)
 
 # Sanitize Alien variable name to valid Erlang variable ([A-Z_][A-Za-z0-9_]*)
 def xar_erl_var_loop(s, i, n, cap_next, acc):
@@ -16401,9 +16534,12 @@ def xar_erl_env_funs(e):
 def xar_erl_env_vars(e):
     return al_at(e, 7)
 
-# Return a copy of an Erlang environment with an updated set of allocated variable names.
+# Return a copy of an Erlang environment with an updated set of allocated variable names, reusing `e` when unchanged.
 def xar_erl_env_with_used(e, used):
-    return xar_erl_env_make(xar_erl_env_rmap(e), used, xar_erl_env_kw(e), xar_erl_env_curmod(e), xar_erl_env_aliases(e), xar_erl_env_unqual(e), xar_erl_env_funs(e), xar_erl_env_vars(e))
+    if al_eq(xar_erl_env_used(e), used):
+        return e
+    else:
+        return xar_erl_env_make(xar_erl_env_rmap(e), used, xar_erl_env_kw(e), xar_erl_env_curmod(e), xar_erl_env_aliases(e), xar_erl_env_unqual(e), xar_erl_env_funs(e), xar_erl_env_vars(e))
 
 # Return a copy of an Erlang environment with updated current module, import aliases, and unqualified imports.
 def xar_erl_env_with_mod(e, curmod, aliases, unqual):
@@ -17096,45 +17232,74 @@ def xar_erl_render_qq_depth(q, env, stbl, depth):
 def xar_erl_render_qq(q, env, stbl):
     return xar_erl_render_qq_depth(q, env, stbl, 1)
 
-# Return the set of Alien comparison and type-predicate heads guaranteed to evaluate to Erlang `true`/`false`.
-def xar_erl_bool_heads():
-    return xar_list_to_set([
-        "<",
-        "<=",
-        ">",
-        ">=",
-        "=",
-        "fx<",
-        "fx<=",
-        "fx>",
-        "fx>=",
-        "fx=",
-        "f64<",
-        "f64>",
-        "f64<=",
-        "f64>=",
-        "f64=",
-        "eq",
-        "equal",
-        "null",
-        "not",
-        "pairp",
-        "symbolp",
-        "numberp",
-        "stringp",
-        "vecp",
-        "f64p",
-        "mapp",
-        "pidp",
-        "has",
-        "map-has",
-        "futurep",
-        "i64-vecp",
-        "f64-vecp",
-        "f32-vecp",
-        "i32-vecp",
-        "u8-vecp"
-    ])
+# Zero-allocation check whether an Alien head name is guaranteed to evaluate to an Erlang boolean.
+# local
+def xar_erl_bool_head_p(hn: str) -> bool:
+    if al_num_eq(al_len(hn), 0):
+        return None
+    else:
+        __xar_case_k = al_at(hn, 0)
+        if al_equal(__xar_case_k, 60):
+            return (al_equal(hn, "<") or al_equal(hn, "<="))
+        elif al_equal(__xar_case_k, 62):
+            return (al_equal(hn, ">") or al_equal(hn, ">="))
+        elif al_equal(__xar_case_k, 61):
+            return al_equal(hn, "=")
+        elif al_equal(__xar_case_k, 102):
+            return (
+                al_equal(hn, "fx<") or
+                (
+                    al_equal(hn, "fx<=") or
+                    (
+                        al_equal(hn, "fx>") or
+                        (
+                            al_equal(hn, "fx>=") or
+                            (
+                                al_equal(hn, "fx=") or
+                                (
+                                    al_equal(hn, "f64<") or
+                                    (
+                                        al_equal(hn, "f64>") or
+                                        (
+                                            al_equal(hn, "f64<=") or
+                                            (
+                                                al_equal(hn, "f64>=") or
+                                                (
+                                                    al_equal(hn, "f64=") or
+                                                    (
+                                                        al_equal(hn, "f64p") or
+                                                        (al_equal(hn, "futurep") or (al_equal(hn, "f64-vecp") or al_equal(hn, "f32-vecp")))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        elif al_equal(__xar_case_k, 101):
+            return (al_equal(hn, "eq") or al_equal(hn, "equal"))
+        elif al_equal(__xar_case_k, 110):
+            return (al_equal(hn, "null") or (al_equal(hn, "not") or al_equal(hn, "numberp")))
+        elif al_equal(__xar_case_k, 112):
+            return (al_equal(hn, "pairp") or al_equal(hn, "pidp"))
+        elif al_equal(__xar_case_k, 115):
+            return (al_equal(hn, "symbolp") or al_equal(hn, "stringp"))
+        elif al_equal(__xar_case_k, 118):
+            return al_equal(hn, "vecp")
+        elif al_equal(__xar_case_k, 109):
+            return (al_equal(hn, "mapp") or al_equal(hn, "map-has"))
+        elif al_equal(__xar_case_k, 104):
+            return al_equal(hn, "has")
+        elif al_equal(__xar_case_k, 105):
+            return (al_equal(hn, "i64-vecp") or al_equal(hn, "i32-vecp"))
+        elif al_equal(__xar_case_k, 117):
+            return al_equal(hn, "u8-vecp")
+        else:
+            return None
 
 # Determine whether an expression statically produces an Erlang boolean so `al_truthy(...)` wrapping can be omitted.
 def xar_erl_static_bool_p(expr, env):
@@ -17155,7 +17320,7 @@ def xar_erl_static_bool_p(expr, env):
                 else None
             )
         else:
-            return al_bool((hn in xar_erl_bool_heads()))
+            return xar_erl_bool_head_p(hn)
 
 # Check that every operand in an `and`/`or` argument list is statically boolean so Erlang `andalso`/`orelse` suffices.
 def xar_erl_all_static_bool_p(xs, env):
@@ -17166,39 +17331,75 @@ def xar_erl_all_static_bool_p(xs, env):
     else:
         return None
 
-# Return the set of Alien comparison and arithmetic operators that translate to legal Erlang `when`
-# guard expressions in value position (excluding `not`/`and`/`or`, which are only guard-safe at
-# boolean guard top level, and unary BIF predicates checked separately for arity 1).
-def xar_erl_guard_ops():
-    return xar_list_to_set([
-        "<",
-        "<=",
-        ">",
-        ">=",
-        "=",
-        "fx<",
-        "fx<=",
-        "fx>",
-        "fx>=",
-        "fx=",
-        "f64<",
-        "f64>",
-        "f64<=",
-        "f64>=",
-        "f64=",
-        "eq",
-        "equal",
-        "+",
-        "-",
-        "*",
-        "f64+",
-        "f64-",
-        "f64*"
-    ])
+# Zero-allocation check whether an Alien operator lowers to a legal Erlang `when` guard expression in value position.
+# local
+def xar_erl_guard_op_p(hn: str) -> bool:
+    if al_num_eq(al_len(hn), 0):
+        return None
+    else:
+        __xar_case_k = al_at(hn, 0)
+        if al_equal(__xar_case_k, 60):
+            return (al_equal(hn, "<") or al_equal(hn, "<="))
+        elif al_equal(__xar_case_k, 62):
+            return (al_equal(hn, ">") or al_equal(hn, ">="))
+        elif al_equal(__xar_case_k, 61):
+            return al_equal(hn, "=")
+        elif al_equal(__xar_case_k, 43):
+            return al_equal(hn, "+")
+        elif al_equal(__xar_case_k, 45):
+            return al_equal(hn, "-")
+        elif al_equal(__xar_case_k, 42):
+            return al_equal(hn, "*")
+        elif al_equal(__xar_case_k, 101):
+            return (al_equal(hn, "eq") or al_equal(hn, "equal"))
+        elif al_equal(__xar_case_k, 102):
+            return (
+                al_equal(hn, "fx<") or
+                (
+                    al_equal(hn, "fx<=") or
+                    (
+                        al_equal(hn, "fx>") or
+                        (
+                            al_equal(hn, "fx>=") or
+                            (
+                                al_equal(hn, "fx=") or
+                                (
+                                    al_equal(hn, "f64<") or
+                                    (
+                                        al_equal(hn, "f64>") or
+                                        (
+                                            al_equal(hn, "f64<=") or
+                                            (
+                                                al_equal(hn, "f64>=") or
+                                                (
+                                                    al_equal(hn, "f64=") or
+                                                    (al_equal(hn, "f64+") or (al_equal(hn, "f64-") or al_equal(hn, "f64*")))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        else:
+            return None
 
-# Return the set of unary type-predicate heads that map directly to legal 1-arg Erlang guard BIFs.
-def xar_erl_guard_unary_preds():
-    return xar_list_to_set(["numberp", "f64p", "symbolp", "mapp", "pidp", "stringp"])
+# Zero-allocation check whether a unary predicate head maps directly to a 1-arg Erlang guard BIF.
+# local
+def xar_erl_guard_unary_pred_p(hn: str) -> bool:
+    return (
+        al_equal(hn, "numberp") or
+        (
+            al_equal(hn, "f64p") or
+            (
+                al_equal(hn, "symbolp") or
+                (al_equal(hn, "mapp") or (al_equal(hn, "pidp") or al_equal(hn, "stringp")))
+            )
+        )
+    )
 
 # Recursively verify that every argument to a candidate Erlang guard operation is itself guard-safe
 # under the requested boolean-vs-value guard context.
@@ -17254,13 +17455,13 @@ def xar_erl_guard_safe_in_p(expr, env, bool_ctx):
                 if al_num_eq(xar_proper_list_len(args), 1)
                 else None
             )
-        elif (hn in xar_erl_guard_unary_preds()):
+        elif al_truthy(xar_erl_guard_unary_pred_p(hn)):
             return (
                 xar_erl_guard_safe_in_p(head(args), env, None)
                 if al_num_eq(xar_proper_list_len(args), 1)
                 else None
             )
-        elif ((hn in xar_erl_guard_ops()) and al_truthy(xar_proper_list_p(args))):
+        elif (al_truthy(xar_erl_guard_op_p(hn)) and al_truthy(xar_proper_list_p(args))):
             return xar_erl_guard_args_safe_in_p(args, env, None)
         else:
             return None
@@ -21577,10 +21778,7 @@ def xar_cpp_mutates_outer_p(forms, outer_rmap, local_set):
 def xar_cpp_param_raw_set(ps, is_macro, acc):
     if (ps is None):
         return acc
-    elif (al_truthy(is_macro) and
-        pairp(ps) and
-        symbolp(head(ps)) and
-        al_equal(string_downcase(str(head(ps))), "&rest")):
+    elif (pairp(ps) and symbolp(head(ps)) and al_equal(string_downcase(str(head(ps))), "&rest")):
         if pairp(tail(ps)):
             sym_2, _ht, _ty, _hp, _pr = xar_split_typed_param(head(tail(ps)))
             if symbolp(sym_2):
@@ -21610,10 +21808,11 @@ def xar_cpp_render_lambda_expr(params, rest, env, stbl):
     b1 = ([None] if (body is None) else body)
     muts0 = (None if (stbl is None) else stbl.get("__cpp_muts"))
     lam_muts = (xar_cpp_collect_muts(b1, {}) if (muts0 is None) else muts0)
+    pm_set = (None if (params is None) else xar_cpp_param_raw_set(params, None, {}))
     need_ref = (
         (
             (
-                xar_cpp_mutates_outer_p(b1, xar_env_rmap(env), xar_cpp_param_raw_set(params, None, {}))
+                xar_cpp_mutates_outer_p(b1, xar_env_rmap(env), ({} if (pm_set is None) else pm_set))
                 if (al_len(map_keys(lam_muts)) > 0)
                 else None
             )
@@ -21624,7 +21823,7 @@ def xar_cpp_render_lambda_expr(params, rest, env, stbl):
         else None
     )
     cap = ("[]" if (not al_truthy(xar_cpp_in_fn_p(stbl))) else ("[&]" if al_truthy(need_ref) else "[=]"))
-    used_syms = xar_cpp_collect_form_refs(b1, {})
+    used_syms = ({} if (pm_set is None) else xar_cpp_collect_form_refs_in(b1, pm_set, {}))
     pstr = xar_cpp_fmt_params_def(pnames, ptypes, params, has_rest, used_syms, None)
     multi_ret = (xar_cpp_multi_ret_ty_p(ret_ty_expr) if al_truthy(has_ret) else None)
     ret_ann = (
@@ -22409,7 +22608,7 @@ def xar_cpp_render_builtin_expr(expr, env, stbl):
         elif (tail(vals) is None):
             return head(vals)
         else:
-            return ("std::make_tuple(" + string_join(vals, ", ") + ")")
+            return ("al_values(" + string_join(vals, ", ") + ")")
     elif al_equal(hn, "lambda"):
         if pairp(args):
             return xar_cpp_render_lambda_expr(head(args), tail(args), env, stbl)
@@ -22956,11 +23155,7 @@ def xar_cpp_render_match_clauses_loop(scrut, clauses, mode, lvl, env, stbl, is_a
                 mark1 = ("" if (done_var is None) else (pad1 + done_var + " = true;\n"))
                 mark2 = ("" if (done_var is None) else (pad2 + done_var + " = true;\n"))
                 done_pfx = ("" if (done_var is None) else ("!" + done_var + " && "))
-                brefs = (
-                    xar_cpp_collect_form_refs(guard, xar_cpp_collect_form_refs(body, {}))
-                    if al_truthy(has_g)
-                    else xar_cpp_collect_form_refs(body, {})
-                )
+                brefs = ({} if al_truthy(is_wild) else (xar_cpp_collect_form_refs(guard, xar_cpp_collect_form_refs(body, {})) if al_truthy(has_g) else xar_cpp_collect_form_refs(body, {})))
                 is_sp, sp_hn, sname, fields, pargs, direct, use_std = (
     (None, None, None, None, None, None, None)
     if al_truthy(is_wild)
@@ -23075,16 +23270,21 @@ def xar_cpp_render_match_clauses(scrut, clauses, mode, lvl, env, stbl, is_adt, m
 def xar_cpp_collect_muts(forms, acc):
     if (not pairp(forms)):
         return acc
-    elif (symbolp(head(forms)) and
-        (al_eq(head(forms), sym("quote")) or al_eq(head(forms), sym("quasiquote")))):
-        return acc
-    elif (symbolp(head(forms)) and
-        al_eq(head(forms), sym("setq")) and
-        pairp(tail(forms)) and
-        symbolp(head(tail(forms)))):
-        return xar_cpp_collect_muts(tail(tail(forms)), map_put(acc, str(head(tail(forms))), True))
     else:
-        return xar_cpp_collect_muts(tail(forms), xar_cpp_collect_muts(head(forms), acc))
+        a = head(forms)
+        if symbolp(a):
+            if (al_eq(a, sym("quote")) or al_eq(a, sym("quasiquote"))):
+                return acc
+            elif (al_eq(a, sym("setq")) and pairp(tail(forms)) and symbolp(head(tail(forms)))):
+                s = str(head(tail(forms)))
+                acc1 = (acc if (s in acc) else map_put(acc, s, True))
+                return xar_cpp_collect_muts(tail(tail(forms)), acc1)
+            else:
+                return xar_cpp_collect_muts(tail(forms), acc)
+        elif pairp(a):
+            return xar_cpp_collect_muts(tail(forms), xar_cpp_collect_muts(a, acc))
+        else:
+            return xar_cpp_collect_muts(tail(forms), acc)
 
 # O(1) mutability lookup against the function body's pre-scanned `setq` target map stored in `stbl`.
 def xar_cpp_sym_mut_in_p(sym_2, stbl):
@@ -24039,7 +24239,7 @@ def xar_cpp_render_defun_proto(form, kind_tag, env0, stbl):
         return ""
     else:
         tvars, tpset = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None)
-        tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+        tdecl = xar_cpp_fmt_tparams_decl_opts(tvars, True, None)
         evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
         stbl_tp = xar_stbl_with_tpset(stbl, tpset)
         has_ret, raw_ret, _hc, _cs, _rq, _en, _dc, body = xar_split_defun_parts_ev(rest, evset)
@@ -24054,37 +24254,105 @@ def xar_cpp_render_defun_proto(form, kind_tag, env0, stbl):
         pstr = xar_cpp_fmt_params(pnames, ptypes, has_rest, None)
         return (tdecl + "[[nodiscard]] " + ret_ann + " " + fn_name + "(" + pstr + ");\n")
 
-# Collect every non-quoted symbol inside a quasiquote template (descending into `unquote`/`unquote-splicing` at depth 1).
-def xar_cpp_collect_qq_refs(expr, depth, acc):
+# Collect non-quoted symbols inside a quasiquote template matching `want` (or all when `want` is `nil`), skipping leaf atoms inline.
+def xar_cpp_collect_qq_refs_in(expr, depth, want, acc):
     if (not pairp(expr)):
         return acc
-    elif (symbolp(head(expr)) and
-        (al_eq(head(expr), sym("unquote")) or al_eq(head(expr), sym("unquote-splicing"))) and
-        pairp(tail(expr))):
-        if al_num_eq(depth, 1):
-            return xar_cpp_collect_form_refs(head(tail(expr)), acc)
-        else:
-            return xar_cpp_collect_qq_refs(head(tail(expr)), al_wrap((depth - 1)), acc)
-    elif (symbolp(head(expr)) and al_eq(head(expr), sym("quasiquote")) and pairp(tail(expr))):
-        return xar_cpp_collect_qq_refs(head(tail(expr)), al_wrap((depth + 1)), acc)
     else:
-        return xar_cpp_collect_qq_refs(tail(expr), depth, xar_cpp_collect_qq_refs(head(expr), depth, acc))
+        a = head(expr)
+        if (symbolp(a) and
+            (al_eq(a, sym("unquote")) or al_eq(a, sym("unquote-splicing"))) and
+            pairp(tail(expr))):
+            if al_num_eq(depth, 1):
+                return xar_cpp_collect_form_refs_in(head(tail(expr)), want, acc)
+            else:
+                return xar_cpp_collect_qq_refs_in(head(tail(expr)), al_wrap((depth - 1)), want, acc)
+        elif (symbolp(a) and al_eq(a, sym("quasiquote")) and pairp(tail(expr))):
+            return xar_cpp_collect_qq_refs_in(head(tail(expr)), al_wrap((depth + 1)), want, acc)
+        elif pairp(a):
+            return xar_cpp_collect_qq_refs_in(tail(expr), depth, want, xar_cpp_collect_qq_refs_in(a, depth, want, acc))
+        else:
+            return xar_cpp_collect_qq_refs_in(tail(expr), depth, want, acc)
 
-# Single-pass symbol collector inserting every referenced symbol name in `expr` into HAMT set `acc` (O(|expr|)).
-def xar_cpp_collect_form_refs(expr, acc):
-    if symbolp(expr):
-        return map_put(acc, str(expr), True)
-    elif (not pairp(expr)):
-        return acc
-    elif (symbolp(head(expr)) and al_eq(head(expr), sym("quote"))):
-        return acc
-    elif (symbolp(head(expr)) and al_eq(head(expr), sym("quasiquote"))):
-        if pairp(tail(expr)):
-            return xar_cpp_collect_qq_refs(head(tail(expr)), 1, acc)
+# Single-pass filtered symbol collector inserting referenced symbols matching `want` (or all when `nil`) into `acc`, handling leaf atoms inline.
+def xar_cpp_collect_form_refs_in(expr, want, acc):
+    if pairp(expr):
+        a = head(expr)
+        if symbolp(a):
+            if al_eq(a, sym("quote")):
+                return acc
+            elif al_eq(a, sym("quasiquote")):
+                if pairp(tail(expr)):
+                    return xar_cpp_collect_qq_refs_in(head(tail(expr)), 1, want, acc)
+                else:
+                    return acc
+            else:
+                s = str(a)
+                acc1 = (map_put(acc, s, True) if (((want is None) or (s in want)) and (not (s in acc))) else acc)
+                return xar_cpp_collect_form_refs_in(tail(expr), want, acc1)
+        elif pairp(a):
+            return xar_cpp_collect_form_refs_in(tail(expr), want, xar_cpp_collect_form_refs_in(a, want, acc))
+        else:
+            return xar_cpp_collect_form_refs_in(tail(expr), want, acc)
+    elif symbolp(expr):
+        s = str(expr)
+        if (((want is None) or (s in want)) and (not (s in acc))):
+            return map_put(acc, s, True)
         else:
             return acc
     else:
-        return xar_cpp_collect_form_refs(tail(expr), xar_cpp_collect_form_refs(head(expr), acc))
+        return acc
+
+# Single-pass symbol collector inserting every referenced symbol name in `expr` into HAMT set `acc` (O(|expr|)).
+def xar_cpp_collect_form_refs(expr, acc):
+    return xar_cpp_collect_form_refs_in(expr, None, acc)
+
+# Fused single-pass AST walk collecting both `(setq sym ...)` targets and referenced symbols in `want` (when non-nil).
+def xar_cpp_collect_muts_and_used(expr, want, muts, used):
+    if pairp(expr):
+        a = head(expr)
+        if symbolp(a):
+            if al_eq(a, sym("quote")):
+                return (muts, used)
+            elif al_eq(a, sym("quasiquote")):
+                if ((not (want is None)) and pairp(tail(expr))):
+                    return (muts, xar_cpp_collect_qq_refs_in(head(tail(expr)), 1, want, used))
+                else:
+                    return (muts, used)
+            elif (al_eq(a, sym("setq")) and pairp(tail(expr)) and symbolp(head(tail(expr)))):
+                sv = str(head(tail(expr)))
+                m1 = (muts if (sv in muts) else map_put(muts, sv, True))
+                u1 = (
+                    map_put(used, sv, True)
+                    if ((not (want is None)) and (sv in want) and (not (sv in used)))
+                    else used
+                )
+                u2 = (
+                    map_put(u1, "setq", True)
+                    if ((not (want is None)) and ("setq" in want) and (not ("setq" in u1)))
+                    else u1
+                )
+                return xar_cpp_collect_muts_and_used(tail(tail(expr)), want, m1, u2)
+            else:
+                u1 = (
+                    (lambda s: (map_put(used, s, True) if ((s in want) and (not (s in used))) else used))(str(a))
+                    if (not (want is None))
+                    else used
+                )
+                return xar_cpp_collect_muts_and_used(tail(expr), want, muts, u1)
+        elif pairp(a):
+            m1, u1 = xar_cpp_collect_muts_and_used(a, want, muts, used)
+            return xar_cpp_collect_muts_and_used(tail(expr), want, m1, u1)
+        else:
+            return xar_cpp_collect_muts_and_used(tail(expr), want, muts, used)
+    elif ((not (want is None)) and symbolp(expr)):
+        s = str(expr)
+        if ((s in want) and (not (s in used))):
+            return (muts, map_put(used, s, True))
+        else:
+            return (muts, used)
+    else:
+        return (muts, used)
 
 # Check whether a form is a `def`/`defun`/`def-`/`defun-local`/`defmacro` callable declaration.
 def xar_cpp_is_fn_or_macro_p(f):
@@ -24124,13 +24392,35 @@ def xar_cpp_fn_form_info(f):
             _fsym, fraw, _tps = xar_split_fn_hdr(head(tail(f)))
             return (fraw, ("local" if (al_eq(hn, sym("def-")) or al_eq(hn, sym("defun-local"))) else "pub"))
 
-# Collect forward declarations in O(N) using one incremental `seen-refs` HAMT set, including `defmacro` and skipping shadowed defs.
-def xar_cpp_collect_fwd_decls_loop(forms, idx, last_val, seen_refs, env, stbl, acc):
+# Emit `struct Name;` forward declarations for surviving structs in `forms` right before function prototypes.
+def xar_cpp_collect_struct_fwds_loop(forms, idx, last_ty, env, stbl, acc):
     if (forms is None):
-        if (acc is None):
-            return ""
+        return bytes_concat(reverse(acc))
+    else:
+        f = head(forms)
+        rem = tail(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            (al_eq(head(f), sym("struct")) or al_eq(head(f), sym("defstruct"))) and
+            pairp(tail(f)) and
+            (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+            _ssym, sname_raw, tparams = xar_split_type_hdr(head(tail(f)))
+            kw = xar_env_kw(env)
+            cm = xar_env_curmod(env)
+            cname = xar_cpp_decl_pascal(sname_raw, cm, stbl, kw)
+            if (not al_equal(last_ty.get(cname), idx)):
+                return xar_cpp_collect_struct_fwds_loop(rem, al_wrap((idx + 1)), last_ty, env, stbl, acc)
+            else:
+                tvars, _tpset = xar_cpp_disambig_tparams(tparams, kw, env, stbl, [cname])
+                tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+                return xar_cpp_collect_struct_fwds_loop(rem, al_wrap((idx + 1)), last_ty, env, stbl, cons((tdecl + "struct " + cname + ";\n"), acc))
         else:
-            return (bytes_concat(reverse(acc)) + "\n")
+            return xar_cpp_collect_struct_fwds_loop(rem, al_wrap((idx + 1)), last_ty, env, stbl, acc)
+
+# Collect forward declarations and the set of forward-declared C++ function names in O(N).
+def xar_cpp_collect_fwd_decls_loop(forms, idx, last_val, want_fns, seen_refs, env, stbl, acc, fwd_set):
+    if (forms is None):
+        return (("" if (acc is None) else (bytes_concat(reverse(acc)) + "\n")), fwd_set)
     else:
         f = head(forms)
         rem = tail(forms)
@@ -24141,24 +24431,23 @@ def xar_cpp_collect_fwd_decls_loop(forms, idx, last_val, seen_refs, env, stbl, a
         kw = xar_env_kw(env)
         cm = xar_env_curmod(env)
         fraw, ktag = xar_cpp_fn_form_info(f)
-        is_surv = (
-            True
-            if (fraw is None)
-            else (lambda cn: al_equal(last_val.get(cn), idx))(xar_cpp_fn_name_for(fraw, cm, kw))
-        )
+        cn = (None if (fraw is None) else xar_cpp_fn_name_for(fraw, cm, kw))
+        is_surv = (True if (fraw is None) else al_equal(last_val.get(cn), idx))
         needs_fwd = (
             (al_bool((fraw in seen_refs)) if al_truthy(is_surv) else None)
             if (not (fraw is None))
             else None
         )
         proto = (xar_cpp_render_defun_proto(f, ktag, env, stbl) if al_truthy(needs_fwd) else "")
-        acc2 = (cons(proto, acc) if (al_len(proto) > 0) else acc)
+        has_p = al_bool((al_len(proto) > 0))
+        acc2 = (cons(proto, acc) if al_truthy(has_p) else acc)
+        fwd2 = (map_put(fwd_set, cn, True) if al_truthy(has_p) else fwd_set)
         seen2 = (
             seen_refs
             if (al_truthy(skip_seen) or (not al_truthy(is_surv)))
-            else xar_cpp_collect_form_refs(f, seen_refs)
+            else xar_cpp_collect_form_refs_in(f, want_fns, seen_refs)
         )
-        return xar_cpp_collect_fwd_decls_loop(rem, al_wrap((idx + 1)), last_val, seen2, env, stbl, acc2)
+        return xar_cpp_collect_fwd_decls_loop(rem, al_wrap((idx + 1)), last_val, want_fns, seen2, env, stbl, acc2, fwd2)
 
 # Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
 def xar_cpp_render_defun_env(form, kind_tag, env0, stbl):
@@ -24170,8 +24459,10 @@ def xar_cpp_render_defun_env(form, kind_tag, env0, stbl):
     cm = xar_env_curmod(env0)
     fn_name = xar_cpp_fn_name_for(fn_raw, cm, kw)
     mod_ctx = xar_env_to_mod_ctx(env0)
+    fwd_fns = stbl.get("__cpp_fwd_fns")
+    was_fwd = (al_bool((not (fwd_fns is None))) and al_bool((fn_name in fwd_fns)))
     tvars, tpset = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None)
-    tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+    tdecl = xar_cpp_fmt_tparams_decl_opts(tvars, al_bool((not al_truthy(was_fwd))), None)
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
     stbl_tp = xar_stbl_with_tpset(stbl, tpset)
     if (not ((params is None) or pairp(params) or symbolp(params))):
@@ -24187,7 +24478,8 @@ def xar_cpp_render_defun_env(form, kind_tag, env0, stbl):
         is_mac = al_equal(kind_tag, "macro")
         reqs = xar_append_fast(param_reqs, reqs0)
         ens = (cons(rpred, ens0) if al_truthy(has_rpred) else ens0)
-        muts0 = xar_cpp_collect_muts(body, {})
+        want_ps = (None if (params is None) else xar_cpp_param_raw_set(params, is_mac, {}))
+        muts0, used0 = xar_cpp_collect_muts_and_used(body, want_ps, {}, {})
         muts = (None if al_num_eq(al_len(map_keys(muts0)), 0) else muts0)
         stbl_in = map_put(map_put(xar_cpp_stbl_in_fn(stbl_tp), "__cpp_muts", muts), "__cpp_cur_ret_ty", None)
         stbl_fn = xar_cpp_record_param_types(pnames, ptypes, stbl_in)
@@ -24216,7 +24508,21 @@ def xar_cpp_render_defun_env(form, kind_tag, env0, stbl):
             if (uniq_all is None)
             else ("// !unique: " + xar_cpp_sanitize_comment(string_join(uniq_all, ", "), None) + "\n")
         )
-        used_syms = xar_cpp_collect_form_refs(body, xar_cpp_collect_form_refs(reqs, xar_cpp_collect_form_refs(ens, xar_cpp_collect_form_refs(decs, {}))))
+        used1 = (
+            used0
+            if ((want_ps is None) or (reqs is None))
+            else xar_cpp_collect_form_refs_in(reqs, want_ps, used0)
+        )
+        used2 = (
+            used1
+            if ((want_ps is None) or (ens is None))
+            else xar_cpp_collect_form_refs_in(ens, want_ps, used1)
+        )
+        used_syms = (
+            used2
+            if ((want_ps is None) or (decs is None))
+            else xar_cpp_collect_form_refs_in(decs, want_ps, used2)
+        )
         dec_s = xar_cpp_render_contract_comments(decs, "decreases", env1, stbl_fn, None)
         req_s = xar_cpp_render_contract_asserts(reqs, "requires", env1, stbl_fn, None)
         pstr = xar_cpp_fmt_params_def(pnames, ptypes, params, has_rest, used_syms, is_mac)
@@ -24907,13 +25213,13 @@ def xar_cpp_render_module_p2(mstate, stbl, annotate, docmap):
     msplit = al_at(mstate, 5)
     msplit_st = al_at(mstate, 6)
     cpfx = al_at(mstate, 7)
-    mfn_fwds = xar_cpp_collect_fwd_decls_loop(body, 0, mlast_val, {}, menv1, stbl, None)
+    mfn_fwds, mfwd_set = xar_cpp_collect_fwd_decls_loop(body, 0, mlast_val, None, {}, menv1, stbl, None, {})
     msplit_fwds = (
         ""
         if al_num_eq(al_len(map_keys(msplit)), 0)
         else xar_cpp_emit_split_mod_fwds(body, 0, msplit, msplit_st, {}, stbl, None)
     )
-    mp2_str = xar_cpp_render_pass2(mp2, mlast_val, msplit_st, stbl, annotate, menv1, docmap, cpfx, None)
+    mp2_str = xar_cpp_render_pass2(mp2, mlast_val, msplit_st, map_put(stbl, "__cpp_fwd_fns", mfwd_set), annotate, menv1, docmap, cpfx, None)
     inner = (mfn_fwds + msplit_fwds + mp2_str)
     if al_num_eq(al_len(inner), 0):
         return ""
@@ -24993,20 +25299,25 @@ def xar_cpp_render_pass2(items, last_val, split_states, stbl, annotate, env, doc
             ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
             return xar_cpp_render_pass2(rem, last_val, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
 
-# Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) fn/macro/split-mod forward decls -> Pass 2 defs/inits.
+# Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) struct/fn/macro/split-mod forward decls -> Pass 2 defs/inits.
 def xar_cpp_render_scope(forms, env, stbl, annotate, docmap, doc_pfx):
     last_val, last_ty, all_tys, raw_vals = xar_cpp_scope_last_defs(forms, 0, env, stbl, {}, {}, {}, {})
     p1, p2, split_mods = xar_cpp_partition_scope(forms, 0, raw_vals, None, None, {})
     need_fwd = xar_cpp_find_fwd_types(forms, 0, last_ty, all_tys, {}, env, stbl, {})
     type_fwds = xar_cpp_emit_fwd_types_loop(forms, 0, last_ty, need_fwd, env, stbl, None)
     env1, p1_str, split_states = xar_cpp_render_pass1(p1, last_ty, all_tys, need_fwd, {}, split_mods, {}, stbl, annotate, env, docmap, doc_pfx, None)
-    fn_fwds = xar_cpp_collect_fwd_decls_loop(forms, 0, last_val, {}, env1, stbl, None)
+    fn_fwds0, fwd_set = xar_cpp_collect_fwd_decls_loop(forms, 0, last_val, raw_vals, {}, env1, stbl, None, {})
+    fn_fwds = (
+        ""
+        if al_num_eq(al_len(fn_fwds0), 0)
+        else (xar_cpp_collect_struct_fwds_loop(forms, 0, last_ty, env1, stbl, None) + fn_fwds0)
+    )
     split_fwds = (
         ""
         if al_num_eq(al_len(map_keys(split_mods)), 0)
         else xar_cpp_emit_split_mod_fwds(forms, 0, split_mods, split_states, {}, stbl, None)
     )
-    p2_str = xar_cpp_render_pass2(p2, last_val, split_states, stbl, annotate, env1, docmap, doc_pfx, None)
+    p2_str = xar_cpp_render_pass2(p2, last_val, split_states, map_put(stbl, "__cpp_fwd_fns", fwd_set), annotate, env1, docmap, doc_pfx, None)
     return (type_fwds + p1_str + fn_fwds + split_fwds + p2_str)
 
 # Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
@@ -25028,7 +25339,7 @@ def xar_cpp_prelude_code(used):
         if (("AlSym" in used) or ("al_sym" in used))
         else ""
     ) + (
-        ("template <typename M = void>\n" + "struct AlPid {\n" + "  int64_t id{};\n" + "  AlPid() = default;\n" + "  AlPid(int64_t v) : id(v) {}\n" + "  operator int64_t() const { return id; }\n" + "  bool operator==(const AlPid&) const = default;\n" + "};\n\n")
+        ("template <typename M = void>\n" + "struct AlPid {\n" + "  int64_t id{};\n" + "  AlPid() = default;\n" + "  AlPid(int64_t v) : id(v) {}\n" + "  template <typename U, std::enable_if_t<!std::is_same_v<U, M> && (std::is_void_v<U> || std::is_void_v<M>), int> = 0>\n" + "  AlPid(const AlPid<U>& o) : id(o.id) {}\n" + "  operator int64_t() const { return id; }\n" + "  bool operator==(const AlPid&) const = default;\n" + "};\n\n")
         if ("AlPid" in used)
         else ""
     ) + (
@@ -25322,7 +25633,7 @@ def xar_cpp_prelude_code(used):
         if ("al_assoc" in used)
         else ""
     ) + (
-        ("template <typename C> inline int64_t al_len(const C& c) {\n" + "  using D = std::decay_t<C>;\n" + "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n" + "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n" + "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n" + "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n" + "  else { (void)c; return 0; }\n" + "}\n")
+        ("template <typename C> inline int64_t al_len(const C& c) {\n" + "  using D = std::decay_t<C>;\n" + "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n" + "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n" + "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n" + "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n" + "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n" + "  else { (void)c; return 0; }\n" + "}\n")
         if ("al_len" in used)
         else ""
     ) + (
@@ -25406,7 +25717,7 @@ def xar_cpp_prelude_code(used):
         if ("al_unquote_splice" in used)
         else ""
     ) + (
-        "template <typename... Args> inline AlVal al_values(Args&&...) { return {}; }\n"
+        ("inline AlVal al_values() { return {}; }\n" + "template <typename First, typename... Rest> inline std::decay_t<First> al_values(First&& first, Rest&&...) { return std::forward<First>(first); }\n")
         if ("al_values" in used)
         else ""
     ) + (
@@ -25561,12 +25872,12 @@ def xar_cpp_prelude_code(used):
         "inline AlVal al_sys_sleep_ms(int64_t) { return nullptr; }\n"
         if ("al_sys_sleep_ms" in used)
         else ""
-    ) + ("inline AlPid al_self() { return 0; }\n" if ("al_self" in used) else "") + (
-        "inline AlPid al_make_pid(int64_t, int64_t) { return 0; }\n"
+    ) + ("inline AlPid<> al_self() { return 0; }\n" if ("al_self" in used) else "") + (
+        "inline AlPid<> al_make_pid(int64_t, int64_t) { return 0; }\n"
         if ("al_make_pid" in used)
         else ""
     ) + (
-        "template <typename... Args> inline AlPid al_spawn(Args&&...) { return 0; }\n"
+        "template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }\n"
         if ("al_spawn" in used)
         else ""
     ) + (
@@ -31907,8 +32218,8 @@ def xar_st_cpp_nest_acc(depth, inner):
 def xar_st_cpp_regress(td):
     bidi_rlo = (bytes_byte(226) + bytes_byte(128) + bytes_byte(174))
     nul_str = ("a" + bytes_byte(0) + "b")
-    reg_src = (";; Trailing backslash comment should not splice the next line \\\n" + ";; Trailing backslash with spaces \\   \n" + "(def after-bs-doc ((x i64)) -> i64 (+ x 1))\n\n" + ";; C-C6: Forward references to def, defmacro, struct, data, type, and inferred multi-return.\n" + "(def call-fwd ((p LatePair)) -> i64\n" + "  (bind (a b) (late-mv (latepair-x p))\n" + "    (+ a b (late-mac 3))))\n" + "(type LateInt i64)\n" + "(struct LatePair (x LateInt) (y LateInt))\n" + "(def late-mv (n) (if (> n 0) (values n (+ n 1)) (values 0 0)))\n" + "(defmacro late-mac (v) (+ v 10))\n\n" + ";; C-C3 & C-H6: Generic ADT whose type params match variant names + nested generic ADT match.\n" + "(data (Result ok err) (Ok (val ok)) (Err (err err)))\n" + "(data (Option a) (None) (Some (val a)))\n" + "(def (result-unwrap-or ok err) ((r (Result ok err)) (d ok)) -> ok\n" + "  (match r ((Ok v) v) ((Err _) d)))\n" + "(def nested-gen-match ((o (Option (Result i64 str)))) -> i64\n" + "  (match o (None -1) ((Some r) (match r ((Ok n) n) ((Err _) -2)))))\n\n" + ";; C-C1: Guarded or-pattern with 4 bindings (>120 bytes, must not truncate with ...).\n" + "(struct Quad (alpha-field i64) (beta-field i64) (gamma-field i64) (delta-field i64))\n" + "(def guarded-or-long ((q Quad)) -> i64\n" + "  (match q\n" + "    ((or (Quad alpha-field beta-field gamma-field delta-field)\n" + "         (Quad delta-field gamma-field beta-field alpha-field))\n" + "     :when (> (+ alpha-field beta-field gamma-field delta-field) 10)\n" + "     (+ alpha-field beta-field gamma-field delta-field))\n" + "    (_ 0)))\n\n" + ";; C-C4 & C-C5: Top-level init lambda uses [] and escaping closure captures by value [=].\n" + "(defvar top-val (let ((a 20)) (+ a 22)))\n" + "(def make-adder ((k i64)) -> (fn (i64) i64)\n" + "  (lambda ((x i64)) -> i64 (+ x k)))\n" + "(def use-future ((k i64)) (force (future (+ k 5))))\n" + "(+ 1 2)\n\n" + ";; C-H1 & C-H2 + MEDIUM-3: 64-bit literals, floored div/mod, 61-bit fixnum wrap, masked shifts.\n" + "(def arith-check () -> i64\n" + "  (let* ((big (+ 2000000000 2000000000))\n" + "         (sh (fxshl 1 40))\n" + "         (d1 (/ -7 2))\n" + "         (m1 (mod -7 2))\n" + "         (d2 (/ 7 -2))\n" + "         (m2 (mod 7 -2))\n" + "         (ms1 (fxshl 1 65))\n" + "         (ms2 (fxshr -16 66))\n" + "         (ms3 (fxshl 1 62))\n" + "         (ms4 (fxshl 1 -1))\n" + "         (ms5 (fxshl 1 60))\n" + "         (ms6 (fxshr -16 -62))\n" + "         (wrap-add (fx+ 1152921504606846975 1))\n" + "         (wrap-neg (fx- -1152921504606846976))\n" + "         (wrap-div (fx/ -1152921504606846976 -1))\n" + "         (plain-neg (- -1152921504606846976)))\n" + "    (if (and (= big 4000000000) (= sh 1099511627776)\n" + "             (= d1 -4) (= m1 1) (= d2 -4) (= m2 -1)\n" + "             (= ms1 2) (= ms2 -4) (= ms3 0) (= ms4 0)\n" + "             (= ms5 -1152921504606846976) (= ms6 -4)\n" + "             (= wrap-add -1152921504606846976)\n" + "             (= wrap-neg -1152921504606846976)\n" + "             (= wrap-div -1152921504606846976)\n" + "             (= plain-neg 1152921504606846976))\n" + "      1 0)))\n\n" + ";; C-H3: Integer switch on static i64 and dynamic AlVal (non-int must NOT hit case 0).\n" + "(def case-i64 ((k i64)) -> i64\n" + "  (case k (0 100) (2 200) (else 300)))\n" + "(def case-dyn (k) -> i64\n" + "  (case k (0 100) (2 200) (else 300)))\n\n" + ";; C-H4: Empty string and empty map are truthy; only nil/false are falsy.\n" + "(def truthy-check () -> i64\n" + "  (if (and (not (null \"\")) (not (null (map))) (not (null 0))\n" + "           (null nil) (= (if \"\" 1 0) 1) (= (if (map) 1 0) 1))\n" + "    1 0))\n\n" + ";; C-H5: Recursive struct (AlBox + ->), recursive ADT, and forward sibling struct.\n" + "(struct Chain (id i64) (next Chain))\n" + "(data IList (INil) (ICons (hd i64) (tl IList)))\n" + "(struct Outer (in Inner))\n" + "(struct Inner (v i64))\n" + "(def sum-ilist ((xs IList)) -> i64\n" + "  (match xs (INil 0) ((ICons h tl) (+ h (sum-ilist tl)))))\n" + "(def chain-second ((c Chain)) -> i64 (chain-id (chain-next c)))\n" + "(def outer-val ((o Outer)) -> i64 (inner-v (outer-in o)))\n\n" + ";; C-H7: Keyword symbols in expressions and match arms.\n" + "(def kw-check ((k sym)) -> i64\n" + "  (match k (:code 10) (:ok 20) (_ 0)))\n" + "(def kw-val () -> sym :code)\n\n" + ";; C-H8: Slash defs, C macros, qualified preds, shadowed top-level dedup.\n" + "(module submod\n" + "  (data Leaf (MkLeaf (x i64)))\n" + "  (def val () -> i64 5))\n" + "(def |submod/extra| () -> i64 9)\n" + "(def macro-names ((errno i64) (NULL i64) (EOF i64) (stdin i64) (SIZE_MAX i64)) -> i64\n" + "  (+ errno NULL EOF stdin SIZE_MAX))\n" + "(def check-sub-pred (x) -> bool (submod/mkleaf-p x))\n" + "(def dup-fn () -> i64 1)\n" + "(def dup-fn () -> i64 2)\n\n" + ";; C-H9 & C-M1..C-M4: Empty data, 1-var bind, mutable nil/bind/match, (or) bool, al_eq match, NUL/??/bidi, single-eval cmp.\n" + "(data Empty)\n" + "(def nil-ens () -> (? i64) (ensures (null result)) nil)\n" + "(def noreturn-check ((b bool)) -> i64 !io\n" + "  (if b (return-val 1) (if nil (error \"boom\") 42)))\n" + "(def mut-checks () -> i64\n" + "  (let ((x nil) (calls 0))\n" + "    (setq x 7)\n" + "    (bind (b1) 35\n" + "      (setq b1 (+ b1 1))\n" + "      (let* ((mres (let ((orig 10))\n" + "                     (match orig (v (setq orig 99) (setq v (+ v 1)) v))))\n" + "             (or-res (if (or) 1 2))\n" + "             (eq-res (match \"hi\" (0 1) (\"hi\" 2) (_ 3)))\n" + "             (cmp-ok (< 0 (progn (setq calls (+ calls 1)) 5) 10))\n" + "             (nul-s \"" + nul_str + "\")\n" + "             (tri-s \"??=??/\")\n" + "             (bidi-s \"x" + bidi_rlo + "y\"))\n" + "        (if (and (= x 7) (= b1 36) (= mres 11) (= or-res 2) (= eq-res 2)\n" + "                 cmp-ok (= calls 1) (= (len nul-s) 3) (= (byte nul-s 2) 98)\n" + "                 (= (len tri-s) 6) (> (len bidi-s) 2))\n" + "          1 0)))))\n\n" + ";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n" + ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n" + "(def nil-eq-check ((s str)) -> i64\n" + "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n" + "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n" + "    1 0))\n" + ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n" + "(def dyn-id (x) x)\n" + "(def tern-alval ((n i64)) -> i64\n" + "  (let* ((y (dyn-id n))\n" + "         (z (if (= y 0) 7 y)))\n" + "    z))\n" + ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n" + "(module mod-top-fwd\n" + "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n" + "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n" + "(module mod-mid-ty\n" + "  (struct MidInner (v i64))\n" + "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n" + "(struct UsesMid (in mod-mid-ty/MidInner))\n" + "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n" + "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n" + ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n" + "(def two-vals () (values 1 2))\n" + "(def bind-one-mv () -> i64\n" + "  (bind (a) (two-vals)\n" + "    (bind (b) (values 10 20)\n" + "      (+ a b))))\n" + ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n" + "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n" + "(def build2 ((n i64)) -> T2\n" + "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n" + "(def sum2 ((t T2)) -> i64\n" + "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n" + "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n" + "(def build-tree ((n i64)) -> (Tree i64)\n" + "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n" + "(def (sum-tree a) ((t (Tree a))) -> i64\n" + "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n" + "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n" + "(def eval-expr ((e Expr)) -> i64\n" + "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n" + "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n")
-    driver_cpp = ("\n#include <cstdio>\n" + "int main() {\n" + "  int ok = 1;\n" + "  ok &= (after_bs_doc(41) == 42);\n" + "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n" + "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n" + "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n" + "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n" + "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n" + "  ok &= (al_int(top_val) == 42);\n" + "  auto add30 = make_adder(30);\n" + "  ok &= (add30(12) == 42);\n" + "  ok &= (al_int(use_future(37)) == 42);\n" + "  ok &= (arith_check() == 1);\n" + "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n" + "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n" + "  ok &= (truthy_check() == 1);\n" + "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n" + "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n" + "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n" + "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n" + "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n" + "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n" + "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n" + "  ok &= (dup_fn() == 2);\n" + "  Empty e_val{}; (void)e_val;\n" + "  ok &= (!nil_ens().has_value());\n" + "  ok &= (mut_checks() == 1);\n" + "  ok &= (nil_eq_check(\"hi\") == 1);\n" + "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n" + "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n" + "  ok &= (bind_one_mv() == 11);\n" + "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n" + "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n" + "  return ok ? 0 : 1;\n" + "}\n")
+    reg_src = (";; Trailing backslash comment should not splice the next line \\\n" + ";; Trailing backslash with spaces \\   \n" + "(def after-bs-doc ((x i64)) -> i64 (+ x 1))\n\n" + ";; C-C6: Forward references to def, defmacro, struct, data, type, and inferred multi-return.\n" + "(def call-fwd ((p LatePair)) -> i64\n" + "  (bind (a b) (late-mv (latepair-x p))\n" + "    (+ a b (late-mac 3))))\n" + "(type LateInt i64)\n" + "(struct LatePair (x LateInt) (y LateInt))\n" + "(def late-mv (n) (if (> n 0) (values n (+ n 1)) (values 0 0)))\n" + "(defmacro late-mac (v) (+ v 10))\n\n" + ";; C-C3 & C-H6: Generic ADT whose type params match variant names + nested generic ADT match.\n" + "(data (Result ok err) (Ok (val ok)) (Err (err err)))\n" + "(data (Option a) (None) (Some (val a)))\n" + "(def (result-unwrap-or ok err) ((r (Result ok err)) (d ok)) -> ok\n" + "  (match r ((Ok v) v) ((Err _) d)))\n" + "(def nested-gen-match ((o (Option (Result i64 str)))) -> i64\n" + "  (match o (None -1) ((Some r) (match r ((Ok n) n) ((Err _) -2)))))\n\n" + ";; C-C1: Guarded or-pattern with 4 bindings (>120 bytes, must not truncate with ...).\n" + "(struct Quad (alpha-field i64) (beta-field i64) (gamma-field i64) (delta-field i64))\n" + "(def guarded-or-long ((q Quad)) -> i64\n" + "  (match q\n" + "    ((or (Quad alpha-field beta-field gamma-field delta-field)\n" + "         (Quad delta-field gamma-field beta-field alpha-field))\n" + "     :when (> (+ alpha-field beta-field gamma-field delta-field) 10)\n" + "     (+ alpha-field beta-field gamma-field delta-field))\n" + "    (_ 0)))\n\n" + ";; C-C4 & C-C5: Top-level init lambda uses [] and escaping closure captures by value [=].\n" + "(defvar top-val (let ((a 20)) (+ a 22)))\n" + "(def make-adder ((k i64)) -> (fn (i64) i64)\n" + "  (lambda ((x i64)) -> i64 (+ x k)))\n" + "(def use-future ((k i64)) (force (future (+ k 5))))\n" + "(+ 1 2)\n\n" + ";; C-H1 & C-H2 + MEDIUM-3: 64-bit literals, floored div/mod, 61-bit fixnum wrap, masked shifts.\n" + "(def arith-check () -> i64\n" + "  (let* ((big (+ 2000000000 2000000000))\n" + "         (sh (fxshl 1 40))\n" + "         (d1 (/ -7 2))\n" + "         (m1 (mod -7 2))\n" + "         (d2 (/ 7 -2))\n" + "         (m2 (mod 7 -2))\n" + "         (ms1 (fxshl 1 65))\n" + "         (ms2 (fxshr -16 66))\n" + "         (ms3 (fxshl 1 62))\n" + "         (ms4 (fxshl 1 -1))\n" + "         (ms5 (fxshl 1 60))\n" + "         (ms6 (fxshr -16 -62))\n" + "         (wrap-add (fx+ 1152921504606846975 1))\n" + "         (wrap-neg (fx- -1152921504606846976))\n" + "         (wrap-div (fx/ -1152921504606846976 -1))\n" + "         (plain-neg (- -1152921504606846976)))\n" + "    (if (and (= big 4000000000) (= sh 1099511627776)\n" + "             (= d1 -4) (= m1 1) (= d2 -4) (= m2 -1)\n" + "             (= ms1 2) (= ms2 -4) (= ms3 0) (= ms4 0)\n" + "             (= ms5 -1152921504606846976) (= ms6 -4)\n" + "             (= wrap-add -1152921504606846976)\n" + "             (= wrap-neg -1152921504606846976)\n" + "             (= wrap-div -1152921504606846976)\n" + "             (= plain-neg 1152921504606846976))\n" + "      1 0)))\n\n" + ";; C-H3: Integer switch on static i64 and dynamic AlVal (non-int must NOT hit case 0).\n" + "(def case-i64 ((k i64)) -> i64\n" + "  (case k (0 100) (2 200) (else 300)))\n" + "(def case-dyn (k) -> i64\n" + "  (case k (0 100) (2 200) (else 300)))\n\n" + ";; C-H4: Empty string and empty map are truthy; only nil/false are falsy.\n" + "(def truthy-check () -> i64\n" + "  (if (and (not (null \"\")) (not (null (map))) (not (null 0))\n" + "           (null nil) (= (if \"\" 1 0) 1) (= (if (map) 1 0) 1))\n" + "    1 0))\n\n" + ";; C-H5: Recursive struct (AlBox + ->), recursive ADT, and forward sibling struct.\n" + "(struct Chain (id i64) (next Chain))\n" + "(data IList (INil) (ICons (hd i64) (tl IList)))\n" + "(struct Outer (in Inner))\n" + "(struct Inner (v i64))\n" + "(def sum-ilist ((xs IList)) -> i64\n" + "  (match xs (INil 0) ((ICons h tl) (+ h (sum-ilist tl)))))\n" + "(def chain-second ((c Chain)) -> i64 (chain-id (chain-next c)))\n" + "(def outer-val ((o Outer)) -> i64 (inner-v (outer-in o)))\n\n" + ";; C-H7: Keyword symbols in expressions and match arms.\n" + "(def kw-check ((k sym)) -> i64\n" + "  (match k (:code 10) (:ok 20) (_ 0)))\n" + "(def kw-val () -> sym :code)\n\n" + ";; C-H8: Slash defs, C macros, qualified preds, shadowed top-level dedup.\n" + "(module submod\n" + "  (data Leaf (MkLeaf (x i64)))\n" + "  (def val () -> i64 5))\n" + "(def |submod/extra| () -> i64 9)\n" + "(def macro-names ((errno i64) (NULL i64) (EOF i64) (stdin i64) (SIZE_MAX i64)) -> i64\n" + "  (+ errno NULL EOF stdin SIZE_MAX))\n" + "(def check-sub-pred (x) -> bool (submod/mkleaf-p x))\n" + "(def dup-fn () -> i64 1)\n" + "(def dup-fn () -> i64 2)\n\n" + ";; C-H9 & C-M1..C-M4: Empty data, 1-var bind, mutable nil/bind/match, (or) bool, al_eq match, NUL/??/bidi, single-eval cmp.\n" + "(data Empty)\n" + "(def nil-ens () -> (? i64) (ensures (null result)) nil)\n" + "(def noreturn-check ((b bool)) -> i64 !io\n" + "  (if b (return-val 1) (if nil (error \"boom\") 42)))\n" + "(def mut-checks () -> i64\n" + "  (let ((x nil) (calls 0))\n" + "    (setq x 7)\n" + "    (bind (b1) 35\n" + "      (setq b1 (+ b1 1))\n" + "      (let* ((mres (let ((orig 10))\n" + "                     (match orig (v (setq orig 99) (setq v (+ v 1)) v))))\n" + "             (or-res (if (or) 1 2))\n" + "             (eq-res (match \"hi\" (0 1) (\"hi\" 2) (_ 3)))\n" + "             (cmp-ok (< 0 (progn (setq calls (+ calls 1)) 5) 10))\n" + "             (nul-s \"" + nul_str + "\")\n" + "             (tri-s \"??=??/\")\n" + "             (bidi-s \"x" + bidi_rlo + "y\"))\n" + "        (if (and (= x 7) (= b1 36) (= mres 11) (= or-res 2) (= eq-res 2)\n" + "                 cmp-ok (= calls 1) (= (len nul-s) 3) (= (byte nul-s 2) 98)\n" + "                 (= (len tri-s) 6) (> (len bidi-s) 2))\n" + "          1 0)))))\n\n" + ";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n" + ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n" + "(def nil-eq-check ((s str)) -> i64\n" + "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n" + "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n" + "    1 0))\n" + ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n" + "(def dyn-id (x) x)\n" + "(def tern-alval ((n i64)) -> i64\n" + "  (let* ((y (dyn-id n))\n" + "         (z (if (= y 0) 7 y)))\n" + "    z))\n" + ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n" + "(module mod-top-fwd\n" + "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n" + "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n" + "(module mod-mid-ty\n" + "  (struct MidInner (v i64))\n" + "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n" + "(struct UsesMid (in mod-mid-ty/MidInner))\n" + "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n" + "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n" + ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n" + "(def two-vals () (values 1 2))\n" + "(def bind-one-mv () -> i64\n" + "  (bind (a) (two-vals)\n" + "    (bind (b) (values 10 20)\n" + "      (+ a b))))\n" + ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n" + "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n" + "(def build2 ((n i64)) -> T2\n" + "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n" + "(def sum2 ((t T2)) -> i64\n" + "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n" + "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n" + "(def build-tree ((n i64)) -> (Tree i64)\n" + "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n" + "(def (sum-tree a) ((t (Tree a))) -> i64\n" + "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n" + "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n" + "(def eval-expr ((e Expr)) -> i64\n" + "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n" + "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n" + ";; R12 AlVal multi-value mixed if + len on AlVal holding std::string.\n" + "(def mv-mixed-if ((c bool)) -> i64\n" + "  (bind (a) (if c (values 10 20) 30) a))\n" + "(def mv-mixed-if-str ((c bool)) -> i64\n" + "  (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n" + "(def mv-mixed-if-het ((c bool)) -> i64\n" + "  (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n" + "(def len-alval-str ((s str)) -> i64\n" + "  (let ((z (dyn-id s))) (len z)))\n" + "(def ret-mv-single () -> i64 (values 77 88))\n" + "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n" + "(def hide-val (x) x)\n" + "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n")
+    driver_cpp = ("\n#include <cstdio>\n" + "int main() {\n" + "  int ok = 1;\n" + "  ok &= (after_bs_doc(41) == 42);\n" + "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n" + "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n" + "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n" + "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n" + "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n" + "  ok &= (al_int(top_val) == 42);\n" + "  auto add30 = make_adder(30);\n" + "  ok &= (add30(12) == 42);\n" + "  ok &= (al_int(use_future(37)) == 42);\n" + "  ok &= (arith_check() == 1);\n" + "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n" + "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n" + "  ok &= (truthy_check() == 1);\n" + "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n" + "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n" + "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n" + "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n" + "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n" + "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n" + "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n" + "  ok &= (dup_fn() == 2);\n" + "  Empty e_val{}; (void)e_val;\n" + "  ok &= (!nil_ens().has_value());\n" + "  ok &= (mut_checks() == 1);\n" + "  ok &= (nil_eq_check(\"hi\") == 1);\n" + "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n" + "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n" + "  ok &= (bind_one_mv() == 11);\n" + "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n" + "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n" + "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n" + "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n" + "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n" + "  ok &= (ret_mv_single() == 77);\n" + "  ok &= (!check_tup_not_int());\n" + "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n" + "  return ok ? 0 : 1;\n" + "}\n")
     dos_src = ("(struct Pt (x Pt))\n(def deep ((p Pt)) " + xar_st_cpp_nest_acc(24, "p") + ")\n")
     pres_reg = xar_parse_lisp(reg_src)
     pres_dos = xar_parse_lisp(dos_src)

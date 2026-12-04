@@ -39,6 +39,9 @@ typedef enum {
     POP_UNIQUE_CONSECUTIVE,
     POP_HSTU_ATTN_FWD,
     POP_HSTU_ATTN_BWD,
+    POP_TBE_FWD,
+    POP_TBE_BWD_ADAGRAD,
+    POP_TBE_QUANT_FWD,
     POP_KERNEL_LAUNCH
 } RtPlanOpKind;
 
@@ -75,7 +78,7 @@ typedef struct {
     RtPlanOpKind kind;
     RtDtype dtype;
     char sub_op[24];
-    RtPlanRef refs[6];
+    RtPlanRef refs[8];
     AlienArg scalar;
     int64_t dims[8];
     int64_t shape[8];
@@ -117,6 +120,26 @@ static void rt_plans_free_all(RtState *st) {
             st->plans[i] = NULL;
         }
     }
+}
+
+/* Plan ids are (generation << RT_PLAN_SLOT_BITS) | slot, like slot handles: the
+ * 23-bit generation keeps every id a positive int, and a stale or double-freed
+ * id is refused instead of naming a plan created later in the same slot. */
+#define RT_PLAN_SLOT_BITS 8
+_Static_assert(RT_MAX_PLANS == (1 << RT_PLAN_SLOT_BITS), "plan id slot bits must cover RT_MAX_PLANS");
+
+static int rt_plan_make_id(RtState *st, int slot) {
+    st->plan_seq = (st->plan_seq + 1u) & 0x7FFFFFu;
+    if (st->plan_seq == 0u) st->plan_seq = 1u;
+    return (int)((st->plan_seq << RT_PLAN_SLOT_BITS) | (uint32_t)slot);
+}
+
+static RtCompiledPlan *rt_plan_lookup(RtState *st, int plan_id) {
+    if (plan_id <= 0) return NULL;
+    int slot = plan_id & (RT_MAX_PLANS - 1);
+    if (slot <= 0) return NULL;
+    RtCompiledPlan *pl = st->plans[slot];
+    return (pl && pl->id == plan_id) ? pl : NULL;
 }
 
 static bool rt_plan_parse_ref(const char *tok, int n_inputs, int cur_op,
@@ -496,6 +519,62 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         op->kind = POP_HSTU_ATTN_BWD;
         return true;
     }
+    if (strcmp(v, "TBE_FWD") == 0) {
+        if (ntoks != 10 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[3], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[4], errbuf, errsz) ||
+            !rt_parse_i64(toks[6], &op->dims[0]) || !rt_parse_i64(toks[7], &op->dims[1]) ||
+            !rt_parse_i64(toks[8], &op->dims[2]) || !rt_parse_i64(toks[9], &op->dims[3]) ||
+            (op->dims[3] != 0 && op->dims[3] != 1)) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TBE_FWD");
+            return false;
+        }
+        op->kind = POP_TBE_FWD;
+        return true;
+    }
+    if (strcmp(v, "TBE_BWD_ADAGRAD") == 0) {
+        if (ntoks != 16 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[3], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[4], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[6], n_inputs, cur_op, last_use, &op->refs[5], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[7], n_inputs, cur_op, last_use, &op->refs[6], errbuf, errsz) ||
+            !rt_parse_i64(toks[8], &op->dims[0]) || !rt_parse_i64(toks[9], &op->dims[1]) ||
+            !rt_parse_i64(toks[10], &op->dims[2]) ||
+            !rt_plan_parse_f64_tok(toks[11], &op->fparams[0]) ||
+            !rt_plan_parse_f64_tok(toks[12], &op->fparams[1]) ||
+            !rt_plan_parse_f64_tok(toks[13], &op->fparams[2]) ||
+            !rt_parse_i64(toks[14], &op->dims[3]) || !rt_parse_i64(toks[15], &op->dims[4]) ||
+            (op->dims[3] != 0 && op->dims[3] != 1) || op->dims[4] != 1) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TBE_BWD_ADAGRAD (plan mode requires in_place=1)");
+            return false;
+        }
+        op->kind = POP_TBE_BWD_ADAGRAD;
+        return true;
+    }
+    if (strcmp(v, "TBE_QUANT_FWD") == 0) {
+        if (ntoks != 12 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[3], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[4], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[6], n_inputs, cur_op, last_use, &op->refs[5], errbuf, errsz) ||
+            !rt_parse_i64(toks[7], &op->dims[0]) || !rt_parse_i64(toks[8], &op->dims[1]) ||
+            !rt_parse_i64(toks[9], &op->dims[2]) || !rt_parse_i64(toks[10], &op->dims[3]) ||
+            !rt_parse_i64(toks[11], &op->dims[4]) ||
+            (op->dims[3] != 4 && op->dims[3] != 8) || (op->dims[4] != 0 && op->dims[4] != 1)) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TBE_QUANT_FWD");
+            return false;
+        }
+        op->kind = POP_TBE_QUANT_FWD;
+        return true;
+    }
     if (strcmp(v, "KERNEL_LAUNCH") == 0) {
         if (ntoks < 10) {
             snprintf(errbuf, errsz, "bad plan KERNEL_LAUNCH");
@@ -580,7 +659,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     }
     if (slot_id < 0) {
         strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "plan table full (max %d)", RT_MAX_PLANS);
+        snprintf(errbuf, errsz, "plan table full (max %d)", RT_MAX_PLANS - 1);
         return false;
     }
     char *copy = (char *)malloc(raw_len + 1);
@@ -667,7 +746,6 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         free(out_regs); free(copy); free(pl); free(ops); free(expire_head); free(expire_next); free(last_use); free(is_out);
         strcpy(errcode, "ERR_OOM"); return false;
     }
-    pl->id = slot_id;
     pl->n_inputs = (int)ni;
     pl->n_outputs = (int)no;
     pl->n_ops = (int)k;
@@ -702,8 +780,9 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     }
     free(last_use);
     free(is_out);
+    pl->id = rt_plan_make_id(st, slot_id);
     st->plans[slot_id] = pl;
-    *out_plan_id = slot_id;
+    *out_plan_id = pl->id;
     return true;
 }
 
@@ -915,6 +994,61 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                                        op->dims[6], op->dims[7],
                                        out_h, errcode, errbuf, errsz);
         }
+        case POP_TBE_FWD: {
+            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sro = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *sbo = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
+            RtSlot *spsw = (op->refs[4].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_slots);
+            if (!sw || !sro || !si || !sbo || (op->refs[4].kind != REF_NONE && !spsw)) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_tbe_fwd(st, sw, sro, si, sbo, spsw,
+                                 op->dims[0], op->dims[1], op->dims[2], (int)op->dims[3],
+                                 out_h, errcode, errbuf, errsz);
+        }
+        case POP_TBE_BWD_ADAGRAD: {
+            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sd = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *sro = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
+            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_slots);
+            RtSlot *sbo = rt_plan_resolve_slot(st, &op->refs[5], reg_h, in_slots);
+            RtSlot *spsw = (op->refs[6].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[6], reg_h, in_slots);
+            if (!sw || !sa || !sd || !sro || !si || !sbo || (op->refs[6].kind != REF_NONE && !spsw)) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            int64_t active_rows = 0;
+            if (!rt_op_tbe_bwd_adagrad_core(st, sw, sa, sd, sro, si, sbo, spsw,
+                                            op->dims[0], op->dims[1], op->dims[2],
+                                            op->fparams[0], op->fparams[1], op->fparams[2],
+                                            (int)op->dims[3], true, NULL, NULL, &active_rows,
+                                            errcode, errbuf, errsz)) {
+                return false;
+            }
+            if ((op->refs[0].kind != REF_REG || op->refs[1].kind != REF_REG) && mutated_ext) {
+                *mutated_ext = true;
+            }
+            int cslot = rt_alloc_slot(st, DT_I64, 1, out_h, errbuf, errsz);
+            if (cslot < 0) { strcpy(errcode, "ERR_OOM"); return false; }
+            *(int64_t *)st->slots[cslot].host_ptr = active_rows;
+            return true;
+        }
+        case POP_TBE_QUANT_FWD: {
+            RtSlot *sq = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sp = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sro = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
+            RtSlot *sbo = rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_slots);
+            RtSlot *spsw = (op->refs[5].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[5], reg_h, in_slots);
+            if (!sq || !sp || !sro || !si || !sbo || (op->refs[5].kind != REF_NONE && !spsw)) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_tbe_quant_fwd(st, sq, sp, sro, si, sbo, spsw,
+                                       op->dims[0], op->dims[1], op->dims[2],
+                                       (int)op->dims[3], (int)op->dims[4],
+                                       out_h, errcode, errbuf, errsz);
+        }
         case POP_KERNEL_LAUNCH: {
             const RtPlanKernelLaunch *kl = op->klaunch;
             if (!kl || kl->kid <= 0 || kl->kid >= RT_MAX_KERNELS || !st->kernels[kl->kid].in_use) {
@@ -976,11 +1110,11 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     }
     int plan_id = 0;
     uint64_t ni = 0;
-    if (!rt_parse_int(toks[3], &plan_id) || plan_id <= 0 || plan_id >= RT_MAX_PLANS || !st->plans[plan_id]) {
+    RtCompiledPlan *pl = NULL;
+    if (!rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
         send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
         return;
     }
-    RtCompiledPlan *pl = st->plans[plan_id];
     if (!rt_parse_u64(toks[4], &ni) || ni > RT_PLAN_MAX_IO ||
         ni != (uint64_t)pl->n_inputs || ntoks < 6 + (int)ni) {
         send_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_RUN input count mismatch");

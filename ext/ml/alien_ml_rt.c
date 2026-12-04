@@ -2,6 +2,7 @@
 #include "rt_cublas.h"
 #include "rt_cuda_kernels.h"
 #include "rt_ops.h"
+#include "rt_tbe_ops.h"
 #include "rt_dist.h"
 #include "rt_cuda_graph.h"
 #include "rt_cuda_recsys.h"
@@ -1447,6 +1448,55 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                                    B, total_L, H, D, max_S, bias_H, scale_a.val.f64,
                                    norm_mode, causal, out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "TBE_FWD") == 0) {
+        if (ntoks != 10) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "TBE_FWD expects 9 args"); return false; }
+        uint64_t hw = 0, hro = 0, hi = 0, hbo = 0, hpsw = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hro, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hbo, errcode, errbuf, errsz)) return false;
+        RtSlot *spsw = NULL;
+        if (strcmp(toks[5], "none") != 0) {
+            if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &hpsw, errcode, errbuf, errsz)) return false;
+            spsw = rt_lookup_handle(st, hpsw);
+            if (!spsw) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale TBE_FWD per_sample_weights handle"); return false; }
+        }
+        int64_t B = 0, T = 0, D = 0, mode = 0;
+        if (!rt_parse_i64(toks[6], &B) || !rt_parse_i64(toks[7], &T) ||
+            !rt_parse_i64(toks[8], &D) || !rt_parse_i64(toks[9], &mode) ||
+            (mode != 0 && mode != 1)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad TBE_FWD dims or mode"); return false;
+        }
+        return rt_op_tbe_fwd(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hro),
+                             rt_lookup_handle(st, hi), rt_lookup_handle(st, hbo), spsw,
+                             B, T, D, (int)mode, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "TBE_QUANT_FWD") == 0) {
+        if (ntoks != 12) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "TBE_QUANT_FWD expects 11 args"); return false; }
+        uint64_t hq = 0, hp = 0, hro = 0, hi = 0, hbo = 0, hpsw = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hq, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hp, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hro, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &hbo, errcode, errbuf, errsz)) return false;
+        RtSlot *spsw = NULL;
+        if (strcmp(toks[6], "none") != 0) {
+            if (!resolve_ref(st, toks[6], in_batch, reg_h, cur_op, &hpsw, errcode, errbuf, errsz)) return false;
+            spsw = rt_lookup_handle(st, hpsw);
+            if (!spsw) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale TBE_QUANT_FWD per_sample_weights handle"); return false; }
+        }
+        int64_t B = 0, T = 0, D = 0, bits = 0, mode = 0;
+        if (!rt_parse_i64(toks[7], &B) || !rt_parse_i64(toks[8], &T) ||
+            !rt_parse_i64(toks[9], &D) || !rt_parse_i64(toks[10], &bits) ||
+            !rt_parse_i64(toks[11], &mode) ||
+            (bits != 4 && bits != 8) || (mode != 0 && mode != 1)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad TBE_QUANT_FWD dims, bits, or mode"); return false;
+        }
+        return rt_op_tbe_quant_fwd(st, rt_lookup_handle(st, hq), rt_lookup_handle(st, hp),
+                                   rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
+                                   rt_lookup_handle(st, hbo), spsw,
+                                   B, T, D, (int)bits, (int)mode, out_h, errcode, errbuf, errsz);
+    }
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;
@@ -1466,7 +1516,8 @@ static bool is_compute_verb(const char *v) {
            strcmp(v, "JAGGED_TO_PADDED") == 0 || strcmp(v, "PADDED_TO_JAGGED") == 0 ||
            strcmp(v, "ARGSORT") == 0 || strcmp(v, "BUCKETIZE") == 0 ||
            strcmp(v, "UNIQUE_CONSECUTIVE") == 0 ||
-           strcmp(v, "HSTU_ATTN_FWD") == 0 || strcmp(v, "HSTU_ATTN_BWD") == 0;
+           strcmp(v, "HSTU_ATTN_FWD") == 0 || strcmp(v, "HSTU_ATTN_BWD") == 0 ||
+           strcmp(v, "TBE_FWD") == 0 || strcmp(v, "TBE_QUANT_FWD") == 0;
 }
 
 static bool parse_opt_handle(const char *tok, uint64_t *out_h) {
@@ -2678,13 +2729,13 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
     if (strcmp(verb, "PLAN_FREE") == 0) {
         int plan_id = 0;
-        if (ntoks != 4 || !rt_parse_int(toks[3], &plan_id) ||
-            plan_id <= 0 || plan_id >= RT_MAX_PLANS || !st->plans[plan_id]) {
+        RtCompiledPlan *pl = NULL;
+        if (ntoks != 4 || !rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
             return true;
         }
-        rt_plan_free_struct(st->plans[plan_id]);
-        st->plans[plan_id] = NULL;
+        st->plans[plan_id & (RT_MAX_PLANS - 1)] = NULL;
+        rt_plan_free_struct(pl);
         send_ok(fd, req_id, NULL);
         return true;
     }
@@ -2868,7 +2919,96 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, NULL);
         return true;
     }
-    if (is_compute_verb(verb)) {
+    if (strcmp(verb, "TBE_BWD_ADAGRAD") == 0 && !(st->is_cuda && ntoks == 25)) {
+        if (ntoks != 18) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "TBE_BWD_ADAGRAD expects 15 args");
+            return true;
+        }
+        uint64_t hw = 0, ha = 0, hd = 0, hro = 0, hi = 0, hbo = 0, hpsw = 0;
+        RtSlot *spsw = NULL;
+        int64_t B = 0, T = 0, D = 0, mode = 0, in_place = 0;
+        AlienArg lr_a, eps_a, wd_a;
+        if (!parse_opt_handle(toks[3], &hw) || !parse_opt_handle(toks[4], &ha) ||
+            !parse_opt_handle(toks[5], &hd) || !parse_opt_handle(toks[6], &hro) ||
+            !parse_opt_handle(toks[7], &hi) || !parse_opt_handle(toks[8], &hbo)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_BWD_ADAGRAD handle args");
+            return true;
+        }
+        if (strcmp(toks[9], "none") != 0) {
+            if (!parse_opt_handle(toks[9], &hpsw)) {
+                send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_BWD_ADAGRAD psw handle");
+                return true;
+            }
+            spsw = rt_lookup_handle(st, hpsw);
+            if (!spsw) {
+                send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale TBE_BWD_ADAGRAD psw handle");
+                return true;
+            }
+        }
+        if (!rt_parse_i64(toks[10], &B) || !rt_parse_i64(toks[11], &T) || !rt_parse_i64(toks[12], &D) ||
+            !rt_parse_scalar_val(DT_F64, toks[13], &lr_a) ||
+            !rt_parse_scalar_val(DT_F64, toks[14], &eps_a) ||
+            !rt_parse_scalar_val(DT_F64, toks[15], &wd_a) ||
+            !rt_parse_i64(toks[16], &mode) || !rt_parse_i64(toks[17], &in_place) ||
+            (mode != 0 && mode != 1) || (in_place != 0 && in_place != 1)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_BWD_ADAGRAD scalar args");
+            return true;
+        }
+        RtSlot *sw = rt_lookup_handle(st, hw);
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sd = rt_lookup_handle(st, hd);
+        if (!sw || !sa || !sd) {
+            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale TBE_BWD_ADAGRAD handle");
+            return true;
+        }
+        uint64_t out_w_h = hw, out_acc_h = ha;
+        int64_t active_rows = 0;
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_op_tbe_bwd_adagrad_core(st, sw, sa, sd,
+                                        rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
+                                        rt_lookup_handle(st, hbo), spsw,
+                                        B, T, D, lr_a.val.f64, eps_a.val.f64, wd_a.val.f64,
+                                        (int)mode, in_place != 0,
+                                        &out_w_h, &out_acc_h, &active_rows,
+                                        errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[128];
+        snprintf(payload, sizeof(payload), "%" PRIu64 " %" PRIu64, out_w_h, out_acc_h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "TBE_QUANT_PACK") == 0) {
+        if (ntoks != 7) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "TBE_QUANT_PACK expects 4 args");
+            return true;
+        }
+        uint64_t hw = 0;
+        int64_t rows = 0, D = 0, bits = 0;
+        if (!parse_opt_handle(toks[3], &hw) ||
+            !rt_parse_i64(toks[4], &rows) || !rt_parse_i64(toks[5], &D) || !rt_parse_i64(toks[6], &bits)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_QUANT_PACK args");
+            return true;
+        }
+        RtSlot *sw = rt_lookup_handle(st, hw);
+        if (!sw) {
+            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale TBE_QUANT_PACK handle");
+            return true;
+        }
+        uint64_t out_q_h = 0, out_p_h = 0;
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_op_tbe_quant_pack(st, sw, rows, D, (int)bits, &out_q_h, &out_p_h,
+                                  errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[128];
+        snprintf(payload, sizeof(payload), "%" PRIu64 " %" PRIu64, out_q_h, out_p_h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (is_compute_verb(verb) && !(st->is_cuda && strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
         uint64_t out_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!exec_compute_op(st, toks + 2, ntoks - 2, false, NULL, 0, &out_h, errcode, errbuf, sizeof(errbuf))) {

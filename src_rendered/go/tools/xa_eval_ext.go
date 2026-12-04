@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1082 fns, 0 structs | 143 effectful]
+// [Alien pure view (go) | 1093 fns, 0 structs | 145 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -435,7 +435,7 @@ func xaeToFix61(n any) any {
 // Interpreted closures and builtins are represented as native 0-arg pure closures
 // returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 // all behave with 100% exact parity without tag collisions or escaping effects.
-// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic.
+// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
 func xaeCloFlags(reqs any, ens any, decs any, ptypes any, rt any, restIdx int64) int64 {
 	f0 := func() any { if ((!(reqs == nil)) || (!(ens == nil)) || (!(decs == nil))) { return 1 }; return 0 }()
 	f1 := func() any { if (!(ptypes == nil)) { return (f0 | 2) }; return f0 }()
@@ -449,8 +449,48 @@ func xaeCloFlags(reqs any, ens any, decs any, ptypes any, rt any, restIdx int64)
 	}
 }
 
+// Checks whether any symbol in a parameter or variable list shadows a hot builtin eligible for direct dispatch.
+// local
+func xaeAnyHotBiP(xs any) bool {
+	if pairp(xs) {
+		if (symbolp(alHead(xs)) && alTruthy(xaeHotBiP(alHead(xs)))) {
+			return true
+		} else {
+			return xaeAnyHotBiP(alTail(xs))
+		}
+	} else if symbolp(xs) {
+		return xaeHotBiP(xs)
+	} else {
+		return nil
+	}
+}
+
+// Checks whether any lexical binding prefix between `nlenv` and `stop` shadows a hot builtin.
+// local
+func xaeLenvHasHotBiP(nlenv any, stop any) bool {
+	if ((nlenv == nil) || alEq(nlenv, stop)) {
+		return nil
+	} else if (symbolp(alHead(alHead(nlenv))) && alTruthy(xaeHotBiP(alHead(alHead(nlenv))))) {
+		return true
+	} else {
+		return xaeLenvHasHotBiP(alTail(nlenv), stop)
+	}
+}
+
+// Marks `genv` slot 16 (`hot-redef`) when `sym` shadows a hot builtin so fast dispatch falls back cleanly.
+// local
+func xaeGenvMarkHotIf(sym AlSym, genv []any) []any {
+	if ((xaeGenvHotRedef(genv) == 0) && alTruthy(xaeHotBiP(sym))) {
+		return alPut(genv, 16, 1)
+	} else {
+		return genv
+	}
+}
+
 // Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
 func xaeMakeCloTr(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any, restIdx int64) XaeCallable {
+	f0 := xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx)
+	f1 := func() any { if (alTruthy(xaeAnyHotBiP(params)) || alTruthy(xaeLenvHasHotBiP(lenv, nil))) { return (f0 | 32) }; return f0 }()
 	desc := []any{
 		alSym("xae-clo"),
 		params,
@@ -463,7 +503,7 @@ func xaeMakeCloTr(params any, body any, lenv XaeLenv, genv []any, name any, reqs
 		decs,
 		ptypes,
 		rt,
-		xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx),
+		f1,
 		restIdx,
 	}
 	return func() any {
@@ -480,6 +520,8 @@ func xaeMakeCloT(params any, body any, lenv XaeLenv, genv []any, name any, reqs 
 // code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
 func xaeMakeLamClo(params any, body any, lenv XaeLenv, genv []any, ptypes any, rt any, restIdx int64) XaeCallable {
 	f0 := xaeCloFlags(nil, nil, nil, ptypes, rt, restIdx)
+	f1 := func() any { if (ptypes == nil) { return f0 }; return (f0 | 8) }()
+	f2 := func() any { if (alTruthy(xaeAnyHotBiP(params)) || alTruthy(xaeLenvHasHotBiP(lenv, nil))) { return (f1 | 32) }; return f1 }()
 	desc := []any{
 		alSym("xae-clo"),
 		params,
@@ -492,7 +534,7 @@ func xaeMakeLamClo(params any, body any, lenv XaeLenv, genv []any, ptypes any, r
 		nil,
 		ptypes,
 		rt,
-		func() any { if (ptypes == nil) { return f0 }; return (f0 | 8) }(),
+		f2,
 		restIdx,
 	}
 	return func() any {
@@ -780,7 +822,7 @@ func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 func xaeHotBiP(sym AlSym) bool {
 	__xar_case_k := sym
 	switch __xar_case_k {
-	case alSym("="), alSym("-"), alSym("+"), alSym("*"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("cons"), alSym("car"), alSym("cdr"), alSym("list"), alSym("apply"), alSym("funcall"), alSym("null"), alSym("not"), alSym("eq"), alSym("fx+"), alSym("fx-"), alSym("fx="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("f64+"), alSym("f64-"), alSym("byte"):
+	case alSym("="), alSym("-"), alSym("+"), alSym("*"), alSym("mod"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("cons"), alSym("car"), alSym("cdr"), alSym("cadr"), alSym("cddr"), alSym("nth"), alSym("list"), alSym("apply"), alSym("funcall"), alSym("null"), alSym("not"), alSym("eq"), alSym("equal"), alSym("numberp"), alSym("symbolp"), alSym("pairp"), alSym("stringp"), alSym("map-get"), alSym("get"), alSym("map-put"), alSym("fx+"), alSym("fx-"), alSym("fx*"), alSym("fx="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("f64+"), alSym("f64-"), alSym("byte"):
 		return true
 	default:
 		return nil
@@ -1800,12 +1842,131 @@ func xaeSkipShebang(s string, n int64) int64 {
 	}
 }
 
-// Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list.
+// Interns string and BigInt literals inside a parsed vector literal, sharing unchanged vectors.
+// local
+func xaeInternVecLoop(v []any, i int64, n int64, m map[any]any, acc []any, chg bool) (any, any) {
+	if (i >= n) {
+		return func() any { if alTruthy(chg) { return alApply(vec, reverse(acc)) }; return v }(), m
+	} else {
+		el := alAt(v, i)
+		nel, m1 := xaeInternAst(el, m)
+		return xaeInternVecLoop(
+			v,
+			alWrap((i + 1)),
+			n,
+			m1,
+			alCons(nel, acc),
+			alOr(chg, func() any { return (!(alEq(nel, el))) }),
+		)
+	}
+}
+
+// Copies the unchanged `n`-element prefix of `xs` into reversed accumulator `acc` only after an interned literal changes.
+// local
+func xaeInternCopyPfx(xs any, n int64, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaeInternCopyPfx(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Finishes interning a list once an element has changed pointer identity, preserving dotted tails.
+// local
+func xaeInternListChg(xs any, m map[any]any, acc any) any {
+	if pairp(xs) {
+		a := alHead(xs)
+		if (symbolp(a) || (a == nil) || alEq(a, true) || f64p(a) || (numberp(a) && alTruthy(xaeFix61p(a)))) {
+			return xaeInternListChg(alTail(xs), m, alCons(a, acc))
+		} else {
+			na, m1 := xaeInternAst(a, m)
+			return xaeInternListChg(alTail(xs), m1, alCons(na, acc))
+		}
+	} else if (xs == nil) {
+		return alValues(reverse(acc), m)
+	} else {
+		nt, m1 := xaeInternAst(xs, m)
+		return alValues(xaeInternRevAppend(acc, nt), m1)
+	}
+}
+
+// Scans a parsed list without allocating cons cells while elements keep pointer identity; switches to `xae-intern-list-chg` on first change.
+// local
+func xaeInternListScan(xs any, m map[any]any, orig any, n int64) any {
+	if pairp(xs) {
+		a := alHead(xs)
+		if (symbolp(a) || (a == nil) || alEq(a, true) || f64p(a) || (numberp(a) && alTruthy(xaeFix61p(a)))) {
+			return xaeInternListScan(alTail(xs), m, orig, alWrap((n + 1)))
+		} else {
+			na, m1 := xaeInternAst(a, m)
+			if alEq(na, a) {
+				return xaeInternListScan(alTail(xs), m1, orig, alWrap((n + 1)))
+			} else {
+				return xaeInternListChg(alTail(xs), m1, alCons(na, xaeInternCopyPfx(orig, n, nil)))
+			}
+		}
+	} else if (xs == nil) {
+		return alValues(orig, m)
+	} else {
+		nt, m1 := xaeInternAst(xs, m)
+		if alEq(nt, xs) {
+			return alValues(orig, m1)
+		} else {
+			return alValues(xaeInternRevAppend(xaeInternCopyPfx(orig, n, nil), nt), m1)
+		}
+	}
+}
+
+// Prepends reversed list `rxs` onto tail `tl` to rebuild modified dotted lists.
+// local
+func xaeInternRevAppend(rxs any, tl any) any {
+	if (rxs == nil) {
+		return tl
+	} else {
+		return xaeInternRevAppend(alTail(rxs), alCons(alHead(rxs), tl))
+	}
+}
+
+// Interns string and BigInt literals across a parsed AST in source order for eq parity.
+// local
+func xaeInternAst(x any, m map[any]any) any {
+	if stringp(x) {
+		hit := alMapGetOr(m, x, nil)
+		if (hit == nil) {
+			return alValues(x, alPut(m, x, x))
+		} else {
+			return alValues(hit, m)
+		}
+	} else if pairp(x) {
+		return xaeInternListScan(x, m, x, 0)
+	} else if (numberp(x) && (!alTruthy(xaeFix61p(x)))) {
+		hit := alMapGetOr(m, x, nil)
+		if (hit == nil) {
+			return alValues(x, alPut(m, x, x))
+		} else {
+			return alValues(hit, m)
+		}
+	} else if vecp(x) {
+		return xaeInternVecLoop(x, 0, alLen(x), m, nil, nil)
+	} else {
+		return alValues(x, m)
+	}
+}
+
+// Parses Alien source via the native builtin `try-parse-lisp` and interns string/BigInt literals for eq parity.
 func xaeParseLisp(src string) []any {
-	n := alLen(src)
-	start := xaeSkipShebang(src, n)
-	toks := xaeInternToks(xaeTokLoop(src, start, n, nil), map[any]any{}, nil)
-	return xaeParseLoop(toks, []any{nil}, []any{0}, []any{nil})
+	r := tryParseLisp(src)
+	if (!(alEq(alAt(r, 0), alSym("ok")))) {
+		return xaeRaise(alAt(r, 1))
+	} else {
+		forms := alAt(r, 1)
+		if ((alLen(src) < 19) && (bytesFindByte(src, 0, 34) < 0)) {
+			return forms
+		} else {
+			res, _m := xaeInternAst(forms, map[any]any{})
+			return res
+		}
+	}
 }
 
 // Looks up key k by pointer identity (eq) in an association list, returning the matching pair or nil.
@@ -2798,14 +2959,15 @@ func xaeEvalLetBndsD(bnds any, lenv any, genv any, d int64, bodyEnv XaeLenv, see
 		return alValues(bodyEnv, genv)
 	} else if pairp(bnds) {
 		b := alHead(bnds)
-		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return xaeExtractBindLhs(alHead(b)) }; return nil }()
+		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return func() any { if symbolp(alHead(b)) { return alHead(b) }; return xaeExtractBindLhs(alHead(b)) }() }; return nil }()
 		if (!(vsym == nil)) {
 			key := stringDowncase(alStr(vsym))
 			if (alTruthy(seen) && alHas(seen, key)) {
 				return xaeRaise(alCat("Duplicate binding ", alStr(vsym), " in ", who))
 			} else {
-				v, ng := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
+				v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
 				rest := alTail(bnds)
+				ng := xaeGenvMarkHotIf(vsym, ng0)
 				nextEnv := alCons(alCons(vsym, v), bodyEnv)
 				if (rest == nil) {
 					return alValues(nextEnv, ng)
@@ -2836,10 +2998,15 @@ func xaeEvalLetstarBndsD(bnds any, lenv any, genv any, d int64) any {
 		return alValues(lenv, genv)
 	} else if pairp(bnds) {
 		b := alHead(bnds)
-		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return xaeExtractBindLhs(alHead(b)) }; return nil }()
-		if (!(vsym == nil)) {
-			v, ng := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
-			return xaeEvalLetstarBndsD(alTail(bnds), alCons(alCons(vsym, v), lenv), ng, d)
+		if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) {
+			lhs := alHead(b)
+			vsym := func() any { if symbolp(lhs) { return lhs }; return xaeExtractBindLhs(lhs) }()
+			if (!(vsym == nil)) {
+				v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
+				return xaeEvalLetstarBndsD(alTail(bnds), alCons(alCons(vsym, v), lenv), xaeGenvMarkHotIf(vsym, ng0), d)
+			} else {
+				return xaeRaise(alCat("Invalid let* binding: ", xaeFormatSexp(b)))
+			}
 		} else {
 			return xaeRaise(alCat("Invalid let* binding: ", xaeFormatSexp(b)))
 		}
@@ -3260,6 +3427,132 @@ func xaeDispatchBuiltinD(bname AlSym, argVals any, genv any, d int64) any {
 	}
 }
 
+// Tail-applies a decoded callable descriptor `desc` with explicit unboxed depth `d`.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeApplyDescD(desc any, argVals any, genv any, d int64) any {
+	kind := alAt(desc, 0)
+	if alEq(kind, alSym("xae-clo")) {
+		params := alAt(desc, 1)
+		body := alAt(desc, 2)
+		clenv := alAt(desc, 3)
+		cgenv := alAt(desc, 4)
+		cname := alAt(desc, 5)
+		flags := alAt(desc, 11)
+		sameEnv := alEq(xaeGenvId(cgenv), xaeGenvId(genv))
+		if ((flags == 0) && alTruthy(sameEnv)) {
+			callLenv := xaeBindParamsFast(params, argVals, clenv, cname)
+			if (pairp(body) && (alTail(body) == nil)) {
+				return xaeEvalRawD(alHead(body), callLenv, genv, d)
+			} else {
+				return xaeEvalSeqD(body, callLenv, genv, d)
+			}
+		} else {
+			reqs := alAt(desc, 6)
+			ens := alAt(desc, 7)
+			decs := alAt(desc, 8)
+			ptypes := alAt(desc, 9)
+			rt := alAt(desc, 10)
+			useGenv0 := func() any {
+				if alTruthy(sameEnv) {
+					return genv
+				} else {
+					return xaeGenvWithArenaDepth(
+						xaeGenvWithNestTry(
+							xaeGenvWithTryDepth(
+								xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, d), xaeGenvBarrier(genv)),
+								xaeGenvTryDepth(genv),
+							),
+							xaeGenvNestTry(genv),
+						),
+						xaeGenvArenaDepth(genv),
+					)
+				}
+			}()
+			useGenv := func() any { if ((!((flags & 32) == 0)) && (xaeGenvHotRedef(useGenv0) == 0)) { return alPut(useGenv0, 16, 1) }; return useGenv0 }()
+			chkCtr := xaeGenvCtr(useGenv)
+			hasRt := (!((flags & 4) == 0))
+			effArgs := func() any { if ((flags & 16) == 0) { return argVals }; return xaePackRestArgs(argVals, alAt(desc, 12), cname) }()
+			callLenv := xaeBindParamsFast(params, effArgs, clenv, cname)
+			if (!((flags & 2) == 0)) {
+				if ((flags & 8) == 0) {
+					xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname)
+				} else {
+					xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv))
+				}
+			}
+			if (((chkCtr == nil) || ((flags & 1) == 0)) && alTruthy(sameEnv)) {
+				if alTruthy(hasRt) {
+					return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d)
+				} else {
+					return xaeEvalSeqD(body, callLenv, useGenv, d)
+				}
+			} else {
+				gSync := xaeSyncDepth(useGenv, d)
+				_rq, ng1 := func() any { if ((reqs == nil) || (chkCtr == nil)) { return alValues(true, gSync) }; return xaeCheckContractList(reqs, callLenv, gSync, "requires", cname) }()
+				_dc, ng2 := func() any { if ((decs == nil) || (chkCtr == nil)) { return alValues(true, ng1) }; return xaeCheckDecreasesList(decs, callLenv, ng1, cname) }()
+				if ((ens == nil) || (chkCtr == nil)) {
+					if alTruthy(sameEnv) {
+						ng2u := xaeUnsyncDepth(useGenv, gSync, ng2)
+						if alTruthy(hasRt) {
+							return xaeEvalSeqRtD(body, callLenv, ng2u, rt, cname, d)
+						} else {
+							return xaeEvalSeqD(body, callLenv, ng2u, d)
+						}
+					} else {
+						res, _ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
+						return alValues(res, genv)
+					}
+				} else {
+					res, ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
+					sres := xaeSingle(res)
+					ensLenv := alCons(alCons(alSym("result"), sres), callLenv)
+					_en, ng4 := xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname)
+					return alValues(res, func() any { if alTruthy(sameEnv) { return xaeUnsyncDepth(useGenv, gSync, ng4) }; return genv }())
+				}
+			}
+		}
+	} else if alEq(kind, alSym("xae-builtin")) {
+		bname := alAt(desc, 1)
+		if alEq(bname, alSym("funcall")) {
+			if (argVals == nil) {
+				return xaeRaiseArityMin("funcall", 1, 0)
+			} else {
+				return xaeApplyTailD(alHead(argVals), alTail(argVals), genv, d)
+			}
+		} else if alEq(bname, alSym("apply")) {
+			if ((argVals == nil) || (alTail(argVals) == nil)) {
+				return xaeRaiseArityMin("apply", 2, xaeProperListLenLoop(argVals, 0))
+			} else {
+				return xaeApplyTailD(
+					alHead(argVals),
+					xaeFlattenApplyArgs(alHead(argVals), alTail(argVals), nil, 0),
+					genv,
+					d,
+				)
+			}
+		} else {
+			return xaeDispatchBuiltinD(bname, argVals, genv, d)
+		}
+	} else if alEq(kind, alSym("xae-raw-ctor")) {
+		params := alAt(desc, 1)
+		tag := alAt(desc, 2)
+		rkind := alAt(desc, 3)
+		ptypes := alAt(desc, 4)
+		cgenv := alAt(desc, 5)
+		cname := alAt(desc, 6)
+		sameEnv := alEq(xaeGenvId(cgenv), xaeGenvId(genv))
+		smap := xaeGenvStructs(func() any { if alTruthy(sameEnv) { return genv }; return cgenv }())
+		xaeBindParamsFast(params, argVals, nil, cname)
+		if (!(ptypes == nil)) {
+			xaeCheckPtypes(ptypes, argVals, smap, cname)
+		}
+		return alValues(xaeMakeRawStruct(rkind, alApply(vec, alCons(tag, argVals))), genv)
+	} else {
+		return xaeRaise("Not callable")
+	}
+}
+
 // Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -3267,120 +3560,97 @@ func xaeApplyTailD(fn any, argVals any, genv any, d int64) any {
 	if (!alTruthy(functionp(fn))) {
 		return xaeRaise("Not callable")
 	} else {
+		return xaeApplyDescD(fn(), argVals, genv, d)
+	}
+}
+
+// Directly evaluates 0..4 arguments into a plain closure's lexical frame without allocating an intermediate `arg-vals` list.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeCallFnDirectD(fn any, args any, lenv any, genv any, d int64) any {
+	if (!alTruthy(functionp(fn))) {
+		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+		return xaeRaise("Not callable")
+	} else {
 		desc := fn()
-		kind := alAt(desc, 0)
-		if alEq(kind, alSym("xae-clo")) {
+		if (alEq(alAt(desc, 0), alSym("xae-clo")) &&
+			(alAt(desc, 11) == 0) &&
+			alEq(xaeGenvId(alAt(desc, 4)), xaeGenvId(genv))) {
 			params := alAt(desc, 1)
 			body := alAt(desc, 2)
 			clenv := alAt(desc, 3)
-			cgenv := alAt(desc, 4)
-			cname := alAt(desc, 5)
-			flags := alAt(desc, 11)
-			sameEnv := alEq(xaeGenvId(cgenv), xaeGenvId(genv))
-			if ((flags == 0) && alTruthy(sameEnv)) {
-				return xaeEvalSeqD(body, xaeBindParamsFast(params, argVals, clenv, cname), genv, d)
-			} else {
-				reqs := alAt(desc, 6)
-				ens := alAt(desc, 7)
-				decs := alAt(desc, 8)
-				ptypes := alAt(desc, 9)
-				rt := alAt(desc, 10)
-				useGenv := func() any {
-					if alTruthy(sameEnv) {
-						return genv
-					} else {
-						return xaeGenvWithArenaDepth(
-							xaeGenvWithNestTry(
-								xaeGenvWithTryDepth(
-									xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, d), xaeGenvBarrier(genv)),
-									xaeGenvTryDepth(genv),
-								),
-								xaeGenvNestTry(genv),
-							),
-							xaeGenvArenaDepth(genv),
-						)
-					}
-				}()
-				chkCtr := xaeGenvCtr(useGenv)
-				hasRt := (!((flags & 4) == 0))
-				effArgs := func() any { if ((flags & 16) == 0) { return argVals }; return xaePackRestArgs(argVals, alAt(desc, 12), cname) }()
-				callLenv := xaeBindParamsFast(params, effArgs, clenv, cname)
-				if (!((flags & 2) == 0)) {
-					if ((flags & 8) == 0) {
-						xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname)
-					} else {
-						xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv))
-					}
-				}
-				if (((chkCtr == nil) || ((flags & 1) == 0)) && alTruthy(sameEnv)) {
-					if alTruthy(hasRt) {
-						return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d)
-					} else {
-						return xaeEvalSeqD(body, callLenv, useGenv, d)
-					}
+			if ((params == nil) && (args == nil)) {
+				if (pairp(body) && (alTail(body) == nil)) {
+					return xaeEvalRawD(alHead(body), clenv, genv, d)
 				} else {
-					gSync := xaeSyncDepth(useGenv, d)
-					_rq, ng1 := func() any { if ((reqs == nil) || (chkCtr == nil)) { return alValues(true, gSync) }; return xaeCheckContractList(reqs, callLenv, gSync, "requires", cname) }()
-					_dc, ng2 := func() any { if ((decs == nil) || (chkCtr == nil)) { return alValues(true, ng1) }; return xaeCheckDecreasesList(decs, callLenv, ng1, cname) }()
-					if ((ens == nil) || (chkCtr == nil)) {
-						if alTruthy(sameEnv) {
-							ng2u := xaeUnsyncDepth(genv, gSync, ng2)
-							if alTruthy(hasRt) {
-								return xaeEvalSeqRtD(body, callLenv, ng2u, rt, cname, d)
+					return xaeEvalSeqD(body, clenv, genv, d)
+				}
+			} else if (pairp(params) && pairp(args)) {
+				p1 := alTail(params)
+				a1 := alTail(args)
+				if ((p1 == nil) && (a1 == nil)) {
+					v0, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+					nlenv := alCons(alCons(alHead(params), v0), clenv)
+					if (pairp(body) && (alTail(body) == nil)) {
+						return xaeEvalRawD(alHead(body), nlenv, ng1, d)
+					} else {
+						return xaeEvalSeqD(body, nlenv, ng1, d)
+					}
+				} else if (pairp(p1) && pairp(a1)) {
+					p2 := alTail(p1)
+					a2 := alTail(a1)
+					if ((p2 == nil) && (a2 == nil)) {
+						v0, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+						v1, ng2 := xaeEvalNtD(alHead(a1), lenv, ng1, d)
+						nlenv := alCons(alCons(alHead(p1), v1), alCons(alCons(alHead(params), v0), clenv))
+						if (pairp(body) && (alTail(body) == nil)) {
+							return xaeEvalRawD(alHead(body), nlenv, ng2, d)
+						} else {
+							return xaeEvalSeqD(body, nlenv, ng2, d)
+						}
+					} else if (pairp(p2) && pairp(a2)) {
+						p3 := alTail(p2)
+						a3 := alTail(a2)
+						if ((p3 == nil) && (a3 == nil)) {
+							v0, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+							v1, ng2 := xaeEvalNtD(alHead(a1), lenv, ng1, d)
+							v2, ng3 := xaeEvalNtD(alHead(a2), lenv, ng2, d)
+							nlenv := alCons(alCons(alHead(p2), v2), alCons(alCons(alHead(p1), v1), alCons(alCons(alHead(params), v0), clenv)))
+							if (pairp(body) && (alTail(body) == nil)) {
+								return xaeEvalRawD(alHead(body), nlenv, ng3, d)
 							} else {
-								return xaeEvalSeqD(body, callLenv, ng2u, d)
+								return xaeEvalSeqD(body, nlenv, ng3, d)
+							}
+						} else if (pairp(p3) && (alTail(p3) == nil) && pairp(a3) && (alTail(a3) == nil)) {
+							v0, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+							v1, ng2 := xaeEvalNtD(alHead(a1), lenv, ng1, d)
+							v2, ng3 := xaeEvalNtD(alHead(a2), lenv, ng2, d)
+							v3, ng4 := xaeEvalNtD(alHead(a3), lenv, ng3, d)
+							nlenv := alCons(alCons(alHead(p3), v3), alCons(alCons(alHead(p2), v2), alCons(alCons(alHead(p1), v1), alCons(alCons(alHead(params), v0), clenv))))
+							if (pairp(body) && (alTail(body) == nil)) {
+								return xaeEvalRawD(alHead(body), nlenv, ng4, d)
+							} else {
+								return xaeEvalSeqD(body, nlenv, ng4, d)
 							}
 						} else {
-							res, _ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
-							return alValues(res, genv)
+							argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+							return xaeApplyDescD(desc, argVals, ng1, d)
 						}
 					} else {
-						res, ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
-						sres := xaeSingle(res)
-						ensLenv := alCons(alCons(alSym("result"), sres), callLenv)
-						_en, ng4 := xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname)
-						return alValues(res, func() any { if alTruthy(sameEnv) { return xaeUnsyncDepth(genv, gSync, ng4) }; return genv }())
+						argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+						return xaeApplyDescD(desc, argVals, ng1, d)
 					}
-				}
-			}
-		} else if alEq(kind, alSym("xae-builtin")) {
-			bname := alAt(desc, 1)
-			if alEq(bname, alSym("funcall")) {
-				if (argVals == nil) {
-					return xaeRaiseArityMin("funcall", 1, 0)
 				} else {
-					return xaeApplyTailD(alHead(argVals), alTail(argVals), genv, d)
-				}
-			} else if alEq(bname, alSym("apply")) {
-				if ((argVals == nil) || (alTail(argVals) == nil)) {
-					return xaeRaiseArityMin("apply", 2, xaeProperListLenLoop(argVals, 0))
-				} else {
-					return xaeApplyTailD(
-						alHead(argVals),
-						xaeFlattenApplyArgs(alHead(argVals), alTail(argVals), nil, 0),
-						genv,
-						d,
-					)
+					argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+					return xaeApplyDescD(desc, argVals, ng1, d)
 				}
 			} else {
-				return xaeDispatchBuiltinD(bname, argVals, genv, d)
+				argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+				return xaeApplyDescD(desc, argVals, ng1, d)
 			}
-		} else if alEq(kind, alSym("xae-raw-ctor")) {
-			params := alAt(desc, 1)
-			tag := alAt(desc, 2)
-			rkind := alAt(desc, 3)
-			ptypes := alAt(desc, 4)
-			cgenv := alAt(desc, 5)
-			cname := alAt(desc, 6)
-			sameEnv := alEq(xaeGenvId(cgenv), xaeGenvId(genv))
-			smap := xaeGenvStructs(func() any { if alTruthy(sameEnv) { return genv }; return cgenv }())
-			xaeBindParamsFast(params, argVals, nil, cname)
-			if (!(ptypes == nil)) {
-				xaeCheckPtypes(ptypes, argVals, smap, cname)
-			}
-			return alValues(xaeMakeRawStruct(rkind, alApply(vec, alCons(tag, argVals))), genv)
 		} else {
-			return xaeRaise("Not callable")
+			argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+			return xaeApplyDescD(desc, argVals, ng1, d)
 		}
 	}
 }
@@ -3879,22 +4149,25 @@ func xaeEvalMatchClausesD(scrut any, cls any, lenv any, genv any, isAdt any, d i
 		res := xaeMatchPat(xaeNormTopPat(pat, isAdt), scrut, lenv, genv)
 		if (res == nil) {
 			return xaeEvalMatchClausesD(scrut, alTail(cls), lenv, genv, isAdt, d)
-		} else if (!alTruthy(hasg)) {
-			if (body == nil) {
-				return alValues(nil, genv)
-			} else {
-				return xaeEvalSeqD(body, alTail(res), genv, d)
-			}
 		} else {
-			gv, ng := xaeEvalNtD(guard, alTail(res), genv, d)
-			if alTruthy(gv) {
+			mg := func() any { if ((xaeGenvHotRedef(genv) == 0) && alTruthy(xaeLenvHasHotBiP(alTail(res), lenv))) { return alPut(genv, 16, 1) }; return genv }()
+			if (!alTruthy(hasg)) {
 				if (body == nil) {
-					return alValues(nil, ng)
+					return alValues(nil, mg)
 				} else {
-					return xaeEvalSeqD(body, alTail(res), ng, d)
+					return xaeEvalSeqD(body, alTail(res), mg, d)
 				}
 			} else {
-				return xaeEvalMatchClausesD(scrut, alTail(cls), lenv, ng, isAdt, d)
+				gv, ng := xaeEvalNtD(guard, alTail(res), mg, d)
+				if alTruthy(gv) {
+					if (body == nil) {
+						return alValues(nil, ng)
+					} else {
+						return xaeEvalSeqD(body, alTail(res), ng, d)
+					}
+				} else {
+					return xaeEvalMatchClausesD(scrut, alTail(cls), lenv, ng, isAdt, d)
+				}
 			}
 		}
 	}
@@ -7399,21 +7672,24 @@ func xaeRecvMatchFirstArmD(pcls any, msg any, menv any, lenv any, genv any, isAd
 		res := xaeMatchPat(xaeNormTopPat(pat, isAdt), msg, lenv, genv)
 		if (res == nil) {
 			return xaeRecvMatchFirstArmD(alTail(pcls), msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d)
-		} else if (!alTruthy(hasg)) {
-			return alCons(alTail(res), body), genv, skRev, q, nil, q0ok
 		} else {
-			saved := xaeRevAppend(skRev, alCons(menv, q))
-			__xa_recv_stash_put(saved)
-			gv, ng := xaeEvalNtD(guard, alTail(res), genv, d)
-			post := __xa_recv_stash_take()
-			nq0ok := func() any { if alEq(post, saved) { return q0ok }; return nil }()
-			nsk, nq, stolen := xaeRecvReconcile(post, saved, menv, skRev, q)
-			if alTruthy(gv) {
-				return alCons(alTail(res), body), ng, nsk, nq, stolen, nq0ok
-			} else if alTruthy(stolen) {
-				return nil, ng, nsk, nq, true, nq0ok
+			mg := func() any { if ((xaeGenvHotRedef(genv) == 0) && alTruthy(xaeLenvHasHotBiP(alTail(res), lenv))) { return alPut(genv, 16, 1) }; return genv }()
+			if (!alTruthy(hasg)) {
+				return alCons(alTail(res), body), mg, skRev, q, nil, q0ok
 			} else {
-				return xaeRecvMatchFirstArmD(alTail(pcls), msg, menv, lenv, ng, isAdt, nsk, nq, nq0ok, d)
+				saved := xaeRevAppend(skRev, alCons(menv, q))
+				__xa_recv_stash_put(saved)
+				gv, ng := xaeEvalNtD(guard, alTail(res), mg, d)
+				post := __xa_recv_stash_take()
+				nq0ok := func() any { if alEq(post, saved) { return q0ok }; return nil }()
+				nsk, nq, stolen := xaeRecvReconcile(post, saved, menv, skRev, q)
+				if alTruthy(gv) {
+					return alCons(alTail(res), body), ng, nsk, nq, stolen, nq0ok
+				} else if alTruthy(stolen) {
+					return nil, ng, nsk, nq, true, nq0ok
+				} else {
+					return xaeRecvMatchFirstArmD(alTail(pcls), msg, menv, lenv, ng, isAdt, nsk, nq, nq0ok, d)
+				}
 			}
 		}
 	}
@@ -7580,25 +7856,24 @@ func xaeShieldedBiAliasName(s string) any {
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalCallSlow(hd any, args any, lenv any, genv any, d int64) any {
-	bn := xaeShieldedBiAliasName(alStr(hd))
+	s := alStr(hd)
+	bn := func() any { if ((alLen(s) > 7) && (alAt(s, 0) == 95) && (alAt(s, 1) == 95)) { return xaeShieldedBiAliasName(s) }; return nil }()
 	if alTruthy(bn) {
 		if ((!(alEqual(bn, "error"))) && alTruthy(xaeGenvPureP(genv))) {
-			return xaeRaise(alCat("Undefined variable: ", alStr(hd)))
+			return xaeRaise(alCat("Undefined variable: ", s))
 		} else {
 			argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
 			return xaeDispatchBuiltinD(alSym(bn), argVals, ng1, d)
 		}
 	} else {
-		fn := xaeEnvLookup(hd, lenv, genv)
-		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
-		return xaeApplyTailD(fn, argVals, ng1, d)
+		return xaeCallFnDirectD(xaeEnvLookup(hd, lenv, genv), args, lenv, genv, d)
 	}
 }
 
-// Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
+// Returns t iff no hot builtin has been globally redefined or lexically shadowed (O(1) single-slot check).
 // local
-func xaeHotUnshadowedP(hd AlSym, lenv XaeLenv, genv []any) bool {
-	return ((xaeGenvHotRedef(genv) == 0) && (xaeLenvFind(hd, lenv) == nil))
+func xaeHotUnshadowedP(_hd AlSym, _lenv XaeLenv, genv []any) bool {
+	return (xaeGenvHotRedef(genv) == 0)
 }
 
 // Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths.
@@ -7671,16 +7946,42 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			return xaeEvalCallSlow(hd, args, lenv, genv, d)
 		}
 	case alSym("+"):
+		if (pairp(args) && pairp(alTail(args)) && alTruthy(xaeHotUnshadowedP(alSym("+"), lenv, genv))) {
+			r2 := alTail(alTail(args))
+			if (r2 == nil) {
+				a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+				b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+				if (numberp(a) && numberp(b)) {
+					return alValues((a + b), ng2)
+				} else {
+					return alValues(xaeBAdd([]any{a, b}, ng2), ng2)
+				}
+			} else if (pairp(r2) && (alTail(r2) == nil)) {
+				a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+				b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+				c, ng3 := xaeEvalNtD(alHead(r2), lenv, ng2, d)
+				if (numberp(a) && numberp(b) && numberp(c)) {
+					return alValues(((a + b) + c), ng3)
+				} else {
+					return alValues(xaeBAdd([]any{a, b, c}, ng3), ng3)
+				}
+			} else {
+				return xaeEvalCallSlow(hd, args, lenv, genv, d)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("mod"):
 		if (pairp(args) &&
 			pairp(alTail(args)) &&
 			(alTail(alTail(args)) == nil) &&
-			alTruthy(xaeHotUnshadowedP(alSym("+"), lenv, genv))) {
+			alTruthy(xaeHotUnshadowedP(alSym("mod"), lenv, genv))) {
 			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
 			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
-			if (numberp(a) && numberp(b)) {
-				return alValues((a + b), ng2)
+			if (numberp(a) && numberp(b) && (!(b == 0))) {
+				return alValues(alMod(a, b), ng2)
 			} else {
-				return alValues(xaeBAdd([]any{a, b}, ng2), ng2)
+				return alValues(xaeBMod([]any{a, b}, ng2), ng2)
 			}
 		} else {
 			return xaeEvalCallSlow(hd, args, lenv, genv, d)
@@ -7785,6 +8086,139 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		} else {
 			return xaeEvalCallSlow(hd, args, lenv, genv, d)
 		}
+	case alSym("cadr"):
+		if (pairp(args) && (alTail(args) == nil) && alTruthy(xaeHotUnshadowedP(alSym("cadr"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues(xaeSafeCar(xaeSafeCdr(a, "cadr"), "cadr"), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("cddr"):
+		if (pairp(args) && (alTail(args) == nil) && alTruthy(xaeHotUnshadowedP(alSym("cddr"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues(xaeSafeCdr(xaeSafeCdr(a, "cddr"), "cddr"), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("nth"):
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("nth"), lenv, genv))) {
+			idx, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			lst, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(idx) && alTruthy(xaeFix61p(idx))) {
+				return alValues(func() any { if (idx < 0) { return nil }; return xaeNthWalk(idx, lst) }(), ng2)
+			} else {
+				return alValues(xaeBNth([]any{idx, lst}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("numberp"):
+		if (pairp(args) &&
+			(alTail(args) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("numberp"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues(numberp(a), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("symbolp"):
+		if (pairp(args) &&
+			(alTail(args) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("symbolp"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues(symbolp(a), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("pairp"):
+		if (pairp(args) &&
+			(alTail(args) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("pairp"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues(pairp(a), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("stringp"):
+		if (pairp(args) &&
+			(alTail(args) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("stringp"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues(stringp(a), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("equal"):
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("equal"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a == b), ng2)
+			} else if (alEq(a, b) && ((a == nil) || symbolp(a) || stringp(a))) {
+				return alValues(true, ng2)
+			} else {
+				return alValues(xaeEqualMode(a, b, xaeGenvPlainMapsP(ng2)), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("map-get"), alSym("get"):
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaeHotUnshadowedP(hd, lenv, genv))) {
+			m, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			k, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (mapp(m) && (!alTruthy(xaeNanMapP(m))) && alTruthy(xaeGenvPlainMapsP(ng2))) {
+				return alValues(alMapGetOr(m, k, nil), ng2)
+			} else {
+				return alValues(xaeBMapGet([]any{m, k}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("map-put"):
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			pairp(alTail(alTail(args))) &&
+			(alTail(alTail(alTail(args))) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("map-put"), lenv, genv))) {
+			m, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			k, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			v, ng3 := xaeEvalNtD(alHead(alTail(alTail(args))), lenv, ng2, d)
+			if (mapp(m) &&
+				(!alTruthy(xaeNanMapP(m))) &&
+				alTruthy(xaeGenvPlainMapsP(ng3)) &&
+				(stringp(k) || symbolp(k) || numberp(k)) &&
+				(numberp(v) || stringp(v) || symbolp(v) || (v == nil))) {
+				return alValues(alPut(m, k, v), ng3)
+			} else {
+				return alValues(xaeBMapPut([]any{m, k, v}, ng3), ng3)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("fx*"):
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("fx*"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && alTruthy(xaeFix61p(a)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+				return alValues(alWrap((a * b)), ng2)
+			} else {
+				return alValues(xaeBFxMul([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
 	case alSym("list"):
 		if alTruthy(xaeHotUnshadowedP(alSym("list"), lenv, genv)) {
 			return xaeEvalArgsD(args, lenv, genv, d)
@@ -7812,8 +8246,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 	case alSym("funcall"):
 		if (pairp(args) && alTruthy(xaeHotUnshadowedP(alSym("funcall"), lenv, genv))) {
 			fn, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
-			avals, ng2 := xaeEvalArgsD(alTail(args), lenv, ng1, d)
-			return xaeApplyTailD(fn, avals, ng2, d)
+			return xaeCallFnDirectD(fn, alTail(args), lenv, ng1, d)
 		} else {
 			return xaeEvalCallSlow(hd, args, lenv, genv, d)
 		}
@@ -7985,8 +8418,30 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 				pairp(alTail(alHead(bnds))) &&
 				(alTail(alTail(alHead(bnds))) == nil)) {
 				b := alHead(bnds)
-				v, ng1 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
-				return xaeEvalSeqD(alTail(args), alCons(alCons(alHead(b), v), lenv), ng1, d)
+				v1 := alHead(b)
+				val1, ng1 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
+				return xaeEvalSeqD(alTail(args), alCons(alCons(v1, val1), lenv), xaeGenvMarkHotIf(v1, ng1), d)
+			} else if (pairp(bnds) &&
+				pairp(alTail(bnds)) &&
+				(alTail(alTail(bnds)) == nil) &&
+				pairp(alHead(bnds)) &&
+				symbolp(alHead(alHead(bnds))) &&
+				pairp(alTail(alHead(bnds))) &&
+				(alTail(alTail(alHead(bnds))) == nil) &&
+				pairp(alHead(alTail(bnds))) &&
+				symbolp(alHead(alHead(alTail(bnds)))) &&
+				pairp(alTail(alHead(alTail(bnds)))) &&
+				(alTail(alTail(alHead(alTail(bnds)))) == nil) &&
+				(!(alEq(alHead(alHead(bnds)), alHead(alHead(alTail(bnds)))))) &&
+				(!(alEqual(stringDowncase(alStr(alHead(alHead(bnds)))), stringDowncase(alStr(alHead(alHead(alTail(bnds))))))))) {
+				b1 := alHead(bnds)
+				v1 := alHead(b1)
+				b2 := alHead(alTail(bnds))
+				v2 := alHead(b2)
+				val1, ng1 := xaeEvalNtD(alHead(alTail(b1)), lenv, genv, d)
+				val2, ng2 := xaeEvalNtD(alHead(alTail(b2)), lenv, ng1, d)
+				ng3 := xaeGenvMarkHotIf(v2, xaeGenvMarkHotIf(v1, ng2))
+				return xaeEvalSeqD(alTail(args), alCons(alCons(v2, val2), alCons(alCons(v1, val1), lenv)), ng3, d)
 			} else {
 				bodyEnv, ng1 := xaeEvalLetBndsD(bnds, lenv, genv, d, lenv, nil, "let")
 				return xaeEvalSeqD(alTail(args), bodyEnv, ng1, d)
@@ -8022,7 +8477,8 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			prod, ng1 := xaeEvalNtRawD(prodE, lenv, genv, d)
 			mvals := func() any { if alTruthy(xaeMvp(prod)) { return alTail(prod) }; return []any{prod} }()
 			nlenv := xaeBindMvVars(vars, mvals, lenv)
-			return xaeEvalSeqD(body, nlenv, ng1, d)
+			ng2 := func() any { if ((xaeGenvHotRedef(ng1) == 0) && alTruthy(xaeAnyHotBiP(vars))) { return alPut(ng1, 16, 1) }; return ng1 }()
+			return xaeEvalSeqD(body, nlenv, ng2, d)
 		}
 	case alSym("progn"):
 		return xaeEvalSeqD(args, lenv, genv, d)
@@ -8282,7 +8738,7 @@ func xaeEvalCondClausesD(cls any, lenv any, genv any, d int64) any {
 		} else {
 			tst := alHead(cl)
 			body := alTail(cl)
-			if alTruthy(xaeCondDefaultP(tst, lenv, genv)) {
+			if (symbolp(tst) && alTruthy(xaeCondDefaultP(tst, lenv, genv))) {
 				if (body == nil) {
 					return alValues(true, genv)
 				} else {

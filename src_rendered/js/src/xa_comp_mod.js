@@ -8429,7 +8429,7 @@ function xaUmacWalkerSrc() {
         __th_9
       );
       const __th_11 = cons(
-        "(def __xam_ok_bi (sh) (and (fx> (len sh) 7) (equal (sub sh 0 7) \"__xa_b_\") (let ((bn (sub sh 7 (len sh)))) (and (fx< (string-find bn \"|\" 0) 0) (fx>= (string-find \"|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|\" (cat \"|\" (cat bn \"|\")) 0) 0)))))\n",
+        "(def __xam_ok_bi (sh) (and (fx> (len sh) 7) (equal (sub sh 0 7) \"__xa_b_\") (let ((bn (sub sh 7 (len sh)))) (and (fx< (string-find bn \"|\" 0) 0) (fx>= (string-find \"|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|shm-ring-attach|shm-ring-call|shm-ring-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|\" (cat \"|\" (cat bn \"|\")) 0) 0)))))\n",
         __th_10
       );
       const __th_12 = cons(
@@ -13504,31 +13504,32 @@ function xaAirM4bRtDataScalars(acc) {
   const __th_59 = xaRtDataQ("rt_hs_next", 0n, __th_58);
   const __th_60 = xaRtDataQ("rt_ux_fd_lock", 0n, __th_59);
   const __th_61 = xaRtDataQ("rt_ux_fd_generation", 0n, __th_60);
-  const __th_62 = xaRtDataQ("rt_proc_lock", 0n, __th_61);
-  const __th_63 = xaRtDataQ("rt_proc_generation", 0n, __th_62);
-  const __th_64 = xaRtDataQ("rt_rl_stdin_poison", 0n, __th_63);
-  const __th_65 = xaRtDataQ("rt_opt_sbworker", 0n, __th_64);
-  const __th_66 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_65);
-  const __th_67 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_66);
-  const __th_68 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_67);
-  const __th_69 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_68);
-  const __th_70 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_69);
-  const __th_71 = xaRtDataQ("m4b_opt_bench", 0n, __th_70);
-  const __th_72 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_71);
-  const __th_73 = xaRtDataQ("m4b_opt_raw", 0n, __th_72);
-  const __th_74 = xaRtDataQ("m4b_opt_fmtprog", 0n, __th_73);
-  const __th_75 = xaRtDataQ("m4b_opt_profile", 0n, __th_74);
-  const __th_76 = xaRtDataQ("m4b_opt_profjson", 0n, __th_75);
-  const __th_77 = xaRtDataQ("m4b_opt_compd", 0n, __th_76);
-  const __th_78 = xaRtDataQ("m4b_opt_rinit", 0n, __th_77);
-  const __th_79 = xaRtDataQ("m4b_opt_rstep", 0n, __th_78);
-  const __th_80 = xaRtDataQ("m4b_opt_rreply", 0n, __th_79);
-  const __th_81 = xaRtDataQ("m4b_opt_tsep", 0n, __th_80);
-  const __th_82 = xaRtDataQ("m4b_opt_sfile", 0n, __th_81);
-  const __th_83 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_82);
-  const __th_84 = xaRtDataQ("rt_has_sha_ni", 0n, __th_83);
-  const __th_85 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_84);
-  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_85);
+  const __th_62 = xaRtDataQ("rt_shm_generation", 0n, __th_61);
+  const __th_63 = xaRtDataQ("rt_proc_lock", 0n, __th_62);
+  const __th_64 = xaRtDataQ("rt_proc_generation", 0n, __th_63);
+  const __th_65 = xaRtDataQ("rt_rl_stdin_poison", 0n, __th_64);
+  const __th_66 = xaRtDataQ("rt_opt_sbworker", 0n, __th_65);
+  const __th_67 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_66);
+  const __th_68 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_67);
+  const __th_69 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_68);
+  const __th_70 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_69);
+  const __th_71 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_70);
+  const __th_72 = xaRtDataQ("m4b_opt_bench", 0n, __th_71);
+  const __th_73 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_72);
+  const __th_74 = xaRtDataQ("m4b_opt_raw", 0n, __th_73);
+  const __th_75 = xaRtDataQ("m4b_opt_fmtprog", 0n, __th_74);
+  const __th_76 = xaRtDataQ("m4b_opt_profile", 0n, __th_75);
+  const __th_77 = xaRtDataQ("m4b_opt_profjson", 0n, __th_76);
+  const __th_78 = xaRtDataQ("m4b_opt_compd", 0n, __th_77);
+  const __th_79 = xaRtDataQ("m4b_opt_rinit", 0n, __th_78);
+  const __th_80 = xaRtDataQ("m4b_opt_rstep", 0n, __th_79);
+  const __th_81 = xaRtDataQ("m4b_opt_rreply", 0n, __th_80);
+  const __th_82 = xaRtDataQ("m4b_opt_tsep", 0n, __th_81);
+  const __th_83 = xaRtDataQ("m4b_opt_sfile", 0n, __th_82);
+  const __th_84 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_83);
+  const __th_85 = xaRtDataQ("rt_has_sha_ni", 0n, __th_84);
+  const __th_86 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_85);
+  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_86);
 }
 
 /** Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b. */
@@ -13684,6 +13685,8 @@ function xaAirM4bRtDataOpts(bcloRefs, jitSyms) {
     zeroBytes(256n),
     label("rt_unix_fd_tab"),
     zeroBytes(32768n),
+    label("rt_shm_tab"),
+    zeroBytes(2048n),
     label("rt_proc_tab"),
     zeroBytes(2048n),
     align8(),

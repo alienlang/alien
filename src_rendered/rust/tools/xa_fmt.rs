@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 418 fns, 0 structs | 24 effectful]
+// [Alien pure view (rust) | 439 fns, 0 structs | 24 effectful]
 // effects: sys-exec=24, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -513,22 +513,56 @@ pub fn xaf_skip_lit_loop(src: String, i: i64, n: i64, term: i64, ls: i64) -> Val
     }
 }
 
-/// Consume horizontal whitespace and an optional trailing `;` comment on the same line.
-pub fn xaf_scan_eol_cmt(src: String, i: i64, n: i64) -> Val {
+/// Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase.
+// local
+fn xaf_has_upper_p(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
-        ("", i)
+        None
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 65) && (c <= 90)) {
+            true
+        } else {
+            xaf_has_upper_p(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present.
+// local
+fn xaf_fast_downcase(s: String) -> String {
+    if al_truthy(xaf_has_upper_p(s, 0, s.len())) {
+        string_downcase(s)
+    } else {
+        s
+    }
+}
+
+/// Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop.
+// local
+fn xaf_skip_horiz_ws(src: String, i: i64, n: i64) -> i64 {
+    if (i >= n) {
+        n
     } else {
         let c = al_at(src, i);
         if ((c == 32) || (c == 9) || (c == 13)) {
-            xaf_scan_eol_cmt(src, al_wrap((i + 1)), n)
-        } else if (c == 59) {
-            let nl = bytes_find_byte(src, i, 10);
-            let end = (if (nl < 0) { n } else { nl });
-            let txt = xaf_trim_right((&src[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            (txt, end)
+            xaf_skip_horiz_ws(src, al_wrap((i + 1)), n)
         } else {
-            ("", i)
+            i
         }
+    }
+}
+
+/// Consume horizontal whitespace and an optional trailing `;` comment on the same line.
+pub fn xaf_scan_eol_cmt(src: String, i: i64, n: i64) -> Val {
+    let p = xaf_skip_horiz_ws(src, i, n);
+    if ((p < n) && (al_at(src, p) == 59)) {
+        let nl = bytes_find_byte(src, p, 10);
+        let end = (if (nl < 0) { n } else { nl });
+        let txt = xaf_trim_right((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        (txt, end)
+    } else {
+        ("", p)
     }
 }
 
@@ -540,7 +574,7 @@ pub fn xaf_scan_trivia_loop(src: String, i: i64, n: i64, nls: i64, ls: i64, acc:
     } else {
         let c = al_at(src, i);
         if ((c == 32) || (c == 9) || (c == 13)) {
-            xaf_scan_trivia_loop(src, al_wrap((i + 1)), n, nls, ls, acc)
+            xaf_scan_trivia_loop(src, xaf_skip_horiz_ws(src, al_wrap((i + 1)), n), n, nls, ls, acc)
         } else if (c == 10) {
             let next = bytes_skip_ws(src, al_wrap((i + 1)));
             let last = xaf_find_last_nl(src, al_wrap((next - 1)));
@@ -611,10 +645,43 @@ fn xaf_parse_add_node(src: String, end_pos: i64, n: i64, ls: i64, frames: Vec<Ve
     xaf_parse_loop(src, next, n, ls, frames, None, cons(item, ritems))
 }
 
+/// Fast inline EOL scan + attach for unquoted nodes, skipping `xaf-scan-eol-cmt` on `)`, `\n`, EOF, or single-space-before-token.
+// local
+fn xaf_parse_add_fast(src: String, end_pos: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, quotes: Vec<Vec<Val>>, triv: Vec<(Val, Val)>, ritems: Vec<Vec<Val>>, node: Vec<Val>) -> Val {
+    if (!quotes.is_none()) {
+        xaf_parse_add_node(src, end_pos, n, ls, frames, quotes, triv, ritems, node)
+    } else if (end_pos >= n) {
+        xaf_parse_loop(src, n, n, ls, frames, None, cons(vec![sym("item"), triv, node, ""], ritems))
+    } else {
+        let c1 = al_at(src, end_pos);
+        if ((c1 == 41) || (c1 == 10)) {
+            xaf_parse_loop(src, end_pos, n, ls, frames, None, cons(vec![sym("item"), triv, node, ""], ritems))
+        } else if ((c1 == 32) &&
+            (al_wrap((end_pos + 1)) < n) &&
+            al_truthy({
+                let c2 = al_at(src, al_wrap((end_pos + 1)));
+                ((c2 > 32) && (!(c2 == 59)))
+            })) {
+            xaf_parse_loop(src, al_wrap((end_pos + 1)), n, ls, frames, None, cons(vec![sym("item"), triv, node, ""], ritems))
+        } else {
+            let (eol, next) = xaf_scan_eol_cmt(src, end_pos, n);
+            xaf_parse_loop(src, next, n, ls, frames, None, cons(vec![sym("item"), triv, node, eol], ritems))
+        }
+    }
+}
+
 /// Save only suspended parents on the stack. The current items and quotes stay in the loop arguments.
 // local
 fn xaf_parse_loop(src: String, i: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, quotes: Vec<Vec<Val>>, ritems: Vec<Vec<Val>>) -> Val {
-    let (triv, p, ls1) = xaf_scan_trivia_loop(src, i, n, 0, ls, None);
+    let (triv, p, ls1) = if ((i < n) &&
+        al_truthy({
+            let c0 = al_at(src, i);
+            ((c0 > 32) && (!(c0 == 59)))
+        })) {
+    (None, i, ls)
+} else {
+    xaf_scan_trivia_loop(src, i, n, 0, ls, None)
+};
     if (p >= n) {
         if (pairp(frames) || pairp(quotes)) {
             (None, "Unclosed '(' or '#(' or dangling quote", None)
@@ -664,7 +731,7 @@ fn xaf_parse_loop(src: String, i: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, q
                     } else {
                         vec![kind, reverse(ritems), triv, start, end_pos, col]
                     };
-                    xaf_parse_add_node(src, end_pos, n, ls1, tail(frames), al_at(fr, 4), al_at(fr, 5), al_at(fr, 3), node)
+                    xaf_parse_add_fast(src, end_pos, n, ls1, tail(frames), al_at(fr, 4), al_at(fr, 5), al_at(fr, 3), node)
                 }
             }
         } else if ((c == 34) || (c == 124)) {
@@ -682,7 +749,7 @@ fn xaf_parse_loop(src: String, i: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, q
                     al_wrap((p - ls1)),
                     (!(c == 34))
                 ];
-                xaf_parse_add_node(src, end_pos, n, ls2, frames, quotes, triv, ritems, node)
+                xaf_parse_add_fast(src, end_pos, n, ls2, frames, quotes, triv, ritems, node)
             }
         } else {
             let end_pos = bytes_scan_atom(src, p);
@@ -692,13 +759,169 @@ fn xaf_parse_loop(src: String, i: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, q
             } else {
                 None
             };
-            let node = vec![sym("atom"), raw, string_downcase(raw), p, end_pos, al_wrap((p - ls1)), (!al_truthy(numeric))];
-            if quotes.is_none() {
-                let (eol, next) = xaf_scan_eol_cmt(src, end_pos, n);
-                xaf_parse_loop(src, next, n, ls1, frames, None, cons(xaf_mk_item(triv, node, eol), ritems))
+            let node = vec![
+                sym("atom"),
+                raw,
+                xaf_fast_downcase(raw),
+                p,
+                end_pos,
+                al_wrap((p - ls1)),
+                (!al_truthy(numeric))
+            ];
+            xaf_parse_add_fast(src, end_pos, n, ls1, frames, quotes, triv, ritems, node)
+        }
+    }
+}
+
+/// Attach one completed item in single-form streaming mode: returns immediately at top level (`frames` = nil), else continues inside enclosing frame.
+// local
+fn xaf_parse_one_add(src: String, end_pos: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, quotes: Vec<Vec<Val>>, triv: Vec<(Val, Val)>, ritems: Vec<Vec<Val>>, node: Vec<Val>) -> Val {
+    if (!quotes.is_none()) {
+        let (next, item) = xaf_attach_node(src, node, end_pos, quotes, triv);
+        if frames.is_none() {
+            (sym("ok"), item, next, ls)
+        } else {
+            xaf_parse_one_loop(src, next, n, ls, frames, None, cons(item, ritems))
+        }
+    } else if (end_pos >= n) {
+        let item = vec![sym("item"), triv, node, ""];
+        if frames.is_none() {
+            (sym("ok"), item, n, ls)
+        } else {
+            xaf_parse_one_loop(src, n, n, ls, frames, None, cons(item, ritems))
+        }
+    } else {
+        let c1 = al_at(src, end_pos);
+        if ((c1 == 41) || (c1 == 10)) {
+            let item = vec![sym("item"), triv, node, ""];
+            if frames.is_none() {
+                (sym("ok"), item, end_pos, ls)
             } else {
-                xaf_parse_add_node(src, end_pos, n, ls1, frames, quotes, triv, ritems, node)
+                xaf_parse_one_loop(src, end_pos, n, ls, frames, None, cons(item, ritems))
             }
+        } else if ((c1 == 32) &&
+            (al_wrap((end_pos + 1)) < n) &&
+            al_truthy({
+                let c2 = al_at(src, al_wrap((end_pos + 1)));
+                ((c2 > 32) && (!(c2 == 59)))
+            })) {
+            let item = vec![sym("item"), triv, node, ""];
+            if frames.is_none() {
+                (sym("ok"), item, al_wrap((end_pos + 1)), ls)
+            } else {
+                xaf_parse_one_loop(src, al_wrap((end_pos + 1)), n, ls, frames, None, cons(item, ritems))
+            }
+        } else {
+            let (eol, next) = xaf_scan_eol_cmt(src, end_pos, n);
+            let item = vec![sym("item"), triv, node, eol];
+            if frames.is_none() {
+                (sym("ok"), item, next, ls)
+            } else {
+                xaf_parse_one_loop(src, next, n, ls, frames, None, cons(item, ritems))
+            }
+        }
+    }
+}
+
+/// Parse exactly one top-level CST item starting at `(i, ls)` so streaming mode can process each form inside a small per-form arena.
+// local
+fn xaf_parse_one_loop(src: String, i: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, quotes: Vec<Vec<Val>>, ritems: Vec<Vec<Val>>) -> Val {
+    let (triv, p, ls1) = if ((i < n) &&
+        al_truthy({
+            let c0 = al_at(src, i);
+            ((c0 > 32) && (!(c0 == 59)))
+        })) {
+    (None, i, ls)
+} else {
+    xaf_scan_trivia_loop(src, i, n, 0, ls, None)
+};
+    if (p >= n) {
+        if (pairp(frames) || pairp(quotes)) {
+            (sym("err"), "Unclosed '(' or '#(' or dangling quote", n, ls1)
+        } else {
+            (sym("eof"), None, n, ls1)
+        }
+    } else {
+        let c = al_at(src, p);
+        if ((c == 39) || (c == 96) || (c == 44)) {
+            let splice = ((c == 44) && ((al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 64)));
+            let qstr = (if (c == 39) { "'" } else { (if (c == 96) { "`" } else { (if al_truthy(splice) { ",@" } else { "," }) }) });
+            let next = al_wrap((p + (if al_truthy(splice) { 2 } else { 1 })));
+            xaf_parse_one_loop(src, next, n, ls1, frames, cons(vec![qstr, p, al_wrap((p - ls1)), triv], quotes), ritems)
+        } else if ((c == 40) || ((c == 35) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 40))) {
+            let fr = vec![
+                (if (c == 40) { sym("list") } else { sym("vec") }),
+                p,
+                al_wrap((p - ls1)),
+                ritems,
+                quotes,
+                triv
+            ];
+            xaf_parse_one_loop(src, al_wrap((p + (if (c == 40) { 1 } else { 2 }))), n, ls1, cons(fr, frames), None, None)
+        } else if (c == 41) {
+            if (frames.is_none() || pairp(quotes)) {
+                (sym("err"), "Unexpected ')'", p, ls1)
+            } else {
+                let fr = head(frames);
+                let kind = al_at(fr, 0);
+                let start = al_at(fr, 1);
+                let col = al_at(fr, 2);
+                let end_pos = al_wrap((p + 1));
+                let dotted = xaf_dot_penult_p(ritems);
+                if (al_truthy(dotted) && al_eq(kind, sym("vec"))) {
+                    (sym("err"), "Dotted pair syntax not allowed inside vector literal", p, ls1)
+                } else {
+                    let node = if al_truthy(dotted) {
+                        vec![
+                            sym("dot"),
+                            reverse(tail(tail(ritems))),
+                            xaf_merge_dot_tail(head(tail(ritems)), head(ritems)),
+                            triv,
+                            start,
+                            end_pos,
+                            col
+                        ]
+                    } else {
+                        vec![kind, reverse(ritems), triv, start, end_pos, col]
+                    };
+                    xaf_parse_one_add(src, end_pos, n, ls1, tail(frames), al_at(fr, 4), al_at(fr, 5), al_at(fr, 3), node)
+                }
+            }
+        } else if ((c == 34) || (c == 124)) {
+            let (ok, end_pos, ls2) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1);
+            if ok.is_none() {
+                (sym("err"), end_pos, p, ls1)
+            } else {
+                let raw = (&src[p..end_pos] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let node = vec![
+                    sym("atom"),
+                    raw,
+                    (if (c == 34) { raw } else { xaf_bar_low(raw) }),
+                    p,
+                    end_pos,
+                    al_wrap((p - ls1)),
+                    (!(c == 34))
+                ];
+                xaf_parse_one_add(src, end_pos, n, ls2, frames, quotes, triv, ritems, node)
+            }
+        } else {
+            let end_pos = bytes_scan_atom(src, p);
+            let raw = (&src[p..end_pos] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let numeric = if ((c == 45) || (c == 43) || ((c >= 48) && (c <= 57))) {
+                xaf_atom_is_num_p(raw)
+            } else {
+                None
+            };
+            let node = vec![
+                sym("atom"),
+                raw,
+                xaf_fast_downcase(raw),
+                p,
+                end_pos,
+                al_wrap((p - ls1)),
+                (!al_truthy(numeric))
+            ];
+            xaf_parse_one_add(src, end_pos, n, ls1, frames, quotes, triv, ritems, node)
         }
     }
 }
@@ -868,33 +1091,54 @@ pub fn xaf_has_kw_arg_p(items: Vec<Vec<Val>>) -> bool {
     }))
 }
 
+/// Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key.
+// local
+fn xaf_has_mac_p(name: String, bound: HashMap<Val, Val>) -> bool {
+    let ms = bound.get("__xaf_mac_set__");
+    ((!ms.is_none()) && ms.contains_key(name))
+}
+
+/// Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map.
+// local
+fn xaf_put_mac(bmap: HashMap<Val, Val>, name: String) -> HashMap<Val, Val> {
+    let ms = bmap.get("__xaf_mac_set__");
+    map_put(bmap, "__xaf_mac_set__", map_put((if ms.is_none() { HashMap::new() } else { ms }), name, true))
+}
+
+/// Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
+// local
+fn xaf_put_ldef(bmap: HashMap<Val, Val>, name: String) -> HashMap<Val, Val> {
+    let ls = bmap.get("__xaf_ldef_set__");
+    map_put(bmap, "__xaf_ldef_set__", map_put((if ls.is_none() { HashMap::new() } else { ls }), name, true))
+}
+
 /// Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
 pub fn xaf_is_user_mac_p(hn: Val, bound: Val) -> Val {
-    (
-        (!hn.is_none()) &&
-        (
-            (hn == "xa-asm") ||
-            (
-                (hn == "xa-emit") ||
-                (
-                    (hn == "xa-cmod-upd") ||
-                    (
-                        (hn == "xa-fnctx-upd") ||
-                        (
-                            bound.contains_key(concat("__xaf_mac__", hn)) ||
-                            (
-                                bound.contains_key("__xaf_ext_imp__") &&
-                                (
-                                    (!(bound.contains_key(concat("__xaf_ldef__", hn)))) &&
-                                    ((!al_truthy(xaf_thread_bad_head_p(hn))) && (!al_truthy(xaf_is_core_fn_p(hn))))
-                                )
-                            )
-                        )
-                    )
-                )
+    if (!hn.is_none()) {
+        if ((hn.len() > 2) &&
+                (al_at(hn, 0) == 120) &&
+                ((hn == "xa-asm") || (hn == "xa-emit") || (hn == "xa-cmod-upd") || (hn == "xa-fnctx-upd"))) {
+            true
+        } else {
+            al_or(
+                xaf_has_mac_p(hn, bound),
+                || if bound.contains_key("__xaf_ext_imp__") {
+                    if al_truthy({
+                            let ls = bound.get("__xaf_ldef_set__");
+                            (ls.is_none() || (!ls.contains_key(hn)))
+                        }) {
+                        ((!al_truthy(xaf_thread_bad_head_p(hn))) && (!al_truthy(xaf_is_core_fn_p(hn))))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             )
-        )
-    )
+        }
+    } else {
+        None
+    }
 }
 
 /// Whitelist built-in core functions known not to be macros even when opaque imports are present.
@@ -1066,7 +1310,7 @@ pub fn xaf_add_mac_names(pfx: Val, mns: Val, acc: Val) -> Val {
     if mns.is_none() {
         acc
     } else {
-        xaf_add_mac_names(pfx, tail(mns), map_put(acc, concat("__xaf_mac__", (if pfx.is_none() { head(mns) } else { concat(pfx, "/", head(mns)) })), true))
+        xaf_add_mac_names(pfx, tail(mns), xaf_put_mac(acc, (if pfx.is_none() { head(mns) } else { concat(pfx, "/", head(mns)) })))
     }
 }
 
@@ -1132,10 +1376,10 @@ pub fn xaf_collect_top_pass1(items: Val, bmap: Val, mmods: Val, mexports: Val) -
             let hn = xaf_sym_low(xaf_item_node(head(xs)));
             if ((hn == "defmacro") && pairp(tail(xs))) {
                 let mn = xaf_sym_low(xaf_item_node(head(tail(xs))));
-                xaf_collect_top_pass1(tail(items), (if mn.is_none() { bmap } else { map_put(bmap, concat("__xaf_mac__", mn), true) }), mmods, mexports)
+                xaf_collect_top_pass1(tail(items), (if mn.is_none() { bmap } else { xaf_put_mac(bmap, mn) }), mmods, mexports)
             } else if (al_truthy(xaf_defun_head_p(hn)) && pairp(tail(xs))) {
                 let fn_ = xaf_type_hdr_name(xaf_item_node(head(tail(xs))));
-                xaf_collect_top_pass1(tail(items), (if fn_.is_none() { bmap } else { map_put(bmap, concat("__xaf_ldef__", fn_), true) }), mmods, mexports)
+                xaf_collect_top_pass1(tail(items), (if fn_.is_none() { bmap } else { xaf_put_ldef(bmap, fn_) }), mmods, mexports)
             } else if ((hn == "module") && pairp(tail(xs))) {
                 let modn = xaf_sym_low(xaf_item_node(head(tail(xs))));
                 if modn.is_none() {
@@ -2085,25 +2329,22 @@ pub fn xaf_bind_params_map(pitems: Val, bmap: Val) -> Val {
         bmap
     } else {
         let pn = xaf_item_node(head(pitems));
-        let nm = (if al_truthy(xaf_is_sym_node(pn)) { {
+        if al_truthy(xaf_is_sym_node(pn)) {
             let s = al_at(pn, 2);
-            if (s == "&rest") {
-                None
-            } else {
-                s
-            }
-        } } else { (if (al_eq(al_at(pn, 0), sym("list")) &&
+            xaf_bind_params_map(tail(pitems), (if (s == "&rest") { bmap } else { map_put(bmap, s, true) }))
+        } else if (al_eq(al_at(pn, 0), sym("list")) &&
             pairp(al_at(pn, 1)) &&
-            al_truthy(xaf_is_sym_node(xaf_item_node(head(al_at(pn, 1)))))) { {
-            let s = al_at(xaf_item_node(head(al_at(pn, 1))), 2);
-            if (s == "&rest") {
-                None
+            al_truthy(xaf_is_sym_node(xaf_item_node(head(al_at(pn, 1)))))) {
+            let nm = al_at(xaf_item_node(head(al_at(pn, 1))), 2);
+            if (nm == "&rest") {
+                xaf_bind_params_map(tail(pitems), bmap)
             } else {
-                s
+                let tag = (if al_truthy(xaf_lhs_is_uniq_p(pn, bmap)) { sym("uniq") } else { true });
+                xaf_bind_params_map(tail(pitems), map_put(bmap, nm, tag))
             }
-        } } else { None }) });
-        let tag = (if al_truthy(xaf_lhs_is_uniq_p(pn, bmap)) { sym("uniq") } else { true });
-        xaf_bind_params_map(tail(pitems), (if nm.is_none() { bmap } else { map_put(bmap, nm, tag) }))
+        } else {
+            xaf_bind_params_map(tail(pitems), bmap)
+        }
     }
 }
 
@@ -2547,65 +2788,84 @@ pub fn xaf_try_thread_letstar(hd_it: Val, bnds_it: Val, body_it: Val, trail: Val
 /// Preserves every comment in exact source order!
 pub fn xaf_flatten_let_loop(cur_nd: Val, acc_bnds: Val, acc_trail: Val, any_merged: Val, bound: Val) -> Val {
     let items = al_at(cur_nd, 1);
-    let hd_it = head(items);
-    let hn = xaf_sym_low(xaf_item_node(hd_it));
-    let bnds_it = head(tail(items));
-    let bnds_nd = xaf_item_node(bnds_it);
     let body = tail(tail(items));
-    let cur_trail = xaf_strip_blank_triv(al_at(cur_nd, 2), None);
-    if ((!(al_eq(al_at(bnds_nd, 0), sym("list")))) ||
-        body.is_none() ||
-        (!(al_truthy(xaf_all_bnds_valid_p(al_at(bnds_nd, 1)))))) {
+    if (any_merged.is_none() &&
+        (body.is_none() ||
+            (!tail(body).is_none()) ||
+            al_truthy({
+                let b0_hn = xaf_list_head_low(xaf_item_node(head(body)));
+                (!((b0_hn == "let") || (b0_hn == "let*")))
+            }))) {
         (None, cur_nd)
     } else {
-        let bitems = al_at(bnds_nd, 1);
-        let is_let = (hn == "let");
-        let seq_ok = (if al_truthy(is_let) { xaf_par_let_seq_safe_p(bitems, bound) } else { true });
-        if (any_merged.is_none() && (!al_truthy(seq_ok))) {
+        let hd_it = head(items);
+        let hn = xaf_sym_low(xaf_item_node(hd_it));
+        let bnds_it = head(tail(items));
+        let bnds_nd = xaf_item_node(bnds_it);
+        let cur_trail = xaf_strip_blank_triv(al_at(cur_nd, 2), None);
+        if ((!(al_eq(al_at(bnds_nd, 0), sym("list")))) ||
+            body.is_none() ||
+            (!(al_truthy(xaf_all_bnds_valid_p(al_at(bnds_nd, 1)))))) {
             (None, cur_nd)
         } else {
-            let pre_bnds = xaf_append(xaf_item_extra_cmts(hd_it), xaf_strip_blank_triv(xaf_item_triv(bnds_it), None));
-            let bitems2 = if (pairp(bitems) && (!pre_bnds.is_none())) {
-                cons(xaf_prepend_triv_to_item(pre_bnds, head(bitems)), tail(bitems))
+            let bitems = al_at(bnds_nd, 1);
+            let is_let = (hn == "let");
+            let seq_ok = (if al_truthy(is_let) { xaf_par_let_seq_safe_p(bitems, bound) } else { true });
+            if (any_merged.is_none() && (!al_truthy(seq_ok))) {
+                (None, cur_nd)
             } else {
-                bitems
-            };
-            let nacc = xaf_append(acc_bnds, bitems2);
-            let after_bnds0 = xaf_append((if bitems.is_none() { pre_bnds } else { None }), xaf_strip_blank_triv(al_at(bnds_nd, 2), None));
-            let after_bnds = if (xaf_item_eol(bnds_it).len() > 0) {
-                xaf_append(after_bnds0, vec![cons(sym("cmt"), xaf_item_eol(bnds_it))])
-            } else {
-                after_bnds0
-            };
-            let ntrail = xaf_append(cur_trail, acc_trail);
-            if tail(body).is_none() {
-                let b0_it = head(body);
-                let b0_nd = xaf_item_node(b0_it);
-                let b0_hn = xaf_list_head_low(b0_nd);
-                if (((b0_hn == "let") || (b0_hn == "let*")) &&
-                    (xaf_list_len(al_at(b0_nd, 1)) >= 3) &&
-                    al_truthy({
-                        let ib = xaf_item_node(head(tail(al_at(b0_nd, 1))));
-                        if al_eq(al_at(ib, 0), sym("list")) {
-                            if al_truthy(xaf_all_bnds_valid_p(al_at(ib, 1))) {
-                                (if (b0_hn == "let*") { true } else { xaf_par_let_seq_safe_p(al_at(ib, 1), bound) })
+                let pre_bnds = xaf_append(xaf_item_extra_cmts(hd_it), xaf_strip_blank_triv(xaf_item_triv(bnds_it), None));
+                let bitems2 = if (pairp(bitems) && (!pre_bnds.is_none())) {
+                    cons(xaf_prepend_triv_to_item(pre_bnds, head(bitems)), tail(bitems))
+                } else {
+                    bitems
+                };
+                let nacc = xaf_append(acc_bnds, bitems2);
+                let after_bnds0 = xaf_append((if bitems.is_none() { pre_bnds } else { None }), xaf_strip_blank_triv(al_at(bnds_nd, 2), None));
+                let after_bnds = if (xaf_item_eol(bnds_it).len() > 0) {
+                    xaf_append(after_bnds0, vec![cons(sym("cmt"), xaf_item_eol(bnds_it))])
+                } else {
+                    after_bnds0
+                };
+                let ntrail = xaf_append(cur_trail, acc_trail);
+                if tail(body).is_none() {
+                    let b0_it = head(body);
+                    let b0_nd = xaf_item_node(b0_it);
+                    let b0_hn = xaf_list_head_low(b0_nd);
+                    if (((b0_hn == "let") || (b0_hn == "let*")) &&
+                        (xaf_list_len(al_at(b0_nd, 1)) >= 3) &&
+                        al_truthy({
+                            let ib = xaf_item_node(head(tail(al_at(b0_nd, 1))));
+                            if al_eq(al_at(ib, 0), sym("list")) {
+                                if al_truthy(xaf_all_bnds_valid_p(al_at(ib, 1))) {
+                                    (if (b0_hn == "let*") { true } else { xaf_par_let_seq_safe_p(al_at(ib, 1), bound) })
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
+                        })) {
+                        let b0_lead = xaf_append(after_bnds, xaf_strip_blank_triv(xaf_item_triv(b0_it), None));
+                        let b0_eol = if (xaf_item_eol(b0_it).len() > 0) {
+                            vec![cons(sym("cmt"), xaf_item_eol(b0_it))]
                         } else {
                             None
-                        }
-                    })) {
-                    let b0_lead = xaf_append(after_bnds, xaf_strip_blank_triv(xaf_item_triv(b0_it), None));
-                    let b0_eol = if (xaf_item_eol(b0_it).len() > 0) {
-                        vec![cons(sym("cmt"), xaf_item_eol(b0_it))]
+                        };
+                        let iitems = al_at(b0_nd, 1);
+                        let ihd_it = xaf_prepend_triv_to_item(b0_lead, head(iitems));
+                        let next_nd = xaf_mk_list_node(cons(ihd_it, tail(iitems)), al_at(b0_nd, 2));
+                        xaf_flatten_let_loop(next_nd, nacc, xaf_append(b0_eol, ntrail), true, bound)
+                    } else if al_truthy(any_merged) {
+                        let body2 = if after_bnds.is_none() {
+                            body
+                        } else {
+                            cons(xaf_prepend_triv_to_item(after_bnds, head(body)), tail(body))
+                        };
+                        (true, xaf_mk_list_node(cons(xaf_mk_sym_item("let*"), cons(xaf_mk_item(None, xaf_mk_list_node(nacc, None), ""), body2)), ntrail))
                     } else {
-                        None
-                    };
-                    let iitems = al_at(b0_nd, 1);
-                    let ihd_it = xaf_prepend_triv_to_item(b0_lead, head(iitems));
-                    let next_nd = xaf_mk_list_node(cons(ihd_it, tail(iitems)), al_at(b0_nd, 2));
-                    xaf_flatten_let_loop(next_nd, nacc, xaf_append(b0_eol, ntrail), true, bound)
+                        (None, cur_nd)
+                    }
                 } else if al_truthy(any_merged) {
                     let body2 = if after_bnds.is_none() {
                         body
@@ -2616,15 +2876,6 @@ pub fn xaf_flatten_let_loop(cur_nd: Val, acc_bnds: Val, acc_trail: Val, any_merg
                 } else {
                     (None, cur_nd)
                 }
-            } else if al_truthy(any_merged) {
-                let body2 = if after_bnds.is_none() {
-                    body
-                } else {
-                    cons(xaf_prepend_triv_to_item(after_bnds, head(body)), tail(body))
-                };
-                (true, xaf_mk_list_node(cons(xaf_mk_sym_item("let*"), cons(xaf_mk_item(None, xaf_mk_list_node(nacc, None), ""), body2)), ntrail))
-            } else {
-                (None, cur_nd)
             }
         }
     }
@@ -3068,7 +3319,7 @@ pub fn xaf_core_unshadowed_p(sym_2: Val, bound: Val, fctx: Val) -> Val {
         bound.get(sym_2).is_none() &&
         (
             topdefs.get(sym_2).is_none() &&
-            (mcnts.get(sym_2).is_none() && (bound.get(concat("__xaf_mac__", sym_2))).is_none())
+            (mcnts.get(sym_2).is_none() && (!(al_truthy(xaf_has_mac_p(sym_2, bound)))))
         )
     )
 }
@@ -5713,24 +5964,37 @@ pub fn xaf_xform_let_bnds(bitems: Val, eval_bound: Val, cur_bound: Val, seq_p: V
     } else {
         let bi = head(bitems);
         let bnd = xaf_item_node(bi);
-        if (al_eq(al_at(bnd, 0), sym("list")) && (xaf_list_len(al_at(bnd, 1)) == 2)) {
-            let lhs_it = head(al_at(bnd, 1));
-            let rhs_it = head(tail(al_at(bnd, 1)));
-            let nm = xaf_bnd_lhs_sym(bnd);
-            let tag = if al_truthy(xaf_lhs_is_uniq_p(xaf_item_node(lhs_it), cur_bound)) {
+        if (al_eq(al_at(bnd, 0), sym("list")) &&
+            al_truthy({
+                let bs = al_at(bnd, 1);
+                (pairp(bs) && (pairp(tail(bs)) && tail(tail(bs)).is_none()))
+            })) {
+            let bs = al_at(bnd, 1);
+            let lhs_it = head(bs);
+            let rhs_it = head(tail(bs));
+            let lhs_nd = xaf_item_node(lhs_it);
+            let rhs_nd = xaf_item_node(rhs_it);
+            let nm = (if al_truthy(xaf_is_sym_node(lhs_nd)) { al_at(lhs_nd, 2) } else { (if (al_eq(al_at(lhs_nd, 0), sym("list")) &&
+                pairp(al_at(lhs_nd, 1)) &&
+                al_truthy(xaf_is_sym_node(xaf_item_node(head(al_at(lhs_nd, 1)))))) { al_at(xaf_item_node(head(al_at(lhs_nd, 1))), 2) } else { None }) });
+            let tag = if (al_eq(al_at(lhs_nd, 0), sym("list")) && al_truthy(xaf_lhs_is_uniq_p(lhs_nd, cur_bound))) {
                 sym("uniq")
             } else {
                 true
             };
             let eb = (if al_truthy(seq_p) { cur_bound } else { eval_bound });
             let nb = (if nm.is_none() { cur_bound } else { map_put(cur_bound, nm, tag) });
-            let (chg, rhs2) = xaf_xform_node(xaf_item_node(rhs_it), eb, flags);
-            let bi2 = if al_truthy(chg) {
-                xaf_item_with_node(bi, xaf_mk_list_node(vec![lhs_it, xaf_item_with_node(rhs_it, rhs2)], al_at(bnd, 2)))
+            if al_eq(al_at(rhs_nd, 0), sym("list")) {
+                let (chg, rhs2) = xaf_xform_node(rhs_nd, eb, flags);
+                let bi2 = if al_truthy(chg) {
+                    xaf_item_with_node(bi, xaf_mk_list_node(vec![lhs_it, xaf_item_with_node(rhs_it, rhs2)], al_at(bnd, 2)))
+                } else {
+                    bi
+                };
+                xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi2, acc), (if al_truthy(any_chg) { any_chg } else { chg }))
             } else {
-                bi
-            };
-            xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi2, acc), (if al_truthy(any_chg) { any_chg } else { chg }))
+                xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi, acc), any_chg)
+            }
         } else {
             xaf_xform_let_bnds(tail(bitems), eval_bound, cur_bound, seq_p, flags, cons(bi, acc), any_chg)
         }
@@ -5853,7 +6117,8 @@ pub fn xaf_xform_let_form(nd: Val, hn: Val, bound: Val, flags: Val) -> Val {
             } else {
                 nd
             };
-            let (flat2, fnd2) = if (al_truthy(al_at(flags, 0)) &&
+            let (flat2, fnd2) = if (al_truthy(bdchg) &&
+        al_truthy(al_at(flags, 0)) &&
         (!bound.contains_key("let*")) &&
         ((fhn == "let") || (fhn == "let*"))) {
     xaf_flatten_let_loop(cur, None, None, None, bound)
@@ -6012,142 +6277,247 @@ pub fn xaf_xform_node(nd: Val, bound: Val, flags: Val) -> Val {
     }
 }
 
+/// Check whether a head symbol belongs to the skip-untouched special/declaration forms (fast first-byte dispatch).
+// local
+fn xaf_skip_head_p(hn: String, c0: i64) -> bool {
+    match c0 {
+        113 => {
+            ((hn == "quote") || (hn == "quasiquote"))
+        }
+        117 => {
+            ((hn == "unquote") || (hn == "unquote-splicing"))
+        }
+        100 => {
+            ((hn == "defmacro") || ((hn == "defstruct") || (hn == "data")))
+        }
+        95 => {
+            (hn == "__xa_vec_lit")
+        }
+        115 => {
+            (hn == "struct")
+        }
+        101 => {
+            ((hn == "export") || ((hn == "extern-c") || (hn == "export-c")))
+        }
+        105 => {
+            (hn == "import")
+        }
+        108 => {
+            (hn == "law")
+        }
+        98 => {
+            (hn == "bidi-law")
+        }
+        118 => {
+            (hn == "verify-theorem")
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Transform a normal function-call list node, skipping head inspection and `xaf-finish-list-node` in standard mode.
+// local
+fn xaf_xform_call_default(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
+    if ((!(al_truthy(al_at(flags, 4)))) &&
+        (!(al_eq(al_at(xaf_item_node(head(items)), 0), sym("list"))))) {
+        let (chg, xs2) = xaf_xform_items(tail(items), bound, flags);
+        if al_truthy(chg) {
+            (true, xaf_mk_list_node(cons(head(items), xs2), al_at(nd, 2)))
+        } else {
+            (None, nd)
+        }
+    } else {
+        let (chg, xs2) = xaf_xform_items(items, bound, flags);
+        xaf_finish_list_node(chg, xs2, al_at(nd, 2), nd, bound, flags)
+    }
+}
+
 /// Dispatch lexical-scope-aware AST transformations across all Alien special forms and function calls.
 pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
     let k = al_at(nd, 0);
-    if (al_eq(k, sym("atom")) ||
-        al_eq(k, sym("quote")) ||
-        al_eq(k, sym("vec")) ||
-        al_eq(k, sym("dot"))) {
+    if (!(al_eq(k, sym("list")))) {
         (None, nd)
-    } else if al_eq(k, sym("list")) {
+    } else {
         let items = al_at(nd, 1);
         if items.is_none() {
             (None, nd)
         } else {
             let hn = xaf_sym_low(xaf_item_node(head(items)));
-            if ((hn == "quote") ||
-                (hn == "quasiquote") ||
-                (hn == "unquote") ||
-                (hn == "unquote-splicing") ||
-                (hn == "defmacro") ||
-                (hn == "__xa_vec_lit") ||
-                (hn == "struct") ||
-                (hn == "defstruct") ||
-                (hn == "data") ||
-                (hn == "export") ||
-                (hn == "import") ||
-                (hn == "extern-c") ||
-                (hn == "export-c") ||
-                (hn == "law") ||
-                (hn == "bidi-law") ||
-                (hn == "verify-theorem") ||
-                al_truthy(xaf_is_user_mac_p(hn, bound)) ||
-                (al_truthy(al_at(flags, 4)) &&
-                    ((hn == "requires") ||
-                        (hn == "ensures") ||
-                        (hn == "decreases") ||
-                        (hn == "invariant") ||
-                        al_truthy(xaf_is_t1_active_head_p(hn, bound))))) {
-                (None, nd)
-            } else if (al_truthy(xaf_defun_head_p(hn)) &&
-                (xaf_list_len(items) >= 4) &&
-                al_eq(al_at(xaf_item_node(nth(2, items)), 0), sym("list"))) {
-                let hdr_nd = xaf_item_node(head(tail(items)));
-                let pitems = al_at(xaf_item_node(nth(2, items)), 1);
-                let b1 = if al_eq(al_at(hdr_nd, 0), sym("list")) {
-                    map_put(bound, "__xaf_fn_tparams__", xaf_type_hdr_tparams(hdr_nd))
-                } else {
-                    bound
-                };
-                let b2 = xaf_bind_params_map(pitems, b1);
-                let (hdr, rest1) = xaf_skip_defun_header(tail(tail(tail(items))));
-                let (ctrs, body) = xaf_skip_defun_contracts(rest1, None);
-                let (chg, body2) = xaf_xform_items(body, b2, flags);
-                xaf_ret_list_if(chg, cons(
-                    head(items),
-                    cons(head(tail(items)), cons(nth(2, items), xaf_append(hdr, xaf_append(ctrs, body2))))
-                ), al_at(nd, 2), nd)
-            } else if ((hn == "module") && (xaf_list_len(items) >= 3)) {
-                let modn = xaf_sym_low(xaf_item_node(head(tail(items))));
-                let mmacs = xaf_collect_mod_macs(tail(tail(items)), None);
-                let mtypes = bound.get("__xaf_mtypes__");
-                let mb00 = xaf_add_mac_names(None, mmacs, bound);
-                let mb0 = if ((!modn.is_none()) && (!mtypes.is_none()) && mtypes.contains_key(modn)) {
-                    map_put(mb00, "__xaf_types__", mtypes.get(modn))
-                } else {
-                    mb00
-                };
-                if al_truthy(al_at(flags, 4)) {
-                    let mmods = bound.get("__xaf_mmods__");
-                    let mexports = bound.get("__xaf_mexports__");
-                    let ftd = bound.get("__xaf_file_topdefs__");
-                    let mfctx = xaf_build_fold_ctx_init(tail(tail(items)), true, ftd);
-                    let maconf = xaf_collect_alias_conflicts(tail(tail(items)), mmods, HashMap::new());
-                    let mb = map_put(mb0, "__xaf_fold_ctx__", mfctx);
-                    let (chg, b2) = xaf_xform_scope_items(tail(tail(items)), mb, flags, mmods, mexports, maconf, None, None);
-                    xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
-                } else {
-                    let (chg, b2) = xaf_xform_decl_items(tail(tail(items)), mb0, flags, None, None);
-                    xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
-                }
-            } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) && (xaf_list_len(items) >= 3)) {
-                xaf_xform_let_form(nd, hn, bound, flags)
-            } else if (((hn == "mv-let") || (hn == "bind")) &&
-                (xaf_list_len(items) >= 4) &&
-                al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
-                let vitems = al_at(xaf_item_node(head(tail(items))), 1);
-                let b2 = xaf_bind_params_map(vitems, bound);
-                let (chg1, p2) = xaf_xform_node(xaf_item_node(nth(2, items)), bound, flags);
-                let (chg2, bd2) = xaf_xform_items(tail(tail(tail(items))), b2, flags);
-                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(head(items), cons(head(tail(items)), cons(xaf_item_with_node(nth(2, items), p2), bd2))), al_at(nd, 2), nd, bound, flags)
-            } else if ((hn == "lambda") &&
-                (xaf_list_len(items) >= 3) &&
-                al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
-                let b2 = xaf_bind_params_map(al_at(xaf_item_node(head(tail(items))), 1), bound);
-                let (lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
-                let (chg, bd2) = xaf_xform_items(lbody, b2, flags);
-                xaf_finish_list_node(chg, cons(head(items), cons(head(tail(items)), xaf_append(lhdr, bd2))), al_at(nd, 2), nd, bound, flags)
-            } else if (hn == "if") {
-                xaf_xform_if_form(nd, bound, flags)
-            } else if ((hn == "case") && (xaf_list_len(items) >= 2)) {
-                let (chg1, k2) = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags);
-                let (chg2, c2) = xaf_xform_case_cls(tail(tail(items)), bound, flags, None, None);
-                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(head(items), cons(xaf_item_with_node(head(tail(items)), k2), c2)), al_at(nd, 2), nd, bound, flags)
-            } else if ((hn == "match") && (xaf_list_len(items) >= 2)) {
-                let (chg1, s2) = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags);
-                let (chg2, c2) = xaf_xform_match_cls(tail(tail(items)), bound, flags, None, None);
-                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(head(items), cons(xaf_item_with_node(head(tail(items)), s2), c2)), al_at(nd, 2), nd, bound, flags)
-            } else if (hn == "recv-match") {
-                let (chg, c2) = xaf_xform_match_cls(tail(items), bound, flags, None, None);
-                xaf_finish_list_node(chg, cons(head(items), c2), al_at(nd, 2), nd, bound, flags)
-            } else if ((hn == "->>") && pairp(tail(items))) {
-                let (chg1, init2) = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags);
-                let (chg2, steps2) = xaf_xform_thread_steps(tail(tail(items)), bound, flags, None, None);
-                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(
-                    head(items),
-                    cons(
-                        (if al_truthy(chg1) { xaf_item_with_node(head(tail(items)), init2) } else { head(tail(items)) }),
-                        steps2
-                    )
-                ), al_at(nd, 2), nd, bound, flags)
-            } else if (hn == "cond") {
-                let (chg, cls2) = xaf_xform_cond_cls(tail(items), bound, flags, None, None);
-                xaf_finish_list_node(chg, cons(head(items), cls2), al_at(nd, 2), nd, bound, flags)
-            } else if (al_truthy(al_at(flags, 3)) &&
-                ((hn == "and") || (hn == "or")) &&
-                (!bound.contains_key(hn)) &&
-                pairp(tail(items))) {
-                let (achg, a2) = xaf_xform_items(tail(items), bound, flags);
-                let (fchg, flat_a, ftrail) = xaf_flatten_andor_items(a2, hn, None, None, al_at(nd, 2), None);
-                xaf_finish_list_node((if al_truthy(achg) { achg } else { fchg }), cons(head(items), flat_a), ftrail, nd, bound, flags)
+            if (hn.is_none() || (hn.len() == 0)) {
+                xaf_xform_call_default(nd, items, bound, flags)
             } else {
-                let (chg, xs2) = xaf_xform_items(items, bound, flags);
-                xaf_finish_list_node(chg, xs2, al_at(nd, 2), nd, bound, flags)
+                let c0 = al_at(hn, 0);
+                if (al_truthy(xaf_skip_head_p(hn, c0)) ||
+                    al_truthy(xaf_is_user_mac_p(hn, bound)) ||
+                    (al_truthy(al_at(flags, 4)) &&
+                        ((hn == "requires") ||
+                            (hn == "ensures") ||
+                            (hn == "decreases") ||
+                            (hn == "invariant") ||
+                            al_truthy(xaf_is_t1_active_head_p(hn, bound))))) {
+                    (None, nd)
+                } else {
+                    match c0 {
+                        100 => {
+                            if (al_truthy(xaf_defun_head_p(hn)) &&
+                                (xaf_list_len(items) >= 4) &&
+                                al_eq(al_at(xaf_item_node(nth(2, items)), 0), sym("list"))) {
+                                let hdr_nd = xaf_item_node(head(tail(items)));
+                                let pitems = al_at(xaf_item_node(nth(2, items)), 1);
+                                let b1 = if al_eq(al_at(hdr_nd, 0), sym("list")) {
+                                    map_put(bound, "__xaf_fn_tparams__", xaf_type_hdr_tparams(hdr_nd))
+                                } else {
+                                    bound
+                                };
+                                let b2 = xaf_bind_params_map(pitems, b1);
+                                let (hdr, rest1) = xaf_skip_defun_header(tail(tail(tail(items))));
+                                let (ctrs, body) = xaf_skip_defun_contracts(rest1, None);
+                                let (chg, body2) = xaf_xform_items(body, b2, flags);
+                                xaf_ret_list_if(chg, cons(
+                                    head(items),
+                                    cons(head(tail(items)), cons(nth(2, items), xaf_append(hdr, xaf_append(ctrs, body2))))
+                                ), al_at(nd, 2), nd)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        109 => {
+                            if ((hn == "module") && (xaf_list_len(items) >= 3)) {
+                                let modn = xaf_sym_low(xaf_item_node(head(tail(items))));
+                                let mmacs = xaf_collect_mod_macs(tail(tail(items)), None);
+                                let mtypes = bound.get("__xaf_mtypes__");
+                                let mb00 = xaf_add_mac_names(None, mmacs, bound);
+                                let mb0 = if ((!modn.is_none()) && (!mtypes.is_none()) && mtypes.contains_key(modn)) {
+                                    map_put(mb00, "__xaf_types__", mtypes.get(modn))
+                                } else {
+                                    mb00
+                                };
+                                if al_truthy(al_at(flags, 4)) {
+                                    let mmods = bound.get("__xaf_mmods__");
+                                    let mexports = bound.get("__xaf_mexports__");
+                                    let ftd = bound.get("__xaf_file_topdefs__");
+                                    let mfctx = xaf_build_fold_ctx_init(tail(tail(items)), true, ftd);
+                                    let maconf = xaf_collect_alias_conflicts(tail(tail(items)), mmods, HashMap::new());
+                                    let mb = map_put(mb0, "__xaf_fold_ctx__", mfctx);
+                                    let (chg, b2) = xaf_xform_scope_items(tail(tail(items)), mb, flags, mmods, mexports, maconf, None, None);
+                                    xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
+                                } else {
+                                    let (chg, b2) = xaf_xform_decl_items(tail(tail(items)), mb0, flags, None, None);
+                                    xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
+                                }
+                            } else if ((hn == "mv-let") &&
+                                (xaf_list_len(items) >= 4) &&
+                                al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
+                                let vitems = al_at(xaf_item_node(head(tail(items))), 1);
+                                let b2 = xaf_bind_params_map(vitems, bound);
+                                let (chg1, p2) = xaf_xform_node(xaf_item_node(nth(2, items)), bound, flags);
+                                let (chg2, bd2) = xaf_xform_items(tail(tail(tail(items))), b2, flags);
+                                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(head(items), cons(head(tail(items)), cons(xaf_item_with_node(nth(2, items), p2), bd2))), al_at(nd, 2), nd, bound, flags)
+                            } else if ((hn == "match") && (xaf_list_len(items) >= 2)) {
+                                let (chg1, s2) = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags);
+                                let (chg2, c2) = xaf_xform_match_cls(tail(tail(items)), bound, flags, None, None);
+                                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(head(items), cons(xaf_item_with_node(head(tail(items)), s2), c2)), al_at(nd, 2), nd, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        108 => {
+                            if (((hn == "let") || (hn == "let*")) && (xaf_list_len(items) >= 3)) {
+                                xaf_xform_let_form(nd, hn, bound, flags)
+                            } else if ((hn == "lambda") &&
+                                (xaf_list_len(items) >= 3) &&
+                                al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
+                                let b2 = xaf_bind_params_map(al_at(xaf_item_node(head(tail(items))), 1), bound);
+                                let (lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
+                                let (chg, bd2) = xaf_xform_items(lbody, b2, flags);
+                                xaf_finish_list_node(chg, cons(head(items), cons(head(tail(items)), xaf_append(lhdr, bd2))), al_at(nd, 2), nd, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        112 => {
+                            if ((hn == "par-let") && (xaf_list_len(items) >= 3)) {
+                                xaf_xform_let_form(nd, hn, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        98 => {
+                            if ((hn == "bind") &&
+                                (xaf_list_len(items) >= 4) &&
+                                al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
+                                let vitems = al_at(xaf_item_node(head(tail(items))), 1);
+                                let b2 = xaf_bind_params_map(vitems, bound);
+                                let (chg1, p2) = xaf_xform_node(xaf_item_node(nth(2, items)), bound, flags);
+                                let (chg2, bd2) = xaf_xform_items(tail(tail(tail(items))), b2, flags);
+                                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(head(items), cons(head(tail(items)), cons(xaf_item_with_node(nth(2, items), p2), bd2))), al_at(nd, 2), nd, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        105 => {
+                            if (hn == "if") {
+                                xaf_xform_if_form(nd, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        99 => {
+                            if (hn == "cond") {
+                                let (chg, cls2) = xaf_xform_cond_cls(tail(items), bound, flags, None, None);
+                                xaf_finish_list_node(chg, cons(head(items), cls2), al_at(nd, 2), nd, bound, flags)
+                            } else if ((hn == "case") && (xaf_list_len(items) >= 2)) {
+                                let (chg1, k2) = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags);
+                                let (chg2, c2) = xaf_xform_case_cls(tail(tail(items)), bound, flags, None, None);
+                                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(head(items), cons(xaf_item_with_node(head(tail(items)), k2), c2)), al_at(nd, 2), nd, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        114 => {
+                            if (hn == "recv-match") {
+                                let (chg, c2) = xaf_xform_match_cls(tail(items), bound, flags, None, None);
+                                xaf_finish_list_node(chg, cons(head(items), c2), al_at(nd, 2), nd, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        45 => {
+                            if ((hn == "->>") && pairp(tail(items))) {
+                                let (chg1, init2) = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags);
+                                let (chg2, steps2) = xaf_xform_thread_steps(tail(tail(items)), bound, flags, None, None);
+                                xaf_finish_list_node((if al_truthy(chg1) { chg1 } else { chg2 }), cons(
+                                    head(items),
+                                    cons(
+                                        (if al_truthy(chg1) { xaf_item_with_node(head(tail(items)), init2) } else { head(tail(items)) }),
+                                        steps2
+                                    )
+                                ), al_at(nd, 2), nd, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        97 | 111 => {
+                            if (al_truthy(al_at(flags, 3)) &&
+                                ((hn == "and") || (hn == "or")) &&
+                                (!bound.contains_key(hn)) &&
+                                pairp(tail(items))) {
+                                let (achg, a2) = xaf_xform_items(tail(items), bound, flags);
+                                let (fchg, flat_a, ftrail) = xaf_flatten_andor_items(a2, hn, None, None, al_at(nd, 2), None);
+                                xaf_finish_list_node((if al_truthy(achg) { achg } else { fchg }), cons(head(items), flat_a), ftrail, nd, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        _ => {
+                            xaf_xform_call_default(nd, items, bound, flags)
+                        }
+                    }
+                }
             }
         }
-    } else {
-        (None, nd)
     }
 }
 
@@ -6735,15 +7105,17 @@ pub fn xaf_emit_checked(src: String, sb_pfx: String, items: Val, trail: Val) -> 
     xaf_checked_out(sb_pfx, out)
 }
 
-/// The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
-/// rejected with its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed);
-/// and a rewritten file that try-parse-lisp no longer reads is never returned.
+/// The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. Run it inside
+/// an arena and drop the parsed AST immediately on ok so large files never pin tens of MB on the GC heap.
 pub fn xaf_ref_parse(src: String) -> XafParseRes {
-    let r = try_parse_lisp(src);
-    if al_eq(al_at(r, 0), sym("ok")) {
-        cons(true, al_at(r, 1))
-    } else {
-        cons(None, al_at(r, 1))
+    {
+        // with-arena
+        let r = try_parse_lisp(src);
+        if al_eq(al_at(r, 0), sym("ok")) {
+            cons(true, None)
+        } else {
+            cons(None, al_at(r, 1))
+        }
     }
 }
 
@@ -6786,38 +7158,492 @@ pub fn xaf_guard_lead_shebang(sb_pfx: String, items: Val) -> Val {
     }
 }
 
+/// Advance past ASCII whitespace and `;`-to-newline comments during zero-CST raw prescanning.
+// local
+fn xaf_raw_skip_ws(src: String, i: i64, n: i64) -> i64 {
+    let p = bytes_skip_ws(src, i);
+    if (p >= n) {
+        n
+    } else if (al_at(src, p) == 59) {
+        let nl = bytes_find_byte(src, al_wrap((p + 1)), 10);
+        if (nl < 0) {
+            n
+        } else {
+            xaf_raw_skip_ws(src, al_wrap((nl + 1)), n)
+        }
+    } else {
+        p
+    }
+}
+
+/// Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation.
+// local
+fn xaf_raw_skip_balanced(src: String, i: i64, n: i64, depth: i64) -> Val {
+    let p = xaf_raw_skip_ws(src, i, n);
+    if (p >= n) {
+        (None, n)
+    } else {
+        let c = al_at(src, p);
+        if (c == 41) {
+            if (depth <= 1) {
+                (true, al_wrap((p + 1)))
+            } else {
+                xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth - 1)))
+            }
+        } else if (c == 40) {
+            xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth + 1)))
+        } else if ((c == 35) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 40)) {
+            xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, al_wrap((depth + 1)))
+        } else if ((c == 34) || (c == 124)) {
+            let (ok, end_pos, _ls) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, 0);
+            if ok.is_none() {
+                (None, n)
+            } else {
+                xaf_raw_skip_balanced(src, end_pos, n, depth)
+            }
+        } else if ((c == 39) || (c == 96)) {
+            xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, depth)
+        } else if (c == 44) {
+            let step = (if ((al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 64)) { 2 } else { 1 });
+            xaf_raw_skip_balanced(src, al_wrap((p + step)), n, depth)
+        } else {
+            let end = bytes_scan_atom(src, p);
+            xaf_raw_skip_balanced(src, (if (end <= p) { al_wrap((p + 1)) } else { end }), n, depth)
+        }
+    }
+}
+
+/// Skip one single raw datum (used for quoted forms that `xaf-items-have-uq-or-imp-loop` does not descend into).
+// local
+fn xaf_raw_skip_datum(src: String, i: i64, n: i64) -> Val {
+    let p = xaf_raw_skip_ws(src, i, n);
+    if (p >= n) {
+        (None, n)
+    } else {
+        let c = al_at(src, p);
+        if (c == 41) {
+            (None, p)
+        } else if (c == 40) {
+            xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, 1)
+        } else if ((c == 35) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 40)) {
+            xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, 1)
+        } else if ((c == 34) || (c == 124)) {
+            let (ok, end_pos, _ls) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, 0);
+            if ok.is_none() {
+                (None, n)
+            } else {
+                (true, end_pos)
+            }
+        } else if ((c == 39) || (c == 96)) {
+            xaf_raw_skip_datum(src, al_wrap((p + 1)), n)
+        } else if (c == 44) {
+            let step = (if ((al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 64)) { 2 } else { 1 });
+            xaf_raw_skip_datum(src, al_wrap((p + step)), n)
+        } else {
+            let end = bytes_scan_atom(src, p);
+            (true, (if (end <= p) { al_wrap((p + 1)) } else { end }))
+        }
+    }
+}
+
+/// Scan a balanced list body (`depth >= 1`) without building CST nodes, tracking whether any unquoted `(import ...)` or non-cap `!Type` appears.
+// local
+fn xaf_scan_uq_and_skip(src: String, i: i64, n: i64, depth: i64, at_head: bool, has_uq: bool) -> Val {
+    let p = xaf_raw_skip_ws(src, i, n);
+    if (p >= n) {
+        (None, n, has_uq)
+    } else {
+        let c = al_at(src, p);
+        if (c == 41) {
+            if (depth <= 1) {
+                (true, al_wrap((p + 1)), has_uq)
+            } else {
+                xaf_scan_uq_and_skip(src, al_wrap((p + 1)), n, al_wrap((depth - 1)), None, has_uq)
+            }
+        } else if (c == 40) {
+            if al_truthy(has_uq) {
+                let (ok, end) = xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth + 1)));
+                (ok, end, true)
+            } else {
+                xaf_scan_uq_and_skip(src, al_wrap((p + 1)), n, al_wrap((depth + 1)), true, None)
+            }
+        } else if ((c == 35) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 40)) {
+            let (ok, end) = xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, 1);
+            if ok.is_none() {
+                (None, n, has_uq)
+            } else {
+                xaf_scan_uq_and_skip(src, end, n, depth, None, has_uq)
+            }
+        } else if ((c == 39) || (c == 96) || (c == 44)) {
+            let step = if ((c == 44) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 64)) {
+                2
+            } else {
+                1
+            };
+            let (ok, end) = xaf_raw_skip_datum(src, al_wrap((p + step)), n);
+            if ok.is_none() {
+                (None, n, has_uq)
+            } else {
+                xaf_scan_uq_and_skip(src, end, n, depth, None, has_uq)
+            }
+        } else if (c == 34) {
+            let (ok, end, _ls) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 34, 0);
+            if ok.is_none() {
+                (None, n, has_uq)
+            } else {
+                xaf_scan_uq_and_skip(src, end, n, depth, None, has_uq)
+            }
+        } else if (c == 124) {
+            let (ok, end, _ls) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0);
+            if ok.is_none() {
+                (None, n, has_uq)
+            } else {
+                let nuq = if al_truthy(has_uq) {
+                    true
+                } else {
+                    {
+                        let low = xaf_bar_low((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                        al_or(
+                            (if al_truthy(at_head) { (low == "import") } else { None }),
+                            || ((low.len() > 1) && ((al_at(low, 0) == 33) && (!al_truthy(xaf_cap_sym_p(low)))))
+                        )
+                    }
+                };
+                if al_truthy(nuq) {
+                    let (ok2, end2) = xaf_raw_skip_balanced(src, end, n, depth);
+                    (ok2, end2, true)
+                } else {
+                    xaf_scan_uq_and_skip(src, end, n, depth, None, None)
+                }
+            }
+        } else {
+            let end = bytes_scan_atom(src, p);
+            let nuq = (if al_truthy(has_uq) { true } else { (if ((c == 33) && (al_wrap((end - p)) > 1)) { (!(al_truthy(xaf_cap_sym_p(xaf_fast_downcase((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))))) } else { (if (al_truthy(at_head) && (al_wrap((end - p)) == 6) && ((c == 105) || (c == 73))) { (xaf_fast_downcase((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) == "import") } else { None }) }) });
+            if al_truthy(nuq) {
+                let (ok2, end2) = xaf_raw_skip_balanced(src, end, n, depth);
+                (ok2, end2, true)
+            } else {
+                xaf_scan_uq_and_skip(src, end, n, depth, None, None)
+            }
+        }
+    }
+}
+
+/// Extract the lowercased function name (second token or `(name ...)` head) from a raw `(def* ...)` header.
+// local
+fn xaf_raw_peek_defun_name(src: String, i: i64, n: i64) -> Val {
+    let p0 = xaf_raw_skip_ws(src, i, n);
+    if (p0 >= n) {
+        None
+    } else {
+        let c0 = al_at(src, p0);
+        let p = (if (c0 == 40) { xaf_raw_skip_ws(src, al_wrap((p0 + 1)), n) } else { p0 });
+        if (p >= n) {
+            None
+        } else {
+            let c = al_at(src, p);
+            if ((c == 40) || (c == 41) || (c == 34) || (c == 39) || (c == 96) || (c == 44)) {
+                None
+            } else if (c == 124) {
+                let (ok, end, _ls) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0);
+                if al_truthy(ok) {
+                    xaf_bar_low((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                } else {
+                    None
+                }
+            } else {
+                let end = bytes_scan_atom(src, p);
+                let raw = (&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                if (((c == 45) || (c == 43) || ((c >= 48) && (c <= 57))) && al_truthy(xaf_atom_is_num_p(raw))) {
+                    None
+                } else {
+                    xaf_fast_downcase(raw)
+                }
+            }
+        }
+    }
+}
+
+/// Confirm a raw `has-uq` hit on one top-level form at offset `p` via exact CST `xaf-items-have-uq-or-imp-loop` inside an arena.
+// local
+fn xaf_stream_confirm_uq(src: String, p: i64, n: i64) -> Symbol {
+    {
+        // with-arena
+        let (st, it, _end, _ls) = xaf_parse_one_loop(src, p, n, 0, None, None, None);
+        if (!(al_eq(st, sym("ok")))) {
+            sym("err")
+        } else if al_truthy(xaf_items_have_uq_or_imp_loop(vec![it], None)) {
+            sym("yes")
+        } else {
+            sym("no")
+        }
+    }
+}
+
+/// Pass 1 of streaming formatter: scan top-level forms collecting declaration CST items, local def names, and `!Type`/`import` presence.
+// local
+fn xaf_stream_prescan(src: String, i: i64, n: i64, decls: Vec<Vec<Val>>, ldefs: HashMap<Val, Val>, has_uq: bool) -> Val {
+    let p = xaf_raw_skip_ws(src, i, n);
+    if (p >= n) {
+        (sym("ok"), reverse(decls), ldefs, has_uq)
+    } else {
+        let c = al_at(src, p);
+        if (c == 41) {
+            (sym("err"), None, ldefs, has_uq)
+        } else if ((c == 39) || (c == 96) || (c == 44)) {
+            let step = if ((c == 44) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 64)) {
+                2
+            } else {
+                1
+            };
+            let (ok, end) = xaf_raw_skip_datum(src, al_wrap((p + step)), n);
+            if ok.is_none() {
+                (sym("err"), None, ldefs, has_uq)
+            } else {
+                xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+            }
+        } else if ((c == 35) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 40)) {
+            let (ok, end) = xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, 1);
+            if ok.is_none() {
+                (sym("err"), None, ldefs, has_uq)
+            } else {
+                xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+            }
+        } else if (c == 34) {
+            let (ok, end, _ls) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 34, 0);
+            if ok.is_none() {
+                (sym("err"), None, ldefs, has_uq)
+            } else {
+                xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+            }
+        } else if (c == 124) {
+            let (ok, end, _ls) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0);
+            if ok.is_none() {
+                (sym("err"), None, ldefs, has_uq)
+            } else {
+                let nuq = if al_truthy(has_uq) {
+                    has_uq
+                } else {
+                    {
+                        let low = xaf_bar_low((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                        ((low.len() > 1) && ((al_at(low, 0) == 33) && (!al_truthy(xaf_cap_sym_p(low)))))
+                    }
+                };
+                xaf_stream_prescan(src, end, n, decls, ldefs, nuq)
+            }
+        } else if (c == 40) {
+            let hp = xaf_raw_skip_ws(src, al_wrap((p + 1)), n);
+            if (hp >= n) {
+                (sym("err"), None, ldefs, has_uq)
+            } else {
+                let hc = al_at(src, hp);
+                if (hc == 41) {
+                    xaf_stream_prescan(src, al_wrap((hp + 1)), n, decls, ldefs, has_uq)
+                } else if (hc == 124) {
+                    let (st, it, end, _ls) = xaf_parse_one_loop(src, p, n, 0, None, None, None);
+                    if al_eq(st, sym("ok")) {
+                        xaf_stream_prescan(src, end, n, cons(it, decls), ldefs, has_uq)
+                    } else {
+                        (sym("err"), None, ldefs, has_uq)
+                    }
+                } else if ((hc == 40) ||
+                    (hc == 34) ||
+                    (hc == 39) ||
+                    (hc == 96) ||
+                    (hc == 44) ||
+                    ((hc == 35) && (al_wrap((hp + 1)) < n) && (al_at(src, al_wrap((hp + 1))) == 40))) {
+                    let (ok, end, nuq) = xaf_scan_uq_and_skip(src, hp, n, 1, None, has_uq);
+                    if ok.is_none() {
+                        (sym("err"), None, ldefs, has_uq)
+                    } else if ((!al_truthy(has_uq)) && al_truthy(nuq)) {
+                        let cf = xaf_stream_confirm_uq(src, p, n);
+                        if al_eq(cf, sym("err")) {
+                            (sym("err"), None, ldefs, has_uq)
+                        } else {
+                            xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")))
+                        }
+                    } else {
+                        xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+                    }
+                } else {
+                    let hend = bytes_scan_atom(src, hp);
+                    let hlen = al_wrap((hend - hp));
+                    let hn = xaf_fast_downcase((&src[hp..hend] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                    if (hn == "module") {
+                        let (ok, end) = xaf_raw_skip_balanced(src, hend, n, 1);
+                        if ok.is_none() {
+                            (sym("err"), None, ldefs, has_uq)
+                        } else if (al_wrap((al_wrap((end - p)) * 4)) > n) {
+                            (sym("fallback"), None, ldefs, has_uq)
+                        } else {
+                            let (st, it, end2, _ls) = xaf_parse_one_loop(src, p, n, 0, None, None, None);
+                            if al_eq(st, sym("ok")) {
+                                xaf_stream_prescan(src, end2, n, cons(it, decls), ldefs, has_uq)
+                            } else {
+                                (sym("err"), None, ldefs, has_uq)
+                            }
+                        }
+                    } else if ((hn == "defmacro") ||
+                        (hn == "import") ||
+                        (hn == "type") ||
+                        (hn == "struct") ||
+                        (hn == "defstruct") ||
+                        (hn == "data")) {
+                        let (st, it, end, _ls) = xaf_parse_one_loop(src, p, n, 0, None, None, None);
+                        if al_eq(st, sym("ok")) {
+                            xaf_stream_prescan(src, end, n, cons(it, decls), ldefs, has_uq)
+                        } else {
+                            (sym("err"), None, ldefs, has_uq)
+                        }
+                    } else if al_truthy(xaf_defun_head_p(hn)) {
+                        let fn_ = xaf_raw_peek_defun_name(src, hend, n);
+                        let ldefs2 = (if fn_.is_none() { ldefs } else { map_put(ldefs, fn_, true) });
+                        let (ok, end, nuq) = xaf_scan_uq_and_skip(src, hend, n, 1, None, has_uq);
+                        if ok.is_none() {
+                            (sym("err"), None, ldefs2, has_uq)
+                        } else if ((!al_truthy(has_uq)) && al_truthy(nuq)) {
+                            let cf = xaf_stream_confirm_uq(src, p, n);
+                            if al_eq(cf, sym("err")) {
+                                (sym("err"), None, ldefs2, has_uq)
+                            } else {
+                                xaf_stream_prescan(src, end, n, decls, ldefs2, al_eq(cf, sym("yes")))
+                            }
+                        } else {
+                            xaf_stream_prescan(src, end, n, decls, ldefs2, has_uq)
+                        }
+                    } else {
+                        let nuq0 = if al_truthy(has_uq) {
+                            has_uq
+                        } else {
+                            ((hc == 33) && ((hlen > 1) && (!al_truthy(xaf_cap_sym_p(hn)))))
+                        };
+                        let (ok, end, nuq) = xaf_scan_uq_and_skip(src, hend, n, 1, None, nuq0);
+                        if ok.is_none() {
+                            (sym("err"), None, ldefs, has_uq)
+                        } else if ((!al_truthy(has_uq)) && al_truthy(nuq)) {
+                            let cf = xaf_stream_confirm_uq(src, p, n);
+                            if al_eq(cf, sym("err")) {
+                                (sym("err"), None, ldefs, has_uq)
+                            } else {
+                                xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")))
+                            }
+                        } else {
+                            xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+                        }
+                    }
+                }
+            }
+        } else {
+            let end = bytes_scan_atom(src, p);
+            let nuq = if al_truthy(has_uq) {
+                has_uq
+            } else {
+                (
+                    (c == 33) &&
+                    (
+                        (al_wrap((end - p)) > 1) &&
+                        (!(al_truthy(xaf_cap_sym_p(xaf_fast_downcase((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))))
+                    )
+                )
+            };
+            xaf_stream_prescan(src, end, n, decls, ldefs, nuq)
+        }
+    }
+}
+
+/// Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena.
+// local
+fn xaf_stream_check_loop(src: String, pos: i64, n: i64, ls: i64, b0: HashMap<Val, Val>, flags: Vec<Val>) -> Symbol {
+    let step = {
+        let (st, it, next_pos, next_ls) = xaf_parse_one_loop(src, pos, n, ls, None, None, None);
+        if al_eq(st, sym("eof")) {
+            vec![sym("eof"), next_pos, next_ls]
+        } else if al_eq(st, sym("err")) {
+            vec![sym("err"), 0, 0]
+        } else {
+            let nd = xaf_item_node(it);
+            if (xaf_list_head_low(nd) == "type") {
+                vec![sym("ok"), next_pos, next_ls]
+            } else {
+                let (chg, _nd2) = xaf_xform_node(nd, b0, flags);
+                vec![(if al_truthy(chg) { sym("changed") } else { sym("ok") }), next_pos, next_ls]
+            }
+        }
+    };
+    let st = al_at(step, 0);
+    if al_eq(st, sym("ok")) {
+        xaf_stream_check_loop(src, al_at(step, 1), n, al_at(step, 2), b0, flags)
+    } else if al_eq(st, sym("eof")) {
+        sym("clean")
+    } else if al_eq(st, sym("changed")) {
+        sym("changed")
+    } else {
+        sym("err")
+    }
+}
+
+/// Format already-parsed CST items (building scope tables, transforming, emitting, and checking rewritten output).
+// local
+fn xaf_format_parsed(src: String, flags: Vec<Val>, items: Val, trail: Val) -> Val {
+    let sb_pfx = (&src[0..xaf_shebang_end(src)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    let has_uq = xaf_items_have_uq_or_imp_loop(items, None);
+    let init_b = if al_truthy(has_uq) {
+        map_put(HashMap::new(), "__xaf_uq_file__", true)
+    } else {
+        HashMap::new()
+    };
+    let (b0, mmods, mexports) = xaf_collect_macros_with_mods(items, init_b);
+    if al_truthy(al_vec_get_or(flags, 4, None)) {
+        let fctx0 = xaf_build_fold_ctx_init(items, None, None);
+        let aconf = xaf_collect_alias_conflicts(items, mmods, HashMap::new());
+        let b1 = map_put(map_put(map_put(map_put(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2)), "__xaf_fold_ctx__", fctx0);
+        let (chg, items2) = xaf_xform_scope_items(items, b1, flags, mmods, mexports, aconf, None, None);
+        if (!al_truthy(chg)) {
+            (true, None, src)
+        } else {
+            xaf_emit_checked(src, sb_pfx, items2, trail)
+        }
+    } else {
+        let (chg, items2) = xaf_xform_decl_items(items, b0, flags, None, None);
+        if (!al_truthy(chg)) {
+            (true, None, src)
+        } else {
+            xaf_emit_checked(src, sb_pfx, items2, trail)
+        }
+    }
+}
+
 /// Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string.
 pub fn xaf_format_checked(src: String, flags: Vec<Val>) -> Val {
     let (ok, items, trail) = xaf_parse_cst(src);
     if ok.is_none() {
         (None, concat("internal reader disagreement (parse-lisp accepts this source): ", items), None)
     } else {
-        let sb_pfx = (&src[0..xaf_shebang_end(src)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let has_uq = xaf_items_have_uq_or_imp_loop(items, None);
-        let init_b = if al_truthy(has_uq) {
-            map_put(HashMap::new(), "__xaf_uq_file__", true)
+        xaf_format_parsed(src, flags, items, trail)
+    }
+}
+
+/// Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation.
+// local
+fn xaf_format_full(src: String, flags: Vec<Val>) -> Val {
+    let res = {
+        let (ok, items, trail) = xaf_parse_cst(src);
+        if ok.is_none() {
+            vec![sym("parse-err"), items, None]
         } else {
-            HashMap::new()
-        };
-        let (b0, mmods, mexports) = xaf_collect_macros_with_mods(items, init_b);
-        if al_truthy(al_vec_get_or(flags, 4, None)) {
-            let fctx0 = xaf_build_fold_ctx_init(items, None, None);
-            let aconf = xaf_collect_alias_conflicts(items, mmods, HashMap::new());
-            let b1 = map_put(map_put(map_put(map_put(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2)), "__xaf_fold_ctx__", fctx0);
-            let (chg, items2) = xaf_xform_scope_items(items, b1, flags, mmods, mexports, aconf, None, None);
-            if (!al_truthy(chg)) {
-                (true, None, src)
-            } else {
-                xaf_emit_checked(src, sb_pfx, items2, trail)
-            }
-        } else {
-            let (chg, items2) = xaf_xform_decl_items(items, b0, flags, None, None);
-            if (!al_truthy(chg)) {
-                (true, None, src)
-            } else {
-                xaf_emit_checked(src, sb_pfx, items2, trail)
-            }
+            let (fok, chg, out) = xaf_format_parsed(src, flags, items, trail);
+            vec![fok, chg, out]
         }
+    };
+    if al_eq(al_at(res, 0), sym("parse-err")) {
+        let ref_ = xaf_ref_parse(src);
+        if al_truthy(head(ref_)) {
+            (None, concat("internal reader disagreement (parse-lisp accepts this source): ", al_at(res, 1)), None)
+        } else {
+            (None, tail(ref_), None)
+        }
+    } else {
+        (al_at(res, 0), al_at(res, 1), al_at(res, 2))
     }
 }
 
@@ -6834,13 +7660,39 @@ pub fn xaf_checked_out(sb_pfx: String, out: String) -> Val {
     }
 }
 
-/// Public formatting pipeline: validate input via pure `try-parse-lisp`, transform, and fail closed on any parse error.
+/// Public formatting pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
 pub fn xaf_format_source(src: String, flags: Vec<Val>) -> Val {
-    let ref_ = xaf_ref_parse(src);
-    if al_truthy(head(ref_)) {
-        xaf_format_checked(src, flags)
+    let n = src.len();
+    if (al_truthy(al_vec_get_or(flags, 4, None)) || (n <= 4096)) {
+        xaf_format_full(src, flags)
     } else {
-        (None, tail(ref_), None)
+        let sb_end = xaf_shebang_end(src);
+        let start = if ((sb_end > 0) && (al_at(src, al_wrap((sb_end - 1))) == 10)) {
+            al_wrap((sb_end - 1))
+        } else {
+            sb_end
+        };
+        let (pst, decls, ldefs, has_uq0) = xaf_stream_prescan(src, sb_end, n, None, HashMap::new(), None);
+        if al_eq(pst, sym("err")) {
+            xaf_format_full(src, flags)
+        } else if al_eq(pst, sym("fallback")) {
+            xaf_format_full(src, flags)
+        } else {
+            let has_uq = (if al_truthy(has_uq0) { has_uq0 } else { xaf_items_have_uq_or_imp_loop(decls, None) });
+            let init_b0 = if al_truthy(has_uq) {
+                map_put(HashMap::new(), "__xaf_uq_file__", true)
+            } else {
+                HashMap::new()
+            };
+            let init_b = (if (ldefs.len() > 0) { map_put(init_b0, "__xaf_ldef_set__", ldefs) } else { init_b0 });
+            let (b0, _mm, _me) = xaf_collect_macros_with_mods(decls, init_b);
+            let res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags);
+            if al_eq(res, sym("clean")) {
+                (true, None, src)
+            } else {
+                xaf_format_full(src, flags)
+            }
+        }
     }
 }
 
@@ -10318,7 +11170,7 @@ pub fn xaf_process_files(files: XafStrList, in_place: Val, check_only: Val, flag
             let (ok, chg, out) = xaf_format_source(src, flags);
             if ok.is_none() {
                 panic!("{}", concat("alien-fmt parse error in ", path, ": ", chg));
-            } else if (!(al_truthy(xaf_check_comments_preserved(src, out)))) {
+            } else if ((!(al_eq(src, out))) && (!(al_truthy(xaf_check_comments_preserved(src, out))))) {
                 panic!("{}", concat("alien-fmt internal error: comment drift in ", path));
             } else if al_truthy(check_only) {
                 if al_truthy(chg) {

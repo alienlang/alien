@@ -4743,8 +4743,10 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                         for (int64_t g = 0; g < ng; ++g) {
                             int64_t goff = g * gsz;
                             int64_t woff = g * half_g;
-                            __m512 vsa = _mm512_set1_ps(sa[g]);
-                            __m512 vsb = _mm512_set1_ps(sb[g]);
+                            __m512 g00 = _mm512_setzero_ps(), g01 = _mm512_setzero_ps();
+                            __m512 g10 = _mm512_setzero_ps(), g11 = _mm512_setzero_ps();
+                            __m512 g20 = _mm512_setzero_ps(), g21 = _mm512_setzero_ps();
+                            __m512 g30 = _mm512_setzero_ps(), g31 = _mm512_setzero_ps();
                             for (int64_t j = 0; j < gsz; j += 32) {
                                 int64_t aj = goff + j;
                                 int64_t wj = woff + (j >> 1);
@@ -4758,21 +4760,33 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                                 __m512 ae3 = _mm512_permutex2var_ps(a3l, idx_even, a3h), ao3 = _mm512_permutex2var_ps(a3l, idx_odd, a3h);
 
                                 __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(wa + wj)));
-                                __m512 we = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b, mask0f), bias8)), vsa);
-                                __m512 wo = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b, 4), bias8)), vsa);
-                                c00 = _mm512_add_ps(_mm512_add_ps(c00, _mm512_mul_ps(ae0, we)), _mm512_mul_ps(ao0, wo));
-                                c10 = _mm512_add_ps(_mm512_add_ps(c10, _mm512_mul_ps(ae1, we)), _mm512_mul_ps(ao1, wo));
-                                c20 = _mm512_add_ps(_mm512_add_ps(c20, _mm512_mul_ps(ae2, we)), _mm512_mul_ps(ao2, wo));
-                                c30 = _mm512_add_ps(_mm512_add_ps(c30, _mm512_mul_ps(ae3, we)), _mm512_mul_ps(ao3, wo));
+                                __m512 we = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b, mask0f), bias8));
+                                __m512 wo = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b, 4), bias8));
+                                g00 = _mm512_add_ps(_mm512_add_ps(g00, _mm512_mul_ps(ae0, we)), _mm512_mul_ps(ao0, wo));
+                                g10 = _mm512_add_ps(_mm512_add_ps(g10, _mm512_mul_ps(ae1, we)), _mm512_mul_ps(ao1, wo));
+                                g20 = _mm512_add_ps(_mm512_add_ps(g20, _mm512_mul_ps(ae2, we)), _mm512_mul_ps(ao2, wo));
+                                g30 = _mm512_add_ps(_mm512_add_ps(g30, _mm512_mul_ps(ae3, we)), _mm512_mul_ps(ao3, wo));
 
                                 b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(wb + wj)));
-                                we = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b, mask0f), bias8)), vsb);
-                                wo = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b, 4), bias8)), vsb);
-                                c01 = _mm512_add_ps(_mm512_add_ps(c01, _mm512_mul_ps(ae0, we)), _mm512_mul_ps(ao0, wo));
-                                c11 = _mm512_add_ps(_mm512_add_ps(c11, _mm512_mul_ps(ae1, we)), _mm512_mul_ps(ao1, wo));
-                                c21 = _mm512_add_ps(_mm512_add_ps(c21, _mm512_mul_ps(ae2, we)), _mm512_mul_ps(ao2, wo));
-                                c31 = _mm512_add_ps(_mm512_add_ps(c31, _mm512_mul_ps(ae3, we)), _mm512_mul_ps(ao3, wo));
+                                we = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b, mask0f), bias8));
+                                wo = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b, 4), bias8));
+                                g01 = _mm512_add_ps(_mm512_add_ps(g01, _mm512_mul_ps(ae0, we)), _mm512_mul_ps(ao0, wo));
+                                g11 = _mm512_add_ps(_mm512_add_ps(g11, _mm512_mul_ps(ae1, we)), _mm512_mul_ps(ao1, wo));
+                                g21 = _mm512_add_ps(_mm512_add_ps(g21, _mm512_mul_ps(ae2, we)), _mm512_mul_ps(ao2, wo));
+                                g31 = _mm512_add_ps(_mm512_add_ps(g31, _mm512_mul_ps(ae3, we)), _mm512_mul_ps(ao3, wo));
                             }
+                            /* Apply group scale after accumulating unscaled dot to match scalar/AVX2/m<4
+                             * and prevent q * scale overflow into +/-Inf (0 * Inf -> NaN). */
+                            __m512 vsa = _mm512_set1_ps(sa[g]);
+                            __m512 vsb = _mm512_set1_ps(sb[g]);
+                            c00 = _mm512_add_ps(c00, _mm512_mul_ps(g00, vsa));
+                            c10 = _mm512_add_ps(c10, _mm512_mul_ps(g10, vsa));
+                            c20 = _mm512_add_ps(c20, _mm512_mul_ps(g20, vsa));
+                            c30 = _mm512_add_ps(c30, _mm512_mul_ps(g30, vsa));
+                            c01 = _mm512_add_ps(c01, _mm512_mul_ps(g01, vsb));
+                            c11 = _mm512_add_ps(c11, _mm512_mul_ps(g11, vsb));
+                            c21 = _mm512_add_ps(c21, _mm512_mul_ps(g21, vsb));
+                            c31 = _mm512_add_ps(c31, _mm512_mul_ps(g31, vsb));
                         }
                         int64_t noff = ni + pair * 2;
                         t->out[(mi + 0) * n + noff + 0] = rt_avx512_hsum_ps(c00);
@@ -6338,7 +6352,8 @@ static bool rt_op_embedding_bag(RtState *st, const RtSlot *table, const RtSlot *
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid embedding_bag args");
 
     int64_t L = values->numel;
-    int64_t prev_off = rt_read_idx_elem(offsets, 0);
+    int64_t first_off = rt_read_idx_elem(offsets, 0);
+    int64_t prev_off = first_off;
     if (prev_off < 0 || prev_off > L)
         return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag offset out of bounds");
     for (int64_t b = 1; b <= B; ++b) {
@@ -6346,6 +6361,12 @@ static bool rt_op_embedding_bag(RtState *st, const RtSlot *table, const RtSlot *
         if (cur < prev_off || cur > L)
             return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag non-monotonic or OOB offset");
         prev_off = cur;
+    }
+    /* Validate all referenced value indices up front so D == 0 and V == 0 fail closed on OOB. */
+    for (int64_t k = first_off; k < prev_off; ++k) {
+        int64_t r = rt_read_idx_elem(values, k);
+        if (r < 0 || r >= V)
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag value index out of bounds");
     }
 
     int slot = rt_alloc_slot(st, table->dtype, bd, out_h, errbuf, errsz);
@@ -6455,7 +6476,8 @@ static bool rt_op_embedding_bag_bwd(RtState *st, const RtSlot *grad_out, const R
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid embedding_bag_bwd args");
 
     int64_t L = values->numel;
-    int64_t prev_off = rt_read_idx_elem(offsets, 0);
+    int64_t first_off = rt_read_idx_elem(offsets, 0);
+    int64_t prev_off = first_off;
     if (prev_off < 0 || prev_off > L)
         return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd offset out of bounds");
     for (int64_t b = 1; b <= B; ++b) {
@@ -6463,6 +6485,12 @@ static bool rt_op_embedding_bag_bwd(RtState *st, const RtSlot *grad_out, const R
         if (cur < prev_off || cur > L)
             return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd non-monotonic or OOB offset");
         prev_off = cur;
+    }
+    /* Validate all referenced value indices up front so V == 0 and D == 0 fail closed on OOB. */
+    for (int64_t k = first_off; k < prev_off; ++k) {
+        int64_t r = rt_read_idx_elem(values, k);
+        if (r < 0 || r >= V)
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd index out of bounds");
     }
 
     int slot = rt_alloc_slot(st, grad_out->dtype, vd, out_h, errbuf, errsz);
@@ -6552,7 +6580,7 @@ static bool rt_op_rowwise_adagrad_state(RtState *st, const RtSlot *weight, const
         const float *sp = (const float *)sum_sq->host_ptr;
         float *op = (float *)out->host_ptr;
         float wdf = (float)wd;
-        float inv_d = 1.0f / (float)D;
+        float df = (float)D;
         for (int64_t v = 0; v < V; ++v) {
             const float *gr = gp + v * D;
             float acc = 0.0f;
@@ -6574,14 +6602,14 @@ static bool rt_op_rowwise_adagrad_state(RtState *st, const RtSlot *weight, const
                     acc += ge * ge;
                 }
             }
-            op[v] = (acc == 0.0f) ? sp[v] : (sp[v] + acc * inv_d);
+            op[v] = (acc == 0.0f) ? sp[v] : (sp[v] + acc / df);
         }
     } else {
         const double *wp = (const double *)weight->host_ptr;
         const double *gp = (const double *)grad->host_ptr;
         const double *sp = (const double *)sum_sq->host_ptr;
         double *op = (double *)out->host_ptr;
-        double inv_d = 1.0 / (double)D;
+        double dd = (double)D;
         for (int64_t v = 0; v < V; ++v) {
             const double *gr = gp + v * D;
             const double *wr = wp + v * D;
@@ -6590,7 +6618,7 @@ static bool rt_op_rowwise_adagrad_state(RtState *st, const RtSlot *weight, const
                 double ge = (wd == 0.0) ? gr[d] : (gr[d] + wd * wr[d]);
                 acc += ge * ge;
             }
-            op[v] = (acc == 0.0) ? sp[v] : (sp[v] + acc * inv_d);
+            op[v] = (acc == 0.0) ? sp[v] : (sp[v] + acc / dd);
         }
     }
     return true;
@@ -6619,35 +6647,49 @@ static bool rt_op_rowwise_adagrad_param(RtState *st, const RtSlot *weight, const
         const float *sp = (const float *)new_sum_sq->host_ptr;
         float *op = (float *)out->host_ptr;
         float lrf = (float)lr, wdf = (float)wd, epsf = (float)eps;
+        bool scalars_ok = isfinite(lrf) && isfinite(epsf) && epsf > 0.0f;
         for (int64_t v = 0; v < V; ++v) {
             const float *wr = wp + v * D;
             const float *gr = gp + v * D;
             float *dst = op + v * D;
+            float sv_raw = sp[v];
+            float denom = sqrtf(sv_raw) + epsf;
+            float scale = lrf / denom;
+            bool fast_scale = isfinite(scale) && (lrf == 0.0f || scale != 0.0f);
             if (wdf == 0.0f) {
-                bool nonzero = false;
-                for (int64_t d = 0; d < D; ++d) {
-                    if (gr[d] != 0.0f) { nonzero = true; break; }
+                if (scalars_ok && sv_raw >= 0.0f && isfinite(sv_raw)) {
+                    bool nonzero = false;
+                    for (int64_t d = 0; d < D; ++d) {
+                        if (gr[d] != 0.0f) { nonzero = true; break; }
+                    }
+                    if (!nonzero) {
+                        memcpy(dst, wr, (size_t)D * sizeof(float));
+                        continue;
+                    }
                 }
-                if (!nonzero) {
-                    memcpy(dst, wr, (size_t)D * sizeof(float));
-                    continue;
-                }
-                float scale = lrf / (sqrtf(sp[v]) + epsf);
-                int64_t d = 0;
+                if (fast_scale) {
+                    int64_t d = 0;
 #if defined(__AVX512F__)
-                __m512 sv = _mm512_set1_ps(scale);
-                for (; d + 16 <= D; d += 16) {
-                    __m512 wv = _mm512_loadu_ps(wr + d);
-                    __m512 gv = _mm512_loadu_ps(gr + d);
-                    _mm512_storeu_ps(dst + d, _mm512_sub_ps(wv, _mm512_mul_ps(gv, sv)));
-                }
+                    __m512 sv = _mm512_set1_ps(scale);
+                    for (; d + 16 <= D; d += 16) {
+                        __m512 wv = _mm512_loadu_ps(wr + d);
+                        __m512 gv = _mm512_loadu_ps(gr + d);
+                        _mm512_storeu_ps(dst + d, _mm512_sub_ps(wv, _mm512_mul_ps(gv, sv)));
+                    }
 #endif
-                for (; d < D; ++d) dst[d] = wr[d] - gr[d] * scale;
-            } else {
-                float scale = lrf / (sqrtf(sp[v]) + epsf);
+                    for (; d < D; ++d) dst[d] = wr[d] - gr[d] * scale;
+                } else {
+                    for (int64_t d = 0; d < D; ++d) dst[d] = wr[d] - lrf * (gr[d] / denom);
+                }
+            } else if (fast_scale) {
                 for (int64_t d = 0; d < D; ++d) {
                     float ge = gr[d] + wdf * wr[d];
                     dst[d] = wr[d] - ge * scale;
+                }
+            } else {
+                for (int64_t d = 0; d < D; ++d) {
+                    float ge = gr[d] + wdf * wr[d];
+                    dst[d] = wr[d] - lrf * (ge / denom);
                 }
             }
         }
@@ -6656,11 +6698,13 @@ static bool rt_op_rowwise_adagrad_param(RtState *st, const RtSlot *weight, const
         const double *gp = (const double *)grad->host_ptr;
         const double *sp = (const double *)new_sum_sq->host_ptr;
         double *op = (double *)out->host_ptr;
+        bool scalars_ok = isfinite(lr) && isfinite(eps) && eps > 0.0;
         for (int64_t v = 0; v < V; ++v) {
             const double *wr = wp + v * D;
             const double *gr = gp + v * D;
             double *dst = op + v * D;
-            if (wd == 0.0) {
+            double sv_raw = sp[v];
+            if (wd == 0.0 && scalars_ok && sv_raw >= 0.0 && isfinite(sv_raw)) {
                 bool nonzero = false;
                 for (int64_t d = 0; d < D; ++d) {
                     if (gr[d] != 0.0) { nonzero = true; break; }
@@ -6670,10 +6714,18 @@ static bool rt_op_rowwise_adagrad_param(RtState *st, const RtSlot *weight, const
                     continue;
                 }
             }
-            double scale = lr / (sqrt(sp[v]) + eps);
-            for (int64_t d = 0; d < D; ++d) {
-                double ge = (wd == 0.0) ? gr[d] : (gr[d] + wd * wr[d]);
-                dst[d] = wr[d] - ge * scale;
+            double denom = sqrt(sv_raw) + eps;
+            double scale = lr / denom;
+            if (isfinite(scale) && (lr == 0.0 || scale != 0.0)) {
+                for (int64_t d = 0; d < D; ++d) {
+                    double ge = (wd == 0.0) ? gr[d] : (gr[d] + wd * wr[d]);
+                    dst[d] = wr[d] - ge * scale;
+                }
+            } else {
+                for (int64_t d = 0; d < D; ++d) {
+                    double ge = (wd == 0.0) ? gr[d] : (gr[d] + wd * wr[d]);
+                    dst[d] = wr[d] - lr * (ge / denom);
+                }
             }
         }
     }
@@ -6687,8 +6739,11 @@ static bool rt_op_jagged_to_padded(RtState *st, const RtSlot *values, const RtSl
     if (st->is_cuda || (values && values->is_cuda) || (offsets && offsets->is_cuda))
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     int64_t bm = 0, bmd = 0;
+    /* The pad scalar was parsed for the declared dtype; reading it as another
+     * dtype's union member would silently reinterpret its bits. */
     if (!values || !offsets || !pad_val ||
         (values->dtype != DT_F32 && values->dtype != DT_F64 && values->dtype != DT_I32 && values->dtype != DT_I64) ||
+        pad_val->dtype != (int32_t)values->dtype ||
         (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
         B < 0 || max_len < 0 || D <= 0 || B >= offsets->numel ||
         (values->numel % D) != 0 ||
@@ -6900,13 +6955,16 @@ static bool rt_op_bucketize(RtState *st, const RtSlot *in, const RtSlot *boundar
     int64_t *op = (int64_t *)out->host_ptr;
     for (int64_t i = 0; i < in->numel; ++i) {
         int64_t lo = 0, hi = nb;
+        /* Float searches use torch's negated compares (!(b > x) / !(b >= x)) rather than
+         * b <= x / b < x: they agree on ordered values, but only the negated form matches
+         * torch.bucketize on NaN boundaries (a NaN x still lands at nb). */
         if (in->dtype == DT_F32) {
             float x = ((const float *)in->host_ptr)[i];
             const float *bp = (const float *)boundaries->host_ptr;
             if (isnan(x)) { op[i] = nb; continue; }
             while (lo < hi) {
                 int64_t mid = lo + (hi - lo) / 2;
-                if (right ? (bp[mid] <= x) : (bp[mid] < x)) lo = mid + 1; else hi = mid;
+                if (right ? !(bp[mid] > x) : !(bp[mid] >= x)) lo = mid + 1; else hi = mid;
             }
         } else if (in->dtype == DT_F64) {
             double x = ((const double *)in->host_ptr)[i];
@@ -6914,7 +6972,7 @@ static bool rt_op_bucketize(RtState *st, const RtSlot *in, const RtSlot *boundar
             if (isnan(x)) { op[i] = nb; continue; }
             while (lo < hi) {
                 int64_t mid = lo + (hi - lo) / 2;
-                if (right ? (bp[mid] <= x) : (bp[mid] < x)) lo = mid + 1; else hi = mid;
+                if (right ? !(bp[mid] > x) : !(bp[mid] >= x)) lo = mid + 1; else hi = mid;
             }
         } else if (in->dtype == DT_I32) {
             int32_t x = ((const int32_t *)in->host_ptr)[i];
