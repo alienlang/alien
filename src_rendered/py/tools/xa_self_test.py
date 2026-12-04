@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 639 fns, 0 structs | 311 effectful]
-# effects: sys-exec=113, spawn=14, io=2
+# [Alien pure view (python) | 640 fns, 0 structs | 312 effectful]
+# effects: sys-exec=117, spawn=14, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -13094,6 +13094,101 @@ def xat_check_p16c_xao(linker_bin, comp, td):
                                 "1"
                             ], ["Link error"], "Phase16C-xao-dyn-pure-ind")
 
+# Phase 17C XAO typed-effect check (Wave-T7 L-1): a top-level effectful function passed to another unit's typed-effect
+# `(fn ... !e)` parameter, or used as a cross-unit `spawn` target, is charged to its caller and links without !dyn like a
+# whole-program build; a pure caller still fails to compile, and an unsearchable --cache-dir is a clean diagnostic.
+# !caps: (!fs !exec)
+def xat_check_p16c_xao_targ(linker_bin, comp, td):
+    if ((linker_bin is None) or al_equal(linker_bin, "") or (xat_stat_exists(linker_bin) is None)):
+        return None
+    else:
+        xd = xat_path_join(td, "p16c_xao_targ")
+        ua = xat_path_join(xd, "ua.aln")
+        ub = xat_path_join(xd, "ub.aln")
+        uc = xat_path_join(xd, "uc.aln")
+        up = xat_path_join(xd, "up.aln")
+        us = xat_path_join(xd, "us.aln")
+        ok_man = xat_path_join(xd, "ok.manifest")
+        pure_man = xat_path_join(xd, "pure.manifest")
+        sp_man = xat_path_join(xd, "spawn.manifest")
+        np = xat_path_join(xd, "noperm")
+        sys_mkdir(xd)
+        write_file(ua, "(def (apply-it !e) ((f (fn () i64 !e))) -> i64 !e (f))\n")
+        write_file(
+            ub,
+            ("(def io-th () -> i64 !io (progn (print \"IO-TH-RAN\") 7))\n" + "(def wk (parent) (!io !actors) (progn (print \"WK-RAN\") (send parent 5)))\n")
+        )
+        write_file(
+            uc,
+            ("(def io-th2 () -> i64 !io (progn (print \"IO-TH2-RAN\") 8))\n" + "(def main-t () -> i64 !io (+ (apply-it io-th) (apply-it io-th2)))\n")
+        )
+        write_file(up, "(def main-p () -> i64 (apply-it io-th))\n")
+        write_file(
+            us,
+            ("(def wk2 (parent) (!io !actors) (progn (print \"WK2-RAN\") (send parent 6)))\n" + "(def main-s () (!io !actors) (let ((a (spawn wk (list (self)))) (va (recv-match (x x))) (b (spawn wk2 (list (self)))) (vb (recv-match (y y)))) (+ va vb)))\n")
+        )
+        write_file(ok_man, (ua + "\n" + ub + "\n" + uc + "\n"))
+        write_file(pure_man, (ua + "\n" + ub + "\n" + up + "\n"))
+        write_file(sp_man, (ub + "\n" + us + "\n"))
+        link = (lambda man, elf, cdir: [
+            linker_bin,
+            "--manifest",
+            man,
+            "--out-elf",
+            elf,
+            "--compiler",
+            comp,
+            "--cache-dir",
+            cdir,
+            "--workers",
+            "1"
+        ])
+        ok_elf = xat_path_join(xd, "ok_elf")
+        sp_elf = xat_path_join(xd, "sp_elf")
+        e1 = xat_expect_ok_tokens(link(ok_man, ok_elf, xat_path_join(xd, "c1")), ["Built"], "Phase16C-xao-targ-link")
+        e2 = (
+            e1
+            if al_truthy(e1)
+            else xat_expect_ok_tokens([ok_elf, "--call", "main-t"], ["IO-TH-RAN", "IO-TH2-RAN", "15"], "Phase16C-xao-targ-run")
+        )
+        e3 = (
+            e2
+            if al_truthy(e2)
+            else xat_expect_fail_tokens(link(pure_man, xat_path_join(xd, "pure_elf"), xat_path_join(xd, "c2")), ["Capability error", "requires !io"], "Phase16C-xao-targ-pure-rej")
+        )
+        e4 = (
+            e3
+            if al_truthy(e3)
+            else xat_expect_ok_tokens(link(sp_man, sp_elf, xat_path_join(xd, "c3")), ["Built"], "Phase16C-xao-spawn-link")
+        )
+        e5 = (
+            e4
+            if al_truthy(e4)
+            else xat_expect_ok_tokens([sp_elf, "--call", "main-s"], ["WK-RAN", "WK2-RAN", "11"], "Phase16C-xao-spawn-run")
+        )
+        if al_truthy(e5):
+            return e5
+        else:
+            sys_mkdir(np)
+            sys_exec(["/bin/chmod", "000", np], "")
+            probe = sys_exec(["/bin/sh", "-c", "ls -- \"$1\" >/dev/null 2>&1", "_", np], "")
+            res = (
+                None
+                if al_num_eq(head(probe), 0)
+                else sys_exec(link(ok_man, xat_path_join(xd, "np_elf"), np), "")
+            )
+            comb = ("" if (res is None) else (head(tail(res)) + nth(2, res)))
+            sys_exec(["/bin/chmod", "700", np], "")
+            if (res is None):
+                return None
+            elif al_num_eq(head(res), 0):
+                return "Phase16C-xao-noperm-cache: link into an unsearchable --cache-dir succeeded"
+            elif ((string_find(comb, "Cannot access XAO cache directory", 0) < 0) or
+                (string_find(comb, "Backtrace", 0) >= 0)):
+                return ("Phase16C-xao-noperm-cache: expected a clean cache-access diagnostic, got: " + xat_trunc(comb, 200))
+            else:
+                return None
+
 # Phase 17C: verify pure-by-default `!caps`/`!dyn` builds, 23 static capability/purity/escape rejects, and cross-module XAO capability checks.
 # !caps: (!fs !exec)
 def xat_check_p16c(cli_bin, comp, linker_bin, td):
@@ -13298,7 +13393,11 @@ def xat_check_p16c(cli_bin, comp, linker_bin, td):
                     if (not (erej is None)):
                         return erej
                     else:
-                        return xat_check_p16c_xao(linker_bin, comp, td)
+                        ex = xat_check_p16c_xao(linker_bin, comp, td)
+                        if (not (ex is None)):
+                            return ex
+                        else:
+                            return xat_check_p16c_xao_targ(linker_bin, comp, td)
 
 # Phase 17D: verify selective `recv-match` (`:when` guards, `:after 0`/25ms real wait, FIFO preservation, ADT patterns) under `--caps actors`.
 # !caps: (!io !fs !exec)

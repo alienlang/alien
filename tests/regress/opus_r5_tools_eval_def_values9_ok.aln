@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; ... while a def's declared (values ...) return type is not limited by itself, and a def named |<lambda>| keeps
+;; def guard messages (only anonymous typed lambdas report "lambda parameter <x> failed runtime type check").
+(type V9 (values i64 i64 i64 i64 i64 i64 i64 i64 i64))
+(def f ((g any)) -> V9 !dyn (funcall g))
+(def dyn ((v any)) -> any v)
+(def |<lambda>| ((x i64)) -> i64 x)
+(def tr (th) !try (let ((r (xa-try th))) (at r 1)))
+(def main () (!dyn !try)
+  (list (f (lambda () 1)) (tr (lambda () (|<lambda>| (dyn "s")))) (tr (lambda () ((lambda ((y i64)) -> i64 y) (dyn "s"))))))

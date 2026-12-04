@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 639 fns, 0 structs | 311 effectful]
-// effects: sys-exec=113, spawn=14, io=2
+// [Alien pure view (js) | 640 fns, 0 structs | 312 effectful]
+// effects: sys-exec=117, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -14306,6 +14306,105 @@ function xatCheckP16cXao(linkerBin, comp, td) {
   }
 }
 
+/**
+ * Phase 17C XAO typed-effect check (Wave-T7 L-1): a top-level effectful function passed to another unit's typed-effect
+ * `(fn ... !e)` parameter, or used as a cross-unit `spawn` target, is charged to its caller and links without !dyn like a
+ * whole-program build; a pure caller still fails to compile, and an unsearchable --cache-dir is a clean diagnostic.
+ */
+/** @caps (!fs !exec) */
+function xatCheckP16cXaoTarg(linkerBin, comp, td) {
+  if (((linkerBin === null) || al_equal(linkerBin, "") || (xatStatExists(linkerBin) === null))) {
+    return null;
+  } else {
+    const xd = xatPathJoin(td, "p16c_xao_targ");
+    const ua = xatPathJoin(xd, "ua.aln");
+    const ub = xatPathJoin(xd, "ub.aln");
+    const uc = xatPathJoin(xd, "uc.aln");
+    const up = xatPathJoin(xd, "up.aln");
+    const us = xatPathJoin(xd, "us.aln");
+    const okMan = xatPathJoin(xd, "ok.manifest");
+    const pureMan = xatPathJoin(xd, "pure.manifest");
+    const spMan = xatPathJoin(xd, "spawn.manifest");
+    const np = xatPathJoin(xd, "noperm");
+    sysMkdir(xd);
+    writeFile(ua, "(def (apply-it !e) ((f (fn () i64 !e))) -> i64 !e (f))\n");
+    writeFile(
+      ub,
+      ("(def io-th () -> i64 !io (progn (print \"IO-TH-RAN\") 7))\n" + "(def wk (parent) (!io !actors) (progn (print \"WK-RAN\") (send parent 5)))\n")
+    );
+    writeFile(
+      uc,
+      ("(def io-th2 () -> i64 !io (progn (print \"IO-TH2-RAN\") 8))\n" + "(def main-t () -> i64 !io (+ (apply-it io-th) (apply-it io-th2)))\n")
+    );
+    writeFile(up, "(def main-p () -> i64 (apply-it io-th))\n");
+    writeFile(
+      us,
+      ("(def wk2 (parent) (!io !actors) (progn (print \"WK2-RAN\") (send parent 6)))\n" + "(def main-s () (!io !actors) (let ((a (spawn wk (list (self)))) (va (recv-match (x x))) (b (spawn wk2 (list (self)))) (vb (recv-match (y y)))) (+ va vb)))\n")
+    );
+    writeFile(okMan, (ua + "\n" + ub + "\n" + uc + "\n"));
+    writeFile(pureMan, (ua + "\n" + ub + "\n" + up + "\n"));
+    writeFile(spMan, (ub + "\n" + us + "\n"));
+    const link = ((man, elf, cdir) => {
+      return [
+        linkerBin,
+        "--manifest",
+        man,
+        "--out-elf",
+        elf,
+        "--compiler",
+        comp,
+        "--cache-dir",
+        cdir,
+        "--workers",
+        "1"
+      ];
+    });
+    const okElf = xatPathJoin(xd, "ok_elf");
+    const spElf = xatPathJoin(xd, "sp_elf");
+    const e1 = xatExpectOkTokens(link(okMan, okElf, xatPathJoin(xd, "c1")), ["Built"], "Phase16C-xao-targ-link");
+    const e2 = (
+      al_truthy(e1)
+        ? e1
+        : xatExpectOkTokens([okElf, "--call", "main-t"], ["IO-TH-RAN", "IO-TH2-RAN", "15"], "Phase16C-xao-targ-run")
+    );
+    const e3 = (
+      al_truthy(e2)
+        ? e2
+        : xatExpectFailTokens(link(pureMan, xatPathJoin(xd, "pure_elf"), xatPathJoin(xd, "c2")), ["Capability error", "requires !io"], "Phase16C-xao-targ-pure-rej")
+    );
+    const e4 = (
+      al_truthy(e3)
+        ? e3
+        : xatExpectOkTokens(link(spMan, spElf, xatPathJoin(xd, "c3")), ["Built"], "Phase16C-xao-spawn-link")
+    );
+    const e5 = (
+      al_truthy(e4)
+        ? e4
+        : xatExpectOkTokens([spElf, "--call", "main-s"], ["WK-RAN", "WK2-RAN", "11"], "Phase16C-xao-spawn-run")
+    );
+    if (al_truthy(e5)) {
+      return e5;
+    } else {
+      sysMkdir(np);
+      sysExec(["/bin/chmod", "000", np], "");
+      const probe = sysExec(["/bin/sh", "-c", "ls -- \"$1\" >/dev/null 2>&1", "_", np], "");
+      const res = ((head(probe) === 0n) ? null : sysExec(link(okMan, xatPathJoin(xd, "np_elf"), np), ""));
+      const comb = ((res === null) ? "" : (head(tail(res)) + nth(2n, res)));
+      sysExec(["/bin/chmod", "700", np], "");
+      if ((res === null)) {
+        return null;
+      } else if ((head(res) === 0n)) {
+        return "Phase16C-xao-noperm-cache: link into an unsearchable --cache-dir succeeded";
+      } else if (((stringFind(comb, "Cannot access XAO cache directory", 0n) < 0n) ||
+        (stringFind(comb, "Backtrace", 0n) >= 0n))) {
+        return ("Phase16C-xao-noperm-cache: expected a clean cache-access diagnostic, got: " + xatTrunc(comb, 200n));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
 /** Phase 17C: verify pure-by-default `!caps`/`!dyn` builds, 23 static capability/purity/escape rejects, and cross-module XAO capability checks. */
 /** @caps (!fs !exec) */
 function xatCheckP16c(cliBin, comp, linkerBin, td) {
@@ -14510,7 +14609,12 @@ function xatCheckP16c(cliBin, comp, linkerBin, td) {
           if ((!(erej === null))) {
             return erej;
           } else {
-            return xatCheckP16cXao(linkerBin, comp, td);
+            const ex = xatCheckP16cXao(linkerBin, comp, td);
+            if ((!(ex === null))) {
+              return ex;
+            } else {
+              return xatCheckP16cXaoTarg(linkerBin, comp, td);
+            }
           }
         }
       }

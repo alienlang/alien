@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 441 fns, 0 structs | 27 effectful]
+% [Alien pure view (erlang) | 467 fns, 0 structs | 27 effectful]
 -module(alien_mod).
--export([xaire_fx_min/0, xaire_fx_max/0, xaire_fx_half/0, xaire_fx_mod/0, xaire_i64_min/0, xaire_i64_max/0, xaire_i64_half/0, xaire_u64_mod/0, xaire_u32_mod/0, xaire_fixnum_p/1, xaire_fx_wrap/1, xaire_i64_wrap/1, xaire_pow2_loop/2, xaire_pow2/1, xaire_type_bits/1, xaire_type_bytes/1, xaire_int_wrap/2, xaire_uwrap/2, xaire_u64_binop/3, xaire_u64_and/2, xaire_u64_or/2, xaire_u64_xor/2, xaire_u64_not/2, xaire_popcnt_loop/2, xaire_popcnt/2, xaire_bitlen_loop/2, xaire_clz64/1, xaire_ctz_loop/2, xaire_ctz64/1, xaire_bswap_loop/3, xaire_bswap/2, xaire_rotr32/3, xaire_trunc_div/2, xaire_trunc_rem/2, xaire_list_len_loop/2, xaire_list_len/1, xaire_proper_list_p/1, xaire_rev_append/2, xaire_append/2, xaire_list_set_loop/5, xaire_list_set/3, xaire_list_every/2, xaire_list_map_loop/3, xaire_join_sp_loop/2, xaire_join_sp/1, xaire_hex_val/1, xaire_parse_hex_loop/4, xaire_parse_hex/1, xaire_all_digits_p/3, xaire_parse_int_str/1, xaire_hex_digit_ch/1, xaire_to_hex_loop/2, xaire_to_hex/1, xaire_ident_str/1, xaire_val_ident_str/1, xaire_list_to_vec/1, xaire_vec_to_list_loop/3, xaire_vec_to_list/1, xaire_f64_two64/0, xaire_f64_neg_zero/0, xaire_f64_nan/0, xaire_f64_inf/0, xaire_f64_ninf/0, xaire_f64_nan_p/1, xaire_f64_neg_zero_p/1, xaire_f64_ldexp/2, xaire_bits_to_f64/1, xaire_f64_scale_step/4, xaire_f64_to_bits/1, xaire_bits32_to_f64/1, xaire_f64_to_bits32/1, xaire_round_f32/1, xaire_cvt_f64_to_i64/1, xaire_round_dyadic_f64/3, xaire_round_dyadic_f32/3, xaire_f64_unpack_fin/1, xaire_fma_core/4, xaire_f64_fma/3, xaire_f32_fma/3, xaire_fcmp/3, xaire_mk_i64/1, xaire_mk_int_typed/2, xaire_mk_f64/1, xaire_mk_ptr/1, xaire_mk_b1/1, xaire_mk_vec/2, xaire_mk_href/2, xaire_mk_clo/2, xaire_mk_struct/2, xaire_mk_aobj/2, xaire_tag_head_p/2, xaire_raw_p/1, xaire_special_val_p/1, xaire_unwrap_int/1, xaire_unwrap_strict_int/1, xaire_unwrap_f64/1, xaire_b1_true_p/1, xaire_deref/2, xaire_wrap_arena/2, xaire_push_all_wl/2, xaire_push_map_wl/3, xaire_check_no_dead_wl/3, xaire_push_zip_wl/3, xaire_push_map_cmp_wl/4, xaire_href_bigint_mag/4, xaire_href_bigint_val/2, xaire_href_raw_struct_fields/6, xaire_deref_mem/3, xaire_reify_mem_collect_spine/3, xaire_reify_mem_loop/4, xaire_reify_mem_val/2, xaire_reify_mem_list/4, xaire_href_raw_payload_eq/6, xaire_href_vec_push_wl/6, xaire_href_raw_vs_vec_eq/7, xaire_deep_equal_wl/3, xaire_list_len_deref/3, xaire_rt_list_length/4, xaire_rev_append_deref/3, xaire_record_alloc_gen/5, xaire_evac_href_step/9, xaire_evac_finish/5, xaire_evac_map_pairs/3, xaire_evac_push/5, xaire_evacuate_list/5, xaire_fmt_f64/1, xaire_fmt_list_join/3, xaire_push_map_fmt_rev/2, xaire_fmt_vec_elems/3, xaire_fmt_loop/2, xaire_quote_form_rev_p/1, xaire_collect_pair/2, xaire_push_sep_items_rev/2, xaire_push_sep_items/2, xaire_format_val/1, xaire_kind_info/1, xaire_tc_slot_info/1, xaire_tc_slot_qwords/1, xaire_val_tag/3, xaire_href_hdr_kind/2, xaire_guard_kind_p/1, xaire_val_is_kind_p/4, xaire_val_len/2, xaire_check_fact/6, xaire_check_facts_list/6, xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_fix_word_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_st_fn/1, xaire_st_blk/1, xaire_st_pc/1, xaire_st_env/1, xaire_st_cstk/1, xaire_st_kstk/1, xaire_st_astk/1, xaire_st_ngen/1, xaire_st_dgen/1, xaire_st_agen/1, xaire_st_mem/1, xaire_st_hp/1, xaire_st_tc/1, xaire_st_fuel/1, xaire_st_cyc/1, xaire_st_data/1, xaire_st_fmap/1, xaire_st_chkf/1, xaire_st_nfid/1, xaire_st_cfid/1, xaire_st_asize/1, xaire_st_cur_clo/1, xaire_st_with_pc/5, xaire_st_with_mem/9, xaire_req_int/2, xaire_req_f64/2, xaire_eval_op/4, xaire_eval_ops_loop/5, xaire_eval_ops/4, xaire_op_val_type/2, xaire_bind_params_env/4, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_bind_dsts_loop/8, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_boxed_f64_binop/4, xaire_boxed_f64_cmp/3, xaire_rt_num_binop/5, xaire_rt_num_cmp/4, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_req_fixnum/3, xaire_rt_string_find/2, xaire_clamp_str_idx/2, xaire_rt_nth_loop/4, xaire_rt_reverse_loop/4, xaire_rt_f64_to_int/2, xaire_packed_rt_spec/1, xaire_packed_deref/4, xaire_packed_list/5, xaire_packed_args/5, xaire_packed_apply/3, xaire_call_packed_rt/4, xaire_byte_op/1, xaire_byte_concat/4, xaire_byte_indexed/7, xaire_call_byte_op/3, xaire_deref_live_href/3, xaire_rt_pair_p/1, xaire_rt_string_eq_at/3, xaire_rt_join_loop/7, xaire_rt_string_join/4, xaire_rt_sequence/5, xaire_rt_type_name/2, xaire_rt_pair_field/4, xaire_rt_accessor/4, xaire_rt_list_search/5, xaire_rt_append_prefix/2, xaire_rt_append_loop/6, xaire_rt_map_op/6, xaire_rt_map_pairs/6, xaire_fmt_fn_sentinel/1, xaire_fmt_raw_tag/1, xaire_href_opaque_sexp/3, xaire_reify_collect_spine/5, xaire_reify_sexp_loop/7, xaire_reify_sexp_val/4, xaire_collect_reified_pair/2, xaire_reify_proper_list_p/1, xaire_format_sexp_loop/2, xaire_format_sexp_reified/1, xaire_fresh_raw_prefix/2, xaire_str_replace_loop/5, xaire_apply_raw_subs/2, xaire_subst_raw_loop/6, xaire_format_program_reified/2, xaire_rt_text_op/6, xaire_rt_fx/3, xaire_rt_fx_name/1, xaire_call_rt/3, xaire_all_nums_p/1, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_map2/5, xaire_simd_or_loop/4, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_match_sw_key_p/2, xaire_match_case_arms/3, xaire_var_results_p/1, xaire_call_fills_results_p/2, xaire_rg_remove/3, xaire_rg_add/2, xaire_term_retguard/1, xaire_push_tail_rg/2, xaire_check_rgs_loop/4, xaire_apply_frame_rgs/4, xaire_exec_call_clo/6, xaire_exec_call/5, xaire_fold_rt_binop/4, xaire_packed_builtin_label/3, xaire_call_builtin_vals/3, xaire_save_result_count/4, xaire_read_result_count/3, xaire_save_call_result_count/3, xaire_st_with_tc/2, xaire_insts_has_clo_self_p/3, xaire_fn_uses_clo_self_p/1, xaire_trap_err_msg/1, xaire_find_try_frame/1, xaire_restore_try_st/5, xaire_unwind_trap_frame/4, xaire_unwind_trap/2, xaire_return_rvals/4, xaire_exec_write_stdout/4, xaire_exec_xa_try/4, xaire_exec_clo_call/5, xaire_flatten_apply_tail/4, xaire_flatten_apply_args/4, xaire_exec_inst/2, xaire_fit_mv_vals/3, xaire_drop_arenas_for_frame/3, xaire_result_count_attr/3, xaire_take_result_count/2, xaire_ret_result_count/2, xaire_exec_term/2, xaire_unwind_cstk_to/2, xaire_fmt_vals_list/2, xaire_fmt_trap_vals/4, xaire_step_loop/1, xaire_coerce_cli_arg/2, xaire_coerce_cli_args/3, xaire_write_raw_bytes_loop/4, xaire_materialize_raw_data_loop/4, xaire_tc_captured_stdout/1, xaire_eval_module_opts/6, xaire_eval_module/5, xaire_run_src/5, xaire_run_src_io/5, xaire_res_ok_str/1, xaire_st_check/9, xaire_st_check_io/10, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3, xaire_print_help/0, xaire_default_cfg/0, xaire_parse_cli/2, xaire_parse_cli_args_str/1, xaire_usage_err/1, xaire_read_cli_file/1, xa_cli_main/0]).
+-export([xaire_fx_min/0, xaire_fx_max/0, xaire_fx_half/0, xaire_fx_mod/0, xaire_i64_min/0, xaire_i64_max/0, xaire_i64_half/0, xaire_u64_mod/0, xaire_u32_mod/0, xaire_fixnum_p/1, xaire_fx_wrap/1, xaire_i64_wrap/1, xaire_pow2_loop/2, xaire_pow2/1, xaire_type_bits/1, xaire_type_bytes/1, xaire_int_wrap/2, xaire_uwrap/2, xaire_u64_binop/3, xaire_u64_and/2, xaire_u64_or/2, xaire_u64_xor/2, xaire_u64_not/2, xaire_popcnt_loop/2, xaire_popcnt/2, xaire_bitlen_loop/2, xaire_clz64/1, xaire_ctz_loop/2, xaire_ctz64/1, xaire_bswap_loop/3, xaire_bswap/2, xaire_rotr32/3, xaire_trunc_div/2, xaire_trunc_rem/2, xaire_list_len_loop/2, xaire_list_len/1, xaire_proper_list_p/1, xaire_rev_append/2, xaire_append/2, xaire_list_set_loop/5, xaire_list_set/3, xaire_list_every/2, xaire_list_map_loop/3, xaire_join_sp_loop/2, xaire_join_sp/1, xaire_hex_val/1, xaire_parse_hex_loop/4, xaire_parse_hex/1, xaire_all_digits_p/3, xaire_parse_int_str/1, xaire_hex_digit_ch/1, xaire_to_hex_loop/2, xaire_to_hex/1, xaire_ident_str/1, xaire_val_ident_str/1, xaire_list_to_vec/1, xaire_vec_to_list_loop/3, xaire_vec_to_list/1, xaire_f64_two64/0, xaire_f64_neg_zero/0, xaire_f64_nan/0, xaire_f64_inf/0, xaire_f64_ninf/0, xaire_f64_nan_p/1, xaire_f64_neg_zero_p/1, xaire_f64_ldexp/2, xaire_bits_to_f64/1, xaire_f64_scale_step/4, xaire_f64_to_bits/1, xaire_bits32_to_f64/1, xaire_f64_to_bits32/1, xaire_round_f32/1, xaire_cvt_f64_to_i64/1, xaire_round_dyadic_f64/3, xaire_round_dyadic_f32/3, xaire_f64_unpack_fin/1, xaire_fma_core/4, xaire_f64_fma/3, xaire_f32_fma/3, xaire_fcmp/3, xaire_mk_i64/1, xaire_mk_int_typed/2, xaire_mk_f64/1, xaire_mk_ptr/1, xaire_mk_b1/1, xaire_mk_vec/2, xaire_mk_href/2, xaire_mk_clo/2, xaire_mk_struct/2, xaire_mk_aobj/2, xaire_tag_head_p/2, xaire_raw_p/1, xaire_special_val_p/1, xaire_unwrap_int/1, xaire_unwrap_strict_int/1, xaire_unwrap_f64/1, xaire_b1_true_p/1, xaire_deref/2, xaire_wrap_arena/2, xaire_push_all_wl/2, xaire_push_map_wl/3, xaire_check_no_dead_wl/3, xaire_push_zip_wl/3, xaire_push_map_cmp_wl/4, xaire_href_bigint_mag/4, xaire_href_bigint_val/2, xaire_href_raw_struct_fields/6, xaire_deref_mem/3, xaire_reify_mem_collect_spine/3, xaire_reify_mem_loop/4, xaire_map_from_reified/2, xaire_reify_mem_val/2, xaire_key_canon_loop/2, xaire_map_key/2, xaire_mkv_tag/1, xaire_mkv_p/1, xaire_mkv_val/1, xaire_mkv_key/2, xaire_nanreg_key/0, xaire_nanreg_key_p/1, xaire_map_nanreg/1, xaire_map_put_key/4, xaire_map_get_key/3, xaire_map_count/1, xaire_map_merge/2, xaire_fvec_nan_eq_p/5, xaire_nan_equal_wl/1, xaire_nanreg_take/3, xaire_map_entries_loop/4, xaire_map_entries/1, xaire_map_orig_keys/1, xaire_entries_orig_keys/2, xaire_map_has_mkv_p/2, xaire_map_plain/1, xaire_plain_from_entries/2, xaire_map_plain_pairs/1, xaire_entries_plain_pairs/2, xaire_reify_mem_list/4, xaire_href_raw_payload_eq/6, xaire_href_vec_push_wl/6, xaire_href_raw_vs_vec_eq/7, xaire_deep_equal_wl/3, xaire_list_len_deref/3, xaire_rt_list_length/4, xaire_rev_append_deref/3, xaire_record_alloc_gen/5, xaire_evac_href_step/9, xaire_evac_finish/5, xaire_evac_map_pairs/3, xaire_evac_push/5, xaire_evacuate_list/5, xaire_fmt_f64/1, xaire_fmt_list_join/3, xaire_push_map_fmt_rev/2, xaire_fmt_vec_elems/3, xaire_fmt_loop/2, xaire_quote_form_rev_p/1, xaire_collect_pair/2, xaire_push_sep_items_rev/2, xaire_push_sep_items/2, xaire_format_val/1, xaire_kind_info/1, xaire_tc_slot_info/1, xaire_tc_slot_qwords/1, xaire_val_tag/3, xaire_href_hdr_kind/2, xaire_guard_kind_p/1, xaire_val_is_kind_p/4, xaire_val_len/2, xaire_check_fact/6, xaire_check_facts_list/6, xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_fix_word_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_st_fn/1, xaire_st_blk/1, xaire_st_pc/1, xaire_st_env/1, xaire_st_cstk/1, xaire_st_kstk/1, xaire_st_astk/1, xaire_st_ngen/1, xaire_st_dgen/1, xaire_st_agen/1, xaire_st_mem/1, xaire_st_hp/1, xaire_st_tc/1, xaire_st_fuel/1, xaire_st_cyc/1, xaire_st_data/1, xaire_st_fmap/1, xaire_st_chkf/1, xaire_st_nfid/1, xaire_st_cfid/1, xaire_st_asize/1, xaire_st_cur_clo/1, xaire_st_with_pc/5, xaire_st_with_mem/9, xaire_req_int/2, xaire_req_f64/2, xaire_eval_op/4, xaire_eval_ops_loop/5, xaire_eval_ops/4, xaire_op_val_type/2, xaire_bind_params_env/4, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_bind_dsts_loop/8, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_boxed_f64_binop/4, xaire_boxed_f64_cmp/3, xaire_rt_num_binop/5, xaire_rt_num_cmp/4, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_req_fixnum/3, xaire_rt_string_find/2, xaire_clamp_str_idx/2, xaire_rt_nth_loop/4, xaire_rt_reverse_loop/4, xaire_rt_f64_to_int/2, xaire_packed_rt_spec/1, xaire_packed_deref/4, xaire_packed_list/5, xaire_packed_args/5, xaire_packed_apply/3, xaire_call_packed_rt/4, xaire_byte_op/1, xaire_byte_concat/4, xaire_byte_indexed/7, xaire_call_byte_op/3, xaire_deref_live_href/3, xaire_rt_pair_p/1, xaire_rt_string_eq_at/3, xaire_rt_join_loop/7, xaire_rt_string_join/4, xaire_rt_sequence/5, xaire_rt_type_name/2, xaire_rt_pair_field/4, xaire_rt_accessor/4, xaire_rt_list_search/5, xaire_rt_append_prefix/2, xaire_rt_append_loop/6, xaire_rt_map_op/6, xaire_rt_map_pairs/6, xaire_fmt_fn_sentinel/1, xaire_fmt_raw_tag/1, xaire_href_opaque_sexp/3, xaire_reify_collect_spine/5, xaire_reify_sexp_loop/7, xaire_reify_sexp_val/4, xaire_collect_reified_pair/2, xaire_reify_proper_list_p/1, xaire_format_sexp_loop/2, xaire_format_sexp_reified/1, xaire_fresh_raw_prefix/2, xaire_str_replace_loop/5, xaire_apply_raw_subs/2, xaire_subst_raw_loop/6, xaire_format_program_reified/2, xaire_rt_text_op/6, xaire_rt_fx/3, xaire_rt_fx_name/1, xaire_call_rt/3, xaire_all_nums_p/1, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_map2/5, xaire_simd_or_loop/4, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_match_sw_key_p/2, xaire_match_case_arms/3, xaire_var_results_p/1, xaire_call_fills_results_p/2, xaire_rg_remove/3, xaire_rg_add/2, xaire_term_retguard/1, xaire_push_tail_rg/2, xaire_check_rgs_loop/4, xaire_apply_frame_rgs/4, xaire_exec_call_clo/6, xaire_exec_call/5, xaire_fold_rt_binop/4, xaire_packed_builtin_label/3, xaire_call_builtin_vals/3, xaire_save_result_count/4, xaire_read_result_count/3, xaire_save_call_result_count/3, xaire_st_with_tc/2, xaire_insts_has_clo_self_p/3, xaire_fn_uses_clo_self_p/1, xaire_trap_err_msg/1, xaire_find_try_frame/1, xaire_restore_try_st/5, xaire_unwind_trap_frame/4, xaire_unwind_trap/2, xaire_return_rvals/4, xaire_exec_write_stdout/4, xaire_exec_xa_try/4, xaire_exec_clo_call/5, xaire_flatten_apply_tail/4, xaire_flatten_apply_args/4, xaire_exec_inst/2, xaire_fit_mv_vals/3, xaire_drop_arenas_for_frame/3, xaire_result_count_attr/3, xaire_take_result_count/2, xaire_ret_result_count/2, xaire_exec_term/2, xaire_unwind_cstk_to/2, xaire_fmt_vals_list/2, xaire_fmt_trap_vals/4, xaire_step_loop/1, xaire_coerce_cli_arg/2, xaire_coerce_cli_args/3, xaire_write_raw_bytes_loop/4, xaire_materialize_raw_data_loop/4, xaire_tc_captured_stdout/1, xaire_eval_module_opts/6, xaire_eval_module/5, xaire_run_src/5, xaire_run_src_io/5, xaire_res_ok_str/1, xaire_st_check/9, xaire_st_check_io/10, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3, xaire_print_help/0, xaire_default_cfg/0, xaire_parse_cli/2, xaire_parse_cli_args_str/1, xaire_usage_err/1, xaire_read_cli_file/1, xa_cli_main/0]).
 -export_type([xaae_str_list/0, xaae_int_list/0, xaae_gen_set/0, xaae_int_map/0, xaae_mem_map/0, xaae_str_map/0, xaae_env_map/0, xaae_arena_stack/0, xaae_fmt_stk/0, xaae_parse_res/0, xaae_pair_list/2, xaae_pred/1, xaae_any_list/0, xaae_any_vec/0, xaae_st_result/0, xaae_st_list/0, xaae_state/0]).
 
 %% Homogeneous list of strings (formatted tokens, function order, CLI args).
@@ -1643,14 +1643,14 @@ xaire_reify_mem_loop(Mode, V, Stk, Mem) ->
                             false -> xaire_reify_mem_loop(enter, al_car(Items_1), al_cons(['vec-items', al_cdr(Items_1), nil], Stk), Mem)
                         end;
                         false -> case is_map(V) of
-                            true -> Ks = maps:keys(V),
-                            case (Ks =:= nil orelse Ks =:= []) of
+                            true -> Kvs = xaire_map_plain_pairs(V),
+                            case (Kvs =:= nil orelse Kvs =:= []) of
                                 true -> xaire_reify_mem_loop(ret, #{}, Stk, Mem);
                                 false ->
                                     xaire_reify_mem_loop(
                                         enter,
-                                        al_car(Ks),
-                                        al_cons(['map-kvs', al_cdr(Ks), V, key, al_car(Ks), nil], Stk),
+                                        al_car(al_car(Kvs)),
+                                        al_cons(['map-kvs', al_cdr(Kvs), nil, key, al_cdr(al_car(Kvs)), nil], Stk),
                                         Mem
                                     )
                             end;
@@ -1693,28 +1693,21 @@ xaire_reify_mem_loop(Mode, V, Stk, Mem) ->
                         end;
                         false -> case (Ftag =:= 'list-tail') of
                             true -> xaire_reify_mem_loop(ret, xaire_rt_append_prefix(al_nth(1, Fr), V), Rest, Mem);
-                            false -> RemKs = al_nth(1, Fr),
-                            OrigM = al_nth(2, Fr),
+                            false -> RemKvs = al_nth(1, Fr),
                             Phase = al_nth(3, Fr),
                             Slot = al_nth(4, Fr),
                             Rpairs = al_nth(5, Fr),
                             case (Phase =:= key) of
-                                true ->
-                                    xaire_reify_mem_loop(
-                                        enter,
-                                        maps:get(Slot, OrigM, nil),
-                                        al_cons(['map-kvs', RemKs, OrigM, val, V, Rpairs], Rest),
-                                        Mem
-                                    );
+                                true -> xaire_reify_mem_loop(enter, Slot, al_cons(['map-kvs', RemKvs, nil, val, V, Rpairs], Rest), Mem);
                                 false ->
                                     Np = al_cons(al_cons(Slot, V), Rpairs),
-                                    case (RemKs =:= nil orelse RemKs =:= []) of
-                                        true -> xaire_reify_mem_loop(ret, map_from_pairs(lists:reverse(Np)), Rest, Mem);
+                                    case (RemKvs =:= nil orelse RemKvs =:= []) of
+                                        true -> xaire_reify_mem_loop(ret, xaire_map_from_reified(Np, #{}), Rest, Mem);
                                         false ->
                                             xaire_reify_mem_loop(
                                                 enter,
-                                                al_car(RemKs),
-                                                al_cons(['map-kvs', al_cdr(RemKs), OrigM, key, al_car(RemKs), Np], Rest),
+                                                al_car(al_car(RemKvs)),
+                                                al_cons(['map-kvs', al_cdr(RemKvs), nil, key, al_cdr(al_car(RemKvs)), Np], Rest),
                                                 Mem
                                             )
                                     end
@@ -1726,10 +1719,327 @@ xaire_reify_mem_loop(Mode, V, Stk, Mem) ->
         end
     end.
 
+%% Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
+%% registry (as xaire-map-put-key does), so displaying the reified map still shows it.
+% -spec xaire_map_from_reified(xaae_pair_list(any(), any()), xaae_env_map()) -> xaae_env_map().
+xaire_map_from_reified(Ps, M) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> M;
+        false ->
+            K = al_car(al_car(Ps)),
+            V = al_cdr(al_car(Ps)),
+            xaire_map_from_reified(
+                al_cdr(Ps),
+                case (K =:= K) of
+                    true -> al_put(M, K, V);
+                    false -> al_put(al_put(M, K, fun xaire_mkv_tag/1), xaire_nanreg_key(), al_cons(al_vec([fun xaire_mkv_tag/1, K, V, K]), xaire_map_nanreg(M)))
+                end
+            )
+    end.
+
 %% Converts AIR-L heap hrefs (pairs, vecs, raw structs, boxed f64, BigInt) and arena wrappers into host values iteratively.
 % -spec xaire_reify_mem_val(any(), xaae_mem_map()) -> any().
 xaire_reify_mem_val(V, Mem) ->
     xaire_reify_mem_loop(enter, V, nil, Mem).
+
+%% Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
+%% pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+% -spec xaire_key_canon_loop(xaae_any_list(), boolean()) -> boolean().
+xaire_key_canon_loop(Wl, Top) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> nil;
+        false ->
+            V = al_car(Wl),
+            Rem = al_cdr(Wl),
+            case al_truthy(xaire_tag_head_p(V, 'xaire-href')) of
+                true -> true;
+                false -> case al_truthy(xaire_tag_head_p(V, 'xaire-aobj')) of
+                    true -> case al_truthy(Top) of
+                        true -> xaire_key_canon_loop(al_cons(al_nth(2, V), Rem), nil);
+                        false -> true
+                    end;
+                    false -> case ((is_list(V) andalso V =/= []) andalso
+                        (not al_truthy(xaire_raw_p(V))) andalso
+                        (not al_truthy(xaire_special_val_p(V)))) of
+                        true -> xaire_key_canon_loop([al_car(V) | al_cons(al_cdr(V), Rem)], nil);
+                        false -> case (is_tuple(V) andalso element(1, V) =:= al_vec) of
+                            true -> xaire_key_canon_loop((xaire_vec_to_list(V) ++ Rem), nil);
+                            false -> case is_map(V) of
+                                true -> xaire_key_canon_loop(xaire_push_map_wl(maps:keys(V), V, Rem), nil);
+                                false -> xaire_key_canon_loop(Rem, nil)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Canonical host map key: a key reaching AIR-L heap hrefs (raw structs, pairs, vecs, boxed f64, BigInt) is reified to a
+%% host value, so lookups use the same structural `equal` (and map-keys the same order) as native code and alien-eval
+%% instead of the virtual address of one particular copy; other keys are used as-is.
+% -spec xaire_map_key(any(), xaae_mem_map()) -> any().
+xaire_map_key(Dk, Mem) ->
+    case ((not (Mem =:= nil orelse Mem =:= [])) andalso al_truthy(xaire_key_canon_loop([Dk], true))) of
+        true -> xaire_reify_mem_val(Dk, Mem);
+        false -> Dk
+    end.
+
+%% Unforgeable private tag of a map entry stored under a canonical key: #(tag original-key value), or
+%% #(tag original-key value canonical-key) for an entry whose key contains NaN (see xaire-map-put-key).
+xaire_mkv_tag(X) ->
+    X.
+
+%% True when a stored map value is a canonical-key entry box.
+% -spec xaire_mkv_p(any()) -> boolean().
+xaire_mkv_p(V) ->
+    ((is_tuple(V) andalso element(1, V) =:= al_vec) andalso
+        (al_len(V) >= 3) andalso
+        (al_len(V) =< 4) andalso
+        (al_at(V, 0) =:= fun xaire_mkv_tag/1)).
+
+%% Stored map value -> program value (unboxing a canonical-key entry).
+xaire_mkv_val(V) ->
+    case al_truthy(xaire_mkv_p(V)) of
+        true -> al_at(V, 2);
+        false -> V
+    end.
+
+%% Stored map key/value -> the key object the program inserted (raw-struct hrefs stay usable by accessors).
+xaire_mkv_key(K, V) ->
+    case al_truthy(xaire_mkv_p(V)) of
+        true -> al_at(V, 1);
+        false -> K
+    end.
+
+%% Host key of a map's NaN-key registry: it holds a private host closure, so no program key is ever equal to it.
+xaire_nanreg_key() ->
+    al_vec([fun xaire_mkv_tag/1, nanreg]).
+
+%% True for the registry key in a host key list.
+% -spec xaire_nanreg_key_p(any()) -> boolean().
+xaire_nanreg_key_p(K) ->
+    ((is_tuple(K) andalso element(1, K) =:= al_vec) andalso
+        (al_len(K) == 2) andalso
+        (al_at(K, 0) =:= fun xaire_mkv_tag/1)).
+
+%% The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
+% -spec xaire_map_nanreg(xaae_env_map()) -> xaae_any_list().
+xaire_map_nanreg(M) ->
+    al_map_get_or(M, xaire_nanreg_key(), nil).
+
+%% Insert KEY -> VAL with structural key semantics. A key needing canonicalization is stored under its reified form with
+%% the value boxed together with the original key object, so map-keys returns what the program put. A key containing
+%% NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
+%% entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
+% -spec xaire_map_put_key(xaae_env_map(), any(), any(), xaae_mem_map()) -> xaae_env_map().
+xaire_map_put_key(M, K, V, Mem) ->
+    Ck = xaire_map_key(K, Mem),
+    case (not (Ck =:= Ck)) of
+        true -> al_put(al_put(M, Ck, fun xaire_mkv_tag/1), xaire_nanreg_key(), al_cons(al_vec([fun xaire_mkv_tag/1, K, V, Ck]), xaire_map_nanreg(M)));
+        false -> case (Ck =:= K) of
+            true -> al_put(M, K, V);
+            false -> al_put(M, Ck, al_vec([fun xaire_mkv_tag/1, K, V]))
+        end
+    end.
+
+%% Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent).
+% -spec xaire_map_get_key(xaae_env_map(), any(), xaae_mem_map()) -> any().
+xaire_map_get_key(M, K, Mem) ->
+    xaire_mkv_val(maps:get(xaire_map_key(K, Mem), M, nil)).
+
+%% Number of program entries of a host map (the NaN-key registry is not one).
+% -spec xaire_map_count(xaae_env_map()) -> integer().
+xaire_map_count(M) ->
+    case maps:is_key(xaire_nanreg_key(), M) of
+        true -> (al_len(M) - 1);
+        false -> al_len(M)
+    end.
+
+%% Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive.
+% -spec xaire_map_merge(xaae_env_map(), xaae_env_map()) -> xaae_env_map().
+xaire_map_merge(A, B) ->
+    Ra = xaire_map_nanreg(A),
+    Rb = xaire_map_nanreg(B),
+    M = map_merge(A, B),
+    case ((Ra =:= nil orelse Ra =:= []) orelse (Rb =:= nil orelse Rb =:= [])) of
+        true -> M;
+        false -> al_put(M, xaire_nanreg_key(), (Rb ++ Ra))
+    end.
+
+%% Element-wise equality of two f64-vec or f32-vec values treating two NaNs as equal.
+% -spec xaire_fvec_nan_eq_p(any(), any(), integer(), integer(), boolean()) -> boolean().
+xaire_fvec_nan_eq_p(A, B, I, N, IsF32) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            X = case al_truthy(IsF32) of
+                true -> al_at(A, I);
+                false -> al_at(A, I)
+            end,
+            Y = case al_truthy(IsF32) of
+                true -> al_at(B, I);
+                false -> al_at(B, I)
+            end,
+            case ((al_truthy(xaire_f64_nan_p(X)) andalso al_truthy(xaire_f64_nan_p(Y))) orelse (X =:= Y)) of
+                true -> xaire_fvec_nan_eq_p(A, B, (I + 1), N, IsF32);
+                false -> nil
+            end
+    end.
+
+%% Structural equality treating two NaNs as equal (worklist of pairs), used to match a NaN host key to its registry box.
+% -spec xaire_nan_equal_wl(xaae_pair_list(any(), any())) -> boolean().
+xaire_nan_equal_wl(Wl) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> true;
+        false ->
+            A = al_car(al_car(Wl)),
+            B = al_cdr(al_car(Wl)),
+            Rem = al_cdr(Wl),
+            case (is_float(A) andalso is_float(B)) of
+                true -> case ((al_truthy(xaire_f64_nan_p(A)) andalso al_truthy(xaire_f64_nan_p(B))) orelse (A =:= B)) of
+                    true -> xaire_nan_equal_wl(Rem);
+                    false -> nil
+                end;
+                false -> case ((is_list(A) andalso A =/= []) andalso (is_list(B) andalso B =/= [])) of
+                    true -> xaire_nan_equal_wl([al_cons(al_car(A), al_car(B)) | al_cons(al_cons(al_cdr(A), al_cdr(B)), Rem)]);
+                    false -> case ((is_tuple(A) andalso element(1, A) =:= al_vec) andalso
+                        (is_tuple(B) andalso element(1, B) =:= al_vec)) of
+                        true -> case (al_len(A) == al_len(B)) of
+                            true -> xaire_nan_equal_wl(xaire_push_zip_wl(xaire_vec_to_list(A), xaire_vec_to_list(B), Rem));
+                            false -> nil
+                        end;
+                        false -> case (is_map(A) andalso is_map(B)) of
+                            true -> case (xaire_map_count(A) == xaire_map_count(B)) of
+                                true -> xaire_nan_equal_wl(xaire_push_zip_wl(xaire_map_plain_pairs(A), xaire_map_plain_pairs(B), Rem));
+                                false -> nil
+                            end;
+                            false -> case ((is_tuple(A) andalso element(1, A) =:= al_vec) andalso
+                                (is_tuple(B) andalso element(1, B) =:= al_vec)) of
+                                true -> case ((al_len(A) == al_len(B)) andalso al_truthy(xaire_fvec_nan_eq_p(A, B, 0, al_len(A), nil))) of
+                                    true -> xaire_nan_equal_wl(Rem);
+                                    false -> nil
+                                end;
+                                false -> case ((is_tuple(A) andalso element(1, A) =:= al_vec) andalso
+                                    (is_tuple(B) andalso element(1, B) =:= al_vec)) of
+                                    true -> case ((al_len(A) == al_len(B)) andalso al_truthy(xaire_fvec_nan_eq_p(A, B, 0, al_len(A), true))) of
+                                        true -> xaire_nan_equal_wl(Rem);
+                                        false -> nil
+                                    end;
+                                    false -> case (A =:= B) of
+                                        true -> xaire_nan_equal_wl(Rem);
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Remove and return the first registry box whose canonical key matches CK up to NaN: (values box rest-of-registry).
+% -spec xaire_nanreg_take(xaae_any_list(), any(), xaae_any_list()) -> any().
+xaire_nanreg_take(Reg, Ck, Acc) ->
+    case (Reg =:= nil orelse Reg =:= []) of
+        true -> {values, nil, lists:reverse(Acc)};
+        false -> case al_truthy(xaire_nan_equal_wl([al_cons(al_at(al_car(Reg), 3), Ck)])) of
+            true -> {values, al_car(Reg), (lists:reverse(Acc) ++ al_cdr(Reg))};
+            false -> xaire_nanreg_take(al_cdr(Reg), Ck, al_cons(al_car(Reg), Acc))
+        end
+    end.
+
+%% (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
+%% each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
+% -spec xaire_map_entries_loop(xaae_any_list(), xaae_env_map(), xaae_any_list(), xaae_pair_list(any(), any())) -> xaae_pair_list(any(), any()).
+xaire_map_entries_loop(Ks, M, Reg, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xaire_nanreg_key_p(al_car(Ks))) of
+            true -> xaire_map_entries_loop(al_cdr(Ks), M, Reg, Acc);
+            false -> case (al_car(Ks) =:= al_car(Ks)) of
+                true -> xaire_map_entries_loop(
+                    al_cdr(Ks),
+                    M,
+                    Reg,
+                    al_cons(al_cons(al_car(Ks), maps:get(al_car(Ks), M, nil)), Acc)
+                );
+                false -> {values, Box, Reg1} = xaire_nanreg_take(Reg, al_car(Ks), nil),
+                xaire_map_entries_loop(al_cdr(Ks), M, Reg1, al_cons(al_cons(al_car(Ks), Box), Acc))
+            end
+        end
+    end.
+
+%% All program entries of a host map as (host-key . stored-value), in key order.
+% -spec xaire_map_entries(xaae_env_map()) -> xaae_pair_list(any(), any()).
+xaire_map_entries(M) ->
+    xaire_map_entries_loop(maps:keys(M), M, xaire_map_nanreg(M), nil).
+
+%% Original key objects of a host map in its (canonical, native-matching) key order.
+% -spec xaire_map_orig_keys(xaae_env_map()) -> xaae_any_list().
+xaire_map_orig_keys(M) ->
+    xaire_entries_orig_keys(xaire_map_entries(M), nil).
+
+%% Original key objects of host-map entries.
+% -spec xaire_entries_orig_keys(xaae_pair_list(any(), any()), xaae_any_list()) -> xaae_any_list().
+xaire_entries_orig_keys(Es, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xaire_entries_orig_keys(
+                al_cdr(Es),
+                al_cons(xaire_mkv_key(al_car(al_car(Es)), al_cdr(al_car(Es))), Acc)
+            )
+    end.
+
+%% True when any stored value of the map is a canonical-key entry box.
+% -spec xaire_map_has_mkv_p(xaae_any_list(), xaae_env_map()) -> boolean().
+xaire_map_has_mkv_p(Ks, M) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(xaire_mkv_p(maps:get(al_car(Ks), M, nil))) of
+            true -> true;
+            false -> xaire_map_has_mkv_p(al_cdr(Ks), M)
+        end
+    end.
+
+%% Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
+%% and reification, where the canonical key prints and compares exactly like the original object).
+% -spec xaire_map_plain(xaae_env_map()) -> xaae_env_map().
+xaire_map_plain(M) ->
+    case ((not maps:is_key(xaire_nanreg_key(), M)) andalso
+        (not al_truthy(xaire_map_has_mkv_p(maps:keys(M), M)))) of
+        true -> M;
+        false -> xaire_plain_from_entries(xaire_map_entries(M), #{})
+    end.
+
+%% Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively).
+% -spec xaire_plain_from_entries(xaae_pair_list(any(), any()), xaae_env_map()) -> xaae_env_map().
+xaire_plain_from_entries(Es, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> Acc;
+        false ->
+            xaire_plain_from_entries(
+                al_cdr(Es),
+                al_put(Acc, al_car(al_car(Es)), xaire_mkv_val(al_cdr(al_car(Es))))
+            )
+    end.
+
+%% (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries.
+% -spec xaire_map_plain_pairs(xaae_env_map()) -> xaae_pair_list(any(), any()).
+xaire_map_plain_pairs(M) ->
+    xaire_entries_plain_pairs(xaire_map_entries(M), nil).
+
+%% (host-key . program-value) pairs of host-map entries.
+% -spec xaire_entries_plain_pairs(xaae_pair_list(any(), any()), xaae_pair_list(any(), any())) -> xaae_pair_list(any(), any()).
+xaire_entries_plain_pairs(Es, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xaire_entries_plain_pairs(
+                al_cdr(Es),
+                al_cons(al_cons(al_car(al_car(Es)), xaire_mkv_val(al_cdr(al_car(Es)))), Acc)
+            )
+    end.
 
 %% Reifies a list of return values from virtual memory before finalizing interpreter output.
 % -spec xaire_reify_mem_list(xaae_any_list(), xaae_mem_map(), xaae_gen_set(), xaae_any_list()) -> xaae_any_list().
@@ -1926,10 +2236,10 @@ xaire_deep_equal_wl(Wl, DeadGens, Mem) ->
                                                         false -> {values, true, nil}
                                                     end;
                                                     false -> case (is_map(Dx) andalso is_map(Dy)) of
-                                                        true -> case (not (al_len(Dx) == al_len(Dy))) of
+                                                        true -> case (not (xaire_map_count(Dx) == xaire_map_count(Dy))) of
                                                             true -> {values, true, nil};
                                                             false ->
-                                                                {values, Okm, Nwl} = xaire_push_map_cmp_wl(maps:keys(Dx), Dx, Dy, Rem),
+                                                                {values, Okm, Nwl} = xaire_push_map_cmp_wl(maps:keys(xaire_map_plain(Dx)), xaire_map_plain(Dx), xaire_map_plain(Dy), Rem),
                                                                 case (Okm =:= nil orelse Okm =:= []) of
                                                                     true -> {values, true, nil};
                                                                     false -> xaire_deep_equal_wl(Nwl, DeadGens, Mem)
@@ -2427,7 +2737,7 @@ xaire_fmt_loop(Stk, Out) ->
                                                                     case (Ks =:= nil orelse Ks =:= []) of
                                                                         true -> xaire_fmt_loop(Rem, al_cons("#{}", Out));
                                                                         false ->
-                                                                            Kvs = xaire_evac_map_pairs(Ks, Item, nil),
+                                                                            Kvs = xaire_map_plain_pairs(Item),
                                                                             xaire_fmt_loop(
                                                                                 xaire_push_map_fmt_rev(lists:reverse(Kvs), al_cons(al_cons(0, "}"), Rem)),
                                                                                 al_cons("#{", Out)
@@ -2960,7 +3270,7 @@ xaire_val_len(V, DeadGens) ->
             false -> case is_list(Dv) of
                 true -> {values, true, al_len(Dv)};
                 false -> case is_map(Dv) of
-                    true -> {values, true, al_len(Dv)};
+                    true -> {values, true, xaire_map_count(Dv)};
                     false -> case (is_tuple(Dv) andalso element(1, Dv) =:= al_vec) of
                         true -> {values, true, al_len(Dv)};
                         false -> case (is_tuple(Dv) andalso element(1, Dv) =:= al_vec) of
@@ -6482,7 +6792,7 @@ xaire_rt_sequence(Rname, Vals, Dgen, Mem, St) ->
                             false -> case al_truthy(slicep(V)) of
                                 true -> {values, true, [al_len(V)]};
                                 false -> case is_map(V) of
-                                    true -> {values, true, [al_len(V)]};
+                                    true -> {values, true, [xaire_map_count(V)]};
                                     false -> case (Hkm == 168) of
                                         true -> xaire_call_rt("rt_b_map_len", Vals, St);
                                         false -> case ((Hkm == 56) orelse (Hkm == 88) orelse (Hkm == 136) orelse (Hkm == 184) orelse (Hkm == 248)) of
@@ -6740,18 +7050,18 @@ xaire_rt_map_op(Rname, Vals, Dgen, Agen, Mem, Astk) ->
                 false -> case (not is_map(M)) of
                     true -> {values, nil, [trap, "type", "Expected map\n"]};
                     false -> case al_truthy(KeysP) of
-                        true -> {values, true, [xaire_wrap_arena(maps:keys(M), Astk)]};
+                        true -> {values, true, [xaire_wrap_arena(xaire_map_orig_keys(M), Astk)]};
                         false -> {values, Ok2, K} = xaire_deref_mem(al_nth(1, Vals), Dgen, Mem),
                         case (Ok2 =:= nil orelse Ok2 =:= []) of
                             true -> {values, nil, K};
                             false -> case al_truthy(MergeP) of
                                 true -> case (not is_map(K)) of
                                     true -> {values, nil, [trap, "type", "Expected map\n"]};
-                                    false -> {values, true, [xaire_wrap_arena(map_merge(M, K), Astk)]}
+                                    false -> {values, true, [xaire_wrap_arena(xaire_map_merge(M, K), Astk)]}
                                 end;
                                 false -> {values, Ok3, Err} = xaire_check_no_dead_wl([al_nth(1, Vals)], Dgen, Agen),
                                 case al_truthy(Ok3) of
-                                    true -> {values, true, [xaire_wrap_arena(maps:remove(K, M), Astk)]};
+                                    true -> {values, true, [xaire_wrap_arena(maps:remove(xaire_map_key(K, Mem), M), Astk)]};
                                     false -> {values, nil, Err}
                                 end
                             end
@@ -6781,7 +7091,7 @@ xaire_rt_map_pairs(Xs, M, Dgen, Agen, Mem, Astk) ->
                         false ->
                             {values, Okk, Key} = xaire_deref_mem(al_car(Entry), Dgen, Mem),
                             case al_truthy(Okk) of
-                                true -> xaire_rt_map_pairs(al_cdr(V), al_put(M, Key, al_cdr(Entry)), Dgen, Agen, Mem, Astk);
+                                true -> xaire_rt_map_pairs(al_cdr(V), xaire_map_put_key(M, Key, al_cdr(Entry), Mem), Dgen, Agen, Mem, Astk);
                                 false -> {values, nil, Key}
                             end
                     end
@@ -7034,7 +7344,7 @@ xaire_reify_sexp_loop(Mode, V, Stk, HasRaw, Mem, Dgen, Agen) ->
                                     true -> {values, Okm, Err_1} = xaire_check_no_dead_wl([Dv], Dgen, Agen),
                                     case (Okm =:= nil orelse Okm =:= []) of
                                         true -> {values, nil, Err_1, nil};
-                                        false -> xaire_reify_sexp_loop(ret, Dv, Stk, HasRaw, Mem, Dgen, Agen)
+                                        false -> xaire_reify_sexp_loop(ret, xaire_map_plain(Dv), Stk, HasRaw, Mem, Dgen, Agen)
                                     end;
                                     false -> xaire_reify_sexp_loop(ret, Dv, Stk, HasRaw, Mem, Dgen, Agen)
                                 end
@@ -8223,7 +8533,7 @@ xaire_call_rt(Rname, Vals, St) ->
                                                                                                                                                                                                 case (Okm =:= nil orelse Okm =:= []) of
                                                                                                                                                                                                     true -> {values, nil, Dm};
                                                                                                                                                                                                     false -> case is_map(Dm) of
-                                                                                                                                                                                                        true -> {values, true, [al_len(Dm)]};
+                                                                                                                                                                                                        true -> {values, true, [xaire_map_count(Dm)]};
                                                                                                                                                                                                         false -> case (al_truthy(xaire_tag_head_p(Dm, 'xaire-href')) andalso (al_nth(2, Dm) == 5)) of
                                                                                                                                                                                                             true -> Addr_3 = al_nth(1, Dm),
                                                                                                                                                                                                             Kind = xaire_href_hdr_kind(Addr_3, Mem),
@@ -8255,7 +8565,7 @@ xaire_call_rt(Rname, Vals, St) ->
                                                                                                                                                                                                                         true -> {values, nil, Dk};
                                                                                                                                                                                                                         false -> case (not is_map(Dm_1)) of
                                                                                                                                                                                                                             true -> {values, nil, [trap, "type", (Rname ++ " expects map")]};
-                                                                                                                                                                                                                            false -> {values, true, [maps:get(Dk, Dm_1, nil)]}
+                                                                                                                                                                                                                            false -> {values, true, [xaire_map_get_key(Dm_1, Dk, Mem)]}
                                                                                                                                                                                                                         end
                                                                                                                                                                                                                     end
                                                                                                                                                                                                             end
@@ -8281,7 +8591,7 @@ xaire_call_rt(Rname, Vals, St) ->
                                                                                                                                                                                                                             true -> {values, nil, Dk_1};
                                                                                                                                                                                                                             false ->
                                                                                                                                                                                                                                 {values, true, [
-    case maps:is_key(Dk_1, Dm_2) of
+    case maps:is_key(xaire_map_key(Dk_1, Mem), Dm_2) of
         true -> true;
         false -> nil
     end
@@ -8308,7 +8618,7 @@ xaire_call_rt(Rname, Vals, St) ->
                                                                                                                                                                                                                                 true -> {values, nil, Dk_2};
                                                                                                                                                                                                                                 false -> case (not is_map(Dm_3)) of
                                                                                                                                                                                                                                     true -> {values, nil, [trap, "type", (Rname ++ " expects map")]};
-                                                                                                                                                                                                                                    false -> {values, true, [xaire_wrap_arena(al_put(Dm_3, Dk_2, al_nth(2, Vals)), Astk)]}
+                                                                                                                                                                                                                                    false -> {values, true, [xaire_wrap_arena(xaire_map_put_key(Dm_3, Dk_2, al_nth(2, Vals), Mem), Astk)]}
                                                                                                                                                                                                                                 end
                                                                                                                                                                                                                             end
                                                                                                                                                                                                                     end
@@ -8370,7 +8680,7 @@ xaire_call_rt(Rname, Vals, St) ->
                                                                                                                                                                                                                                         false -> {values, Oks_3, Rinfo_3} = xaire_check_str_range(al_nth(1, Vals), al_nth(2, Vals), al_nth(3, Vals), Dgen, Rname),
                                                                                                                                                                                                                                         case (Oks_3 =:= nil orelse Oks_3 =:= []) of
                                                                                                                                                                                                                                             true -> {values, nil, Rinfo_3};
-                                                                                                                                                                                                                                            false -> {values, true, [maps:get(al_sub(al_nth(0, Rinfo_3), al_nth(1, Rinfo_3), al_nth(2, Rinfo_3)), Dm_4, nil)]}
+                                                                                                                                                                                                                                            false -> {values, true, [xaire_mkv_val(maps:get(al_sub(al_nth(0, Rinfo_3), al_nth(1, Rinfo_3), al_nth(2, Rinfo_3)), Dm_4, nil))]}
                                                                                                                                                                                                                                         end
                                                                                                                                                                                                                                     end
                                                                                                                                                                                                                                 end;
@@ -8417,7 +8727,7 @@ xaire_call_rt(Rname, Vals, St) ->
                                                                                                                                                                                                                                                         {values, Ok2_3, Dk_3} = xaire_deref_mem(al_nth(1, Vals), Dgen, Mem),
                                                                                                                                                                                                                                                         case (Ok2_3 =:= nil orelse Ok2_3 =:= []) of
                                                                                                                                                                                                                                                             true -> {values, nil, Dk_3};
-                                                                                                                                                                                                                                                            false -> {values, true, [xaire_wrap_arena(al_put(Coll, Dk_3, al_nth(2, Vals)), Astk)]}
+                                                                                                                                                                                                                                                            false -> {values, true, [xaire_wrap_arena(xaire_map_put_key(Coll, Dk_3, al_nth(2, Vals), Mem), Astk)]}
                                                                                                                                                                                                                                                         end
                                                                                                                                                                                                                                                 end;
                                                                                                                                                                                                                                                 false -> case (is_tuple(Coll) andalso element(1, Coll) =:= al_vec) of
@@ -8987,9 +9297,9 @@ xaire_host_load_shortcut(Op, Mty, Base, Off, Dgen) ->
                                                                         false -> case (is_list(Dv) andalso (Mty =:= "i64") andalso (Off >= 14) andalso ((Off - 14) < al_len(Dv))) of
                                                                             true -> {values, true, xaire_mk_i64(xaire_str_word(Dv, (Off - 14), 0, 1, 0))};
                                                                             false -> case (is_map(Dv) andalso (Off == 3)) of
-                                                                                true -> {values, true, xaire_mk_i64(al_len(Dv))};
+                                                                                true -> {values, true, xaire_mk_i64(xaire_map_count(Dv))};
                                                                                 false -> case (is_map(Dv) andalso (Off == 11)) of
-                                                                                    true -> case (al_len(Dv) == 0) of
+                                                                                    true -> case (xaire_map_count(Dv) == 0) of
                                                                                         true -> {values, true, nil};
                                                                                         false -> {values, true, ['xaire-hamt-fallback']}
                                                                                     end;
@@ -12648,7 +12958,16 @@ xaire_exec_inst(Inst, St) ->
                                                                                                                         true -> {values, nil, Dk};
                                                                                                                         false -> case (not is_map(Dm)) of
                                                                                                                             true -> {values, nil, [trap, "type", "h.map.get expects map"]};
-                                                                                                                            false -> {values, Ok2_26, Nenv_28} = xaire_bind_dsts_loop(Dsts, [maps:get(Dk, Dm, nil)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                                                                                            false -> {values, Ok2_26, Nenv_28} = xaire_bind_dsts_loop(
+                                                                                                                                Dsts,
+                                                                                                                                [xaire_map_get_key(Dm, Dk, Mem)],
+                                                                                                                                Env,
+                                                                                                                                Facts,
+                                                                                                                                Chkf,
+                                                                                                                                Dgen,
+                                                                                                                                Mem,
+                                                                                                                                al_nth(1, Fn)
+                                                                                                                            ),
                                                                                                                             case (Ok2_26 =:= nil orelse Ok2_26 =:= []) of
                                                                                                                                 true -> {values, nil, Nenv_28};
                                                                                                                                 false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_28)}
@@ -12680,7 +12999,7 @@ xaire_exec_inst(Inst, St) ->
                                                                                                                             true -> {values, nil, Dk_1};
                                                                                                                             false -> case (not is_map(Dm_1)) of
                                                                                                                                 true -> {values, nil, [trap, "type", (Op ++ " expects map")]};
-                                                                                                                                false -> Res_12 = xaire_wrap_arena(al_put(Dm_1, Dk_1, al_nth(2, Vals_19)), Astk),
+                                                                                                                                false -> Res_12 = xaire_wrap_arena(xaire_map_put_key(Dm_1, Dk_1, al_nth(2, Vals_19), Mem), Astk),
                                                                                                                                 {values, Ok2_27, Nenv_29} = xaire_bind_dsts_loop(Dsts, [Res_12], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
                                                                                                                                 case (Ok2_27 =:= nil orelse Ok2_27 =:= []) of
                                                                                                                                     true -> {values, nil, Nenv_29};

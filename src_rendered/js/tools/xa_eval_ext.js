@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 985 fns, 0 structs | 141 effectful]
+// [Alien pure view (js) | 989 fns, 0 structs | 141 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -283,6 +283,32 @@ function xaeMakeCloT(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt
     ptypes,
     rt,
     xaeCloFlags(reqs, ens, decs, ptypes, rt)
+  ];
+  return (() => {
+    return desc;
+  });
+}
+
+/**
+ * Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
+ * code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+ */
+/** @param {XaeLenv} lenv @param {readonly unknown[]} genv @returns {XaeCallable} */
+function xaeMakeLamClo(params, body, lenv, genv, ptypes, rt) {
+  const f0 = xaeCloFlags(null, null, null, ptypes, rt);
+  const desc = [
+    sym("xae-clo"),
+    params,
+    body,
+    lenv,
+    genv,
+    "<lambda>",
+    null,
+    null,
+    null,
+    ptypes,
+    rt,
+    ((ptypes === null) ? f0 : (f0 | 8n))
   ];
   return (() => {
     return desc;
@@ -3010,7 +3036,11 @@ function xaeApplyTailD(fn, argVals, genv, d) {
         const hasRt = al_bool((!((flags & 4n) === 0n)));
         const callLenv = xaeBindParamsFast(params, argVals, clenv, cname);
         if ((!((flags & 2n) === 0n))) {
-          xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname);
+          if (((flags & 8n) === 0n)) {
+            xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname);
+          } else {
+            xaeCheckLamPtypes(params, ptypes, argVals, xaeGenvStructs(useGenv));
+          }
         }
         if ((((chkCtr === null) || ((flags & 1n) === 0n)) && al_truthy(sameEnv))) {
           if (al_truthy(hasRt)) {
@@ -4859,6 +4889,7 @@ function xaeValidateExprTypes(expr, smap, tpset, effset) {
           if (al_truthy(hasRet)) {
             if ((pairp(tail(after)) && pairp(tail(tail(after))))) {
               xaeValidateTypeNobang(head(tail(after)), smap, tpset, effset);
+              xaeCheckRetValuesArity(head(tail(after)), smap, tpset);
               return xaeValidateExprsTypes(tail(tail(after)), smap, tpset, effset);
             } else {
               return xaeRaise("lambda -> requires return type and body");
@@ -4872,9 +4903,20 @@ function xaeValidateExprTypes(expr, smap, tpset, effset) {
       } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
         if (pairp(args)) {
           xaeParseLambdaBindParams(head(args), hn, smap, tpset, effset);
+          if ((xaeProperListLenLoop(head(args), 0n) > 8n)) {
+            xaeRaise("air-lower: mv-let/bind exceeds max 8 values");
+          } else {
+            true;
+          }
           return xaeValidateExprsTypes(tail(args), smap, tpset, effset);
         } else {
           return true;
+        }
+      } else if (al_equal(hn, "values")) {
+        if ((xaeProperListLenLoop(args, 0n) > 8n)) {
+          return xaeRaise("values: more than 8 return values not supported");
+        } else {
+          return xaeValidateExprsTypes(args, smap, tpset, effset);
         }
       } else if (al_equal(hn, "case")) {
         if (pairp(args)) {
@@ -5826,13 +5868,16 @@ function xaeTypeOkP(pt, v, smap) {
   }
 }
 
-/** Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors. */
+/**
+ * Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
+ * plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
+ */
 function xaeCheckPtypes(pts, vals, smap, cname) {
   if (((pts === null) || (vals === null))) {
     return true;
   } else if (al_truthy(xaeTypeOkP(head(pts), head(vals), smap))) {
     return xaeCheckPtypes(tail(pts), tail(vals), smap, cname);
-  } else if ((al_equal(head(pts), 1n) || al_equal(head(pts), "opt:i64"))) {
+  } else if (al_equal(head(pts), 1n)) {
     if ((numberp(head(vals)) && (!f64p(head(vals))))) {
       return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
     } else {
@@ -5847,6 +5892,42 @@ function xaeCheckPtypes(pts, vals, smap, cname) {
   } else {
     return xaeRaise("Runtime type error");
   }
+}
+
+/**
+ * Checks a typed lambda's arguments: any failure raises compiled code's newline-free
+ * "Type error: lambda parameter <name> failed runtime type check".
+ */
+function xaeCheckLamPtypes(names, pts, vals, smap) {
+  if (((pts === null) || (vals === null) || (!pairp(names)))) {
+    return true;
+  } else if (al_truthy(xaeTypeOkP(head(pts), head(vals), smap))) {
+    return xaeCheckLamPtypes(tail(names), tail(pts), tail(vals), smap);
+  } else {
+    return xaeRaiseNonl(("Type error: lambda parameter " + String(head(names)) + " failed runtime type check"));
+  }
+}
+
+/**
+ * Compiled lambdas support at most 8 return values: reject a lambda's `-> (values ...)` return type (after alias expansion)
+ * with more slots at load time like the compiler, also in code that never runs (a def's declared type is not limited).
+ */
+function xaeCheckRetValuesArity(typ, smap, tpset) {
+  const x = xaeExpandType(typ, smap, tpset, new Map(), new Map());
+  if ((al_truthy(xaeValuesTypeP(x)) && (xaeProperListLenLoop(tail(x), 0n) > 8n))) {
+    return xaeRaise("values: more than 8 return values not supported");
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Recognizes a typed lambda's return marker (lamrt . pt), or (lamrt1 . pt) for a one-slot -> (values T): compiled lambdas
+ * report their own return-guard failures ("lambda return failed", resp. "lambda return slot 0 failed").
+ */
+/** @returns {boolean} */
+function xaeLamrtP(pt) {
+  return (pairp(pt) && (al_eq(head(pt), sym("lamrt")) || al_eq(head(pt), sym("lamrt1"))));
 }
 
 /** Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs. */
@@ -5866,7 +5947,7 @@ function xaeCheckMvSlots(pts, mvals, idx, smap) {
     if (al_truthy(xaeTypeOkP(head(pts), v, smap))) {
       return xaeCheckMvSlots(tail(pts), rest, al_wrap((idx + 1n)), smap);
     } else {
-      return xaeRaise(("Type error: lambda return slot " + String(idx) + " failed runtime type check"));
+      return xaeRaiseNonl(("Type error: lambda return slot " + String(idx) + " failed runtime type check"));
     }
   }
 }
@@ -5877,7 +5958,23 @@ function xaeCheckRets(pend, v, smap, cname) {
     return v;
   } else {
     const pt = head(pend);
-    if (al_truthy(xaeMvPtP(pt))) {
+    if (al_truthy(xaeLamrtP(pt))) {
+      const ipt = tail(pt);
+      if (al_truthy(xaeMvPtP(ipt))) {
+        const mvals = (al_truthy(xaeMvp(v)) ? tail(v) : [v]);
+        xaeCheckMvSlots(tail(ipt), mvals, 0n, smap);
+        return xaeCheckRets(tail(pend), v, smap, cname);
+      } else {
+        const sv = xaeSingle(v);
+        if (al_truthy(xaeTypeOkP(ipt, sv, smap))) {
+          return xaeCheckRets(tail(pend), sv, smap, cname);
+        } else if (al_eq(head(pt), sym("lamrt1"))) {
+          return xaeRaiseNonl("Type error: lambda return slot 0 failed runtime type check");
+        } else {
+          return xaeRaiseNonl("Type error: lambda return failed runtime type check");
+        }
+      }
+    } else if (al_truthy(xaeMvPtP(pt))) {
       const mvals = (al_truthy(xaeMvp(v)) ? tail(v) : [v]);
       xaeCheckMvSlots(tail(pt), mvals, 0n, smap);
       return xaeCheckRets(tail(pend), v, smap, cname);
@@ -7297,10 +7394,18 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
             : null
         );
         const _rchk = (al_truthy(hasRet) ? xaeValidateTypeNobang(rawret, smap, tpset, effset) : true);
+        const _mvchk = (al_truthy(hasRet) ? xaeCheckRetValuesArity(rawret, smap, tpset) : true);
         const body = (al_truthy(hasRet) ? tail(tail(after)) : after);
         const ptypes = xaeOptPts(xaeParamsPtypes(head(args), tpset, smap));
-        const rt = (al_truthy(hasRet) ? xaeLamRetMarker(rawret, tpset, smap) : null);
-        return [xaeMakeCloT(params, body, lenv, genv, "<lambda>", null, null, null, ptypes, rt), genv];
+        const rt0 = (al_truthy(hasRet) ? xaeLamRetMarker(rawret, tpset, smap) : null);
+        const xret = (al_truthy(hasRet) ? xaeExpandType(rawret, smap, tpset, new Map(), new Map()) : null);
+        const slot1 = (
+          al_truthy(xaeValuesTypeP(xret))
+            ? (pairp(tail(xret)) && al_bool((tail(tail(xret)) === null)))
+            : null
+        );
+        const rt = ((rt0 === null) ? rt0 : (al_truthy(slot1) ? cons(sym("lamrt1"), rt0) : (al_equal(rt0, "any") ? rt0 : cons(sym("lamrt"), rt0))));
+        return [xaeMakeLamClo(params, body, lenv, genv, ptypes, rt), genv];
       }
     }
     case sym("let*"):
@@ -22472,9 +22577,9 @@ function xaeParityT7Types() {
                                                                                                                                   ? (
                                                                                                                                     al_truthy(xaeAssertRun("t7-typed-lambda-core", "(type Score i64)\n       (module LM\n         (export Pt make-pt pt-x mk-adder)\n         (struct Pt (x i64))\n         (def mk-adder () -> (fn (Pt) Pt)\n           (lambda ((p Pt)) -> Pt (make-pt (+ (pt-x p) 1)))))\n       (import LM :as lm)\n       (def (wrap-lam a !e) ((x a) (f (fn (a) a !e))) -> a !e\n         (let ((g (lambda ((y a)) -> a (f y))))\n           (g x)))\n       (let* ((f1 (lambda ((x Score) y) -> Score (+ x y)))\n              (f2 (lambda ((x i64)) -> (values i64 str) (values (+ x 1) \"ok\")))\n              (f3 (lambda ((x (? i64))) -> (? i64) x))\n              (adder (lm/mk-adder)))\n         (bind ((a i64) (b str)) (f2 41)\n           (list (f1 10 20) a b (f3 nil) (f3 7) (lm/pt-x (adder (lm/make-pt 9)))\n                 (wrap-lam 5 (lambda ((n i64)) -> i64 (* n 4))))))", [30n, 42n, "ok", null, 7n, 10n, 20n], xaeMakeEnv()))
                                                                                                                                       ? (
-                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-typed-lambda-param-guard", "(let ((f (lambda ((x i64)) -> i64 (+ x 1)))) (f \"bad\"))", "Type error: expected i64", xaeMakeEnv()))
+                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-typed-lambda-param-guard", "(let ((f (lambda ((x i64)) -> i64 (+ x 1)))) (f \"bad\"))", "Type error: lambda parameter x failed runtime type check", xaeMakeEnv()))
                                                                                                                                           ? (
-                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-typed-lambda-ret-guard", "(let ((f (lambda (x) -> i64 x))) (f \"bad\"))", "Type error: expected i64", xaeMakeEnv()))
+                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-typed-lambda-ret-guard", "(let ((f (lambda (x) -> i64 x))) (f \"bad\"))", "Type error: lambda return failed runtime type check", xaeMakeEnv()))
                                                                                                                                               ? (
                                                                                                                                                 al_truthy(xaeAssertErr("t7-typed-lambda-tuple-guard", "(let ((f (lambda ((t (tuple i64 str))) (vec-ref t 0)))) (f #(1)))", xaeMakeEnv()))
                                                                                                                                                   ? (
@@ -22520,7 +22625,7 @@ function xaeParityT7Types() {
                                                                                                                                                                                                                                   ? (
                                                                                                                                                                                                                                     al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-ret-missing-slot", "(def mk (x) (funcall (lambda () -> (values i64 str) x)))\n       (bind (a b) (mk 42) a)", "Type error: lambda return slot 1 failed runtime type check", xaeMakeEnv()))
                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-1slot-bad", "(def mk (x) (funcall (lambda () -> (values i64) x)))\n       (mk \"bad\")", "Type error: expected i64", xaeMakeEnv()))
+                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-1slot-bad", "(def mk (x) (funcall (lambda () -> (values i64) x)))\n       (mk \"bad\")", "Type error: lambda return slot 0 failed runtime type check", xaeMakeEnv()))
                                                                                                                                                                                                                                           ? (
                                                                                                                                                                                                                                             al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-tail-in-def", "(def f (x y) -> i64 (funcall (lambda () -> (values i64 str) (values x y))))\n       (f 42 123)", "Type error: lambda return slot 1 failed runtime type check", xaeMakeEnv()))
                                                                                                                                                                                                                                               ? (
@@ -22540,11 +22645,11 @@ function xaeParityT7Types() {
                                                                                                                                                                                                                                                                           ? (
                                                                                                                                                                                                                                                                             al_truthy(xaeAssertRun("t7-h2-raw-struct-and-tup-valid", "(struct Pt (x i64) (y i64))\n       (struct V2 (x f64) (y f64))\n       (struct Boxed (s str) (n i64))\n       (def fp ((p Pt)) -> i64 (pt-y p))\n       (def fv ((v V2)) -> f64 (v2-x v))\n       (def ft ((t (tuple any any any))) -> i64 (vec-len t))\n       (list (fp (make-pt 2000000000000000000 7))\n             (f64->int (fv (make-v2 3.0 4.0)))\n             (ft (vec 'tag 1 2))\n             (ft (make-boxed \"a\" 1)))", [7n, 3n, 3n, 3n], xaeMakeEnv()))
                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t7-l2-opt-i64-param-bigint-ovf", "(def f ((x (? i64))) -> (? i64) x)\n       (f 2000000000000000000)", "i64 overflow:", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t7-l2-opt-i64-param-bigint-ovf", "(def f ((x (? i64))) -> (? i64) x)\n       (f 2000000000000000000)", "Runtime type error", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                   ? (
                                                                                                                                                                                                                                                                                     al_truthy(xaeAssertErrMsg("t7-l2-opt-i64-ret-bigint-ovf", "(def f (x) -> (? i64) x)\n       (f 2000000000000000000)", "i64 overflow:", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-l2-opt-i64-param-non-int", "(def f ((x (? i64))) -> (? i64) x)\n       (f \"bad\")", "Type error: expected i64, got string", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-l2-opt-i64-param-non-int", "(def f ((x (? i64))) -> (? i64) x)\n       (f \"bad\")", "Runtime type error", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                           ? (
                                                                                                                                                                                                                                                                                             al_truthy(xaeAssertRun("t7-m3-raw-vs-boxed-both-directions", "(struct Pt (x i64) (y i64))\n       (struct FPt (x f64) (y f64))\n       (struct Pt1 (x i64))\n       (struct Pt4 (a i64) (b i64) (c i64) (d i64))\n       (def take-pt ((p Pt)) -> i64 (Pt-x p))\n       (def take-fpt ((p FPt)) -> f64 (FPt-x p))\n       (def take-tup3 ((t (tuple any any any))) -> i64 99)\n       (def take-opt-pt ((p (? Pt))) -> i64 (if (null p) -1 (Pt-x p)))\n       (def ok-val (th) !try\n         (let ((r (xa-try th)))\n           (if (and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)) 'err)))\n       (let* ((rp (make-Pt 1 2))\n              (rfp (make-FPt 1.0 2.0))\n              (fp (vec '__struct_Pt 1 2))\n              (ffp (vec '__struct_FPt 1.0 2.0))\n              (rp2 (Pt-with-x rp 10))\n              (rfp2 (FPt-with-x rfp 10.0))\n              (vs-keep (vec-set rp 1 77))\n              (vs-prom0 (vec-set rp 0 '__struct_Pt))\n              (vs-proms (vec-set rp 1 \"hi\"))\n              (vs-fkeep (vec-set rfp 1 77.0))\n              (vs-fprom (vec-set rfp 1 5))\n              (f-lam-pt (lambda ((p Pt)) -> i64 (Pt-x p)))\n              (f-lam-tup3 (lambda ((t (tuple any any any))) -> i64 99))\n              (m1 (put (map) rp 'from-rp))\n              (m2 (put (map) fp 'from-fp)))\n         (list\n           ;; Forge rejection & real acceptance\n           (ok-val (lambda () (take-pt fp)))\n           (ok-val (lambda () (take-fpt ffp)))\n           (ok-val (lambda () (take-tup3 fp)))\n           (ok-val (lambda () (take-tup3 ffp)))\n           (ok-val (lambda () (take-pt rp)))\n           (ok-val (lambda () (take-tup3 rp)))\n           (ok-val (lambda () (take-tup3 rfp)))\n           (ok-val (lambda () (take-opt-pt fp)))\n           (ok-val (lambda () (take-opt-pt rp)))\n           (ok-val (lambda () (Pt-x fp)))\n           (ok-val (lambda () (FPt-x ffp)))\n           (ok-val (lambda () (Pt-with-x fp 10)))\n           (ok-val (lambda () (FPt-with-x ffp 10.0)))\n           ;; Updaters stay raw\n           (ok-val (lambda () (take-pt rp2)))\n           (ok-val (lambda () (take-tup3 rp2)))\n           (ok-val (lambda () (take-tup3 rfp2)))\n           ;; vec-set preserves on representable field write and promotes on slot-0 / non-representable write\n           (ok-val (lambda () (take-pt vs-keep)))\n           (ok-val (lambda () (take-tup3 vs-keep)))\n           (ok-val (lambda () (take-tup3 vs-prom0)))\n           (ok-val (lambda () (take-pt vs-prom0)))\n           (ok-val (lambda () (take-tup3 vs-proms)))\n           (ok-val (lambda () (take-pt vs-proms)))\n           (ok-val (lambda () (take-tup3 vs-fkeep)))\n           (ok-val (lambda () (take-tup3 vs-fprom)))\n           (ok-val (lambda () (take-fpt vs-fprom)))\n           ;; Typed lambda\n           (ok-val (lambda () (f-lam-pt rp)))\n           (ok-val (lambda () (f-lam-pt fp)))\n           (ok-val (lambda () (f-lam-tup3 rp)))\n           (ok-val (lambda () (f-lam-tup3 fp)))\n           ;; Vector interop, lengths (1/2/4 fields), elt, equal, format-sexp/str, predicates, match, pmap-vec/pfold, maps\n           (vecp rp) (vec-len rp) (len rp) (vec-len (make-Pt1 9)) (vec-len (make-Pt4 1 2 3 4))\n           (length rp) (length (make-Pt1 9)) (length (make-Pt4 1 2 3 4)) (elt rp 0) (elt (make-Pt4 1 2 3 4) 0)\n           (vec-ref rp 0) (vec-ref rp 1) (at rp -1) (vec-get-or rp 2 -1)\n           (equal rp fp) (equal fp rp) (equal rfp ffp) (equal (list rp) (list fp))\n           (format-sexp rp) (str rp)\n           (Pt-p rp) (Pt-p fp) (FPt-p rfp) (FPt-p ffp)\n           (match rp ((Pt x y) (+ x y)) (_ -1))\n           (match fp ((Pt x y) (+ x y)) (_ -1))\n           (ok-val (lambda () (pmap-vec (lambda (x) (str x)) rp)))\n           (ok-val (lambda () (pfold (lambda (a b) (cat a b)) (lambda (x) (str x)) \"\" rp)))\n           (get m1 (make-Pt 1 2)) (get m1 fp) (get m2 rp)\n           (ok-val (lambda () (take-pt (car (map-keys m1)))))))", [
                                                                                                                                                                                                                                                                                               sym("err"),
@@ -22886,6 +22991,19 @@ function xaeCliEvalFile(path, callFn, argsStr, rawFlag, contracts) {
     } else if ((callFn === null)) {
       xaePrintResult(loadVal, rawFlag);
       return 0n;
+    } else if (xaeGenvBindings(env1).has(sym("xa-cli-main"))) {
+      const callR = xaeTryCall(env1, "xa-cli-main", null);
+      if ((!al_truthy(head(callR)))) {
+        print("LispError:", tail(callR));
+        return 1n;
+      } else {
+        const v = tail(callR);
+        if ((numberp(v) && (v >= -1152921504606846976n) && (v <= 1152921504606846975n))) {
+          return (v & 255n);
+        } else {
+          return 0n;
+        }
+      }
     } else {
       const parsedA = ((argsStr === null) ? cons(true, null) : xaeTryParseArgs(argsStr));
       if ((!al_truthy(head(parsedA)))) {
