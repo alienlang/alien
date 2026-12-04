@@ -397,15 +397,34 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
                     break;
                 default: break;
             }
+        } else if (bop <= BOP_DIV) {
+            /* Specialize scalar broadcasting before the loop so each column
+             * is independent and the compiler can vectorize it. */
+            float * __restrict__ op_p = (float *)out->host_ptr;
+            if (sa == 0) {
+                float scalar = ap[0];
+                switch (bop) {
+                    case BOP_ADD: for (int64_t i = 0; i < n; ++i) op_p[i] = scalar + bp[i]; break;
+                    case BOP_SUB: for (int64_t i = 0; i < n; ++i) op_p[i] = scalar - bp[i]; break;
+                    case BOP_MUL: for (int64_t i = 0; i < n; ++i) op_p[i] = scalar * bp[i]; break;
+                    case BOP_DIV: for (int64_t i = 0; i < n; ++i) op_p[i] = scalar / bp[i]; break;
+                    default: break;
+                }
+            } else {
+                float scalar = bp[0];
+                switch (bop) {
+                    case BOP_ADD: for (int64_t i = 0; i < n; ++i) op_p[i] = ap[i] + scalar; break;
+                    case BOP_SUB: for (int64_t i = 0; i < n; ++i) op_p[i] = ap[i] - scalar; break;
+                    case BOP_MUL: for (int64_t i = 0; i < n; ++i) op_p[i] = ap[i] * scalar; break;
+                    case BOP_DIV: for (int64_t i = 0; i < n; ++i) op_p[i] = ap[i] / scalar; break;
+                    default: break;
+                }
+            }
         } else {
             float * __restrict__ op_p = (float *)out->host_ptr;
             for (int64_t i = 0; i < n; ++i) {
                 float x = ap[i * sa], y = bp[i * sb];
                 switch (bop) {
-                    case BOP_ADD: op_p[i] = x + y; break;
-                    case BOP_SUB: op_p[i] = x - y; break;
-                    case BOP_MUL: op_p[i] = x * y; break;
-                    case BOP_DIV: op_p[i] = x / y; break;
                     case BOP_POW: op_p[i] = powf(x, y); break;
                     case BOP_MAX: op_p[i] = rt_max_f32(x, y); break;
                     case BOP_MIN: op_p[i] = rt_min_f32(x, y); break;
@@ -714,8 +733,92 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
     return true;
 }
 
+/* Append two packed axis slices per outer row without padded temporaries.
+ * Copy bytes, not floating values, so signed zeros and NaN payloads survive. */
+static bool rt_op_concat2(RtState *st, const RtSlot *a, const RtSlot *b,
+                          int64_t rows, int64_t a_cols, int64_t b_cols,
+                          uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!a || !b || a->dtype != b->dtype || rows < 0 || a_cols < 0 || b_cols < 0)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid concat2 args");
+    if (st->is_cuda || a->is_cuda || b->is_cuda)
+        return rt_op_err(errcode, errbuf, errsz, "ERR_NO_CUDA", "CONCAT2 is CPU-only");
+    int64_t an, bn, total;
+    if (__builtin_mul_overflow(rows, a_cols, &an) ||
+        __builtin_mul_overflow(rows, b_cols, &bn) ||
+        __builtin_add_overflow(an, bn, &total) || an != a->numel || bn != b->numel)
+        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "concat2 numel mismatch");
+
+    int slot = rt_alloc_slot(st, a->dtype, total, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    if (total == 0) return true;
+    uint8_t *dst = st->slots[slot].host_ptr;
+    const uint8_t *src_a = a->host_ptr, *src_b = b->host_ptr;
+    if (an == 0 || bn == 0) {
+        const RtSlot *src = an != 0 ? a : b;
+        memcpy(dst, src->host_ptr, src->nbytes);
+    } else {
+        size_t esz = rt_dtype_size(a->dtype);
+        size_t ab = (size_t)a_cols * esz, bb = (size_t)b_cols * esz;
+        for (int64_t i = 0; i < rows; ++i) {
+            memcpy(dst, src_a, ab);
+            memcpy(dst + ab, src_b, bb);
+            dst += ab + bb;
+            src_a += ab;
+            src_b += bb;
+        }
+    }
+    return true;
+}
+
 /* 8 & 9. GEMM and BMM */
 #if defined(__AVX2__)
+/* Transpose one full 8-by-8 panel from contiguous input rows. This is a
+ * bitwise shuffle, independent of the accumulator's floating-point rules. */
+static inline void rt_store_transpose8_f32(float *dst, int64_t ld, const __m256 r[8]) {
+    __m256 a0 = _mm256_unpacklo_ps(r[0], r[1]);
+    __m256 a1 = _mm256_unpackhi_ps(r[0], r[1]);
+    __m256 a2 = _mm256_unpacklo_ps(r[2], r[3]);
+    __m256 a3 = _mm256_unpackhi_ps(r[2], r[3]);
+    __m256 a4 = _mm256_unpacklo_ps(r[4], r[5]);
+    __m256 a5 = _mm256_unpackhi_ps(r[4], r[5]);
+    __m256 a6 = _mm256_unpacklo_ps(r[6], r[7]);
+    __m256 a7 = _mm256_unpackhi_ps(r[6], r[7]);
+    __m256 b0 = _mm256_shuffle_ps(a0, a2, 0x44);
+    __m256 b1 = _mm256_shuffle_ps(a0, a2, 0xee);
+    __m256 b2 = _mm256_shuffle_ps(a1, a3, 0x44);
+    __m256 b3 = _mm256_shuffle_ps(a1, a3, 0xee);
+    __m256 b4 = _mm256_shuffle_ps(a4, a6, 0x44);
+    __m256 b5 = _mm256_shuffle_ps(a4, a6, 0xee);
+    __m256 b6 = _mm256_shuffle_ps(a5, a7, 0x44);
+    __m256 b7 = _mm256_shuffle_ps(a5, a7, 0xee);
+    _mm256_storeu_ps(dst + 0 * ld, _mm256_permute2f128_ps(b0, b4, 0x20));
+    _mm256_storeu_ps(dst + 1 * ld, _mm256_permute2f128_ps(b1, b5, 0x20));
+    _mm256_storeu_ps(dst + 2 * ld, _mm256_permute2f128_ps(b2, b6, 0x20));
+    _mm256_storeu_ps(dst + 3 * ld, _mm256_permute2f128_ps(b3, b7, 0x20));
+    _mm256_storeu_ps(dst + 4 * ld, _mm256_permute2f128_ps(b0, b4, 0x31));
+    _mm256_storeu_ps(dst + 5 * ld, _mm256_permute2f128_ps(b1, b5, 0x31));
+    _mm256_storeu_ps(dst + 6 * ld, _mm256_permute2f128_ps(b2, b6, 0x31));
+    _mm256_storeu_ps(dst + 7 * ld, _mm256_permute2f128_ps(b3, b7, 0x31));
+}
+
+/* Pack strided input as contiguous transposed rows, without touching tile tails. */
+static inline void rt_pack_transpose_f32(const float * __restrict__ src, int64_t ld,
+                                         float * __restrict__ dst, int64_t rows, int64_t cols) {
+    int64_t r = 0;
+    for (; r + 8 <= rows; r += 8) {
+        int64_t c = 0;
+        for (; c + 8 <= cols; c += 8) {
+            __m256 v[8];
+            for (int i = 0; i < 8; ++i) v[i] = _mm256_loadu_ps(src + (r + i) * ld + c);
+            rt_store_transpose8_f32(dst + c * rows + r, rows, v);
+        }
+        for (; c < cols; ++c)
+            for (int i = 0; i < 8; ++i) dst[c * rows + r + i] = src[(r + i) * ld + c];
+    }
+    for (; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c) dst[c * rows + r] = src[r * ld + c];
+}
+
 static void rt_gemm_f32_kernel_avx2(const float * __restrict__ Ablk, int64_t lda,
                                     const float * __restrict__ Bblk, int64_t ldb,
                                     float * __restrict__ Cblk, int64_t ldc,
@@ -847,12 +950,7 @@ static void rt_gemm_f32_range(const float *A, const float *B, float *C,
                 Bblk = B + pc * N + jc;
                 ldb = N;
             } else {
-                for (int64_t k = 0; k < kc; ++k) {
-                    float *dst = packB + k * nc;
-                    for (int64_t j = 0; j < nc; ++j) {
-                        dst[j] = B[(jc + j) * K + (pc + k)];
-                    }
-                }
+                rt_pack_transpose_f32(B + jc * K + pc, K, packB, nc, kc);
                 Bblk = packB;
                 ldb = nc;
             }
@@ -864,12 +962,7 @@ static void rt_gemm_f32_range(const float *A, const float *B, float *C,
                     Ablk = A + ic * K + pc;
                     lda = K;
                 } else {
-                    for (int64_t i = 0; i < mc; ++i) {
-                        float *dst = packA + i * kc;
-                        for (int64_t k = 0; k < kc; ++k) {
-                            dst[k] = A[(pc + k) * M + (ic + i)];
-                        }
-                    }
+                    rt_pack_transpose_f32(A + pc * M + ic, M, packA, kc, mc);
                     Ablk = packA;
                     lda = kc;
                 }
@@ -1138,13 +1231,117 @@ static inline uint16_t rt_half_encode(float x, bool bf16) {
     return bf16 ? rt_f32_to_bf16(x) : rt_f32_to_f16(x);
 }
 
+/* Widen a full row group without rounding. F16C also quiets half NaNs,
+ * matching rt_f16_to_f32; BF16 widening preserves every input bit. */
+#if defined(__AVX2__)
+static inline __m256 rt_half_load8(const uint16_t *src, bool bf16) {
+    if (bf16) {
+        __m128i bits = _mm_loadu_si128((const __m128i_u *)src);
+        return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+    }
+#if defined(__F16C__)
+    return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i_u *)src));
+#else
+    return _mm256_setr_ps(rt_f16_to_f32(src[0]), rt_f16_to_f32(src[1]),
+                          rt_f16_to_f32(src[2]), rt_f16_to_f32(src[3]),
+                          rt_f16_to_f32(src[4]), rt_f16_to_f32(src[5]),
+                          rt_f16_to_f32(src[6]), rt_f16_to_f32(src[7]));
+#endif
+}
+#endif
+
+/* Pack a K panel into FP32, optionally transposing while the rows are in registers. */
+static inline void rt_pack_half(const uint16_t * __restrict__ src, int64_t ld,
+                                float * __restrict__ dst, int64_t rows, int64_t cols,
+                                bool transpose, bool bf16) {
+    if (!transpose) {
+        for (int64_t r = 0; r < rows; ++r) {
+            const uint16_t *s = src + r * ld;
+            float *d = dst + r * cols;
+            int64_t c = 0;
+#if defined(__AVX2__)
+#if !defined(__F16C__)
+            if (bf16)
+#endif
+            for (; c + 8 <= cols; c += 8) _mm256_storeu_ps(d + c, rt_half_load8(s + c, bf16));
+#endif
+            for (; c < cols; ++c) d[c] = rt_half_decode(s[c], bf16);
+        }
+        return;
+    }
+
+    int64_t r = 0;
+#if defined(__AVX2__)
+#if !defined(__F16C__)
+    if (bf16)
+#endif
+    for (; r + 8 <= rows; r += 8) {
+        int64_t c = 0;
+        for (; c + 8 <= cols; c += 8) {
+            __m256 v[8];
+            for (int i = 0; i < 8; ++i) v[i] = rt_half_load8(src + (r + i) * ld + c, bf16);
+            rt_store_transpose8_f32(dst + c * rows + r, rows, v);
+        }
+        for (; c < cols; ++c)
+            for (int i = 0; i < 8; ++i) dst[c * rows + r + i] = rt_half_decode(src[(r + i) * ld + c], bf16);
+    }
+#endif
+    for (; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c) dst[c * rows + r] = rt_half_decode(src[r * ld + c], bf16);
+}
+
+/* Narrow each completed accumulator once, with the scalar ties-to-even and NaN rules. */
+static inline void rt_store_half(uint16_t *dst, const float *src, int64_t n, bool bf16) {
+    int64_t i = 0;
+#if defined(__AVX2__)
+    if (bf16) {
+        const __m256i ones = _mm256_set1_epi32(1);
+        const __m256i bias = _mm256_set1_epi32(0x7fff);
+        const __m256i abs_mask = _mm256_set1_epi32(0x7fffffff);
+        const __m256i inf = _mm256_set1_epi32(0x7f800000);
+        const __m256i quiet = _mm256_set1_epi32(0x0040);
+        for (; i + 8 <= n; i += 8) {
+            __m256i bits = _mm256_castps_si256(_mm256_loadu_ps(src + i));
+            __m256i top = _mm256_srli_epi32(bits, 16);
+            __m256i lsb = _mm256_and_si256(top, ones);
+            __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, _mm256_add_epi32(bias, lsb)), 16);
+            __m256i nan_mask = _mm256_cmpgt_epi32(_mm256_and_si256(bits, abs_mask), inf);
+            __m256i half = _mm256_blendv_epi8(rounded, _mm256_or_si256(top, quiet), nan_mask);
+            __m128i packed = _mm_packus_epi32(_mm256_castsi256_si128(half), _mm256_extracti128_si256(half, 1));
+            _mm_storeu_si128((__m128i_u *)(dst + i), packed);
+        }
+    }
+#if defined(__F16C__)
+    else {
+        for (; i + 8 <= n; i += 8) {
+            __m128i packed = _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
+            _mm_storeu_si128((__m128i_u *)(dst + i), packed);
+        }
+    }
+#endif
+#endif
+    for (; i < n; ++i) dst[i] = rt_half_encode(src[i], bf16);
+}
+
 /* Packing amortizes half-to-float conversions over a tile. Keep the FP32
  * accumulators across all K panels and narrow each result exactly once. */
 static inline void rt_gemm_half_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
                                       int64_t m, int64_t n, int64_t k,
                                       bool ta, bool tb, bool bf16,
                                       int64_t m_start, int64_t m_end) {
-    if (m_end - m_start < 4 || n < 8 || k < 8) {
+    if (m_start >= m_end || n <= 0) return;
+    if (k <= 0) {
+        memset(c + m_start * n, 0, (size_t)((m_end - m_start) * n) * sizeof(*c));
+        return;
+    }
+#if defined(__AVX2__) && defined(__F16C__)
+    const bool narrow_rows_fast = true;
+#elif defined(__AVX2__)
+    const bool narrow_rows_fast = bf16;
+#else
+    const bool narrow_rows_fast = false;
+#endif
+    if ((!narrow_rows_fast && m_end - m_start < 4) || n < 8 || k < 8) {
         for (int64_t i = m_start; i < m_end; ++i) {
             for (int64_t j = 0; j < n; ++j) {
                 float acc = 0.0f;
@@ -1167,26 +1364,15 @@ static inline void rt_gemm_half_range(const uint16_t *a, const uint16_t *b, uint
             memset(acc, 0, (size_t)(mc * nc) * sizeof(float));
             for (int64_t p = 0; p < k; ) {
                 int64_t kc = k - p < TK ? k - p : TK;
-                for (int64_t r = 0; r < mc; ++r) {
-                    for (int64_t q = 0; q < kc; ++q) {
-                        pa[r * kc + q] = rt_half_decode(
-                            ta ? a[(p + q) * m + i + r] : a[(i + r) * k + p + q], bf16);
-                    }
-                }
-                for (int64_t q = 0; q < kc; ++q) {
-                    for (int64_t s = 0; s < nc; ++s) {
-                        pb[q * nc + s] = rt_half_decode(
-                            tb ? b[(j + s) * k + p + q] : b[(p + q) * n + j + s], bf16);
-                    }
-                }
+                if (ta) rt_pack_half(a + p * m + i, m, pa, kc, mc, true, bf16);
+                else rt_pack_half(a + i * k + p, k, pa, mc, kc, false, bf16);
+                if (tb) rt_pack_half(b + j * k + p, k, pb, nc, kc, true, bf16);
+                else rt_pack_half(b + p * n + j, n, pb, kc, nc, false, bf16);
                 rt_half_tile_accumulate(pa, pb, acc, mc, nc, kc);
                 p += kc;
             }
-            for (int64_t r = 0; r < mc; ++r) {
-                for (int64_t s = 0; s < nc; ++s) {
-                    c[(i + r) * n + j + s] = rt_half_encode(acc[r * nc + s], bf16);
-                }
-            }
+            for (int64_t r = 0; r < mc; ++r)
+                rt_store_half(c + (i + r) * n + j, acc + r * nc, nc, bf16);
             j += nc;
         }
         i += mc;
