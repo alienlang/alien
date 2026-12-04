@@ -1,0 +1,235 @@
+;;; tests/acr/t25_reactor_dio_handoff.aln -- Reactor completion / dirty-IO park handoff regression
+;;; Covers the act.io_done (+216) park token protocol shared by the epoll reactor and the dirty-IO
+;;; pool. The reactor publishes a waiter's completed flag but wakes the owner afterwards, so an actor
+;;; that is still running can return from the epoll wait before that wake lands. Two defects used to
+;;; follow, both reproduced by this fixture on a CPU-contended host:
+;;;   a) the stale wake satisfied the actor's NEXT park, returning a dirty-IO job whose result
+;;;      fields were still unwritten (garbage buffer pointer and length) while the dirty worker still
+;;;      owned the reused stack job. rt_acr_park_wait_io now consumes one token per park (xchg) and
+;;;      rt_acr_dio_submit_and_wait loops on the job's own done word (+120), which the worker
+;;;      publishes with release while pinning the actor descriptor (+208) across the wake.
+;;;   b) every reactor completion path published waiter+56 and only then chained the node through
+;;;      waiter+0, scribbling on a live actor stack and sending rt_acr_reactor_wake_list down a
+;;;      forged chain into rt_acr_wake_from_io.
+;;; Both surfaced as segfaults, hangs, or silently wrong read-file content, so every echo and every
+;;; dirty read below is compared byte for byte: a premature unpark fails this test even when the
+;;; process survives it. An expired short deadline only re-arms the read (it exercises the deadline
+;;; completion path), so scheduling delays on a loaded host cannot fail the run by themselves.
+;;; Reproducing the original defect needs OS level preemption pressure between
+;;; registering a waiter and parking, so on an idle many core host the suite sized run below is an
+;;; exerciser rather than a trigger. On a CPU contended host the unfixed runtime failed this shape
+;;; in about 30% of runs at 3000 rounds:
+;;;   ALIEN_ACR_WORKERS=4 taskset -c 0-1 t25 -- 2 3000 400
+;;; Run: ALIEN_ACR_WORKERS=4 t25 [-- <pairs> <rounds> <timeout-rounds>]  (defaults: 4, 400, 120)
+
+(import acr_net)
+
+;; Assert that cond-ok is truthy, aborting with a clear diagnostic message otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t25 FAIL: " label))))
+
+;; Parse optional positive integer positional arg at idx, or return fallback.
+(def- parse-arg-or ((args (list str)) (idx i64) (fallback i64)) -> i64
+  (if (fx< (length args) (fx+ idx 1))
+    fallback
+    (let ((v (int (nth idx args))))
+      (if (fx> v 0) v fallback))))
+
+;; Alternate short and long read deadlines: a deadline earlier than the reactor's scheduled wake
+;; forces the eventfd kick, which is the widest window between registering a waiter and parking.
+(def- round-tmo ((r i64)) -> i64
+  (if (fx= (fxand r 1) 0) 40 4000))
+
+;; Number of expired deadlines of `tmo` ms tolerated before a read counts as failed (about 30 s):
+;; an expired wait only re-arms, so scheduling delays on a loaded host never fail the run.
+(def- tmo-retries ((tmo i64)) -> i64
+  (fx/ 30000 tmo))
+
+;; Read exactly want bytes from TCP fd, re-arming an expired deadline up to `retries` times; errors
+;; out once the retries run out, or on a read error or premature EOF.
+(def- read-exact ((fd i64) (want i64) (tmo i64) (got i64) (chunks (list str)) (retries i64)) -> str !io
+  (if (fx>= got want)
+    (bytes-concat (reverse chunks))
+    (let ((chunk (acr_net/acr-tcp-read fd (fx- want got) tmo)))
+      (cond
+        ((and (null chunk) (fx> retries 0)) (read-exact fd want tmo got chunks (fx- retries 1)))
+        ((null chunk) (error "t25 FAIL: read-exact timeout or error"))
+        ((fx= (len chunk) 0) (error "t25 FAIL: read-exact unexpected EOF"))
+        (t (read-exact fd want tmo (fx+ got (len chunk)) (cons chunk chunks) retries))))))
+
+;; Server side of one pair: echo every chunk byte for byte until the client closes cleanly, re-arming
+;; an expired read deadline (`misses` counts them) so a slow client is never mistaken for a failure.
+(def- echo-handler ((cfd i64) (r i64) (misses i64)) (!io !actors)
+  (let ((chunk (acr_net/acr-tcp-read cfd 4096 (round-tmo r))))
+    (cond
+      ((and (null chunk) (fx< misses (tmo-retries (round-tmo r))))
+       (echo-handler cfd r (fx+ misses 1)))
+      ((null chunk)
+       (acr_net/acr-tcp-close cfd)
+       (error "t25 FAIL: echo-handler read timeout or error"))
+      ((fx= (len chunk) 0)
+       (acr_net/acr-tcp-close cfd)
+       'eof)
+      (t
+       (let ((nw (acr_net/acr-tcp-write cfd chunk 10000)))
+         (assert-ok "echo-write-full" (and (not (null nw)) (fx= nw (len chunk))))
+         (echo-handler cfd (fx+ r 1) 0))))))
+
+;; Accept rem connections, spawning one echo handler per connection, then report completion.
+(def- accept-loop ((lfd i64) (rem i64) (parent pid)) (!io !actors)
+  (if (fx<= rem 0)
+    (send parent 'srv-done)
+    (let ((cfd (acr_net/acr-tcp-accept lfd 30000)))
+      (assert-ok "accept-non-nil" (not (null cfd)))
+      (spawn echo-handler (list cfd 0 0))
+      (accept-loop lfd (fx- rem 1) parent))))
+
+;; Hammer the handoff: each round parks in the reactor for an echo, then immediately runs a
+;; dirty-pool read-file over the same stack region, verifying both results byte for byte.
+(def- hammer-rounds ((cfd i64) (cid i64) (r i64) (n i64) (fpath str) (fexp str) (acc i64)) -> i64 (!io !fs)
+  (if (fx>= r n)
+    acc
+    (let* ((payload (cat "t25-c" (str cid) "-r" (str r) "-0123456789abcdef"))
+           (plen (len payload))
+           (nw (acr_net/acr-tcp-write cfd payload 10000))
+           (_w (assert-ok (cat "client-write cid=" (str cid)) (and (not (null nw)) (fx= nw plen))))
+           (echo (read-exact cfd plen (round-tmo r) 0 nil (tmo-retries (round-tmo r))))
+           (_e (assert-ok (cat "echo-match cid=" (str cid) " r=" (str r)) (equal echo payload)))
+           (got (read-file fpath)))
+      (assert-ok (cat "dirty-read-after-reactor cid=" (str cid) " r=" (str r)) (equal got fexp))
+      (hammer-rounds cfd cid (fx+ r 1) n fpath fexp (fx+ acc plen)))))
+
+;; Client actor for one pair: connect, hammer the handoff for n rounds, close, report bytes echoed.
+(def- client-actor ((port i64) (cid i64) (n i64) (fpath str) (fexp str) (parent pid)) (!io !fs !actors)
+  (let ((cfd (acr_net/acr-tcp-connect "127.0.0.1" port 10000)))
+    (assert-ok (cat "connect cid=" (str cid)) (not (null cfd)))
+    (let ((nbytes (hammer-rounds cfd cid 0 n fpath fexp 0)))
+      (assert-ok (cat "close cid=" (str cid)) (acr_net/acr-tcp-close cfd))
+      (send parent (list 'client-ok cid nbytes)))))
+
+;; Spawn k client actors against port.
+(def- spawn-clients ((port i64) (i i64) (k i64) (n i64) (fpath str) (fexp str) (me pid)) (!io !fs !actors)
+  (if (fx>= i k)
+    t
+    (progn
+      (spawn client-actor (list port i n fpath fexp me))
+      (spawn-clients port (fx+ i 1) k n fpath fexp me))))
+
+;; Collect rem client reports plus the server report, accumulating echoed bytes.
+(def- await-clients ((rem i64) (srv-done bool) (bytes i64)) -> i64 !actors
+  (if (and (fx<= rem 0) srv-done)
+    bytes
+    (let ((r (recv-timeout 60000)))
+      (assert-ok (cat "phase-a-progress rem=" (str rem)) (pairp r))
+      (let ((m (cdr r)))
+        (cond
+          ((eq m 'srv-done) (await-clients rem t bytes))
+          ((and (pairp m) (eq (car m) 'client-ok))
+           (await-clients (fx- rem 1) srv-done (fx+ bytes (nth 2 m))))
+          (t (error (cat "t25 FAIL: unexpected phase-a message: " (format-sexp m)))))))))
+
+;; Phase A: k green pairs plus the native main thread all alternating reactor waits and dirty IO.
+(def- run-phase-a ((k i64) (n i64) (fpath str) (fexp str)) -> i64 (!io !fs !actors)
+  (let* ((me (self))
+         (lp (acr_net/acr-tcp-listen 0))
+         (_l (assert-ok "phase-a-listen" (pairp lp)))
+         (lfd (car lp))
+         (port (cdr lp))
+         (_srv (spawn accept-loop (list lfd (fx+ k 1) me)))
+         (_cs (spawn-clients port 0 k n fpath fexp me))
+         (mfd (acr_net/acr-tcp-connect "127.0.0.1" port 10000))
+         (_mc (assert-ok "phase-a-main-connect" (not (null mfd))))
+         (mbytes (hammer-rounds mfd 999 0 n fpath fexp 0))
+         (_mcl (assert-ok "phase-a-main-close" (acr_net/acr-tcp-close mfd)))
+         (bytes (await-clients k nil mbytes)))
+    (acr_net/acr-tcp-close lfd)
+    bytes))
+
+;; Phase B rounds: let a short reactor deadline expire on a silent peer, then immediately run a
+;; verified dirty read, exercising the deadline completion path into the same park token.
+(def- timeout-rounds ((fd i64) (cid i64) (r i64) (n i64) (fpath str) (fexp str)) -> i64 (!io !fs)
+  (if (fx>= r n)
+    r
+    (let ((got (acr_net/acr-tcp-read fd 64 (fx+ 1 (fxand r 3)))))
+      (assert-ok (cat "silent-read-times-out cid=" (str cid) " r=" (str r)) (null got))
+      (assert-ok (cat "dirty-read-after-timeout cid=" (str cid) " r=" (str r))
+        (equal (read-file fpath) fexp))
+      (timeout-rounds fd cid (fx+ r 1) n fpath fexp))))
+
+;; Phase B client: connect to the silent server and run n deadline rounds.
+(def- timeout-actor ((port i64) (cid i64) (n i64) (fpath str) (fexp str) (parent pid)) (!io !fs !actors)
+  (let ((fd (acr_net/acr-tcp-connect "127.0.0.1" port 10000)))
+    (assert-ok (cat "phase-b-connect cid=" (str cid)) (not (null fd)))
+    (timeout-rounds fd cid 0 n fpath fexp)
+    (acr_net/acr-tcp-close fd)
+    (send parent (list 'timeout-ok cid))))
+
+;; Accept k connections and hold them open without ever writing, then wait for the stop message.
+(def- silent-server ((lfd i64) (k i64) (parent pid)) (!io !actors)
+  (if (fx<= k 0)
+    (progn
+      (send parent 'silent-ready)
+      (recv)
+      'silent-done)
+    (let ((cfd (acr_net/acr-tcp-accept lfd 30000)))
+      (assert-ok "phase-b-accept" (not (null cfd)))
+      (silent-server lfd (fx- k 1) parent))))
+
+;; Spawn k phase B clients.
+(def- spawn-timeout-actors ((port i64) (i i64) (k i64) (n i64) (fpath str) (fexp str) (me pid)) (!io !fs !actors)
+  (if (fx>= i k)
+    t
+    (progn
+      (spawn timeout-actor (list port i n fpath fexp me))
+      (spawn-timeout-actors port (fx+ i 1) k n fpath fexp me))))
+
+;; Await rem phase B reports.
+(def- await-timeouts ((rem i64)) !actors
+  (if (fx<= rem 0)
+    t
+    (let ((r (recv-timeout 60000)))
+      (assert-ok (cat "phase-b-progress rem=" (str rem)) (pairp r))
+      (await-timeouts (fx- rem 1)))))
+
+;; Phase B: k green actors plus native main, each alternating expired epoll deadlines and dirty IO.
+(def- run-phase-b ((k i64) (n i64) (fpath str) (fexp str)) -> i64 (!io !fs !actors)
+  (let* ((me (self))
+         (lp (acr_net/acr-tcp-listen 0))
+         (_l (assert-ok "phase-b-listen" (pairp lp)))
+         (lfd (car lp))
+         (port (cdr lp))
+         (srv (spawn silent-server (list lfd (fx+ k 1) me)))
+         (mfd (acr_net/acr-tcp-connect "127.0.0.1" port 10000))
+         (_mc (assert-ok "phase-b-main-connect" (not (null mfd))))
+         (_cs (spawn-timeout-actors port 0 k n fpath fexp me))
+         (_mr (timeout-rounds mfd 999 0 n fpath fexp))
+         (_mcl (acr_net/acr-tcp-close mfd))
+         (_aw (await-timeouts (fx+ k 1))))
+    (send srv 'stop)
+    (acr_net/acr-tcp-close lfd)
+    (fx* (fx+ k 1) n)))
+
+;; Entry point running both handoff phases and reporting verified byte and round counts.
+(def xa-cli-main () (!io !fs !net !actors)
+  (let* ((args (cli-args))
+         (pairs (parse-arg-or args 0 4))
+         (rounds (parse-arg-or args 1 400))
+         (tmo-rounds (parse-arg-or args 2 120))
+         (t0 (sys-time-ns))
+         (fpath (cat "/tmp/acr-t25-dirty-" (str t0) ".txt"))
+         (fexp "acr-t25-reactor-dirty-handoff-fixture-0123456789abcdef\n")
+         (_wf (write-file fpath fexp))
+         (abytes (run-phase-a pairs rounds fpath fexp))
+         (bwaits (run-phase-b pairs tmo-rounds fpath fexp))
+         (_un (sys-unlink fpath))
+         (t1 (sys-time-ns)))
+    (assert-ok "phase-a-bytes-positive" (fx> abytes 0))
+    (assert-ok "phase-b-waits-positive" (fx> bwaits 0))
+    (print (cat "PASS t25_reactor_dio_handoff: pairs=" (str pairs)
+                " rounds=" (str rounds)
+                " echo_bytes=" (str abytes)
+                " deadline_waits=" (str bwaits)
+                " total_ms=" (str (if (> t1 t0) (/ (- t1 t0) 1000000) 0))))
+    0))

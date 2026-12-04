@@ -4,10 +4,10 @@
 ;;;   Compile with: build/alien --lib-dir lib --caps none --file app.aln ...
 ;;;
 ;;; Representation: object -> map (string keys), array -> vec, string -> str, number -> exact int | finite f64,
-;;; true/false/null -> the reserved symbols '__sjson_true / '__sjson_false / '__sjson_null. decode never
-;;; produces symbols, so no JSON document can forge a sentinel (a decoded array such as [3595241] is always a
-;;; vector). encode also accepts Alien t (true) and nil (null); it cannot tell ADT/struct values from plain
-;;; vectors (both are flat vectors at runtime), so convert those explicitly before encoding.
+;;; true/false/null -> the reserved symbols '__sjson_true / '__sjson_false / '__sjson_null. decode produces
+;;; symbols only for those literals, so a decoded array such as [3595241] is always a vector. encode also
+;;; accepts Alien t (true) and nil (null); it cannot tell ADT/struct values from plain vectors (both are
+;;; flat vectors at runtime), so convert those explicitly before encoding.
 
 (module exp.sjson
   (export SJNull SJTrue SJFalse sjsonatom-p sjnull-p sjtrue-p sjfalse-p
@@ -250,15 +250,36 @@
               (encode-chunks (get m k) pretty indent depth)
               (encode-map-items m (cdr ks) nil pretty indent depth)))))))
 
-  ;; Appends RFC 8259 JSON text fragments for value v onto the reversed chunk accumulator (depth <= 128). nil is
-  ;; JSON null; non-empty lists, other symbols, pairs and invalid UTF-8 strings raise errors.
+  ;; Builds the exact decimal limit by squaring, without converting a wide integer to decimal text.
+  (def- pow-int-loop (base (e i64) acc)
+    (cond
+      ((fx<= e 0) acc)
+      ((fx= e 1) (* acc base))
+      (t
+       (let ((next-acc (if (fx= (fxand e 1) 0) acc (* acc base))))
+         (pow-int-loop (* base base) (fxshr e 1) next-acc)))))
+
+  ;; Keeps common integers on the cheap path; reject wider values before formatting so our decoder can read the result.
+  (def- encode-int (v) -> str
+    (let ((negative (< v 0)))
+      (if (if negative
+            (> v -340282366920938463463374607431768211456)
+            (< v 340282366920938463463374607431768211456))
+        (str v)
+        (let ((bound (pow-int-loop 10 4300 1)))
+          (if (if negative (> v (- 0 bound)) (< v bound))
+            (str v)
+            (error "exp.sjson/encode: integer exceeds 4300 digits"))))))
+
+  ;; Appends RFC 8259 JSON text fragments for value v onto the reversed chunk accumulator (depth <= 128, integers <= 4300 digits).
+  ;; nil is JSON null; non-empty lists, other symbols, pairs and invalid UTF-8 strings raise errors.
   (def- encode-chunks (v (pretty bool) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
     (cond
       ((or (sjnull-p v) (null v)) (cons "null" chunks))
       ((or (sjtrue-p v) (eq v t)) (cons "true" chunks))
       ((sjfalse-p v) (cons "false" chunks))
       ((stringp v) (cons "\"" (cons (encode-str v) (cons "\"" chunks))))
-      ((numberp v) (cons (str v) chunks))
+      ((numberp v) (cons (encode-int v) chunks))
       ((f64p v)
        (if (f64-finite-p v)
          (cons (f64->str v) chunks)

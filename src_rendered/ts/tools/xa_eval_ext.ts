@@ -3121,8 +3121,7 @@ export function xaeMatchPat(pat: unknown, val: unknown, lenv: unknown, genv: unk
         } else if ((vecp(val) &&
           (!al_truthy(xaeRawStructP(val))) &&
           (al_len(val) === 1n) &&
-          numberp(al_at(val, 0n)) &&
-          (al_at(val, 0n) === vtag))) {
+          al_eq(al_at(val, 0n), vtag))) {
           return cons(true, lenv);
         } else {
           return null;
@@ -6080,11 +6079,7 @@ export function xaeDataFieldsLoop(vlow: unknown, fields: unknown, idx: unknown, 
       [
         sym("and"),
         [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1n))],
-        [
-          sym("and"),
-          [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0n]],
-          [sym("__xae_b_fx="), [sym("__xae_b_vec-ref"), sym("v"), 0n], vtag]
-        ]
+        [sym("__xae_b_eq"), [sym("__xae_b_vec-ref"), sym("v"), 0n], vtag]
       ]
     ];
     const body = [
@@ -6177,11 +6172,7 @@ export function xaeDataCommitLoop(vspecs: unknown, baseTag: unknown, k: unknown,
         [
           sym("and"),
           [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1n))],
-          [
-            sym("and"),
-            [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0n]],
-            [sym("__xae_b_fx="), [sym("__xae_b_vec-ref"), sym("v"), 0n], vtag]
-          ]
+          [sym("__xae_b_eq"), [sym("__xae_b_vec-ref"), sym("v"), 0n], vtag]
         ]
       ]
     ], null, g2, String(vpredsym)), g2);
@@ -6236,21 +6227,25 @@ export function xaeEvalData(args: unknown, genv: unknown): unknown {
                   sym("and"),
                   [sym("__xae_b_fx>="), [sym("__xae_b_vec-len"), sym("v")], 1n],
                   [
-                    sym("and"),
-                    [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0n]],
+                    sym("let"),
+                    [[sym("tg"), [sym("__xae_b_vec-ref"), sym("v"), 0n]]],
                     [
-                      sym("let"),
-                      [[sym("idx"), [sym("__xae_b_fx-"), [sym("__xae_b_vec-ref"), sym("v"), 0n], baseTag]]],
+                      sym("and"),
+                      [sym("__xae_b_numberp"), sym("tg")],
                       [
                         sym("and"),
-                        [sym("__xae_b_fx>="), sym("idx"), 0n],
+                        [sym("__xae_b_>="), sym("tg"), baseTag],
                         [
                           sym("and"),
-                          [sym("__xae_b_fx<"), sym("idx"), nv],
+                          [sym("__xae_b_<"), sym("tg"), al_wrap((baseTag + nv))],
                           [
                             sym("__xae_b_fx="),
                             [sym("__xae_b_vec-len"), sym("v")],
-                            [sym("__xae_b_fx+"), [sym("__xae_b_vec-ref"), [sym("quote"), avec], sym("idx")], 1n]
+                            [
+                              sym("__xae_b_fx+"),
+                              [sym("__xae_b_vec-ref"), [sym("quote"), avec], [sym("__xae_b_fx-"), sym("tg"), baseTag]],
+                              1n
+                            ]
                           ]
                         ]
                       ]
@@ -7270,6 +7265,8 @@ export function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv:
     case sym("__xae_b_fx<"):
     case sym("__xae_b_fx-"):
     case sym("__xae_b_fx+"):
+    case sym("__xae_b_>="):
+    case sym("__xae_b_<"):
     case sym("__xae_b_numberp"):
     {
       const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);

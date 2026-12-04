@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 613 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 628 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3444,7 +3444,7 @@ def xa_air_ra_rngl_transfer(vid, h, rng):
     if (ent is None):
         return map_put(rng, vid, [True, h, None, h])
     else:
-        return map_put(rng, vid, [True, h, ent[2], ent[3]])
+        return map_put(rng, vid, [True, h, ent[2], xa_air_ra_max2(h, ent[3])])
 
 # Closes at `bs` the runs of the live-in vregs `a` that are not live out of the previous block (local runs emit a
 # segment; parameters are already closed); returns `(vec rng lout nloc)`, `nloc` counting the local runs closed.
@@ -5533,6 +5533,193 @@ def xa_air_ra_build_scrub_plan(ae_list, ivs, loc_map, target, acc):
         scrub_locs = xa_air_ra_scrub_locs_for_ae(ivs, closing_rid, res_vids, live_locs, loc_map, target, {}, None)
         return xa_air_ra_build_scrub_plan(tail(ae_list), ivs, loc_map, target, cons([ae_pos, scrub_locs], acc))
 
+# Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
+# Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
+def xa_air_ra_find_pos_blk_rest(ord, blk_spans, pos):
+    if (ord is None):
+        return None
+    else:
+        sp = blk_spans.get(head(ord))
+        if ((not (sp is None)) and (pos >= head(sp)) and (pos < tail(sp))):
+            return ord
+        else:
+            return xa_air_ra_find_pos_blk_rest(tail(ord), blk_spans, pos)
+
+# Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
+def xa_air_ra_ae_mark_uses(opnds, pend, live):
+    if (opnds is None):
+        return [pend, live]
+    else:
+        v = xa_air_ra_opnd_vid(head(opnds))
+        if (v in pend):
+            return xa_air_ra_ae_mark_uses(tail(opnds), map_del(pend, v), map_put(live, v, True))
+        else:
+            return xa_air_ra_ae_mark_uses(tail(opnds), pend, live)
+
+# Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
+def xa_air_ra_ae_kill_vids(vids, pend):
+    if (vids is None):
+        return pend
+    elif (head(vids) in pend):
+        return xa_air_ra_ae_kill_vids(tail(vids), map_del(pend, head(vids)))
+    else:
+        return xa_air_ra_ae_kill_vids(tail(vids), pend)
+
+# Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
+# when nothing is pending; returns `(vec pend live steps)`.
+def xa_air_ra_ae_mscan(minsts, i, n, pend, live, steps):
+    if ((i >= n) or al_num_eq(al_len(pend), 0)):
+        return [pend, live, steps]
+    else:
+        mi = al_vec_ref(minsts, i)
+        ul = xa_air_ra_ae_mark_uses(xa_air_ra_minst_uses(mi), pend, live)
+        p1 = xa_air_ra_ae_kill_vids(xa_air_ra_liv_opnds_vids(xa_air_ra_minst_defs(mi), None), ul[0])
+        return xa_air_ra_ae_mscan(minsts, al_wrap((i + 1)), n, p1, ul[1], al_wrap((steps + 1)))
+
+# Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
+def xa_air_ra_ae_mark_ec_pairs(pairs, pend, live):
+    if (pairs is None):
+        return [pend, live]
+    else:
+        v = tail(head(pairs))
+        if (v in pend):
+            return xa_air_ra_ae_mark_ec_pairs(tail(pairs), map_del(pend, v), map_put(live, v, True))
+        else:
+            return xa_air_ra_ae_mark_ec_pairs(tail(pairs), pend, live)
+
+# Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
+def xa_air_ra_ae_mark_ecs(ecs, pend, live):
+    if (ecs is None):
+        return [pend, live]
+    else:
+        r = xa_air_ra_ae_mark_ec_pairs(nth(1, head(ecs)), pend, live)
+        return xa_air_ra_ae_mark_ecs(tail(ecs), r[0], r[1])
+
+# Pushes `(succ . pend)` worklist entries for every successor of a block that still has pending candidates.
+def xa_air_ra_ae_push_succs(succs, pend, wl):
+    if (succs is None):
+        return wl
+    else:
+        return xa_air_ra_ae_push_succs(tail(succs), pend, cons(cons(head(succs), pend), wl))
+
+# Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
+def xa_air_ra_ae_unseen(ks, seen_b, acc):
+    if (ks is None):
+        return acc
+    elif ((not (seen_b is None)) and (head(ks) in seen_b)):
+        return xa_air_ra_ae_unseen(tail(ks), seen_b, acc)
+    else:
+        return xa_air_ra_ae_unseen(tail(ks), seen_b, map_put(acc, head(ks), True))
+
+# Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
+def xa_air_ra_ae_seen_add(ks, seen_b):
+    if (ks is None):
+        return seen_b
+    else:
+        return xa_air_ra_ae_seen_add(tail(ks), map_put(({} if (seen_b is None) else seen_b), head(ks), True))
+
+# Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
+# at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
+# `steps` exceeds `budget` (the caller then falls back to the linear-span check).
+def xa_air_ra_ae_pass_loop(blks, wl, seen, live, ncand, steps, budget):
+    if ((wl is None) or (al_len(live) >= ncand)):
+        return [live, steps]
+    elif (steps > budget):
+        return None
+    else:
+        ent = head(wl)
+        b = head(ent)
+        seen_b = seen.get(b)
+        new = xa_air_ra_ae_unseen(map_keys(tail(ent)), seen_b, {})
+        if al_num_eq(al_len(new), 0):
+            return xa_air_ra_ae_pass_loop(blks, tail(wl), seen, live, ncand, al_wrap((steps + 1)), budget)
+        else:
+            blk = al_vec_ref(blks, b)
+            seen1 = map_put(seen, b, xa_air_ra_ae_seen_add(map_keys(new), seen_b))
+            p0 = xa_air_ra_ae_kill_vids(xa_air_ra_mblk_params(blk), new)
+            minsts = xa_air_ra_mblk_minsts(blk)
+            sc = xa_air_ra_ae_mscan(minsts, 0, al_len(minsts), p0, live, al_wrap((steps + 1)))
+            ec = xa_air_ra_ae_mark_ecs(xa_air_ra_mblk_edge_copies(blk), sc[0], sc[1])
+            pend = ec[0]
+            return xa_air_ra_ae_pass_loop(blks, (
+                tail(wl)
+                if al_num_eq(al_len(pend), 0)
+                else xa_air_ra_ae_push_succs(xa_air_ra_mblk_succs(blk), pend, tail(wl))
+            ), seen1, ec[1], ncand, sc[2], budget)
+
+# One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
+# scans the rest of the exit block from the instruction after the exit, then the reachable CFG. Returns `(vec live steps)`
+# with `live` the candidates used before redefinition on some path, or nil when the step budget runs out.
+def xa_air_ra_ae_live_pass(blks, ae_bid, ae_bs, ae_pos, cands, steps, budget):
+    blk = al_vec_ref(blks, ae_bid)
+    minsts = xa_air_ra_mblk_minsts(blk)
+    n = al_len(minsts)
+    i0 = al_wrap((al_wrap((ae_pos - ae_bs)) // 2))
+    sc = xa_air_ra_ae_mscan(minsts, (0 if (i0 < 0) else i0), n, cands, {}, al_wrap((steps + 1)))
+    ec = xa_air_ra_ae_mark_ecs(xa_air_ra_mblk_edge_copies(blk), sc[0], sc[1])
+    pend = ec[0]
+    if al_num_eq(al_len(pend), 0):
+        return [ec[1], sc[2]]
+    else:
+        return xa_air_ra_ae_pass_loop(blks, xa_air_ra_ae_push_succs(xa_air_ra_mblk_succs(blk), pend, None), {}, ec[1], al_len(cands), sc[2], budget)
+
+# Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
+def xa_air_ra_ae_span_cands(ivs, ae_pos, loc_map, cands, locs):
+    if (ivs is None):
+        return [cands, locs]
+    else:
+        iv = head(ivs)
+        vid = xa_air_ra_iv_vid(iv)
+        s = xa_air_ra_iv_start(iv)
+        loc = loc_map.get(vid)
+        if ((s >= 0) and
+            (s < ae_pos) and
+            al_eq(xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv)), sym("val")) and
+            (not (loc is None)) and
+            al_truthy(xa_air_ra_ranges_across_p(xa_air_ra_iv_ranges(iv), ae_pos))):
+            return xa_air_ra_ae_span_cands(tail(ivs), ae_pos, loc_map, map_put(cands, vid, True), map_put(locs, vid, loc))
+        else:
+            return xa_air_ra_ae_span_cands(tail(ivs), ae_pos, loc_map, cands, locs)
+
+# Maps the live candidate vids `ks` to the set of their locations.
+def xa_air_ra_ae_live_locs(ks, locs, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_air_ra_ae_live_locs(tail(ks), locs, map_put(acc, locs.get(head(ks)), True))
+
+# Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
+def xa_air_ra_ae_count_insts(blks, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        return xa_air_ra_ae_count_insts(blks, al_wrap((i + 1)), n, al_wrap((acc + al_wrap((1 + al_len(xa_air_ra_mblk_minsts(al_vec_ref(blks, i))))))))
+
+# Builds the `(ae-pos scrub-locs)` scrub plan for the fast allocator with one exact forward liveness pass per arena exit,
+# so cold/catch siblings laid out after an exit never suppress its scrubs. All passes share one step budget linear in the
+# function size (keeping the fallback allocator strictly O(N)); exits left once it runs out use the linear-span check.
+def xa_air_ra_build_scrub_plan_fast(ae_list, blks, ord_rem, blk_spans, ivs, loc_map, target, steps, budget, acc):
+    if (ae_list is None):
+        return reverse(acc)
+    else:
+        ae = head(ae_list)
+        ae_pos = nth(0, ae)
+        res_vids = nth(1, ae)
+        closing_rid = nth(2, ae)
+        ord1 = xa_air_ra_find_pos_blk_rest(ord_rem, blk_spans, ae_pos)
+        ae_bid = (None if (ord1 is None) else head(ord1))
+        cl = xa_air_ra_ae_span_cands(ivs, ae_pos, loc_map, {}, {})
+        cands = cl[0]
+        pass_ = (
+            None
+            if ((ae_bid is None) or (steps > budget) or al_num_eq(al_len(cands), 0))
+            else xa_air_ra_ae_live_pass(blks, ae_bid, head(blk_spans.get(ae_bid)), ae_pos, cands, steps, budget)
+        )
+        live_locs = (xa_air_ra_ae_live_locs(map_keys(pass_[0]), cl[1], {}) if (not (pass_ is None)) else ({} if al_num_eq(al_len(cands), 0) else xa_air_ra_live_across_ae_locs(ivs, ae_pos, loc_map, {})))
+        steps1 = (pass_[1] if (not (pass_ is None)) else (steps if ((ae_bid is None) or al_num_eq(al_len(cands), 0)) else al_wrap((budget + 1))))
+        scrub_locs = xa_air_ra_scrub_locs_for_ae(ivs, closing_rid, res_vids, live_locs, loc_map, target, {}, None)
+        return xa_air_ra_build_scrub_plan_fast(tail(ae_list), blks, (ord_rem if (ord1 is None) else ord1), blk_spans, ivs, loc_map, target, steps1, budget, cons([ae_pos, scrub_locs], acc))
+
 # Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
 # Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 def xa_air_ra_parcopy_tag_loc(vid, loc, vrep_m):
@@ -5819,11 +6006,7 @@ def xa_air_ra_finalize_frame_and_res_used(mode, mfn, target, order, ivinfo, ivs,
         else None
     )
     ae_list = xa_air_ra_ivinfo_arena_exits(ivinfo)
-    scrub_plan = (
-        None
-        if (ae_list is None)
-        else xa_air_ra_build_scrub_plan(ae_list, ivs, final_loc_map, target, None)
-    )
+    scrub_plan = (None if (ae_list is None) else (xa_air_ra_build_scrub_plan_fast(ae_list, blks, order, blk_spans, ivs, final_loc_map, target, 0, al_wrap((4096 + al_wrap((64 * xa_air_ra_ae_count_insts(blks, 0, al_len(blks), 0))))), None) if al_eq(mode, sym("fast")) else xa_air_ra_build_scrub_plan(ae_list, ivs, final_loc_map, target, None)))
     parcopies = (
         None
         if (al_truthy(skip_parcopy_p) or (not al_truthy(xa_air_ra_has_any_ecs_p(order, blks))))
@@ -8396,6 +8579,59 @@ def xa_air_ra_bench_suite():
         if al_truthy(xa_air_ra_cc_chain_ok_p(64, tx64))
         else None
     )
+    fast_ae_mfn = xa_air_ra_mk_mfn("fast_ae_cold", xa_air_list_to_vec(
+        [
+            xa_air_ra_mk_vreg(0, "a", "val"),
+            xa_air_ra_mk_vreg(1, "b", "val"),
+            xa_air_ra_mk_vreg(2, "r", "val")
+        ]
+    ), xa_air_list_to_vec(
+        [
+            xa_air_ra_mk_mblk(0, "entry", None, None, xa_air_list_to_vec(
+                [
+                    xa_air_ra_mk_minst("h.arena.enter", None, None, None, 16),
+                    xa_air_ra_mk_minst("l.alloc", None, [xa_air_ra_mk_def(0, sym("any"))], None, 257),
+                    xa_air_ra_mk_minst("l.alloc", None, [xa_air_ra_mk_def(1, sym("any"))], None, 257),
+                    xa_air_ra_mk_minst("br", [xa_air_ra_mk_use(0, sym("any"))], None, None, 0)
+                ]
+            ), [1, 2], None),
+            xa_air_ra_mk_mblk(1, "mid", None, None, xa_air_list_to_vec(
+                [
+                    xa_air_ra_mk_minst("h.arena.exit", [xa_air_ra_mk_use(0, sym("any"))], [xa_air_ra_mk_def(2, sym("any"))], None, 33),
+                    xa_air_ra_mk_minst("jmp", None, None, None, 0)
+                ]
+            ), [3], None),
+            xa_air_ra_mk_mblk(2, "cold", True, None, xa_air_list_to_vec([xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(1, sym("any"))], None, None, 0)]), None, None),
+            xa_air_ra_mk_mblk(3, "exit", None, None, xa_air_list_to_vec([xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(2, sym("any"))], None, None, 0)]), None, None)
+        ]
+    ), True, None, None)
+    fast_ae_x64 = xa_air_ra_allocate_fast(fast_ae_mfn, tx64)
+    fast_ae_a64 = xa_air_ra_allocate_fast(fast_ae_mfn, ta64)
+    fast_ae_chk_x64 = xa_air_ra_check_result(fast_ae_mfn, tx64, fast_ae_x64)
+    fast_ae_chk_a64 = xa_air_ra_check_result(fast_ae_mfn, ta64, fast_ae_a64)
+    fast_ae_iv = xa_air_ra_res_ivinfo(fast_ae_x64)
+    fast_ae_lin_plan = xa_air_ra_build_scrub_plan(xa_air_ra_ivinfo_arena_exits(fast_ae_iv), xa_air_ra_ivinfo_ivs(fast_ae_iv), xa_air_ra_res_loc_map(fast_ae_x64), tx64, None)
+    fast_ae_b0_plan = xa_air_ra_build_scrub_plan_fast(xa_air_ra_ivinfo_arena_exits(fast_ae_iv), xa_air_ra_mfn_blks(fast_ae_mfn), xa_air_ra_res_order(fast_ae_x64), xa_air_ra_ivinfo_blk_spans(fast_ae_iv), xa_air_ra_ivinfo_ivs(fast_ae_iv), xa_air_ra_res_loc_map(fast_ae_x64), tx64, 0, 0, None)
+    fast_ae_ok = (
+        (
+            (
+                (
+                    (
+                        al_equal(fast_ae_b0_plan, fast_ae_lin_plan) and
+                        al_bool((not al_equal(xa_air_ra_res_scrub_plan(fast_ae_x64), fast_ae_lin_plan)))
+                    )
+                    if al_truthy(nth(0, fast_ae_chk_a64))
+                    else None
+                )
+                if al_truthy(nth(0, fast_ae_chk_x64))
+                else None
+            )
+            if al_equal(xa_air_ra_res_order(fast_ae_a64), [0, 1, 3, 2])
+            else None
+        )
+        if al_equal(xa_air_ra_res_order(fast_ae_x64), [0, 1, 3, 2])
+        else None
+    )
     return [
         (
             (
@@ -8423,23 +8659,27 @@ def xa_air_ra_bench_suite():
                                                                                                     (
                                                                                                         (
                                                                                                             (
-                                                                                                                (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
-                                                                                                                if al_truthy(nth(1, b_stress_x64))
+                                                                                                                (
+                                                                                                                    (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
+                                                                                                                    if al_truthy(nth(1, b_stress_x64))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(nth(0, b_stress_x64))
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(nth(0, b_stress_x64))
+                                                                                                            if (nth(0, neg_chk) is None)
                                                                                                             else None
                                                                                                         )
-                                                                                                        if (nth(0, neg_chk) is None)
+                                                                                                        if al_truthy(xa_air_ra_compact_crossing_test(ta64))
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_truthy(xa_air_ra_compact_crossing_test(ta64))
+                                                                                                    if al_truthy(xa_air_ra_compact_crossing_test(tx64))
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(tx64))
+                                                                                                if al_truthy(xa_air_ra_spill_homes_test())
                                                                                                 else None
                                                                                             )
-                                                                                            if al_truthy(xa_air_ra_spill_homes_test())
+                                                                                            if al_truthy(fast_ae_ok)
                                                                                             else None
                                                                                         )
                                                                                         if al_truthy(cc_chain_ok)
@@ -8514,6 +8754,7 @@ def xa_air_ra_bench_suite():
         [sym("raw-root"), raw_root_ok],
         [sym("liv-bm-eq"), liv_eq_ok],
         [sym("cc-chain"), cc_chain_ok],
+        [sym("fast-ae"), fast_ae_ok, fast_ae_chk_x64, fast_ae_chk_a64],
         [sym("neg-caught"), al_bool((nth(0, neg_chk) is None))],
         [sym("stress-x64"), b_stress_x64],
         [sym("stress-a64"), b_stress_a64]

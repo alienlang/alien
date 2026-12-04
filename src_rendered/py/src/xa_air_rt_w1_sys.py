@@ -18355,7 +18355,6 @@ def xa_air_rt_w1s_proc_routines():
                                             [sym("dbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2048]]],
                                             [sym("pfd"), sym("ptr"), [sym("alloca"), 8]],
                                             [sym("ts"), sym("ptr"), [sym("alloca"), 16]],
-                                            [sym("drained"), sym("i64"), 0],
                                             [sym("poll_ms"), sym("i64"), 5]
                                         ],
                                         [
@@ -18416,9 +18415,7 @@ def xa_air_rt_w1s_proc_routines():
                                                         sym("let"),
                                                         [[sym("rc"), sym("i64"), [sym("sys"), sym("read"), sym("out_r"), sym("dbuf"), 2048]]],
                                                         [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
-                                                        [sym("if"), [sym("<="), sym("rc"), 0], [sym("break")]],
-                                                        [sym("set!"), sym("drained"), [sym("+"), sym("drained"), sym("rc")]],
-                                                        [sym("if"), [sym(">="), sym("drained"), 2097152], [sym("break")]]
+                                                        [sym("if"), [sym("<="), sym("rc"), 0], [sym("break")]]
                                                     ]
                                                 ]
                                             ]
