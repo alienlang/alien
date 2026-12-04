@@ -182,6 +182,32 @@
                 (print "  [OK] Gate 1: Pure OpenAI codec + SSE round-trip + UTF-8 stop-string + path traversal")
                 t))))))))
 
+;; Checks client argument boundaries and the exact sorted-key SSE wire contract.
+(def- test-codec-boundaries! () -> bool !io
+  (assert-err "zero max_tokens" (oai/parse-completions-request "{\"prompt\":\"a\",\"max_tokens\":0}" "tiny" nil))
+  (assert-err "negative max_tokens" (oai/parse-completions-request "{\"prompt\":\"a\",\"max_tokens\":-1}" "tiny" nil))
+  (assert-err "out-of-range max_tokens" (oai/parse-completions-request "{\"prompt\":\"a\",\"max_tokens\":65537}" "tiny" nil))
+  (assert-err "missing prompt" (oai/parse-completions-request "{}" "tiny" nil))
+  (assert-err "empty model" (oai/parse-completions-request "{\"prompt\":\"a\",\"model\":\"\"}" "tiny" nil))
+  (assert-err "negative temperature" (oai/parse-completions-request "{\"prompt\":\"a\",\"temperature\":-1}" "tiny" nil))
+  (assert-err "invalid top_p" (oai/parse-completions-request "{\"prompt\":\"a\",\"top_p\":0}" "tiny" nil))
+  (assert-err "invalid stop" (oai/parse-completions-request "{\"prompt\":\"a\",\"stop\":[\"\"]}" "tiny" nil))
+  (assert-err "HF config is not an object" (mdl/infer-parse-hf-config "[]"))
+  (let* ((content (cat "a\n\"λ" (bytes-byte 128)))
+         (expected (cat "data: " (sjson/encode
+           (map "id" "r\"1" "created" 0 "model" "a\nmodel" "object" "chat.completion.chunk"
+                "choices" (vec (map "index" 0 "delta" (map "role" "assistant" "content" (oai/utf8-sanitize content))
+                                    "finish_reason" (sjson/json-null))))) "\n\n")))
+    (assert-eq "chat SSE sorted JSON parity" expected
+      (oai/format-chat-sse-chunk "r\"1" 0 "a\nmodel" "assistant" content nil)))
+  (let* ((st (oai/stop-buffer-init (list "é!")))
+         (x (oai/stop-buffer-push st (cat "ok" (bytes-byte 195))))
+         (y (oai/stop-buffer-push (car x) (cat (bytes-byte 169) "!unused"))))
+    (assert-eq "stop over split UTF-8" "ok" (cat (cdr x) (cdr y)))
+    (assert-eq "matched UTF-8 stop" "é!" (oai/stopbufferstate-matched-stop (car y))))
+  (print "  [OK] Codec request boundaries and exact SSE bytes")
+  t)
+
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live alien-ml-rt HF model load + dense parity + quantized modes
 ;; ---------------------------------------------------------------------------
@@ -445,6 +471,35 @@
           (print "  [OK] Gate 3: Continuous batching (mixed chunked prefill + decode)")
           t)))))
 
+;; Exercises unequal cache positions and verifies that cancelling and acknowledging releases request state.
+(def- test-request-lifecycle! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (make-tiny-llama-cfg))
+         (e (assert-ok "lifecycle init" (eng/infer-engine-init-live! sess cfg (make-tiny-llama-params 42) 'none 64 4 t)))
+         (scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 nil nil))
+         (p0 (list 1 5 10))
+         (p1 (list 3 7 8 9 10 5 1 7 11))
+         (r0 (assert-ok "single short" (eng/infer-generate-batch! e (list p0) "" scfg nil 6)))
+         (r1 (assert-ok "single long" (eng/infer-generate-batch! (car r0) (list p1) "" scfg nil 6)))
+         (both (assert-ok "mixed prefill + decode" (eng/infer-generate-batch! (car r1) (list p0 p1) "" scfg nil 6)))
+         (out (cdr both))
+         (s0 (assert-ok "pending start" (eng/infer-submit-request! (car both) p1 "" scfg nil 6)))
+         (rid (cdr s0))
+         (active (assert-ok "step active" (eng/infer-step-scheduler! (car s0))))
+         (gone (assert-ok "cancel active" (eng/infer-cancel-request! active rid)))
+         (forgot (assert-ok "forget cancelled" (eng/infer-forget-request gone rid))))
+    (assert-eq "short unaffected by long prefill" (eng/rolloutresult-gen-ids (car (cdr r0)))
+      (eng/rolloutresult-gen-ids (car out)))
+    (assert-eq "long unaffected by short decode" (eng/rolloutresult-gen-ids (car (cdr r1)))
+      (eng/rolloutresult-gen-ids (nth 1 out)))
+    (assert-err "forget active" (eng/infer-forget-request active rid))
+    (assert-err "poll after acknowledgement" (eng/infer-poll-request forgot rid))
+    (assert-err "context too long" (eng/infer-submit-request! forgot p1 "" scfg nil 65))
+    (assert-err "invalid prompt ID" (eng/infer-submit-request! forgot (list 32) "" scfg nil 2))
+    (assert-eq "no retained synchronous requests" 0 (len (eng/inferengine-requests forgot)))
+    (assert-ok "lifecycle teardown" (eng/infer-engine-teardown! forgot))
+    (print "  [OK] Mixed prefill/decode parity and request lifecycle")
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Gate 3b: Fork-rollouts (fork-shared-tokens > 0)
 ;; ---------------------------------------------------------------------------
@@ -477,7 +532,7 @@
 ;; Gate 4: Multi-tenant LoRA isolation + hot-swap drain
 ;; ---------------------------------------------------------------------------
 
-;; Tests that two different LoRA adapters produce distinct outputs and hot-swap drains.
+;; Checks adapter admission and hot-swap drain. The forward path does not apply LoRA deltas yet.
 (def- test-lora-isolation! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((cfg (make-tiny-llama-cfg))
          (params (make-tiny-llama-params 42))
@@ -518,7 +573,7 @@
                    (gen-b (eng/rolloutresult-gen-ids rb0))
                    ;; Adapters should produce distinct outputs
                    (cached-b (eng/rolloutresult-cached-prefix-tokens rb0)))
-              ;; Assert LoRA adapters generated tokens
+              ;; Assert LoRA adapters generated tokens and keep namespaces isolated
               (assert-true "adapter_a generated tokens" (fx> (list-len gen-a) 0))
               (assert-true "adapter_b generated tokens" (fx> (list-len gen-b) 0))
               ;; Assert zero cross-tenant Radix prefix sharing
@@ -552,7 +607,7 @@
                              (is-fin (car (cdr poll-info))))
                         (assert-true "hot-swap request finished" is-fin)
                         (assert-ok "lora+hotswap teardown" (eng/infer-engine-teardown! eng9))
-                        (print "  [OK] Gate 4: Multi-tenant LoRA divergence + zero Radix cross-sharing + mid-stream hot-swap drain")
+                        (print "  [OK] Gate 4: Adapter admission + namespace isolation + weight hot-swap drain")
                         t))))))))))))
 
 ;; Runs scheduler steps until a request finishes or hits the iteration limit.
@@ -687,12 +742,9 @@
           (let* ((gen-res (cdr rgen))
                  (eng2 (car gen-res)))
             (assert-ok "teardown" (eng/infer-engine-teardown! eng2))
-            ;; STRICT assertion: active_handles must be exactly 0 after teardown.
-            (let* ((info (assert-ok "post-teardown rt-info" (rt/rt-info sess)))
-                   (ah-str (map-get-or info "active_handles" "99")))
-              (assert-eq "post-teardown active_handles == 0" "0" ah-str)
-              (print "  [OK] Gate 7: post-teardown active_handles = 0 (STRICT)")
-              t)))))))
+            (assert-handles! "post-teardown" sess "0")
+            (print "  [OK] Gate 7: post-teardown active_handles = 0 (STRICT)")
+            t))))))
 
 ;; ---------------------------------------------------------------------------
 ;; C11 daemon build helper
@@ -726,6 +778,7 @@
               (print "=== M9-D Serve E2E Test Suite ===")
               ;; Gate 1: Pure tests (no daemon needed)
               (test-pure-openai-codec!)
+              (test-codec-boundaries!)
               ;; Gates 2-5, 7: Need live alien-ml-rt daemon
               (let* ((gcc-bin (sh/sys-which "gcc")))
                 (if (null gcc-bin)
@@ -743,6 +796,7 @@
                               (test-quantized-modes! sess)
                               ;; Gate 3: Continuous batching
                               (test-continuous-batching! sess)
+                              (test-request-lifecycle! sess)
                               (test-fork-rollouts! sess)
                               ;; Gate 4: LoRA isolation + hot-swap drain
                               (test-lora-isolation! sess)

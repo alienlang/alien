@@ -163,7 +163,7 @@
              (pv1
                (cond
                  ((eq ety 'bool)
-                  (pvec-push pv (if (or (null v) (and (numberp v) (fx= v 0))) 0 1)))
+                  (pvec-push pv (if (or (null v) (and (numberp v) (= v 0))) 0 1)))
                  ((eq ety 'f32) (push-u32-le pv (bc/f32-to-bits v)))
                  ((eq ety 'f64) (push-u64-le pv (bc/f64-to-bits v)))
                  ((or (eq ety 'i32) (eq ety 'u32))
@@ -212,11 +212,20 @@
       ((pairp val) (num/u64-make (car val) (cdr val)))
       (t (num/u64-from-fixnum val))))
 
+  ;; Finds an existing sparse GMemBuf id for an auto-id SimBuf sharing backing data identity.
+  (def- find-auto-bid ((seen (list any)) (data any)) -> i64
+    (if (null seen)
+      -1
+      (let ((entry (car seen)))
+        (if (eq (car entry) data)
+          (cdr entry)
+          (find-auto-bid (cdr seen) data)))))
+
   ;; Binds PTX kernel params against positional sim-arg-slice / sim-arg-scalar args.
   ;; Uses sparse buffer IDs (stride 0x100000) to prevent cross-buffer pointer carry/borrow,
-  ;; and aliases slice arguments sharing the same non-negative SimBuf id.
+  ;; and aliases slice arguments sharing the same non-negative SimBuf id or auto-id backing data.
   (def- bind-params ((params (list any)) (args (list any)) (next-id i64)
-                     (pmap any) (gmem any) (alias-map any)
+                     (pmap any) (gmem any) (alias-map any) (seen (list any))
                      (slice-names (list any)) (err-id i64)) -> (pair sym any)
     (if (null params)
       (if (null args)
@@ -231,7 +240,7 @@
                   (ebuf (make-gmembuf eid -1 'u32 1 (pvec-fill 4 0 (pvec-empty))))
                   (pmap1 (put pmap pname (num/u64-make 0 eid)))
                   (gmem1 (put gmem eid ebuf)))
-             (bind-params (cdr params) args (fx+ next-id 1) pmap1 gmem1 alias-map slice-names eid)))
+             (bind-params (cdr params) args (fx+ next-id 1) pmap1 gmem1 alias-map seen slice-names eid)))
           ((null args) (cons 'err "PTX launch: too few arguments"))
           (t
            (let* ((arg (car args))
@@ -243,21 +252,25 @@
                   (let* ((p-len (cadr params))
                          (buf (nth 2 arg))
                          (orig-id (sim/simbuf-id buf))
+                         (bdata (sim/simbuf-data buf))
                          (ety (sim/simbuf-elem-ty buf))
-                         (n (pvec-len (sim/simbuf-data buf)))
-                         (base-name (strip-ptr-param-name pname)))
-                    (if (and (fx>= orig-id 0) (has alias-map orig-id))
-                      (let* ((bid (get alias-map orig-id))
-                             (gb (get gmem bid)))
+                         (n (pvec-len bdata))
+                         (base-name (strip-ptr-param-name pname))
+                         (existing-bid
+                           (if (fx>= orig-id 0)
+                             (if (has alias-map orig-id) (get alias-map orig-id) -1)
+                             (find-auto-bid seen bdata))))
+                    (if (not (fx= existing-bid -1))
+                      (let ((gb (get gmem existing-bid)))
                         (if (or (not (eq (gmembuf-elem-ty gb) ety))
                                 (not (fx= (gmembuf-n-elems gb) n)))
                           (cons 'err "PTX launch: aliased SimBuf elem-ty or length mismatch")
-                          (let* ((pmap1 (put (put pmap pname (num/u64-make 0 bid))
-                                             (pp/ptxparam-name p-len)
-                                             (num/u64-from-fixnum n))))
+                          (let ((pmap1 (put (put pmap pname (num/u64-make 0 existing-bid))
+                                            (pp/ptxparam-name p-len)
+                                            (num/u64-from-fixnum n))))
                             (bind-params (cddr params) (cdr args) next-id
-                                         pmap1 gmem alias-map
-                                         (cons (cons base-name bid) slice-names)
+                                         pmap1 gmem alias-map seen
+                                         (cons (cons base-name existing-bid) slice-names)
                                          err-id))))
                       (let* ((bid (fx* next-id 1048576))
                              (gbuf (make-gmembuf bid orig-id ety n (simbuf-to-bytes buf)))
@@ -265,16 +278,17 @@
                                          (pp/ptxparam-name p-len)
                                          (num/u64-from-fixnum n)))
                              (gmem1 (put gmem bid gbuf))
-                             (alias1 (if (fx>= orig-id 0) (put alias-map orig-id bid) alias-map)))
+                             (alias1 (if (fx>= orig-id 0) (put alias-map orig-id bid) alias-map))
+                             (seen1 (if (fx< orig-id 0) (cons (cons bdata bid) seen) seen)))
                         (bind-params (cddr params) (cdr args) (fx+ next-id 1)
-                                     pmap1 gmem1 alias1
+                                     pmap1 gmem1 alias1 seen1
                                      (cons (cons base-name bid) slice-names)
                                      err-id))))))
                ((eq tag 'sim-scalar)
                 (let* ((val (norm-scalar-param pty (cadr arg) (nth 2 arg)))
                        (pmap1 (put pmap pname val)))
                   (bind-params (cdr params) (cdr args) next-id
-                               pmap1 gmem alias-map slice-names err-id)))
+                               pmap1 gmem alias-map seen slice-names err-id)))
                (t (cons 'err "PTX launch: invalid argument tag")))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1454,9 +1468,85 @@
              (sb (gmembuf-to-simbuf (get gmem bid))))
         (build-out-bufs (cdr slice-names) gmem (put acc name sb)))))
 
-  ;; Launches a PTX program string with explicit grid/block dims and positional args.
-  (def ptx-launch ((ptx-str str) (grid-dims (list i64)) (block-dims (list i64))
-                   (args (list any)) (step-budget i64)) -> (pair sym any)
+  ;; Converts a (san-name . bid) association list into a map.
+  (def- slice-names-to-map ((xs (list any)) (acc any)) -> any
+    (if (null xs)
+      acc
+      (let ((e (car xs)))
+        (slice-names-to-map (cdr xs) (put acc (car e) (cdr e))))))
+
+  ;; Maps each GirParam slice name to its bound sparse buffer id from san-pbid.
+  (def- build-kernel-pbid ((params (list ir/GirParam)) (san-pbid any) (acc any)) -> (pair sym any)
+    (if (null params)
+      (cons 'ok acc)
+      (let* ((p (car params))
+             (kind (ir/girparam-kind p)))
+        (if (or (eq kind 'slice-ro) (eq kind 'slice-mut))
+          (let* ((orig (ir/girparam-name p))
+                 (san (ptx-ident-local orig)))
+            (if (has san-pbid san)
+              (build-kernel-pbid (cdr params) san-pbid (put acc orig (get san-pbid san)))
+              (cons 'err (cat "PTX launch: missing bound slice param for " orig))))
+          (build-kernel-pbid (cdr params) san-pbid acc)))))
+
+  ;; Returns t iff (ro . mut) is explicitly declared in the kernel's :alias list.
+  (def- alias-pair-declared-p ((aliases (list (pair str str))) (ro str) (mut str)) -> bool
+    (cond
+      ((null aliases) nil)
+      ((and (equal (car (car aliases)) ro) (equal (cdr (car aliases)) mut)) t)
+      (t (alias-pair-declared-p (cdr aliases) ro mut))))
+
+  ;; Verifies slice parameter p1 shares a buffer with no later slice parameter in rest unless both are
+  ;; read-only or the (ro . mut) pair is :alias-declared, matching simt_sim.aln.
+  (def- check-alias-against ((p1 ir/GirParam) (rest (list ir/GirParam)) (pbid any)
+                             (aliases (list (pair str str)))) -> (pair sym any)
+    (if (null rest)
+      (cons 'ok nil)
+      (let* ((p2 (car rest))
+             (k1 (ir/girparam-kind p1))
+             (k2 (ir/girparam-kind p2)))
+        (if (or (eq k1 'scalar) (eq k2 'scalar))
+          (check-alias-against p1 (cdr rest) pbid aliases)
+          (let* ((n1 (ir/girparam-name p1))
+                 (n2 (ir/girparam-name p2)))
+            (cond
+              ((or (not (fx= (get pbid n1) (get pbid n2)))
+                   (and (not (eq k1 'slice-mut)) (not (eq k2 'slice-mut))))
+               (check-alias-against p1 (cdr rest) pbid aliases))
+              ((or (and (eq k1 'slice-ro) (eq k2 'slice-mut) (alias-pair-declared-p aliases n1 n2))
+                   (and (eq k2 'slice-ro) (eq k1 'slice-mut) (alias-pair-declared-p aliases n2 n1)))
+               (check-alias-against p1 (cdr rest) pbid aliases))
+              (t
+               (cons 'err (cat "PTX launch: aliasing violation between " n1 " and " n2
+                               " (declare (ro mut) in :alias or pass disjoint buffers)")))))))))
+
+  ;; Enforces non-overlap of slice arguments unless declared in :alias, matching simt_sim.aln.
+  (def- check-sim-aliases ((ps (list ir/GirParam)) (pbid any) (aliases (list (pair str str)))) -> (pair sym any)
+    (if (null ps)
+      (cons 'ok nil)
+      (let ((r (check-alias-against (car ps) (cdr ps) pbid aliases)))
+        (if (eq (car r) 'err)
+          r
+          (check-sim-aliases (cdr ps) pbid aliases)))))
+
+  ;; Re-keys an output buffer map from sanitized PTX names to GirParam names.
+  (def- rekey-out-bufs ((params (list any)) (raw-bufs any) (acc any)) -> any
+    (if (null params)
+      acc
+      (let* ((p (car params))
+             (kind (ir/girparam-kind p)))
+        (if (or (eq kind 'slice-ro) (eq kind 'slice-mut))
+          (let* ((orig (ir/girparam-name p))
+                 (san (ptx-ident-local orig))
+                 (acc1 (if (has raw-bufs san)
+                         (put acc orig (get raw-bufs san))
+                         acc)))
+            (rekey-out-bufs (cdr params) raw-bufs acc1))
+          (rekey-out-bufs (cdr params) raw-bufs acc)))))
+
+  ;; Shared PTX launch core; when gir-kernel-opt is non-nil, enforces :alias rules and re-keys outputs.
+  (def- ptx-launch-core ((ptx-str str) (grid-dims (list i64)) (block-dims (list i64))
+                         (args (list any)) (step-budget i64) (gir-kernel-opt any)) -> (pair sym any)
     (if (or (not (fx= (length grid-dims) 3)) (not (fx= (length block-dims) 3)))
       (cons 'err "PTX launch: grid-dims and block-dims must be 3-element lists")
       (let* ((nx (car grid-dims))
@@ -1478,50 +1568,50 @@
                         (fx> (fx* (fx* bx by) bz) (fx* (fx* mx my) mz)))
                   (cons 'err "PTX launch: block dimensions exceed declared .maxntid")
                   (let* ((bind-res (bind-params (pp/ptxprog-params prog) args 1
-                                                (make-map) (make-map) (make-map) nil -1)))
+                                                (make-map) (make-map) (make-map) nil nil -1)))
                     (if (eq (car bind-res) 'err)
                       bind-res
                       (let* ((pmap (car (cdr bind-res)))
                              (gmem0 (cadr (cdr bind-res)))
                              (slice-names (nth 2 (cdr bind-res)))
                              (err-id (nth 3 (cdr bind-res)))
-                             (run-res (run-grid-loop prog pmap nx ny nz bx by bz
-                                                     0 0 0 gmem0 step-budget)))
-                        (if (eq (car run-res) 'err)
-                          run-res
-                          (let* ((gmem1 (cdr run-res))
-                                 (err-flag (if (fx< err-id 0)
-                                             0
-                                             (read-u32-le (gmembuf-bytes (get gmem1 err-id)) 0)))
-                                 (out-bufs (build-out-bufs slice-names gmem1 (make-map))))
-                            (cons 'ok (list err-flag out-bufs)))))))))))))))
+                             (alias-res
+                               (if (null gir-kernel-opt)
+                                 (cons 'ok nil)
+                                 (let* ((san-pbid (slice-names-to-map slice-names (make-map)))
+                                        (rpb (build-kernel-pbid (ir/girkernel-params gir-kernel-opt)
+                                                                san-pbid (make-map))))
+                                   (if (eq (car rpb) 'err)
+                                     rpb
+                                     (check-sim-aliases (ir/girkernel-params gir-kernel-opt)
+                                                        (cdr rpb)
+                                                        (ir/girkernel-aliases gir-kernel-opt)))))))
+                        (if (eq (car alias-res) 'err)
+                          alias-res
+                          (let* ((run-res (run-grid-loop prog pmap nx ny nz bx by bz
+                                                         0 0 0 gmem0 step-budget)))
+                            (if (eq (car run-res) 'err)
+                              run-res
+                              (let* ((gmem1 (cdr run-res))
+                                     (err-flag (if (fx< err-id 0)
+                                                 0
+                                                 (read-u32-le (gmembuf-bytes (get gmem1 err-id)) 0)))
+                                     (raw-bufs (build-out-bufs slice-names gmem1 (make-map)))
+                                     (out-bufs (if (null gir-kernel-opt)
+                                                 raw-bufs
+                                                 (rekey-out-bufs (ir/girkernel-params gir-kernel-opt)
+                                                                 raw-bufs (make-map)))))
+                                (cons 'ok (list err-flag out-bufs)))))))))))))))))
 
-  ;; Re-keys an output buffer map from sanitized PTX names to GirParam names.
-  (def- rekey-out-bufs ((params (list any)) (raw-bufs any) (acc any)) -> any
-    (if (null params)
-      acc
-      (let* ((p (car params))
-             (kind (ir/girparam-kind p)))
-        (if (or (eq kind 'slice-ro) (eq kind 'slice-mut))
-          (let* ((orig (ir/girparam-name p))
-                 (san (ptx-ident-local orig))
-                 (acc1 (if (has raw-bufs san)
-                         (put acc orig (get raw-bufs san))
-                         acc)))
-            (rekey-out-bufs (cdr params) raw-bufs acc1))
-          (rekey-out-bufs (cdr params) raw-bufs acc)))))
+  ;; Launches a PTX program string with explicit grid/block dims and positional args.
+  (def ptx-launch ((ptx-str str) (grid-dims (list i64)) (block-dims (list i64))
+                   (args (list any)) (step-budget i64)) -> (pair sym any)
+    (ptx-launch-core ptx-str grid-dims block-dims args step-budget nil))
 
-  ;; Launches PTX for a GirKernel using its block dims and original param names.
+  ;; Launches PTX for a GirKernel using its block dims, :alias rules, and original param names.
   (def ptx-launch-for-kernel ((ptx-str str) (gir-kernel any) (grid-dims (list i64))
                               (args (list any)) (step-budget i64)) -> (pair sym any)
-    (let* ((block-dims (list (ir/girkernel-bx gir-kernel)
-                             (ir/girkernel-by gir-kernel)
-                             (ir/girkernel-bz gir-kernel)))
-           (res (ptx-launch ptx-str grid-dims block-dims args step-budget)))
-      (if (eq (car res) 'err)
-        res
-        (let* ((err-flag (car (cdr res)))
-               (raw-bufs (cadr (cdr res)))
-               (rekeyed (rekey-out-bufs (ir/girkernel-params gir-kernel)
-                                        raw-bufs (make-map))))
-          (cons 'ok (list err-flag rekeyed)))))))
+    (let ((block-dims (list (ir/girkernel-bx gir-kernel)
+                            (ir/girkernel-by gir-kernel)
+                            (ir/girkernel-bz gir-kernel))))
+      (ptx-launch-core ptx-str grid-dims block-dims args step-budget gir-kernel))))

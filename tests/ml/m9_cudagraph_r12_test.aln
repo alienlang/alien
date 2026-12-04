@@ -1,0 +1,168 @@
+#!/usr/bin/env alien-run
+;;; Host regressions for CUDA launch geometry, graph lifetimes and RecSys validation.
+(import exp.ml.cuda_graph :as cg)
+(import exp.ml.cuda_ops :as ops)
+(import exp.ml.runtime :as rt)
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Fails with the name of the invariant that did not hold.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "M9 CUDA graph: " label))))
+
+;; Unwraps a result without concealing a host or driver error.
+(def- expect-ok ((label str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
+
+;; Engine-level checks with a CPU fake driver, including fault injection.
+(def- harness () -> str
+  (cat "#define main rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "#include <assert.h>\n"
+       "struct CUstream_st { int unused; };\n"
+       "struct CUgraph_st { int unused; };\n"
+       "struct CUgraphExec_st { int unused; };\n"
+       "static struct CUstream_st stream;\n"
+       "static struct CUgraph_st graph;\n"
+       "static struct CUgraphExec_st exec;\n"
+       "static int destroys, launches, fail_at;\n"
+       "static bool capture_invalid, fail_instantiate, fail_sync;\n"
+       "static CUresult sync_mock(CUstream s) { assert(s == &stream); return fail_sync ? 1 : 0; }\n"
+       "static CUresult begin_mock(CUstream s, CUstreamCaptureMode m) {\n"
+       "  assert(s == &stream && m == CU_STREAM_CAPTURE_MODE_THREAD_LOCAL); return 0;\n"
+       "}\n"
+       "static CUresult end_mock(CUstream s, CUgraph *g) {\n"
+       "  assert(s == &stream); *g = capture_invalid ? NULL : &graph;\n"
+       "  return capture_invalid ? RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED : 0;\n"
+       "}\n"
+       "static CUresult instantiate_mock(CUgraphExec *e, CUgraph g, unsigned long long flags) {\n"
+       "  assert(g == &graph && flags == 0); *e = fail_instantiate ? NULL : &exec;\n"
+       "  return fail_instantiate ? 1 : 0;\n"
+       "}\n"
+       "static CUresult destroy_graph_mock(CUgraph g) { assert(g == &graph); return 0; }\n"
+       "static CUresult destroy_exec_mock(CUgraphExec e) { assert(e == &exec); ++destroys; return 0; }\n"
+       "static CUresult launch_mock(CUgraphExec e, CUstream s) {\n"
+       "  assert(e == &exec && s == &stream); return ++launches == fail_at ? 1 : 0;\n"
+       "}\n"
+       "static CUresult upload_mock(CUdeviceptr dst, const void *src, size_t n) {\n"
+       "  (void)dst; (void)src; (void)n; abort();\n"
+       "}\n"
+       "static CUresult memset_mock(CUdeviceptr dst, unsigned int word, size_t n, CUstream s) {\n"
+       "  assert(dst == 256 && word == 0x8a341200u && n == 1 && s == &stream); return 0;\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc > 1) return rt_daemon_main(argc, argv);\n"
+       "  char code[64], msg[256];\n"
+       "  RtState *st = calloc(1, sizeof(*st)); assert(st);\n"
+       "  st->is_cuda = st->cu.loaded = true; st->cu.stream = &stream;\n"
+       "  st->cu.cuStreamSynchronize = sync_mock; st->cu.cuStreamBeginCapture_v2 = begin_mock;\n"
+       "  st->cu.cuStreamEndCapture = end_mock; st->cu.cuGraphInstantiateWithFlags = instantiate_mock;\n"
+       "  st->cu.cuGraphDestroy = destroy_graph_mock; st->cu.cuGraphExecDestroy = destroy_exec_mock;\n"
+       "  st->cu.cuGraphLaunch = launch_mock; st->cu.cuMemcpyHtoD_v2 = upload_mock;\n"
+       "  st->cu.cuMemsetD32Async = memset_mock;\n"
+       "  st->active_handles = st->last_new_slot = 1;\n"
+       "  st->slots[1] = (RtSlot){ .in_use = true, .is_cuda = true, .gen = 2, .dev_ptr = 256,\n"
+       "                           .dtype = DT_F32, .numel = 4, .nbytes = 16 };\n"
+       "  st->cu_pool[0] = (CudaPoolEntry){ .dev_ptr = 512, .alloc_bytes = 256 };\n"
+       "  st->cu_pool_len = 1; st->cu_pool_bytes = 256;\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  const uint8_t src[] = {0, 0x12, 0x34, 0x8a};\n"
+       "  assert(rt_cuda_upload_bytes_cap_safe(st, 256, src, sizeof(src)) == CUDA_SUCCESS);\n"
+       "  int id = rt_cgraph_end(st, code, msg, sizeof(msg)); assert(id > 0 && st->cu_pool_len == 0);\n"
+       "  assert(rt_cgraph_run(st, id, false, 8, code, msg, sizeof(msg)));\n"
+       "  assert(launches == 8 && st->cuda_launches == 8);\n"
+       "  assert(!rt_cgraph_run(st, id, false, 0, code, msg, sizeof(msg)));\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_cgraph_free(st, id, code, msg, sizeof(msg)) && destroys == 0);\n"
+       "  capture_invalid = true;\n"
+       "  assert(rt_cgraph_end(st, code, msg, sizeof(msg)) == -1 && !st->poisoned);\n"
+       "  capture_invalid = false;\n"
+       "  st->slots[1].gen = 3; ++st->cuda_reuses;\n"
+       "  assert(!rt_cgraph_run(st, id, false, 1, code, msg, sizeof(msg)));\n"
+       "  assert(strcmp(code, \"ERR_STALE_HANDLE\") == 0 && launches == 8);\n"
+       "  assert(rt_cgraph_free(st, id, code, msg, sizeof(msg)));\n"
+       "  assert(destroys == 1 && st->cu_pool_len == 1);\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  fail_instantiate = true; assert(rt_cgraph_end(st, code, msg, sizeof(msg)) < 0);\n"
+       "  assert(destroys == 1 && st->cu_pool_len == 1); fail_instantiate = false;\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  uint8_t large[1028] = {0};\n"
+       "  assert(rt_cuda_upload_bytes_cap_safe(st, 256, large, sizeof(large)) == RT_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);\n"
+       "  assert(rt_cgraph_end(st, code, msg, sizeof(msg)) < 0);\n"
+       "  assert(destroys == 1 && st->cu_pool_len == 1);\n"
+       "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
+       "  int id2 = rt_cgraph_end(st, code, msg, sizeof(msg)); assert(id2 > 0 && id2 != id);\n"
+       "  assert(!rt_cgraph_free(st, id, code, msg, sizeof(msg)) && destroys == 1);\n"
+       "  RtSlot a = st->slots[1], b = a; b.dtype = DT_I32; b.dev_ptr += 256;\n"
+       "  assert(!rt_cuda_copy_into(st, &a, &b, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_bias_relu_fwd(st, &a, &a, &b, INT_MAX, INT_MAX, 1, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_copy_slice(st, true, &a, &a, 1, 2, 2, 0, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_recsys_adam_advance(st, &b, 0.9f, 0.99f, code, msg, sizeof(msg)));\n"
+       "  fail_at = launches + 2;\n"
+       "  assert(!rt_cgraph_run(st, id2, false, 3, code, msg, sizeof(msg)) && st->poisoned);\n"
+       "  assert(st->cuda_launches == 9 && st->cu_pool_len == 0);\n"
+       "  assert(!rt_cgraph_free(st, id2, code, msg, sizeof(msg)) && destroys == 1);\n"
+       "  free(rt_cgraph_lookup(st, id2)->pinned_pool); free(st);\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Tests CUDA launch limits, including overflow that previously wrapped to a tiny grid.
+(def- geometry! () -> bool (!io !try)
+  (check "one block for empty launch" (equal '(1 1 1) (ops/cuda-op-grid-1d 0 64)))
+  (check "maximum X grid" (equal '(2147483647 1 1) (ops/cuda-op-grid-1d 137438953408 64)))
+  (check "maximum Y/Z grid" (equal '(1 65535 65535) (ops/cuda-op-grid-3d 65535 1048560 8 16 16)))
+  (check "floating rank rejected" (not (ops/cuda-op-copy-strided-supported-p 'f32 2.0)))
+  (check "too many threads" (eq 'err (at (xa-try (lambda () (ops/cuda-op-grid-2d 1 1 1024 1024))) 0)))
+  (check "too many batches" (eq 'err (at (xa-try (lambda () (ops/cuda-op-grid-3d 65536 1 1 16 16))) 0)))
+  (check "oversized grid" (eq 'err (at (xa-try (lambda () (ops/cuda-op-grid-1d 1152921504606846975 64))) 0)))
+  (check "scatter product cannot wrap" (eq 'err (at (xa-try (lambda () (ops/cuda-op-scatter-add-grid 'f32 4294967296 1 4294967296 2))) 0))))
+
+;; Runs the production RPC parser on a CPU session, so there is no GPU dependency.
+(def- rpc! ((bin str)) -> bool (!io !net !exec !try)
+  (let* ((sess (expect-ok "CPU daemon" (rt/rt-start bin "cpu")))
+         (r (xa-try
+              (lambda ()
+                (let* ((h (expect-ok "allocate f32" (cg/cg-alloc! sess "f32" 4)))
+                       (malformed (cg/cg-alloc! sess "f32\nV1 2 PING" 4))
+                       (capture (cg/cg-begin! sess))
+                       (run (cg/cg-run! sess 1 nil 0))
+                       (copy (cg/cg-copy-into! sess h h))
+                       (tbe (cg/cg-tbe-bwd-adagrad! sess h h h h h h h h h h h h 1 1 4 1 0 nil 2 2 0.1 0.01)))
+                  (check "no raw dtype framing" (eq 'err (car malformed)))
+                  (check "CUDA unsupported on CPU" (s/contains (cdr capture) "ERR_UNSUPPORTED"))
+                  (check "repeat zero rejected by client" (eq 'err (car run)))
+                  (check "CPU tensors rejected for COPY_INTO" (eq 'err (car copy)))
+                  (check "long TBE RPC preserves wire arity" (s/contains (cdr tbe) "ERR_INVALID_ARG"))
+                  (expect-ok "session remains usable" (rt/rt-ping sess)))))))
+    (expect-ok "stop CPU daemon" (rt/rt-stop sess))
+    (check "CPU RPC checks" (eq 'ok (at r 0)))))
+
+;; Builds the test fixture in a private directory and runs both execution layers.
+(def- run-host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((src (sh/path-join dir "graph-test.c"))
+         (bin (sh/path-join dir "graph-test"))
+         (_write (check "write fake-driver harness" (sh/write-atomic src (harness) 384)))
+         (build (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                   src "-lm" "-ldl" "-pthread" "-o" bin) "")))
+    (check (cat "compile fake-driver harness: " (at build 2)) (fx= 0 (at build 0)))
+    (check "fake-driver assertions" (fx= 0 (at (sh/exec-cmd (list bin) "") 0)))
+    (rpc! bin)))
+
+;; Runs geometry in all environments and host tests when a C compiler is present.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (geometry!)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] CUDA Graph fake-driver and daemon RPC: cc not found")
+      (let* ((dir (sh/mktemp-dir "m9-cudagraph-r12"))
+             (_dir (check "temporary directory" (stringp dir)))
+             (r (xa-try (lambda () (run-host! dir cc)))))
+        (sh/rm-rf dir)
+        (check (cat "host checks: " (format-sexp r)) (eq 'ok (at r 0))))))
+  (print "M9_CUDAGRAPH_R12_PASSED")
+  0)
+
+;; Provides the same checks through the standalone Alien script runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))
