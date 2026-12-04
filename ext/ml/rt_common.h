@@ -228,6 +228,13 @@ typedef struct {
 } CublasApi;
 
 typedef struct {
+    int64_t num_blocks;
+    int64_t n_kv_heads;
+    int64_t block_size;
+    int64_t head_dim;
+} KvPoolMeta;
+
+typedef struct {
     bool in_use;
     int next_free;    /* recycled slot link, valid only when !in_use */
     uint64_t gen;
@@ -237,6 +244,8 @@ typedef struct {
     size_t nbytes;
     size_t alloc_bytes;
     bool is_cuda;
+    bool is_kv_pool;
+    KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
 } RtSlot;
