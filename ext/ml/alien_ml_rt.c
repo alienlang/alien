@@ -1376,6 +1376,62 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
         return rt_op_unique_consecutive(st, rt_lookup_handle(st, hi), out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "HSTU_ATTN_FWD") == 0) {
+        if (ntoks != 15) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "HSTU_ATTN_FWD expects 14 args"); return false; }
+        uint64_t hq = 0, hk = 0, hv = 0, ho = 0, hb = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hq, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hk, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hv, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &ho, errcode, errbuf, errsz)) return false;
+        RtSlot *sb = NULL;
+        if (strcmp(toks[5], "none") != 0) {
+            if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+            sb = rt_lookup_handle(st, hb);
+            if (!sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale HSTU_ATTN_FWD rel_bias handle"); return false; }
+        }
+        int64_t B = 0, total_L = 0, H = 0, D = 0, max_S = 0, bias_H = 0, norm_mode = 0, causal = 0;
+        AlienArg scale_a;
+        if (!rt_parse_i64(toks[6], &B) || !rt_parse_i64(toks[7], &total_L) ||
+            !rt_parse_i64(toks[8], &H) || !rt_parse_i64(toks[9], &D) ||
+            !rt_parse_i64(toks[10], &max_S) || !rt_parse_i64(toks[11], &bias_H) ||
+            !rt_parse_scalar_val(DT_F64, toks[12], &scale_a) ||
+            !rt_parse_i64(toks[13], &norm_mode) || !rt_parse_i64(toks[14], &causal)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad HSTU_ATTN_FWD args"); return false;
+        }
+        return rt_op_hstu_attn_fwd(st, rt_lookup_handle(st, hq), rt_lookup_handle(st, hk),
+                                   rt_lookup_handle(st, hv), rt_lookup_handle(st, ho), sb,
+                                   B, total_L, H, D, max_S, bias_H, scale_a.val.f64,
+                                   norm_mode, causal, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "HSTU_ATTN_BWD") == 0) {
+        if (ntoks != 16) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "HSTU_ATTN_BWD expects 15 args"); return false; }
+        uint64_t hdo = 0, hq = 0, hk = 0, hv = 0, ho = 0, hb = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hdo, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hq, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hk, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hv, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &ho, errcode, errbuf, errsz)) return false;
+        RtSlot *sb = NULL;
+        if (strcmp(toks[6], "none") != 0) {
+            if (!resolve_ref(st, toks[6], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+            sb = rt_lookup_handle(st, hb);
+            if (!sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale HSTU_ATTN_BWD rel_bias handle"); return false; }
+        }
+        int64_t B = 0, total_L = 0, H = 0, D = 0, max_S = 0, bias_H = 0, norm_mode = 0, causal = 0;
+        AlienArg scale_a;
+        if (!rt_parse_i64(toks[7], &B) || !rt_parse_i64(toks[8], &total_L) ||
+            !rt_parse_i64(toks[9], &H) || !rt_parse_i64(toks[10], &D) ||
+            !rt_parse_i64(toks[11], &max_S) || !rt_parse_i64(toks[12], &bias_H) ||
+            !rt_parse_scalar_val(DT_F64, toks[13], &scale_a) ||
+            !rt_parse_i64(toks[14], &norm_mode) || !rt_parse_i64(toks[15], &causal)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad HSTU_ATTN_BWD args"); return false;
+        }
+        return rt_op_hstu_attn_bwd(st, rt_lookup_handle(st, hdo),
+                                   rt_lookup_handle(st, hq), rt_lookup_handle(st, hk),
+                                   rt_lookup_handle(st, hv), rt_lookup_handle(st, ho), sb,
+                                   B, total_L, H, D, max_S, bias_H, scale_a.val.f64,
+                                   norm_mode, causal, out_h, errcode, errbuf, errsz);
+    }
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;
@@ -1394,7 +1450,8 @@ static bool is_compute_verb(const char *v) {
            strcmp(v, "ROWWISE_ADAGRAD_STATE") == 0 || strcmp(v, "ROWWISE_ADAGRAD_PARAM") == 0 ||
            strcmp(v, "JAGGED_TO_PADDED") == 0 || strcmp(v, "PADDED_TO_JAGGED") == 0 ||
            strcmp(v, "ARGSORT") == 0 || strcmp(v, "BUCKETIZE") == 0 ||
-           strcmp(v, "UNIQUE_CONSECUTIVE") == 0;
+           strcmp(v, "UNIQUE_CONSECUTIVE") == 0 ||
+           strcmp(v, "HSTU_ATTN_FWD") == 0 || strcmp(v, "HSTU_ATTN_BWD") == 0;
 }
 
 static bool parse_opt_handle(const char *tok, uint64_t *out_h) {

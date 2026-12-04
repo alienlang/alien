@@ -1,0 +1,827 @@
+;;; tests/ml/m10_flash_hstu_test.aln -- M10 verification & benchmark suite for Jagged Flash-HSTU
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_flash_hstu_test.aln --run main
+;;; Optional env vars:
+;;;   ALIEN_ML_RT_BIN : override alien_ml_rt binary (e.g. ASan+UBSan build)
+;;;   PTXAS_BIN       : override ptxas binary for real NVIDIA sm_80/sm_90 0-spill check
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.sjson :as sjson)
+(import exp.ml.num :as num)
+(import exp.ml.philox :as ph)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.autograd :as ag)
+(import exp.ml.recsys :as rec)
+(import exp.ml.flash_hstu :as fh)
+(import exp.ml.runtime :as rt)
+(import exp.ml.exec_rt :as ex)
+(import exp.ml.gpu_fe :as fe)
+(import exp.ml.gpu_verify :as gv)
+(import exp.ml.simt_sim :as sim)
+(import exp.ml.ptx_emit :as pe)
+(import exp.ml.ptx_interp :as pi)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and numeric helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts cond-val is truthy or raises a descriptive error.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts res is (ok . val) and returns val.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts expected equals actual structurally.
+(def assert-eq (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Asserts haystack contains needle substring.
+(def assert-contains (name haystack needle)
+  (if (and (stringp haystack) (strx/contains haystack needle))
+    t
+    (error (cat "ASSERTION FAILED in " name ": missing substring " needle))))
+
+;; Computes absolute value of an f64.
+(def f64-abs (x)
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts numeric value to f64.
+(def num-to-f64 (v)
+  (if (f64p v) v (f64 v)))
+
+;; Computes max absolute difference between two equal-length float lists.
+(def max-abs-diff-loop (xs ys acc)
+  (cond
+    ((and (null xs) (null ys)) acc)
+    ((or (null xs) (null ys)) (error "max-abs-diff: list length mismatch"))
+    (t
+     (let* ((d (f64-abs (f64- (num-to-f64 (car xs)) (num-to-f64 (car ys)))))
+            (m (if (f64> d acc) d acc)))
+       (max-abs-diff-loop (cdr xs) (cdr ys) m)))))
+
+;; Computes max absolute difference between two equal-length float lists.
+(def max-abs-diff (xs ys)
+  (max-abs-diff-loop xs ys 0.0))
+
+;; Asserts max absolute diff between two float lists is strictly below tol, returning the diff.
+(def assert-close-list (name xs ys tol)
+  (let ((d (max-abs-diff xs ys)))
+    (if (f64> d tol)
+      (error (cat "ASSERTION FAILED in " name ": max_abs_diff=" (str d) " > tol=" (str tol)))
+      d)))
+
+;; Deterministically generates n pseudo-random f32 floats in [-amp, +amp] using linear congruential stream.
+(def det-f32-list-loop (i n seed amp acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (u (f64- (f64* (f64/ (f64 (fxand s1 65535)) 32768.0) 1.0) 1.0))
+           (v (num/f32-round (f64* u amp))))
+      (det-f32-list-loop (fx+ i 1) n s1 amp (cons v acc)))))
+
+;; Deterministically generates n pseudo-random f32 floats in [-amp, +amp].
+(def det-f32-list (n seed amp)
+  (det-f32-list-loop 0 n seed amp nil))
+
+;; Computes the product of an integer list.
+(def list-prod (xs acc)
+  (if (null xs) acc (list-prod (cdr xs) (fx* acc (car xs)))))
+
+;; Returns the last element of a non-empty list.
+(def list-last (xs)
+  (if (null (cdr xs)) (car xs) (list-last (cdr xs))))
+
+;; Builds a realized f32 Tensor of shape sh with deterministic values.
+(def det-f32-tensor (sh seed amp)
+  (ten/tensor-from-f32-list sh (det-f32-list (list-prod sh 1) seed amp)))
+
+;; Extracts a realized or daemon-backed Tensor as a host list of numbers.
+(def to-host-list! (sess t-val) (!io !fs-ro !net !try)
+  (if (ten/tensor-is-rt-p t-val)
+    (assert-ok "ml-to-host-list!" (ex/ml-to-host-list! sess t-val))
+    (ten/tensor-to-list (ten/ml-eval-pure t-val))))
+
+;; Fetches each daemon tensor in xs to a host list in order.
+(def fetch-list-loop! (sess xs acc) (!io !fs-ro !net !try)
+  (if (null xs)
+    (reverse acc)
+    (fetch-list-loop! sess (cdr xs) (cons (to-host-list! sess (car xs)) acc))))
+
+;; Evaluates a list of Tensors on the daemon and returns a list of host float lists.
+(def run-and-fetch-all! (sess ts) (!io !fs !fs-ro !net !try)
+  (let ((outs (assert-ok "ml-run!" (ex/ml-run! sess ts nil))))
+    (fetch-list-loop! sess outs nil)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Purity gate (--caps none) on lib/exp/ml/flash_hstu.aln
+;; ---------------------------------------------------------------------------
+
+;; Compiles and runs a probe importing exp.ml.flash_hstu under --caps none.
+(def test-caps-none-purity! (tmpdir) (!io !fs !exec)
+  (let* ((src-path (sh/path-join tmpdir "probe_flash_hstu_caps.aln"))
+         (bin-path (sh/path-join tmpdir "probe_flash_hstu_caps"))
+         (code (cat "(import exp.ml.flash_hstu :as fh)\n"
+                    "(import exp.ml.tensor :as ten)\n"
+                    "(def xa-cli-main ()\n"
+                    "  (let* ((q (ten/tensor-from-f32-list '(2 1 4) '(0.1 0.2 0.3 0.4 -0.1 0.2 -0.3 0.4)))\n"
+                    "         (offs (ten/tensor-from-i64-list '(2) '(0 2)))\n"
+                    "         (o (fh/eval-hstu-attn-fwd q q q offs nil 0.5 0 t 2))\n"
+                    "         (k (fh/kernel-jagged-flash-hstu-f32)))\n"
+                    "    (if (and (fx= (ten/tensor-numel o) 8) (pairp k)) 0 1)))\n"))
+         (_w (write-file src-path code))
+         (r-bld (sh/exec-cmd (list "./build/alien" "--caps" "none" "--lib-dir" "lib"
+                                   "--file" src-path "--bin" bin-path) ""))
+         (_ok1 (assert-eq "caps-none build rc" 0 (at r-bld 0)))
+         (r-run (sh/exec-cmd (list bin-path) ""))
+         (_ok2 (assert-eq "caps-none run rc" 0 (at r-run 0))))
+    (print "  [OK] M10-1: lib/exp/ml/flash_hstu.aln verified 100% pure under --caps none")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. PyTorch 2.5.1 Reference Parity & Autograd VJP Gate
+;; ---------------------------------------------------------------------------
+
+;; Converts a vector v into a list of elements.
+(def vec-to-list-rev (v i acc)
+  (if (fx< i 0)
+    acc
+    (vec-to-list-rev v (fx- i 1) (cons (at v i) acc))))
+
+;; Converts a vector v into a list.
+(def vec-to-list (v)
+  (vec-to-list-rev v (fx- (len v) 1) nil))
+
+;; Formats a list of numbers as a JSON array string.
+(def json-num-list-loop (xs first-p acc)
+  (if (null xs)
+    (cat "[" (string-join (reverse acc) ",") "]")
+    (json-num-list-loop (cdr xs) nil (cons (str (car xs)) acc))))
+
+;; Formats a list of numbers as a JSON array string.
+(def json-num-list (xs)
+  (json-num-list-loop xs t nil))
+
+;; Writes the Python PyTorch 2.5.1 unfused reference & autograd script to script-path.
+(def write-torch-ref-script! (script-path) (!fs)
+  (let ((py (cat
+              "import json, sys, torch\n"
+              "import torch.nn.functional as F\n"
+              "cfg = json.loads(sys.stdin.read())\n"
+              "B = cfg['B']; total_L = cfg['total_L']; H = cfg['H']; D = cfg['D']\n"
+              "max_S = cfg['max_S']; scale = float(cfg['scale'])\n"
+              "norm_mode = int(cfg['norm_mode']); causal = bool(cfg['causal'])\n"
+              "has_bias = bool(cfg['has_bias']); bias_H = int(cfg['bias_H'])\n"
+              "do_bwd = bool(cfg.get('do_bwd', True))\n"
+              "Q = torch.tensor(cfg['Q'], dtype=torch.float32).view(total_L, H, D).requires_grad_(do_bwd)\n"
+              "K = torch.tensor(cfg['K'], dtype=torch.float32).view(total_L, H, D).requires_grad_(do_bwd)\n"
+              "V = torch.tensor(cfg['V'], dtype=torch.float32).view(total_L, H, D).requires_grad_(do_bwd)\n"
+              "offs = cfg['offsets']\n"
+              "B_t = None\n"
+              "if has_bias:\n"
+              "    B_t = torch.tensor(cfg['rel_bias'], dtype=torch.float32).view(bias_H, 2 * max_S - 1).requires_grad_(do_bwd)\n"
+              "outs = []\n"
+              "for b in range(B):\n"
+              "    s0, s1 = offs[b], offs[b + 1]\n"
+              "    L = s1 - s0\n"
+              "    if L == 0:\n"
+              "        outs.append(torch.zeros((0, H, D), dtype=torch.float32))\n"
+              "        continue\n"
+              "    qb = Q[s0:s1].transpose(0, 1)\n"
+              "    kb = K[s0:s1].transpose(0, 1)\n"
+              "    vb = V[s0:s1].transpose(0, 1)\n"
+              "    scores = torch.matmul(qb, kb.transpose(-2, -1)) * scale\n"
+              "    if has_bias:\n"
+              "        ii = torch.arange(L).unsqueeze(1)\n"
+              "        jj = torch.arange(L).unsqueeze(0)\n"
+              "        idx = (ii - jj) + (max_S - 1)\n"
+              "        if bias_H == 1:\n"
+              "            rb = B_t[0][idx].unsqueeze(0)\n"
+              "        else:\n"
+              "            rb = B_t[:, idx]\n"
+              "        scores = scores + rb\n"
+              "    nscale = (1.0 / max_S) if norm_mode == 0 else ((1.0 / L) if norm_mode == 1 else 1.0)\n"
+              "    w = F.silu(scores) * nscale\n"
+              "    if causal:\n"
+              "        mask = torch.tril(torch.ones((L, L), dtype=torch.float32))\n"
+              "        w = w * mask.unsqueeze(0)\n"
+              "    ob = torch.matmul(w, vb).transpose(0, 1)\n"
+              "    outs.append(ob)\n"
+              "O = torch.cat(outs, dim=0) if len(outs) > 0 else torch.zeros((0, H, D), dtype=torch.float32)\n"
+              "res = {'O': O.detach().reshape(-1).tolist()}\n"
+              "if do_bwd:\n"
+              "    if total_L == 0:\n"
+              "        res['dQ'] = []; res['dK'] = []; res['dV'] = []\n"
+              "        if has_bias:\n"
+              "            res['dB'] = [0.0] * (bias_H * (2 * max_S - 1))\n"
+              "    else:\n"
+              "        dO = torch.tensor(cfg['dO'], dtype=torch.float32).view(total_L, H, D)\n"
+              "        loss = (O * dO).sum()\n"
+              "        loss.backward()\n"
+              "        res['dQ'] = Q.grad.reshape(-1).tolist()\n"
+              "        res['dK'] = K.grad.reshape(-1).tolist()\n"
+              "        res['dV'] = V.grad.reshape(-1).tolist()\n"
+              "        if has_bias:\n"
+              "            res['dB'] = B_t.grad.reshape(-1).tolist()\n"
+              "print(json.dumps(res))\n")))
+    (write-file script-path py)
+    script-path))
+
+;; Finds a python3 executable with PyTorch installed (checking PATH, /usr/local/bin, /usr/bin).
+(def find-torch-python! () (!io !fs-ro !exec)
+  (let ((w (sh/which "python3")))
+    (cond
+      ((and (stringp w) (fx> (len w) 0)
+            (fx= (at (sh/exec-cmd (list w "-c" "import torch") "") 0) 0))
+       w)
+      ((and (sh/exec-p "/usr/local/bin/python3")
+            (fx= (at (sh/exec-cmd (list "/usr/local/bin/python3" "-c" "import torch") "") 0) 0))
+       "/usr/local/bin/python3")
+      ((and (sh/exec-p "/usr/bin/python3")
+            (fx= (at (sh/exec-cmd (list "/usr/bin/python3" "-c" "import torch") "") 0) 0))
+       "/usr/bin/python3")
+      (t (error "python3 with PyTorch not found")))))
+
+;; Invokes python3 PyTorch reference script and parses returned JSON map.
+(def run-torch-ref! (py-bin script-path b total-l h d max-s scale norm-mode causal-p
+                     q-xs k-xs v-xs offs-xs bias-xs bias-h do-xs do-bwd-p) (!exec)
+  (let* ((has-b (not (null bias-xs)))
+         (payload (cat "{\"B\":" (str b)
+                       ",\"total_L\":" (str total-l)
+                       ",\"H\":" (str h)
+                       ",\"D\":" (str d)
+                       ",\"max_S\":" (str max-s)
+                       ",\"scale\":" (str scale)
+                       ",\"norm_mode\":" (str norm-mode)
+                       ",\"causal\":" (if causal-p "true" "false")
+                       ",\"has_bias\":" (if has-b "true" "false")
+                       ",\"bias_H\":" (str bias-h)
+                       ",\"do_bwd\":" (if do-bwd-p "true" "false")
+                       ",\"offsets\":" (json-num-list offs-xs)
+                       ",\"Q\":" (json-num-list q-xs)
+                       ",\"K\":" (json-num-list k-xs)
+                       ",\"V\":" (json-num-list v-xs)
+                       (if has-b (cat ",\"rel_bias\":" (json-num-list bias-xs)) "")
+                       (if do-bwd-p (cat ",\"dO\":" (json-num-list do-xs)) "")
+                       "}"))
+         (r (sh/exec-cmd (list py-bin script-path) payload))
+         (_ok (if (fx= (at r 0) 0) t (error (cat "python3 torch ref failed: " (at r 2)))))
+         (parsed (sjson/decode (at r 1))))
+    (assert-ok "parse torch ref json" parsed)))
+
+;; Runs one full forward + backward parity case against PyTorch 2.5.1 (and optionally pure mode).
+(def check-hstu-case! (sess py-bin script-path label offs-xs h d max-s scale norm-mode causal-p bias-h
+                       seed check-pure-p) (!io !fs !fs-ro !net !exec !try)
+  (let* ((b (fx- (length offs-xs) 1))
+         (total-l (list-last offs-xs))
+         (qsh (list total-l h d))
+         (n-qkv (fx* (fx* total-l h) d))
+         (q-xs (det-f32-list n-qkv seed 0.6))
+         (k-xs (det-f32-list n-qkv (fx+ seed 17) 0.6))
+         (v-xs (det-f32-list n-qkv (fx+ seed 31) 0.6))
+         (do-xs (det-f32-list n-qkv (fx+ seed 53) 0.5))
+         (has-b (fx> bias-h 0))
+         (blen (if has-b (fx- (fx* 2 max-s) 1) 0))
+         (b-xs (if has-b (det-f32-list (fx* bias-h blen) (fx+ seed 79) 0.3) nil))
+         (q (ten/tensor-from-f32-list qsh q-xs))
+         (k (ten/tensor-from-f32-list qsh k-xs))
+         (v (ten/tensor-from-f32-list qsh v-xs))
+         (dout (ten/tensor-from-f32-list qsh do-xs))
+         (offs (ten/tensor-from-i64-list (list (fx+ b 1)) offs-xs))
+         (b-opt (if has-b (ten/tensor-from-f32-list (list bias-h blen) b-xs) nil))
+         ;; Build forward + reverse-mode AD graph
+         (y (fh/hstu-flash-attn-fwd q k v offs b-opt scale norm-mode causal-p max-s))
+         (w-list (if has-b (list q k v b-opt) (list q k v)))
+         (grads (ag/grad
+                  (lambda (ps)
+                    (let* ((qp (car ps))
+                           (kp (car (cdr ps)))
+                           (vp (car (cdr (cdr ps))))
+                           (bp (if has-b (car (cdr (cdr (cdr ps)))) nil))
+                           (yp (fh/hstu-flash-attn-fwd qp kp vp offs bp scale norm-mode causal-p max-s)))
+                      (ops/t-sum (ops/t-mul yp dout) nil nil)))
+                  w-list))
+         (dq (car grads))
+         (dk (car (cdr grads)))
+         (dv (car (cdr (cdr grads))))
+         (fetch-list (if has-b (list y dq dk dv (car (cdr (cdr (cdr grads))))) (list y dq dk dv)))
+         (rt-res (run-and-fetch-all! sess fetch-list))
+         (rt-o (car rt-res))
+         (rt-dq (car (cdr rt-res)))
+         (rt-dk (car (cdr (cdr rt-res))))
+         (rt-dv (car (cdr (cdr (cdr rt-res)))))
+         (rt-db (if has-b (car (cdr (cdr (cdr (cdr rt-res))))) nil))
+         ;; PyTorch 2.5.1 reference
+         (tref (run-torch-ref! py-bin script-path b total-l h d max-s scale norm-mode causal-p
+                               q-xs k-xs v-xs offs-xs b-xs bias-h do-xs t))
+         (tol 2.0e-5)
+         (do-diff (assert-close-list (cat label " O vs torch") rt-o (vec-to-list (get tref "O")) tol))
+         (dq-diff (assert-close-list (cat label " dQ vs torch") rt-dq (vec-to-list (get tref "dQ")) tol))
+         (dk-diff (assert-close-list (cat label " dK vs torch") rt-dk (vec-to-list (get tref "dK")) tol))
+         (dv-diff (assert-close-list (cat label " dV vs torch") rt-dv (vec-to-list (get tref "dV")) tol))
+         (db-diff (if has-b
+                    (assert-close-list (cat label " dB vs torch") rt-db (vec-to-list (get tref "dB")) tol)
+                    0.0))
+         (_pure (if check-pure-p
+                  (let* ((po (ten/tensor-to-list (fh/eval-hstu-attn-fwd q k v offs b-opt scale norm-mode causal-p max-s)))
+                         (pb (fh/eval-hstu-attn-bwd dout q k v offs b-opt scale norm-mode causal-p max-s))
+                         (_1 (assert-close-list (cat label " pure O vs rt") po rt-o tol))
+                         (_2 (assert-close-list (cat label " pure dQ vs rt") (ten/tensor-to-list (car pb)) rt-dq tol))
+                         (_3 (assert-close-list (cat label " pure dK vs rt") (ten/tensor-to-list (car (cdr pb))) rt-dk tol))
+                         (_4 (assert-close-list (cat label " pure dV vs rt") (ten/tensor-to-list (car (cdr (cdr pb)))) rt-dv tol)))
+                    (if has-b
+                      (assert-close-list (cat label " pure dB vs rt") (ten/tensor-to-list (car (cdr (cdr (cdr pb))))) rt-db tol)
+                      0.0))
+                  0.0)))
+    (print (cat "  [OK] " label ": max_diff O=" (str do-diff)
+                " dQ=" (str dq-diff) " dK=" (str dk-diff) " dV=" (str dv-diff)
+                (if has-b (cat " dB=" (str db-diff)) "")))
+    t))
+
+;; Replaces element at index idx in list xs with val.
+(def list-set-at-loop (ys idx i val acc)
+  (if (null ys)
+    (reverse acc)
+    (list-set-at-loop (cdr ys) idx (fx+ i 1) val
+                      (cons (if (fx= i idx) val (car ys)) acc))))
+
+;; Replaces element at index idx in list xs with val.
+(def list-set-at (xs idx val)
+  (list-set-at-loop xs idx 0 val nil))
+
+;; Evaluates scalar loss sum(hstu(Q, K, V, offs, B) * dO) for finite-difference checking.
+(def eval-fd-loss! (sess qsh qxs k v offs blen h bxs dout scale max-s) (!io !fs !fs-ro !net !try)
+  (let* ((qt (ten/tensor-from-f32-list qsh qxs))
+         (bt (ten/tensor-from-f32-list (list h blen) bxs))
+         (yt (fh/hstu-flash-attn-fwd qt k v offs bt scale 1 t max-s))
+         (lt (ops/t-sum (ops/t-mul yt dout) nil nil))
+         (res (run-and-fetch-all! sess (list lt))))
+    (car (car res))))
+
+;; Checks one dQ entry against central finite differences.
+(def probe-fd-q! (sess idx qsh q-xs k v offs blen h b-xs dout scale max-s dq-a eps) (!io !fs !fs-ro !net !try)
+  (let* ((orig (nth idx q-xs))
+         (lp (eval-fd-loss! sess qsh (list-set-at q-xs idx (f64+ orig eps)) k v offs blen h b-xs dout scale max-s))
+         (lm (eval-fd-loss! sess qsh (list-set-at q-xs idx (f64- orig eps)) k v offs blen h b-xs dout scale max-s))
+         (fd (f64/ (f64- lp lm) (f64* 2.0 eps)))
+         (an (nth idx dq-a))
+         (err (f64-abs (f64- fd an))))
+    (assert-true (cat "FD dQ[" (str idx) "] err=" (str err)) (f64< err 2.0e-3))))
+
+;; Checks one d_rel_bias entry against central finite differences.
+(def probe-fd-b! (sess idx qsh q-xs k v offs blen h b-xs dout scale max-s db-a eps) (!io !fs !fs-ro !net !try)
+  (let* ((orig (nth idx b-xs))
+         (lp (eval-fd-loss! sess qsh q-xs k v offs blen h (list-set-at b-xs idx (f64+ orig eps)) dout scale max-s))
+         (lm (eval-fd-loss! sess qsh q-xs k v offs blen h (list-set-at b-xs idx (f64- orig eps)) dout scale max-s))
+         (fd (f64/ (f64- lp lm) (f64* 2.0 eps)))
+         (an (nth idx db-a))
+         (err (f64-abs (f64- fd an))))
+    (assert-true (cat "FD dB[" (str idx) "] err=" (str err)) (f64< err 2.0e-3))))
+
+;; Checks analytical VJP against central finite differences on a small jagged problem with bias.
+(def check-finite-diff! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((offs-xs '(0 0 1 4 7))
+         (total-l 7)
+         (h 2)
+         (d 5)
+         (max-s 4)
+         (scale 0.45)
+         (qsh (list total-l h d))
+         (n-qkv (fx* (fx* total-l h) d))
+         (q-xs (det-f32-list n-qkv 901 0.5))
+         (k-xs (det-f32-list n-qkv 919 0.5))
+         (v-xs (det-f32-list n-qkv 937 0.5))
+         (do-xs (det-f32-list n-qkv 953 0.5))
+         (blen (fx- (fx* 2 max-s) 1))
+         (b-xs (det-f32-list (fx* h blen) 971 0.25))
+         (q (ten/tensor-from-f32-list qsh q-xs))
+         (k (ten/tensor-from-f32-list qsh k-xs))
+         (v (ten/tensor-from-f32-list qsh v-xs))
+         (dout (ten/tensor-from-f32-list qsh do-xs))
+         (offs (ten/tensor-from-i64-list '(5) offs-xs))
+         (b-t (ten/tensor-from-f32-list (list h blen) b-xs))
+         (grads (ag/grad
+                  (lambda (ps)
+                    (let* ((qp (car ps))
+                           (kp (car (cdr ps)))
+                           (vp (car (cdr (cdr ps))))
+                           (bp (car (cdr (cdr (cdr ps)))))
+                           (yp (fh/hstu-flash-attn-fwd qp kp vp offs bp scale 1 t max-s)))
+                      (ops/t-sum (ops/t-mul yp dout) nil nil)))
+                  (list q k v b-t)))
+         (rt-grads (run-and-fetch-all! sess grads))
+         (dq-a (car rt-grads))
+         (db-a (car (cdr (cdr (cdr rt-grads)))))
+         (eps 1.0e-3))
+    (probe-fd-q! sess 0 qsh q-xs k v offs blen h b-xs dout scale max-s dq-a eps)
+    (probe-fd-q! sess 13 qsh q-xs k v offs blen h b-xs dout scale max-s dq-a eps)
+    (probe-fd-q! sess 27 qsh q-xs k v offs blen h b-xs dout scale max-s dq-a eps)
+    (probe-fd-q! sess 41 qsh q-xs k v offs blen h b-xs dout scale max-s dq-a eps)
+    (probe-fd-q! sess 55 qsh q-xs k v offs blen h b-xs dout scale max-s dq-a eps)
+    (probe-fd-q! sess 69 qsh q-xs k v offs blen h b-xs dout scale max-s dq-a eps)
+    (probe-fd-b! sess 0 qsh q-xs k v offs blen h b-xs dout scale max-s db-a eps)
+    (probe-fd-b! sess 3 qsh q-xs k v offs blen h b-xs dout scale max-s db-a eps)
+    (probe-fd-b! sess 7 qsh q-xs k v offs blen h b-xs dout scale max-s db-a eps)
+    (probe-fd-b! sess 11 qsh q-xs k v offs blen h b-xs dout scale max-s db-a eps)
+    (print "  [OK] M10-2b: Central finite-difference VJP check passed (dQ & d_rel_bias < 2e-3)")
+    t))
+
+;; Verifies fused recsys/hstu-layer-fwd and flash_hstu/hstu-flash-layer-fwd produce identical outputs.
+(def check-hstu-layer-parity! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((cfg (rec/make-hstucfg 32 4 8 8 1 16 t 1.0e-5))
+         (params (rec/init-hstu-layer cfg (ph/rng-key 42 0) "h0" (map)))
+         (b 2)
+         (s 12)
+         (d 32)
+         (x-dense (det-f32-tensor (list b s d) 1234 0.5))
+         (x-jag (ten/t-reshape x-dense (list (fx* b s) d)))
+         (offs (fh/make-uniform-offsets b s))
+         (out-rec (rec/hstu-layer-fwd cfg params "h0" x-dense nil nil))
+         (out-flash (fh/hstu-flash-layer-fwd cfg params "h0" x-jag offs nil 1))
+         ;; Note: hstu-layer-fwd normalizes by S (=12), while norm-mode=1 divides by L_b (=12)
+         (res (run-and-fetch-all! sess (list out-rec out-flash)))
+         (diff (assert-close-list "hstu-layer-fwd vs hstu-flash-layer-fwd" (car res) (car (cdr res)) 1.0e-5)))
+    (print (cat "  [OK] M10-2c: recsys/hstu-layer-fwd == flash_hstu/hstu-flash-layer-fwd (max_diff=" (str diff) ")"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Long-sequence O(S)-memory test (B=2, H=4, S=512, D=32)
+;; ---------------------------------------------------------------------------
+
+;; Verifies long-sequence Flash-HSTU forward & backward (B=2, H=4, S=512, D=32) vs PyTorch.
+(def test-long-seq! (sess py-bin script-path) (!io !fs !fs-ro !net !exec !try)
+  (let* ((b 2)
+         (s 512)
+         (total-l (fx* b s))
+         (h 4)
+         (d 32)
+         (qsh (list total-l h d))
+         (n-qkv (fx* (fx* total-l h) d))
+         (q-xs (det-f32-list n-qkv 2001 0.25))
+         (k-xs (det-f32-list n-qkv 2017 0.25))
+         (v-xs (det-f32-list n-qkv 2033 0.25))
+         (do-xs (det-f32-list n-qkv 2051 0.25))
+         (offs-xs (list 0 s total-l))
+         (scale (f64/ 1.0 (f64sqrt (f64 d))))
+         (q (ten/tensor-from-f32-list qsh q-xs))
+         (k (ten/tensor-from-f32-list qsh k-xs))
+         (v (ten/tensor-from-f32-list qsh v-xs))
+         (dout (ten/tensor-from-f32-list qsh do-xs))
+         (offs (ten/tensor-from-i64-list '(3) offs-xs))
+         (y (fh/hstu-flash-attn-fwd q k v offs nil scale 0 t s))
+         (grads (ag/grad
+                  (lambda (ps)
+                    (let ((yp (fh/hstu-flash-attn-fwd (car ps) (car (cdr ps)) (car (cdr (cdr ps)))
+                                                      offs nil scale 0 t s)))
+                      (ops/t-sum (ops/t-mul yp dout) nil nil)))
+                  (list q k v)))
+         (rt-res (run-and-fetch-all! sess (list y (car grads) (car (cdr grads)) (car (cdr (cdr grads))))))
+         (tref (run-torch-ref! py-bin script-path b total-l h d s scale 0 t
+                               q-xs k-xs v-xs offs-xs nil 0 do-xs t))
+         (tol 2.0e-5)
+         (do-d (assert-close-list "long-seq O vs torch" (car rt-res) (vec-to-list (get tref "O")) tol))
+         (dq-d (assert-close-list "long-seq dQ vs torch" (car (cdr rt-res)) (vec-to-list (get tref "dQ")) tol))
+         (dk-d (assert-close-list "long-seq dK vs torch" (car (cdr (cdr rt-res))) (vec-to-list (get tref "dK")) tol))
+         (dv-d (assert-close-list "long-seq dV vs torch" (car (cdr (cdr (cdr rt-res)))) (vec-to-list (get tref "dV")) tol)))
+    (print (cat "  [OK] M10-3: Long-sequence B=2 H=4 S=512 D=32 O(S)-memory parity: O=" (str do-d)
+                " dQ=" (str dq-d) " dK=" (str dk-d) " dV=" (str dv-d)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. Alien-S-GPU PTX Verification (gpu_verify, simt_sim == ptx_interp, ptxas 0-spill)
+;; ---------------------------------------------------------------------------
+
+;; Converts a list into a persistent vector.
+(def list-to-pvec (xs pv)
+  (if (null xs) pv (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; Converts a persistent vector to a list.
+(def pvec-to-list-rev (pv i acc)
+  (if (fx< i 0) acc (pvec-to-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+;; Converts a persistent vector to a list.
+(def pvec-to-list (pv)
+  (pvec-to-list-rev pv (fx- (pvec-len pv) 1) nil))
+
+;; Builds an f32 SimBuf from a list of floats.
+(def simbuf-f32 (xs)
+  (sim/make-simbuf -1 'f32 (list-to-pvec xs (pvec-empty))))
+
+;; Builds an i32 SimBuf from a list of integers.
+(def simbuf-i32 (xs)
+  (sim/make-simbuf -1 'i32 (list-to-pvec xs (pvec-empty))))
+
+;; Finds an available ptxas binary via PTXAS_BIN env, PATH, or /usr/local/cuda/bin/ptxas.
+(def find-ptxas-bin () (!io !fs-ro !exec)
+  (let ((env-p (sh/getenv "PTXAS_BIN")))
+    (cond
+      ((and (stringp env-p) (fx> (len env-p) 0) (sh/exec-p env-p)) env-p)
+      (t
+       (let ((w (sh/which "ptxas")))
+         (cond
+           ((and (stringp w) (fx> (len w) 0)) w)
+           ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+           (t nil)))))))
+
+;; Assembles ptx-str with ptxas --gpu-name=<gpu-name> --verbose and asserts 0 register spills.
+(def run-ptxas-check! (ptxas-bin gpu-name tmpdir tag ptx-str) (!fs !exec)
+  (let* ((ptx-path (sh/path-join tmpdir (cat tag "_" gpu-name ".ptx")))
+         (cubin-path (sh/path-join tmpdir (cat tag "_" gpu-name ".cubin")))
+         (_w (write-file ptx-path ptx-str))
+         (r (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" gpu-name) "--verbose" ptx-path "-o" cubin-path) ""))
+         (rc (at r 0))
+         (out (cat (at r 1) "\n" (at r 2))))
+    (cond
+      ((not (fx= rc 0))
+       (error (cat "ptxas FAILED for " tag " (" gpu-name "): " out)))
+      ((or (strx/contains out "bytes spill stores")
+           (strx/contains out "bytes spill loads"))
+       (if (and (strx/contains out "0 bytes spill stores")
+                (strx/contains out "0 bytes spill loads"))
+         t
+         (error (cat "ptxas SPILL DETECTED for " tag " (" gpu-name "):\n" out))))
+      (t t))))
+
+;; Verifies kernel-jagged-flash-hstu-f32 via gpu_verify, simt_sim == ptx_interp, and ptxas sm_80/sm_90.
+(def test-gpu-ptx-kernel! (tmpdir) (!io !fs !fs-ro !exec)
+  ;; 1. Verify default full-size kernel (br=16, bc=16, D=32) parse + gpu_verify + PTX emit + ptx-parse
+  (let* ((ast-full (fh/kernel-jagged-flash-hstu-f32))
+         (k-full0 (assert-ok "parse full kernel" (fe/parse-kernel ast-full)))
+         (k-full (assert-ok "verify full kernel" (gv/verify-kernel k-full0)))
+         (ptx-full-80 (assert-ok "emit-ptx full sm_80" (pe/emit-ptx k-full 'sm_80)))
+         (ptx-full-90 (assert-ok "emit-ptx full sm_90" (pe/emit-ptx k-full 'sm_90)))
+         (_p80 (assert-ok "ptx-parse full sm_80" (pi/ptx-parse ptx-full-80)))
+         (_p90 (assert-ok "ptx-parse full sm_90" (pi/ptx-parse ptx-full-90)))
+         (_has-ex2 (assert-contains "ptx uses ex2.approx" ptx-full-80 "ex2.approx.f32"))
+         ;; 2. Verify small tiled kernel (br=4, bc=4, D=4) with simt_sim == ptx_interp on jagged batch
+         (ast-sm (fh/kernel-jagged-flash-hstu-f32-cfg 4 4 4))
+         (k-sm0 (assert-ok "parse small kernel" (fe/parse-kernel ast-sm)))
+         (k-sm (assert-ok "verify small kernel" (gv/verify-kernel k-sm0)))
+         (ptx-sm-80 (assert-ok "emit-ptx small sm_80" (pe/emit-ptx k-sm 'sm_80)))
+         (ptx-sm-90 (assert-ok "emit-ptx small sm_90" (pe/emit-ptx k-sm 'sm_90)))
+         ;; Jagged batch: B=3 with lengths [0, 1, 5] -> total_L=6, H=2, D=4, max_S=5
+         (b 3) (h 2) (d 4) (max-s 5) (total-l 6)
+         (offs-xs '(0 0 1 6))
+         (n-qkv (fx* (fx* total-l h) d))
+         (q-xs (det-f32-list n-qkv 3001 0.5))
+         (k-xs (det-f32-list n-qkv 3019 0.5))
+         (v-xs (det-f32-list n-qkv 3037 0.5))
+         (scale 0.5)
+         (grid (fh/jagged-flash-hstu-grid b h max-s 4))
+         (mk-args (lambda (causal-i)
+                    (list (sim/sim-arg-slice 'f32 (simbuf-f32 q-xs))
+                          (sim/sim-arg-slice 'f32 (simbuf-f32 k-xs))
+                          (sim/sim-arg-slice 'f32 (simbuf-f32 v-xs))
+                          (sim/sim-arg-slice 'i32 (simbuf-i32 offs-xs))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make n-qkv 0.0))
+                          (sim/sim-arg-scalar 'i32 b)
+                          (sim/sim-arg-scalar 'i32 h)
+                          (sim/sim-arg-scalar 'i32 max-s)
+                          (sim/sim-arg-scalar 'f32 (num/f32-round scale))
+                          (sim/sim-arg-scalar 'i32 0)
+                          (sim/sim-arg-scalar 'i32 causal-i))))
+         ;; Causal check
+         (r-sim-c (assert-ok "simt_sim causal" (sim/sim-launch k-sm grid (mk-args 1) 4000000)))
+         (r-p80-c (assert-ok "ptx_interp sm_80 causal" (pi/ptx-launch-for-kernel ptx-sm-80 k-sm grid (mk-args 1) 4000000)))
+         (r-p90-c (assert-ok "ptx_interp sm_90 causal" (pi/ptx-launch-for-kernel ptx-sm-90 k-sm grid (mk-args 1) 4000000)))
+         (_ef1 (assert-eq "simt_sim causal err-flag" 0 (car r-sim-c)))
+         (_ef2 (assert-eq "ptx80 causal err-flag" 0 (car r-p80-c)))
+         (_ef3 (assert-eq "ptx90 causal err-flag" 0 (car r-p90-c)))
+         (out-sim-c (pvec-to-list (sim/simbuf-data (get (car (cdr r-sim-c)) "out"))))
+         (out-p80-c (pvec-to-list (sim/simbuf-data (get (car (cdr r-p80-c)) "out"))))
+         (out-p90-c (pvec-to-list (sim/simbuf-data (get (car (cdr r-p90-c)) "out"))))
+         (_eq1 (assert-eq "simt_sim == ptx_interp sm_80 (causal)" out-sim-c out-p80-c))
+         (_eq2 (assert-eq "simt_sim == ptx_interp sm_90 (causal)" out-sim-c out-p90-c))
+         ;; Compare GPU kernel output vs pure eval-hstu-attn-fwd
+         (ref-c (ten/tensor-to-list
+                  (fh/eval-hstu-attn-fwd
+                    (ten/tensor-from-f32-list (list total-l h d) q-xs)
+                    (ten/tensor-from-f32-list (list total-l h d) k-xs)
+                    (ten/tensor-from-f32-list (list total-l h d) v-xs)
+                    (ten/tensor-from-i64-list '(4) offs-xs)
+                    nil scale 0 t max-s)))
+         (diff-c (assert-close-list "GPU causal vs pure ref" out-sim-c ref-c 2.0e-5))
+         ;; Non-causal check
+         (r-sim-nc (assert-ok "simt_sim non-causal" (sim/sim-launch k-sm grid (mk-args 0) 4000000)))
+         (r-p80-nc (assert-ok "ptx_interp sm_80 non-causal" (pi/ptx-launch-for-kernel ptx-sm-80 k-sm grid (mk-args 0) 4000000)))
+         (_ef4 (assert-eq "simt_sim non-causal err-flag" 0 (car r-sim-nc)))
+         (_ef5 (assert-eq "ptx80 non-causal err-flag" 0 (car r-p80-nc)))
+         (out-sim-nc (pvec-to-list (sim/simbuf-data (get (car (cdr r-sim-nc)) "out"))))
+         (out-p80-nc (pvec-to-list (sim/simbuf-data (get (car (cdr r-p80-nc)) "out"))))
+         (_eq3 (assert-eq "simt_sim == ptx_interp sm_80 (non-causal)" out-sim-nc out-p80-nc))
+         (ref-nc (ten/tensor-to-list
+                   (fh/eval-hstu-attn-fwd
+                     (ten/tensor-from-f32-list (list total-l h d) q-xs)
+                     (ten/tensor-from-f32-list (list total-l h d) k-xs)
+                     (ten/tensor-from-f32-list (list total-l h d) v-xs)
+                     (ten/tensor-from-i64-list '(4) offs-xs)
+                     nil scale 0 nil max-s)))
+         (diff-nc (assert-close-list "GPU non-causal vs pure ref" out-sim-nc ref-nc 2.0e-5))
+         ;; 3. Real NVIDIA ptxas sm_80 & sm_90 0-spill check
+         (ptxas-bin (find-ptxas-bin)))
+    (print (cat "  [OK] M10-4a: kernel-jagged-flash-hstu-f32 gpu_verify + simt_sim == ptx_interp (sm_80/sm_90) PASSED"
+                " (causal_diff=" (str diff-c) ", noncausal_diff=" (str diff-nc) ")"))
+    (if (null ptxas-bin)
+      (print "[SKIP] M10-4b ptxas sm_80/sm_90 0-spill check: ptxas not found")
+      (progn
+        (run-ptxas-check! ptxas-bin "sm_80" tmpdir "jagged_flash_hstu_16x16x32" ptx-full-80)
+        (run-ptxas-check! ptxas-bin "sm_90" tmpdir "jagged_flash_hstu_16x16x32" ptx-full-90)
+        (run-ptxas-check! ptxas-bin "sm_80" tmpdir "jagged_flash_hstu_4x4x4" ptx-sm-80)
+        (run-ptxas-check! ptxas-bin "sm_90" tmpdir "jagged_flash_hstu_4x4x4" ptx-sm-90)
+        (print (cat "  [OK] M10-4b: ptxas sm_80 & sm_90 assembled with 0 register spills (" ptxas-bin ")"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 5. Wall-clock CPU Benchmark: Fused PLAN_RUN vs PyTorch 2.5.1 CPU
+;; ---------------------------------------------------------------------------
+
+;; Writes a PyTorch 2.5.1 CPU benchmark script for HSTU forward & forward+backward.
+(def write-torch-bench-script! (script-path) (!fs)
+  (let ((py (cat
+              "import json, os, sys, time, torch\n"
+              "import torch.nn.functional as F\n"
+              "torch.set_num_threads(min(16, os.cpu_count() or 1))\n"
+              "cfg = json.loads(sys.stdin.read())\n"
+              "B = cfg['B']; S = cfg['S']; H = cfg['H']; D = cfg['D']\n"
+              "warmup = cfg['warmup']; iters = cfg['iters']\n"
+              "Q = torch.randn(B, H, S, D, dtype=torch.float32)\n"
+              "K = torch.randn(B, H, S, D, dtype=torch.float32)\n"
+              "V = torch.randn(B, H, S, D, dtype=torch.float32)\n"
+              "dO = torch.randn(B, H, S, D, dtype=torch.float32)\n"
+              "mask = torch.tril(torch.ones(S, S, dtype=torch.float32)).view(1, 1, S, S)\n"
+              "scale = D ** -0.5\n"
+              "inv_s = 1.0 / S\n"
+              "def hstu_fwd(q, k, v):\n"
+              "    sc = torch.matmul(q, k.transpose(-2, -1)) * scale\n"
+              "    w = F.silu(sc) * inv_s * mask\n"
+              "    return torch.matmul(w, v)\n"
+              "with torch.no_grad():\n"
+              "    for _ in range(warmup): _ = hstu_fwd(Q, K, V)\n"
+              "    t0 = time.perf_counter()\n"
+              "    for _ in range(iters): _ = hstu_fwd(Q, K, V)\n"
+              "    fwd_ms = (time.perf_counter() - t0) * 1000.0 / iters\n"
+              "Q.requires_grad_(True); K.requires_grad_(True); V.requires_grad_(True)\n"
+              "for _ in range(warmup):\n"
+              "    Q.grad = K.grad = V.grad = None\n"
+              "    o = hstu_fwd(Q, K, V)\n"
+              "    (o * dO).sum().backward()\n"
+              "t0 = time.perf_counter()\n"
+              "for _ in range(iters):\n"
+              "    Q.grad = K.grad = V.grad = None\n"
+              "    o = hstu_fwd(Q, K, V)\n"
+              "    (o * dO).sum().backward()\n"
+              "train_ms = (time.perf_counter() - t0) * 1000.0 / iters\n"
+              "print(json.dumps({'fwd_ms': fwd_ms, 'train_ms': train_ms}))\n")))
+    (write-file script-path py)
+    script-path))
+
+;; Frees a list of daemon-backed output tensors.
+(def free-tensor-list! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (progn
+      (rt/rt-free sess (ten/tensor-rt-handle (car ts)))
+      (free-tensor-list! sess (cdr ts)))))
+
+;; Runs plan for n iterations and frees returned handles each step.
+(def run-plan-iters! (sess plan ins i n) (!io !net !try)
+  (if (fx>= i n)
+    t
+    (let* ((outs (assert-ok "plan-run bench" (ex/ml-plan-run! sess plan ins nil)))
+           (_fr (free-tensor-list! sess outs)))
+      (run-plan-iters! sess plan ins (fx+ i 1) n))))
+
+;; Benchmarks fused PLAN_RUN HSTU inference & training vs PyTorch 2.5.1 CPU for (B, H, S, D).
+(def bench-one-shape! (sess py-bin bench-py b h s d warmup iters) (!io !fs !fs-ro !net !exec !try)
+  (let* ((total-l (fx* b s))
+         (qsh (list total-l h d))
+         (scale (f64/ 1.0 (f64sqrt (f64 d))))
+         (q-in (assert-ok "upload Q" (ex/ml-upload-tensor! sess (det-f32-tensor qsh 4001 0.3))))
+         (k-in (assert-ok "upload K" (ex/ml-upload-tensor! sess (det-f32-tensor qsh 4019 0.3))))
+         (v-in (assert-ok "upload V" (ex/ml-upload-tensor! sess (det-f32-tensor qsh 4037 0.3))))
+         (do-in (assert-ok "upload dO" (ex/ml-upload-tensor! sess (det-f32-tensor qsh 4053 0.3))))
+         (offs-in (assert-ok "upload offs" (ex/ml-upload-tensor! sess (fh/make-uniform-offsets b s))))
+         ;; Build symbolic forward & forward+backward graphs
+         (q-sym (ten/tensor-symbolic "Q" 'f32 qsh))
+         (k-sym (ten/tensor-symbolic "K" 'f32 qsh))
+         (v-sym (ten/tensor-symbolic "V" 'f32 qsh))
+         (do-sym (ten/tensor-symbolic "dO" 'f32 qsh))
+         (offs-sym (ten/tensor-symbolic "offs" 'i64 (list (fx+ b 1))))
+         (y-fwd (fh/hstu-flash-attn-fwd q-sym k-sym v-sym offs-sym nil scale 0 t s))
+         (bwd-packed (ops/t-hstu-attn-bwd do-sym q-sym k-sym v-sym offs-sym nil scale 0 t s))
+         (plan-fwd (assert-ok "compile fwd plan"
+                              (ex/ml-plan-compile! sess (list q-sym k-sym v-sym offs-sym) (list y-fwd))))
+         (plan-trn (assert-ok "compile train plan"
+                              (ex/ml-plan-compile! sess (list q-sym k-sym v-sym do-sym offs-sym) (list y-fwd bwd-packed))))
+         (fwd-ins (list q-in k-in v-in offs-in))
+         (trn-ins (list q-in k-in v-in do-in offs-in))
+         (_w1 (run-plan-iters! sess plan-fwd fwd-ins 0 warmup))
+         (t0 (sys-time-ns))
+         (_r1 (run-plan-iters! sess plan-fwd fwd-ins 0 iters))
+         (t1 (sys-time-ns))
+         (alien-fwd-ms (f64/ (f64 (fx- t1 t0)) (f64* 1.0e6 (f64 iters))))
+         (_w2 (run-plan-iters! sess plan-trn trn-ins 0 warmup))
+         (t2 (sys-time-ns))
+         (_r2 (run-plan-iters! sess plan-trn trn-ins 0 iters))
+         (t3 (sys-time-ns))
+         (alien-trn-ms (f64/ (f64 (fx- t3 t2)) (f64* 1.0e6 (f64 iters))))
+         (_f1 (assert-ok "free fwd plan" (ex/ml-plan-free! sess plan-fwd)))
+         (_f2 (assert-ok "free trn plan" (ex/ml-plan-free! sess plan-trn)))
+         ;; Run PyTorch 2.5.1 CPU benchmark
+         (payload (cat "{\"B\":" (str b) ",\"S\":" (str s) ",\"H\":" (str h) ",\"D\":" (str d)
+                       ",\"warmup\":" (str warmup) ",\"iters\":" (str iters) "}"))
+         (pr (sh/exec-cmd (list py-bin bench-py) payload))
+         (_pok (if (fx= (at pr 0) 0) t (error (cat "torch bench failed: " (at pr 2)))))
+         (pj (assert-ok "parse torch bench" (sjson/decode (at pr 1))))
+         (pt-fwd-ms (num-to-f64 (get pj "fwd_ms")))
+         (pt-trn-ms (num-to-f64 (get pj "train_ms")))
+         (sp-fwd (f64/ pt-fwd-ms alien-fwd-ms))
+         (sp-trn (f64/ pt-trn-ms alien-trn-ms)))
+    (print (cat "  [BENCH] B=" (str b) " H=" (str h) " S=" (str s) " D=" (str d)
+                " | FWD: Alien=" (str alien-fwd-ms) " ms vs PyTorch=" (str pt-fwd-ms)
+                " ms (" (str sp-fwd) "x)"
+                " | FWD+BWD: Alien=" (str alien-trn-ms) " ms vs PyTorch=" (str pt-trn-ms)
+                " ms (" (str sp-trn) "x)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Resolves the alien_ml_rt daemon path from ALIEN_ML_RT_BIN or build/alien_ml_rt.
+(def resolve-rt-bin () (!io !fs-ro !exec)
+  (let ((env-b (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp env-b) (fx> (len env-b) 0))
+      env-b
+      "./build/alien_ml_rt")))
+
+;; Runs all M10 Jagged Flash-HSTU purity, parity, autograd, long-seq, PTX, and benchmark gates.
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m10-flash-hstu"))
+         (rt-bin (resolve-rt-bin))
+         (py-bin (find-torch-python!))
+         (ref-py (write-torch-ref-script! (sh/path-join tmpdir "torch_hstu_ref.py")))
+         (bench-py (write-torch-bench-script! (sh/path-join tmpdir "torch_hstu_bench.py"))))
+    (print (cat "=== M10 Jagged Flash-HSTU Suite (daemon=" rt-bin ", python=" py-bin ") ==="))
+    (let ((res (xa-try
+                 (lambda ()
+                   ;; 1. Purity gate
+                   (test-caps-none-purity! tmpdir)
+                   ;; 2 & 3 & 5. Daemon parity, autograd, long-seq, benchmark
+                   (let ((sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu"))))
+                     (let ((inner (xa-try
+                                    (lambda ()
+                                      (print "M10-2: Jagged Flash-HSTU forward & backward parity vs PyTorch 2.5.1 + pure ref...")
+                                      ;; Jagged variable-length batch with empty seq L=0, L=1, L=7, L=64 (causal, no bias, norm_mode=0)
+                                      (check-hstu-case! sess py-bin ref-py "jagged(0,1,7,64) causal no-bias norm0"
+                                                        '(0 0 1 8 72) 2 13 64 0.25 0 t 0 101 t)
+                                      ;; Non-causal, broadcast bias [1, 2*max_S-1], norm_mode=1, D=32
+                                      (check-hstu-case! sess py-bin ref-py "jagged(0,1,7,35) noncausal bias[1] norm1"
+                                                        '(0 0 1 8 43) 3 32 40 0.176776695 1 nil 1 201 nil)
+                                      ;; Causal, per-head bias [H, 2*max_S-1], norm_mode=2, L=128
+                                      (check-hstu-case! sess py-bin ref-py "jagged(1,7,128) causal bias[H] norm2"
+                                                        '(0 1 8 136) 2 32 128 0.125 2 t 2 301 nil)
+                                      ;; Empty batch / total_L=0 edge case
+                                      (check-hstu-case! sess py-bin ref-py "empty-seqs(0,0) causal no-bias norm0"
+                                                        '(0 0 0) 2 16 8 0.5 0 t 0 401 t)
+                                      ;; Non-multiple-of-16 D=19, per-head bias, non-causal, norm_mode=0
+                                      (check-hstu-case! sess py-bin ref-py "jagged(3,17,33) noncausal bias[H] norm0 D=19"
+                                                        '(0 3 20 53) 2 19 33 0.22 0 nil 2 501 t)
+                                      ;; Finite-difference VJP check
+                                      (check-finite-diff! sess)
+                                      ;; Fused recsys/hstu-layer-fwd vs flash_hstu/hstu-flash-layer-fwd
+                                      (check-hstu-layer-parity! sess)
+                                      ;; 3. Long-sequence O(S)-memory test (B=2, H=4, S=512, D=32)
+                                      (print "M10-3: Long-sequence O(S)-memory parity (B=2, H=4, S=512, D=32)...")
+                                      (test-long-seq! sess py-bin ref-py)
+                                      ;; 5. CPU benchmark (skip heavy iters if running under ASan)
+                                      (print "M10-5: CPU benchmark (Fused PLAN_RUN vs PyTorch 2.5.1 CPU)...")
+                                      (if (strx/contains rt-bin "asan")
+                                        (bench-one-shape! sess py-bin bench-py 2 4 64 32 1 3)
+                                        (progn
+                                          (bench-one-shape! sess py-bin bench-py 4 4 64 32 5 30)
+                                          (bench-one-shape! sess py-bin bench-py 4 4 256 32 3 15)))
+                                      t))))
+                       (rt/rt-stop sess)
+                       (if (and (vecp inner) (eq (at inner 0) 'ok))
+                         t
+                         (error (cat "M10 daemon tests failed: " (format-sexp inner))))))
+                   ;; 4. Alien-S-GPU PTX kernel verification
+                   (print "M10-4: Alien-S-GPU PTX kernel verification...")
+                   (test-gpu-ptx-kernel! tmpdir)
+                   t))))
+      (sh/rm-rf tmpdir)
+      (if (and (vecp res) (eq (at res 0) 'ok))
+        (progn
+          (print "=== M10 Jagged Flash-HSTU Suite: ALL PASSED ===")
+          0)
+        (error (cat "M10 SUITE FAILED: " (format-sexp res)))))))

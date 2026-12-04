@@ -6823,4 +6823,6 @@ static bool rt_op_unique_consecutive(RtState *st, const RtSlot *in,
     return true;
 }
 
+#include "rt_hstu_ops.h"
+
 #endif /* ALIEN_ML_RT_OPS_H */
