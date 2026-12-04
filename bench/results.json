@@ -75,47 +75,47 @@
   },
   "compile": {
     "alien_jit_linked": {
-      "bin_bytes": 16041912,
+      "bin_bytes": 16188472,
       "ldd": "static (0 libc)",
-      "med_ms": 11762.28,
-      "min_ms": 11762.28
+      "med_ms": 9945.87,
+      "min_ms": 9945.87
     },
     "alien_o2": {
-      "bin_bytes": 704064,
+      "bin_bytes": 712480,
       "ldd": "static (0 libc)",
-      "med_ms": 729.39,
-      "min_ms": 671.35
+      "med_ms": 1361.59,
+      "min_ms": 950.89
     },
     "alien_pure": {
-      "bin_bytes": 699720,
+      "bin_bytes": 708136,
       "ldd": "static (0 libc)",
-      "med_ms": 287.97,
-      "min_ms": 275.97
+      "med_ms": 475.38,
+      "min_ms": 407.27
     },
     "c_o0": {
       "bin_bytes": 71856,
       "ldd": "dynamic (1 libs)",
-      "med_ms": 419.91,
-      "min_ms": 383.3
+      "med_ms": 458.45,
+      "min_ms": 446.54
     },
     "c_o2": {
       "bin_bytes": 65672,
       "ldd": "dynamic (1 libs)",
-      "med_ms": 1430.73,
-      "min_ms": 1365.38
+      "med_ms": 2373.66,
+      "min_ms": 2291.42
     },
     "erlang": {
-      "bin_bytes": 37984,
+      "bin_bytes": 37992,
       "ldd": "BEAM OTP 26",
-      "med_ms": 2402.43,
-      "min_ms": 2048.35
+      "med_ms": 2370.24,
+      "min_ms": 1914.42
     },
     "go": {
-      "bin_bytes": 5646592,
+      "bin_bytes": 5646608,
       "go_version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
       "ldd": "dynamic (1 libs)",
-      "med_ms": 335.94,
-      "min_ms": 291.08
+      "med_ms": 318.59,
+      "min_ms": 169.36
     },
     "python": {
       "bin_bytes": 0,
@@ -126,203 +126,203 @@
     "rust_o": {
       "bin_bytes": 10783328,
       "ldd": "dynamic (2 libs)",
-      "med_ms": 4453.42,
-      "min_ms": 4318.13
+      "med_ms": 4544.77,
+      "min_ms": 4187.53
     },
     "rust_o0": {
       "bin_bytes": 11223096,
       "ldd": "dynamic (2 libs)",
-      "med_ms": 1303.09,
-      "min_ms": 1300.24
+      "med_ms": 1821.41,
+      "min_ms": 1664.87
     }
   },
   "workloads": {
     "eval_symbolic": {
       "alien_o2": {
-        "med_ms": 55.64,
-        "min_ms": 30.84,
+        "med_ms": 24.94,
+        "min_ms": 23.93,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       },
       "alien_pure": {
-        "med_ms": 34.64,
-        "min_ms": 31.36,
+        "med_ms": 28.49,
+        "min_ms": 25.57,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       },
       "c_o0": {
-        "med_ms": 71.56,
-        "min_ms": 52.57,
+        "med_ms": 38.3,
+        "min_ms": 36.41,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       },
       "c_o2": {
-        "med_ms": 83.97,
-        "min_ms": 44.68,
+        "med_ms": 26.39,
+        "min_ms": 22.67,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       },
       "erlang": {
-        "med_ms": 392.88,
-        "min_ms": 307.86,
+        "med_ms": 362.85,
+        "min_ms": 292.33,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       },
       "go": {
-        "med_ms": 64.22,
-        "min_ms": 52.01,
+        "med_ms": 59.92,
+        "min_ms": 43.14,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       },
       "python": {
-        "med_ms": 761.81,
-        "min_ms": 754.62,
+        "med_ms": 853.9,
+        "min_ms": 839.22,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       },
       "rust_o": {
-        "med_ms": 34.92,
-        "min_ms": 33.47,
+        "med_ms": 30.19,
+        "min_ms": 27.49,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       },
       "rust_o0": {
-        "med_ms": 122.27,
-        "min_ms": 118.38,
+        "med_ms": 107.14,
+        "min_ms": 106.54,
         "out": "EVAL (420999161 1700250 (1500 31497000) 156500)"
       }
     },
     "live_codegen": {
       "alien_jit_1shot": {
-        "med_ms": 463.23,
-        "min_ms": 455.36,
+        "med_ms": 517.02,
+        "min_ms": 473.67,
         "out": "CODEGEN n=20 checksum=13525010"
       },
       "alien_pure": {
-        "med_ms": 176.22,
-        "min_ms": 155.97,
+        "med_ms": 272.06,
+        "min_ms": 182.98,
         "out": "CODEGEN n=20 checksum=13525010"
       },
       "c_o0": {
-        "med_ms": 4590.05,
-        "min_ms": 3916.41,
+        "med_ms": 7307.74,
+        "min_ms": 4122.56,
         "out": "CODEGEN n=20 checksum=13525010"
       },
       "c_o2": {
-        "med_ms": 4782.29,
-        "min_ms": 4612.04,
+        "med_ms": 5495.82,
+        "min_ms": 4644.45,
         "out": "CODEGEN n=20 checksum=13525010"
       },
       "erlang": {
-        "med_ms": 693.22,
-        "min_ms": 626.24,
+        "med_ms": 1072.92,
+        "min_ms": 1046.02,
         "out": "CODEGEN n=20 checksum=13525010"
       },
       "go": {
-        "med_ms": 20807.39,
-        "min_ms": 20807.39,
+        "med_ms": 68523.27,
+        "min_ms": 68523.27,
         "out": "CODEGEN n=20 checksum=13525010"
       },
       "python": {
-        "med_ms": 487.56,
-        "min_ms": 423.32,
+        "med_ms": 859.98,
+        "min_ms": 842.26,
         "out": "CODEGEN n=20 checksum=13525010"
       },
       "rust_o": {
-        "med_ms": 14876.17,
-        "min_ms": 12180.62,
+        "med_ms": 22205.25,
+        "min_ms": 17373.79,
         "out": "CODEGEN n=20 checksum=13525010"
       },
       "rust_o0": {
-        "med_ms": 14798.93,
-        "min_ms": 14798.93,
+        "med_ms": 21178.5,
+        "min_ms": 21178.5,
         "out": "CODEGEN n=20 checksum=13525010"
       }
     },
     "parallel_batch": {
       "alien_o2": {
-        "med_ms": 129.22,
-        "min_ms": 124.26,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 172.88,
+        "min_ms": 122.04,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       },
       "alien_pure": {
-        "med_ms": 179.69,
-        "min_ms": 173.75,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 298.9,
+        "min_ms": 145.51,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       },
       "c_o0": {
-        "med_ms": 269.44,
-        "min_ms": 259.12,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 307.82,
+        "min_ms": 283.66,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       },
       "c_o2": {
-        "med_ms": 125.52,
-        "min_ms": 118.45,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 256.33,
+        "min_ms": 210.15,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       },
       "erlang": {
-        "med_ms": 1168.13,
-        "min_ms": 995.44,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 1634.35,
+        "min_ms": 1109.62,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       },
       "go": {
-        "med_ms": 212.76,
-        "min_ms": 176.07,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 196.64,
+        "min_ms": 156.91,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       },
       "python": {
-        "med_ms": 2931.06,
-        "min_ms": 2886.19,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 3240.17,
+        "min_ms": 2909.35,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       },
       "rust_o": {
-        "med_ms": 352.52,
-        "min_ms": 333.45,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 270.97,
+        "min_ms": 241.69,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       },
       "rust_o0": {
-        "med_ms": 806.94,
-        "min_ms": 799.05,
-        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575156"
+        "med_ms": 777.99,
+        "min_ms": 700.06,
+        "out": "PAR files=56 defuns=33632 forms=34592 nodes=4575040"
       }
     },
     "parse_audit": {
       "alien_o2": {
-        "med_ms": 163.98,
-        "min_ms": 142.44,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 119.58,
+        "min_ms": 111.39,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       },
       "alien_pure": {
-        "med_ms": 272.53,
-        "min_ms": 260.84,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 221.66,
+        "min_ms": 199.51,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       },
       "c_o0": {
-        "med_ms": 438.98,
-        "min_ms": 430.78,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 303.72,
+        "min_ms": 278.66,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       },
       "c_o2": {
-        "med_ms": 238.4,
-        "min_ms": 189.35,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 134.09,
+        "min_ms": 113.88,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       },
       "erlang": {
-        "med_ms": 972.44,
-        "min_ms": 928.3,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 1010.1,
+        "min_ms": 822.64,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       },
       "go": {
-        "med_ms": 238.16,
-        "min_ms": 231.81,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 187.49,
+        "min_ms": 168.6,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       },
       "python": {
-        "med_ms": 2611.67,
-        "min_ms": 2520.22,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 2412.48,
+        "min_ms": 2315.05,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       },
       "rust_o": {
-        "med_ms": 534.08,
-        "min_ms": 425.75,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 433.81,
+        "min_ms": 370.38,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       },
       "rust_o0": {
-        "med_ms": 1308.4,
-        "min_ms": 1300.97,
-        "out": "AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645"
+        "med_ms": 1204.04,
+        "min_ms": 1058.33,
+        "out": "AUDIT defuns=7541 forms=7651 nodes=1253980 issues=10680"
       }
     }
   }
