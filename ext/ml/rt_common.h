@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -29,7 +30,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define RT_MAX_SLOTS 8192
+#define RT_HANDLE_SLOT_BITS 13
+#define RT_MAX_SLOTS (1 << RT_HANDLE_SLOT_BITS)
+/* Keep opaque handles positive and within Alien's signed 61-bit integer. */
+#define RT_HANDLE_GEN_MASK ((UINT64_C(1) << (60 - RT_HANDLE_SLOT_BITS)) - 1)
+#define RT_MAX_KERNEL_ARGS 64
 #define RT_MAX_BLOBS 2048
 #define RT_MAX_KERNELS 512
 #define RT_MAX_POOL 2048
@@ -120,8 +125,8 @@ typedef struct {
     CUresult (*cuDeviceGetName)(char *, int, CUdevice);
     CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
     CUresult (*cuEventElapsedTime)(float *, CUevent, CUevent);
-    CUresult (*cuMemsetD8_v2)(CUdeviceptr, unsigned char, size_t);
-    CUresult (*cuMemsetD32_v2)(CUdeviceptr, unsigned int, size_t);
+    CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
+    CUresult (*cuMemsetD32Async)(CUdeviceptr, unsigned int, size_t, CUstream);
     CUresult (*cuMemcpyDtoD_v2)(CUdeviceptr, CUdeviceptr, size_t);
     CUresult (*cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void *, size_t, CUstream);
     CUresult (*cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);
@@ -239,6 +244,7 @@ typedef struct {
     size_t active_bytes;
     size_t peak_bytes;
     uint64_t next_blob_id;
+    uint64_t handle_seed;
     int next_kernel_id;
     char session_dir[PATH_MAX];
     char sock_path[PATH_MAX];
@@ -289,16 +295,30 @@ static inline bool rt_parse_dtype(const char *s, RtDtype *out) {
     return false;
 }
 
+/* A failed synchronization may leave queued writes or a faulted CUDA context.
+ * Do not let a later RPC continue using those allocations. */
+static inline CUresult rt_cuda_sync(RtState *st) {
+    CUresult r = st->cu.cuStreamSynchronize(st->cu.stream);
+    if (r == CUDA_SUCCESS) st->cuda_syncs++;
+    else st->poisoned = true;
+    return r;
+}
+
+static inline uint64_t rt_advance_gen(uint64_t gen) {
+    gen = (gen + 1) & RT_HANDLE_GEN_MASK;
+    return gen == 0 ? 1 : gen;
+}
+
 static inline uint64_t rt_make_handle(int slot, uint64_t gen) {
-    return (gen << 24) | (uint64_t)(slot & 0xFFFFFF);
+    return (gen << RT_HANDLE_SLOT_BITS) | (uint64_t)slot;
 }
 
 static inline int rt_handle_slot(uint64_t h) {
-    return (int)(h & 0xFFFFFFULL);
+    return (int)(h & (RT_MAX_SLOTS - 1));
 }
 
 static inline uint64_t rt_handle_gen(uint64_t h) {
-    return h >> 24;
+    return h >> RT_HANDLE_SLOT_BITS;
 }
 
 static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
@@ -311,7 +331,7 @@ static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
 }
 
 static inline bool rt_parse_u64(const char *s, uint64_t *out) {
-    if (!s || !s[0] || s[0] == '-' || s[0] == '+') return false;
+    if (!s || s[0] < '0' || s[0] > '9') return false;
     errno = 0;
     char *end = NULL;
     unsigned long long v = strtoull(s, &end, 10);
@@ -327,6 +347,13 @@ static inline bool rt_parse_i64(const char *s, int64_t *out) {
     long long v = strtoll(s, &end, 10);
     if (errno != 0 || !end || *end != '\0') return false;
     *out = (int64_t)v;
+    return true;
+}
+
+static inline bool rt_parse_int(const char *s, int *out) {
+    int64_t n;
+    if (!rt_parse_i64(s, &n) || n < INT_MIN || n > INT_MAX) return false;
+    *out = (int)n;
     return true;
 }
 
