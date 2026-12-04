@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 47 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 
 # Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes).
 def xa_acr_a64_frame_bytes():
@@ -347,53 +348,34 @@ def xa_acr_a64_desc_release_ir():
         [sym("ret")]
     ]
 
+# Prepend the exact number of zero pairs for one region, with no clear-loop overhead.
+# local
+def xa_acr_a64_clear_pairs(reg, n, tail_2):
+    if al_num_eq(n, 0):
+        return tail_2
+    else:
+        return xa_acr_a64_clear_pairs(reg, (n - 1), cons([sym("stp-off"), 31, 31, reg, (2 * (n - 1))], tail_2))
+
 # Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 # local
 def xa_acr_a64_clear_ir():
-    return [
-        [sym("lbl"), "rt_acr_clear_desc"],
-        [sym("movz"), 1, 14, 0],
-        [sym("lbl"), "rt_acr_clear_desc.loop"],
-        [sym("stp-off"), 31, 31, 0, 0],
-        [sym("add-i"), 0, 0, 16],
-        [sym("subs-i"), 1, 1, 1],
-        [sym("bcond"), "ne", "rt_acr_clear_desc.loop"],
-        [sym("ret")],
-        [sym("lbl"), "rt_acr_clear_tc"],
-        [sym("mov-rr"), 9, 0],
-        [sym("movz"), 1, 32, 0],
-        [sym("lbl"), "rt_acr_clear_tc.fixed"],
-        [sym("stp-off"), 31, 31, 0, 0],
-        [sym("add-i"), 0, 0, 16],
-        [sym("subs-i"), 1, 1, 1],
-        [sym("bcond"), "ne", "rt_acr_clear_tc.fixed"],
-        [sym("add-i12"), 0, 9, 15],
-        [sym("add-i"), 0, 0, 1952],
-        [sym("stp-off"), 31, 31, 0, 0],
-        [sym("stp-off"), 31, 31, 0, 2],
-        [sym("add-i12"), 0, 9, 15],
-        [sym("add-i"), 0, 0, 4032],
-        [sym("stp-off"), 31, 31, 0, 0],
-        [sym("stp-off"), 31, 31, 0, 2],
-        [sym("stp-off"), 31, 31, 0, 4],
-        [sym("stp-off"), 31, 31, 0, 6],
-        [sym("add-i12"), 0, 9, 17],
-        [sym("movz"), 1, 10, 0],
-        [sym("lbl"), "rt_acr_clear_tc.cache"],
-        [sym("stp-off"), 31, 31, 0, 0],
-        [sym("add-i"), 0, 0, 16],
-        [sym("subs-i"), 1, 1, 1],
-        [sym("bcond"), "ne", "rt_acr_clear_tc.cache"],
-        [sym("str-x"), 31, 0, 0],
-        [sym("add-i12"), 0, 9, 30],
-        [sym("movz"), 1, 7, 0],
-        [sym("lbl"), "rt_acr_clear_tc.acr"],
-        [sym("stp-off"), 31, 31, 0, 0],
-        [sym("add-i"), 0, 0, 16],
-        [sym("subs-i"), 1, 1, 1],
-        [sym("bcond"), "ne", "rt_acr_clear_tc.acr"],
-        [sym("ret")]
-    ]
+    __th_1 = [[sym("ret")]]
+    __th_2 = xa_acr_a64_clear_pairs(1, 7, __th_1)
+    __th_3 = cons([sym("add-i12"), 1, 0, 30], __th_2)
+    __th_4 = cons([sym("str-x"), 31, 1, 160], __th_3)
+    __th_5 = xa_acr_a64_clear_pairs(1, 10, __th_4)
+    __th_6 = cons([sym("add-i12"), 1, 0, 17], __th_5)
+    __th_7 = xa_acr_a64_clear_pairs(1, 4, __th_6)
+    __th_8 = cons([sym("add-i"), 1, 1, 4032], __th_7)
+    __th_9 = cons([sym("add-i12"), 1, 0, 15], __th_8)
+    __th_10 = xa_acr_a64_clear_pairs(1, 2, __th_9)
+    __th_11 = cons([sym("add-i"), 1, 1, 1952], __th_10)
+    __th_12 = cons([sym("add-i12"), 1, 0, 15], __th_11)
+    __th_13 = xa_acr_a64_clear_pairs(0, 32, __th_12)
+    __th_14 = cons([sym("lbl"), "rt_acr_clear_tc"], __th_13)
+    __th_15 = cons([sym("ret")], __th_14)
+    __th_16 = xa_acr_a64_clear_pairs(0, 14, __th_15)
+    return cons([sym("lbl"), "rt_acr_clear_desc"], __th_16)
 
 # Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
 def xa_acr_a64_switch_runtime_ir():

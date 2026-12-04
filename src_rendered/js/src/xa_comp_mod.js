@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 861 fns, 0 structs | 101 effectful]
+// [Alien pure view (js) | 873 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1905,6 +1905,36 @@ function xaParMergeChunksRange(resVec, idx, endIdx, mod1b, vbase, pos, gtbl, acc
 /** Merge all parallel worker chunk outputs in `res-vec` into the master module. */
 function xaParMergeChunksOpts(resVec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, keepVecP) {
   return xaParMergeChunksRange(resVec, idx, al_len(resVec), mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, keepVecP);
+}
+
+/** Whether `xa-o2-precheck-types-with` checks anything (it returns non-nil exactly then). */
+function xaO2PrecheckAppliesP(mod) {
+  return al_bool((!(al_truthy(xaCmodNoTypecheckP(mod)) || al_truthy(xaTypTableEmptyP(xaCmodTyptbl(mod))))));
+}
+
+/**
+ * Run a deferred frontend type check: `(o2pre mod mres)` (the `-O2` declared-type precheck) or `(gtyp names funs tops
+ * ft2 st0 msets wlim)` (the generic checker over the pre-strip bodies). Both only validate, raising on a type error, so
+ * this returns `t`.
+ */
+function xaAirRunDeferredChk(chk) {
+  if ((chk === null)) {
+    return true;
+  } else if (al_eq(head(chk), sym("o2pre"))) {
+    const _m = xaO2PrecheckTypesWith(nth(1n, chk), nth(2n, chk));
+    return true;
+  } else {
+    const _g = xaGtypCheckModLim(
+      nth(1n, chk),
+      nth(2n, chk),
+      nth(3n, chk),
+      nth(4n, chk),
+      nth(5n, chk),
+      nth(6n, chk),
+      nth(7n, chk)
+    );
+    return true;
+  }
 }
 
 /**
@@ -11787,13 +11817,26 @@ function xaAirCheckDroppedUserFns(mod1u, mod1s) {
   }
 }
 
+/** Typecheck mode from process argv: `nil`, `t` (`--no-typecheck`) or `'strict` (`--strict-types`), rejecting both. */
+/** @caps (!io !try) */
+function xaAirCliTcMode() {
+  const noTc = xaCliNoTypecheckP();
+  const strictTc = xaCliStrictTypesP();
+  if ((al_truthy(noTc) && al_truthy(strictTc))) {
+    throw new Error("CLI error: --strict-types cannot be combined with --no-typecheck");
+  } else if (al_truthy(noTc)) {
+    return true;
+  } else if (al_truthy(strictTc)) {
+    return sym("strict");
+  } else {
+    return null;
+  }
+}
+
 /** Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR. */
 /** @caps (!jit !io !try) */
 function xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP) {
-  const noTc = xaCliNoTypecheckP();
-  const strictTc = xaCliStrictTypesP();
-  const tcMode = ((al_truthy(noTc) && al_truthy(strictTc)) ? (() => { throw new Error("CLI error: --strict-types cannot be combined with --no-typecheck"); })() : (al_truthy(noTc) ? true : (al_truthy(strictTc) ? sym("strict") : null)));
-  return xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, null);
+  return xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, xaAirCliTcMode(), null);
 }
 
 /**
@@ -11811,6 +11854,27 @@ function xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn
  */
 /** @caps (!jit !try) */
 function xaAirPrepCmodCore(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash) {
+  const hd = xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash);
+  return xaAirPrepCmodCanonTail(al_at(hd, 0n), al_at(hd, 1n), o2);
+}
+
+/**
+ * Canonical frontend after `xa-air-prep-cmod-head`: the `-O2` declared-type precheck, then `-O2` precheck/transforms and
+ * the final type pass with every check inline, in sequential order. Besides `xa-air-prep-cmod-core`, it is the fallback
+ * that gives `xa-compile-air-m4b-elf-full-prof` its canonical errors.
+ */
+/** @caps (!jit !try) */
+function xaAirPrepCmodCanonTail(mod1c, mres0, o2) {
+  const prety = (al_truthy(o2) ? xaO2PrecheckTypesWith(mod1c, mres0) : null);
+  return head(xaAirPrepCmodTail(mod1c, mres0, o2, al_bool((!(prety === null))), null));
+}
+
+/**
+ * Frontend through the caps check (plus the `-O2` `mres` table), returning `#(mod1c mres0)` for `xa-air-prep-cmod-tail`;
+ * the declared-type `-O2` precheck sits between the two halves so a caller may run it later.
+ */
+/** @caps (!jit !try) */
+function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP, allowStash) {
   const cspec = xaParseCapsSpec(capsStr);
   const tfn = ((stringp(traceFn) && (al_len(traceFn) > 0n)) ? traceFn : null);
   const cflags0 = (
@@ -11851,14 +11915,21 @@ function xaAirPrepCmodCore(forms, capsStr, shk, prof, pure, o2, contracts, trace
   const _dead = xaAirCheckDroppedUserFns(mod1u, mod1s);
   const mod1c = xaCheckCapsMod((((shk === null) || (xaCmodCaps(mod1s) === null)) ? mod1s : xaCheckFnCapsMod(mod1s, true)));
   const mres0 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), null) : null);
-  const prety = (al_truthy(o2) ? xaO2PrecheckTypesWith(mod1c, mres0) : null);
+  return [mod1c, mres0];
+}
+
+/**
+ * Frontend after the `-O2` declared-type precheck (`pre-done` tells whether it ran or is deferred): `-O2` precheck and
+ * transforms, then the final type pass; returns `(module . deferred-check)`, where `defer-gtyp` hands back the
+ * final pass's generic checker (see `xa-infer-types-mod-core`). A deferred check has not run yet when the annotation
+ * strip and later steps here raise, so only a caller that falls back to the canonical order may defer.
+ */
+/** @caps (!jit !try) */
+function xaAirPrepCmodTail(mod1c, mres0, o2, preDone, deferGtyp) {
   const mod1pre = (al_truthy(o2) ? xaO2PrecheckModWith(mod1c, mres0) : mod1c);
-  const mod1t = (
-    al_truthy(o2)
-      ? nth(0n, xaO2TransformModMresOpts(mod1pre, mres0, al_bool((!(prety === null)))))
-      : mod1pre
-  );
-  return xaTraceCacheRetcounts(xaInferTypesModOpts(mod1t, al_bool((prety === null)), true));
+  const mod1t = (al_truthy(o2) ? nth(0n, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) : mod1pre);
+  const tr = xaInferTypesModCore(mod1t, al_bool((!al_truthy(preDone))), true, deferGtyp);
+  return cons(xaTraceCacheRetcounts(head(tr)), tail(tr));
 }
 
 /** Standard AIR frontend preparation wrapper with stdlib hooks enabled. */
@@ -16928,10 +16999,42 @@ function xaAirM4bStage3Compile(lfuncs, fnLblMap, dataMap, cmod0d, topFn, sst2) {
 /**
  * Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime, honoring
  * `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
+ * It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
+ * pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
  */
 /** @caps (!jit !io !try) */
 function xaCompileAirM4bElfFullProf(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) {
-  return xaCompileAirM4bCmodElf(xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true), prof);
+  const hd = xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true, xaAirCliTcMode(), null, null);
+  const mod1c = al_at(hd, 0n);
+  const mres0 = al_at(hd, 1n);
+  const r = xaTry(
+    (() => {
+      return xaAirM4bOverlapElf(mod1c, mres0, o2, prof);
+    })
+  );
+  if (al_equal(al_at(r, 0n), sym("ok"))) {
+    return al_at(r, 1n);
+  } else {
+    return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof);
+  }
+}
+
+/**
+ * Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
+ * precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
+ * more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
+ * byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
+ */
+/** @caps (!jit !try) */
+function xaAirM4bOverlapElf(mod1c, mres0, o2, prof) {
+  const chk0 = (
+    (al_truthy(o2) && al_truthy(xaO2PrecheckAppliesP(mod1c)))
+      ? [sym("o2pre"), mod1c, mres0]
+      : null
+  );
+  const tl = xaAirPrepCmodTail(mod1c, mres0, o2, al_bool((!(chk0 === null))), al_bool((chk0 === null)));
+  const chk = ((chk0 === null) ? tail(tl) : chk0);
+  return xaCompileAirM4bCmodElfChk(head(tl), prof, chk);
 }
 
 /** Test whether a lowercased symbol name is one of the four JIT/sandbox builtins requiring the full runtime. */
@@ -17317,10 +17420,15 @@ function xaCompRtParFullWorker(task) {
   ];
 }
 
-/** Unified single-wave worker dispatching user def chunks, user AIR-H chunks, and the full RT worker in one `pmap-vec`. */
+/**
+ * Unified single-wave worker dispatching user def chunks, user AIR-H chunks, the full RT worker, and a deferred
+ * frontend type check (`tychk`, see `xa-air-run-deferred-chk`) in one `pmap-vec`.
+ */
 function xaAirM4bUnifiedWorker(task) {
   const tag = head(task);
-  if (al_eq(tag, sym("rt-full"))) {
+  if (al_eq(tag, sym("tychk"))) {
+    return xaAirRunDeferredChk(tail(task));
+  } else if (al_eq(tag, sym("rt-full"))) {
     return xaCompRtParFullWorker(tail(task));
   } else if (al_eq(tag, sym("rt"))) {
     return xaCompRtParTmplChunk(tail(task));
@@ -17364,18 +17472,77 @@ function xaAirM4bMkHfnTasks(chunks, k, id0, cmodw, dataKinds, fnLblMap, dataMap,
 }
 
 /**
+ * `pmap-vec` worker for a non-JIT fused wave that carries a deferred type check: `(tychk . chk)` runs the check,
+ * `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk results.
+ */
+function xaAirM4bChkWaveWorker(task) {
+  const tag = head(task);
+  if (al_eq(tag, sym("tychk"))) {
+    return xaAirRunDeferredChk(tail(task));
+  } else if (al_eq(tag, sym("hfn"))) {
+    return xaAirM4bParFusedHfuncChunk(tail(task));
+  } else {
+    return xaAirM4bParFusedChunk(tail(task));
+  }
+}
+
+/** Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results). */
+function xaAirVecFromLoop(v, i, k, acc) {
+  if ((k <= i)) {
+    return xaAirListToVec(acc);
+  } else {
+    return xaAirVecFromLoop(v, i, al_wrap((k - 1n)), cons(al_at(v, al_wrap((k - 1n))), acc));
+  }
+}
+
+/**
+ * Results of a fused wave `tasks` (`hfn` or `def` chunk tasks). A pending deferred type check `chk` runs as the last
+ * task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
+ * `xa-compile-air-m4b-elf-full-prof` to its canonical fallback, so a type error still outranks every codegen trap.
+ */
+function xaAirM4bPmapFused(tasks, tag, chk) {
+  if ((!(chk === null))) {
+    const n = al_len(tasks);
+    const tl = xaAirM4bTagTasksLoop(tasks, tag, al_wrap((n - 1n)), [cons(sym("tychk"), chk)]);
+    const rv = pmapVec(xaAirM4bChkWaveWorker, xaAirListToVec(tl));
+    return xaAirVecFromLoop(rv, 0n, n, null);
+  } else if (al_eq(tag, sym("hfn"))) {
+    return pmapVec(xaAirM4bParFusedHfuncChunk, tasks);
+  } else {
+    return pmapVec(xaAirM4bParFusedChunk, tasks);
+  }
+}
+
+/** Tag every task of `tasks[0..i]` with `tag`, preserving order. */
+function xaAirM4bTagTasksLoop(tasks, tag, i, acc) {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return xaAirM4bTagTasksLoop(tasks, tag, al_wrap((i - 1n)), cons(cons(tag, al_at(tasks, i)), acc));
+  }
+}
+
+/**
  * Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
  * hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
+ * A pending deferred type check `chk` rides the same wave as its last task (see `xa-air-m4b-pmap-fused`).
  */
-function xaAirM4bFinishUnifiedJit(cmodp, topFn, userTasks, topTask, kUser, idBase) {
+function xaAirM4bFinishUnifiedJit(cmodp, topFn, userTasks, topTask, kUser, idBase, chk) {
   const hasTop = al_bool((!(topTask === null)));
   const rtOff = (al_truthy(hasTop) ? al_wrap((kUser + 1n)) : kUser);
   const cmodwRt = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
   const idRt = (idBase + ((rtOff + 3n) * 10000000n));
   const rtTask = cons(sym("rt-full"), [idRt, cmodwRt]);
   const tailTasks = (al_truthy(hasTop) ? [topTask, rtTask] : [rtTask]);
-  const allTasks = xaAirListToVec(xaAppendFast(userTasks, tailTasks));
-  const resVec = pmapVec(xaAirM4bUnifiedWorker, allTasks);
+  const allList = xaAppendFast(userTasks, tailTasks);
+  const resVec = (
+    (chk === null)
+      ? pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(allList))
+      : (() => {
+        const rv = pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(xaAppendFast(allList, [cons(sym("tychk"), chk)])));
+        return xaAirVecFromLoop(rv, 0n, al_wrap((al_len(rv) - 1n)), null);
+      })()
+  );
   const jitNoteP = xaAirM4bJitNoteP(true, cmodp);
   const sst0 = xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n), null);
   const sst1a = xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304n, sst0);
@@ -17413,8 +17580,11 @@ function xaAirM4bFinishUnifiedJit(cmodp, topFn, userTasks, topTask, kUser, idBas
   );
 }
 
-/** Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT). */
-function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData) {
+/**
+ * Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
+ * running a pending deferred type check `chk` inside the codegen wave.
+ */
+function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0n);
   const cmod0b = xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0);
@@ -17442,7 +17612,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData) {
           [(id0 + ((kUser + 1n) * 10000000n)), topHfns, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts]
         )
     );
-    return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0);
+    return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0, chk);
   } else {
     const uTasks = xaAirM4bMkHfnTasks(uChunks, 0n, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, null, null);
     const hasTop = al_bool((!(topHfns === null)));
@@ -17456,7 +17626,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData) {
           : uTasks
       )
     );
-    const rawVec = pmapVec(xaAirM4bParFusedHfuncChunk, allTasks);
+    const rawVec = xaAirM4bPmapFused(allTasks, sym("hfn"), chk);
     const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
     const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, null);
     const unp = (
@@ -17524,8 +17694,11 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData) {
   }
 }
 
-/** Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once. */
-function xaAirM4bO2InlineSinglePass(cmod, plan) {
+/**
+ * Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
+ * (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+ */
+function xaAirM4bO2InlineSinglePass(cmod, plan, chk) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
   const sr = xaAirLScanCmod(cmod, topFn, null);
   const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
@@ -17559,8 +17732,9 @@ function xaAirM4bO2InlineSinglePass(cmod, plan) {
   const finalCmod = head(picked);
   const finalFns = tail(picked);
   if ((xaListLen(finalFns) >= 16n)) {
-    return xaAirM4bFinishHmodPar(finalCmod, topFn, null, finalFns, data);
+    return xaAirM4bFinishHmodPar(finalCmod, topFn, null, finalFns, data, chk);
   } else {
+    const _c = xaAirRunDeferredChk(chk);
     return xaAirM4bFinishHmod(finalCmod, topFn, null, null, true, xaAirMkMod("module", data, finalFns, ["target-independent"]));
   }
 }
@@ -17572,6 +17746,15 @@ function xaAirM4bO2InlineSinglePass(cmod, plan) {
  */
 /** @caps (!jit !try) */
 function xaCompileAirM4bCmodElf(cmod, prof) {
+  return xaCompileAirM4bCmodElfChk(cmod, prof, null);
+}
+
+/**
+ * `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
+ * the parallel codegen wave, or before codegen on the sequential paths.
+ */
+/** @caps (!jit !try) */
+function xaCompileAirM4bCmodElfChk(cmod, prof, chk) {
   const verifyP = al_or(xaCmodSandboxP(cmod), () => al_bool((!(xaCmodCaps(cmod) === null))));
   const enabled = (
     al_truthy(xaCmodO2P(cmod))
@@ -17580,15 +17763,18 @@ function xaCompileAirM4bCmodElf(cmod, prof) {
   );
   const plan = (al_truthy(enabled) ? xaAirM4bInlinePlan(cmod) : new Map());
   if ((al_len(plan) > 0n)) {
-    return xaAirM4bO2InlineSinglePass(cmod, plan);
+    return xaAirM4bO2InlineSinglePass(cmod, plan, chk);
   } else {
-    return xaCompileAirM4bCmodElfPlan(cmod, prof);
+    return xaCompileAirM4bCmodElfPlan(cmod, prof, chk);
   }
 }
 
-/** Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected. */
+/**
+ * Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
+ * pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+ */
 /** @caps (!jit !try) */
-function xaCompileAirM4bCmodElfPlan(cmod0, prof) {
+function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const sb = xaCmodSandboxP(cmod0);
@@ -17638,7 +17824,7 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof) {
               ]
             )
         );
-        return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0);
+        return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0, chk);
       } else {
         const uTasks = xaAirM4bMkDefTasks(uChunks, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, null, null);
         const hasTop = al_bool((!(topDefs === null)));
@@ -17664,7 +17850,7 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof) {
               : uTasks
           )
         );
-        const rawVec = pmapVec(xaAirM4bParFusedChunk, allTasks);
+        const rawVec = xaAirM4bPmapFused(allTasks, sym("def"), chk);
         const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
         const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, null);
         const unp = (
@@ -17723,6 +17909,7 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof) {
       }
     }
   } else {
+    const _c = xaAirRunDeferredChk(chk);
     const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
     const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
     return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod);
@@ -18217,9 +18404,9 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const extSyms = xaObjX64CollectExts(ncode, defM, new Map(), null);
   const expCsyms = xaObjExportCSyms(exps, null);
   const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : cons("main", expCsyms));
-  const opts = [cons(sym("lib-p"), libP), cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : ""))];
-  const bundle = xaEmitX64ObjBundle(ncode, ndata, 0n, gdefs, extSyms, opts);
-  return xaObjElfEmit(bundle);
+  const __th_1 = [cons(sym("lib-p"), libP), cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : ""))];
+  const __th_2 = xaEmitX64ObjBundle(ncode, ndata, 0n, gdefs, extSyms, __th_1);
+  return xaObjElfEmit(__th_2);
 }
 
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */

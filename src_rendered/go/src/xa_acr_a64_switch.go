@@ -1,10 +1,16 @@
-// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 48 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
 
+type AlPair struct {
+	Head any
+	Tail any
+}
+
 func alSym(s string) AlSym { return AlSym(s) }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 
 // Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes).
 func xaAcrA64FrameBytes() any {
@@ -395,53 +401,40 @@ func xaAcrA64DescReleaseIr() any {
 	}
 }
 
+// Prepend the exact number of zero pairs for one region, with no clear-loop overhead.
+// local
+func xaAcrA64ClearPairs(reg any, n any, tail any) any {
+	if (n == 0) {
+		return tail
+	} else {
+		return xaAcrA64ClearPairs(
+			reg,
+			(n - 1),
+			alCons([]any{alSym("stp-off"), 31, 31, reg, (2 * (n - 1))}, tail),
+		)
+	}
+}
+
 // Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 // local
 func xaAcrA64ClearIr() any {
-	return []any{
-		[]any{alSym("lbl"), "rt_acr_clear_desc"},
-		[]any{alSym("movz"), 1, 14, 0},
-		[]any{alSym("lbl"), "rt_acr_clear_desc.loop"},
-		[]any{alSym("stp-off"), 31, 31, 0, 0},
-		[]any{alSym("add-i"), 0, 0, 16},
-		[]any{alSym("subs-i"), 1, 1, 1},
-		[]any{alSym("bcond"), "ne", "rt_acr_clear_desc.loop"},
-		[]any{alSym("ret")},
-		[]any{alSym("lbl"), "rt_acr_clear_tc"},
-		[]any{alSym("mov-rr"), 9, 0},
-		[]any{alSym("movz"), 1, 32, 0},
-		[]any{alSym("lbl"), "rt_acr_clear_tc.fixed"},
-		[]any{alSym("stp-off"), 31, 31, 0, 0},
-		[]any{alSym("add-i"), 0, 0, 16},
-		[]any{alSym("subs-i"), 1, 1, 1},
-		[]any{alSym("bcond"), "ne", "rt_acr_clear_tc.fixed"},
-		[]any{alSym("add-i12"), 0, 9, 15},
-		[]any{alSym("add-i"), 0, 0, 1952},
-		[]any{alSym("stp-off"), 31, 31, 0, 0},
-		[]any{alSym("stp-off"), 31, 31, 0, 2},
-		[]any{alSym("add-i12"), 0, 9, 15},
-		[]any{alSym("add-i"), 0, 0, 4032},
-		[]any{alSym("stp-off"), 31, 31, 0, 0},
-		[]any{alSym("stp-off"), 31, 31, 0, 2},
-		[]any{alSym("stp-off"), 31, 31, 0, 4},
-		[]any{alSym("stp-off"), 31, 31, 0, 6},
-		[]any{alSym("add-i12"), 0, 9, 17},
-		[]any{alSym("movz"), 1, 10, 0},
-		[]any{alSym("lbl"), "rt_acr_clear_tc.cache"},
-		[]any{alSym("stp-off"), 31, 31, 0, 0},
-		[]any{alSym("add-i"), 0, 0, 16},
-		[]any{alSym("subs-i"), 1, 1, 1},
-		[]any{alSym("bcond"), "ne", "rt_acr_clear_tc.cache"},
-		[]any{alSym("str-x"), 31, 0, 0},
-		[]any{alSym("add-i12"), 0, 9, 30},
-		[]any{alSym("movz"), 1, 7, 0},
-		[]any{alSym("lbl"), "rt_acr_clear_tc.acr"},
-		[]any{alSym("stp-off"), 31, 31, 0, 0},
-		[]any{alSym("add-i"), 0, 0, 16},
-		[]any{alSym("subs-i"), 1, 1, 1},
-		[]any{alSym("bcond"), "ne", "rt_acr_clear_tc.acr"},
-		[]any{alSym("ret")},
-	}
+	__th_1 := []any{[]any{alSym("ret")}}
+	__th_2 := xaAcrA64ClearPairs(1, 7, __th_1)
+	__th_3 := alCons([]any{alSym("add-i12"), 1, 0, 30}, __th_2)
+	__th_4 := alCons([]any{alSym("str-x"), 31, 1, 160}, __th_3)
+	__th_5 := xaAcrA64ClearPairs(1, 10, __th_4)
+	__th_6 := alCons([]any{alSym("add-i12"), 1, 0, 17}, __th_5)
+	__th_7 := xaAcrA64ClearPairs(1, 4, __th_6)
+	__th_8 := alCons([]any{alSym("add-i"), 1, 1, 4032}, __th_7)
+	__th_9 := alCons([]any{alSym("add-i12"), 1, 0, 15}, __th_8)
+	__th_10 := xaAcrA64ClearPairs(1, 2, __th_9)
+	__th_11 := alCons([]any{alSym("add-i"), 1, 1, 1952}, __th_10)
+	__th_12 := alCons([]any{alSym("add-i12"), 1, 0, 15}, __th_11)
+	__th_13 := xaAcrA64ClearPairs(0, 32, __th_12)
+	__th_14 := alCons([]any{alSym("lbl"), "rt_acr_clear_tc"}, __th_13)
+	__th_15 := alCons([]any{alSym("ret")}, __th_14)
+	__th_16 := xaAcrA64ClearPairs(0, 14, __th_15)
+	return alCons([]any{alSym("lbl"), "rt_acr_clear_desc"}, __th_16)
 }
 
 // Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.

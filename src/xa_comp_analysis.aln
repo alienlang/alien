@@ -13028,10 +13028,12 @@
          (rnorm (xa-ffi-type-to-alien-norm rty))
          (mod2 (xa-scan-record-fntype anm pnorms rnorm t mod1))
          (tt (xa-cmod-typtbl mod2))
-         (ft (if (null tt) nil (car tt)))
-         (st (if (null tt) nil (car (cdr tt))))
-         (mod3 (xa-cmod-set-typtbl mod2 (list ft (xa-sb-put (cat " ?extern_c:" anm) t st)))))
-    (xa-scan-top-raw rem mod3)))
+         (ft (if (null tt) nil (car tt))))
+    (->> (if (null tt) nil (car (cdr tt)))
+      (xa-sb-put (cat " ?extern_c:" anm) t)
+      (list ft)
+      (xa-cmod-set-typtbl mod2)
+      (xa-scan-top-raw rem))))
 
 ;; Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
 (def xa-scan-export-c (f rem mod)
@@ -13203,10 +13205,12 @@
 ;; Records raw parameter and return type annotations under `" ?ffi_raw:<name>"` in `stypes` for exact `export-c` checking.
 (def xa-scan-record-ffi-raw-fntype (fname rawptypes rawrtype hasret mod)
   (let* ((tt (xa-cmod-typtbl mod))
-         (ft (if (null tt) nil (car tt)))
-         (st (if (null tt) nil (car (cdr tt))))
-         (nst (xa-sb-put (cat " ?ffi_raw:" fname) (cons rawptypes (if hasret rawrtype nil)) st)))
-    (xa-cmod-set-typtbl mod (list ft nst))))
+         (ft (if (null tt) nil (car tt))))
+    (->> (if (null tt) nil (car (cdr tt)))
+      (xa-sb-put (cat " ?ffi_raw:" fname)
+        (cons rawptypes (if hasret rawrtype nil)))
+      (list ft)
+      (xa-cmod-set-typtbl mod))))
 
 ;; Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
 (def xa-scan-record-declared-retcnt (fname hasret rawret mod)
@@ -23365,6 +23369,21 @@
 ;; Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 ;; enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 (def xa-infer-types-mod-opts (mod do-chk do-f64abi)
+  (car (xa-infer-types-mod-core mod do-chk do-f64abi nil)))
+
+;; Runs the generic checker now, or with `defer` returns it as a deferred `(gtyp names funs tops ft2 st0 msets wlim)`
+;; check: the checker only validates (it returns `t` or raises), so its verdict never changes the typed module. The
+;; check keeps the pre-strip `funs`/`tops`, so `xa-strip-let-ann-mod` never changes what it sees. A sandbox work budget
+;; (`wlim`) always checks inline.
+(def xa-typ-gtyp-run-or-defer (defer names funs tops ft2 st0 msets wlim)
+  (if (and defer (null wlim))
+    (cons t (list 'gtyp names funs tops ft2 st0 msets wlim))
+    (cons (xa-gtyp-check-mod-lim names funs tops ft2 st0 msets wlim) nil)))
+
+;; `xa-infer-types-mod-opts` returning `(module . deferred-check)`: with `defer`, the generic checker is handed back as
+;; a `(gtyp ...)` check (see `xa-typ-gtyp-run-or-defer`) for the caller to run, else the check slot is `nil`. A deferred
+;; check has not run when the annotation strip raises, so a deferring caller must fall back to the canonical order.
+(def xa-infer-types-mod-core (mod do-chk do-f64abi defer)
   (let* ((_cf (xa-check-strict-notc-conflict mod))
          (strict-p (xa-cmod-strict-types-p mod))
          (tt0 (xa-cmod-typtbl mod))
@@ -23379,13 +23398,13 @@
          (fixp0 (xa-cmod-xcmfixparams mod)))
     (if (and (null hasexp) (null untyped_ho) (null (xa-cmod-o2-p mod)))
       (if (null fixp0)
-        mod
+        (cons mod nil)
         (let* ((names (xa-cmod-xcmfunord mod))
                (funs (xa-cmod-xcmfuns mod))
                (synced (xa-typ-sync-fix-loop names funs nil fixp0))
                (v (cdr (cdr (cdr mod))))
                (mod1 (xa-cmod-with-v mod (put v 17 (cdr synced)))))
-          (xa-cmod-set-typtbl mod1 (list (car synced) nil))))
+          (cons (xa-cmod-set-typtbl mod1 (list (car synced) nil)) nil)))
       (let* ((ft0 (if (null tt0) nil (car tt0)))
              (st0 (if (null tt0) nil (car (cdr tt0))))
              (names (xa-cmod-xcmfunord mod))
@@ -23413,7 +23432,7 @@
                      (let ((s1 (xa-sb-put " ?xfglobs" (xa-cmod-xcmglobs mod) st0)))
                        (if strict-p (xa-sb-put " ?strict_tc" t s1) s1))
                      st0))
-             (ok
+             (okc
                (cond
                  ((and do-chk hasexp (null notc))
                   (if (xa-typ-chk-defuns names funs ftc st0 msets)
@@ -23423,19 +23442,19 @@
                                     (let ((tmset (xa-typ-scan-mset-loop tops nil)))
                                       (xa-typ-chk-loop (xa-typ-chk-push-all0 tops nil nil) (list "<top>" ftc st0 tmset nil funs))))))
                       (if (and oktop run-gtyp)
-                        (xa-gtyp-check-mod-lim names funs tops ftc stg0 msets (xa-gtyp-work-lim mod))
-                        oktop))
-                    nil))
+                        (xa-typ-gtyp-run-or-defer defer names funs tops ftc stg0 msets (xa-gtyp-work-lim mod))
+                        (cons oktop nil)))
+                    (cons nil nil)))
                  (run-gtyp
-                  (xa-gtyp-check-mod-lim names funs (xa-cmod-xcmtops mod) ftc stg0 msets (xa-gtyp-work-lim mod)))
-                 (t t))))
-        (if ok
+                  (xa-typ-gtyp-run-or-defer defer names funs (xa-cmod-xcmtops mod) ftc stg0 msets (xa-gtyp-work-lim mod)))
+                 (t (cons t nil)))))
+        (if (car okc)
           (let* ((v (cdr (cdr (cdr mod))))
                  (mod1 (xa-cmod-with-v mod (put v 17 (cdr synced))))
                  (mod2 (xa-cmod-set-typtbl mod1 (list ft2 st0)))
                  (mod3 (xa-strip-let-ann-mod mod2)))
-            (if (and do-f64abi (null notc)) (xa-o2-attach-f64abi mod3) mod3))
-          mod)))))
+            (cons (if (and do-f64abi (null notc)) (xa-o2-attach-f64abi mod3) mod3) (cdr okc)))
+          (cons mod nil))))))
 
 ;; Top-level gradual/generic type inference and checking pass syncing fixparams, running 2 infer rounds,
 ;; checking, and attaching `$f64` ABI.
@@ -30508,17 +30527,10 @@
         (xa-o2-fbip-filter-callers (cdr names) funs union-tbl (cons fn acc))
         (xa-o2-fbip-filter-callers (cdr names) funs union-tbl acc)))))
 
-;; Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
-;; using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
-;; `noalloc`/`totaltbl` when AST rewriting made no changes.
-(def xa-o2-compute-lintbl-mres (mod reuse noalloc0 totaltbl0 fseed hasraw mres-tbl)
-  (let* ((names (xa-cmod-xcmfunord mod))
-         (funs (xa-cmod-xcmfuns mod))
-         (tops (xa-cmod-xcmtops mod))
-         (exps (xa-cmod-xcmexports mod))
-         (hasexps (null (null exps)))
-         (expset (xa-fp-build-exp-set exps nil))
-         (do-c (null (xa-o2-lin-ops-shadowed-p funs)))
+;; FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
+;; precomputed `fseed`/`mres-tbl`.
+(def xa-o2-lintbl-fbip (mod names funs tops hasexps expset fseed mres-tbl)
+  (let* ((do-c (null (xa-o2-lin-ops-shadowed-p funs)))
          (do-r (null (xa-o2-rlin-ops-shadowed-p funs)))
          (seeds (xa-o2-fbip-seed-all names mod funs hasexps expset fseed do-c do-r mres-tbl nil nil nil nil))
          (ccand (nth 0 seeds))
@@ -30558,10 +30570,48 @@
                         (t2 (if (or (null tops) (null (xa-o2-body-mentions-tbl-loop tops t1)))
                               t1
                               (xa-o2-rlin-scan-loop (xa-o2-rlin-push3 tops nil nil nil) "" mod t1))))
-                   (xa-o2-vlin-finalize names funs t2 nil))))
-         (noalloc (if reuse noalloc0 (xa-o2-compute-noalloc-with mod hasraw mres-tbl)))
-         (totaltbl (if reuse totaltbl0 (xa-o2-compute-totaltbl-with mod mres-tbl)))
-         (bcetbl (xa-o2-compute-bcetbl-with mod hasexps expset mres-tbl)))
+                   (xa-o2-vlin-finalize names funs t2 nil)))))
+    (list ctbl vtbl mtbl rtbl)))
+
+;; `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
+;; bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
+(def xa-o2-lintbl-task (task)
+  (let ((tag (car task))
+        (a (cdr task)))
+    (cond
+      ((eq tag 'fbip) (xa-o2-lintbl-fbip (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a)))
+      ((eq tag 'na) (xa-o2-compute-noalloc-with (nth 0 a) (nth 1 a) (nth 2 a)))
+      ((eq tag 'tt) (xa-o2-compute-totaltbl-with (nth 0 a) (nth 1 a)))
+      ((eq tag 'bce) (xa-o2-compute-bcetbl-with (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (t nil))))
+
+;; Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
+;; using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
+;; `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
+;; modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
+(def xa-o2-compute-lintbl-mres (mod reuse noalloc0 totaltbl0 fseed hasraw mres-tbl)
+  (let* ((names (xa-cmod-xcmfunord mod))
+         (funs (xa-cmod-xcmfuns mod))
+         (tops (xa-cmod-xcmtops mod))
+         (exps (xa-cmod-xcmexports mod))
+         (hasexps (null (null exps)))
+         (expset (xa-fp-build-exp-set exps nil))
+         (par-p (and (null (xa-cmod-sandbox-p mod)) (fx>= (xa-list-len names) 32)))
+         (rv (if par-p
+               (pmap-vec xa-o2-lintbl-task
+                 (vec (list 'fbip mod names funs tops hasexps expset fseed mres-tbl)
+                      (if reuse (list 'nop) (list 'na mod hasraw mres-tbl))
+                      (if reuse (list 'nop) (list 'tt mod mres-tbl))
+                      (list 'bce mod hasexps expset mres-tbl)))
+               nil))
+         (fb (if par-p (at rv 0) (xa-o2-lintbl-fbip mod names funs tops hasexps expset fseed mres-tbl)))
+         (ctbl (nth 0 fb))
+         (vtbl (nth 1 fb))
+         (mtbl (nth 2 fb))
+         (rtbl (nth 3 fb))
+         (noalloc (cond (reuse noalloc0) (par-p (at rv 1)) (t (xa-o2-compute-noalloc-with mod hasraw mres-tbl))))
+         (totaltbl (cond (reuse totaltbl0) (par-p (at rv 2)) (t (xa-o2-compute-totaltbl-with mod mres-tbl))))
+         (bcetbl (if par-p (at rv 3) (xa-o2-compute-bcetbl-with mod hasexps expset mres-tbl))))
     (if (and (null ctbl)
           (null vtbl)
           (null mtbl)
@@ -30810,6 +30860,8 @@
 
 ;; Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
 ;; for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+;; The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
+;; generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
 (def xa-o2-rw-defuns-par-mres (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl sb utbl)
   (let ((n (xa-list-len names)))
     (if (and (null sb) (fx>= n 160))
