@@ -459,17 +459,20 @@
         (let ((pad (ten/tensor-zeros (list b nkv (fx- max-seq tlen) dh) dt)))
           (ops/t-concat (list kv-4d pad) 2)))))
 
-  ;; Updates a pre-allocated KV buffer (B, n_kv_heads, max_seq, D) at position past-len with a 1-step tensor,
-  ;; returning (active-prefix-4d . updated-full-4d) without constructing any zero-length slices.
+  ;; Replaces one position with a single concat and takes the active prefix as a view.
+  ;; Both outputs share the replacement node, and the input cache remains immutable.
   (def- kv-step-update ((buf-4d ten/Tensor) (new-4d ten/Tensor) (past-len i64) (max-seq i64))
     -> (pair ten/Tensor ten/Tensor)
-    (let* ((active (if (fx> past-len 0)
-                     (ops/t-concat (list (ten/t-slice buf-4d 2 0 past-len) new-4d) 2)
-                     new-4d))
-           (end-pos (fx+ past-len 1))
-           (full (if (fx< end-pos max-seq)
-                   (ops/t-concat (list active (ten/t-slice buf-4d 2 end-pos max-seq)) 2)
-                   active)))
+    (let* ((end-pos (fx+ past-len 1))
+           (tail (if (fx< end-pos max-seq) (list (ten/t-slice buf-4d 2 end-pos max-seq)) nil))
+           (suffix (cons new-4d tail))
+           (prefix (cond
+                     ((fx= past-len 0) nil)
+                     ((fx= (nth-i64 (ten/tensor-shape buf-4d) 2) past-len) buf-4d)
+                     (t (ten/t-slice buf-4d 2 0 past-len))))
+           (parts (if (null prefix) suffix (cons prefix suffix)))
+           (full (if (null (cdr parts)) new-4d (ops/t-concat parts 2)))
+           (active (if (fx= end-pos max-seq) full (ten/t-slice full 2 0 end-pos))))
       (cons active full)))
 
   ;; Builds n-layers zero-initialized (k . v) pairs for llama-kvcache-init.
@@ -499,13 +502,30 @@
   ;; Full-sequence Llama forward pass and cross-entropy loss
   ;; ---------------------------------------------------------------------------
 
-  ;; Computes RoPE in f32 for half-precision tensors so large rope-theta (e.g. 500k) never overflows f16
-  ;; and bf16 positions >= 256 do not lose unit precision.
-  (def- llama-apply-rope ((x ten/Tensor) (theta f64) (pos-offset i64)) -> ten/Tensor
-    (let ((dt (ten/tensor-dtype x)))
-      (if (or (eq dt 'f16) (eq dt 'bf16))
-        (ops/t-cast (ops/t-rope-offset (ops/t-cast x 'f32) theta pos-offset) dt)
-        (ops/t-rope-offset x theta pos-offset))))
+  ;; Packs the query heads sharing a KV head into rows of the same matmul.
+  ;; Keeps the original dot-product order without replicating the K/V buffers.
+  (def- llama-attend ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor) (causal-p bool)) -> ten/Tensor
+    (let* ((qsh (ten/tensor-shape q))
+           (ksh (ten/tensor-shape k))
+           (b (car qsh))
+           (nh (nth-i64 qsh 1))
+           (nkv (nth-i64 ksh 1))
+           (tlen (nth-i64 qsh 2))
+           (s (nth-i64 ksh 2))
+           (d (nth-i64 qsh 3))
+           (dt (ten/tensor-dtype q))
+           (rows (fx* (fx/ nh nkv) tlen))
+           (grouped (if (fx= nh nkv) q (ten/t-reshape q (list b nkv rows d))))
+           (kt (ten/t-transpose k -2 -1))
+           (scale (ten/tensor-full '() dt (f64/ 1.0 (f64sqrt (f64 d)))))
+           (scores (ops/t-mul (ops/t-matmul grouped kt) scale))
+           (masked (if causal-p
+                     (let* ((heads (if (fx= nh nkv) scores (ten/t-reshape scores (list b nh tlen s))))
+                            (m (ops/t-mask-causal-scores heads tlen)))
+                       (if (fx= nh nkv) m (ten/t-reshape m (list b nkv rows s))))
+                     scores))
+           (y (ops/t-matmul (ops/t-softmax masked -1) v)))
+      (if (fx= nh nkv) y (ten/t-reshape y qsh))))
 
   ;; Runs one Llama Transformer layer on x (B, T, D) at pos-offset 0; returns (next-x . (k-rot . v-h)).
   (def- llama-block-full ((cfg LlamaConfig) (params (map str ten/Tensor))
@@ -515,7 +535,6 @@
            (nh (llamaconfig-n-heads cfg))
            (nkv (llamaconfig-n-kv-heads cfg))
            (dh (fx/ d nh))
-           (n-rep (fx/ nh nkv))
            (eps (llamaconfig-rms-norm-eps cfg))
            (theta (llamaconfig-rope-theta cfg))
            (xsh (ten/tensor-shape x))
@@ -534,11 +553,10 @@
            (qh (ten/t-transpose (ten/t-reshape q-lin (list b tlen nh dh)) 1 2))
            (kh (ten/t-transpose (ten/t-reshape k-lin (list b tlen nkv dh)) 1 2))
            (vh (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin (list b tlen nkv dh)) 1 2)))
-           (q-rot (llama-apply-rope qh theta 0))
-           (k-rot (llama-apply-rope kh theta 0))
-           (k-rep (llama-repeat-kv k-rot n-rep))
-           (v-rep (llama-repeat-kv vh n-rep))
-           (attn (ops/t-causal-sdpa q-rot k-rep v-rep))
+           (qk (ops/t-rope-pair-offset qh kh theta 0))
+           (q-rot (car qk))
+           (k-rot (cdr qk))
+           (attn (llama-attend q-rot k-rot vh t))
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b tlen d)))
            (x1 (ops/t-add x (attn-project merged params (cat p ".self_attn.o_proj"))))
            (h2 (ops/t-rmsnorm x1 post-ln-w eps))
@@ -612,8 +630,9 @@
               (flat-targets (ten/t-reshape target-ids (list bt))))
          (ops/t-cross-entropy flat-logits flat-targets ignore-index)))))
 
-  ;; Runs Llama prefill on prompt-ids returning (logits . LlamaKvCache) with pre-allocated max-seq buffers.
-  (def llama-prefill ((cfg LlamaConfig) (params (map str ten/Tensor)) (prompt-ids any))
+  ;; Greedy generation needs only the last prompt logits and unpadded K/V prefixes.
+  ;; The compact cache never escapes the private generation path.
+  (def- llama-prefill-impl ((cfg LlamaConfig) (params (map str ten/Tensor)) (prompt-ids any) (last-only bool))
     -> (pair ten/Tensor LlamaKvCache)
     (let* ((_ (validate-llama-cfg cfg))
            (ids (normalize-token-ids prompt-ids))
@@ -631,12 +650,19 @@
                 (norm-w (param-get params "model.norm.weight"))
                 (lm-w (lm-head-weight cfg params))
                 (x0 (ops/t-embedding embed-w ids))
+                (cache-span (if last-only tlen max-seq))
                 (bres (llama-layers-prefill-loop cfg params 0 (llamaconfig-n-layers cfg)
-                                                 x0 b max-seq nil))
-                (h (ops/t-rmsnorm (car bres) norm-w (llamaconfig-rms-norm-eps cfg)))
+                                                 x0 b cache-span nil))
+                (h-raw (if last-only (ten/t-slice (car bres) 1 (fx- tlen 1) tlen) (car bres)))
+                (h (ops/t-rmsnorm h-raw norm-w (llamaconfig-rms-norm-eps cfg)))
                 (logits (ops/t-linear h lm-w nil))
                 (cache (make-llamakvcache (cdr bres) tlen max-seq b)))
            (cons logits cache))))))
+
+  ;; Returns all prompt logits and the pre-allocated KV cache for subsequent decode steps.
+  (def llama-prefill ((cfg LlamaConfig) (params (map str ten/Tensor)) (prompt-ids any))
+    -> (pair ten/Tensor LlamaKvCache)
+    (llama-prefill-impl cfg params prompt-ids nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Incremental KV-cached single-token decoding and greedy generation
@@ -652,10 +678,8 @@
            (nh (llamaconfig-n-heads cfg))
            (nkv (llamaconfig-n-kv-heads cfg))
            (dh (fx/ d nh))
-           (n-rep (fx/ nh nkv))
            (eps (llamaconfig-rms-norm-eps cfg))
            (theta (llamaconfig-rope-theta cfg))
-           (dt (ten/tensor-dtype x))
            (p (cat "model.layers." (str li)))
            (in-ln-w (param-get params (cat p ".input_layernorm.weight")))
            (post-ln-w (param-get params (cat p ".post_attention_layernorm.weight")))
@@ -669,17 +693,12 @@
            (q-new (ten/t-transpose (ten/t-reshape q-lin (list batch-size 1 nh dh)) 1 2))
            (k-new (ten/t-transpose (ten/t-reshape k-lin (list batch-size 1 nkv dh)) 1 2))
            (v-new (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin (list batch-size 1 nkv dh)) 1 2)))
-           (q-rot (llama-apply-rope q-new theta past-len))
-           (k-rot (llama-apply-rope k-new theta past-len))
+           (qk (ops/t-rope-pair-offset q-new k-new theta past-len))
+           (q-rot (car qk))
+           (k-rot (cdr qk))
            (k-upd (kv-step-update (kv-to-4d (car layer-kv) batch-size) k-rot past-len max-seq))
            (v-upd (kv-step-update (kv-to-4d (cdr layer-kv) batch-size) v-new past-len max-seq))
-           (k-rep (llama-repeat-kv (car k-upd) n-rep))
-           (v-rep (llama-repeat-kv (car v-upd) n-rep))
-           (kt (ten/t-transpose k-rep -2 -1))
-           (scale (ten/tensor-full '() dt (f64/ 1.0 (f64sqrt (f64 dh)))))
-           (scores (ops/t-mul (ops/t-matmul q-rot kt) scale))
-           (weights (ops/t-softmax scores -1))
-           (attn (ops/t-matmul weights v-rep))
+           (attn (llama-attend q-rot (car k-upd) (car v-upd) nil))
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list batch-size 1 d)))
            (x1 (ops/t-add x (attn-project merged params (cat p ".self_attn.o_proj"))))
            (h2 (ops/t-rmsnorm x1 post-ln-w eps))
@@ -716,9 +735,9 @@
           (validate-kvcache-layers (cdr layers) exp-shape)
           (error "llama-decode-step: KV layer shape or dtype does not match the cache")))))
 
-  ;; Runs one incremental KV-cached decode step for next-token-id, returning (next-logits . new-cache).
-  (def llama-decode-step ((cfg LlamaConfig) (params (map str ten/Tensor))
-                          (next-token-id any) (kv-cache LlamaKvCache))
+  ;; Runs one incremental step; only the private generation loop uses compact, unpadded layers.
+  (def- llama-decode-step-impl ((cfg LlamaConfig) (params (map str ten/Tensor))
+                                (next-token-id any) (kv-cache LlamaKvCache) (compact-p bool))
     -> (pair ten/Tensor LlamaKvCache)
     (let* ((_ (validate-llama-cfg cfg))
            (past-len (llamakvcache-seq-len kv-cache))
@@ -736,7 +755,8 @@
         ((or (fx< past-len 0) (fx>= past-len max-seq))
          (error "llama-decode-step: kv-cache seq-len out of range for max-seq"))
         (t
-         (let* ((exp-sh (kv-layer-shape cfg batch-size max-seq))
+         (let* ((span (if compact-p past-len max-seq))
+                (exp-sh (kv-layer-shape cfg batch-size span))
                 (_kv (validate-kvcache-layers layers exp-sh))
                 (step-ids (normalize-step-token next-token-id batch-size))
                 (embed-w (param-get params "model.embed_tokens.weight"))
@@ -744,11 +764,16 @@
                 (lm-w (lm-head-weight cfg params))
                 (x0 (ops/t-embedding embed-w step-ids))
                 (bres (llama-layers-decode-loop cfg params 0 n-layers x0 layers
-                                                past-len max-seq batch-size nil))
+                                                past-len (if compact-p (fx+ past-len 1) max-seq) batch-size nil))
                 (h (ops/t-rmsnorm (car bres) norm-w (llamaconfig-rms-norm-eps cfg)))
                 (logits (ops/t-linear h lm-w nil))
                 (new-cache (make-llamakvcache (cdr bres) (fx+ past-len 1) max-seq batch-size)))
            (cons logits new-cache))))))
+
+  ;; Advances the public pre-allocated KV cache by one token without mutating the input cache.
+  (def llama-decode-step ((cfg LlamaConfig) (params (map str ten/Tensor))
+                          (next-token-id any) (kv-cache LlamaKvCache)) -> (pair ten/Tensor LlamaKvCache)
+    (llama-decode-step-impl cfg params next-token-id kv-cache nil))
 
   ;; Flattens a list of (k . v) pairs into a flat list [k0, v0, k1, v1, ...].
   (def- flatten-kv-layers ((layers (list (pair ten/Tensor ten/Tensor))) (acc (list ten/Tensor)))
@@ -816,7 +841,7 @@
                        (rem i64) (gen-rev (list i64))) -> (list i64)
     (if (or (fx<= rem 0) (fx>= (llamakvcache-seq-len cur-cache) (llamakvcache-max-seq cur-cache)))
       (reverse gen-rev)
-      (let* ((step-res (llama-decode-step cfg params cur-tok cur-cache))
+      (let* ((step-res (llama-decode-step-impl cfg params cur-tok cur-cache t))
              (real-res (eval-logits-and-cache (car step-res) (cdr step-res)))
              (next-tok (llama-logits-argmax (car real-res))))
         (generate-loop cfg params next-tok (cdr real-res) (fx- rem 1) (cons next-tok gen-rev)))))
@@ -849,7 +874,7 @@
                 (budget (if (fx< max-new-tokens room) max-new-tokens room)))
            (if (fx= budget 0)
              prompt-list
-             (let* ((pre (llama-prefill cfg params prompt-list))
+             (let* ((pre (llama-prefill-impl cfg params prompt-list t))
                     (real-pre (eval-logits-and-cache (car pre) (cdr pre)))
                     (first-tok (llama-logits-argmax (car real-pre)))
                     (gen-tokens (generate-loop cfg params first-tok (cdr real-pre)
