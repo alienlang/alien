@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 285 fns, 6 structs | 46 effectful]
+// [Alien pure view (rust) | 292 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -292,26 +292,18 @@ pub mod acr_tls {
         )
     }
 
-    /// Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
+    /// Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs.
     // local
-    fn hostname_pattern_match(host: String, pattern: String) -> bool {
+    fn hostname_dns_pattern_match(host: String, pattern: String) -> bool {
         if ((host.len() == 0) ||
             (pattern.len() == 0) ||
             (bytes_find_byte(host, 0, 0) >= 0) ||
-            (bytes_find_byte(pattern, 0, 0) >= 0)) {
+            (bytes_find_byte(pattern, 0, 0) >= 0) ||
+            al_truthy(hostname_ip_literal(host)) ||
+            al_truthy(hostname_ip_literal(pattern))) {
             None
-        } else if (!parse_ipv6_bytes(host).is_none()) {
-            let hb = parse_ipv6_bytes(host);
-            let pb = parse_ipv6_bytes(pattern);
-            ((!hb.is_none()) && ((!pb.is_none()) && (hb == pb)))
-        } else if (!parse_ipv4_bytes(host).is_none()) {
-            let hb = parse_ipv4_bytes(host);
-            let pb = parse_ipv4_bytes(pattern);
-            ((!hb.is_none()) && ((!pb.is_none()) && (hb == pb)))
         } else if (!((pattern.len() > 2) && (al_at(pattern, 0) == 42) && (al_at(pattern, 1) == 46))) {
             dns_equal(host, pattern)
-        } else if al_truthy(hostname_ip_literal(host)) {
-            None
         } else {
             let suffix = (&pattern[1..pattern.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let dot2 = bytes_find_byte(suffix, 1, 46);
@@ -332,20 +324,78 @@ pub mod acr_tls {
         }
     }
 
-    /// Match a host against SAN identities, falling back to CN only when SAN is absent.
-    pub fn acr_tls_hostname_match(host: String, san_names: Vec<String>, common_name: String, san_present: bool) -> bool {
-        if al_truthy(san_present) {
-            hostname_any_match(host, san_names)
+    /// Match one IPv4 or IPv6 literal against a presented iPAddress SAN string.
+    // local
+    fn hostname_ip_pattern_match(host: String, pattern: String) -> bool {
+        if ((host.len() == 0) ||
+            (pattern.len() == 0) ||
+            (bytes_find_byte(host, 0, 0) >= 0) ||
+            (bytes_find_byte(pattern, 0, 0) >= 0)) {
+            None
+        } else if (!parse_ipv6_bytes(host).is_none()) {
+            let hb = parse_ipv6_bytes(host);
+            let pb = parse_ipv6_bytes(pattern);
+            ((!hb.is_none()) && ((!pb.is_none()) && (hb == pb)))
+        } else if (!parse_ipv4_bytes(host).is_none()) {
+            let hb = parse_ipv4_bytes(host);
+            let pb = parse_ipv4_bytes(pattern);
+            ((!hb.is_none()) && ((!pb.is_none()) && (hb == pb)))
         } else {
-            hostname_pattern_match(host, common_name)
+            None
         }
     }
 
-    /// Match a host against any presented SAN identity.
+    /// Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
     // local
-    fn hostname_any_match(host: String, names: Vec<String>) -> bool {
+    fn hostname_pattern_match(host: String, pattern: String) -> bool {
+        if al_truthy(hostname_ip_literal(host)) {
+            hostname_ip_pattern_match(host, pattern)
+        } else {
+            hostname_dns_pattern_match(host, pattern)
+        }
+    }
+
+    /// Match an endpoint against typed SAN dNSName and iPAddress lists per RFC 6125 section 6.4.4.
+    // local
+    fn x509_endpoint_match(host: String, san_dns: Vec<String>, san_ips: Vec<String>, common_name: String, san_present: bool) -> bool {
+        if al_truthy(hostname_ip_literal(host)) {
+            hostname_ip_any_match(host, san_ips)
+        } else if al_truthy(san_present) {
+            hostname_dns_any_match(host, san_dns)
+        } else {
+            hostname_dns_pattern_match(host, common_name)
+        }
+    }
+
+    /// Match a host against SAN identities, falling back to CN only when SAN is absent.
+    pub fn acr_tls_hostname_match(host: String, san_names: Vec<String>, common_name: String, san_present: bool) -> bool {
+        if al_truthy(hostname_ip_literal(host)) {
+            (if al_truthy(san_present) { hostname_ip_any_match(host, san_names) } else { None })
+        } else if al_truthy(san_present) {
+            hostname_dns_any_match(host, san_names)
+        } else {
+            hostname_dns_pattern_match(host, common_name)
+        }
+    }
+
+    /// Match a DNS host against any presented dNSName SAN identity.
+    // local
+    fn hostname_dns_any_match(host: String, names: Vec<String>) -> bool {
         if (!names.is_none()) {
-            al_or(hostname_pattern_match(host, head(names)), || hostname_any_match(host, tail(names)))
+            al_or(
+                hostname_dns_pattern_match(host, head(names)),
+                || hostname_dns_any_match(host, tail(names))
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Match an IP literal against any presented iPAddress SAN identity.
+    // local
+    fn hostname_ip_any_match(host: String, names: Vec<String>) -> bool {
+        if (!names.is_none()) {
+            al_or(hostname_ip_pattern_match(host, head(names)), || hostname_ip_any_match(host, tail(names)))
         } else {
             None
         }
@@ -3251,16 +3301,19 @@ pub mod acr_tls {
 
     /// Parsed extension state accumulated while walking an Extensions sequence.
     pub struct X509Extensions {
-        pub san_names: Vec<String>,
+        pub san_dns_names: Vec<String>,
+        pub san_ip_names: Vec<String>,
         pub san_present: bool,
         pub is_ca: bool,
         pub path_len: i64,
         pub key_usage_present: bool,
         pub key_cert_sign: bool,
+        pub digital_signature: bool,
+        pub eku_server_auth: bool,
     }
 
-    pub fn make_x509extensions(san_names: Vec<String>, san_present: bool, is_ca: bool, path_len: i64, key_usage_present: bool, key_cert_sign: bool) -> X509Extensions {
-        X509Extensions { san_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign }
+    pub fn make_x509extensions(san_dns_names: Vec<String>, san_ip_names: Vec<String>, san_present: bool, is_ca: bool, path_len: i64, key_usage_present: bool, key_cert_sign: bool, digital_signature: bool, eku_server_auth: bool) -> X509Extensions {
+        X509Extensions { san_dns_names, san_ip_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, digital_signature, eku_server_auth }
     }
 
     /// Parsed certificate fields required by path and endpoint validation.
@@ -3274,17 +3327,20 @@ pub mod acr_tls {
         pub not_before: i64,
         pub not_after: i64,
         pub common_name: String,
-        pub san_names: Vec<String>,
+        pub san_dns_names: Vec<String>,
+        pub san_ip_names: Vec<String>,
         pub san_present: bool,
         pub is_ca: bool,
         pub path_len: i64,
         pub key_usage_present: bool,
         pub key_cert_sign: bool,
+        pub digital_signature: bool,
+        pub eku_server_auth: bool,
         pub public_key: X509PublicKey,
     }
 
-    pub fn make_x509certificate(der: String, tbs: String, sig_alg: Symbol, signature: String, issuer: String, subject: String, not_before: i64, not_after: i64, common_name: String, san_names: Vec<String>, san_present: bool, is_ca: bool, path_len: i64, key_usage_present: bool, key_cert_sign: bool, public_key: X509PublicKey) -> X509Certificate {
-        X509Certificate { der, tbs, sig_alg, signature, issuer, subject, not_before, not_after, common_name, san_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, public_key }
+    pub fn make_x509certificate(der: String, tbs: String, sig_alg: Symbol, signature: String, issuer: String, subject: String, not_before: i64, not_after: i64, common_name: String, san_dns_names: Vec<String>, san_ip_names: Vec<String>, san_present: bool, is_ca: bool, path_len: i64, key_usage_present: bool, key_cert_sign: bool, digital_signature: bool, eku_server_auth: bool, public_key: X509PublicKey) -> X509Certificate {
+        X509Certificate { der, tbs, sig_alg, signature, issuer, subject, not_before, not_after, common_name, san_dns_names, san_ip_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, digital_signature, eku_server_auth, public_key }
     }
 
     /// Compare an OID value against its compact DER value octets.
@@ -3355,6 +3411,7 @@ pub mod acr_tls {
             bits.is_none() ||
             (!(nth(0, alg) == 48)) ||
             (!(nth(0, bits) == 3)) ||
+            (nth(2, bits) <= nth(1, bits)) ||
             (!(al_at(buf, nth(1, bits)) == 0)) ||
             (!(nth(3, bits) == nth(2, spki)))) {
             None
@@ -3411,13 +3468,12 @@ pub mod acr_tls {
                 let n_len = al_wrap((nth(2, nt) - n_start_2));
                 if (e.is_none() ||
                     (!(nth(0, nt) == 2)) ||
-                    (nth(1, nt) == nth(2, nt)) ||
-                    (!(al_at(wire, nth(1, nt)) == 0)) ||
-                    (!((al_at(wire, n_start_2) & 128) == 128)) ||
-                    (al_wrap((nth(2, nt) - nth(1, nt))) == 1) ||
-                    ((al_at(wire, al_wrap((nth(1, nt) + 1))) & 128) == 0) ||
                     (n_len < 256) ||
                     (n_len > 512) ||
+                    (al_wrap((nth(2, nt) - nth(1, nt))) <= 1) ||
+                    (!(al_at(wire, nth(1, nt)) == 0)) ||
+                    (!((al_at(wire, n_start_2) & 128) == 128)) ||
+                    ((al_at(wire, al_wrap((nth(1, nt) + 1))) & 128) == 0) ||
                     (e <= 1) ||
                     ((e & 1) == 0)) {
                     None
@@ -3567,17 +3623,17 @@ pub mod acr_tls {
         }
     }
 
-    /// Default extension state: SANs, SAN-presence, CA, pathLen, KU-presence and keyCertSign.
+    /// Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature, EKU.
     // local
     fn x509_extension_defaults() -> X509Extensions {
-        make_x509extensions(None, None, None, -1, None, None)
+        make_x509extensions(None, None, None, None, -1, None, None, None, true)
     }
 
-    /// Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
+    /// Decode dNSName and IPv4/IPv6 iPAddress GeneralNames into typed lists, or nil on malformed SAN DER.
     // local
-    fn x509_san_loop(buf: String, off: i64, end: i64, acc: Vec<String>) -> Option<(bool, Vec<String>)> {
+    fn x509_san_loop(buf: String, off: i64, end: i64, dns_acc: Vec<String>, ip_acc: Vec<String>) -> Option<(Vec<String>, Vec<String>)> {
         if (off == end) {
-            cons(true, reverse(acc))
+            cons(reverse(dns_acc), reverse(ip_acc))
         } else {
             let name = der_read_tlv(buf, off, end);
             if name.is_none() {
@@ -3585,25 +3641,69 @@ pub mod acr_tls {
             } else if (nth(0, name) == 130) {
                 x509_san_loop(buf, nth(3, name), end, cons(
                     (&buf[nth(1, name)..nth(2, name)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    acc
-                ))
+                    dns_acc
+                ), ip_acc)
             } else if (nth(0, name) == 135) {
                 let n = al_wrap((nth(2, name) - nth(1, name)));
                 if (n == 4) {
-                    x509_san_loop(buf, nth(3, name), end, cons(
+                    x509_san_loop(buf, nth(3, name), end, dns_acc, cons(
                         concat((al_at(buf, nth(1, name))).to_string(), ".", (al_at(buf, al_wrap((nth(1, name) + 1)))).to_string(), ".", (al_at(buf, al_wrap((nth(1, name) + 2)))).to_string(), ".", (al_at(buf, al_wrap((nth(1, name) + 3)))).to_string()),
-                        acc
+                        ip_acc
                     ))
                 } else if (n == 16) {
-                    x509_san_loop(buf, nth(3, name), end, cons(
+                    x509_san_loop(buf, nth(3, name), end, dns_acc, cons(
                         format_ipv6_hex((&buf[nth(1, name)..nth(2, name)] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, None),
-                        acc
+                        ip_acc
                     ))
                 } else {
                     None
                 }
             } else {
-                x509_san_loop(buf, nth(3, name), end, acc)
+                x509_san_loop(buf, nth(3, name), end, dns_acc, ip_acc)
+            }
+        }
+    }
+
+    /// Validate X.690 DER OID value octets: non-empty, terminated, no leading 0x80 subidentifier padding.
+    // local
+    fn der_oid_valid_loop(buf: String, off: i64, end: i64, at_start: bool) -> bool {
+        if (off >= end) {
+            at_start
+        } else {
+            let b = al_at(buf, off);
+            if (al_truthy(at_start) && (b == 128)) {
+                None
+            } else if (b >= 128) {
+                der_oid_valid_loop(buf, al_wrap((off + 1)), end, None)
+            } else {
+                der_oid_valid_loop(buf, al_wrap((off + 1)), end, true)
+            }
+        }
+    }
+
+    /// Validate all EKU OID TLVs in a SEQUENCE and return (cons t has-server-auth), or nil on malformed DER.
+    // local
+    fn x509_eku_walk(buf: String, off: i64, end: i64, found: bool) -> Option<(bool, bool)> {
+        if (off >= end) {
+            cons(true, found)
+        } else {
+            let tlv = der_read_tlv(buf, off, end);
+            if (tlv.is_none() ||
+                (!(nth(0, tlv) == 6)) ||
+                (nth(1, tlv) >= nth(2, tlv)) ||
+                (!(al_truthy(der_oid_valid_loop(buf, nth(1, tlv), nth(2, tlv), true))))) {
+                None
+            } else {
+                let ov = (&buf[nth(1, tlv)..nth(2, tlv)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let hit = if al_truthy(found) {
+                    found
+                } else {
+                    (
+                        (ov == concat(bytes_byte(43), bytes_byte(6), bytes_byte(1), bytes_byte(5), bytes_byte(5), bytes_byte(7), bytes_byte(3), bytes_byte(1))) ||
+                        (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(37), bytes_byte(0)))
+                    )
+                };
+                x509_eku_walk(buf, nth(3, tlv), end, hit)
             }
         }
     }
@@ -3629,35 +3729,80 @@ pub mod acr_tls {
                 if (seq.is_none() || (!(nth(0, seq) == 48)) || (!(nth(3, seq) == inner_end))) {
                     None
                 } else {
-                    let parsed = x509_san_loop(buf, nth(1, seq), nth(2, seq), None);
+                    let parsed = x509_san_loop(buf, nth(1, seq), nth(2, seq), None, None);
                     if parsed.is_none() {
                         None
                     } else {
                         make_x509extensions(
+                            head(parsed),
                             tail(parsed),
                             true,
                             x509extensions_is_ca(state),
                             x509extensions_path_len(state),
                             x509extensions_key_usage_present(state),
-                            x509extensions_key_cert_sign(state)
+                            x509extensions_key_cert_sign(state),
+                            x509extensions_digital_signature(state),
+                            x509extensions_eku_server_auth(state)
                         )
                     }
                 }
             } else if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(19))) {
                 x509_parse_basic_constraints(buf, inner_start, inner_end, state)
+            } else if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(30))) {
+                None
             } else if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(15))) {
                 let bits = der_read_tlv(buf, inner_start, inner_end);
-                if (bits.is_none() || (!(nth(0, bits) == 3)) || (al_wrap((nth(2, bits) - nth(1, bits))) < 2)) {
+                if (bits.is_none() ||
+                    (!(nth(0, bits) == 3)) ||
+                    (!(nth(3, bits) == inner_end)) ||
+                    (al_wrap((nth(2, bits) - nth(1, bits))) < 2)) {
                     None
                 } else {
-                    make_x509extensions(
-                        x509extensions_san_names(state),
-                        x509extensions_san_present(state),
-                        x509extensions_is_ca(state),
-                        x509extensions_path_len(state),
-                        true,
-                        (!((al_at(buf, al_wrap((nth(1, bits) + 1))) & 4) == 0))
-                    )
+                    let unused = al_at(buf, nth(1, bits));
+                    let last = al_at(buf, al_wrap((nth(2, bits) - 1)));
+                    let b0 = al_at(buf, al_wrap((nth(1, bits) + 1)));
+                    if ((unused > 7) ||
+                        (!((last & al_wrap((al_wrap((1 << (unused & 63))) - 1))) == 0)) ||
+                        ((last & al_wrap((1 << (unused & 63)))) == 0)) {
+                        None
+                    } else {
+                        make_x509extensions(
+                            x509extensions_san_dns_names(state),
+                            x509extensions_san_ip_names(state),
+                            x509extensions_san_present(state),
+                            x509extensions_is_ca(state),
+                            x509extensions_path_len(state),
+                            true,
+                            (!((b0 & 4) == 0)),
+                            (!((b0 & 128) == 0)),
+                            x509extensions_eku_server_auth(state)
+                        )
+                    }
+                }
+            } else if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(37))) {
+                let seq = der_read_tlv(buf, inner_start, inner_end);
+                if (seq.is_none() ||
+                    (!(nth(0, seq) == 48)) ||
+                    (!(nth(3, seq) == inner_end)) ||
+                    (nth(1, seq) >= nth(2, seq))) {
+                    None
+                } else {
+                    let ek = x509_eku_walk(buf, nth(1, seq), nth(2, seq), None);
+                    if ek.is_none() {
+                        None
+                    } else {
+                        make_x509extensions(
+                            x509extensions_san_dns_names(state),
+                            x509extensions_san_ip_names(state),
+                            x509extensions_san_present(state),
+                            x509extensions_is_ca(state),
+                            x509extensions_path_len(state),
+                            x509extensions_key_usage_present(state),
+                            x509extensions_key_cert_sign(state),
+                            x509extensions_digital_signature(state),
+                            tail(ek)
+                        )
+                    }
                 }
             } else if al_truthy(critical) {
                 None
@@ -3689,12 +3834,15 @@ pub mod acr_tls {
                 None
             } else {
                 make_x509extensions(
-                    x509extensions_san_names(state),
+                    x509extensions_san_dns_names(state),
+                    x509extensions_san_ip_names(state),
                     x509extensions_san_present(state),
                     ca,
                     (if pt.is_none() { -1 } else { (pv as i64) }),
                     x509extensions_key_usage_present(state),
-                    x509extensions_key_cert_sign(state)
+                    x509extensions_key_cert_sign(state),
+                    x509extensions_digital_signature(state),
+                    x509extensions_eku_server_auth(state)
                 )
             }
         }
@@ -3766,6 +3914,7 @@ pub mod acr_tls {
                 (!(nth(0, tbs) == 48)) ||
                 (!(nth(0, outer_alg) == 48)) ||
                 (!(nth(0, sigbits) == 3)) ||
+                (nth(2, sigbits) <= nth(1, sigbits)) ||
                 (!(nth(3, sigbits) == nth(2, cert))) ||
                 (!(al_at(der, nth(1, sigbits)) == 0))) {
                 None
@@ -3819,12 +3968,15 @@ pub mod acr_tls {
                             nb_sec,
                             na_sec,
                             x509_name_cn(der, subject, nth(1, subject)),
-                            x509extensions_san_names(ext),
+                            x509extensions_san_dns_names(ext),
+                            x509extensions_san_ip_names(ext),
                             x509extensions_san_present(ext),
                             x509extensions_is_ca(ext),
                             x509extensions_path_len(ext),
                             x509extensions_key_usage_present(ext),
                             x509extensions_key_cert_sign(ext),
+                            x509extensions_digital_signature(ext),
+                            x509extensions_eku_server_auth(ext),
                             key
                         )
                     }
@@ -4015,7 +4167,8 @@ pub mod acr_tls {
     fn x509_try_intermediates(cert: X509Certificate, cands: Vec<X509Certificate>, all_inter: Vec<X509Certificate>, roots: Vec<X509Certificate>, now: i64, ca_below: i64, depth: i64) -> bool {
         if cands.is_none() {
             None
-        } else if (al_truthy(x509_issuer_signs_cert(cert, head(cands), now, ca_below)) &&
+        } else if (al_truthy(x509certificate_eku_server_auth(head(cands))) &&
+            al_truthy(x509_issuer_signs_cert(cert, head(cands), now, ca_below)) &&
             al_truthy(x509_validate_path_loop(head(cands), all_inter, roots, now, al_wrap((ca_below + 1)), al_wrap((depth + 1))))) {
             true
         } else {
@@ -4036,7 +4189,21 @@ pub mod acr_tls {
         }
     }
 
-    /// Validate endpoint identity, validity and its path to one PEM trust anchor.
+    /// Require leaf digitalSignature when keyUsage is present and EKU serverAuth when EKU is present.
+    // local
+    fn x509_leaf_usage_ok(cert: X509Certificate) -> bool {
+        if al_truthy(if (!al_truthy(x509certificate_key_usage_present(cert))) {
+                true
+            } else {
+                x509certificate_digital_signature(cert)
+            }) {
+            x509certificate_eku_server_auth(cert)
+        } else {
+            None
+        }
+    }
+
+    /// Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
     // local
     fn x509_validate_chain(chain: Vec<X509Certificate>, roots: Vec<X509Certificate>, hostname: String, now: i64) -> bool {
         if (!chain.is_none()) {
@@ -4046,8 +4213,12 @@ pub mod acr_tls {
                         let leaf = head(chain);
                         if (now >= x509certificate_not_before(leaf)) {
                             if (now <= x509certificate_not_after(leaf)) {
-                                if al_truthy(acr_tls_hostname_match(hostname, x509certificate_san_names(leaf), x509certificate_common_name(leaf), x509certificate_san_present(leaf))) {
-                                    x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0)
+                                if al_truthy(x509_leaf_usage_ok(leaf)) {
+                                    if al_truthy(x509_endpoint_match(hostname, x509certificate_san_dns_names(leaf), x509certificate_san_ip_names(leaf), x509certificate_common_name(leaf), x509certificate_san_present(leaf))) {
+                                        x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0)
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
