@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 12 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 13 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -55,6 +55,9 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 
 /** Fixed-shape card pairing an entry label with its normalized score. */
 /** @typedef {[string, bigint]} ScoreCard */
+
+/** Closed-union payload of a parse-positive result: the accepted score or its error message. */
+/** @typedef {(bigint | string)} ParseOut */
 
 newtype(score, i64);
 
@@ -127,14 +130,30 @@ function applyScore(f, n) {
   return f(n);
 }
 
-/** Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping. */
+/**
+ * Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping,
+ * widening each payload into the closed union (or i64 str).
+ */
 // local
-/** @param {bigint} n @returns {unknown} */
+/** @param {bigint} n @returns {[string, ParseOut]} */
 function parsePositive(n) {
   if ((n > 0n)) {
-    return cons(sym("ok"), n);
+    const v = n;
+    return cons(sym("ok"), v);
   } else {
-    return cons(sym("err"), "non-positive");
+    const v = "non-positive";
+    return cons(sym("err"), v);
+  }
+}
+
+/** Narrows a let-ok payload to i64 by ruling out the str alternative, falling back to 0 on a message. */
+// local
+/** @param {ParseOut} v @returns {bigint} */
+function parseOutI64(v) {
+  if (stringp(v)) {
+    return 0n;
+  } else {
+    return v;
   }
 }
 
@@ -171,7 +190,10 @@ function demo() {
   const d = whenLet(v(lookupPos(scores, "alpha")), (v + 5n));
   const e = to(3n, 4n, dbl);
   const f = doto([1n, 2n], car(), cdr());
-  const g = letOk(x(parsePositive(7n))(y(parsePositive((x + 3n)))), cons(sym("ok"), (y * 2n)));
+  const g = letOk(
+    x(parsePositive(7n))(y(parsePositive((parseOutI64(x) + 3n)))),
+    cons(sym("ok"), (parseOutI64(y) * 2n))
+  );
   const h = condLet(
     v(lookupPos(scores, "beta"), (v + 100n)),
     v(lookupPos(scores, "alpha"), (v + 5n)),
