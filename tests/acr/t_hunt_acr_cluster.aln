@@ -1,0 +1,196 @@
+;;; Distributed registry, monitor churn, and TLS stream regression.
+;;; Run with ALIEN_NODE_COOKIE=acr_cluster_test_cookie_01234567 (loopback only).
+
+(import acr_cluster :as cluster)
+(import acr_net :as net)
+(import acr_tls :as tls)
+
+;; Name the failing invariant rather than comparing an undifferentiated PASS count.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_hunt_acr_cluster: " label))))
+
+;; Run a child under the same architecture as the parent, including under qemu-user.
+(def- exec-prefix ((exe str)) -> (list str) !fs-ro
+  (let ((elf (read-file exe)))
+    (if (fx= (byte elf 18) 183)
+      (list (if (sys-stat "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64" "/usr/local/bin/qemu-aarch64") exe)
+      (list exe))))
+
+;; Retry only listener startup to avoid occasional collisions with parallel fixtures.
+(def- start ((nid i64) (port i64) (left i64)) -> (pair cluster/ClusterNode i64) (!net !actors !try !dyn)
+  (let ((r (xa-try (lambda () (cluster/cluster-start nid port)))))
+    (cond
+      ((eq (at r 0) 'ok) (cons (at r 1) port))
+      ((fx> left 0) (start nid (fx+ port 2) (fx- left 1)))
+      (t (error "registry listen failed")))))
+
+;; Wait for a live local target to exit when asked by the test.
+(def- stand-by () -> sym !actors
+  (recv)
+  'done)
+
+;; Allow the independent registry monitor notification to reach its mailbox.
+(def- evicted ((c cluster/ClusterNode) (name str) (left i64)) -> bool (!actors !dyn)
+  (cond
+    ((null (cluster/cluster-whereis c name)) t)
+    ((fx= left 0) nil)
+    (t (recv-timeout 10) (evicted c name (fx- left 1)))))
+
+;; Old and replacement actors can exit independently without evicting the wrong name.
+(def- registry-case ((c cluster/ClusterNode) (port i64)) -> bool (!net !actors !dyn)
+  (let ((a (spawn stand-by nil))
+        (b (spawn stand-by nil)))
+    (check "self connection rejected" (not (cluster/cluster-connect c 201 "127.0.0.1" port (cluster/cluster-reg-pid c))))
+    (check "register" (cluster/cluster-register c "service" a))
+    (check "idempotent local bind" (cluster/cluster-register c "service" a))
+    (check "replace" (cluster/cluster-register c "service" b))
+    (send a 'quit)
+    (check "lookup replacement" (equal b (cluster/cluster-whereis c "service")))
+    (send b 'quit)
+    (check "replacement exit eviction" (evicted c "service" 100))))
+
+;; Drain an ordered burst and report its exact count to the sending node.
+(def- (sink m) ((parent (pid m)) (next i64) (limit i64)) -> bool (!actors !dyn)
+  (if (fx= next limit)
+    (let ((reply (if (fx= 0 1) 'reply (list 'drained next))))
+      (send parent reply))
+    (recv-match
+      (n (check "burst sequence" (equal n next)) (sink parent (fx+ next 1) limit))
+      ((:after 10000) (error "missing burst message")))))
+
+;; The child publishes its root PID and remains alive for the parent's monitor tests.
+(def- child ((parent-port i64)) -> i64 (!net !actors !try !dyn)
+  (let* ((started (start 202 (fx+ parent-port 1) 16))
+         (parent (make-pid 201 1)))
+    (node-connect 201 "127.0.0.1" parent-port)
+    (check "register remote service" (cluster/cluster-register (car started) "remote" (self)))
+    (send parent (list 'ready (self) (cdr started) (cluster/cluster-reg-pid (car started))))
+    (sink parent 0 8192)
+    (recv-match ('quit (cluster/cluster-stop (car started)) 0)
+      ((:after 30000) (error "parent did not finish")))))
+
+;; Repeatedly cancel monitors while leaving the target alive, yielding periodically for control I/O.
+(def- (churn m) ((target (pid m)) (n i64)) -> bool !actors
+  (if (fx= n 0) t
+    (let ((ref (monitor target)))
+      (check "remote ref" (numberp ref))
+      (cluster/demonitor ref)
+      (if (fx= (fxand n 63) 0) (recv-timeout 1) nil)
+      (churn target (fx- n 1)))))
+
+;; Send sequential numbers and preserve order across multiple transport writes.
+(def- burst ((target (pid (or sym i64))) (n i64)) -> bool !actors
+  (if (fx= n 8192) t
+    (progn (send target n) (burst target (fx+ n 1)))))
+
+;; Verify real transport on a second process, and then check exactly one final DOWN.
+(def- distributed ((c cluster/ClusterNode) (exe str) (port i64)) -> bool (!io !fs-ro !exec !actors !dyn !net)
+  (let* ((h (proc-spawn (append (exec-prefix exe) (list "child" (str port) "--gc-size" "65536"))))
+         (info (recv-match ((list 'ready p cp rp) (vec p cp rp)) ((:after 15000) nil))))
+    (if (null info) (error "child not ready")
+      (let ((target (at info 0)))
+        (check "cluster connect" (cluster/cluster-connect c 202 "127.0.0.1" (at info 1) (at info 2)))
+        (check "snapshot contains remote service" (equal (cluster/cluster-whereis c "remote") target))
+        (churn target 4608)
+        (let ((ref (monitor target)))
+          (burst target 0)
+          (check "burst drained" (recv-match ((list 'drained 8192) t) ((:after 15000) nil)))
+          (check "no early DOWN" (recv-match
+            ((list ':DOWN _r p _reason) :when (equal p target) nil)
+            ((:after 75) t)))
+          (send target 'quit)
+          (check "final monitor" (recv-match
+            ((list ':DOWN r p reason) :when (equal p target)
+             (and (equal r ref) (or (eq reason 'normal) (eq reason ':noconnection))))
+            ((:after 10000) nil)))
+          (check "no duplicate or cancelled DOWN" (recv-match
+            ((list ':DOWN _r p _reason) :when (equal p target) nil)
+            ((:after 150) t))))
+        (check "child status" (fx= (proc-wait h) 0))
+        (check "disconnected service eviction" (evicted c "remote" 100))))))
+
+;; Require one TLS application record and retain the read-side sequence state.
+(def- read-record ((c tls/TLSConnection) (expected str)) -> tls/TLSConnection !io
+  (let ((r (tls/acr-tls-read c 5000)))
+    (if (and (not (null r)) (equal (cdr r) expected)) (car r)
+      (error "unexpected TLS record"))))
+
+;; Require a transport write before attempting the next fixture step.
+(def- write-record ((c tls/TLSConnection) (data str)) -> tls/TLSConnection !io
+  (let ((next (tls/acr-tls-write c data)))
+    (if (null next) (error "TLS fixture write failed") next)))
+
+;; Double a header to build a batch of zero-length frames in one record.
+(def- repeat-header ((header str) (doublings i64)) -> str
+  (if (fx= doublings 0) header
+    (repeat-header (cat header header) (fx- doublings 1))))
+
+;; Drain coalesced empty replies before switching back to a single outstanding RPC.
+(def- rpc-after-zero ((c tls/TLSConnection) (left i64)) -> (? (pair tls/TLSConnection str)) !io
+  (if (fx= left 0) (cluster/cluster-tls-send c "ordinary reply" 5000)
+    (rpc-after-zero (read-record c (bytes-u32 0)) (fx- left 1))))
+
+;; Exercise split and coalesced frames, then return to the public single-request API.
+(def- tls-stream ((cert str) (seed str) (pin str)) -> bool (!io !fs-ro !actors !try !dyn)
+  (let* ((srv (cluster/cluster-tls-listen 0 cert seed (lambda ((s str)) s)))
+         (conn (cluster/cluster-tls-connect-pinned "127.0.0.1" (cluster/cluster-tls-port srv) pin 10000)))
+    (if (null conn) (error "TLS fixture connect failed")
+      (let* ((one (bytes-u32 50331648))
+             (two (bytes-u32 33554432))
+             (c1 (write-record conn (sub one 0 2)))
+             (c2 (write-record c1 (cat (sub one 2 4) "a")))
+             (c3 (write-record c2 (cat "bc" (bytes-u32 0) two "xy")))
+             (r1 (read-record c3 (cat one "abc")))
+             (r2 (read-record r1 (bytes-u32 0)))
+             (r3 (read-record r2 (cat two "xy")))
+             (rpc (rpc-after-zero (write-record r3 (repeat-header (bytes-u32 0) 10)) 1024)))
+        (if (null rpc) (error "ordinary TLS RPC must return a connection and reply")
+          (progn
+            (check "ordinary TLS RPC payload" (equal (cdr rpc) "ordinary reply"))
+            (cluster/cluster-tls-close (car rpc))
+            (cluster/cluster-tls-stop srv)))))))
+
+;; Simulate an ordinary fragmented reply whose overall delivery exceeds the RPC read budget.
+(def- delayed-reply ((lfd i64) (cert str) (seed str)) -> bool (!io !fs-ro !actors)
+  (let ((c (tls/acr-tls-accept lfd cert seed 10000)))
+    (if (null c) nil
+      (let* ((r (read-record c (bytes-u32 0)))
+             (hdr (write-record r (bytes-u32 50331648)))
+             (_pause1 (recv-timeout 120))
+             (a (tls/acr-tls-write hdr "a")))
+        (if (null a) nil
+          (let* ((_pause2 (recv-timeout 120))
+                 (bc (tls/acr-tls-write a "bc")))
+            (if (null bc) nil (cluster/cluster-tls-close bc))))))))
+
+;; The client timeout must apply across all TLS records, not once per read.
+(def- tls-budget ((cert str) (seed str) (pin str)) -> bool (!io !fs-ro !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (lfd (car lp))
+         (_srv (spawn (lambda () (delayed-reply lfd cert seed)) nil))
+         (conn (cluster/cluster-tls-connect-pinned "127.0.0.1" (cdr lp) pin 10000)))
+    (if (null conn) (error "TLS budget connect failed")
+      (let ((r (cluster/cluster-tls-send conn "" 200)))
+        (if (null r) nil (cluster/cluster-tls-close (car r)))
+        (net/acr-tcp-close lfd)
+        (check "deadline shared by TLS fragments" (null r))))))
+
+;; Run registry and wire cases with one explicit process role for ACR-over-TCP.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !net !actors !try !dyn)
+  (let ((args (sys-argv)))
+    (if (and (fx>= (len args) 3) (equal (nth 1 args) "child"))
+      (child (int (nth 2 args)))
+      (let* ((base (fx+ 31500 (fxand (fxshr (sys-time-ns) 10) 1023)))
+             (started (start 201 base 16))
+             (c (car started))
+             (cert (tls/acr-tls-self-signed-cert))
+             (pin (tls/acr-tls-cert-pubkey (car cert))))
+        (registry-case c (cdr started))
+        (distributed c (car args) (cdr started))
+        (check "stop registry" (cluster/cluster-stop c))
+        (if (null pin) (error "fixture certificate missing pin")
+          (progn
+            (check "TLS pipelined stream" (tls-stream (car cert) (cdr cert) pin))
+            (tls-budget (car cert) (cdr cert) pin)))
+        (print "PASS t_hunt_acr_cluster: registry, 4608 cancellations, 8192 ordered messages, TLS stream and budget")
+        0))))
