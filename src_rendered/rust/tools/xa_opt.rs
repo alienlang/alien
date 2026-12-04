@@ -10980,7 +10980,7 @@ pub fn xao_st_e2e_parity(laws: Val, tmp_dir: Val) -> Val {
                 vec![
                     comp,
                     "--call",
-                    "xa-compile-to-elf-packed",
+                    "xa-compile-air-m4b-elf-packed",
                     "--aln-file-arg",
                     orig_src_p,
                     "--out-elf",
@@ -10992,7 +10992,7 @@ pub fn xao_st_e2e_parity(laws: Val, tmp_dir: Val) -> Val {
                 vec![
                     comp,
                     "--call",
-                    "xa-compile-to-elf-packed",
+                    "xa-compile-air-m4b-elf-packed",
                     "--aln-file-arg",
                     opt_src_p,
                     "--out-elf",
@@ -15500,11 +15500,11 @@ pub fn xao_st_test_opt_e2e_lean(laws: Val, tmp_dir: Val) -> Val {
             let _w1 = write_file(sp, src);
             let _w2 = write_file(op, xao_format_out(oforms));
             let c1 = sys_exec(
-                vec![comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
+                vec![comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
                 ""
             );
             let c2 = sys_exec(
-                vec![comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
+                vec![comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
                 ""
             );
             let r1 = (if (head(c1) == 0) { sys_exec(vec![sb, "--call", "main"], "") } else { vec![1, ""] });
@@ -15566,11 +15566,11 @@ pub fn xao_st_e2e_pair(comp: Val, tmp_dir: Val, tag: Val, src: Val, laws: Val) -
         let _w1 = write_file(sp, src);
         let _w2 = write_file(op, xao_format_out(oforms));
         let c1 = sys_exec(
-            vec![comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
+            vec![comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
             ""
         );
         let c2 = sys_exec(
-            vec![comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
+            vec![comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
             ""
         );
         if (!(head(c1) == 0)) {

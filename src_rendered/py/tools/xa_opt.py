@@ -9614,11 +9614,27 @@ def xao_st_e2e_parity(laws, tmp_dir):
             write_file(orig_src_p, prog_txt)
             write_file(opt_src_p, opt_txt)
             c1 = sys_exec(
-                [comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", orig_src_p, "--out-elf", orig_bin_p],
+                [
+                    comp,
+                    "--call",
+                    "xa-compile-air-m4b-elf-packed",
+                    "--aln-file-arg",
+                    orig_src_p,
+                    "--out-elf",
+                    orig_bin_p
+                ],
                 ""
             )
             c2 = sys_exec(
-                [comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", opt_src_p, "--out-elf", opt_bin_p],
+                [
+                    comp,
+                    "--call",
+                    "xa-compile-air-m4b-elf-packed",
+                    "--aln-file-arg",
+                    opt_src_p,
+                    "--out-elf",
+                    opt_bin_p
+                ],
                 ""
             )
             rc1 = nth(0, c1)
@@ -13866,8 +13882,14 @@ def xao_st_test_opt_e2e_lean(laws, tmp_dir):
             ob = xao_path_join(tmp_dir, "lean-e2e-opt.elf")
             _w1 = write_file(sp, src)
             _w2 = write_file(op, xao_format_out(oforms))
-            c1 = sys_exec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", sp, "--out-elf", sb], "")
-            c2 = sys_exec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", op, "--out-elf", ob], "")
+            c1 = sys_exec(
+                [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
+                ""
+            )
+            c2 = sys_exec(
+                [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
+                ""
+            )
             r1 = (sys_exec([sb, "--call", "main"], "") if al_num_eq(head(c1), 0) else [1, ""])
             r2 = (sys_exec([ob, "--call", "main"], "") if al_num_eq(head(c2), 0) else [1, ""])
             par = (
@@ -13933,8 +13955,14 @@ def xao_st_e2e_pair(comp, tmp_dir, tag, src, laws):
         ob = xao_path_join(tmp_dir, (tag + "-opt.elf"))
         _w1 = write_file(sp, src)
         _w2 = write_file(op, xao_format_out(oforms))
-        c1 = sys_exec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", sp, "--out-elf", sb], "")
-        c2 = sys_exec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", op, "--out-elf", ob], "")
+        c1 = sys_exec(
+            [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
+            ""
+        )
+        c2 = sys_exec(
+            [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
+            ""
+        )
         if (not al_num_eq(head(c1), 0)):
             return cons(None, (tag + ": original failed to compile"))
         elif (not al_num_eq(head(c2), 0)):

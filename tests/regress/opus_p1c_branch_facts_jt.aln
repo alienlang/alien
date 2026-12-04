@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Branch facts, jump threading and load reuse in the AIR optimizer (opus p1c). Non-nil h.car/h.cdr results prove pair
 ;; sources, `eq` true edges share type facts, joins whose branch is decided on an incoming edge are bypassed (with the
 ;; joined value still used later), and FBIP in-place vec-set must not let a reused load cross the store.

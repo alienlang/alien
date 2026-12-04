@@ -10041,7 +10041,7 @@ static void bootstrap_atexit_cleanup(void) {
 
 static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stress, const char *entry_name) {
     if (!entry_name || entry_name[0] == '\0') {
-        entry_name = "xa-compile-to-elf-packed";
+        entry_name = "xa-compile-air-m4b-elf-packed";
     }
     double t0 = now_sec();
 

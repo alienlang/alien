@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|cuda] (default: all)
-;;;   m0..m7  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K, air-m4b)
+;;;   m0..m7  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
 (import exp.str :as s)
@@ -97,25 +97,23 @@
        (print (cat "[PASS] " desc))
        (tally-pass tally)))))
 
-;; Return the alien CLI flags for one test mode: 'o1, 'o2, 'o1gc, or 'm4b.
+;; Return the alien CLI flags for one test mode: 'o1, 'o2, or 'o1gc.
 (def mode-flags (mode)
   (cond
     ((eq mode 'o1) (list "-O1"))
     ((eq mode 'o2) (list "-O2"))
-    ((eq mode 'o1gc) (list "-O1" "--gc-size" "65536"))
-    (t (list "--backend" "air-m4b"))))
+    (t (list "-O1" "--gc-size" "65536"))))
 
 ;; Return the human-readable label for a test mode.
 (def mode-label (mode)
   (cond
     ((eq mode 'o1) "-O1")
     ((eq mode 'o2) "-O2")
-    ((eq mode 'o1gc) "-O1 GC64K")
-    (t "air-m4b")))
+    (t "-O1 GC64K")))
 
 ;; Return the standard ML test modes.
 (def ml-modes ()
-  (list 'o1 'o2 'o1gc 'm4b))
+  (list 'o1 'o2 'o1gc))
 
 ;; Run file's main in every mode of modes with optional extra flags, requiring marker.
 (def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)

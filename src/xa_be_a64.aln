@@ -4510,7 +4510,7 @@
   (xa-be-a64-par-merge-packed-opts code-chunks data-forms bss-size nil))
 
 ;; Single-segment compatibility wrapper (for origin/arm64-style form lists)
-;; Translate legacy/origin-style AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
+;; Translate raw AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
 (def xa-be-a64-norm-raw-form (f)
   (let ((op (car f)))
     (case op
@@ -4533,7 +4533,7 @@
       (movk (list 'movk (nth 1 f) (nth 2 f) (/ (nth 3 f) 16)))
       (else f))))
 
-;; Normalize a list of legacy raw AArch64 assembly forms.
+;; Normalize a list of raw AArch64 assembly forms.
 (def xa-be-a64-norm-raw-forms (fs acc)
   (if (null fs)
     (reverse acc)
@@ -4561,7 +4561,7 @@
 
 ;; Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
 ;; (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
-;; (which define `_start`) followed by the compiled code, which skips the legacy raw-form normalization (its
+;; (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
 ;; `movz`/`movk` operands are already internal). Raises on a parse or compile error.
 (def xa-be-a64-emit-air-raw-elf (forms)
   (let* ((fast-p (equal (car forms) (list 'fast-ra)))
@@ -16611,7 +16611,7 @@
     (list 'cmp-i 9 0)
     (list 'bcond "eq" ".La_try_cb_zero")
     (list 'add-i 10 9 32)
-    ;; xa-try barrier (also the inline-task barrier of rt_pool_exec_future): like the legacy task barrier it may continue
+    ;; xa-try barrier (also the inline-task barrier of rt_pool_exec_future): like the task barrier it may continue
     ;; into the overflow segment at +66624 so a task at the innermost level of a 1709-deep nest still runs
     (list 'add-i12 11 28 15)
     (list 'add-i 11 11 1952)

@@ -154,7 +154,7 @@ Alien supports both **block contract clauses** and **inline parameter/return ref
 
 ### Runtime & Static Semantics
 
-- **Zero overhead by default**: Contract predicates are erased in ordinary builds unless **`--check-contracts`** is passed, which inserts runtime precondition/postcondition assertions across all compiled backends (`elf`, `air`, `air-m4a`, `air-m4b`, and `aarch64-linux`).
+- **Zero overhead by default**: Contract predicates are erased in ordinary builds unless **`--check-contracts`** is passed, which inserts runtime precondition/postcondition assertions on both targets (`x86-64-linux` and `aarch64-linux`).
 - **Automated proof discharge**: Under `alien-lean` and one-command `alien --verify [--opt] [--json]` (or `alien --verify-native`), contracts, inline refinements, and `decreases` clauses are automatically discharged (`0 sorry` in Lean 4), including:
   - Provable bounds enforcement on packed vectors ([`i64-vec`](api-reference.md#packed-i64-vec-7), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-8), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10)).
   - Exhaustiveness of guarded and ADT `match` expressions.
@@ -191,7 +191,7 @@ build/alien-lean --self-test
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
 - On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **5.09x less handwritten proof LOC** and **53x fewer hypotheses** than C11 (`101 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 967 hazards` across 7 universal theorems).
 
-*(CLI note: `--verify` and `--verify-native` compose cleanly with `--strict-types` to enforce complete user annotations before formal verification; `--verify`, `--verify-native`, and `--lean` all reject `--no-typecheck`, `--target aarch64-linux`, `--backend gas`, and `--backend air*` fail-closed; `--verify` and `--verify-native` also reject `--aln-manifest`, non-`none` `--caps`, and `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified, and `--verify` additionally rejects `--xao-cache`.)*
+*(CLI note: `--verify` and `--verify-native` compose cleanly with `--strict-types` to enforce complete user annotations before formal verification; `--verify`, `--verify-native`, and `--lean` all operate on source and reject `--no-typecheck` and `--target aarch64-linux` fail-closed; `--verify` and `--verify-native` also reject `--aln-manifest`, non-`none` `--caps`, and `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified, and `--verify` additionally rejects `--xao-cache`.)*
 
 ### Model-Fidelity Policy
 
@@ -232,10 +232,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 - **512 Lean 4.36.0 kernel-checked security and guarantee theorems** (`0 sorry`, `0 sorryAx`).
 - **`53/53` audited E-graph laws** verified live against [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) via [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln).
-- **Live IR gate**: Verifies live compiler IR CFG and GC-root invariants (covers the legacy code generator; AIR-H/AIR-L/MIR CFG/SSA/P1/R1–R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--air`, and AIR lowering/selection is differentially tested).
+- **Live IR gate**: Compiles [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) through the AIR x86-64 pipeline at `-O1` and `-O2` (`xa-dump-air-lean-to` / `xa-dump-air-lean-o2-to`), renders every emitted instruction as a Lean 4 `RawEncCheck` obligation, and kernel-checks `AlienLiveIR.live_ir_encoding_valid` (an opcode the model does not cover becomes `.invalidOp` and fails closed). AIR-H/AIR-L/MIR CFG, SSA, P1 and R1–R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--air` and the post-RA checker, and AIR lowering and instruction selection are differentially tested.
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L7089) optimization certificates emitted by `alien-opt --emit-lean-proof`.
-- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies emitted 35-instruction `seccomp-bpf` filter bytecode matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)**.
-- **Live CFG/Encoder gates**: Cross-checks encoder opcode sizing (`9,569` checks) and ELF64 vs GAS encoding (`9,541/9,541` exact match) across opcodes `0..176` (core `0..139`, R5 `140..150`, SHA-NI/SSE/SSSE3 `151..160`, VEX scalar FMA/zeroing `161..163`, and AIR SIMD `164..176`).
+- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L2554) (its x86-64 arm in `src/xa_air_rt_w2_sb.aln`) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)** instruction for instruction.
+- **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across all opcodes `0..176`.
 
 ---
 
@@ -258,7 +258,7 @@ build/alien-verify --self-test
 - **Untrusted solver + independent kernel**: An untrusted solver combining **linear integer arithmetic (LIA)**, **congruence closure (CC)**, and **polynomial reasoning** produces proof objects that are independently checked by a small trusted kernel.
 - **Full typing, effect & safe stdlib support**: Expands `(type ...)` aliases with capture-avoiding substitution and cycle detection; verifies polymorphic and effect-polymorphic `(def (name a b !e) ...)` functions by separating type parameters `(tparam . sym)` from effect parameters and validating 3-arg `(fn (A ...) R eff)`; distinguishes `(pvec T)` from flat `(vec T)`; models nullable `(? T)` (collapsing `(? (? T))`, sound flow narrowing, and fix61 guards), fixed-arity `(tuple T1 T2 ...)` (sound `vec-len == N` and safe `vec-ref` VCs), `(values T1 T2 ...)` with typed `bind`/`mv-let`, and typed `lambda` (rejecting `!` unique annotations on `bind`/`lambda`); fails closed on `future` / `(future T)` / `force` as impure concurrency; and emits sound verification conditions for all 6 safe stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`).
 - **Properties checked**: Purity, static capabilities, types, `match` exhaustiveness, `requires`/`ensures` contracts, termination (`decreases`), algebraic laws, and optimizer equivalence (`--equiv-orig`).
-- **CLI requirements**: Requires `--caps none` (or omitted), built-in optimizer laws only (disallows `--opt-laws`), a single `--file` (no `--aln-manifest`), composes cleanly with `--strict-types`, rejects `--no-typecheck` (fail-closed), and disallows `--backend gas` or `--backend air*`.
+- **CLI requirements**: Requires `--caps none` (or omitted), built-in optimizer laws only (disallows `--opt-laws`), a single `--file` (no `--aln-manifest`), composes cleanly with `--strict-types`, and rejects `--no-typecheck` and `--target aarch64-linux` (fail-closed).
 
 ---
 
@@ -324,12 +324,12 @@ Every `def` or `def-` with zero effect annotations is pure. Side effects require
 
 ### Effect-Annotated & Effect-Polymorphic Function Types (Static Capabilities Without `!dyn`)
 
-Higher-order functions no longer need `!dyn` to accept effectful callbacks safely:
+Higher-order functions do not need `!dyn` to accept effectful callbacks safely:
 
 - **Guaranteed pure callbacks**: `(fn (A ...) R ())` or `(fn (A ...) R !pure)` statically rejects any effectful function or closure argument.
 - **Concrete capability bounds**: `(fn (A ...) R !io)` or `(fn (A ...) R (!io !fs))` permits pure callbacks or callbacks whose effects are a subset of the declared capabilities, while requiring the caller to hold those capabilities.
 - **Effect polymorphism**: Declaring an effect variable `!e` in `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` propagates `f`'s exact capabilities to each call site statically. Pure callers instantiate `!e = ()` (passing `--caps none`), and effectful callers check `f`'s capabilities against their own declared caps and module `--caps` ceiling, including across separate `.xao` units via `XIF1`.
-- **Legacy gradual interop**: Existing 2-argument `(fn (A ...) R)` signatures retain gradual effect compatibility.
+- **Gradual interop**: 2-argument `(fn (A ...) R)` signatures keep gradual effect handling.
 
 ### Static & Cross-Module Enforcement
 
@@ -339,8 +339,8 @@ Higher-order functions no longer need `!dyn` to accept effectful callbacks safel
 
 ### Runtime Capability Bitmask & Stack Red-Zone Guards
 
-- **Runtime capability bitmask**: Enforced via thread-local storage at **`gs:[496]`**.
-- **Stack red-zone guards**: Enforced via TLS limit checks at **`gs:[504]`** backed by **`PROT_NONE`** guard pages:
+- **Runtime capability bitmask**: Enforced via the per-thread context slot **`TC+496`** (`gs:` base on x86-64, `x28` on AArch64).
+- **Stack red-zone guards**: Enforced via limit checks against **`TC+504`** backed by **`PROT_NONE`** guard pages:
   - **Main thread**: Limit derived from `RLIMIT_STACK`, capped at **1 GiB**.
   - **Actor & worker-pool threads**: Fixed **2 MiB** stack limit.
   - Exceeding the limit raises a clean **`LispError: Stack overflow`** with a backtrace and **exit code `1`** instead of crashing with `SIGSEGV`.
@@ -371,7 +371,7 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 ### Tier 1: Hardened In-Process Sandbox (`xa-jit-sandbox` / `xa-jit-sandbox-stats` / `--sandbox`)
 
 - **Strict W^X**: JIT code pages are never simultaneously writable and executable.
-- **Hard fuel metering (`max-steps`)**: Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt** and **SHA-256** metering, plus **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** charging **4 fuel units per key** upfront for HAMT traversal and running the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327) copy. Every O(n) runtime walk is charged in proportion to its size on both the legacy and portable runtimes, including map-key hashing (strings, slices, BigInts, maps and shared vector DAGs), structural `equal` on maps and packed vectors, and BigInt `=`/`<`/`>` comparisons.
+- **Hard fuel metering (`max-steps`)**: Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt** and **SHA-256** metering, plus **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** charging **4 fuel units per key** upfront for HAMT traversal and running the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327) copy. Every O(n) runtime walk is charged in proportion to its size, including map-key hashing (strings, slices, BigInts, maps and shared vector DAGs), structural `equal` on maps and packed vectors, and BigInt `=`/`<`/`>` comparisons.
 - **Cumulative memory limit (`max-bytes`)**: Bounds cumulative allocations across the **nursery + oldgen + `with-arena`** (CLI defaults: `4,194,304` bytes for `--sandbox`/`--safe-jit`, `1,048,576` bytes for `--eval-fast`).
 - **Isolated sandbox stack**: Runs on a dedicated **16 MiB `mmap`** stack.
 - **Pre- and post-macro AST/expansion budgets**: Caps input and expanded ASTs at **`<= 10,000` pre-expansion**, **`<= 20,000` post-expansion**, and **`<= 64` `or`-branches**.
@@ -424,8 +424,8 @@ SHA-256 and HMAC-SHA256 are implemented directly in runtime IR, verified against
 |---|---|---|
 | Pre-auth handshake slots | **32** | Under >32 concurrent unauthenticated handshakes, evicts one pre-auth slot round-robin (**never** evicts an authenticated peer). Under flood, ~7.5% of legitimate connects may be evicted; `node-connect` raises a `LispError` naming the cause and callers should retry. |
 | Authenticated connections | **128** | Refuses before greeting when possible, otherwise returns a short rejection after client MAC; connector reports `listener at capacity`. |
-| Per-connection pending queue cap ([`xa-rt-act-remote-conn-max`](../src/xa_rt_actors.aln#L416)) | **16 MiB** | Counts bytes of TCP-delivered messages queued in mailboxes (each small message costs its 4 KiB node size). A connection with nothing outstanding always receives its next frame. |
-| Process-wide pending queue cap ([`xa-rt-act-remote-pend-max`](../src/xa_rt_actors.aln#L414)) | **256 MiB** | Plus a **32 MiB shared exemption pool** admitting quiet peers holding `<= 256 KiB`, giving a **288 MiB hard total bound** across both live and orphaned (already-closed) connections (measured: 2,000–6,000 connections queueing 256 KiB on a non-receiving actor plateau at `~288 MiB` RSS). |
+| Per-connection pending queue cap | **16 MiB** | Counts bytes of TCP-delivered messages queued in mailboxes (each small message costs its 4 KiB node size). A connection with nothing outstanding always receives its next frame. |
+| Process-wide pending queue cap | **256 MiB** | Plus a **32 MiB shared exemption pool** admitting quiet peers holding `<= 256 KiB`, giving a **288 MiB hard total bound** across both live and orphaned (already-closed) connections (measured: 2,000–6,000 connections queueing 256 KiB on a non-receiving actor plateau at `~288 MiB` RSS). |
 | Flow-control polling & stall disconnect | **`1..50 ms`** backoff / **`30 s`** stall | Once capped, the connection reader stops reading its socket (applying TCP flow control) and polls with backoff `1 ms -> 50 ms` (which also detects dead peers). If target actors consume nothing for **30 s**, the peer is disconnected. Local `send` stays unbounded. |
 | Wire decoding & quotas | **61-bit fixnum** / **8 MiB** symbols / **256** depth / **16 MiB** frame | Frames whose int tag does not fit a 61-bit fixnum are rejected as malformed. Bounded/recoverable decoding enforces `SO_RCVTIMEO`, cursor/depth quotas (AST nesting depth `<= 256`, frames `<= 16 MiB`), and an **8 MiB** remote-symbol interning quota. Packed `f32`/`i32`/`u8-vec` use wire tags `16..18`; futures and closures are rejected on remote TCP messages on every backend. |
 

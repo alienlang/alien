@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; N-04: Verify read-file, mmap-file, write-file, append-file, bytes-write-file, xa-write-elf-raw,
 ;; sys-stat/sys-lstat, unix-listen, and Tier-1 sandbox (sb == 2) file checks across all compiled modes.
 

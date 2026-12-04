@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 (struct Point (x i64) (y i64))
 ;; Keep the raw field conversions on their dynamic paths.
 (def- identity (x) x)

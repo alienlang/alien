@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; rev-3 R5-H1 fuzz corpus: 12 randomized recv-match :when guard scenarios (nested guards up to 3 deep, plain
 ;; recv, selective takes, self-sends, xa-try aborts inside nested guards and errors escaping the outer guard).
 ;; Scenarios 1-11 failed on both 1ba3ef3 and fa7f497; scenario 12 failed only on fa7f497, in all three variants.

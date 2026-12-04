@@ -224,10 +224,6 @@
 (def xa-cmod-set-cflags (mod cflags)
   (xa-cmod-set-o2 mod (list (xa-cmod-o2-p mod) (xa-cmod-lintbl mod) (xa-cmod-typtbl mod) cflags (xa-cmod-retguard mod) (xa-cmod-extra mod))))
 
-;; Updates the return-guard metadata inside `xcmo2` while preserving all sibling slots.
-(def xa-cmod-set-retguard (mod rg)
-  (xa-cmod-set-o2 mod (list (xa-cmod-o2-p mod) (xa-cmod-lintbl mod) (xa-cmod-typtbl mod) (xa-cmod-cflags mod) rg (xa-cmod-extra mod))))
-
 ;; Updates the extended analysis tuple `(utbl fncaps)` in slot 5 of `xcmo2`.
 (def xa-cmod-set-extra (mod extra)
   (xa-cmod-set-o2 mod (list (xa-cmod-o2-p mod) (xa-cmod-lintbl mod) (xa-cmod-typtbl mod) (xa-cmod-cflags mod) (xa-cmod-retguard mod) extra)))
@@ -463,10 +459,6 @@
 
 ;; Prepends one IR instruction to the module's hot code stream in O(1).
 (def xa-cmod-emit (ins mod) (cons (cons ins (car mod)) (cdr mod)))
-
-;; Prepends one IR instruction to the module's cold code stream in O(1).
-(def xa-cmod-emit-cold (ins mod)
-  (let ((r1 (cdr mod))) (cons (car mod) (cons (cons ins (car r1)) (cdr r1)))))
 
 ;; Prepends one static data item to the module's data segment (metadata slot 13).
 (def xa-cmod-emit-data (ins mod)
@@ -1054,15 +1046,6 @@
     t
     (xa-arity-error name rng argc)))
 
-;; Checks whether a top-level form list defines a `defun` with the given name.
-(def xa-has-defun-p (forms target)
-  (if (null forms)
-    nil
-    (let ((f (car forms)))
-      (if (and (pairp f) (equal (car f) 'defun) (equal (str (nth 1 f)) target))
-        t
-        (xa-has-defun-p (cdr forms) target)))))
-
 ;;; Gradual Type Representation, Accessors & Builtin Signatures
 
 ;; Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates.
@@ -1454,10 +1437,6 @@
              (t nil))))
         (t nil)))))
 
-;; Context-free strict check whether an expression is a valid built-in type specifier.
-(def xa-is-type-expr-p (expr)
-  (xa-is-type-expr-loop (list (cons expr nil)) nil nil nil nil t))
-
 ;; Validates a type expression, leaving a field provisional only in isolated XIF discovery.
 (def xa-norm-type-validate-loop (stk stbl isstypes tpset allow_alltp)
   (xa-norm-type-validate-core stk stbl isstypes tpset allow_alltp
@@ -1658,10 +1637,6 @@
     ((equal s "future") "future")
     (t (cat "struct:" s))))
 
-;; Context-free wrapper normalizing a surface type annotation without module type tables.
-(def xa-norm-type (typ)
-  (xa-norm-type-in typ nil nil nil nil))
-
 ;; Formats an internal gradual-type tag (`0`, `1`, or string) back into a displayable name for error messages.
 (def xa-typ-name (typ)
   (cond
@@ -1713,22 +1688,6 @@
        (if (xa-typ-is-opt-p t2) (xa-typ-opt-inner t2) t2)))
     (t (xa-typ-compat-core-p t1 t2))))
 
-;; Looks up a function's normalized parameter-type list in the module's gradual type table.
-(def xa-typ-fn-params (fname mod)
-  (let ((tt (xa-cmod-typtbl mod)))
-    (if (null tt)
-      nil
-      (let ((hit (xa-sb-get-val fname (car tt))))
-        (if (null hit) nil (car hit))))))
-
-;; Looks up a function's normalized return type in the module's gradual type table, defaulting to `0` (`any`).
-(def xa-typ-fn-ret (fname mod)
-  (let ((tt (xa-cmod-typtbl mod)))
-    (if (null tt)
-      0
-      (let ((hit (xa-sb-get-val fname (car tt))))
-        (if (null hit) 0 (cdr hit))))))
-
 ;; Looks up a struct's `(field-count . field-types)` entry in `stypes`, adding `"struct:"` prefix if bare.
 (def xa-typ-struct-rec (sname mod)
   (let ((tt (xa-cmod-typtbl mod)))
@@ -1769,15 +1728,6 @@
       ((null rec) nil)
       ((< (car rec) 0) nil)
       (t (car rec)))))
-
-;; Looks up the 1-based field type of a struct in `stypes`, returning `0` (`any`) when unknown or out of range.
-(def xa-typ-struct-field-type (sname idx mod)
-  (let ((rec (xa-typ-struct-rec sname mod)))
-    (cond
-      ((null rec) 0)
-      ((< (car rec) 0) 0)
-      ((or (< idx 1) (> idx (car rec))) 0)
-      (t (nth (- idx 1) (cdr rec))))))
 
 ;; Verifies a struct has 1–6 fields and all are `f64`, qualifying it for unboxed raw-f64 layout.
 (def xa-typ-all-f64-fields-loop (ftypes cnt)
@@ -2221,12 +2171,6 @@
 (def xa-split-ret-refinement-in (rawret stbl isstypes)
   (xa-split-ret-refinement-tp rawret stbl isstypes nil))
 
-;; Extracts `(normalized-return-type . body)` from a `defun` signature tail.
-(def xa-split-defun-body (rest)
-  (let* ((sig (xa-split-defun-sig rest))
-         (rt (if (car sig) (xa-norm-type (car (xa-split-ret-refinement-in (nth 1 sig) nil nil))) 0)))
-    (cons rt (nth 4 sig))))
-
 ;; Whitelist of valid capability annotation names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`,
 ;; `jit`, `try`, `dyn`).
 (def xa-cap-name-valid-p (low)
@@ -2241,49 +2185,12 @@
     (equal low "try")
     (equal low "dyn")))
 
-;; Validates one `!cap` annotation, rejecting unknown capabilities and the removed `!pure` syntax.
-(def xa-parse-one-cap (sym)
-  (if (null (symbolp sym))
-    (error (cat "Unknown capability annotation: " (str sym)))
-    (let ((raw (str sym)))
-      (if (or (< (len raw) 2) (not (equal (at raw 0) 33)))
-        (error (cat "Unknown capability annotation: " raw))
-        (let ((low (string-downcase (sub raw 1 (len raw)))))
-          (cond
-            ((equal low "pure")
-             (error "Capability error: functions are pure by default; !pure is removed"))
-            ((xa-cap-name-valid-p low) low)
-            (t (error (cat "Unknown capability annotation: " raw)))))))))
-
-;; Validates and lowers a list of `!cap` symbols into canonical capability name strings.
-(def xa-parse-cap-list-loop (xs acc)
-  (cond
-    ((null xs) (reverse acc))
-    ((null (pairp xs))
-     (error "Unknown capability annotation: invalid capability list"))
-    (t
-     (let ((c (xa-parse-one-cap (car xs))))
-       (xa-parse-cap-list-loop (cdr xs) (cons c acc))))))
-
 ;; Formats a list of capability symbols into `(!c1 !c2)` syntax for diagnostics and metadata.
 (def xa-fmt-cap-list-loop (xs acc)
   (if (null xs)
     (cat acc ")")
     (let ((sep (if (equal (len acc) 1) "" " ")))
       (xa-fmt-cap-list-loop (cdr xs) (cat acc (cat sep (str (car xs))))))))
-
-;; Parses a single `!cap` or capability list into `(cap-strings . formatted-spec)`.
-(def xa-parse-fn-cap-spec (c0)
-  (cond
-    ((symbolp c0)
-     (let ((c (xa-parse-one-cap c0)))
-       (cons (list c) (str c0))))
-    ((pairp c0)
-     (let ((caps (xa-parse-cap-list-loop c0 nil)))
-       (if (null caps)
-         (error "Unknown capability annotation: empty capability list")
-         (cons caps (xa-fmt-cap-list-loop c0 "(")))))
-    (t (error "Unknown capability annotation: invalid capability spec"))))
 
 ;; Validates one `!cap` or declared `!e` effect variable annotation against `effset`, returning `('cap . low)` or `('evar . low)`.
 (def xa-parse-one-cap-in (sym effset)
@@ -2733,14 +2640,6 @@
       (let ((inner2 (if (null (cdr body2)) (car body2) (cons 'let (cons nil body2)))))
         (list (xa-wrap-requires-loop (reverse reqs) fname inner2))))))
 
-;; Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
-(def xa-wrap-contracts-mv (fname reqs enss decs body retcnt)
-  (xa-wrap-contracts-mv-uq fname reqs enss decs body retcnt nil nil))
-
-;; Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
-(def xa-wrap-contracts (fname reqs enss decs body)
-  (xa-wrap-contracts-mv-uq fname reqs enss decs body 1 nil nil))
-
 ;; Checks whether any typed parameter default expression contains macro/sugar forms needing expansion.
 (def xa-mac-params-need-p (ps)
   (if (null ps)
@@ -2799,10 +2698,6 @@
 (def xa-mac-field-type-in (spec stbl tpset)
   (if (and (pairp spec) (pairp (cdr spec))) (xa-norm-type-in (nth 1 spec) stbl nil tpset nil) 0))
 
-;; Context-free wrapper normalizing a struct/variant field's optional type annotation.
-(def xa-mac-field-type (spec)
-  (xa-mac-field-type-in spec nil nil))
-
 ;; Heuristic identifying type expressions in 2-element lists to disambiguate `(defstruct S (x T))` vs
 ;; `(defstruct S (x y))`.
 (def xa-mac-field-texpr-p-in (texpr stbl tpset)
@@ -2819,10 +2714,6 @@
             (not (null (xa-sb-has-p (cat "__typ_decl:" nm) stbl)))))
          (t nil))))
     (t nil)))
-
-;; Context-free wrapper testing whether an expression looks like a field type annotation.
-(def xa-mac-field-texpr-p (texpr stbl)
-  (xa-mac-field-texpr-p-in texpr stbl nil))
 
 ;; Extracts field specs from either `(defstruct S (f1 f2))` or `(defstruct S (f1 T1) (f2 T2))` syntax.
 (def xa-mac-struct-fields-in-with (form stbl tpset)
@@ -2842,14 +2733,6 @@
                f0))
             (t r2))
           r2)))))
-
-;; Extracts `defstruct`/`struct` field specs using declared struct/data metadata.
-(def xa-mac-struct-fields-in (form stbl)
-  (xa-mac-struct-fields-in-with form stbl nil))
-
-;; Context-free wrapper extracting the field spec list from a `defstruct`/`struct` form.
-(def xa-mac-struct-fields (form)
-  (xa-mac-struct-fields-in form nil))
 
 ;; Deterministic polynomial hash (mod 100000) seeding an ADT's variant discriminant base tag.
 (def xa-data-str-hash (s i n acc)
@@ -3107,10 +2990,6 @@
   (if (null fields)
     (reverse acc)
     (xa-mac-struct-fnames (cdr fields) (cons (xa-mac-field-name (car fields)) acc))))
-
-;; Context-free wrapper collecting normalized field types from a field-spec list.
-(def xa-mac-struct-ftypes (fields acc)
-  (xa-mac-struct-ftypes-in fields nil nil acc))
 
 ;; Converts struct/variant field specs into typed formal parameters for the generated constructor.
 (def xa-mac-struct-mk-params (fields acc)
@@ -3743,13 +3622,6 @@
 (def xa-mac-pat-has-or-vars-p (pat allow-adt stbl)
   (xa-mac-pat-has-or-vars-loop (list pat) allow-adt stbl))
 
-;; Tests whether a pattern is a single top-level `(or ...)` with no nested `or`-subpatterns.
-(def xa-mac-pat-top-or-flat-p (pat)
-  (and (pairp pat)
-    (symbolp (car pat))
-    (equal (string-downcase (str (car pat))) "or")
-    (null (xa-mac-collect-ors-loop (cdr pat) nil))))
-
 ;; Substitutes each alternative of a located `or`-subpattern back into its surrounding zipper context.
 (def xa-mac-pat-plug-or-alts (alts ctx acc)
   (if (null alts)
@@ -3814,31 +3686,6 @@
   (if (null vsyms)
     (reverse acc)
     (xa-mac-vec-pack-bnds (cdr vsyms) pkgsym (+ idx 1) (cons (list (car vsyms) (list '__xa_b_vec-ref pkgsym idx)) acc))))
-
-;; Lowers an `or`-pattern with a tiny body into a direct `if` cascade across disjuncts without `mv-let` overhead.
-(def xa-mac-bind-or-loop (rpats vsym allow-adt body stbl gid acc)
-  (if (null rpats)
-    (cons acc gid)
-    (let* ((p (car rpats))
-           (tr (xa-mac-pt-eval p vsym allow-adt nil stbl gid))
-           (tst (car tr))
-           (gid1 (cdr tr))
-           (br (xa-mac-bind-simple p vsym allow-adt body stbl gid1))
-           (bexpr (car br))
-           (gid2 (cdr br))
-           (nacc (if (eq tst t) bexpr (list 'if tst bexpr acc))))
-      (xa-mac-bind-or-loop (cdr rpats) vsym allow-adt body stbl gid2 nacc))))
-
-;; Bounded AST node counter deciding whether a match body is small enough to inline across `or` disjuncts.
-(def xa-mac-node-count-cap (stk cnt limit)
-  (cond
-    ((> cnt limit) cnt)
-    ((null stk) cnt)
-    (t
-     (let ((x (car stk)))
-       (if (pairp x)
-         (xa-mac-node-count-cap (cons (car x) (cons (cdr x) (cdr stk))) (+ cnt 1) limit)
-         (xa-mac-node-count-cap (cdr stk) (+ cnt 1) limit))))))
 
 ;; Generates an `if` cascade testing each `or` disjunct and returning bound variables on the first match.
 (def xa-mac-or-vals-loop (rdisjs vsym allow-adt succ-vals stbl gid acc)
@@ -3966,10 +3813,6 @@
     (reverse acc)
     (xa-mac-split-all-clauses (cdr clauses) (cons (xa-mac-split-match-clause (car clauses)) acc))))
 
-;; Splits raw reversed `match` clauses and lowers them into a nested `if` cascade via `xa-mac-match-scls-loop`.
-(def xa-mac-match-clauses-loop (rcls vsym allow-adt stbl gid acc)
-  (xa-mac-match-scls-loop (reverse (xa-mac-split-all-clauses (reverse rcls) nil)) vsym allow-adt stbl gid acc))
-
 ;; Tail-recursive proper-list predicate used across `match` and ADT pattern validation.
 (def xa-mac-proper-list-p (xs)
   (cond
@@ -4069,20 +3912,6 @@
             ((not (null (xa-sb-has-p (cat "__data_var:" nm) stbl))) nil)
             (t (xa-mac-adt-simple-fields-p (cdr pats) stbl))))
         nil))))
-
-;; Rejects duplicate non-wildcard pattern variables within a flat variable list.
-(def xa-mac-check-dup-pvars (pats seen)
-  (if (null pats)
-    t
-    (let* ((p (car pats))
-           (nm (if (symbolp p) (str p) ""))
-           (low (string-downcase nm)))
-      (cond
-        ((or (equal low "") (equal low "_"))
-         (xa-mac-check-dup-pvars (cdr pats) seen))
-        ((not (null (xa-sb-has-p low seen)))
-         (error (cat "Match error: duplicate pattern variable " nm)))
-        (t (xa-mac-check-dup-pvars (cdr pats) (xa-avl-put low t seen)))))))
 
 ;; Normalizes top-level `t`/`else` catch-all patterns in an ADT `match` to `_` before validation and
 ;; exhaustiveness checks.
@@ -4927,10 +4756,6 @@
 (def xa-mac-rw-bnd-unique-in (b stbl)
   (let ((ti (xa-mac-rw-bnd-type-in b stbl)))
     (if (null ti) nil (car ti))))
-
-;; Context-free wrapper extracting an optional `!T` uniqueness container base from a `let` binding.
-(def xa-mac-rw-bnd-unique (b)
-  (xa-mac-rw-bnd-unique-in b nil))
 
 ;; Explicit-stack macro rewriter for `let`/`let*` that strips/checks binder types and tags `!T` bindings
 ;; with `__xa_uniq`.
@@ -5829,10 +5654,6 @@
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
     "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"))
 
-;; Tests whether an identifier starts with the reserved `__xa_` compiler-internal prefix (case-insensitive).
-(def xa-chk-xa-pfx-p (s)
-  (and (fx>= (len s) 5) (fx= (at s 0) 95) (fx= (at s 1) 95) (equal (sub (string-downcase s) 0 5) "__xa_")))
-
 ;; Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
 (def xa-chk-licm-pfx-p (s)
   (and (fx>= (len s) 10) (fx= (at s 0) 95) (fx= (at s 1) 95) (equal (sub (string-downcase s) 0 10) "__xa_licm_")))
@@ -5888,10 +5709,6 @@
          nil)
         (t (equal (sub low 0 5) "__xa_"))))
     nil))
-
-;; Rejects call-head uses of internal compiler ops or reserved `__xa_` symbols in normal user code.
-(def xa-chk-bad-op-head-p (s)
-  (xa-chk-bad-op-head-opts s nil))
 
 ;; Pushes all elements (including any improper dotted tail) of a list onto an explicit validation worklist.
 (def xa-chk-push-list (xs acc)
@@ -6889,16 +6706,6 @@
                             rest))
                         (pr (xa-sb-push-list-checked exprs (+ depth 2) stk nn)))
                    (xa-sb-check-recv-cls (cdr cls) depth (car pr) (cdr pr) nm)))))))))))
-
-;; Validates a flat symbol parameter list against sandbox improper-list and total AST node limits.
-(def xa-sb-check-sym-params (ps nodes)
-  (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null ps) nodes)
-    ((null (pairp ps)) (error "Sandbox improper list in code position"))
-    ((null (symbolp (car ps)))
-     (error "Sandbox improper list in code position"))
-    (t (xa-sb-check-sym-params (cdr ps) (+ nodes 1)))))
 
 ;; Validates typed `lambda`/`bind`/`mv-let` binders (bare symbols or 2-element `(sym Type)` pairs) under sandbox AST limits.
 (def xa-sb-check-lam-params (ps depth nodes)
@@ -8028,14 +7835,6 @@
   (if (null xs)
     (xa-mod-rw-expr-cont nil lex env kstk)
     (xa-mod-rw-expr-eval (car xs) lex env (cons (list 0 nil (cdr xs) lex) kstk))))
-
-;; Extends a module-rewriting lexical scope AVL set with a list of bare or typed parameter symbols.
-(def xa-mod-lex-add-list (syms set)
-  (if (not (pairp syms))
-    set
-    (let* ((s (car syms))
-           (nm (string-downcase (if (pairp s) (str (car s)) (str s)))))
-      (xa-mod-lex-add-list (cdr syms) (xa-avl-put nm t set)))))
 
 ;; Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list.
 (def xa-mod-lex-add-bnds (bnds set)
@@ -9255,84 +9054,6 @@
                 nil
                 (xa-mod-exported-type-arity tm mem (nth 6 env))))))))))
 
-;; Explicit-stack predicate checking whether a return-annotation subform is a module-valid type expression.
-(def xa-mod-is-type-loop (stk typmap env)
-  (if (null stk)
-    t
-    (let* ((e (car (car stk)))
-           (intarg (cdr (car stk)))
-           (rem (cdr stk)))
-      (cond
-        ((symbolp e)
-         (let ((s (string-downcase (str e))))
-           (cond
-             ((and (> (len s) 1) (equal (at s 0) 33))
-              (if (and (null intarg) (xa-type-fbip-base-p (sub s 1 (len s))))
-                (xa-mod-is-type-loop rem typmap env)
-                nil))
-             ((xa-builtin-type-name-p s)
-              (if (or (equal s "values")
-                    (equal s "struct")
-                    (equal s "data")
-                    (equal s "type")
-                    (equal s "module")
-                    (equal s "import")
-                    (equal s "t")
-                    (equal s "nil")
-                    (equal s "_")
-                    (equal s "?")
-                    (equal s "tuple"))
-                nil
-                (xa-mod-is-type-loop rem typmap env)))
-             (t
-              (let ((ar (xa-mod-type-arity e env)))
-                (cond
-                  ((not (null ar))
-                   (if (> ar 0) nil (xa-mod-is-type-loop rem typmap env)))
-                  (intarg (xa-mod-is-type-loop rem typmap env))
-                  (t nil)))))))
-        ((and (pairp e) (xa-proper-list-p e) (symbolp (car e)))
-         (let* ((hs (string-downcase (str (car e))))
-                (args (cdr e))
-                (argc (xa-list-len args))
-                (ar (xa-mod-type-arity (car e) env)))
-           (cond
-             ((and (not (null ar)) (> ar 0))
-              (if (equal ar argc)
-                (xa-mod-is-type-loop (xa-push-targs-tag (reverse args) t rem) typmap env)
-                nil))
-             ((equal hs "!vec")
-              (if (and (null intarg) (equal argc 1))
-                (xa-mod-is-type-loop (xa-push-targs-tag (reverse args) t rem) typmap env)
-                nil))
-             ((equal hs "!map")
-              (if (and (null intarg) (equal argc 2))
-                (xa-mod-is-type-loop (xa-push-targs-tag (reverse args) t rem) typmap env)
-                nil))
-             ((xa-builtin-type-ctor-p hs)
-              (cond
-                ((equal hs "struct")
-                 (if (and (equal argc 1) (symbolp (car args)))
-                   (xa-mod-is-type-loop rem typmap env)
-                   nil))
-                ((or (equal hs "vec") (equal hs "list") (equal hs "pvec") (equal hs "?") (equal hs "future"))
-                 (if (equal argc 1)
-                   (xa-mod-is-type-loop (xa-push-targs-tag (reverse args) t rem) typmap env)
-                   nil))
-                ((or (equal hs "map") (equal hs "pair"))
-                 (if (equal argc 2)
-                   (xa-mod-is-type-loop (xa-push-targs-tag (reverse args) t rem) typmap env)
-                   nil))
-                ((or (equal hs "values") (equal hs "tuple"))
-                 (if (>= argc 1)
-                   (xa-mod-is-type-loop (xa-push-targs-tag (reverse args) t rem) typmap env)
-                   nil))
-                ((and (or (equal argc 2) (and (equal argc 3) (xa-fn-eff-syntax-p (nth 2 args)))) (xa-proper-list-p (car args)))
-                 (xa-mod-is-type-loop (xa-push-targs-tag (reverse (car args)) t (cons (cons (nth 1 args) t) rem)) typmap env))
-                (t nil)))
-             (t nil))))
-        (t nil)))))
-
 ;; Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
@@ -10062,11 +9783,6 @@
          (s2 (xa-rev-prepend (nth 4 sig) s1)))
     (xa-mod-chk-priv-loop s2 privmap ownmod)))
 
-;; Wrapper enforcing module privacy on a `defun` using the module prefix of its own function name.
-(def xa-mod-chk-defun-priv (f privmap)
-  (let ((fn0 (xa-def-hdr-name (nth 1 f))))
-    (xa-mod-chk-defun-priv-in f privmap (if (null fn0) nil (xa-mod-priv-of-fn (str fn0))))))
-
 ;; Scans expanded forms for `__xa_mod_priv_meta` and `__xa_mod_top` markers to recover `privmap` and `authcounts`.
 (def xa-mod-find-privmeta (forms hasmeta privmap hasauth authcounts)
   (if (null forms)
@@ -10792,10 +10508,6 @@
            (dst1 (xa-ta-put-decls (xa-avl-keys-stk (list tamap) nil) tamap t dst0))
            (tmetas (xa-ta-validate-all order sdmap dst0 tamap t tlim (xa-ta-total-lim nodelim) nil)))
       (xa-append-fast tmetas (xa-ta-rw-top-loop forms sdmap dst1 tamap tlim nil)))))
-
-;; Collects, expands, and extracts `__xa_type_meta` records for XIF1 without rejecting cross-unit external types.
-(def xa-ta-xif-expand (forms)
-  (xa-ta-xif-expand-if forms nil))
 
 ;; The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 ;; or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
@@ -11717,28 +11429,6 @@
 (def xa-fe-scan-forms-opts (forms allow-stash)
   (xa-fe-scan-loop (xa-chk-push-exprs forms t nil) (if allow-stash 8 0)))
 
-;; Entry point executing the fused frontend validation and feature-flag scan over raw user forms.
-(def xa-fe-scan-forms (forms)
-  (xa-fe-scan-forms-opts forms nil))
-
-;; Sandbox frontend pipeline: fused scan, conditional literal/module/macro expansion with node cap, and
-;; stdlib prepending.
-(def xa-prep-forms-sandbox (forms0 nodelim)
-  (let* ((flags (xa-fe-scan-forms forms0))
-         (forms (if (not (equal (fxand flags 1) 0)) (xa-nvl-forms forms0) forms0))
-         (hasmod (not (equal (fxand flags 2) 0)))
-         (modded (if hasmod (xa-expand-modules forms) forms))
-         (expanded
-           (cond
-             (hasmod (xa-expand-macros-lim modded nodelim))
-             ((not (equal (fxand flags 4) 0))
-              (xa-expand-macros-body modded nodelim))
-             (t modded)))
-         (pforms (if (> nodelim 0)
-                   (xa-append-fast (xa-prep-std-forms expanded) expanded)
-                   (xa-prep-embed-std expanded))))
-    (cons expanded pforms)))
-
 ;; Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
 ;; and allowing host stash ops in trusted evaluator builds.
 (def xa-prep-forms-opts (forms0 embed allow-stash)
@@ -11757,10 +11447,6 @@
 ;; Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
 (def xa-prep-forms-with (forms0 embed)
   (xa-prep-forms-opts forms0 embed nil))
-
-;; Default frontend preparation entry point running full expansion and embedding the stdlib.
-(def xa-prep-forms (forms0)
-  (xa-prep-forms-with forms0 t))
 
 ;; Explicit-stack scan testing whether a raw type expression tree contains any parameterized container
 ;; constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod`.
@@ -12216,20 +11902,12 @@
                 (mod2 (xa-cmod-with-v mod (put v 4 (cons f (at v 4))))))
            (xa-scan-top-raw rem mod2)))))))
 
-;; Registers one `__xa_struct_meta` form during `xa-scan-top-raw` and continues scanning remaining forms.
-(def xa-scan-struct-meta (f rem mod)
-  (xa-scan-top-raw rem (xa-scan-pre-struct-meta f mod)))
-
 ;; Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference.
 (def xa-scan-data-put-tags (vmeta tkey st)
   (if (null vmeta)
     st
     (let ((tagk (nth 1 (car vmeta))))
       (xa-scan-data-put-tags (cdr vmeta) tkey (xa-sb-put (cat "datatag:" (str tagk)) tkey st)))))
-
-;; Registers one `__xa_data_meta` form during `xa-scan-top-raw` and continues scanning remaining forms.
-(def xa-scan-data-meta (f rem mod)
-  (xa-scan-top-raw rem (xa-scan-pre-data-meta f mod)))
 
 ;; Appends symbols from an `(export ...)` form into `xa-cmod`'s export list (slot 16).
 (def xa-scan-export (syms rem mod)
@@ -12262,14 +11940,6 @@
                (xa-parse-typed-params-tp (cdr ps) stypes tpset (cons nm nacc) (cons tp tacc) (cons (car tl2) reqacc) (cons rawt rawacc) (or hastyp (not (equal tp 0)))))
               (t (error "Invalid parameter specification")))))
         (xa-parse-typed-params-tp (cdr ps) stypes tpset (cons p nacc) (cons 0 tacc) reqacc (cons nil rawacc) hastyp)))))
-
-;; Parses bare, typed `(x T)`, and refined `(x T pred)` `defun` parameters without function-local type params.
-(def xa-parse-typed-params-in (ps stypes nacc tacc reqacc rawacc hastyp)
-  (xa-parse-typed-params-tp ps stypes nil nacc tacc reqacc rawacc hastyp))
-
-;; Context-free wrapper parsing typed `defun` parameters without a module struct table.
-(def xa-parse-typed-params (ps nacc tacc hastyp)
-  (xa-parse-typed-params-in ps nil nacc tacc nil nil hastyp))
 
 ;; Stores or clears a function's normalized `(param-types . ret-type)` signature in `xa-cmod`'s gradual type table.
 (def xa-scan-record-fntype (fname ptypes rtype hastyp mod)
@@ -12744,40 +12414,6 @@
          (s2 (cons (cons v bnd) s1)))
     (xa-free-vars-loop s2 outer fset forder)))
 
-;; Converts a codegen lexical-environment alist into an AVL set of outer variable names.
-(def xa-lexenv-to-set (lexenv acc)
-  (if (null lexenv)
-    acc
-    (let* ((nm (car (car lexenv)))
-           (nacc (if (null (stringp nm)) acc (xa-avl-put nm t acc))))
-      (xa-lexenv-to-set (cdr lexenv) nacc))))
-
-;; Computes the deterministic list of enclosing lexical variables captured by a `lambda` expression.
-(def xa-lambda-free-vars (params body lexenv)
-  (let* ((bnd (xa-sym-set-add-list params nil))
-         (outer (xa-lexenv-to-set lexenv nil))
-         (stk (xa-push-exprs-with bnd nil body))
-         (res (xa-free-vars-loop stk outer nil nil))
-         (allfree (cdr res)))
-    (xa-filter-in-lex allfree lexenv nil)))
-
-;; Filters free variable names down to those actually bound in the enclosing lexical environment (excluding
-;; globals/fns).
-(def xa-filter-in-lex (names lexenv acc)
-  (if (null names)
-    (reverse acc)
-    (let ((nm (car names)))
-      (if (null (null (xa-lex-lookup nm lexenv)))
-        (xa-filter-in-lex (cdr names) lexenv (cons nm acc))
-        (xa-filter-in-lex (cdr names) lexenv acc)))))
-
-;; Linearly looks up a variable's binding entry in the codegen lexical environment alist.
-(def xa-lex-lookup (nm lexenv)
-  (if (null lexenv)
-    nil
-    (let ((ent (car lexenv)))
-      (if (equal (car ent) nm) (cdr ent) (xa-lex-lookup nm (cdr lexenv))))))
-
 ;; Explicit-stack scan collecting mutated (`__xa_setq`) and closure-captured variable sets within a function body.
 (def xa-scan-mutcap-loop (stk mset cset)
   (if (null stk)
@@ -12917,124 +12553,11 @@
           (list nil cset mset)
           (error "Pure error: TAG_CELL mutable closure box is not supported"))))))
 
-;; Wrapper invoking `xa-analyze-fn-body-with` with no extra initial outer parameters.
-(def xa-analyze-fn-body (body)
-  (xa-analyze-fn-body-with nil body))
-
 ;; Converts a list of formal parameter symbols into an ordered list of parameter name strings.
 (def xa-param-names-list (params acc)
   (if (null params)
     (reverse acc)
     (xa-param-names-list (cdr params) (cons (str (car params)) acc))))
-
-;; Explicit-stack scan testing whether a variable name appears free or bound outside quoted data.
-(def xa-expr-uses-var-loop (stk vname)
-  (if (null stk)
-    nil
-    (let* ((expr (car stk))
-           (rem (cdr stk)))
-      (cond
-        ((symbolp expr) (xa-expr-uses-var-sym (str expr) vname rem))
-        ((null (pairp expr)) (xa-expr-uses-var-loop rem vname))
-        (t
-         (let ((hd (car expr)))
-           (cond
-             ((and (symbolp hd) (equal (str hd) "quote"))
-              (xa-expr-uses-var-loop rem vname))
-             ((and (symbolp hd) (equal (str hd) "__xa_vec_lit"))
-              (xa-expr-uses-var-loop rem vname))
-             (t (xa-expr-uses-var-loop (xa-rev-prepend expr rem) vname)))))))))
-
-;; Checks one symbol against `vname` during `xa-expr-uses-var-loop`.
-(def xa-expr-uses-var-sym (nm vname rem)
-  (if (equal nm vname) t (xa-expr-uses-var-loop rem vname)))
-
-;; Predicate testing whether an expression mentions the given variable name anywhere unquoted.
-(def xa-expr-uses-var-p (expr vname) (xa-expr-uses-var-loop (list expr) vname))
-
-;; Recognizes side-effect-free core arithmetic, list, vector, map, string, and byte builtins (plus extended ops).
-(def xa-pure-op-p (hname)
-  (or (xa-str-in hname
-        "+" "-" "*" "/" "mod"
-        "fx+" "fx-" "fx*" "fxand" "fxor" "fxxor" "fxshl" "fxshr"
-        "fx<" "fx>" "fx<=" "fx>=" "fx="
-        "car" "cdr" "cadr" "cddr" "caar" "cdar" "nth"
-        "cons" "list" "null" "not"
-        "pairp" "symbolp" "stringp" "numberp" "functionp" "vecp" "futurep" "mapp" "pidp"
-        "eq" "equal" "<" ">" "<=" ">=" "="
-        "vec" "vec-ref" "vec-len" "map-len" "map-get" "map-has" "make-map" "map-put" "map-del" "map-keys"
-        "char-code-at" "string-eq-at" "string-find"
-        "bytes-byte" "bytes-u32" "bytes-u64" "bytes-concat" "bytes-patch-u32" "bytes-u32-at" "bytes-u64-at"
-        "string-length" "char-code" "string-ref" "substring" "string-append" "string-downcase")
-      (xa-pure-op-ext-p hname)))
-
-;; Recognizes side-effect-free typed-vector builtins for `f32-vec`, `i32-vec`, and `u8-vec`.
-(def xa-pure-op-vec3-p (hname)
-  (xa-str-in hname
-    "f32-vec-make" "f32-vec-from-list" "f32-vecp" "f32-vec-len" "f32-vec-ref"
-    "f32-vec-set" "f32-vec-dot" "f32-vec-add" "f32-vec-scale" "f32-vec-sum"
-    "i32-vec-make" "i32-vec-from-list" "i32-vecp" "i32-vec-len" "i32-vec-ref"
-    "i32-vec-set" "i32-vec-add" "i32-vec-dot" "i32-vec-sum"
-    "u8-vec-make" "u8-vec-from-list" "u8-vecp" "u8-vec-len" "u8-vec-ref"
-    "u8-vec-set" "u8-vec-find" "u8-vec-sum"))
-
-;; Extended pure-builtin set covering `vec-set`, slices, SHA-256, `f64`/`i64` vectors, raw structs, and aliases.
-(def xa-pure-op-ext-p (hname)
-  (or (xa-str-in hname
-        "vec-set" "bytes-skip-ws" "bytes-scan-atom" "bytes-find-byte" "bytes-i64-at"
-        "slice" "sha256" "hmac-sha256"
-        "slicep" "slice-len" "slice-ref" "slice-to-string" "slice-to-symbol" "slice-eq"
-        "map-from-pairs" "map-merge"
-        "f64-vec-from-list" "f64-vec-len" "f64-vec-ref" "f64-vecp" "f64-vec-dot"
-        "f64-vec-add" "f64-vec-mul" "f64-vec-scale" "f64-vec-sum" "f64-vec-axpy" "f64-vec-set"
-        "i64-vec-make" "i64-vec-from-list" "i64-vec-len" "i64-vec-ref" "i64-vec-set" "i64-vec-sum" "i64-vecp"
-        "__xa_raw_f64_struct" "__xa_raw_f64_ref" "__xa_raw_i64_struct" "__xa_raw_i64_ref"
-        "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p" "__xa_plain_vec_p"
-        "f64" "f64->int" "f64->str" "f64p" "f64+" "f64-"
-        "f64*" "f64/" "f64sqrt" "f64<" "f64>" "f64="
-        "len" "at" "put" "str" "sym" "int" "cat" "sub" "byte" "get" "has" "del")
-      (xa-pure-op-vec3-p hname)))
-
-;; Explicit-stack check verifying an expression calls only unshadowed pure builtins and pure control flow
-;; (updates lowered to in-place FBIP writes are never pure, see `xa-pure-fbip-inplace-p`).
-(def xa-pure-expr-loop (stk ctx mod)
-  (if (null stk)
-    t
-    (let* ((expr (car stk))
-           (rem (cdr stk)))
-      (if (null (pairp expr))
-        (xa-pure-expr-loop rem ctx mod)
-        (let ((hd (car expr)))
-          (if (null (symbolp hd))
-            nil
-            (let ((hname (str hd)))
-              (cond
-                ((or (equal hname "quote") (equal hname "__xa_vec_lit"))
-                 (xa-pure-expr-loop rem ctx mod))
-                ((or (equal hname "if")
-                   (equal hname "and")
-                   (equal hname "or")
-                   (equal hname "progn"))
-                 (xa-pure-expr-loop (xa-rev-prepend (cdr expr) rem) ctx mod))
-                ((null (null (xa-lex-lookup hname (xa-fnctx-xfcenv ctx))))
-                 nil)
-                ((null (null (xa-sb-get hname (xa-cmod-xcmfuns mod)))) nil)
-                ((null (xa-pure-op-p hname)) nil)
-                ((xa-pure-fbip-inplace-p hname (cdr expr) ctx mod) nil)
-                (t
-                 (xa-pure-expr-loop (xa-rev-prepend (cdr expr) rem) ctx mod))))))))))
-
-;; An update that codegen lowers to an in-place `rt_fbip_*` write on a uniquely owned container is not
-;; reorderable: self-TCO scheduling must never move it before a sibling argument that still reads the target.
-(def xa-pure-fbip-inplace-p (hname args ctx mod)
-  (cond
-    ((not (equal (xa-list-len args) 3)) nil)
-    ((equal hname "put")
-     (not (null (xa-cg-fbip-put-lbl (xa-cg-unique-expr-base (car args) ctx mod)))))
-    (t (not (null (xa-cg-fbip-3arg-lbl hname args ctx mod))))))
-
-;; Predicate reporting whether an expression is guaranteed side-effect-free in the current `fnctx` and module.
-(def xa-pure-expr-p (expr ctx mod) (xa-pure-expr-loop (list expr) ctx mod))
 
 ;; Linear string membership test used by capability allowlists and stdlib shadow detection.
 (def xa-str-in-list-p ((s str) (xs xa-comp-ana-str-list)) -> bool
@@ -13336,216 +12859,16 @@
                  (ok2 (xa-cap-check-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) allowed "<top-level>")))
             (if (and ok1 ok2) mod mod)))))))
 
-;; Tests whether an operand is an atomic constant, variable, or quoted datum evaluable without clobbering registers.
-(def xa-leaf-atom-p (expr)
-  (cond
-    ((null expr) t)
-    ((numberp expr) t)
-    ((stringp expr) t)
-    ((symbolp expr) t)
-    ((null (pairp expr)) t)
-    (t
-     (let ((hd (car expr)))
-       (and (symbolp hd) (equal (str hd) "quote"))))))
-
-;; Checks whether `t` or `nil` is unshadowed by parameters and thus usable as an immediate `eq` literal in a leaf fn.
-(def xa-leaf-eq-sym-lit-p (nm pset)
-  (if (and (not (equal nm "t")) (not (equal nm "nil"))) nil (null (xa-sb-has-p nm pset))))
-
-;; Tests whether an operand to `equal` is an immediate fixnum/symbol/nil literal eligible for inline leaf `eq` codegen.
-(def xa-leaf-eq-lit-p (expr pset)
-  (cond
-    ((null expr) t)
-    ((numberp expr) (xa-fixnum-fits expr))
-    ((symbolp expr) (xa-leaf-eq-sym-lit-p (str expr) pset))
-    ((null (pairp expr)) nil)
-    (t
-     (let ((hd (car expr)))
-       (if (and (symbolp hd) (equal (str hd) "quote"))
-         (xa-leaf-eq-qval-p (nth 1 expr))
-         nil)))))
-
-;; Tests whether a quoted datum is a nil, symbol, or 61-bit fixnum comparable via single-instruction `eq`.
-(def xa-leaf-eq-qval-p (qv)
-  (cond
-    ((null qv) t)
-    ((symbolp qv) t)
-    ((numberp qv) (xa-fixnum-fits qv))
-    (t nil)))
-
-;; Unary builtins that leaf-function codegen can emit inline without runtime calls or frame setup.
-(def xa-leaf-op1-p (hname)
-  (xa-str-in hname
-    "car" "cdr" "cadr" "cddr" "caar" "cdar"
-    "null" "not" "pairp" "symbolp" "stringp" "numberp" "functionp"
-    "vecp" "mapp" "pidp" "vec-len" "map-len"
-    "slicep" "slice-len" "f64p"
-    "string-length" "char-code"))
-
-;; Binary builtins that leaf-function codegen can emit inline when the second operand is atomic.
-(def xa-leaf-op2-p (hname)
-  (xa-str-in hname
-    "eq" "string-ref" "char-code-at" "byte"
-    "fx<" "fx>" "fx<=" "fx>=" "fx="
-    "fx+" "fx-" "fx*" "fxand" "fxor" "fxxor" "fxshl" "fxshr"
-    "<" ">" "<=" ">=" "="))
-
 ;; Pushes all test and body forms of `cond` clauses onto a flat analysis stack.
 (def xa-leaf-cond-push (cls stk)
   (if (null cls)
     stk
     (let ((cl (car cls))) (xa-leaf-cond-push (cdr cls) (xa-rev-prepend cl stk)))))
 
-;; Explicit-stack verifier confirming every operation in a function body is inline-emittable with zero calls.
-(def xa-leaf-loop (stk pset funs)
-  (if (null stk)
-    t
-    (let* ((expr (car stk))
-           (rem (cdr stk)))
-      (if (null (pairp expr))
-        (xa-leaf-loop rem pset funs)
-        (let ((hd (car expr)))
-          (if (null (symbolp hd))
-            nil
-            (let* ((hname (str hd))
-                   (args (cdr expr)))
-              (cond
-                ((equal hname "quote") (xa-leaf-loop rem pset funs))
-                ((or (equal hname "if")
-                   (equal hname "and")
-                   (equal hname "or")
-                   (equal hname "progn"))
-                 (xa-leaf-loop (xa-rev-prepend args rem) pset funs))
-                ((equal hname "cond")
-                 (xa-leaf-loop (xa-leaf-cond-push args rem) pset funs))
-                ((null (null (xa-sb-has-p hname pset))) nil)
-                ((null (null (xa-sb-get hname funs))) nil)
-                (t
-                 (let ((argc (xa-list-len args)))
-                   (cond
-                     ((and (equal argc 1) (xa-leaf-op1-p hname))
-                      (xa-leaf-loop (cons (car args) rem) pset funs))
-                     ((and (equal argc 2) (equal hname "nth"))
-                      (xa-leaf-check-nth args rem pset funs))
-                     ((and (equal argc 2) (xa-leaf-op2-p hname))
-                      (xa-leaf-check-op2 args rem pset funs))
-                     ((and (equal argc 2) (equal hname "equal"))
-                      (xa-leaf-check-equal args rem pset funs))
-                     (t nil))))))))))))
-
-;; Restricts leaf-function `nth` calls to constant indices `0..7` that codegen unrolls inline.
-(def xa-leaf-check-nth (args rem pset funs)
-  (let ((k (car args)))
-    (cond
-      ((null (numberp k)) nil)
-      ((or (< k 0) (> k 7)) nil)
-      (t (xa-leaf-loop (cons (nth 1 args) rem) pset funs)))))
-
-;; Requires the second operand of a binary leaf op to be atomic so register-only leaf codegen needs no spills.
-(def xa-leaf-check-op2 (args rem pset funs)
-  (let* ((a1 (car args))
-         (a2 (nth 1 args)))
-    (if (null (xa-leaf-atom-p a2))
-      nil
-      (let ((s1 (cons a2 rem))) (xa-leaf-loop (cons a1 s1) pset funs)))))
-
-;; Accepts `equal` in leaf functions only when one side is an immediate `eq`-comparable literal.
-(def xa-leaf-check-equal (args rem pset funs)
-  (let* ((a1 (car args))
-         (a2 (nth 1 args)))
-    (cond
-      ((xa-leaf-eq-lit-p a2 pset) (xa-leaf-loop (cons a1 rem) pset funs))
-      ((and (xa-leaf-eq-lit-p a1 pset) (xa-leaf-atom-p a2))
-       (xa-leaf-loop (cons a2 rem) pset funs))
-      (t nil))))
-
-;; Decides whether a non-lambda function (<=3 params, no mutations/captures, call-free body) qualifies for
-;; frameless leaf codegen.
-(def xa-is-leaf-fn-p (params body mset cset islam funs)
-  (cond
-    (islam nil)
-    ((null (null mset)) nil)
-    ((null (null cset)) nil)
-    ((> (xa-list-len params) 3) nil)
-    (t
-     (let ((pset (xa-sym-set-add-list params nil))) (xa-leaf-loop body pset funs)))))
-
-;; Control/allocating/variadic forms excluded from `-O1` direct function inlining.
-(def xa-inline-banned-head-p (hname)
-  (xa-str-in hname
-    "lambda" "__xa_setq" "__xa_while" "with-arena"
-    "catch-return" "return-val" "cons" "list" "values"
-    "append" "funcall" "apply" "string-append" "error"))
-
 ;; Detects quoted pairs/vectors/maps whose static construction disqualifies a function from simple AST inlining.
 (def xa-inline-compound-quote-p (args)
   (and (pairp args)
        (or (pairp (car args)) (vecp (car args)) (mapp (car args)))))
-
-;; Bounded explicit-stack checker verifying an inline candidate is non-self-recursive, ban-free, and within
-;; its node budget.
-(def xa-inline-ast-loop (stk fname budget)
-  (cond
-    ((< budget 0) nil)
-    ((null stk) t)
-    (t
-     (let* ((expr (car stk))
-            (rem (cdr stk))
-            (nb (- budget 1)))
-       (if (null (pairp expr))
-         (xa-inline-ast-loop rem fname nb)
-         (let* ((hd (car expr))
-                (args (cdr expr)))
-           (if (null (symbolp hd))
-             (xa-inline-ast-loop (xa-rev-prepend expr rem) fname nb)
-             (let ((hname (str hd)))
-               (cond
-                 ((equal hname fname) nil)
-                 ((equal hname "__xa_vec_lit") nil)
-                 ((equal hname "quote")
-                  (if (xa-inline-compound-quote-p args)
-                    nil
-                    (xa-inline-ast-loop rem fname nb)))
-                 ((xa-inline-banned-head-p hname) nil)
-                 ((or (equal hname "let") (equal hname "let*"))
-                  (xa-inline-ast-let args rem fname nb))
-                 ((equal hname "case")
-                  (xa-inline-ast-loop (cons (car args) (xa-ref-scan-push-case (cdr args) rem)) fname nb))
-                 ((equal hname "mv-let")
-                  (xa-inline-ast-loop (xa-rev-prepend (cdr args) rem) fname nb))
-                 ((equal hname "cond")
-                  (xa-inline-ast-loop (xa-leaf-cond-push args rem) fname nb))
-                 (t (xa-inline-ast-loop (xa-rev-prepend args rem) fname nb)))))))))))
-
-;; Queues `let`/`let*` RHSs and body onto the inline-eligibility budget checker.
-(def xa-inline-ast-let (args rem fname nb)
-  (let* ((bnds (car args))
-         (body (cdr args))
-         (s1 (xa-push-mc-rhss bnds rem)))
-    (xa-inline-ast-loop (xa-rev-prepend body s1) fname nb)))
-
-;; Decides whether a single-expression function (<=4 args, <=14 AST nodes, excluding paren helpers) enters
-;; the inline table.
-(def xa-inline-fn-ok-p (fname arity body)
-  (cond
-    ((or (equal fname "xa-std-lparen") (equal fname "xa-std-rparen")) nil)
-    ((> arity 4) nil)
-    ((null body) nil)
-    ((null (null (cdr body))) nil)
-    (t (xa-inline-ast-loop (list (car body)) fname 14))))
-
-;; Populates `xcminline` with every function satisfying `xa-inline-fn-ok-p`.
-(def xa-build-inline-tbl-loop (names funs tbl)
-  (if (null names)
-    tbl
-    (let* ((fname (car names))
-           (frec (xa-sb-get-val fname funs))
-           (arity (nth 1 frec))
-           (params (nth 2 frec))
-           (body (nth 3 frec)))
-      (if (xa-inline-fn-ok-p fname arity body)
-        (xa-build-inline-tbl-loop (cdr names) funs (xa-sb-put fname (list arity params (car body) nil) tbl))
-        (xa-build-inline-tbl-loop (cdr names) funs tbl)))))
 
 ;; Pushes `case` clause bodies onto the reachability/reference scan stack while skipping datum keys.
 (def xa-ref-scan-push-case (cls stk)
@@ -13711,9 +13034,6 @@
                "slice-len" "slice-ref" "f64-vec-len"
                "i64-vec-len" "f32-vec-len"
                "i32-vec-len" "i32-vec-ref" "u8-vec-len" "u8-vec-ref" "u8-vec-sum"))))))))
-
-;; Builds an initial all-`1` parameter-flag list for fixnum-parameter inference.
-(def xa-fp-mk-ones (n acc) (if (<= n 0) acc (xa-fp-mk-ones (- n 1) (cons 1 acc))))
 
 ;; Identifies runtime-invoked stdlib hook functions excluded from internal fixnum-parameter specialization.
 (def xa-fp-std-hook-p (fn)
@@ -13943,17 +13263,6 @@
                (mhit (xa-sb-get-val fn mres-tbl))
                (mset (if (not (null mhit)) (nth 2 mhit) (nth 2 (xa-analyze-fn-body-with params body)))))
           (xa-fp-prepare-defuns-with (cdr names) funs raw0 mres-tbl (cons (list fn params body mset) acc)))))))
-
-;; Precomputes `(fn params body mset)` records for all module functions before running fixparam sweeps.
-(def xa-fp-prepare-defuns (names funs acc)
-  (if (null names)
-    (reverse acc)
-    (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs))
-           (params (nth 2 frec))
-           (body (nth 3 frec))
-           (mset (nth 2 (xa-analyze-fn-body-with params body))))
-      (xa-fp-prepare-defuns (cdr names) funs (cons (list fn params body mset) acc)))))
 
 ;; Scans all prepared function bodies using the current known fixparam table to refine callee parameter flags.
 (def xa-fp-scan-defuns (defs known mod tbl)
@@ -15049,14 +14358,6 @@
                env
                (xa-avl-put vn "pair" env)))))
         (t (xa-typ-pairp-env-loop rem env))))))
-
-;; Pushes `and` operands onto `xa-typ-chk-loop`'s worklist while threading `(pairp v)` type refinements left-to-right.
-(def xa-typ-chk-push-and (xs env stk acc)
-  (if (null xs)
-    (xa-rev-prepend acc stk)
-    (let* ((e (car xs))
-           (nenv (xa-typ-pairp-env-loop (list e) env)))
-      (xa-typ-chk-push-and (cdr xs) nenv stk (cons (list e env 0) acc)))))
 
 ;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
 ;; `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
@@ -16380,12 +15681,6 @@
           (xa-gtyp-refine-alias-chain tgt rt vfields env2 vt2 (- steps 1))
           (cons env2 vt2))))))
 
-;; Shadows a list of newly bound variable names to `nil` (`any`) in the generic type environment.
-(def xa-gtyp-env-shadow (syms env)
-  (if (null syms)
-    env
-    (xa-gtyp-env-shadow (cdr syms) (xa-gtyp-env-put (str (car syms)) nil env))))
-
 ;; Binds formal parameters to their instantiated generic types in the local generic type environment.
 (def xa-gtyp-env-bind-params (params ptypes env)
   (if (null params)
@@ -16461,17 +15756,6 @@
         nil))
     nil))
 
-;; Refines `vnm` to `"pair"` in `env` inside a `(pairp vnm)` guard unless it already has a more specific pair/list type.
-(def xa-gtyp-refine-pairp-var (vnm env dyn)
-  (let* ((hit (xa-avl-get vnm (car env)))
-         (cur (if (null hit) nil (xa-gtyp-deref (cdr hit) (car dyn)))))
-    (if (or (equal cur "pair")
-          (equal cur "list")
-          (and (pairp cur) (or (equal (car cur) "g") (equal (car cur) "h"))
-               (or (equal (nth 1 cur) "pair") (equal (nth 1 cur) "list"))))
-      env
-      (xa-gtyp-env-put vnm "pair" env))))
-
 ;; Tests whether a type is a function type with at least one parameter (never a valid `xa-try` thunk).
 (def xa-gtyp-fn-arity-pos-p (tp dyn)
   (let ((d (xa-gtyp-deref tp (car dyn))))
@@ -16481,24 +15765,6 @@
 ;; may narrow its argument.
 (def xa-gtyp-builtin-head-p (hs env state)
   (and (null (xa-sb-has-p hs (car env))) (null (xa-sb-has-p hs (vec-ref state 1)))))
-
-;; Refines a `(vecp v)` branch (including `match` vector patterns) without discarding known vector types.
-;; Keep a rigid parameter's identity while recording the outer vector kind proven by the guard.
-(def xa-gtyp-refine-vecp-var (vnm env dyn)
-  (let* ((hit (xa-avl-get vnm (car env)))
-         (cur (if (null hit) nil (xa-gtyp-deref (cdr hit) (car dyn)))))
-    (cond
-      ((and (pairp cur) (equal (car cur) "tp"))
-       (xa-gtyp-env-put vnm (list "tp" (nth 1 cur) "vec") env))
-      ((or (equal cur "pair")
-           (equal cur "list")
-           (equal cur "map")
-           (xa-gtyp-scalar-str-p cur)
-           (and (pairp cur) (or (equal (car cur) "g") (equal (car cur) "h") (equal (car cur) "m"))
-                (or (equal (nth 1 cur) "pair") (equal (nth 1 cur) "list") (equal (nth 1 cur) "map")))
-           (and (pairp cur) (equal (car cur) "fn")))
-       (xa-gtyp-env-put vnm "vec" env))
-      (t env))))
 
 ;; Narrows a local variable's type `cur` when a 1-arg builtin predicate `bn` holds (`truth=t`) or fails (`truth=nil` on `(? T)`),
 ;; refining rigid `("tp" a)` to `("tp" a "vec")` under positive `vecp` and leaving all other rigid type parameters unchanged.
@@ -18655,13 +17921,6 @@
                (cat callee
                  (cat " of type " (xa-gtyp-fmt-eval ft (car dyn) nil)))))))))))
 
-;; Allocates fresh unification variables for each parameter of a `lambda` and binds them in `env`.
-(def xa-gtyp-alloc-param-uvs (params env gid acc)
-  (if (null params)
-    (list env (reverse acc) gid)
-    (let ((uv (list "uv" gid)))
-      (xa-gtyp-alloc-param-uvs (cdr params) (xa-gtyp-env-put (str (car params)) uv env) (+ gid 1) (cons uv acc)))))
-
 ;; Counts occurrences of an unbound unification variable `uid` across a worklist of type terms.
 (def xa-gtyp-count-uv (uid stk subst cnt)
   (if (null stk)
@@ -20324,10 +19583,6 @@
                (dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (cons nil (if (null wlim) 1 w)))))
           (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 has-gen msets grtbl wlim (if (null wlim) w (cdr dyn))))))))
 
-;; Whole-module generic typechecking pass without a work budget (see `xa-gtyp-check-mod-lim`).
-(def xa-gtyp-check-mod (names funs tops ft2 st0)
-  (xa-gtyp-check-mod-lim names funs tops ft2 st0 (xa-typ-build-msets names funs (map)) nil))
-
 ;; Pre-indexes raw signatures once for this checker invocation, including cross-module signatures.
 (def xa-gtyp-index-raws (keys st0 acc)
   (if (null keys)
@@ -21120,14 +20375,7 @@
 
 ;;; --- Weighted Parameter Ordering ---
 
-;; Initializes unboxed parameter reference-count tracking (`0`) for `-O2` weighted parameter ordering.
-(def xa-o2-ord-init (params boxed ord tbl)
-  (if (null params)
-    (cons (reverse ord) tbl)
-    (let ((pn (str (car params))))
-      (if (null (xa-sb-has-p pn boxed))
-        (xa-o2-ord-init (cdr params) boxed (cons pn ord) (xa-sb-put pn 0 tbl))
-        (xa-o2-ord-init (cdr params) boxed ord tbl)))))
+;;; --- Weighted Parameter Ordering ---
 
 ;; Queues `let*` initializers with incrementally extended shadowing sets during parameter-use counting.
 (def xa-o2-ord-push-letstar (bnds shad stk)
@@ -21138,570 +20386,15 @@
            (nshad (if (pairp b) (xa-avl-put (str (xa-mac-bnd-var b)) t shad) shad)))
       (xa-o2-ord-push-letstar (cdr bnds) nshad s1))))
 
-;; Increments an unshadowed parameter's usage count in the `-O2` register-priority counter table.
-(def xa-o2-ord-bump (nm shad cnts)
-  (if (null (xa-sb-has-p nm shad))
-    (let ((hit (xa-sb-get-val nm cnts)))
-      (if (null hit) cnts (xa-sb-put nm (fx+ hit 1) cnts)))
-    cnts))
-
-;; Queues only non-identity arguments of a self-TCO call so loop-invariant pass-through parameters are not
-;; over-weighted.
-(def xa-o2-ord-push-self-args (args pnames shad stk)
-  (if (null args)
-    stk
-    (let* ((a (car args))
-           (pn (car pnames)))
-      (if (and (symbolp a) (equal (str a) pn))
-        (xa-o2-ord-push-self-args (cdr args) (cdr pnames) shad stk)
-        (xa-o2-ord-push-self-args (cdr args) (cdr pnames) shad (cons (cons a shad) stk))))))
-
-;; Explicit-stack counter tallying unshadowed parameter references to rank hot parameters for callee-saved registers.
-(def xa-o2-ord-count (stk cnts fname pnames pcnt)
-  (if (null stk)
-    cnts
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (car top))
-           (shad (cdr top)))
-      (cond
-        ((symbolp expr)
-         (xa-o2-ord-count rem (xa-o2-ord-bump (str expr) shad cnts) fname pnames pcnt))
-        ((null (pairp expr)) (xa-o2-ord-count rem cnts fname pnames pcnt))
-        (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
-           (if (null (symbolp hd))
-             (xa-o2-ord-count (xa-push-exprs-with shad rem expr) cnts fname pnames pcnt)
-             (let ((hn (str hd)))
-               (cond
-                 ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                  (xa-o2-ord-count rem cnts fname pnames pcnt))
-                 ((equal hn "let")
-                  (let* ((bnds (car args))
-                         (s1 (xa-push-let-rhss bnds shad rem))
-                         (nshad (xa-sym-set-add-list (xa-let-bind-names bnds nil) shad)))
-                    (xa-o2-ord-count (xa-push-exprs-with nshad s1 (cdr args)) cnts fname pnames pcnt)))
-                 ((equal hn "let*")
-                  (let ((res (xa-o2-ord-push-letstar (car args) shad rem)))
-                    (xa-o2-ord-count (xa-push-exprs-with (car res) (cdr res) (cdr args)) cnts fname pnames pcnt)))
-                 ((equal hn "mv-let")
-                  (let* ((s1 (cons (cons (nth 1 args) shad) rem))
-                         (nshad (xa-sym-set-add-list (car args) shad)))
-                    (xa-o2-ord-count (xa-push-exprs-with nshad s1 (cdr (cdr args))) cnts fname pnames pcnt)))
-                 ((equal hn "lambda")
-                  (let ((nshad (xa-sym-set-add-list (car args) shad)))
-                    (xa-o2-ord-count (xa-push-exprs-with nshad rem (cdr args)) cnts fname pnames pcnt)))
-                 ((equal hn "case")
-                  (xa-o2-ord-count (cons (cons (car args) shad) (xa-push-case-clauses (cdr args) shad rem)) cnts fname pnames pcnt))
-                 ((equal hn "cond")
-                  (xa-o2-ord-count (xa-push-cond-clauses args shad rem) cnts fname pnames pcnt))
-                 ((equal hn "__xa_setq")
-                  (let ((nc (xa-o2-ord-bump (str (car args)) shad cnts)))
-                    (xa-o2-ord-count (cons (cons (nth 1 args) shad) rem) nc fname pnames pcnt)))
-                 (t
-                  (let* ((nc (xa-o2-ord-bump hn shad cnts))
-                         (nstk
-                           (if (and (not (equal fname ""))
-                                 (equal hn fname)
-                                 (equal (xa-list-len args) pcnt))
-                             (xa-o2-ord-push-self-args args pnames shad rem)
-                             (xa-push-exprs-with shad rem args))))
-                    (xa-o2-ord-count nstk nc fname pnames pcnt))))))))))))
-
-;; Pairs each unboxed parameter name with its tallied usage count for descending sort.
-(def xa-o2-ord-pairs (ord cnts acc)
-  (if (null ord)
-    (reverse acc)
-    (let* ((nm (car ord))
-           (c (xa-sb-get-val nm cnts)))
-      (xa-o2-ord-pairs (cdr ord) cnts (cons (cons nm c) acc)))))
-
-;; Single selection-sort pass extracting the highest-count parameter while preserving declaration order on ties.
-(def xa-o2-ord-pick-max (xs best-nm best-c rest)
-  (if (null xs)
-    (cons best-nm (reverse rest))
-    (let ((p (car xs)))
-      (if (> (cdr p) best-c)
-        (xa-o2-ord-pick-max (cdr xs) (car p) (cdr p) (cons (cons best-nm best-c) rest))
-        (xa-o2-ord-pick-max (cdr xs) best-nm best-c (cons p rest))))))
-
-;; Selection-sorts parameters by descending usage weight for `-O2` register assignment priority.
-(def xa-o2-ord-sort (pairs acc)
-  (if (null pairs)
-    (reverse acc)
-    (let* ((p0 (car pairs))
-           (res (xa-o2-ord-pick-max (cdr pairs) (car p0) (cdr p0) nil)))
-      (xa-o2-ord-sort (cdr res) (cons (car res) acc)))))
-
-;; Computes `-O2` hotness-ordered parameter list so the most frequently used parameters claim hardware registers first.
-(def xa-o2-order-params (fname params body boxed)
-  (let* ((init (xa-o2-ord-init params boxed nil nil))
-         (ord (car init)))
-    (if (or (null ord) (null (cdr ord)))
-      ord
-      (let* ((pnames (xa-param-names-list params nil))
-             (cnts (xa-o2-ord-count (xa-push-exprs-with nil nil body) (cdr init) fname pnames (xa-list-len pnames)))
-             (pairs (xa-o2-ord-pairs ord cnts nil)))
-        (xa-o2-ord-sort pairs nil)))))
-
 ;;; --- Zero-Frame Self-TCO Leaf-Loop Detector ---
 
-;; Pushes a sequence onto the `-O2` zero-frame leaf-loop stack, propagating `tail` status only to the last form.
-(def xa-lfo2-push-seq (xs slots tail pset stk)
-  (cond
-    ((null xs) stk)
-    ((null (cdr xs)) (cons (list (car xs) slots tail pset) stk))
-    (t
-     (xa-lfo2-push-seq (cdr xs) slots tail pset (cons (list (car xs) slots nil pset) stk)))))
-
-;; Pushes non-tail argument or initializer expressions onto the `-O2` leaf-loop check stack.
-(def xa-lfo2-push-all-nontail (xs slots pset stk)
-  (if (null xs)
-    stk
-    (xa-lfo2-push-all-nontail (cdr xs) slots pset (cons (list (car xs) slots nil pset) stk))))
-
-;; Pushes `cond` tests as non-tail and clause bodies with propagated `tail` status for `-O2` leaf-loop detection.
-(def xa-lfo2-push-cond (cls slots tail pset stk)
-  (if (null cls)
-    stk
-    (let ((cl (car cls)))
-      (cond
-        ((null cl) (xa-lfo2-push-cond (cdr cls) slots tail pset stk))
-        ((null (cdr cl))
-         (xa-lfo2-push-cond (cdr cls) slots tail pset (cons (list (car cl) slots nil pset) stk)))
-        (t
-         (xa-lfo2-push-cond (cdr cls) slots tail pset (cons (list (car cl) slots nil pset) (xa-lfo2-push-seq (cdr cl) slots tail pset stk))))))))
-
-;; Pushes `case` clause bodies onto the `-O2` leaf-loop check stack.
-(def xa-lfo2-push-case (cls slots tail pset stk)
-  (if (null cls)
-    stk
-    (let ((cl (car cls)))
-      (xa-lfo2-push-case (cdr cls) slots tail pset (xa-lfo2-push-seq (cdr cl) slots tail pset stk)))))
-
-;; Validates a `let` fits within the 4-register zero-frame slot budget and queues its RHSs and body.
-(def xa-lfo2-push-let (args slots tail pset rem)
-  (let* ((bnds (car args))
-         (nb (xa-list-len bnds))
-         (nslots (+ slots nb)))
-    (if (> nslots 4)
-      nil
-      (let* ((npset (xa-sym-set-add-list (xa-let-bind-names bnds nil) pset))
-             (s1 (xa-lfo2-push-seq (cdr args) nslots tail npset rem)))
-        (cons t (xa-lfo2-push-all-nontail (xa-o2-collect-rhss bnds nil) slots pset s1))))))
-
-;; Queues `let*` RHSs with sequentially incremented slot count and parameter-shadow set for `-O2` leaf-loop checking.
-(def xa-lfo2-letstar-loop (bnds slots cur-pset stk)
-  (if (null bnds)
-    (cons cur-pset stk)
-    (let* ((b (car bnds))
-           (s1 (cons (list (nth 1 b) slots nil cur-pset) stk))
-           (npset (xa-avl-put (str (car b)) t cur-pset)))
-      (xa-lfo2-letstar-loop (cdr bnds) (+ slots 1) npset s1))))
-
-;; Validates a `let*` fits within the 4-register zero-frame slot budget and queues its RHSs and body.
-(def xa-lfo2-push-letstar (args slots tail pset rem)
-  (let* ((bnds (car args))
-         (nb (xa-list-len bnds))
-         (nslots (+ slots nb)))
-    (if (> nslots 4)
-      nil
-      (let ((res (xa-lfo2-letstar-loop bnds slots pset rem)))
-        (cons t (xa-lfo2-push-seq (cdr args) nslots tail (car res) (cdr res)))))))
+;;; --- Zero-Frame Self-TCO Leaf-Loop Detector ---
 
 ;; Extracts the ordered list of initializer RHS expressions from a `let` binding list.
 (def xa-o2-collect-rhss (bnds acc)
   (if (null bnds)
     (reverse acc)
     (xa-o2-collect-rhss (cdr bnds) (cons (nth 1 (car bnds)) acc))))
-
-;; Explicit-stack `-O2` zero-frame leaf-loop verifier allowing inline builtins, `<=4` register locals, and
-;; self-tail calls.
-(def xa-lfo2-loop (stk fname pcnt funs)
-  (if (null stk)
-    t
-    (let* ((item (car stk))
-           (rem (cdr stk))
-           (expr (nth 0 item))
-           (slots (nth 1 item))
-           (tail (nth 2 item))
-           (pset (nth 3 item)))
-      (if (null (pairp expr))
-        (xa-lfo2-loop rem fname pcnt funs)
-        (let ((hd (car expr)))
-          (if (null (symbolp hd))
-            nil
-            (let* ((hname (str hd))
-                   (args (cdr expr)))
-              (cond
-                ((equal hname "quote") (xa-lfo2-loop rem fname pcnt funs))
-                ((equal hname "if")
-                 (xa-lfo2-if args slots tail pset rem fname pcnt funs))
-                ((or (equal hname "and")
-                   (equal hname "or")
-                   (equal hname "progn"))
-                 (xa-lfo2-loop (xa-lfo2-push-seq args slots tail pset rem) fname pcnt funs))
-                ((equal hname "cond")
-                 (xa-lfo2-loop (xa-lfo2-push-cond args slots tail pset rem) fname pcnt funs))
-                ((equal hname "case") nil)
-                ((equal hname "let")
-                 (let ((lr (xa-lfo2-push-let args slots tail pset rem)))
-                   (if (null lr) nil (xa-lfo2-loop (cdr lr) fname pcnt funs))))
-                ((equal hname "let*")
-                 (let ((lr (xa-lfo2-push-letstar args slots tail pset rem)))
-                   (if (null lr) nil (xa-lfo2-loop (cdr lr) fname pcnt funs))))
-                ((null (null (xa-sb-has-p hname pset))) nil)
-                ((equal hname fname)
-                 (if (and tail (equal (xa-list-len args) pcnt))
-                   (xa-lfo2-loop (xa-lfo2-push-all-nontail args slots pset rem) fname pcnt funs)
-                   nil))
-                ((null (null (xa-sb-get hname funs))) nil)
-                (t
-                 (xa-lfo2-builtin hname args slots pset rem fname pcnt funs))))))))))
-
-;; Validates 2- or 3-arg `if` forms in `-O2` leaf-loop analysis, marking test non-tail and branches with
-;; inherited `tail`.
-(def xa-lfo2-if (args slots tail pset rem fname pcnt funs)
-  (let ((argc (xa-list-len args)))
-    (cond
-      ((equal argc 2)
-       (let ((s1 (cons (list (nth 1 args) slots tail pset) rem)))
-         (xa-lfo2-loop (cons (list (car args) slots nil pset) s1) fname pcnt funs)))
-      ((equal argc 3)
-       (let* ((s1 (cons (list (nth 2 args) slots tail pset) rem))
-              (s2 (cons (list (nth 1 args) slots tail pset) s1)))
-         (xa-lfo2-loop (cons (list (car args) slots nil pset) s2) fname pcnt funs)))
-      (t nil))))
-
-;; Checks that a builtin call in an `-O2` leaf-loop uses only inline-emittable leaf ops with atomic second operands.
-(def xa-lfo2-builtin (hname args slots pset rem fname pcnt funs)
-  (let ((argc (xa-list-len args)))
-    (cond
-      ((and (equal argc 1) (xa-leaf-op1-p hname))
-       (xa-lfo2-loop (cons (list (car args) slots nil pset) rem) fname pcnt funs))
-      ((and (equal argc 2) (equal hname "nth"))
-       (let ((k (car args)))
-         (if (or (null (numberp k)) (< k 0) (> k 7))
-           nil
-           (xa-lfo2-loop (cons (list (nth 1 args) slots nil pset) rem) fname pcnt funs))))
-      ((and (equal argc 2) (xa-leaf-op2-p hname))
-       (let* ((a1 (car args))
-              (a2 (nth 1 args)))
-         (if (null (xa-leaf-atom-p a2))
-           nil
-           (xa-lfo2-loop (cons (list a1 slots nil pset) (cons (list a2 slots nil pset) rem)) fname pcnt funs))))
-      ((and (equal argc 2) (equal hname "equal"))
-       (let* ((a1 (car args))
-              (a2 (nth 1 args)))
-         (cond
-           ((xa-leaf-eq-lit-p a2 pset)
-            (xa-lfo2-loop (cons (list a1 slots nil pset) rem) fname pcnt funs))
-           ((and (xa-leaf-eq-lit-p a1 pset) (xa-leaf-atom-p a2))
-            (xa-lfo2-loop (cons (list a2 slots nil pset) rem) fname pcnt funs))
-           (t nil))))
-      (t nil))))
-
-;; Decides whether a non-lambda function (`<=4` params, no mutations/captures) qualifies for `-O2`
-;; zero-frame self-TCO leaf codegen.
-(def xa-is-leaf-fn-o2-p (fname params body mset cset islam funs)
-  (cond
-    (islam nil)
-    ((null (null mset)) nil)
-    ((null (null cset)) nil)
-    (t
-     (let ((pcnt (xa-list-len params)))
-       (if (> pcnt 4)
-         nil
-         (let ((pset (xa-sym-set-add-list params nil)))
-           (xa-lfo2-loop (xa-lfo2-push-seq body pcnt t pset nil) fname pcnt funs)))))))
-
-;;; --- Unboxed xmm8..xmm11 Self-TCO Eligibility Analyzer ---
-
-;; Pushes sequence forms onto the self-TCO detector stack, keeping `tail` true only on the final expression.
-(def xa-tco-push-seq (xs tail shad stk)
-  (cond
-    ((null xs) stk)
-    ((null (cdr xs)) (cons (list (car xs) tail shad) stk))
-    (t
-     (xa-tco-push-seq (cdr xs) tail shad (cons (list (car xs) nil shad) stk)))))
-
-;; Pushes `cond` clause bodies onto the self-TCO detector stack with inherited `tail` status.
-(def xa-tco-push-cond (cls tail shad stk)
-  (if (null cls)
-    stk
-    (let ((cl (car cls)))
-      (if (and (pairp cl) (pairp (cdr cl)))
-        (xa-tco-push-cond (cdr cls) tail shad (xa-tco-push-seq (cdr cl) tail shad stk))
-        (xa-tco-push-cond (cdr cls) tail shad stk)))))
-
-;; Pushes `case` clause bodies onto the self-TCO detector stack with inherited `tail` status.
-(def xa-tco-push-case (cls tail shad stk)
-  (if (null cls)
-    stk
-    (let ((cl (car cls)))
-      (if (pairp cl)
-        (xa-tco-push-case (cdr cls) tail shad (xa-tco-push-seq (cdr cl) tail shad stk))
-        (xa-tco-push-case (cdr cls) tail shad stk)))))
-
-;; Adds `let`/`let*` bound variable names to `shad` so shadowed calls do not falsely trigger self-TCO detection.
-(def xa-tco-let-shad (bnds shad)
-  (if (null bnds)
-    shad
-    (let ((b (car bnds)))
-      (if (pairp b)
-        (xa-tco-let-shad (cdr bnds) (xa-avl-put (str (xa-mac-bnd-var b)) t shad))
-        (xa-tco-let-shad (cdr bnds) shad)))))
-
-;; Explicit-stack tail-position walk checking whether a function body contains at least one unshadowed
-;; direct self-tail call.
-(def xa-tco-has-loop (stk fname arity)
-  (if (null stk)
-    nil
-    (let* ((item (car stk))
-           (rem (cdr stk))
-           (expr (car item))
-           (tail (nth 1 item))
-           (shad (nth 2 item)))
-      (if (or (null tail) (null (pairp expr)))
-        (xa-tco-has-loop rem fname arity)
-        (let ((hd (car expr)))
-          (if (null (symbolp hd))
-            (xa-tco-has-loop rem fname arity)
-            (let* ((hn (str hd))
-                   (args (cdr expr)))
-              (cond
-                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                 (xa-tco-has-loop rem fname arity))
-                ((equal hn "if")
-                 (let ((argc (xa-list-len args)))
-                   (cond
-                     ((equal argc 2)
-                      (xa-tco-has-loop (cons (list (nth 1 args) tail shad) rem) fname arity))
-                     ((equal argc 3)
-                      (xa-tco-has-loop (cons (list (nth 1 args) tail shad) (cons (list (nth 2 args) tail shad) rem)) fname arity))
-                     (t (xa-tco-has-loop rem fname arity)))))
-                ((or (equal hn "progn") (equal hn "and") (equal hn "or"))
-                 (xa-tco-has-loop (xa-tco-push-seq args tail shad rem) fname arity))
-                ((or (equal hn "let") (equal hn "let*"))
-                 (if (and (pairp args) (pairp (cdr args)))
-                   (let ((nshad (xa-tco-let-shad (car args) shad)))
-                     (xa-tco-has-loop (xa-tco-push-seq (cdr args) tail nshad rem) fname arity))
-                   (xa-tco-has-loop rem fname arity)))
-                ((equal hn "cond")
-                 (xa-tco-has-loop (xa-tco-push-cond args tail shad rem) fname arity))
-                ((equal hn "case")
-                 (if (pairp args)
-                   (xa-tco-has-loop (xa-tco-push-case (cdr args) tail shad rem) fname arity)
-                   (xa-tco-has-loop rem fname arity)))
-                ((equal hn "__xa_uniq")
-                 (xa-tco-has-loop (if (pairp (cdr args)) (cons (list (nth 1 args) tail shad) rem) rem) fname arity))
-                ((and (equal hn fname)
-                   (null (xa-sb-has-p hn shad))
-                   (equal (xa-list-len args) arity))
-                 t)
-                (t (xa-tco-has-loop rem fname arity))))))))))
-
-;; Predicate reporting whether a named function has a direct self-recursive call in tail position.
-(def xa-fn-has-self-tco (fname arity body)
-  (if (equal (len fname) 0)
-    nil
-    (xa-tco-has-loop (xa-tco-push-seq body t nil nil) fname arity)))
-
-;; Checks that a function has 1–4 unmutated, unboxed `f64`-typed parameters eligible to live in `xmm8..xmm11`.
-(def xa-xmm-count-f64-params (params ptypes mutset boxset cnt)
-  (cond
-    ((or (null params) (null ptypes)) (and (>= cnt 1) (<= cnt 4)))
-    ((equal (car ptypes) "f64")
-     (let ((pn (str (car params))))
-       (cond
-         ((or (not (null (xa-sb-has-p pn mutset))) (not (null (xa-sb-has-p pn boxset))))
-          nil)
-         ((>= cnt 4) nil)
-         (t
-          (xa-xmm-count-f64-params (cdr params) (cdr ptypes) mutset boxset (+ cnt 1))))))
-    (t (xa-xmm-count-f64-params (cdr params) (cdr ptypes) mutset boxset cnt))))
-
-;; Whitelist of builtins safe to call inside an unboxed `xmm8..xmm11` self-TCO loop without clobbering `xmm8..xmm11`.
-(def xa-xmm-allowed-builtin-p (hn)
-  (xa-str-in hn
-    "+" "-" "*" "<" "<=" ">" ">=" "="
-    "fx+" "fx-" "fx*" "fx<" "fx<=" "fx>" "fx>=" "fx="
-    "fxand" "fxor" "fxxor" "fxshl" "fxshr" "f64" "f64+"
-    "f64-" "f64*" "f64/" "f64sqrt" "f64<" "f64>" "f64=" "f64->int"
-    "f64-vec-ref" "f64-vec-len" "vec-ref" "vec-len" "at" "len" "byte" "char-code-at"
-    "string-length" "i64-vec-len" "__xa_raw_f64_ref" "car" "cdr" "null" "not"
-    "eq" "pairp" "vecp" "f64p" "f32-vecp" "i32-vecp" "u8-vecp" "f64-vecp"
-    "f32-vec-len" "i32-vec-len" "u8-vec-len" "i32-vec-ref" "u8-vec-ref" "u8-vec-sum"))
-
-;; Recognizes 1-arg struct field accessor functions (`__xa_raw_f64_ref`/`vec-ref`) that inline safely inside
-;; `xmm8..xmm11` loops.
-(def xa-xmm-struct-acc-p (hname argc mod)
-  (if (not (equal argc 1))
-    nil
-    (let ((fhit (xa-sb-get hname (xa-cmod-xcmfuns mod))))
-      (if (null fhit)
-        nil
-        (let* ((frec (cdr fhit))
-               (ps (nth 2 frec))
-               (bd (nth 3 frec)))
-          (if (and (pairp ps) (null (cdr ps)) (pairp bd) (null (cdr bd)))
-            (let ((b0 (car bd)))
-              (if (and (pairp b0)
-                    (symbolp (car b0))
-                    (equal (xa-list-len (cdr b0)) 2))
-                (let* ((bh (str (car b0)))
-                       (ba0 (nth 1 b0))
-                       (ba1 (nth 2 b0)))
-                  (and
-                    (or (equal bh "__xa_raw_f64_ref")
-                      (and (equal bh "vec-ref")
-                        (not (equal bh (str (car ps))))
-                        (null (xa-sb-get bh (xa-cmod-xcmfuns mod)))))
-                    (symbolp ba0)
-                    (equal (str ba0) (str (car ps)))
-                    (numberp ba1)
-                    (>= ba1 0)))
-                nil))
-            nil))))))
-
-;; Pushes a sequence onto the `xmm8..xmm11` eligibility stack, keeping `tail` true only on the last form.
-(def xa-xmm-push-seq (xs tail pset stk)
-  (cond
-    ((null xs) stk)
-    ((null (cdr xs)) (cons (list (car xs) tail pset) stk))
-    (t
-     (xa-xmm-push-seq (cdr xs) tail pset (cons (list (car xs) nil pset) stk)))))
-
-;; Pushes non-tail call arguments onto the `xmm8..xmm11` body-check stack.
-(def xa-xmm-push-nontail (xs pset stk)
-  (if (null xs)
-    stk
-    (xa-xmm-push-nontail (cdr xs) pset (cons (list (car xs) nil pset) stk))))
-
-;; Validates and queues `cond` tests (non-tail) and clause bodies onto the `xmm8..xmm11` body-check stack.
-(def xa-xmm-push-cond (cls tail pset stk)
-  (if (null cls)
-    (cons t stk)
-    (let ((cl (car cls)))
-      (if (null (pairp cl))
-        nil
-        (let ((s1 (if (pairp (cdr cl)) (xa-xmm-push-seq (cdr cl) tail pset stk) stk)))
-          (xa-xmm-push-cond (cdr cls) tail pset (cons (list (car cl) nil pset) s1)))))))
-
-;; Validates and queues `case` clause bodies onto the `xmm8..xmm11` body-check stack.
-(def xa-xmm-push-case (cls tail pset stk)
-  (if (null cls)
-    (cons t stk)
-    (let ((cl (car cls)))
-      (if (null (pairp cl))
-        nil
-        (xa-xmm-push-case (cdr cls) tail pset (xa-xmm-push-seq (cdr cl) tail pset stk))))))
-
-;; Queues `let` RHSs and extends `pset` with bound names during `xmm8..xmm11` self-TCO body validation.
-(def xa-xmm-push-let-bnds (bnds outerpset curpset stk)
-  (cond
-    ((null bnds) (cons curpset stk))
-    ((null (pairp bnds)) nil)
-    (t
-     (let ((b (car bnds)))
-       (if (or (null (pairp b)) (null (pairp (cdr b))))
-         nil
-         (let ((vn (str (xa-mac-bnd-var b))))
-           (xa-xmm-push-let-bnds (cdr bnds) outerpset (xa-avl-put vn t curpset) (cons (list (nth 1 b) nil outerpset) stk))))))))
-
-;; Queues `let*` RHSs while sequentially extending `pset` during `xmm8..xmm11` self-TCO body validation.
-(def xa-xmm-push-letstar-bnds (bnds curpset stk)
-  (cond
-    ((null bnds) (cons curpset stk))
-    ((null (pairp bnds)) nil)
-    (t
-     (let ((b (car bnds)))
-       (if (or (null (pairp b)) (null (pairp (cdr b))))
-         nil
-         (let ((vn (str (xa-mac-bnd-var b))))
-           (xa-xmm-push-letstar-bnds (cdr bnds) (xa-avl-put vn t curpset) (cons (list (nth 1 b) nil curpset) stk))))))))
-
-;; Verifies every call in an `xmm8..xmm11` loop candidate is a self-tail call, allowed builtin, struct
-;; accessor, or `$f64` ABI callee.
-(def xa-xmm-body-loop (stk fname arity mod)
-  (if (null stk)
-    t
-    (let* ((item (car stk))
-           (rem (cdr stk))
-           (expr (car item))
-           (tail (nth 1 item))
-           (pset (nth 2 item)))
-      (if (null (pairp expr))
-        (xa-xmm-body-loop rem fname arity mod)
-        (let ((hd (car expr)))
-          (if (null (symbolp hd))
-            nil
-            (let* ((hn (str hd))
-                   (args (cdr expr)))
-              (cond
-                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                 (xa-xmm-body-loop rem fname arity mod))
-                ((equal hn "if")
-                 (let ((argc (xa-list-len args)))
-                   (cond
-                     ((equal argc 2)
-                      (xa-xmm-body-loop (cons (list (car args) nil pset) (cons (list (nth 1 args) tail pset) rem)) fname arity mod))
-                     ((equal argc 3)
-                      (xa-xmm-body-loop (cons (list (car args) nil pset) (cons (list (nth 1 args) tail pset) (cons (list (nth 2 args) tail pset) rem))) fname arity mod))
-                     (t nil))))
-                ((or (equal hn "progn") (equal hn "and") (equal hn "or"))
-                 (xa-xmm-body-loop (xa-xmm-push-seq args tail pset rem) fname arity mod))
-                ((equal hn "cond")
-                 (let ((res (xa-xmm-push-cond args tail pset rem)))
-                   (if (null res) nil (xa-xmm-body-loop (cdr res) fname arity mod))))
-                ((equal hn "case")
-                 (if (null (pairp args))
-                   nil
-                   (let ((res (xa-xmm-push-case (cdr args) tail pset (cons (list (car args) nil pset) rem))))
-                     (if (null res) nil (xa-xmm-body-loop (cdr res) fname arity mod)))))
-                ((equal hn "let")
-                 (if (null (pairp args))
-                   nil
-                   (let ((res (xa-xmm-push-let-bnds (car args) pset pset rem)))
-                     (if (null res) nil (xa-xmm-body-loop (xa-xmm-push-seq (cdr args) tail (car res) (cdr res)) fname arity mod)))))
-                ((equal hn "let*")
-                 (if (null (pairp args))
-                   nil
-                   (let ((res (xa-xmm-push-letstar-bnds (car args) pset rem)))
-                     (if (null res) nil (xa-xmm-body-loop (xa-xmm-push-seq (cdr args) tail (car res) (cdr res)) fname arity mod)))))
-                ((null (null (xa-sb-has-p hn pset))) nil)
-                ((equal hn fname)
-                 (if (and tail (equal (xa-list-len args) arity))
-                   (xa-xmm-body-loop (xa-xmm-push-nontail args pset rem) fname arity mod)
-                   nil))
-                ((and (null (xa-sb-has-p hn (xa-cmod-xcmfuns mod))) (xa-xmm-allowed-builtin-p hn))
-                 (xa-xmm-body-loop (xa-xmm-push-nontail args pset rem) fname arity mod))
-                ((or (xa-xmm-struct-acc-p hn (xa-list-len args) mod)
-                     (and (xa-o2-fn-f64abi-p hn mod)
-                          (let ((frec (xa-sb-get-val hn (xa-cmod-xcmfuns mod))))
-                            (and (not (null frec)) (equal (xa-list-len args) (nth 1 frec))))))
-                 (xa-xmm-body-loop (xa-xmm-push-nontail args pset rem) fname arity mod))
-                (t nil)))))))))
-
-;; Entry point validating that a function's body preserves `xmm8..xmm11` across all operations.
-(def xa-xmm-tco-body-ok-p (fname body mod)
-  (let ((frec (xa-sb-get-val fname (xa-cmod-xcmfuns mod))))
-    (if (null frec)
-      nil
-      (let* ((arity (nth 1 frec))
-             (pset0 (xa-sym-set-add-list (nth 2 frec) nil)))
-        (xa-xmm-body-loop (xa-xmm-push-seq body t pset0 nil) fname arity mod)))))
-
-;; Top-level `-O2` gate deciding whether a self-TCO function keeps 1–4 `f64` parameters unboxed in `xmm8..xmm11`.
-(def xa-xmm-tco-eligible-p (fname params body mutset boxset mod)
-  (if (equal (len fname) 0)
-    nil
-    (let ((ptypes (xa-typ-fn-params fname mod)))
-      (cond
-        ((null (xa-xmm-count-f64-params params ptypes mutset boxset 0)) nil)
-        ((null (xa-fn-has-self-tco fname (xa-list-len params) body)) nil)
-        (t (xa-xmm-tco-body-ok-p fname body mod))))))
 
 ;;; --- -O2 Inline Table with 1-Level Self-Recursive Peel-Inlining ---
 
@@ -21762,18 +20455,6 @@
                    (let ((nuc (if (null (xa-sb-get hname funs)) ucnt (+ ucnt 1))))
                      (xa-o2-inline-ast-loop (xa-rev-prepend args rem) fname funs nn selfcnt nuc)))))))))))))
 
-;; Restricts 1-level self-recursive peel-inlining to bodies whose root is a branching/binding form
-;; (`if`/`let`/`let*`/`cond`/`case`).
-(def xa-o2-peel-head-ok-p (b0)
-  (if (or (null (pairp b0)) (null (symbolp (car b0))))
-    nil
-    (let ((hn (str (car b0))))
-      (or (equal hn "if")
-        (equal hn "let")
-        (equal hn "let*")
-        (equal hn "cond")
-        (equal hn "case")))))
-
 ;; Increments a function's external (non-self) call-site count in the `-O2` inline cost table.
 (def xa-o2-cc-inc (nm cnts)
   (let ((hit (xa-sb-get-val nm cnts)))
@@ -21824,54 +20505,7 @@
            (ncnts (xa-o2-cc-scan (nth 3 frec) fn funs cnts)))
       (xa-o2-cc-defuns (cdr names) funs ncnts))))
 
-;; Applies `-O2` size/call-count thresholds to select non-recursive inlinees (up to 95 nodes if single-use)
-;; and 1-level self-recursive peel candidates.
-(def xa-o2-inline-fn-check (fname arity body funs ccnt)
-  (cond
-    ((or (equal fname "xa-std-lparen") (equal fname "xa-std-rparen")) nil)
-    ((> arity 6) nil)
-    ((or (null body) (null (null (cdr body)))) nil)
-    (t
-     (let ((res (xa-o2-inline-ast-loop (list (car body)) fname funs 0 0 0)))
-       (if (null res)
-         nil
-         (let* ((nodes (car res))
-                (scnt (nth 1 res))
-                (ucnt (nth 2 res)))
-           (cond
-             ((equal scnt 0)
-              (cond
-                ((<= nodes 20) (cons t nil))
-                ((and (<= nodes 45) (equal ucnt 0) (<= ccnt 5)) (cons t nil))
-                ((and (<= nodes 45) (<= ccnt 3)) (cons t nil))
-                ((<= ccnt 1) (cons t nil))
-                (t nil)))
-             ((and (<= arity 4)
-                (<= nodes 38)
-                (equal ucnt 0)
-                (<= ccnt 2)
-                (xa-o2-peel-head-ok-p (car body)))
-              (cons t t))
-             (t nil))))))))
-
-;; Populates the `-O2` `xcminline` table with `(arity params body peel-p)` entries for all qualifying functions.
-(def xa-build-inline-tbl-o2-loop (names funs cnts tbl)
-  (if (null names)
-    tbl
-    (let* ((fname (car names))
-           (frec (xa-sb-get-val fname funs))
-           (arity (nth 1 frec))
-           (params (nth 2 frec))
-           (body (nth 3 frec))
-           (chk (xa-o2-inline-fn-check fname arity body funs (xa-o2-cc-get fname cnts))))
-      (if (null chk)
-        (xa-build-inline-tbl-o2-loop (cdr names) funs cnts tbl)
-        (xa-build-inline-tbl-o2-loop (cdr names) funs cnts (xa-sb-put fname (list arity params (car body) (cdr chk)) tbl))))))
-
-;; Entry point computing whole-module call counts and building the `-O2` inline/peel-inline table.
-(def xa-build-inline-tbl-o2 (names funs tbl)
-  (let ((cnts (xa-o2-cc-defuns names funs nil)))
-    (xa-build-inline-tbl-o2-loop names funs cnts tbl)))
+;;; --- -O2 Inline Table with 1-Level Self-Recursive Peel-Inlining ---
 
 ;; Predicate checking whether an AST node is a symbol matching `vname`.
 (def xa-o2-is-var-p (expr vname)
@@ -22408,13 +21042,6 @@
     ((xa-o2-pure-atom-lex-p (car xs) lex) (xa-o2-all-pure-lex-p (cdr xs) lex))
     (t nil)))
 
-;; Checks that every element in a list is a syntactically pure atom.
-(def xa-o2-all-pure-atoms-p (xs)
-  (cond
-    ((null xs) t)
-    ((xa-o2-pure-atom-p (car xs)) (xa-o2-all-pure-atoms-p (cdr xs)))
-    (t nil)))
-
 ;; Tests whether an AST literal is an integer fitting in Alien's 61-bit tagged fixnum range.
 (def xa-o2-fixnum-lit-p (x)
   (and (numberp x) (xa-fixnum-fits x)))
@@ -22647,18 +21274,6 @@
   (if (or (xa-o2-shadowed-p hn shad) (xa-o2-shadowed-p "slice" shad))
     nil
     (xa-o2-slice-call-p expr)))
-
-;; Tests whether any slice-related builtin name is shadowed in `lex`.
-(def xa-o2-slice-names-in-p (names lex)
-  (cond
-    ((null names) nil)
-    ((null (xa-o2-shadowed-p (car names) lex))
-     (xa-o2-slice-names-in-p (cdr names) lex))
-    (t t)))
-
-;; Returns the list of slice-producer and slice-consumer builtin names checked by deforestation.
-(def xa-o2-slice-names ()
-  (list "slice" "slice-to-string" "slice-to-symbol" "slice-eq" "str" "sym" "get" "map-get"))
 
 ;; Fuses immediate `(consumer (slice s i j))` calls directly into zero-allocation `__xa_str_range_*` /
 ;; `__xa_map_get_str_range` ops.
@@ -24666,55 +23281,6 @@
                  (xa-o2-rw-strict-fixnum-p (nth 1 b) osf oshad otenv mset ctxinfo))))
       (xa-o2-rw-bind-let-sfenv (cdr rbnds) allb oshad otenv osf mset ctxinfo (xa-avl-put bnm (if ok t nil) acc)))))
 
-;; Sequentially updates `tenv` across a forward-ordered `let*` binding list during `-O2` simplification.
-(def xa-o2-rw-bind-letstar-fwd (bnds te mset ctxinfo)
-  (if (null bnds)
-    te
-    (let* ((b (car bnds))
-           (bnm (str (xa-mac-bnd-var b)))
-           (bt (if (not (null (xa-sb-has-p bnm mset))) 0 (xa-o2-rw-infer-typ (nth 1 b) te mset ctxinfo))))
-      (xa-o2-rw-bind-letstar-fwd (cdr bnds) (xa-avl-put bnm bt te) mset ctxinfo))))
-
-;; Reverses accumulated `let*` bindings and computes their resulting `tenv` for subsequent bindings/body.
-(def xa-o2-rw-bind-letstar-rev-tenv (revbnds otenv mset ctxinfo)
-  (xa-o2-rw-bind-letstar-fwd (reverse revbnds) otenv mset ctxinfo))
-
-;; Sequentially updates `sfenv` (and `shad`/`tenv`) across a forward-ordered `let*` binding list.
-(def xa-o2-rw-bind-letstar-sfenv-fwd (bnds sh te sf mset ctxinfo)
-  (if (null bnds)
-    sf
-    (let* ((b (car bnds))
-           (bnm (str (xa-mac-bnd-var b)))
-           (rhs (nth 1 b))
-           (bt (if (not (null (xa-sb-has-p bnm mset))) 0 (xa-o2-rw-infer-typ rhs te mset ctxinfo)))
-           (bsf (if (not (null (xa-sb-has-p bnm mset))) nil (xa-o2-rw-strict-fixnum-p rhs sf sh te mset ctxinfo))))
-      (xa-o2-rw-bind-letstar-sfenv-fwd (cdr bnds) (xa-avl-put bnm t sh) (xa-avl-put bnm bt te) (xa-avl-put bnm (if bsf t nil) sf) mset ctxinfo))))
-
-;; Reverses accumulated `let*` bindings and computes their resulting `sfenv`.
-(def xa-o2-rw-bind-letstar-rev-sfenv (revbnds oshad otenv osf mset ctxinfo)
-  (xa-o2-rw-bind-letstar-sfenv-fwd (reverse revbnds) oshad otenv osf mset ctxinfo))
-
-;; Forward-scans `let*` bindings to record each RHS's `(shad tenv sfenv)` snapshot and returns reversed
-;; `(bindings . env-snapshots)` for backward simplification.
-(def xa-o2-letstar-prep (bnds sh te sf mset ctxinfo rbnds-acc envs-acc)
-  (if (null bnds)
-    (cons rbnds-acc envs-acc)
-    (let* ((b (car bnds))
-           (rest (cdr bnds))
-           (nrb (cons b rbnds-acc))
-           (nenvs (cons (list sh te sf) envs-acc)))
-      (if (null rest)
-        (cons nrb nenvs)
-        (let* ((bnm (str (xa-mac-bnd-var b)))
-               (rhs (nth 1 b))
-               (ismut (xa-sb-has-p bnm mset))
-               (bt (if ismut 0 (xa-o2-rw-infer-typ rhs te mset ctxinfo)))
-               (bsf (if ismut nil (xa-o2-rw-strict-fixnum-p rhs sf sh te mset ctxinfo)))
-               (nsh (xa-avl-put bnm t sh))
-               (nte (xa-avl-put bnm bt te))
-               (nsf (xa-avl-put bnm (if bsf t nil) sf)))
-          (xa-o2-letstar-prep rest nsh nte nsf mset ctxinfo nrb nenvs))))))
-
 ;; Bottom-up `-O2` optimizer for parallel `let`: tries SRA, slice sinking, copy prop, CSE, and trap-free DCE
 ;; per binding.
 (def xa-o2-simplify-let-loop (bnds allb idx body mset globs shad bshad otenv osf ctxinfo kept)
@@ -24799,14 +23365,6 @@
 (def xa-o2-simplify-let-with (hd bnds rbnds renvs body mset globs shad otenv osf ctxinfo)
   (if (equal (str hd) "let*")
     (xa-o2-simplify-letstar-loop rbnds renvs body nil mset globs ctxinfo)
-    (let ((bshad (xa-sym-set-add-list (xa-o2-let-bnd-names bnds nil) shad)))
-      (xa-o2-simplify-let-loop bnds bnds 0 body mset globs shad bshad otenv osf ctxinfo nil))))
-
-;; Dispatches `-O2` binding-level simplification for `let` vs `let*`.
-(def xa-o2-simplify-let (hd bnds body mset globs shad otenv osf ctxinfo)
-  (if (equal (str hd) "let*")
-    (let ((prep (xa-o2-letstar-prep bnds shad otenv osf mset ctxinfo nil nil)))
-      (xa-o2-simplify-letstar-loop (car prep) (cdr prep) body nil mset globs ctxinfo))
     (let ((bshad (xa-sym-set-add-list (xa-o2-let-bnd-names bnds nil) shad)))
       (xa-o2-simplify-let-loop bnds bnds 0 body mset globs shad bshad otenv osf ctxinfo nil))))
 
@@ -25314,15 +23872,6 @@
       (t
        (xa-o2-rw-fixpt-pseed nbody pseed funs mset globs ctxinfo tenv0 sfenv0 (+ iter 1) t)))))
 
-;; Iterates `-O2` AST rewriting on one function body up to 5 rounds until convergence, returning `(body . changed-p)`.
-(def xa-o2-rw-fixpt-chg (body params fseed funs mset globs ctxinfo tenv0 sfenv0 iter chg)
-  (let ((pseed (xa-o2-bshad-names params (xa-sym-set-add-list params fseed))))
-    (xa-o2-rw-fixpt-pseed body pseed funs mset globs ctxinfo tenv0 sfenv0 iter chg)))
-
-;; Iterates `-O2` bottom-up AST simplification to a fixed point (capped at 4 passes) per function.
-(def xa-o2-rw-fixpt (body params fseed funs mset globs ctxinfo tenv0 sfenv0 iter)
-  (car (xa-o2-rw-fixpt-chg body params fseed funs mset globs ctxinfo tenv0 sfenv0 iter nil)))
-
 ;; Rewrites every module function under `-O2`, reusing and updating cached `mres-tbl` entries, and returns `(list updated-funs changed-p updated-mres-tbl)`.
 (def xa-o2-rw-defuns-loop-mres (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl chg utbl)
   (if (null names)
@@ -25348,16 +23897,6 @@
            (nfuns (if fchg (xa-sb-put fn (list (nth 0 frec) (nth 1 frec) params nbody) funs) funs))
            (nmres (if fchg (xa-sb-put fn (xa-analyze-fn-body-with params nbody) mres-tbl) mres-tbl)))
       (xa-o2-rw-defuns-loop-mres (cdr names) nfuns globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts nmres (or chg fchg) utbl))))
-
-;; Rewrites every module function under `-O2` and returns `(updated-funs . changed-p)` so unchanged modules
-;; can reuse precomputed `noalloc`/`totaltbl` tables.
-(def xa-o2-rw-defuns-loop-chg (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts chg utbl)
-  (let ((res (xa-o2-rw-defuns-loop-mres names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts nil chg utbl)))
-    (cons (nth 0 res) (nth 1 res))))
-
-;; Runs `-O2` AST simplification across every function in the module with initialized `tenv`, `sfenv`, and `ctxinfo`.
-(def xa-o2-rw-defuns-loop (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw utbl)
-  (car (xa-o2-rw-defuns-loop-chg names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw nil nil utbl)))
 
 ;;; --- FBIP Linear-Spine Analysis ---
 
@@ -25705,36 +24244,6 @@
                          (t m1))))
               (xa-o2-fbip-body-mask-loop (cons (cdr e) rem) fname m2))
             (xa-o2-fbip-body-mask-loop (cons hd (cons (cdr e) rem)) fname mask)))))))
-
-;; Seeds closed-call-site functions with FBIP linear-spine candidate parameters using precomputed `fseed`.
-(def xa-o2-lin-seed-cands-with (names mod hasexps expset fseed tbl)
-  (if (null names)
-    tbl
-    (let ((fn (car names)))
-      (if (null (xa-fp-can-seed-p fn mod hasexps expset))
-        (xa-o2-lin-seed-cands-with (cdr names) mod hasexps expset fseed tbl)
-        (let* ((frec (xa-sb-get-val fn (xa-cmod-xcmfuns mod)))
-               (arity (nth 1 frec)))
-          (if (equal arity 0)
-            (xa-o2-lin-seed-cands-with (cdr names) mod hasexps expset fseed tbl)
-            (let* ((params (nth 2 frec))
-                   (body (nth 3 frec))
-                   (mask (xa-o2-fbip-body-mask-loop body fn 0)))
-              (if (not (fx= (fxand mask 3) 3))
-                (xa-o2-lin-seed-cands-with (cdr names) mod hasexps expset fseed tbl)
-                (let* ((mres (xa-analyze-fn-body-with params body))
-                       (cset (nth 1 mres))
-                       (mset (nth 2 mres))
-                       (bs (xa-o2-bshad-loop body (xa-o2-bshad-names params fseed)))
-                       (fres (xa-o2-lin-init-flags fn arity params 0 params body mset cset nil nil bs)))
-                  (if (null fres)
-                    (xa-o2-lin-seed-cands-with (cdr names) mod hasexps expset fseed tbl)
-                    (let ((ent (list 0 0 (cdr fres))))
-                      (xa-o2-lin-seed-cands-with (cdr names) mod hasexps expset fseed (xa-sb-put fn ent tbl)))))))))))))
-
-;; Seeds closed-call-site functions with FBIP linear-spine candidate parameters into the ownership table.
-(def xa-o2-lin-seed-cands (names mod hasexps expset tbl)
-  (xa-o2-lin-seed-cands-with names mod hasexps expset (xa-o2-bshad-fns (xa-cmod-xcmfunord mod) nil) tbl))
 
 ;; Verifies an external call-site argument builds a freshly owned list spine (`nil`, `list`, or nested
 ;; `cons` ending in fresh spine).
@@ -26198,28 +24707,6 @@
            (nh (if ok t has1)))
       (xa-o2-vlin-init-flags fname arity (cdr params) (+ idx 1) allparams body mset cset nh funs (cons flg acc)))))
 
-;; Seeds closed-call-site functions with FBIP flat-vector candidate parameters into the ownership table.
-(def xa-o2-vlin-seed-cands (names mod hasexps expset tbl)
-  (if (null names)
-    tbl
-    (let ((fn (car names)))
-      (if (null (xa-fp-can-seed-p fn mod hasexps expset))
-        (xa-o2-vlin-seed-cands (cdr names) mod hasexps expset tbl)
-        (let* ((frec (xa-sb-get-val fn (xa-cmod-xcmfuns mod)))
-               (arity (nth 1 frec)))
-          (if (equal arity 0)
-            (xa-o2-vlin-seed-cands (cdr names) mod hasexps expset tbl)
-            (let* ((params (nth 2 frec))
-                   (body (nth 3 frec))
-                   (mres (xa-analyze-fn-body-with params body))
-                   (cset (nth 1 mres))
-                   (mset (nth 2 mres))
-                   (fres (xa-o2-vlin-init-flags fn arity params 0 params body mset cset nil (xa-cmod-xcmfuns mod) nil)))
-              (if (null fres)
-                (xa-o2-vlin-seed-cands (cdr names) mod hasexps expset tbl)
-                (let ((ent (list 0 0 (cdr fres))))
-                  (xa-o2-vlin-seed-cands (cdr names) mod hasexps expset (xa-sb-put fn ent tbl)))))))))))
-
 ;; Intersects an external call site's fresh-vector proofs against a callee's flat-vector FBIP parameter flags.
 (def xa-o2-vlin-merge-ext (args flags shad mod acc)
   (if (null flags)
@@ -26381,10 +24868,6 @@
 (def xa-lintbl-bce (lt)
   (xa-nth-safe 6 lt))
 
-;; Extracts the unboxed cross-call `$f64` dual-entry ABI table from slot 7 of `lintbl`.
-(def xa-lintbl-f64abi (ltbl)
-  (xa-nth-safe 7 ltbl))
-
 ;; Extracts proven linear-ownership parameter name lists for called, non-escaped functions (shared by `vlin`
 ;; and `rlin`).
 (def xa-o2-vlin-finalize (names funs rawtbl out)
@@ -26402,21 +24885,6 @@
                 (xa-o2-vlin-finalize (cdr names) funs rawtbl out)
                 (xa-o2-vlin-finalize (cdr names) funs rawtbl (xa-sb-put fn pnames out))))
             (xa-o2-vlin-finalize (cdr names) funs rawtbl out)))))))
-
-;; Top-level FBIP flat-vector linear-ownership pass producing `fname -> linear-param-names` for in-place
-;; `*-vec-set`/`axpy`.
-(def xa-o2-compute-vlintbl (mod out)
-  (let* ((exps (xa-cmod-xcmexports mod))
-         (hasexps (null (null exps)))
-         (expset (xa-fp-build-exp-set exps nil))
-         (names (xa-cmod-xcmfunord mod))
-         (cand (xa-o2-vlin-seed-cands names mod hasexps expset nil)))
-    (if (null cand)
-      out
-      (let* ((tbl1 (xa-o2-vlin-scan-defuns names mod cand))
-             (tstk (xa-o2-rlin-push3 (xa-cmod-xcmtops mod) nil nil nil))
-             (tbl2 (xa-o2-vlin-scan-loop tstk "" mod tbl1)))
-        (xa-o2-vlin-finalize names (xa-cmod-xcmfuns mod) tbl2 out)))))
 
 ;;; --- FBIP HAMT Map Linear-Ownership Analysis ---
 
@@ -26686,28 +25154,6 @@
            (nh (if ok t has1)))
       (xa-o2-mlin-init-flags fname arity (cdr params) (+ idx 1) allparams body mset cset nh funs (cons flg acc)))))
 
-;; Seeds closed-call-site functions with FBIP HAMT map candidate parameters into the ownership table.
-(def xa-o2-mlin-seed-cands (names mod hasexps expset tbl)
-  (if (null names)
-    tbl
-    (let ((fn (car names)))
-      (if (null (xa-fp-can-seed-p fn mod hasexps expset))
-        (xa-o2-mlin-seed-cands (cdr names) mod hasexps expset tbl)
-        (let* ((frec (xa-sb-get-val fn (xa-cmod-xcmfuns mod)))
-               (arity (nth 1 frec)))
-          (if (equal arity 0)
-            (xa-o2-mlin-seed-cands (cdr names) mod hasexps expset tbl)
-            (let* ((params (nth 2 frec))
-                   (body (nth 3 frec))
-                   (mres (xa-analyze-fn-body-with params body))
-                   (cset (nth 1 mres))
-                   (mset (nth 2 mres))
-                   (fres (xa-o2-mlin-init-flags fn arity params 0 params body mset cset nil (xa-cmod-xcmfuns mod) nil)))
-              (if (null fres)
-                (xa-o2-mlin-seed-cands (cdr names) mod hasexps expset tbl)
-                (let ((ent (list 0 0 (cdr fres))))
-                  (xa-o2-mlin-seed-cands (cdr names) mod hasexps expset (xa-sb-put fn ent tbl)))))))))))
-
 ;; Intersects an external call site's fresh-map proofs against a callee's HAMT map FBIP parameter flags.
 (def xa-o2-mlin-merge-ext (args flags shad mod acc)
   (if (null flags)
@@ -26843,20 +25289,6 @@
                 (xa-o2-mlin-finalize (cdr names) funs rawtbl out)
                 (xa-o2-mlin-finalize (cdr names) funs rawtbl (xa-sb-put fn pnames out))))
             (xa-o2-mlin-finalize (cdr names) funs rawtbl out)))))))
-
-;; Top-level FBIP HAMT map linear-ownership pass enabling in-place HAMT mutation in self-TCO builder loops.
-(def xa-o2-compute-mlintbl (mod out)
-  (let* ((exps (xa-cmod-xcmexports mod))
-         (hasexps (null (null exps)))
-         (expset (xa-fp-build-exp-set exps nil))
-         (names (xa-cmod-xcmfunord mod))
-         (cand (xa-o2-mlin-seed-cands names mod hasexps expset nil)))
-    (if (null cand)
-      out
-      (let* ((tbl1 (xa-o2-mlin-scan-defuns names mod cand))
-             (tstk (xa-o2-rlin-push3 (xa-cmod-xcmtops mod) nil nil nil))
-             (tbl2 (xa-o2-mlin-scan-loop tstk "" mod tbl1)))
-        (xa-o2-mlin-finalize names (xa-cmod-xcmfuns mod) tbl2 out)))))
 
 ;;; --- FBIP Reverse Linear-Ownership Analysis (rlin) ---
 
@@ -27116,28 +25548,6 @@
            (nh (if ok t has1)))
       (xa-o2-rlin-init-flags fname arity (cdr params) (+ idx 1) allparams body mset cset nh (cons flg acc)))))
 
-;; Seeds closed-call-site functions with `rlin` accumulator candidates into the ownership table.
-(def xa-o2-rlin-seed-cands (names mod hasexps expset tbl)
-  (if (null names)
-    tbl
-    (let ((fn (car names)))
-      (if (null (xa-fp-can-seed-p fn mod hasexps expset))
-        (xa-o2-rlin-seed-cands (cdr names) mod hasexps expset tbl)
-        (let* ((frec (xa-sb-get-val fn (xa-cmod-xcmfuns mod)))
-               (arity (nth 1 frec)))
-          (if (equal arity 0)
-            (xa-o2-rlin-seed-cands (cdr names) mod hasexps expset tbl)
-            (let* ((params (nth 2 frec))
-                   (body (nth 3 frec))
-                   (mres (xa-analyze-fn-body-with params body))
-                   (cset (nth 1 mres))
-                   (mset (nth 2 mres))
-                   (fres (xa-o2-rlin-init-flags fn arity params 0 params body mset cset nil nil)))
-              (if (null fres)
-                (xa-o2-rlin-seed-cands (cdr names) mod hasexps expset tbl)
-                (let ((ent (list 0 0 (cdr fres))))
-                  (xa-o2-rlin-seed-cands (cdr names) mod hasexps expset (xa-sb-put fn ent tbl)))))))))))
-
 ;; Pushes expressions paired with `(shad lshad)` onto the `rlin` call-site scanner stack.
 (def xa-o2-rlin-push3 (xs shad lshad stk)
   (if (null xs)
@@ -27290,22 +25700,6 @@
                (stk0 (xa-o2-rlin-push3 body shad0 nil nil))
                (tbl2 (xa-o2-rlin-scan-loop stk0 fn mod tbl)))
           (xa-o2-rlin-scan-defuns (cdr names) mod tbl2))))))
-
-;; Top-level FBIP reverse linear-ownership pass enabling zero-allocation in-place `reverse` on accumulator lists.
-(def xa-o2-compute-rlintbl (mod out)
-  (if (xa-o2-rlin-ops-shadowed-p (xa-cmod-xcmfuns mod))
-    out
-    (let* ((exps (xa-cmod-xcmexports mod))
-           (hasexps (null (null exps)))
-           (expset (xa-fp-build-exp-set exps nil))
-           (names (xa-cmod-xcmfunord mod))
-           (cand (xa-o2-rlin-seed-cands names mod hasexps expset nil)))
-      (if (null cand)
-        out
-        (let* ((tbl1 (xa-o2-rlin-scan-defuns names mod cand))
-               (tstk (xa-o2-rlin-push3 (xa-cmod-xcmtops mod) nil nil nil))
-               (tbl2 (xa-o2-rlin-scan-loop tstk "" mod tbl1)))
-          (xa-o2-vlin-finalize names (xa-cmod-xcmfuns mod) tbl2 out))))))
 
 ;;; --- -O2 Non-Allocating Function Analysis (noalloc) ---
 
@@ -27527,11 +25921,6 @@
                 (xa-o2-noalloc-seed-with (cdr names) funs hasraw mres-tbl (xa-sb-put fn t cands) (cons fn candlist))
                 (xa-o2-noalloc-seed-with (cdr names) funs hasraw mres-tbl cands candlist)))))))))
 
-;; Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
-;; direct user calls.
-(def xa-o2-noalloc-seed (names funs hasraw cands candlist)
-  (xa-o2-noalloc-seed-with names funs hasraw nil cands candlist))
-
 ;; Prunes any candidate function that calls a callee no longer in the `noalloc` set, tracking whether the set shrank.
 (def xa-o2-noalloc-fixpt-step (todo funs curset hasraw nextset nextlist changed)
   (if (null todo)
@@ -27554,10 +25943,6 @@
 (def xa-o2-compute-noalloc-with (mod hasraw mres-tbl)
   (let ((sr (xa-o2-noalloc-seed-with (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) hasraw mres-tbl nil nil)))
     (xa-o2-noalloc-fixpt (cdr sr) (xa-cmod-xcmfuns mod) (car sr) hasraw)))
-
-;; Top-level `-O2` non-allocating function analysis (`noalloc`) enabling GC-root elision and CSE.
-(def xa-o2-compute-noalloc (mod)
-  (xa-o2-compute-noalloc-with mod (xa-o2-mod-has-raw-struct-p mod) nil))
 
 ;; --- -O2 Inter-Procedural Total/Trap-Free Pure Function Analysis (totaltbl) ---
 
@@ -27596,10 +25981,6 @@
                            (allowbig (xa-o2-raw-i64-ctor-body-p fn body (list ftypes stypes)))
                            (sfenv0 (xa-o2-sfenv-init-params params ptypes allowbig nil nil)))
                       (xa-o2-total-seed-cands-with (cdr names) funs fncaps globs tfn ftypes stypes mres-tbl (cons (list fn body lex0 tenv0 sfenv0 rtype) acc)))))))))))))
-
-;; Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist.
-(def xa-o2-total-seed-cands (names funs fncaps globs tfn ftypes stypes acc)
-  (xa-o2-total-seed-cands-with names funs fncaps globs tfn ftypes stypes nil acc))
 
 ;; Build a lookup set of all candidate function names for monotonic upper-bound filtering before least-fixpoint iteration.
 (def xa-o2-total-candset-loop (cands acc)
@@ -27671,10 +26052,6 @@
             (if (null viable2)
               nil
               (xa-o2-total-rounds viable2 nil 0 funs ftypes stypes globs))))))))
-
-;; Top-level `-O2` totality analysis (`totaltbl`) proving pure functions never raise traps, unlocking DCE and LICM.
-(def xa-o2-compute-totaltbl (mod)
-  (xa-o2-compute-totaltbl-with mod nil))
 
 ;; --- -O2 Inter-Procedural def- Loop-Range & Refinement BCE Analysis (bcetbl) ---
 
@@ -28061,19 +26438,6 @@
               (xa-o2-bce-add-ge0-pair-p (nth 1 args) (car args) benv funs mset)))
          (t nil))))))
 
-;; Extracts container names bounding an operand in subtraction forms during BCE.
-(def xa-o2-bce-sub-len-var (expr benv funs mset)
-  (if (symbolp expr)
-    (let ((hit (xa-avl-get (str expr) (xa-o2-bce-env-lelen benv))))
-      (cond
-        ((or (null hit) (null (cdr hit))) nil)
-        ((or (xa-o2-bce-avl-true (str expr) (xa-o2-bce-env-ge0 benv))
-             (xa-o2-bce-avl-true (str expr) (xa-o2-bce-env-maxk benv)))
-         (cdr hit))
-        (t nil)))
-    (let ((lc (xa-o2-bce-len-call-var expr (xa-o2-bce-env-shad benv) funs mset)))
-      (if (null lc) nil (list (cons (car lc) (cdr lc)))))))
-
 ;; Collects `(ctr-type . ctr-var)` pairs proving `expr <= (len ctr)` (handling `(len v)`, `lelen` vars, and `x - c`).
 (def xa-o2-bce-expr-lelen-pairs (expr benv funs mset)
   (let ((lc (xa-o2-bce-len-call-var expr (xa-o2-bce-env-shad benv) funs mset)))
@@ -28166,16 +26530,6 @@
                        ((null fval) (xa-o2-bce-del-key acc k))
                        (t (xa-avl-put k fval acc)))))
           (xa-o2-bce-purge-keys (cdr ks) tr islt badset nacc))))))
-
-;; Explicit-stack AVL sweep stripping stale references to shadowed variables across all `lelen` or `ltbnd` entries.
-(def xa-o2-bce-purge-avl-loop (stk islt badset acc)
-  (if (null stk)
-    acc
-    (let* ((tr (car stk))
-           (rem (cdr stk)))
-      (if (null tr)
-        (xa-o2-bce-purge-avl-loop rem islt badset acc)
-        (xa-o2-bce-purge-avl-loop rem islt badset (xa-o2-bce-purge-keys (map-keys tr) tr islt badset acc))))))
 
 ;; Purges all relational `lelen`/`ltbnd` facts targeting any variable in `names` when those names are rebound.
 (def xa-o2-bce-purge-targets-benv (names benv)
@@ -28727,10 +27081,6 @@
                        (ntbl (xa-sb-put fn (list nil nil le0 ge0) tbl)))
                   (xa-o2-bce-init-cands-with (cdr names) mod hasexps expset tfn funs ftypes mres-tbl nfinfo ntbl))))))))))
 
-;; Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE.
-(def xa-o2-bce-init-cands (names mod hasexps expset tfn funs ftypes finfo tbl)
-  (xa-o2-bce-init-cands-with names mod hasexps expset tfn funs ftypes nil finfo tbl))
-
 ;; Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs.
 (def xa-o2-bce-seed-fn-lelen (pairs pnames lelen)
   (if (null pairs)
@@ -28789,10 +27139,6 @@
                (ntbl (xa-o2-bce-scan-loop (xa-o2-bce-push-list body benv0 nil nil) fn mode tstate funs globs mset finfo tbl)))
           (xa-o2-bce-scan-defuns-with (cdr names) mode funs globs ftypes stypes finfo mres-tbl ntbl))))))
 
-;; Runs one BCE call-site/escape scan sweep across every function body in the module.
-(def xa-o2-bce-scan-defuns (names mode funs globs ftypes stypes finfo tbl)
-  (xa-o2-bce-scan-defuns-with names mode funs globs ftypes stypes finfo nil tbl))
-
 ;; Executes one full BCE analysis sweep across all module functions and top-level forms with optional `mres-tbl`.
 (def xa-o2-bce-run-pass-with (names tops mode funs globs ftypes stypes finfo mres-tbl tbl)
   (let ((t1 (xa-o2-bce-scan-defuns-with names mode funs globs ftypes stypes finfo mres-tbl tbl)))
@@ -28802,10 +27148,6 @@
              (benv0 (xa-o2-bce-env-mk nil nil nil nil nil nil))
              (tstate (list "" ftypes stypes tmset 'sound funs)))
         (xa-o2-bce-scan-loop (xa-o2-bce-push-list tops benv0 nil nil) "" mode tstate funs globs tmset finfo t1)))))
-
-;; Executes one full BCE analysis sweep across all module functions and top-level forms.
-(def xa-o2-bce-run-pass (names tops mode funs globs ftypes stypes finfo tbl)
-  (xa-o2-bce-run-pass-with names tops mode funs globs ftypes stypes finfo nil tbl))
 
 ;; Diffs two BCE summary tables over the function list and returns names whose entry-env facts (`esc`, `lelen`, `ge0`)
 ;; actually changed (ignoring the `called` bit, which does not affect `xa-o2-bce-fn-benv0`).
@@ -28824,17 +27166,6 @@
         (xa-o2-bce-changed-names (cdr names) t1 t2 acc)
         (xa-o2-bce-changed-names (cdr names) t1 t2 (cons fn acc))))))
 
-;; Checks whether two successive BCE tables are identical to detect fixpoint convergence.
-(def xa-o2-bce-tbl-same-p (names t1 t2)
-  (if (null names)
-    t
-    (let* ((fn (car names))
-           (h1 (xa-sb-get-val fn t1))
-           (h2 (xa-sb-get-val fn t2)))
-      (if (not (equal h1 h2))
-        nil
-        (xa-o2-bce-tbl-same-p (cdr names) t1 t2)))))
-
 ;; Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), reusing `mres-tbl`.
 (def xa-o2-bce-fixpt-dirty-with (allnames dirty mode round funs globs ftypes stypes finfo mres-tbl tbl)
   (if (>= round 64)
@@ -28845,11 +27176,6 @@
         ntbl
         (xa-o2-bce-fixpt-dirty-with allnames ndirty mode (+ round 1) funs globs ftypes stypes finfo mres-tbl ntbl)))))
 
-;; Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), returning
-;; the converged table or `nil` on cap overflow.
-(def xa-o2-bce-fixpt-dirty (allnames dirty mode round funs globs ftypes stypes finfo tbl)
-  (xa-o2-bce-fixpt-dirty-with allnames dirty mode round funs globs ftypes stypes finfo nil tbl))
-
 ;; Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
 (def xa-o2-bce-fixpt-with (names tops mode round funs globs ftypes stypes finfo mres-tbl tbl)
   (if (>= round 64)
@@ -28859,10 +27185,6 @@
       (if (null dirty)
         ntbl
         (xa-o2-bce-fixpt-dirty-with names dirty mode (+ round 1) funs globs ftypes stypes finfo mres-tbl ntbl)))))
-
-;; Iterates `xa-o2-bce-run-pass` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
-(def xa-o2-bce-fixpt (names tops mode round funs globs ftypes stypes finfo tbl)
-  (xa-o2-bce-fixpt-with names tops mode round funs globs ftypes stypes finfo nil tbl))
 
 ;; Extracts parameter names whose finalized BCE `ge0` flag remained `1`.
 (def xa-o2-bce-collect-ge0 (pnames flags acc)
@@ -28913,11 +27235,6 @@
         (if (null tbl1)
           nil
           (xa-o2-bce-finalize names tbl1 finfo nil))))))
-
-;; Top-level `-O2` inter-procedural BCE analysis computing loop-range `ge0` and `<= (len ctr)` facts for `def-` helpers.
-(def xa-o2-compute-bcetbl (mod)
-  (let ((exps (xa-cmod-xcmexports mod)))
-    (xa-o2-compute-bcetbl-with mod (null (null exps)) (xa-fp-build-exp-set exps nil) nil)))
 
 ;; Single-pass bitmask-filtered FBIP candidate seeder populating `cons`, `vec`, `map`, and `rev` candidate tables
 ;; simultaneously while reusing `fseed` and cached `mres-tbl`.
@@ -29050,26 +27367,6 @@
       nil
       (list ctbl vtbl mtbl rtbl noalloc totaltbl bcetbl))))
 
-;; Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
-;; reusing precomputed `noalloc`/`totaltbl` when AST rewriting made no changes.
-(def xa-o2-compute-lintbl-with (mod reuse noalloc0 totaltbl0)
-  (let* ((names (xa-cmod-xcmfunord mod))
-         (fseed (xa-o2-bshad-fns names nil))
-         (hasraw (xa-o2-mod-has-raw-struct-p mod)))
-    (xa-o2-compute-lintbl-mres mod reuse noalloc0 totaltbl0 fseed hasraw nil)))
-
-;; Master `-O2` inter-procedural analysis bundle computing `(cons vlin mlin rlin noalloc totaltbl bcetbl)`.
-(def xa-o2-compute-lintbl (mod)
-  (xa-o2-compute-lintbl-with mod nil nil nil))
-
-;; Collects module-level function names that shadow builtins into an AVL set.
-(def xa-o2-module-shadow (names shad)
-  (if (null names)
-    shad
-    (let ((name (car names)))
-      (xa-o2-module-shadow (cdr names)
-        (if (xa-builtin-info name) (xa-avl-put name t shad) shad)))))
-
 ;; Push all elements of a vector onto the depth-check worklist at depth `d`.
 (def xa-ast-depth-push-vec (v i d stk)
   (if (fx< i 0)
@@ -29115,15 +27412,6 @@
   (if (or (pairp x) (vecp x))
     (xa-ast-depth-loop (list (cons x 0)) lim)
     nil))
-
-;; Check whether any function body in `names` exceeds `lim` AST nesting depth before shipping `funs` across `pmap-vec`.
-(def xa-o2-funs-exceed-depth-p (names funs lim)
-  (if (null names)
-    nil
-    (let ((frec (xa-sb-get-val (car names) funs)))
-      (if (and (not (null frec)) (xa-ast-exceeds-depth-p (nth 3 frec) lim))
-        t
-        (xa-o2-funs-exceed-depth-p (cdr names) funs lim)))))
 
 ;; Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 ;; so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
@@ -29291,11 +27579,6 @@
               (xa-o2-rw-defuns-loop-mres deep funs1 globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts1 mres1 chg1 utbl)))))
       (xa-o2-rw-defuns-loop-mres names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl nil utbl))))
 
-;; Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs.
-(def xa-o2-rw-defuns-par (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts sb utbl)
-  (let ((res (xa-o2-rw-defuns-par-mres names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts nil sb utbl)))
-    (cons (nth 0 res) (nth 1 res))))
-
 ;; Top-level `-O2` AST optimization driver reusing precomputed `mres0`, optionally skipping redundant generic
 ;; pre-check when callers already ran `xa-o2-precheck-types-with`, and returning `(list mod2 rwchg mres1)`.
 (def xa-o2-transform-mod-mres-opts (mod0 mres0 skip-gchk)
@@ -29337,43 +27620,12 @@
          (mod2 (xa-cmod-set-lintbl (xa-cmod-set-o2 mod1 (list t nil (xa-cmod-typtbl mod1) (xa-cmod-cflags mod1) (xa-cmod-retguard mod1) (xa-cmod-extra mod1))) lintbl)))
     (list mod2 rwchg mres1)))
 
-;; Top-level `-O2` AST optimization driver reusing precomputed `mres0` and returning `(list mod2 rwchg mres1)`.
-(def xa-o2-transform-mod-mres (mod mres0)
-  (xa-o2-transform-mod-mres-opts mod mres0 nil))
-
-;; Top-level `-O2` AST optimization driver returning `(transformed-mod . changed-p)` so callers can skip
-;; redundant post-rewrite inference passes when no function body changed.
-(def xa-o2-transform-mod-chg (mod)
-  (let ((res (xa-o2-transform-mod-mres mod nil)))
-    (cons (nth 0 res) (nth 1 res))))
-
-;; Top-level `-O2` AST optimization driver: computes initial `totaltbl`/`noalloc`, rewrites all functions,
-;; then computes final `lintbl`.
-(def xa-o2-transform-mod (mod)
-  (car (xa-o2-transform-mod-chg mod)))
-
 ;; Linear string membership test used when querying FBIP linear-ownership parameter lists.
 (def xa-o2-str-in-list-p ((s str) (xs xa-comp-ana-str-list)) -> bool
   (cond
     ((null xs) nil)
     ((equal s (car xs)) t)
     (t (xa-o2-str-in-list-p s (cdr xs)))))
-
-;; Queries whether a function parameter is certified for FBIP linear-spine (cons-cell) reuse in `lintbl`.
-(def xa-o2-param-linear-p (fname pname mod)
-  (let ((ctbl (xa-lintbl-cons (xa-cmod-lintbl mod))))
-    (if (null ctbl)
-      nil
-      (let ((hit (xa-sb-get-val fname ctbl)))
-        (if (null hit) nil (xa-o2-str-in-list-p pname hit))))))
-
-;; Queries whether a function parameter is certified for FBIP in-place flat-vector updates in `lintbl`.
-(def xa-o2-param-vlin-p (fname pname mod)
-  (let ((vtbl (xa-lintbl-vec (xa-cmod-lintbl mod))))
-    (if (null vtbl)
-      nil
-      (let ((hit (xa-sb-get-val fname vtbl)))
-        (if (null hit) nil (xa-o2-str-in-list-p pname hit))))))
 
 ;; Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl`.
 (def xa-o2-param-mlin-p (fname pname mod)
@@ -29390,31 +27642,6 @@
       nil
       (let ((hit (xa-sb-get-val fname rtbl)))
         (if (null hit) nil (xa-o2-str-in-list-p pname hit))))))
-
-;; Queries whether a function is certified non-allocating (`noalloc`) in `lintbl`.
-(def xa-o2-fn-noalloc-p (fname mod)
-  (let ((ntbl (xa-lintbl-noalloc (xa-cmod-lintbl mod))))
-    (if (null ntbl)
-      nil
-      (xa-sb-has-p fname ntbl))))
-
-;; Queries whether a function is certified total and trap-free (`totaltbl`) in `lintbl`.
-(def xa-o2-fn-total-p (fname mod)
-  (let ((ttbl (xa-lintbl-total (xa-cmod-lintbl mod))))
-    (if (null ttbl)
-      nil
-      (xa-sb-has-p fname ttbl))))
-
-;; Queries whether a function satisfies raw purity (defined, untraced, zero capability mask, no declared caps).
-(def xa-o2-fn-pure-p (fname mod)
-  (xa-o2-funs-pure-raw-p fname (xa-cmod-xcmfuns mod) (xa-cmod-fncaps mod) (xa-cmod-xcmglobs mod) (xa-cmod-trace-fn mod)))
-
-;; Looks up a function's proven `(ge0-params . lelen-pairs)` BCE invariants from `lintbl`.
-(def xa-o2-fn-bce-facts (fname mod)
-  (let ((btbl (xa-lintbl-bce (xa-cmod-lintbl mod))))
-    (if (null btbl)
-      nil
-      (xa-sb-get-val fname btbl))))
 
 ;; --- Fast O(AST) Single-Pass Validation Matching -O1 Rejections (xa-o2-precheck-mod) ---
 
@@ -29687,11 +27914,6 @@
                         (_ok (xa-o2-pre-loop (xa-push-exprs-with lex0 nil body) funs globs cspec nil)))
                    (xa-o2-pre-check-defuns-with (cdr names) funs globs cspec mres-tbl)))))))))))
 
-;; Validates parameter counts (<=1030), form shapes, `TAG_CELL` bans, and bodies for all module functions in
-;; `-O2` precheck.
-(def xa-o2-pre-check-defuns (names funs globs cspec)
-  (xa-o2-pre-check-defuns-with names funs globs cspec nil))
-
 ;; Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`.
 (def xa-o2-precheck-mod-with (mod mres-tbl)
   (let ((gord (xa-cmod-xcmglobord mod)))
@@ -29704,19 +27926,9 @@
              (_ok2 (xa-o2-pre-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) funs globs cspec t)))
         mod))))
 
-;; Entry point running `-O1`-equivalent compile-time validation over all functions and top-level forms
-;; before `-O2` transforms.
-(def xa-o2-precheck-mod (mod)
-  (xa-o2-precheck-mod-with mod nil))
-
 ;;; --- -O2 Unboxed Cross-Call f64 Dual-Entry ABI Analyzer ($f64) ---
 
-;; Queries whether a function has an unboxed `$f64` dual-entry ABI in `lintbl`.
-(def xa-o2-fn-f64abi-p (fname mod)
-  (let ((ftbl (xa-lintbl-f64abi (xa-cmod-lintbl mod))))
-    (if (null ftbl)
-      nil
-      (xa-sb-has-p fname ftbl))))
+;;; --- -O2 Unboxed Cross-Call f64 Dual-Entry ABI Analyzer ($f64) ---
 
 ;; Verifies a function has unique non-reserved parameter names and 1–4 `f64`-typed parameters for `$f64` ABI
 ;; eligibility.
@@ -30321,97 +28533,6 @@
                (nstk (cons (list (xa-o2-mv-last-expr (cdr cl)) curfn depth shad) stk)))
           (xa-o2-mv-push-case (cdr cls) isdef curfn depth shad nstk))))))
 
-;; Explicit-stack verifier proving every control-flow leaf of an expression returns exactly `nvals` values
-;; (up to call depth 3).
-(def xa-o2-exact-mv-loop (stk nvals mod)
-  (if (null stk)
-    t
-    (let* ((item (car stk))
-           (rem (cdr stk))
-           (expr (car item))
-           (curfn (nth 1 item))
-           (depth (nth 2 item))
-           (shad (nth 3 item)))
-      (if (or (null (pairp expr)) (null (symbolp (car expr))))
-        nil
-        (let* ((hn (str (car expr)))
-               (args (cdr expr)))
-          (cond
-            ((equal hn "values")
-             (if (equal (xa-list-len args) nvals)
-               (xa-o2-exact-mv-loop rem nvals mod)
-               nil))
-            ((or (equal hn "__xa_contract_fail")
-               (and (equal hn "error")
-                 (null (xa-sb-has-p hn shad))
-                 (null (xa-sb-has-p hn (xa-cmod-xcmfuns mod)))))
-             (xa-o2-exact-mv-loop rem nvals mod))
-            ((equal hn "if")
-             (if (null (equal (xa-list-len args) 3))
-               nil
-               (let* ((s1 (cons (list (nth 2 args) curfn depth shad) rem))
-                      (s2 (cons (list (nth 1 args) curfn depth shad) s1)))
-                 (xa-o2-exact-mv-loop s2 nvals mod))))
-            ((equal hn "progn")
-             (if (null (pairp args))
-               nil
-               (xa-o2-exact-mv-loop (cons (list (xa-o2-mv-last-expr args) curfn depth shad) rem) nvals mod)))
-            ((or (equal hn "let") (equal hn "let*"))
-             (if (or (null (pairp args)) (null (pairp (cdr args))))
-               nil
-               (let ((nshad (xa-sym-set-add-list (xa-o2-let-bnd-names (car args) nil) shad)))
-                 (xa-o2-exact-mv-loop (cons (list (xa-o2-mv-last-expr (cdr args)) curfn depth nshad) rem) nvals mod))))
-            ((equal hn "mv-let")
-             (if (or (null (pairp args))
-                   (null (pairp (cdr args)))
-                   (null (pairp (cdr (cdr args)))))
-               nil
-               (let ((nshad (xa-sym-set-add-list (car args) shad)))
-                 (xa-o2-exact-mv-loop (cons (list (xa-o2-mv-last-expr (cdr (cdr args))) curfn depth nshad) rem) nvals mod))))
-            ((equal hn "cond")
-             (let ((res (xa-o2-mv-push-cond args curfn depth shad rem)))
-               (if (null res) nil (xa-o2-exact-mv-loop (cdr res) nvals mod))))
-            ((equal hn "case")
-             (if (or (null (pairp args)) (null (pairp (cdr args))))
-               nil
-               (let ((res (xa-o2-mv-push-case (cdr args) nil curfn depth shad rem)))
-                 (if (null res) nil (xa-o2-exact-mv-loop (cdr res) nvals mod)))))
-            ((and (not (equal curfn ""))
-               (equal hn curfn)
-               (null (xa-sb-has-p hn shad)))
-             (xa-o2-exact-mv-loop rem nvals mod))
-            ((or (<= depth 0) (not (null (xa-sb-has-p hn shad)))) nil)
-            (t
-             (let ((frec (xa-sb-get-val hn (xa-cmod-xcmfuns mod))))
-               (if (or (null frec)
-                       (let ((arity (xa-cmod-declared-retcnt hn mod)))
-                         (and (not (null arity)) (not (equal arity nvals)))))
-                 nil
-                 (let ((arity (nth 1 frec))
-                       (fbody (nth 3 frec)))
-                   (if (and (equal (xa-list-len args) arity) (pairp fbody))
-                     (let ((fshad (xa-sym-set-add-list (nth 2 frec) nil)))
-                       (xa-o2-exact-mv-loop (cons (list (xa-o2-mv-last-expr fbody) hn (- depth 1) fshad) rem) nvals mod))
-                     nil)))))))))))
-
-;; Wrapper invoking `xa-o2-exact-mv-loop` on one producer expression.
-(def xa-o2-exact-mv-expr-p (expr nvals mod curfn depth shad)
-  (xa-o2-exact-mv-loop (list (list expr curfn depth shad)) nvals mod))
-
-;; Converts a codegen lexical environment alist into an AVL shadow set for multi-value producer analysis.
-(def xa-o2-mv-lexical-shadow (env shad)
-  (if (null env)
-    shad
-    (let ((nm (car (car env))))
-      (xa-o2-mv-lexical-shadow (cdr env) (if (stringp nm) (xa-avl-put nm t shad) shad)))))
-
-;; Entry point proving a `mv-let` producer returns an exact count of `1..4` values so codegen can skip
-;; dynamic arity checks.
-(def xa-o2-exact-mv-p (expr nvals mod env)
-  (if (or (< nvals 1) (> nvals 4))
-    nil
-    (xa-o2-exact-mv-expr-p expr nvals mod "" 3 (xa-o2-mv-lexical-shadow env nil))))
-
 ;; Single-value return inference for undeclared callees: true when every tail
 ;; leaf of the (transitively inlined) body yields exactly one value. Forms that
 ;; may return several values (funcall, apply, nonlocal returns, ...) and
@@ -30567,11 +28688,6 @@
            (list (list (xa-o2-mv-last-expr (nth 3 frec)) callee 0 (xa-sym-set-add-list (nth 2 frec) nil)))
            (xa-avl-put callee t nil)
            (list funs globs retcnts))))))
-
-;; Uses the module's arity and function tables to guard scalar tail calls and LICM.
-(def xa-o2-callee-single-ret-p (callee mod)
-  (xa-o2-function-single-ret-p callee (xa-cmod-xcmfuns mod) (xa-cmod-xcmglobs mod)
-    (xa-nth-safe 5 (xa-cmod-cflags mod))))
 
 ;;; ============================================================================
 ;;; Per-Function Effect/Capability Verification (Pure-by-Default, !dyn, .xao2)
@@ -31515,11 +29631,6 @@
       (nth 0 irec)
       (let ((xhit (xa-fncap-ext-lookup nm globs)))
         (if (null xhit) 0 (cdr xhit))))))
-
-;; Returns the decoded list of inferred capability names for a function (nil if pure).
-(def xa-fncap-fn-icaps (nm info globs)
-  (let ((m (xa-fncap-fn-mask nm info globs)))
-    (if (equal m 0) nil (xa-mask-to-caps m))))
 
 ;; Checks whether a function is an external declaration with no `.xao2` capability summary (treated as
 ;; potentially effectful).

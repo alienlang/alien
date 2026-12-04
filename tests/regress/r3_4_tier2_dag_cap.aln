@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2
+;; regress: modes=o1,o2,gc64k,noa64
 ;; R3-4 + M1: Tier 2 sandbox reply byte/node/map budgets stop DAG amplification under small max_bytes
 ;; while allowing legitimate non-DAG lists and vectors that fit within max_bytes.
 (def r3-4-driver-src ()

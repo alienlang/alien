@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Feature 7: fixed-arity heterogeneous (tuple T1 T2 ...), constant-index ops, and vec interop.
 (def mk-rec () -> (tuple i64 str bool)
   (vec 40 "ok" t))

@@ -233,7 +233,7 @@ func xaAcrStockRtNames() any {
 
 // Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
 func xaAcrStockDataNames() any {
-	rtD0 := xaAirM4bCollectDataLbls(xaAirM4bRtData(nil), map[any]any{})
+	rtD0 := xaAirM4bCollectDataLbls(xaAirM4bRtDataOpts(nil, nil), map[any]any{})
 	raw := xaAirRtFullRawAndLblMap()
 	return xaAcrCollectAirDataNames(nth(0, raw), rtD0)
 }
@@ -831,7 +831,6 @@ func xaAcrCheckAsmBlocks(bs any, i any, n any, table any, rets any, roots any) a
 }
 
 // Check all handwritten call boundaries before emitting native code.
-// local
 func xaAcrCheckAsmCalls(fs any, roots any) any {
 	if (fs == nil) {
 		return true

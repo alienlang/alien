@@ -597,6 +597,58 @@ function xaAirRtW1nRoutines() {
           ],
           [
             sym("routine"),
+            "rt_w1n_ws_prefix",
+            [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+              sym("let"),
+              [[sym("i"), sym("i64"), 0n]],
+              [
+                sym("while"),
+                [sym("<"), sym("i"), sym("n")],
+                [
+                  sym("let"),
+                  [
+                    [
+                      sym("c"),
+                      sym("i64"),
+                      [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("buf")], sym("i")]]
+                    ]
+                  ],
+                  [
+                    sym("if"),
+                    [
+                      sym("and"),
+                      [sym("!="), sym("c"), 32n],
+                      [sym("!="), sym("c"), 10n],
+                      [sym("!="), sym("c"), 9n],
+                      [sym("!="), sym("c"), 13n]
+                    ],
+                    [sym("break")]
+                  ],
+                  [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+                ]
+              ],
+              [sym("ret"), sym("i")]
+            ]
+          ],
+          [
+            sym("routine"),
+            "rt_w1n_s2n_ws_fuel",
+            [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            null,
+            [sym("attrs"), sym("noguard")],
+            [
+              sym("call-void"),
+              "rt_w1n_sb_charge",
+              [sym("+"), [sym("call"), "rt_w1n_ws_prefix", sym("buf"), sym("n")], 1n]
+            ]
+          ],
+          [
+            sym("routine"),
             "rt_w1n_sb_charge",
             [[sym("cost"), sym("i64")]],
             sym("->"),
@@ -3873,6 +3925,11 @@ function xaAirRtW1nRoutines() {
             sym("->"),
             [sym("val")],
             [
+              sym("if"),
+              [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+              [sym("call-void"), "rt_w1n_s2n_ws_fuel", sym("buf"), sym("n")]
+            ],
+            [
               sym("let"),
               [[sym("fast"), sym("i64"), [sym("call"), "rt_w1n_parse_fixnum_fast", sym("buf"), sym("n")]]],
               [
@@ -3944,6 +4001,16 @@ function xaAirRtW1nRoutines() {
                 sym("if"),
                 [sym("!="), [sym("and"), sym("ws"), 7n], 2n],
                 [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]
+              ],
+              [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+                [
+                  sym("call-void"),
+                  "rt_w1n_s2n_ws_fuel",
+                  [sym("+"), [sym("-"), sym("ws"), 2n], 16n],
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2n]], 8n]
+                ]
               ],
               [
                 sym("let*"),

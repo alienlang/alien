@@ -12,26 +12,25 @@
 #     node-connect raise with the matching diagnostic and the connector never sends a frame to the unauthenticated peer.
 #   Cookie env: missing, 15-byte and 257-byte ALIEN_NODE_COOKIE are refused by node-listen and node-connect (16 and 256 work);
 #     an invalid ALIEN_NODE_BIND is refused.
-# Usage: [BACKEND=elf|air-m4b|aarch64] sh tests/act_auth_check.sh [--backend elf|air-m4b|aarch64] [work-dir]
+# Usage: [TARGET=x86-64|aarch64] sh tests/act_auth_check.sh [--target x86-64|aarch64] [work-dir]
 set -eu
-usage() { echo "Usage: $0 [--backend elf|air-m4b|aarch64] [work-dir]"; }
-BACKEND="${BACKEND:-elf}"
+usage() { echo "Usage: $0 [--target x86-64|aarch64] [work-dir]"; }
+TARGET="${TARGET:-x86-64}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --backend)
-      [ "$#" -ge 2 ] || { echo "ERROR: --backend requires elf|air-m4b|aarch64" >&2; exit 2; }
-      BACKEND="$2"; shift 2 ;;
-    --backend=*) BACKEND="${1#--backend=}"; shift ;;
+    --target)
+      [ "$#" -ge 2 ] || { echo "ERROR: --target requires x86-64|aarch64" >&2; exit 2; }
+      TARGET="$2"; shift 2 ;;
+    --target=*) TARGET="${1#--target=}"; shift ;;
     --) shift; break ;;
     -*) echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
     *) break ;;
   esac
 done
 RUN_PFX=""
-case "$BACKEND" in
-  elf) COMP_CALL="xa-compile-to-elf-packed" ;;
-  air-m4b) COMP_CALL="xa-compile-air-m4b-elf-packed" ;;
+case "$TARGET" in
+  x86-64) COMP_CALL="xa-compile-air-m4b-elf-packed" ;;
   aarch64)
     COMP_CALL="xa-compile-air-a64-to-elf-packed"
     if command -v qemu-aarch64 >/dev/null 2>&1; then RUN_PFX="$(command -v qemu-aarch64)"
@@ -40,10 +39,10 @@ case "$BACKEND" in
     elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/qemu-aarch64-static" ]; then RUN_PFX="$HOME/.local/bin/qemu-aarch64-static"
     else echo "[SKIP] act_auth_check (aarch64): qemu-aarch64 not found"; exit 0
     fi ;;
-  *) echo "ERROR: unknown BACKEND '$BACKEND' (expected elf, air-m4b, or aarch64)" >&2; exit 2 ;;
+  *) echo "ERROR: unknown TARGET '$TARGET' (expected x86-64 or aarch64)" >&2; exit 2 ;;
 esac
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "[SKIP] act_auth_check ($BACKEND): python3 not found"; exit 0
+  echo "[SKIP] act_auth_check ($TARGET): python3 not found"; exit 0
 fi
 if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
 . "$(dirname -- "$0")/act_harness_common.sh"
@@ -333,5 +332,5 @@ envchk "node-listen 16-byte cookie accepted" "$c16" "$W/ln" "listening" 0
 envchk "node-listen 256-byte cookie accepted" "$c256" "$W/ln" "listening" 0
 out=$(ALIEN_NODE_BIND=999.1.1.1 ${RUN_PFX:+"$RUN_PFX"} "$W/ln" --call main --args "($PORTX)" 2>&1 || true)
 case "$out" in *"ALIEN_NODE_BIND must be a dotted-quad"*) echo "ok: invalid ALIEN_NODE_BIND refused";; *) echo "FAIL: invalid ALIEN_NODE_BIND (got: $(printf %s "$out" | head -c 160))"; fail=1;; esac
-[ $fail -eq 0 ] && echo "act_auth_check ($BACKEND): PASS"
+[ $fail -eq 0 ] && echo "act_auth_check ($TARGET): PASS"
 exit $fail

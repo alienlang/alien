@@ -1,5 +1,5 @@
 ;; Time one AIR map-keys call on two map keys that share a graph of n nodes.
-;;   build/alien --backend air-m4b --file bench/map_key_prepare.aln --out-elf /tmp/map-key-prepare
+;;   build/alien --file bench/map_key_prepare.aln --out-elf /tmp/map-key-prepare
 ;;   /tmp/map-key-prepare --call bench-deep --args '(8192)'
 ;; Add --gc-size 65536 to the second command to use a 64 KiB initial heap.
 ;; Each run returns (nanoseconds correct-order) after checking both insertion orders.

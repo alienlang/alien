@@ -157,7 +157,6 @@ def xa_acr_c_compile_top_fns(funcs, fn_lbl_map, data_map, cmod, o2_p, preempt_p,
             return xa_acr_c_compile_top_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, cons(opt, acc))
 
 # Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-# local
 def xa_acr_c_drop_dio_epoll_forms(forms, acc):
     if (forms is None):
         return reverse(acc)
@@ -173,7 +172,6 @@ def xa_acr_c_drop_dio_epoll_forms(forms, acc):
         return xa_acr_c_drop_dio_epoll_forms(tail(forms), (acc if al_truthy(is_ep) else cons(f, acc)))
 
 # Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-# local
 def xa_acr_c_drop_dio_epoll_sigs(sigs, acc):
     if (sigs is None):
         return reverse(acc)

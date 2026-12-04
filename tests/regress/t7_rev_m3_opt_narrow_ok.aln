@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; M3: flow-sensitive nullable narrowing in return/call positions defers opt:* checks to xa-gtyp-check-mod.
 (def f-str ((x (? str))) -> (? i64)
   (if (null x) x 42))

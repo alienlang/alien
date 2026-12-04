@@ -442,6 +442,38 @@ xa_air_rt_w1n_routines() ->
     ],
     [
         routine,
+        "rt_w1n_ws_prefix",
+        [[buf, i64], [n, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let',
+            [[i, i64, 0]],
+            [
+                while,
+                ['<', i, n],
+                [
+                    'let',
+                    [[c, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]]],
+                    ['if', ['and', ['!=', c, 32], ['!=', c, 10], ['!=', c, 9], ['!=', c, 13]], [break]],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ],
+            [ret, i]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1n_s2n_ws_fuel",
+        [[buf, i64], [n, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
+        ['call-void', "rt_w1n_sb_charge", ['+', [call, "rt_w1n_ws_prefix", buf, n], 1]]
+    ],
+    [
+        routine,
         "rt_w1n_sb_charge",
         [[cost, i64]],
         '->',
@@ -2528,6 +2560,7 @@ xa_air_rt_w1n_routines() ->
         [[buf, i64], [n, i64]],
         '->',
         [val],
+        ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1n_s2n_ws_fuel", buf, n]],
         [
             'let',
             [[fast, i64, [call, "rt_w1n_parse_fixnum_fast", buf, n]]],
@@ -2577,6 +2610,16 @@ xa_air_rt_w1n_routines() ->
             'let',
             [[ws, i64, ['val->i64', s]]],
             ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
+            [
+                'if',
+                ['==', ['tc-load', sandbox], 2],
+                [
+                    'call-void',
+                    "rt_w1n_s2n_ws_fuel",
+                    ['+', ['-', ws, 2], 16],
+                    [load, i64, ['i64->ptr', ['-', ws, 2]], 8]
+                ]
+            ],
             [
                 'let*',
                 [

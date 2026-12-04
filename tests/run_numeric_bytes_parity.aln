@@ -37,9 +37,7 @@
 
 ;; Keep native modes explicit: gc64k reuses the O2 binary, unlike the corpus runner's O1+GC64K mode.
 (def native-modes ()
-  '(("o1" "-O1") ("o2" "-O2") ("air" "--backend" "air")
-    ("air-o2" "--backend" "air" "-O2") ("m4b" "--backend" "air-m4b")
-    ("a64" "--target" "aarch64-linux")))
+  '(("o1" "-O1") ("o2" "-O2") ("a64" "--target" "aarch64-linux")))
 
 ;; Keep commands bounded; test failures must not leave a stuck compiler or emulator process.
 (def invoke (argv) !exec

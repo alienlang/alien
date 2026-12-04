@@ -94,8 +94,6 @@ xa_air_rt_w1s_data() ->
     [data, "rt_d_w1s_bad_call", "string", "Unknown exported function"],
     [data, "rt_d_w1s_dmn_pfx", "string", "xa-daemon-prefix"],
     [data, "rt_d_w1s_dmn_comp", "string", "xa-daemon-compile"],
-    [data, "rt_d_w1s_pfx_build", "string", "xa-rt-stream-prefix"],
-    [data, "rt_d_w1s_comp_pfx", "string", "xa-stream-compile-pfx"],
     [data, "rt_d_w1s_vcf_err", "string", "error: "],
     [data, "rt_d_w1s_vcf_unk", "string", "unknown option '"],
     [
@@ -694,10 +692,12 @@ xa_air_rt_w1s_hof_routines() ->
             [val],
             [
                 'let',
-                [[cur, val, lst], [acc, val, acc_in]],
+                [[cur, val, lst], [acc, val, acc_in], [sb, i64, ['tc-load', sandbox]]],
+                ['if', ['==', sb, 2], ['call-void', "rt_sandbox_tick"]],
                 [
                     while,
                     ['==', ['and', ['val->i64', cur], 7], 1],
+                    ['if', ['==', sb, 2], ['call-void', "rt_sandbox_tick"]],
                     [
                         'let',
                         [
@@ -11033,39 +11033,14 @@ xa_air_rt_w1s_cli_routines() ->
                 [
                     [etab, i64, ['sym-addr', "xa_exports_table"]],
                     [
-                        npfx_clo,
+                        pfx_clo,
                         val,
                         [call, "rt_find_export", etab, ['+', ['-', ['val->i64', [data, "rt_d_w1s_dmn_pfx"]], 2], 16]]
                     ],
                     [
-                        ncomp_clo,
-                        val,
-                        [call, "rt_find_export", etab, ['+', ['-', ['val->i64', [data, "rt_d_w1s_dmn_comp"]], 2], 16]]
-                    ],
-                    [
-                        neutral,
-                        i64,
-                        ['if', ['and', ['!=', ['val->i64', npfx_clo], 0], ['!=', ['val->i64', ncomp_clo], 0]], 1, 0]
-                    ],
-                    [
-                        pfx_clo,
-                        val,
-                        [
-                            'if',
-                            ['!=', neutral, 0],
-                            npfx_clo,
-                            [call, "rt_find_export", etab, ['+', ['-', ['val->i64', [data, "rt_d_w1s_pfx_build"]], 2], 16]]
-                        ]
-                    ],
-                    [
                         comp_clo,
                         val,
-                        [
-                            'if',
-                            ['!=', neutral, 0],
-                            ncomp_clo,
-                            [call, "rt_find_export", etab, ['+', ['-', ['val->i64', [data, "rt_d_w1s_comp_pfx"]], 2], 16]]
-                        ]
+                        [call, "rt_find_export", etab, ['+', ['-', ['val->i64', [data, "rt_d_w1s_dmn_comp"]], 2], 16]]
                     ]
                 ],
                 [

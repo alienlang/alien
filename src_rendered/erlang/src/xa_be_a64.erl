@@ -8413,7 +8413,7 @@ xa_be_a64_par_merge_packed(CodeChunks, DataForms, BssSize) ->
     xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, BssSize, nil).
 
 %% Single-segment compatibility wrapper (for origin/arm64-style form lists)
-%% Translate legacy/origin-style AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
+%% Translate raw AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
 xa_be_a64_norm_raw_form(F) ->
     Op = al_car(F),
     case Op of
@@ -8437,7 +8437,7 @@ xa_be_a64_norm_raw_form(F) ->
         _ -> F
     end.
 
-%% Normalize a list of legacy raw AArch64 assembly forms.
+%% Normalize a list of raw AArch64 assembly forms.
 xa_be_a64_norm_raw_forms(Fs, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> lists:reverse(Acc);
@@ -8466,7 +8466,7 @@ xa_be_a64_emit_raw_elf_nfs(Nfs) ->
 
 %% Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
 %% (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
-%% (which define `_start`) followed by the compiled code, which skips the legacy raw-form normalization (its
+%% (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
 %% `movz`/`movk` operands are already internal). Raises on a parse or compile error.
 xa_be_a64_emit_air_raw_elf(Forms) ->
     FastP = (al_car(Forms) =:= ['fast-ra']),

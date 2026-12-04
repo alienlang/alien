@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; MergeRev-5Way regression: rt_fbip_vec_set must raise Index out of bounds on non-fixnum index (matching rt_b_vec_set & GC64K).
 
 (def- dyn (x) x)

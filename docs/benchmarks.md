@@ -1,6 +1,6 @@
 # Alien Benchmarks & Performance
 
-Head-to-head benchmark charts and auto-updated tables comparing **6 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**, plus extended Linux x86-64 microbenchmarks.
+Head-to-head benchmark charts and auto-updated tables comparing **6 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**.
 
 > **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
 
@@ -13,7 +13,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **6 languages** 
 5. [Token Efficiency, Code & Binary Footprint](#5-token-efficiency-code--binary-footprint)
    - [5.1 Agent Token Efficiency & Code Compactness](#51-agent-token-efficiency--code-compactness)
    - [5.2 Code & Compiled Binary Footprint](#52-code--compiled-binary-footprint)
-6. [Additional Measured Performance (Linux x86-64)](#6-additional-measured-performance-linux-x86-64)
+6. [Additional A/B Harnesses](#6-additional-ab-harnesses)
 7. [Reproducing & Auto-Updating](#7-reproducing--auto-updating)
 
 ---
@@ -26,7 +26,7 @@ All 5 charts and all tables in Sections 2–5 are generated automatically from [
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), scoped [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena), and static zero-libc ELF64 emission.
-- **Full specification & history**: See [`bench/BENCHMARK.md`](../bench/BENCHMARK.md) for hardware notes, honest trade-off analysis, and optimization history, and [`bench/SPEC.md`](../bench/SPEC.md) for the exact workload specification.
+- **Full methodology**: See [`bench/BENCHMARK.md`](../bench/BENCHMARK.md) for the measurement protocol and an honest trade-off analysis, and [`bench/SPEC.md`](../bench/SPEC.md) for the exact workload specification.
 
 ---
 
@@ -40,27 +40,27 @@ Cold build latency across all 6 languages for the full Mini-Alien core (`1,313�
 
 ## 3. Runtime Comparison
 
-Across all 6 languages on the 3 core Mini-Alien workloads, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`), beats Go on both `eval-symbolic` and `parallel-batch`, and beats Erlang/BEAM and Python across every workload.
+Steady-state runtime across all 6 languages on the Mini-Alien workloads. The table and summary below are regenerated from the latest full `make bench` run.
 
 ![Runtime Comparison](assets/bench-steady-state.svg)
 
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `parse-audit` (`1,494,669` nodes) | **192.79 ms** | 309.57 ms | 182.93 ms | 158.70 ms | 404.68 ms | 1,127.77 ms | 2,585.03 ms | 399.4 / 1,312.6 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **22.91 ms** | 27.80 ms | 31.71 ms | 58.59 ms | 33.46 ms | 366.41 ms | 851.34 ms | 107.1 / 120.9 ms |
-| `parallel-batch` (`56` files, `3,553,908` nodes, 4c) | **161.04 ms** | 310.40 ms | 241.88 ms | 101.58 ms | 316.72 ms | 704.77 ms | 1,414.42 ms | 360.4 / 661.6 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **77.09 ms** *(1-shot 95.06)* | 1,914.13 ms | 14,917.56 ms | 8,085.14 ms | 514.29 ms | 529.51 ms | 1,669.1 / 9,118.7 ms |
+| `parse-audit` (`1,246,986` nodes) | **163.98 ms** | 272.53 ms | 238.40 ms | 238.16 ms | 534.08 ms | 972.44 ms | 2,611.67 ms | 439.0 / 1,308.4 ms |
+| `eval-symbolic` (`50k` TCO + HAMT) | **55.64 ms** | 34.64 ms | 83.97 ms | 64.22 ms | 34.92 ms | 392.88 ms | 761.81 ms | 71.6 / 122.3 ms |
+| `parallel-batch` (`56` files, `4,575,156` nodes, 4c) | **129.22 ms** | 179.69 ms | 125.52 ms | 212.76 ms | 352.52 ms | 1,168.13 ms | 2,931.06 ms | 269.4 / 806.9 ms |
+| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **176.22 ms** *(1-shot 463.23)* | 4,782.29 ms | 20,807.39 ms | 14,876.17 ms | 693.22 ms | 487.56 ms | 4,590.1 / 14,798.9 ms |
 
 Verified bit-for-bit identical stdout across all 9 execution arms (6 languages):
-- `parse-audit`: `AUDIT defuns=9533 forms=9662 nodes=1494669 issues=48388`
+- `parse-audit`: `AUDIT defuns=7539 forms=7649 nodes=1246986 issues=10645`
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
-- `parallel-batch`: `PAR files=56 defuns=31252 forms=32172 nodes=3553908`
+- `parallel-batch`: `PAR files=56 defuns=33632 forms=34592 nodes=4575156`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
 <!-- BENCH:STEADY_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `1.49M`-node corpus, Alien `-O2` beats `rustc -O` by **2.10x** on `parse-audit` (`192.8` vs `404.7 ms`) and **1.97x** on `parallel-batch` (`161.0` vs `316.7 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.56x** on `eval-symbolic` (`22.9` vs `58.6 ms`), beats Erlang/BEAM by **4.4x–16.0x** and Python by **8.8x–37.2x**, and runs alongside `gcc -O2` (`182.9` / `241.9 ms`), while compiling **3.9x–12.5x faster** than C `-O2` / Rust `-O`, and **4.6x–6.0x** faster than Erlang `erlc`.
+In runtime comparison on the `1.25M`-node corpus, Alien `-O2` beats `rustc -O` by **3.26x** on `parse-audit` (`164.0` vs `534.1 ms`) and **2.73x** on `parallel-batch` (`129.2` vs `352.5 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.15x** on `eval-symbolic` (`55.6` vs `64.2 ms`), beats Erlang/BEAM by **5.9x–9.0x** and Python by **13.7x–22.7x**, and runs alongside `gcc -O2` (`238.4` / `125.5 ms`), while compiling **2.0x–15.5x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **3.3x–8.3x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` methodology note: `live-codegen` is not a like-for-like compiler comparison. Alien runs an in-process W^X JIT (host binary compile time excluded from steady-state; `1-shot` is the single `--jit-aln` invocation), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Python uses `exec`, and C, Rust, and Go fork `cc`/`rustc`/`go build -buildmode=plugin` + `dlopen` to compile the 20 generated functions. The ratio measures dynamic-codegen latency rather than general compiler throughput. Python has no separate compile step (`n/a`).*
@@ -90,7 +90,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 | **Total counted hazards** | **0** | 2 | 106 | 146 | 342 | 968 |
 | GC managed | **YES** | YES | YES | no | YES | no |
 | Compiler pure enforcement | **YES** | no | no | no | no | no |
-| Direct 1-to-1 Lean 4 extraction | **YES (`35.39 ms`)** | no | no | no *(Charon/Aeneas)* | no | no *(CompCert/VST)* |
+| Direct 1-to-1 Lean 4 extraction | **YES (`11.89 ms`)** | no | no | no *(Charon/Aeneas)* | no | no *(CompCert/VST)* |
 
 *\*C11 has no safe/unsafe boundary; raw pointers and undefined behavior apply throughout.*
 
@@ -98,9 +98,9 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 
 | Lean 4.36.0 Metric | **Alien** | C11 Machine Model | Ratio (C11 / Alien) |
 |---|---:|---:|---:|
-| Mechanical AST -> Lean 4 extraction | **35.39 ms** *(1,021 LOC auto)* | manual | automated |
+| Mechanical AST -> Lean 4 extraction | **11.89 ms** *(1,132 LOC auto)* | manual | automated |
 | Handwritten Lean 4 proof/model LOC | **101 LOC** *(76 code LOC)* | 514 LOC *(423 code LOC)* | **5.09x** *(5.57x code)* |
-| Total Lean LOC (auto + handwritten) | 1,122 LOC | 514 LOC | 0.46x |
+| Total Lean LOC (auto + handwritten) | 1,233 LOC | 514 LOC | 0.42x |
 | Side-condition hypotheses (7 thms) | **1** *(`k1 != k2` only)* | 53 *(ptr/alias/frame/UB)* | **53.0x** |
 | Kernel result (`#print axioms`) | **7/7 PASS (+1 cor.) (`0 sorry`)** | 7/7 PASS (`0 sorry`) | exact parity |
 
@@ -121,10 +121,10 @@ Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/life
 | Language | Code LOC | Code Bytes | Est. LLM Tokens (`chars/4`) | Lex Tokens | Gzip Entropy | Ratio vs Alien |
 |---|---:|---:|---:|---:|---:|---:|
 | **Alien (`mini_alien.aln`)** | **1,173** | **47.8 KB** | **11,956** | 12,595 | **9.0 KB** | **1.00x** |
-| Python (`mini_alien.py`) | 1,352 | 49.2 KB | 12,300 | 10,375 | 10.4 KB | 1.03x |
-| Erlang (`mini_alien.erl`) | 1,484 | 61.1 KB | 15,272 | 17,234 | 11.0 KB | 1.28x |
+| Python (`mini_alien.py`) | 1,352 | 49.2 KB | 12,299 | 10,375 | 10.4 KB | 1.03x |
+| Erlang (`mini_alien.erl`) | 1,484 | 61.1 KB | 15,271 | 17,234 | 11.1 KB | 1.28x |
 | Go (`mini_alien.go`) | 2,965 | 72.9 KB | 18,234 | 20,050 | 17.5 KB | 1.53x |
-| Rust (`mini_alien.rs`) | 2,323 | 88.2 KB | 22,043 | 17,538 | 14.9 KB | 1.84x |
+| Rust (`mini_alien.rs`) | 2,323 | 88.2 KB | 22,042 | 17,538 | 14.9 KB | 1.84x |
 | C11 (`mini_alien.c`) | 2,554 | 90.0 KB | 22,494 | 20,863 | 17.9 KB | 1.88x |
 
 *Comments are stripped before measuring `Code LOC`, `Code Bytes`, `Est. LLM Tokens`, `Lex Tokens`, and `Gzip Entropy`. Note that S-expression parentheses are counted individually in `Lex Tokens` (where Python (`mini_alien.py`) is lowest) while Alien has the fewest non-comment LOC, code bytes, estimated LLM tokens, and compressed gzip entropy across all 6 languages.*
@@ -139,45 +139,28 @@ Total source size and compiled binary/bytecode footprint across all 6 languages.
 <!-- BENCH:CODE_TABLE:START -->
 | Arm | Compile (med) | Compile (min) | Binary / Bytecode | Deps / Runtime | Source LOC | Source Bytes | Est. LLM Tokens |
 |---|---:|---:|---:|---|---:|---:|---:|
-| **Alien (`-O1`)** | **298.83 ms** | 277.69 ms | **446.3 KB** | **static (0 libc)** | **1,314** | **51.8 KB** | **~12,961** |
-| **Alien (`-O2`)** | **390.66 ms** | 305.24 ms | **565.1 KB** | **static (0 libc)** | **1,314** | **51.8 KB** | **~12,961** |
-| Go (`go1.27.3`) | 150.12 ms | 133.50 ms | 5.65 MB | dynamic (1 libs) | 3,178 | 76.0 KB | ~19,002 |
-| Erlang (`erlc`, BEAM OTP 26) | 1,781.64 ms | 1,663.70 ms | 38.0 KB | BEAM OTP 26 | 1,630 | 64.3 KB | ~16,070 |
-| C11 (`gcc -O0`) | 508.89 ms | 463.22 ms | 71.9 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,510 |
-| C11 (`gcc -O2`) | 1,530.42 ms | 1,299.55 ms | 65.7 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,510 |
-| Rust (`rustc -O0`) | 1,500.68 ms | 1,343.67 ms | 11.22 MB | dynamic (2 libs) | 2,454 | 90.2 KB | ~22,560 |
-| Rust (`rustc -O`) | 3,749.30 ms | 3,739.24 ms | 10.78 MB | dynamic (2 libs) | 2,454 | 90.2 KB | ~22,560 |
-| Python (CPython 3.12.16) | n/a | n/a | n/a | CPython 3.12.16 | 1,637 | 52.7 KB | ~13,171 |
+| **Alien (`-O1`)** | **287.97 ms** | 275.97 ms | **699.7 KB** | **static (0 libc)** | **1,314** | **51.8 KB** | **~12,960** |
+| **Alien (`-O2`)** | **729.39 ms** | 671.35 ms | **704.1 KB** | **static (0 libc)** | **1,314** | **51.8 KB** | **~12,960** |
+| Go (`go1.27.3`) | 335.94 ms | 291.08 ms | 5.65 MB | dynamic (1 libs) | 3,178 | 76.0 KB | ~19,001 |
+| Erlang (`erlc`, BEAM OTP 26) | 2,402.43 ms | 2,048.35 ms | 38.0 KB | BEAM OTP 26 | 1,630 | 64.3 KB | ~16,070 |
+| C11 (`gcc -O0`) | 419.91 ms | 383.30 ms | 71.9 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,510 |
+| C11 (`gcc -O2`) | 1,430.73 ms | 1,365.38 ms | 65.7 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,510 |
+| Rust (`rustc -O0`) | 1,303.09 ms | 1,300.24 ms | 11.22 MB | dynamic (2 libs) | 2,454 | 90.2 KB | ~22,560 |
+| Rust (`rustc -O`) | 4,453.42 ms | 4,318.13 ms | 10.78 MB | dynamic (2 libs) | 2,454 | 90.2 KB | ~22,560 |
+| Python (CPython 3.12.16) | n/a | n/a | n/a | CPython 3.12.16 | 1,637 | 52.7 KB | ~13,170 |
 <!-- BENCH:CODE_TABLE:END -->
 
 ---
 
-## 6. Additional Measured Performance (Linux x86-64)
+## 6. Additional A/B Harnesses
 
-Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, persistent HAMT maps, native `clone` actors, the warm `AF_UNIX` compile daemon, and Stage-2 self-hosting (also mirrored in [Internals: Additional Measured Performance](internals.md#additional-measured-performance)):
+Interleaved A/B harnesses compare two compiler builds on focused runtime routines; each benchmark prints a checksum or digest prefix so the two builds' results can be compared:
 
-| Benchmark | Baseline | Alien Native ELF64 | Speedup |
-|---|---:|---:|---:|
-| Real workloads vs `gcc -O2` (5/5 won) | `0.109`–`37.6 ms` | **`0.043`–`8.90 ms`** | **`2.28x`–`5.65x`** |
-| Compile speed vs `gcc -O2` | `2.0`–`15.8 s` | **`24.0`–`45.7 ms`** | **`44x`–`213x`** |
-| Live in-process W^X [`(xa-jit-call ...)`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4) | N/A | **`0.605 ms / call`** | strict W^X |
-| 2k-key lookup (10k ops) | `89.4 ms` (`assoc`) | **`< 1.9 ms`** (32-way HAMT) | **`47x+`** |
-| 130-field update (50k ops) | `84.1 ms` (list) | **`6.555 ms`** ([`vec-set`](api-reference.md#flat-vectors--vec--fixed-arity-tuples-tuple-t1-t2-)) | **`12.8x`** |
-| 67-way dispatch (2M ops) | `56.8 ms` (`cond`) | **`17.73 ms`** (`case` O(1)) | **`3.20x`** |
-| Multicore GC-heavy (4M allocs, `--pure`) | `32.1 ms` (1 core) | **`14.17 ms`** (2 cores) | **`2.26x`** |
-| 10,000-msg MPSC+futex ring (64KB GC) | N/A | **`47.1 ms`** (`212k+ msg/s`) | lock-free |
-| 2-Proc TCP + Remote `(xa-jit-call)` (pre-hardening; [`remote_jit_tcp.aln`](../examples/remote_jit_tcp.aln) now authenticates and uses [`xa-jit-sandbox`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4)) | N/A | **`13.2 ms`** end-to-end | horizontal JIT |
-| 76-Module Warm `.xao` Link (`11.5 MB` ELF) | `1,429–1,885 ms` (Py) | **`220 ms`** ([`alien-link`](../tools/xa_xao_linker.aln)) | **`6.5x`–`8.6x`** |
-| Stage-2 Self-Host (`3,204` defuns, `5.2 MB`) | `~450 s` (VM) | **`~500 ms`** | **`~900x`** |
-| Full 19-Phase Verification Suite | `~450 s` (Py) | **`~140 s`** ([`alien-test`](../tools/xa_self_test.aln)) | **`~3.2x`** |
-| Single-File `parse_audit` (`4.22 MB`, `398k` nodes) | `69.1 ms` C-O2 / `136.4 ms` Rust | **`61.9 ms`** (min `56.2 ms`) | **beats C-O2 & 2.2x Rust** |
-| Unboxed `vec3` + LICM + 4x Unroll (`2M`) | `2.80 ms` C-O2 | **`2.97 ms`** (min `2.86 ms`) | **matches C-O2** |
-| 256-bit AVX2+FMA [`f64-vec-dot`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23) (`10k x 2k`) | `28.2 ms` C-O2 / `7.21 ms` C-O3 | **`4.64–5.52 ms`** | **`5.1x` / `1.3x+`** |
-| 4x AVX2+FMA FBIP `axpy` (`10k x 2k`) | `13.8 ms` C-O2 / `4.91 ms` C-O3 | **`5.20 ms`** (min `4.76 ms`) | **`2.65x` vs C-O2** |
-| Flat-Vector FBIP [`i64-vec`](api-reference.md#packed-i64-vec-7) fill (`5,000`) | `30.90 ms` (`-O1`) | **`0.149 ms`** (`-O2`, 0 GC) | **`207x`** |
-| HAMT FBIP [`map-put`](api-reference.md#persistent-32-way-hamt-maps-map) (`50k` updates / `20k` ins) | `30.1 / 11.8 ms` (`-O1`) | **`2.97 / 4.63 ms`** (`-O2`) | **`10.1x` / `2.54x`** |
-| Multicore `parallel_batch` (`56` files, 4c) | `86.9 ms` C-O2 / `193.3 ms` Rust | **`79.8 ms`** (min `75.0 ms`) | **beats C-O2 & 2.4x Rust** |
-| Pure-Alien `AF_UNIX` Daemon ([`--fast`](cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) / [`--eval-fast`](cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast)) | `~83 ms` cold | **`29.2 ms` / `0.7 ms`** | zero-fork RPC |
+| Harness | Measures | Usage |
+|---|---|---|
+| [`bench/f64_bench_run.aln`](../bench/f64_bench_run.aln) | Ryu `f64` printing, Eisel-Lemire parsing, and shortest round-trips ([`bench/f64_bench.aln`](../bench/f64_bench.aln)) | `bench/f64_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]` |
+| [`bench/hmac_bench_run.aln`](../bench/hmac_bench_run.aln) | SHA-256/HMAC-SHA256 on 64 MiB bulk data and 300,000 small messages ([`bench/hmac_bench.aln`](../bench/hmac_bench.aln)) | `bench/hmac_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]` |
+| [`bench/map_key_prepare.aln`](../bench/map_key_prepare.aln) | One `map-keys` call over keys that share an `n`-node graph | compile it, then run `--call bench-deep --args '(8192)'` |
 
 ---
 

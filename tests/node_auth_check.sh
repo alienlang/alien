@@ -3,24 +3,23 @@
 # ALIEN_NODE_COOKIE=<good> must answer the correct MAC with its own MAC, and must REJECT (close without answering) a MAC made
 # with a wrong cookie and a correct MAC with a single flipped bit in any of several bytes (this exercises rt_nsec_ct_eq).
 # The wire client is bash's /dev/tcp; the MACs are computed by tests/node_auth_mac.aln with the hmac-sha256 builtin.
-# Usage: [BACKEND=elf|air-m4b|aarch64] sh tests/node_auth_check.sh [--backend elf|air-m4b|aarch64] [work-dir]
+# Usage: [TARGET=x86-64|aarch64] sh tests/node_auth_check.sh [--target x86-64|aarch64] [work-dir]
 set -eu
-BACKEND="${BACKEND:-elf}"
+TARGET="${TARGET:-x86-64}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --backend)
-      [ "$#" -ge 2 ] || { echo "ERROR: --backend requires elf|air-m4b|aarch64" >&2; exit 2; }
-      BACKEND="$2"; shift 2 ;;
-    --backend=*) BACKEND="${1#--backend=}"; shift ;;
+    --target)
+      [ "$#" -ge 2 ] || { echo "ERROR: --target requires x86-64|aarch64" >&2; exit 2; }
+      TARGET="$2"; shift 2 ;;
+    --target=*) TARGET="${1#--target=}"; shift ;;
     --) shift; break ;;
     -*) echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
     *) break ;;
   esac
 done
 RUN_PFX=""
-case "$BACKEND" in
-  elf) COMP_CALL="xa-compile-to-elf-packed" ;;
-  air-m4b) COMP_CALL="xa-compile-air-m4b-elf-packed" ;;
+case "$TARGET" in
+  x86-64) COMP_CALL="xa-compile-air-m4b-elf-packed" ;;
   aarch64)
     COMP_CALL="xa-compile-air-a64-to-elf-packed"
     if command -v qemu-aarch64 >/dev/null 2>&1; then RUN_PFX="$(command -v qemu-aarch64)"
@@ -29,16 +28,16 @@ case "$BACKEND" in
     elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/qemu-aarch64-static" ]; then RUN_PFX="$HOME/.local/bin/qemu-aarch64-static"
     else echo "[SKIP] node_auth_check (aarch64): qemu-aarch64 not found"; exit 0
     fi ;;
-  *) echo "ERROR: unknown BACKEND '$BACKEND' (expected elf, air-m4b, or aarch64)" >&2; exit 2 ;;
+  *) echo "ERROR: unknown TARGET '$TARGET' (expected x86-64 or aarch64)" >&2; exit 2 ;;
 esac
-if ! command -v bash >/dev/null 2>&1; then echo "[SKIP] node-auth-negative ($BACKEND): bash not found"; exit 0; fi
-if [ "$BACKEND" = elf ]; then W_DEF="build/node_auth_check"; else W_DEF="build/node_auth_check_$BACKEND"; fi
+if ! command -v bash >/dev/null 2>&1; then echo "[SKIP] node-auth-negative ($TARGET): bash not found"; exit 0; fi
+if [ "$TARGET" = x86-64 ]; then W_DEF="build/node_auth_check"; else W_DEF="build/node_auth_check_$TARGET"; fi
 W="${1:-$W_DEF}"; mkdir -p "$W"
 COMP="${COMPILER:-build/alien-compiler}"
 ROOT=$(pwd)
-exec bash -s -- "$W" "$COMP" "$ROOT" "$BACKEND" "$COMP_CALL" "$RUN_PFX" <<'BASH'
+exec bash -s -- "$W" "$COMP" "$ROOT" "$TARGET" "$COMP_CALL" "$RUN_PFX" <<'BASH'
 set -eu
-W="$1"; COMP="$2"; ROOT="$3"; BACKEND="$4"; COMP_CALL="$5"; RUN_PFX="$6"
+W="$1"; COMP="$2"; ROOT="$3"; TARGET="$4"; COMP_CALL="$5"; RUN_PFX="$6"
 RUN_ARR=(); [ -n "$RUN_PFX" ] && RUN_ARR=("$RUN_PFX")
 case "$COMP" in /*) ;; *) COMP="$ROOT/$COMP" ;; esac
 mkdir -p "$W"; W=$(cd "$W" && pwd)
@@ -91,6 +90,6 @@ attempt good "$GOOD" -1 ok
 attempt wrong-cookie "$BAD" -1 rejected
 for b in 0 7 15 16 31; do attempt "flipped-bit-in-mac-byte-$b" "$GOOD" $b rejected; done
 attempt good-again "$GOOD" -1 ok
-[ "$fail" -eq 0 ] && echo "node_auth_check ($BACKEND): PASS"
+[ "$fail" -eq 0 ] && echo "node_auth_check ($TARGET): PASS"
 exit $fail
 BASH

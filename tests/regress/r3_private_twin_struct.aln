@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,m4b,eval
+;; regress: modes=o1,o2,gc64k,eval,noa64
 ;; Struct predicates and accessors cannot hijack private embedded stdlib twins.
 (struct xa-pvec-ok (v i64))
 

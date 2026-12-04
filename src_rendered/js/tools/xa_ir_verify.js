@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 400 fns, 0 structs | 60 effectful]
+// [Alien pure view (js) | 322 fns, 0 structs | 45 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -54,12 +54,6 @@ function al_list_head_or(xs, d) { // head of list or default
   if (xs === null || xs === undefined) return d;
   if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
   return xs.length === 0 ? d : xs[0];
-}
-function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
-  if (typeof x === "bigint") return x;
-  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
-  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
-  throw new TypeError("int: unsupported operand");
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -187,12 +181,6 @@ function xavNegCase(name, noalloc, ...insts) {
 // macro
 function xavNegFramed(name, noalloc, fnName, nslots, ...body) {
   return [sym("xav-neg-case"), name, noalloc, [sym("list"), 0n, fnName], [sym("list"), 18n, 5n], [sym("list"), 1n, 5n, 4n], [sym("list"), 20n, nslots], [sym("list"), 18n, 3n], [sym("list"), 18n, 14n], [sym("list"), 18n, 15n], ...body, [sym("list"), 2n, 15n, 5n, -32n], [sym("list"), 2n, 14n, 5n, -24n], [sym("list"), 2n, 3n, 5n, -16n], [sym("list"), 1n, 4n, 5n], [sym("list"), 19n, 5n], [sym("list"), 21n]];
-}
-
-/** Return a 2-value failure tuple for xav-bind-ok error-chaining. */
-/** @param {string} msg @returns {[boolean, string]} */
-function xavFail2(msg) {
-  return [null, msg];
 }
 
 /** Return a 3-value failure tuple for xav-bind-ok error-chaining. */
@@ -460,32 +448,6 @@ function xavAllHexP(s) {
     return null;
   } else {
     return xavAllHexLoop(s, 0n, n);
-  }
-}
-
-/** Accumulate an unsigned decimal integer from ASCII digits, returning nil on invalid bytes. */
-/** @param {string} s @param {bigint} i @param {bigint} n */
-function xavParseUintLoop(s, i, n, acc) {
-  if ((i >= n)) {
-    return acc;
-  } else {
-    const c = al_at(s, i);
-    if (((c >= 48n) && (c <= 57n))) {
-      return xavParseUintLoop(s, al_wrap((i + 1n)), n, ((acc * 10n) + al_wrap((c - 48n))));
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Parse a non-empty unsigned decimal digit string, or return nil if malformed. */
-/** @param {string} s */
-function xavParseUint(s) {
-  const n = al_len(s);
-  if ((n === 0n)) {
-    return null;
-  } else {
-    return xavParseUintLoop(s, 0n, n, 0n);
   }
 }
 
@@ -772,17 +734,6 @@ function xavCollectCodeLblsInsts(insts, m) {
   }
 }
 
-/** Collect all .text code labels defined across a list of `(fn-name . insts)` entries. */
-/** @param {unknown} fns @param {XaiStrSet} m @returns {XaiStrSet} */
-function xavCollectCodeLblsFns(fns, m) {
-  if ((!pairp(fns))) {
-    return m;
-  } else {
-    const f = head(fns);
-    return xavCollectCodeLblsFns(tail(fns), (pairp(f) ? xavCollectCodeLblsInsts(tail(f), m) : m));
-  }
-}
-
 /** Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`. */
 /** @param {unknown} fents @param {XaiStrSet} m @returns {XaiStrSet} */
 function xavAmirCollectCodeLbls(fents, m) {
@@ -794,289 +745,6 @@ function xavAmirCollectCodeLbls(fents, m) {
     const m2 = ((pairp(fe) && (xavListLen(fe) === 5n)) ? xavCollectCodeLblsInsts(nth(4n, fe), m1) : m1);
     return xavAmirCollectCodeLbls(tail(fents), m2);
   }
-}
-
-/** Advance past SSE2-scanned whitespace and semicolon line comments in S-expression input. */
-/** @param {string} s @param {bigint} idx @param {bigint} n @returns {bigint} */
-function xavSkipWs(s, idx, n) {
-  const p = bytesSkipWs(s, idx);
-  if ((p >= n)) {
-    return n;
-  } else if ((al_at(s, p) === 59n)) {
-    const nl = bytesFindByte(s, al_wrap((p + 1n)), 10n);
-    if ((nl < 0n)) {
-      return n;
-    } else {
-      return xavSkipWs(s, al_wrap((nl + 1n)), n);
-    }
-  } else {
-    return p;
-  }
-}
-
-/** Translate a backslash-escaped character inside an S-expression string literal. */
-/** @param {bigint} ncc @param {string} s @param {bigint} idx1 @returns {string} */
-function xavUnescChar(ncc, s, idx1) {
-  switch (ncc) {
-    case 110n:
-    {
-      return "\n";
-    }
-    case 116n:
-    {
-      return "\t";
-    }
-    case 114n:
-    {
-      return "\r";
-    }
-    case 34n:
-    {
-      return "\"";
-    }
-    case 92n:
-    {
-      return "\\";
-    }
-    default:
-    {
-      return stringRef(s, idx1);
-    }
-  }
-}
-
-/** Slow-path string literal scanner handling backslash escapes via chunked byte slices. */
-/** @param {string} s @param {bigint} idx @param {bigint} n @param {bigint} segStart @param {XaiStrList} acc */
-function xavScanStrEsc(s, idx, n, segStart, acc) {
-  if ((idx >= n)) {
-    return cons(null, "unterminated string literal");
-  } else {
-    const cc = al_at(s, idx);
-    if ((cc === 34n)) {
-      const acc2 = ((idx > segStart) ? cons(al_sub(s, segStart, idx), acc) : acc);
-      return cons(true, cons(al_wrap((idx + 1n)), bytesConcat(reverse(acc2))));
-    } else if (((cc === 92n) && (al_wrap((idx + 1n)) < n))) {
-      const acc2 = ((idx > segStart) ? cons(al_sub(s, segStart, idx), acc) : acc);
-      const idx1 = al_wrap((idx + 1n));
-      const rep = xavUnescChar(al_at(s, idx1), s, idx1);
-      const nxt = al_wrap((idx + 2n));
-      return xavScanStrEsc(s, nxt, n, nxt, cons(rep, acc2));
-    } else {
-      return xavScanStrEsc(s, al_wrap((idx + 1n)), n, segStart, acc);
-    }
-  }
-}
-
-/** Find the first backslash before a closing quote to choose fast-slice vs escape scanning. */
-/** @param {string} s @param {bigint} idx @param {bigint} end @returns {bigint} */
-function xavFindBsBefore(s, idx, end) {
-  if ((idx >= end)) {
-    return -1n;
-  } else if ((al_at(s, idx) === 92n)) {
-    return idx;
-  } else {
-    return xavFindBsBefore(s, al_wrap((idx + 1n)), end);
-  }
-}
-
-/** Scan a double-quoted string literal, slicing directly when no escapes are present. */
-/** @param {string} s @param {bigint} start @param {bigint} n */
-function xavScanStrFast(s, start, n) {
-  const q = bytesFindByte(s, start, 34n);
-  if ((q < 0n)) {
-    return cons(null, "unterminated string literal");
-  } else {
-    const bs = xavFindBsBefore(s, start, q);
-    if ((bs < 0n)) {
-      return cons(true, cons(al_wrap((q + 1n)), al_sub(s, start, q)));
-    } else {
-      return xavScanStrEsc(s, bs, n, start, null);
-    }
-  }
-}
-
-/** Parse a short decimal integer slice directly into a fixnum without intermediate substrings. */
-/** @param {string} s @param {bigint} idx @param {bigint} end @param {bigint} acc @returns {(bigint | null)} */
-function xavScanFixnum(s, idx, end, acc) {
-  if ((idx >= end)) {
-    return acc;
-  } else {
-    const cc = al_at(s, idx);
-    if (((cc >= 48n) && (cc <= 57n))) {
-      return xavScanFixnum(s, al_wrap((idx + 1n)), end, al_wrap((al_wrap((acc * 10n)) + al_wrap((cc - 48n)))));
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations. */
-/** @param {string} s @param {bigint} idx @param {bigint} end @param {XaiSymCache} symtab @returns {[string, XaiSymCache]} */
-function xavInternSym(s, idx, end, symtab) {
-  const sl = al_sub(s, idx, end);
-  const hit = symtab.get(sl);
-  if (al_truthy(hit)) {
-    return [hit, symtab];
-  } else {
-    const low = stringDowncase(String(sl));
-    const sy = stringToSymbol(low);
-    return [sy, mapPut(symtab, sl, sy)];
-  }
-}
-
-/** Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol. */
-/** @param {string} s @param {bigint} idx @param {bigint} end @param {XaiSymCache} symtab @returns {[unknown, XaiSymCache]} */
-function xavParseAtomSlice(s, idx, end, symtab) {
-  const nlen = al_wrap((end - idx));
-  const c0 = al_at(s, idx);
-  if (((c0 >= 48n) && (c0 <= 57n))) {
-    if ((nlen <= 17n)) {
-      const v = xavScanFixnum(s, al_wrap((idx + 1n)), end, al_wrap((c0 - 48n)));
-      if ((v === null)) {
-        return xavInternSym(s, idx, end, symtab);
-      } else {
-        return [v, symtab];
-      }
-    } else if (al_truthy(xavAllDigitsP(s, al_wrap((idx + 1n)), end))) {
-      return [al_int(al_sub(s, idx, end)), symtab];
-    } else {
-      return xavInternSym(s, idx, end, symtab);
-    }
-  } else if (((nlen === 3n) &&
-    ((c0 === 110n) || (c0 === 78n)) &&
-    al_truthy((() => {
-      const c1 = al_at(s, al_wrap((idx + 1n)));
-      return (al_bool((c1 === 105n)) || al_bool((c1 === 73n)));
-    })()) &&
-    al_truthy((() => {
-      const c2 = al_at(s, al_wrap((idx + 2n)));
-      return (al_bool((c2 === 108n)) || al_bool((c2 === 76n)));
-    })()))) {
-    return [null, symtab];
-  } else if (((nlen === 1n) && ((c0 === 116n) || (c0 === 84n)))) {
-    return [true, symtab];
-  } else if (((c0 === 45n) &&
-    (nlen > 1n) &&
-    al_truthy((() => {
-      const c1 = al_at(s, al_wrap((idx + 1n)));
-      return (al_bool((c1 >= 48n)) && al_bool((c1 <= 57n)));
-    })()))) {
-    if ((nlen <= 18n)) {
-      const v = xavScanFixnum(s, al_wrap((idx + 1n)), end, 0n);
-      if ((v === null)) {
-        return xavInternSym(s, idx, end, symtab);
-      } else {
-        return [al_wrap((0n - v)), symtab];
-      }
-    } else if (al_truthy(xavAllDigitsP(s, al_wrap((idx + 1n)), end))) {
-      return [al_int(al_sub(s, idx, end)), symtab];
-    } else {
-      return xavInternSym(s, idx, end, symtab);
-    }
-  } else {
-    return xavInternSym(s, idx, end, symtab);
-  }
-}
-
-/** Wrap a parsed S-expression in the pending count of (quote ...) forms. */
-/** @param {bigint} cnt */
-function xavWrapQuotes(val, cnt) {
-  if ((cnt <= 0n)) {
-    return val;
-  } else {
-    return xavWrapQuotes([sym("quote"), val], al_wrap((cnt - 1n)));
-  }
-}
-
-/** Iterative explicit-stack S-expression parser for dumped IR files without recursion-depth limits. */
-/** @param {string} s @param {bigint} idx @param {bigint} n @param {readonly (readonly unknown[])[]} stk @param {XaiIntList} qstk @param {XaiSymCache} symtab */
-function xavParseLoop(s, idx, n, stk, qstk, symtab) {
-  const i = xavSkipWs(s, idx, n);
-  if ((i >= n)) {
-    if ((pairp(tail(stk)) || (head(qstk) > 0n))) {
-      return cons(null, "unclosed '(' or dangling quote");
-    } else {
-      return cons(true, reverse(head(stk)));
-    }
-  } else {
-    const cc = al_at(s, i);
-    if ((cc > 41n)) {
-      const end = bytesScanAtom(s, al_wrap((i + 1n)));
-      const [val, symtab2] = xavParseAtomSlice(s, i, end, symtab);
-      const q = head(qstk);
-      if ((q === 0n)) {
-        return xavParseLoop(s, end, n, cons(cons(val, head(stk)), tail(stk)), qstk, symtab2);
-      } else {
-        return xavParseLoop(s, end, n, cons(cons(xavWrapQuotes(val, q), head(stk)), tail(stk)), cons(0n, tail(qstk)), symtab2);
-      }
-    } else if ((cc === 40n)) {
-      return xavParseLoop(s, al_wrap((i + 1n)), n, cons(null, stk), cons(0n, qstk), symtab);
-    } else if ((cc === 41n)) {
-      if ((tail(stk) === null)) {
-        return cons(null, "unexpected ')'");
-      } else if ((head(qstk) > 0n)) {
-        return cons(null, "dangling quote before ')'");
-      } else {
-        const closed = reverse(head(stk));
-        const pstk = tail(stk);
-        const pqstk = tail(qstk);
-        const pq = head(pqstk);
-        if ((pq === 0n)) {
-          return xavParseLoop(s, al_wrap((i + 1n)), n, cons(cons(closed, head(pstk)), tail(pstk)), pqstk, symtab);
-        } else {
-          return xavParseLoop(s, al_wrap((i + 1n)), n, cons(cons(xavWrapQuotes(closed, pq), head(pstk)), tail(pstk)), cons(0n, tail(pqstk)), symtab);
-        }
-      }
-    } else if ((cc === 34n)) {
-      const sres = xavScanStrFast(s, al_wrap((i + 1n)), n);
-      if ((head(sres) === null)) {
-        return sres;
-      } else {
-        const pair = tail(sres);
-        const nidx = head(pair);
-        const sv = tail(pair);
-        const q = head(qstk);
-        if ((q === 0n)) {
-          return xavParseLoop(s, nidx, n, cons(cons(sv, head(stk)), tail(stk)), qstk, symtab);
-        } else {
-          return xavParseLoop(s, nidx, n, cons(cons(xavWrapQuotes(sv, q), head(stk)), tail(stk)), cons(0n, tail(qstk)), symtab);
-        }
-      }
-    } else if ((cc === 39n)) {
-      return xavParseLoop(s, al_wrap((i + 1n)), n, stk, cons(al_wrap((head(qstk) + 1n)), tail(qstk)), symtab);
-    } else {
-      const end = bytesScanAtom(s, al_wrap((i + 1n)));
-      const [val, symtab2] = xavParseAtomSlice(s, i, end, symtab);
-      const q = head(qstk);
-      if ((q === 0n)) {
-        return xavParseLoop(s, end, n, cons(cons(val, head(stk)), tail(stk)), qstk, symtab2);
-      } else {
-        return xavParseLoop(s, end, n, cons(cons(xavWrapQuotes(val, q), head(stk)), tail(stk)), cons(0n, tail(qstk)), symtab2);
-      }
-    }
-  }
-}
-
-/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
-/** @param {string} s @param {bigint} n @returns {bigint} */
-function xavSkipShebang(s, n) {
-  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
-    const nl = bytesFindByte(s, 2n, 10n);
-    if ((nl < 0n)) {
-      return n;
-    } else {
-      return al_wrap((nl + 1n));
-    }
-  } else {
-    return 0n;
-  }
-}
-
-/** Parse an IR dump source string into a list of S-expression forms or an error pair. */
-/** @param {string} src @returns {[boolean, unknown]} */
-function xavParseSexps(src) {
-  const n = al_len(src);
-  return xavParseLoop(src, xavSkipShebang(src, n), n, [null], [0n], new Map());
 }
 
 /** Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics. */
@@ -2248,35 +1916,6 @@ function xavIsTgSublabelP(lbl) {
   }
 }
 
-/** Top-level function boundary label (keeps ONLY cur-fn's own $u, _body, _ret, and _tgN inside owning fn!) */
-/** @returns {boolean} */
-function xavFnStartLabelP(lbl, curFn) {
-  if ((!stringp(lbl))) {
-    return null;
-  } else if (((!(curFn === null)) &&
-    (al_equal(lbl, (curFn + "$u")) ||
-      al_equal(lbl, (curFn + "_body")) ||
-      al_equal(lbl, (curFn + "_ret")) ||
-      al_truthy(xavStrStartsWithP(lbl, (curFn + "_tg")))))) {
-    return null;
-  } else {
-    return (
-      al_equal(lbl, "xa_init_program")
-        ? true
-        : al_or(
-          xavStrStartsWithP(lbl, "xa_init_"),
-          () => al_or(
-            xavStrStartsWithP(lbl, "xfn_"),
-            () => al_or(
-              xavStrStartsWithP(lbl, "xfn:"),
-              () => al_or(xavStrStartsWithP(lbl, "xlam_"), () => al_equal(lbl, "_start"))
-            )
-          )
-        )
-    );
-  }
-}
-
 /** Collect local label definitions in an instruction stream into a map */
 /** @param {readonly unknown[]} insts @param {XaiStrSet} m @returns {XaiStrSet} */
 function xavCollectLabelsLoop(insts, m) {
@@ -2290,298 +1929,6 @@ function xavCollectLabelsLoop(insts, m) {
       return xavCollectLabelsLoop(tail(insts), m);
     }
   }
-}
-
-/**
- * Collect ONLY valid callable function entry labels (top-level fn name + optional "$u" entry)
- * Check whether a function's instruction list defines a specific label key (e.g. its $u entry).
- */
-/** @param {readonly unknown[]} insts @param {string} key @returns {boolean} */
-function xavFnHasLblLoop(insts, key) {
-  if ((insts === null)) {
-    return null;
-  } else {
-    const ins = head(insts);
-    if ((pairp(ins) &&
-      numberp(head(ins)) &&
-      (head(ins) === 0n) &&
-      pairp(tail(ins)) &&
-      al_equal(xavLblKey(nth(1n, ins)), key))) {
-      return true;
-    } else {
-      return xavFnHasLblLoop(tail(insts), key);
-    }
-  }
-}
-
-/** Record every callable function entry label and its optional $u unchecked entry in a lookup map. */
-/** @param {readonly unknown[]} fns @param {XaiStrSet} m @returns {XaiStrSet} */
-function xavCollectFnEntriesLoop(fns, m) {
-  if ((fns === null)) {
-    return m;
-  } else {
-    const ent = head(fns);
-    const fname = head(ent);
-    const finsts = tail(ent);
-    const m1 = mapPut(m, xavLblKey(fname), true);
-    const ukey = xavLblKey((fname + "$u"));
-    const m2 = (al_truthy(xavFnHasLblLoop(finsts, ukey)) ? mapPut(m1, ukey, true) : m1);
-    return xavCollectFnEntriesLoop(tail(fns), m2);
-  }
-}
-
-/** Split instruction stream into list of (cons fn-name fn-insts) */
-/** @param {readonly unknown[]} insts @param {readonly unknown[]} curAcc @param {readonly unknown[]} out @returns {readonly unknown[]} */
-function xavSplitFnsLoop(insts, curFn, curAcc, out) {
-  if ((insts === null)) {
-    const out2 = ((curFn === null) ? out : cons(cons(curFn, reverse(curAcc)), out));
-    return reverse(out2);
-  } else {
-    const ins = head(insts);
-    if ((pairp(ins) &&
-      numberp(head(ins)) &&
-      (head(ins) === 0n) &&
-      pairp(tail(ins)) &&
-      al_truthy(xavFnStartLabelP(nth(1n, ins), curFn)))) {
-      const lbl = nth(1n, ins);
-      const out2 = ((curFn === null) ? out : cons(cons(curFn, reverse(curAcc)), out));
-      return xavSplitFnsLoop(tail(insts), lbl, [ins], out2);
-    } else if ((curFn === null)) {
-      if ((pairp(ins) && numberp(head(ins)) && ((head(ins) === 50n) || (head(ins) === 51n)))) {
-        return xavSplitFnsLoop(tail(insts), curFn, curAcc, out);
-      } else {
-        return xavSplitFnsLoop(tail(insts), "_anon", [ins], out);
-      }
-    } else {
-      return xavSplitFnsLoop(tail(insts), curFn, cons(ins, curAcc), out);
-    }
-  }
-}
-
-/** Partition a flat IR instruction stream into per-function (name . insts) entries. */
-/** @param {readonly unknown[]} insts @returns {readonly unknown[]} */
-function xavSplitFns(insts) {
-  return xavSplitFnsLoop(insts, null, null, null);
-}
-
-/** Pure alias trampoline: only labels / align + single unconditional jmp to an EXTERNAL fn entry or rt_* */
-/** @param {readonly unknown[]} insts @param {XaiStrIntMap} localLbls @param {XaiStrSet} fnEntries */
-function xavAliasTargetLoop(insts, localLbls, fnEntries, seenJmp) {
-  if ((insts === null)) {
-    if ((seenJmp === null)) {
-      return null;
-    } else {
-      const k = xavLblKey(seenJmp);
-      if (((!localLbls.has(k)) &&
-        (fnEntries.has(k) || (stringp(seenJmp) && al_truthy(xavStrStartsWithP(seenJmp, "rt_")))))) {
-        return seenJmp;
-      } else {
-        return null;
-      }
-    }
-  } else {
-    const ins = head(insts);
-    const op = head(ins);
-    if (((op === 0n) || (op === 50n) || (op === 51n))) {
-      return xavAliasTargetLoop(tail(insts), localLbls, fnEntries, seenJmp);
-    } else if (((seenJmp === null) && ((op === 7n) || (op === 8n)))) {
-      return xavAliasTargetLoop(tail(insts), localLbls, fnEntries, nth(1n, ins));
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Pre-pass for H2: compute guaranteed minimum MV return count (1..4) per function */
-/** @param {readonly unknown[]} insts @param {XaiStrSet} localLbls @param {bigint} minRet @param {XaiStrList} tailCals @param {boolean} dead @returns {[bigint, XaiStrList]} */
-function xavScanFnMvLoop(insts, localLbls, prev2, prev1, minRet, tailCals, dead) {
-  if ((insts === null)) {
-    return cons(minRet, tailCals);
-  } else {
-    const ins = head(insts);
-    const op = ((pairp(ins) && numberp(head(ins))) ? head(ins) : -1n);
-    if ((op === 0n)) {
-      return xavScanFnMvLoop(tail(insts), localLbls, null, null, minRet, tailCals, null);
-    } else if (al_truthy(dead)) {
-      return xavScanFnMvLoop(tail(insts), localLbls, null, null, minRet, tailCals, true);
-    } else if (((op === 9n) && pairp(tail(ins)) && al_truthy(xavTrapLabelP(nth(1n, ins))))) {
-      return xavScanFnMvLoop(tail(insts), localLbls, null, null, minRet, tailCals, true);
-    } else if ((op === 21n)) {
-      const isMv = (
-        al_bool((!(prev1 === null))) &&
-        (
-          pairp(prev1) &&
-          (
-            al_bool((head(prev1) === 71n)) &&
-            (
-              al_bool((xavListLen(prev1) === 3n)) &&
-              (
-                al_equal(nth(1n, prev1), 216n) &&
-                (
-                  al_equal(nth(2n, prev1), 9n) &&
-                  (
-                    al_bool((!(prev2 === null))) &&
-                    (
-                      pairp(prev2) &&
-                      (
-                        al_bool((head(prev2) === 4n)) &&
-                        (
-                          al_bool((xavListLen(prev2) === 3n)) &&
-                          (al_equal(nth(1n, prev2), 9n) && (numberp(nth(2n, prev2)) && al_bool((nth(2n, prev2) >= 2n))))
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      );
-      const rv = (
-        al_truthy(isMv)
-          ? (() => {
-            const nv = nth(2n, prev2);
-            if ((nv > 4n)) {
-              return 4n;
-            } else {
-              return nv;
-            }
-          })()
-          : 1n
-      );
-      const mr2 = ((rv < minRet) ? rv : minRet);
-      return xavScanFnMvLoop(tail(insts), localLbls, null, null, mr2, tailCals, true);
-    } else if (((op === 7n) || (op === 8n))) {
-      const tgt = (pairp(tail(ins)) ? nth(1n, ins) : null);
-      const k = ((tgt === null) ? "" : xavLblKey(tgt));
-      if (((tgt === null) || localLbls.has(k) || al_truthy(xavTrapLabelP(tgt)))) {
-        return xavScanFnMvLoop(tail(insts), localLbls, null, null, minRet, tailCals, true);
-      } else if ((stringp(tgt) && al_truthy(xavStrStartsWithP(tgt, "rt_")))) {
-        return xavScanFnMvLoop(tail(insts), localLbls, null, null, 1n, tailCals, true);
-      } else {
-        return xavScanFnMvLoop(tail(insts), localLbls, null, null, minRet, cons(xavNormCalleeFn(tgt), tailCals), true);
-      }
-    } else if ((op === 60n)) {
-      const isJtbl = (
-        (!(prev1 === null))
-          ? (
-            pairp(prev1)
-              ? (
-                (head(prev1) === 44n)
-                  ? (
-                    (xavListLen(prev1) === 4n)
-                      ? (
-                        al_equal(nth(1n, prev1), nth(1n, ins))
-                          ? (
-                            (!(prev2 === null))
-                              ? (
-                                pairp(prev2)
-                                  ? (
-                                    (head(prev2) === 15n)
-                                      ? (
-                                        (xavListLen(prev2) === 3n)
-                                          ? (
-                                            al_equal(nth(1n, prev2), nth(2n, prev1))
-                                              ? (stringp(nth(2n, prev2)) ? xavStrContainsP(nth(2n, prev2), ".Lctbl_") : null)
-                                              : null
-                                          )
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      );
-      return xavScanFnMvLoop(tail(insts), localLbls, null, null, (al_truthy(isJtbl) ? minRet : 1n), tailCals, true);
-    } else {
-      return xavScanFnMvLoop(tail(insts), localLbls, prev1, ins, minRet, tailCals, null);
-    }
-  }
-}
-
-/** Seed per-function minimum MV return counts and tail-call edges for the H2 MV fixed-point pass. */
-/** @param {readonly unknown[]} fns @param {ReadonlyMap<string, [bigint, XaiStrList]>} info @param {XaiStrIntMap} cur @param {XaiStrList} names @returns {readonly unknown[]} */
-function xavSeedMvInfoLoop(fns, info, cur, names) {
-  if ((fns === null)) {
-    return [info, cur, reverse(names)];
-  } else {
-    const ent = head(fns);
-    const fname = head(ent);
-    const finsts = tail(ent);
-    const loc = xavCollectLabelsLoop(finsts, new Map());
-    const res = xavScanFnMvLoop(finsts, loc, null, null, 5n, null, null);
-    const mr = head(res);
-    const tcs = tail(res);
-    const initV = ((mr === 5n) ? ((tcs === null) ? 1n : 4n) : mr);
-    return xavSeedMvInfoLoop(tail(fns), mapPut(info, fname, res), mapPut(cur, fname, initV), cons(fname, names));
-  }
-}
-
-/** Lower a function's guaranteed MV return count by the minimum across all of its tail callees. */
-/** @param {XaiStrList} tcs @param {XaiStrIntMap} cur @param {bigint} acc @returns {bigint} */
-function xavMinTailMvLoop(tcs, cur, acc) {
-  if ((tcs === null)) {
-    return acc;
-  } else {
-    const tv = al_map_get_or(cur, head(tcs), 1n);
-    const acc2 = ((tv < acc) ? tv : acc);
-    return xavMinTailMvLoop(tail(tcs), cur, acc2);
-  }
-}
-
-/** Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls. */
-/** @param {XaiStrList} names @param {ReadonlyMap<string, [bigint, XaiStrList]>} info @param {XaiStrIntMap} cur @param {boolean} changed @returns {[XaiStrIntMap, boolean]} */
-function xavMvFixptPass(names, info, cur, changed) {
-  if ((names === null)) {
-    return [cur, changed];
-  } else {
-    const fn = head(names);
-    const v0 = cur.get(fn);
-    const tcs = tail(info.get(fn));
-    const v1 = xavMinTailMvLoop(tcs, cur, v0);
-    if ((v1 < v0)) {
-      return xavMvFixptPass(tail(names), info, mapPut(cur, fn, v1), true);
-    } else {
-      return xavMvFixptPass(tail(names), info, cur, changed);
-    }
-  }
-}
-
-/** Iterate MV return-count relaxation until fixed point or iteration cap. */
-/** @param {XaiStrList} names @param {ReadonlyMap<string, [bigint, XaiStrList]>} info @param {XaiStrIntMap} cur @param {bigint} iters @returns {XaiStrIntMap} */
-function xavMvFixptLoop(names, info, cur, iters) {
-  if ((iters <= 0n)) {
-    return cur;
-  } else {
-    const [cur2, ch] = xavMvFixptPass(names, info, cur, null);
-    if ((ch === null)) {
-      return cur2;
-    } else {
-      return xavMvFixptLoop(names, info, cur2, al_wrap((iters - 1n)));
-    }
-  }
-}
-
-/** Compute each function's statically guaranteed minimum MV return count (1..4) for Analysis 5. */
-/** @param {readonly unknown[]} allFns @returns {XaiStrIntMap} */
-function xavComputeFnMvMin(allFns) {
-  const seeded = xavSeedMvInfoLoop(allFns, new Map(), new Map(), null);
-  const info = nth(0n, seeded);
-  const cur0 = nth(1n, seeded);
-  const names = nth(2n, seeded);
-  return xavMvFixptLoop(names, info, cur0, 12n);
 }
 
 /**
@@ -2784,18 +2131,6 @@ function xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName) {
   }
 }
 
-/** Pack the 9 components of the unified CFG abstract state into a fixed-layout list. */
-/** @param {bigint} rsp @param {bigint} nslots @param {bigint} flags @param {bigint} r12c @param {bigint} r12b @param {bigint} vk @param {XaiRslotsMap} rslots @param {bigint} gcl @param {bigint} xcl @param {bigint} nfx @returns {readonly unknown[]} */
-function xavMkSt(rsp, nslots, flags, r12c, r12b, vk, rslots, gcl, xcl, nfx) {
-  return [rsp, nslots, flags, r12c, r12b, vk, rslots, gcl, xcl, nfx];
-}
-
-/** Initial reg-vkind: all 16 GPRs start tagged (1 = 0b01 -> 0x55555555 = 1431655765) */
-/** @returns {readonly unknown[]} */
-function xavEntryState() {
-  return xavMkSt(0n, 0n, 0n, 4096n, 0n, 1431655765n, new Map(), 0n, 0n, 0n);
-}
-
 /** Test whether a bit is set in the abstract state's frame/provenance flags word. */
 /** @param {bigint} flags @param {bigint} bit @returns {boolean} */
 function xavFlagP(flags, bit) {
@@ -2876,72 +2211,6 @@ function xavVkJoin(v1, v2) {
   const right = (rightHiWins | (rightLoWins & (1431655765n ^ hiDiff)));
   const lanes = (right | al_wrap((right << 1n)));
   return (v1 ^ (lanes & diff));
-}
-
-/** Test exact equality of two CFG abstract states to detect worklist fixed-point convergence. */
-/** @param {readonly unknown[]} s1 @param {readonly unknown[]} s2 @returns {boolean} */
-function xavStateEqP(s1, s2) {
-  return (
-    al_bool((nth(0n, s1) === nth(0n, s2))) &&
-    (
-      al_bool((nth(1n, s1) === nth(1n, s2))) &&
-      (
-        al_bool((nth(2n, s1) === nth(2n, s2))) &&
-        (
-          al_bool((nth(3n, s1) === nth(3n, s2))) &&
-          (
-            al_bool((nth(4n, s1) === nth(4n, s2))) &&
-            (
-              al_bool((nth(5n, s1) === nth(5n, s2))) &&
-              (
-                al_bool((nth(7n, s1) === nth(7n, s2))) &&
-                (
-                  al_bool((nth(8n, s1) === nth(8n, s2))) &&
-                  (al_bool((nth(9n, s1) === nth(9n, s2))) && al_equal(nth(6n, s1), nth(6n, s2)))
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
-}
-
-/**
- * Merge two abstract states at a CFG join point.
- * Structural frame bits (0..5, 9 = 575) MUST match EXACTLY across incoming edges; counted frames merge to the smaller
- * running GC slot count (xa-gcd-run stores counts per path), while a noalloc (0) count must match exactly.
- * Returns (values ok-p merged-or-err)
- */
-/** @param {readonly unknown[]} old @param {readonly unknown[]} new_ @param {string} fnName @param {bigint} blk */
-function xavStateMerge(old, new_, fnName, blk) {
-  const rsp1 = nth(0n, old);
-  const rsp2 = nth(0n, new_);
-  const ns1 = nth(1n, old);
-  const ns2 = nth(1n, new_);
-  const fl1 = nth(2n, old);
-  const fl2 = nth(2n, new_);
-  if ((!(rsp1 === rsp2))) {
-    return [null, (fnName + " blk#" + String(blk) + ": stack depth mismatch at merge (" + String(rsp1) + " vs " + String(rsp2) + ")")];
-  } else if ((!((fl1 & 575n) === (fl2 & 575n)))) {
-    return [null, (fnName + " blk#" + String(blk) + ": frame structural state mismatch at merge (" + String((fl1 & 575n)) + " vs " + String((fl2 & 575n)) + ")")];
-  } else if ((al_truthy(xavFlagP(fl1, 1n)) && (!(ns1 === ns2)) && ((ns1 < 3n) || (ns2 < 3n)))) {
-    return [null, (fnName + " blk#" + String(blk) + ": frame nslots mismatch at merge (" + String(ns1) + " vs " + String(ns2) + ")")];
-  } else {
-    const structFl = (fl1 & 575n);
-    const dirtyFl = ((fl1 | fl2) & 448n);
-    const andFl = ((fl1 & fl2) & 7168n);
-    const mfl = ((structFl | (dirtyFl | andFl)) | al_wrap((((xavHi(fl1) > xavHi(fl2)) ? xavHi(fl1) : xavHi(fl2)) << 16n)));
-    const mr12c = (nth(3n, old) & nth(3n, new_));
-    const mr12b = (nth(4n, old) & nth(4n, new_));
-    const mvk = xavVkJoin(nth(5n, old), nth(5n, new_));
-    const mrslots = xavRslotsMerge(nth(6n, old), nth(6n, new_));
-    const mgcl = (nth(7n, old) | nth(7n, new_));
-    const mxcl = (nth(8n, old) | nth(8n, new_));
-    const mnfx = (nth(9n, old) | nth(9n, new_));
-    return [true, xavMkSt(rsp1, ((ns2 < ns1) ? ns2 : ns1), mfl, mr12c, mr12b, mvk, mrslots, mgcl, mxcl, mnfx)];
-  }
 }
 
 /** Return (values gpr-reads gpr-writes xmm-reads xmm-writes) bitmasks for instruction */
@@ -3343,20 +2612,6 @@ function xavTaintGcLoop(slot, endSlot, rslots) {
   }
 }
 
-/** Clamp a stack write byte span to the GC-root window and taint every overlapped 8-byte GC slot. */
-/** @param {bigint} lo @param {bigint} hi @param {bigint} gcLo @param {XaiRslotsMap} rslots @returns {XaiRslotsMap} */
-function xavTaintGcRange(lo, hi, gcLo, rslots) {
-  const alo = ((lo > gcLo) ? lo : gcLo);
-  const ahi = ((hi < -32n) ? hi : -32n);
-  if ((alo >= ahi)) {
-    return rslots;
-  } else {
-    const s0 = xavAlignDown8(alo);
-    const s1 = xavAlignDown8(al_wrap((ahi - 1n)));
-    return xavTaintGcLoop(s0, s1, rslots);
-  }
-}
-
 /**
  * Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
  * while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
@@ -3374,7 +2629,7 @@ function xavTaintStoreLoop(slot, endSlot, lo, hi, rslots) {
   }
 }
 
-/** Clamp a legacy stack store span [lo, hi) to [min(gc-lo, -408), -32) and apply coverage-aware raw tainting. */
+/** Clamp a stack store span [lo, hi) to [min(gc-lo, -408), -32) and apply coverage-aware raw tainting. */
 /** @param {bigint} lo @param {bigint} hi @param {bigint} gcLo @param {XaiRslotsMap} rslots @returns {XaiRslotsMap} */
 function xavTaintStoreRange(lo, hi, gcLo, rslots) {
   const minlo = ((gcLo < -408n) ? gcLo : -408n);
@@ -3404,38 +2659,6 @@ function xavUninitRangeLoop(off, end, rslots, keepRaw) {
 }
 
 /**
- * Running GC slot counts (xa-gcd-run in the compiler): the slots of rbp-offset range [lo, hi) that lie below the
- * active GC window and no deeper than -408 (slot 49, the deepest running-count slot) become 'uninit: freshly reserved
- * by sub rsp, or left unscanned (possibly stale) across a GC-capable call. A later count store that brings such a
- * slot into the window before it is rewritten is rejected (see xav-count-store).
- */
-function xavUninitBelowWindow(lo, hi, nslots, rslots, keepRaw) {
-  const top = ((nslots > 3n) ? al_wrap((-8n * al_wrap((nslots + 1n)))) : -32n);
-  const h = ((hi < top) ? hi : top);
-  const l = ((lo > -408n) ? lo : -408n);
-  if ((l >= h)) {
-    return rslots;
-  } else {
-    return xavUninitRangeLoop(xavAlignDown8(al_wrap((h - 1n))), (al_wrap((l + 7n)) & -8n), rslots, keepRaw);
-  }
-}
-
-/**
- * True when the rbp-offset byte range [lo, lo+w) overlaps a frame slot (at or below -40) marked 'uninit: never
- * written since reserved, or left unscanned across a GC-capable call (see xav-uninit-below-window).
- */
-function xavUninitReadP(rslots, lo, w) {
-  const s = xavAlignDown8(lo);
-  if ((s >= al_wrap((lo + w)))) {
-    return null;
-  } else if (((s <= -40n) && al_eq(rslots.get(s), sym("uninit")))) {
-    return true;
-  } else {
-    return xavUninitReadP(rslots, al_wrap((s + 8n)), al_wrap((w - al_wrap((al_wrap((s + 8n)) - lo)))));
-  }
-}
-
-/**
  * Running GC slot counts: bits 16.. of the frame flags word hold HI, the largest count any path into this point may
  * have in [rbp-8], while nslots holds the smallest (xav-state-merge keeps both).
  */
@@ -3446,65 +2669,6 @@ function xavHi(flags) {
 /** Replace HI in a frame flags word. */
 function xavHiSet(flags, h) {
   return ((flags & 65535n) | al_wrap((h << 16n)));
-}
-
-/**
- * GC-root window check at a GC call: a raw or nursery-pointer tagged slot below HI (scanned on some path), or an
- * 'uninit slot below LO (scanned on every path), holds a value the GC must not see.
- */
-function xavRslotsBadLoop(ks, rslots, framed, lo, hi) {
-  if ((ks === null)) {
-    return null;
-  } else if (al_truthy((() => {
-    const v = rslots.get(head(ks));
-    if (al_eq(v, sym("nfx"))) {
-      return null;
-    } else if (al_eq(v, sym("uninit"))) {
-      return xavIsGcSlotP(framed, lo, head(ks));
-    } else {
-      return xavIsGcSlotP(framed, hi, head(ks));
-    }
-  })())) {
-    return true;
-  } else {
-    return xavRslotsBadLoop(tail(ks), rslots, framed, lo, hi);
-  }
-}
-
-/** True when a GC call would scan a bad slot (see xav-rslots-bad-loop); HI below LO counts as LO. */
-function xavRslotsBadP(rslots, framed, lo, hi) {
-  const h = ((hi > lo) ? hi : lo);
-  if (((!al_truthy(framed)) || (h <= 3n) || (al_len(rslots) === 0n))) {
-    return null;
-  } else {
-    return xavRslotsBadLoop(mapKeys(rslots), rslots, framed, lo, h);
-  }
-}
-
-/**
- * Running GC slot count store (142 rbp -8 c) emitted by xa-gcd-run: only inside a counted frame after its prologue,
- * never below the saved callee roots, within the reserved frame, and every slot it brings into the GC window must
- * already hold a GC-safe value (written or nil-filled since it was last left unscanned).
- */
-function xavCountStore(ins, st, fnName, idx) {
-  const c = nth(3n, ins);
-  const rsp = nth(0n, st);
-  const nslots = nth(1n, st);
-  const flags = nth(2n, st);
-  const framed = xavFlagP(flags, 1n);
-  if ((!(al_truthy(framed) && al_truthy(xavFlagP(flags, 2n)) && (nslots >= 3n)))) {
-    return [null, st, (fnName + "@" + String(idx) + ": GC slot count store outside a counted frame body")];
-  } else if ((c < 3n)) {
-    return [null, st, (fnName + "@" + String(idx) + ": GC slot count " + String(c) + " below the saved callee roots")];
-  } else if ((c > 50n)) {
-    return [null, st, (fnName + "@" + String(idx) + ": GC slot count " + String(c) + " above the running-count limit 50")];
-  } else if ((rsp > al_wrap((-8n * al_wrap((c + 2n)))))) {
-    return [null, st, (fnName + "@" + String(idx) + ": GC slot count " + String(c) + " exceeds allocated stack rsp_delta=" + String(rsp))];
-  } else if (al_truthy(xavRslotsHasGcP(nth(6n, st), framed, c))) {
-    return [null, st, (fnName + "@" + String(idx) + ": GC slot count " + String(c) + " covers a raw/uninit slot")];
-  } else {
-    return [true, xavMkSt(rsp, c, xavHiSet(flags, c), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), nth(9n, st)), null];
-  }
 }
 
 /**
@@ -3653,200 +2817,6 @@ function xavMemAccessInfo(ins) {
     {
       return [0n, 0n, 0n, 0n];
     }
-  }
-}
-
-/**
- * Check callee-saved (rbp/rbx/r14/r15) / r12 / r13 write rules and update dirty flags + r12 tracking
- * Returns (values ok-p new-flags new-r12c new-r12b err-msg)
- */
-function xavCheckRegWrites(ins, wmask, rsp, framed, rbpSaved, flags, r12c, r12b, fnName, idx) {
-  const op = head(ins);
-  if ((!((wmask & 8192n) === 0n))) {
-    return [null, flags, r12c, r12b, (fnName + "@" + String(idx) + ": forbidden write to nursery limit reg r13")];
-  } else {
-    const w12 = al_bool((!((wmask & 4096n) === 0n)));
-    const r12Ok = (
-      (!al_truthy(w12))
-        ? true
-        : (
-          (
-            al_bool((op === 11n)) &&
-            (
-              al_bool((nth(1n, ins) === 12n)) &&
-              (al_bool((nth(2n, ins) > 0n)) && al_bool(((nth(2n, ins) & 7n) === 0n)))
-            )
-          ) ||
-          (
-            (
-              al_bool((op === 14n)) &&
-              (
-                al_bool((nth(1n, ins) === 12n)) &&
-                (
-                  al_bool((nth(2n, ins) === 12n)) &&
-                  (al_bool((nth(3n, ins) > 0n)) && al_bool(((nth(3n, ins) & 7n) === 0n)))
-                )
-              )
-            ) ||
-            (
-              al_bool((op === 1n)) &&
-              (al_bool((nth(1n, ins) === 12n)) && al_bool((!((r12b & xavBit(nth(2n, ins))) === 0n))))
-            )
-          )
-        )
-    );
-    if ((!al_truthy(r12Ok))) {
-      return [null, flags, r12c, r12b, (fnName + "@" + String(idx) + ": unauthorized write to nursery pointer r12")];
-    } else {
-      const wRbp = al_bool((!((wmask & 32n) === 0n)));
-      const rbpOk = (
-        (!al_truthy(wRbp))
-          ? true
-          : al_or(
-            (
-              (op === 1n)
-                ? (
-                  (nth(1n, ins) === 5n)
-                    ? (
-                      (nth(2n, ins) === 4n)
-                        ? ((!al_truthy(framed)) ? ((rsp === -8n) ? rbpSaved : null) : null)
-                        : null
-                    )
-                    : null
-                )
-                : null
-            ),
-            () => (
-              (op === 19n)
-                ? ((nth(1n, ins) === 5n) ? (al_truthy(rbpSaved) ? al_bool((rsp === -8n)) : null) : null)
-                : null
-            )
-          )
-      );
-      if ((!al_truthy(rbpOk))) {
-        return [null, flags, r12c, r12b, (fnName + "@" + String(idx) + ": unauthorized write to callee-saved frame pointer rbp")];
-      } else {
-        const wCs = (wmask & 49160n);
-        if (((!al_truthy(framed)) && (!(wCs === 0n)))) {
-          return [null, flags, r12c, r12b, (fnName + "@" + String(idx) + ": unframed path clobbers callee-saved reg " + xavRegName(xavFirstBitLoop(wCs, 0n)))];
-        } else {
-          const isRestRbx = (
-            (op === 2n)
-              ? (
-                (nth(1n, ins) === 3n)
-                  ? ((nth(2n, ins) === 5n) ? ((nth(3n, ins) === -16n) ? xavFlagP(flags, 8n) : null) : null)
-                  : null
-              )
-              : null
-          );
-          const isRestR14 = (
-            (op === 2n)
-              ? (
-                (nth(1n, ins) === 14n)
-                  ? ((nth(2n, ins) === 5n) ? ((nth(3n, ins) === -24n) ? xavFlagP(flags, 16n) : null) : null)
-                  : null
-              )
-              : null
-          );
-          const isRestR15 = (
-            (op === 2n)
-              ? (
-                (nth(1n, ins) === 15n)
-                  ? ((nth(2n, ins) === 5n) ? ((nth(3n, ins) === -32n) ? xavFlagP(flags, 32n) : null) : null)
-                  : null
-              )
-              : null
-          );
-          const f1 = (al_truthy(isRestRbx) ? xavFlagClr(flags, 64n) : ((!((wmask & 8n) === 0n)) ? xavFlagSet(flags, 64n) : flags));
-          const f2 = (al_truthy(isRestR14) ? xavFlagClr(f1, 128n) : ((!((wmask & 16384n) === 0n)) ? xavFlagSet(f1, 128n) : f1));
-          const f3 = (al_truthy(isRestR15) ? xavFlagClr(f2, 256n) : ((!((wmask & 32768n) === 0n)) ? xavFlagSet(f2, 256n) : f2));
-          const f4a = ((((op === 4n) && (nth(1n, ins) === 10n) && al_equal(nth(2n, ins), 1n)) ||
-            ((op === 70n) && (nth(1n, ins) === 10n) && (nth(2n, ins) === 216n))) ? xavFlagSet(f3, 1024n) : ((!((wmask & 1024n) === 0n)) ? xavFlagClr(f3, 1024n) : f3));
-          const f4b = (((op === 1n) &&
-            (nth(1n, ins) === 10n) &&
-            ((nth(2n, ins) === 12n) || ((nth(2n, ins) === 0n) && al_truthy(xavFlagP(f4a, 4096n))))) ? xavFlagSet(f4a, 2048n) : ((!((wmask & 1024n) === 0n)) ? xavFlagClr(f4a, 2048n) : f4a));
-          const f4 = ((!((wmask & 1n) === 0n)) ? xavFlagClr(f4b, 4096n) : f4b);
-          const notw = ((wmask ^ 65535n) & 65535n);
-          const c1 = (
-            al_truthy(w12)
-              ? 4096n
-              : (() => {
-                const c0 = ((r12c & notw) | 4096n);
-                if (((op === 1n) && (nth(2n, ins) === 12n))) {
-                  return (c0 | xavBit(nth(1n, ins)));
-                } else {
-                  return c0;
-                }
-              })()
-          );
-          const b1 = (
-            al_truthy(w12)
-              ? 0n
-              : (() => {
-                const b0 = (r12b & notw);
-                if (((op === 14n) && (nth(2n, ins) === 12n) && (nth(3n, ins) > 0n) && ((nth(3n, ins) & 7n) === 0n))) {
-                  return (b0 | xavBit(nth(1n, ins)));
-                } else if (((op === 11n) &&
-                  (nth(2n, ins) > 0n) &&
-                  ((nth(2n, ins) & 7n) === 0n) &&
-                  ((!((r12c & xavBit(nth(1n, ins))) === 0n)) || (!((r12b & xavBit(nth(1n, ins))) === 0n))))) {
-                  return (b0 | xavBit(nth(1n, ins)));
-                } else {
-                  return b0;
-                }
-              })()
-          );
-          return [true, f4, c1, b1, null];
-        }
-      }
-    }
-  }
-}
-
-/** Downgrade any 'alloc stack markers to plain raw (t) across GC-capable calls (GC may move nursery!) */
-/** @param {XaiIntList} ks @param {XaiRslotsMap} src @param {XaiRslotsMap} dst @returns {XaiRslotsMap} */
-function xavRslotsClearAllocLoop(ks, src, dst) {
-  if ((ks === null)) {
-    return dst;
-  } else {
-    const k = head(ks);
-    return xavRslotsClearAllocLoop(tail(ks), src, (al_eq(src.get(k), sym("alloc")) ? mapPut(dst, k, true) : dst));
-  }
-}
-
-/** Invalidate nursery-pointer 'alloc stack slot markers across GC-capable calls. */
-/** @param {XaiRslotsMap} rslots @returns {XaiRslotsMap} */
-function xavRslotsClearAlloc(rslots) {
-  if ((al_len(rslots) === 0n)) {
-    return rslots;
-  } else {
-    return xavRslotsClearAllocLoop(mapKeys(rslots), rslots, rslots);
-  }
-}
-
-/**
- * Check whether rslots contains any raw/uninit tainted offset inside GC-root window [-8*(nslots+1), -40]
- * ('nfx marks known non-fixnum tagged values like nil/ptrs, which are valid GC roots!)
- */
-/** @param {XaiIntList} ks @param {XaiRslotsMap} rslots @param {boolean} framed @param {bigint} nslots @returns {boolean} */
-function xavRslotsHasGcLoop(ks, rslots, framed, nslots) {
-  if ((ks === null)) {
-    return null;
-  } else if (((!(al_eq(rslots.get(head(ks)), sym("nfx")))) &&
-    al_truthy(xavIsGcSlotP(framed, nslots, head(ks))))) {
-    return true;
-  } else {
-    return xavRslotsHasGcLoop(tail(ks), rslots, framed, nslots);
-  }
-}
-
-/** Return true if any tainted raw/uninit slot currently lies within the active GC-root window. */
-/** @param {XaiRslotsMap} rslots @param {boolean} framed @param {bigint} nslots @returns {boolean} */
-function xavRslotsHasGcP(rslots, framed, nslots) {
-  if (((!al_truthy(framed)) || (nslots <= 3n) || (al_len(rslots) === 0n))) {
-    return null;
-  } else {
-    return xavRslotsHasGcLoop(mapKeys(rslots), rslots, framed, nslots);
   }
 }
 
@@ -4430,456 +3400,6 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
   }
 }
 
-/** Detect mv-let guarded cmovge: r10-mv-cnt set AND exact (10 10 K) immediately before (76 "ge" dst src) */
-/** @param {readonly unknown[]} ins @param {bigint} flags @returns {boolean} */
-function xavIsMvGuardedCmovP(prevIns, ins, flags) {
-  return (
-    al_truthy(xavFlagP(flags, 1024n))
-      ? (
-        (!(prevIns === null))
-          ? (
-            (head(prevIns) === 10n)
-              ? (
-                (nth(1n, prevIns) === 10n)
-                  ? (
-                    (head(ins) === 76n)
-                      ? (
-                        al_equal(nth(1n, ins), "ge")
-                          ? (() => {
-                            const k = nth(2n, prevIns);
-                            const src = nth(3n, ins);
-                            return (
-                              (al_bool((k === 2n)) && al_bool((src === 2n))) ||
-                              (
-                                (al_bool((k === 3n)) && al_bool((src === 1n))) ||
-                                (al_bool((k === 4n)) && al_bool((src === 8n)))
-                              )
-                            );
-                          })()
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-}
-
-/**
- * Step a single instruction on abstract state st.
- * Returns (values ok-p next-st err-msg)
- */
-/** @param {readonly unknown[]} ins @param {bigint} prevVk @param {bigint} prevNfx @param {readonly unknown[]} st @param {string} fnName @param {bigint} idx @param {boolean} isJtblLast @param {XaiStrIntMap} l2b @param {readonly unknown[]} rtTbls @param {XaiStrIntMap} fnMvMin @param {XaiStrSet} codeLbls */
-function xavStepInst(ins, prevIns, prevVk, prevNfx, st, fnName, idx, isJtblLast, l2b, rtTbls, fnMvMin, codeLbls) {
-  const op = head(ins);
-  const rsp = nth(0n, st);
-  const nslots = nth(1n, st);
-  const flags = nth(2n, st);
-  const r12c = nth(3n, st);
-  const r12b = nth(4n, st);
-  const vk = nth(5n, st);
-  const rslots = nth(6n, st);
-  const gcl = nth(7n, st);
-  const xcl = nth(8n, st);
-  const nfx = nth(9n, st);
-  const framed = xavFlagP(flags, 1n);
-  const proDone = xavFlagP(flags, 2n);
-  const rbpSaved = xavFlagP(flags, 4n);
-  const strictNoalloc = nth(0n, rtTbls);
-  const [rmask, wmask, xrmask, xwmask] = xavInstRwMasks(ins);
-  const effRmask = (al_truthy(xavIsMvGuardedCmovP(prevIns, ins, flags)) ? xavBit(nth(2n, ins)) : rmask);
-  const badGpr = (gcl & effRmask);
-  const badXmm = (xcl & xrmask);
-  if ((!(badGpr === 0n))) {
-    return [null, st, (fnName + "@" + String(idx) + ": read of caller-saved GPR " + xavRegName(xavFirstBitLoop(badGpr, 0n)) + " clobbered by prior call")];
-  } else if ((!(badXmm === 0n))) {
-    return [null, st, (fnName + "@" + String(idx) + ": read of caller-saved xmm" + String(xavFirstBitLoop(badXmm, 0n)) + " clobbered by prior call")];
-  } else if (((op === 142n) && al_eq(nth(1n, ins), 5n) && al_eq(nth(2n, ins), -8n))) {
-    return xavCountStore(ins, st, fnName, idx);
-  } else {
-    const [mkind, base, disp, width] = xavMemAccessInfo(ins);
-    const isWr = (al_bool((mkind === 3n)) || (al_bool((mkind === 4n)) || al_bool((mkind === 5n))));
-    const isFlt = al_bool((mkind === 5n));
-    const isSibWr = al_bool((mkind === 7n));
-    const isBd = (al_bool((mkind >= 1n)) && al_bool((mkind <= 5n)));
-    const rbpOff = ((base === 5n) ? disp : al_wrap((al_wrap((rsp + 8n)) + disp)));
-    const rbpEnd = al_wrap((rbpOff + width));
-    const gcLo = al_wrap((-8n * al_wrap((nslots + 1n))));
-    const nhi = ((xavHi(flags) > nslots) ? xavHi(flags) : nslots);
-    const gcHi = al_wrap((-8n * al_wrap((nhi + 1n))));
-    if ((al_truthy(isSibWr) && ((base === 5n) || (base === 4n)))) {
-      return [null, st, (fnName + "@" + String(idx) + ": forbidden SIB store with stack/frame pointer base " + xavRegName(base))];
-    } else if ((al_truthy(isBd) && (!al_truthy(framed)) && (base === 4n) && (disp < 0n))) {
-      return [null, st, (fnName + "@" + String(idx) + ": unframed stack access [rsp+" + String(disp) + "] below rsp")];
-    } else if ((al_truthy(isBd) &&
-      (!al_truthy(framed)) &&
-      al_truthy(isWr) &&
-      (base === 4n) &&
-      al_truthy((
-        al_truthy(rbpSaved)
-          ? al_bool((al_wrap((al_wrap((rsp + disp)) + width)) > -8n))
-          : al_bool((al_wrap((al_wrap((rsp + disp)) + width)) > 0n))
-      )))) {
-      return [null, st, (fnName + "@" + String(idx) + ": unframed write [rsp+" + String(disp) + "] overlaps saved rbp or caller return address/frame")];
-    } else if ((al_truthy(isBd) && (!al_truthy(framed)) && al_truthy(isWr) && (base === 5n))) {
-      return [null, st, (fnName + "@" + String(idx) + ": unframed write through caller frame pointer [rbp+" + String(disp) + "]")];
-    } else if ((al_truthy(isBd) &&
-      al_truthy(framed) &&
-      ((base === 5n) || (base === 4n)) &&
-      (rbpOff < al_wrap((rsp + 8n))))) {
-      return [null, st, (fnName + "@" + String(idx) + ": frame/stack access [" + xavRegName(base) + "+" + String(disp) + "] (rbp" + String(rbpOff) + ") below current rsp (min " + String(al_wrap((rsp + 8n))) + ")")];
-    } else if ((al_truthy(isBd) &&
-      al_truthy(framed) &&
-      al_truthy(isWr) &&
-      ((base === 5n) || (base === 4n)) &&
-      (rbpEnd > -32n))) {
-      return [null, st, (fnName + "@" + String(idx) + ": write [" + xavRegName(base) + "+" + String(disp) + "] (width=" + String(width) + ", rbp" + String(rbpOff) + ".." + String(rbpEnd) + ") overlaps protected frame slot [rbp-32..+inf)")];
-    } else if ((al_truthy(isBd) &&
-      al_truthy(framed) &&
-      al_truthy(isFlt) &&
-      ((base === 5n) || (base === 4n)) &&
-      (nhi > 3n) &&
-      (rbpOff < -32n) &&
-      (rbpEnd > gcHi))) {
-      return [null, st, (fnName + "@" + String(idx) + ": unboxed float/SIMD write [" + xavRegName(base) + "+" + String(disp) + "] (width=" + String(width) + ") overlaps GC-root slots")];
-    } else if ((al_truthy(framed) &&
-      (op === 14n) &&
-      (nth(2n, ins) === 5n) &&
-      (nth(3n, ins) <= -40n) &&
-      (nth(3n, ins) < gcLo))) {
-      return [null, st, (fnName + "@" + String(idx) + ": address of frame slot [rbp" + String(nth(3n, ins)) + "] escapes outside the counted GC window (nslots=" + String(nslots) + ")")];
-    } else if ((al_truthy(framed) &&
-      ((mkind === 1n) || (mkind === 2n)) &&
-      ((base === 5n) || (base === 4n)) &&
-      al_truthy(xavUninitReadP(rslots, rbpOff, width)))) {
-      return [null, st, (fnName + "@" + String(idx) + ": read [" + xavRegName(base) + "+" + String(disp) + "] of a frame slot never written or left unscanned across a GC call")];
-    } else {
-      const [wOk, flW, r12cW, r12bW, wErr] = xavCheckRegWrites(ins, wmask, rsp, framed, rbpSaved, flags, r12c, r12b, fnName, idx);
-      if ((wOk === null)) {
-        return [null, st, wErr];
-      } else {
-        const gcl1 = (gcl & ((wmask ^ 65535n) & 65535n));
-        const xcl1 = (xcl & ((xwmask ^ 65535n) & 65535n));
-        if ((op === 18n)) {
-          const r = nth(1n, ins);
-          const nrsp = al_wrap((rsp - 8n));
-          const poff = al_wrap((nrsp + 8n));
-          if (((r === 5n) && (al_truthy(framed) || (!(rsp === 0n)) || al_truthy(rbpSaved)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": non-canonical push rbp (must occur unframed at rsp_delta=0)")];
-          } else if ((al_truthy(framed) && (!al_truthy(proDone)) && (rsp === -8n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": framed prologue must initialize [rbp-8] nslots via push-i")];
-          } else if ((al_truthy(framed) &&
-            (!al_truthy(proDone)) &&
-            (!(((r === 3n) && (rsp === -16n)) ||
-              ((r === 14n) && (rsp === -24n) && al_truthy(xavFlagP(flW, 8n))) ||
-              ((r === 15n) && (rsp === -32n) && al_truthy(xavFlagP(flW, 8n)) && al_truthy(xavFlagP(flW, 16n))))))) {
-            return [null, st, (fnName + "@" + String(idx) + ": non-canonical push inside incomplete framed prologue (rsp_delta=" + String(rsp) + ")")];
-          } else if ((al_truthy(framed) && al_truthy(proDone) && (poff > -40n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": push overwrites protected frame slot [rbp-32..+inf) (poff=" + String(poff) + ")")];
-          } else {
-            const nfl = (((r === 5n) && (!al_truthy(framed)) && (rsp === 0n) && (!al_truthy(rbpSaved))) ? xavFlagSet(flW, 4n) : ((al_truthy(framed) && (!al_truthy(proDone)) && (r === 3n) && (rsp === -16n)) ? xavFlagSet(flW, 8n) : ((al_truthy(framed) &&
-              (!al_truthy(proDone)) &&
-              (r === 14n) &&
-              (rsp === -24n) &&
-              al_truthy(xavFlagP(flW, 8n))) ? xavFlagSet(flW, 16n) : ((al_truthy(framed) &&
-              (!al_truthy(proDone)) &&
-              (r === 15n) &&
-              (rsp === -32n) &&
-              al_truthy(xavFlagP(flW, 8n)) &&
-              al_truthy(xavFlagP(flW, 16n))) ? xavFlagSet(xavFlagSet(flW, 32n), 2n) : flW))));
-            const nrslots = (
-              (al_truthy(framed) && (poff <= -40n))
-                ? (() => {
-                  const rk = xavVkGet(vk, r);
-                  if (((r === 10n) && al_truthy(xavFlagP(flW, 2048n)))) {
-                    return mapPut(rslots, poff, sym("alloc"));
-                  } else if (((rk === 2n) || (rk === 0n))) {
-                    return mapPut(rslots, poff, true);
-                  } else if (al_truthy(xavNfxP(nfx, r))) {
-                    return mapPut(rslots, poff, sym("nfx"));
-                  } else {
-                    if (rslots.has(poff)) {
-                      return mapDel(rslots, poff);
-                    } else {
-                      return rslots;
-                    }
-                  }
-                })()
-                : rslots
-            );
-            return [true, xavMkSt(nrsp, nslots, nfl, r12cW, r12bW, vk, nrslots, gcl1, xcl1, nfx), null];
-          }
-        } else if ((op === 20n)) {
-          const imm = nth(1n, ins);
-          const nrsp = al_wrap((rsp - 8n));
-          const poff = al_wrap((nrsp + 8n));
-          if ((al_truthy(framed) && (!al_truthy(proDone)) && (rsp === -8n))) {
-            if ((imm < 0n)) {
-              return [null, st, (fnName + "@" + String(idx) + ": negative prologue nslots " + String(imm))];
-            } else {
-              const nfl = ((imm === 0n) ? xavFlagSet(flW, 512n) : flW);
-              return [true, xavMkSt(nrsp, imm, xavHiSet(nfl, imm), r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), null];
-            }
-          } else if ((al_truthy(framed) && (!al_truthy(proDone)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": non-canonical push-i inside incomplete framed prologue (rsp_delta=" + String(rsp) + ")")];
-          } else if ((al_truthy(framed) && al_truthy(proDone) && (poff > -40n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": push-i overwrites protected frame slot [rbp-32..+inf) (poff=" + String(poff) + ")")];
-          } else {
-            const nrslots = (
-              (al_truthy(framed) && (poff <= -40n))
-                ? (al_equal(imm, 7n) ? mapPut(rslots, poff, sym("nfx")) : (al_equal(al_mod(imm, 8n), 0n) ? (rslots.has(poff) ? mapDel(rslots, poff) : rslots) : mapPut(rslots, poff, true)))
-                : rslots
-            );
-            return [true, xavMkSt(nrsp, nslots, flW, r12cW, r12bW, vk, nrslots, gcl1, xcl1, nfx), null];
-          }
-        } else if ((op === 19n)) {
-          const r = nth(1n, ins);
-          const nrsp = al_wrap((rsp + 8n));
-          if ((r === 4n)) {
-            return [null, st, (fnName + "@" + String(idx) + ": forbidden pop into rsp")];
-          } else if ((nrsp > 0n)) {
-            return [null, st, (fnName + "@" + String(idx) + ": pop underflow (rsp_delta > 0)")];
-          } else if (((r === 5n) && ((!al_truthy(rbpSaved)) || (!(rsp === -8n))))) {
-            return [null, st, (fnName + "@" + String(idx) + ": non-canonical pop rbp")];
-          } else if ((al_truthy(framed) && (nrsp > -40n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": pop rises into protected frame [rbp-32..+inf)")];
-          } else if ((al_truthy(rbpSaved) && (!(r === 5n)) && (nrsp > -8n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": pop rises above saved rbp slot")];
-          } else {
-            const poff = al_wrap((rsp + 8n));
-            const rtag = ((al_truthy(framed) && (poff <= -40n)) ? rslots.get(poff) : null);
-            const nfl0 = ((r === 5n) ? xavFlagClr(flW, 63n) : flW);
-            const nfl = (((r === 10n) && al_eq(rtag, sym("alloc"))) ? xavFlagSet(nfl0, 2048n) : nfl0);
-            const popVk = (al_eq(rtag, sym("nfx")) ? 1n : (al_eq(rtag, sym("uninit")) ? 3n : ((!(rtag === null)) ? 2n : 3n)));
-            const nnfx = xavNfxPut(nfx, r, al_eq(rtag, sym("nfx")));
-            const nrslots = ((al_truthy(framed) && rslots.has(poff)) ? mapDel(rslots, poff) : rslots);
-            const nvk = xavVkSet(vk, r, popVk);
-            return [true, xavMkSt(nrsp, nslots, nfl, r12cW, r12bW, nvk, nrslots, gcl1, xcl1, nnfx), null];
-          }
-        } else if (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n))) {
-          return [true, xavMkSt(rsp, nslots, xavFlagSet(flW, 1n), r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), null];
-        } else if (((op === 1n) && (nth(1n, ins) === 4n) && (nth(2n, ins) === 5n))) {
-          if ((!(al_truthy(framed) && al_truthy(rbpSaved)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": illegal mov rsp, rbp (requires framed & rbp-saved)")];
-          } else {
-            const nfl = xavFlagClr(flW, 59n);
-            return [true, xavMkSt(-8n, nslots, nfl, r12cW, r12bW, vk, new Map(), gcl1, xcl1, nfx), null];
-          }
-        } else if (((op === 12n) && (nth(1n, ins) === 4n))) {
-          const k = nth(2n, ins);
-          if ((al_truthy(framed) && (!al_truthy(proDone)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": sub rsp inside incomplete framed prologue (rsp_delta=" + String(rsp) + ")")];
-          } else if (((k < 0n) || (!((k & 7n) === 0n)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": invalid sub rsp, " + String(k))];
-          } else {
-            const nrsp = al_wrap((rsp - k));
-            const nrslots0 = (
-              (al_truthy(framed) && (nslots > 3n))
-                ? xavTaintGcRange(al_wrap((nrsp + 8n)), al_wrap((rsp + 8n)), gcLo, rslots)
-                : rslots
-            );
-            const nrslots = (
-              al_truthy(framed)
-                ? xavUninitBelowWindow(al_wrap((nrsp + 8n)), al_wrap((rsp + 8n)), nslots, nrslots0, null)
-                : nrslots0
-            );
-            return [true, xavMkSt(nrsp, nslots, flW, r12cW, r12bW, vk, nrslots, gcl1, xcl1, nfx), null];
-          }
-        } else if (((op === 11n) && (nth(1n, ins) === 4n))) {
-          const k = nth(2n, ins);
-          const nrsp = al_wrap((rsp + k));
-          if (((k < 0n) ||
-            (!((k & 7n) === 0n)) ||
-            (nrsp > 0n) ||
-            (al_truthy(framed) && (nrsp > -40n)) ||
-            (al_truthy(rbpSaved) && (nrsp > -8n)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": invalid add rsp, " + String(k))];
-          } else {
-            return [true, xavMkSt(nrsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), null];
-          }
-        } else if (((op === 9n) || (op === 59n))) {
-          const tgt = ((op === 9n) ? nth(1n, ins) : null);
-          if (((rsp > 0n) || (!((rsp & 7n) === 0n)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": unaligned/positive rsp_delta=" + String(rsp) + " at call")];
-          } else if (((!(tgt === null)) && al_truthy(xavTrapLabelP(tgt)))) {
-            return [true, st, null];
-          } else if (((al_truthy(framed) || al_truthy(rbpSaved)) && (!al_truthy(proDone)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": call inside incomplete/torn-down frame prologue")];
-          } else {
-            const isF64abiTgt = ((!(tgt === null)) ? xavStrEndsWithP(tgt, "$f64") : null);
-            const isGcCall = (
-              al_bool((!al_truthy(isF64abiTgt))) &&
-              (al_bool((tgt === null)) || al_bool((!strictNoalloc.has(tgt))))
-            );
-            if ((al_truthy(isGcCall) && (!al_truthy(framed)))) {
-              return [null, st, (fnName + "@" + String(idx) + ": GC-capable call " + ((tgt === null) ? "<indirect>" : tgt) + " inside unframed function")];
-            } else if ((al_truthy(isGcCall) &&
-              al_truthy(framed) &&
-              (nslots > 0n) &&
-              ((nslots < 3n) || (rsp > al_wrap((-8n * al_wrap((nslots + 2n)))))))) {
-              return [null, st, (fnName + "@" + String(idx) + ": frame nslots=" + String(nslots) + " exceeds allocated stack rsp_delta=" + String(rsp) + " at GC call " + ((tgt === null) ? "<indirect>" : tgt))];
-            } else if ((al_truthy(isGcCall) &&
-              al_truthy(framed) &&
-              (nslots > 0n) &&
-              al_truthy(xavRslotsBadP(rslots, framed, nslots, nhi)))) {
-              return [null, st, (fnName + "@" + String(idx) + ": raw/uninit value live in GC-root slot at GC call " + ((tgt === null) ? "<indirect>" : tgt))];
-            } else if ((al_truthy(isGcCall) &&
-              al_truthy(framed) &&
-              (nslots > 0n) &&
-              ((xavVkGet(vk, 3n) === 2n) || (xavVkGet(vk, 14n) === 2n) || (xavVkGet(vk, 15n) === 2n)))) {
-              return [null, st, (fnName + "@" + String(idx) + ": raw unboxed value live in callee-saved GC root at GC call " + ((tgt === null) ? "<indirect>" : tgt))];
-            } else {
-              const [gset, gclr, xset, xclr] = xavCallClobberMasks(tgt, rtTbls, fnMvMin);
-              const ngcl = ((gcl1 | gset) & ((gclr ^ 65535n) & 65535n));
-              const nxcl = ((xcl1 | xset) & ((xclr ^ 65535n) & 65535n));
-              const nfl0 = xavFlagClr(flW, 7168n);
-              const nfl = (al_equal(tgt, "rt_alloc") ? xavFlagSet(nfl0, 4096n) : nfl0);
-              const retVk = (
-                (al_truthy(isF64abiTgt) || al_truthy(xavRtI64UnboxP(tgt)) || al_equal(tgt, "rt_alloc"))
-                  ? 2n
-                  : 1n
-              );
-              const vk1 = xavVkSet(vk, 0n, retVk);
-              const isUserCall = (
-                al_bool((!al_truthy(isF64abiTgt))) &&
-                (
-                  al_bool((tgt === null)) ||
-                  (
-                    al_equal(tgt, "rt_call_clo") ||
-                    (al_equal(tgt, "rt_b_apply") || al_bool((!(al_truthy(xavStrStartsWithP(tgt, "rt_"))))))
-                  )
-                )
-              );
-              const vk2 = (al_truthy(isUserCall) ? xavVkSet(xavVkSet(xavVkSet(vk1, 2n, 1n), 1n, 1n), 8n, 1n) : vk1);
-              const nr12c = (al_truthy(isGcCall) ? 4096n : ((r12cW & 53256n) | 4096n));
-              const nr12b = (al_truthy(isGcCall) ? 0n : (r12bW & 53256n));
-              const nrslots0 = (al_truthy(isGcCall) ? xavRslotsClearAlloc(rslots) : rslots);
-              const nrslots = (
-                (al_truthy(isGcCall) && al_truthy(framed) && (nslots >= 3n))
-                  ? xavUninitBelowWindow(al_wrap((rsp + 8n)), -32n, nslots, nrslots0, true)
-                  : nrslots0
-              );
-              const nnfx0 = (nfx & ((gset ^ 65535n) & 65535n));
-              const nnfx = xavNfxPut(nnfx0, 0n, xavRtNonfxRetP(tgt));
-              return [true, xavMkSt(rsp, nslots, nfl, nr12c, nr12b, vk2, nrslots, ngcl, nxcl, nnfx), null];
-            }
-          }
-        } else if ((op === 21n)) {
-          if ((!(rsp === 0n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": ret with non-zero rsp_delta=" + String(rsp))];
-          } else if (al_truthy(xavFlagP(flW, 4n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": ret with saved rbp not popped")];
-          } else if ((!((flW & 448n) === 0n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": ret with dirty callee-saved reg not restored")];
-          } else if ((al_truthy(xavStrEndsWithP(fnName, "$f64")) && (!((xcl1 & 1n) === 0n)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": ret from $f64 with clobbered xmm0")];
-          } else if (((!(al_truthy(xavStrEndsWithP(fnName, "$f64")))) && (!((gcl1 & 1n) === 0n)))) {
-            return [null, st, (fnName + "@" + String(idx) + ": ret with clobbered rax")];
-          } else {
-            return [true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), null];
-          }
-        } else if (((op === 7n) || (op === 8n))) {
-          const tgt = nth(1n, ins);
-          if ((l2b.has(xavLblKey(tgt)) || al_truthy(xavTrapLabelP(tgt)))) {
-            return [true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), null];
-          } else if ((!(rsp === 0n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": tail jmp to " + String(tgt) + " with non-zero rsp_delta=" + String(rsp))];
-          } else if (al_truthy(xavFlagP(flW, 4n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": tail jmp to " + String(tgt) + " with saved rbp not popped")];
-          } else if ((!((flW & 448n) === 0n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": tail jmp to " + String(tgt) + " with dirty callee-saved reg not restored")];
-          } else {
-            return [true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), null];
-          }
-        } else if ((op === 60n)) {
-          if (al_truthy(isJtblLast)) {
-            return [true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), null];
-          } else if ((!(rsp === 0n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": indirect tail jmp-r with non-zero rsp_delta=" + String(rsp))];
-          } else if (al_truthy(xavFlagP(flW, 4n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": indirect tail jmp-r with saved rbp not popped")];
-          } else if ((!((flW & 448n) === 0n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": indirect tail jmp-r with dirty callee-saved reg not restored")];
-          } else {
-            return [true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), null];
-          }
-        } else {
-          if ((!((wmask & 16n) === 0n))) {
-            return [null, st, (fnName + "@" + String(idx) + ": unauthorized write to stack pointer rsp")];
-          } else {
-            const [nvk, nrslots, nnfx] = xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nhi, vk, rslots, xavFlagP(flW, 2048n), nfx, codeLbls);
-            return [true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, nvk, nrslots, gcl1, xcl1, nnfx), null];
-          }
-        }
-      }
-    }
-  }
-}
-
-/**
- * Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
- * Returns (values ok-p out-st catch-edges err-msg)
- */
-/** @param {bigint} idx @param {bigint} end @param {XaiInstVec} imap @param {readonly unknown[]} st @param {string} fnName @param {boolean} isJtbl @param {XaiStrIntMap} l2b @param {readonly unknown[]} rtTbls @param {XaiStrIntMap} fnMvMin @param {XaiStrSet} codeLbls @param {XaiEdgeList} catchEdges @param {bigint} prevVk @param {bigint} prevNfx */
-function xavExecBlockLoop(idx, end, imap, st, fnName, isJtbl, l2b, rtTbls, fnMvMin, codeLbls, catchEdges, prevIns, prevVk, prevNfx) {
-  if ((idx >= end)) {
-    return [true, st, catchEdges, null];
-  } else {
-    const ins = al_at(imap, idx);
-    const isLast = al_bool((idx === al_wrap((end - 1n))));
-    const curVk = nth(5n, st);
-    const curNfx = nth(9n, st);
-    const [ok, nst, err] = xavStepInst(ins, prevIns, prevVk, prevNfx, st, fnName, idx, (al_truthy(isLast) ? isJtbl : null), l2b, rtTbls, fnMvMin, codeLbls);
-    if ((ok === null)) {
-      return [null, st, catchEdges, err];
-    } else {
-      const ce2 = (
-        ((head(ins) === 15n) && l2b.has(xavLblKey(nth(2n, ins))))
-          ? (() => {
-            const hblk = l2b.get(xavLblKey(nth(2n, ins)));
-            const hst = xavMkSt(nth(0n, nst), nth(1n, nst), xavFlagClr(nth(2n, nst), 1024n), 4096n, 0n, xavVkSet(nth(5n, nst), 0n, 1n), nth(6n, nst), 4038n, 65535n, (nth(9n, nst) & 53256n));
-            return cons(cons(hblk, hst), catchEdges);
-          })()
-          : catchEdges
-      );
-      return xavExecBlockLoop(al_wrap((idx + 1n)), end, imap, nst, fnName, isJtbl, l2b, rtTbls, fnMvMin, codeLbls, ce2, ins, curVk, curNfx);
-    }
-  }
-}
-
-/**
- * Propagate state into a list of (blk . st) targets
- * Returns (values ok-p new-in-states new-wl err-msg)
- */
-/** @param {XaiEdgeList} edges @param {XaiStateMap} inStates @param {XaiIntList} wl @param {string} fnName */
-function xavPropagateEdges(edges, inStates, wl, fnName) {
-  if ((edges === null)) {
-    return [true, inStates, wl, null];
-  } else {
-    const e = head(edges);
-    const tgt = head(e);
-    const st = tail(e);
-    if ((!inStates.has(tgt))) {
-      return xavPropagateEdges(tail(edges), mapPut(inStates, tgt, st), cons(tgt, wl), fnName);
-    } else {
-      const prev = inStates.get(tgt);
-      const [ok, merged] = xavStateMerge(prev, st, fnName, tgt);
-      if ((ok === null)) {
-        return [null, inStates, wl, merged];
-      } else if (al_truthy(xavStateEqP(prev, merged))) {
-        return xavPropagateEdges(tail(edges), inStates, wl, fnName);
-      } else {
-        return xavPropagateEdges(tail(edges), mapPut(inStates, tgt, merged), cons(tgt, wl), fnName);
-      }
-    }
-  }
-}
-
 /** Return a conservative 16-bit superset of all GPRs written by `ins`, failing closed (65535) on calls or unknown ops. */
 /** @param {readonly unknown[]} ins @returns {bigint} */
 function xavGprWriteSuperset(ins) {
@@ -5148,359 +3668,6 @@ function xavFxGuardEdge(imap, s, e, l2b, fallBlk) {
       }
     }
   }
-}
-
-/** Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the ZF=1 edge (`fx-blk`). */
-/** @param {XaiIntList} succs @param {readonly unknown[]} st @param {bigint} fxBlk @param {bigint} fxClr @param {XaiEdgeList} acc @returns {XaiEdgeList} */
-function xavPairSuccsFx(succs, st, fxBlk, fxClr, acc) {
-  if ((succs === null)) {
-    return acc;
-  } else {
-    const sb = head(succs);
-    const est = (
-      ((!(fxClr === 0n)) && (sb === fxBlk))
-        ? xavMkSt(nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), (nth(9n, st) & ((fxClr ^ 65535n) & 65535n)))
-        : st
-    );
-    return xavPairSuccsFx(tail(succs), st, fxBlk, fxClr, cons(cons(sb, est), acc));
-  }
-}
-
-/**
- * Worklist fixed-point loop over CFG blocks
- * Returns (values ok-p in-states fn-is-noalloc err-msg)
- */
-/** @param {XaiIntList} wl @param {XaiStateMap} inStates @param {bigint} nb @param {XaiIntListMap} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {string} fnName @param {readonly unknown[]} rtTbls @param {XaiStrIntMap} fnMvMin @param {XaiStrSet} codeLbls @param {boolean} fnNoalloc */
-function xavCfgWorklist(wl, inStates, nb, bmap, imap, llist, l2b, fnName, rtTbls, fnMvMin, codeLbls, fnNoalloc) {
-  if ((wl === null)) {
-    return [true, inStates, fnNoalloc, null];
-  } else {
-    const b = head(wl);
-    const rem = tail(wl);
-    const st0 = inStates.get(b);
-    const br = bmap.get(b);
-    const s = nth(0n, br);
-    const e = nth(1n, br);
-    const [succs, isJtbl, fallErr] = xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName);
-    if ((!(fallErr === null))) {
-      return [null, inStates, fnNoalloc, fallErr];
-    } else {
-      const [ok, outSt, catchEdges, err] = xavExecBlockLoop(s, e, imap, st0, fnName, isJtbl, l2b, rtTbls, fnMvMin, codeLbls, null, null, nth(5n, st0), nth(9n, st0));
-      if ((ok === null)) {
-        return [null, inStates, fnNoalloc, err];
-      } else {
-        const na2 = (al_truthy(fnNoalloc) ? fnNoalloc : xavFlagP(nth(2n, outSt), 512n));
-        const [fxBlk, fxClr] = xavFxGuardEdge(imap, s, e, l2b, al_wrap((b + 1n)));
-        const allEdges = xavPairSuccsFx(succs, outSt, fxBlk, fxClr, catchEdges);
-        const [pok, in2, wl2, perr] = xavPropagateEdges(allEdges, inStates, rem, fnName);
-        if ((pok === null)) {
-          return [null, in2, na2, perr];
-        } else {
-          return xavCfgWorklist(wl2, in2, nb, bmap, imap, llist, l2b, fnName, rtTbls, fnMvMin, codeLbls, na2);
-        }
-      }
-    }
-  }
-}
-
-/**
- * Extract function metadata for Analysis 4c (noalloc call-graph soundness):
- * is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
- * Returns (list is-noalloc is-framed has-inline-alloc has-indirect callees)
- */
-/** @param {bigint} idx @param {bigint} n @param {XaiInstVec} imap @param {XaiStrIntMap} l2b @param {XaiIntSet} bstarts @param {boolean} isNoalloc @param {boolean} isFramed @param {boolean} hasAlloc @param {boolean} hasInd @param {XaiStrList} callees @returns {readonly unknown[]} */
-function xavScanFnSummaryLoop(idx, n, imap, l2b, bstarts, isNoalloc, isFramed, hasAlloc, hasInd, callees) {
-  if ((idx >= n)) {
-    return [isNoalloc, isFramed, hasAlloc, hasInd, callees];
-  } else {
-    const ins = al_at(imap, idx);
-    const op = head(ins);
-    const prev = (((idx > 0n) && (!bstarts.has(idx))) ? al_at(imap, al_wrap((idx - 1n))) : null);
-    const prev2 = (
-      ((idx >= 2n) && (!bstarts.has(idx)) && (!(bstarts.has(al_wrap((idx - 1n))))))
-        ? al_at(imap, al_wrap((idx - 2n)))
-        : null
-    );
-    const tgDirectTgt = (
-      ((op === 7n) &&
-        al_equal(nth(1n, ins), "rt_tail_guard") &&
-        (!(prev === null)) &&
-        (head(prev) === 4n) &&
-        (nth(1n, prev) === 0n) &&
-        (!(prev2 === null)) &&
-        (head(prev2) === 15n) &&
-        (nth(1n, prev2) === 11n) &&
-        stringp(nth(2n, prev2)))
-        ? nth(2n, prev2)
-        : null
-    );
-    const tgIndirectP = (
-      al_bool((op === 7n)) &&
-      (al_equal(nth(1n, ins), "rt_tail_guard") && al_bool((tgDirectTgt === null)))
-    );
-    const fr2 = (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n)) ? true : isFramed);
-    const alloc2 = (
-      ((((op === 11n) || (op === 12n) || (op === 1n) || (op === 14n)) && (nth(1n, ins) === 12n)) ||
-        ((op === 9n) && al_equal(nth(1n, ins), "rt_alloc")))
-        ? true
-        : hasAlloc
-    );
-    const ind2 = ((op === 59n) ? true : (al_truthy(tgIndirectP) ? true : ((op === 60n) ? ((xavJtblLabelAt(imap, 0n, idx, nth(1n, ins)) === null) ? true : hasInd) : hasInd)));
-    const isVref0 = (
-      al_bool((!(prev === null))) &&
-      (
-        al_bool((head(prev) === 4n)) &&
-        (al_bool((nth(1n, prev) === 6n)) && al_equal(nth(2n, prev), 0n))
-      )
-    );
-    const cal2 = ((op === 9n) ? (() => {
-      const tgt0 = nth(1n, ins);
-      const tgt = ((al_equal(tgt0, "rt_b_vec_ref") && al_truthy(isVref0)) ? "rt_b_vec_ref_idx0" : tgt0);
-      if (al_truthy(xavTrapLabelP(tgt))) {
-        return callees;
-      } else {
-        return cons(tgt, callees);
-      }
-    })() : (al_truthy(tgIndirectP) ? callees : ((!(tgDirectTgt === null)) ? (
-      (l2b.has(xavLblKey(tgDirectTgt)) || al_truthy(xavTrapLabelP(tgDirectTgt)))
-        ? callees
-        : cons(tgDirectTgt, callees)
-    ) : (((op === 7n) || (op === 8n)) ? (() => {
-      const tgt0 = nth(1n, ins);
-      const tgt = ((al_equal(tgt0, "rt_b_vec_ref") && al_truthy(isVref0)) ? "rt_b_vec_ref_idx0" : tgt0);
-      if ((l2b.has(xavLblKey(tgt)) || al_truthy(xavTrapLabelP(tgt)))) {
-        return callees;
-      } else {
-        return cons(tgt, callees);
-      }
-    })() : callees))));
-    return xavScanFnSummaryLoop(al_wrap((idx + 1n)), n, imap, l2b, bstarts, isNoalloc, fr2, alloc2, ind2, cal2);
-  }
-}
-
-/** Run Analysis 1 on every instruction of a function */
-/** @param {bigint} idx @param {bigint} n @param {XaiInstVec} imap @param {string} fnName @param {XaiStrIntMap} l2i @param {XaiStrSet} fnEntries */
-function xavCheckFnBoundsLoop(idx, n, imap, fnName, l2i, fnEntries) {
-  if ((idx >= n)) {
-    return null;
-  } else {
-    const err = xavCheckInstBounds(al_at(imap, idx), fnName, idx, l2i, fnEntries);
-    if ((!(err === null))) {
-      return err;
-    } else {
-      return xavCheckFnBoundsLoop(al_wrap((idx + 1n)), n, imap, fnName, l2i, fnEntries);
-    }
-  }
-}
-
-/**
- * Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
- * Returns (values ok-p summary-or-err inst-count)
- */
-/** @param {string} fnName @param {readonly unknown[]} insts @param {XaiStrSet} fnEntries @param {readonly unknown[]} rtTbls @param {XaiStrIntMap} fnMvMin @param {XaiStrSet} codeLbls */
-function xavVerifyFn(fnName, insts, fnEntries, rtTbls, fnMvMin, codeLbls) {
-  const idxed = xavIndexFn(insts);
-  const n = nth(0n, idxed);
-  const imap = nth(1n, idxed);
-  const l2i = nth(2n, idxed);
-  const llist = nth(3n, idxed);
-  const bstarts = nth(4n, idxed);
-  const bErr = xavCheckFnBoundsLoop(0n, n, imap, fnName, l2i, fnEntries);
-  if ((!(bErr === null))) {
-    return [null, bErr, n];
-  } else {
-    const aliasTgt = xavAliasTargetLoop(insts, l2i, fnEntries, null);
-    if ((!(aliasTgt === null))) {
-      return [true, [null, null, null, null, [aliasTgt]], n];
-    } else {
-      const bres = xavBuildBlocksLoop(0n, n, bstarts, 0n, 0n, new Map(), new Map());
-      const nb = nth(0n, bres);
-      const bmap = nth(1n, bres);
-      const i2b = nth(2n, bres);
-      const l2b = xavMapLblsToBlks(mapKeys(l2i), l2i, i2b, new Map());
-      const est = xavEntryState();
-      const uKey = xavLblKey((fnName + "$u"));
-      const uBlk = al_map_get_or(l2b, uKey, -1n);
-      const in0 = mapPut(new Map(), 0n, est);
-      const in1 = ((uBlk > 0n) ? mapPut(in0, uBlk, est) : in0);
-      const wl0 = ((uBlk > 0n) ? [0n, uBlk] : [0n]);
-      const [ok, _inFinal, fnNoalloc, err] = xavCfgWorklist(wl0, in1, nb, bmap, imap, llist, l2b, fnName, rtTbls, fnMvMin, codeLbls, null);
-      if ((ok === null)) {
-        return [null, err, n];
-      } else {
-        const summ = xavScanFnSummaryLoop(0n, n, imap, l2b, bstarts, fnNoalloc, null, null, null, null);
-        return [true, summ, n];
-      }
-    }
-  }
-}
-
-/**
- * BFS from a noalloc root function checking that no reachable callee allocates
- * (sound rule: ONLY allow strictly non-allocating rt_* or provably idx==0 rt_b_vec_ref_idx0!)
- */
-/** @param {string} root @param {XaiStrList} wl @param {XaiStrSet} vis @param {ReadonlyMap<string, readonly unknown[]>} summaries @param {XaiStrSet} strictNoalloc */
-function xavNoallocBfs(root, wl, vis, summaries, strictNoalloc) {
-  if ((wl === null)) {
-    return null;
-  } else {
-    const cur = head(wl);
-    const rem = tail(wl);
-    if (vis.has(cur)) {
-      return xavNoallocBfs(root, rem, vis, summaries, strictNoalloc);
-    } else {
-      const vis2 = mapPut(vis, cur, true);
-      if (al_truthy(xavTrapLabelP(cur))) {
-        return xavNoallocBfs(root, rem, vis2, summaries, strictNoalloc);
-      } else if ((stringp(cur) && al_truthy(xavStrStartsWithP(cur, "rt_")))) {
-        if ((strictNoalloc.has(cur) || al_equal(cur, "rt_b_vec_ref_idx0"))) {
-          return xavNoallocBfs(root, rem, vis2, summaries, strictNoalloc);
-        } else {
-          return (root + ": noalloc function transitively calls allocating runtime helper " + cur);
-        }
-      } else {
-        const fnk = xavNormCalleeFn(cur);
-        const summ = summaries.get(fnk);
-        if ((summ === null)) {
-          return (root + ": noalloc function calls unknown/external symbol " + cur);
-        } else {
-          const hasAlloc = nth(2n, summ);
-          const hasInd = nth(3n, summ);
-          const callees = nth(4n, summ);
-          if (al_truthy(hasAlloc)) {
-            return (root + ": noalloc function transitively performs inline allocation in " + fnk);
-          } else if (al_truthy(hasInd)) {
-            return (root + ": noalloc function transitively makes indirect call in " + fnk);
-          } else {
-            return xavNoallocBfs(root, xavRevAppend(callees, rem), vis2, summaries, strictNoalloc);
-          }
-        }
-      }
-    }
-  }
-}
-
-/** Analysis 4c driver: verify every noalloc and $f64-ABI function never transitively allocates. */
-/** @param {XaiStrList} fnNames @param {ReadonlyMap<string, readonly unknown[]>} summaries @param {XaiStrSet} strictNoalloc */
-function xavCheckAllNoallocLoop(fnNames, summaries, strictNoalloc) {
-  if ((fnNames === null)) {
-    return null;
-  } else {
-    const fn = head(fnNames);
-    const summ = summaries.get(fn);
-    if (((!(summ === null)) && (al_truthy(nth(0n, summ)) || al_truthy(xavStrEndsWithP(fn, "$f64"))))) {
-      const err = xavNoallocBfs(fn, [fn], new Map(), summaries, strictNoalloc);
-      if ((!(err === null))) {
-        return err;
-      } else {
-        return xavCheckAllNoallocLoop(tail(fnNames), summaries, strictNoalloc);
-      }
-    } else {
-      return xavCheckAllNoallocLoop(tail(fnNames), summaries, strictNoalloc);
-    }
-  }
-}
-
-/** Run intraprocedural Analyses 1..5 over every function in a module and accumulate call-graph summaries. */
-/** @param {readonly unknown[]} fns @param {XaiStrSet} fnEntries @param {readonly unknown[]} rtTbls @param {XaiStrIntMap} fnMvMin @param {XaiStrSet} codeLbls @param {ReadonlyMap<string, readonly unknown[]>} summaries @param {XaiStrList} fnNames @param {bigint} totInsts */
-function xavVerifyFnListLoop(fns, fnEntries, rtTbls, fnMvMin, codeLbls, summaries, fnNames, totInsts) {
-  if ((fns === null)) {
-    return [true, summaries, reverse(fnNames), totInsts, null];
-  } else {
-    const ent = head(fns);
-    const fname = head(ent);
-    const finsts = tail(ent);
-    const [ok, res, cnt] = xavVerifyFn(fname, finsts, fnEntries, rtTbls, fnMvMin, codeLbls);
-    if ((ok === null)) {
-      return [null, summaries, fnNames, totInsts, res];
-    } else {
-      return xavVerifyFnListLoop(tail(fns), fnEntries, rtTbls, fnMvMin, codeLbls, mapPut(summaries, fname, res), cons(fname, fnNames), al_wrap((totInsts + cnt)));
-    }
-  }
-}
-
-/**
- * Verify an already-parsed IR dump: (xa-ir-dump o2 std-insts user-insts)
- * OR a raw list of instructions ((0 "xfn_...") ...)
- * Returns (values ok-p msg fn-count inst-count)
- * Verify parsed IR forms using pre-built runtime tables to avoid rebuilding HAMT tables on every file or negative test.
- */
-/** @param {readonly unknown[]} rtTbls */
-function xavVerifyIrFormsRt(forms, rtTbls) {
-  if ((forms === null)) {
-    return [null, "empty IR input", 0n, 0n];
-  } else {
-    const f0 = head(forms);
-    const isDump = (pairp(f0) && (symbolp(head(f0)) && al_equal(String(head(f0)), "xa-ir-dump")));
-    const stdInsts = (al_truthy(isDump) ? nth(2n, f0) : null);
-    const usrInsts = (al_truthy(isDump) ? nth(3n, f0) : forms);
-    const stdFns = xavSplitFns(stdInsts);
-    const usrFns = xavSplitFns(usrInsts);
-    const allFns = xavAppendFast(stdFns, usrFns);
-    const fnEntries = xavCollectFnEntriesLoop(allFns, new Map());
-    const codeLbls = xavCollectCodeLblsFns(allFns, new Map());
-    const fnMvMin = xavComputeFnMvMin(allFns);
-    if ((allFns === null)) {
-      return [null, "no functions found in IR", 0n, 0n];
-    } else {
-      const [ok, summaries, fnNames, totInsts, err] = xavVerifyFnListLoop(allFns, fnEntries, rtTbls, fnMvMin, codeLbls, new Map(), null, 0n);
-      if ((ok === null)) {
-        return [null, err, xavListLen(allFns), totInsts];
-      } else {
-        const naErr = xavCheckAllNoallocLoop(fnNames, summaries, nth(0n, rtTbls));
-        if ((!(naErr === null))) {
-          return [null, naErr, xavListLen(allFns), totInsts];
-        } else {
-          return [true, "OK", xavListLen(allFns), totInsts];
-        }
-      }
-    }
-  }
-}
-
-/** Verify parsed IR forms (either (xa-ir-dump ...) or raw instruction list) with freshly built runtime tables. */
-function xavVerifyIrForms(forms) {
-  return xavVerifyIrFormsRt(forms, xavMakeRtTables());
-}
-
-/** Read, parse, and verify a dumped IR S-expression file using pre-built runtime tables. */
-/** @param {string} irPath @param {readonly unknown[]} rtTbls @caps !fs-ro */
-function xavVerifyIrFileRt(irPath, rtTbls) {
-  if ((!al_truthy(xavFileExistsP(irPath)))) {
-    return [null, ("IR file not found: " + irPath), 0n, 0n];
-  } else {
-    const pres = xavParseSexps(readFile(irPath));
-    if ((head(pres) === null)) {
-      return [null, ("IR parse error in " + irPath + ": " + tail(pres)), 0n, 0n];
-    } else {
-      return xavVerifyIrFormsRt(tail(pres), rtTbls);
-    }
-  }
-}
-
-/** Read, parse, and verify a dumped IR S-expression file. */
-/** @param {string} irPath @caps !fs-ro */
-function xavVerifyIrFile(irPath) {
-  return xavVerifyIrFileRt(irPath, xavMakeRtTables());
-}
-
-/** Dump and verify -O1 or -O2 live IR for a .aln source file using pre-built runtime tables. */
-/** @param {string} comp @param {string} lispPath @param {string} td @param {string} tag @param {boolean} o2P @param {readonly unknown[]} rtTbls @caps (!fs-ro !exec) */
-function xavVerifyLispOptRt(comp, lispPath, td, tag, o2P, rtTbls) {
-  const irPath = xavPathJoin(td, (tag + ".ir"));
-  const fnName = (al_truthy(o2P) ? "xa-dump-ir-sexp-o2-to" : "xa-dump-ir-sexp-to");
-  const [okD, msgD] = xavRunCmd([comp, "--call", fnName, "--aln-file-arg", lispPath, "--arg", irPath], ("dump-ir " + tag));
-  if ((okD === null)) {
-    return [null, msgD, 0n, 0n];
-  } else {
-    return xavVerifyIrFileRt(irPath, rtTbls);
-  }
-}
-
-/** Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump. */
-/** @param {string} comp @param {string} lispPath @param {string} td @param {string} tag @param {boolean} o2P @caps (!fs-ro !exec) */
-function xavVerifyLispOpt(comp, lispPath, td, tag, o2P) {
-  return xavVerifyLispOptRt(comp, lispPath, td, tag, o2P, xavMakeRtTables());
 }
 
 /**
@@ -6437,16 +4604,6 @@ function xavRunCheckSizesOnlyQuiet(comp, td) {
   }
 }
 
-/** Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes. */
-/** @param {string} comp @param {string} td @caps (!io !fs !exec) */
-function xavRunCheckSizesOnly(comp, td) {
-  const [ok, msg, skipMsg] = xavRunCheckSizesOnlyQuiet(comp, td);
-  if ((!(skipMsg === null))) {
-    print(skipMsg);
-  }
-  return [ok, msg];
-}
-
 /** Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution. */
 /** @param {string} comp @param {string} td @caps (!fs !exec) */
 function xavRunCheckEncoderQuiet(comp, td) {
@@ -6530,131 +4687,6 @@ function xavRunCheckEncoder(comp, td) {
   return [ok, msg];
 }
 
-/** Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject. */
-function xavNegativeTests() {
-  return [
-    xavNegCase("neg-stack-unbalanced", null, [0n, "xfn_neg1"], [10n, 7n, 0n], [5n, "e", ".L1"], [18n, 0n], [0n, ".L1"], [21n]),
-    xavNegCase("neg-stack-ret-non0", null, [0n, "xfn_neg2"], [18n, 0n], [21n]),
-    xavNegCase("neg-leaf-clobber-rbx", null, [0n, "xfn_neg3"], [4n, 3n, 8n], [21n]),
-    xavNegCase("neg-framed-missing-r14-restore", null, [0n, "xfn_neg4"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 14n, 16n], [2n, 15n, 5n, -32n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegFramed("neg-float-in-gc-slot", null, "xfn_neg5", 4n, [20n, 7n], [92n, 0n, 7n], [96n, 5n, -40n, 0n]),
-    xavNegFramed("neg-raw-gpr-in-gc-slot-at-call", null, "xfn_neg6", 4n, [20n, 7n], [92n, 0n, 7n], [93n, 0n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-load32-raw-in-gc-slot-at-call", null, "xfn_neg6b", 4n, [20n, 7n], [135n, 0n, 7n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-ror32-raw-in-gc-slot-at-call", null, "xfn_neg6c", 4n, [20n, 7n], [4n, 0n, 8n], [137n, 0n, 3n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-bswap32-raw-in-gc-slot-at-call", null, "xfn_neg6d", 4n, [20n, 7n], [4n, 0n, 8n], [138n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-store32-taints-gc-slot-at-call", null, "xfn_neg6e", 4n, [20n, 7n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [136n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0n, [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegCase("neg-caller-saved-r9-clobber", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg8"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 9n, 8n], [9n, "xfn_foo"], [23n, 0n, 9n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-caller-saved-xmm12-clobber", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg9"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [92n, 12n, 7n], [9n, "xfn_foo"], [92n, 0n, 0n], [86n, 0n, 12n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-sib-idx-rsp", null, [0n, "xfn_neg10"], [44n, 0n, 3n, 4n], [21n]),
-    xavNegFramed("neg-write-retaddr", null, "xfn_neg11", 3n, [4n, 0n, 0n], [3n, 5n, 8n, 0n]),
-    xavNegFramed("neg-c1-sandbox-tick-dead", null, "xfn_neg12", 3n, [9n, "rt_sandbox_tick"], [4n, 13n, 0n]),
-    xavNegCase("neg-c2-leaf-rbp-clobber", null, [0n, "xfn_neg13"], [4n, 5n, 8n], [21n]),
-    xavNegCase("neg-c2-unsaved-rbx-restore", null, [0n, "xfn_neg14"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 0n], [18n, 14n], [18n, 15n], [4n, 3n, 16n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-c2-push-before-rbp", null, [0n, "xfn_neg15"], [18n, 0n], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-c3-pre-prodone-retaddr", null, [0n, "xfn_neg16"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [4n, 0n, 0n], [3n, 5n, 8n, 0n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegFramed("neg-c3-sib-retaddr", null, "xfn_neg17", 3n, [4n, 1n, 1n], [4n, 0n, 0n], [45n, 5n, 1n, 0n]),
-    xavNegFramed("neg-c3-rsp-retaddr", null, "xfn_neg18", 3n, [4n, 0n, 0n], [3n, 4n, 40n, 0n]),
-    xavNegFramed("neg-c3-32b-overflow", null, "xfn_neg19", 3n, [12n, 4n, 8n], [113n, 0n, 0n, 0n], [107n, 5n, -40n, 0n]),
-    xavNegFramed("neg-c4-nslots-too-big", null, "xfn_neg20", 100n, [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-c4-push-raw-gc", null, "xfn_neg21", 4n, [92n, 0n, 7n], [93n, 0n, 0n], [18n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-c4-launder-raw-add", null, "xfn_neg22", 4n, [20n, 7n], [92n, 0n, 7n], [93n, 0n, 0n], [11n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegCase("neg-c5-noalloc-gap", true, [0n, "xfn_neg23"], [18n, 5n], [1n, 5n, 4n], [4n, 0n, 0n], [20n, 0n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-c6-fallthrough-eof", null, [0n, "xfn_neg24"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 0n, 8n]),
-    xavNegCase("neg-c6-call-dead-label", null, [0n, "xfn_victim"], [4n, 0n, 8n], [21n], [0n, ".Lsecret"], [4n, 13n, 0n], [21n], [0n, "xfn_neg25"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [9n, ".Lsecret"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegFramed("neg-h1-axpy-xmm8", null, "xfn_neg26", 3n, [92n, 8n, 7n], [9n, "rt_b_f64_vec_axpy"], [92n, 0n, 0n], [86n, 0n, 8n]),
-    xavNegCase("neg-h2-user-call-rdx", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg27"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 2n, 16n], [9n, "xfn_foo"], [23n, 0n, 2n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-h3-r12-rewind", null, [0n, "xfn_neg28"], [12n, 12n, 65536n], [21n]),
-    xavNegFramed("neg-h3-r12-stale-gc", null, "xfn_neg29", 3n, [1n, 3n, 12n], [11n, 3n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [1n, 12n, 3n]),
-    xavNegCase("neg-f1-unframed-gc-call", null, [0n, "xfn_neg30"], [12n, 4n, 8n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [11n, 4n, 8n], [21n]),
-    xavNegCase("neg-f1-f64-at-call", true, [0n, "xfn_neg31$f64"], [12n, 4n, 8n], [9n, "rt_b_at"], [11n, 4n, 8n], [21n]),
-    xavNegFramed("neg-f2-rt-at-xmm0", null, "xfn_neg32", 3n, [92n, 0n, 7n], [9n, "rt_b_at"], [86n, 0n, 0n]),
-    xavNegFramed("neg-f3-raw-imm-gc-slot", null, "xfn_neg33", 4n, [20n, 7n], [4n, 0n, 5n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]),
-    xavNegFramed("neg-f3-push-pop-raw-rbx", null, "xfn_neg34", 4n, [20n, 7n], [36n, 3n, 1n], [18n, 3n], [19n, 3n], [9n, "rt_gc"]),
-    xavNegFramed("neg-f3-syscall-raw-gc", null, "xfn_neg35", 4n, [20n, 7n], [4n, 0n, 24n], [53n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]),
-    xavNegCase("neg-f4-rt-gadget-lbl", null, [0n, "xfn_neg36"], [4n, 0n, 8n], [21n], [0n, "rt_evil"], [4n, 13n, 0n], [21n]),
-    xavNegCase("neg-f4-empty-jtbl-spoof", null, [0n, "xfn_neg37"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [15n, 10n, "xfn_other.Lctbl_0"], [44n, 0n, 10n, 1n], [60n, 0n]),
-    xavNegFramed("neg-f3-lea-r10-raw", null, "xfn_neg38", 4n, [20n, 7n], [36n, 10n, 3n], [14n, 3n, 10n, 1n], [9n, "rt_gc"]),
-    xavNegFramed("neg-f3-imul-raw-imm", null, "xfn_neg39", 4n, [20n, 7n], [4n, 0n, 13n], [4n, 1n, 5n], [36n, 0n, 3n], [37n, 0n, 1n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]),
-    xavNegFramed("neg-map-keys-xmm-clobber", null, "xfn_neg40", 3n, [92n, 0n, 7n], [9n, "rt_b_map_keys"], [86n, 0n, 0n]),
-    xavNegCase("neg-r5-8-push-r15", null, [0n, "xfn_clobber_r15_via_push"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [11n, 4n, 8n], [4n, 0n, 7992n], [18n, 0n], [4n, 15n, 0n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-r5-8-nslots-smash", null, [0n, "xfn_smash_nslots"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [11n, 4n, 40n], [20n, 999999n], [12n, 4n, 24n], [20n, 7n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegFramed("neg-r5-8-pop-protected", null, "xfn_pop_prot", 3n, [19n, 0n], [18n, 0n]),
-    xavNegFramed("neg-r5-9-corrupt-gc-ptr", null, "xfn_corrupt_gc_ptr", 4n, [20n, 7n], [4n, 0n, 0n], [11n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegCase("neg-r5-9-codeptr-gc", null, [0n, "xfn_other"], [4n, 0n, 0n], [21n], [0n, "xfn_codeptr_gc"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xfn_other"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-r5-9-codeptr-add4-gc", null, [0n, "xfn_other2"], [4n, 0n, 0n], [21n], [0n, "xfn_codeptr_add4_gc"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xfn_other2"], [11n, 0n, 4n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegFramed("neg-r5-9-lea-rm-forge-gc", null, "xfn_lea_rm_forge", 4n, [20n, 7n], [4n, 0n, 0n], [14n, 0n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegCase("neg-rev-h1-epilogue-add-rsp-rbp", null, [0n, "xfn_rev_h1a"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [11n, 4n, 8n], [4n, 0n, 0n], [18n, 0n], [19n, 5n], [21n]),
-    xavNegCase("neg-rev-h1-preframe-pop-rbp", null, [0n, "xfn_rev_h1b"], [18n, 5n], [19n, 0n], [18n, 0n], [19n, 5n], [21n]),
-    xavNegCase("neg-rev-h2-incomplete-pro-pushi", null, [0n, "xfn_rev_h2a"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [20n, 1n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegCase("neg-rev-h2-incomplete-pro-raw-push", null, [0n, "xfn_rev_h2b"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 0n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegFramed("neg-rev-h3-and-ri-tag-forge", null, "xfn_rev_h3a", 4n, [20n, 7n], [4n, 0n, 7n], [31n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-rev-h3-not-r-tag-forge", null, "xfn_rev_h3b", 4n, [20n, 7n], [4n, 0n, 8n], [62n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-rev-h3-neg-nil-tag-forge", null, "xfn_rev_h3c", 4n, [20n, 7n], [4n, 0n, 7n], [61n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-rev-h3-sub-rr-nil-tag-forge", null, "xfn_rev_h3d", 4n, [20n, 7n], [4n, 0n, 8n], [4n, 1n, 7n], [24n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegCase("neg-rev-m2-xstr-code-fn", null, [0n, "xstr_fake_code"], [4n, 0n, 0n], [21n], [0n, "xfn_rev_m2a"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xstr_fake_code"], [11n, 0n, 2n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavNegFramed("neg-rev-m2-xstr-local-lbl", null, "xfn_rev_m2b", 4n, [20n, 7n], [0n, "xstr_local_code"], [15n, 0n, "xstr_local_code"], [11n, 0n, 2n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-gcd-count-covers-uninit", null, "xfn_neggcd1", 3n, [12n, 4n, 16n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-gcd-count-covers-stale", null, "xfn_neggcd2", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [142n, 5n, -8n, 4n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-gcd-count-below-roots", null, "xfn_neggcd3", 3n, [12n, 4n, 16n], [142n, 5n, -8n, 2n]),
-    xavNegFramed("neg-gcd-count-exceeds-frame", null, "xfn_neggcd4", 3n, [142n, 5n, -8n, 4n]),
-    xavNegFramed("neg-gcd-live-slot-uncounted", null, "xfn_neggcd5", 3n, [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 0n, 5n, -40n]),
-    xavNegFramed("neg-gcd-read-never-written", null, "xfn_neggcd6", 3n, [12n, 4n, 16n], [2n, 0n, 5n, -40n]),
-    xavNegFramed("neg-gcd-merge-raw-in-scanned-slot", null, "xfn_neggcd7", 3n, [12n, 4n, 16n], [142n, 5n, -40n, 7n], [10n, 7n, 0n], [5n, "e", ".Lgcd7"], [142n, 5n, -8n, 4n], [0n, ".Lgcd7"], [4n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-gcd-staged-outside-window", null, "xfn_neggcd8", 3n, [12n, 4n, 16n], [142n, 5n, -40n, 7n], [142n, 5n, -48n, 7n], [14n, 6n, 5n, -48n], [4n, 7n, 2n], [9n, "rt_b_list"]),
-    xavNegFramed("neg-gcd-count-above-limit", null, "xfn_neggcd9", 3n, [12n, 4n, 512n], [142n, 5n, -8n, 55n]),
-    xavNegFramed("neg-gcd-count-covers-raw-float", null, "xfn_neggcd10", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [96n, 4n, 8n, 0n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-gcd-movss-uninit-read", null, "xfn_neggcd11", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [115n, 4n, 8n, 0n], [2n, 0n, 5n, -40n]),
-    xavNegFramed("neg-gcd-unaligned-movsd-uninit-read", null, "xfn_neggcd12", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [96n, 5n, -44n, 0n], [2n, 0n, 5n, -48n]),
-    xavNegFramed("neg-gcd-stale-movss-launder", null, "xfn_neggcd13", 3n, [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -48n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [92n, 0n, 0n], [115n, 5n, -48n, 0n], [2n, 1n, 5n, -48n]),
-    xavNegFramed("neg-gcd-partial-gpr-below-window", null, "xfn_neggcd14", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [4n, 1n, 12345n], [136n, 5n, -40n, 1n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-gcd-unaligned-gpr-below-window", null, "xfn_neggcd15", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [3n, 5n, -48n, 0n], [4n, 1n, 12345n], [3n, 5n, -44n, 1n], [142n, 5n, -8n, 5n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-n20-or-clobbered-alias", null, "xfn_negn20a", 4n, [20n, 7n], [4n, 0n, 8n], [4n, 6n, 8n], [1n, 7n, 0n], [4n, 7n, 7n], [25n, 0n, 6n], [13n, 0n, 7n], [5n, "ne", "rt_err_not_num"], [1n, 0n, 7n], [23n, 0n, 6n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-n20-add-not-or-guard", null, "xfn_negn20b", 4n, [20n, 7n], [4n, 0n, 7n], [4n, 6n, 8n], [1n, 7n, 0n], [23n, 0n, 6n], [13n, 0n, 7n], [5n, "ne", "rt_err_not_num"], [1n, 0n, 7n], [23n, 0n, 6n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-n20-wrong-edge-je", null, "xfn_negn20c", 4n, [20n, 7n], [4n, 0n, 7n], [4n, 6n, 8n], [1n, 7n, 0n], [25n, 0n, 6n], [13n, 0n, 7n], [5n, "e", ".Ln20c_ok"], [1n, 0n, 7n], [23n, 0n, 6n], [3n, 5n, -40n, 0n], [0n, ".Ln20c_ok"], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]),
-    xavNegFramed("neg-n20-test-mask6-incomplete", null, "xfn_negn20d", 4n, [20n, 7n], [4n, 0n, 7n], [4n, 6n, 8n], [1n, 7n, 0n], [25n, 0n, 6n], [13n, 0n, 6n], [5n, "ne", "rt_err_not_num"], [1n, 0n, 7n], [23n, 0n, 6n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"])
-  ];
-}
-
-/** Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted. */
-/** @param {XaiNegCaseList} tests @param {bigint} cnt @param {string} failPfx @param {XaiNegChecker} checkFn @caps !io */
-function xavRunNegCases(tests, cnt, verbose, failPfx, checkFn) {
-  if ((tests === null)) {
-    return [true, cnt, null];
-  } else {
-    const tc = head(tests);
-    const tname = head(tc);
-    const res = checkFn(tail(tc));
-    if (al_truthy(head(res))) {
-      return [null, cnt, (failPfx + tname)];
-    } else {
-      if (al_truthy(verbose)) {
-        print(("  [OK-REJECT] " + tname + " -> " + tail(res)));
-      }
-      return xavRunNegCases(tail(tests), al_wrap((cnt + 1n)), verbose, failPfx, checkFn);
-    }
-  }
-}
-
-/** Run legacy IR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety. */
-/** @param {XaiNegCaseList} tests @param {readonly unknown[]} rtTbls @param {bigint} cnt @param {XaiStrList} logsRev */
-function xavRunNegTestsRtLoop(tests, rtTbls, cnt, verbose, logsRev) {
-  if ((tests === null)) {
-    return [true, cnt, reverse(logsRev), null];
-  } else {
-    const tc = head(tests);
-    const name = head(tc);
-    const forms = tail(tc);
-    const [ok, msg, _nf, _ni] = xavVerifyIrFormsRt(forms, rtTbls);
-    if (al_truthy(ok)) {
-      return [null, cnt, reverse(logsRev), ("negative test FAILED to reject: " + name)];
-    } else {
-      const nlogs = (al_truthy(verbose) ? cons(("  [REJECT OK] " + name + ": " + msg), logsRev) : logsRev);
-      return xavRunNegTestsRtLoop(tail(tests), rtTbls, al_wrap((cnt + 1n)), verbose, nlogs);
-    }
-  }
-}
-
 /** Print a list of buffered diagnostic lines in canonical order. */
 /** @param {XaiStrList} lines @caps !io */
 function xavPrintLines(lines) {
@@ -6666,80 +4698,6 @@ function xavPrintLines(lines) {
   }
 }
 
-/** Run all legacy IR negative fault-injection tests via the shared checked negative-case runner. */
-/** @param {XaiNegCaseList} tests @param {bigint} cnt @caps !io */
-function xavRunNegTestsLoop(tests, cnt, verbose) {
-  const [ok, ncnt, logs, err] = xavRunNegTestsRtLoop(tests, xavMakeRtTables(), cnt, verbose, null);
-  xavPrintLines(logs);
-  return [ok, ncnt, err];
-}
-
-/** Return the 4 real Alien programs verified at both -O1 and -O2 during --self-test. */
-/** @returns {XaiStrPairList} */
-function xavSelfTestTargets() {
-  return [
-    cons("verif_targets", "bench/verify/verif_targets.aln"),
-    cons("mini_alien", "bench/mini_alien.aln"),
-    cons("xa_fuzz", "tools/xa_fuzz.aln"),
-    cons("xa_stdlib", "src/xa_stdlib.aln")
-  ];
-}
-
-/** Dump and verify -O1 and -O2 live IR for each positive self-test target program. */
-/** @param {XaiStrPairList} targets @param {string} comp @param {string} td @param {bigint} totFns @param {bigint} totInsts @caps (!io !fs-ro !exec) */
-function xavRunPosTargetsLoop(targets, comp, td, totFns, totInsts, verbose) {
-  if ((targets === null)) {
-    return [true, totFns, totInsts, null];
-  } else {
-    const ent = head(targets);
-    const tag = head(ent);
-    const path = tail(ent);
-    if ((!al_truthy(xavFileExistsP(path)))) {
-      return [null, totFns, totInsts, ("self-test target missing: " + path)];
-    } else {
-      const [ok1, msg1, nf1, ni1] = xavVerifyLispOpt(comp, path, td, (tag + "_o1"), null);
-      if ((ok1 === null)) {
-        return [null, totFns, totInsts, (path + " (-O1): " + msg1)];
-      } else {
-        if (al_truthy(verbose)) {
-          print(("  [OK] " + path + " -O1: fns=" + String(nf1) + " insts=" + String(ni1)));
-        }
-        const [ok2, msg2, nf2, ni2] = xavVerifyLispOpt(comp, path, td, (tag + "_o2"), true);
-        if ((ok2 === null)) {
-          return [null, totFns, totInsts, (path + " (-O2): " + msg2)];
-        } else {
-          if (al_truthy(verbose)) {
-            print(("  [OK] " + path + " -O2: fns=" + String(nf2) + " insts=" + String(ni2)));
-          }
-          return xavRunPosTargetsLoop(tail(targets), comp, td, al_wrap((totFns + al_wrap((nf1 + nf2)))), al_wrap((totInsts + al_wrap((ni1 + ni2)))), verbose);
-        }
-      }
-    }
-  }
-}
-
-/** Write the rt_cmp_i regression source file into `td` and return its path. */
-/** @param {string} td @caps !fs @returns {string} */
-function xavWriteCmpIReg(td) {
-  const lp = (td + "/reg_cmp_i.aln");
-  const _w = writeFile(
-    lp,
-    ("(def leaf-le (a b) (<= a b))\n" + "(def leaf-ge (a b) (>= a b))\n" + "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n" + "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n")
-  );
-  return lp;
-}
-
-/** Write the N-20 `-O2` inlined `(nth K xs)` + fixnum-guard regression source file into `td` and return its path. */
-/** @param {string} td @caps !fs @returns {string} */
-function xavWriteN20Reg(td) {
-  const lp = (td + "/reg_n20.aln");
-  const _w = writeFile(
-    lp,
-    ("(def comb ((i i64) (n i64) (acc i64)) -> i64\n" + "  (if (>= i n)\n" + "    acc\n" + "    (let ((xs (list 0 i)))\n" + "      (comb (+ i 1) n (+ acc (+ (+ (+ i i) (+ (nth 1 xs) i)) (+ (+ i i) (+ i i))))))))\n" + "(def add-nth ((xs (list i64)) (x i64)) -> i64\n" + "  (let ((s (+ (nth 1 xs) x))) (+ s (length xs))))\n" + "(def main () (list (comb 0 5 0) (add-nth (list 10 20) 5)))\n")
-  );
-  return lp;
-}
-
 /** Write the N-22 AIR multi-value `(return-val (values ...))` regression source file into `td` and return its path. */
 /** @param {string} td @caps !fs @returns {string} */
 function xavWriteN22Reg(td) {
@@ -6749,23 +4707,6 @@ function xavWriteN22Reg(td) {
     ("(def throw2 () (return-val (values 10 20)))\n" + "(def throw3 () (return-val (values 10 20 30)))\n" + "(def throw8 () (return-val (values 1 2 3 4 5 6 7 8)))\n" + "(def throw-loop ((i i64) (n i64))\n" + "  (if (>= i n)\n" + "    (return-val (values i (+ i 1) (+ i 2)))\n" + "    (if (= i 3)\n" + "      (return-val (values 100 200))\n" + "      (throw-loop (+ i 1) n))))\n" + "(def throw-arena ((x i64))\n" + "  (with-arena\n" + "    (let ((xs (list x (+ x 1))))\n" + "      (return-val (values (car xs) (car (cdr xs)))))))\n" + "(def main ()\n" + "  (list\n" + "    (mv-let (a b) (catch-return (throw2)) (list a b))\n" + "    (mv-let (a b c) (catch-return (throw3)) (list a b c))\n" + "    (mv-let (a b c d e f g h) (catch-return (throw8)) (list a b c d e f g h))\n" + "    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))\n" + "    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))\n" + "    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))\n")
   );
   return lp;
-}
-
-/** Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2. */
-/** @param {string} comp @param {string} td @caps (!io !fs !exec) */
-function xavRunCmpIReg(comp, td) {
-  const lp = xavWriteCmpIReg(td);
-  const [ok1, m1, nf1, ni1] = xavVerifyLispOpt(comp, lp, td, "reg_cmp_i_o1", null);
-  if ((ok1 === null)) {
-    return [null, ("reg_cmp_i -O1: " + m1), 0n, 0n];
-  } else {
-    const [ok2, m2, nf2, ni2] = xavVerifyLispOpt(comp, lp, td, "reg_cmp_i_o2", true);
-    if ((ok2 === null)) {
-      return [null, ("reg_cmp_i -O2: " + m2), 0n, 0n];
-    } else {
-      return [true, "OK", al_wrap((nf1 + nf2)), al_wrap((ni1 + ni2))];
-    }
-  }
 }
 
 /** Normalize symbol/string identifier to lowercase string (nil for non-ident) */
@@ -7458,22 +5399,6 @@ function xavAirAddPreds(sids, fromB, predsM) {
     const sb = head(sids);
     const cur = al_map_get_or(predsM, sb, null);
     return xavAirAddPreds(tail(sids), fromB, mapPut(predsM, sb, cons(fromB, cur)));
-  }
-}
-
-/** Reachability BFS/DFS from entry block 0 */
-/** @param {XaiIntList} wl @param {XaiIntListMap} succsM @param {XaiIntSet} seen @returns {XaiIntSet} */
-function xavAirReachLoop(wl, succsM, seen) {
-  if ((wl === null)) {
-    return seen;
-  } else {
-    const b = head(wl);
-    const rem = tail(wl);
-    if (seen.has(b)) {
-      return xavAirReachLoop(rem, succsM, seen);
-    } else {
-      return xavAirReachLoop(xavAppendFast(al_map_get_or(succsM, b, null), rem), succsM, mapPut(seen, b, true));
-    }
   }
 }
 
@@ -10071,16 +7996,6 @@ function xavAmirPropEdges(edges, inStates, wl, fnName) {
   }
 }
 
-/** Pair each successor key in `succs` with the same outgoing state `st`. */
-/** @template A, B @param {readonly A[]} succs @param {B} st @param {readonly [A, B][]} acc @returns {readonly [A, B][]} */
-function xavAmirMakeEdges(succs, st, acc) {
-  if ((succs === null)) {
-    return acc;
-  } else {
-    return xavAmirMakeEdges(tail(succs), st, cons(cons(head(succs), st), acc));
-  }
-}
-
 /**
  * Recognize AIR switch jump-table dispatch:
  *   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
@@ -10365,14 +8280,6 @@ function xavVerifyAirFormRt(form, rtTbls) {
   }
 }
 
-/**
- * Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
- * Returns (values ok-p msg air-fns mir-fns mir-insts)
- */
-function xavVerifyAirForm(form) {
-  return xavVerifyAirFormRt(form, xavMakeRtTables());
-}
-
 /** Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables. */
 /** @param {string} airPath @param {readonly unknown[]} rtTbls @caps (!fs-ro !try) @returns {[boolean, string, bigint, bigint, bigint]} */
 function xavVerifyAirFileRt(airPath, rtTbls) {
@@ -10434,12 +8341,6 @@ function xavVerifyLispAirRt(comp, lispPath, td, tag, m4bP, rtTbls) {
   } else {
     return xavVerifyAirFileRt(ap, rtTbls);
   }
-}
-
-/** Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it. */
-/** @param {string} comp @param {string} lispPath @param {string} td @param {string} tag @param {boolean} m4bP @caps (!fs-ro !exec !try) */
-function xavVerifyLispAir(comp, lispPath, td, tag, m4bP) {
-  return xavVerifyLispAirRt(comp, lispPath, td, tag, m4bP, xavMakeRtTables());
 }
 
 /** Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts))) */
@@ -10933,7 +8834,7 @@ function xavAirSelfTestTargets() {
 /** Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job. */
 /** @param {string} msg */
 function xavStCrashRes(kind, msg) {
-  if ((al_eq(kind, sym("neg-leg")) || al_eq(kind, sym("neg-air")) || al_eq(kind, sym("gcd")))) {
+  if ((al_eq(kind, sym("neg-air")) || al_eq(kind, sym("gcd")))) {
     return [null, 0n, 0n, null, msg];
   } else if (al_eq(kind, sym("enc"))) {
     return [null, msg, null];
@@ -10943,23 +8844,13 @@ function xavStCrashRes(kind, msg) {
 }
 
 /**
- * Execute one parallel self-test work unit (`'leg`, `'air`, `'air-o2`, `'gcd`, `'enc`, `'neg-leg`, or `'neg-air`) using
- * shared runtime tables.
+ * Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`) using shared runtime
+ * tables.
  */
 /** @param {string} comp @param {string} td @param {readonly unknown[]} rtTbls @caps (!fs !exec !try) */
 function xavStRunOneRaw(job, comp, td, rtTbls, verbose) {
   const kind = al_at(job, 0n);
-  if (al_eq(kind, sym("leg"))) {
-    const path = al_at(job, 2n);
-    const tag = al_at(job, 3n);
-    const o2P = al_at(job, 4n);
-    if ((!al_truthy(xavFileExistsP(path)))) {
-      return [null, ("self-test target missing: " + path), 0n, 0n];
-    } else {
-      const [ok, msg, nf, ni] = xavVerifyLispOptRt(comp, path, td, tag, o2P, rtTbls);
-      return [ok, msg, nf, ni];
-    }
-  } else if (al_eq(kind, sym("air"))) {
+  if (al_eq(kind, sym("air"))) {
     const path = al_at(job, 2n);
     const tag = al_at(job, 3n);
     const m4bP = al_at(job, 4n);
@@ -10985,10 +8876,6 @@ function xavStRunOneRaw(job, comp, td, rtTbls, verbose) {
   } else if (al_eq(kind, sym("enc"))) {
     const [ok, msg, skipMsg] = xavRunCheckEncoderQuiet(comp, td);
     return [ok, msg, skipMsg];
-  } else if (al_eq(kind, sym("neg-leg"))) {
-    const negs = xavNegativeTests();
-    const [ok, ncnt, logs, err] = xavRunNegTestsRtLoop(negs, rtTbls, 0n, verbose, null);
-    return [ok, ncnt, xavListLen(negs), logs, err];
   } else if (al_eq(kind, sym("neg-air"))) {
     const negs = xavAirNegativeTests();
     const [ok, ncnt, logs, err] = xavRunAirNegRtLoop(negs, rtTbls, 0n, verbose, null);
@@ -11155,36 +9042,7 @@ function xavStRunPool(jobList, comp, td, rtTbls, verbose, jobs) {
   }
 }
 
-/** Aggregate legacy positive target results (-O1 and -O2) from the parallel result map in canonical target order. */
-/** @param {XaiStrPairList} targets @param {bigint} totFns @param {bigint} totInsts @caps !io */
-function xavCollectLegPos(targets, rmap, totFns, totInsts, verbose) {
-  if ((targets === null)) {
-    return [true, totFns, totInsts, null];
-  } else {
-    const ent = head(targets);
-    const tag = head(ent);
-    const path = tail(ent);
-    const r1 = rmap.get(("leg:" + tag + ":o1"));
-    const r2 = rmap.get(("leg:" + tag + ":o2"));
-    if (((r1 === null) || (al_at(r1, 0n) === null))) {
-      return [null, totFns, totInsts, (path + " (-O1): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
-    } else {
-      if (al_truthy(verbose)) {
-        print(("  [OK] " + path + " -O1: fns=" + String(al_at(r1, 2n)) + " insts=" + String(al_at(r1, 3n))));
-      }
-      if (((r2 === null) || (al_at(r2, 0n) === null))) {
-        return [null, totFns, totInsts, (path + " (-O2): " + ((r2 === null) ? "missing worker result" : al_at(r2, 1n)))];
-      } else {
-        if (al_truthy(verbose)) {
-          print(("  [OK] " + path + " -O2: fns=" + String(al_at(r2, 2n)) + " insts=" + String(al_at(r2, 3n))));
-        }
-        return xavCollectLegPos(tail(targets), rmap, al_wrap((totFns + al_wrap((al_at(r1, 2n) + al_at(r2, 2n))))), al_wrap((totInsts + al_wrap((al_at(r1, 3n) + al_at(r2, 3n))))), verbose);
-      }
-    }
-  }
-}
-
-/** Aggregate AIR positive target results (--backend air and air-m4b) from the parallel result map in canonical order. */
+/** Aggregate AIR positive target results (AIR and AIR m4b) from the parallel result map in canonical order. */
 /** @param {XaiStrPairList} targets @param {bigint} totAf @param {bigint} totMf @param {bigint} totMi @caps !io */
 function xavCollectAirPos(targets, rmap, totAf, totMf, totMi, verbose) {
   if ((targets === null)) {
@@ -11196,16 +9054,16 @@ function xavCollectAirPos(targets, rmap, totAf, totMf, totMi, verbose) {
     const r1 = rmap.get(("air:" + tag + ":air"));
     const r2 = rmap.get(("air:" + tag + ":m4b"));
     if (((r1 === null) || (al_at(r1, 0n) === null))) {
-      return [null, totAf, totMf, totMi, (path + " (--backend air): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
+      return [null, totAf, totMf, totMi, (path + " (AIR): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
     } else {
       if (al_truthy(verbose)) {
-        print(("  [OK] " + path + " --backend air: air_fns=" + String(al_at(r1, 2n)) + " mir_fns=" + String(al_at(r1, 3n)) + " mir_insts=" + String(al_at(r1, 4n))));
+        print(("  [OK] " + path + " AIR: air_fns=" + String(al_at(r1, 2n)) + " mir_fns=" + String(al_at(r1, 3n)) + " mir_insts=" + String(al_at(r1, 4n))));
       }
       if (((r2 === null) || (al_at(r2, 0n) === null))) {
-        return [null, totAf, totMf, totMi, (path + " (--backend air-m4b): " + ((r2 === null) ? "missing worker result" : al_at(r2, 1n)))];
+        return [null, totAf, totMf, totMi, (path + " (AIR m4b): " + ((r2 === null) ? "missing worker result" : al_at(r2, 1n)))];
       } else {
         if (al_truthy(verbose)) {
-          print(("  [OK] " + path + " --backend air-m4b: air_fns=" + String(al_at(r2, 2n)) + " mir_fns=" + String(al_at(r2, 3n)) + " mir_insts=" + String(al_at(r2, 4n))));
+          print(("  [OK] " + path + " AIR m4b: air_fns=" + String(al_at(r2, 2n)) + " mir_fns=" + String(al_at(r2, 3n)) + " mir_insts=" + String(al_at(r2, 4n))));
         }
         return xavCollectAirPos(tail(targets), rmap, al_wrap((totAf + al_wrap((al_at(r1, 2n) + al_at(r2, 2n))))), al_wrap((totMf + al_wrap((al_at(r1, 3n) + al_at(r2, 3n))))), al_wrap((totMi + al_wrap((al_at(r1, 4n) + al_at(r2, 4n))))), verbose);
       }
@@ -11247,10 +9105,10 @@ function xavCollectAirO2Loop(targets, rmap, totAf, totMf, totMi, verbose) {
     const ent = head(targets);
     const r = rmap.get(("air:" + head(ent) + ":o2"));
     if (((r === null) || (al_at(r, 0n) === null))) {
-      return [null, totAf, totMf, totMi, (tail(ent) + " (--backend air -O2): " + ((r === null) ? "missing worker result" : al_at(r, 1n)))];
+      return [null, totAf, totMf, totMi, (tail(ent) + " (AIR -O2): " + ((r === null) ? "missing worker result" : al_at(r, 1n)))];
     } else {
       if (al_truthy(verbose)) {
-        print(("  [OK] " + tail(ent) + " --backend air -O2: air_fns=" + String(al_at(r, 2n)) + " mir_fns=" + String(al_at(r, 3n)) + " mir_insts=" + String(al_at(r, 4n))));
+        print(("  [OK] " + tail(ent) + " AIR -O2: air_fns=" + String(al_at(r, 2n)) + " mir_fns=" + String(al_at(r, 3n)) + " mir_insts=" + String(al_at(r, 4n))));
       }
       return xavCollectAirO2Loop(tail(targets), rmap, al_wrap((totAf + al_at(r, 2n))), al_wrap((totMf + al_at(r, 3n))), al_wrap((totMi + al_at(r, 4n))), verbose);
     }
@@ -11259,10 +9117,10 @@ function xavCollectAirO2Loop(targets, rmap, totAf, totMf, totMi, verbose) {
 
 /**
  * Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
- * legacy part LEG, the gcd unit count and the AIR/encoder part REST.
+ * AIR part HEAD, the gcd unit count and the encoder part REST.
  */
-/** @param {string} leg @param {string} rest @caps !io */
-function xavStGcdSummary(rg, leg, rest) {
+/** @param {string} head_2 @param {string} rest @caps !io */
+function xavStGcdSummary(rg, head_2, rest) {
   if ((rg === null)) {
     return [null, "xa-gcd-run unit checks: missing worker result"];
   } else {
@@ -11272,7 +9130,7 @@ function xavStGcdSummary(rg, leg, rest) {
     if ((al_at(rg, 0n) === null)) {
       return [null, String(al_at(rg, 4n))];
     } else {
-      return [true, (leg + " gcd_units=" + String(al_at(rg, 1n)) + "/" + String(al_at(rg, 2n)) + " " + rest)];
+      return [true, (head_2 + " gcd_units=" + String(al_at(rg, 1n)) + "/" + String(al_at(rg, 2n)) + " " + rest)];
     }
   }
 }
@@ -11284,86 +9142,18 @@ function xavCollectAirRegN22(rmap, af, mf, mi, verbose) {
   const r2 = rmap.get("air:reg_n22:m4b");
   const r3 = rmap.get("air:reg_n22:o2");
   if (((r1 === null) || (al_at(r1, 0n) === null))) {
-    return [null, af, mf, mi, ("reg_n22 (--backend air): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
+    return [null, af, mf, mi, ("reg_n22 (AIR): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
   } else if (((r2 === null) || (al_at(r2, 0n) === null))) {
-    return [null, af, mf, mi, ("reg_n22 (--backend air-m4b): " + ((r2 === null) ? "missing worker result" : al_at(r2, 1n)))];
+    return [null, af, mf, mi, ("reg_n22 (AIR m4b): " + ((r2 === null) ? "missing worker result" : al_at(r2, 1n)))];
   } else if (((r3 === null) || (al_at(r3, 0n) === null))) {
-    return [null, af, mf, mi, ("reg_n22 (--backend air -O2): " + ((r3 === null) ? "missing worker result" : al_at(r3, 1n)))];
+    return [null, af, mf, mi, ("reg_n22 (AIR -O2): " + ((r3 === null) ? "missing worker result" : al_at(r3, 1n)))];
   } else {
     if (al_truthy(verbose)) {
-      print(("  [OK] reg_n22 --backend air: air_fns=" + String(al_at(r1, 2n)) + " mir_fns=" + String(al_at(r1, 3n)) + " mir_insts=" + String(al_at(r1, 4n))));
-      print(("  [OK] reg_n22 --backend air-m4b: air_fns=" + String(al_at(r2, 2n)) + " mir_fns=" + String(al_at(r2, 3n)) + " mir_insts=" + String(al_at(r2, 4n))));
-      print(("  [OK] reg_n22 --backend air -O2: air_fns=" + String(al_at(r3, 2n)) + " mir_fns=" + String(al_at(r3, 3n)) + " mir_insts=" + String(al_at(r3, 4n))));
+      print(("  [OK] reg_n22 AIR: air_fns=" + String(al_at(r1, 2n)) + " mir_fns=" + String(al_at(r1, 3n)) + " mir_insts=" + String(al_at(r1, 4n))));
+      print(("  [OK] reg_n22 AIR m4b: air_fns=" + String(al_at(r2, 2n)) + " mir_fns=" + String(al_at(r2, 3n)) + " mir_insts=" + String(al_at(r2, 4n))));
+      print(("  [OK] reg_n22 AIR -O2: air_fns=" + String(al_at(r3, 2n)) + " mir_fns=" + String(al_at(r3, 3n)) + " mir_insts=" + String(al_at(r3, 4n))));
     }
     return [true, al_wrap((af + al_wrap((al_at(r1, 2n) + al_wrap((al_at(r2, 2n) + al_at(r3, 2n))))))), al_wrap((mf + al_wrap((al_at(r1, 3n) + al_wrap((al_at(r2, 3n) + al_at(r3, 3n))))))), al_wrap((mi + al_wrap((al_at(r1, 4n) + al_wrap((al_at(r2, 4n) + al_at(r3, 4n))))))), null];
-  }
-}
-
-/** Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string. */
-/** @param {string} comp @param {string} td @param {bigint} jobs @caps (!io !fs !exec !actors !try) */
-function xavRunAirSuiteJobs(comp, td, verbose, jobs) {
-  const rtTbls = xavMakeRtTables();
-  const n22Lp = xavWriteN22Reg(td);
-  const airJobs = [
-    [sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null],
-    [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true],
-    [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", null],
-    [
-      sym("air"),
-      "air:multicore_actors:air",
-      "examples/multicore_actors.aln",
-      "multicore_actors_air",
-      null
-    ],
-    [sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", null],
-    [sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true],
-    [
-      sym("air"),
-      "air:multicore_actors:m4b",
-      "examples/multicore_actors.aln",
-      "multicore_actors_m4b",
-      true
-    ],
-    [sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true],
-    [sym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"],
-    [
-      sym("air-o2"),
-      "air:multicore_actors:o2",
-      "examples/multicore_actors.aln",
-      "multicore_actors_air_o2"
-    ],
-    [sym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"],
-    [sym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", null],
-    [sym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true],
-    [sym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"],
-    [sym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", null],
-    [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
-    [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
-    [sym("neg-air"), "neg:air"]
-  ];
-  const rmap = xavStRunPool(airJobs, comp, td, rtTbls, verbose, jobs);
-  const [okP0, af0, mf0, mi0, errP0] = xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0n, 0n, 0n, verbose);
-  if ((okP0 === null)) {
-    return [null, errP0];
-  } else {
-    const [okP, af, mf, mi, errP] = xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose);
-    if ((okP === null)) {
-      return [null, errP];
-    } else {
-      const rn = rmap.get("neg:air");
-      if ((rn === null)) {
-        return [null, "AIR negative test suite missing worker result"];
-      } else {
-        if (pairp(al_at(rn, 3n))) {
-          xavPrintLines(al_at(rn, 3n));
-        }
-        if ((al_at(rn, 0n) === null)) {
-          return [null, String(al_at(rn, 4n))];
-        } else {
-          return [true, ("air_targets=5x2+4xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rn, 1n)) + "/" + String(al_at(rn, 2n)))];
-        }
-      }
-    }
   }
 }
 
@@ -11443,25 +9233,18 @@ function xavRunGcdUnitsRtLoop(cases, comp, cnt, verbose, logsRev) {
   }
 }
 
-/** Run the complete AIR+MIR verifier self-test suite, including optimized and fault-injection cases. */
-/** @param {string} comp @param {string} td @caps (!io !fs !exec !actors !try) */
-function xavRunAirSuite(comp, td, verbose) {
-  return xavRunAirSuiteJobs(comp, td, verbose, 8n);
-}
-
-/** Run the legacy, AIR/MIR, GC slot count, and encoder suites plus their regressions in parallel LPT order. */
+/**
+ * Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22 regression), the AIR fault-injection
+ * negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
+ */
 /** @param {string} comp @param {string} td @param {bigint} jobs @caps (!io !fs !exec !actors !try) */
 function xavRunSelfTest(comp, td, verbose, jobs) {
   const rtTbls = xavMakeRtTables();
-  const ciLp = xavWriteCmpIReg(td);
-  const n20Lp = xavWriteN20Reg(td);
   const n22Lp = xavWriteN22Reg(td);
   const allJobs = [
     [sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null],
     [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true],
     [sym("enc"), "enc"],
-    [sym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true],
-    [sym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true],
     [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", null],
     [
       sym("air"),
@@ -11471,12 +9254,6 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
       null
     ],
     [sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", null],
-    [sym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", null],
-    [sym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", null],
-    [sym("leg"), "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true],
-    [sym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true],
-    [sym("leg"), "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", null],
-    [sym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", null],
     [sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true],
     [
       sym("air"),
@@ -11486,10 +9263,6 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
       true
     ],
     [sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true],
-    [sym("leg"), "leg:reg_cmp_i:o2", ciLp, "reg_cmp_i_o2", true],
-    [sym("leg"), "leg:reg_cmp_i:o1", ciLp, "reg_cmp_i_o1", null],
-    [sym("leg"), "leg:reg_n20:o2", n20Lp, "reg_n20_o2", true],
-    [sym("leg"), "leg:reg_n20:o1", n20Lp, "reg_n20_o1", null],
     [sym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"],
     [
       sym("air-o2"),
@@ -11505,72 +9278,38 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
     [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
     [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
     [sym("gcd"), "gcd"],
-    [sym("neg-leg"), "neg:leg"],
     [sym("neg-air"), "neg:air"]
   ];
   const rmap = xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs);
-  const [okPos, totFns0, totInsts0, errPos] = xavCollectLegPos(xavSelfTestTargets(), rmap, 0n, 0n, verbose);
-  if ((okPos === null)) {
-    return [null, errPos];
+  const [okAp0, af0, mf0, mi0, errAp0] = xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0n, 0n, 0n, verbose);
+  if ((okAp0 === null)) {
+    return [null, ("AIR verification failed: " + errAp0)];
   } else {
-    const rci1 = rmap.get("leg:reg_cmp_i:o1");
-    const rci2 = rmap.get("leg:reg_cmp_i:o2");
-    const rn20a = rmap.get("leg:reg_n20:o1");
-    const rn20b = rmap.get("leg:reg_n20:o2");
-    if (((rci1 === null) || (al_at(rci1, 0n) === null))) {
-      return [null, ("reg_cmp_i -O1: " + ((rci1 === null) ? "missing worker result" : al_at(rci1, 1n)))];
-    } else if (((rci2 === null) || (al_at(rci2, 0n) === null))) {
-      return [null, ("reg_cmp_i -O2: " + ((rci2 === null) ? "missing worker result" : al_at(rci2, 1n)))];
-    } else if (((rn20a === null) || (al_at(rn20a, 0n) === null))) {
-      return [null, ("reg_n20 -O1: " + ((rn20a === null) ? "missing worker result" : al_at(rn20a, 1n)))];
-    } else if (((rn20b === null) || (al_at(rn20b, 0n) === null))) {
-      return [null, ("reg_n20 -O2: " + ((rn20b === null) ? "missing worker result" : al_at(rn20b, 1n)))];
+    const [okAp, af, mf, mi, errAp] = xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose);
+    if ((okAp === null)) {
+      return [null, ("AIR verification failed: " + errAp)];
     } else {
-      const totFns = al_wrap((totFns0 + al_wrap((al_wrap((al_at(rci1, 2n) + al_at(rci2, 2n))) + al_wrap((al_at(rn20a, 2n) + al_at(rn20b, 2n)))))));
-      const totInsts = al_wrap((totInsts0 + al_wrap((al_wrap((al_at(rci1, 3n) + al_at(rci2, 3n))) + al_wrap((al_at(rn20a, 3n) + al_at(rn20b, 3n)))))));
-      const rnLeg = rmap.get("neg:leg");
-      if ((rnLeg === null)) {
-        return [null, "legacy negative test suite missing worker result"];
+      const rnAir = rmap.get("neg:air");
+      if ((rnAir === null)) {
+        return [null, "AIR verification failed: missing negative test worker result"];
       } else {
-        if (pairp(al_at(rnLeg, 3n))) {
-          xavPrintLines(al_at(rnLeg, 3n));
+        if (pairp(al_at(rnAir, 3n))) {
+          xavPrintLines(al_at(rnAir, 3n));
         }
-        if ((al_at(rnLeg, 0n) === null)) {
-          return [null, String(al_at(rnLeg, 4n))];
+        if ((al_at(rnAir, 0n) === null)) {
+          return [null, ("AIR verification failed: " + String(al_at(rnAir, 4n)))];
         } else {
-          const [okAp0, af0, mf0, mi0, errAp0] = xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0n, 0n, 0n, verbose);
-          if ((okAp0 === null)) {
-            return [null, ("AIR verification failed: " + errAp0)];
+          const renc = rmap.get("enc");
+          if ((renc === null)) {
+            return [null, "encoder cross-check failed: missing worker result"];
           } else {
-            const [okAp, af, mf, mi, errAp] = xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose);
-            if ((okAp === null)) {
-              return [null, ("AIR verification failed: " + errAp)];
+            if (stringp(al_at(renc, 2n))) {
+              print(al_at(renc, 2n));
+            }
+            if ((al_at(renc, 0n) === null)) {
+              return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
             } else {
-              const rnAir = rmap.get("neg:air");
-              if ((rnAir === null)) {
-                return [null, "AIR verification failed: missing negative test worker result"];
-              } else {
-                if (pairp(al_at(rnAir, 3n))) {
-                  xavPrintLines(al_at(rnAir, 3n));
-                }
-                if ((al_at(rnAir, 0n) === null)) {
-                  return [null, ("AIR verification failed: " + String(al_at(rnAir, 4n)))];
-                } else {
-                  const renc = rmap.get("enc");
-                  if ((renc === null)) {
-                    return [null, "encoder cross-check failed: missing worker result"];
-                  } else {
-                    if (stringp(al_at(renc, 2n))) {
-                      print(al_at(renc, 2n));
-                    }
-                    if ((al_at(renc, 0n) === null)) {
-                      return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
-                    } else {
-                      return xavStGcdSummary(rmap.get("gcd"), ("targets=4x2 fns=" + String(totFns) + " insts=" + String(totInsts) + " neg_rejected=" + String(al_at(rnLeg, 1n)) + "/" + String(al_at(rnLeg, 2n))), ("air_targets=5x2+4xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rnAir, 1n)) + "/" + String(al_at(rnAir, 2n)) + " " + al_at(renc, 1n)));
-                    }
-                  }
-                }
-              }
+              return xavStGcdSummary(rmap.get("gcd"), ("targets=5x2+4xO2 air_fns=" + String(af) + " mir_fns=" + String(mf) + " mir_insts=" + String(mi) + " neg_rejected=" + String(al_at(rnAir, 1n)) + "/" + String(al_at(rnAir, 2n))), al_at(renc, 1n));
             }
           }
         }
@@ -11582,18 +9321,14 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
 /** Print CLI usage and option descriptions for alien-ir-verify. */
 /** @caps !io */
 function xavPrintHelp() {
-  print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker");
+  print("Alien Pure Native AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker");
   print("");
   print("Usage: alien-ir-verify [options]");
-  print("  --file <aln>        Dump & verify live IR (-O1 & -O2; or AIR/MIR with --air) of a .aln file");
-  print("  --o1                With --file, verify -O1 only");
-  print("  --o2                With --file, verify -O2 only");
-  print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)");
+  print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 + x86-64 MIR CFG/R1-R4 (AIR, AIR m4b, AIR -O2)");
   print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
-  print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
   print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
-  print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (5x2+4xO2 + 71 neg) & encoder cross-check");
-  print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)");
+  print("  --self-test         Run AIR/MIR (5x2+4xO2 + negative faults), xa-gcd-run units & encoder cross-check");
+  print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
   print("  --verbose, -v       Print per-target verification details");
   print("  --help, -h          Show this help message");
@@ -11668,18 +9403,14 @@ function xavFillDefaults(cfg) {
 function xavDefaultCfg() {
   const m = new Map();
   const m_2 = mapPut(m, "file", null);
-  const m_3 = mapPut(m_2, "ir-file", null);
-  const m_4 = mapPut(m_3, "air-file", null);
-  const m_5 = mapPut(m_4, "air", null);
-  const m_6 = mapPut(m_5, "o1-only", null);
-  const m_7 = mapPut(m_6, "o2-only", null);
-  const m_8 = mapPut(m_7, "check-encoder", null);
-  const m_9 = mapPut(m_8, "self-test", null);
-  const m_10 = mapPut(m_9, "compiler", null);
-  const m_11 = mapPut(m_10, "jobs", 8n);
-  const m_12 = mapPut(m_11, "verbose", null);
-  const m_13 = mapPut(m_12, "help", null);
-  return m_13;
+  const m_3 = mapPut(m_2, "air-file", null);
+  const m_4 = mapPut(m_3, "check-encoder", null);
+  const m_5 = mapPut(m_4, "self-test", null);
+  const m_6 = mapPut(m_5, "compiler", null);
+  const m_7 = mapPut(m_6, "jobs", 8n);
+  const m_8 = mapPut(m_7, "verbose", null);
+  const m_9 = mapPut(m_8, "help", null);
+  return m_9;
 }
 
 /** Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits. */
@@ -11709,12 +9440,6 @@ function xavParseArgsLoop(args, cfg) {
       return xavParseArgsLoop(rem, mapPut(cfg, "help", true));
     } else if ((al_equal(a, "--verbose") || al_equal(a, "-v"))) {
       return xavParseArgsLoop(rem, mapPut(cfg, "verbose", true));
-    } else if (al_equal(a, "--o1")) {
-      return xavParseArgsLoop(rem, mapPut(cfg, "o1-only", true));
-    } else if (al_equal(a, "--o2")) {
-      return xavParseArgsLoop(rem, mapPut(cfg, "o2-only", true));
-    } else if (al_equal(a, "--air")) {
-      return xavParseArgsLoop(rem, mapPut(cfg, "air", true));
     } else if (al_equal(a, "--check-encoder")) {
       return xavParseArgsLoop(rem, mapPut(cfg, "check-encoder", true));
     } else if (al_equal(a, "--self-test")) {
@@ -11736,12 +9461,6 @@ function xavParseArgsLoop(args, cfg) {
         return cons(null, "missing value for --file");
       } else {
         return xavParseArgsLoop(tail(rem), mapPut(cfg, "file", head(rem)));
-      }
-    } else if (al_equal(a, "--ir-file")) {
-      if ((rem === null)) {
-        return cons(null, "missing value for --ir-file");
-      } else {
-        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ir-file", head(rem)));
       }
     } else if (al_equal(a, "--air-file")) {
       if ((rem === null)) {
@@ -11775,54 +9494,35 @@ function xavFinish(td, t0, okP, msg) {
   }
 }
 
-/** Verify a single .aln source file under -O1, -O2, or both according to CLI flags. */
+/** Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2. */
 /** @param {XaiCfgMap} cfg @param {string} td @caps (!io !fs-ro !exec !try) @returns {bigint} */
 function xavRunFileMode(cfg, td, t0) {
   const comp = cfg.get("compiler");
   const lp = cfg.get("file");
-  const airP = cfg.get("air");
-  const o1Only = cfg.get("o1-only");
-  const o2Only = cfg.get("o2-only");
-  const doO1 = ((!al_truthy(o2Only)) ? true : o1Only);
-  const doO2 = ((!al_truthy(o1Only)) ? true : o2Only);
   if ((!al_truthy(xavFileExistsP(lp)))) {
     return xavFinish(td, t0, null, ("source file not found: " + lp));
-  } else if (al_truthy(airP)) {
+  } else {
     const rtTbls = xavMakeRtTables();
     const [ok1, m1, af1, mf1, mi1] = xavVerifyLispAirRt(comp, lp, td, "file_air", null, rtTbls);
     if ((ok1 === null)) {
-      return xavFinish(td, t0, null, (lp + " (--backend air): " + m1));
+      return xavFinish(td, t0, null, (lp + " (AIR): " + m1));
     } else {
       const [ok2, m2, af2, mf2, mi2] = xavVerifyLispAirRt(comp, lp, td, "file_m4b", true, rtTbls);
       if ((ok2 === null)) {
-        return xavFinish(td, t0, null, (lp + " (--backend air-m4b): " + m2));
-      } else if (al_truthy(o2Only)) {
+        return xavFinish(td, t0, null, (lp + " (AIR m4b): " + m2));
+      } else {
         const [ok3, m3, af3, mf3, mi3] = xavVerifyLispAirO2Rt(comp, lp, td, "file_air_o2", rtTbls);
         if ((ok3 === null)) {
-          return xavFinish(td, t0, null, (lp + " (--backend air -O2): " + m3));
+          return xavFinish(td, t0, null, (lp + " (AIR -O2): " + m3));
         } else {
-          return xavFinish(td, t0, true, ("air-file=" + lp + " air(air_fns=" + String(af1) + ",mir_fns=" + String(mf1) + ",mir_insts=" + String(mi1) + ")" + " air-m4b(air_fns=" + String(af2) + ",mir_fns=" + String(mf2) + ",mir_insts=" + String(mi2) + ")" + " air-o2(air_fns=" + String(af3) + ",mir_fns=" + String(mf3) + ",mir_insts=" + String(mi3) + ")"));
+          return xavFinish(td, t0, true, ("file=" + lp + " air(air_fns=" + String(af1) + ",mir_fns=" + String(mf1) + ",mir_insts=" + String(mi1) + ")" + " air-m4b(air_fns=" + String(af2) + ",mir_fns=" + String(mf2) + ",mir_insts=" + String(mi2) + ")" + " air-o2(air_fns=" + String(af3) + ",mir_fns=" + String(mf3) + ",mir_insts=" + String(mi3) + ")"));
         }
-      } else {
-        return xavFinish(td, t0, true, ("air-file=" + lp + " air(air_fns=" + String(af1) + ",mir_fns=" + String(mf1) + ",mir_insts=" + String(mi1) + ")" + " air-m4b(air_fns=" + String(af2) + ",mir_fns=" + String(mf2) + ",mir_insts=" + String(mi2) + ")"));
-      }
-    }
-  } else {
-    const [ok1, msg1, nf1, ni1] = (al_truthy(doO1) ? xavVerifyLispOpt(comp, lp, td, "file_o1", null) : [true, "OK", 0n, 0n]);
-    if ((ok1 === null)) {
-      return xavFinish(td, t0, null, (lp + " (-O1): " + msg1));
-    } else {
-      const [ok2, msg2, nf2, ni2] = (al_truthy(doO2) ? xavVerifyLispOpt(comp, lp, td, "file_o2", true) : [true, "OK", 0n, 0n]);
-      if ((ok2 === null)) {
-        return xavFinish(td, t0, null, (lp + " (-O2): " + msg2));
-      } else {
-        return xavFinish(td, t0, true, ("file=" + lp + (al_truthy(doO1) ? (" -O1(fns=" + String(nf1) + ",insts=" + String(ni1) + ")") : "") + (al_truthy(doO2) ? (" -O2(fns=" + String(nf2) + ",insts=" + String(ni2) + ")") : "")));
       }
     }
   }
 }
 
-/** Exported CLI entrypoint dispatching --ir-file, --file, --check-encoder, and --self-test modes. */
+/** Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes. */
 /** @caps (!io !fs !exec !actors !try) */
 function xaCliMain() {
   const t0 = sysTimeNs();
@@ -11833,14 +9533,6 @@ function xaCliMain() {
     const cfg = xavFillDefaults(tail(pres));
     if (al_truthy(cfg.get("help"))) {
       return xavPrintHelp();
-    } else if ((!(cfg.get("ir-file") === null))) {
-      const irp = cfg.get("ir-file");
-      const [ok, msg, nf, ni] = xavVerifyIrFile(irp);
-      if (al_truthy(ok)) {
-        return xavFinish(null, t0, true, ("ir-file=" + irp + " fns=" + String(nf) + " insts=" + String(ni)));
-      } else {
-        return xavFinish(null, t0, null, (irp + ": " + msg));
-      }
     } else if ((!(cfg.get("air-file") === null))) {
       const ap = cfg.get("air-file");
       const [ok, msg, af, mf, mi] = xavVerifyAirFile(ap);
@@ -11851,7 +9543,6 @@ function xaCliMain() {
       }
     } else if ((al_truthy(cfg.get("self-test")) ||
       al_truthy(cfg.get("check-encoder")) ||
-      al_truthy(cfg.get("air")) ||
       (!(cfg.get("file") === null)))) {
       const comp = cfg.get("compiler");
       if ((!al_truthy(xavFileExistsP(comp)))) {
@@ -11867,9 +9558,6 @@ function xaCliMain() {
             return xavFinish(td, t0, ok, msg);
           } else if (al_truthy(cfg.get("check-encoder"))) {
             const [ok, msg] = xavRunCheckEncoder(comp, td);
-            return xavFinish(td, t0, ok, msg);
-          } else if ((al_truthy(cfg.get("air")) && (cfg.get("file") === null))) {
-            const [ok, msg] = xavRunAirSuiteJobs(comp, td, cfg.get("verbose"), cfg.get("jobs"));
             return xavFinish(td, t0, ok, msg);
           } else {
             return xavRunFileMode(cfg, td, t0);

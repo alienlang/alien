@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 77 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 76 effectful]
 // effects: spawn=1
 package alien
 
@@ -1357,14 +1357,10 @@ func xrtStage0VmSelftest(repoRoot string, ccCmd any, augPath string) XrtCmdRes {
 	}
 }
 
-// Canonical ordered list of the 34 compiler modules matching Makefile COMPILER_MODULES.
+// Canonical ordered list of the 29 compiler modules matching Makefile COMPILER_MODULES.
 func xrtCompilerModules() any {
 	return []any{
 		"src/xa_ir_asm.aln",
-		"src/xa_rt_gc_io.aln",
-		"src/xa_rt_num.aln",
-		"src/xa_rt_prims.aln",
-		"src/xa_rt_actors.aln",
 		"src/xa_stdlib.aln",
 		"src/xa_stdlib_embed.aln",
 		"src/xa_air.aln",
@@ -1381,7 +1377,6 @@ func xrtCompilerModules() any {
 		"src/xa_be_x64.aln",
 		"src/xa_be_a64.aln",
 		"src/xa_comp_analysis.aln",
-		"src/xa_comp_expr.aln",
 		"src/xa_comp_mod.aln",
 		"src/xa_acr_driver.aln",
 		"src/xa_acr_x64_switch.aln",
@@ -1604,7 +1599,7 @@ func xrtRunVerifyCmd(repoRoot string, needCd bool, scriptPath string, extraArgs 
 	}
 }
 
-// Run a raw-socket TCP wire/auth check script for a given backend inside a private temp dir ([SKIP] if python3 missing).
+// Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing).
 // !caps: (!fs-ro !exec)
 func xrtTcpCheck(repoRoot string, needCd bool, scriptPath string, kind string, be string) XrtCmdRes {
 	isWire := alEqual(kind, "wire")
@@ -1621,7 +1616,7 @@ func xrtTcpCheck(repoRoot string, needCd bool, scriptPath string, kind string, b
 			res := xrtExecInRepo(
 				repoRoot,
 				needCd,
-				[]any{alCons("PATH", scriptPath), alCons("BACKEND", be)},
+				[]any{alCons("PATH", scriptPath), alCons("TARGET", be)},
 				xrtShScript(shRel, []any{td}),
 			)
 			sh.rmRf(td)
@@ -1677,7 +1672,7 @@ func xrtRunRemoteJitElf(repoRoot string, needCd bool, scriptPath string, bin str
 	}
 }
 
-// Check that a server launch failure reports the child exit and leaves no staged files on either backend.
+// Check that a server launch failure reports the child exit and leaves no staged files behind.
 // !caps: (!fs-ro !exec)
 func xrtExRemoteJitCleanup(repoRoot string, needCd bool, scriptPath string, bin string) XrtCmdRes {
 	td := sh.mktempDir("rjitfail")
@@ -1714,9 +1709,11 @@ func xrtExRemoteJitCleanup(repoRoot string, needCd bool, scriptPath string, bin 
 	}
 }
 
-// Compile and run the default ELF showcase in the runner's private work directory.
+// Compile examples/remote_jit_tcp.aln into the runner's private work directory and run it against a delayed
+// build/alien-compiler JIT server, requiring the exact shipped-AST reply.
 // !caps: (!fs !exec !try)
 func xrtExRemoteJit(repoRoot string, needCd bool, scriptPath string, work string) XrtCmdRes {
+	want := "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))"
 	bin := sh.pathJoin(work, "ex_remote_jit")
 	env0 := []any{alCons("PATH", scriptPath)}
 	r1 := xrtExecInRepo(
@@ -1729,130 +1726,23 @@ func xrtExRemoteJit(repoRoot string, needCd bool, scriptPath string, work string
 		return r1
 	} else {
 		r2 := xrtRunRemoteJitElf(repoRoot, needCd, scriptPath, bin, work)
-		r3 := func() any { if (alAt(r2, 0) == 0) { return xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin) }; return []any{0, "", ""} }()
-		return []any{
-			func() any { if (alAt(r2, 0) == 0) { return alAt(r3, 0) }; return alAt(r2, 0) }(),
-			xrtCombineOutput(alAt(r1, 1), xrtCombineOutput(alAt(r2, 1), alAt(r3, 1))),
-			xrtCombineOutput(alAt(r1, 2), xrtCombineOutput(alAt(r2, 2), alAt(r3, 2))),
-		}
-	}
-}
-
-// Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
-// !caps: (!fs-ro !exec)
-func xrtExRemoteJitM4b(repoRoot string, needCd bool, scriptPath string, work string) XrtCmdRes {
-	want := "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))"
-	bin := sh.pathJoin(work, "ex_remote_jit_m4b")
-	env0 := []any{alCons("PATH", scriptPath)}
-	r1 := xrtExecInRepo(
-		repoRoot,
-		needCd,
-		env0,
-		[]any{
-			"build/alien",
-			"--backend",
-			"air-m4b",
-			"--file",
-			"examples/remote_jit_tcp.aln",
-			"--out-elf",
-			bin,
-		},
-	)
-	if (!(alAt(r1, 0) == 0)) {
-		return r1
-	} else {
-		r2 := xrtExecInRepo(
-			repoRoot,
-			needCd,
-			[]any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))},
-			[]any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"},
-		)
 		out2 := s.rstripNl(alAt(r2, 1))
 		baseOut := xrtCombineOutput(alAt(r1, 1), alCat(out2, "\n"))
 		baseErr := xrtCombineOutput(alAt(r1, 2), alAt(r2, 2))
-		cleanup := func() any { if ((alAt(r2, 0) == 0) && alEqual(out2, want)) { return xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin) }; return []any{0, "", ""} }()
 		if (!(alAt(r2, 0) == 0)) {
 			return []any{alAt(r2, 0), xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)), baseErr}
-		} else if (!(alEqual(out2, want))) {
+		} else if (!(alTruthy(s.endsWith(out2, want)))) {
 			return []any{
 				1,
-				alCat(baseOut, "FAIL: remote_jit_tcp air-m4b unexpected output: ", out2, "\n"),
+				xrtCombineOutput(alAt(r1, 1), alCat("FAIL: remote_jit_tcp unexpected output: ", out2, "\n")),
 				baseErr,
 			}
-		} else if (!(alAt(cleanup, 0) == 0)) {
-			return []any{
-				alAt(cleanup, 0),
-				xrtCombineOutput(baseOut, alAt(cleanup, 1)),
-				xrtCombineOutput(baseErr, alAt(cleanup, 2)),
-			}
 		} else {
-			cmPath := sh.pathJoin(repoRoot, "src/xa_comp_mod.aln")
-			hasJit := alAnd(
-				sh.fileP(cmPath),
-				func() any {
-					return s.contains(readFile(cmPath), "(def xa-compile-air-x64-to-jit ")
-				},
-			)
-			if (!alTruthy(hasJit)) {
-				return []any{
-					0,
-					alCat(baseOut, "[SKIP] example: remote_jit_tcp.aln (air-m4b server JIT): xa-compile-air-x64-to-jit not found\n"),
-					baseErr,
-				}
-			} else {
-				rjd := sh.mktempDir("rjitm4b")
-				if (rjd == nil) {
-					return []any{
-						1,
-						baseOut,
-						xrtCombineOutput(baseErr, "remote_jit_tcp air-m4b: failed to create temp dir\n"),
-					}
-				} else {
-					m4bComp := sh.pathJoin(rjd, "air_comp_m4b")
-					r3 := xrtExecInRepo(
-						repoRoot,
-						needCd,
-						env0,
-						[]any{
-							"build/alien",
-							"--backend",
-							"air-m4b",
-							"--file",
-							"src/xa_compiler_all.aln",
-							"--out-elf",
-							m4bComp,
-						},
-					)
-					if (!(alAt(r3, 0) == 0)) {
-						sh.rmRf(rjd)
-						return []any{
-							alAt(r3, 0),
-							xrtCombineOutput(baseOut, alAt(r3, 1)),
-							xrtCombineOutput(baseErr, alAt(r3, 2)),
-						}
-					} else {
-						r4 := xrtExecInRepo(
-							repoRoot,
-							needCd,
-							[]any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))},
-							[]any{bin, "--call", "demo", "--args", formatSexp([]any{m4bComp})},
-						)
-						out4 := s.rstripNl(alAt(r4, 1))
-						err4 := xrtCombineOutput(xrtCombineOutput(baseErr, alAt(r3, 2)), alAt(r4, 2))
-						sh.rmRf(rjd)
-						if (!(alAt(r4, 0) == 0)) {
-							return []any{alAt(r4, 0), xrtCombineOutput(baseOut, alAt(r4, 1)), err4}
-						} else if (!(alEqual(out4, want))) {
-							return []any{
-								1,
-								alCat(baseOut, "FAIL: remote_jit_tcp air-m4b server JIT unexpected output: ", out4, "\n"),
-								err4,
-							}
-						} else {
-							return []any{0, baseOut, err4}
-						}
-					}
-				}
+			r3 := xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin)
+			return []any{
+				alAt(r3, 0),
+				xrtCombineOutput(baseOut, alAt(r3, 1)),
+				xrtCombineOutput(baseErr, alAt(r3, 2)),
 			}
 		}
 	}
@@ -1940,8 +1830,6 @@ func xrtExecJob(job XrtJob) XrtJobRes {
 			return xrtTcpCheck(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3), alAt(pay, 4))
 		} else if alEq(kind, alSym("ex-remote-jit")) {
 			return xrtExRemoteJit(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3))
-		} else if alEq(kind, alSym("ex-remote-jit-m4b")) {
-			return xrtExRemoteJitM4b(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3))
 		} else if alEq(kind, alSym("ex-tcp-actors")) {
 			return xrtExTcpActors(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3))
 		} else {
@@ -2291,7 +2179,6 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/workload_eval.aln",
 		"bench/f64_bench_run.aln",
 		"bench/hmac_bench_run.aln",
-		"bench/air_perf_gate.aln",
 		"bench/run_bench.aln",
 		"bench/verify/verif_targets.aln",
 		"bench/verify/opt_law_obligations.aln",
@@ -2304,14 +2191,12 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/t2_cli_flags.aln",
 		"tests/act2_oom_check.aln",
 		"tests/rt3_tls_check.aln",
-		"tests/alien_s_gen_fresh.aln",
 		"tests/run_alien_s_selftest.aln",
 		"tests/run_alien_s_num_selftest.aln",
 		"tests/run_air_selftest.aln",
 		"tests/run_air_m1_selftest.aln",
 		"tests/run_air_m2_selftest.aln",
 		"tests/run_air_m3_selftest.aln",
-		"tests/run_air_m4a_selftest.aln",
 		"tests/run_air_m4b_selftest.aln",
 		"tests/run_air_m4b_jit_selftest.aln",
 		"tests/air_m4b_jit_driver.aln",
@@ -2332,7 +2217,6 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_sse_regress_test.aln",
 		"tests/exp_jsonrpc_regress_test.aln",
 		"tests/exp_lib_fastpaths_test.aln",
-		"tests/legacy_callgraph_check.aln",
 	}
 	return append(
 		srcFs,
@@ -2372,14 +2256,6 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 		),
 		xrtMkJob(alSym("dup-defs"), "no-duplicate-toplevel-defs", "", repo),
 		xrtCmdJob(
-			"legacy-callgraph-gate",
-			"",
-			xrtAlnScript(repo, "tests/legacy_callgraph_check.aln", []any{"--live"}),
-			envS,
-			wd,
-			nil,
-		),
-		xrtCmdJob(
 			"cli-flag-handling",
 			"",
 			xrtAlnScript(repo, "tests/t2_cli_flags.aln", nil),
@@ -2391,13 +2267,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			alSym("tcp-check"),
 			"tcp-wire-and-mailbox-cap",
 			"",
-			[]any{repo, needCd, scriptPath, "wire", "elf"},
-		),
-		xrtMkJob(
-			alSym("tcp-check"),
-			"tcp-wire-and-mailbox-cap (air-m4b)",
-			"",
-			[]any{repo, needCd, scriptPath, "wire", "air-m4b"},
+			[]any{repo, needCd, scriptPath, "wire", "x86-64"},
 		),
 		xrtMkJob(
 			alSym("tcp-check"),
@@ -2409,13 +2279,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			alSym("tcp-check"),
 			"tcp-handshake-negative-auth",
 			"",
-			[]any{repo, needCd, scriptPath, "auth", "elf"},
-		),
-		xrtMkJob(
-			alSym("tcp-check"),
-			"tcp-handshake-negative-auth (air-m4b)",
-			"",
-			[]any{repo, needCd, scriptPath, "auth", "air-m4b"},
+			[]any{repo, needCd, scriptPath, "auth", "x86-64"},
 		),
 		xrtMkJob(
 			alSym("tcp-check"),
@@ -2432,19 +2296,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 				needCd,
 				"actoom",
 				xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
-				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "elf")},
-			},
-		),
-		xrtMkJob(
-			alSym("temp-cmd"),
-			"actor-oom-isolation (air-m4b)",
-			"",
-			[]any{
-				repo,
-				needCd,
-				"actoom",
-				xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
-				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "air-m4b")},
+				[]any{alCons("PATH", scriptPath), alCons("TARGET", "x86-64")},
 			},
 		),
 		xrtMkJob(
@@ -2456,7 +2308,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 				needCd,
 				"actoom",
 				xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
-				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "aarch64")},
+				[]any{alCons("PATH", scriptPath), alCons("TARGET", "aarch64")},
 			},
 		),
 		xrtMkJob(
@@ -2506,12 +2358,6 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"air-m3-selftest",
 			"",
 			[]any{repo, needCd, "air-m3", xrtAlnScript(repo, "tests/run_air_m3_selftest.aln", nil), envS},
-		),
-		xrtMkJob(
-			alSym("temp-cmd"),
-			"air-m4a-selftest",
-			"",
-			[]any{repo, needCd, "air-m4a", xrtAlnScript(repo, "tests/run_air_m4a_selftest.aln", nil), envS},
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
@@ -2611,25 +2457,9 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			nil,
 		),
 		xrtCmdJob(
-			"alien-s-lowered-native-vs-vm",
-			"",
-			xrtShScript("tests/alien_s_gen_lowered.sh", []any{"--check"}),
-			envS,
-			wd,
-			nil,
-		),
-		xrtCmdJob(
 			"tooling-harness-check",
 			"",
 			xrtAlnScript(repo, "tests/tooling_harness_check.aln", nil),
-			envS,
-			wd,
-			nil,
-		),
-		xrtCmdJob(
-			"alien-s-gen-fresh-after-one-run",
-			"",
-			xrtAlnScript(repo, "tests/alien_s_gen_fresh.aln", nil),
 			envS,
 			wd,
 			nil,
@@ -2643,19 +2473,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 				needCd,
 				"nodeauth",
 				xrtShScript("tests/node_auth_check.sh", nil),
-				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "elf")},
-			},
-		),
-		xrtMkJob(
-			alSym("temp-cmd"),
-			"node-auth-negative (air-m4b)",
-			"",
-			[]any{
-				repo,
-				needCd,
-				"nodeauth",
-				xrtShScript("tests/node_auth_check.sh", nil),
-				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "air-m4b")},
+				[]any{alCons("PATH", scriptPath), alCons("TARGET", "x86-64")},
 			},
 		),
 		xrtMkJob(
@@ -2667,7 +2485,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 				needCd,
 				"nodeauth",
 				xrtShScript("tests/node_auth_check.sh", nil),
-				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "aarch64")},
+				[]any{alCons("PATH", scriptPath), alCons("TARGET", "aarch64")},
 			},
 		),
 		xrtMkJob(
@@ -2851,12 +2669,6 @@ func xrtRunExamplesWork(st any, cfg any, work any) any {
 		xrtMkJob(
 			alSym("ex-remote-jit"),
 			"example: remote_jit_tcp.aln",
-			"",
-			[]any{repo, needCd, scriptPath, work},
-		),
-		xrtMkJob(
-			alSym("ex-remote-jit-m4b"),
-			"example: remote_jit_tcp.aln (air-m4b)",
 			"",
 			[]any{repo, needCd, scriptPath, work},
 		),

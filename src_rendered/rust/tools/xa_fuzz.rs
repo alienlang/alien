@@ -1495,11 +1495,11 @@ pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String
         let bp2 = xaf_path_join(td, concat(case_id, "_o2"));
         let lp_opt = xaf_path_join(td, concat(case_id, "_opt.aln"));
         let bp_opt = xaf_path_join(td, concat(case_id, "_opt_o2"));
-        let (ok_c1, m_c1) = xaf_run_cmd(vec![comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1], concat(case_id, " compile -O1"));
+        let (ok_c1, m_c1) = xaf_run_cmd(vec![comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1], concat(case_id, " compile -O1"));
         if ok_c1.is_none() {
             m_c1
         } else {
-            let (ok_c2, m_c2) = xaf_run_cmd(vec![comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2], concat(case_id, " compile -O2"));
+            let (ok_c2, m_c2) = xaf_run_cmd(vec![comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2], concat(case_id, " compile -O2"));
             if ok_c2.is_none() {
                 m_c2
             } else {
@@ -1533,7 +1533,7 @@ pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String
                                         if oko.is_none() {
                                             mo
                                         } else {
-                                            let (okco, mco) = xaf_run_cmd(vec![comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lp_opt, "--out-elf", bp_opt], concat(case_id, " compile opt-O2"));
+                                            let (okco, mco) = xaf_run_cmd(vec![comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lp_opt, "--out-elf", bp_opt], concat(case_id, " compile opt-O2"));
                                             if okco.is_none() {
                                                 mco
                                             } else {
@@ -1587,8 +1587,8 @@ pub fn xaf_verify_pure_case(cfg: XafzCfg, td: String, case_id: String, mode: i64
     let comp = cfg.get("compiler");
     let eval_bin = cfg.get("eval");
     let opt_bin = cfg.get("opt");
-    let c_o1 = (if (mode == 5) { "xa-compile-to-elf-contracts" } else { "xa-compile-to-elf-packed" });
-    let c_o2 = (if (mode == 5) { "xa-compile-to-elf-contracts-o2" } else { "xa-compile-to-elf-o2" });
+    let c_o1 = (if (mode == 5) { "xa-compile-air-m4b-elf-contracts" } else { "xa-compile-air-m4b-elf-packed" });
+    let c_o2 = (if (mode == 5) { "xa-compile-air-m4b-elf-contracts-o2" } else { "xa-compile-air-m4b-elf-o2" });
     let bp1 = xaf_path_join(td, concat(case_id, "_o1"));
     let bp2 = xaf_path_join(td, concat(case_id, "_o2"));
     let lp_opt = xaf_path_join(td, concat(case_id, "_opt.aln"));

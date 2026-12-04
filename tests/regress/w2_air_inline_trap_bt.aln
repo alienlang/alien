@@ -1,11 +1,10 @@
-;; regress: modes=air,air-o2,m4b,a64
+;; regress: modes=o1,o2,a64
 ;; BE-4: frameless leaf functions trapping on inline car or typed-i64 preserve a valid FP chain and print both leaf and caller on AIR backends.
 (def- has-all (s toks)
-  (if (null toks)
-    t
-    (if (< (string-find s (car toks) 0) 0)
-      nil
-      (has-all s (cdr toks)))))
+  (cond
+    ((null toks) t)
+    ((< (string-find s (car toks) 0) 0) nil)
+    (t (has-all s (cdr toks)))))
 
 (def- run-self (fn) (!exec !io)
   (let* ((bin (car (sys-argv)))

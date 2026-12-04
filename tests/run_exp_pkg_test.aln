@@ -6,8 +6,8 @@
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none) and their raising-path regressions
 ;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
 ;;;   fastpaths  cross-library fast-path regressions (tests/exp_lib_fastpaths_test.aln) plus its deleted-cwd
-;;;         exp.fs_safe contract, run from a removed directory (-O1, -O1 GC64K and air-m4b binaries)
-;;; Every suite runs at -O1, -O2, GC64K (-O1/-O2; os: the -O1 binary) and air-m4b. [SKIP] lines printed by a suite
+;;;         exp.fs_safe contract, run from a removed directory (-O1 and -O1 GC64K binaries)
+;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
 (import exp.str :as s)
@@ -110,14 +110,13 @@
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
 
-;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc, 'o2gc (64 KiB GC heap) or 'm4b (portable AIR backend).
+;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc or 'o2gc (64 KiB GC heap).
 (def mode-flags (mode)
   (cond
     ((eq mode 'o1) (list "-O1"))
     ((eq mode 'o2) (list "-O2"))
     ((eq mode 'o1gc) (list "-O1" "--gc-size" "65536"))
-    ((eq mode 'o2gc) (list "-O2" "--gc-size" "65536"))
-    (t (list "--backend" "air-m4b"))))
+    (t (list "-O2" "--gc-size" "65536"))))
 
 ;; Returns the human-readable label of a test mode.
 (def mode-label (mode)
@@ -125,8 +124,7 @@
     ((eq mode 'o1) "-O1")
     ((eq mode 'o2) "-O2")
     ((eq mode 'o1gc) "-O1 GC64K")
-    ((eq mode 'o2gc) "-O2 GC64K")
-    (t "air-m4b")))
+    (t "-O2 GC64K")))
 
 ;; Compiles and runs file's main in every mode of modes (extra CLI flags such as --caps none), requiring marker.
 (def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)
@@ -137,9 +135,9 @@
       (run-modes repo-dir alien label file extra marker (cdr modes)
                  (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
 
-;; The five standard test modes.
+;; The four standard test modes.
 (def all-modes ()
-  (list 'o1 'o2 'o1gc 'o2gc 'm4b))
+  (list 'o1 'o2 'o1gc 'o2gc))
 
 ;; Section pkg: exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc in every mode plus Lean 4 extraction of exp.path.
 (def run-pkg (repo-dir alien tmp-dir tally) (!io !exec)
@@ -170,7 +168,7 @@
 (def deleted-cwd-script ()
   "PATH=/usr/bin:/bin; d=$1; b=$2; shift 2; mkdir -- \"$d\" && cd -- \"$d\" && rmdir -- \"$d\" && exec \"$b\" \"$@\"")
 
-;; Builds tests/exp_lib_fastpaths_test.aln for one backend flag set into bin, as a counted check.
+;; Builds tests/exp_lib_fastpaths_test.aln for one flag set into bin, as a counted check.
 (def build-fastpaths (repo-dir alien label flags bin tally) (!io !exec)
   (run-marker-check repo-dir
     (cat "exp_lib_fastpaths build " label)
@@ -191,17 +189,14 @@
 
 ;; Section fastpaths: the cross-library fast-path regressions in every mode, plus their deleted-cwd contract.
 (def run-fastpaths (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
-  (let ((b1 (sh/path-join tmp-dir "fastpaths_o1"))
-        (b4 (sh/path-join tmp-dir "fastpaths_m4b")))
+  (let ((b1 (sh/path-join tmp-dir "fastpaths_o1")))
     (->> tally
       (run-modes repo-dir alien "exp_lib_fastpaths" "tests/exp_lib_fastpaths_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
       (build-fastpaths repo-dir alien "-O1" (list "-O1") b1)
-      (build-fastpaths repo-dir alien "air-m4b" (list "--backend" "air-m4b") b4)
       (run-deleted-cwd repo-dir tmp-dir "o1" "-O1" b1 nil)
-      (run-deleted-cwd repo-dir tmp-dir "o1gc" "-O1 GC64K" b1 (list "--gc-size" "65536"))
-      (run-deleted-cwd repo-dir tmp-dir "m4b" "air-m4b" b4 nil))))
+      (run-deleted-cwd repo-dir tmp-dir "o1gc" "-O1 GC64K" b1 (list "--gc-size" "65536")))))
 
-;; Builds the exp_script_os suite for one backend flag set into bin, as a counted check.
+;; Builds the exp_script_os suite for one flag set into bin, as a counted check.
 (def build-os (repo-dir alien label flags bin tally) (!io !exec)
   (run-marker-check repo-dir
     (cat "exp_script_os build " label)
@@ -229,18 +224,15 @@
              (_rm (sh/rm-rf td)))
         r))))
 
-;; Section os: builds the exp.sh/exp.bench/exp.testkit suite at -O1, -O2 and air-m4b and runs it in every mode.
+;; Section os: builds the exp.sh/exp.bench/exp.testkit suite at -O1 and -O2 and runs it in every mode.
 (def run-os (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let* ((b1 (sh/path-join tmp-dir "os_o1"))
          (b2 (sh/path-join tmp-dir "os_o2"))
-         (b4 (sh/path-join tmp-dir "os_m4b"))
          (t1 (build-os repo-dir alien "-O1" (list "-O1") b1 tally))
          (t2 (build-os repo-dir alien "-O2" (list "-O2") b2 t1))
-         (t3 (build-os repo-dir alien "air-m4b" (list "--backend" "air-m4b") b4 t2))
-         (t4 (if (sh/file-p b1) (run-os-bin repo-dir "-O1" b1 nil t3) t3))
-         (t5 (if (sh/file-p b2) (run-os-bin repo-dir "-O2" b2 nil t4) t4))
-         (t6 (if (sh/file-p b1) (run-os-bin repo-dir "-O1 GC64K" b1 (list "--gc-size" "65536") t5) t5)))
-    (if (sh/file-p b4) (run-os-bin repo-dir "air-m4b" b4 nil t6) t6)))
+         (t4 (if (sh/file-p b1) (run-os-bin repo-dir "-O1" b1 nil t2) t2))
+         (t5 (if (sh/file-p b2) (run-os-bin repo-dir "-O2" b2 nil t4) t4)))
+    (if (sh/file-p b1) (run-os-bin repo-dir "-O1 GC64K" b1 (list "--gc-size" "65536") t5) t5)))
 
 ;; Runs the requested section (all, pkg, fs, pure, os or fastpaths), returning the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs-ro !exec)

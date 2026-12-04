@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 440 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 441 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2519,13 +2519,17 @@ func xaireFmtLoop(stk XaaeFmtStk, out XaaeStrList) string {
 			return xaireFmtLoop(xairePushSepItems(es, alCons(alCons(0, ")"), rem)), alCons("#(", out))
 		} else if pairp(item) {
 			col := xaireCollectPair(item, nil)
-			return xaireFmtLoop(
-				xairePushSepItems(
-					reverse(alHead(col)),
-					func() any { if (alTail(col) == nil) { return alCons(alCons(0, ")"), rem) }; return alCons(alCons(0, " . "), alCons(alCons(1, alTail(col)), alCons(alCons(0, ")"), rem))) }(),
-				),
-				alCons("(", out),
-			)
+			if ((alTail(col) == nil) && alTruthy(xaireQuoteFormRevP(alHead(col)))) {
+				return xaireFmtLoop(alCons(alCons(1, alHead(alHead(col))), rem), alCons("'", out))
+			} else {
+				return xaireFmtLoop(
+					xairePushSepItems(
+						reverse(alHead(col)),
+						func() any { if (alTail(col) == nil) { return alCons(alCons(0, ")"), rem) }; return alCons(alCons(0, " . "), alCons(alCons(1, alTail(col)), alCons(alCons(0, ")"), rem))) }(),
+					),
+					alCons("(", out),
+				)
+			}
 		} else if vecp(item) {
 			es := xaireVecToList(item)
 			return xaireFmtLoop(xairePushSepItems(es, alCons(alCons(0, ")"), rem)), alCons("#(", out))
@@ -2543,6 +2547,14 @@ func xaireFmtLoop(stk XaaeFmtStk, out XaaeStrList) string {
 			return xaireFmtLoop(rem, alCons(formatSexp(item), out))
 		}
 	}
+}
+
+// True when reversed proper-list elements spell `(quote x)`, which the native printer abbreviates as `'x`.
+func xaireQuoteFormRevP(ritems XaaeAnyList) bool {
+	return (pairp(ritems) &&
+		pairp(alTail(ritems)) &&
+		(alTail(alTail(ritems)) == nil) &&
+		alEq(alHead(alTail(ritems)), alSym("quote")))
 }
 
 // Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.

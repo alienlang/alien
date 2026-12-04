@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Actor counter helper returning monotonically increasing call indices on RPC.
 (def r5-counter ((n i64)) !actors
   (recv-match

@@ -6377,12 +6377,13 @@ def xa_air_rt_core_list_routines():
                 [
                     [sym("cur"), sym("val"), sym("lst")],
                     [sym("out"), sym("val"), sym("acc")],
-                    [sym("sb"), sym("i64"), [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2], 1, 0]]
+                    [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]
                 ],
-                [sym("if"), [sym("!="), sym("sb"), 0], [sym("call-void"), "rt_sb_charge", 1]],
+                [sym("if"), [sym("=="), sym("sb"), 2], [sym("call-void"), "rt_sandbox_tick"]],
                 [
                     sym("while"),
                     [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7], 1],
+                    [sym("if"), [sym("=="), sym("sb"), 2], [sym("call-void"), "rt_sandbox_tick"]],
                     [
                         sym("let"),
                         [
@@ -6399,8 +6400,7 @@ def xa_air_rt_core_list_routines():
                         ],
                         [sym("set!"), sym("out"), [sym("call"), "rt_b_cons", sym("hd"), sym("out")]],
                         [sym("set!"), sym("cur"), sym("tl")]
-                    ],
-                    [sym("if"), [sym("!="), sym("sb"), 0], [sym("call-void"), "rt_sb_charge", 1]]
+                    ]
                 ],
                 [sym("ret"), sym("out")]
             ]
@@ -13410,7 +13410,7 @@ def xa_air_rt_jit_syms_dedup(xs, seen, acc):
             return xa_air_rt_jit_syms_dedup(tail(xs), seen, acc)
 
 # Emits the x86-64 O(1)-stack return-guard and MV-truncation trampoline (`rt_tail_guard`, `rt_tail_guard_ret`,
-# `rt_tail_guard_chk`) onto an xa-asm accumulator, shared by portable AIR (m4b/m4a) and legacy ELF with zero legacy deps.
+# `rt_tail_guard_chk`) onto an xa-asm accumulator.
 # Entry (via jmp after caller epilogue): rdi..r9 = args 0..5, r10 = clo, r11 = target code addr,
 # rax = guard code (0 = MV truncation only, 1..21 = primitive type guard + MV truncation).
 # Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 45-bit exact-order guard state):

@@ -1,5 +1,5 @@
 ;;; tests/air_m4b_jit_driver.aln -- Live x86-64 AIR W^X JIT probes appended to src/xa_compiler_all.aln and built
-;;; with --backend air-m4b by tests/run_air_m4b_jit_selftest.aln: xa-jit-call, Tier-1 xa-jit-sandbox(-stats),
+;;; by tests/run_air_m4b_jit_selftest.aln: xa-jit-call, Tier-1 xa-jit-sandbox(-stats),
 ;;; Tier-2 xa-jit-sandbox-isolated, and defmacro expansion all run through the AIR x86-64 JIT of the host binary.
 
 ;; True iff string s contains sub.

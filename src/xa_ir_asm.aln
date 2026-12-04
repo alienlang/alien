@@ -19,28 +19,6 @@
 ;; String membership set alias for assembler label and routine tables.
 (type xa-ir-str-set (map str bool))
 
-;; Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
-(def make-xa-elfres ((xaerhex str) (xaerbytes i64) (xaercode i64) (xaerdata i64) xaerlabels) -> list
-  (list xaerhex xaerbytes xaercode xaerdata xaerlabels))
-
-;; Extract the hex-encoded ELF image string from an ELF emission result.
-(def xa-elfres-xaerhex ((item list)) -> str (nth 0 item))
-
-;; Extract the total ELF file byte length from an ELF emission result.
-(def xa-elfres-xaerbytes ((item list)) -> i64 (nth 1 item))
-
-;; Extract the .text machine-code byte length from an ELF emission result.
-(def xa-elfres-xaercode ((item list)) -> i64 (nth 2 item))
-
-;; Extract the .data section byte length from an ELF emission result.
-(def xa-elfres-xaerdata ((item list)) -> i64 (nth 3 item))
-
-;; Extract the final label-to-vaddr map from an ELF emission result.
-(def xa-elfres-xaerlabels ((item list)) (nth 4 item))
-
-;; Concatenate two strings using Stage-0-safe fixed-arity cat.
-(def xa-cat2 ((s1 str) (s2 str)) -> str (cat s1 s2))
-
 ;; Concatenate three strings using Stage-0-safe fixed-arity cat.
 (def xa-cat3 ((s1 str) (s2 str) (s3 str)) -> str (cat s1 s2 s3))
 
@@ -82,7 +60,7 @@
 ;; Append two lists, copying only the first rather than building and then copying its reversal.
 (def xa-append-fast ((xs list) (ys list)) -> list (append xs ys))
 
-;; Tail-recursive list-length counter used by IR and Alien-S validation.
+;; Tail-recursive list-length counter used by IR validation.
 (def xa-list-len-loop ((xs list) (acc i64)) -> i64
   (if (null xs) acc (xa-list-len-loop (cdr xs) (fx+ acc 1))))
 
@@ -480,1421 +458,12 @@
 (defmacro xa-emit (mod &rest ops)
   (cons '->> (cons mod (xa-emit-steps-loop ops nil))))
 
-;;; ============================================================================
-;;; Alien-S: small unsafe, non-GC'd systems dialect for writing runtime routines
-;;; ============================================================================
-;;; (xa-sys-fn-onto NAME PARAMS BODY ACC) lowers a routine body (the registry-gated public entry point; the ungated
-;;; emitter xa-sys-emit-routine is for the registry path and the frontend selftest only) to the SAME instruction list `xa-asm` builds (same
-;;; opcodes, same labels), so it can replace hand-written (xa-asm acc (mov-rr ..) ...) lists byte for byte. ACC is the
-;;; LAST argument, so it also works as a step inside (xa-asm acc ...) / (->> acc ...). PARAMS and BODY are quoted data
-;;; (quasiquote for computed label names); BODY = ATTR... STMT...
-;;;   NAME    "label" (no '.')               PARAMS  ((local reg) ...)  locals are bound to EXPLICIT registers
-;;;   ATTR    (result reg) (clobbers reg...) (may-gc)   -- no register allocator: the programmer names registers
-;;; Statements: (set D E) E = reg|int|(load64 p off)|(load8 p off)|(lea p off)|(tls off)|(sym "l")|(sym-val "l");
-;;;   (store64 p off v) (store8 p off v) (tls-store off v); (add|sub|and|or|xor|shl|shr|sar|mul D X); (cmp A B) (test A B);
-;;;   32-bit: (set D (load32 P OFF)) = zero-extending mov r32,[m]; (store32 P OFF V); (ror32 D N<32); (bswap32 D)
-;;;   atomics: (lock-xadd P OFF V) (lock-xchg P OFF V) (lock-cmpxchg P OFF V)  [lock xadd/xchg/cmpxchg qword [P+OFF], V; xadd/xchg write V, cmpxchg compares with and writes rax, flags are usable by jump-if]
-;;;   (neg r) (not r) (shl-cl r) (shr-cl r) (sar-cl r) (mul-wide r) (imul-wide r) (div r) (idiv r) (cqo) (cmov CC D S)
-;;;   (mul3 D S IMM32) (adc D S) (sbb D S) (rep-movsb) (jump-if sign|nosign T) (sign flag after test/arith)
-;;;   (mov32 D S) (syscall) (push r) (pop r) (call-r r [nogc]) (jump-r r [nogc]);
-;;;   indexed memory: (set D (load64x B I)) (set D (load8x B I)) (set D (load32x B I)) (store64x B I V) (store8x B I V) (store32x B I V)  [B + I*8 / B + I / B + I*4];
-;;;   leaf frame: (frame-enter N) ... (frame-leave)  (push rbp; mov rbp,rsp; sub rsp,N ; rbp-relative -N..-8);
-;;;   (alloca N D) scratch below the frame, address in D; (falls-into "next") continue into the next registered routine;
-;;;   (jump T) (jump-if CC T) (call T) (tail-call T) (label L) (entry "global-alias") (ret) (prologue N RAW) (epilogue)
-;;;   (epilogue-tail T) (reg local rN) (extern "name" gc|nogc|fatal) (raw (ir-op operand...));  T = "name" strings
-;;;   (if (CC A B) (then S...) [(else S...)]) (while (CC A B) S...) (loop S...) (break) (continue) (break-if (CC A B))
-;;; CC = eq ne ult uge ule ugt lt ge le gt ovf (jcc o).  (jump-r r fatal): unchecked noreturn indirect jump, allowed in a frame.  Registers: rax rcx rdx rbx rsp rbp rsi rdi r8..r15, heap-ptr=r12, heap-limit=r13.
-;;; WHAT THIS IS: an authoring discipline for TRUSTED compiler source, i.e. a lint that catches the classes of mistakes
-;;; found in review. It is NOT a security boundary and makes no claim against hostile input (its input is the
-;;; compiler's own runtime source), and it is not a verifier of the emitted machine code.
-;;; ENFORCED (each item has regression tests in xa-sys-selftest; nothing else is claimed):
-;;;  * shapes and operand ranges for every op, raw included: register operands 0..15, shift counts 0..63,
-;;;    displacements / compare / arithmetic immediates 32-bit, mov-ri constants in [-2^63, 2^64), no floats;
-;;;  * targets: every call/jump target is a known runtime ABI (xa-sys-abi-*, or an (extern ...) declared at the top
-;;;    level BEFORE its first use) or a label of this routine (labels must start with NAME. ; generated labels cannot
-;;;    be jumped to); unknown targets are rejected;
-;;;  * may-gc: a call/jump to a GC-capable routine (table, any rt_alloc*/rt_gc*/*_alloc* global name, extern gc, and
-;;;    every indirect call-r/jump-r unless written (... nogc), which is an ASSERTION nobody checks) is rejected unless
-;;;    the routine is marked (may-gc). The nogc/fatal ABI entries (tables, and the externs of every routine in
-;;;    xa-sys-ported-routines; xa-sys-fn-onto refuses unregistered routines) are machine-checked by xa-sys-selftest
-;;;    against the emitted runtime call graph, where call-r/jmp-r count as reaching the allocator. rt_fatal and
-;;;    rt_sb_unwind_cstr are axiomatic noreturn roots. NOT checked: that a (may-gc) routine spills and reloads its
-;;;    live pointers, and that caller-saved registers are not live across a call;
-;;;  * clobbers: a written callee-saved register (rbx rsp rbp r12-r15) must be listed in (clobbers ...) (caller-saved
-;;;    ones are rejected in the list). Implicit effects (mul/div/cqo write rax/rdx, syscall rax/rcx/r11, shifts read
-;;;    cl, div reads rdx:rax) are recorded but have NO effect on any check: implicit reads and writes are unchecked;
-;;;  * structured stack discipline: push/pop depth is tracked per path (unreachable paths do not contribute), pop
-;;;    needs a push, depth must be 0 at ret/external jumps/tail-calls/epilogues (local jumps and labels carry a recorded depth, all paths must agree), if arms and loop exits must agree and
-;;;    loop bodies must balance. rsp (and rbp in a prologued routine) may appear only as a destination, a memory base
-;;;    or a compare operand: copying or combining it into another register is rejected for EVERY op, stores with base
-;;;    rsp and lea of rsp are rejected. A routine that writes rsp directly needs (clobbers rsp) and is then on its own;
-;;;  * reachability: a statement after a terminator (ret/jump/tail-call/epilogue/epilogue-tail/jump-r/break/continue/
-;;;    call to a fatal routine) is rejected until the next label, and a routine whose end is reachable is rejected;
-;;;  * frames: (prologue N RAW) appears once at the top level (never inside if/while/loop, never after an (entry) or
-;;;    (frame-enter)); only straight-line FRAMELESS code may precede it (no label/entry, empty push stack, no jump/call/
-;;;    address-of a label of this routine, no write to a callee-saved register without (clobbers ...), no memory access
-;;;    through rbp, which would be the caller's frame); a jump to a machine-checked fatal ABI routine is allowed from
-;;;    inside a frame; (jump-r r fatal) is an UNCHECKED author assertion that every target never returns; N in 3..4096, RAW a multiple of 8
-;;;    (existing hand asm does not 16-byte align frames); rbp is never written; DIRECT rbp-relative accesses (sys and
-;;;    raw) must hit the local slots -40 .. -(8*(N+1)+RAW); ret and any jump/tail-call to a non-local target are
-;;;    rejected in a prologued routine (use (epilogue) / (epilogue-tail T), T outside the routine); the epilogue must
-;;;    be present, and code after it is unreachable. (frame-enter N) is the same discipline for the plain leaf frame
-;;;    (window -N .. -8, left by frame-leave); indexed accesses with an rbp base inside a frame are rejected, and the
-;;;    address (alloca N D) returns is NOT tracked. NOT checked: pointers derived with (lea rbp ..) and then moved or
-;;;    offset through another register;
-;;;  * labels: local labels start with NAME. , no duplicates, no NAME.L<digits>; entry aliases are global, unique and
-;;;    never after a prologue; a routine may not redefine a label already in ACC; routine names may not contain '.'.
-;;;    A collision with a label of a hand-written routine emitted LATER is detected only by the selftest (duplicate
-;;;    labels in the emitted runtime).
-;;; NOT checked: the PARAMS registers and (result r) are documentation plus local-name aliases (distinct registers
-;;; required); `raw` accepts only the same whitelist of straight-line ops as the statements; stack depth, memory
-;;; safety and machine-code correctness are otherwise the author's responsibility.
-;;; Generated labels are NAME.L<n> with a per-routine counter (deterministic).
-;; Map Alien-S register names (rax..r15 plus heap-ptr=r12, heap-limit=r13) to hardware numbers 0..15.
-(def xa-sys-reg-num (nm)
-  (cond
-    ((equal nm "rax") 0)
-    ((equal nm "rcx") 1)
-    ((equal nm "rdx") 2)
-    ((equal nm "rbx") 3)
-    ((equal nm "rsp") 4)
-    ((equal nm "rbp") 5)
-    ((equal nm "rsi") 6)
-    ((equal nm "rdi") 7)
-    ((equal nm "r8") 8)
-    ((equal nm "r9") 9)
-    ((equal nm "r10") 10)
-    ((equal nm "r11") 11)
-    ((equal nm "r12") 12)
-    ((equal nm "r13") 13)
-    ((equal nm "r14") 14)
-    ((equal nm "r15") 15)
-    ((equal nm "heap-ptr") 12)
-    ((equal nm "heap-limit") 13)
-    (t nil)))
-
-;; Convert a non-boolean symbol into its lowercased Alien-S identifier string, or nil otherwise.
-(def xa-sys-sym-name (x)
-  (if (and (symbolp x) (not (null x)) (not (eq x t))) (string-downcase (str x)) nil))
-
-;; Check that an Alien-S numeric literal is a non-float fixnum within the 63-bit signed range.
-(def xa-sys-int-p (v)
-  (and (numberp v) (not (f64p v)) (>= v -4611686018427387904) (<= v 4611686018427387903)))
-
-;; Validate that an Alien-S immediate or displacement fits in a signed 32-bit x86-64 encoding.
-(def xa-sys-i32-p (v)
-  (and (xa-sys-int-p v) (>= v -2147483648) (<= v 2147483647)))
-
-;; Validate that an Alien-S 64-bit shift count is an integer in 0..63.
-(def xa-sys-shift-p (v) (and (xa-sys-int-p v) (>= v 0) (<= v 63)))
-
-;; Validate that an integer register operand is a valid x86-64 GPR index 0..15.
-(def xa-sys-reg-p (v) (and (xa-sys-int-p v) (>= v 0) (<= v 15)))
-
-;; Validate that an Alien-S 64-bit immediate fits in [-2^63, 2^64) and is not an f64.
-(def xa-sys-i64-p (v)
-  (and (numberp v) (not (f64p v)) (>= v (- 0 (* 2147483648 4294967296))) (< v (* 4294967296 4294967296))))
-
-;; Test whether a string begins with a given prefix without allocating slices when too short.
-(def xa-sys-prefix-p ((str1 str) (pfx str)) -> bool
-  (and (>= (len str1) (len pfx)) (equal (sub str1 0 (len pfx)) pfx)))
-
-;; Linear substring search used to classify Alien-S label names and allocator patterns.
-(def xa-sys-contains-loop ((str1 str) (pat str) (i i64)) -> bool
-  (cond
-    ((> (+ i (len pat)) (len str1)) nil)
-    ((equal (sub str1 i (+ i (len pat))) pat) t)
-    (t (xa-sys-contains-loop str1 pat (+ i 1)))))
-
-;; Verify that a label suffix consists solely of ASCII decimal digits (for NAME.L<n> reservation).
-(def xa-sys-digits-p ((str1 str) (i i64)) -> bool
-  (cond
-    ((>= i (len str1)) t)
-    ((and (>= (at str1 i) 48) (<= (at str1 i) 57)) (xa-sys-digits-p str1 (+ i 1)))
-    (t nil)))
-
-;; Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
-(def xa-sys-gen-name-p ((nm str) (pfx str)) -> bool
-  (and (xa-sys-prefix-p nm (cat pfx ".L")) (> (len nm) (+ (len pfx) 2)) (xa-sys-digits-p nm (+ (len pfx) 2))))
-
-;; Look up a local register alias in the Alien-S parameter/reg association list.
-(def xa-sys-env-find ((env list) (nm str))
-  (cond
-    ((null env) nil)
-    ((equal (car (car env)) nm) (nth 1 (car env)))
-    (t (xa-sys-env-find (cdr env) nm))))
-
-;; Resolve an Alien-S register symbol through local aliases first, then hardware register names.
-(def xa-sys-reg-of (x (env list))
-  (let ((nm (xa-sys-sym-name x)))
-    (if (null nm)
-      nil
-      (let ((b (xa-sys-env-find env nm)))
-        (if (null b) (xa-sys-reg-num nm) b)))))
-
-;; Linear membership test over Alien-S keyword, ABI, register, and label lists.
+;; Linear membership test over small keyword, register, and label lists.
 (def (xa-sys-memq a) ((x a) (xs (list a))) -> bool
   (cond
     ((null xs) nil)
     ((equal (car xs) x) t)
     (t (xa-sys-memq x (cdr xs)))))
-
-;; Tail-recursively reverse-append a prefix list onto a tail list for Alien-S state updates.
-(def (xa-sys-revapp a) ((acc (list a)) (tail (list a))) -> (list a)
-  (if (null acc) tail (xa-sys-revapp (cdr acc) (cons (car acc) tail))))
-
-;; compile state: (steps ctr err env written may-gc loops used defined pro prefix clobbers externs epilogue
-;;                 frame-bytes depth reachable nest window-top falls-into label-depth-table rbp-unframed-use)   [slots 0..21]
-;; Slots added after the original layout are NAMED (never a bare literal, so two features cannot silently share one):
-;; xa-sys-slot-falls = 19, xa-sys-slot-ldepth = 20, xa-sys-slot-rbpuse = 21 (set when memory is addressed through rbp with no frame yet); xa-sys-state-size is the length of the initial state in xa-sys-compile.
-;; tests/alien_s_selftest.aln asserts the names are distinct, in range, and that no bare 19/20 slot index appears here.
-;; Named index (19) of the falls-into target slot in the 22-element Alien-S compile state.
-(def xa-sys-slot-falls () 19)
-;; Named index (20) of the local-label push-depth table in the Alien-S compile state.
-(def xa-sys-slot-ldepth () 20)
-;; Named index (21) recording unframed rbp memory reads so a later prologue rejects them.
-(def xa-sys-slot-rbpuse () 21)
-;; Named index (22) recording an explicit (caller-frame lo hi) window for frameless rbp stores.
-(def xa-sys-slot-cframe () 22)
-;; Expected tuple length (23) of the Alien-S compile state vector, verified by selftest.
-(def xa-sys-state-size () 23)
-;; Tail-recursively rebuild the Alien-S compile state list with one slot replaced.
-(def xa-sys-st-set-loop (xs i v k acc)
-  (if (equal k i)
-    (xa-sys-revapp acc (cons v (cdr xs)))
-    (xa-sys-st-set-loop (cdr xs) i v (+ k 1) (cons (car xs) acc))))
-
-;; Functionally update a single numbered slot in the immutable Alien-S compile state.
-(def xa-sys-st-set (st i v) (xa-sys-st-set-loop st i v 0 nil))
-
-;; Record the first Alien-S lint/compile error in state slot 2 while preserving earlier errors.
-(def xa-sys-err (st msg) (if (null (nth 2 st)) (xa-sys-st-set st 2 msg) st))
-
-;; Prepend one lowered IR step or frame marker onto the Alien-S state's step list.
-(def xa-sys-emit (st step) (xa-sys-st-set st 0 (cons step (nth 0 st))))
-
-;; Build a zero-operand numeric-opcode IR instruction list for Alien-S emission.
-(def xa-sys-op0 (mn) (list (xa-op-id mn)))
-
-;; Build a one-operand numeric-opcode IR instruction list for Alien-S emission.
-(def xa-sys-op1 (mn a) (list (xa-op-id mn) a))
-
-;; Build a two-operand numeric-opcode IR instruction list for Alien-S emission.
-(def xa-sys-op2 (mn a b) (list (xa-op-id mn) a b))
-
-;; Build a three-operand numeric-opcode IR instruction list for Alien-S emission.
-(def xa-sys-op3 (mn a b c) (list (xa-op-id mn) a b c))
-
-;; Verify an Alien-S form is a proper nil-terminated list before inspecting its head or length.
-(def xa-sys-proper-p (f) (xa-asm-proper-list-p f))
-
-;; Extract the lowercased operator name of a well-formed Alien-S S-expression statement.
-(def xa-sys-head (f)
-  (if (and (pairp f) (xa-sys-proper-p f)) (xa-sys-sym-name (car f)) nil))
-
-;; label operand: a string (build computed names with quasiquote/cat in the calling emitter), else nil
-(def xa-sys-lbl-op (x) (if (stringp x) x nil))
-
-;; Format a deterministic per-routine generated control-flow label NAME.L<n>.
-(def xa-sys-gen-label (st n) (cat (nth 10 st) ".L" (str n)))
-
-;; ---- known routine ABIs ----
-;; "gc" = may allocate / collect; "nogc" = never reaches rt_alloc/rt_gc; "fatal" = never returns to its caller
-;; (error exit). Every nogc and fatal entry is machine-checked against the emitted runtime by xa-sys-selftest;
-;; the two roots are axioms (rt_fatal prints and exit_group(1)s or unwinds to a catch frame; rt_sb_unwind_cstr
-;; restores the sandbox host context). A routine may also declare (extern "x" nogc|fatal|gc) in its own body: the
-;; selftest verifies the registered routines' nogc/fatal externs the same way.
-;; Return the built-in table of runtime routines known to allocate or trigger GC.
-(def xa-sys-abi-gc-names ()
-  (list "rt_alloc" "rt_alloc_big" "rt_alloc_cell" "rt_alloc_clo" "rt_alloc_large" "rt_alloc_retry" "rt_alloc_slow"
-        "rt_gc" "rt_gc_copy" "rt_gc_chkmin" "rt_gc_major" "rt_gc_msz" "rt_b_cons" "rt_cons_slow"))
-
-;; Return the built-in table of runtime helpers machine-checked to never reach GC.
-(def xa-sys-abi-nogc-names ()
-  (list "rt_b_car" "rt_b_cdr" "rt_b_cadr" "rt_b_cddr" "rt_b_caar" "rt_b_cdar" "rt_ret_nil" "rt_ret_t"))
-
-;; Return the axiomatic noreturn fatal error roots (rt_fatal and rt_sb_unwind_cstr).
-(def xa-sys-abi-fatal-roots () (list "rt_fatal" "rt_sb_unwind_cstr"))
-
-;; Return built-in error helper routines machine-checked to never return to callers.
-(def xa-sys-abi-fatal-helpers ()
-  (list "rt_err_pair" "rt_sandbox_fuel_err" "rt_bytes_notstr" "rt_prim_oob" "rt_io_err" "rt_os_notstr" "rt_sandbox_mem_err" "rt_ux_notnum"))
-
-;; Heuristically classify any rt_alloc*, rt_gc*, or *_alloc* runtime label as GC-capable.
-(def xa-sys-gc-by-name-p (nm)
-  (or (xa-sys-prefix-p nm "rt_alloc") (xa-sys-prefix-p nm "rt_gc") (xa-sys-contains-loop nm "_alloc" 0)))
-
-;; Look up a routine's static GC/nogc/fatal ABI classification from the built-in tables.
-(def xa-sys-abi-static (nm)
-  (cond
-    ((xa-sys-memq nm (xa-sys-abi-gc-names)) "gc")
-    ((xa-sys-memq nm (xa-sys-abi-fatal-roots)) "fatal")
-    ((xa-sys-gc-by-name-p nm) "gc")
-    ((xa-sys-memq nm (xa-sys-abi-nogc-names)) "nogc")
-    ((xa-sys-memq nm (xa-sys-abi-fatal-helpers)) "fatal")
-    (t nil)))
-
-;; Look up a routine's ABI classification from per-routine (extern ...) declarations.
-(def xa-sys-abi-extern (nm xs)
-  (cond
-    ((null xs) nil)
-    ((equal (car (car xs)) nm) (nth 1 (car xs)))
-    (t (xa-sys-abi-extern nm (cdr xs)))))
-
-;; Resolve a target label's effective ABI class (static tables first, then local externs).
-(def xa-sys-abi-of (nm st)
-  (let ((g (xa-sys-abi-static nm)))
-    (if (null g) (xa-sys-abi-extern nm (nth 12 st)) g)))
-
-;; Reject calls or jumps to GC-capable routines unless the enclosing Alien-S routine declares (may-gc).
-(def xa-sys-check-gc (st g what)
-  (if (and (equal g "gc") (null (nth 5 st)))
-    (xa-sys-err st (cat "call to GC-capable routine " what " from a routine not marked (may-gc)"))
-    st))
-
-;; Test whether a label string belongs to the current Alien-S routine (prefixed with NAME.).
-(def xa-sys-local-p (x st) (xa-sys-prefix-p x (cat (nth 10 st) ".")))
-
-;; register a call/jump target (local labels are never classified by name)
-(def xa-sys-target-st (x st)
-  (cond
-    ((not (stringp x)) (xa-sys-err st "bad call/jump target"))
-    ((xa-sys-local-p x st) (xa-sys-st-set st 7 (cons x (nth 7 st))))
-    (t (let ((g (xa-sys-abi-of x st)))
-         (if (null g)
-           (xa-sys-st-set st 7 (cons x (nth 7 st)))
-           (xa-sys-check-gc st g x))))))
-
-;; Validate and return a call/jump target operand string for Alien-S emission.
-(def xa-sys-target-op (x) (xa-sys-lbl-op x))
-
-;; ---- condition codes ----
-;; Translate an Alien-S condition keyword (eq/ult/lt/ovf/...) to the x86-64 IR condition code.
-(def xa-sys-cc (nm)
-  (cond
-    ((equal nm "eq") "e")
-    ((equal nm "ne") "ne")
-    ((equal nm "ult") "b")
-    ((equal nm "uge") "ae")
-    ((equal nm "ule") "be")
-    ((equal nm "ugt") "a")
-    ((equal nm "lt") "l")
-    ((equal nm "ge") "ge")
-    ((equal nm "le") "le")
-    ((equal nm "gt") "g")
-    ((equal nm "ovf") "o")
-    (t nil)))
-
-;; Translate an Alien-S condition keyword to its negated x86-64 IR condition code for branch inversion.
-(def xa-sys-cc-inv (nm)
-  (cond
-    ((equal nm "eq") "ne")
-    ((equal nm "ne") "e")
-    ((equal nm "ult") "ae")
-    ((equal nm "uge") "b")
-    ((equal nm "ule") "a")
-    ((equal nm "ugt") "be")
-    ((equal nm "lt") "ge")
-    ((equal nm "ge") "l")
-    ((equal nm "le") "g")
-    ((equal nm "gt") "le")
-    ((equal nm "ovf") "no")
-    (t nil)))
-
-;; Validate that a raw condition-code string is one of the 14 supported x86-64 Jcc/CMOVcc codes.
-(def xa-sys-cc-raw-p (c)
-  (xa-sys-memq c (list "o" "no" "b" "ae" "e" "ne" "be" "a" "s" "ns" "l" "ge" "le" "g")))
-
-;; ---- the single checked instruction emitter (statements and raw both go through it) ----
-;; operand roles: r register, i 32-bit imm, I 64-bit imm, d 32-bit displacement, s shift 0..63, t 32-bit tls offset,
-;; l label string, c condition-code string
-(def xa-sys-spec (mn)
-  (cond
-    ((equal mn "mov-rr") "rr")
-    ((equal mn "mov-ri") "rI")
-    ((equal mn "mov-rm") "rrd")
-    ((equal mn "mov-mr") "rdr")
-    ((equal mn "mov-mr8") "rdr")
-    ((equal mn "movzx-rm8") "rrd")
-    ((equal mn "lea-rm") "rrd")
-    ((equal mn "lea-rip") "rl")
-    ((equal mn "mov-rrip") "rl")
-    ((equal mn "mov-rgs") "rt")
-    ((equal mn "mov-gsr") "tr")
-    ((equal mn "mov-rm32") "rrd")
-    ((equal mn "mov-mr32") "rdr")
-    ((xa-sys-memq mn (list "lock-xadd-mr" "lock-xchg-mr" "lock-cmpxchg-mr")) "rdr")
-    ((equal mn "ror-ri32") "rk")
-    ((equal mn "bswap32") "r")
-    ((xa-sys-memq mn (list "mov-rx64" "mov-xr64" "movzx-rx8" "mov-xr8" "mov-rx32" "mov-xr32")) "rrr")
-    (t (xa-sys-spec2 mn))))
-
-;; Return the operand-role format string for ALU, shift, unary, and zero-operand Alien-S ops.
-(def xa-sys-spec2 (mn)
-  (cond
-    ((xa-sys-memq mn (list "add-ri" "sub-ri" "and-ri" "or-ri" "xor-ri" "cmp-ri" "test-ri")) "ri")
-    ((xa-sys-memq mn (list "add-rr" "sub-rr" "and-rr" "or-rr" "xor-rr" "cmp-rr" "test-rr" "imul-rr" "mov-rr32"
-                           "popcnt-rr" "bsf-rr" "bsr-rr" "adc-rr" "sbb-rr"))
-     "rr")
-    ((xa-sys-memq mn (list "shl-ri" "shr-ri" "sar-ri")) "rs")
-    ((equal mn "imul-rri") "rri")
-    ((equal mn "cmovcc") "crr")
-    ((xa-sys-memq mn (list "neg-r" "not-r" "push" "pop" "shl-rcl" "shr-rcl" "sar-rcl" "mul-r" "imul-r" "div-r" "idiv-r"
-                           "call-r" "jmp-r"))
-     "r")
-    ((xa-sys-memq mn (list "cqo" "syscall" "rep-movsb")) "")
-    (t nil)))
-
-;; Validate one lowered operand against its single-character role code (r/i/I/d/s/k/t/l/c).
-(def xa-sys-arg-bad (c a)
-  (cond
-    ((equal c "r") (not (xa-sys-reg-p a)))
-    ((equal c "i") (not (xa-sys-i32-p a)))
-    ((equal c "I") (not (xa-sys-i64-p a)))
-    ((equal c "d") (not (xa-sys-i32-p a)))
-    ((equal c "s") (not (xa-sys-shift-p a)))
-    ((equal c "k") (not (and (xa-sys-shift-p a) (<= a 31))))
-    ((equal c "t") (not (xa-sys-i32-p a)))
-    ((equal c "l") (not (stringp a)))
-    ((equal c "c") (not (and (stringp a) (xa-sys-cc-raw-p a))))
-    (t t)))
-
-;; Scan lowered operands against an op's spec string, returning the first failing index or nil.
-(def xa-sys-args-bad-at (spec args i)
-  (cond
-    ((null args) (if (equal i (len spec)) nil i))
-    ((>= i (len spec)) i)
-    ((xa-sys-arg-bad (sub spec i (+ i 1)) (car args)) i)
-    (t (xa-sys-args-bad-at spec (cdr args) (+ i 1)))))
-
-;; write class: which registers an op writes
-(def xa-sys-first-write-ops ()
-  (list "mov-rr" "mov-ri" "mov-rm" "movzx-rm8" "lea-rm" "lea-rip" "mov-rrip" "mov-rgs" "add-ri" "add-rr" "sub-ri"
-        "sub-rr" "and-ri" "and-rr" "or-ri" "or-rr" "xor-ri" "xor-rr" "shl-ri" "shr-ri" "sar-ri" "imul-rr" "imul-rri"
-        "neg-r" "not-r" "pop" "shl-rcl" "shr-rcl" "sar-rcl" "mov-rr32" "popcnt-rr" "bsf-rr" "bsr-rr" "mov-rx64"
-        "movzx-rx8" "mov-rx32" "mov-rm32" "ror-ri32" "bswap32" "adc-rr" "sbb-rr"))
-
-;; Return the list of hardware register indices (explicit and implicit) modified by an IR instruction.
-(def xa-sys-writes (mn args)
-  (cond
-    ((xa-sys-memq mn (xa-sys-first-write-ops)) (list (car args)))
-    ((equal mn "cmovcc") (list (nth 1 args)))
-    ((xa-sys-memq mn (list "lock-xadd-mr" "lock-xchg-mr")) (list (nth 2 args)))
-    ((equal mn "lock-cmpxchg-mr") (list 0))
-    ((xa-sys-memq mn (list "mul-r" "imul-r" "div-r" "idiv-r")) (list 0 2))
-    ((equal mn "cqo") (list 2))
-    ((equal mn "rep-movsb") (list 1 6 7))
-    ((equal mn "syscall") (list 0 1 11))
-    (t nil)))
-
-;; Mark every register in a write list as modified in the Alien-S compile state.
-(def xa-sys-written-all (st rs)
-  (if (null rs) st (xa-sys-written-all (xa-sys-written st (car rs)) (cdr rs))))
-
-;; Record a modified register and reject writes to rbp once a prologue/frame is active.
-(def xa-sys-written (st r)
-  (cond
-    ((and (equal r 5) (nth 9 st)) (xa-sys-err st "writes rbp inside a routine with a prologue (the frame pointer is fixed)"))
-    ((xa-sys-memq r (nth 4 st)) st)
-    (t (xa-sys-st-set st 4 (cons r (nth 4 st))))))
-
-;; memory roles: (base-index off-index kind)
-(def xa-sys-memrole (mn)
-  (cond
-    ((equal mn "mov-rm") (list 1 2 "load"))
-    ((equal mn "movzx-rm8") (list 1 2 "load"))
-    ((equal mn "mov-mr") (list 0 1 "store"))
-    ((equal mn "mov-mr8") (list 0 1 "store"))
-    ((equal mn "lea-rm") (list 1 2 "lea"))
-    ((equal mn "mov-rm32") (list 1 2 "load"))
-    ((equal mn "mov-mr32") (list 0 1 "store"))
-    ((xa-sys-memq mn (list "lock-xadd-mr" "lock-xchg-mr" "lock-cmpxchg-mr")) (list 0 1 "store"))
-    ((equal mn "mov-rx64") (list 1 nil "load"))
-    ((equal mn "movzx-rx8") (list 1 nil "load"))
-    ((equal mn "mov-xr64") (list 0 nil "store"))
-    ((equal mn "mov-xr8") (list 0 nil "store"))
-    ((equal mn "mov-rx32") (list 1 nil "load"))
-    ((equal mn "mov-xr32") (list 0 nil "store"))
-    (t nil)))
-
-;; index of a register operand whose VALUE is copied into another register / pushed
-;; Enforce Alien-S memory safety rules: forbid rsp stores/lea, frameless rbp stores/lea (unless caller-frame bounded), and out-of-window or indexed rbp accesses.
-(def xa-sys-mem-err (what mn args st)
-  (let ((r (xa-sys-memrole mn)))
-    (if (null r)
-      nil
-      (let ((b (nth (nth 0 r) args)) (off (if (null (nth 1 r)) nil (nth (nth 1 r) args))) (k (nth 2 r)))
-        (cond
-          ((and (equal b 4) (equal k "store")) (cat what ": stores through rsp are rejected (the return address lives there)"))
-          ((and (equal b 4) (equal k "lea")) (cat what ": lea of rsp is rejected (stack aliasing)"))
-          ((and (equal b 5) (null (nth 9 st)) (or (equal k "store") (equal k "lea")))
-           (let ((cf (nth (xa-sys-slot-cframe) st)))
-             (cond
-               ((null cf)
-                (cat what
-                  (if (equal k "lea")
-                    ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)"
-                    ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)")))
-               ((null off)
-                (cat what ": an indexed store with an rbp base in a frameless routine cannot be window-checked (rejected)"))
-               ((not (and (>= off (car cf)) (<= off (cdr cf))))
-                (cat what
-                  (if (equal k "lea")
-                    ": rbp lea offset outside the declared caller-frame window"
-                    ": rbp store offset outside the declared caller-frame window")))
-               (t nil))))
-          ((and (equal b 5) (nth 9 st) (null off))
-           (cat what ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)"))
-          ((and (equal b 5) (nth 9 st) (not (and (<= off (nth 18 st)) (>= off (- 0 (nth 14 st))))))
-           (cat what ": rbp offset outside the prologue's local slots (-40 .. -frame)"))
-          (t nil))))))
-
-;; a memory operand based on rbp while no frame exists addresses the CALLER's frame: remember it (a later prologue rejects it)
-(def xa-sys-note-rbp (mn args st)
-  (let ((r (xa-sys-memrole mn)))
-    (if (and (not (null r)) (equal (nth (nth 0 r) args) 5) (null (nth 9 st)))
-      (xa-sys-st-set st (xa-sys-slot-rbpuse) t)
-      st)))
-
-;; operand index that is the destination register of OP (nil: none; implicit destinations are not operands)
-(def xa-sys-dest-idx (mn)
-  (cond
-    ((xa-sys-memq mn (xa-sys-first-write-ops)) 0)
-    ((equal mn "cmovcc") 1)
-    (t nil)))
-
-;; Recognize flag-only compare/test ops whose register reads do not copy rsp/rbp values.
-(def xa-sys-compare-op-p (mn) (xa-sys-memq mn (list "cmp-ri" "cmp-rr" "test-ri" "test-rr")))
-
-;; STRUCTURAL rule: rsp and rbp may appear as a register operand only as the destination,
-;; as a memory base (the memory checks above then apply), in a compare, or (for frameless rbp) in push;
-;; every other read is rejected so no op can copy or combine it into another register.
-(def xa-sys-copy-scan (spec args i mn st)
-  (cond
-    ((null args) nil)
-    ((and (equal (sub spec i (+ i 1)) "r")
-          (or (equal (car args) 4)
-              (and (equal (car args) 5) (or (nth 9 st) (not (equal mn "push")))))
-          (not (equal i (xa-sys-dest-idx mn)))
-          (not (and (xa-sys-memrole mn) (equal i (nth 0 (xa-sys-memrole mn)))))
-          (not (xa-sys-compare-op-p mn)))
-     t)
-    (t (xa-sys-copy-scan spec (cdr args) (+ i 1) mn st))))
-
-;; Return an error message if an instruction leaks rsp (or framed rbp) into another register.
-(def xa-sys-copy-err (what mn args st)
-  (if (xa-sys-copy-scan (xa-sys-spec mn) args 0 mn st)
-    (cat what ": copying rsp (or rbp in a prologued routine) into another register is rejected")
-    nil))
-
-;; Update the tracked push/pop stack depth for push/pop ops and reject stack underflow.
-(def xa-sys-depth-st (mn st)
-  (cond
-    ((equal mn "push") (xa-sys-st-set st 15 (+ (nth 15 st) 1)))
-    ((equal mn "pop")
-     (if (<= (nth 15 st) 0)
-       (xa-sys-err st "pop without a matching push")
-       (xa-sys-st-set st 15 (- (nth 15 st) 1))))
-    (t st)))
-
-;; Single checked Alien-S instruction gateway enforcing spec, ranges, memory, copy, write, and push rules.
-(def xa-sys-emit-op (what mn args st)
-  (let* ((spec (xa-sys-spec mn))
-         (bad (if (null spec) nil (xa-sys-args-bad-at spec args 0))))
-    (cond
-      ((null spec) (xa-sys-err st (cat what ": op " mn " is not supported")))
-      ((not (null bad)) (xa-sys-err st (cat what ": operand " (str bad) " of " mn " is missing, out of range or has the wrong type")))
-      ((not (null (xa-sys-mem-err what mn args st))) (xa-sys-err st (xa-sys-mem-err what mn args st)))
-      ((not (null (xa-sys-copy-err what mn args st))) (xa-sys-err st (xa-sys-copy-err what mn args st)))
-      (t (xa-sys-emit (xa-sys-depth-st mn (xa-sys-written-all (xa-sys-note-rbp mn args st) (xa-sys-writes mn args))) (cons (xa-op-id mn) args))))))
-
-;; ---- statements ----
-;; Verify that the tracked push/pop stack depth is zero before a frame exit or external transfer.
-(def xa-sys-need-depth0 (st what)
-  (if (equal (nth 15 st) 0)
-    nil
-    (xa-sys-err st (cat what ": needs an empty push stack (control flow must not depend on stack contents)"))))
-
-;; Resolve a register or local-alias token against the current Alien-S state environment.
-(def xa-sys-r (x st) (xa-sys-reg-of x (nth 3 st)))
-
-;; Lower (set D (load64|load32|load8|lea P OFF)) with 32-bit displacement validation.
-(def xa-sys-h-set-mem (d mn e st)
-  (let ((p (xa-sys-r (nth 1 e) st))
-        (off (nth 2 e)))
-    (if (and (equal (xa-list-len e) 3) (not (null p)) (numberp off))
-      (if (xa-sys-i32-p off)
-        (xa-sys-emit-op (xa-sys-head e) mn (list d p off) st)
-        (xa-sys-err st (cat (xa-sys-head e) ": displacement is not a 32-bit integer")))
-      (xa-sys-err st (cat (xa-sys-head e) ": expected (" (xa-sys-head e) " <reg> <int offset>)")))))
-
-;; Lower indexed memory loads (load64x/load32x/load8x) into scaled SIB IR instructions.
-(def xa-sys-h-set-idx (d mn e st)
-  (let ((b (xa-sys-r (nth 1 e) st)) (i (xa-sys-r (nth 2 e) st)))
-    (if (and (equal (xa-list-len e) 3) (not (null b)) (not (null i)))
-      (xa-sys-emit-op (xa-sys-head e) mn (list d b i) st)
-      (xa-sys-err st (cat (xa-sys-head e) ": expected (" (xa-sys-head e) " <base reg> <index reg>)")))))
-
-;; Lower RIP-relative symbol address/value loads (sym/sym-val) into lea-rip or mov-rrip.
-(def xa-sys-h-set-lbl (d mn e st)
-  (let ((l (xa-sys-lbl-op (nth 1 e))))
-    (if (and (equal (xa-list-len e) 2) (not (null l)))
-      (xa-sys-emit-op (xa-sys-head e) mn (list d l) st)
-      (xa-sys-err st (cat (xa-sys-head e) ": expected a label")))))
-
-;; Dispatch compound RHS expressions of (set D ...) covering loads, lea, RIP symbols, and TLS.
-(def xa-sys-h-set-pair (d e st)
-  (let ((h (xa-sys-head e)))
-    (cond
-      ((equal h "load64") (xa-sys-h-set-mem d "mov-rm" e st))
-      ((equal h "load8") (xa-sys-h-set-mem d "movzx-rm8" e st))
-      ((equal h "lea") (xa-sys-h-set-mem d "lea-rm" e st))
-      ((equal h "load64x") (xa-sys-h-set-idx d "mov-rx64" e st))
-      ((equal h "load8x") (xa-sys-h-set-idx d "movzx-rx8" e st))
-      ((equal h "load32x") (xa-sys-h-set-idx d "mov-rx32" e st))
-      ((equal h "sym") (xa-sys-h-set-lbl d "lea-rip" e st))
-      ((equal h "sym-val") (xa-sys-h-set-lbl d "mov-rrip" e st))
-      ((and (equal h "tls") (equal (xa-list-len e) 2) (xa-sys-i32-p (nth 1 e)))
-       (xa-sys-emit-op "tls" "mov-rgs" (list d (nth 1 e)) st))
-      ((equal h "tls") (xa-sys-err st "tls: expected (tls <32-bit integer offset>)"))
-      ((equal h "load32") (xa-sys-h-set-mem d "mov-rm32" e st))
-      (t (xa-sys-err st "set: unknown expression op")))))
-
-;; Lower the RHS of (set D E) across 64-bit immediates, compound memory/TLS ops, and registers.
-(def xa-sys-h-set-expr (d e st)
-  (cond
-    ((or (numberp e) (f64p e))
-     (if (xa-sys-i64-p e)
-       (xa-sys-emit-op "set" "mov-ri" (list d e) st)
-       (xa-sys-err st "set: immediate must be an integer in [-2^63, 2^64)")))
-    ((pairp e) (xa-sys-h-set-pair d e st))
-    (t (let ((s (xa-sys-r e st)))
-         (if (null s)
-           (xa-sys-err st "set: bad register name")
-           (xa-sys-emit-op "set" "mov-rr" (list d s) st))))))
-
-;; Validate and lower an Alien-S (set <reg> <expr>) assignment statement.
-(def xa-sys-h-set (f st)
-  (let ((d (xa-sys-r (nth 1 f) st)))
-    (cond
-      ((not (equal (xa-list-len f) 3)) (xa-sys-err st "set: expected (set <reg> <expr>)"))
-      ((null d) (xa-sys-err st "set: bad register name"))
-      (t (xa-sys-h-set-expr d (nth 2 f) st)))))
-
-;; Validate and lower base+disp32 stores and LOCK atomic memory updates (store64/32/8, lock-*).
-(def xa-sys-h-store (mn f st)
-  (let* ((p (xa-sys-r (nth 1 f) st))
-         (v (xa-sys-r (nth 3 f) st)))
-    (cond
-      ((not (and (equal (xa-list-len f) 4) (not (null p)) (numberp (nth 2 f)) (not (null v))))
-       (xa-sys-err st (cat (xa-sys-head f) ": expected (" (xa-sys-head f) " <reg> <int offset> <reg>)")))
-      ((not (xa-sys-i32-p (nth 2 f))) (xa-sys-err st (cat (xa-sys-head f) ": displacement is not a 32-bit integer")))
-      (t (xa-sys-emit-op (xa-sys-head f) mn (list p (nth 2 f) v) st)))))
-
-;; Validate and lower indexed stores (store64x/store32x/store8x) using base and index registers.
-(def xa-sys-h-store-idx (mn f st)
-  (let* ((b (xa-sys-r (nth 1 f) st)) (i (xa-sys-r (nth 2 f) st)) (v (xa-sys-r (nth 3 f) st)))
-    (if (and (equal (xa-list-len f) 4) (not (null b)) (not (null i)) (not (null v)))
-      (xa-sys-emit-op (xa-sys-head f) mn (list b i v) st)
-      (xa-sys-err st (cat (xa-sys-head f) ": expected (" (xa-sys-head f) " <base reg> <index reg> <reg>)")))))
-
-;; Validate and lower a GS-segment TLS store (tls-store <disp32> <reg>).
-(def xa-sys-h-tls-store (f st)
-  (let ((v (xa-sys-r (nth 2 f) st)))
-    (if (and (equal (xa-list-len f) 3) (xa-sys-i32-p (nth 1 f)) (not (null v)))
-      (xa-sys-emit-op "tls-store" "mov-gsr" (list (nth 1 f) v) st)
-      (xa-sys-err st "tls-store: expected (tls-store <32-bit integer offset> <reg>)"))))
-
-;; two-operand arithmetic / compare (A op= X) with a register or immediate X
-(def xa-sys-h-arith (mn-rr mn-ri write f st)
-  (let* ((d (xa-sys-r (nth 1 f) st))
-         (x (nth 2 f))
-         (rx (xa-sys-r x st))
-         (what mn-rr))
-    (cond
-      ((or (not (equal (xa-list-len f) 3)) (null d))
-       (xa-sys-err st (cat (xa-sys-head f) ": expected (" (xa-sys-head f) " <reg> <reg|int>) with a valid register")))
-      ((numberp x)
-       (if (xa-sys-i32-p x)
-         (xa-sys-emit-op what mn-ri (list d x) st)
-         (xa-sys-err st (cat what ": immediate is not a 32-bit integer"))))
-      ((null rx) (xa-sys-err st (cat what ": bad register name")))
-      (t (xa-sys-emit-op what mn-rr (list d rx) st)))))
-
-;; Validate and lower constant-count 64-bit shift statements (shl/shr/sar) with shift in 0..63.
-(def xa-sys-h-shift (mn f st)
-  (let ((d (xa-sys-r (nth 1 f) st)))
-    (cond
-      ((not (and (equal (xa-list-len f) 3) (not (null d))))
-       (xa-sys-err st (cat (xa-sys-head f) ": expected (" (xa-sys-head f) " <reg> <int 0..63>)")))
-      ((not (xa-sys-shift-p (nth 2 f))) (xa-sys-err st (cat (xa-sys-head f) ": shift count must be an integer in 0..63")))
-      (t (xa-sys-emit-op (xa-sys-head f) mn (list d (nth 2 f)) st)))))
-
-;; Validate and lower 32-bit immediate rotate-right (ror32) with count in 0..31.
-(def xa-sys-h-ror32 (f st)
-  (let ((d (xa-sys-r (nth 1 f) st)))
-    (cond
-      ((not (and (equal (xa-list-len f) 3) (not (null d))))
-       (xa-sys-err st "ror32: expected (ror32 <reg> <int 0..31>)"))
-      ((not (and (xa-sys-shift-p (nth 2 f)) (<= (nth 2 f) 31))) (xa-sys-err st "ror32: rotate count must be an integer in 0..31"))
-      (t (xa-sys-emit-op "ror32" "ror-ri32" (list d (nth 2 f)) st)))))
-
-;; Validate and lower two-operand signed multiply into imul-rr or imul-rri (D = D * imm32).
-(def xa-sys-h-mul (f st)
-  (let* ((d (xa-sys-r (nth 1 f) st))
-         (x (nth 2 f))
-         (rx (xa-sys-r x st)))
-    (cond
-      ((or (not (equal (xa-list-len f) 3)) (null d)) (xa-sys-err st "mul: expected (mul <reg> <reg|int>)"))
-      ((and (numberp x) (not (xa-sys-i32-p x))) (xa-sys-err st "mul: immediate is not a 32-bit integer"))
-      ((numberp x) (xa-sys-emit-op "mul" "imul-rri" (list d d x) st))
-      ((null rx) (xa-sys-err st "mul: bad register name"))
-      (t (xa-sys-emit-op "mul" "imul-rr" (list d rx) st)))))
-
-;; (mul3 D S IMM): D = S * IMM (imul r64, r/m64, imm32)
-(def xa-sys-h-mul3 (f st)
-  (let ((d (xa-sys-r (nth 1 f) st))
-        (sr (xa-sys-r (nth 2 f) st))
-        (x (nth 3 f)))
-    (if (and (equal (xa-list-len f) 4) (not (null d)) (not (null sr)) (xa-sys-i32-p x))
-      (xa-sys-emit-op "mul3" "imul-rri" (list d sr x) st)
-      (xa-sys-err st "mul3: expected (mul3 <reg> <reg> <32-bit integer>)"))))
-
-;; one-register statements: (neg r) (not r) (shl-cl r) ... (mul-wide r) (div r)
-(def xa-sys-h-reg1 (mn f st)
-  (let ((r (xa-sys-r (nth 1 f) st)))
-    (if (and (equal (xa-list-len f) 2) (not (null r)))
-      (xa-sys-emit-op (xa-sys-head f) mn (list r) st)
-      (xa-sys-err st (cat (xa-sys-head f) ": expected (" (xa-sys-head f) " <reg>)")))))
-
-;; Validate and lower zero-operand Alien-S statements (cqo, syscall, rep-movsb).
-(def xa-sys-h-reg0 (mn f st)
-  (if (equal (xa-list-len f) 1)
-    (xa-sys-emit-op (xa-sys-head f) mn nil st)
-    (xa-sys-err st (cat (xa-sys-head f) ": takes no operands"))))
-
-;; Validate and lower two-register Alien-S statements (adc, sbb, mov32).
-(def xa-sys-h-reg2 (mn f st)
-  (let ((d (xa-sys-r (nth 1 f) st)) (s (xa-sys-r (nth 2 f) st)))
-    (if (and (equal (xa-list-len f) 3) (not (null d)) (not (null s)))
-      (xa-sys-emit-op (xa-sys-head f) mn (list d s) st)
-      (xa-sys-err st (cat (xa-sys-head f) ": expected (" (xa-sys-head f) " <reg> <reg>)")))))
-
-;; Validate and lower conditional register move (cmov <cc> D S), rejecting ovf.
-(def xa-sys-h-cmov (f st)
-  (let ((cc (xa-sys-cc (xa-sys-sym-name (nth 1 f))))
-        (d (xa-sys-r (nth 2 f) st))
-        (s (xa-sys-r (nth 3 f) st)))
-    (if (and (equal (xa-list-len f) 4) (not (null cc)) (not (equal (xa-sys-sym-name (nth 1 f)) "ovf")) (not (null d)) (not (null s)))
-      (xa-sys-emit-op "cmov" "cmovcc" (list cc d s) st)
-      (xa-sys-err st "cmov: expected (cmov <cc> <reg> <reg>)"))))
-
-;; Validate and lower (push r) and (pop r) through the depth-tracked checked emitter.
-(def xa-sys-h-pushpop (mn f st)
-  (let ((r (xa-sys-r (nth 1 f) st)))
-    (if (and (equal (xa-list-len f) 2) (not (null r)))
-      (xa-sys-emit-op (xa-sys-head f) mn (list r) st)
-      (xa-sys-err st (cat (xa-sys-head f) ": expected a register")))))
-
-;; Check whether an indirect call/jump form carries the trailing nogc assertion flag.
-(def xa-sys-flag-nogc-p (f n)
-  (and (equal (xa-list-len f) n) (equal (xa-sys-sym-name (nth (- n 1) f)) "nogc")))
-
-;; indirect (call-r r [nogc]) / (jump-r r [nogc|fatal]): the target is unknown, so it counts as GC-capable unless nogc
-;; Check whether an indirect jump form carries the trailing unchecked fatal assertion flag.
-(def xa-sys-flag-fatal-p (f)
-  (and (equal (xa-list-len f) 3) (equal (xa-sys-sym-name (nth 2 f)) "fatal")))
-
-;; (jump-r r fatal): an indirect jump the author ASSERTS never returns (every target is a fatal routine); unlike the
-;; machine-checked fatal ABI entries this claim is NOT verified. It is the only indirect jump allowed in a frame.
-(def xa-sys-h-indirect (mn f st)
-  (let ((r (xa-sys-r (nth 1 f) st)))
-    (cond
-      ((not (and (not (null r)) (or (equal (xa-list-len f) 2) (xa-sys-flag-nogc-p f 3)
-                                    (and (equal mn "jmp-r") (xa-sys-flag-fatal-p f)))))
-       (xa-sys-err st (cat (xa-sys-head f) ": expected (" (xa-sys-head f) " <reg> [nogc])")))
-      ((and (equal mn "jmp-r") (nth 9 st) (not (xa-sys-flag-fatal-p f)))
-       (xa-sys-err st "jump-r in a routine with a prologue (use (epilogue) first, or (jump-r r fatal))"))
-      ((and (equal mn "jmp-r") (not (null (xa-sys-need-depth0 st "jump-r")))) (xa-sys-need-depth0 st "jump-r"))
-      (t (let ((st2 (xa-sys-emit-op (xa-sys-head f) mn (list r)
-                      (if (or (xa-sys-flag-nogc-p f 3) (xa-sys-flag-fatal-p f)) st
-                        (xa-sys-check-gc st "gc" (cat "(" (xa-sys-head f) " ...) indirect target"))))))
-           (if (equal mn "jmp-r") (xa-sys-dead st2) st2))))))
-
-;; a jump to an external (known-ABI) routine from a prologued routine would leave the frame without the epilogue
-;; a jump to ANY non-local target (an external routine, the routine's own name, an entry alias) from a prologued
-;; routine would leave or restart the frame without the epilogue
-(def xa-sys-leaves-frame-p (x st)
-  (and (nth 9 st) (stringp x) (not (xa-sys-local-p x st)) (not (equal (xa-sys-abi-of x st) "fatal"))))
-
-;; Mark subsequent straight-line Alien-S statements unreachable until the next label or entry.
-(def xa-sys-dead (st) (xa-sys-st-set st 16 nil))
-
-;; Validate and lower direct (call T) and (jump T), checking GC ABI, frame exit, depth, and reachability.
-(def xa-sys-h-call (mn f st)
-  (let* ((st0 (xa-sys-target-st (nth 1 f) st))
-         (o (xa-sys-target-op (nth 1 f)))
-         (st1 (if (and (equal mn "jmp") (not (null o)) (equal (xa-list-len f) 2))
-                (xa-sys-jump-depth st0 o (xa-sys-head f))
-                st0)))
-    (cond
-      ((or (not (equal (xa-list-len f) 2)) (null o))
-       (xa-sys-err st1 (cat (xa-sys-head f) ": expected (" (xa-sys-head f) " <target>)")))
-      ((not (null (nth 2 st1))) st1)
-      ((and (equal mn "jmp") (xa-sys-leaves-frame-p o st))
-       (xa-sys-err st1 "jump to an external routine from a routine with a prologue (use (epilogue) first)"))
-      ((equal mn "jmp") (xa-sys-dead (xa-sys-emit st1 (xa-sys-op1 mn o))))
-      ((equal (xa-sys-abi-of o st1) "fatal") (xa-sys-dead (xa-sys-emit st1 (xa-sys-op1 mn o))))
-      (t (xa-sys-emit st1 (xa-sys-op1 mn o))))))
-
-;; Lower (tail-call T) as a direct jump while rejecting it inside framed routines.
-(def xa-sys-h-tail-call (f st)
-  (if (nth 9 st)
-    (xa-sys-err st "tail-call in a routine with a prologue (use (epilogue) first)")
-    (xa-sys-h-call "jmp" f st)))
-
-;; Extend Alien-S condition codes with sign/nosign flag tests for (jump-if ...) statements.
-(def xa-sys-jcc (nm)
-  (cond
-    ((equal nm "sign") "s")
-    ((equal nm "nosign") "ns")
-    (t (xa-sys-cc nm))))
-
-;; Validate and lower conditional (jump-if <cc> T) with target ABI, depth-merge, and frame-exit checks.
-(def xa-sys-h-jump-if (f st)
-  (let* ((cc (xa-sys-jcc (xa-sys-sym-name (nth 1 f))))
-         (st0 (xa-sys-target-st (nth 2 f) st))
-         (o (xa-sys-target-op (nth 2 f)))
-         (st1 (if (and (not (null o)) (equal (xa-list-len f) 3)) (xa-sys-jump-depth st0 o "jump-if") st0)))
-    (cond
-      ((not (equal (xa-list-len f) 3)) (xa-sys-err st "jump-if: expected (jump-if <cc> <target>)"))
-      ((null cc) (xa-sys-err st "jump-if: bad condition code"))
-      ((null o) (xa-sys-err st1 "jump-if: bad target"))
-      ((not (null (nth 2 st1))) st1)
-      ((xa-sys-leaves-frame-p o st) (xa-sys-err st1 "jump to an external routine from a routine with a prologue (use (epilogue) first)"))
-      (t (xa-sys-emit st1 (xa-sys-op2 "jcc" cc o))))))
-
-;; Validate and lower frameless (ret), requiring empty push stack and marking subsequent code dead.
-(def xa-sys-h-ret (f st)
-  (cond
-    ((not (equal (xa-list-len f) 1)) (xa-sys-err st "ret: takes no operands"))
-    ((nth 9 st) (xa-sys-err st "ret in a routine with a prologue (use (epilogue))"))
-    ((not (null (xa-sys-need-depth0 st "ret"))) (xa-sys-need-depth0 st "ret"))
-    (t (xa-sys-dead (xa-sys-emit st (xa-sys-op0 "ret"))))))
-
-;; Validate and lower (epilogue) for prologued GC frames, recording epilogue presence and ending reachability.
-(def xa-sys-h-epilogue (f st)
-  (cond
-    ((not (equal (xa-list-len f) 1)) (xa-sys-err st "epilogue: takes no operands"))
-    ((null (nth 9 st)) (xa-sys-err st "epilogue without a prologue"))
-    ((not (equal (nth 18 st) -40)) (xa-sys-err st "epilogue after frame-enter (use frame-leave)"))
-    ((not (null (xa-sys-need-depth0 st "epilogue"))) (xa-sys-need-depth0 st "epilogue"))
-    (t (xa-sys-dead (xa-sys-emit (xa-sys-st-set st 13 t) (list 'epi))))))
-
-;; (epilogue-tail T): pop the frame and jump to T (the frame-pop-then-tail-jump idiom)
-(def xa-sys-h-epilogue-tail (f st)
-  (let* ((st1 (xa-sys-target-st (nth 1 f) st))
-         (o (xa-sys-target-op (nth 1 f))))
-    (cond
-      ((not (and (equal (xa-list-len f) 2) (not (null o)))) (xa-sys-err st1 "epilogue-tail: expected (epilogue-tail <target>)"))
-      ((null (nth 9 st)) (xa-sys-err st1 "epilogue-tail without a prologue"))
-      ((not (equal (nth 18 st) -40)) (xa-sys-err st1 "epilogue-tail after frame-enter (use frame-leave)"))
-      ((xa-sys-local-p o st) (xa-sys-err st1 "epilogue-tail: the target must be outside the routine (frame code after the pop would run without a frame)"))
-      ((not (null (xa-sys-need-depth0 st1 "epilogue-tail"))) (xa-sys-need-depth0 st1 "epilogue-tail"))
-      (t (xa-sys-dead (xa-sys-emit (xa-sys-emit (xa-sys-st-set st1 13 t) (list 'epinr)) (xa-sys-op1 "jmp" o)))))))
-
-;; Reset Alien-S control-flow state to reachable at push depth 0 for a new global entry point.
-(def xa-sys-label-live (st)
-  (xa-sys-st-set (xa-sys-st-set st 16 t) 15 0))
-
-;; Stack depth across LOCAL jumps (slot (xa-sys-slot-ldepth) = ((label depth) ...)): a jump or jump-if to a local label records the push
-;; depth it arrives with (or must equal the depth another path recorded); the label then continues at that depth, so a
-;; value pushed on one path may be popped after the merge. Every path into a label must agree; any other transfer
-;; (external jump, tail-call, ret, epilogue, ...) still needs an empty push stack.
-;; Look up a local label's recorded incoming push-stack depth in the label-depth table.
-(def xa-sys-ld-find (tbl l)
-  (cond
-    ((null tbl) nil)
-    ((equal (nth 0 (car tbl)) l) (car tbl))
-    (t (xa-sys-ld-find (cdr tbl) l))))
-
-;; Record or verify the incoming push-stack depth for local jumps, or require depth 0 externally.
-(def xa-sys-jump-depth (st o what)
-  (cond
-    ((not (and (stringp o) (xa-sys-local-p o st)))
-     (let ((d0 (xa-sys-need-depth0 st what))) (if (null d0) st d0)))
-    (t (let ((e (xa-sys-ld-find (nth (xa-sys-slot-ldepth) st) o)))
-         (cond
-           ((null e) (xa-sys-st-set st (xa-sys-slot-ldepth) (cons (list o (nth 15 st)) (nth (xa-sys-slot-ldepth) st))))
-           ((equal (nth 1 e) (nth 15 st)) st)
-           (t (xa-sys-err st (cat what ": push depth differs from another path into " o))))))))
-
-;; Reconcile fallthrough and branch-target push-stack depths when defining a local label.
-(def xa-sys-label-depth (st l)
-  (let ((e (xa-sys-ld-find (nth (xa-sys-slot-ldepth) st) l)))
-    (cond
-      ((null e)
-       (if (nth 16 st)
-         (xa-sys-st-set st (xa-sys-slot-ldepth) (cons (list l (nth 15 st)) (nth (xa-sys-slot-ldepth) st)))
-         (xa-sys-st-set (xa-sys-st-set st 15 0) (xa-sys-slot-ldepth) (cons (list l 0) (nth (xa-sys-slot-ldepth) st)))))
-      ((not (nth 16 st)) (xa-sys-st-set st 15 (nth 1 e)))
-      ((equal (nth 1 e) (nth 15 st)) st)
-      (t (xa-sys-err st (cat "label " l ": push depth differs from another path into it"))))))
-
-;; Validate and define a routine-local NAME.* label, enforcing uniqueness, naming, and depth agreement.
-(def xa-sys-h-label (f st)
-  (let ((l (xa-sys-lbl-op (nth 1 f)))
-        (pfx (cat (nth 10 st) ".")))
-    (cond
-      ((not (and (equal (xa-list-len f) 2) (not (null l)))) (xa-sys-err st "label: expected (label \"name\")"))
-      ((not (xa-sys-prefix-p l pfx)) (xa-sys-err st (cat "label: local labels must start with " pfx)))
-      ((xa-sys-gen-name-p l (nth 10 st)) (xa-sys-err st (cat "label: " l " is reserved for generated labels (NAME.L<digits>)")))
-      ((xa-sys-memq l (nth 8 st)) (xa-sys-err st (cat "label: duplicate label " l)))
-      (t (let ((st2 (xa-sys-label-depth st l)))
-           (if (null (nth 2 st2))
-             (xa-sys-emit (xa-sys-st-set (xa-sys-st-set st2 8 (cons l (nth 8 st2))) 16 t) (xa-sys-op1 "label" l))
-             st2))))))
-
-;; (entry "name"): a second GLOBAL label at the current address (e.g. rt_b_null / rt_b_not share one body)
-(def xa-sys-h-entry (f st)
-  (let ((l (xa-sys-lbl-op (nth 1 f))))
-    (cond
-      ((not (and (equal (xa-list-len f) 2) (not (null l)))) (xa-sys-err st "entry: expected (entry \"name\")"))
-      ((equal (len l) 0) (xa-sys-err st "entry: the name may not be empty"))
-      ((nth 9 st) (xa-sys-err st "entry after a prologue is rejected (an alias would enter the frame code without a frame)"))
-      ((xa-sys-contains-loop l "." 0) (xa-sys-err st "entry: a global entry name may not contain '.'"))
-      ((xa-sys-memq l (nth 8 st)) (xa-sys-err st (cat "entry: duplicate label " l)))
-      ((and (nth 16 st) (not (null (xa-sys-need-depth0 st "entry")))) (xa-sys-need-depth0 st "entry"))
-      (t (xa-sys-emit (xa-sys-label-live (xa-sys-st-set st 8 (cons l (nth 8 st)))) (xa-sys-op1 "label" l))))))
-
-;; steps (newest first) that name a label of this routine in ANY operand (jmp, jcc, call, lea-rip, mov-rrip, ...); used to keep
-;; frameless code before a prologue free of references into the framed region
-(def xa-sys-step-names-local-p (args nm)
-  (cond
-    ((null args) nil)
-    ((and (stringp (car args)) (xa-sys-prefix-p (car args) (cat nm "."))) t)
-    (t (xa-sys-step-names-local-p (cdr args) nm))))
-
-;; Detect any pre-prologue step referencing a local label so frameless prefixes stay straight-line.
-(def xa-sys-local-jump-before-p (steps nm)
-  (cond
-    ((null steps) nil)
-    ((and (pairp (car steps)) (xa-sys-step-names-local-p (cdr (car steps)) nm)) t)
-    (t (xa-sys-local-jump-before-p (cdr steps) nm))))
-
-;; Validate and emit a GC-safe (prologue N RAW) frame setup, rejecting unsafe pre-prologue prefixes.
-(def xa-sys-h-prologue (f st)
-  (let ((n (nth 1 f)) (raw (nth 2 f)))
-    (cond
-      ((not (and (equal (xa-list-len f) 3) (xa-sys-int-p n) (xa-sys-int-p raw)))
-       (xa-sys-err st "prologue: expected (prologue <nslots> <rawbytes>)"))
-      ((not (equal (nth 17 st) 0)) (xa-sys-err st "prologue: only valid at the top level of a routine (not inside if/while/loop)"))
-      ((not (null (nth 9 st))) (xa-sys-err st "prologue must appear once (and not after frame-enter)"))
-      ((not (null (cdr (nth 8 st)))) (xa-sys-err st "prologue: no label or entry may precede it (frameless code before the prologue must be straight-line)"))
-      ((not (equal (nth 15 st) 0)) (xa-sys-err st "prologue: needs an empty push stack"))
-      ((xa-sys-local-jump-before-p (nth 0 st) (nth 10 st)) (xa-sys-err st "prologue: a jump, call or address-of a local label before the prologue could skip it"))
-      ((not (null (xa-sys-clobber-bad (nth 4 st) st)))
-       (xa-sys-err st "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)"))
-      ((not (null (nth (xa-sys-slot-cframe) st)))
-       (xa-sys-err st "prologue: incompatible with (caller-frame ...)"))
-      ((nth (xa-sys-slot-rbpuse) st)
-       (xa-sys-err st "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)"))
-      ((or (< n 3) (> n 4096)) (xa-sys-err st "prologue: nslots must be in 3..4096"))
-      ((or (< raw 0) (> raw 1048576) (not (equal (mod raw 8) 0)))
-       (xa-sys-err st "prologue: rawbytes must be a multiple of 8 in 0..1048576"))
-      (t (xa-sys-emit (xa-sys-st-set (xa-sys-st-set (xa-sys-st-set st 9 t) 14 (+ (* 8 (+ n 1)) raw)) 18 -40) (list 'pro n raw))))))
-
-;; (frame-enter N): the leaf frame  push rbp; mov rbp,rsp; sub rsp,N  (no saved registers, no GC marker);
-;; rbp-relative accesses must hit -N .. -8. Left with (frame-leave).
-(def xa-sys-h-frame-enter (f st)
-  (let ((n (nth 1 f)))
-    (cond
-      ((not (and (equal (xa-list-len f) 2) (xa-sys-int-p n))) (xa-sys-err st "frame-enter: expected (frame-enter <bytes>)"))
-      ((not (equal (xa-list-len (nth 0 st)) 1)) (xa-sys-err st "frame-enter must be the first statement (and appear once)"))
-      ((not (null (nth (xa-sys-slot-cframe) st))) (xa-sys-err st "frame-enter: incompatible with (caller-frame ...)"))
-      ((or (< n 8) (> n 1048576) (not (equal (mod n 8) 0))) (xa-sys-err st "frame-enter: bytes must be a multiple of 8 in 8..1048576"))
-      (t (xa-sys-emit (xa-sys-emit (xa-sys-emit (xa-sys-st-set (xa-sys-st-set (xa-sys-st-set st 9 t) 14 n) 18 -8)
-                                                (xa-sys-op1 "push" 5))
-                                   (xa-sys-op2 "mov-rr" 5 4))
-                      (xa-sys-op2 "sub-ri" 4 n))))))
-
-;; Validate and emit the leaf-frame teardown (mov rsp,rbp; pop rbp; ret) matching frame-enter.
-(def xa-sys-h-frame-leave (f st)
-  (cond
-    ((not (equal (xa-list-len f) 1)) (xa-sys-err st "frame-leave: takes no operands"))
-    ((not (equal (nth 18 st) -8)) (xa-sys-err st "frame-leave without a frame-enter"))
-    ((not (null (xa-sys-need-depth0 st "frame-leave"))) (xa-sys-need-depth0 st "frame-leave"))
-    (t (xa-sys-dead (xa-sys-emit (xa-sys-emit (xa-sys-emit (xa-sys-st-set st 13 t) (xa-sys-op2 "mov-rr" 4 5)) (xa-sys-op1 "pop" 5))
-                                 (xa-sys-op0 "ret"))))))
-
-;; (alloca N dst): reserve N bytes of scratch below the frame and put its address in dst (the only way to take a
-;; stack address; the pointer's later use is NOT checked)
-(def xa-sys-h-alloca (f st)
-  (let ((n (nth 1 f)) (d (xa-sys-r (nth 2 f) st)))
-    (cond
-      ((not (and (equal (xa-list-len f) 3) (xa-sys-int-p n) (not (null d)))) (xa-sys-err st "alloca: expected (alloca <bytes> <reg>)"))
-      ((null (nth 9 st)) (xa-sys-err st "alloca: only inside a frame (prologue / frame-enter)"))
-      ((or (equal d 4) (equal d 5)) (xa-sys-err st "alloca: the destination may not be rsp/rbp"))
-      ((or (< n 8) (> n 1048576) (not (equal (mod n 8) 0))) (xa-sys-err st "alloca: bytes must be a multiple of 8 in 8..1048576"))
-      (t (xa-sys-emit (xa-sys-emit (xa-sys-written st d) (xa-sys-op2 "sub-ri" 4 n)) (xa-sys-op2 "mov-rr" d 4))))))
-
-;; (falls-into "name"): the routine intentionally continues into the next registered routine (no code emitted)
-(def xa-sys-h-falls-into (f st)
-  (cond
-    ((not (and (equal (xa-list-len f) 2) (stringp (nth 1 f)))) (xa-sys-err st "falls-into: expected (falls-into \"name\")"))
-    ((nth 9 st) (xa-sys-err st "falls-into in a routine with a frame"))
-    ((not (null (xa-sys-need-depth0 st "falls-into"))) (xa-sys-need-depth0 st "falls-into"))
-    (t (xa-sys-dead (xa-sys-st-set (xa-sys-emit st (list 'falls (nth 1 f))) (xa-sys-slot-falls) (nth 1 f))))))
-
-;; Bind a fresh local alias name to an existing hardware register in the Alien-S environment.
-(def xa-sys-h-reg (f st)
-  (let ((nm (xa-sys-sym-name (nth 1 f)))
-        (r (xa-sys-r (nth 2 f) st)))
-    (if (and (equal (xa-list-len f) 3) (not (null nm)) (null (xa-sys-reg-num nm)) (not (null r))
-             (null (xa-sys-env-find (nth 3 st) nm)))
-      (xa-sys-st-set st 3 (cons (list nm r) (nth 3 st)))
-      (xa-sys-err st "reg: expected (reg <new-name> <register>)"))))
-
-;; (extern "name" gc|nogc|fatal): declare an external routine's ABI BEFORE its first use. gc is conservative;
-;; nogc/fatal are claims that xa-sys-selftest verifies against the emitted runtime for every registered routine.
-(def xa-sys-h-extern (f st)
-  (let ((g (xa-sys-sym-name (nth 2 f))))
-    (cond
-      ((not (equal (nth 17 st) 0)) (xa-sys-err st "extern: only valid at the top level of a routine (not inside if/while/loop)"))
-      ((not (and (equal (xa-list-len f) 3) (stringp (nth 1 f)) (xa-sys-memq g (list "gc" "nogc" "fatal"))))
-       (xa-sys-err st "extern: expected (extern \"name\" gc|nogc|fatal)"))
-      ((not (null (xa-sys-abi-static (nth 1 f)))) (xa-sys-err st (cat "extern: " (nth 1 f) " already has a known ABI")))
-      ((xa-sys-local-p (nth 1 f) st) (xa-sys-err st "extern: a local label cannot be declared extern"))
-      ((not (null (xa-sys-abi-extern (nth 1 f) (nth 12 st)))) (xa-sys-err st (cat "extern: " (nth 1 f) " is already declared")))
-      ((xa-sys-memq (nth 1 f) (nth 7 st)) (xa-sys-err st (cat "extern: " (nth 1 f) " must be declared before its first use")))
-      (t (xa-sys-st-set st 12 (cons (list (nth 1 f) g) (nth 12 st)))))))
-
-;; Escape hatch emitting a whitelisted straight-line IR op through the full Alien-S safety checker.
-(def xa-sys-h-raw (f st)
-  (let* ((r (nth 1 f))
-         (mn (if (equal (xa-list-len f) 2) (xa-sys-head r) nil)))
-    (cond
-      ((null mn) (xa-sys-err st "raw: expected (raw (<ir-op> operand...))"))
-      ((or (null (xa-sys-spec mn)) (equal mn "call-r") (equal mn "jmp-r"))
-       (xa-sys-err st (cat "raw: op " mn " is not allowed (control flow, labels and ops the checker cannot analyse are rejected)")))
-      (t (xa-sys-emit-op "raw" mn (cdr r) st)))))
-
-;; ---- structured control flow (mutually recursive with xa-sys-forms) ----
-;; Emit an unconditional internal jump used when lowering structured Alien-S control flow.
-(def xa-sys-jmp-to (l st) (xa-sys-emit st (xa-sys-op1 "jmp" l)))
-
-;; Emit a compiler-generated label used when lowering structured Alien-S if/while/loop constructs.
-(def xa-sys-lbl-at (l st) (xa-sys-emit st (xa-sys-op1 "label" l)))
-
-;; Emit an inverted conditional branch to skip an Alien-S if-arm or exit a while-loop.
-(def xa-sys-jcc-inv (c l st)
-  (xa-sys-emit st (xa-sys-op2 "jcc" (xa-sys-cc-inv (xa-sys-head c)) l)))
-
-;; Validate structured control-flow comparison shapes (cc A B), rejecting flag-only ovf.
-(def xa-sys-cond-ok-p (c)
-;; ovf is a flag test for jump-if / cmov after an arithmetic op; in if/while/break-if the condition is `cmp A B` first, so it is rejected there
-  (and (equal (xa-list-len c) 3) (not (null (xa-sys-cc (xa-sys-head c)))) (not (equal (xa-sys-head c) "ovf"))))
-
-;; Lower a structured (cc A B) comparison condition into cmp-rr or cmp-ri.
-(def xa-sys-emit-cond (c st)
-  (if (xa-sys-cond-ok-p c)
-    (xa-sys-h-arith "cmp-rr" "cmp-ri" nil (cons 'cmp (cdr c)) st)
-    (xa-sys-err st "bad condition: expected (eq|ne|ult|uge|ule|ugt|lt|ge|le|gt A B)")))
-
-;; Validate that an Alien-S (if cond (then ...) [(else ...)]) form has well-formed arm wrappers.
-(def xa-sys-if-shape-ok-p (f)
-  (let ((th (nth 2 f)) (el (nth 3 f)) (n (xa-list-len f)))
-    (and (>= n 3) (<= n 4) (equal (xa-sys-head th) "then")
-         (or (equal n 3) (equal (xa-sys-head el) "else")))))
-
-;; merge the two arms of an if: unreachable arms do not contribute a depth
-(def xa-sys-if-merge (st r1 d1 r2 d2 d0)
-  (cond
-    ((and r1 r2)
-     (if (equal d1 d2)
-       (xa-sys-st-set (xa-sys-st-set st 16 t) 15 d1)
-       (xa-sys-err st "if: the arms leave different push depths")))
-    (r1 (xa-sys-st-set (xa-sys-st-set st 16 t) 15 d1))
-    (r2 (xa-sys-st-set (xa-sys-st-set st 16 t) 15 d2))
-    (t (xa-sys-st-set (xa-sys-st-set st 16 nil) 15 d0))))
-
-;; Lower a nested statement block while incrementing/restoring nesting depth to guard top-level-only ops.
-(def xa-sys-arm (forms st)
-  (let ((n0 (nth 17 st)))
-    (xa-sys-st-set (xa-sys-forms forms (xa-sys-st-set st 17 (+ n0 1))) 17 n0)))
-
-;; Lower structured Alien-S (if ...) with generated labels and merged push-depth/reachability tracking.
-(def xa-sys-h-if (f st0)
-  (if (or (null (xa-sys-if-shape-ok-p f)) (null (xa-sys-cond-ok-p (nth 1 f))))
-    (xa-sys-err st0 "if: expected (if (cc a b) (then stmt...) [(else stmt...)])")
-    (let* ((c (nth 1 f))
-           (n (nth 1 st0))
-           (d0 (nth 15 st0))
-           (lend (xa-sys-gen-label st0 n))
-           (lelse (xa-sys-gen-label st0 (+ n 1)))
-           (has-else (equal (xa-list-len f) 4))
-           (st1 (xa-sys-st-set st0 1 (+ n 2)))
-           (st2 (xa-sys-emit-cond c st1))
-           (st3 (xa-sys-jcc-inv c (if has-else lelse lend) st2))
-           (st4 (xa-sys-arm (cdr (nth 2 f)) st3)))
-      (if has-else
-        (let* ((r1 (nth 16 st4))
-               (d1 (nth 15 st4))
-               (st5 (xa-sys-st-set (xa-sys-st-set (if r1 (xa-sys-jmp-to lend st4) st4) 15 d0) 16 t))
-               (st6 (xa-sys-lbl-at lelse st5))
-               (st7 (xa-sys-arm (cdr (nth 3 f)) st6)))
-          (xa-sys-if-merge (xa-sys-lbl-at lend st7) r1 d1 (nth 16 st7) (nth 15 st7) d0))
-        (xa-sys-if-merge (xa-sys-lbl-at lend st4) (nth 16 st4) (nth 15 st4) t d0 d0)))))
-
-;; loop stack entry: (break-label continue-label entry-depth exit-depth broke)
-(def xa-sys-push-loop (st brk cont exit0)
-  (xa-sys-st-set st 6 (cons (list brk cont (nth 15 st) exit0 nil) (nth 6 st))))
-
-;; Tail-recursively replace one field in the active loop descriptor tuple.
-(def xa-sys-loop-upd-loop (xs i v k acc)
-  (if (equal k i)
-    (xa-sys-revapp acc (cons v (cdr xs)))
-    (xa-sys-loop-upd-loop (cdr xs) i v (+ k 1) (cons (car xs) acc))))
-
-;; Update one field of the innermost active loop descriptor on the Alien-S loop stack.
-(def xa-sys-loop-upd (st i v)
-  (xa-sys-st-set st 6 (cons (xa-sys-loop-upd-loop (car (nth 6 st)) i v 0 nil) (cdr (nth 6 st)))))
-
-;; leave a loop: the body end (if reachable) must be balanced; the state after the loop is its exit state
-(def xa-sys-pop-loop (st kind)
-  (let* ((top (car (nth 6 st)))
-         (entry (nth 2 top))
-         (st1 (if (and (nth 16 st) (not (equal (nth 15 st) entry)))
-                (xa-sys-err st "loop body leaves a net push/pop")
-                st))
-         (st2 (xa-sys-st-set st1 6 (cdr (nth 6 st1)))))
-    (if (equal kind "while")
-      (xa-sys-st-set (xa-sys-st-set st2 16 t) 15 entry)
-      (xa-sys-st-set (xa-sys-st-set st2 16 (nth 4 top)) 15 (if (nth 4 top) (nth 3 top) entry)))))
-
-;; Lower structured Alien-S (while (cc A B) ...) with balanced push-depth checking.
-(def xa-sys-h-while (f st0)
-  (if (or (< (xa-list-len f) 2) (null (xa-sys-cond-ok-p (nth 1 f))))
-    (xa-sys-err st0 "while: expected (while (cc a b) stmt...)")
-    (let* ((c (nth 1 f))
-           (n (nth 1 st0))
-           (ltop (xa-sys-gen-label st0 n))
-           (lend (xa-sys-gen-label st0 (+ n 1)))
-           (st1 (xa-sys-lbl-at ltop (xa-sys-st-set st0 1 (+ n 2))))
-           (st2 (xa-sys-jcc-inv c lend (xa-sys-emit-cond c st1)))
-           (st3 (xa-sys-arm (cdr (cdr f)) (xa-sys-push-loop st2 lend ltop (nth 15 st2))))
-           (st4 (xa-sys-lbl-at lend (xa-sys-jmp-to ltop st3))))
-      (xa-sys-pop-loop st4 "while"))))
-
-;; Lower infinite Alien-S (loop ...) whose post-loop reachability depends on break/break-if exits.
-(def xa-sys-h-loop (f st0)
-  (let* ((n (nth 1 st0))
-         (ltop (xa-sys-gen-label st0 n))
-         (lend (xa-sys-gen-label st0 (+ n 1)))
-         (st1 (xa-sys-lbl-at ltop (xa-sys-st-set st0 1 (+ n 2))))
-         (st2 (xa-sys-arm (cdr f) (xa-sys-push-loop st1 lend ltop nil)))
-         (st3 (xa-sys-lbl-at lend (xa-sys-jmp-to ltop st2))))
-    (xa-sys-pop-loop st3 "loop")))
-
-;; record a loop exit at the current depth; all exits of one loop must agree
-(def xa-sys-note-exit (st what)
-  (let* ((top (car (nth 6 st))) (ex (nth 3 top)))
-    (if (and ex (not (equal ex (nth 15 st))))
-      (xa-sys-err st (cat what ": push depth differs from the other exits of the loop"))
-      (xa-sys-loop-upd (xa-sys-loop-upd st 3 (nth 15 st)) 4 t))))
-
-;; Lower (break) and (continue) against the innermost loop while enforcing consistent exit/entry push depths.
-(def xa-sys-h-break (idx f st)
-  (cond
-    ((not (equal (xa-list-len f) 1)) (xa-sys-err st (cat (xa-sys-head f) ": takes no operands")))
-    ((null (nth 6 st)) (xa-sys-err st (cat (xa-sys-head f) ": outside of a loop")))
-    ((and (equal idx 1) (not (equal (nth 15 st) (nth 2 (car (nth 6 st))))))
-     (xa-sys-err st "continue: push depth differs from the loop entry"))
-    ((equal idx 1) (xa-sys-dead (xa-sys-jmp-to (nth 1 (car (nth 6 st))) st)))
-    (t (let ((st1 (xa-sys-note-exit st "break")))
-         (xa-sys-dead (xa-sys-jmp-to (nth 0 (car (nth 6 st))) st1))))))
-
-;; Lower conditional loop exit (break-if (cc A B)) and record its push depth on the loop descriptor.
-(def xa-sys-h-break-if (f st)
-  (cond
-    ((or (not (equal (xa-list-len f) 2)) (null (xa-sys-cond-ok-p (nth 1 f))))
-     (xa-sys-err st "break-if: expected (break-if (cc a b))"))
-    ((null (nth 6 st)) (xa-sys-err st "break-if: outside of a loop"))
-    (t (let ((st1 (xa-sys-note-exit st "break-if")))
-         (xa-sys-emit (xa-sys-emit-cond (nth 1 f) st1)
-                      (xa-sys-op2 "jcc" (xa-sys-cc (xa-sys-head (nth 1 f))) (nth 0 (car (nth 6 st)))))))))
-
-;; Primary Alien-S statement dispatcher covering assignments, stores, atomics, ALU, shifts, and multiplies.
-(def xa-sys-form-a (h f st)
-  (cond
-    ((equal h "set") (xa-sys-h-set f st))
-    ((equal h "store64") (xa-sys-h-store "mov-mr" f st))
-    ((equal h "store8") (xa-sys-h-store "mov-mr8" f st))
-    ((equal h "store32") (xa-sys-h-store "mov-mr32" f st))
-    ((equal h "lock-xadd") (xa-sys-h-store "lock-xadd-mr" f st))
-    ((equal h "lock-xchg") (xa-sys-h-store "lock-xchg-mr" f st))
-    ((equal h "lock-cmpxchg") (xa-sys-h-store "lock-cmpxchg-mr" f st))
-    ((equal h "tls-store") (xa-sys-h-tls-store f st))
-    ((equal h "store64x") (xa-sys-h-store-idx "mov-xr64" f st))
-    ((equal h "store8x") (xa-sys-h-store-idx "mov-xr8" f st))
-    ((equal h "store32x") (xa-sys-h-store-idx "mov-xr32" f st))
-    ((equal h "add") (xa-sys-h-arith "add-rr" "add-ri" t f st))
-    ((equal h "sub") (xa-sys-h-arith "sub-rr" "sub-ri" t f st))
-    ((equal h "and") (xa-sys-h-arith "and-rr" "and-ri" t f st))
-    ((equal h "or") (xa-sys-h-arith "or-rr" "or-ri" t f st))
-    ((equal h "xor") (xa-sys-h-arith "xor-rr" "xor-ri" t f st))
-    ((equal h "cmp") (xa-sys-h-arith "cmp-rr" "cmp-ri" nil f st))
-    ((equal h "test") (xa-sys-h-arith "test-rr" "test-ri" nil f st))
-    ((equal h "shl") (xa-sys-h-shift "shl-ri" f st))
-    ((equal h "shr") (xa-sys-h-shift "shr-ri" f st))
-    ((equal h "sar") (xa-sys-h-shift "sar-ri" f st))
-    ((equal h "mul") (xa-sys-h-mul f st))
-    ((equal h "mul3") (xa-sys-h-mul3 f st))
-    (t (xa-sys-form-b h f st))))
-
-;; Secondary Alien-S statement dispatcher covering unary ops, wide mul/div, syscall, cmov, stack, and indirect calls.
-(def xa-sys-form-b (h f st)
-  (cond
-    ((equal h "bswap32") (xa-sys-h-reg1 "bswap32" f st))
-    ((equal h "ror32") (xa-sys-h-ror32 f st))
-    ((equal h "neg") (xa-sys-h-reg1 "neg-r" f st))
-    ((equal h "not") (xa-sys-h-reg1 "not-r" f st))
-    ((equal h "shl-cl") (xa-sys-h-reg1 "shl-rcl" f st))
-    ((equal h "shr-cl") (xa-sys-h-reg1 "shr-rcl" f st))
-    ((equal h "sar-cl") (xa-sys-h-reg1 "sar-rcl" f st))
-    ((equal h "mul-wide") (xa-sys-h-reg1 "mul-r" f st))
-    ((equal h "imul-wide") (xa-sys-h-reg1 "imul-r" f st))
-    ((equal h "div") (xa-sys-h-reg1 "div-r" f st))
-    ((equal h "idiv") (xa-sys-h-reg1 "idiv-r" f st))
-    ((equal h "cqo") (xa-sys-h-reg0 "cqo" f st))
-    ((equal h "rep-movsb") (xa-sys-h-reg0 "rep-movsb" f st))
-    ((equal h "adc") (xa-sys-h-reg2 "adc-rr" f st))
-    ((equal h "sbb") (xa-sys-h-reg2 "sbb-rr" f st))
-    ((equal h "syscall") (xa-sys-h-reg0 "syscall" f st))
-    ((equal h "mov32") (xa-sys-h-reg2 "mov-rr32" f st))
-    ((equal h "cmov") (xa-sys-h-cmov f st))
-    ((equal h "push") (xa-sys-h-pushpop "push" f st))
-    ((equal h "pop") (xa-sys-h-pushpop "pop" f st))
-    ((equal h "call-r") (xa-sys-h-indirect "call-r" f st))
-    ((equal h "jump-r") (xa-sys-h-indirect "jmp-r" f st))
-    (t (xa-sys-form-c h f st))))
-
-;; Tertiary Alien-S statement dispatcher covering direct calls/jumps, labels, frames, externs, and raw ops.
-(def xa-sys-form-c (h f st)
-  (cond
-    ((equal h "jump") (xa-sys-h-call "jmp" f st))
-    ((equal h "tail-call") (xa-sys-h-tail-call f st))
-    ((equal h "call") (xa-sys-h-call "call" f st))
-    ((equal h "jump-if") (xa-sys-h-jump-if f st))
-    ((equal h "label") (xa-sys-h-label f st))
-    ((equal h "entry") (xa-sys-h-entry f st))
-    ((equal h "ret") (xa-sys-h-ret f st))
-    ((equal h "prologue") (xa-sys-h-prologue f st))
-    ((equal h "epilogue") (xa-sys-h-epilogue f st))
-    ((equal h "frame-enter") (xa-sys-h-frame-enter f st))
-    ((equal h "frame-leave") (xa-sys-h-frame-leave f st))
-    ((equal h "alloca") (xa-sys-h-alloca f st))
-    ((equal h "falls-into") (xa-sys-h-falls-into f st))
-    ((equal h "epilogue-tail") (xa-sys-h-epilogue-tail f st))
-    ((equal h "reg") (xa-sys-h-reg f st))
-    ((equal h "extern") (xa-sys-h-extern f st))
-    ((equal h "raw") (xa-sys-h-raw f st))
-    (t (xa-sys-form-d h f st))))
-
-;; Structured control-flow dispatcher for Alien-S if, while, loop, break, continue, and break-if.
-(def xa-sys-form-d (h f st)
-  (cond
-    ((equal h "if") (xa-sys-h-if f st))
-    ((equal h "while") (xa-sys-h-while f st))
-    ((equal h "loop") (xa-sys-h-loop f st))
-    ((equal h "break") (xa-sys-h-break 0 f st))
-    ((equal h "continue") (xa-sys-h-break 1 f st))
-    ((equal h "break-if") (xa-sys-h-break-if f st))
-    (t (xa-sys-err st (cat "unknown Alien-S op: " (if (null h) "?" h))))))
-
-;; Validate statement shape and reachability before dispatching an Alien-S form.
-(def xa-sys-form (f st)
-  (let ((h (xa-sys-head f)))
-    (cond
-      ((null h) (xa-sys-err st "bad statement: expected (op args...)"))
-      ((and (null (nth 16 st)) (not (equal h "label")) (not (equal h "entry")))
-       (xa-sys-err st "unreachable statement after a terminator (ret/jump/tail-call/epilogue/break/continue/fatal call)"))
-      (t (xa-sys-form-a h f st)))))
-
-;; Sequentially lower a list of Alien-S statements, short-circuiting on the first recorded error.
-(def xa-sys-forms (fs st)
-  (if (or (null fs) (not (null (nth 2 st))))
-    st
-    (xa-sys-forms (cdr fs) (xa-sys-form (car fs) st))))
-
-;; ---- routine header + finalisation ----
-;; Check whether a hardware register is already bound to an earlier Alien-S parameter alias.
-(def xa-sys-params-reg-used (env r)
-  (cond
-    ((null env) nil)
-    ((equal (nth 1 (car env)) r) t)
-    (t (xa-sys-params-reg-used (cdr env) r))))
-
-;; Validate and build the initial parameter-to-register alias map with distinct registers and names.
-(def xa-sys-params (ps env)
-  (cond
-    ((null ps) env)
-    ((stringp env) env)
-    (t (let* ((p (car ps))
-              (nm (if (and (pairp p) (equal (xa-list-len p) 2)) (xa-sys-sym-name (nth 0 p)) nil))
-              (r (if (null nm) nil (xa-sys-reg-num (xa-sys-sym-name (nth 1 p))))))
-         (cond
-           ((or (null nm) (null r)) "params: expected ((name reg) ...) with a valid register name")
-           ((not (null (xa-sys-reg-num nm))) (cat "params: local name shadows a machine register: " nm))
-           ((not (null (xa-sys-env-find env nm))) (cat "params: duplicate local " nm))
-           ((xa-sys-params-reg-used env r) (cat "params: two locals are bound to the same register (" nm ")"))
-           (t (xa-sys-params (cdr ps) (cons (list nm r) env))))))))
-
-;; Convert a list of register symbols in (clobbers ...) into validated hardware register numbers.
-(def xa-sys-reg-list (xs acc)
-  (cond
-    ((null xs) (reverse acc))
-    ((null (xa-sys-reg-num (xa-sys-sym-name (car xs)))) nil)
-    (t (xa-sys-reg-list (cdr xs) (cons (xa-sys-reg-num (xa-sys-sym-name (car xs))) acc)))))
-
-;; Identify x86-64 callee-saved / runtime-pinned registers (rbx, rsp, rbp, r12-r15).
-(def xa-sys-callee-saved-p (r)
-  (or (equal r 3) (equal r 4) (equal r 5) (and (>= r 12) (<= r 15))))
-
-;; Detect whether a (clobbers ...) register list mistakenly names caller-saved registers.
-(def xa-sys-caller-saved-any (rs)
-  (cond
-    ((null rs) nil)
-    ((xa-sys-callee-saved-p (car rs)) (xa-sys-caller-saved-any (cdr rs)))
-    (t t)))
-
-;; leading attribute forms (result r) (clobbers r...) (may-gc); returns (state body), or (message) on error
-(def xa-sys-attrs (fs st)
-  (let ((h (if (null fs) nil (xa-sys-head (car fs)))))
-    (cond
-      ((equal h "may-gc") (xa-sys-attrs (cdr fs) (xa-sys-st-set st 5 t)))
-      ((equal h "result")
-       (if (and (equal (xa-list-len (car fs)) 2) (not (null (xa-sys-reg-num (xa-sys-sym-name (nth 1 (car fs)))))))
-         (xa-sys-attrs (cdr fs) st)
-         (cons "result: bad register name" nil)))
-      ((equal h "clobbers")
-       (let ((rs (xa-sys-reg-list (cdr (car fs)) nil)))
-         (cond
-           ((and (null rs) (pairp (cdr (car fs)))) (cons "clobbers: bad register name" nil))
-           ((xa-sys-caller-saved-any rs) (cons "clobbers: caller-saved registers are always writable; list only rbx rsp rbp r12-r15" nil))
-           (t (xa-sys-attrs (cdr fs) (xa-sys-st-set st 11 (xa-sys-revapp rs (nth 11 st))))))))
-      ((equal h "caller-frame")
-       (if (not (equal (xa-list-len (car fs)) 3))
-         (cons "caller-frame: expected (caller-frame <lo> <hi>)" nil)
-         (let ((lo (nth 1 (car fs))) (hi (nth 2 (car fs))))
-           (cond
-             ((not (and (xa-sys-int-p lo) (xa-sys-int-p hi)))
-              (cons "caller-frame: expected (caller-frame <lo> <hi>)" nil))
-             ((or (< lo -1048576) (> hi -40) (> lo hi))
-              (cons "caller-frame: window must satisfy -1048576 <= lo <= hi <= -40" nil))
-             ((not (null (nth (xa-sys-slot-cframe) st)))
-              (cons "caller-frame: duplicate declaration" nil))
-             (t (xa-sys-attrs (cdr fs) (xa-sys-st-set st (xa-sys-slot-cframe) (cons lo hi))))))))
-      (t (list st fs)))))
-
-;; Find the first modified callee-saved register not permitted by (clobbers ...) or a GC prologue.
-(def xa-sys-clobber-bad (ws st)
-  (cond
-    ((null ws) nil)
-    ((and (xa-sys-callee-saved-p (car ws))
-          (not (xa-sys-memq (car ws) (nth 11 st)))
-          (not (and (nth 9 st) (or (equal (car ws) 3) (equal (car ws) 14) (equal (car ws) 15)))))
-     (car ws))
-    (t (xa-sys-clobber-bad (cdr ws) st))))
-
-;; Find the first referenced target label neither defined locally nor declared via ABI/extern.
-(def xa-sys-undef-target (us defs)
-  (cond
-    ((null us) nil)
-    ((xa-sys-memq (car us) defs) (xa-sys-undef-target (cdr us) defs))
-    (t (car us))))
-
-;; Run end-of-routine Alien-S checks (clobbers, targets, epilogue, push depth, non-falloff) and return steps.
-(def xa-sys-finish (st)
-  (let ((bad (xa-sys-clobber-bad (nth 4 st) st))
-        (und (xa-sys-undef-target (nth 7 st) (nth 8 st))))
-    (cond
-      ((not (null (nth 2 st))) (list "err" (nth 2 st)))
-      ((not (null bad)) (list "err" (cat "writes callee-saved register " (str bad) " without (clobbers ...)")))
-      ((not (null und)) (list "err" (cat "unknown call/jump target (declare it with (extern ...)): " und)))
-      ((and (nth 9 st) (null (nth 13 st))) (list "err" "prologue without a matching (epilogue)"))
-      ((not (equal (nth 15 st) 0)) (list "err" "unbalanced push/pop at the end of the routine"))
-      ((nth 16 st) (list "err" "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"))
-      (t (list "ok" (reverse (nth 0 st)))))))
-
-;; Emit the routine entry label, lower the body statements, and finalize Alien-S validation.
-(def xa-sys-run (name-op attrs-res)
-  (if (stringp (car attrs-res))
-    (list "err" (car attrs-res))
-    (let* ((st (car attrs-res))
-           (st1 (xa-sys-emit (xa-sys-st-set st 8 (list name-op)) (xa-sys-op1 "label" name-op))))
-      (xa-sys-finish (xa-sys-forms (nth 1 attrs-res) st1)))))
-
-;; Reject empty routine names or names containing '.' which would confuse local-label prefixing.
-(def xa-sys-name-bad-p (nm)
-  (or (xa-sys-contains-loop nm "." 0) (equal (len nm) 0)))
-
-;; (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
-;; the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
-(def xa-sys-st0 (name-op env)
-  (list nil 0 nil (if (stringp env) nil env) nil nil nil nil nil nil name-op nil nil nil nil 0 t 0 nil nil nil nil nil))
-
-;; Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators.
-(def xa-sys-compile (name params forms)
-  (let* ((name-op (xa-sys-lbl-op name))
-         (env (xa-sys-params params nil))
-         (st0 (xa-sys-st0 name-op env)))
-    (cond
-      ((null name-op) (list "err" "sys-fn: name must be a string"))
-      ((xa-sys-name-bad-p name-op) (list "err" "sys-fn: a routine name may not be empty or contain '.'"))
-      ((stringp env) (list "err" env))
-      ((not (xa-sys-proper-p forms)) (list "err" "sys-fn: malformed body"))
-      (t (xa-sys-run name-op (xa-sys-attrs forms st0))))))
-
-;; Expand one Alien-S marker (pro/epi/epinr/falls) or raw IR step onto an xa-asm accumulator.
-(def xa-sys-apply-one (s acc)
-  (cond
-    ((equal (car s) 'pro) (xa-rt-pro-with (nth 1 s) (nth 2 s) acc))
-    ((equal (car s) 'epi) (xa-rt-epi-onto acc))
-    ((equal (car s) 'falls) acc)
-    ((equal (car s) 'epinr) (xa-asm acc (mov-rm 15 5 -32) (mov-rm 14 5 -24) (mov-rm 3 5 -16) (mov-rr 4 5) (pop 5)))
-    (t (cons s acc))))
-
-;; Apply a validated list of lowered Alien-S steps onto an xa-asm instruction accumulator.
-(def xa-sys-apply (steps acc)
-  (if (null steps) acc (xa-sys-apply (cdr steps) (xa-sys-apply-one (car steps) acc))))
-
-;; labels this routine defines must not already exist in ACC (second definition of the same routine name etc.)
-(def xa-sys-acc-dup (acc defs)
-  (cond
-    ((null acc) nil)
-    ((and (equal (car (car acc)) 0) (xa-sys-memq (nth 1 (car acc)) defs)) (nth 1 (car acc)))
-    (t (xa-sys-acc-dup (cdr acc) defs))))
-
-;; Collect every label string defined in a lowered Alien-S step list for duplicate detection.
-(def xa-sys-step-labels (steps acc)
-  (cond
-    ((null steps) acc)
-    ((equal (car (car steps)) 0) (xa-sys-step-labels (cdr steps) (cons (nth 1 (car steps)) acc)))
-    (t (xa-sys-step-labels (cdr steps) acc))))
-
-;; (xa-sys-fn-onto NAME PARAMS BODY ACC): emit one Alien-S routine onto ACC (an `xa-asm` accumulator), so it is usable
-;; as a step inside (xa-asm acc ...). PARAMS/BODY are DATA ('(...) or quasiquote for computed names); a malformed
-;; routine raises a compile error naming the routine. (A function, not a macro: macro helper sets are capped at 10000
-;; source elements by the compiler's sandbox guard.)
-(def xa-sys-emit-routine (name params body acc)
-  (let ((r (xa-sys-compile name params body)))
-    (if (equal (car r) "ok")
-      (let ((dup (xa-sys-acc-dup acc (xa-sys-step-labels (nth 1 r) nil))))
-        (if (null dup)
-          (xa-sys-apply (nth 1 r) acc)
-          (error (cat "xa-sys-fn " (str name) ": label already defined earlier: " dup))))
-      (error (cat "xa-sys-fn " (str name) ": " (nth 1 r))))))
 
 ;; Emit cnt pushes of rax (= tag 7 nil) to zero-initialize large GC root frames.
 (def xa-rt-pro-loop (cnt acc)
@@ -1935,8 +504,8 @@
     (pop 5)
     (ret)))
 
-;; Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl (shared by the legacy,
-;; portable-runtime, and AIR XAO data emitters).
+;; Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl (shared by the
+;; portable-runtime and AIR XAO data emitters).
 (def xa-rt-data-cstr (lbl text acc)
   (xa-asm acc
     (label lbl)
@@ -1949,7 +518,7 @@
   (let ((buf (xa-asm acc (label lbl)))) (xa-asm buf (quad-data val))))
 
 ;; Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
-;; (shared by the legacy code generator and the buffer-based init/quote emitters).
+;; (shared by the buffer-based init/quote emitters).
 (def xa-slot-off ((slot i64)) -> i64 (let ((s8 (* slot 8))) (- -40 s8)))
 
 ;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
@@ -2086,13 +655,6 @@
 (def xa-sb-has-p (s sb)
   (if (null sb) nil (has sb s)))
 
-;; Look up a label's address/entry in the assembler label map, returning (t . val) or nil.
-(def xa-lbl-get (lbl ltbl)
-  (if (null ltbl)
-    nil
-    (let ((v (get ltbl lbl)))
-      (if (null v) (if (has ltbl lbl) (cons t nil) nil) (cons t v)))))
-
 ;; Record a label's address/entry in the assembler label map, lazily creating the map if nil.
 (def xa-lbl-put (lbl v ltbl)
   (put (if (null ltbl) (map) ltbl) lbl v))
@@ -2220,28 +782,6 @@
   (let* ((u (fxand b 255))
          (off (fxshl u 1)))
     (sub "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff" off (fx+ off 2))))
-
-;; Format a 16-bit integer as four little-endian lowercase hex characters.
-(def xa-hex-u16 ((n i64)) -> str
-  (let* ((u (fxand n 65535))
-         (b0 (fxand u 255))
-         (b1 (fxshr u 8)))
-    (cat (xa-hex-byte b0) (xa-hex-byte b1))))
-
-;; Format a 32-bit integer as eight little-endian lowercase hex characters.
-(def xa-hex-u32 ((n i64)) -> str
-  (let* ((u (fxand n 4294967295))
-         (lo (fxand u 65535))
-         (hi (fxshr u 16)))
-    (cat (xa-hex-u16 lo) (xa-hex-u16 hi))))
-
-;; Format a 64-bit integer as sixteen little-endian lowercase hex characters.
-(def xa-hex-u64 (n) -> str
-  (let* ((lo (mod n 4294967296))
-         (diff (- n lo))
-         (q (/ diff 4294967296))
-         (hi (mod q 4294967296)))
-    (cat (xa-hex-u32 lo) (xa-hex-u32 hi))))
 
 ;; Build a hex string of cnt zero bytes using 8-byte chunks for fast padding.
 (def xa-hex-zeros-loop ((cnt i64) (acc xa-ir-str-list)) -> str
@@ -2533,13 +1073,6 @@
       (xa-peep-loop (xa-norm-insts-loop insts nil) nil)
       res)))
 
-;; Identify data/alignment pseudo-ops (opcodes 46..51) that must survive dead-code stripping at O2.
-(def xa-o2-pseudo-p (op) (and (fx>= op 46) (fx<= op 51)))
-
-;; Identify unconditional control-flow terminators (jmp, jmp-s, ret, jmp-r) that start dead-code regions at O2.
-(def xa-o2-term-p (op)
-  (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
-
 ;; Test whether an instruction is a direct jmp or jcc targeting a specific label.
 (def xa-o2-branch-to-p (ins lbl)
   (let ((op (car ins)))
@@ -2753,14 +1286,6 @@
            ((1 2 3 4 14 15 16 17 18 19 34 35 36 38 39 40 41 42 43 44 45 56 70 71 135 136 142 150)
             (xa-peep-eflags-dead-p (cdr xs) (fx- depth 1)))
            (else nil)))))))
-
-;; Detect `add/sub/or/xor r, 0`: its only effect is on EFLAGS, so it is droppable only when the next real
-;; instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
-(def xa-peep-dead-zero-alu-p (ins next-ins)
-  (let ((op (car ins)))
-    (and (or (fx= op 11) (fx= op 12) (fx= op 32) (fx= op 33))
-         (equal (nth 2 ins) 0)
-         (xa-peep-eflags-safe-next-p next-ins))))
 
 ;; Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
 (def xa-peep-next-real-ins (xs)
@@ -3065,12 +1590,6 @@
 (def xa-peep-o2-fold-storeload (sreg dreg acc rem)
   (if (fx= sreg dreg) acc (xa-peep-o2-emit (list 1 dreg sreg) acc rem)))
 
-;; Canonicalize zero-offset (lea-rm dst src 0) into (mov-rr dst src) so O2 copy folds apply.
-(def xa-peep-o2-norm-lea (ins)
-  (if (and (fx= (car ins) 14) (fx= (nth 3 ins) 0))
-    (list 1 (nth 1 ins) (nth 2 ins))
-    ins))
-
 ;; Tail-recursively run one O2 pass combining dead-code elimination, jump threading, and peephole folding.
 (def xa-peep-o2-loop (xs acc ftbl dead chg)
   (if (null xs)
@@ -3332,8 +1851,18 @@
 ;; (vec 7 idx k)
 ;; external jcc (k 0) / jmp (k 1) in a function with landing pads (it may reach them after a GC).
 
-;; Copy the forward state with field k replaced.
-(def xa-gcd-st (st k v) (put st k v))
+;; Forward-pass state vector (rebuilt only at epilogues, block exits, lea-rip, escapes and chunk switches):
+;; 0 ids (label -> id), 1 hmode, 2 ns, 3 nogc, 4 fdead (after mov rsp, rbp), 5 pregs (registers holding a staged
+;; slot pointer), 6 pesc (slots those pointers expose), 7 tbl (label of the latest lea-rip), 8 the instruction list
+;; from that lea-rip (for xa-gcd-jt-match-p), 9 remaining chunks, 10 jt (jump tables), 11 index of the first slot lea of
+;; the pending staged-argument window (count stores for its call go before it).
+;; Events (consed in reverse program order): (vec 0 gen kill) GC slots read before written / written since the
+;; previous event; (vec 1 id idx) label; (vec 2 id idx) jcc to a local label; (vec 3 id idx) jmp to a local label;
+;; (vec 4) exit (nothing after it reads a frame slot); (vec 5 ids idx) jmp-r through a jump table (ids, or 'all); (vec 6 idx esc sp)
+;; call at instruction IDX reading staged slots ESC (sp 1 GC safepoint, 2 call that cannot collect), INS the index its
+;; count store goes before (the window's first slot lea when it reads staged slots, else IDX), as (vec 6 idx esc sp ins);
+;; (vec 7 idx k)
+;; external jcc (k 0) / jmp (k 1) in a function with landing pads (it may reach them after a GC).
 
 ;; Flush the pending GC slot effects as an event.
 (def xa-gcd-flush (gen kill evs)
@@ -3652,10 +2181,6 @@
          (cons (car xs) (cons (list 142 5 -8 (nth 2 p)) (xa-gcd-emit-fills (nth 1 p) 0 acc))))))
     (t (xa-gcd-rewrite (cdr xs) chunks (fx+ i 1) plan (cons (car xs) acc)))))
 
-;; Push instruction chunks unchanged onto a reversed accumulator.
-(def xa-gcd-push-chunks (chunks acc)
-  (if (null chunks) acc (xa-gcd-push-chunks (cdr chunks) (xa-rev-prepend (car chunks) acc))))
-
 ;; Entry point. CHUNKS: a counted function's instructions after its prologue, as a list of forward instruction lists
 ;; (numeric opcodes; anything else makes the pass decline); NS: its GC slot count (slot i at [rbp-16-8i]); BASE:
 ;; slots 0..BASE-1 the prologue always fills (saved callee roots); DNEW/DOLD: the module data accumulator after and
@@ -3711,9 +2236,6 @@
                   ((> disp 0) (cat " + " (str disp)))
                   (t (cat " - " (str (- 0 disp)))))))
     (cat "[" (cat bn (cat " + " (cat idxpart (cat dpart "]")))))))
-
-;; Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly.
-(def xa-gas-idxmem ((base i64) (idx i64) (scale i64)) -> str (xa-gas-idxmem-disp base idx scale 0))
 
 ;; Format a raw string's bytes as a comma-separated decimal list for GAS .byte directives.
 (def xa-gas-bytes-loop ((s str) (idx i64) (lim i64) (acc xa-ir-str-list)) -> str
@@ -3942,14 +2464,6 @@
 (def xa-gas-xr-disp (pfx base idx sc disp rname)
   (let ((m (xa-gas-idxmem-disp base idx sc disp))) (xa-cat5 pfx m ", " rname "\n")))
 
-;; Render a zero-displacement indexed SIB memory load in Intel-syntax GAS.
-(def xa-gas-rx (pfx rname mid base idx sc)
-  (xa-gas-rx-disp pfx rname mid base idx sc 0))
-
-;; Render a zero-displacement indexed SIB memory store in Intel-syntax GAS.
-(def xa-gas-xr (pfx base idx sc rname)
-  (xa-gas-xr-disp pfx base idx sc 0 rname))
-
 ;; Render a zero-extending byte memory load (movzx r64, byte ptr [base+disp]) in GAS.
 (def xa-gas-movzxrm (dst base disp)
   (let ((m (xa-gas-mem base disp)))
@@ -4027,9 +2541,6 @@
       ((and (fx= disp 0) (not (fx= bl 5))) 2)
       ((and (fx>= disp -128) (fx<= disp 127)) 3)
       (t 6))))
-
-;; Compute the zero-displacement indexed SIB ModR/M+SIB(+disp8 for rbp/r13) byte length.
-(def xa-idx-tail-len ((base i64)) -> i64 (xa-idx-disp-tail-len base 0))
 
 ;; Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
 (def xa-align8-pad ((n i64)) -> i64 (fxand (fx- 0 n) 7))
@@ -4115,30 +2626,8 @@
     (163 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
     (else 3)))
 
-;; Add 1 to an instruction tail size (Stage-0 sizing helper).
-(def xa-sz-plus1 (n) (fx+ 1 n))
-
-;; Add 2 to an instruction tail size (Stage-0 sizing helper).
-(def xa-sz-plus2 (n) (fx+ 2 n))
-
-;; Add 3 to an instruction tail size (Stage-0 sizing helper).
-(def xa-sz-plus3 (n) (fx+ 3 n))
-
-;; Add 4 to an instruction tail size (Stage-0 sizing helper).
-(def xa-sz-plus4 (n) (fx+ 4 n))
-
 ;; Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
 (def xa-pushi-size (imm) (if (xa-i8-fits imm) 2 5))
-
-;; Test whether an indexed IR opcode is a store (41/43/45) rather than a load.
-(def xa-op-is-xr (op)
-  (or (fx= op 41) (fx= op 43) (fx= op 45)))
-
-;; Compute zero-displacement indexed load/store byte size by selecting the base register operand.
-(def xa-idx-size-pick (ins op)
-  (if (xa-op-is-xr op)
-    (fx+ 2 (xa-idx-tail-len (nth 1 ins)))
-    (fx+ 2 (xa-idx-tail-len (nth 2 ins)))))
 
 ;; Return exact byte size of mov-ri: 5/6 (u32 zero-ext), 7 (sign-ext i32), or 10 (full movabs i64).
 (def xa-movri-size (dst imm)
@@ -4160,9 +2649,6 @@
 
 ;; Return exact byte size of REX.W ALU r64, imm (4 bytes for sign-extended i8, else 7 for i32).
 (def xa-aluri-size (imm) (if (xa-i8-fits imm) 4 7))
-
-;; Alias delegating to xa-inst-size for exact instruction sizing.
-(def xa-inst-size-clean (ins pos) (xa-inst-size ins pos))
 
 ;; Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
 (def xa-alu-rr-opcode (op)
@@ -4649,10 +3135,6 @@
       (cons (xa-pk4 (xa-rex 0 dhi 0 shi) 15 opc2 mrm) acc)
       (cons (xa-pk3 15 opc2 mrm) acc))))
 
-;; Encode scalar f64 movsd memory load or store with 0xF2 prefix.
-(def xa-enc-movsdmem-raw (opc2 xmm base disp acc)
-  (xa-enc-pfx-xmem-raw 242 opc2 xmm base disp acc))
-
 ;; Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits.
 (def xa-enc-pmovmskb-raw (gpr xsrc acc)
   (let* ((ghi (xa-reg-hi gpr))
@@ -4748,11 +3230,6 @@
           (let* ((opb (+ 184 dlo))
                  (a1 (cons (xa-pk2 rex opb) acc)))
             (xa-push-u64-raw imm a1)))))))
-
-;; Encode 32-bit xor r32, r32 zero-idiom helper (currently unused by movri-raw to keep sizing simple).
-(def xa-enc-movri-zero (hi dlo acc)
-  (let ((mrm (xa-modrm 3 dlo dlo)))
-    (if (equal hi 1) (cons (xa-pk3 69 49 mrm) acc) (cons (xa-pk2 49 mrm) acc))))
 
 ;; Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
 (def xa-enc-movri-u32 (hi dlo imm acc)
@@ -4890,10 +3367,6 @@
          (let ((d32 (xa-chk-i32 disp "mz-idx32")))
            (cons (xa-pk-u32 d32) (cons (xa-pk5 rex 15 182 (xa-modrm 2 rl 4) sib) acc))))))))
 
-;; Encode zero-displacement indexed byte load movzx r64, byte ptr [base + idx].
-(def xa-enc-movzx-idx-raw (r base idx acc)
-  (xa-enc-movzx-idx-disp-raw r base idx 0 acc))
-
 ;; Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
 (def xa-enc-idxop-disp-raw (w opc r base idx sc disp acc)
   (if (equal idx 4)
@@ -4912,10 +3385,6 @@
         (t
          (let ((d32 (xa-chk-i32 disp "idxop-disp32")))
            (cons (xa-pk-u32 d32) (cons (xa-pk4 rex opc (xa-modrm 2 rl 4) sib) acc))))))))
-
-;; Encode zero-displacement scaled SIB indexed load/store/lea.
-(def xa-enc-idxop-raw (w opc r base idx sc acc)
-  (xa-enc-idxop-disp-raw w opc r base idx sc 0 acc))
 
 ;; Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
 (def xa-enc-setcc-raw (cc dst acc)
@@ -5247,86 +3716,10 @@
       datasz
       tbl3)))
 
-;; Assemble a static ELF64 binary by reusing a pre-relaxed runtime prefix chunk for fast incremental builds.
-(def xa-emit-elf-pfx (pfx ucode udata bsssize)
-  (let* ((vbase 4194304)
-         (codeoff 176)
-         (rtrcode (car pfx))
-         (rtend (nth 1 pfx))
-         (rttbl (nth 2 pfx))
-         (rtdata (nth 3 pfx))
-         (urel (xa-relax-code-chunk ucode rtend vbase rttbl))
-         (codeend (car urel))
-         (tbl1 (nth 1 urel))
-         (urcode (nth 2 urel))
-         (dataoff (xa-page-align codeend))
-         (datavaddr (+ vbase dataoff))
-         (p1rd (xa-pass1-loop rtdata 0 datavaddr tbl1))
-         (rtdsz (car p1rd))
-         (p1ud (xa-pass1-loop udata rtdsz datavaddr (cdr p1rd)))
-         (datasz (car p1ud))
-         (tbl2 (cdr p1ud))
-         (bsspad (xa-align8-pad datasz))
-         (bssvaddr (+ (+ datavaddr datasz) bsspad))
-         (tbl3 (xa-lbl-put "xa_bss_base" bssvaddr tbl2))
-         (entry (xa-lookup-label "_start" tbl3))
-         (dmemsz (+ (+ datasz bsspad) bsssize))
-         (r0 (xa-push-elf-ehdr-raw entry nil))
-         (r1 (xa-push-elf-phdr-raw 5 0 vbase codeend codeend r0))
-         (r2 (xa-push-elf-phdr-raw 6 dataoff datavaddr datasz dmemsz r1))
-         (r3a (xa-pass2-raw-loop rtrcode codeoff vbase tbl3 r2))
-         (r3 (xa-pass2-raw-loop urcode rtend vbase tbl3 r3a))
-         (padlen (- dataoff codeend))
-         (r4 (xa-push-zeros-raw padlen r3))
-         (r5a (xa-pass2-raw-loop rtdata 0 datavaddr tbl3 r4))
-         (r5 (xa-pass2-raw-loop udata rtdsz datavaddr tbl3 r5a))
-         (chunks (reverse r5))
-         (totbytes (+ dataoff datasz)))
-    (cons totbytes chunks)))
-
 ;; Assemble code/data/bss into (totbytes . packed-chunks) ready for direct binary ELF output.
 (def xa-emit-elf-packed (codeinsts datainsts bsssize)
   (let ((core (xa-emit-elf-core codeinsts datainsts bsssize)))
     (cons (nth 1 core) (car core))))
-
-;; Seed an assembler label map from an association list of host runtime symbol addresses for JIT linking.
-(def xa-build-sym-tbl-loop (alist tbl)
-  (if (null alist)
-    tbl
-    (let ((ent (car alist)))
-      (xa-build-sym-tbl-loop (cdr alist) (xa-lbl-put (car ent) (cdr ent) tbl)))))
-
-;; Assemble W^X JIT code+page-aligned data at jitvbase against host symbols, returning entry/globals addresses.
-(def xa-emit-jit-packed (ucode udata symalist jitvbase)
-  (let* ((seedtbl (xa-build-sym-tbl-loop symalist nil))
-         (urel (xa-relax-code-chunk ucode 0 jitvbase seedtbl))
-         (codeend (car urel))
-         (tbl1 (nth 1 urel))
-         (urcode (nth 2 urel))
-         (dnorm (xa-norm-insts udata))
-         (dataoff (xa-page-align codeend))
-         (datavaddr (+ jitvbase dataoff))
-         (p1d (xa-pass1-loop dnorm 0 datavaddr tbl1))
-         (datasz (car p1d))
-         (tbl2 (cdr p1d))
-         (initaddr (xa-lookup-label "xa_init_program" tbl2))
-         (expaddr (xa-lookup-label "xa_exports_table" tbl2))
-         (gsaddr (xa-lookup-label "xa_user_globals_start" tbl2))
-         (geaddr (xa-lookup-label "xa_user_globals_end" tbl2))
-         (r1 (xa-pass2-raw-loop urcode 0 jitvbase tbl2 nil))
-         (padlen (- dataoff codeend))
-         (r2 (xa-push-zeros-raw padlen r1))
-         (r3 (xa-pass2-raw-loop dnorm 0 datavaddr tbl2 r2))
-         (chunks (reverse r3))
-         (totbytes (+ dataoff datasz)))
-    (list
-      totbytes
-      dataoff
-      initaddr
-      expaddr
-      gsaddr
-      geaddr
-      chunks)))
 
 ;; Initialize a streaming incremental assembler state (current-pos global-label-map reverse-chunk-acc).
 (def xa-stream-new (startpos seedtbl) (list startpos seedtbl nil))
@@ -5379,28 +3772,6 @@
     (if (null dst)
       (xa-stream-push-ripop opc r lbl vaddr acc)
       (xa-enc-ripop-dst opc r lbl dst vaddr acc))))
-
-;; Streaming pass-2 instruction encoder deferring forward rel32/RIP references as patch pairs.
-(def xa-stream-enc-inst (ins vaddr lbls acc)
-  (let ((op (car ins)))
-    (case op
-      (7 (xa-stream-enc-rel5 233 (nth 1 ins) vaddr lbls acc))
-      (9 (xa-stream-enc-rel5 232 (nth 1 ins) vaddr lbls acc))
-      (5 (xa-stream-enc-jcc (nth 1 ins) (nth 2 ins) vaddr lbls acc))
-      (15 (xa-stream-enc-ripop 141 (nth 1 ins) (nth 2 ins) vaddr lbls acc))
-      (16 (xa-stream-enc-ripop 139 (nth 1 ins) (nth 2 ins) vaddr lbls acc))
-      (17 (xa-stream-enc-ripop 137 (nth 2 ins) (nth 1 ins) vaddr lbls acc))
-      (else (xa-enc-inst-raw ins vaddr lbls acc)))))
-
-;; Tail-recursively encode one relaxed IR chunk in streaming mode onto the shared chunk accumulator.
-(def xa-stream-pass2-loop (insts pos vbase lbls acc)
-  (if (null insts)
-    acc
-    (let* ((ins (car insts))
-           (sz (xa-inst-size ins pos))
-           (va (fx+ vbase pos))
-           (nacc (xa-stream-enc-inst ins va lbls acc)))
-      (xa-stream-pass2-loop (cdr insts) (fx+ pos sz) vbase lbls nacc))))
 
 ;; Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 ;; cons pair) for allocation-free short-branch checks.
@@ -5942,10 +4313,6 @@
          (totbytes (+ dataoff datasz)))
     (cons totbytes chunks)))
 
-;; Finalize a streaming assembler session into a plain 2-PHDR static ELF64 image.
-(def xa-stream-finish-elf (sst rtdata udata bsssize)
-  (xa-stream-finish-elf-opts sst rtdata udata bsssize nil))
-
 ;; Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.
 (def xa-stream-finish-jit (sst udata jitvbase)
   (let* ((codeend (car sst))
@@ -6011,10 +4378,4 @@
   (if (null xs)
     (xa-join-rev acc)
     (xa-chunks-to-hex-loop (cdr xs) (cons (xa-chunk-to-hex (car xs)) acc))))
-
-;; Assemble code/data/bss into an xa-elfres record containing the full hex-encoded ELF64 image.
-(def xa-emit-elf-hex (codeinsts datainsts bsssize)
-  (let* ((core (xa-emit-elf-core codeinsts datainsts bsssize))
-         (fullhex (xa-chunks-to-hex-loop (car core) nil)))
-    (make-xa-elfres fullhex (nth 1 core) (nth 2 core) (nth 3 core) (nth 4 core))))
 

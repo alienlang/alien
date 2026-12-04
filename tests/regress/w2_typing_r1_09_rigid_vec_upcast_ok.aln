@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,m4b
+;; regress: modes=o1,o2,gc64k,eval,noa64
 ;; A `vecp`-refined rigid parameter directionally upcasts to `vec` and `(vec any)` at argument, return, and
 ;; typed-let sites while still preserving its rigid identity `a`.
 (def take-vec ((v vec)) -> i64 (len v))

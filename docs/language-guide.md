@@ -135,7 +135,7 @@ An atom token is parsed as an IEEE-754 binary64 (`f64`) literal **if and only if
 
 Key rules for `f64` literals:
 
-- **Typing & data**: In code, a float literal is built once at startup and statically typed `f64` (so `(f64+ 1.5 x)` and `(+ 1.5 x)` with `x : f64` take the unboxed SSE2 path just like a typed variable). Inside quoted data `'...` and vector literals `#(...)`, it is an `f64` element. `match` patterns compare float literals with `equal`. The older `(f64 "1.5")` form continues to work.
+- **Typing & data**: In code, a float literal is built once at startup and statically typed `f64` (so `(f64+ 1.5 x)` and `(+ 1.5 x)` with `x : f64` take the unboxed native `f64` path just like a typed variable). Inside quoted data `'...` and vector literals `#(...)`, it is an `f64` element. `match` patterns compare float literals with `equal`. `(f64 "1.5")` also builds an `f64` from a string.
 - **Printing float-like symbols**: [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) prints any symbol whose name matches the float literal grammar as `|name|`.
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
@@ -152,11 +152,11 @@ Key rules for `f64` literals:
   - Scientific `d.ddde+X` / `d.ddde-X` (`1.0e+22`, `1.234e-5`) outside that range.
   - Special values: `-0.0` prints `-0.0`, NaN prints `nan`, infinities print `inf` and `-inf`.
   - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` (they print as those names and read back as symbols); construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
-- **Printer implementation ([`rt_ryu`](../src/xa_rt_prims.aln#L3142))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
+- **Printer implementation ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1633))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
   1. Inline fast path for `<= 15` significant digits and `|exponent| <= 22` (one exact rounding).
-  2. Native Eisel-Lemire parser ([`rt_el_scan`](../src/xa_rt_prims.aln#L2789), 19 significant digits plus sticky tail, sharing the `5^k` tables) for longer mantissas, larger exponents, and subnormals.
-  3. Exact big-integer fallback [`xa-std-f64-parse`](../src/xa_stdlib.aln#L757) (runtime hook [`xfn___xa_f64_parse`](../src/xa_comp_mod.aln#L5213)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
+  2. Native Eisel-Lemire parser ([`rt_el_scan`](../src/xa_air_rt_w1_num.aln#L2219), 19 significant digits plus sticky tail, sharing the `5^k` tables) for longer mantissas, larger exponents, and subnormals.
+  3. Exact big-integer fallback [`xa-std-f64-parse`](../src/xa_stdlib.aln#L757) (runtime hook [`xfn___xa_f64_parse`](../src/xa_comp_mod.aln#L2708)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
 - **Malformed signs & negative zero**: A sign with no digits (`"-"`, `"-x"`, `"-.e5"`) is malformed input and parses as `0.0`. `"-0"`, `"-0.0"`, and `"-1e-400"` parse as `-0.0`.
 
 ### Escaped Symbols
@@ -178,7 +178,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_rt_gc_io.aln#L7650) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L4839) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -197,11 +197,11 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 | Form | Description |
 |---|---|
 | `(def name (params...) [-> ret] [!caps...] [contracts...] body...)` | Top-level public function (pure by default). |
-| `(def- name (params...) [-> ret] [!caps...] [contracts...] body...)` | Module-private / internal helper function; enables unboxed `$f64` ABI and inter-procedural BCE in `-O2`. |
+| `(def- name (params...) [-> ret] [!caps...] [contracts...] body...)` | Module-private / internal helper function; enables closed-world guard elision and the unboxed `f64` internal calling convention, plus inter-procedural BCE in `-O2`. |
 | `(let ((x e1) (y e2)) body...)` | Parallel lexical bindings; duplicate names in one `let` are a compile error. |
 | `(let* ((x e1) (y e2)) body...)` | Sequential lexical bindings; rebinding an earlier name in `let*` is legal. |
 | `(bind (a b ...) producer body...)` | Destructure multiple return values produced by `(values v1 v2 ...)`; binders may be bare `a` or typed `(a T)`. |
-| `(values v1 v2 ...)` | Return multiple values (statically checked via `-> (values T1 T2 ...)`, zero-TLS exact passing in `-O2`). |
+| `(values v1 v2 ...)` | Return multiple values (statically checked via `-> (values T1 T2 ...)`, passed in result registers, overflowing into the thread context). |
 | `(lambda (params...) [-> RetType] body...)` | First-class lexical closure; parameters may be bare `x` or typed `(x T)`, with optional `-> RetType`. |
 | `(progn e1 e2 ...)` | Evaluate expressions in sequence and return the last value. |
 | `(->> x form1 form2 ...)` | Tail-preserving hygienic thread-last pipeline (inserts the running value as the last argument of each step). |
@@ -259,7 +259,7 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Parameterized futures | `future` (gradual), `(future T)` |
 | Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-8) |
 | Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
-| Function types (gradual, pure, concrete, effect-poly) | `fn` (gradual), `(fn (A ...) R)` (legacy gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic) |
+| Function types (gradual, pure, concrete, effect-poly) | `fn` (gradual), `(fn (A ...) R)` (2-argument, gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic) |
 | User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
 
 Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Unlike unit tests that check individual example inputs, verified contracts mathematically guarantee an invariant holds for **all valid inputs** (verified in Lean 4 via `alien --verify` or natively via `alien --verify-native`) with zero runtime overhead unless `--check-contracts` is enabled. See [Verification & Security](verification-and-security.md#why-formal-verification-and-why-lean-4) for why this matters and how it works.
@@ -524,7 +524,7 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 
 `(tuple T1 T2 ...)` types a fixed-arity heterogeneous vector of exact length `N` (`N >= 1`; bare `tuple`, empty `(tuple)`, and nested `!` uniqueness annotations are rejected statically).
 
-- **Erased runtime representation with length-`N` guard**: At runtime, `(tuple T1 T2 ...)` is erased to an ordinary flat `vec` and guarded across all three compiled backends (legacy x86-64, AIR x86-64, AIR AArch64) and `alien-eval` by a `tup:N` runtime check (`vecp` plus `vec-len == N`), with zero O(N) element scans.
+- **Erased runtime representation with length-`N` guard**: At runtime, `(tuple T1 T2 ...)` is erased to an ordinary flat `vec` and guarded on both compiled targets (x86-64 and AArch64) and in `alien-eval` by a `tup:N` runtime check (`vecp` plus `vec-len == N`), with zero O(N) element scans.
 - **Exact positional construction**: `(vec e1 e2 ...)` and `#(e1 e2 ...)` check each slot against `T1`, `T2`, ... and reject length mismatches or dynamic non-tuple vectors where a concrete `(tuple ...)` is expected.
 - **Constant-index typing & compile-time bounds rejection**: Indexing a `(tuple T1 ... TN)` with an integer constant `k` (including negative indices such as `-1` for the last slot) types `(vec-ref t k)` and `(at t k)` precisely as `Tk`, rejects out-of-bounds constant indices (`k < -N` or `k >= N`) at compile time, types `(vec-get-or t k default)` to `Tk` when in-bounds (or `default`'s type when statically out of bounds), and checks `(vec-set t k val)` / `(put t k val)` against `Tk` while preserving the tuple type.
 - **Gradual & homogeneous `vec` interop**: A homogeneous `(tuple T T ...)` passes cleanly into `(vec T)`, and any `(tuple ...)` passes into bare `vec` (for example `(vec-len r)`).
@@ -552,7 +552,7 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
   - `(null x)` and `(not (null x))` (narrowing `(? T)` to `nil` in one branch and `T` in the other),
   - bare truthy/falsy tests `x` (such as `(if x ...)` or `(or s "fallback")`, narrowing `(? T)` to `T` when truthy and `nil` when falsy),
   - unshadowed built-in type predicates: `stringp`, `f64p`, `numberp`, `symbolp`, `vecp`, `pvecp`, `mapp`, `pairp`, `pidp`, `functionp`, `futurep`, `slicep`, packed vector predicates (`i64-vecp`, `f64-vecp`, `f32-vecp`, `i32-vecp`, `u8-vecp`), and unmodified compiler-generated `<struct>-p` / `<data>-p` predicates (redefining a predicate disables narrowing for it).
-- **Runtime `opt:*` guards**: Compiled parameter and return guards accept `nil` and validate non-`nil` values against `T` consistently across legacy x86-64, AIR x86-64, AIR AArch64, and `alien-eval`.
+- **Runtime `opt:*` guards**: Compiled parameter and return guards accept `nil` and validate non-`nil` values against `T` consistently on x86-64, on AArch64, and in `alien-eval`.
 
 ```lisp
 (def find-name ((id i64)) -> (? str)
@@ -606,7 +606,7 @@ Closures accept optional per-parameter type annotations and an optional `-> RetT
 ```
 
 - **Static checking & variance**: Typed lambdas check parameter types contravariantly and return types covariantly against expected `(fn ...)` types, and support `-> (values ...)` multi-value returns.
-- **Shadow-proof runtime guards**: Parameter and return annotations on `lambda` emit inline shadow-proof runtime checks (calling unshadowable `__xa_b_*` internal predicates) across all three compiled backends and `alien-eval`, so even dynamic callers (`(funcall f "bad")`) or local shadowing of `numberp`/`error` cannot bypass a lambda's contract.
+- **Shadow-proof runtime guards**: Parameter and return annotations on `lambda` emit inline shadow-proof runtime checks (calling unshadowable `__xa_b_*` internal predicates) on both compiled targets and in `alien-eval`, so even dynamic callers (`(funcall f "bad")`) or local shadowing of `numberp`/`error` cannot bypass a lambda's contract.
 - **No `!` uniqueness on `lambda`**: Affine unique `!` annotations are rejected on `lambda` parameters and returns to preserve closure FBIP soundness.
 
 ```lisp
@@ -663,7 +663,7 @@ Function values can be annotated with parameter types, return type, and an optio
 | Function Type Form | Meaning |
 |---|---|
 | `fn` | Bare gradual function type (compatible with any `(fn ...)` in non-strict mode; rejected by `--strict-types`). |
-| `(fn (A B ...) R)` | Legacy 2-argument form: statically checked parameter/return types with gradual effect handling for backwards compatibility. |
+| `(fn (A B ...) R)` | 2-argument form: statically checked parameter/return types with gradual (unchecked) effects. |
 | `(fn (A B ...) R ())` or `(fn (A B ...) R !pure)` | **Guaranteed pure** function value (zero capabilities; rejects any effectful callback statically). |
 | `(fn (A B ...) R !io)` or `(fn (A B ...) R (!io !fs))` | **Concrete capability bound**: accepts pure functions or functions whose effects are a subset of the declared capability set. |
 | `(fn (A B ...) R !e)` or `(fn (A B ...) R (!io !e))` | **Effect-polymorphic**: binds `!e` in the enclosing polymorphic header `(def (name a b !e) ... !e)` and propagates the callback's concrete effects directly to each caller **without requiring `!dyn`**. |
@@ -705,7 +705,7 @@ Function values can be annotated with parameter types, return type, and an optio
 Asynchronous pure computations carry their result type directly in `(future T)`:
 
 - **Inference & unwrapping**: `(future expr)` infers `(future T)` from `expr : T`. `(force f)` unwraps `(future T)` to `T` and statically rejects non-future arguments (while accepting gradual bare `future` as `any`).
-- **Narrowing & runtime guard**: `(futurep x)` narrows `(? (future T))` to `(future T)` (and `any` to `future`). Compiled parameter and return guards verify the runtime future header (`tag 5`, subtag `176`, i.e., `futurep`) across all three compiled backends and `alien-eval`.
+- **Narrowing & runtime guard**: `(futurep x)` narrows `(? (future T))` to `(future T)` (and `any` to `future`). Compiled parameter and return guards verify the runtime future header (`tag 5`, subtag `176`, i.e., `futurep`) on both compiled targets and in `alien-eval`.
 - **Pure verification fail-closed**: `alien-verify` and `alien-lean` validate `(future T)` syntax and reject `future`/`force` fail-closed as impure concurrency outside pure sequential verification.
 
 ```lisp
@@ -736,7 +736,7 @@ When `--strict-types` is passed, the compiler enforces complete static annotatio
 - **No `any` escape hatch**: Rejects explicit `any` or `t` in user signatures, `struct`/`data` fields, `(type ...)` targets, and inline `let`/`bind`/`lambda` annotations.
 - **No unparameterized containers or generics**: Rejects bare `vec`, `vector`, `list`, `map`, `pair`, `pvec`, `fn`, `function`, `future`, `tuple`, and unparameterized generic user types (requiring e.g. `(vec i64)`, `(map str i64)`, `(fn (i64) i64 !pure)`, `(future i64)`, `(Option i64)`).
 - **No unconstrained untyped lambdas**: Requires explicit parameter types on `lambda` unless every parameter type is constrained by a concrete expected `(fn (E ...) R)` context.
-- **CLI compatibility**: Conflicts with `--no-typecheck`. Supported across `alien` (`-O1`, `-O2`, `--backend elf`/`gas`/`air`/`air-m4b`, `--target aarch64-linux`), `alien-run` (separate `strict` cache key), warm daemon RPC (`--fast`, `--eval-fast`), `--jit-aln`, `--sandbox`, `--safe-jit`, `--emit-air`/`--emit-air-l`, `--verify`, and `--verify-native`. See [CLI & Tooling: `--strict-types` Reference & Compatibility](cli-and-tooling.md#--strict-types-reference--compatibility).
+- **CLI compatibility**: Conflicts with `--no-typecheck`. Supported across `alien` (`-O1`, `-O2`, both targets), `alien-run` (separate `strict` cache key), warm daemon RPC (`--fast`, `--eval-fast`), `--jit-aln`, `--sandbox`, `--safe-jit`, `--emit-air`/`--emit-air-l`, `--verify`, and `--verify-native`. See [CLI & Tooling: `--strict-types` Reference & Compatibility](cli-and-tooling.md#--strict-types-reference--compatibility).
 
 ### Type Aliases (`type`)
 
@@ -905,7 +905,7 @@ Prefixing a supported collection type with `!` marks a value as **affinely uniqu
 !vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
-When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_rt_prims.aln#L11591) in-place mutation** while preserving pure value semantics:
+When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5208) in-place mutation** while preserving pure value semantics:
 
 ```lisp
 (def- bump-i32 ((iv !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -933,7 +933,7 @@ Enforcement rules:
 ```
 
 Runtime guarantees:
-- **64-deep TLS bump stack**: Arenas may nest up to 64 levels deep per thread.
+- **64-deep per-thread bump stack**: Arenas may nest up to 64 levels deep per thread.
 - **Cheney evacuation**: On normal exit, only the live return value graph is evacuated to the enclosing arena/nursery; all temporary allocations inside `with-arena` are reclaimed in O(1) without a GC cycle.
 - **Region growth**: On the main thread, a scope that outgrows the 32 MiB nursery keeps bump-allocating into a demand-paged reservation of up to 4x the nursery (128 MiB) instead of copying its live temporaries in a minor GC, so the O(1) exit reset still applies. Past that budget, inside `xa-jit-sandbox`, on actors and pool workers, or under a finite `RLIMIT_AS`/`RLIMIT_DATA`, the normal GC runs; the outermost scope's exit (or the next GC) shrinks the nursery back.
 - **Permanent symbol interning**: Symbols interned inside an arena remain safely allocated in permanent symbol storage.
@@ -977,7 +977,7 @@ Every function without capability tags is **pure**. Functions performing side ef
 
 | Function Tag | `--caps` Token | Covers |
 |---|---|---|
-| *(none)* | - | Pure computation (zero side effects; eligible for `par-let`/`pmap-vec`/`pfold`/`par-run`/`future`, `-O2` CSE/DCE/LICM, and Lean 4 extraction) |
+| *(none)* | - | Pure computation (zero side effects; eligible for `par-let`/`pmap-vec`/`pfold`/`par-run`/`future`, `-O2` CSE/DCE, and Lean 4 extraction) |
 | `!io` | `io` | `print`, `print-err`, `write-stdout`, `read-line`, `cli-args`, `sys-argv`, `sys-time-ns` |
 | `!fs-ro` | `fs-ro` | Read-only filesystem: `read-file`, `mmap-file`, `sys-stat`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir` |
 | `!fs` *(or `!fs-rw`)* | `fs`, `fs-rw` | Filesystem writes (`write-file`, `append-file`, `bytes-write-file`, `xa-write-elf-raw`, `sys-mkdir`, `sys-rename`, `sys-unlink`). Note: `!fs` grants both `fs-ro` and `fs-rw`, and `fs-rw` implies `fs-ro`. |
@@ -1000,7 +1000,7 @@ Higher-order functions that thread a callback's effects cleanly can declare an e
   (print (fib 30 0 1)))
 ```
 
-Capabilities are checked both statically (within modules and across `.xao2` via `CAP_EXPORT`/`CAP_CHECKED`/`EFF_ESCAPE`/`PURE_IND_CALL`, plus pure-worker gates on `pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) and at runtime via the capability bitmask in `gs:[496]`, integrated with module-level `--caps none|all|<comma-list>`. For full security semantics, W^X/seccomp sandboxing, and Lean 4 proofs of capability isolation, see [Verification & Security](verification-and-security.md).
+Capabilities are checked both statically (within modules and across `.xao2` via `CAP_EXPORT`/`CAP_CHECKED`/`EFF_ESCAPE`/`PURE_IND_CALL`, plus pure-worker gates on `pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) and at runtime via the capability bitmask in the thread context (`TC+496`), integrated with module-level `--caps none|all|<comma-list>`. For full security semantics, W^X/seccomp sandboxing, and Lean 4 proofs of capability isolation, see [Verification & Security](verification-and-security.md).
 
 ---
 
@@ -1012,7 +1012,7 @@ Alien separates **recoverable domain errors** (returned as pure values) from **e
 
 Pure Alien functions intentionally do not have implicit `throw`/`try` exception edges:
 
-- **`-O2` purity optimizations**: CSE, DCE, and LICM can freely reorder, hoist, and eliminate pure expressions without hidden unwind control-flow edges.
+- **`-O2` purity optimizations**: CSE, DCE, and inlining can freely reorder, share, and eliminate pure expressions without hidden unwind control-flow edges.
 - **Affine `!T` & FBIP linearity**: In-place reuse of `!vec`/`!map`/packed vectors relies on deterministic ownership transfer without mid-expression unwinding leaving partially updated structures behind.
 - **Deterministic `with-arena` scoping**: Arena allocation and Cheney evacuation stay simple and predictable in pure code.
 - **Zero-monad Lean 4 extraction**: Pure functions extract directly to total/plain Lean 4 definitions rather than wrapping every expression in an exception monad.
@@ -1065,7 +1065,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11757); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L9482); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -1162,8 +1162,7 @@ These constructs require **no capability tags**; the compiler statically verifie
   - The `K` chunk results are then folded left with `c`.
   - **Determinism guarantee**: The result is bit-for-bit identical across 1 core, 4+ cores, and `alien-eval` for *any* combiner `c`, and equals the plain left fold `c(...c(c(e, f(x0)), f(x1))..., f(xn-1))` whenever `n < 64` or whenever `c` is associative with identity `e`.
 - **`(par-run thunks)`**: Evaluates a vector of zero-argument pure thunks in parallel and returns a vector of their results in input order.
-- **[`(future expr)`](api-reference.md#zero-capability-pure-concurrency) / `(force fut)` / `(futurep v)`**: Lazy/async worker-pool computation typed as `(future T)` (with `(force fut) -> T`, `(futurep v)` flow-sensitive narrowing, runtime `futurep` guard on tag 5 / subtag 176, and inline fallback inside sandboxes). See [Parameterized Futures (`(future T)`)](#parameterized-futures-future-t).
-  > **Known caveat**: On the default legacy backend, a `future` dropped without ever being forced (or an errored future, or one shared with another thread) retains its 4 KiB block and result message for the life of the process; forced, unshared futures are freed. The portable runtime reclaims all futures. See [Compiler Internals](internals.md).
+- **[`(future expr)`](api-reference.md#zero-capability-pure-concurrency) / `(force fut)` / `(futurep v)`**: Lazy/async worker-pool computation typed as `(future T)` (with `(force fut) -> T`, `(futurep v)` flow-sensitive narrowing, runtime `futurep` guard on tag 5 / subtag 176, and inline fallback inside sandboxes). See [Parameterized Futures (`(future T)`)](#parameterized-futures-future-t). Futures are reclaimed whether or not they are forced.
 
 ### Zero-Copy Borrowed `pmap`
 
@@ -1224,7 +1223,7 @@ Functions tagged `!actors` spawn and communicate with isolated, share-nothing ac
   A `:when` guard may receive too (`recv`, `recv-timeout`, a nested `recv-match`, inside `xa-try` or not). It sees the whole mailbox in arrival order, including the message under test. Messages are tracked by identity rather than value, so duplicates such as two `'a` messages are never confused. If the guard consumes the message under test, a truthy guard still runs its arm, while a falsy one skips that message's remaining arms. Messages already tested are not tested again; the rest, including any the guard moved into the stash, are tested next.
 - **Monitoring**: [`(monitor pid)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) delivers a unidirectional `(down pid normal)` or `(down pid error)` notification to the calling actor when `pid` exits.
 - **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across threads with zero copies (`eq` preserves pointer identity across fan-out).
-- **Stock OS-thread actors & distributed TCP nodes (`!net`)**: On stock Alien (default), each actor runs on its own Linux `clone` OS thread with a `256 KB` private `gs:` TLS nursery (zero global STW GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` rather than `SIGSEGV`; the main thread limit comes from `RLIMIT_STACK`, capped at `1 GiB`). Stock builds also support distributed [`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes) / [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes) routing to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure (see [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect)).
+- **Stock OS-thread actors & distributed TCP nodes (`!net`)**: On stock Alien (default), each actor runs on its own Linux `clone` OS thread with a private `2 MiB` nursery (zero global STW GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` rather than `SIGSEGV`; the main thread limit comes from `RLIMIT_STACK`, capped at `1 GiB`). Stock builds also support distributed [`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes) / [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes) routing to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure (see [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect)).
 
 ### Fault Tolerance & Supervision ([`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln))
 
@@ -1245,14 +1244,14 @@ Under `--acr`, blocking sockets and filesystem builtins never stall scheduler wo
 
 ### Futures & Closures in Actor Messages
 
-- **Futures**: Sending a `future` via `send` or as a `spawn` argument (bare or nested inside a list, vector, or map) is supported **only** on the portable runtime (`--backend air-m4b` and `--target aarch64-linux`). On the default backend and `--backend air` (legacy runtime), it raises `Unserializable message value`. Sending a future to a remote (TCP) PID is rejected on **every** backend.
-- **Closures**: Closures are rejected in both local and remote actor messages on every backend (including `--acr`).
+- **Futures**: Sending a `future` to a local actor via `send` or as a `spawn` argument (bare or nested inside a list, vector, or map) is supported. Sending a future to a remote (TCP) PID raises `Unserializable message value`.
+- **Closures**: Closures are rejected in both local and remote actor messages (including under `--acr`).
 
 ### Opt-In M:N Green Actors (ACR: `--acr`)
 
 Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and pure fork-join workloads pay zero scheduler or preemption overhead. For high-fanout servers, supervision trees, rapid actor churn, and preemptive fairness across tens to hundreds of thousands of actors, opt into **ACR (Alien Concurrent Runtime)** via `build/alien --acr` (or `--runtime=acr`, supporting both `--target x86-64-linux` and `--target aarch64-linux`):
 
-- **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime code, and [eligible actor-free x86-64 files](ACR.md#1-zero-stock-cost--repository-layout) passed to `--acr` can delegate to stock `air-m4b` unless `--no-actor-fastpath` is specified.
+- **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime code, and [eligible actor-free x86-64 files](ACR.md#1-zero-stock-cost--repository-layout) passed to `--acr` can delegate to stock compilation unless `--no-actor-fastpath` is specified.
 - **Lightweight green actors**: Each ACR actor uses a `64 KB` initial nursery and a `256 KB` guarded stack (`~31.4 KB` resident per actor at 100,000 simultaneously live actors on 4 workers / 5 OS threads), scheduled preemptively by reduction count (`ALIEN_ACR_BUDGET`, default 2000) with zero-syscall context switches (x86-64 `wrgsbase` / AArch64 `x28`), work-stealing with Dekker idle-worker wakeups, and `(stack, TC)` freelist pooling.
 - **Supported I/O and fail-closed rejections**: TCP/UDP/Unix sockets park on the reactor. File and metadata operations, `read-line`, `sys-exec`, and `proc-*` use the dirty I/O pool. `--acr` still rejects `node-listen`, `node-connect`, `xa-jit-call`, `xa-jit-sandbox*`, and `mmap-file`.
 - **Next reading**: See the **[Concurrency Guide](concurrency-guide.md)** for full examples, benchmarks, and guidance on when to use (or skip) ACR, and the **[ACR Runtime Reference](ACR.md)** for internal architecture and tuning details.
@@ -1263,9 +1262,9 @@ Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools,
 
 These guidelines reflect the conventions enforced across Alien's standard library, native tools, and scripts.
 
-- **Functional Core, Imperative Shell (Minimize Impure Code)**: Keep parsing, domain logic, transformations, formatting, and validation pure (no capability tags). Pure functions are `--caps none` testable, eligible for `-O2` CSE/DCE/LICM, parallelizable via [`par-let`](api-reference.md#zero-capability-pure-concurrency)/[`pmap-vec`](api-reference.md#zero-capability-pure-concurrency)/[`pfold`](api-reference.md#zero-capability-pure-concurrency), and directly extractable to Lean 4. Push `!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, and `!try` to thin outer entrypoints and adapters, and prefer `!fs-ro` over `!fs` for read-only filesystem helpers.
+- **Functional Core, Imperative Shell (Minimize Impure Code)**: Keep parsing, domain logic, transformations, formatting, and validation pure (no capability tags). Pure functions are `--caps none` testable, eligible for `-O2` CSE/DCE, parallelizable via [`par-let`](api-reference.md#zero-capability-pure-concurrency)/[`pmap-vec`](api-reference.md#zero-capability-pure-concurrency)/[`pfold`](api-reference.md#zero-capability-pure-concurrency), and directly extractable to Lean 4. Push `!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, and `!try` to thin outer entrypoints and adapters, and prefer `!fs-ro` over `!fs` for read-only filesystem helpers.
 - **Use Gradual Static Typing & Parameterized Containers**: Annotate function parameters, return types (`-> T`), `struct` and `data` fields, and typed collections (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(fn (A ...) R)`), along with `(type ...)` aliases and [`newtype`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros), to catch mismatches at compile time and unlock unboxed native storage (`RAW_I64_STRUCT`, `RAW_F64_STRUCT`, unboxed `f64`). Note that `src/xa_*.aln` compiler modules must remain Stage-0 compliant, whereas `tools/`, `lib/`, `scripts/`, `examples/`, and user code should adopt full gradual typing. Reserve [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility) only for rapid scratch iteration.
-- **Mark Internal Helpers `def-` & Use Canonical 1-Token Defaults**: Mark module-private helpers `def-` rather than `def`: this unlocks `-O2` unboxed `$f64` calling conventions, inter-procedural bounds-check elimination (BCE), macro-only dead-code pruning, and clean module exports. Prefer canonical 1-token forms (`def`, `def-`, `struct`, `bind`) and [polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`) over verbose legacy aliases.
+- **Mark Internal Helpers `def-` & Use Canonical 1-Token Defaults**: Mark module-private helpers `def-` rather than `def`: this unlocks closed-world guard elision and the unboxed `f64` internal calling convention, `-O2` inter-procedural bounds-check elimination (BCE), macro-only dead-code pruning, and clean module exports. Prefer canonical 1-token forms (`def`, `def-`, `struct`, `bind`) and [polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`) over verbose long-form aliases.
 - **Follow the 3-Layer Error Handling Split & Safe Equality**: Prefer Layer 1 safe lookups ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)/`get-or`, [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) and Layer 2 pure `Option`/`Result` ([`lib/result.aln`](../lib/result.aln), [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros), [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) from [`lib/macros.aln`](../lib/macros.aln)) for expected domain errors. Reserve Layer 3 ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and actor [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)+[`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) for coarse fault boundaries. Always compare strings, BigInts, floats, and compound structures with [`equal`](api-reference.md#predicates--equality-9) (or `=`/`f64=`), never `eq`.
 - **Performance & Memory Idioms (Zero-GC Hot Paths)**: Write loops with tail recursion (keeping in mind the [tail-call return-guard caveat](#tail-calls) for indirect `funcall`/`apply` calls returning composite types). Use affine `!T` unique containers (`!map`, `!vec`, `!i64-vec`, `!f64-vec`) for zero-branch FBIP updates, wrap short-lived intermediate allocations in [`(with-arena ...)`](#scoped-pure-bump-arenas-with-arena), use [`slice`](api-reference.md#zero-copy-slices-slice), [`bytes-*`](api-reference.md#5-sse2-byte-scanners--immutable-binary-operations-12), [`string-eq-at`](api-reference.md#zero-allocation-string-helpers), and [`string-find`](api-reference.md#zero-allocation-string-helpers) for zero-allocation scanning, and use pure `par-let`/`pmap-vec`/`pfold` for deterministic multicore work.
 - **Inline Contracts & Verification**: Attach `requires`/`ensures`/`decreases` clauses or inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` to core pure invariants and prove them with [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) or [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) (zero runtime overhead by default unless `--check-contracts` is enabled).
@@ -1349,9 +1348,9 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
   - `f64-vec` is a distinct typed vector with its own header subtag (`f64-vecp`), printing as `#<f64-vec:N>` (never as a string). Every [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23) operation rejects other types, and string operations reject `f64-vec`s.
   - `equal` and HAMT map keys compare elements IEEE-style (`0.0 == -0.0`, `NaN != NaN`).
   - **Coercion rule**: Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
-  - **Cross-CPU rounding**: AVX2+FMA3 kernels and the SSE2 fallback reduce `f64-vec-dot` / `f64-vec-sum` in different orders and FMA fuses multiply-add, so results can differ in the last bits across CPUs with vs. without AVX2+FMA3. On CPUs with FMA, the legacy runtime, portable `air-m4b`, and AArch64 match bit-for-bit, and automatic 4-chunk pool parallelization for `>= 128 KB` vectors (16 kernels) is deterministic and bit-for-bit identical across 1 core, 4 cores, and sandbox.
+  - **Cross-CPU rounding**: AVX2+FMA3 kernels and the SSE2 fallback reduce `f64-vec-dot` / `f64-vec-sum` in different orders and FMA fuses multiply-add, so results can differ in the last bits across CPUs with vs. without AVX2+FMA3. On CPUs with FMA, x86-64 and AArch64 results match bit-for-bit, and reductions over `>= 128 KB` vectors use a fixed 4-chunk summation order, so results never depend on core count or the sandbox.
   - **Lean 4 model**: The Lean 4 model has no `f64-vec` constructor, so `f64-vecp` and all `f64-vec-*` ops fail closed (`unmodeled op`) under `--lean`/`--verify`.
-- **Strict byte/string/slice checks**: [`bytes-concat`](api-reference.md#5-sse2-byte-scanners--immutable-binary-operations-12), `string-join`, and `slice-eq` strictly validate their arguments and raise `Expected pair` / `Expected string` on non-list, improper-list, or non-string/slice inputs across all backends and `alien-eval`.
+- **Strict byte/string/slice checks**: [`bytes-concat`](api-reference.md#5-sse2-byte-scanners--immutable-binary-operations-12), `string-join`, and `slice-eq` strictly validate their arguments and raise `Expected pair` / `Expected string` on non-list, improper-list, or non-string/slice inputs on both targets and in `alien-eval`.
 
 ### Equality (`eq` vs `equal`)
 
@@ -1361,7 +1360,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space across all backends (legacy x86-64, AIR x86-64 `air-m4b`, and AIR AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L6751) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps on both legacy and AIR backends.
+Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L6751) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.
@@ -1398,6 +1397,6 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L5212)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L2707)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

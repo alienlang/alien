@@ -96,8 +96,6 @@ pub fn xa_air_rt_w1s_data() -> Val {
             vec![sym("data"), "rt_d_w1s_bad_call", "string", "Unknown exported function"],
             vec![sym("data"), "rt_d_w1s_dmn_pfx", "string", "xa-daemon-prefix"],
             vec![sym("data"), "rt_d_w1s_dmn_comp", "string", "xa-daemon-compile"],
-            vec![sym("data"), "rt_d_w1s_pfx_build", "string", "xa-rt-stream-prefix"],
-            vec![sym("data"), "rt_d_w1s_comp_pfx", "string", "xa-stream-compile-pfx"],
             vec![sym("data"), "rt_d_w1s_vcf_err", "string", "error: "],
             vec![sym("data"), "rt_d_w1s_vcf_unk", "string", "unknown option '"],
             vec![
@@ -1170,10 +1168,16 @@ pub fn xa_air_rt_w1s_hof_routines() -> Val {
             vec![sym("val")],
             vec![
                 sym("let"),
-                vec![vec![sym("cur"), sym("val"), sym("lst")], vec![sym("acc"), sym("val"), sym("acc_in")]],
+                vec![
+                    vec![sym("cur"), sym("val"), sym("lst")],
+                    vec![sym("acc"), sym("val"), sym("acc_in")],
+                    vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("sb"), 2], vec![sym("call-void"), "rt_sandbox_tick"]],
                 vec![
                     sym("while"),
                     vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("cur")], 7], 1],
+                    vec![sym("if"), vec![sym("=="), sym("sb"), 2], vec![sym("call-void"), "rt_sandbox_tick"]],
                     vec![
                         sym("let"),
                         vec![
@@ -19641,7 +19645,7 @@ pub fn xa_air_rt_w1s_cli_routines() -> Val {
                 vec![
                     vec![sym("etab"), sym("i64"), vec![sym("sym-addr"), "xa_exports_table"]],
                     vec![
-                        sym("npfx_clo"),
+                        sym("pfx_clo"),
                         sym("val"),
                         vec![
                             sym("call"),
@@ -19651,61 +19655,13 @@ pub fn xa_air_rt_w1s_cli_routines() -> Val {
                         ]
                     ],
                     vec![
-                        sym("ncomp_clo"),
+                        sym("comp_clo"),
                         sym("val"),
                         vec![
                             sym("call"),
                             "rt_find_export",
                             sym("etab"),
                             vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w1s_dmn_comp"]], 2], 16]
-                        ]
-                    ],
-                    vec![
-                        sym("neutral"),
-                        sym("i64"),
-                        vec![
-                            sym("if"),
-                            vec![
-                                sym("and"),
-                                vec![sym("!="), vec![sym("val->i64"), sym("npfx_clo")], 0],
-                                vec![sym("!="), vec![sym("val->i64"), sym("ncomp_clo")], 0]
-                            ],
-                            1,
-                            0
-                        ]
-                    ],
-                    vec![
-                        sym("pfx_clo"),
-                        sym("val"),
-                        vec![
-                            sym("if"),
-                            vec![sym("!="), sym("neutral"), 0],
-                            sym("npfx_clo"),
-                            vec![
-                                sym("call"),
-                                "rt_find_export",
-                                sym("etab"),
-                                vec![
-                                    sym("+"),
-                                    vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w1s_pfx_build"]], 2],
-                                    16
-                                ]
-                            ]
-                        ]
-                    ],
-                    vec![
-                        sym("comp_clo"),
-                        sym("val"),
-                        vec![
-                            sym("if"),
-                            vec![sym("!="), sym("neutral"), 0],
-                            sym("ncomp_clo"),
-                            vec![
-                                sym("call"),
-                                "rt_find_export",
-                                sym("etab"),
-                                vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w1s_comp_pfx"]], 2], 16]
-                            ]
                         ]
                     ]
                 ],

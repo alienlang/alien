@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Regression test for M1: empty symbol `||` in locals, params, -O2 fx-tree ALU, register reservations, lambdas, mv-let, and self-TCO.
 
 ;; Non-inlined helper producing a fixnum for fx-tree register-pressure testing.

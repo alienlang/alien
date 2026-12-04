@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; NF #15: DAG-safe NaN-aware equal (rt_has_nan / rt_w1d_has_nan) checks the Tier-1 sandbox memory budget against the
 ;; peak scratch mapping while growing (new table + sibling buffer + the old table that stays mapped during the rehash or
 ;; copy); a budget that only fits new + sibling must fail, the exact peak must fit, and repeated failures stay clean.

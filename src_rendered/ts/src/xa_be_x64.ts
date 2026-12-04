@@ -8870,7 +8870,7 @@ export function xaBeX64VFloatP(ety: unknown): unknown {
 /**
  * Register-resident 32-byte `v.fma` (dst = a*b + c) as `vfmadd231` accumulating into the addend's register: the RA
  * ties dst to c, otherwise c is first copied into a distinct dst. The 231 form keeps the operand order of the
- * legacy kernels (and of their NaN-payload selection). When the RA gives dst a dying multiplicand's register
+ * reference kernels (and of their NaN-payload selection). When the RA gives dst a dying multiplicand's register
  * instead (c stays live), `vfmadd213` computes the same single-rounding a*b + c in place.
  */
 export function xaBeX64VFastFma(args: unknown, d0Xloc: unknown, d0Ty: unknown, locMap: unknown, vmap: unknown, fr: unknown, st: unknown): unknown {
@@ -13057,7 +13057,7 @@ export function xaBeX64LowerBlkInsts(insts: unknown, i: unknown, n: unknown, bst
 
 /**
  * Fuse `t = v.load (vec f32 4)|(vec i32 4) base off` with a following `v.widen` to 32 bytes of t (t's only use)
- * into one widening load (vcvtps2pd / vpmovsxdq ymm, m128, as the legacy kernels do). Returns the new codegen state,
+ * into one widening load (vcvtps2pd / vpmovsxdq ymm, m128). Returns the new codegen state,
  * or nil when the pair does not match or an operand is not register-resident (both are then lowered separately).
  */
 export function xaBeX64TryVloadWiden(ins0: unknown, ins1: unknown, ctx: unknown, st: unknown): unknown {

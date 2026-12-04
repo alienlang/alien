@@ -4,7 +4,7 @@
 ;;;   2. Multi-module AArch64 XAO6 linking + live qemu-aarch64 parity sharing one 0700 --cache-dir
 ;;;   3. AArch64 W^X JIT package + live qemu-aarch64 W^X JIT runtime execution + Audit 2 / R4 / R5 regressions
 ;;;   4. Structural AArch64 seccomp-BPF check (AUDIT_ARCH_AARCH64=0xC00000B7 + asm-generic allowlist)
-;;;   5. Audit regressions & portable CLI compiler flags on both x86-64 air-m4b and aarch64-linux
+;;;   5. Audit regressions & runtime CLI compiler flags on both x86-64 and aarch64-linux
 ;;;   6. examples/remote_jit_tcp.aln + 12 core tests/regress/*.aln AArch64 compilation checks
 ;;;   7. Optional FULL_A64_COMPILER=1 full self-hosted AArch64 compiler & W^X JIT checks
 ;;; Usage: tests/run_air_m5b_selftest.aln [work-dir]
@@ -397,10 +397,6 @@
 (def compiler-module-paths ()
   (list
     "src/xa_ir_asm.aln"
-    "src/xa_rt_gc_io.aln"
-    "src/xa_rt_num.aln"
-    "src/xa_rt_prims.aln"
-    "src/xa_rt_actors.aln"
     "src/xa_stdlib.aln"
     "src/xa_stdlib_embed.aln"
     "src/xa_air.aln"
@@ -417,7 +413,6 @@
     "src/xa_be_x64.aln"
     "src/xa_be_a64.aln"
     "src/xa_comp_analysis.aln"
-    "src/xa_comp_expr.aln"
     "src/xa_comp_mod.aln"
     "src/xa_acr_driver.aln"
     "src/xa_acr_x64_switch.aln"
@@ -541,8 +536,8 @@
                                  (_eq1 (assert-eq "multi-module XAO6 x64 vs a64 mismatch" out-a64 out-x64))
                                  (out-64k (run-out "run app_a64 GC64K" (list qemu app-a64 "--gc-size" "65536")))
                                  (_eq2 (assert-eq "multi-module XAO6 a64 GC64K mismatch" out-64k out-x64))
-                                 (_he (run-ok "compile hello_pure --backend elf"
-                                              (list alien "--compiler" comp "--backend" "elf"
+                                 (_he (run-ok "compile hello_pure"
+                                              (list alien "--compiler" comp
                                                     "--file" "examples/hello_pure.aln" "--out-elf" hello-elf)))
                                  (h-elf (run-out "run hello_elf" (list hello-elf)))
                                  (h-xao (run-out "run hello_xao_a64" (list qemu hello-xao-a64)))
@@ -600,7 +595,8 @@
        (cons nil (cat tag " top-level init entry-fn frame count expected 1, got " (str ecnt) ": " bt)))
       (t (cons t t)))))
 
-;; Run Section 2b: multi-module XAO7 BTBL backtrace checks on legacy x86-64, air-m4b, and aarch64-linux (+2 / +3 with qemu).
+;; Run Section 2b: multi-module XAO7 BTBL backtrace checks on x86-64 (default heap and GC64K) and aarch64-linux (+2 / +3
+;; with qemu).
 (def run-section-2b (cfg w pass-cnt) (!io !fs !exec)
   (let* ((comp (at cfg 0))
          (link (at cfg 2))
@@ -614,8 +610,6 @@
          (tman (sh/path-join btdir "top.manifest"))
          (app-x64 (sh/path-join btdir "app_x64"))
          (top-x64 (sh/path-join btdir "top_x64"))
-         (app-m4b (sh/path-join btdir "app_m4b"))
-         (top-m4b (sh/path-join btdir "top_m4b"))
          (app-a64 (sh/path-join btdir "app_a64"))
          (top-a64 (sh/path-join btdir "top_a64")))
     (if (not (sh/mkdir-p btdir))
@@ -642,10 +636,6 @@
                              (list link "--compiler" comp "--cache-dir" cache "--manifest" aman "--out-elf" app-x64)))
                  (_2 (run-ok "bt link x64 top"
                              (list link "--compiler" comp "--cache-dir" cache "--manifest" tman "--out-elf" top-x64)))
-                 (_3 (run-ok "bt link air-m4b app"
-                             (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" aman "--out-elf" app-m4b)))
-                 (_4 (run-ok "bt link air-m4b top"
-                             (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" tman "--out-elf" top-m4b)))
                  (_5 (run-ok "bt link a64 app"
                              (list link "--compiler" comp "--target" "aarch64-linux" "--cache-dir" cache "--manifest" aman "--out-elf" app-a64)))
                  (_6 (run-ok "bt link a64 top"
@@ -653,7 +643,7 @@
                  (_h1 (check-a64-elf-hdr app-a64))
                  (_h2 (check-a64-elf-hdr top-a64))
                  (_bx (check-xao7-bt-pair "x86-64 XAO7" nil app-x64 top-x64 nil))
-                 (_bm (check-xao7-bt-pair "air-m4b XAO7" nil app-m4b top-m4b (list "--gc-size" "65536"))))
+                 (_bm (check-xao7-bt-pair "x86-64 XAO7 GC64K" nil app-x64 top-x64 (list "--gc-size" "65536"))))
           (let ((p2 (fx+ pass-cnt 2)))
             (if (not (null qemu))
               (let-ok ((_ba (check-xao7-bt-pair "aarch64 XAO7" (list qemu) app-a64 top-a64 nil))
@@ -772,16 +762,16 @@
              (r4-cli (run-out "x64 R4 --jit-aln --sandbox"
                               (list alien "--compiler" comp "--jit-aln" r4-guest "--sandbox" "--run" "main")))
              (_r4c (assert-eq "x64 R4 --jit-aln --sandbox mismatch" r4-cli r4-g-exp))
-             (_c1 (run-ok "compile jit_r4_guest elf"
-                          (list alien "--compiler" comp "--backend" "elf" "--file" r4-guest "--out-elf" r4-elf)))
-             (_c2 (run-ok "compile jit_r4_guest air-m4b"
-                          (list alien "--compiler" comp "--backend" "air-m4b" "--file" r4-guest "--out-elf" r4-m4b)))
+             (_c1 (run-ok "compile jit_r4_guest -O1"
+                          (list alien "--compiler" comp "--file" r4-guest "--out-elf" r4-elf)))
+             (_c2 (run-ok "compile jit_r4_guest -O2"
+                          (list alien "--compiler" comp "-O2" "--file" r4-guest "--out-elf" r4-m4b)))
              (_c3 (run-ok "compile jit_r4_guest aarch64"
                           (list alien "--compiler" comp "--target" "aarch64-linux" "--file" r4-guest "--out-elf" r4-a64)))
-             (g-elf (run-out "run jit_r4_g.elf" (list r4-elf "--call" "main")))
-             (_ge (assert-eq "R4 guest elf" g-elf r4-g-exp))
-             (g-m4b (run-out "run jit_r4_g.m4b" (list r4-m4b "--call" "main")))
-             (_gm (assert-eq "R4 guest air-m4b" g-m4b r4-g-exp))
+             (g-elf (run-out "run jit_r4_g -O1" (list r4-elf "--call" "main")))
+             (_ge (assert-eq "R4 guest -O1" g-elf r4-g-exp))
+             (g-m4b (run-out "run jit_r4_g -O2" (list r4-m4b "--call" "main")))
+             (_gm (assert-eq "R4 guest -O2" g-m4b r4-g-exp))
              (_ga (if (not (null qemu))
                     (let-ok ((g-a64 (run-out "run jit_r4_g.a64" (list qemu r4-a64 "--call" "main"))))
                       (assert-eq "R4 guest a64" g-a64 r4-g-exp))
@@ -850,7 +840,6 @@
          (alien (at cfg 1))
          (qemu (at cfg 4))
          (ar-src (sh/path-join w "audit_reg.aln"))
-         (ar-elf (sh/path-join w "ar_elf"))
          (ar-x64 (sh/path-join w "ar_x64"))
          (ar-a64 (sh/path-join w "ar_a64"))
          (in-txt (sh/path-join w "in.txt"))
@@ -859,15 +848,13 @@
     (write-file ar-src (fixture-audit-reg))
     (write-file in-txt "file-data")
     (write-file in-aln "(+ 1 2)\n")
-    (let-ok ((_b1 (run-ok "compile audit_reg elf"
-                          (list alien "--compiler" comp "--backend" "elf" "--file" ar-src "--out-elf" ar-elf)))
-             (_b2 (run-ok "compile audit_reg air-m4b"
-                          (list alien "--compiler" comp "--backend" "air-m4b" "--file" ar-src "--out-elf" ar-x64)))
+    (let-ok ((_b2 (run-ok "compile audit_reg x86-64"
+                          (list alien "--compiler" comp "--file" ar-src "--out-elf" ar-x64)))
              (_b3 (run-ok "compile audit_reg aarch64"
                           (list alien "--compiler" comp "--target" "aarch64-linux" "--file" ar-src "--out-elf" ar-a64)))
-             (x64-out (run-out "run audit_reg x64-m4b" (list ar-x64 "--call" "run-audit-regs")))
-             (_xe (assert-eq "audit_reg x64-m4b mismatch" x64-out ar-exp))
-             (_xf (check-audit-cli-flags "x64-m4b" (list ar-x64) in-txt in-aln
+             (x64-out (run-out "run audit_reg x64" (list ar-x64 "--call" "run-audit-regs")))
+             (_xe (assert-eq "audit_reg x64 mismatch" x64-out ar-exp))
+             (_xf (check-audit-cli-flags "x64" (list ar-x64) in-txt in-aln
                                          (sh/path-join w "out_x64.txt")
                                          (sh/path-join w "out_x64.bin")
                                          (sh/path-join w "out_x64.hex"))))

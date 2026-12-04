@@ -4990,16 +4990,13 @@
   (let ((n (len s)))
     (if (fx<= n maxn) s (sub s (fx- n maxn) n))))
 
-;; Map a legacy XAO1 compiler entrypoint name to its direct binary XAO7 counterpart.
+;; Map an XAO1 text compiler entrypoint name to its direct binary XAO7 counterpart.
 (def xal-xao6-entry-name ((fn str))
   (cond
-    ((equal fn "xa-compile-xao") "xa-compile-xao7")
     ((equal fn "xa-compile-xao-a64") "xa-compile-xao7-a64")
     ((equal fn "xa-compile-xao-air-x64") "xa-compile-xao7-air-x64")
-    ((equal fn "xa-compile-stdlib-xao") "xa-compile-stdlib-xao7")
     ((equal fn "xa-compile-stdlib-xao-a64") "xa-compile-stdlib-xao7-a64")
     ((equal fn "xa-compile-stdlib-xao-air-x64") "xa-compile-stdlib-xao7-air-x64")
-    ((equal fn "xa-compile-rt-xao") "xa-compile-rt-xao7")
     ((equal fn "xa-compile-rt-xao-a64") "xa-compile-rt-xao7-a64")
     ((equal fn "xa-compile-rt-xao-air-x64") "xa-compile-rt-xao7-air-x64")
     (t nil)))
@@ -5193,8 +5190,7 @@
              (mode-tag (vec-get-or meta 6 nil))
              (call-fn (cond
                         ((or (eq mode-tag t) (equal mode-tag "aarch64-linux")) "xa-compile-xao-a64")
-                        ((equal mode-tag "x86_64-linux-air") "xa-compile-xao-air-x64")
-                        (t "xa-compile-xao")))
+                        (t "xa-compile-xao-air-x64")))
              (source (xal-read-matching-source-notry src-path (at meta 4)))
              (tag (cat "u" (str idx)))
              (suffix (cat tag "_" ts "_" obj-id stem ".aln"))
@@ -7771,7 +7767,6 @@
 (def xal-norm-target ((tgt str))
   (cond
     ((or (equal tgt "x86_64-linux") (equal tgt "x86-64-linux")) "x86_64-linux")
-    ((or (equal tgt "x86_64-linux-air") (equal tgt "x86-64-linux-air")) "x86_64-linux-air")
     ((or (equal tgt "aarch64-linux") (equal tgt "arm64-linux")) "aarch64-linux")
     (t nil)))
 
@@ -7896,7 +7891,7 @@
 (def xal-build-manifest-target (manifest-path out-elf compiler-bin cache-dir wb-pair target) (!io !fs !exec !actors !try)
   (let ((ntgt (xal-norm-target (if (or (null target) (equal target "")) "x86_64-linux" target))))
     (if (null ntgt)
-      (values nil (cat "Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " target))
+      (values nil (cat "Invalid target (expected x86_64-linux or aarch64-linux): " target))
       (let ((bytes (xal-read-input compiler-bin)))
         (if (null bytes)
           (values nil (cat "Cannot read native compiler: " compiler-bin))
@@ -7989,8 +7984,7 @@
                          (std-hit (if include-stdlib (not (null std-raw0)) t))
                          (std-entry (cond
                                       ((equal target "aarch64-linux") "xa-compile-stdlib-xao-a64")
-                                      ((equal target "x86_64-linux-air") "xa-compile-stdlib-xao-air-x64")
-                                      (t "xa-compile-stdlib-xao")))
+                                      (t "xa-compile-stdlib-xao-air-x64")))
                          (bj0 (if (and include-stdlib (not std-hit))
                                 (list (vec 'base compiler-bin std-entry "_stdlib" cache-dir std-x2 500000 secret))
                                 nil))
@@ -8064,8 +8058,7 @@
          (rt-hit (not (null rt-raw)))
          (rt-entry (cond
                      ((equal target "aarch64-linux") "xa-compile-rt-xao-a64")
-                     ((equal target "x86_64-linux-air") "xa-compile-rt-xao-air-x64")
-                     (t "xa-compile-rt-xao")))
+                     (t "xa-compile-rt-xao-air-x64")))
          (rt-job (if (not rt-hit)
                    (vec 'base compiler-bin rt-entry "_runtime" cache-dir rt-x2 200000 secret)
                    nil))
@@ -8160,7 +8153,7 @@
          (is-a64 (equal target "aarch64-linux")))
     (cond
       ((null target)
-       (progn (xal-cleanup-stage-info stage-info) (values nil (cat "Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " raw-target))))
+       (progn (xal-cleanup-stage-info stage-info) (values nil (cat "Invalid target (expected x86_64-linux or aarch64-linux): " raw-target))))
       ((or (fx< workers 0) (fx> workers 64))
        (progn (xal-cleanup-stage-info stage-info) (values nil "Invalid workers (must be 0..64)")))
       ((or (fx< bss-size 0) (fx> bss-size 268435456))
@@ -8352,10 +8345,10 @@
             (bind (_ov ok-ov) (xal-parse-int-slice "99999999999999999999" 0 20)
               (if ok-ov
                 "Self-test failed: integer overflow was not rejected"
-                (bind (_o1 e-w) (xal-parse-cli '("--workers" "65") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
+                (bind (_o1 e-w) (xal-parse-cli '("--workers" "65") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
                   (if (null e-w)
                     "Self-test failed: --workers 65 was not rejected"
-                    (bind (_o2 e-b) (xal-parse-cli '("--bss-size" "268435457") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
+                    (bind (_o2 e-b) (xal-parse-cli '("--bss-size" "268435457") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
                       (if (null e-b)
                         "Self-test failed: --bss-size > 256MiB was not rejected"
                         (let ((xif-err (let ((e1 (xal-run-self-test-xif))) (if e1 e1 (xal-run-self-test-xif-closure)))))
@@ -9143,19 +9136,7 @@
            (let ((ntgt (xal-norm-target (car rem))))
              (if ntgt
                (xal-parse-cli (cdr rem) (put opts 8 ntgt))
-               (values nil (cat "Invalid --target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " (car rem)))))))
-        ((equal flag "--backend")
-         (if (null rem)
-           (values nil "Missing value for --backend")
-           (let ((be (car rem)))
-             (cond
-               ((or (equal be "elf") (equal be "air-m4b"))
-                (xal-parse-cli (cdr rem)
-                  (if (fx> (len opts) 9) (put opts 9 be) opts)))
-               ((equal be "air")
-                (values nil "Invalid --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"))
-               (t
-                (values nil (cat "Invalid --backend (expected elf or air-m4b): " be)))))))
+               (values nil (cat "Invalid --target (expected x86_64-linux or aarch64-linux): " (car rem)))))))
         ((equal flag "--workers")
          (if (null rem)
            (values nil "Missing value for --workers")
@@ -9866,14 +9847,12 @@
                            (exp-v2 (fxor 4072669200 (fxshl (fxand (fxshr tva 32) 65535) 5)))
                            (exp-v3 3592356352)
                            (k-x64 (xal-compiler-cache-key "x86_64-linux" "same"))
-                           (k-air (xal-compiler-cache-key "x86_64-linux-air" "same"))
                            (k-a64 (xal-compiler-cache-key "aarch64-linux" "same"))
                            (fake-fs (list (vec 0 "a.aln" 1 0 (xal-hash16 "x")))))
-                      (bind (cli-a64 cli-err1) (xal-parse-cli '("--target" "arm64-linux") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
-                        (bind (_cli-bad cli-err2) (xal-parse-cli '("--target" "riscv64-linux") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
-                          (bind (cli-be cli-err3) (xal-parse-cli '("--backend" "air-m4b") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
-                            (bind (_cli-be2 cli-err4) (xal-parse-cli '("--backend" "bogus") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
-                              (bind (_cli-be3 cli-err5) (xal-parse-cli '("--backend" "air") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
+                      (bind (cli-a64 cli-err1) (xal-parse-cli '("--target" "arm64-linux") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
+                        (bind (_cli-bad cli-err2) (xal-parse-cli '("--target" "riscv64-linux") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
+                          (bind (_cli-be cli-err3) (xal-parse-cli '("--backend" "elf") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
+                            (bind (_cli-xa cli-err4) (xal-parse-cli '("--target" "x86_64-linux-air") (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
                                 (cond
                                   ((not (fx= w-far-bl 2483027972))
                                    (cat "a64 veneer bl mismatch: " (str w-far-bl)))
@@ -9885,30 +9864,23 @@
                                    "a64 x16 veneer instruction words mismatch")
                                   ((not (fx= (xal-read-u64-at elf (fx+ 64 32)) 316))
                                    "a64 veneer island codeend / deduplication mismatch")
-                                  ((or (equal k-x64 k-a64) (equal k-x64 k-air) (equal k-air k-a64))
-                                   "cache key collided between x86_64-linux, x86_64-linux-air, and aarch64-linux")
-                                  ((or (equal (xal-plan-file-name-for "x86_64-linux") (xal-plan-file-name-for "aarch64-linux"))
-                                       (equal (xal-plan-file-name-for "x86_64-linux") (xal-plan-file-name-for "x86_64-linux-air"))
-                                       (equal (xal-plan-file-name-for "x86_64-linux-air") (xal-plan-file-name-for "aarch64-linux")))
+                                  ((equal k-x64 k-a64)
+                                   "cache key collided between x86_64-linux and aarch64-linux")
+                                  ((equal (xal-plan-file-name-for "x86_64-linux") (xal-plan-file-name-for "aarch64-linux"))
                                    "plan file name collided across targets")
-                                  ((or (equal (xal-sig-file-name-for "x86_64-linux") (xal-sig-file-name-for "aarch64-linux"))
-                                       (equal (xal-sig-file-name-for "x86_64-linux") (xal-sig-file-name-for "x86_64-linux-air"))
-                                       (equal (xal-sig-file-name-for "x86_64-linux-air") (xal-sig-file-name-for "aarch64-linux")))
+                                  ((equal (xal-sig-file-name-for "x86_64-linux") (xal-sig-file-name-for "aarch64-linux"))
                                    "sig file name collided across targets")
-                                  ((or (equal (xal-manifest-key k-x64 fake-fs) (xal-manifest-key k-a64 fake-fs))
-                                       (equal (xal-manifest-key k-x64 fake-fs) (xal-manifest-key k-air fake-fs)))
+                                  ((equal (xal-manifest-key k-x64 fake-fs) (xal-manifest-key k-a64 fake-fs))
                                    "manifest key collided across targets")
                                   ((or cli-err1 (not (equal (at cli-a64 8) "aarch64-linux")))
                                    "alien-link --target arm64-linux normalization failed")
                                   ((null cli-err2)
                                    "alien-link invalid --target was not rejected")
-                                  ((or cli-err3 (not (equal (at cli-be 9) "air-m4b")))
-                                   "alien-link --backend air-m4b parsing failed")
+                                  ((null cli-err3)
+                                   "alien-link --backend was not rejected")
                                   ((null cli-err4)
-                                   "alien-link invalid --backend was not rejected")
-                                  ((null cli-err5)
-                                   "alien-link --backend air was not rejected")
-                                  (t nil))))))))))))))))))
+                                   "alien-link --target x86_64-linux-air was not rejected")
+                                  (t nil)))))))))))))))))
 
 ;; Self-test verifying forward AArch64 veneer island placement and rejection of invalid ADR21 templates or rd=31.
 (def xal-st-a64-fwd-veneer-and-guards () (!fs !exec !actors !try)
@@ -10278,7 +10250,7 @@
            (_w (bytes-write-file (car sources) path 384)))
       (xal-st-xif-write-units td (cdr sources) (fx+ i 1) (cons (cat path "\n") paths)))))
 
-;; Run one manifest through both native backends and check the value or specific build error.
+;; Run one manifest through each listed native target and check the value or specific build error.
 (def xal-st-xif-backends ((td str) (comp str) (man str) (targets xal-StrList) (want str) (bad bool)) (!io !fs !exec !actors !try)
   (if (null targets)
     nil
@@ -10304,7 +10276,7 @@
       (let* ((man (xal-path-join td "test.manifest"))
              (paths (xal-st-xif-write-units td sources 0 nil))
              (_w (bytes-write-file (bytes-concat paths) man 384))
-             (problem (xal-st-xif-backends td comp man '("x86_64-linux" "x86_64-linux-air") want bad)))
+             (problem (xal-st-xif-backends td comp man '("x86_64-linux") want bad)))
         (xal-rm-temp-dir td)
         (if problem (cat label ": " problem) nil)))))
 
@@ -10394,7 +10366,7 @@
                     ((and (not (equal comp "")) (null (sys-stat comp))) (cat "Compiler not found: " comp))
                     ((or (not (equal comp "")) (sys-stat "build/alien-compiler"))
                      (let ((err (xal-st-xif-resolution (if (equal comp "") "build/alien-compiler" comp))))
-                       (if err err (progn (print "[PASS] XIF field resolution, Wave-2 aliases, and reserved names (elf + air-m4b)") nil))))
+                       (if err err (progn (print "[PASS] XIF field resolution, Wave-2 aliases, and reserved names (x86-64 AIR)") nil))))
                     (t (progn (print "[SKIP] XIF integration: build/alien-compiler not found; pass --compiler") nil)))))
         (if ierr
           (values nil ierr)
@@ -10402,7 +10374,7 @@
 
 ;; Return the single-line CLI usage string for alien-link.
 (def xal-usage-line () -> str
-  "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help")
+  "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help")
 
 ;; Check whether the leading CLI argument requests help (--help or -h).
 (def xal-help-arg-p ((cli-args xal-StrList)) -> bool
@@ -10415,7 +10387,7 @@
          (cli-args (if (null argv) nil (cdr argv))))
     (if (xal-help-arg-p cli-args)
       (progn (print (xal-usage-line)) 0)
-      (bind (opts perr) (xal-parse-cli cli-args (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
+      (bind (opts perr) (xal-parse-cli cli-args (vec "" "" "" "" 4 180224 nil nil "x86_64-linux"))
         (cond
           (perr (progn (print (cat "ERROR: " perr)) 1))
           ((eq opts 'help) (progn (print (xal-usage-line)) 0))
@@ -10443,22 +10415,8 @@
                   (workers (at opts 4))
                   (bss-sz (at opts 5))
                   (as-json (at opts 6))
-                  (raw-target (at opts 8))
-                  (be (if (fx> (len opts) 9) (at opts 9) ""))
-                  (be-conflict (or (and (equal be "elf")
-                                        (or (equal raw-target "aarch64-linux")
-                                            (equal raw-target "x86_64-linux-air")))
-                                   (and (equal be "air-m4b")
-                                        (equal raw-target "aarch64-linux"))))
-                  (target (if (and (equal raw-target "x86_64-linux")
-                                   (equal be "air-m4b"))
-                            "x86_64-linux-air"
-                            raw-target)))
+                  (target (at opts 8)))
              (cond
-               (be-conflict
-                (progn
-                  (print (cat "ERROR: --backend " be " is incompatible with --target " raw-target))
-                  1))
                ((or (equal man "") (equal out-elf "") (equal comp ""))
                 (progn
                   (print "ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
