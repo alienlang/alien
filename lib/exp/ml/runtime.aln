@@ -349,8 +349,8 @@
 
   ;; Spawns alien-ml-rt for backend and explicit CUDA device-id, returning (ok . RtSession).
   (def rt-start-device ((rt-bin str) (backend str) (device-id i64)) -> (pair sym any) (!net !exec !try)
-    (if (fx< device-id 0)
-      (cons 'err (cat "rt-start-device: device-id must be non-negative, got " (str device-id)))
+    (if (or (fx< device-id 0) (fx> device-id 2147483647))
+      (cons 'err (cat "rt-start-device: device-id must be in 0..2147483647, got " (str device-id)))
       (rt-start-args rt-bin backend device-id)))
 
   ;; Spawns alien-ml-rt for backend without --device (respecting ALIEN_ML_DEVICE_ID) and returns (ok . RtSession).

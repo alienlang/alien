@@ -391,6 +391,22 @@
     (assert-eq "chmod mock nccl launcher" 0 (at ch 0))
     launcher))
 
+;; Checks that out-of-width wire integers are rejected before any collective side effects.
+(def assert-dist-parse-err (name res)
+  (assert-true (cat name ": " (format-sexp res))
+    (and (pairp res) (eq (car res) 'err) (strx/contains (cdr res) "ERR_PARSE"))))
+
+;; Exercises the signed C ABI boundary for process-group and broadcast arguments.
+(def test-dist-int-bounds! ((sess rt/RtSession) (h i64)) (!io !net !try)
+  (assert-dist-parse-err "DIST_INIT rejects an out-of-range pg_id"
+    (rt/rt-dist-init sess 2147483648 0 1 "nccl" "127.0.0.1" 0 "bounds" 5000))
+  (assert-dist-parse-err "DIST_INIT rejects an out-of-range rank"
+    (rt/rt-dist-init sess 1 -2147483649 1 "nccl" "127.0.0.1" 0 "bounds" 5000))
+  (assert-dist-parse-err "DIST_BROADCAST rejects an out-of-range source rank"
+    (rt/rt-dist-broadcast sess 0 1 2147483648 h))
+  (assert-dist-parse-err "DIST_DESTROY rejects an out-of-range pg_id"
+    (rt/rt-dist-destroy sess -2147483649)))
+
 ;; Runs Gate M5a-4 mock libnccl.so ABI sequence verification.
 (def test-mock-nccl-abi! (tmpdir rt-bin mock-so port) (!io !fs !fs-ro !net !exec !try)
   (let* ((nccl-log (sh/path-join tmpdir "nccl.log"))
@@ -401,6 +417,12 @@
                  (let* ((pg (assert-ok "nccl dist-init"
                               (dist/dist-init! sess 0 0 1 "nccl" "127.0.0.1" port "nccl_tok" 5000)))
                         (t-in (assert-ok "nccl up" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(1.0 2.0 3.0 4.0)))))
+                        (_bounds (test-dist-int-bounds! sess (ten/tensor-rt-handle t-in)))
+                        (_clip-limits (let ((expected (cons 'err "tp-clip-grad-norm!: max-norm must be non-negative")))
+                                        (assert-eq "TP clipping rejects negative limit" expected
+                                          (dist/tp-clip-grad-norm! pg 1 nil nil -1.0))
+                                        (assert-eq "TP clipping rejects NaN limit" expected
+                                          (dist/tp-clip-grad-norm! pg 1 nil nil (num/f64-nan)))))
                         (r1 (assert-ok "nccl allreduce" (dist/dist-all-reduce! pg 1 t-in 'sum)))
                         (r2 (assert-ok "nccl allgather" (dist/dist-all-gather! pg (cdr r1) t-in 0)))
                         (r3 (assert-ok "nccl reducescatter" (dist/dist-reduce-scatter! pg (cdr r2) t-in 'sum)))

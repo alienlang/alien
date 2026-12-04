@@ -788,6 +788,16 @@
   (assert-raw-err "fuzz nonexistent blob" (rt/rt-raw-rpc sess "V1 9005 UPLOAD 99999999 f32 4"))
   (assert-raw-err "fuzz negative numel" (rt/rt-raw-rpc sess "V1 9006 FILL f32 -1 0"))
   (assert-raw-err "fuzz bad dtype" (rt/rt-raw-rpc sess "V1 9007 ARANGE bogus_dtype 10"))
+  (assert-raw-err "launch kernel id out of range" (rt/rt-raw-rpc sess "V1 9008 KERNEL_LAUNCH 512 1 1 1 32 1 1 1 0"))
+  (assert-raw-err "launch checked flag is a boolean"
+    (rt/rt-raw-rpc sess (cat "V1 9009 KERNEL_LAUNCH " (str kid-vec-add) " 1 1 1 32 1 1 2 0")))
+  (let* ((data (cat "DONATE 0\nOUTPUTS 0\nNOPS 0\n" (bytes-u32 0)))
+         (alloc (assert-ok "allocate batch blob" (rt/rt-raw-rpc sess (cat "V1 9010 BLOB_ALLOC " (str (len data))))))
+         (parts (strx/split-ws alloc)))
+    (bytes-write-file data (nth 3 parts) 384)
+    (let ((msg (assert-raw-err "binary bytes are not valid batch text"
+                 (rt/rt-raw-rpc sess (cat "V1 9011 BATCH_RUN " (nth 2 parts))))))
+      (assert-true "malformed batch rejected during parsing" (strx/contains msg "ERR_PARSE"))))
   (assert-ok "ping after protocol fuzz" (rt/rt-ping sess))
   ;; 3. Stale handle and freed handle rejection (ERR_STALE_HANDLE)
   (let ((h-tmp (assert-ok "upload temp handle" (upload-f32 sess (list 1.0 2.0)))))
@@ -819,6 +829,16 @@
     (assert-err-substr "donated handle stale" (rt/rt-download-f32 sess hx) "ERR_STALE_HANDLE")
     (assert-ok "free batch hy" (rt/rt-free sess hy))
     (assert-ok "free batch hout" (rt/rt-free sess hout)))
+  ;; A live output and a shared input must both survive liveness recycling.
+  (let* ((ops (list "FILL f32 1 0x3f800000" "FILL f32 1 0x00000000"
+                    "EW_BINARY add r:0 r:0" "EW_BINARY add r:0 r:2" "EW_UNARY neg r:3"))
+         (outs (assert-ok "run fan-out batch" (rt/rt-batch-run sess nil '(4 0) ops))))
+    (assert-allclose "last-consumer output" '(-3.0)
+      (assert-ok "download last result" (rt/rt-download-f32 sess (car outs))) 1.0e-6 1.0e-6)
+    (assert-allclose "first output remains live" '(1.0)
+      (assert-ok "download first result" (rt/rt-download-f32 sess (nth 1 outs))) 1.0e-6 1.0e-6)
+    (assert-ok "free last output" (rt/rt-free sess (car outs)))
+    (assert-ok "free first output" (rt/rt-free sess (nth 1 outs))))
   ;; 5b. Cross-epoch donation (parent handle donated inside child with-ml-epoch, exported back)
   (let* ((hp (assert-ok "upload parent epoch" (upload-f32 sess (list 2.0 3.0 4.0))))
          (hchild (assert-ok "cross-epoch with-ml-epoch"

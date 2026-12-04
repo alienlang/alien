@@ -860,7 +860,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Compiles a zero-shell C execv wrapper configuring mock CUDA/cuBLAS env vars for rt-start-device.
-(def build-mock-launcher! (tmpdir name rt-bin cuda-so cublas-so cuda-log cublas-log no-cublas-p) (!fs !fs-ro !exec !try)
+(def build-mock-launcher! (tmpdir name rt-bin cuda-so cublas-so cuda-log cublas-log no-cublas-p extra-env) (!fs !fs-ro !exec !try)
   (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
          (bin-path (sh/path-join tmpdir name))
          (cublas-env
@@ -879,6 +879,7 @@
                    "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
                    "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" cuda-log "\", 1);\n"
                    cublas-env
+                   extra-env
                    "    argv[0] = \"" rt-bin "\";\n"
                    "    execv(\"" rt-bin "\", argv);\n"
                    "    return 127;\n"
@@ -912,9 +913,10 @@
   (let* ((batch 2)
          (m 2)
          (n 3)
-         (k 2)
-         (a-xs '(1.0 2.0 3.0 4.0 -1.0 0.5 2.0 -3.0))
-         (b-xs '(0.5 -1.0 2.0 1.5 0.25 -0.5 2.0 1.0 -1.5 0.5 3.0 -2.0))
+         (k 4)
+         (a-xs '(1.0 2.0 3.0 4.0 -1.0 0.5 2.0 -3.0 1.5 0.5 2.5 -0.25 1.25 2.5 -1.0 0.0))
+         (b-xs '(0.5 -1.0 2.0 1.5 0.25 -0.5 2.0 1.0 -1.5 0.5 3.0 -2.0
+                 1.5 0.0 -1.0 2.5 -1.25 0.75 2.0 -0.5 3.0 -0.25 1.25 0.5))
          (exp-xs (pure-bmm-ref dt a-xs b-xs batch m n k ta tb))
          (ha (assert-ok "bmm up a" (if (eq dt 'f32) (upload-f32 sess a-xs) (upload-f64 sess a-xs))))
          (hb (assert-ok "bmm up b" (if (eq dt 'f32) (upload-f32 sess b-xs) (upload-f64 sess b-xs))))
@@ -969,6 +971,142 @@
         t)
       (free-rt-tensors! sess (cdr ts)))))
 
+;; Verifies that zero-K GEMM and BMM enqueue zeros, even when output storage is reused.
+(def test-zero-k! ((sess rt/RtSession)) (!io !fs !fs-ro !net !try)
+  (let* ((old (assert-ok "fill recycled buffer" (rt/rt-fill sess "f64" 12 123.5)))
+         (_free (assert-ok "recycle buffer" (rt/rt-free sess old)))
+         (results (assert-ok "zero-K CUDA batch"
+                    (rt/rt-batch-run sess nil '(2 3)
+                      (list "FILL f32 0 0x00000000" "FILL f64 0 0x0000000000000000"
+                            "GEMM r:0 r:0 2 3 0 1 1" "BMM r:1 r:1 2 2 3 0 1 1"))))
+         (fg (assert-ok "download zero-K GEMM" (rt/rt-download-f32 sess (car results))))
+         (fb (assert-ok "download zero-K BMM" (rt/rt-download-f64 sess (nth 1 results)))))
+    (assert-allclose "zero-K GEMM zeros" '(0.0 0.0 0.0 0.0 0.0 0.0) fg 0.0 1.0e-15)
+    (assert-allclose "zero-K BMM zeros" '(0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) fb 0.0 1.0e-15)
+    (assert-ok "free zero-K GEMM" (rt/rt-free sess (car results)))
+    (assert-ok "free zero-K BMM" (rt/rt-free sess (nth 1 results)))))
+
+;; Checks that handles and preloaded kernel IDs cannot be used on a different device session.
+(def test-session-ownership! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (sess rt/RtSession)) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((log (sh/path-join tmpdir "m6_other_device.log"))
+         (launch (build-mock-launcher! tmpdir "m6_other_device" rt-bin cuda-so cublas-so log "" t
+                  "    setenv(\"ALIEN_ML_DEVICE_ID\", \"1\", 1);\n"))
+         (other (assert-ok "explicit device overrides environment" (rt/rt-start-device launch "auto" 3)))
+         (one (assert-ok "first handle on device 3" (rt/rt-fill other "f32" 1 1.0)))
+         (two (assert-ok "handle on device 2" (rt/rt-fill sess "f32" 1 2.0)))
+         (cg (assert-ok "compile on device 2"
+                (frt/ml-compile-plan sess "m6_owned_graph" 1 (lambda (xs) (ops/t-neg (car xs)))
+                  (list (list "x" 'f32 '(1))) nil))))
+    (assert-eq "explicit ordinal wins" "3" (get (assert-ok "other device info" (rt/rt-info other)) "device_id"))
+    (assert-err-substr "device 2 rejects foreign handle" (rt/rt-download-f32 sess one) "ERR_STALE_HANDLE")
+    (assert-err-substr "device 3 rejects foreign handle" (rt/rt-free other two) "ERR_STALE_HANDLE")
+    (assert-err-substr "compiled graph belongs to its daemon"
+      (frt/ml-exec-compiled! other cg (list (ten/tensor-from-f32-list '(1) '(1.0))) nil)
+      "graph was not compiled for this runtime session")
+    (assert-ok "free handle on device 2" (rt/rt-free sess two))
+    (assert-ok "free handle on device 3" (rt/rt-free other one))
+    (assert-ok "stop device 3" (rt/rt-stop other))))
+
+;; Creates a daemon launcher with one explicit mock fault enabled.
+(def mock-fault-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (name str) (env str)) (!fs !fs-ro !exec !try)
+  (build-mock-launcher! tmpdir name rt-bin cuda-so cublas-so
+    (sh/path-join tmpdir (cat name ".cuda")) (sh/path-join tmpdir (cat name ".cublas")) nil
+    (cat "    setenv(\"" env "\", \"1\", 1);\n")))
+
+;; Checks allocation rollback, submitted checked-write failure, sync poisoning, and init unwind.
+(def test-mock-cuda-faults! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_oom" "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC"))
+         (sess (assert-ok "start limited CUDA" (rt/rt-start launch "cuda"))))
+    (assert-err-substr "OOM after a successful allocation"
+      (rt/rt-batch-run sess nil '(0 1) (list "FILL f32 1 0x3f800000" "FILL f32 1024 0x3f800000")) "ERR_OOM")
+    (let ((info (assert-ok "INFO after OOM" (rt/rt-info sess))))
+      (assert-eq "OOM rolls back provisional handles" "0" (get info "active_handles"))
+      (assert-eq "OOM consumes batch blob" "0" (get info "active_blobs")))
+    (assert-ok "stop limited CUDA" (rt/rt-stop sess))
+    (let ((trace (read-file (sh/path-join tmpdir "m6_oom.cuda"))))
+      (assert-eq "OOM destroys timer events" 2 (count-substr trace "cuEventDestroy_v2"))
+      (assert-eq "OOM cleanup frees backing buffer" 1 (count-substr trace "cuMemFree_v2"))))
+  (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_sync_fail" "ALIEN_ML_MOCK_CUDA_FAIL_SYNC"))
+         (sess (assert-ok "start faulting CUDA" (rt/rt-start launch "cuda"))))
+    (assert-err-substr "failed commit sync poisons even a private batch"
+      (rt/rt-batch-run sess nil '(0) (list "FILL f32 1 0x3f800000")) "ERR_SESSION_POISONED")
+    (assert-err-substr "failed CUDA session cannot continue" (rt/rt-ping sess) "ERR_SESSION_POISONED")
+    (assert-ok "stop faulting CUDA" (rt/rt-stop sess))
+    (let ((trace (read-file (sh/path-join tmpdir "m6_sync_fail.cuda"))))
+      (assert-eq "failed sync destroys timer events" 2 (count-substr trace "cuEventDestroy_v2"))
+      (assert-contains "failed sync releases backing buffer" trace "cuMemFree_v2")))
+  (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_dtoh_fail" "ALIEN_ML_MOCK_CUDA_FAIL_DTOH"))
+         (sess (assert-ok "start checked-readback fault CUDA" (rt/rt-start launch "cuda")))
+         (kernel (assert-ok "parse checked add" (fe/parse-kernel (kern/kernel-vec-add-f32))))
+         (verified (assert-ok "verify checked add" (gv/verify-kernel kernel)))
+         (kid (assert-ok "load checked add" (rt/rt-kernel-load sess verified)))
+         (a (assert-ok "allocate x" (rt/rt-fill sess "f32" 1 1.0)))
+         (b (assert-ok "allocate y" (rt/rt-fill sess "f32" 1 2.0)))
+         (out (assert-ok "allocate write target" (rt/rt-fill sess "f32" 1 0.0)))
+         (op (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 32 1 1 1 4 r:f32:h:" (str a)
+                  " r:f32:h:" (str b) " w:f32:h:" (str out) " s:i32:1")))
+    (assert-err-substr "checked launch may have written before its flag readback failed"
+      (rt/rt-batch-run sess nil '(0) (list op)) "ERR_SESSION_POISONED")
+    (assert-err-substr "possibly mutated CUDA session cannot continue" (rt/rt-ping sess) "ERR_SESSION_POISONED")
+    (assert-ok "stop checked-readback fault CUDA" (rt/rt-stop sess)))
+  (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_stream_fail" "ALIEN_ML_MOCK_CUDA_FAIL_STREAM_CREATE")))
+    (assert-err-substr "failed stream creation cannot report READY" (rt/rt-start-device launch "auto" 2) "failed to read READY")
+    (let ((trace (read-file (sh/path-join tmpdir "m6_stream_fail.cuda"))))
+      (assert-eq "stream failure clears the current context" 2 (count-substr trace "cuCtxSetCurrent"))
+      (assert-eq "stream failure releases the primary context" 1 (count-substr trace "cuDevicePrimaryCtxRelease"))))
+  (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_math_fail" "ALIEN_ML_MOCK_CUBLAS_FAIL_MATH"))
+         (sess (assert-ok "start CUDA with no pedantic cuBLAS" (rt/rt-start launch "cuda"))))
+    (assert-eq "no reduced-precision cuBLAS silently enabled" "0" (get (assert-ok "math fail INFO" (rt/rt-info sess)) "cublas"))
+    (assert-ok "stop math fault CUDA" (rt/rt-stop sess))
+    (let ((trace (read-file (sh/path-join tmpdir "m6_math_fail.cublas"))))
+      (assert-eq "failed math mode destroys handle exactly once" 1 (count-substr trace "cublasDestroy_v2")))))
+
+;; Verifies one fault is returned by the collective itself, and the session refuses later work.
+(def test-mock-dist-sync-case! ((launcher str) (transport str) (op sym) (where str)) (!io !net !exec !try)
+  (let* ((sess (assert-ok "start distributed sync-fault CUDA" (rt/rt-start launcher "cuda")))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((pg (assert-ok "init one-rank sync-fault group"
+                              (rt/rt-dist-init sess 0 0 1 transport "127.0.0.1" 0 "m6_sync_test" 2000)))
+                        (h (assert-ok "allocate collective input" (rt/rt-fill sess "f32" 4 1.0)))
+                        (r (cond
+                             ((eq op 'allreduce) (rt/rt-dist-allreduce sess pg 1 "sum" h))
+                             ((eq op 'allgather) (rt/rt-dist-allgather sess pg 1 h))
+                             ((eq op 'reducescatter) (rt/rt-dist-reducescatter sess pg 1 "sum" h))
+                             ((eq op 'broadcast) (rt/rt-dist-broadcast sess pg 1 0 h))
+                             ((eq op 'barrier) (rt/rt-dist-barrier sess pg 1))
+                             (t (error "unknown test collective"))))
+                        (msg (assert-err-substr (cat transport " " (str op)) r "ERR_SESSION_POISONED")))
+                   (assert-contains "collective failed at its CUDA sync" msg where)
+                   (assert-err-substr "poisoned distributed session refuses PING" (rt/rt-ping sess) "ERR_SESSION_POISONED")
+                   (assert-err-substr "faulted buffers cannot be reused"
+                     (rt/rt-fill sess "f32" 4 2.0) "ERR_SESSION_POISONED")))))
+         (_stop (assert-ok "stop faulted distributed CUDA" (rt/rt-stop sess))))
+    (if (eq (at tr 0) 'ok)
+      t
+      (error (cat "distributed CUDA sync regression: " (str (at tr 1)))))))
+
+;; Injects stream failures across all CUDA/NCCL collectives and the TCP staging read without a network peer.
+(def test-mock-dist-sync! ((tmpdir str) (rt-bin str) (cuda-so str)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((nccl-so (sh/path-join tmpdir "mock_libnccl.so"))
+         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                              "-fPIC" "-shared" "-o" nccl-so "ext/ml/mock_libnccl.c") ""))
+         (_ok (assert-eq (cat "build mock NCCL: " (at cc 2)) 0 (at cc 0)))
+         (log (sh/path-join tmpdir "m6_dist_sync_fail.cuda"))
+         (launcher (build-mock-launcher! tmpdir "m6_dist_sync_fail" rt-bin cuda-so "" log "" t
+                     (cat "    setenv(\"ALIEN_ML_NCCL_LIB\", \"" nccl-so "\", 1);\n"
+                          "    setenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC\", \"1\", 1);\n"))))
+    (test-mock-dist-sync-case! launcher "tcp" 'allreduce "before dist read")
+    (test-mock-dist-sync-case! launcher "nccl" 'allreduce "after ncclAllReduce")
+    (test-mock-dist-sync-case! launcher "nccl" 'allgather "after ncclAllGather")
+    (test-mock-dist-sync-case! launcher "nccl" 'reducescatter "after ncclReduceScatter")
+    (test-mock-dist-sync-case! launcher "nccl" 'broadcast "after ncclBroadcast")
+    (test-mock-dist-sync-case! launcher "nccl" 'barrier "after NCCL barrier")
+    (let ((trace (read-file log)))
+      (assert-eq "all six faulted sessions released their input and result buffers"
+                 12 (count-substr trace "cuMemFree_v2")))
+    (print "  [OK] CUDA sync faults poison TCP staging and all five NCCL collectives")))
+
 ;; Runs Gate M6-2: --device 2, mock CUDA + cuBLAS parity, async BATCH_RUN, fuse_rt, and ERR_NO_CUDA.
 (def test-gate-m6-2-mock-cuda-cublas! (tmpdir rt-bin) (!io !fs !fs-ro !net !exec !try !dyn)
   (print "[Gate M6-2] Multi-GPU --device 2, Mock CUDA + cuBLAS parity, async BATCH_RUN, fuse_rt...")
@@ -983,7 +1121,7 @@
          (cuda-log (sh/path-join tmpdir "m6_mock_cuda.log"))
          (cublas-log (sh/path-join tmpdir "m6_mock_cublas.log"))
          (launcher (build-mock-launcher! tmpdir "mock_cuda_cublas_launcher"
-                                         rt-bin mock-cuda-so mock-cublas-so cuda-log cublas-log nil))
+                                         rt-bin mock-cuda-so mock-cublas-so cuda-log cublas-log nil ""))
          (sess (assert-ok "start mock cuda dev2" (rt/rt-start-device launcher "cuda" 2))))
     ;; 1. Verify INFO fields for --backend cuda --device 2
     (let ((info (assert-ok "mock cuda info" (rt/rt-info sess))))
@@ -992,6 +1130,12 @@
       (assert-eq "INFO device_name" "Mock-A100-SXM4-80GB" (map-get-or info "device_name" ""))
       (assert-eq "INFO sm_arch" "sm_80" (map-get-or info "sm_arch" ""))
       (assert-eq "INFO cublas" "1" (map-get-or info "cublas" "")))
+    (assert-err-substr "reject out-of-range device in explicit CUDA" (rt/rt-start-device launcher "cuda" 4) "failed to read READY")
+    (assert-err-substr "no silent CPU fallback for explicit auto device" (rt/rt-start-device launcher "auto" 4) "failed to read READY")
+    (assert-err-substr "reject oversized ordinal before spawn" (rt/rt-start-device launcher "cuda" 2147483648) "0..2147483647")
+    (assert-err-substr "reject unknown backend" (rt/rt-start launcher "cdua") "failed to read READY")
+    ;; Both sessions must be fresh so this probes the same first slot/generation.
+    (test-session-ownership! tmpdir rt-bin mock-cuda-so mock-cublas-so sess)
     ;; 2. Verify CUDA FILL + all 4 (ta, tb) GEMM combos in f32 & f64 + BMM via mock_libcublas.so
     (let* ((hf32 (assert-ok "cuda fill f32" (rt/rt-fill sess "f32" 4 2.75)))
            (df32 (assert-ok "dl fill f32" (rt/rt-download-f32 sess hf32)))
@@ -1011,8 +1155,13 @@
     (check-mock-gemm-one! sess 'f64 t t)
     (check-mock-bmm-one! sess 'f32 nil nil)
     (check-mock-bmm-one! sess 'f32 nil t)
+    (check-mock-bmm-one! sess 'f32 t nil)
+    (check-mock-bmm-one! sess 'f32 t t)
     (check-mock-bmm-one! sess 'f64 nil nil)
+    (check-mock-bmm-one! sess 'f64 nil t)
+    (check-mock-bmm-one! sess 'f64 t nil)
     (check-mock-bmm-one! sess 'f64 t t)
+    (test-zero-k! sess)
     (let* ((info-cb (assert-ok "info after cublas" (rt/rt-info sess)))
            (cb-calls (info-int "cublas_calls" info-cb "cublas_calls")))
       (assert-true "cublas_calls >= 5" (fx>= cb-calls 5)))
@@ -1097,6 +1246,9 @@
       (assert-eq "active_handles == 0 before stop"
                  0 (info-int "ah-stop" (assert-ok "info ah-stop" (rt/rt-info sess)) "active_handles")))
     (assert-ok "stop mock cuda+cublas session" (rt/rt-stop sess))
+    (let ((trace (read-file cuda-log)))
+      (assert-contains "byte fills use the session stream" trace "cuMemsetD8Async")
+      (assert-contains "32-bit fills and flags use the session stream" trace "cuMemsetD32Async"))
     ;; Check mock cuBLAS log contents
     (let ((cb-txt (read-file cublas-log)))
       (assert-contains "mock cuBLAS log has cublasSetMathMode" cb-txt "cublasSetMathMode")
@@ -1107,7 +1259,7 @@
     ;; 6. Verify fuse_rt/ml-compile-plan + ml-exec-compiled! with ALIEN_ML_NO_CUBLAS=1 (pure-Alien PTX GEMM fallback)
     (let* ((cuda-log2 (sh/path-join tmpdir "m6_mock_cuda_nocublas.log"))
            (launcher2 (build-mock-launcher! tmpdir "mock_cuda_nocublas_launcher"
-                                            rt-bin mock-cuda-so mock-cublas-so cuda-log2 "" t))
+                                            rt-bin mock-cuda-so mock-cublas-so cuda-log2 "" t ""))
            (sess2 (assert-ok "start mock cuda no-cublas" (rt/rt-start-device launcher2 "cuda" 2)))
            (info2 (assert-ok "no-cublas info" (rt/rt-info sess2))))
       (assert-eq "no-cublas backend" "cuda" (map-get-or info2 "backend" ""))
@@ -1142,7 +1294,7 @@
     ;; 7. Verify kernel deduplication across 600 repeated KERNEL_LOAD / ml-run! calls (> MAX_KERNELS=512)
     (let* ((cuda-log3 (sh/path-join tmpdir "m6_mock_cuda_dedup.log"))
            (launcher3 (build-mock-launcher! tmpdir "mock_cuda_dedup_launcher"
-                                            rt-bin mock-cuda-so mock-cublas-so cuda-log3 "" t))
+                                            rt-bin mock-cuda-so mock-cublas-so cuda-log3 "" t ""))
            (sess3 (assert-ok "start mock cuda dedup" (rt/rt-start launcher3 "cuda")))
            (k-gelu (cops/cuda-op-unary-kernel 'gelu 'f32))
            (_kdedup (repeat-kernel-load! sess3 k-gelu -1 0 300))
@@ -1156,6 +1308,8 @@
       (let* ((dedup-log (read-file cuda-log3))
              (mod-loads (count-substr dedup-log "cuModuleLoadDataEx")))
         (assert-eq "cuModuleLoadDataEx invoked once per distinct kernel across 600 calls" 2 mod-loads)))
+    (test-mock-cuda-faults! tmpdir rt-bin mock-cuda-so mock-cublas-so)
+    (test-mock-dist-sync! tmpdir rt-bin mock-cuda-so)
     (print "  [OK] Gate M6-2 passed (device_id=2, cuBLAS GEMM/BMM parity, async BATCH_RUN 1 sync, fuse_rt, dedup 600, ERR_NO_CUDA)")))
 
 ;; ---------------------------------------------------------------------------
