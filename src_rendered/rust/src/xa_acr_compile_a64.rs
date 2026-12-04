@@ -645,7 +645,7 @@ fn xa_acr_a64_int_p(v: Val) -> Val {
 /// stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 /// or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
 // local
-fn xa_acr_a64_frame_bytes(ir_list: Val, acc: Val) -> Val {
+fn xa_acr_a64_c_frame_bytes(ir_list: Val, acc: Val) -> Val {
     if ir_list.is_none() {
         acc
     } else {
@@ -684,7 +684,7 @@ fn xa_acr_a64_frame_bytes(ir_list: Val, acc: Val) -> Val {
         if (next > 1073741824) {
             panic!("{}", "acr-compile-a64: frame stack claim exceeds 1 GiB limit");
         } else {
-            xa_acr_a64_frame_bytes(tail(ir_list), next)
+            xa_acr_a64_c_frame_bytes(tail(ir_list), next)
         }
     }
 }
@@ -692,7 +692,7 @@ fn xa_acr_a64_frame_bytes(ir_list: Val, acc: Val) -> Val {
 /// Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 // local
 fn xa_acr_a64_max_frame(mf: Val, ir_list: Val) -> Val {
-    let fb = xa_acr_a64_frame_bytes(ir_list, 16);
+    let fb = xa_acr_a64_c_frame_bytes(ir_list, 16);
     if (fb > mf) {
         fb
     } else {
@@ -993,7 +993,7 @@ pub fn xa_acr_selftest_a64() -> Val {
                     vec![sym("bl"), "rt_acr_poll"],
                     vec![sym("ret")]
                 ];
-                let fb = xa_acr_a64_frame_bytes(fg_ir, 16);
+                let fb = xa_acr_a64_c_frame_bytes(fg_ir, 16);
                 let expected_fb = (16 + (16 + (4095 + 8192)));
                 let mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), vec![vec![sym("ret")]]);
                 let dn = xa_norm_insts(xa_acr_rt_data_ir());
@@ -1015,42 +1015,42 @@ pub fn xa_acr_selftest_a64() -> Val {
                 );
                 let bad_ext = xa_try(
                     (|| {
-                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-ext"), 31, 31, 16]], 16)
+                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-ext"), 31, 31, 16]], 16)
                     })
                 );
                 let bad_aext = xa_try(
                     (|| {
-                        xa_acr_a64_frame_bytes(vec![vec![sym("add-ext"), 31, 31, 16]], 16)
+                        xa_acr_a64_c_frame_bytes(vec![vec![sym("add-ext"), 31, 31, 16]], 16)
                     })
                 );
                 let bad_subr = xa_try(
                     (|| {
-                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-r"), 31, 31, 16]], 16)
+                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-r"), 31, 31, 16]], 16)
                     })
                 );
                 let bad_subsi = xa_try(
                     (|| {
-                        xa_acr_a64_frame_bytes(vec![vec![sym("subs-i"), 31, 31, 16]], 16)
+                        xa_acr_a64_c_frame_bytes(vec![vec![sym("subs-i"), 31, 31, 16]], 16)
                     })
                 );
                 let bad_subsi12 = xa_try(
                     (|| {
-                        xa_acr_a64_frame_bytes(vec![vec![sym("subs-i12"), 31, 31, 1]], 16)
+                        xa_acr_a64_c_frame_bytes(vec![vec![sym("subs-i12"), 31, 31, 1]], 16)
                     })
                 );
                 let bad_flt = xa_try(
                     (|| {
-                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-i"), 31, 31, 0.5]], 16)
+                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-i"), 31, 31, 0.5]], 16)
                     })
                 );
                 let bad_neg = xa_try(
                     (|| {
-                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-i"), 31, 31, -16]], 16)
+                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-i"), 31, 31, -16]], 16)
                     })
                 );
                 let bad_ovf = xa_try(
                     (|| {
-                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
+                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
                     })
                 );
                 if (!(fb == expected_fb)) {

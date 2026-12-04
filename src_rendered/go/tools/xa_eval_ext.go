@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1037 fns, 0 structs | 142 effectful]
+// [Alien pure view (go) | 1035 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -1388,40 +1388,14 @@ func xaeFormatProgram(forms any) string {
 	}
 }
 
-// Tests whether an ASCII byte code is S-expression whitespace (space, tab, LF, CR).
-func xaeIsWs(cc int64) bool {
-	return ((cc == 32) || (cc == 9) || (cc == 10) || (cc == 13))
-}
-
-// Tests whether an ASCII byte code terminates an unquoted atom token.
-func xaeIsDelim(cc int64) bool {
-	return alOr(
-		xaeIsWs(cc),
-		func() any {
-			return ((cc == 40) || (cc == 41) || (cc == 59) || (cc == 34) || (cc == 39) || (cc == 44) || (cc == 96))
-		},
-	)
-}
-
-// Advances the scanner index past a semicolon line comment up to the terminating newline or EOF.
+// Finds the terminating newline of a comment without allocating a substring.
+// local
 func xaeSkipComment(s string, idx int64, n int64) int64 {
-	if (idx >= n) {
-		return idx
-	} else if (alAt(s, idx) == 10) {
-		return idx
+	end := bytesFindByte(s, idx, 10)
+	if (end < 0) {
+		return n
 	} else {
-		return xaeSkipComment(s, alWrap((idx + 1)), n)
-	}
-}
-
-// Advances the scanner index across an unquoted symbol or numeric atom until the next delimiter.
-func xaeScanAtom(s string, idx int64, n int64) int64 {
-	if (idx >= n) {
-		return idx
-	} else if alTruthy(xaeIsDelim(alAt(s, idx))) {
-		return idx
-	} else {
-		return xaeScanAtom(s, alWrap((idx + 1)), n)
+		return end
 	}
 }
 
@@ -1465,43 +1439,56 @@ func xaeScanStr(s string, idx int64, n int64, segStart int64, acc XaeStrList, te
 }
 
 // Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
-// Lexes Alien source text into tagged tokens covering parens, #(...), quotes, strings, |syms|, and atoms.
-func xaeTokLoop(s string, idx int64, n int64, acc XaeTaggedList) XaeTaggedList {
+// Lexes complete input before parsing so a later lexical error still takes precedence over a structural error.
+// local
+func xaeTokLoop(s string, start int64, n int64, acc XaeTaggedList) XaeTaggedList {
+	idx := bytesSkipWs(s, start)
 	if (idx >= n) {
 		return reverse(acc)
 	} else {
 		cc := alAt(s, idx)
-		if alTruthy(xaeIsWs(cc)) {
-			return xaeTokLoop(s, alWrap((idx + 1)), n, acc)
-		} else if (cc == 59) {
-			return xaeTokLoop(s, xaeSkipComment(s, alWrap((idx + 1)), n), n, acc)
-		} else if ((cc == 35) && (alWrap((idx + 1)) < n) && (alAt(s, alWrap((idx + 1))) == 40)) {
-			return xaeTokLoop(s, alWrap((idx + 2)), n, alCons(alCons(6, nil), acc))
-		} else if (cc == 40) {
-			return xaeTokLoop(s, alWrap((idx + 1)), n, alCons(alCons(1, nil), acc))
-		} else if (cc == 41) {
-			return xaeTokLoop(s, alWrap((idx + 1)), n, alCons(alCons(2, nil), acc))
-		} else if (cc == 39) {
-			return xaeTokLoop(s, alWrap((idx + 1)), n, alCons(alCons(3, nil), acc))
-		} else if (cc == 96) {
-			return xaeTokLoop(s, alWrap((idx + 1)), n, alCons(alCons(7, nil), acc))
-		} else if (cc == 44) {
-			if ((alWrap((idx + 1)) < n) && (alAt(s, alWrap((idx + 1))) == 64)) {
-				return xaeTokLoop(s, alWrap((idx + 2)), n, alCons(alCons(9, nil), acc))
+		next := alWrap((idx + 1))
+		__xar_case_k := cc
+		switch __xar_case_k {
+		case 59:
+			return xaeTokLoop(s, xaeSkipComment(s, next, n), n, acc)
+		case 35:
+			if ((next < n) && (alAt(s, next) == 40)) {
+				return xaeTokLoop(s, alWrap((next + 1)), n, alCons([]any{6}, acc))
 			} else {
-				return xaeTokLoop(s, alWrap((idx + 1)), n, alCons(alCons(8, nil), acc))
+				return xaeTokAtom(s, idx, next, n, acc)
 			}
-		} else if (cc == 34) {
-			res := xaeScanStr(s, alWrap((idx + 1)), n, alWrap((idx + 1)), nil, 34)
+		case 40:
+			return xaeTokLoop(s, next, n, alCons([]any{1}, acc))
+		case 41:
+			return xaeTokLoop(s, next, n, alCons([]any{2}, acc))
+		case 39:
+			return xaeTokLoop(s, next, n, alCons([]any{3}, acc))
+		case 96:
+			return xaeTokLoop(s, next, n, alCons([]any{7}, acc))
+		case 44:
+			if ((next < n) && (alAt(s, next) == 64)) {
+				return xaeTokLoop(s, alWrap((next + 1)), n, alCons([]any{9}, acc))
+			} else {
+				return xaeTokLoop(s, next, n, alCons([]any{8}, acc))
+			}
+		case 34:
+			res := xaeScanStr(s, next, n, next, nil, 34)
 			return xaeTokLoop(s, alHead(res), n, alCons(alCons(4, alTail(res)), acc))
-		} else if (cc == 124) {
-			res := xaeScanStr(s, alWrap((idx + 1)), n, alWrap((idx + 1)), nil, 124)
+		case 124:
+			res := xaeScanStr(s, next, n, next, nil, 124)
 			return xaeTokLoop(s, alHead(res), n, alCons(alCons(10, alTail(res)), acc))
-		} else {
-			end := xaeScanAtom(s, idx, n)
-			return xaeTokLoop(s, end, n, alCons(alCons(5, alSub(s, idx, end)), acc))
+		default:
+			return xaeTokAtom(s, idx, next, n, acc)
 		}
 	}
+}
+
+// Scans the remaining bytes of a bare atom with the runtime reader's delimiter set.
+// local
+func xaeTokAtom(s string, idx int64, next int64, n int64, acc XaeTaggedList) XaeTaggedList {
+	end := bytesScanAtom(s, next)
+	return xaeTokLoop(s, end, n, alCons(alCons(5, alSub(s, idx, end)), acc))
 }
 
 // Checks whether every byte in a string slice is an ASCII decimal digit.
@@ -1584,18 +1571,24 @@ func xaeFlLitP(s string) bool {
 	}
 }
 
-// Converts a bare atom token into nil, t, Fixnum/BigInt, f64, dotted-pair sentinel, or symbol.
+// Classifies numbers only when the first byte can start one, without lowercasing ordinary symbols.
+// local
 func xaeParseAtom(s string) any {
-	low := stringDowncase(s)
-	if alEqual(low, "nil") {
-		return nil
-	} else if alEqual(low, "t") {
+	n := alLen(s)
+	cc := func() any { if (n > 0) { return alAt(s, 0) }; return 0 }()
+	if ((n == 1) && ((cc == 116) || (cc == 84))) {
 		return true
-	} else if alTruthy(xaeIsIntStr(s)) {
-		return alInt(s)
-	} else if alTruthy(xaeFlLitP(s)) {
-		return f64_2(s)
-	} else if alEqual(s, ".") {
+	} else if ((n == 3) && ((cc == 110) || (cc == 78)) && alEqual(stringDowncase(s), "nil")) {
+		return nil
+	} else if ((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))) {
+		if alTruthy(xaeIsIntStr(s)) {
+			return alInt(s)
+		} else if alTruthy(xaeFlLitP(s)) {
+			return f64_2(s)
+		} else {
+			return alSym(s)
+		}
+	} else if ((n == 1) && (cc == 46)) {
 		return xaeDotMarker()
 	} else {
 		return alSym(s)
@@ -1756,19 +1749,19 @@ func xaeInternToks(toks XaeTaggedList, m map[any]any, acc XaeTaggedList) XaeTagg
 		if (kind == 4) {
 			hit := alGet(m, val)
 			if (hit == nil) {
-				return xaeInternToks(alTail(toks), alPut(m, val, []any{val}), alCons(tok, acc))
+				return xaeInternToks(alTail(toks), alPut(m, val, val), alCons(tok, acc))
 			} else {
-				return xaeInternToks(alTail(toks), m, alCons(alCons(4, alHead(hit)), acc))
+				return xaeInternToks(alTail(toks), m, alCons(alCons(4, hit), acc))
 			}
 		} else if ((kind == 5) && (alLen(val) >= 19) && alTruthy(xaeIsIntStr(val))) {
-			n := alInt(val)
 			key := []any{alSym("big"), val}
 			hit := alGet(m, key)
-			if (hit == nil) {
-				return xaeInternToks(alTail(toks), alPut(m, key, []any{n}), alCons(alCons(4, n), acc))
-			} else {
-				return xaeInternToks(alTail(toks), m, alCons(alCons(4, alHead(hit)), acc))
-			}
+			n := func() any { if (hit == nil) { return alInt(val) }; return hit }()
+			return xaeInternToks(
+				alTail(toks),
+				func() any { if (hit == nil) { return alPut(m, key, n) }; return m }(),
+				alCons(alCons(4, n), acc),
+			)
 		} else {
 			return xaeInternToks(alTail(toks), m, alCons(tok, acc))
 		}

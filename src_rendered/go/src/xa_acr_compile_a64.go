@@ -807,7 +807,7 @@ func xaAcrA64IntP(v any) any {
 // stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 // or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
 // local
-func xaAcrA64FrameBytes(irList any, acc any) any {
+func xaAcrA64CFrameBytes(irList any, acc any) any {
 	if (irList == nil) {
 		return acc
 	} else {
@@ -852,7 +852,7 @@ func xaAcrA64FrameBytes(irList any, acc any) any {
 		if (next > 1073741824) {
 			panic("acr-compile-a64: frame stack claim exceeds 1 GiB limit")
 		} else {
-			return xaAcrA64FrameBytes(alTail(irList), next)
+			return xaAcrA64CFrameBytes(alTail(irList), next)
 		}
 	}
 }
@@ -860,7 +860,7 @@ func xaAcrA64FrameBytes(irList any, acc any) any {
 // Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 // local
 func xaAcrA64MaxFrame(mf any, irList any) any {
-	fb := xaAcrA64FrameBytes(irList, 16)
+	fb := xaAcrA64CFrameBytes(irList, 16)
 	if (fb > mf) {
 		return fb
 	} else {
@@ -1179,7 +1179,7 @@ func xaAcrSelftestA64() any {
 					[]any{alSym("bl"), "rt_acr_poll"},
 					[]any{alSym("ret")},
 				}
-				fb := xaAcrA64FrameBytes(fgIr, 16)
+				fb := xaAcrA64CFrameBytes(fgIr, 16)
 				expectedFb := (16 + (16 + (4095 + 8192)))
 				mf := xaAcrA64MaxFrame(xaAcrA64MaxFrame(0, fgIr), []any{[]any{alSym("ret")}})
 				dn := xaNormInsts(xaAcrRtDataIr())
@@ -1201,42 +1201,42 @@ func xaAcrSelftestA64() any {
 				)
 				badExt := xaTry(
 					func() any {
-						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-ext"), 31, 31, 16}}, 16)
+						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-ext"), 31, 31, 16}}, 16)
 					},
 				)
 				badAext := xaTry(
 					func() any {
-						return xaAcrA64FrameBytes([]any{[]any{alSym("add-ext"), 31, 31, 16}}, 16)
+						return xaAcrA64CFrameBytes([]any{[]any{alSym("add-ext"), 31, 31, 16}}, 16)
 					},
 				)
 				badSubr := xaTry(
 					func() any {
-						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-r"), 31, 31, 16}}, 16)
+						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-r"), 31, 31, 16}}, 16)
 					},
 				)
 				badSubsi := xaTry(
 					func() any {
-						return xaAcrA64FrameBytes([]any{[]any{alSym("subs-i"), 31, 31, 16}}, 16)
+						return xaAcrA64CFrameBytes([]any{[]any{alSym("subs-i"), 31, 31, 16}}, 16)
 					},
 				)
 				badSubsi12 := xaTry(
 					func() any {
-						return xaAcrA64FrameBytes([]any{[]any{alSym("subs-i12"), 31, 31, 1}}, 16)
+						return xaAcrA64CFrameBytes([]any{[]any{alSym("subs-i12"), 31, 31, 1}}, 16)
 					},
 				)
 				badFlt := xaTry(
 					func() any {
-						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-i"), 31, 31, 0.5}}, 16)
+						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-i"), 31, 31, 0.5}}, 16)
 					},
 				)
 				badNeg := xaTry(
 					func() any {
-						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-i"), 31, 31, -16}}, 16)
+						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-i"), 31, 31, -16}}, 16)
 					},
 				)
 				badOvf := xaTry(
 					func() any {
-						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-i12"), 31, 31, 1}}, 1073741824)
+						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-i12"), 31, 31, 1}}, 1073741824)
 					},
 				)
 				if (!(alEqual(fb, expectedFb))) {
