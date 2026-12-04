@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 604 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 605 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -14863,7 +14863,7 @@ func xaBeX64PeepAlDelSlotReg(r any, al any, acc any) any {
 	}
 }
 
-// Invalidate the stack-slot cache entry for frame offset `off` after a store to that slot.
+// Invalidate the stack-slot cache entry for frame offset `off` after a load into that slot.
 func xaBeX64PeepAlDelSlotOff(off any, al any, acc any) any {
 	if (al == nil) {
 		return acc
@@ -14873,6 +14873,21 @@ func xaBeX64PeepAlDelSlotOff(off any, al any, acc any) any {
 			return xaBeX64PeepAlDelSlotOff(off, alTail(al), acc)
 		} else {
 			return xaBeX64PeepAlDelSlotOff(off, alTail(al), alCons(p, acc))
+		}
+	}
+}
+
+// Invalidate cached stack-slot entries whose `[k, k+w)` byte range overlaps `[off, off+w)`.
+func xaBeX64PeepAlDelSlotOverlap(off any, w any, al any, acc any) any {
+	if (al == nil) {
+		return acc
+	} else {
+		p := alHead(al)
+		k := alHead(p)
+		if ((alWrap((k + w)) > off) && (k < alWrap((off + w)))) {
+			return xaBeX64PeepAlDelSlotOverlap(off, w, alTail(al), acc)
+		} else {
+			return xaBeX64PeepAlDelSlotOverlap(off, w, alTail(al), alCons(p, acc))
 		}
 	}
 }
@@ -15397,9 +15412,15 @@ func xaBeX64PeepFoldLeaLoad(ins any, ins1 any) any {
 		sum := (disp + nth(5, ins1))
 		if (!alTruthy(xaBeX64I32Fits(sum))) {
 			return nil
-		} else if ((i2 == r) && (!(b2 == r)) && (!((base & 7) == 4)) && (!((b2 == 5) && (sum < 0)))) {
+		} else if ((i2 == r) &&
+			(!(b2 == r)) &&
+			(!((base & 7) == 4)) &&
+			(!(((b2 == 5) || (base == 5)) && (sum < 0)))) {
 			return []any{148, r, b2, base, 0, sum}
-		} else if ((b2 == r) && (!(i2 == r)) && (!((i2 & 7) == 4)) && (!((base == 5) && (sum < 0)))) {
+		} else if ((b2 == r) &&
+			(!(i2 == r)) &&
+			(!((i2 & 7) == 4)) &&
+			(!(((base == 5) || (i2 == 5)) && (sum < 0)))) {
 			return []any{148, r, base, i2, 0, sum}
 		} else {
 			return nil
@@ -15523,7 +15544,7 @@ func xaBeX64PeepFoldLeasibLoad(ins any, ins1 any) any {
 		(nth(2, ins1) == r) &&
 		alTruthy(xaBeX64SibRegsOkP(base, idx))) {
 		sum := (disp + nth(3, ins1))
-		if (alTruthy(xaBeX64I32Fits(sum)) && (!((base == 5) && (sum < 0)))) {
+		if (alTruthy(xaBeX64I32Fits(sum)) && (!(((base == 5) || (idx == 5)) && (sum < 0)))) {
 			if (sum == 0) {
 				return []any{sop, r, base, idx}
 			} else {
@@ -16115,7 +16136,7 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 						acc,
 					)
 				} else {
-					sm0 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotOff(off, slotM, nil) }()
+					sm0 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotOverlap(off, 8, slotM, nil) }()
 					sm1 := func() any { if (r == 5) { return sm0 }; return alCons(alCons(off, r), sm0) }()
 					return xaBeX64PeepRunEx(
 						r1,
@@ -16593,7 +16614,16 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 				r := nth(1, folded)
 				cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(r, copyM, nil) }()
 				am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(r, andM, nil) }()
-				sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(r, slotM, nil) }()
+				fpEsc := ((alHead(folded) == 148) && ((nth(2, folded) == 5) || (nth(3, folded) == 5)))
+				sm1 := func() any {
+					if alTruthy(fpEsc) {
+						return nil
+					} else if (slotM == nil) {
+						return nil
+					} else {
+						return xaBeX64PeepAlDelSlotReg(r, slotM, nil)
+					}
+				}()
 				km1 := func() any { if (constM == nil) { return nil }; return xaBeX64PeepAlDelConst(r, constM, nil) }()
 				lf1 := xaBeX64PeepFlagsOnDef(lastFlags, r)
 				return xaBeX64PeepRunEx(
@@ -16841,7 +16871,15 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 				d := nth(1, ins)
 				cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 				am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
-				sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(d, slotM, nil) }()
+				sm1 := func() any {
+					if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
+						return nil
+					} else if (slotM == nil) {
+						return nil
+					} else {
+						return xaBeX64PeepAlDelSlotReg(d, slotM, nil)
+					}
+				}()
 				km1 := func() any { if (constM == nil) { return nil }; return xaBeX64PeepAlDelConst(d, constM, nil) }()
 				lf1 := xaBeX64PeepFlagsOnDef(lastFlags, d)
 				return xaBeX64PeepRunEx(
@@ -16923,7 +16961,7 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 				edgeCm,
 				alCons(ins, acc),
 			)
-		case 17, 41, 43, 45, 71, 150, 79, 94, 95, 97, 114:
+		case 17, 71, 150, 79, 94, 95, 97, 114:
 			return xaBeX64PeepRunEx(
 				r1,
 				refM,
@@ -16938,6 +16976,38 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 				edgeCm,
 				alCons(ins, acc),
 			)
+		case 41, 43, 45:
+			if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
+				return xaBeX64PeepRunEx(
+					r1,
+					refM,
+					safeSlotMin,
+					hasJtblP,
+					copyM,
+					andM,
+					nil,
+					constM,
+					lastFlags,
+					backM,
+					edgeCm,
+					alCons(ins, acc),
+				)
+			} else {
+				return xaBeX64PeepRunEx(
+					r1,
+					refM,
+					safeSlotMin,
+					hasJtblP,
+					copyM,
+					andM,
+					slotM,
+					constM,
+					lastFlags,
+					backM,
+					edgeCm,
+					alCons(ins, acc),
+				)
+			}
 		case 142:
 			base := nth(1, ins)
 			off := nth(2, ins)
@@ -16957,7 +17027,7 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 					alCons(ins, acc),
 				)
 			} else if ((off < 0) && (off >= safeSlotMin)) {
-				sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotOff(off, slotM, nil) }()
+				sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotOverlap(off, 8, slotM, nil) }()
 				return xaBeX64PeepRunEx(
 					r1,
 					refM,
@@ -18864,7 +18934,8 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 									(nth(1, o0) == r) &&
 									(nth(2, o0) == 0) &&
 									(!(nth(3, o0) == r)) &&
-									(!(nth(3, o0) == 11))))) {
+									(!(nth(3, o0) == 11)) &&
+									((l0 & 2048) == 0)))) {
 							lbl := nth(2, ins)
 							nins := func() any { if (o0Op == 2) { return []any{16, nth(1, o0), lbl} }; return []any{17, lbl, nth(3, o0)} }()
 							nlive := xaBeX64LvStep(nins, l0, lblToBid, liveInM, callArityM, retMask)
@@ -20208,14 +20279,10 @@ func xaBeX64InsRbpBelowP(ins any, limit any) any {
 			return (alEqual(nth(2, ins), 5) && numberp(nth(3, ins)) && (nth(3, ins) < limit))
 		case 3, 39, 72, 73, 74, 96, 98, 107, 115, 122, 128, 136, 142, 144, 151:
 			return (alEqual(nth(1, ins), 5) && numberp(nth(2, ins)) && (nth(2, ins) < limit))
-		case 148:
-			return (alEqual(nth(2, ins), 5) && numberp(nth(5, ins)) && (nth(5, ins) < limit))
-		case 40, 42, 44, 120:
-			t4 := alTail(alTail(alTail(alTail(ins))))
-			return (alEqual(nth(2, ins), 5) && pairp(t4) && numberp(alHead(t4)) && (alHead(t4) < limit))
+		case 148, 40, 42, 44, 120:
+			return (alEqual(nth(2, ins), 5) || alEqual(nth(3, ins), 5))
 		case 41, 43, 45:
-			t4 := alTail(alTail(alTail(alTail(ins))))
-			return (alEqual(nth(1, ins), 5) && pairp(t4) && numberp(alHead(t4)) && (alHead(t4) < limit))
+			return (alEqual(nth(1, ins), 5) || alEqual(nth(2, ins), 5))
 		default:
 			return nil
 		}
@@ -25129,6 +25196,53 @@ func xaBeX64Selftest() any {
 		nil,
 		nil,
 	)
+	p2RiprR11 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{0, "xfn_ripr_r11"},
+			[]any{4, 11, 99},
+			[]any{15, 8, "ext_g"},
+			[]any{3, 8, 0, 7},
+			[]any{1, 0, 11},
+			[]any{21},
+		},
+	)
+	p2SibSt := xaBeX64Peephole(
+		[]any{
+			[]any{0, "xfn_sib_st"},
+			[]any{3, 5, -16, 7},
+			[]any{45, 5, 8, 6, -16},
+			[]any{2, 0, 5, -16},
+			[]any{21},
+		},
+		sxSpFr,
+		nil,
+		nil,
+	)
+	p2OvlSt := xaBeX64Peephole(
+		[]any{
+			[]any{0, "xfn_ovl_st"},
+			[]any{3, 5, -16, 7},
+			[]any{3, 5, -20, 6},
+			[]any{2, 0, 5, -16},
+			[]any{21},
+		},
+		sxSpFr,
+		nil,
+		nil,
+	)
+	p2SibEsc := xaBeX64Peephole(
+		[]any{
+			[]any{0, "xfn_sib_esc"},
+			[]any{3, 5, -16, 7},
+			[]any{148, 8, 5, 9, 0, -16},
+			[]any{3, 8, 0, 6},
+			[]any{2, 0, 5, -16},
+			[]any{21},
+		},
+		sxSpFr,
+		nil,
+		nil,
+	)
 	peep2Ok := alAnd(
 		(!(p2Mod == nil)),
 		func() any {
@@ -25198,7 +25312,37 @@ func xaBeX64Selftest() any {
 																																													return alAnd(
 																																														xaBeX64IrHasExactOpP(p2Boom5, []any{148, 0, 8, 8, 0, 0}),
 																																														func() any {
-																																															return xaBeX64IrHasExactOpP(p2Jmps, []any{1, 0, 1})
+																																															return alAnd(
+																																																xaBeX64IrHasExactOpP(p2Jmps, []any{1, 0, 1}),
+																																																func() any {
+																																																	return alAnd(
+																																																		(!(alTruthy(xaBeX64IrHasOpP(p2RiprR11, 17)))),
+																																																		func() any {
+																																																			return alAnd(
+																																																				xaBeX64IrHasExactOpP(p2SibSt, []any{2, 0, 5, -16}),
+																																																				func() any {
+																																																					return alAnd(
+																																																						xaBeX64IrHasExactOpP(p2OvlSt, []any{2, 0, 5, -16}),
+																																																						func() any {
+																																																							return alAnd(
+																																																								xaBeX64IrHasExactOpP(p2SibEsc, []any{2, 0, 5, -16}),
+																																																								func() any {
+																																																									return alAnd(
+																																																										(xaBeX64PeepFoldLeaLoad([]any{14, 8, 5, -16}, []any{148, 8, 7, 8, 0, 0}) == nil),
+																																																										func() any {
+																																																											return xaBeX64InsRbpBelowP([]any{148, 8, 7, 5, 0, -16}, -8)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
 																																														},
 																																													)
 																																												},

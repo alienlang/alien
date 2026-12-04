@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 183 fns, 0 structs | 81 effectful]
+// [Alien pure view (ts) | 184 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -162,6 +162,17 @@ export function xarWriteStdout(s: string): unknown {
     );
     return null;
   }
+}
+
+/** Build an argv invoking /bin/sh -c with SHELLOPTS and BASHOPTS stripped so caller shell options cannot alter internal helpers. */
+export function xarSafeShArgv(script: string, args: XarStrList): XarStrList {
+  return cons(
+    "/usr/bin/env",
+    cons(
+      "-u",
+      cons("SHELLOPTS", cons("-u", cons("BASHOPTS", cons("/bin/sh", cons("-c", cons(script, args))))))
+    )
+  );
 }
 
 /** Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated). */
@@ -631,8 +642,8 @@ export function xarGetenv(procEnv: unknown, name: unknown): unknown {
       return tail(hit);
     }
   } else {
-    const shCmd = "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"";
-    const ex = sysExec(xarShellArgv([shCmd, "_", name]), "");
+    const shCmd = "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"";
+    const ex = sysExec(xarSafeShArgv(shCmd, ["_", name]), "");
     if ((nth(0n, ex) === 0n)) {
       return nth(1n, ex);
     } else {
@@ -1126,10 +1137,16 @@ export function xarExecutableP(path: string): boolean {
   );
 }
 
-/** Verify via shell test -x that the current user actually has execute permission on path. */
+/** Verify via sanitized shell test -x that the current user actually has execute permission on path. */
 /** @caps !exec */
 export function xarExecOkSlowP(path: string): boolean {
-  return al_bool((nth(0n, sysExec(xarShellArgv(["[ -x \"$1\" ]", "_", path]), "")) === 0n));
+  return al_bool((nth(
+    0n,
+    sysExec(
+      xarSafeShArgv("IFS=' \t\n'; set -f; unset -f '[' test 2>/dev/null; [ -x \"$1\" ]", ["_", path]),
+      ""
+    )
+  ) === 0n));
 }
 
 /** Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount. */
@@ -1581,16 +1598,12 @@ export function xarResolveLibDir(explicit: unknown, repoRoot: unknown): XarResul
 /** @caps !exec */
 export function xarMktempDir(pfx: string): XarResult {
   const ex = sysExec(
-    xarShellArgv([
-      "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
-      "_",
-      pfx
-    ]),
+    xarSafeShArgv("IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"", ["_", pfx]),
     ""
   );
   const rc = nth(0n, ex);
   const out = nth(1n, ex);
-  if (((rc === 0n) && (al_len(out) > 0n))) {
+  if (((rc === 0n) && (al_len(out) > 0n) && (!al_truthy(xarHasBadCtrlP(out))))) {
     return cons(true, out);
   } else {
     return cons(null, "failed to create private temporary directory");
@@ -1601,17 +1614,12 @@ export function xarMktempDir(pfx: string): XarResult {
 /** @caps !exec */
 export function xarMktempDirIn(parent: string, pfx: string): XarResult {
   const ex = sysExec(
-    xarShellArgv([
-      "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
-      "_",
-      parent,
-      pfx
-    ]),
+    xarSafeShArgv("IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"", ["_", parent, pfx]),
     ""
   );
   const rc = nth(0n, ex);
   const out = nth(1n, ex);
-  if (((rc === 0n) && (al_len(out) > 0n))) {
+  if (((rc === 0n) && (al_len(out) > 0n) && (!al_truthy(xarHasBadCtrlP(out))))) {
     return cons(true, out);
   } else {
     return cons(null, "failed to create staging directory in cache");
@@ -2353,8 +2361,8 @@ export function xarComputeCacheKey(opts: XarOpts, toolFp: string, src: string, m
 /** Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer. */
 /** @caps !exec */
 export function xarEnsureCacheDirSlow(dir: string): XarResult {
-  const shCmd = ("PATH=/usr/bin:/bin; d=\"$1\"; " + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "for f in \"$d\"/script-* \"$d\"/.hint-*; do " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"");
-  const ex = sysExec(xarShellArgv([shCmd, "_", dir]), "");
+  const shCmd = ("IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; " + "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; set -f; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"");
+  const ex = sysExec(xarSafeShArgv(shCmd, ["_", dir]), "");
   const rc = nth(0n, ex);
   const out = xarStripOneNl(nth(1n, ex));
   if (((rc === 0n) && al_truthy(xarAbsPathP(out)))) {
@@ -2444,7 +2452,7 @@ export function xarDefaultTmpCache(procEnv: unknown, procSt: XarVecRes): XarResu
     return cons(true, (td + "/alien-script-cache-" + al_vec_get_or(procSt, 1n, "")));
   } else {
     const ex = sysExec(
-      xarShellArgv(["PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\""]),
+      xarSafeShArgv("IFS=' \t\n'; set -f; unset -f id printf 2>/dev/null; PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"", null),
       ""
     );
     const out = nth(1n, ex);
@@ -2484,8 +2492,8 @@ export function xarResolveCacheDir(explicit: unknown, repoRoot: unknown, procEnv
 /** Privileged/non-POSIX-mount ownership check verifying cache-dir, entry, and sidecar are owned by current uid with nlink=1. */
 /** @caps !exec */
 export function xarCacheCheckOwnersSlow(cacheDir: string, entry: string, sidecar: string): boolean {
-  const shCmd = ("PATH=/usr/bin:/bin; me=$(id -u) || exit 1; " + "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " + "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " + "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0");
-  const ex = sysExec(xarShellArgv([shCmd, "_", cacheDir, entry, sidecar]), "");
+  const shCmd = ("IFS=' \t\n'; set -f; unset -f '[' test id stat 2>/dev/null; PATH=/usr/bin:/bin; me=$(id -u) || exit 1; " + "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " + "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " + "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0");
+  const ex = sysExec(xarSafeShArgv(shCmd, ["_", cacheDir, entry, sidecar]), "");
   return al_bool((nth(0n, ex) === 0n));
 }
 
@@ -2736,18 +2744,45 @@ export function xarCacheCompileStore(cacheDir: string, key: string, hintKey: unk
 export function xarBuildExecArgv(binPath: string, scriptPath: string, scriptArgs: XarStrList): XarStrList {
   const absScript = xarRealpath(scriptPath);
   const haveScript = (al_bool((!(absScript === null))) && al_bool((!al_truthy(xarHasBadCtrlP(absScript)))));
-  const cmd = cons((al_truthy(xarAbsPathP(binPath)) ? binPath : ("./" + binPath)), scriptArgs);
-  const execCmd = (
-    al_truthy(xarStrContainsP(binPath, "="))
-      ? append(["/usr/bin/nice", "-n", "0", "--"], cmd)
-      : cmd
+  const safeBin = (al_truthy(xarAbsPathP(binPath)) ? binPath : ("./" + binPath));
+  const envBin = (al_truthy(xarRegularFileP("/usr/bin/env")) ? "/usr/bin/env" : (al_truthy(xarRegularFileP("/bin/env")) ? "/bin/env" : null));
+  const niceBin = ((al_truthy(xarRegularFileP("/usr/bin/nice")) && al_truthy(xarExecutableP("/usr/bin/nice"))) ? "/usr/bin/nice" : ((al_truthy(xarRegularFileP("/bin/nice")) && al_truthy(xarExecutableP("/bin/nice"))) ? "/bin/nice" : null));
+  const hasEq = xarStrContainsP(safeBin, "=");
+  const eqCmd = (
+    (!(niceBin === null))
+      ? cons(niceBin, cons("-n", cons("0", cons("--", cons(safeBin, scriptArgs)))))
+      : cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(safeBin, scriptArgs)))))
   );
-  const envOpts = (
-    al_truthy(haveScript)
-      ? ["env", "--", ("ALIEN_SCRIPT_PATH=" + absScript)]
-      : ["env", "-u", "ALIEN_SCRIPT_PATH", "--"]
-  );
-  return append(envOpts, execCmd);
+  if ((al_truthy(haveScript) && (!(envBin === null)))) {
+    const envAssign = ("ALIEN_SCRIPT_PATH=" + absScript);
+    if (al_truthy(hasEq)) {
+      return cons(envBin, cons("--", cons(envAssign, eqCmd)));
+    } else {
+      return cons(envBin, cons("--", cons(envAssign, cons(safeBin, scriptArgs))));
+    }
+  } else if (al_truthy(haveScript)) {
+    return cons(
+      "/bin/sh",
+      cons(
+        "-c",
+        cons(
+          "ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"",
+          cons("_", cons(absScript, cons(safeBin, scriptArgs)))
+        )
+      )
+    );
+  } else if ((!(envBin === null))) {
+    if (al_truthy(hasEq)) {
+      return cons(envBin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", eqCmd))));
+    } else {
+      return cons(envBin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons(safeBin, scriptArgs)))));
+    }
+  } else {
+    return cons(
+      "/bin/sh",
+      cons("-c", cons("unset ALIEN_SCRIPT_PATH; exec -- \"$@\"", cons("_", cons(safeBin, scriptArgs))))
+    );
+  }
 }
 
 /** Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code. */
@@ -3470,7 +3505,23 @@ export function xarStRunAuditChecks(selfExe: string, cli: string, compiler: stri
       ? "ALIEN_SCRIPT_PATH=UNSET"
       : ("rc=" + String(al_vec_get_or(r20, 0n, -1n)) + " " + al_vec_get_or(r20, 2n, ""))
   ), st19);
-  return st20;
+  const bfSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " + "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; " + "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod 777 -- \"$c0777\"; " + "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; " + "cp -- \"$cli\" \"$pbin/alien\"; cp -- \"$comp\" \"$pbin/alien-compiler\"; " + "chmod 700 -- \"$pbin/alien\" \"$pbin/alien-compiler\"; " + "out1=$(env \"BASH_FUNC_mktemp%%=() { printf '%s' '$decoy'; }\" \"BASH_FUNC_chmod%%=() { return 0; }\" " + "  \"SHELLOPTS=noexec:nounset\" \"$self\" --no-cache --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " + "[ \"$out1\" = \"fast-ok\" ]; [ -f \"$decoy/keep\" ]; " + "out2=$(env \"BASH_FUNC_stat%%=() { case \\\"\\$2\\\" in '%u') /usr/bin/id -u;; '%a') echo 700;; '%u:%a') printf '%s:700' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%a:%h') printf '%s:600:1' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%h') printf '%s:1' \\\"\\$(/usr/bin/id -u)\\\";; esac; }\" " + "  \"BASH_FUNC_chmod%%=() { return 0; }\" \"SHELLOPTS=noexec\" " + "  \"$self\" --cache-dir \"$c0777\" --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " + "[ \"$out2\" = \"fast-ok\" ]; [ \"$(stat -c '%a' -- \"$c0777\")\" = \"700\" ]; " + "out3=$(env \"BASH_FUNC_[%%=() { return 1; }\" \"SHELLOPTS=noexec\" " + "  \"$self\" --no-cache --cli \"$pbin/alien\" --compiler \"$pbin/alien-compiler\" \"$scr\"); " + "[ \"$out3\" = \"fast-ok\" ]");
+  const r21 = xarStExec(["/bin/sh", "-c", bfSh, "_", work, selfExe, cli, compiler, fastScript]);
+  const ok21 = al_bool((al_vec_get_or(r21, 0n, 1n) === 0n));
+  const st21 = xarStRecord(ok21, "21. BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]", (
+    al_truthy(ok21)
+      ? "mktemp/0700/exec-ok hardened"
+      : ("rc=" + String(al_vec_get_or(r21, 0n, -1n)) + " " + al_vec_get_or(r21, 2n, ""))
+  ), st20);
+  const eqSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " + "ceq=\"$w/cache=eq\"; errf=\"$w/eq.err\"; " + "out=$(env SHELLOPTS=xtrace \"$self\" --cache-dir \"$ceq\" --cli \"$cli\" --compiler \"$comp\" \"$scr\" 2>\"$errf\"); " + "[ \"$out\" = \"fast-ok\" ]; [ ! -s \"$errf\" ]");
+  const r22 = xarStExec(["/bin/sh", "-c", eqSh, "_", work, selfExe, cli, compiler, fastScript]);
+  const ok22 = al_bool((al_vec_get_or(r22, 0n, 1n) === 0n));
+  const st22 = xarStRecord(ok22, "22. SHELLOPTS=xtrace does not pollute stderr on '=' cache paths", (
+    al_truthy(ok22)
+      ? "stderr clean on '=' cache path"
+      : ("rc=" + String(al_vec_get_or(r22, 0n, -1n)) + " " + al_vec_get_or(r22, 2n, ""))
+  ), st21);
+  return st22;
 }
 
 /** Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency. */

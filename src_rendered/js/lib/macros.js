@@ -40,6 +40,10 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
 
 // module macros
 
@@ -369,6 +373,8 @@ function macros__parseAdtLet(arg1, rest, defC1, defC2, who) {
   const body = (al_truthy(hc) ? tail(rest) : rest);
   if ((al_truthy(hc) && (!(al_truthy(macros__validFnSymP(c1)) && al_truthy(macros__validFnSymP(c2)))))) {
     throw new Error((who + ": invalid constructor pair " + formatSexp(arg1)));
+  } else if ((al_truthy(hc) && al_equal(stringDowncase(String(c1)), stringDowncase(String(c2))))) {
+    throw new Error((who + ": constructor pair must be distinct " + formatSexp(arg1)));
   } else if ((macros__properListP(bnds) === null)) {
     throw new Error((who + ": bindings must be a proper list"));
   } else if ((macros__properListP(body) === null)) {
@@ -517,7 +523,35 @@ function macros__validTypeSymP(s) {
                   (!(al_at(low, 0n) === 47n))
                     ? (
                       (!(al_at(low, (n - 1n)) === 47n))
-                        ? ((al_at(low, 0n) === 33n) ? al_bool((n > 1n)) : macros__validSymP(s))
+                        ? (
+                          (al_at(low, 0n) === 33n)
+                            ? (
+                              (n > 1n)
+                                ? (() => {
+                                  const base = al_sub(low, 1n, n);
+                                  const p = tryParseLisp(base);
+                                  return (
+                                    (!(al_equal(base, "_")))
+                                      ? (
+                                        (!(al_at(base, 0n) === 47n))
+                                          ? (
+                                            al_eq(al_at(p, 0n), sym("ok"))
+                                              ? (
+                                                al_equal(al_at(p, 1n), [stringToSymbol(base)])
+                                                  ? macros__validSymP(stringToSymbol(base))
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  );
+                                })()
+                                : null
+                            )
+                            : macros__validSymP(s)
+                        )
                         : null
                     )
                     : null

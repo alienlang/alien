@@ -431,18 +431,22 @@
       (scan-tool-start s (fx- idx 1))
       idx))
 
-  ;; Scan left-to-right for all `" not found"` matches in s and retain the rightmost valid tool name.
+  ;; Keep the rightmost missing-tool diagnostic, ignoring longer words such as "not foundry".
   (def- extract-tool-from-line-loop ((s str) (pos i64) last-hit)
     (let ((hit (string-find s " not found" pos)))
       (if (fx< hit 0)
         last-hit
-        (let* ((tok-start (scan-tool-start s hit))
+        (let* ((end (fx+ hit 10))
+               (tok-start (scan-tool-start s hit))
                (delim-ok (and (fx< tok-start hit)
                               (fx> tok-start 0)
                               (let ((d (at s (fx- tok-start 1))))
                                 (or (fx= d 58) (fx= d 32)))))
-               (next-hit (if delim-ok (sub s tok-start hit) last-hit)))
-          (extract-tool-from-line-loop s (fx+ hit 10) next-hit)))))
+               (end-ok (or (fx= end (len s))
+                           (let ((d (at s end)))
+                             (or (not (tool-char-p d)) (fx= d 46) (fx= d 45) (fx= d 47)))))
+               (next-hit (if (and delim-ok end-ok) (sub s tok-start hit) last-hit)))
+          (extract-tool-from-line-loop s end next-hit)))))
 
   ;; Collect missing tool names from every `[SKIP]` line matching `[: ](<tool>) not found`.
   (def- collect-skip-tools-loop ((lines (list any)) (acc StrList)) -> StrList

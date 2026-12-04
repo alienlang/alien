@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 407 fns, 0 structs | 21 effectful]
-// effects: sys-exec=17, pmap=2
+// [Alien pure view (rust) | 411 fns, 0 structs | 22 effectful]
+// effects: sys-exec=24, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -10065,9 +10065,9 @@ pub fn xaf_run_self_test() -> Val {
         }
     } else {
         None
-    }, xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests());
+    }, xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests());
     if al_truthy(ok) {
-        print("[PASS] alien-fmt self-test: 165/165 cases passed");
+        print("[PASS] alien-fmt self-test: 166/166 cases passed");
         0
     } else {
         print("[FAIL] alien-fmt self-test failed");
@@ -10189,7 +10189,7 @@ pub fn xaf_disc_value_missing_p(args: Val) -> Val {
 }
 
 /// Parse CLI flags (`-i`, `--check`, `--self-test`, `--no-*`, `--fold-*`, `--discover-*`) and file arguments.
-/// Slot 5 of dcfg records explicit tuning, independently of the tuning values or the discovery mode.
+/// Slot 6 of dcfg records explicit tuning (slots 4/5 track higher-order vs standard discovery), independently of the tuning values or the discovery mode.
 pub fn xaf_parse_cli(args: Val, in_place: Val, check_only: Val, self_test: Val, flags: Val, dcfg: Val, files: Val) -> Val {
     if args.is_none() {
         vec![in_place, check_only, self_test, flags, reverse(files), dcfg]
@@ -10218,7 +10218,7 @@ pub fn xaf_parse_cli(args: Val, in_place: Val, check_only: Val, self_test: Val, 
         } else if (a == "--fold-discovered") {
             xaf_parse_cli(tail(args), in_place, check_only, self_test, vec![None, None, None, None, true, true], dcfg, files)
         } else if (a == "--discover-macros") {
-            xaf_parse_cli(tail(args), in_place, check_only, self_test, flags, map_put(dcfg, 0, true), files)
+            xaf_parse_cli(tail(args), in_place, check_only, self_test, flags, map_put(map_put(dcfg, 0, true), 5, true), files)
         } else if (a == "--discover-higher-order") {
             xaf_parse_cli(tail(args), in_place, check_only, self_test, flags, map_put(map_put(dcfg, 0, true), 4, true), files)
         } else if (a == "--discover-prefix") {
@@ -10229,7 +10229,7 @@ pub fn xaf_parse_cli(args: Val, in_place: Val, check_only: Val, self_test: Val, 
                 if (!al_truthy(xaf_disc_valid_prefix_p(pfx))) {
                     vec![sym("usage-error"), concat("invalid --discover-prefix: ", pfx), None, flags, None, dcfg]
                 } else {
-                    xaf_parse_cli(tail(tail(args)), in_place, check_only, self_test, flags, map_put(map_put(dcfg, 1, pfx), 5, true), files)
+                    xaf_parse_cli(tail(tail(args)), in_place, check_only, self_test, flags, map_put(map_put(dcfg, 1, pfx), 6, true), files)
                 }
             }
         } else if ((a == "--discover-min-gain") || (a == "--discover-max")) {
@@ -10241,7 +10241,7 @@ pub fn xaf_parse_cli(args: Val, in_place: Val, check_only: Val, self_test: Val, 
                     vec![sym("usage-error"), concat("invalid ", a, ": ", head(tail(args))), None, flags, None, dcfg]
                 } else {
                     let slot = (if (a == "--discover-min-gain") { 2 } else { 3 });
-                    xaf_parse_cli(tail(tail(args)), in_place, check_only, self_test, flags, map_put(map_put(dcfg, slot, v), 5, true), files)
+                    xaf_parse_cli(tail(tail(args)), in_place, check_only, self_test, flags, map_put(map_put(dcfg, slot, v), 6, true), files)
                 }
             }
         } else if ((a.len() > 1) && (al_at(a, 0) == 45)) {
@@ -10254,7 +10254,7 @@ pub fn xaf_parse_cli(args: Val, in_place: Val, check_only: Val, self_test: Val, 
 
 /// Return the one-line CLI usage summary for `alien-fmt`.
 pub fn xaf_usage_line() -> String {
-    "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
+    "Usage: alien-fmt [--self-test | -i | --check | --discover-macros | --discover-higher-order] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
 }
 
 /// Print full CLI help text describing formatting, folding, and discovery options.
@@ -10267,18 +10267,153 @@ pub fn xaf_print_help() -> i64 {
     print("  --self-test      Run the built-in self-test");
     print("  --fold-macros    Fold repeated shapes into lib/macros.aln (Tier 1) and in-file macros (Tier 2) calls");
     print("  --fold-discovered  Fold the macros defined at the top of the input (see --discover-macros) back into the code");
-    print("  --discover-macros / --discover-higher-order  Print suggested macro definitions instead of formatting");
-    print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Require a discovery mode");
-    print("  --check, -i and discovery require at least one input file; discovery cannot be combined with --self-test, --check or -i");
+    print("  --discover-macros / --discover-higher-order  Choose one; cannot combine with -i, --check, or formatting flags");
+    print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Tune macro discovery");
     print("  --help, -h       Show this help message");
     0
 }
 
-/// Print a usage error to stderr, distinct from --check finding an unformatted file (exit 1).
+/// Reports CLI usage errors without a Lisp backtrace.
 // !caps: !io
-pub fn xaf_cli_usage_error(msg: String) -> i64 {
+pub fn xaf_cli_error(msg: String) -> i64 {
     print_err(concat("alien-fmt: ", msg, " (try --help)"));
     2
+}
+
+/// Parse argv using shared CLI defaults; discovery tracks explicit mode/tuning even when values equal defaults.
+pub fn xaf_cli_config(args: Val) -> Val {
+    xaf_parse_cli(args, None, None, None, vec![true, true, true, true, None, None], vec![None, "auto-mac-", 25, 15, None, None, None], None)
+}
+
+/// Reject combinations that would silently ignore a requested CLI action or setting.
+pub fn xaf_cli_mode_error(in_place: Val, check_only: Val, self_test: Val, flags: Val, dcfg: Val, files: Val) -> Val {
+    let formatting = if (!(al_truthy(al_at(flags, 0)))) {
+        true
+    } else {
+        if (!(al_truthy(al_at(flags, 1)))) {
+            true
+        } else {
+            if (!(al_truthy(al_at(flags, 2)))) {
+                true
+            } else {
+                (if (!(al_truthy(al_at(flags, 3)))) { true } else { al_at(flags, 4) })
+            }
+        }
+    };
+    let discovery = al_at(dcfg, 0);
+    let tuning = al_at(dcfg, 6);
+    if (al_truthy(self_test) &&
+        (al_truthy(in_place) ||
+            al_truthy(check_only) ||
+            al_truthy(discovery) ||
+            al_truthy(tuning) ||
+            al_truthy(formatting) ||
+            (!files.is_none()))) {
+        "--self-test cannot be combined with formatting, discovery, or file arguments"
+    } else if (al_truthy(in_place) && al_truthy(check_only)) {
+        "-i/--in-place and --check are mutually exclusive"
+    } else if (al_truthy(al_at(dcfg, 4)) && al_truthy(al_at(dcfg, 5))) {
+        "--discover-macros and --discover-higher-order are mutually exclusive"
+    } else if (al_truthy(tuning) && (!al_truthy(discovery))) {
+        "discovery tuning requires --discover-macros or --discover-higher-order"
+    } else if (al_truthy(discovery) &&
+        (al_truthy(in_place) || al_truthy(check_only) || al_truthy(formatting))) {
+        "macro discovery cannot be combined with -i/--in-place, --check, or formatting flags"
+    } else if (files.is_none() &&
+        (al_truthy(in_place) || al_truthy(check_only) || al_truthy(discovery) || al_truthy(formatting))) {
+        "at least one input file is required"
+    } else {
+        None
+    }
+}
+
+/// Check self-test conflicts at the parser boundary to avoid recursively invoking the self-test on failure.
+pub fn xaf_st_self_test_conflict_p(args: Val) -> Val {
+    let cfg = xaf_cli_config(cons("--self-test", args));
+    (xaf_cli_mode_error(al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 3), al_at(cfg, 5), al_at(cfg, 4)) == "--self-test cannot be combined with formatting, discovery, or file arguments")
+}
+
+/// Checks that discovery cannot mask a conflicting check, rewrite, fold, or self-test request.
+// !caps: (!io !fs-ro !exec)
+pub fn xaf_st_cli_discovery_modes() -> Val {
+    let self_ = sys_readlink("/proc/self/exe");
+    let r_check = sys_exec(vec![self_, "--check", "--discover-macros", "unused.aln"], "");
+    let r_write = sys_exec(vec![self_, "-i", "--discover-higher-order", "unused.aln"], "");
+    let r_fold = sys_exec(vec![self_, "--fold-discovered", "--discover-macros", "unused.aln"], "");
+    let r_both = sys_exec(vec![self_, "--discover-macros", "--discover-higher-order", "unused.aln"], "");
+    let r_reversed = sys_exec(vec![self_, "--discover-higher-order", "--discover-macros", "unused.aln"], "");
+    let r_tuning = sys_exec(vec![self_, "--discover-prefix", "foo", "unused.aln"], "");
+    let r_empty = sys_exec(vec![self_, "--check"], "");
+    let ok = if (nth(0, r_check) == 2) {
+        if (string_find(nth(2, r_check), "macro discovery cannot be combined", 0) >= 0) {
+            if (nth(0, r_write) == 2) {
+                if (string_find(nth(2, r_write), "macro discovery cannot be combined", 0) >= 0) {
+                    if (nth(0, r_fold) == 2) {
+                        if (string_find(nth(2, r_fold), "macro discovery cannot be combined", 0) >= 0) {
+                            if (nth(0, r_both) == 2) {
+                                if (string_find(nth(2, r_both), "mutually exclusive", 0) >= 0) {
+                                    if (nth(0, r_reversed) == 2) {
+                                        if (nth(2, r_reversed) == nth(2, r_both)) {
+                                            if (nth(0, r_tuning) == 2) {
+                                                if (string_find(nth(2, r_tuning), "discovery tuning requires", 0) >= 0) {
+                                                    if al_truthy(xaf_st_self_test_conflict_p(vec!["--discover-macros"])) {
+                                                        if al_truthy(xaf_st_self_test_conflict_p(vec!["--no-letstar"])) {
+                                                            if al_truthy(xaf_st_self_test_conflict_p(vec!["--discover-prefix", "foo"])) {
+                                                                if al_truthy(xaf_st_self_test_conflict_p(vec!["--discover-min-gain", "25"])) {
+                                                                    (
+                                                                        (nth(0, r_empty) == 2) &&
+                                                                        (string_find(nth(2, r_empty), "at least one input file is required", 0) >= 0)
+                                                                    )
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    print(concat((if al_truthy(ok) { "  [PASS] " } else { "[FAIL] " }), "cli-discovery-modes-and-empty-check"));
+    ok
 }
 
 /// Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
@@ -10286,39 +10421,31 @@ pub fn xaf_cli_usage_error(msg: String) -> i64 {
 pub fn xa_cli_main() -> i64 {
     let argv = sys_argv();
     let args = (if argv.is_none() { None } else { tail(argv) });
-    let cfg = xaf_parse_cli(args, None, None, None, vec![true, true, true, true, None, None], vec![None, "auto-mac-", 25, 15, None, None], None);
+    let cfg = xaf_cli_config(args);
     let in_place = al_at(cfg, 0);
     let check_only = al_at(cfg, 1);
     let self_test = al_at(cfg, 2);
     let flags = al_at(cfg, 3);
     let files = al_at(cfg, 4);
     let dcfg = al_at(cfg, 5);
-    let discover = al_at(dcfg, 0);
-    let tuned = al_at(dcfg, 5);
     if al_eq(in_place, sym("help")) {
         xaf_print_help()
     } else if al_eq(in_place, sym("usage-error")) {
-        xaf_cli_usage_error(check_only)
-    } else if (al_truthy(in_place) && al_truthy(check_only)) {
-        xaf_cli_usage_error("-i/--in-place and --check are mutually exclusive")
-    } else if ((al_truthy(discover) || al_truthy(tuned)) &&
-        (al_truthy(in_place) || al_truthy(check_only) || al_truthy(self_test))) {
-        xaf_cli_usage_error("macro discovery cannot be combined with -i/--in-place, --check, or --self-test")
-    } else if (al_truthy(tuned) && (!al_truthy(discover))) {
-        xaf_cli_usage_error("discovery tuning flags require --discover-macros or --discover-higher-order")
-    } else if (al_truthy(self_test) && (al_truthy(in_place) || al_truthy(check_only) || (!files.is_none()))) {
-        xaf_cli_usage_error("--self-test cannot be combined with -i/--check or file arguments")
-    } else if al_truthy(self_test) {
-        xaf_run_self_test()
-    } else if (files.is_none() && (al_truthy(check_only) || al_truthy(in_place) || al_truthy(discover))) {
-        xaf_cli_usage_error(concat((if al_truthy(check_only) { "--check" } else { (if al_truthy(in_place) { "-i/--in-place" } else { "macro discovery" }) }), " requires at least one input file"))
-    } else if files.is_none() {
-        print(xaf_usage_line());
-        0
-    } else if al_truthy(discover) {
-        xaf_discover_files(files, dcfg)
+        xaf_cli_error(check_only)
     } else {
-        xaf_process_files(files, in_place, check_only, flags, 0)
+        let err = xaf_cli_mode_error(in_place, check_only, self_test, flags, dcfg, files);
+        if al_truthy(err) {
+            xaf_cli_error(err)
+        } else if al_truthy(self_test) {
+            xaf_run_self_test()
+        } else if files.is_none() {
+            print(xaf_usage_line());
+            0
+        } else if al_truthy(al_at(dcfg, 0)) {
+            xaf_discover_files(files, dcfg)
+        } else {
+            xaf_process_files(files, in_place, check_only, flags, 0)
+        }
     }
 }
 

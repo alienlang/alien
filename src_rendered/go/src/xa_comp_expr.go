@@ -14526,7 +14526,7 @@ func xaCgInlineBytesAtOver(width any, kind any, args any, intail any, ctx any, m
 	}
 }
 
-// Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`.
+// Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_err_not_slice` unless statically typed `slice`.
 func xaCgSlicerefTagChk(isslice any, mod any) any {
 	if alTruthy(isslice) {
 		return mod
@@ -14536,11 +14536,11 @@ func xaCgSlicerefTagChk(isslice any, mod any) any {
 			movRr(0, 7),
 			andRi(0, 7),
 			cmpRi(0, 5),
-			jcc("ne", "rt_prim_oob"),
+			jcc("ne", "rt_err_not_slice"),
 			movRm(0, 7, -5),
 			andRi(0, 248),
 			cmpRi(0, 200),
-			jcc("ne", "rt_prim_oob"),
+			jcc("ne", "rt_err_not_slice"),
 		)
 	}
 }

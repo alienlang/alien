@@ -2876,7 +2876,7 @@ xa_acr_rt_abi_routines() ->
                             [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 16]]
                         ],
                         ['tc-store', 'root-stash', tl],
-                        [ret, hd]
+                        [ret, [load, val, ['i64->ptr', ['-', ['val->i64', hd], 1]], 8]]
                     ]
                 ]
             ],
@@ -2902,7 +2902,16 @@ xa_acr_rt_abi_routines() ->
                         [
                             'let',
                             [
-                                [hd, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 8]],
+                                [
+                                    hd,
+                                    val,
+                                    [
+                                        load,
+                                        val,
+                                        ['i64->ptr', ['-', ['val->i64', [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 8]], 1]],
+                                        8
+                                    ]
+                                ],
                                 [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', st], 1]], 16]]
                             ],
                             ['tc-store', 'root-stash', tl],

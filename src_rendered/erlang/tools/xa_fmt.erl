@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 407 fns, 0 structs | 21 effectful]
-% effects: sys-exec=17, pmap=2
+% [Alien pure view (erlang) | 411 fns, 0 structs | 22 effectful]
+% effects: sys-exec=24, pmap=2
 -module(alien_mod).
--export([xaf_ws_p/1, xaf_delim_p/1, xaf_list_len_loop/2, xaf_list_len/1, xaf_rev_append/2, xaf_append/2, xaf_any_p/2, xaf_all_p/2, xaf_spaces_loop/2, xaf_spaces/1, xaf_line_col_loop/3, xaf_line_col/2, xaf_has_nl/1, xaf_trim_right_loop/2, xaf_trim_right/1, xaf_first_nl_pos/1, xaf_lit_p/1, xaf_step_mode/1, xaf_scan_mode/5, xaf_line_has_cmt_loop/5, xaf_has_trailing_line_cmt/1, xaf_find_last_nl/2, xaf_mk_item/3, xaf_item_triv/1, xaf_item_node/1, xaf_item_eol/1, xaf_node_kind/1, xaf_node_start/1, xaf_node_end/1, xaf_node_col/1, xaf_is_sym_node/1, xaf_digits_end/3, xaf_exp_end/3, xaf_atom_is_num_p/1, xaf_bar_name_loop/4, xaf_bar_low/1, xaf_sym_low/1, xaf_list_head_low/1, xaf_skip_lit_loop/5, xaf_scan_eol_cmt/3, xaf_scan_trivia_loop/6, xaf_attach_node/6, xaf_bare_dot_item_p/1, xaf_dot_penult_p/1, xaf_merge_dot_tail/2, xaf_close_list_items/1, xaf_parse_loop/6, xaf_shebang_end/1, xaf_parse_cst/1, xaf_thread_bad_head_p/1, xaf_is_kw_sym_p/1, xaf_has_kw_arg_p/1, xaf_is_user_mac_p/2, xaf_is_core_fn_p/1, xaf_add_mac_names/3, xaf_collect_mod_macs/2, xaf_collect_export_syms/2, xaf_collect_mod_exports/2, xaf_collect_top_pass1/4, xaf_collect_imports_pass2/3, xaf_collect_scope_types/3, xaf_collect_mod_raw_types/2, xaf_merge_map_keys/3, xaf_bind_imp_types_loop/7, xaf_apply_type_imports/4, xaf_build_mod_type_maps/5, xaf_attach_type_maps/3, xaf_collect_macros_with_mods/2, xaf_collect_macros_with_mmods/2, xaf_collect_macros_loop/2, xaf_push_item_nodes/2, xaf_push_item_nodes_qq/3, xaf_mentions_push_children/3, xaf_mentions_sym_loop/2, xaf_mentions_sym/2, xaf_mentions_any_loop/2, xaf_mentions_any/2, xaf_has_user_mac_call_loop/2, xaf_has_user_mac_call_p/2, xaf_items_have_user_mac_call_p/2, xaf_has_internal_sym_loop/1, xaf_items_have_internal_sym_p/1, xaf_items_mention_sym/2, xaf_pure_atom_p/1, xaf_all_pure_atoms_p/1, xaf_pure_literal_p/1, xaf_node_struct_eq_list/2, xaf_node_struct_eq/2, xaf_bnd_lhs_sym/1, xaf_bnd_plain_sym/1, xaf_bnd_rhs_item/1, xaf_bnd_valid_p/1, xaf_all_bnds_valid_p/1, xaf_par_let_seq_safe_loop/3, xaf_par_let_seq_safe_p/2, xaf_cap_sym_p/1, xaf_is_builtin_type_name_p/1, xaf_bang_type_sym_p/1, xaf_push_type_items/5, xaf_type_alias_arg_top_p/3, xaf_node_has_bang_type_loop/4, xaf_items_have_uq_or_imp_loop/1, xaf_lhs_is_uniq_p/2, xaf_bind_params_map/2, xaf_bind_let_bnds_map/2, xaf_bind_bnds_map/2, xaf_strip_blank_triv/2, xaf_prepend_triv_to_item/2, xaf_item_extra_cmts/1, xaf_mk_sym_item/1, xaf_mk_list_node/2, xaf_split_last_loop/2, xaf_item_has_cmts_p/1, xaf_items_have_cmts_p/1, xaf_match_thread_step/4, xaf_pairs_to_step_items/5, xaf_thread_suffix_loop/6, xaf_peel_leaf_safe_sym/2, xaf_maybe_peel_init/4, xaf_match_thread_body/4, xaf_try_thread_letstar/5, xaf_flatten_let_loop/5, xaf_cond_test_safe_p/1, xaf_collect_elseif_loop/3, xaf_try_elseif_to_cond/2, xaf_and_splice_ok_p/1, xaf_and_parts/1, xaf_try_then_guard/2, xaf_valid_macro_binder_p/1, xaf_has_trailing_hash_p/1, xaf_has_trailing_hash_node_p/1, xaf_is_gs_sym_p/1, xaf_is_gs_node_p/1, xaf_param_lhs_sym/1, xaf_qq_inner/1, xaf_unq_inner/1, xaf_is_unq_splice_p/1, xaf_is_any_qq_p/1, xaf_ast_node_count_items/2, xaf_ast_node_count/1, xaf_cst_cmts_append_triv/2, xaf_cst_item_cmts/2, xaf_cst_items_cmts/2, xaf_cst_node_cmts_acc/2, xaf_triv_has_cmt_p/1, xaf_cst_item_has_cmts_p/1, xaf_cst_items_has_cmts_p/1, xaf_cst_has_cmts_p/1, xaf_cst_node_cmts/1, xaf_core_unshadowed_p/3, xaf_pure_op_p/1, xaf_is_core_sym_p/1, xaf_tmpl_sym_mod_unsafe_p/2, xaf_binder_mod_unsafe_p/2, xaf_pat_binders_mod_ok_items/2, xaf_pat_binders_mod_ok_p/2, xaf_expr_pure_items_p/3, xaf_expr_pure_p/3, xaf_bind_pat_vars_items/2, xaf_bind_pat_vars/2, xaf_type_hdr_name/1, xaf_type_hdr_tparams/1, xaf_is_builtin_type_node_p/2, xaf_add_struct_field/3, xaf_add_struct_topdefs/3, xaf_add_struct_form_defs/4, xaf_add_data_var_fields/3, xaf_add_data_topdefs/2, xaf_collect_scope_defs/3, xaf_put_str_list/2, xaf_macros_exports_list/0, xaf_valid_alias_sym_p/1, xaf_parse_only_syms/3, xaf_parse_macros_imp_opts/5, xaf_find_imp_alias/1, xaf_collect_alias_conflicts/3, xaf_t1_put_if_allowed/7, xaf_apply_import_to_fctx/5, xaf_t1_uses_name_p/2, xaf_is_t1_active_head_p/2, xaf_t1_target/3, xaf_list_mem_str/2, xaf_t2_reserved_name_p/1, xaf_t2_parse_params/3, xaf_t2_quote_literal_ok_items/1, xaf_t2_quote_literal_ok_p/1, xaf_t2_validate_let_bnds/8, xaf_t2_validate_sym_binders/7, xaf_t2_validate_case_cls/5, xaf_t2_validate_match_cls/6, xaf_t2_validate_items/5, xaf_t2_validate_tmpl/5, xaf_t2_all_params_used_p/2, xaf_t2_bad_tmpl_head_p/1, xaf_collect_t2_macros/5, xaf_build_fold_ctx_init/3, xaf_progn_unwrap_ok_p/4, xaf_try_fold_if_t1/2, xaf_try_fold_let_t1/3, xaf_gs_scope_collides_sym_p/3, xaf_gs_scope_captured_by_arg_p/3, xaf_match_gs_binder/5, xaf_match_literal_binder_node/4, xaf_match_let_bnds/8, xaf_match_sym_binders/7, xaf_match_case_cls/4, xaf_match_match_cls/5, xaf_match_tmpl_items/4, xaf_match_tmpl/5, xaf_inst_tmpl_items/4, xaf_inst_tmpl/3, xaf_build_t2_args/3, xaf_try_one_t2_core/8, xaf_try_one_t2/4, xaf_try_fold_t2_loop/7, xaf_try_fold_t2/3, xaf_finish_list_node/6, xaf_xform_thread_steps/5, xaf_defun_head_p/1, xaf_xform_decl_items/5, xaf_xform_scope_items/8, xaf_xform_let_bnds/7, xaf_xform_case_cls/5, xaf_bind_pat_specials/2, xaf_xform_match_cls/5, xaf_xform_let_form/4, xaf_xform_if_form/3, xaf_skip_defun_header/1, xaf_skip_defun_contracts/2, xaf_xform_node/3, xaf_xform_node_inner/3, xaf_flatten_andor_items/6, xaf_xform_cond_cls/5, xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_format_source/2, xaf_disc_str_cmp_loop/5, xaf_disc_str_cmp/2, xaf_disc_all_digits_p/3, xaf_disc_parse_nonneg_int/1, xaf_disc_valid_prefix_chars_p/3, xaf_disc_valid_prefix_p/1, xaf_disc_node_count_loop/3, xaf_disc_node_count_capped/2, xaf_disc_strip_spans_items/2, xaf_disc_strip_spans/1, xaf_disc_canon_items/2, xaf_disc_canon_str/1, xaf_disc_del_if_has/2, xaf_disc_fresh_binder_p/2, xaf_disc_alpha_params/5, xaf_disc_del_pat_vars_items/2, xaf_disc_del_pat_vars/2, xaf_disc_alpha_let_bnds/7, xaf_disc_alpha_items/5, xaf_disc_alpha_case_cls/5, xaf_disc_alpha_match_cls/5, xaf_disc_alpha_node/4, xaf_disc_alpha_norm/2, xaf_disc_push_rev_frames/4, xaf_disc_push_items/4, xaf_disc_prep_let_bnds/5, xaf_disc_push_pairs_rev/3, xaf_disc_push_case_cls/4, xaf_disc_push_match_cls/4, xaf_disc_push_cond_cls/4, xaf_disc_push_thread_steps/4, xaf_disc_skip_form_p/2, xaf_disc_walk_loop/7, xaf_disc_finalize_sites/3, xaf_disc_collect_syms_loop/2, xaf_disc_collect_top_forms/10, xaf_disc_parse_all_files/4, xaf_disc_skel_atom/2, xaf_disc_skel_let_bnds/5, xaf_disc_skel_cond_cls/4, xaf_disc_skel_items/4, xaf_disc_skel/3, xaf_disc_skel_coarse/1, xaf_disc_skel_extra/1, xaf_disc_find_eq_arg/3, xaf_disc_rep_classes/5, xaf_disc_skel_rep/1, xaf_disc_add_bucket/4, xaf_disc_head_arity_key/1, xaf_disc_finalize_site_idx/2, xaf_disc_site_subkey/2, xaf_disc_index_sites/5, xaf_disc_exact_eq_list/2, xaf_disc_exact_eq/2, xaf_disc_is_hole_p/1, xaf_disc_non_tmpl_node_p/1, xaf_disc_sanitize_items/3, xaf_disc_sanitize_let_bnds/3, xaf_disc_sanitize_init/2, xaf_disc_lgg_items/4, xaf_disc_lgg_let_bnds/4, xaf_disc_lgg_cond_cls/4, xaf_disc_lgg_case_cls/4, xaf_disc_lgg_pair/3, xaf_disc_reindex_holes_items/3, xaf_disc_reindex_holes/2, xaf_disc_lgg_fold/3, xaf_disc_lgg_bucket/1, xaf_disc_extract_let_bnds/8, xaf_disc_extract_items/5, xaf_disc_param_gensyms/2, xaf_disc_note_captures/3, xaf_disc_extract_match_cls/5, xaf_disc_extract_holes/5, xaf_disc_update_purity/5, xaf_disc_init_pure_map/3, xaf_disc_init_pairs_inner/6, xaf_disc_init_pairs_outer/5, xaf_disc_filter_pairs/4, xaf_disc_check_bucket_loop/8, xaf_disc_find_merge_parent/2, xaf_disc_assign_params_loop/6, xaf_disc_binder_params/4, xaf_disc_unquote_param/1, xaf_disc_fill_holes_items/4, xaf_disc_fill_holes/3, xaf_disc_renum_let_bnds/6, xaf_disc_renum_items/4, xaf_disc_renum_params/4, xaf_disc_renum_gs/3, xaf_disc_make_pset/2, xaf_disc_validate_cand/2, xaf_disc_tmpl_free_let_bnds/5, xaf_disc_tmpl_free_items/3, xaf_disc_tmpl_free_syms/3, xaf_disc_captures_bound_p/2, xaf_disc_child_flt/1, xaf_disc_child_match_p/2, xaf_disc_node_flt_ok/3, xaf_disc_count_matches_loop/11, xaf_disc_tmpl_subkey/2, xaf_disc_count_matches/4, xaf_disc_score_template/7, xaf_disc_eval_family/6, xaf_disc_sample_seeds/5, xaf_disc_eval_seed_pairs/6, xaf_disc_eval_seeds/5, xaf_disc_eval_buckets/7, xaf_disc_cand_better_p/2, xaf_disc_split_loop/4, xaf_disc_merge_loop/4, xaf_disc_merge_sort/2, xaf_disc_sort_cands/1, xaf_disc_take_loop/3, xaf_disc_join_params/2, xaf_disc_next_free_name/3, xaf_disc_format_cands/6, xaf_discover_sources/2, xaf_disc_read_files/2, xaf_discover_files/2, xaf_check_comments_preserved/2, xaf_st_case/4, xaf_st_cmt_ok/3, xaf_st_parse_err/3, xaf_run_fold_self_tests/0, xaf_st_count_substr/4, xaf_st_disc_roundtrip/6, xaf_run_discover_self_tests/0, xaf_run_audit_regression_tests/0, xaf_st_atomic_guards/0, xaf_st_shebang_eof_stdout/0, xaf_run_wave2_typing_self_tests/0, xaf_run_n08_n09_self_tests/0, xaf_run_self_test/0, xaf_write_stdout/1, xaf_not_regular_p/1, xaf_atomic_script/0, xaf_write_atomic/2, xaf_process_files/5, xaf_parse_cli_files/2, xaf_disc_value_missing_p/1, xaf_parse_cli/7, xaf_usage_line/0, xaf_print_help/0, xaf_cli_usage_error/1, xa_cli_main/0]).
+-export([xaf_ws_p/1, xaf_delim_p/1, xaf_list_len_loop/2, xaf_list_len/1, xaf_rev_append/2, xaf_append/2, xaf_any_p/2, xaf_all_p/2, xaf_spaces_loop/2, xaf_spaces/1, xaf_line_col_loop/3, xaf_line_col/2, xaf_has_nl/1, xaf_trim_right_loop/2, xaf_trim_right/1, xaf_first_nl_pos/1, xaf_lit_p/1, xaf_step_mode/1, xaf_scan_mode/5, xaf_line_has_cmt_loop/5, xaf_has_trailing_line_cmt/1, xaf_find_last_nl/2, xaf_mk_item/3, xaf_item_triv/1, xaf_item_node/1, xaf_item_eol/1, xaf_node_kind/1, xaf_node_start/1, xaf_node_end/1, xaf_node_col/1, xaf_is_sym_node/1, xaf_digits_end/3, xaf_exp_end/3, xaf_atom_is_num_p/1, xaf_bar_name_loop/4, xaf_bar_low/1, xaf_sym_low/1, xaf_list_head_low/1, xaf_skip_lit_loop/5, xaf_scan_eol_cmt/3, xaf_scan_trivia_loop/6, xaf_attach_node/6, xaf_bare_dot_item_p/1, xaf_dot_penult_p/1, xaf_merge_dot_tail/2, xaf_close_list_items/1, xaf_parse_loop/6, xaf_shebang_end/1, xaf_parse_cst/1, xaf_thread_bad_head_p/1, xaf_is_kw_sym_p/1, xaf_has_kw_arg_p/1, xaf_is_user_mac_p/2, xaf_is_core_fn_p/1, xaf_add_mac_names/3, xaf_collect_mod_macs/2, xaf_collect_export_syms/2, xaf_collect_mod_exports/2, xaf_collect_top_pass1/4, xaf_collect_imports_pass2/3, xaf_collect_scope_types/3, xaf_collect_mod_raw_types/2, xaf_merge_map_keys/3, xaf_bind_imp_types_loop/7, xaf_apply_type_imports/4, xaf_build_mod_type_maps/5, xaf_attach_type_maps/3, xaf_collect_macros_with_mods/2, xaf_collect_macros_with_mmods/2, xaf_collect_macros_loop/2, xaf_push_item_nodes/2, xaf_push_item_nodes_qq/3, xaf_mentions_push_children/3, xaf_mentions_sym_loop/2, xaf_mentions_sym/2, xaf_mentions_any_loop/2, xaf_mentions_any/2, xaf_has_user_mac_call_loop/2, xaf_has_user_mac_call_p/2, xaf_items_have_user_mac_call_p/2, xaf_has_internal_sym_loop/1, xaf_items_have_internal_sym_p/1, xaf_items_mention_sym/2, xaf_pure_atom_p/1, xaf_all_pure_atoms_p/1, xaf_pure_literal_p/1, xaf_node_struct_eq_list/2, xaf_node_struct_eq/2, xaf_bnd_lhs_sym/1, xaf_bnd_plain_sym/1, xaf_bnd_rhs_item/1, xaf_bnd_valid_p/1, xaf_all_bnds_valid_p/1, xaf_par_let_seq_safe_loop/3, xaf_par_let_seq_safe_p/2, xaf_cap_sym_p/1, xaf_is_builtin_type_name_p/1, xaf_bang_type_sym_p/1, xaf_push_type_items/5, xaf_type_alias_arg_top_p/3, xaf_node_has_bang_type_loop/4, xaf_items_have_uq_or_imp_loop/1, xaf_lhs_is_uniq_p/2, xaf_bind_params_map/2, xaf_bind_let_bnds_map/2, xaf_bind_bnds_map/2, xaf_strip_blank_triv/2, xaf_prepend_triv_to_item/2, xaf_item_extra_cmts/1, xaf_mk_sym_item/1, xaf_mk_list_node/2, xaf_split_last_loop/2, xaf_item_has_cmts_p/1, xaf_items_have_cmts_p/1, xaf_match_thread_step/4, xaf_pairs_to_step_items/5, xaf_thread_suffix_loop/6, xaf_peel_leaf_safe_sym/2, xaf_maybe_peel_init/4, xaf_match_thread_body/4, xaf_try_thread_letstar/5, xaf_flatten_let_loop/5, xaf_cond_test_safe_p/1, xaf_collect_elseif_loop/3, xaf_try_elseif_to_cond/2, xaf_and_splice_ok_p/1, xaf_and_parts/1, xaf_try_then_guard/2, xaf_valid_macro_binder_p/1, xaf_has_trailing_hash_p/1, xaf_has_trailing_hash_node_p/1, xaf_is_gs_sym_p/1, xaf_is_gs_node_p/1, xaf_param_lhs_sym/1, xaf_qq_inner/1, xaf_unq_inner/1, xaf_is_unq_splice_p/1, xaf_is_any_qq_p/1, xaf_ast_node_count_items/2, xaf_ast_node_count/1, xaf_cst_cmts_append_triv/2, xaf_cst_item_cmts/2, xaf_cst_items_cmts/2, xaf_cst_node_cmts_acc/2, xaf_triv_has_cmt_p/1, xaf_cst_item_has_cmts_p/1, xaf_cst_items_has_cmts_p/1, xaf_cst_has_cmts_p/1, xaf_cst_node_cmts/1, xaf_core_unshadowed_p/3, xaf_pure_op_p/1, xaf_is_core_sym_p/1, xaf_tmpl_sym_mod_unsafe_p/2, xaf_binder_mod_unsafe_p/2, xaf_pat_binders_mod_ok_items/2, xaf_pat_binders_mod_ok_p/2, xaf_expr_pure_items_p/3, xaf_expr_pure_p/3, xaf_bind_pat_vars_items/2, xaf_bind_pat_vars/2, xaf_type_hdr_name/1, xaf_type_hdr_tparams/1, xaf_is_builtin_type_node_p/2, xaf_add_struct_field/3, xaf_add_struct_topdefs/3, xaf_add_struct_form_defs/4, xaf_add_data_var_fields/3, xaf_add_data_topdefs/2, xaf_collect_scope_defs/3, xaf_put_str_list/2, xaf_macros_exports_list/0, xaf_valid_alias_sym_p/1, xaf_parse_only_syms/3, xaf_parse_macros_imp_opts/5, xaf_find_imp_alias/1, xaf_collect_alias_conflicts/3, xaf_t1_put_if_allowed/7, xaf_apply_import_to_fctx/5, xaf_t1_uses_name_p/2, xaf_is_t1_active_head_p/2, xaf_t1_target/3, xaf_list_mem_str/2, xaf_t2_reserved_name_p/1, xaf_t2_parse_params/3, xaf_t2_quote_literal_ok_items/1, xaf_t2_quote_literal_ok_p/1, xaf_t2_validate_let_bnds/8, xaf_t2_validate_sym_binders/7, xaf_t2_validate_case_cls/5, xaf_t2_validate_match_cls/6, xaf_t2_validate_items/5, xaf_t2_validate_tmpl/5, xaf_t2_all_params_used_p/2, xaf_t2_bad_tmpl_head_p/1, xaf_collect_t2_macros/5, xaf_build_fold_ctx_init/3, xaf_progn_unwrap_ok_p/4, xaf_try_fold_if_t1/2, xaf_try_fold_let_t1/3, xaf_gs_scope_collides_sym_p/3, xaf_gs_scope_captured_by_arg_p/3, xaf_match_gs_binder/5, xaf_match_literal_binder_node/4, xaf_match_let_bnds/8, xaf_match_sym_binders/7, xaf_match_case_cls/4, xaf_match_match_cls/5, xaf_match_tmpl_items/4, xaf_match_tmpl/5, xaf_inst_tmpl_items/4, xaf_inst_tmpl/3, xaf_build_t2_args/3, xaf_try_one_t2_core/8, xaf_try_one_t2/4, xaf_try_fold_t2_loop/7, xaf_try_fold_t2/3, xaf_finish_list_node/6, xaf_xform_thread_steps/5, xaf_defun_head_p/1, xaf_xform_decl_items/5, xaf_xform_scope_items/8, xaf_xform_let_bnds/7, xaf_xform_case_cls/5, xaf_bind_pat_specials/2, xaf_xform_match_cls/5, xaf_xform_let_form/4, xaf_xform_if_form/3, xaf_skip_defun_header/1, xaf_skip_defun_contracts/2, xaf_xform_node/3, xaf_xform_node_inner/3, xaf_flatten_andor_items/6, xaf_xform_cond_cls/5, xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_format_source/2, xaf_disc_str_cmp_loop/5, xaf_disc_str_cmp/2, xaf_disc_all_digits_p/3, xaf_disc_parse_nonneg_int/1, xaf_disc_valid_prefix_chars_p/3, xaf_disc_valid_prefix_p/1, xaf_disc_node_count_loop/3, xaf_disc_node_count_capped/2, xaf_disc_strip_spans_items/2, xaf_disc_strip_spans/1, xaf_disc_canon_items/2, xaf_disc_canon_str/1, xaf_disc_del_if_has/2, xaf_disc_fresh_binder_p/2, xaf_disc_alpha_params/5, xaf_disc_del_pat_vars_items/2, xaf_disc_del_pat_vars/2, xaf_disc_alpha_let_bnds/7, xaf_disc_alpha_items/5, xaf_disc_alpha_case_cls/5, xaf_disc_alpha_match_cls/5, xaf_disc_alpha_node/4, xaf_disc_alpha_norm/2, xaf_disc_push_rev_frames/4, xaf_disc_push_items/4, xaf_disc_prep_let_bnds/5, xaf_disc_push_pairs_rev/3, xaf_disc_push_case_cls/4, xaf_disc_push_match_cls/4, xaf_disc_push_cond_cls/4, xaf_disc_push_thread_steps/4, xaf_disc_skip_form_p/2, xaf_disc_walk_loop/7, xaf_disc_finalize_sites/3, xaf_disc_collect_syms_loop/2, xaf_disc_collect_top_forms/10, xaf_disc_parse_all_files/4, xaf_disc_skel_atom/2, xaf_disc_skel_let_bnds/5, xaf_disc_skel_cond_cls/4, xaf_disc_skel_items/4, xaf_disc_skel/3, xaf_disc_skel_coarse/1, xaf_disc_skel_extra/1, xaf_disc_find_eq_arg/3, xaf_disc_rep_classes/5, xaf_disc_skel_rep/1, xaf_disc_add_bucket/4, xaf_disc_head_arity_key/1, xaf_disc_finalize_site_idx/2, xaf_disc_site_subkey/2, xaf_disc_index_sites/5, xaf_disc_exact_eq_list/2, xaf_disc_exact_eq/2, xaf_disc_is_hole_p/1, xaf_disc_non_tmpl_node_p/1, xaf_disc_sanitize_items/3, xaf_disc_sanitize_let_bnds/3, xaf_disc_sanitize_init/2, xaf_disc_lgg_items/4, xaf_disc_lgg_let_bnds/4, xaf_disc_lgg_cond_cls/4, xaf_disc_lgg_case_cls/4, xaf_disc_lgg_pair/3, xaf_disc_reindex_holes_items/3, xaf_disc_reindex_holes/2, xaf_disc_lgg_fold/3, xaf_disc_lgg_bucket/1, xaf_disc_extract_let_bnds/8, xaf_disc_extract_items/5, xaf_disc_param_gensyms/2, xaf_disc_note_captures/3, xaf_disc_extract_match_cls/5, xaf_disc_extract_holes/5, xaf_disc_update_purity/5, xaf_disc_init_pure_map/3, xaf_disc_init_pairs_inner/6, xaf_disc_init_pairs_outer/5, xaf_disc_filter_pairs/4, xaf_disc_check_bucket_loop/8, xaf_disc_find_merge_parent/2, xaf_disc_assign_params_loop/6, xaf_disc_binder_params/4, xaf_disc_unquote_param/1, xaf_disc_fill_holes_items/4, xaf_disc_fill_holes/3, xaf_disc_renum_let_bnds/6, xaf_disc_renum_items/4, xaf_disc_renum_params/4, xaf_disc_renum_gs/3, xaf_disc_make_pset/2, xaf_disc_validate_cand/2, xaf_disc_tmpl_free_let_bnds/5, xaf_disc_tmpl_free_items/3, xaf_disc_tmpl_free_syms/3, xaf_disc_captures_bound_p/2, xaf_disc_child_flt/1, xaf_disc_child_match_p/2, xaf_disc_node_flt_ok/3, xaf_disc_count_matches_loop/11, xaf_disc_tmpl_subkey/2, xaf_disc_count_matches/4, xaf_disc_score_template/7, xaf_disc_eval_family/6, xaf_disc_sample_seeds/5, xaf_disc_eval_seed_pairs/6, xaf_disc_eval_seeds/5, xaf_disc_eval_buckets/7, xaf_disc_cand_better_p/2, xaf_disc_split_loop/4, xaf_disc_merge_loop/4, xaf_disc_merge_sort/2, xaf_disc_sort_cands/1, xaf_disc_take_loop/3, xaf_disc_join_params/2, xaf_disc_next_free_name/3, xaf_disc_format_cands/6, xaf_discover_sources/2, xaf_disc_read_files/2, xaf_discover_files/2, xaf_check_comments_preserved/2, xaf_st_case/4, xaf_st_cmt_ok/3, xaf_st_parse_err/3, xaf_run_fold_self_tests/0, xaf_st_count_substr/4, xaf_st_disc_roundtrip/6, xaf_run_discover_self_tests/0, xaf_run_audit_regression_tests/0, xaf_st_atomic_guards/0, xaf_st_shebang_eof_stdout/0, xaf_run_wave2_typing_self_tests/0, xaf_run_n08_n09_self_tests/0, xaf_run_self_test/0, xaf_write_stdout/1, xaf_not_regular_p/1, xaf_atomic_script/0, xaf_write_atomic/2, xaf_process_files/5, xaf_parse_cli_files/2, xaf_disc_value_missing_p/1, xaf_parse_cli/7, xaf_usage_line/0, xaf_print_help/0, xaf_cli_error/1, xaf_cli_config/1, xaf_cli_mode_error/6, xaf_st_self_test_conflict_p/1, xaf_st_cli_discovery_modes/0, xa_cli_main/0]).
 -export_type([xaf_strlist/0, xaf_strset/0, xaf_strmap/0, xaf_parseres/0, xaf_pred/1, xaf_cmp/1]).
 
 %% Shared type aliases for common formatter containers and pure higher-order callbacks.
@@ -11272,11 +11272,11 @@ xaf_run_self_test() ->
                     false -> nil
                 end;
             false -> nil
-        end, xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests()]
+        end, xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests()]
     ),
     case al_truthy(Ok_3) of
         true ->
-            print("[PASS] alien-fmt self-test: 165/165 cases passed"),
+            print("[PASS] alien-fmt self-test: 166/166 cases passed"),
             0;
         false ->
             print("[FAIL] alien-fmt self-test failed"),
@@ -11387,7 +11387,7 @@ xaf_disc_value_missing_p(Args) ->
     end.
 
 %% Parse CLI flags (`-i`, `--check`, `--self-test`, `--no-*`, `--fold-*`, `--discover-*`) and file arguments.
-%% Slot 5 of dcfg records explicit tuning, independently of the tuning values or the discovery mode.
+%% Slot 6 of dcfg records explicit tuning (slots 4/5 track higher-order vs standard discovery), independently of the tuning values or the discovery mode.
 xaf_parse_cli(Args, InPlace, CheckOnly, SelfTest, Flags, Dcfg, Files) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> al_vec([InPlace, CheckOnly, SelfTest, Flags, lists:reverse(Files), Dcfg]);
@@ -11424,7 +11424,15 @@ xaf_parse_cli(Args, InPlace, CheckOnly, SelfTest, Flags, Dcfg, Files) ->
                                                             Files
                                                         );
                                                         false -> case (A =:= "--discover-macros") of
-                                                            true -> xaf_parse_cli(al_cdr(Args), InPlace, CheckOnly, SelfTest, Flags, al_put(Dcfg, 0, true), Files);
+                                                            true -> xaf_parse_cli(
+                                                                al_cdr(Args),
+                                                                InPlace,
+                                                                CheckOnly,
+                                                                SelfTest,
+                                                                Flags,
+                                                                al_put(al_put(Dcfg, 0, true), 5, true),
+                                                                Files
+                                                            );
                                                             false -> case (A =:= "--discover-higher-order") of
                                                                 true -> xaf_parse_cli(
                                                                     al_cdr(Args),
@@ -11449,7 +11457,7 @@ xaf_parse_cli(Args, InPlace, CheckOnly, SelfTest, Flags, Dcfg, Files) ->
                                                                                         CheckOnly,
                                                                                         SelfTest,
                                                                                         Flags,
-                                                                                        al_put(al_put(Dcfg, 1, Pfx), 5, true),
+                                                                                        al_put(al_put(Dcfg, 1, Pfx), 6, true),
                                                                                         Files
                                                                                     )
                                                                             end
@@ -11472,7 +11480,7 @@ xaf_parse_cli(Args, InPlace, CheckOnly, SelfTest, Flags, Dcfg, Files) ->
                                                                                             CheckOnly,
                                                                                             SelfTest,
                                                                                             Flags,
-                                                                                            al_put(al_put(Dcfg, Slot, V), 5, true),
+                                                                                            al_put(al_put(Dcfg, Slot, V), 6, true),
                                                                                             Files
                                                                                         )
                                                                                 end
@@ -11501,7 +11509,7 @@ xaf_parse_cli(Args, InPlace, CheckOnly, SelfTest, Flags, Dcfg, Files) ->
 %% Return the one-line CLI usage summary for `alien-fmt`.
 % -spec xaf_usage_line() -> string().
 xaf_usage_line() ->
-    "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>".
+    "Usage: alien-fmt [--self-test | -i | --check | --discover-macros | --discover-higher-order] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>".
 
 %% Print full CLI help text describing formatting, folding, and discovery options.
 % !caps: !io
@@ -11514,18 +11522,178 @@ xaf_print_help() ->
     print("  --self-test      Run the built-in self-test"),
     print("  --fold-macros    Fold repeated shapes into lib/macros.aln (Tier 1) and in-file macros (Tier 2) calls"),
     print("  --fold-discovered  Fold the macros defined at the top of the input (see --discover-macros) back into the code"),
-    print("  --discover-macros / --discover-higher-order  Print suggested macro definitions instead of formatting"),
-    print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Require a discovery mode"),
-    print("  --check, -i and discovery require at least one input file; discovery cannot be combined with --self-test, --check or -i"),
+    print("  --discover-macros / --discover-higher-order  Choose one; cannot combine with -i, --check, or formatting flags"),
+    print("  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Tune macro discovery"),
     print("  --help, -h       Show this help message"),
     0.
 
-%% Print a usage error to stderr, distinct from --check finding an unformatted file (exit 1).
+%% Reports CLI usage errors without a Lisp backtrace.
 % !caps: !io
-% -spec xaf_cli_usage_error(string()) -> integer().
-xaf_cli_usage_error(Msg) ->
+% -spec xaf_cli_error(string()) -> integer().
+xaf_cli_error(Msg) ->
     print_err(("alien-fmt: " ++ Msg ++ " (try --help)")),
     2.
+
+%% Parse argv using shared CLI defaults; discovery tracks explicit mode/tuning even when values equal defaults.
+xaf_cli_config(Args) ->
+    xaf_parse_cli(
+        Args,
+        nil,
+        nil,
+        nil,
+        al_vec([true, true, true, true, nil, nil]),
+        al_vec([nil, "auto-mac-", 25, 15, nil, nil, nil]),
+        nil
+    ).
+
+%% Reject combinations that would silently ignore a requested CLI action or setting.
+xaf_cli_mode_error(InPlace, CheckOnly, SelfTest, Flags, Dcfg, Files) ->
+    Formatting = case (not al_truthy(al_at(Flags, 0))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not al_truthy(al_at(Flags, 1))) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (not al_truthy(al_at(Flags, 2))) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (not al_truthy(al_at(Flags, 3))) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    al_at(Flags, 4)
+                            end
+                    end
+            end
+    end,
+    Discovery = al_at(Dcfg, 0),
+    Tuning = al_at(Dcfg, 6),
+    case (al_truthy(SelfTest) andalso
+        (al_truthy(InPlace) orelse
+            al_truthy(CheckOnly) orelse
+            al_truthy(Discovery) orelse
+            al_truthy(Tuning) orelse
+            al_truthy(Formatting) orelse
+            (not (Files =:= nil orelse Files =:= [])))) of
+        true -> "--self-test cannot be combined with formatting, discovery, or file arguments";
+        false -> case (al_truthy(InPlace) andalso al_truthy(CheckOnly)) of
+            true -> "-i/--in-place and --check are mutually exclusive";
+            false -> case (al_truthy(al_at(Dcfg, 4)) andalso al_truthy(al_at(Dcfg, 5))) of
+                true -> "--discover-macros and --discover-higher-order are mutually exclusive";
+                false -> case (al_truthy(Tuning) andalso (not al_truthy(Discovery))) of
+                    true -> "discovery tuning requires --discover-macros or --discover-higher-order";
+                    false -> case (al_truthy(Discovery) andalso
+                        (al_truthy(InPlace) orelse al_truthy(CheckOnly) orelse al_truthy(Formatting))) of
+                        true -> "macro discovery cannot be combined with -i/--in-place, --check, or formatting flags";
+                        false -> case ((Files =:= nil orelse Files =:= []) andalso
+                            (al_truthy(InPlace) orelse
+                                al_truthy(CheckOnly) orelse
+                                al_truthy(Discovery) orelse
+                                al_truthy(Formatting))) of
+                            true -> "at least one input file is required";
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Check self-test conflicts at the parser boundary to avoid recursively invoking the self-test on failure.
+xaf_st_self_test_conflict_p(Args) ->
+    Cfg = xaf_cli_config(al_cons("--self-test", Args)),
+    (xaf_cli_mode_error(
+    al_at(Cfg, 0),
+    al_at(Cfg, 1),
+    al_at(Cfg, 2),
+    al_at(Cfg, 3),
+    al_at(Cfg, 5),
+    al_at(Cfg, 4)
+) =:= "--self-test cannot be combined with formatting, discovery, or file arguments").
+
+%% Checks that discovery cannot mask a conflicting check, rewrite, fold, or self-test request.
+% !caps: (!io !fs-ro !exec)
+xaf_st_cli_discovery_modes() ->
+    Self = sys_readlink("/proc/self/exe"),
+    RCheck = sys_exec([Self, "--check", "--discover-macros", "unused.aln"], ""),
+    RWrite = sys_exec([Self, "-i", "--discover-higher-order", "unused.aln"], ""),
+    RFold = sys_exec([Self, "--fold-discovered", "--discover-macros", "unused.aln"], ""),
+    RBoth = sys_exec([Self, "--discover-macros", "--discover-higher-order", "unused.aln"], ""),
+    RReversed = sys_exec([Self, "--discover-higher-order", "--discover-macros", "unused.aln"], ""),
+    RTuning = sys_exec([Self, "--discover-prefix", "foo", "unused.aln"], ""),
+    REmpty = sys_exec([Self, "--check"], ""),
+    Ok = case (al_nth(0, RCheck) =:= 2) of
+        true ->
+            case (string_find(al_nth(2, RCheck), "macro discovery cannot be combined", 0) >= 0) of
+                true ->
+                    case (al_nth(0, RWrite) =:= 2) of
+                        true ->
+                            case (string_find(al_nth(2, RWrite), "macro discovery cannot be combined", 0) >= 0) of
+                                true ->
+                                    case (al_nth(0, RFold) =:= 2) of
+                                        true ->
+                                            case (string_find(al_nth(2, RFold), "macro discovery cannot be combined", 0) >= 0) of
+                                                true ->
+                                                    case (al_nth(0, RBoth) =:= 2) of
+                                                        true ->
+                                                            case (string_find(al_nth(2, RBoth), "mutually exclusive", 0) >= 0) of
+                                                                true ->
+                                                                    case (al_nth(0, RReversed) =:= 2) of
+                                                                        true ->
+                                                                            case (al_nth(2, RReversed) =:= al_nth(2, RBoth)) of
+                                                                                true ->
+                                                                                    case (al_nth(0, RTuning) =:= 2) of
+                                                                                        true ->
+                                                                                            case (string_find(al_nth(2, RTuning), "discovery tuning requires", 0) >= 0) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xaf_st_self_test_conflict_p(["--discover-macros"])) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xaf_st_self_test_conflict_p(["--no-letstar"])) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xaf_st_self_test_conflict_p(["--discover-prefix", "foo"])) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(xaf_st_self_test_conflict_p(["--discover-min-gain", "25"])) of
+                                                                                                                                true ->
+                                                                                                                                    ((al_nth(0, REmpty) =:= 2) andalso
+                                                                                                                                        (string_find(al_nth(2, REmpty), "at least one input file is required", 0) >= 0));
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    print(
+        (case al_truthy(Ok) of
+            true -> "  [PASS] ";
+            false -> "[FAIL] "
+        end ++ "cli-discovery-modes-and-empty-check")
+    ),
+    Ok.
 
 %% Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
 % !caps: (!io !fs !exec !try)
@@ -11536,62 +11704,28 @@ xa_cli_main() ->
         true -> nil;
         false -> al_cdr(Argv)
     end,
-    Cfg = xaf_parse_cli(
-        Args,
-        nil,
-        nil,
-        nil,
-        al_vec([true, true, true, true, nil, nil]),
-        al_vec([nil, "auto-mac-", 25, 15, nil, nil]),
-        nil
-    ),
+    Cfg = xaf_cli_config(Args),
     InPlace = al_at(Cfg, 0),
     CheckOnly = al_at(Cfg, 1),
     SelfTest = al_at(Cfg, 2),
     Flags = al_at(Cfg, 3),
     Files = al_at(Cfg, 4),
     Dcfg = al_at(Cfg, 5),
-    Discover = al_at(Dcfg, 0),
-    Tuned = al_at(Dcfg, 5),
     case (InPlace =:= help) of
         true -> xaf_print_help();
         false -> case (InPlace =:= 'usage-error') of
-            true -> xaf_cli_usage_error(CheckOnly);
-            false -> case (al_truthy(InPlace) andalso al_truthy(CheckOnly)) of
-                true -> xaf_cli_usage_error("-i/--in-place and --check are mutually exclusive");
-                false -> case ((al_truthy(Discover) orelse al_truthy(Tuned)) andalso
-                    (al_truthy(InPlace) orelse al_truthy(CheckOnly) orelse al_truthy(SelfTest))) of
-                    true -> xaf_cli_usage_error("macro discovery cannot be combined with -i/--in-place, --check, or --self-test");
-                    false -> case (al_truthy(Tuned) andalso (not al_truthy(Discover))) of
-                        true -> xaf_cli_usage_error("discovery tuning flags require --discover-macros or --discover-higher-order");
-                        false -> case (al_truthy(SelfTest) andalso
-                            (al_truthy(InPlace) orelse
-                                al_truthy(CheckOnly) orelse
-                                (not (Files =:= nil orelse Files =:= [])))) of
-                            true -> xaf_cli_usage_error("--self-test cannot be combined with -i/--check or file arguments");
-                            false -> case al_truthy(SelfTest) of
-                                true -> xaf_run_self_test();
-                                false -> case ((Files =:= nil orelse Files =:= []) andalso
-                                    (al_truthy(CheckOnly) orelse al_truthy(InPlace) orelse al_truthy(Discover))) of
-                                    true -> xaf_cli_usage_error(
-                                        (case al_truthy(CheckOnly) of
-                                            true -> "--check";
-                                            false -> case al_truthy(InPlace) of
-                                                true -> "-i/--in-place";
-                                                false -> "macro discovery"
-                                            end
-                                        end ++ " requires at least one input file")
-                                    );
-                                    false -> case (Files =:= nil orelse Files =:= []) of
-                                        true -> print(xaf_usage_line()),
-                                        0;
-                                        false -> case al_truthy(Discover) of
-                                            true -> xaf_discover_files(Files, Dcfg);
-                                            false -> xaf_process_files(Files, InPlace, CheckOnly, Flags, 0)
-                                        end
-                                    end
-                                end
-                            end
+            true -> xaf_cli_error(CheckOnly);
+            false -> Err = xaf_cli_mode_error(InPlace, CheckOnly, SelfTest, Flags, Dcfg, Files),
+            case al_truthy(Err) of
+                true -> xaf_cli_error(Err);
+                false -> case al_truthy(SelfTest) of
+                    true -> xaf_run_self_test();
+                    false -> case (Files =:= nil orelse Files =:= []) of
+                        true -> print(xaf_usage_line()),
+                        0;
+                        false -> case al_truthy(al_at(Dcfg, 0)) of
+                            true -> xaf_discover_files(Files, Dcfg);
+                            false -> xaf_process_files(Files, InPlace, CheckOnly, Flags, 0)
                         end
                     end
                 end

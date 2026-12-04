@@ -514,8 +514,8 @@ Rendered Python/JS/TS/Rust/Go/Erlang (plus `compact`, all 7 targets) preserves A
 
 ```bash
 make render-src                                            # incremental rerender (RENDER_JOBS=4)
-./scripts/render-src.aln --force -j 8                      # force full rerender across all 6 languages
-./scripts/render-src.aln --langs "py go erlang"            # render a subset of languages
+PATH="$PWD/build:$PATH" ./scripts/render-src.aln --force -j 8             # force all 6 languages
+PATH="$PWD/build:$PATH" ./scripts/render-src.aln --langs "py go erlang"    # render a subset
 NO_RENDER=1 make all                                       # skip src_rendered/ during build
 ```
 
@@ -564,7 +564,7 @@ build/alien-fmt -i app.aln
   - **Tier 1**: All 16 standard library macro exports from [`lib/macros.aln`](../lib/macros.aln) (`when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`, `let-result`, `let-some`, `newtype`, `do-with`).
   - **Tier 2**: In-file `defmacro` definitions via template anti-unification.
   - Every rewrite is **round-trip verified**: a fold is kept only if re-expanding it reproduces the original expression.
-- **`--discover-macros`**: Suggests new macro definitions for repeated shapes using deterministic least-general generalization ranked by syntax nodes saved. Both discovery modes require an input file and are incompatible with `-i`/`--in-place`, `--check`, and `--self-test`. Use `--discover-prefix <pfx>`, `--discover-min-gain <n>`, and `--discover-max <n>` only with a discovery mode.
+- **`--discover-macros`**: Suggests new macro definitions for repeated shapes using deterministic least-general generalization ranked by syntax nodes saved. Choose either `--discover-macros` or `--discover-higher-order`; both require an input file and cannot be combined with `-i`/`--in-place`, `--check`, `--self-test`, or formatting flags. Use `--discover-prefix <pfx>`, `--discover-min-gain <n>`, and `--discover-max <n>` only with a discovery mode.
 - **`--discover-higher-order`**: Searches top-level function bodies for repeated shapes that share a `let`, `lambda`, or `bind` wrapper while parameterizing a step that references the wrapper's local variables.
   - The generated macro accepts the relevant binder names and dependent expressions as syntax so it **restores the original lexical scope** at expansion time.
   - For each shape group, it evaluates pairs from up to **5 evenly spaced source sites**.
@@ -578,8 +578,15 @@ build/alien-fmt -i app.aln
 # 1. Discover candidate higher-order macro(s)
 build/alien-fmt --discover-higher-order --discover-min-gain 1 --discover-max 1 input.aln > suggested.aln
 
-# 2. Prepend the candidate macro(s) to the source
-cat suggested.aln input.aln > combined.aln
+# 2. Insert the suggested macro(s) before the source, but keep any shebang on line 1
+{
+  IFS= read -r first || :
+  case "$first" in
+    '#!'*) printf '%s\n' "$first"; cat suggested.aln ;;
+    *) cat suggested.aln; printf '%s\n' "$first" ;;
+  esac
+  cat
+} < input.aln > combined.aln
 
 # 3. Fold capture-safe call sites and review the diff before adopting
 build/alien-fmt --fold-discovered combined.aln > folded.aln
@@ -601,7 +608,7 @@ All 14 native tools are written in pure-by-default Alien, compile to zero-libc s
 | `alien-render` | [`tools/xa_render.aln`](../tools/xa_render.aln) | Code-review & compact Alien renderer (with `;;` docblock preservation): `--file <in.aln>` (or positional), `--lang py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|compact\|alien`, `--out <file>`, `--annotate`, `--stats`, `--self-test`. |
 | `alien-fmt` | [`tools/xa_fmt.aln`](../tools/xa_fmt.aln) | Comment-preserving formatter, macro folder & discoverer: `-i`/`--in-place`, `--check`, `--no-letstar`, `--no-thread`, `--no-cond`, `--no-and`, `--fold-macros`, `--fold-discovered`, `--discover-macros`, `--discover-higher-order`, `--discover-prefix <pfx>`, `--discover-min-gain <n>`, `--discover-max <n>`, `--self-test`. |
 | `alien-eval` | [`tools/xa_eval_ext.aln`](../tools/xa_eval_ext.aln) | Self-hosted reference evaluator/interpreter (full parity with all 6 pure stdlib helpers, nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), parameterized containers, explicit fn type params, and `(type ...)` aliases): `--eval-file <path>` (`--call <fn>`, `--args <sexp>`, `--raw`), `--eval <expr>`, `--self-test`. |
-| `alien-ir-verify` | [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln) | Live IR + AIR/MIR CFG verifier & exhaustive opcode (`0..176`: core `0..139`, R5 `140..150`, SHA-NI/SSE/SSSE3 `151..160`, VEX scalar FMA/zeroing `161..163`, AIR SIMD `164..176`) encoder cross-checker: `--file <aln>`, `--o1`, `--o2`, `--air`, `--air-file <dump>`, `--ir-file <ir>`, `--check-encoder`, `--jobs <1..16>` (default `8`), `--compiler <path>`, `--verbose`/`-v`, `--self-test`. |
+| `alien-ir-verify` | [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln) | Live IR + AIR/MIR CFG verifier & exhaustive encoder cross-checker for the 174 active opcodes in `0..176` (core `0..139`, R5 `140..150`, SHA-NI/SSE/SSSE3 `151..160`, VEX scalar FMA/zeroing `161..163`, AIR SIMD `164..176`): `--file <aln>`, `--o1`, `--o2`, `--air`, `--air-file <dump>`, `--ir-file <ir>`, `--check-encoder`, `--jobs <1..16>` (default `8`), `--compiler <path>`, `--verbose`/`-v`, `--self-test`. |
 | `alien-air-eval` | [`tools/xa_air_eval.aln`](../tools/xa_air_eval.aln) | Portable AIR-H / AIR-L reference interpreter & fact checker: `--file <path>`, `--eval '<air-mod>'`, `--call <fn>` (default `xa_main`/`main`), `--args '(<arg> ...)'`, `--check-facts`, `--fuel <N>` (default `10000000`), `--expect-trap <KIND>`, `--self-test`. |
 | `alien-fuzz` | [`tools/xa_fuzz.aln`](../tools/xa_fuzz.aln) | Pure differential fuzzer + IR verifier + batch JIT + Lean 4 oracle: `--seed <N>` (default `1337`), `--count <K>` (default `25`, self-test `15`), `--jit-batch <N>` (default `60`, self-test `40`, `0` disables), `--jobs <1..16>` (default `6`), `--compiler`, `--eval`, `--opt`, `--ir-verifier`, `--ir-verify`/`--no-ir-verify`, `--lean`, `--lean-bin`, `--lean-oracle`, `--self-test`. |
 | `alien-test` | [`tools/xa_self_test.aln`](../tools/xa_self_test.aln) | 24-phase self-test harness: `--dir <D>`, `--compiler <P>`, `--eval <P>`, `--linker <P>`, `--cli <P>`, `--regress-dir <D>`, `--only <0..23>`, `--phases <LIST>`, `--jobs <1..16>`, `--work-dir <ABS>`. |

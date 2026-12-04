@@ -103,6 +103,16 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
@@ -421,6 +431,8 @@ func parseAdtLet(arg1 any, rest any, defC1 any, defC2 any, who any) any {
 	body := func() any { if alTruthy(hc) { return alTail(rest) }; return rest }()
 	if (alTruthy(hc) && (!(alTruthy(validFnSymP(c1)) && alTruthy(validFnSymP(c2))))) {
 		panic(alCat(who, ": invalid constructor pair ", formatSexp(arg1)))
+	} else if (alTruthy(hc) && alEqual(stringDowncase(alStr(c1)), stringDowncase(alStr(c2)))) {
+		panic(alCat(who, ": constructor pair must be distinct ", formatSexp(arg1)))
 	} else if (properListP(bnds) == nil) {
 		panic(alCat(who, ": bindings must be a proper list"))
 	} else if (properListP(body) == nil) {
@@ -574,7 +586,37 @@ func validTypeSymP(s any) any {
 										return alAnd(
 											(!(alAt(low, (n - 1)) == 47)),
 											func() any {
-												return func() any { if (alAt(low, 0) == 33) { return (n > 1) }; return validSymP(s) }()
+												return func() any {
+													if (alAt(low, 0) == 33) {
+														return alAnd(
+															(n > 1),
+															func() any {
+																return func() any {
+																	base := alSub(low, 1, n)
+																	p := tryParseLisp(base)
+																	return alAnd(
+																		(!(alEqual(base, "_"))),
+																		func() any {
+																			return alAnd(
+																				(!(alAt(base, 0) == 47)),
+																				func() any {
+																					return alAnd(
+																						alEq(alAt(p, 0), alSym("ok")),
+																						func() any {
+																							return alAnd(alEqual(alAt(p, 1), []any{alSym(base)}), func() any { return validSymP(alSym(base)) })
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																}()
+															},
+														)
+													} else {
+														return validSymP(s)
+													}
+												}()
 											},
 										)
 									},

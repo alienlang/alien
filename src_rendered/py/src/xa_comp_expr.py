@@ -12932,7 +12932,7 @@ def xa_cg_inline_bytes_at_over(width, kind, args, intail, ctx, mod):
         ctx1 = head(pr)
         return xa_cg_inline_bytes_at_body(width, kind, 7, 6, isstr, isidx, intail, ctx1, tail(pr))
 
-# Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`.
+# Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_err_not_slice` unless statically typed `slice`.
 def xa_cg_sliceref_tag_chk(isslice, mod):
     if al_truthy(isslice):
         return mod
@@ -12942,11 +12942,11 @@ def xa_cg_sliceref_tag_chk(isslice, mod):
             mov_rr(0, 7),
             and_ri(0, 7),
             cmp_ri(0, 5),
-            jcc("ne", "rt_prim_oob"),
+            jcc("ne", "rt_err_not_slice"),
             mov_rm(0, 7, -5),
             and_ri(0, 248),
             cmp_ri(0, 200),
-            jcc("ne", "rt_prim_oob")
+            jcc("ne", "rt_err_not_slice")
         )
 
 # Emit a fixnum tag guard on `rsi` for `slice-ref` unless statically proven a fixnum.

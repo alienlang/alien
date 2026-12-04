@@ -220,39 +220,40 @@ xa_rt_emit_data_msgs_onto(Acc) ->
     _Th89 = xa_rt_data_cstr("rt_msg_u8v_pfx", "#<u8-vec:", _Th88),
     _Th90 = xa_rt_data_cstr("rt_msg_gt", ">", _Th89),
     _Th91 = xa_rt_data_cstr("rt_msg_not_map", "Expected map\n", _Th90),
-    _Th92 = xa_rt_data_cstr("rt_msg_not_pid", "Expected pid\n", _Th91),
-    _Th93 = xa_rt_data_cstr("rt_msg_clone_err", "Actor clone failed\n", _Th92),
-    _Th94 = xa_rt_data_cstr("rt_msg_net_err", "Network syscall error\n", _Th93),
-    _Th95 = xa_rt_data_cstr("rt_msg_msg_err", "Unserializable message value\n", _Th94),
-    _Th96 = xa_rt_data_cstr("rt_sym_down_cstr", "down", _Th95),
-    _Th97 = xa_rt_data_cstr("rt_sym_normal_cstr", "normal", _Th96),
-    _Th98 = xa_rt_data_cstr("rt_sym_timeout_cstr", "timeout", _Th97),
-    _Th99 = xa_rt_data_cstr("rt_sym_ok_cstr", "ok", _Th98),
-    _Th100 = xa_rt_data_cstr("rt_sym_error_cstr", "error", _Th99),
-    _Th101 = xa_rt_data_cstr("rt_sym_noproc_cstr", "noproc", _Th100),
-    _Th102 = xa_rt_pl_errdata(_Th101),
-    _Th103 = xa_rt_data_cstr(
+    _Th92 = xa_rt_data_cstr("rt_msg_not_slice", "Expected slice\n", _Th91),
+    _Th93 = xa_rt_data_cstr("rt_msg_not_pid", "Expected pid\n", _Th92),
+    _Th94 = xa_rt_data_cstr("rt_msg_clone_err", "Actor clone failed\n", _Th93),
+    _Th95 = xa_rt_data_cstr("rt_msg_net_err", "Network syscall error\n", _Th94),
+    _Th96 = xa_rt_data_cstr("rt_msg_msg_err", "Unserializable message value\n", _Th95),
+    _Th97 = xa_rt_data_cstr("rt_sym_down_cstr", "down", _Th96),
+    _Th98 = xa_rt_data_cstr("rt_sym_normal_cstr", "normal", _Th97),
+    _Th99 = xa_rt_data_cstr("rt_sym_timeout_cstr", "timeout", _Th98),
+    _Th100 = xa_rt_data_cstr("rt_sym_ok_cstr", "ok", _Th99),
+    _Th101 = xa_rt_data_cstr("rt_sym_error_cstr", "error", _Th100),
+    _Th102 = xa_rt_data_cstr("rt_sym_noproc_cstr", "noproc", _Th101),
+    _Th103 = xa_rt_pl_errdata(_Th102),
+    _Th104 = xa_rt_data_cstr(
         "rt_msg_parse_vdot",
         "Dotted pair syntax not allowed inside vector literal\n",
-        _Th102
+        _Th103
     ),
-    _Th104 = xa_rt_data_cstr("rt_msg_parse_err", "Lisp parse error\n", _Th103),
-    _Th105 = xa_rt_data_cstr("rt_msg_ok_pfx", "OK ", _Th104),
-    _Th106 = xa_rt_data_cstr("rt_sym_quote_cstr", "quote", _Th105),
-    _Th107 = xa_rt_data_cstr("rt_sym_qq_cstr", "quasiquote", _Th106),
-    _Th108 = xa_rt_data_cstr("rt_sym_unq_cstr", "unquote", _Th107),
-    _Th109 = xa_rt_data_cstr("rt_sym_unqs_cstr", "unquote-splicing", _Th108),
-    _Th110 = xa_rt_data_cstr("rt_sym_dot_cstr", ".", _Th109),
-    _Th111 = xa_rt_data_cstr("rt_sym_veclit_cstr", "__xa_vec_lit", _Th110),
-    _Th112 = xa_rt_data_cstr("rt_fl_dashdash", "--", _Th111),
-    _Th113 = xa_rt_data_cstr("rt_cstr_xa_cli_main", "xa-cli-main", _Th112),
-    _Th114 = xa_rt_data_cstr("rt_cstr_pfx_usrbin", "/usr/bin/", _Th113),
-    _Th115 = xa_rt_data_cstr("rt_cstr_pfx_bin", "/bin/", _Th114),
-    _Th116 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", _Th115),
-    _Th117 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", _Th116),
-    _Th118 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", _Th117),
-    _Th119 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", _Th118),
-    xa_rt_emit_sandbox_data_onto(_Th119).
+    _Th105 = xa_rt_data_cstr("rt_msg_parse_err", "Lisp parse error\n", _Th104),
+    _Th106 = xa_rt_data_cstr("rt_msg_ok_pfx", "OK ", _Th105),
+    _Th107 = xa_rt_data_cstr("rt_sym_quote_cstr", "quote", _Th106),
+    _Th108 = xa_rt_data_cstr("rt_sym_qq_cstr", "quasiquote", _Th107),
+    _Th109 = xa_rt_data_cstr("rt_sym_unq_cstr", "unquote", _Th108),
+    _Th110 = xa_rt_data_cstr("rt_sym_unqs_cstr", "unquote-splicing", _Th109),
+    _Th111 = xa_rt_data_cstr("rt_sym_dot_cstr", ".", _Th110),
+    _Th112 = xa_rt_data_cstr("rt_sym_veclit_cstr", "__xa_vec_lit", _Th111),
+    _Th113 = xa_rt_data_cstr("rt_fl_dashdash", "--", _Th112),
+    _Th114 = xa_rt_data_cstr("rt_cstr_xa_cli_main", "xa-cli-main", _Th113),
+    _Th115 = xa_rt_data_cstr("rt_cstr_pfx_usrbin", "/usr/bin/", _Th114),
+    _Th116 = xa_rt_data_cstr("rt_cstr_pfx_bin", "/bin/", _Th115),
+    _Th117 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", _Th116),
+    _Th118 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", _Th117),
+    _Th119 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", _Th118),
+    _Th120 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", _Th119),
+    xa_rt_emit_sandbox_data_onto(_Th120).
 
 %% Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data.
 xa_rt_emit_sandbox_data_onto(Acc) ->
@@ -10663,7 +10664,8 @@ xa_rt_emit_alloc_slow_onto(Acc) ->
 %%                   depth exceeded"); task barriers (rt_call_clo_task) alone may continue into the overflow segment
 %%   [63392..63399]  actor error hook (rt_actor_catch or 0)
 %%   [63400..63407]  sandbox sort-keys function pointer (map-keys in a sandbox, installed by xa_init_program)
-%%   [63408..63423]  reserved
+%%   [63408..63415]  reserved (the portable runtime's per-try JIT arena chain stop pointer)
+%%   [63416..63423]  structural-hash work budget (rt_val_hash / rt_vh_take; the portable runtime uses the same slot)
 %%   [63424..65471]  arena stack, 64 x 32 bytes
 %%   [65472..65535]  sandbox stack limit (65472), arena/fd/sandbox fields 65480..65528
 %%   [65536..66559]  error-message scratch buffer, 1024 bytes (xa-rt-ef-buf)

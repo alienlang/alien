@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 728 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 729 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2139,6 +2139,18 @@ def xa_be_a64_peep_al_del_slot_off[V](off: int, al: XaBeA64Alist[int, V], acc: X
     else:
         return xa_be_a64_peep_al_del_slot_off_loop(off, al, acc)
 
+# Invalidate cached stack-slot entries whose `[k, k+w)` byte range overlaps `[off, off+w)`.
+def xa_be_a64_peep_al_del_slot_overlap[V](off: int, w: int, al: XaBeA64Alist[int, V], acc: XaBeA64Alist[int, V]) -> XaBeA64Alist[int, V]:
+    if (al is None):
+        return acc
+    else:
+        p = head(al)
+        k = head(p)
+        if ((al_wrap((k + w)) > off) and (k < al_wrap((off + w)))):
+            return xa_be_a64_peep_al_del_slot_overlap(off, w, tail(al), acc)
+        else:
+            return xa_be_a64_peep_al_del_slot_overlap(off, w, tail(al), cons(p, acc))
+
 # Return true when `lbl` is a function-local numeric label or `.L*` string label.
 def xa_be_a64_peep_local_lbl_p(lbl):
     return (
@@ -2704,7 +2716,7 @@ def xa_be_a64_peep_not_reads_gpr_p(ins, d):
     else:
         return None
 
-# Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching b/bl/ret).
+# Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching tailcall/bl/ret).
 def xa_be_a64_peep_gpr_dead_in_p(xs, d, fuel):
     if (xs is None):
         return (al_bool(al_num_eq(d, 16)) or al_bool(al_num_eq(d, 17)))
@@ -2716,7 +2728,9 @@ def xa_be_a64_peep_gpr_dead_in_p(xs, d, fuel):
         if al_truthy(xa_be_a64_peep_kills_gpr_p(ins, d)):
             return True
         elif ((al_num_eq(d, 16) or al_num_eq(d, 17)) and
-            (al_eq(op, sym("b")) or al_eq(op, sym("bl")) or al_eq(op, sym("ret")))):
+            (al_eq(op, sym("bl")) or
+                al_eq(op, sym("ret")) or
+                (al_eq(op, sym("b")) and (not al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, ins))))))):
             return True
         elif al_truthy(xa_be_a64_peep_not_reads_gpr_p(ins, d)):
             return xa_be_a64_peep_gpr_dead_in_p(tail(xs), d, al_wrap((fuel - 1)))
@@ -3862,7 +3876,7 @@ def xa_be_a64_peep_run(xs, info, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_
                 if ((rt < 31) and (not (cached is None)) and al_num_eq(cached, rt)):
                     return xa_be_a64_peep_run(r1, info, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, qslot_m, ext_m, cmp_sig, acc)
                 else:
-                    sm0 = (None if (slot_m is None) else xa_be_a64_peep_al_del_slot_off(off, slot_m, None))
+                    sm0 = (None if (slot_m is None) else xa_be_a64_peep_al_del_slot_overlap(off, 8, slot_m, None))
                     sm1 = (cons(cons(off, rt), sm0) if ((rt < 31) and (not al_num_eq(rt, 29))) else sm0)
                     return xa_be_a64_peep_run(r1, info, safe_slot_min, has_jtbl_p, copy_m, and_m, sm1, None, ext_m, cmp_sig, cons(ins, acc))
             else:
@@ -3900,7 +3914,7 @@ def xa_be_a64_peep_run(xs, info, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_
                 if ((not (cached is None)) and al_num_eq(cached, rt)):
                     return xa_be_a64_peep_run(r1, info, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, qslot_m, ext_m, cmp_sig, acc)
                 else:
-                    qsm0 = (None if (qslot_m is None) else xa_be_a64_peep_al_del_slot_off(off, qslot_m, None))
+                    qsm0 = (None if (qslot_m is None) else xa_be_a64_peep_al_del_slot_overlap(off, 16, qslot_m, None))
                     qsm1 = cons(cons(off, rt), qsm0)
                     return xa_be_a64_peep_run(r1, info, safe_slot_min, has_jtbl_p, copy_m, and_m, None, qsm1, ext_m, cmp_sig, cons(ins, acc))
             else:
@@ -9989,11 +10003,7 @@ def xa_be_a64_emit_alloc_const_fast(dst_xloc, n, ntot, hdr, batch_member_p, save
                             cons([sym("str-x"), 16, 0, 0], __th_2)
                     )(xa_be_a64_emit_imm64_onto(16, hdr, __th_1))
             )(nth(1, st3))
-            c_st = (
-                xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, tail(dst_xloc), 17, c_hdr)
-                if al_eq(head(dst_xloc), sym("mem"))
-                else cons([sym("fmov-dx"), tail(dst_xloc), 0], c_hdr)
-            )
+            c_st = (c_hdr if (dst_xloc is None) else (xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, tail(dst_xloc), 17, c_hdr) if al_eq(head(dst_xloc), sym("mem")) else (cons([sym("fmov-dx"), tail(dst_xloc), 0], c_hdr) if al_eq(head(dst_xloc), sym("fpr")) else c_hdr)))
             st4 = (
                 lambda __th_1:
                     (
@@ -16525,8 +16535,34 @@ def xa_be_a64_ins_fp_below_p(ins, limit):
                 if al_equal(nth(2, ins), 29)
                 else None
             )
-        elif (al_eq(op, sym("sub-i12")) or al_eq(op, sym("sub-r")) or al_eq(op, sym("add-r"))):
+        elif al_eq(op, sym("sub-i12")):
             return al_equal(nth(2, ins), 29)
+        elif (al_eq(op, sym("sub-r")) or
+            al_eq(op, sym("add-r")) or
+            al_eq(op, sym("add-r-lsl")) or
+            al_eq(op, sym("add-r-lsr")) or
+            al_eq(op, sym("add-r-asr")) or
+            al_eq(op, sym("sub-r-lsl")) or
+            al_eq(op, sym("sub-r-lsr")) or
+            al_eq(op, sym("sub-r-asr")) or
+            al_eq(op, sym("ldr-rx")) or
+            al_eq(op, sym("ldr-rw")) or
+            al_eq(op, sym("ldrsw-rx")) or
+            al_eq(op, sym("ldr-rh")) or
+            al_eq(op, sym("ldrsh-rx")) or
+            al_eq(op, sym("ldr-rb")) or
+            al_eq(op, sym("ldrsb-rx")) or
+            al_eq(op, sym("str-rx")) or
+            al_eq(op, sym("str-rw")) or
+            al_eq(op, sym("str-rh")) or
+            al_eq(op, sym("str-rb")) or
+            al_eq(op, sym("ldr-rd")) or
+            al_eq(op, sym("ldr-rs")) or
+            al_eq(op, sym("ldr-rq")) or
+            al_eq(op, sym("str-rd")) or
+            al_eq(op, sym("str-rs")) or
+            al_eq(op, sym("str-rq"))):
+            return (al_equal(nth(2, ins), 29) or al_equal(nth(3, ins), 29))
         else:
             return None
 
@@ -21799,12 +21835,70 @@ def xa_be_a64_p4_codegen_selftest():
         if al_truthy(xa_be_a64_ir_has_exact_op_p(p_out, [sym("and-bm"), 1, 0, 0, 2]))
         else None
     )
+    p_b_x16 = xa_be_a64_peephole([
+        [sym("lbl"), "f_bx16"],
+        [sym("mov-rr"), 16, 1],
+        [sym("stur-x"), 2, 16, 0],
+        [sym("b"), 10],
+        [sym("lbl"), 20],
+        [sym("ret")],
+        [sym("lbl"), 10],
+        [sym("mov-rr"), 0, 16],
+        [sym("ret")]
+    ])
+    p_b_rx17 = xa_be_a64_peephole([
+        [sym("lbl"), "f_brx17"],
+        [sym("add-r-lsl"), 17, 20, 3, 3],
+        [sym("stur-x"), 16, 17, 0],
+        [sym("b"), 12],
+        [sym("lbl"), 22],
+        [sym("ret")],
+        [sym("lbl"), 12],
+        [sym("add-i"), 0, 17, 16],
+        [sym("ret")]
+    ])
+    p_ovl_q = xa_be_a64_peephole([
+        [sym("lbl"), "f_ovlq"],
+        [sym("stur-q"), 0, 29, -64],
+        [sym("stur-q"), 1, 29, -72],
+        [sym("ldur-q"), 0, 29, -64],
+        [sym("ret")]
+    ])
+    p_ovl_x = xa_be_a64_peephole([
+        [sym("lbl"), "f_ovlx"],
+        [sym("stur-x"), 0, 29, -16],
+        [sym("stur-x"), 1, 29, -20],
+        [sym("ldur-x"), 0, 29, -16],
+        [sym("ret")]
+    ])
+    peep_snd_ok = (
+        (
+            (
+                (
+                    (
+                        xa_be_a64_ins_fp_below_p([sym("ldr-rx"), 1, 2, 29, 0], -8)
+                        if al_truthy(xa_be_a64_ins_fp_below_p([sym("add-r"), 1, 2, 29], -8))
+                        else None
+                    )
+                    if al_truthy(xa_be_a64_ir_has_exact_op_p(p_ovl_x, [sym("ldur-x"), 0, 29, -16]))
+                    else None
+                )
+                if al_truthy(xa_be_a64_ir_has_exact_op_p(p_ovl_q, [sym("ldur-q"), 0, 29, -64]))
+                else None
+            )
+            if al_truthy(xa_be_a64_ir_has_exact_op_p(p_b_rx17, [sym("add-r-lsl"), 17, 20, 3, 3]))
+            else None
+        )
+        if al_truthy(xa_be_a64_ir_has_exact_op_p(p_b_x16, [sym("mov-rr"), 16, 1]))
+        else None
+    )
     bad_ldp = xa_be_a64_check_ir_opts([[sym("lbl"), "f"], [sym("ldp-off"), 1, 1, 29, -2], [sym("ret")]], None, 0, True)
     if (al_truthy(enc_ok) and
         al_truthy(csp_ok) and
         al_truthy(jt_ok) and
         al_truthy(fus_ok) and
         al_truthy(peep_ok) and
+        al_truthy(peep_snd_ok) and
         (head(bad_ldp) is None)):
         return True
     else:
@@ -21820,6 +21914,8 @@ def xa_be_a64_p4_codegen_selftest():
         fus_ok,
         sym("peep"),
         peep_ok,
+        sym("peep-snd"),
+        peep_snd_ok,
         sym("bad-ldp"),
         head(bad_ldp),
         sym("p-out"),

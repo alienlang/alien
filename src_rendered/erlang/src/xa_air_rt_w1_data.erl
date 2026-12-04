@@ -1706,6 +1706,7 @@ xa_air_rt_w1d_map_routines() ->
                         [acc, i64, 0],
                         [i, i64, 0]
                     ],
+                    ['if', ['==', [call, "rt_w1d_hash_take", ['+', nslots, 1]], 0], [ret, 0]],
                     [
                         while,
                         ['<', i, nslots],
@@ -1858,6 +1859,21 @@ xa_air_rt_w1d_map_routines() ->
             ],
             [
                 routine,
+                "rt_w1d_hash_take",
+                [[n, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
+                [
+                    'let*',
+                    [[tc, i64, ['tc-load', base]], [b, i64, [load, i64, ['i64->ptr', tc], 63416]]],
+                    ['if', ['<', b, n], [progn, [store, i64, ['i64->ptr', tc], 63416, -1], [ret, 0]]],
+                    [store, i64, ['i64->ptr', tc], 63416, ['-', b, n]],
+                    [ret, 1]
+                ]
+            ],
+            [
+                routine,
                 "rt_w1d_hash_cost",
                 [[w, i64], [d, i64]],
                 '->',
@@ -1923,6 +1939,11 @@ xa_air_rt_w1d_map_routines() ->
                         [
                             'let*',
                             [[os, i64, ['-', w, 2]], [slen, i64, [load, i64, ['i64->ptr', os], 8]]],
+                            [
+                                'if',
+                                ['!=', [shr, slen, 9], 0],
+                                ['if', ['==', [call, "rt_w1d_hash_take", [shr, slen, 9]], 0], [ret, -3750763034362895579]]
+                            ],
                             [tailcall, "rt_w1d_hash_bytes", ['+', os, 16], slen]
                         ]
                     ],
@@ -1939,6 +1960,11 @@ xa_air_rt_w1d_map_routines() ->
                                 [nl, i64, [load, i64, bp, 16]],
                                 [h, i64, ['*', ['xor', -3750763034362895579, sign], 1099511628211]],
                                 [i, i64, 0]
+                            ],
+                            [
+                                'if',
+                                ['!=', [shr, nl, 7], 0],
+                                ['if', ['==', [call, "rt_w1d_hash_take", [shr, nl, 7]], 0], [ret, -3750763034362895579]]
                             ],
                             ['set!', h, ['*', ['xor', h, nl], 1099511628211]],
                             [
@@ -1960,6 +1986,7 @@ xa_air_rt_w1d_map_routines() ->
                         [
                             progn,
                             ['if', ['<=', d, 0], [ret, -3750763034362895579]],
+                            ['if', ['==', [call, "rt_w1d_hash_take", 1], 0], [ret, -3750763034362895579]],
                             [
                                 'let*',
                                 [
@@ -2005,6 +2032,11 @@ xa_air_rt_w1d_map_routines() ->
                                         [slen, i64, [load, i64, op, 24]],
                                         [bos, i64, ['-', ['val->i64', bstr], 2]]
                                     ],
+                                    [
+                                        'if',
+                                        ['!=', [shr, slen, 9], 0],
+                                        ['if', ['==', [call, "rt_w1d_hash_take", [shr, slen, 9]], 0], [ret, -3750763034362895579]]
+                                    ],
                                     [tailcall, "rt_w1d_hash_bytes", ['+', ['+', bos, 16], off], slen]
                                 ]
                             ],
@@ -2014,6 +2046,7 @@ xa_air_rt_w1d_map_routines() ->
                                 [
                                     progn,
                                     ['if', ['<=', d, 0], [ret, -3750763034362895579]],
+                                    ['if', ['==', [call, "rt_w1d_hash_take", 1], 0], [ret, -3750763034362895579]],
                                     [
                                         'let*',
                                         [
@@ -2021,11 +2054,12 @@ xa_air_rt_w1d_map_routines() ->
                                             [root, val, [load, val, op, 16]],
                                             [base_h, i64, ['xor', ['*', cnt, 1099511628211], -7046029254386353131]]
                                         ],
+                                        ['if', ['==', ['val->i64', root], 7], [ret, base_h]],
                                         [
-                                            'if',
-                                            ['==', ['val->i64', root], 7],
-                                            [ret, base_h],
-                                            [ret, ['+', base_h, [call, "rt_w1d_hash_hnode", root, ['-', d, 1]]]]
+                                            'let',
+                                            [[eh, i64, [call, "rt_w1d_hash_hnode", root, ['-', d, 1]]]],
+                                            ['if', ['<', [load, i64, ['i64->ptr', ['tc-load', base]], 63416], 0], [ret, base_h]],
+                                            [ret, ['+', base_h, eh]]
                                         ]
                                     ]
                                 ]
@@ -2044,6 +2078,7 @@ xa_air_rt_w1d_map_routines() ->
                                             [h, i64, ['*', ['xor', -3750763034362895579, n], 1099511628211]],
                                             [i, i64, 0]
                                         ],
+                                        ['if', ['==', [call, "rt_w1d_hash_take", ['+', lim, 1]], 0], [ret, -3750763034362895579]],
                                         [
                                             while,
                                             ['<', i, lim],
@@ -2139,6 +2174,7 @@ xa_air_rt_w1d_map_routines() ->
                                             [h, i64, ['*', ['xor', -3750763034362895579, n], 1099511628211]],
                                             [i, i64, 1]
                                         ],
+                                        ['if', ['==', [call, "rt_w1d_hash_take", ['+', lim, 1]], 0], [ret, -3750763034362895579]],
                                         [
                                             'if',
                                             ['>', lim, 0],
@@ -2262,6 +2298,7 @@ xa_air_rt_w1d_map_routines() ->
                         ]
                     ],
                     ['if', ['==', tg, 4], [tailcall, "rt_w1d_mix_i64", [load, i64, ['i64->ptr', ['-', w, 4]], 8]]],
+                    [store, i64, ['i64->ptr', ['tc-load', base]], 63416, 262144],
                     ['let', [[h, i64, [call, "rt_w1d_hash_d", x, 16]]], ['call-void', "rt_w1d_sb_fuel_chk"], [ret, h]]
                 ]
             ],

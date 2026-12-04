@@ -77,6 +77,7 @@ func xaAirRtW2pData() any {
 			"string",
 			"spawn is not allowed inside xa-jit-call",
 		},
+		[]any{alSym("data"), "rt_d_w2p_spawn_list", "string", "spawn: expected proper list, got "},
 		[]any{alSym("data"), "rt_d_w2p_msg_net_err", "string", "Actor network error"},
 		[]any{
 			alSym("data"),
@@ -12037,6 +12038,15 @@ func xaAirRtW2pInternXlongRoutine() any {
 		[]any{alSym("attrs"), alSym("noguard")},
 		[]any{
 			alSym("if"),
+			[]any{alSym("u>"), alSym("n"), 1024},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_w2p_sb_sym_cap"},
+			},
+		},
+		[]any{
+			alSym("if"),
 			[]any{alSym("u<="), alSym("n"), 24},
 			[]any{
 				alSym("let*"),
@@ -12678,10 +12688,29 @@ func xaAirRtW2pSymRoutines() any {
 			},
 			[]any{
 				alSym("routine"),
+				"rt_w2p_sb_sym_cap",
+				nil,
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+				[]any{alSym("call-void"), "rt_sandbox_mem_err"},
+				[]any{alSym("ret"), []any{nil}},
+			},
+			[]any{
+				alSym("routine"),
 				"rt_w2p_s2sym_cold",
 				[]any{[]any{alSym("s"), alSym("val")}, []any{alSym("slen"), alSym("i64")}},
 				alSym("->"),
 				[]any{alSym("val")},
+				[]any{
+					alSym("if"),
+					[]any{alSym("u>"), alSym("slen"), 1024},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+						[]any{alSym("tailcall"), "rt_w2p_sb_sym_cap"},
+					},
+				},
 				[]any{
 					alSym("let*"),
 					[]any{
@@ -22926,6 +22955,41 @@ func xaAirRtW2pActorRoutines() any {
 					[]any{alSym("ret"), []any{nil}},
 				},
 			},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("cur"), alSym("i64"), []any{alSym("val->i64"), alSym("args")}}},
+				[]any{
+					alSym("while"),
+					[]any{alSym("=="), []any{alSym("and"), alSym("cur"), 7}, 1},
+					[]any{
+						alSym("set!"),
+						alSym("cur"),
+						[]any{
+							alSym("val->i64"),
+							[]any{
+								alSym("load"),
+								alSym("val"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("cur"), 1}},
+								16,
+							},
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("cur"), 7},
+					[]any{
+						alSym("progn"),
+						[]any{
+							alSym("call-void"),
+							"rt_err_expects",
+							[]any{alSym("data"), "rt_d_w2p_spawn_list"},
+							alSym("cur"),
+						},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+			},
 			[]any{alSym("call-void"), "rt_w2p_reap_dead_threads"},
 			[]any{alSym("call-void"), "rt_w2p_enter_multicore"},
 			[]any{alSym("call"), "rt_b_string_to_symbol", []any{alSym("data"), "rt_d_w2p_sym_ok"}},
@@ -23934,7 +23998,15 @@ func xaAirRtW2pActorRoutines() any {
 							},
 						},
 						[]any{alSym("tc-store"), alSym("root-stash"), alSym("tl")},
-						[]any{alSym("ret"), alSym("hd")},
+						[]any{
+							alSym("ret"),
+							[]any{
+								alSym("load"),
+								alSym("val"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("hd")}, 1}},
+								8,
+							},
+						},
 					},
 				},
 			},
@@ -23987,7 +24059,22 @@ func xaAirRtW2pActorRoutines() any {
 									[]any{
 										alSym("load"),
 										alSym("val"),
-										[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("st")}, 1}},
+										[]any{
+											alSym("i64->ptr"),
+											[]any{
+												alSym("-"),
+												[]any{
+													alSym("val->i64"),
+													[]any{
+														alSym("load"),
+														alSym("val"),
+														[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("st")}, 1}},
+														8,
+													},
+												},
+												1,
+											},
+										},
 										8,
 									},
 								},
@@ -24130,6 +24217,24 @@ func xaAirRtW2pActorRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("!="), []any{alSym("and"), alSym("cur"), 7}, 1},
+							[]any{alSym("tailcall"), "rt_w2p_err_type_val"},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("!="),
+								[]any{
+									alSym("and"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("cur"), 1}},
+										8,
+									},
+									7,
+								},
+								1,
+							},
 							[]any{alSym("tailcall"), "rt_w2p_err_type_val"},
 						},
 						[]any{alSym("set!"), alSym("cnt"), []any{alSym("+"), alSym("cnt"), 1}},

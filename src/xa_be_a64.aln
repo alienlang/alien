@@ -1641,6 +1641,16 @@
     al
     (xa-be-a64-peep-al-del-slot-off-loop off al acc)))
 
+;; Invalidate cached stack-slot entries whose `[k, k+w)` byte range overlaps `[off, off+w)`.
+(def (xa-be-a64-peep-al-del-slot-overlap v) ((off i64) (w i64) (al (xa-be-a64-alist i64 v)) (acc (xa-be-a64-alist i64 v))) -> (xa-be-a64-alist i64 v)
+  (if (null al)
+    acc
+    (let* ((p (car al))
+           (k (car p)))
+      (if (and (fx> (fx+ k w) off) (fx< k (fx+ off w)))
+        (xa-be-a64-peep-al-del-slot-overlap off w (cdr al) acc)
+        (xa-be-a64-peep-al-del-slot-overlap off w (cdr al) (cons p acc))))))
+
 ;; Return true when `lbl` is a function-local numeric label or `.L*` string label.
 (def xa-be-a64-peep-local-lbl-p (lbl)
   (or (numberp lbl)
@@ -2059,7 +2069,7 @@
        (not (equal (nth 3 ins) d)))
       (else nil))))
 
-;; Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching b/bl/ret).
+;; Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching tailcall/bl/ret).
 (def xa-be-a64-peep-gpr-dead-in-p (xs d fuel)
   (cond
     ((null xs) (or (fx= d 16) (fx= d 17)))
@@ -2069,7 +2079,10 @@
             (op (car ins)))
        (cond
          ((xa-be-a64-peep-kills-gpr-p ins d) t)
-         ((and (or (fx= d 16) (fx= d 17)) (or (eq op 'b) (eq op 'bl) (eq op 'ret))) t)
+         ((and (or (fx= d 16) (fx= d 17))
+               (or (eq op 'bl) (eq op 'ret)
+                   (and (eq op 'b) (not (xa-be-a64-peep-local-lbl-p (nth 1 ins))))))
+          t)
          ((xa-be-a64-peep-not-reads-gpr-p ins d) (xa-be-a64-peep-gpr-dead-in-p (cdr xs) d (fx- fuel 1)))
          (t nil))))))
 
@@ -2871,7 +2884,7 @@
               (let ((cached (if (null slot-m) nil (xa-be-a64-peep-al-get off slot-m))))
                 (if (and (fx< rt 31) (not (null cached)) (fx= cached rt))
                   (xa-be-a64-peep-run r1 info safe-slot-min has-jtbl-p copy-m and-m slot-m qslot-m ext-m cmp-sig acc)
-                  (let* ((sm0 (if (null slot-m) nil (xa-be-a64-peep-al-del-slot-off off slot-m nil)))
+                  (let* ((sm0 (if (null slot-m) nil (xa-be-a64-peep-al-del-slot-overlap off 8 slot-m nil)))
                          (sm1 (if (and (fx< rt 31) (not (fx= rt 29))) (cons (cons off rt) sm0) sm0)))
                     (xa-be-a64-peep-run r1 info safe-slot-min has-jtbl-p copy-m and-m sm1 nil ext-m cmp-sig (cons ins acc))))))
              (t (xa-be-a64-peep-run r1 info safe-slot-min has-jtbl-p copy-m and-m nil nil ext-m cmp-sig (cons ins acc))))))
@@ -2901,7 +2914,7 @@
               (let ((cached (if (null qslot-m) nil (xa-be-a64-peep-al-get off qslot-m))))
                 (if (and (not (null cached)) (fx= cached rt))
                   (xa-be-a64-peep-run r1 info safe-slot-min has-jtbl-p copy-m and-m slot-m qslot-m ext-m cmp-sig acc)
-                  (let* ((qsm0 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-off off qslot-m nil)))
+                  (let* ((qsm0 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-overlap off 16 qslot-m nil)))
                          (qsm1 (cons (cons off rt) qsm0)))
                     (xa-be-a64-peep-run r1 info safe-slot-min has-jtbl-p copy-m and-m nil qsm1 ext-m cmp-sig (cons ins acc))))))
              (t (xa-be-a64-peep-run r1 info safe-slot-min has-jtbl-p copy-m and-m nil nil ext-m cmp-sig (cons ins acc))))))
@@ -7540,9 +7553,13 @@
           (let* ((c-hdr (->> (nth 1 st3)
                           (xa-be-a64-emit-imm64-onto 16 hdr)
                           (cons (list 'str-x 16 0 0))))
-                 (c-st (if (eq (car dst-xloc) 'mem)
-                         (xa-be-a64-emit-store-off-onto 'x 0 29 (cdr dst-xloc) 17 c-hdr)
-                         (cons (list 'fmov-dx (cdr dst-xloc) 0) c-hdr)))
+                 (c-st (cond
+                         ((null dst-xloc) c-hdr)
+                         ((eq (car dst-xloc) 'mem)
+                          (xa-be-a64-emit-store-off-onto 'x 0 29 (cdr dst-xloc) 17 c-hdr))
+                         ((eq (car dst-xloc) 'fpr)
+                          (cons (list 'fmov-dx (cdr dst-xloc) 0) c-hdr))
+                         (t c-hdr)))
                  (st4 (->> (list (nth 0 st3) c-st (nth 2 st3))
                         (xa-be-a64-emit-csp-restores-cold saves fr)
                         (xa-be-a64-emit-cold (list 'b ldone)))))
@@ -12314,8 +12331,15 @@
          (and (equal (nth 3 ins) 29) (xa-be-a64-chk-fx-p (nth 4 ins)) (fx< (fx* (nth 4 ins) 16) limit)))
         ((eq op 'sub-i)
          (and (equal (nth 2 ins) 29) (xa-be-a64-chk-fx-p (nth 3 ins)) (fx< (fx- 0 (nth 3 ins)) limit)))
-        ((or (eq op 'sub-i12) (eq op 'sub-r) (eq op 'add-r))
+        ((eq op 'sub-i12)
          (equal (nth 2 ins) 29))
+        ((or (eq op 'sub-r) (eq op 'add-r)
+             (eq op 'add-r-lsl) (eq op 'add-r-lsr) (eq op 'add-r-asr)
+             (eq op 'sub-r-lsl) (eq op 'sub-r-lsr) (eq op 'sub-r-asr)
+             (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldrsw-rx) (eq op 'ldr-rh) (eq op 'ldrsh-rx) (eq op 'ldr-rb) (eq op 'ldrsb-rx)
+             (eq op 'str-rx) (eq op 'str-rw) (eq op 'str-rh) (eq op 'str-rb)
+             (eq op 'ldr-rd) (eq op 'ldr-rs) (eq op 'ldr-rq) (eq op 'str-rd) (eq op 'str-rs) (eq op 'str-rq))
+         (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)))
         (t nil)))))
 
 ;; Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
@@ -17151,12 +17175,52 @@
                        (fx= (xa-list-len ld65k) 2)
                        (xa-be-a64-ir-has-exact-op-p ld65k (list 'add-i12 16 28 15))
                        (xa-be-a64-ir-has-exact-op-p ld65k (list 'ldr-x 16 16 4056))))
+         ;; 5b. Soundness regression checks: local (b lbl) must NOT treat x16/x17 as dead in fold-mov-mem / fold-addr-rx,
+         ;;     and overlapping stur-q / stur-x stores must invalidate overlapping qslot-m / slot-m entries.
+         (p-b-x16 (xa-be-a64-peephole
+                    (list (list 'lbl "f_bx16")
+                          (list 'mov-rr 16 1)
+                          (list 'stur-x 2 16 0)
+                          (list 'b 10)
+                          (list 'lbl 20)
+                          (list 'ret)
+                          (list 'lbl 10)
+                          (list 'mov-rr 0 16)
+                          (list 'ret))))
+         (p-b-rx17 (xa-be-a64-peephole
+                     (list (list 'lbl "f_brx17")
+                           (list 'add-r-lsl 17 20 3 3)
+                           (list 'stur-x 16 17 0)
+                           (list 'b 12)
+                           (list 'lbl 22)
+                           (list 'ret)
+                           (list 'lbl 12)
+                           (list 'add-i 0 17 16)
+                           (list 'ret))))
+         (p-ovl-q (xa-be-a64-peephole
+                    (list (list 'lbl "f_ovlq")
+                          (list 'stur-q 0 29 -64)
+                          (list 'stur-q 1 29 -72)
+                          (list 'ldur-q 0 29 -64)
+                          (list 'ret))))
+         (p-ovl-x (xa-be-a64-peephole
+                    (list (list 'lbl "f_ovlx")
+                          (list 'stur-x 0 29 -16)
+                          (list 'stur-x 1 29 -20)
+                          (list 'ldur-x 0 29 -16)
+                          (list 'ret))))
+         (peep-snd-ok (and (xa-be-a64-ir-has-exact-op-p p-b-x16 (list 'mov-rr 16 1))
+                           (xa-be-a64-ir-has-exact-op-p p-b-rx17 (list 'add-r-lsl 17 20 3 3))
+                           (xa-be-a64-ir-has-exact-op-p p-ovl-q (list 'ldur-q 0 29 -64))
+                           (xa-be-a64-ir-has-exact-op-p p-ovl-x (list 'ldur-x 0 29 -16))
+                           (xa-be-a64-ins-fp-below-p (list 'add-r 1 2 29) -8)
+                           (xa-be-a64-ins-fp-below-p (list 'ldr-rx 1 2 29 0) -8)))
          ;; 6. Negative checker test: ldp with rt1 == rt2 rejected
          (bad-ldp (xa-be-a64-check-ir-opts (list (list 'lbl "f") (list 'ldp-off 1 1 29 -2) (list 'ret)) nil 0 t)))
-    (if (and enc-ok csp-ok jt-ok fus-ok peep-ok (null (car bad-ldp)))
+    (if (and enc-ok csp-ok jt-ok fus-ok peep-ok peep-snd-ok (null (car bad-ldp)))
       t
       (error (cat "a64 p4 codegen selftest failed: "
-               (format-sexp (list 'enc enc-ok 'csp csp-ok 'jt jt-ok 'fus fus-ok 'peep peep-ok 'bad-ldp (car bad-ldp) 'p-out p-out)))))))
+               (format-sexp (list 'enc enc-ok 'csp csp-ok 'jt jt-ok 'fus fus-ok 'peep peep-ok 'peep-snd peep-snd-ok 'bad-ldp (car bad-ldp) 'p-out p-out)))))))
 
 ;; Self-test for Round 2 AArch64 encodings, fast bitmask encoder, peephole/liveness DCE/retarget/fusions,
 ;; 1-apart LDP/STP + xzr STP pairing, isel (`csinc`/`csinv`/`cmp-i12`/`adds-i12`), shared epilogue, and MV clamp fix.

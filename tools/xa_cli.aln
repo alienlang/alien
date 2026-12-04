@@ -519,6 +519,26 @@
           out
           fallback)))))
 
+;; Scan newline-separated output for the first line matching a Lean diagnostic needle (`: error:`, `: warning:`, `sorryAx`).
+(def xac-find-line-with ((s str) (pos i64) (n i64) (needle str)) -> any
+  (if (fx>= pos n)
+    nil
+    (let* ((nl (xac-find-nl s pos n))
+           (line (xac-trim (sub s pos nl)))
+           (nxt (if (fx< nl n) (fx+ nl 1) n)))
+      (if (and (fx> (len line) 0) (xac-str-contains-p line needle))
+        line
+        (xac-find-line-with s nxt n needle)))))
+
+;; Pick the actual Lean 4 error/warning diagnostic line ahead of informational `#print axioms` stdout lines.
+(def xac-pick-lean-err-msg ((out str) (err str) (fallback str)) -> str
+  (let ((full (cat err "\n" out)))
+    (or (xac-find-line-with full 0 (len full) ": error:")
+        (xac-find-line-with full 0 (len full) "error:")
+        (xac-find-line-with full 0 (len full) "sorryAx")
+        (xac-find-line-with full 0 (len full) ": warning:")
+        (xac-pick-err-msg out err fallback))))
+
 ;; ---------------------------------------------------------------------------
 ;; String, Integer & Path Helpers (100% tail-recursive)
 ;; ---------------------------------------------------------------------------
@@ -5834,13 +5854,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                            (bt-sorry (cat "uses " (bytes-byte 96) "sorry" (bytes-byte 96))))
                       (cond
                         ((or (not (fx= rc-r 0)) (not (xac-regular-file-p olean-path)))
-                         (cons nil (xac-pick-err-msg out-r err-r "Lean 4 compilation of alien_opt_rules.lean failed")))
+                         (cons nil (xac-pick-lean-err-msg out-r err-r "Lean 4 compilation of alien_opt_rules.lean failed")))
                         ((or (xac-str-contains-p full-r "sorryAx")
                              (xac-str-contains-p full-r "uses 'sorry'")
                              (xac-str-contains-p full-r bt-sorry))
                          (cons nil "alien_opt_rules.lean output references sorryAx/sorry"))
                         ((xac-has-lean-warning-p full-r)
-                         (cons nil (xac-pick-err-msg out-r err-r "alien_opt_rules.lean emitted a Lean 4 warning")))
+                         (cons nil (xac-pick-lean-err-msg out-r err-r "alien_opt_rules.lean emitted a Lean 4 warning")))
                         (t
                          (xac-let-ok-with (e (cons nil (cat "alien_opt_rules.lean axiom check failed: " e)))
                            ((_rules (xac-verify-axioms-output full-r rules-mod rules-thms)))
@@ -5851,13 +5871,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                                   (full-c (cat out-c "\n" err-c)))
                              (cond
                                ((not (fx= rc-c 0))
-                                (cons nil (xac-pick-err-msg out-c err-c "Lean 4 kernel verification of alien-opt certificate failed")))
+                                (cons nil (xac-pick-lean-err-msg out-c err-c "Lean 4 kernel verification of alien-opt certificate failed")))
                                ((or (xac-str-contains-p full-c "sorryAx")
                                     (xac-str-contains-p full-c "uses 'sorry'")
                                     (xac-str-contains-p full-c bt-sorry))
                                 (cons nil "alien-opt Lean certificate output references sorryAx/sorry"))
                                ((xac-has-lean-warning-p full-c)
-                                (cons nil (xac-pick-err-msg out-c err-c "alien-opt Lean certificate emitted a Lean 4 warning")))
+                                (cons nil (xac-pick-lean-err-msg out-c err-c "alien-opt Lean certificate emitted a Lean 4 warning")))
                                (t
                                 (xac-let-ok-with (e (cons nil (cat "alien-opt certificate axiom check failed: " e)))
                                   ((_ax (xac-verify-axioms-output full-c mod-name thm-names)))
@@ -5951,7 +5971,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (xac-rm-temp-dir lean-dir)
                (if (not (fx= rc-k 0))
                  (xac-err-opts opts "verify"
-                   (xac-pick-err-msg out-k err-k "Lean 4 kernel verification failed")
+                   (xac-pick-lean-err-msg out-k err-k "Lean 4 kernel verification failed")
                    (xac-norm-rc rc-k)
                    t0)
                  (let ((bt-sorry (cat "uses " (bytes-byte 96) "sorry" (bytes-byte 96)))
@@ -5963,7 +5983,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                       (xac-err-opts opts "verify" "Lean 4 verification output references sorryAx/sorry" 1 t0))
                      ((xac-has-lean-warning-p full-k)
                       (xac-err-opts opts "verify"
-                        (xac-pick-err-msg out-k err-k "Lean 4 verification emitted a warning")
+                        (xac-pick-lean-err-msg out-k err-k "Lean 4 verification emitted a warning")
                         1 t0))
                      (t
                       (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
