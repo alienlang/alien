@@ -1,7 +1,8 @@
-% [Alien pure view (erlang) | 96 fns, 14 structs | 37 effectful]
+% [Alien pure view (erlang) | 97 fns, 17 structs | 37 effectful]
 % effects: spawn=4
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1]).
+-export_type([wssupcmd/0, wssupnotice/0]).
 
 %% Configuration options for WebSocket servers, upgrades, and clients.
 %% max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
@@ -21,8 +22,26 @@
 %% Tracked resource record for one active server connection actor.
 -record(wsconntrack, {cfd, writer, reader}).
 
+%% Actors the reaper killed and still owes a 'down notice, kept one map per protocol so every
+%% tracked handle keeps its own invariant message type.
+-record(wspendingdowns, {conns, writers, readers}).
+
 %% Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, and terminal flag.
 -record(wsreadstep, {msg, next_buf, terminal}).
+
+%% Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
+%% (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
+-type wssupcmd() :: list(atom() | pid()).
+
+%% Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
+-type wssupnotice() :: list(atom() | pid()).
+
+%% Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
+%% here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
+%% -type wssupopaque() :: {wssupunmodelled}.
+
+%% Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
+%% -type wsconnreply() :: wswriterreply() | wsreaderreply().
 
 %% Messages sent to a connection's dedicated writer actor.
 %% -type wswritercmd() :: {wswriteframe, pid(), integer(), boolean(), string()} | {wswriteclose, pid(), integer(), string(), boolean()} | {wswriterstop, pid()}.
@@ -38,6 +57,9 @@
 
 %% Internal messages handled by the WebSocket server connection reaper actor.
 %% -type wsreapermsg() :: {wsreaperaccept, integer()} | {wsreapertrack, pid(), pid(), pid()} | {wsreaperclosed, pid()} | {wsreaperstop, pid()}.
+
+%% Reply from the reaper actor confirming shutdown, tagged with the reaper pid.
+%% -type wsreaperreply() :: {wsreaperstopped, pid()}.
 
 %% Result of reading one raw WebSocket frame from the buffered TCP stream.
 %% -type wsframeres() :: {wsframeok, boolean(), integer(), integer(), boolean(), string(), string()} | {wsframeprotoerr, integer(), string(), string()} | {wsframetimeout} | {wsframeeof}.
@@ -108,6 +130,15 @@ wsconntrack_writer(#wsconntrack{writer = Val}) -> Val.
 wsconntrack_with_writer(Rec, Val) -> Rec#wsconntrack{writer = Val}.
 wsconntrack_reader(#wsconntrack{reader = Val}) -> Val.
 wsconntrack_with_reader(Rec, Val) -> Rec#wsconntrack{reader = Val}.
+
+make_wspendingdowns(Conns, Writers, Readers) -> #wspendingdowns{conns = Conns, writers = Writers, readers = Readers}.
+wspendingdowns_p(X) -> is_record(X, wspendingdowns).
+wspendingdowns_conns(#wspendingdowns{conns = Val}) -> Val.
+wspendingdowns_with_conns(Rec, Val) -> Rec#wspendingdowns{conns = Val}.
+wspendingdowns_writers(#wspendingdowns{writers = Val}) -> Val.
+wspendingdowns_with_writers(Rec, Val) -> Rec#wspendingdowns{writers = Val}.
+wspendingdowns_readers(#wspendingdowns{readers = Val}) -> Val.
+wspendingdowns_with_readers(Rec, Val) -> Rec#wspendingdowns{readers = Val}.
 
 make_wsreadstep(Msg, NextBuf, Terminal) -> #wsreadstep{msg = Msg, next_buf = NextBuf, terminal = Terminal}.
 wsreadstep_p(X) -> is_record(X, wsreadstep).
@@ -1364,6 +1395,7 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp
     end.
 
 %% Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
+%% Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
 % local
 % !caps: (!io !actors)
 % -spec ws_reader_loop(integer(), string(), boolean(), integer(), pid(), boolean(), pid() | nil) -> atom().
@@ -1791,10 +1823,11 @@ ws_reaper_cleanup(Tr) ->
     end,
     true.
 
-%% Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids.
+%% Close every active connection socket, monitor helper actors, kill all active actors, and return the
+%% grouped set of handles still owing a 'down notice.
 % local
 % !caps: (!io !actors)
-% -spec ws_reaper_kill_all(#{pid() => wsconntrack()}, list(pid()), #{pid() => boolean()}) -> #{pid() => boolean()}.
+% -spec ws_reaper_kill_all(#{pid() => wsconntrack()}, list(pid()), wspendingdowns()) -> wspendingdowns().
 ws_reaper_kill_all(Active, Pids, Pending) ->
     case (Pids =:= nil orelse Pids =:= []) of
         true -> Pending;
@@ -1803,17 +1836,29 @@ ws_reaper_kill_all(Active, Pids, Pending) ->
             Tr = maps:get(Cpid, Active, nil),
             W = wsconntrack_writer(Tr),
             R = wsconntrack_reader(Tr),
-            P1 = al_put(Pending, Cpid, true),
+            P1 = make_wspendingdowns(
+                al_put(wspendingdowns_conns(Pending), Cpid, true),
+                wspendingdowns_writers(Pending),
+                wspendingdowns_readers(Pending)
+            ),
             P2 = case (not (R =:= nil orelse R =:= [])) of
                 true ->
                     erlang:monitor(process, R),
-                    al_put(P1, R, true);
+                    make_wspendingdowns(
+                        wspendingdowns_conns(P1),
+                        wspendingdowns_writers(P1),
+                        al_put(wspendingdowns_readers(P1), R, true)
+                    );
                 false -> P1
             end,
             P3 = case (not (W =:= nil orelse W =:= [])) of
                 true ->
                     erlang:monitor(process, W),
-                    al_put(P2, W, true);
+                    make_wspendingdowns(
+                        wspendingdowns_conns(P2),
+                        al_put(wspendingdowns_writers(P2), W, true),
+                        wspendingdowns_readers(P2)
+                    );
                 false -> P2
             end,
             acr_net:acr_tcp_close(wsconntrack_cfd(Tr)),
@@ -1829,12 +1874,18 @@ ws_reaper_kill_all(Active, Pids, Pending) ->
             ws_reaper_kill_all(Active, al_cdr(Pids), P3)
     end.
 
+%% Count of killed actors still owing a 'down notice across all three protocol maps.
+% local
+% -spec ws_pending_downs_count(wspendingdowns()) -> integer().
+ws_pending_downs_count(Pending) ->
+    al_wrap((al_len(wspendingdowns_conns(Pending)) + al_wrap((al_len(wspendingdowns_writers(Pending)) + al_len(wspendingdowns_readers(Pending)))))).
+
 %% Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals.
 % local
 % !caps: (!io !actors)
-% -spec ws_reaper_await_downs(#{pid() => boolean()}, integer()) -> boolean().
+% -spec ws_reaper_await_downs(wspendingdowns(), integer()) -> boolean().
 ws_reaper_await_downs(Pending, DeadlineNs) ->
-    case (al_len(Pending) =:= 0) of
+    case (ws_pending_downs_count(Pending) =:= 0) of
         true -> true;
         false ->
             RemMs = al_div((DeadlineNs - sys_time_ns()), 1000000),
@@ -1843,8 +1894,25 @@ ws_reaper_await_downs(Pending, DeadlineNs) ->
                 false ->
                     receive
                         [down, P, _] -> ws_reaper_await_downs(
-                            case (is_pid(P) andalso maps:is_key(P, Pending)) of
-                                true -> maps:remove(P, Pending);
+                            case is_pid(P) of
+                                true ->
+                                    Cm = wspendingdowns_conns(Pending),
+                                    Wm = wspendingdowns_writers(Pending),
+                                    Rm = wspendingdowns_readers(Pending),
+                                    make_wspendingdowns(
+                                        case maps:is_key(P, Cm) of
+                                            true -> maps:remove(P, Cm);
+                                            false -> Cm
+                                        end,
+                                        case maps:is_key(P, Wm) of
+                                            true -> maps:remove(P, Wm);
+                                            false -> Wm
+                                        end,
+                                        case maps:is_key(P, Rm) of
+                                            true -> maps:remove(P, Rm);
+                                            false -> Rm
+                                        end
+                                    );
                                 false -> Pending
                             end,
                             DeadlineNs
@@ -1853,7 +1921,14 @@ ws_reaper_await_downs(Pending, DeadlineNs) ->
                         erlang:monitor(process, Writer),
                         acr_supervisor:exit_actor(Reader, kill),
                         acr_supervisor:exit_actor(Writer, kill),
-                        ws_reaper_await_downs(al_put(al_put(Pending, Reader, true), Writer, true), DeadlineNs);
+                        ws_reaper_await_downs(
+                            make_wspendingdowns(
+                                wspendingdowns_conns(Pending),
+                                al_put(wspendingdowns_writers(Pending), Writer, true),
+                                al_put(wspendingdowns_readers(Pending), Reader, true)
+                            ),
+                            DeadlineNs
+                        );
                         {wsreaperaccept, Cfd} -> acr_net:acr_tcp_close(Cfd),
                         ws_reaper_await_downs(Pending, DeadlineNs)
                     after RemMs ->
@@ -1901,10 +1976,10 @@ ws_reaper_loop(Handler, Opts, ReaperSelf, Active) ->
             end
         );
         {wsreaperstop, ReplyTo} -> begin
-            Pending = ws_reaper_kill_all(Active, maps:keys(Active), #{}),
+            Pending = ws_reaper_kill_all(Active, maps:keys(Active), make_wspendingdowns(#{}, #{}, #{})),
             ws_reaper_await_downs(Pending, (sys_time_ns() + 2000000000))
         end,
-        (ReplyTo ! ['ws-reaper-stopped', ReaperSelf]),
+        (ReplyTo ! {wsreaperstopped, ReaperSelf}),
         stopped;
         _ -> ws_reaper_loop(Handler, Opts, ReaperSelf, Active)
     end.
@@ -1962,7 +2037,7 @@ acr_ws_stop(Srv) ->
     Lfd = wsserver_lfd(Srv),
     Reaper = wsserver_reaper(Srv),
     Me = self(),
-    (SupPid ! [stop, Me]),
+    (SupPid ! [stop | [Me]]),
     acr_net:acr_tcp_close(Lfd),
     receive
         ['sup-stopped', P] when (P =:= SupPid) -> ok
@@ -1971,7 +2046,7 @@ acr_ws_stop(Srv) ->
     end,
     (Reaper ! {wsreaperstop, Me}),
     receive
-        ['ws-reaper-stopped', P_1] when (P_1 =:= Reaper) -> ok
+        {wsreaperstopped, P_1} when (P_1 =:= Reaper) -> ok
     after 5000 ->
         timeout
     end,

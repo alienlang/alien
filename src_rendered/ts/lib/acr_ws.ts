@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 96 fns, 14 structs | 37 effectful]
+// [Alien pure view (ts) | 97 fns, 17 structs | 37 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -104,8 +104,8 @@ export namespace acr_ws {
     readonly isClient: boolean;
     readonly maxFrameBytes: bigint;
     readonly timeoutMs: bigint;
-    readonly writer: Pid;
-    readonly reader: Pid;
+    readonly writer: Pid<WsWriterCmd>;
+    readonly reader: Pid<WsReaderCmd>;
     readonly path: string;
     readonly headers: ReadonlyMap<string, string>;
   }
@@ -124,42 +124,75 @@ export namespace acr_ws {
   export interface WsServer {
     readonly lfd: bigint;
     readonly port: bigint;
-    readonly sup: Pid;
-    readonly reaper: Pid;
+    readonly sup: Pid<WsSupCmd>;
+    readonly reaper: Pid<WsReaperMsg>;
   }
 
+  /**
+   * Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
+   * (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
+   */
+  export type WsSupCmd = readonly (string | Pid<WsSupNotice>)[];
+
+  /** Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor). */
+  export type WsSupNotice = readonly (string | Pid<WsSupOpaque>)[];
+
+  /**
+   * Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
+   * here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
+   */
+  export type WsSupOpaque = { tag: "WsSupUnmodelled" };
+  export function WsSupUnmodelled(): WsSupOpaque { return { tag: "WsSupUnmodelled" }; }
+
+  /** Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors. */
+  export type WsConnReply = WsWriterReply | WsReaderReply;
+
   /** Messages sent to a connection's dedicated writer actor. */
-  export type WsWriterCmd = { tag: "WsWriteFrame"; replyTo: Pid; opcode: bigint; fin: boolean; payload: string } | { tag: "WsWriteClose"; replyTo: Pid; code: bigint; reason: string; shutdownFd: boolean } | { tag: "WsWriterStop"; replyTo: Pid };
-  export function WsWriteFrame(replyTo: Pid, opcode: bigint, fin: boolean, payload: string): WsWriterCmd { return { tag: "WsWriteFrame", replyTo, opcode, fin, payload }; }
-  export function WsWriteClose(replyTo: Pid, code: bigint, reason: string, shutdownFd: boolean): WsWriterCmd { return { tag: "WsWriteClose", replyTo, code, reason, shutdownFd }; }
-  export function WsWriterStop(replyTo: Pid): WsWriterCmd { return { tag: "WsWriterStop", replyTo }; }
+  export type WsWriterCmd = { tag: "WsWriteFrame"; replyTo: Pid<WsWriterReply>; opcode: bigint; fin: boolean; payload: string } | { tag: "WsWriteClose"; replyTo: Pid<WsWriterReply>; code: bigint; reason: string; shutdownFd: boolean } | { tag: "WsWriterStop"; replyTo: Pid<WsWriterReply> };
+  export function WsWriteFrame(replyTo: Pid<WsWriterReply>, opcode: bigint, fin: boolean, payload: string): WsWriterCmd { return { tag: "WsWriteFrame", replyTo, opcode, fin, payload }; }
+  export function WsWriteClose(replyTo: Pid<WsWriterReply>, code: bigint, reason: string, shutdownFd: boolean): WsWriterCmd { return { tag: "WsWriteClose", replyTo, code, reason, shutdownFd }; }
+  export function WsWriterStop(replyTo: Pid<WsWriterReply>): WsWriterCmd { return { tag: "WsWriterStop", replyTo }; }
 
   /** Reply from writer actor confirming whether the frame/close completed, tagged with writer pid. */
-  export type WsWriterReply = { tag: "WsWriteAck"; from: Pid; ok: boolean; alreadyClosed: boolean };
-  export function WsWriteAck(from: Pid, ok: boolean, alreadyClosed: boolean): WsWriterReply { return { tag: "WsWriteAck", from, ok, alreadyClosed }; }
+  export type WsWriterReply = { tag: "WsWriteAck"; from: Pid<WsWriterCmd>; ok: boolean; alreadyClosed: boolean };
+  export function WsWriteAck(from: Pid<WsWriterCmd>, ok: boolean, alreadyClosed: boolean): WsWriterReply { return { tag: "WsWriteAck", from, ok, alreadyClosed }; }
 
   /** Messages sent to a connection's dedicated reader actor. */
-  export type WsReaderCmd = { tag: "WsReadMsg"; replyTo: Pid; timeoutMs: bigint } | { tag: "WsReaderDrainClose"; replyTo: Pid; timeoutMs: bigint } | { tag: "WsReaderStop"; replyTo: Pid };
-  export function WsReadMsg(replyTo: Pid, timeoutMs: bigint): WsReaderCmd { return { tag: "WsReadMsg", replyTo, timeoutMs }; }
-  export function WsReaderDrainClose(replyTo: Pid, timeoutMs: bigint): WsReaderCmd { return { tag: "WsReaderDrainClose", replyTo, timeoutMs }; }
-  export function WsReaderStop(replyTo: Pid): WsReaderCmd { return { tag: "WsReaderStop", replyTo }; }
+  export type WsReaderCmd = { tag: "WsReadMsg"; replyTo: Pid<WsReaderReply>; timeoutMs: bigint } | { tag: "WsReaderDrainClose"; replyTo: Pid<WsReaderReply>; timeoutMs: bigint } | { tag: "WsReaderStop"; replyTo: Pid<WsReaderReply> };
+  export function WsReadMsg(replyTo: Pid<WsReaderReply>, timeoutMs: bigint): WsReaderCmd { return { tag: "WsReadMsg", replyTo, timeoutMs }; }
+  export function WsReaderDrainClose(replyTo: Pid<WsReaderReply>, timeoutMs: bigint): WsReaderCmd { return { tag: "WsReaderDrainClose", replyTo, timeoutMs }; }
+  export function WsReaderStop(replyTo: Pid<WsReaderReply>): WsReaderCmd { return { tag: "WsReaderStop", replyTo }; }
 
   /** Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid. */
-  export type WsReaderReply = { tag: "WsReadAns"; from: Pid; msg: WsMessage | null };
-  export function WsReadAns(from: Pid, msg: WsMessage | null): WsReaderReply { return { tag: "WsReadAns", from, msg }; }
+  export type WsReaderReply = { tag: "WsReadAns"; from: Pid<WsReaderCmd>; msg: WsMessage | null };
+  export function WsReadAns(from: Pid<WsReaderCmd>, msg: WsMessage | null): WsReaderReply { return { tag: "WsReadAns", from, msg }; }
 
   /** Internal messages handled by the WebSocket server connection reaper actor. */
-  export type WsReaperMsg = { tag: "WsReaperAccept"; cfd: bigint } | { tag: "WsReaperTrack"; cpid: Pid; writer: Pid; reader: Pid } | { tag: "WsReaperClosed"; cpid: Pid } | { tag: "WsReaperStop"; replyTo: Pid };
+  export type WsReaperMsg = { tag: "WsReaperAccept"; cfd: bigint } | { tag: "WsReaperTrack"; cpid: Pid<WsConnReply>; writer: Pid<WsWriterCmd>; reader: Pid<WsReaderCmd> } | { tag: "WsReaperClosed"; cpid: Pid<WsConnReply> } | { tag: "WsReaperStop"; replyTo: Pid<WsReaperReply> };
   export function WsReaperAccept(cfd: bigint): WsReaperMsg { return { tag: "WsReaperAccept", cfd }; }
-  export function WsReaperTrack(cpid: Pid, writer: Pid, reader: Pid): WsReaperMsg { return { tag: "WsReaperTrack", cpid, writer, reader }; }
-  export function WsReaperClosed(cpid: Pid): WsReaperMsg { return { tag: "WsReaperClosed", cpid }; }
-  export function WsReaperStop(replyTo: Pid): WsReaperMsg { return { tag: "WsReaperStop", replyTo }; }
+  export function WsReaperTrack(cpid: Pid<WsConnReply>, writer: Pid<WsWriterCmd>, reader: Pid<WsReaderCmd>): WsReaperMsg { return { tag: "WsReaperTrack", cpid, writer, reader }; }
+  export function WsReaperClosed(cpid: Pid<WsConnReply>): WsReaperMsg { return { tag: "WsReaperClosed", cpid }; }
+  export function WsReaperStop(replyTo: Pid<WsReaperReply>): WsReaperMsg { return { tag: "WsReaperStop", replyTo }; }
+
+  /** Reply from the reaper actor confirming shutdown, tagged with the reaper pid. */
+  export type WsReaperReply = { tag: "WsReaperStopped"; from: Pid<WsReaperMsg> };
+  export function WsReaperStopped(from: Pid<WsReaperMsg>): WsReaperReply { return { tag: "WsReaperStopped", from }; }
 
   /** Tracked resource record for one active server connection actor. */
   export interface WsConnTrack {
     readonly cfd: bigint;
-    readonly writer: Pid | null;
-    readonly reader: Pid | null;
+    readonly writer: Pid<WsWriterCmd> | null;
+    readonly reader: Pid<WsReaderCmd> | null;
+  }
+
+  /**
+   * Actors the reaper killed and still owes a 'down notice, kept one map per protocol so every
+   * tracked handle keeps its own invariant message type.
+   */
+  export interface WsPendingDowns {
+    readonly conns: ReadonlyMap<Pid<WsConnReply>, boolean>;
+    readonly writers: ReadonlyMap<Pid<WsWriterCmd>, boolean>;
+    readonly readers: ReadonlyMap<Pid<WsReaderCmd>, boolean>;
   }
 
   /** Result of reading one raw WebSocket frame from the buffered TCP stream. */
@@ -1135,7 +1168,7 @@ export namespace acr_ws {
   /** Synchronously request writer actor to transmit one frame, returning t on success. */
   // local
   /** @caps !actors */
-  function writerSendFrame(writer: Pid, opcode: bigint, fin: boolean, payload: string): boolean {
+  function writerSendFrame(writer: Pid<WsWriterCmd>, opcode: bigint, fin: boolean, payload: string): boolean {
     const me = self();
     send(writer, WsWriteFrame(me, opcode, fin, payload));
     const __xar_msg = recvTimeout(30000n); // recv-match
@@ -1157,7 +1190,7 @@ export namespace acr_ws {
   /** Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply. */
   // local
   /** @caps !actors */
-  function writerSendCloseAck(writer: Pid, code: bigint, reason: string, shutdownFd: boolean): WsWriterReply {
+  function writerSendCloseAck(writer: Pid<WsWriterCmd>, code: bigint, reason: string, shutdownFd: boolean): WsWriterReply {
     const me = self();
     send(writer, WsWriteClose(me, code, reason, shutdownFd));
     const __xar_msg = recvTimeout(15000n); // recv-match
@@ -1180,7 +1213,7 @@ export namespace acr_ws {
   /** Synchronously request writer actor to send a Close frame (at most once), returning t on success. */
   // local
   /** @caps !actors */
-  function writerSendClose(writer: Pid, code: bigint, reason: string, shutdownFd: boolean): boolean {
+  function writerSendClose(writer: Pid<WsWriterCmd>, code: bigint, reason: string, shutdownFd: boolean): boolean {
     const __xar_m = writerSendCloseAck(writer, code, reason, shutdownFd);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsWriteAck")) {
       const ok = __xar_m.ok;
@@ -1192,7 +1225,7 @@ export namespace acr_ws {
   /** Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd. */
   // local
   /** @caps (!io !fs-ro !actors) */
-  function wsWriterLoop(fd: bigint, isClient: boolean, writeTmo: bigint, closeSent: boolean, fdClosed: boolean, owner: Pid | null): string {
+  function wsWriterLoop(fd: bigint, isClient: boolean, writeTmo: bigint, closeSent: boolean, fdClosed: boolean, owner: Pid<WsConnReply> | null): string {
     const wself = self();
     const __xar_msg = recv(); // recv-match
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -1256,7 +1289,7 @@ export namespace acr_ws {
   /** Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply). */
   // local
   /** @caps (!io !actors) */
-  function wsReadMessageLoop(fd: bigint, buf: string, isClient: boolean, maxFrameBytes: bigint, timeoutMs: bigint, writer: Pid, fragOp: bigint, fragLen: bigint, fragParts: readonly string[]): WsReadStep {
+  function wsReadMessageLoop(fd: bigint, buf: string, isClient: boolean, maxFrameBytes: bigint, timeoutMs: bigint, writer: Pid<WsWriterCmd>, fragOp: bigint, fragLen: bigint, fragParts: readonly string[]): WsReadStep {
     const __xar_m = readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsFrameTimeout")) {
       if ((fragOp === 0n)) {
@@ -1363,10 +1396,13 @@ export namespace acr_ws {
     return null;
   }
 
-  /** Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state. */
+  /**
+   * Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
+   * Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
+   */
   // local
   /** @caps (!io !actors) */
-  function wsReaderLoop(fd: bigint, buf: string, isClient: boolean, maxFrameBytes: bigint, writer: Pid, closed: boolean, owner: Pid | null): string {
+  function wsReaderLoop(fd: bigint, buf: string, isClient: boolean, maxFrameBytes: bigint, writer: Pid<WsWriterCmd>, closed: boolean, owner: Pid<WsConnReply> | null): string {
     const rself = self();
     const __xar_msg = recv(); // recv-match
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -1413,7 +1449,7 @@ export namespace acr_ws {
   /** Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set). */
   // local
   /** @caps (!io !fs-ro !actors) */
-  function wsMakeConn(fd: bigint, isClient: boolean, opts: WsOpts, leftover: string, path: string, headers: ReadonlyMap<string, string>, owner: Pid | null): WsConn {
+  function wsMakeConn(fd: bigint, isClient: boolean, opts: WsOpts, leftover: string, path: string, headers: ReadonlyMap<string, string>, owner: Pid<WsConnReply> | null): WsConn {
     const maxFb = wsoptsMaxFrameBytes(opts);
     const rdTmo = wsoptsReadTimeoutMs(opts);
     const wrTmo = wsoptsWriteTimeoutMs(opts);
@@ -1484,7 +1520,7 @@ export namespace acr_ws {
   /** Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner. */
   // local
   /** @caps (!io !fs-ro !actors) */
-  function wsUpgradeImpl(fd: bigint, opts: WsOpts, owner: Pid | null): WsConn | null {
+  function wsUpgradeImpl(fd: bigint, opts: WsOpts, owner: Pid<WsConnReply> | null): WsConn | null {
     const rdTmo = wsoptsReadTimeoutMs(opts);
     const wrTmo = wsoptsWriteTimeoutMs(opts);
     const __xar_m = readHttpHdrBlock(fd, "", 16384n, rdTmo, 0n);
@@ -1831,7 +1867,7 @@ export namespace acr_ws {
   /** Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up. */
   // local
   /** @caps (!io !fs-ro !actors !e) */
-  function wsConnActor<R>(cfd: bigint, handler: ((a0: WsConn) => R), opts: WsOpts, reaper: Pid): string {
+  function wsConnActor<R>(cfd: bigint, handler: ((a0: WsConn) => R), opts: WsOpts, reaper: Pid<WsReaperMsg>): string {
     const conn = wsUpgradeImpl(cfd, opts, self());
     if ((conn === null)) {
       net.acrTcpClose(cfd);
@@ -1862,10 +1898,13 @@ export namespace acr_ws {
     return true;
   }
 
-  /** Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids. */
+  /**
+   * Close every active connection socket, monitor helper actors, kill all active actors, and return the
+   * grouped set of handles still owing a 'down notice.
+   */
   // local
   /** @caps (!io !actors) */
-  function wsReaperKillAll(active: ReadonlyMap<Pid, WsConnTrack>, pids: readonly Pid[], pending: ReadonlyMap<Pid, boolean>): ReadonlyMap<Pid, boolean> {
+  function wsReaperKillAll(active: ReadonlyMap<Pid<WsConnReply>, WsConnTrack>, pids: readonly Pid<WsConnReply>[], pending: WsPendingDowns): WsPendingDowns {
     if ((pids === null)) {
       return pending;
     } else {
@@ -1873,12 +1912,20 @@ export namespace acr_ws {
       const tr = active.get(cpid);
       const w = wsconntrackWriter(tr);
       const r = wsconntrackReader(tr);
-      const p1 = mapPut(pending, cpid, true);
+      const p1 = makeWspendingdowns(
+        mapPut(wspendingdownsConns(pending), cpid, true),
+        wspendingdownsWriters(pending),
+        wspendingdownsReaders(pending)
+      );
       const p2 = (
         (!(r === null))
           ? (() => {
             monitor(r);
-            return mapPut(p1, r, true);
+            return makeWspendingdowns(
+              wspendingdownsConns(p1),
+              wspendingdownsWriters(p1),
+              mapPut(wspendingdownsReaders(p1), r, true)
+            );
           })()
           : p1
       );
@@ -1886,7 +1933,11 @@ export namespace acr_ws {
         (!(w === null))
           ? (() => {
             monitor(w);
-            return mapPut(p2, w, true);
+            return makeWspendingdowns(
+              wspendingdownsConns(p2),
+              mapPut(wspendingdownsWriters(p2), w, true),
+              wspendingdownsReaders(p2)
+            );
           })()
           : p2
       );
@@ -1902,11 +1953,17 @@ export namespace acr_ws {
     }
   }
 
+  /** Count of killed actors still owing a 'down notice across all three protocol maps. */
+  // local
+  function wsPendingDownsCount(pending: WsPendingDowns): bigint {
+    return al_wrap((al_len(wspendingdownsConns(pending)) + al_wrap((al_len(wspendingdownsWriters(pending)) + al_len(wspendingdownsReaders(pending))))));
+  }
+
   /** Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals. */
   // local
   /** @caps (!io !actors) */
-  function wsReaperAwaitDowns(pending: ReadonlyMap<Pid, boolean>, deadlineNs: bigint): boolean {
-    if ((al_len(pending) === 0n)) {
+  function wsReaperAwaitDowns(pending: WsPendingDowns, deadlineNs: bigint): boolean {
+    if ((wsPendingDownsCount(pending) === 0n)) {
       return true;
     } else {
       const remMs = al_div((deadlineNs - sysTimeNs()), 1000000n);
@@ -1920,7 +1977,20 @@ export namespace acr_ws {
           const __xar_m = __xar_msg[1];
           if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
             const p = head(tail(__xar_m));
-            return wsReaperAwaitDowns(((al_truthy(pidp(p)) && pending.has(p)) ? mapDel(pending, p) : pending), deadlineNs);
+            return wsReaperAwaitDowns((
+              al_truthy(pidp(p))
+                ? (() => {
+                  const cm = wspendingdownsConns(pending);
+                  const wm = wspendingdownsWriters(pending);
+                  const rm = wspendingdownsReaders(pending);
+                  return makeWspendingdowns(
+                    (cm.has(p) ? mapDel(cm, p) : cm),
+                    (wm.has(p) ? mapDel(wm, p) : wm),
+                    (rm.has(p) ? mapDel(rm, p) : rm)
+                  );
+                })()
+                : pending
+            ), deadlineNs);
           }
           if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsReaperTrack")) {
             const writer = __xar_m.writer;
@@ -1929,7 +1999,11 @@ export namespace acr_ws {
             monitor(writer);
             sup.exitActor(reader, sym("kill"));
             sup.exitActor(writer, sym("kill"));
-            return wsReaperAwaitDowns(mapPut(mapPut(pending, reader, true), writer, true), deadlineNs);
+            return wsReaperAwaitDowns(makeWspendingdowns(
+              wspendingdownsConns(pending),
+              mapPut(wspendingdownsWriters(pending), writer, true),
+              mapPut(wspendingdownsReaders(pending), reader, true)
+            ), deadlineNs);
           }
           if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsReaperAccept")) {
             const cfd = __xar_m.cfd;
@@ -1945,7 +2019,7 @@ export namespace acr_ws {
   /** Connection spawner & crash-cleanup reaper for supervised WebSocket servers. */
   // local
   /** @caps (!io !fs-ro !actors !e) */
-  function wsReaperLoop<R>(handler: ((a0: WsConn) => R), opts: WsOpts, reaperSelf: Pid, active: ReadonlyMap<Pid, WsConnTrack>): string {
+  function wsReaperLoop<R>(handler: ((a0: WsConn) => R), opts: WsOpts, reaperSelf: Pid<WsReaperMsg>, active: ReadonlyMap<Pid<WsConnReply>, WsConnTrack>): string {
     const __xar_msg = recv(); // recv-match
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
       const cpid = head(tail(__xar_msg));
@@ -1988,10 +2062,10 @@ export namespace acr_ws {
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "WsReaperStop")) {
       const replyTo = __xar_msg.replyTo;
       {
-        const pending = wsReaperKillAll(active, mapKeys(active), new Map());
+        const pending = wsReaperKillAll(active, mapKeys(active), makeWspendingdowns(new Map(), new Map(), new Map()));
         wsReaperAwaitDowns(pending, (sysTimeNs() + 2000000000n));
       }
-      send(replyTo, [sym("ws-reaper-stopped"), reaperSelf]);
+      send(replyTo, WsReaperStopped(reaperSelf));
       return sym("stopped");
     }
     return wsReaperLoop(handler, opts, reaperSelf, active);
@@ -2000,7 +2074,7 @@ export namespace acr_ws {
   /** Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper. */
   // local
   /** @caps (!io !actors) */
-  function wsAcceptLoop(lfd: bigint, reaper: Pid, pollMs: bigint): string {
+  function wsAcceptLoop(lfd: bigint, reaper: Pid<WsReaperMsg>, pollMs: bigint): string {
     const cfd = net.acrTcpAcceptOpt(lfd, pollMs);
     if ((!(cfd === null))) {
       send(reaper, WsReaperAccept(cfd));
@@ -2063,7 +2137,7 @@ export namespace acr_ws {
     const lfd = wsserverLfd(srv);
     const reaper = wsserverReaper(srv);
     const me = self();
-    send(supPid, [sym("stop"), me]);
+    send(supPid, cons(sym("stop"), cons(me, null)));
     net.acrTcpClose(lfd);
     {
       const __xar_msg = recvTimeout(5000n); // recv-match
@@ -2085,9 +2159,9 @@ export namespace acr_ws {
         sym("timeout");
       } else {
         const __xar_m = __xar_msg[1];
-        if (((isPair(__xar_m) && (head(__xar_m) === sym("ws-reaper-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null))) &&
-          ((p) => al_equal(p, reaper))(head(tail(__xar_m))))) {
-          const p = head(tail(__xar_m));
+        if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsReaperStopped") &&
+          ((p) => al_equal(p, reaper))(__xar_m.from))) {
+          const p = __xar_m.from;
           sym("ok");
         }
       }
