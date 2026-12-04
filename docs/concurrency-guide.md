@@ -49,7 +49,7 @@ Because every Alien value is strictly immutable and there are no mutable globals
 
 ### Preemptive Reduction Scheduling vs. Cooperative Starvation
 
-- Under `build/alien --acr`, the compiler inserts a 5-instruction reduction-budget poll (`rt_acr_poll`) at function entry and every loop header (with a post-RA CFG verifier rejecting any poll-free loop or unpolled tail-jump fail-closed).
+- Under `build/alien --acr`, the compiler inserts a reduction-budget poll (`rt_acr_poll`, a three-instruction fast path on x86-64) at function entry and every loop header (with a post-RA CFG verifier rejecting any poll-free loop or unpolled tail-jump fail-closed).
 - Each actor runs for up to `ALIEN_ACR_BUDGET` reductions (default `2000`) before yielding cleanly back to its worker queue.
 - **Why preemption matters**: Under `--acr-coop` (cooperative mode, no preemption polls), a tight CPU loop starves peer actors on the same worker for **5,011 ms**. With default preemptive ACR on `W=1` worker, latency stays at **`p50 = 10 us, p99 = 33 us`** (even tighter than stock OS threads at `p50 = 20 us, p99 = 52 us`).
 
@@ -60,7 +60,7 @@ Because every Alien value is strictly immutable and there are no mutable globals
 - **Zero-syscall `(stack, TC)` pooling**: Reaped actor stacks and Thread Contexts are recycled into a bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default `16`), eliminating `mmap`/`munmap` and page-fault churn on rapid spawn/exit workloads (**1.65x** speedup on `churn 5000`).
 - **Zero-syscall context switches**:
   - **x86-64**: Runtime-probes `/proc/self/auxv` (`AT_HWCAP2`) for `FSGSBASE`; when supported (`ALIEN_ACR_FSGSBASE=1`, default), switches `GS` with a single `wrgsbase rdx` instruction (**2.03x** faster ping-pong: `363 ns/hop` vs `737 ns/hop`), falling back automatically to `arch_prctl` on older kernels/CPUs.
-  - **AArch64**: Switches the pinned TC register `x28` in one register move (`mov x28, x2`, zero syscalls) while preserving AAPCS64 integer and floating-point (`d8..d15`) callee-saves.
+  - **AArch64**: Switches the pinned TC register `x28` and mirrors it in `TPIDR_EL0` without syscalls, while preserving AAPCS64 integer and floating-point (`d8..d15`) callee-saves.
 
 ### Non-Blocking I/O: Dirty Pool vs. `epoll` Reactor & `ST_WAITING_IO`
 

@@ -294,12 +294,15 @@
     (list 'lbl "probe_ctx_bad_return")
     (list 'ret)))
 
-;; Emit inline TC verification onto `acc`: verifies `x28 == [tc-lbl]`, `[x28+0] == x28`,
-;; `[x28+8] == magic`, `[x28+122888] == actor-val`, and `[x28+512] == scratch-val`.
+;; Emit inline TC verification onto `acc`: checks `x28 == TPIDR_EL0 == [tc-lbl]`, plus self-pointer,
+;; magic, actor slot and scratch slot.
 (def xa-acr-a64-probe-chk-tc-onto (tc-lbl magic actor-val scratch-val fail-lbl acc)
   (->> acc
     (xa-acr-a64-load-global 9 tc-lbl)
     (cons (list 'cmp-r 28 9))
+    (cons (list 'bcond "ne" fail-lbl))
+    (cons (list 'mrs-tpidr 10))
+    (cons (list 'cmp-r 10 28))
     (cons (list 'bcond "ne" fail-lbl))
     (cons (list 'ldr-x 10 28 0))
     (cons (list 'cmp-r 10 28))
@@ -667,8 +670,9 @@
           (list 'cmp-r 9 10) (list 'bcond "eq" "_start.f12")
           (list 'cmp-r 9 11) (list 'bcond "eq" "_start.f12")
           (list 'cmp-r 10 11) (list 'bcond "eq" "_start.f12")
-          ;; Install scheduler TC in x28 in a single instruction (ZERO syscalls!).
-          (list 'mov-rr 28 9)))
+          ;; Seed native TLS consistently with stock Alien startup.
+          (list 'mov-rr 28 9)
+          (list 'msr-tpidr 28)))
 
       ;; Allocate guarded stack A and guarded stack B.
       (cons (list 'bl "probe_alloc_guarded_stack"))

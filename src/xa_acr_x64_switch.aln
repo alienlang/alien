@@ -78,18 +78,16 @@
   (reverse
     (xa-asm nil
       (label "rt_acr_ctx_switch")
-      ;; Validate contract preconditions before mutating outgoing SP slot, stack, or GS.
-      ;; rdi (7) = out_sp_ptr (non-null, 8-byte aligned)
-      ;; rsi (6) = in_sp      (non-null, 8-byte aligned)
-      ;; rdx (2) = in_tc      (non-null)
-      ;; rsp (4) = must satisfy SysV entry alignment (rsp % 16 == 8 after `call`)
+      ;; Validate and save on the outgoing stack before changing GS.
       (test-rr 7 7)
       (jcc "e" "rt_acr_ctx_switch.fail")
       (test-ri 7 7)
       (jcc "ne" "rt_acr_ctx_switch.fail")
       (test-rr 6 6)
       (jcc "e" "rt_acr_ctx_switch.fail")
-      (test-ri 6 7)
+      (mov-rr 0 6)
+      (and-ri 0 15)
+      (cmp-ri 0 8)
       (jcc "ne" "rt_acr_ctx_switch.fail")
       (test-rr 2 2)
       (jcc "e" "rt_acr_ctx_switch.fail")
@@ -98,45 +96,23 @@
       (cmp-ri 0 8)
       (jcc "ne" "rt_acr_ctx_switch.fail")
 
-      ;; Stash arguments into caller-saved registers preserved across Linux `syscall`
-      ;; (syscall clobbers only rax=0, rcx=1, r11=11; preserves r8, r9, r10).
-      (mov-rr 8 7)
-      (mov-rr 9 6)
-      (mov-rr 10 2)
-
-      ;; Save outgoing SysV callee-saved GPRs including hp (r12), hl (r13), and root regs (rbx/r14/r15).
-      ;; 6 pushes = 48 bytes -> saved_rsp remains 8 mod 16.
+      ;; Six pushes preserve SysV entry alignment and save Alien heap/root state.
       (push 5)
       (push 3)
       (push 12)
       (push 13)
       (push 14)
       (push 15)
+      (mov-mr 7 0 4)
 
-      ;; Store outgoing saved SP into the caller-provided private slot before transfer.
-      (mov-mr 8 0 4)
-
-      ;; Switch GS base to incoming TC: fast path wrgsbase rdx when acr_use_fsgsbase != 0,
-      ;; else checked arch_prctl(ARCH_SET_GS=4097, in_tc).
-      ;; Still executing on outgoing stack; any error fail-stops before switching rsp.
+      ;; GS and rsp must belong to the same incoming context before executing any runtime code.
       (mov-rrip 11 "acr_use_fsgsbase")
       (test-rr 11 11)
       (jcc "e" "rt_acr_ctx_switch.prctl")
-      ;; wrgsbase rdx (F3 48 0F AE DA); rdx still holds validated in_tc.
+      ;; wrgsbase rdx (F3 48 0F AE DA).
       (ascii (xa-acr-x64-wrgsbase-rdx-bytes))
-      (jmp "rt_acr_ctx_switch.gs_done")
-      (label "rt_acr_ctx_switch.prctl")
-      (mov-ri 0 158)
-      (mov-ri 7 4097)
-      (mov-rr 6 10)
-      (syscall)
-      (test-rr 0 0)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
       (label "rt_acr_ctx_switch.gs_done")
-
-      ;; Legal aperture: GS now points to incoming TC; immediately switch rsp,
-      ;; restore incoming callee-saved GPRs, and return to incoming PC.
-      (mov-rr 4 9)
+      (mov-rr 4 6)
       (pop 15)
       (pop 14)
       (pop 13)
@@ -144,6 +120,17 @@
       (pop 3)
       (pop 5)
       (ret)
+
+      (label "rt_acr_ctx_switch.prctl")
+      (mov-rr 9 6)
+      (mov-ri 0 158)
+      (mov-ri 7 4097)
+      (mov-rr 6 2)
+      (syscall)
+      (test-rr 0 0)
+      (jcc "ne" "rt_acr_ctx_switch.fail")
+      (mov-rr 6 9)
+      (jmp "rt_acr_ctx_switch.gs_done")
 
       ;; Deterministic fail-stop: terminate immediately without touching GS or returning.
       (label "rt_acr_ctx_switch.fail")

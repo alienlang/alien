@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 22 fns, 0 structs | 14 effectful]
-// effects: spawn=4
+// [Alien pure view (rust) | 23 fns, 0 structs | 15 effectful]
+// effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -75,6 +75,22 @@ pub mod acr_supervisor {
         __acr_rt_exit_signal(p, reason)
     }
 
+    /// Gate the child until its link is installed, even if its body exits immediately.
+    // local
+    // !caps: (!actors !dyn)
+    fn sup_spawn_child(fn_: Val, args: Val) -> Pid {
+        let p = spawn(
+            (|| {
+                recv();
+                apply(fn_, args)
+            }),
+            None
+        );
+        link(p);
+        send(p, sym("start"));
+        p
+    }
+
     /// Spawn and link every child spec (list id fn args), returning list of (list pid id fn args).
     // local
     // !caps: (!actors !dyn)
@@ -86,8 +102,7 @@ pub mod acr_supervisor {
             let cid = nth(0, sp);
             let cfn = nth(1, sp);
             let cargs = nth(2, sp);
-            let cpid = spawn(cfn, cargs);
-            link(cpid);
+            let cpid = sup_spawn_child(cfn, cargs);
             sup_spawn_all(tail(specs), cons(vec![cpid, cid, cfn, cargs], acc))
         }
     }
@@ -283,9 +298,8 @@ pub mod acr_supervisor {
                 } else {
                     let cfn = nth(2, entry);
                     let cargs = nth(3, entry);
-                    let new_pid = spawn(cfn, cargs);
+                    let new_pid = sup_spawn_child(cfn, cargs);
                     let next_children = sup_replace_child(children, dead_pid, new_pid, None);
-                    link(new_pid);
                     send(parent, vec![sym("child-restarted"), cid, dead_pid, new_pid, recent_count]);
                     sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
                 }

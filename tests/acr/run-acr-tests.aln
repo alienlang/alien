@@ -189,13 +189,14 @@
      (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
             (bin-o1 (sh/path-join work-dir (cat name "_acr_o1")))
             (bin-o2 (sh/path-join work-dir (cat name "_acr_o2")))
+            (stress-p (equal name "t13_lifecycle"))
             (c1 (sh/exec-timeout 120 nil
                   (list alien-cli "--acr" "--compiler" acr-comp "--lib-dir" "lib"
                         "-O1" "--file" src "--bin" bin-o1)
                   ""))
             (t1 (if (fx= (at c1 0) 0)
-                  (let* ((a (run-acr-matrix-cell tly name "O1" bin-o1 1 nil verbose (make-map))))
-                    (car (run-acr-matrix-cell (car a) name "O1" bin-o1 4 nil verbose (cdr a))))
+                  (let* ((a (run-acr-matrix-cell tly name "O1" bin-o1 1 stress-p verbose (make-map))))
+                    (car (run-acr-matrix-cell (car a) name "O1" bin-o1 4 stress-p verbose (cdr a))))
                   (record-fail tly (cat "compile " name " [O1]")
                     (cat "rc=" (str (at c1 0)) " " (short-diag (at c1 1) (at c1 2))))))
             (c2 (sh/exec-timeout 120 nil
@@ -203,8 +204,8 @@
                         "-O2" "--file" src "--bin" bin-o2)
                   "")))
        (if (fx= (at c2 0) 0)
-         (let* ((b (run-acr-matrix-cell t1 name "O2" bin-o2 1 nil verbose (make-map))))
-           (car (run-acr-matrix-cell (car b) name "O2" bin-o2 4 nil verbose (cdr b))))
+         (let* ((b (run-acr-matrix-cell t1 name "O2" bin-o2 1 stress-p verbose (make-map))))
+           (car (run-acr-matrix-cell (car b) name "O2" bin-o2 4 stress-p verbose (cdr b))))
          (record-fail t1 (cat "compile " name " [O2]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
 
@@ -400,7 +401,8 @@
                                  "t08_reject_read_line"
                                  "t08_reject_alias_exec"))
              (lib-fixtures (list "t12_links_supervisor"
-                                 "t13_tcp_epoll_reactor"))
+                                 "t13_tcp_epoll_reactor"
+                                 "t13_lifecycle"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))

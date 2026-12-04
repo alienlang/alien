@@ -145,13 +145,10 @@
 ;; Return Alien-S v2 routines for detached off-heap buffer helpers and dirty worker pool.
 (def- xa-acr-dio-pool-routines ()
   '(
-    ;; Copy n bytes from src to dst byte-by-byte.
+    ;; Copy detached buffers without a per-byte loop; these regions never overlap.
     (routine "rt_acr_dio_memcpy" ((dst i64) (src i64) (n i64)) -> ()
       (attrs noguard)
-      (let ((i i64 0))
-        (while (< i n)
-          (store i8 (i64->ptr dst) i (load i8 (i64->ptr src) i))
-          (set! i (+ i 1)))))
+      (memcpy (i64->ptr dst) (i64->ptr src) n))
 
     ;; Copy a NUL-terminated string of length slen from src into a detached buffer.
     ;; Rejects embedded NUL bytes (returning 0, 0) to prevent silent C-string path truncation.
@@ -505,8 +502,7 @@
                 (continue)))
             (let ((act i64 (load i64 (i64->ptr job) 8)))
               (call-void "rt_acr_dio_exec_job" job)
-              (store i64 (i64->ptr act) 200 (load i64 (i64->ptr job) 56))
-              (store i64 (i64->ptr act) 208 (load i64 (i64->ptr job) 88))
+              ;; Completion publishes the job results. Never touch the caller's stack afterward.
               (call-void "rt_acr_wake_from_io" act))))))
 
     ;; Lazily initialize bounded dirty I/O worker pool (ALIEN_ACR_DIRTY_WORKERS, default 2, 1..16).
@@ -618,15 +614,12 @@
           (store i64 (i64->ptr job) 48 sb)
           (call-void "rt_acr_dio_submit_and_wait" act job)
           (call-void "rt_acr_dio_free_buf" pbuf pcap)
-          (let ((err i64 (load i64 (i64->ptr job) 88))
-                (rbuf i64 (load i64 (i64->ptr job) 56))
+          ;; A failed job has already released its buffers and need not initialize result slots.
+          (if (!= (load i64 (i64->ptr job) 88) 0)
+            (progn (call-void "rt_w1s_io_err") (ret (nil))))
+          (let ((rbuf i64 (load i64 (i64->ptr job) 56))
                 (rlen i64 (load i64 (i64->ptr job) 64))
                 (rcap i64 (load i64 (i64->ptr job) 72)))
-            (if (!= err 0)
-              (progn
-                (call-void "rt_acr_dio_free_buf" rbuf rcap)
-                (call-void "rt_w1s_io_err")
-                (ret (nil))))
             (if (== rlen 0)
               (progn
                 (call-void "rt_acr_dio_free_buf" rbuf rcap)

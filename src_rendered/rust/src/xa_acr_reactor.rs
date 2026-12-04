@@ -353,7 +353,10 @@ fn xa_acr_reactor_core_routines() -> Val {
                             vec![sym("nxt"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]],
                             vec![sym("act"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 40]]
                         ],
+                        vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 208, 1],
+                        vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 56, 1],
                         vec![sym("call-void"), "rt_acr_wake_from_io", sym("act")],
+                        vec![sym("call-void"), "rt_acr_desc_release", sym("act")],
                         vec![sym("set!"), sym("cur"), sym("nxt")]
                     ]
                 ]
@@ -420,7 +423,6 @@ fn xa_acr_reactor_core_routines() -> Val {
                                         sym("progn"),
                                         vec![sym("call-void"), "rt_acr_reactor_unlink_locked", sym("cur")],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 48, -9],
-                                        vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 56, 1],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0, sym("wake_head")],
                                         vec![sym("set!"), sym("wake_head"), sym("cur")]
                                     ]
@@ -519,7 +521,6 @@ fn xa_acr_reactor_core_routines() -> Val {
                                                 vec![vec![sym("wfd"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 16]]],
                                                 vec![sym("call-void"), "rt_acr_reactor_unlink_locked", sym("cur")],
                                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 48, 0],
-                                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 56, 1],
                                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0, sym("wake_head")],
                                                 vec![sym("set!"), sym("wake_head"), sym("cur")],
                                                 vec![sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")]
@@ -651,7 +652,6 @@ fn xa_acr_reactor_core_routines() -> Val {
                                                                                 sym("progn"),
                                                                                 vec![sym("call-void"), "rt_acr_reactor_unlink_locked", sym("c2")],
                                                                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("c2")], 48, sym("rev")],
-                                                                                vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("c2")], 56, 1],
                                                                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("c2")], 0, sym("w_ready")],
                                                                                 vec![sym("set!"), sym("w_ready"), sym("c2")]
                                                                             ]
@@ -3478,7 +3478,8 @@ fn xa_acr_reactor_rt_dep_sigs(sigs: Val) -> Val {
     let __th_1 = sigs;
     let __th_2 = xa_sb_put("rt_acr_current_actor", vec!["i64"], __th_1);
     let __th_3 = xa_sb_put("rt_acr_park_wait_io", None, __th_2);
-    xa_sb_put("rt_acr_wake_from_io", None, __th_3)
+    let __th_4 = xa_sb_put("rt_acr_wake_from_io", None, __th_3);
+    xa_sb_put("rt_acr_desc_release", None, __th_4)
 }
 
 /// Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,

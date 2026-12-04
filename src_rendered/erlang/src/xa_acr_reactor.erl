@@ -277,7 +277,10 @@ xa_acr_reactor_core_routines() ->
                     [
                         'let',
                         [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]], [act, i64, [load, i64, ['i64->ptr', cur], 40]]],
+                        [xadd, i64, ['i64->ptr', act], 208, 1],
+                        ['store-rel', i64, ['i64->ptr', cur], 56, 1],
                         ['call-void', "rt_acr_wake_from_io", act],
+                        ['call-void', "rt_acr_desc_release", act],
                         ['set!', cur, nxt]
                     ]
                 ]
@@ -320,7 +323,6 @@ xa_acr_reactor_core_routines() ->
                                         progn,
                                         ['call-void', "rt_acr_reactor_unlink_locked", cur],
                                         [store, i64, ['i64->ptr', cur], 48, -9],
-                                        ['store-rel', i64, ['i64->ptr', cur], 56, 1],
                                         [store, i64, ['i64->ptr', cur], 0, wake_head],
                                         ['set!', wake_head, cur]
                                     ]
@@ -386,7 +388,6 @@ xa_acr_reactor_core_routines() ->
                                                 [[wfd, i64, [load, i64, ['i64->ptr', cur], 16]]],
                                                 ['call-void', "rt_acr_reactor_unlink_locked", cur],
                                                 [store, i64, ['i64->ptr', cur], 48, 0],
-                                                [store, i64, ['i64->ptr', cur], 56, 1],
                                                 [store, i64, ['i64->ptr', cur], 0, wake_head],
                                                 ['set!', wake_head, cur],
                                                 ['call-void', "rt_acr_reactor_rearm_or_del_locked", epfd, wfd]
@@ -480,7 +481,6 @@ xa_acr_reactor_core_routines() ->
                                                                                 progn,
                                                                                 ['call-void', "rt_acr_reactor_unlink_locked", c2],
                                                                                 [store, i64, ['i64->ptr', c2], 48, rev],
-                                                                                ['store-rel', i64, ['i64->ptr', c2], 56, 1],
                                                                                 [store, i64, ['i64->ptr', c2], 0, w_ready],
                                                                                 ['set!', w_ready, c2]
                                                                             ]
@@ -2277,7 +2277,8 @@ xa_acr_reactor_rt_dep_sigs(Sigs) ->
     _Th1 = Sigs,
     _Th2 = xa_sb_put("rt_acr_current_actor", ["i64"], _Th1),
     _Th3 = xa_sb_put("rt_acr_park_wait_io", nil, _Th2),
-    xa_sb_put("rt_acr_wake_from_io", nil, _Th3).
+    _Th4 = xa_sb_put("rt_acr_wake_from_io", nil, _Th3),
+    xa_sb_put("rt_acr_desc_release", nil, _Th4).
 
 %% Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 %% ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.

@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 14 effectful]
-% effects: spawn=4
+% [Alien pure view (erlang) | 23 fns, 0 structs | 15 effectful]
+% effects: spawn=3
 -module(acr_supervisor).
 -export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, start_supervisor_opts/4, start_supervisor/3]).
 
@@ -66,6 +66,17 @@ trap_exit(Flag) ->
 exit_actor(P, Reason) ->
     a___acr_rt_exit_signal(P, Reason).
 
+%% Gate the child until its link is installed, even if its body exits immediately.
+% local
+% !caps: (!actors !dyn)
+% -spec sup_spawn_child(any(), any()) -> pid().
+sup_spawn_child(Fn, Args) ->
+    P = spawn(fun() -> al_apply(fun() -> receive AlMsg_1 -> AlMsg_1 end,
+    al_apply(Fn, Args) end, nil) end),
+    link_2(P),
+    (P ! start),
+    P.
+
 %% Spawn and link every child spec (list id fn args), returning list of (list pid id fn args).
 % local
 % !caps: (!actors !dyn)
@@ -77,8 +88,7 @@ sup_spawn_all(Specs, Acc) ->
             Cid = al_nth(0, Sp),
             Cfn = al_nth(1, Sp),
             Cargs = al_nth(2, Sp),
-            Cpid = spawn(fun() -> al_apply(Cfn, Cargs) end),
-            link_2(Cpid),
+            Cpid = sup_spawn_child(Cfn, Cargs),
             sup_spawn_all(al_cdr(Specs), al_cons([Cpid, Cid, Cfn, Cargs], Acc))
     end.
 
@@ -263,9 +273,8 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds) ->
                                     sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, MaxSeconds);
                                     false -> Cfn = al_nth(2, Entry),
                                     Cargs = al_nth(3, Entry),
-                                    NewPid = spawn(fun() -> al_apply(Cfn, Cargs) end),
+                                    NewPid = sup_spawn_child(Cfn, Cargs),
                                     NextChildren_2 = sup_replace_child(Children, DeadPid, NewPid, nil),
-                                    link_2(NewPid),
                                     (Parent ! ['child-restarted', Cid, DeadPid, NewPid, RecentCount]),
                                     sup_loop(Parent, Strategy, NextChildren_2, Recent, MaxRestarts, MaxSeconds)
                                 end
