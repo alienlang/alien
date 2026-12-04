@@ -715,7 +715,8 @@ pub mod acr_net {
         if (pos >= n) {
             bytes_concat(reverse(cons(bytes_byte(0), acc)))
         } else {
-            let dot = bytes_find_byte(s, pos, 46);
+            let dot0 = bytes_find_byte(s, pos, 46);
+            let dot = (if ((dot0 >= 0) && (dot0 < n)) { dot0 } else { -1 });
             let end = (if (dot < 0) { n } else { dot });
             let llen = al_wrap((end - pos));
             if ((llen <= 0) || (llen > 63)) {
@@ -734,12 +735,12 @@ pub mod acr_net {
         }
     }
 
-    /// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
+    /// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels.
     // local
     fn dns_encode_qname(host: String) -> Option<String> {
         let n0 = host.len();
         let n = (if ((n0 > 0) && (al_at(host, al_wrap((n0 - 1))) == 46)) { al_wrap((n0 - 1)) } else { n0 });
-        if ((n <= 0) || (n > 253)) {
+        if ((n <= 0) || (n > 253) || (al_at(host, al_wrap((n - 1))) == 46)) {
             None
         } else {
             dns_encode_labels(host, 0, n, None)
@@ -769,10 +770,10 @@ pub mod acr_net {
         }
     }
 
-    /// Validate a DNS name chain at off with bounded compression pointer jumps (max 16) to prevent loops.
+    /// Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
     // local
     fn dns_validate_name(pkt: String, off: i64, plen: i64, jumps: i64) -> bool {
-        if ((off < 0) || (off >= plen) || (jumps > 16)) {
+        if ((off < 12) || (off >= plen) || (jumps > 16)) {
             None
         } else {
             let b = al_at(pkt, off);
@@ -801,7 +802,7 @@ pub mod acr_net {
     /// Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1.
     // local
     fn dns_skip_name(pkt: String, off: i64, plen: i64, jumps: i64) -> i64 {
-        if ((off < 0) || (off >= plen) || (jumps > 16)) {
+        if ((off < 12) || (off >= plen) || (jumps > 16)) {
             -1
         } else {
             let b = al_at(pkt, off);
@@ -917,6 +918,7 @@ pub mod acr_net {
     }
 
     /// Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
+    /// Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
     // local
     fn dns_parse_answers(pkt: String, off: i64, plen: i64, rem: i64, want_qtype: i64, acc: Vec<String>) -> Vec<String> {
         if (rem <= 0) {
@@ -924,7 +926,7 @@ pub mod acr_net {
         } else {
             let off1 = dns_skip_name(pkt, off, plen, 0);
             if ((off1 < 0) || (al_wrap((off1 + 10)) > plen)) {
-                reverse(acc)
+                None
             } else {
                 let rtype = dns_read_u16(pkt, off1);
                 let rclass = dns_read_u16(pkt, al_wrap((off1 + 2)));
@@ -932,7 +934,7 @@ pub mod acr_net {
                 let rdata = al_wrap((off1 + 10));
                 let next = al_wrap((rdata + rdlen));
                 if (next > plen) {
-                    reverse(acc)
+                    None
                 } else {
                     let acc1 = (if ((rclass == 1) && (rtype == 1) && (rdlen == 4) && ((want_qtype == 0) || (want_qtype == 1))) { {
                         let ip = dns_fmt_ipv4_rdata(pkt, rdata);
@@ -956,6 +958,7 @@ pub mod acr_net {
     }
 
     /// Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
+    /// Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
     // local
     fn dns_parse_response(pkt: String, expected_txid: i64, want_qtype: i64) -> Option<DnsParsedResp> {
         let plen = pkt.len();
@@ -966,7 +969,7 @@ pub mod acr_net {
             let flags = dns_read_u16(pkt, 2);
             if ((!(txid == expected_txid)) || ((flags & 32768) == 0)) {
                 None
-            } else if (!((flags & 15) == 0)) {
+            } else if ((!((flags & 15) == 0)) || (!((flags & 512) == 0))) {
                 cons(sym("ok"), None)
             } else {
                 let qdcount = dns_read_u16(pkt, 4);
@@ -1170,7 +1173,8 @@ pub mod acr_net {
         }
     }
 
-    /// Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds.
+    /// Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds,
+    /// splitting the remaining timeout budget across all remaining servers so failover can proceed.
     // local
     // !caps: !io
     fn dns_try_servers(host: String, servers: Vec<String>, deadline_ns: i64) -> Vec<String> {
@@ -1181,14 +1185,17 @@ pub mod acr_net {
             if (rem_ns <= 0) {
                 None
             } else {
-                let per_ms0 = al_wrap(al_div(al_wrap((rem_ns + 1999999)), 2000000));
+                let nsrv = servers.len();
+                let slots4 = al_wrap((nsrv * 2));
+                let per_ms0 = al_wrap(al_div(al_wrap((rem_ns + al_wrap((al_wrap((slots4 * 1000000)) - 1)))), al_wrap((slots4 * 1000000))));
                 let per_ms = (if (per_ms0 < 1) { 1 } else { per_ms0 });
                 let srv = head(servers);
                 let ips4 = acr_dns_query_server(host, srv, 53, 1, per_ms);
                 let rem2_ns = al_wrap((deadline_ns - sys_time_ns()));
+                let slots6 = al_wrap((slots4 - 1));
                 let ips6 = if (rem2_ns > 0) {
                     {
-                        let m2 = al_wrap(al_div(al_wrap((rem2_ns + 999999)), 1000000));
+                        let m2 = al_wrap(al_div(al_wrap((rem2_ns + al_wrap((al_wrap((slots6 * 1000000)) - 1)))), al_wrap((slots6 * 1000000))));
                         let t2 = (if (m2 < 1) { 1 } else { m2 });
                         acr_dns_query_server(host, srv, 53, 28, t2)
                     }
