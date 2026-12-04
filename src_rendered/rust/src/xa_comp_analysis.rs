@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1888 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1891 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2770,10 +2770,23 @@ pub fn xa_mac_bnd_var(b: Val) -> Val {
 pub fn xa_mac_even_len_p(xs: Val) -> Val {
     if xs.is_none() {
         true
-    } else if tail(xs).is_none() {
+    } else if pairp(xs).is_none() {
+        None
+    } else if pairp(tail(xs)).is_none() {
         None
     } else {
         xa_mac_even_len_p(tail(tail(xs)))
+    }
+}
+
+/// Reverses elements of `xs` onto `acc`, tolerating improper dotted tails without crashing.
+pub fn xa_rev_prepend_safe(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else if pairp(xs) {
+        xa_rev_prepend_safe(tail(xs), cons(head(xs), acc))
+    } else {
+        cons(xs, acc)
     }
 }
 
@@ -2804,21 +2817,35 @@ pub fn xa_mac_has_match_str(hn: Val, args: Val, rem: Val) -> Val {
     } else if ((hn == "map") && al_truthy(xa_mac_even_len_p(args))) {
         true
     } else if ((hn == "let") || (hn == "let*")) {
-        if al_truthy(xa_mac_bnds_typed_p(head(args))) {
+        if pairp(args).is_none() {
+            xa_mac_has_match_loop(rem)
+        } else if al_truthy(xa_mac_bnds_typed_p(head(args))) {
             true
         } else {
-            xa_mac_has_match_loop(xa_rev_prepend(tail(args), xa_push_mc_rhss_safe(head(args), rem)))
+            xa_mac_has_match_loop(xa_rev_prepend_safe(tail(args), xa_push_mc_rhss_safe(head(args), rem)))
         }
     } else if ((hn == "mv-let") || (hn == "lambda")) {
-        xa_mac_has_match_loop(xa_rev_prepend(tail(args), rem))
+        if pairp(args).is_none() {
+            xa_mac_has_match_loop(rem)
+        } else {
+            xa_mac_has_match_loop(xa_rev_prepend_safe(tail(args), rem))
+        }
     } else if (hn == "case") {
-        xa_mac_has_match_loop(cons(head(args), xa_ref_scan_push_case(tail(args), rem)))
+        if pairp(args).is_none() {
+            xa_mac_has_match_loop(rem)
+        } else {
+            xa_mac_has_match_loop(cons(head(args), xa_ref_scan_push_case(tail(args), rem)))
+        }
     } else if (hn == "cond") {
         xa_mac_has_match_loop(xa_leaf_cond_push(args, rem))
     } else if (hn == "__xa_setq") {
-        xa_mac_has_match_loop(cons(nth(1, args), rem))
+        if (pairp(args) && pairp(tail(args))) {
+            xa_mac_has_match_loop(cons(nth(1, args), rem))
+        } else {
+            xa_mac_has_match_loop(rem)
+        }
     } else {
-        xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+        xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
     }
 }
 
@@ -2835,7 +2862,7 @@ pub fn xa_mac_has_match_loop(stk: Val) -> Val {
             let hd = head(expr);
             let args = tail(expr);
             if symbolp(hd).is_none() {
-                xa_mac_has_match_loop(xa_rev_prepend(expr, rem))
+                xa_mac_has_match_loop(xa_rev_prepend_safe(expr, rem))
             } else {
                 let __xar_case_k = hd;
                 if __xar_case_k == sym("match") || __xar_case_k == sym("bind") || __xar_case_k == sym("recv-match") || __xar_case_k == sym("par-let") || __xar_case_k == sym("future") || __xar_case_k == sym("->>") || __xar_case_k == sym("quasiquote") || __xar_case_k == sym("unquote") || __xar_case_k == sym("unquote-splicing") {
@@ -2846,25 +2873,35 @@ pub fn xa_mac_has_match_loop(stk: Val) -> Val {
                     if al_truthy(xa_mac_even_len_p(args)) {
                         true
                     } else {
-                        xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+                        xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
                     }
                 } else if __xar_case_k == sym("let") || __xar_case_k == sym("let*") {
-                    if al_truthy(xa_mac_bnds_typed_p(head(args))) {
+                    if pairp(args).is_none() {
+                        xa_mac_has_match_loop(rem)
+                    } else if al_truthy(xa_mac_bnds_typed_p(head(args))) {
                         true
                     } else {
-                        xa_mac_has_match_loop(xa_rev_prepend(tail(args), xa_push_mc_rhss_safe(head(args), rem)))
+                        xa_mac_has_match_loop(xa_rev_prepend_safe(tail(args), xa_push_mc_rhss_safe(head(args), rem)))
                     }
                 } else if __xar_case_k == sym("mv-let") || __xar_case_k == sym("lambda") {
-                    xa_mac_has_match_loop(xa_rev_prepend(tail(args), rem))
+                    if pairp(args).is_none() {
+                        xa_mac_has_match_loop(rem)
+                    } else {
+                        xa_mac_has_match_loop(xa_rev_prepend_safe(tail(args), rem))
+                    }
                 } else if __xar_case_k == sym("case") {
-                    xa_mac_has_match_loop(cons(head(args), xa_ref_scan_push_case(tail(args), rem)))
+                    if pairp(args).is_none() {
+                        xa_mac_has_match_loop(rem)
+                    } else {
+                        xa_mac_has_match_loop(cons(head(args), xa_ref_scan_push_case(tail(args), rem)))
+                    }
                 } else if __xar_case_k == sym("cond") {
                     xa_mac_has_match_loop(xa_leaf_cond_push(args, rem))
                 } else {
                     let raw = hd.to_string();
                     let n = raw.len();
                     if ((n < 3) || (n > 16)) {
-                        xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+                        xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
                     } else {
                         match al_at(raw, 0) {
                             95 | 66 | 67 | 70 | 76 | 77 | 80 | 81 | 82 | 85 => {
@@ -2874,11 +2911,11 @@ pub fn xa_mac_has_match_loop(stk: Val) -> Val {
                                 if al_truthy(xa_str_has_upper_p(raw, 1, n)) {
                                     xa_mac_has_match_str(string_downcase(raw), args, rem)
                                 } else {
-                                    xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+                                    xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
                                 }
                             }
                             _ => {
-                                xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+                                xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
                             }
                         }
                     }
@@ -3520,6 +3557,7 @@ pub fn xa_mac_collect_hdrs(forms: Val, stbl: Val, alltp: Val) -> Val {
                     let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                     let nstr = nth(0, hinfo);
                     let _bchk = xa_chk_user_type_name(nstr, "Struct error");
+                    let _dupchk = (if (!(xa_sb_has_p(concat("__data_type:", nstr), stbl)).is_none()) { panic!("{}", concat("Struct error: type ", concat(nstr, " conflicts with existing data type"))) } else { (if (!(xa_sb_has_p(concat("__typ_decl:", nstr), stbl)).is_none()) { panic!("{}", concat("Struct error: duplicate struct type ", nstr)) } else { true }) });
                     let ntparams = nth(1, hinfo);
                     let tparams = nth(2, hinfo);
                     let st1 = xa_avl_put(concat("__typ_decl:", nstr), vec![None, ntparams, tparams], stbl);
@@ -3536,6 +3574,8 @@ pub fn xa_mac_collect_hdrs(forms: Val, stbl: Val, alltp: Val) -> Val {
                     let tparams = nth(2, hinfo);
                     if (!(xa_sb_has_p(concat("__data_type:", tname), stbl)).is_none()) {
                         panic!("{}", concat("Data error: duplicate data type ", tname));
+                    } else if (!(xa_sb_has_p(concat("__typ_decl:", tname), stbl)).is_none()) {
+                        panic!("{}", concat("Data error: type ", concat(tname, " conflicts with existing struct type")));
                     } else {
                         let base = xa_data_alloc_base_tag(tname, stbl);
                         let st0 = xa_avl_put(concat("__data_base:", base.to_string()), tname, stbl);
@@ -6316,9 +6356,11 @@ pub fn xa_mac_parse_recv_raw(clauses: Val, seen_after: Val, pcls: Val, after_spe
         } else {
             vec![reverse(pcls), seen_after, after_spec]
         }
+    } else if pairp(clauses).is_none() {
+        panic!("{}", "Malformed recv-match: improper argument list");
     } else {
         let cl = head(clauses);
-        if pairp(cl).is_none() {
+        if (pairp(cl).is_none() || xa_proper_list_p(cl).is_none()) {
             panic!("{}", "recv-match: invalid clause");
         } else if al_truthy(seen_after) {
             panic!("{}", "recv-match: :after clause must be last");
@@ -7616,6 +7658,28 @@ pub fn xa_chk_push_exprs(xs: Val, istop: Val, acc: Val) -> Val {
     }
 }
 
+/// Pushes all elements of a proper expression list onto the validation worklist, rejecting dotted tails.
+pub fn xa_chk_push_proper_list(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else if pairp(xs) {
+        xa_chk_push_proper_list(tail(xs), cons(head(xs), acc))
+    } else {
+        panic!("{}", "Malformed expression: improper argument list");
+    }
+}
+
+/// Pushes expressions of a proper list tagged with top-level flag onto the validation stack, rejecting dotted tails.
+pub fn xa_chk_push_proper_exprs(xs: Val, istop: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else if pairp(xs) {
+        xa_chk_push_proper_exprs(tail(xs), istop, cons(cons(head(xs), istop), acc))
+    } else {
+        panic!("{}", "Malformed expression: improper argument list");
+    }
+}
+
 /// Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
 pub fn xa_chk_decl_loop(dstk: Val) -> Val {
     if dstk.is_none() {
@@ -8007,7 +8071,7 @@ pub fn xa_chk_plen(xs: Val, n: Val) -> Val {
 
 /// Identifies special forms whose argument list shape and arity are strictly checked before expansion.
 pub fn xa_chk_shape_special_p(hn: Val) -> Val {
-    xa_str_in(hn, "if", "let", "par-let", "let*", "quote", "setq", "while", "lambda", "bind", "mv-let", "case", "cond", "defvar", "match", "def", "defun", "def-", "defun-local", "return-val", "progn", "and", "or", "with-arena", "catch-return", "values", "future", "->>", "quasiquote", "unquote", "unquote-splicing")
+    xa_str_in(hn, "if", "let", "par-let", "let*", "quote", "setq", "while", "lambda", "bind", "mv-let", "case", "cond", "defvar", "match", "recv-match", "def", "defun", "def-", "defun-local", "return-val", "progn", "and", "or", "with-arena", "catch-return", "values", "future", "->>", "quasiquote", "unquote", "unquote-splicing")
 }
 
 /// Validates that a `let`/`let*`/`par-let` binding list is a proper list of 2-element `(binder init)` pairs.
@@ -8121,6 +8185,12 @@ pub fn xa_chk_shape_form_b(hn: Val, args: Val, n: Val) -> Val {
             panic!("{}", "match requires a scrutinee expression");
         } else {
             xa_chk_shape_match_cls(tail(args))
+        }
+    } else if (hn == "recv-match") {
+        if (n < 1) {
+            panic!("{}", "recv-match: expected at least one clause");
+        } else {
+            xa_chk_shape_match_cls(args)
         }
     } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
         if ((n >= 3) && symbolp(head(args)) && head(args).is_none().is_none()) {
@@ -8451,7 +8521,7 @@ pub fn xa_chk_internal_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val,
     } else if (al_truthy(istop) && (hn == "export")) {
         xa_check_internal_loop(xa_chk_syms_or_exprs(args, None, rem), allow_stash)
     } else {
-        xa_check_internal_loop(xa_chk_push_exprs(args, None, rem), allow_stash)
+        xa_check_internal_loop(xa_chk_push_proper_exprs(args, None, rem), allow_stash)
     }
 }
 
@@ -8479,7 +8549,7 @@ pub fn xa_check_internal_loop(stk: Val, allow_stash: Val) -> Val {
             if symbolp(hd) {
                 xa_chk_internal_form(hd, string_downcase(hd.to_string()), tail(expr), istop, rem, allow_stash)
             } else {
-                xa_check_internal_loop(xa_chk_push_exprs(expr, None, rem), allow_stash)
+                xa_check_internal_loop(xa_chk_push_proper_exprs(expr, None, rem), allow_stash)
             }
         }
     }
@@ -15373,11 +15443,11 @@ pub fn xa_fe_scan_expr(stk: Val, flags: Val) -> Val {
                     let raw = hd.to_string();
                     let n = raw.len();
                     if (n == 0) {
-                        xa_fe_scan_expr(xa_chk_push_list(args, rem), flags)
+                        xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
                     } else if (al_at(raw, 0) == 95) {
                         xa_fe_scan_expr(rem, xa_fe_scan_form(hd, string_downcase(raw), args, None, None, flags))
                     } else if ((n < 2) || (n > 16)) {
-                        xa_fe_scan_expr(xa_chk_push_list(args, rem), flags)
+                        xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
                     } else {
                         match al_at(raw, 0) {
                             65 | 66 | 67 | 68 | 69 | 70 | 73 | 76 | 77 | 79 | 80 | 81 | 82 | 83 | 85 | 86 | 87 => {
@@ -15387,17 +15457,17 @@ pub fn xa_fe_scan_expr(stk: Val, flags: Val) -> Val {
                                 if al_truthy(xa_str_has_upper_p(raw, 1, n)) {
                                     xa_fe_scan_expr(rem, xa_fe_scan_form(hd, string_downcase(raw), args, None, None, flags))
                                 } else {
-                                    xa_fe_scan_expr(xa_chk_push_list(args, rem), flags)
+                                    xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
                                 }
                             }
                             _ => {
-                                xa_fe_scan_expr(xa_chk_push_list(args, rem), flags)
+                                xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
                             }
                         }
                     }
                 }
             } else {
-                xa_fe_scan_expr(xa_chk_push_list(expr, rem), flags)
+                xa_fe_scan_expr(xa_chk_push_proper_list(expr, rem), flags)
             }
         }
     }
@@ -15575,11 +15645,11 @@ pub fn xa_fe_scan_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flag
         (hn == "unquote") ||
         (hn == "unquote-splicing") ||
         ((hn == "map") && al_truthy(xa_mac_even_len_p(args)))) {
-        xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), xa_fe_flag_set(flags, 4, true))
+        xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), xa_fe_flag_set(flags, 4, true))
     } else if (hn == "with-arena") {
-        xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), xa_fe_flag_set(flags, 8, true))
+        xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), xa_fe_flag_set(flags, 8, true))
     } else {
-        xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), flags)
+        xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), flags)
     }
 }
 
@@ -15673,13 +15743,13 @@ pub fn xa_fe_scan_loop(stk: Val, flags: Val) -> Val {
                     let raw = hd.to_string();
                     let n = raw.len();
                     if ((n > 0) && (!(al_at(raw, 0) == 95)) && (xa_str_has_upper_p(raw, 0, n)).is_none()) {
-                        xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), flags)
+                        xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), flags)
                     } else {
                         xa_fe_scan_form(hd, string_downcase(raw), args, istop, rem, flags)
                     }
                 }
             } else {
-                xa_fe_scan_loop(xa_chk_push_exprs(expr, None, rem), flags)
+                xa_fe_scan_loop(xa_chk_push_proper_exprs(expr, None, rem), flags)
             }
         }
     }
