@@ -45,6 +45,14 @@
   (def- hex-nibble ((v i64)) -> str
     (string-ref "0123456789abcdef" (fxand v 15)))
 
+  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string.
+  (def- u16-to-hex4 ((v i64)) -> str
+    (let ((u (fxand v 65535)))
+      (cat (hex-nibble (fxshr u 12))
+           (hex-nibble (fxshr u 8))
+           (hex-nibble (fxshr u 4))
+           (hex-nibble u))))
+
   ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
   (def- u32-to-hex8 ((v i64)) -> str
     (let ((u (num/u32-mask v)))
@@ -69,6 +77,10 @@
   ;; Formats a scalar value for the V1 FILL or KERNEL_LAUNCH wire protocol.
   (def- format-wire-scalar ((dt sym) (val any)) -> (pair sym str)
     (cond
+      ((eq dt 'f16)
+       (cons 'ok (cat "0x" (u16-to-hex4 (bc/f16-to-bits (to-f64 val))))))
+      ((eq dt 'bf16)
+       (cons 'ok (cat "0x" (u16-to-hex4 (bc/bf16-to-bits (to-f64 val))))))
       ((eq dt 'f32)
        (cons 'ok (cat "0x" (u32-to-hex8 (bc/f32-to-bits (to-f64 val))))))
       ((eq dt 'f64)
@@ -76,13 +88,12 @@
          (cons 'ok (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits))))))
       ((eq dt 'bool)
        (cons 'ok (if (or (null val) (and (numberp val) (fx= val 0))) "0" "1")))
-      ((or (eq dt 'bf16) (eq dt 'f16))
-       (cons 'err (cat "format-wire-scalar: unsupported dtype: " (str dt))))
       (t (cons 'ok (str val)))))
 
   ;; Formats the zero scalar literal for allocating a kernel output buffer via FILL.
   (def- format-zero-scalar ((dt sym)) -> (pair sym str)
     (cond
+      ((or (eq dt 'f16) (eq dt 'bf16)) (cons 'ok "0x0000"))
       ((eq dt 'f32) (cons 'ok "0x00000000"))
       ((eq dt 'f64) (cons 'ok "0x0000000000000000"))
       ((eq dt 'bool) (cons 'ok "0"))
@@ -93,6 +104,8 @@
   ;; Formats the unit (1) scalar literal for CUDA arange step arguments.
   (def- format-one-scalar ((dt sym)) -> (pair sym str)
     (cond
+      ((eq dt 'f16) (cons 'ok "0x3c00"))
+      ((eq dt 'bf16) (cons 'ok "0x3f80"))
       ((eq dt 'f32) (cons 'ok "0x3f800000"))
       ((eq dt 'f64) (cons 'ok "0x3ff0000000000000"))
       ((eq dt 'bool) (cons 'ok "1"))
