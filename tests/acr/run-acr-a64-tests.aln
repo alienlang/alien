@@ -146,8 +146,6 @@
       (record-fail tly "xa-acr-selftest-a64"
         (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
 
-;; Compile and run one module-importing AArch64 ACR fixture (t12, t13) via build/alien --acr --target aarch64-linux --lib-dir lib.
-
 ;; Return (fixture . expected-message) cases for forged or malformed __acr_rt_* hook stubs that acr-pass must reject
 ;; for their own reason on AArch64 too (wrong arity, unboxed f64 ABI, missing capability, first-class use).
 (def- a64-hook-negative-cases () -> (list any)
@@ -185,22 +183,40 @@
                    (record-fail tly (cat "hook reject: " (car c) " [aarch64]") e2))))
       (run-a64-hook-negatives tly2 acr-comp work-dir (cdr cases)))))
 
-(def- run-a64-lib-case ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (run-a64-lib-case-flags tly acr-comp alien-cli name workers tsecs verbose nil))
+;; How module-importing AArch64 cases build and run: the compilers, the resolved qemu-aarch64 (exported to each fixture
+;; as ALIEN_QEMU_AARCH64 for its child re-execs), the scratch directory, and whether --qemu named that emulator.
+(struct A64LibRun
+  (acr-comp str)
+  (alien-cli (? str))
+  (qemu str)
+  (work-dir str)
+  (explicit bool))
 
-;; Like run-a64-lib-case, passing extra compiler flags (e.g. --strict-types) to build/alien. Exports the qemu-aarch64
-;; build/alien runs under as ALIEN_QEMU_AARCH64 so multi-process fixtures re-exec their child nodes under it too.
-(def- run-a64-lib-case-flags ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)
+;; Compile and run one module-importing AArch64 ACR fixture (t12, t13, ...) through build/alien --acr --lib-dir lib.
+(def- run-a64-lib-case ((tly Tally) (run A64LibRun) (name str) (workers str) (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (run-a64-lib-case-flags tly run name workers tsecs verbose nil))
+
+;; Like run-a64-lib-case, passing extra compiler flags (e.g. --strict-types) to build/alien. build/alien builds and runs
+;; the case under its own qemu-aarch64, unless --qemu named one: then the case is built with --bin and run under it.
+(def- run-a64-lib-case-flags ((tly Tally) (run A64LibRun) (name str) (workers str) (tsecs i64) (verbose bool)
                               (flags StrList)) -> Tally (!io !fs-ro !exec)
   (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
-         (label (cat name " [aarch64 O1 via alien --acr" (if (null flags) "" " --strict-types") " --lib-dir lib]"))
-         (qemu (resolve-qemu nil))
-         (env (if (null qemu) nil (list (cons "ALIEN_QEMU_AARCH64" qemu))))
+         (qemu (a64librun-qemu run))
+         (explicit (a64librun-explicit run))
+         (label (cat name " [aarch64 O1 via alien --acr" (if (null flags) "" " --strict-types") " --lib-dir lib"
+                     (if explicit ", run under --qemu" "") "]"))
+         (build (append (list (a64librun-alien-cli run) "--acr" "--target" "aarch64-linux"
+                              "--compiler" (a64librun-acr-comp run))
+                        (append flags (list "--lib-dir" "lib"))))
+         (qenv (list (cons "ALIEN_QEMU_AARCH64" qemu)))
          (t0 (sys-time-ns))
-         (rr (sh/exec-timeout tsecs env
-               (append (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp)
-                       (append flags (list "--lib-dir" "lib" "--acr-workers" workers "--file" src)))
-               ""))
+         (rr (if explicit
+               (let* ((bin (sh/abs-path (sh/path-join (a64librun-work-dir run) (cat name "_a64_lib"))))
+                      (cr (sh/exec-timeout 120 nil (append build (list "--file" src "--bin" bin)) "")))
+                 (if (fx= (at cr 0) 0)
+                   (run-a64-bin qemu bin nil (cons (cons "ALIEN_ACR_WORKERS" workers) qenv) tsecs)
+                   (vec (at cr 0) (at cr 1) (cat "build failed: " (at cr 2)))))
+               (sh/exec-timeout tsecs qenv (append build (list "--acr-workers" workers "--file" src)) "")))
          (t1 (sys-time-ns))
          (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
          (rc (at rr 0))
@@ -220,12 +236,14 @@
 
 ;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
 (def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
-  (let* ((qemu (resolve-qemu (get opts "qemu")))
+  (let* ((qopt (get opts "qemu"))
+         (explicit-qemu (and (stringp qopt) (fx> (len qopt) 0)))
+         (qemu (resolve-qemu qopt))
          (acr-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
          (alien-cli (resolve-tool (get opts "cli") "alien"))
          (verbose (get opts "verbose")))
     (cond
-      ((or (null qemu) (not (sh/exec-p qemu)))
+      ((or (null qemu) (not (sh/file-p qemu)) (not (sh/exec-p qemu)))
        (progn
          (print-err (cat "ERROR: qemu-aarch64 is missing or not executable: " (if (null qemu) "(not found; pass --qemu)" qemu)))
          1))
@@ -239,6 +257,7 @@
               (w1 (list (cons "ALIEN_ACR_WORKERS" "1")))
               (w2 (list (cons "ALIEN_ACR_WORKERS" "2")))
               (w4 (list (cons "ALIEN_ACR_WORKERS" "4")))
+              (lib-run (make-a64librun acr-comp alien-cli qemu work-dir explicit-qemu))
               (t0 (mk-tally))
               (t1 (run-a64-selftest t0 acr-comp))
               (t2 (run-a64-case t1 acr-comp qemu work-dir "t01_basic_ping_pong" "O1" o1 nil w2 60 verbose))
@@ -259,150 +278,150 @@
               (t14 (run-a64-case t13 acr-comp qemu work-dir "t11_dirty_io_nonblocking" "O1" o1
                      (list "--" "20" "100") w1 90 verbose))
               (t15 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t14 acr-comp alien-cli "t12_links_supervisor" "2" 90 verbose)
+                     (run-a64-lib-case t14 lib-run "t12_links_supervisor" "2" 90 verbose)
                      t14))
               (t16 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t15 acr-comp alien-cli "t13_tcp_epoll_reactor" "2" 90 verbose)
+                     (run-a64-lib-case t15 lib-run "t13_tcp_epoll_reactor" "2" 90 verbose)
                      t15))
               (t17 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t16 acr-comp alien-cli "t14_kill_during_io" "4" 90 verbose)
+                     (run-a64-lib-case t16 lib-run "t14_kill_during_io" "4" 90 verbose)
                      t16))
               (t18 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t17 acr-comp alien-cli "t15_acr_par_future" "4" 90 verbose)
+                     (run-a64-lib-case t17 lib-run "t15_acr_par_future" "4" 90 verbose)
                      t17))
               (t19 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t18 acr-comp alien-cli "t16_acr_http" "2" 90 verbose)
+                     (run-a64-lib-case t18 lib-run "t16_acr_http" "2" 90 verbose)
                      t18))
               (t20 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t19 acr-comp alien-cli "t17_acr_net_udp_dns_v6" "2" 90 verbose)
+                     (run-a64-lib-case t19 lib-run "t17_acr_net_udp_dns_v6" "2" 90 verbose)
                      t19))
               (t21 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t20 acr-comp alien-cli "t18_acr_proc_readline" "1" 90 verbose)
+                     (run-a64-lib-case t20 lib-run "t18_acr_proc_readline" "1" 90 verbose)
                      t20))
               (t22 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t21 acr-comp alien-cli "t19_acr_bugs_regress" "2" 90 verbose)
+                     (run-a64-lib-case t21 lib-run "t19_acr_bugs_regress" "2" 90 verbose)
                      t21))
               (t23 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t22 acr-comp alien-cli "t_bug_m4_acr_concurrency" "4" 90 verbose)
+                     (run-a64-lib-case t22 lib-run "t_bug_m4_acr_concurrency" "4" 90 verbose)
                      t22))
               (t24 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t23 acr-comp alien-cli "t20_acr_hardening_regress" "2" 120 verbose)
+                     (run-a64-lib-case t23 lib-run "t20_acr_hardening_regress" "2" 120 verbose)
                      t23))
               (t25 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t24 acr-comp alien-cli "t20_acr_dist_nodes" "4" 90 verbose)
+                     (run-a64-lib-case t24 lib-run "t20_acr_dist_nodes" "4" 90 verbose)
                      t24))
               (t26 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t25 acr-comp alien-cli "t21_acr_tls_https" "4" 120 verbose
+                     (run-a64-lib-case-flags t25 lib-run "t21_acr_tls_https" "4" 120 verbose
                        (list "--strict-types"))
                      t25))
               (t27 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t26 acr-comp alien-cli "t22_acr_wave_t7_types" "4" 90 verbose
+                     (run-a64-lib-case-flags t26 lib-run "t22_acr_wave_t7_types" "4" 90 verbose
                        (list "--strict-types"))
                      t26))
               (t28 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t27 acr-comp alien-cli "t21_tc_lifetime_stress" "4" 180 verbose)
+                     (run-a64-lib-case t27 lib-run "t21_tc_lifetime_stress" "4" 180 verbose)
                      t27))
               (t29 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t28 acr-comp alien-cli "t24_acr_kill_handles_http_regress" "2" 180 verbose)
+                     (run-a64-lib-case t28 lib-run "t24_acr_kill_handles_http_regress" "2" 180 verbose)
                      t28))
               (t30 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t29 acr-comp alien-cli "t25_reactor_dio_handoff" "2" 120 verbose)
+                     (run-a64-lib-case t29 lib-run "t25_reactor_dio_handoff" "2" 120 verbose)
                      t29))
               (t31 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t30 acr-comp alien-cli "t26_acr_strict_libs" "2" 120 verbose
+                     (run-a64-lib-case-flags t30 lib-run "t26_acr_strict_libs" "2" 120 verbose
                        (list "--strict-types"))
                      t30))
               (t32 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t31 acr-comp alien-cli "t27_recv_match_tco" "4" 120 verbose
+                     (run-a64-lib-case-flags t31 lib-run "t27_recv_match_tco" "4" 120 verbose
                        (list "--strict-types"))
                      t31))
               (t33 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t32 acr-comp alien-cli "t28_acr_tls_ca_p256" "4" 180 verbose
+                     (run-a64-lib-case-flags t32 lib-run "t28_acr_tls_ca_p256" "4" 180 verbose
                        (list "--strict-types"))
                      t32))
               (t34 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t33 acr-comp alien-cli "t_huntlib_supervisor" "4" 90 verbose
+                     (run-a64-lib-case-flags t33 lib-run "t_huntlib_supervisor" "4" 90 verbose
                        (list "--strict-types"))
                      t33))
               (t35 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t34 acr-comp alien-cli "t_huntlib_net_dns" "4" 90 verbose
+                     (run-a64-lib-case-flags t34 lib-run "t_huntlib_net_dns" "4" 90 verbose
                        (list "--strict-types"))
                      t34))
               (t36 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t35 acr-comp alien-cli "t_huntlib_http" "2" 90 verbose)
+                     (run-a64-lib-case t35 lib-run "t_huntlib_http" "2" 90 verbose)
                      t35))
               (t37 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t36 acr-comp alien-cli "t_huntlib_tls" "2" 120 verbose
+                     (run-a64-lib-case-flags t36 lib-run "t_huntlib_tls" "2" 120 verbose
                        (list "--strict-types"))
                      t36))
               (t38 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t37 acr-comp alien-cli "t_hunta64_guard_frame" "4" 90 verbose)
+                     (run-a64-lib-case t37 lib-run "t_hunta64_guard_frame" "4" 90 verbose)
                      t37))
               (t39 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t38 acr-comp alien-cli "t29_acr_ws_https" "4" 180 verbose
+                     (run-a64-lib-case-flags t38 lib-run "t29_acr_ws_https" "4" 180 verbose
                        (list "--strict-types"))
                      t38))
               (t40 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t39 acr-comp alien-cli "t30_acr_dist_v2" "4" 180 verbose
+                     (run-a64-lib-case-flags t39 lib-run "t30_acr_dist_v2" "4" 180 verbose
                        (list "--strict-types"))
                      t39))
               (t41 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t40 acr-comp alien-cli "t_hunt2a_kill_io_hang" "4" 90 verbose)
+                     (run-a64-lib-case t40 lib-run "t_hunt2a_kill_io_hang" "4" 90 verbose)
                      t40))
               (t42 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t41 acr-comp alien-cli "t_hunt2a_kill_read_hang" "4" 90 verbose)
+                     (run-a64-lib-case t41 lib-run "t_hunt2a_kill_read_hang" "4" 90 verbose)
                      t41))
               (t43 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t42 acr-comp alien-cli "t_hunt2b_http_te_token" "2" 90 verbose
+                     (run-a64-lib-case-flags t42 lib-run "t_hunt2b_http_te_token" "2" 90 verbose
                        (list "--strict-types"))
                      t42))
               (t44 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t43 acr-comp alien-cli "t_hunt2b_tls_empty_ca" "2" 120 verbose
+                     (run-a64-lib-case-flags t43 lib-run "t_hunt2b_tls_empty_ca" "2" 120 verbose
                        (list "--strict-types"))
                      t43))
               (t45 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t44 acr-comp alien-cli "t_hunt2b_tls_sni_crlf" "2" 90 verbose
+                     (run-a64-lib-case-flags t44 lib-run "t_hunt2b_tls_sni_crlf" "2" 90 verbose
                        (list "--strict-types"))
                      t44))
               (t46 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t45 acr-comp alien-cli "t_hunt2b_tls_san_ipv6_dns" "2" 120 verbose
+                     (run-a64-lib-case-flags t45 lib-run "t_hunt2b_tls_san_ipv6_dns" "2" 120 verbose
                        (list "--strict-types"))
                      t45))
               (t47 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t46 acr-comp alien-cli "t_hunt2b_tls_chain_time" "2" 120 verbose
+                     (run-a64-lib-case-flags t46 lib-run "t_hunt2b_tls_chain_time" "2" 120 verbose
                        (list "--strict-types"))
                      t46))
               (t48 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t47 acr-comp alien-cli "t_hunt3a_refcount_cap" "4" 90 verbose)
+                     (run-a64-lib-case t47 lib-run "t_hunt3a_refcount_cap" "4" 90 verbose)
                      t47))
               (t49 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t48 acr-comp alien-cli "t_hunt3a_ws_close_code" "4" 90 verbose)
+                     (run-a64-lib-case t48 lib-run "t_hunt3a_ws_close_code" "4" 90 verbose)
                      t48))
               (t50 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t49 acr-comp alien-cli "t_hunt3b_kill_proc_read" "4" 90 verbose)
+                     (run-a64-lib-case t49 lib-run "t_hunt3b_kill_proc_read" "4" 90 verbose)
                      t49))
               (t51 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t50 acr-comp alien-cli "t_hunt4c_x509_usage" "2" 120 verbose
+                     (run-a64-lib-case-flags t50 lib-run "t_hunt4c_x509_usage" "2" 120 verbose
                        (list "--strict-types"))
                      t50))
               (t52 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t51 acr-comp alien-cli "t26_acr_dist_hook_audit" "4" 120 verbose)
+                     (run-a64-lib-case t51 lib-run "t26_acr_dist_hook_audit" "4" 120 verbose)
                      t51))
               (t53 (run-a64-hook-negatives t52 acr-comp work-dir (a64-hook-negative-cases)))
               (w1-64k (list (cons "ALIEN_ACR_WORKERS" "1") (cons "ALIEN_ACR_STACK_KB" "64")))
               (t54 (run-a64-case t53 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O1" o1 nil w1-64k 90 verbose))
               (t55 (run-a64-case t54 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O2" o2 nil w1-64k 90 verbose))
               (t56 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t55 acr-comp alien-cli "t_hunt14_kill_proc_line" "4" 90 verbose)
+                     (run-a64-lib-case t55 lib-run "t_hunt14_kill_proc_line" "4" 90 verbose)
                      t55))
               (t57 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t56 acr-comp alien-cli "t_hunt14_proc_pgrp" "4" 90 verbose)
+                     (run-a64-lib-case t56 lib-run "t_hunt14_proc_pgrp" "4" 90 verbose)
                      t56))
               (t58 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t57 acr-comp alien-cli "t29_acr_kind_guard_fold" "4" 120 verbose)
+                     (run-a64-lib-case t57 lib-run "t29_acr_kind_guard_fold" "4" 120 verbose)
                      t57))
               (t59 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t58 acr-comp alien-cli "t_r12_acr_kill_handoff" "4" 90 verbose)
+                     (run-a64-lib-case t58 lib-run "t_r12_acr_kill_handoff" "4" 90 verbose)
                      t58)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t59 0))
                      " FAIL=" (str (at t59 1)) " SKIP=" (str (at t59 2)) " ==="))
@@ -414,7 +433,7 @@
     (list "acr-compiler" 'str nil nil "Override build/alien-compiler ELF path")
     (list "stock-compiler" 'str nil nil "Path to alien-compiler binary (default: build/alien-compiler)")
     (list "cli" 'str nil nil "Path to alien CLI binary (default: build/alien)")
-    (list "qemu" 'str nil nil "Path to qemu-aarch64 user-mode emulator (default: found like build/alien finds it)")
+    (list "qemu" 'str nil nil "Path to qemu-aarch64 (default: found like build/alien finds it); also runs the build/alien cases")
     (list "work-dir" 'str nil nil "Scratch output directory (auto-created temp dir if omitted)")
     (list "keep-tmp" 'flag nil nil "Keep auto-created temporary scratch directory on exit")
     (list "verbose" 'flag "-v" nil "Print extra fixture diagnostics on pass")))

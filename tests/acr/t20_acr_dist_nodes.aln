@@ -36,23 +36,60 @@
         (sub buf (fx+ i (len prefix)) end)
         (environ-find buf prefix (fx+ end 1))))))
 
-;; qemu-aarch64 that re-executes an AArch64 build of this test: the absolute path run-acr-a64-tests.aln exports as
-;; ALIEN_QEMU_AARCH64, else the conventional /usr/local/bin install.
-(def- qemu-aarch64-path () -> str (!fs-ro !try)
-  (let* ((r (xa-try (lambda () (read-file "/proc/self/environ"))))
-         (v (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)))
-              (environ-find (at r 1) "ALIEN_QEMU_AARCH64=" 0)
-              nil)))
-    (if (and (stringp v) (fx> (len v) 1) (fx= (byte v 0) 47)) v "/usr/local/bin/qemu-aarch64")))
+;; Whether p[seg, end) is a real path segment: non-empty and neither "." nor "..".
+(def- qemu-seg-ok-p ((p str) (seg i64) (end i64)) -> bool
+  (let ((s (sub p seg end)))
+    (not (or (fx= (len s) 0) (equal s ".") (equal s "..")))))
 
-;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 when running an AArch64 ELF on x86-64).
-(def- self-exec-prefix ((exe str)) (!fs-ro !try)
+;; Scan p from byte i (seg is where the current segment starts) for control bytes, '=' and bad segments.
+(def- qemu-path-scan ((p str) (i i64) (seg i64)) -> bool
+  (cond
+    ((fx>= i (len p)) (qemu-seg-ok-p p seg i))
+    ((let ((c (byte p i))) (or (fx< c 32) (fx= c 127) (fx= c 61))) nil)
+    ((fx= (byte p i) 47) (if (qemu-seg-ok-p p seg i) (qemu-path-scan p (fx+ i 1) (fx+ i 1)) nil))
+    (t (qemu-path-scan p (fx+ i 1) seg))))
+
+;; Whether p may name a qemu-aarch64 for re-exec: absolute, free of control bytes and of '=' (which /usr/bin/env
+;; would read as an assignment), with no empty, "." or ".." segment.
+(def- qemu-path-syntax-ok-p ((p str)) -> bool
+  (and (fx> (len p) 1) (fx= (byte p 0) 47) (qemu-path-scan p 1 1)))
+
+;; build/alien's POSIX sh trust functions, verbatim from tools/xa_cli.aln xac-sh-trust-fns: chk_hit takes an executable
+;; regular file whose path and readlink -f target pass no_ww and anc_ok, owned by the user when under $HOME.
+(def- qemu-trust-sh () -> str
+  "set -f; unset -f ls id getent readlink printf test 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; under_home() { case \"$HOME\" in /*) ;; *) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _ifs=\"$IFS\"; IFS=:; set -f; for _d in $PATH; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )")
+
+;; Shell program printing the qemu-aarch64 to use: $1 when it names a system-dir qemu or passes chk_hit, else the first
+;; qemu-aarch64 / qemu-aarch64-static that build/alien would pick (system dirs, a verified ~/.local/bin, then $PATH).
+(def- qemu-pick-sh () -> str
+  (cat (qemu-trust-sh)
+       "; case \"$1\" in /usr/bin/qemu-aarch64|/usr/bin/qemu-aarch64-static|/bin/qemu-aarch64|/bin/qemu-aarch64-static|/usr/local/bin/qemu-aarch64|/usr/local/bin/qemu-aarch64-static) if [ -f \"$1\" ] && [ -x \"$1\" ]; then printf '%s' \"$1\"; exit 0; fi;; ?*) if chk_hit \"$1\"; then printf '%s' \"$1\"; exit 0; fi;; esac; nl='\n'; for n in qemu-aarch64 qemu-aarch64-static; do for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$n\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$n\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi;; esac;; esac; if p=$(path_hit \"$n\"); then printf '%s' \"$p\"; exit 0; fi; done; exit 1"))
+
+;; qemu-aarch64 that re-executes an AArch64 build of this test, or nil when there is none: ALIEN_QEMU_AARCH64 (as
+;; run-acr-a64-tests.aln exports it) when it passes qemu-path-syntax-ok-p and the trust check, else build/alien's
+;; discovery. An untrusted override is reported and skipped, never executed.
+(def- qemu-aarch64-path () -> (? str) (!io !fs-ro !exec !try)
+  (let* ((r (xa-try (lambda () (read-file "/proc/self/environ"))))
+         (ov (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)))
+               (environ-find (at r 1) "ALIEN_QEMU_AARCH64=" 0)
+               nil))
+         (cand (if (and (stringp ov) (qemu-path-syntax-ok-p ov)) ov ""))
+         (ex (sys-exec (list "/bin/sh" "-c" (qemu-pick-sh) "_" cand) ""))
+         (hit (if (fx= (car ex) 0) (cadr ex) ""))
+         (q (if (qemu-path-syntax-ok-p hit) hit nil)))
+    (if (and (stringp ov) (fx> (len ov) 0) (not (equal q ov)))
+      (print-err "t20_acr_dist_nodes: ignoring untrusted ALIEN_QEMU_AARCH64")
+      nil)
+    q))
+
+;; Build argv prefix to re-exec this binary: an AArch64 ELF re-runs under the qemu-aarch64 that qemu-aarch64-path
+;; picks, or directly when there is none (a native AArch64 host, or binfmt_misc).
+(def- self-exec-prefix ((exe str)) (!io !fs-ro !exec !try)
   (let* ((r (xa-try (lambda () (read-file exe))))
          (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
-                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
-    (if is-a64
-      (list (qemu-aarch64-path) exe)
-      (list exe))))
+                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183)))
+         (q (if is-a64 (qemu-aarch64-path) nil)))
+    (if (null q) (list exe) (list q exe))))
 
 ;; Listen as node nid on a pseudo-random port in [base, base + 2048), retrying on a fresh port whenever
 ;; the bind fails (another process holds it), and return the bound port.
