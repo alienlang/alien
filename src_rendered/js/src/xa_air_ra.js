@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 669 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 670 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -709,6 +709,30 @@ function xaAirRaSortBy(xs, lt) {
   }
 }
 
+/**
+ * Merge intervals by (start, vreg ID), keeping the left run first on exact ties. This is the hot merge
+ * path; avoid dispatching a comparator closure for each pair of interval heads.
+ */
+// local
+/** @param {readonly unknown[]} a @param {readonly unknown[]} b @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaAirRaIvsortMerge(a, b, acc) {
+  if ((a === null)) {
+    return xaRevPrepend(acc, b);
+  } else if ((b === null)) {
+    return xaRevPrepend(acc, a);
+  } else {
+    const av = head(a);
+    const bv = head(b);
+    const ap = al_vec_ref(av, 2n);
+    const bp = al_vec_ref(bv, 2n);
+    if (((bp < ap) || ((bp === ap) && (al_vec_ref(bv, 0n) < al_vec_ref(av, 0n))))) {
+      return xaAirRaIvsortMerge(a, tail(b), cons(bv, acc));
+    } else {
+      return xaAirRaIvsortMerge(tail(a), b, cons(av, acc));
+    }
+  }
+}
+
 /** Merges adjacent pairs of sorted runs for one bottom-up merge-sort level. */
 /** @param {readonly unknown[]} runs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xaAirRaMsortPass(runs, cmpKind, acc) {
@@ -717,7 +741,15 @@ function xaAirRaMsortPass(runs, cmpKind, acc) {
   } else if ((tail(runs) === null)) {
     return reverse(cons(head(runs), acc));
   } else {
-    return xaAirRaMsortPass(tail(tail(runs)), cmpKind, cons(xaAirRaMsortMerge(head(runs), head(tail(runs)), cmpKind, null), acc));
+    const a = head(runs);
+    const tail_2 = tail(runs);
+    const b = head(tail_2);
+    const ab = (
+      al_eq(cmpKind, sym("iv-start"))
+        ? xaAirRaIvsortMerge(a, b, null)
+        : xaAirRaMsortMerge(a, b, cmpKind, null)
+    );
+    return xaAirRaMsortPass(tail(tail_2), cmpKind, cons(ab, acc));
   }
 }
 
@@ -741,7 +773,7 @@ function xaAirRaSort(xs, cmpKind) {
   } else if (al_eq(cmpKind, sym("int"))) {
     return xaAirRaSortBy(xs, xaAirRaCmpIntLt);
   } else if (al_eq(cmpKind, sym("iv-start"))) {
-    return xaAirRaSortBy(xs, xaAirRaCmpIvStartLt);
+    return xaAirRaMsortOuter(xaAirRaNatRuns(xs, xaAirRaCmpIvStartLt, null), cmpKind);
   } else if (al_eq(cmpKind, sym("pair-car-int"))) {
     return xaAirRaSortBy(xs, xaAirRaCmpPairCarLt);
   } else if (al_eq(cmpKind, sym("str"))) {
@@ -4921,41 +4953,38 @@ function xaAirRaLmKeys(lm) {
 }
 
 /**
- * Backward walk over one block's instructions from minsts[i] (`phase` 0: the def operands `ops` of minsts[i] at `ipos`,
- * 1: its use operands) with hybrid block-local runs `lm` (count `nlm`) and segments `lout`. Returns `(vec rng lm nlm lout)`.
+ * Backward walk over one block, closing defs before opening uses at each instruction. Keep both
+ * operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
  */
-function xaAirRaRnglInsts(minsts, i, bs, phase, ops, ipos, rng, lm, nlm, lout) {
-  if (pairp(ops)) {
-    if ((phase === 0n)) {
-      const d = head(ops);
-      const vid = xaAirRaOpndVid(d);
-      const p = (al_eq(xaAirRaOpndCon(d), sym("early")) ? ipos : al_wrap((ipos + 1n)));
-      const h = ((nlm === 0n) ? null : xaAirRaLmGet(lm, vid));
-      if ((h === null)) {
-        return xaAirRaRnglInsts(minsts, i, bs, 0n, tail(ops), ipos, xaAirRaRngClose(vid, p, p, rng), lm, nlm, lout);
-      } else {
-        return xaAirRaRnglInsts(minsts, i, bs, 0n, tail(ops), ipos, rng, xaAirRaLmDel(lm, vid), al_wrap((nlm - 1n)), cons(cons(vid, cons(p, h)), lout));
-      }
+function xaAirRaRnglInsts(minsts, i, defs, uses, ipos, rng, lm, nlm, lout) {
+  if (pairp(defs)) {
+    const d = head(defs);
+    const vid = xaAirRaOpndVid(d);
+    const p = (al_eq(xaAirRaOpndCon(d), sym("early")) ? ipos : al_wrap((ipos + 1n)));
+    const h = ((nlm === 0n) ? null : xaAirRaLmGet(lm, vid));
+    if ((h === null)) {
+      return xaAirRaRnglInsts(minsts, i, tail(defs), uses, ipos, xaAirRaRngClose(vid, p, p, rng), lm, nlm, lout);
     } else {
-      const vid = xaAirRaOpndVid(head(ops));
-      if (((nlm > 0n) && (!(xaAirRaLmGet(lm, vid) === null)))) {
-        return xaAirRaRnglInsts(minsts, i, bs, 1n, tail(ops), ipos, rng, lm, nlm, lout);
+      return xaAirRaRnglInsts(minsts, i, tail(defs), uses, ipos, rng, xaAirRaLmDel(lm, vid), al_wrap((nlm - 1n)), cons(cons(vid, cons(p, h)), lout));
+    }
+  } else if (pairp(uses)) {
+    const vid = xaAirRaOpndVid(head(uses));
+    if (((nlm > 0n) && (!(xaAirRaLmGet(lm, vid) === null)))) {
+      return xaAirRaRnglInsts(minsts, i, null, tail(uses), ipos, rng, lm, nlm, lout);
+    } else {
+      const ent = rng.get(vid);
+      if (((!(ent === null)) && al_truthy(al_vec_ref(ent, 0n)))) {
+        return xaAirRaRnglInsts(minsts, i, null, tail(uses), ipos, rng, lm, nlm, lout);
       } else {
-        const ent = rng.get(vid);
-        if (((!(ent === null)) && al_truthy(al_vec_ref(ent, 0n)))) {
-          return xaAirRaRnglInsts(minsts, i, bs, 1n, tail(ops), ipos, rng, lm, nlm, lout);
-        } else {
-          return xaAirRaRnglInsts(minsts, i, bs, 1n, tail(ops), ipos, rng, xaAirRaLmPut(lm, nlm, vid, ipos), al_wrap((nlm + 1n)), lout);
-        }
+        return xaAirRaRnglInsts(minsts, i, null, tail(uses), ipos, rng, xaAirRaLmPut(lm, nlm, vid, ipos), al_wrap((nlm + 1n)), lout);
       }
     }
-  } else if ((phase === 0n)) {
-    return xaAirRaRnglInsts(minsts, i, bs, 1n, xaAirRaMinstUses(al_vec_ref(minsts, i)), ipos, rng, lm, nlm, lout);
   } else if ((i <= 0n)) {
     return [rng, lm, nlm, lout];
   } else {
     const j = al_wrap((i - 1n));
-    return xaAirRaRnglInsts(minsts, j, bs, 0n, xaAirRaMinstDefs(al_vec_ref(minsts, j)), al_wrap((bs + al_wrap((2n * al_wrap((j + 1n)))))), rng, lm, nlm, lout);
+    const mi = al_vec_ref(minsts, j);
+    return xaAirRaRnglInsts(minsts, j, xaAirRaMinstDefs(mi), xaAirRaMinstUses(mi), al_wrap((ipos - 2n)), rng, lm, nlm, lout);
   }
 }
 
@@ -5108,7 +5137,7 @@ function xaAirRaRngBlks(rord, blks, liveIn, liveOut, blkSpans, rng, lout) {
     const r1 = (
       (n === 0n)
         ? [rng, null, 0n, lout]
-        : xaAirRaRnglInsts(minsts, al_wrap((n - 1n)), bs, 0n, xaAirRaMinstDefs(al_vec_ref(minsts, al_wrap((n - 1n)))), al_wrap((bs + al_wrap((2n * n)))), rng, null, 0n, lout)
+        : xaAirRaRnglInsts(minsts, n, null, null, al_wrap((bs + al_wrap((2n * al_wrap((n + 1n)))))), rng, null, 0n, lout)
     );
     const r2 = (
       (params === null)

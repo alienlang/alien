@@ -5474,7 +5474,8 @@ def xa_air_rt_w1s_gc_arena_routines():
                 sym("let"),
                 [
                     [sym("scan"), sym("i64"), sym("scan_s")],
-                    [sym("to_p"), sym("ptr"), [sym("i64->ptr"), sym("to_p_in")]]
+                    [sym("to_p"), sym("ptr"), [sym("i64->ptr"), sym("to_p_in")]],
+                    [sym("tagged_span"), sym("i64"), [sym("and"), [sym("+"), sym("nsz"), 7], -8]]
                 ],
                 [
                     sym("while"),
@@ -5566,7 +5567,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                                 [[sym("ov"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]]],
                                 [
                                     sym("if"),
-                                    [sym("u<"), [sym("-"), sym("ov"), sym("ns")], sym("nsz")],
+                                    [sym("u<"), [sym("-"), sym("ov"), sym("ns")], sym("tagged_span")],
                                     [
                                         sym("let"),
                                         [[sym("tg"), sym("i64"), [sym("and"), sym("ov"), 7]]],
@@ -5576,7 +5577,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                                             [
                                                 sym("let*"),
                                                 [
-                                                    [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("ov"), sym("tg")]]],
+                                                    [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("and"), sym("ov"), -8]]],
                                                     [sym("chdr"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 0]]
                                                 ],
                                                 [
@@ -14522,26 +14523,32 @@ def xa_air_rt_w1s_lisp_io_routines():
                                     sym("if"),
                                     [sym("=="), sym("c"), 59],
                                     [
-                                        sym("progn"),
-                                        [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1]],
+                                        sym("let"),
                                         [
-                                            sym("while"),
-                                            [sym("<"), sym("idx"), sym("slen")],
                                             [
-                                                sym("if"),
+                                                sym("nl"),
+                                                sym("i64"),
                                                 [
-                                                    sym("=="),
-                                                    [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("base_p")], sym("idx")]],
-                                                    10
-                                                ],
-                                                [sym("break")]
-                                            ],
-                                            [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1]]
+                                                    sym("sar"),
+                                                    [
+                                                        sym("val->i64"),
+                                                        [
+                                                            sym("call"),
+                                                            "rt_w1d_find_byte_short",
+                                                            [sym("i64->ptr"), sym("base_p")],
+                                                            [sym("+"), sym("idx"), 1],
+                                                            sym("slen"),
+                                                            10
+                                                        ]
+                                                    ],
+                                                    3
+                                                ]
+                                            ]
                                         ],
                                         [
-                                            sym("if"),
-                                            [sym("<"), sym("idx"), sym("slen")],
-                                            [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1]]
+                                            sym("set!"),
+                                            sym("idx"),
+                                            [sym("if"), [sym("<"), sym("nl"), 0], sym("slen"), [sym("+"), sym("nl"), 1]]
                                         ],
                                         [sym("continue")]
                                     ]
@@ -14915,7 +14922,7 @@ def xa_air_rt_w1s_lisp_io_routines():
                                         [sym("=="), sym("have_item"), 0],
                                         [
                                             sym("let"),
-                                            [[sym("beg"), sym("i64"), sym("idx")], [sym("j"), sym("i64"), sym("idx")]],
+                                            [[sym("beg"), sym("i64"), sym("idx")], [sym("j"), sym("i64"), [sym("+"), sym("idx"), 1]]],
                                             [
                                                 sym("while"),
                                                 [sym("<"), sym("j"), sym("slen")],
@@ -14946,11 +14953,7 @@ def xa_air_rt_w1s_lisp_io_routines():
                                                 [
                                                     [sym("alen"), sym("i64"), [sym("-"), sym("j"), sym("beg")]],
                                                     [sym("ap"), sym("i64"), [sym("+"), sym("base_p"), sym("beg")]],
-                                                    [
-                                                        sym("c0"),
-                                                        sym("i64"),
-                                                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("ap")], 0]]
-                                                    ]
+                                                    [sym("c0"), sym("i64"), sym("c")]
                                                 ],
                                                 [
                                                     sym("if"),
