@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Flexible effect instantiation of effect-polymorphic function values: let, vector, list, generic, branch-join, and
+;; unannotated-return flows, plus binding to a caller's own effect variable, all type-check and run.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def (thrice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f (f x))))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def (idf a) ((x a)) -> a x)
+(def (pick a) ((x a) (y a)) -> a x)
+(def (foo !e) ((hs (vec (fn (i64) i64 !e)))) -> i64 !e
+  (let ((g twice))
+    (g (at hs 0) 40)))
+(def use-l ((gs (list (fn ((fn (i64) i64) i64) i64)))) -> i64 ((car (cdr gs)) inc 40))
+(def get () twice)
+(def main () -> (list i64)
+  (let ((g twice)
+        (v (vec twice thrice)))
+    (list (g inc 40)
+          ((at v 1) inc 39)
+          (funcall (idf twice) inc 40)
+          (funcall (pick twice thrice) inc 40)
+          (funcall (if t twice thrice) inc 40)
+          (use-l (list twice thrice))
+          (foo (vec inc))
+          (funcall (get) inc 40))))

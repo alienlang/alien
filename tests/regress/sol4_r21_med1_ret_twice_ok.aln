@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R24 MED-1: returning an effect-polymorphic function as a concrete fn type, including an explicitly pure
+;; instance whose effect variable is bound to () by the declared parameter effect.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def get-twice () -> (fn ((fn (i64) i64) i64) i64) twice)
+(def get-pure () -> (fn ((fn (i64) i64 ()) i64) i64 ()) twice)
+(def main () -> (list i64) (list (funcall (get-twice) inc 40) (funcall (get-pure) inc 40)))

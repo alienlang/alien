@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R28 MED-1: false-branch `functionp` narrowing eliminates an effectful different-arity join (`fn-eff`) from a
+;; closed union like any other function member, so the remaining `(or i64 str)` narrows to `i64` for `+`.
+(def test-n ((b bool) (u (or i64 str)) (fs1 (vec (fn (i64) i64 !io))) (fs2 (vec (fn (i64 i64) i64 !io)))) -> i64
+  (let* ((g (if b (at fs1 0) (at fs2 0)))
+         (x (if b u g)))
+    (cond
+      ((functionp x) 1)
+      ((stringp x) (len x))
+      (t (+ x 1)))))
+(def io-inc ((x i64)) -> i64 !io (+ x 1))
+(def io-add ((x i64) (y i64)) -> i64 !io (+ x y))
+(def main () -> i64 !io (test-n t 41 (vec io-inc) (vec io-add)))

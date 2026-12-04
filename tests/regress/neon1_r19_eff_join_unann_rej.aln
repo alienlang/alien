@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Joining an !io function with an unannotated (fn (i64) i64) must not wipe !io in xa-gtyp-join-eff.
+(def pure-bad ((fs (vec (fn (i64) i64 !io))) (h (fn (i64) i64))) -> i64
+  (let ((g (if t (at fs 0) h)))
+    (g 41)))
+(def main () -> i64 (if nil (pure-bad (vec) (lambda ((x i64)) -> i64 x)) 42))

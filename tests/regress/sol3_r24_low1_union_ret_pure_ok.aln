@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R28 LOW-1: the flexible effect variable inside a closed-union parameter is discovered and bound to `()` by an
+;; explicitly pure expected function type, so the effect-polymorphic reference fits the pure instance.
+(def (uapply !e) ((us (vec (or (fn (i64) i64 !e) i64)))) -> i64 !e
+  (let ((u (at us 0))) (if (functionp u) (u 41) u)))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def get-pure () -> (fn ((vec (or (fn (i64) i64 ()) i64))) i64 ()) uapply)
+(def main () -> i64 (funcall (get-pure) (vec inc)))
