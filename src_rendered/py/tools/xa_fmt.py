@@ -3492,6 +3492,9 @@ def xaf_collect_scope_defs(items, topdefs, mcnts):
                 t1 = (topdefs if (dn is None) else map_put(map_put(topdefs, dn, True), (dn + "-p"), True))
                 t2 = xaf_add_data_topdefs(tail(tail(xs)), t1)
                 return xaf_collect_scope_defs(tail(items), t2, mcnts)
+            elif (al_equal(hn, "type") and pairp(tail(xs))):
+                tn = xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
+                return xaf_collect_scope_defs(tail(items), (topdefs if (tn is None) else map_put(topdefs, tn, True)), mcnts)
             else:
                 return xaf_collect_scope_defs(tail(items), topdefs, mcnts)
         else:
@@ -3857,17 +3860,18 @@ def xaf_t2_validate_let_bnds(bitems, pset, gs_scope, seq_p, used, seen_lhs, new_
                     else:
                         return xaf_t2_validate_let_bnds(tail(bitems), pset, gs_scope, seq_p, u2, seen_lhs, new_gs, fctx)
 
-# Verify that a list of CST items inside a Tier-2 `lambda` return-type header contains no unquotes, splices, quasiquotes, or gensyms.
-def xaf_t2_static_type_items_ok_p(items):
+# Verify that a list of CST items inside a Tier-2 `lambda` return-type header is static and module-safe.
+def xaf_t2_static_type_items_ok_p(items, fctx):
     if (items is None):
         return True
-    elif al_truthy(xaf_t2_static_type_ok_p(xaf_item_node(head(items)))):
-        return xaf_t2_static_type_items_ok_p(tail(items))
+    elif al_truthy(xaf_t2_static_type_ok_p(xaf_item_node(head(items)), fctx)):
+        return xaf_t2_static_type_items_ok_p(tail(items), fctx)
     else:
         return None
 
-# Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``, or `x#`).
-def xaf_t2_static_type_ok_p(nd):
+# Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``,
+# or `x#`) and contains no module-unsafe type symbol that macro expansion could qualify differently.
+def xaf_t2_static_type_ok_p(nd, fctx):
     if (not (xaf_unq_inner(nd) is None)):
         return None
     elif al_truthy(xaf_is_unq_splice_p(nd)):
@@ -3879,13 +3883,16 @@ def xaf_t2_static_type_ok_p(nd):
     elif al_eq(al_at(nd, 0), sym("quote")):
         return None
     elif al_eq(al_at(nd, 0), sym("atom")):
-        return True
+        if al_truthy(xaf_is_sym_node(nd)):
+            return al_bool((not al_truthy(xaf_tmpl_sym_mod_unsafe_p(al_at(nd, 2), fctx))))
+        else:
+            return True
     elif (al_eq(al_at(nd, 0), sym("list")) or al_eq(al_at(nd, 0), sym("vec"))):
-        return xaf_t2_static_type_items_ok_p(al_at(nd, 1))
+        return xaf_t2_static_type_items_ok_p(al_at(nd, 1), fctx)
     elif al_eq(al_at(nd, 0), sym("dot")):
         return (
-            xaf_t2_static_type_ok_p(xaf_item_node(al_at(nd, 2)))
-            if al_truthy(xaf_t2_static_type_items_ok_p(al_at(nd, 1)))
+            xaf_t2_static_type_ok_p(xaf_item_node(al_at(nd, 2)), fctx)
+            if al_truthy(xaf_t2_static_type_items_ok_p(al_at(nd, 1), fctx))
             else None
         )
     else:
@@ -4055,7 +4062,7 @@ def xaf_t2_validate_tmpl(nd, pset, gs_scope, used, fctx):
                         return (None, None)
                     else:
                         lhdr, lbody = xaf_skip_lambda_header(tail(tail(items)))
-                        if (not al_truthy(xaf_t2_static_type_items_ok_p(lhdr))):
+                        if (not al_truthy(xaf_t2_static_type_items_ok_p(lhdr, fctx))):
                             return (None, None)
                         else:
                             return xaf_t2_validate_items(lbody, pset, gs2, up, fctx)
@@ -8980,7 +8987,7 @@ def xaf_run_wave_t7_self_tests():
                         else (print(("[FAIL] t7-typed-lambda-skip-discover:\n" + out)), None)[-1]
                     )
             )(*(xaf_discover_sources([cons("t7.aln", s_disc)], dcfg_low)))
-    )(("(def f ()\n" + "  (list\n" + "    (lambda ((a i64)) -> (tuple i64 str) #(a \"a\"))\n" + "    (lambda ((b str)) -> (tuple i64 str) #(1 b))\n" + "    (lambda ((c i64) (d str)) -> (tuple i64 str) #(c d))\n" + "    (lambda () -> (tuple i64 str) #(0 \"\"))))\n")), xaf_st_case("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xaf_st_case("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xaf_st_unchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", all_fold))
+    )(("(def f ()\n" + "  (list\n" + "    (lambda ((a i64)) -> (tuple i64 str) #(a \"a\"))\n" + "    (lambda ((b str)) -> (tuple i64 str) #(1 b))\n" + "    (lambda ((c i64) (d str)) -> (tuple i64 str) #(c d))\n" + "    (lambda () -> (tuple i64 str) #(0 \"\"))))\n")), xaf_st_case("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xaf_st_case("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xaf_st_unchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-mod-local-struct-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-compound-mod-local-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt2-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n", all_fold), xaf_st_unchanged("w8-fmt2-generic-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n", all_fold))
 
 # Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 # !caps: (!io !fs !exec !try)
@@ -9139,7 +9146,7 @@ def xaf_run_self_test():
         else None
     ), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests(), xaf_run_wave_t7_self_tests())
     if al_truthy(ok):
-        print("[PASS] alien-fmt self-test: 177/177 cases passed")
+        print("[PASS] alien-fmt self-test: 181/181 cases passed")
         return 0
     else:
         print("[FAIL] alien-fmt self-test failed")

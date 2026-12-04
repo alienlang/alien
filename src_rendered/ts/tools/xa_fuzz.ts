@@ -1397,7 +1397,7 @@ export function xafVerifyLeanOracle(cfg: XafzCfg, td: string, caseId: string, lp
       const hasFhelp = xafContains(lsrc, "def f_help");
       const caseLem = (
         al_truthy(hasCase)
-          ? ("\nprivate theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n" + "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n" + "      match sc with\n" + "      | .int k => FuzzCheck.aBool (decide (k = y))\n" + "      | _ => FuzzCheck.AVal.nil := by\n" + "  cases sc <;> simp [FuzzCheck.aCaseHit, FuzzCheck.aValEq, FuzzCheck.aBool]\n")
+          ? ("\n-- Mirrors the hardened `aCaseHit` fold: a NaN or data-tag/int comparison against the key is\n" + "-- kernel-opaque, and only a decided comparison collapses to a boolean hit.\n" + "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n" + "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n" + "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n" + "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n" + "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n" + "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n")
           : ""
       );
       const simpArgs = (
@@ -1412,7 +1412,7 @@ export function xafVerifyLeanOracle(cfg: XafzCfg, td: string, caseId: string, lp
       );
       const lhs = (al_truthy(hasTyped) ? "FuzzCheck.fuzz_main_typed" : (al_truthy(hasFuel) ? "FuzzCheck.fuzz_main 100" : "FuzzCheck.fuzz_main"));
       const rhs = (al_truthy(hasTyped) ? lint : (".int " + lint));
-      const thm = (caseLem + "\n-- Differential fuzz oracle\n" + "theorem oracle_match : " + lhs + " = " + rhs + " := " + tactic + "\n" + "#print axioms oracle_match\n");
+      const thm = (caseLem + "\n-- Differential fuzz oracle\n" + "set_option linter.unusedSimpArgs false in\n" + "theorem oracle_match : " + lhs + " = " + rhs + " := " + tactic + "\n" + "#print axioms oracle_match\n");
       const fullLean = (lsrc + thm);
       if (al_truthy(xafContains(fullLean, "sorry"))) {
         return (caseId + " generated Lean file contains sorry");

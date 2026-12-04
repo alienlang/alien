@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 998 fns, 0 structs | 141 effectful]
+// [Alien pure view (go) | 1037 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -60,6 +60,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -285,6 +286,11 @@ func xaeMvSentinel() any {
 	return nil
 }
 
+// Unforgeable cons-head marker tagging a lambda's single `-> T` return guard, distinct from (mv ...) slot guards.
+func xaeLamRetTag() any {
+	return nil
+}
+
 // Unforgeable vector-slot-0 marker identifying interpreted future thunks.
 func xaeFutureSentinel() any {
 	return nil
@@ -292,6 +298,11 @@ func xaeFutureSentinel() any {
 
 // Unforgeable vector-slot-0 marker distinguishing genuine unboxed raw-struct instances from plain boxed vectors.
 func xaeRawStructTag() any {
+	return nil
+}
+
+// Unforgeable vector-slot-0 marker distinguishing maps carrying NaN-containing keys from plain boxed vectors.
+func xaeNanMapTag() any {
 	return nil
 }
 
@@ -313,6 +324,50 @@ func xaeRawStructRkind(v []any) AlSym {
 // Returns the inner #(__struct_name f1 ... fn) payload vector of a genuine raw-struct wrapper.
 func xaeRawStructInner(v []any) []any {
 	return alAt(v, 2)
+}
+
+// Wraps a base host map and a non-empty list of (key . val) entries whose keys contain IEEE NaN.
+func xaeMakeNanMap(base map[any]any, nans []any) []any {
+	return []any{xaeNanMapTag, base, nans}
+}
+
+// Recognizes wrapped maps carrying NaN-containing keys without matching user-forged boxed vectors.
+func xaeNanMapP(v any) bool {
+	return (vecp(v) && (alLen(v) == 3) && alEq(alAt(v, 0), xaeNanMapTag))
+}
+
+// Returns the non-NaN host map inside a wrapped nan-map.
+func xaeNanMapBase(v []any) map[any]any {
+	return alAt(v, 1)
+}
+
+// Returns the (key . val) list of NaN-key entries inside a wrapped nan-map.
+func xaeNanMapEntries(v []any) []any {
+	return alAt(v, 2)
+}
+
+// Recognizes any user map value (native host map or wrapped nan-map).
+func xaeMapp(v any) bool {
+	return alOr(mapp(v), func() any { return xaeNanMapP(v) })
+}
+
+// Recognizes any user vector value (boxed vec or raw-struct wrapper, excluding wrapped nan-maps).
+func xaeVecp(v any) bool {
+	return (vecp(v) && (!alTruthy(xaeNanMapP(v))))
+}
+
+// Recognizes a plain boxed vector (excluding raw-struct wrappers and wrapped nan-maps).
+func xaePlainVecP(v any) bool {
+	return (vecp(v) && (!alTruthy(xaeRawStructP(v))) && (!alTruthy(xaeNanMapP(v))))
+}
+
+// Returns the total entry count of a native host map or wrapped nan-map.
+func xaeMapLenVal(m any) int64 {
+	if alTruthy(xaeNanMapP(m)) {
+		return alWrap((alLen(xaeNanMapBase(m)) + alLen(xaeNanMapEntries(m))))
+	} else {
+		return alLen(m)
+	}
 }
 
 // Returns the underlying payload vector for either a genuine raw-struct wrapper or a plain boxed vec.
@@ -798,6 +853,8 @@ func xaeTypeName(v any) string {
 		return "function"
 	} else if f64p(v) {
 		return "f64"
+	} else if alTruthy(xaeNanMapP(v)) {
+		return "map"
 	} else if alTruthy(xaeRawStructP(v)) {
 		return "struct"
 	} else if vecp(v) {
@@ -957,7 +1014,7 @@ func xaeExpectStr(v any, name any) any {
 
 // Validates that an argument is a vector, matching compiled runtime error messages per caller builtin.
 func xaeExpectVec(v any, name any) any {
-	if vecp(v) {
+	if alTruthy(xaeVecp(v)) {
 		return v
 	} else if (alEqual(name, "vec-ref") || alEqual(name, "vec-set")) {
 		return xaeRaise(alCat(name, " expects vec, got ", xaeTypeName(v)))
@@ -972,7 +1029,7 @@ func xaeExpectVec(v any, name any) any {
 
 // Validates that a builtin argument is a map.
 func xaeExpectMap(v any, name any) any {
-	if mapp(v) {
+	if alTruthy(xaeMapp(v)) {
 		return v
 	} else {
 		return xaeRaise("Expected map")
@@ -1147,6 +1204,8 @@ func xaeFmtLoop(stk XaeTaggedList, out XaeStrList) string {
 			return xaeFmtLoop(rem, alCons(alStr(item), out))
 		} else if stringp(item) {
 			return xaeFmtLoop(rem, alCons(xaeEscapeStr(item), out))
+		} else if alTruthy(xaeNanMapP(item)) {
+			return xaeFmtLoop(rem, alCons(alCat("#<map:", alStr(xaeMapLenVal(item)), ">"), out))
 		} else if alTruthy(xaeRawStructP(item)) {
 			iv := xaeRawStructInner(item)
 			n := alLen(iv)
@@ -1738,6 +1797,131 @@ func xaeParseLisp(src string) []any {
 	return xaeParseLoop(toks, []any{nil}, []any{0}, []any{nil})
 }
 
+// Looks up key k by pointer identity (eq) in an association list, returning the matching pair or nil.
+func xaeAssq(k any, xs []any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEq(k, alHead(alHead(xs))) {
+		return alHead(xs)
+	} else {
+		return xaeAssq(k, alTail(xs))
+	}
+}
+
+// Mixes one word into a running FNV-style hash, masked back into non-negative fixnum range.
+// local
+func xaeHmix(h int64, x int64) int64 {
+	return (alWrap(((h | x) * 1099511628211)) & 1152921504606846975)
+}
+
+// Cheap O(1) shape code (type tag plus length or low payload bits) feeding the eq-identity table hash.
+// Alien exposes no pointer-address builtin, so bucketing uses this allocation-free shallow fingerprint.
+// local
+func xaeShapeCode(x any) int64 {
+	if (x == nil) {
+		return 1
+	} else if f64p(x) {
+		return 2
+	} else if numberp(x) {
+		if alTruthy(xaeFix61p(x)) {
+			return (3 | alWrap(alShl((x & 1048575), 4)))
+		} else {
+			return 3
+		}
+	} else if stringp(x) {
+		return (4 | alWrap(alShl((alLen(x) & 1048575), 4)))
+	} else if symbolp(x) {
+		return 5
+	} else if pairp(x) {
+		return 6
+	} else if vecp(x) {
+		return (7 | alWrap(alShl((alLen(x) & 1048575), 4)))
+	} else if mapp(x) {
+		return (8 | alWrap(alShl((alLen(x) & 1048575), 4)))
+	} else {
+		return 9
+	}
+}
+
+// Hashes a node from its own shape plus one nested level of child shapes, in constant time, so that
+// structurally distinct DAG nodes land in distinct buckets however many nodes were visited before them.
+// local
+func xaeNodeHash(x any) int64 {
+	if pairp(x) {
+		a := alHead(x)
+		d := alTail(x)
+		return xaeHmix(
+			xaeHmix(xaeHmix(6, xaeShapeCode(a)), xaeShapeCode(d)),
+			xaeHmix(
+				func() any { if pairp(a) { return xaeShapeCode(alHead(a)) }; return 0 }(),
+				func() any { if pairp(d) { return xaeShapeCode(alHead(d)) }; return 0 }(),
+			),
+		)
+	} else if vecp(x) {
+		n := alLen(x)
+		return xaeHmix(
+			xaeHmix(7, n),
+			xaeHmix(
+				func() any { if (n > 0) { return xaeShapeCode(alAt(x, 0)) }; return 0 }(),
+				func() any { if (n > 1) { return xaeShapeCode(alAt(x, 1)) }; return 0 }(),
+			),
+		)
+	} else if mapp(x) {
+		return xaeHmix(8, alLen(x))
+	} else {
+		return xaeHmix(9, xaeShapeCode(x))
+	}
+}
+
+// Fresh eq-identity table: a host map from O(1) node hashes to (count . entries) buckets. Replaces the old
+// flat 1024-entry seen/memo lists whose hard cap made DAGs behind >1024 earlier nodes blow up exponentially.
+func xaeEqtNew() map[any]any {
+	return map[any]any{}
+}
+
+// Tests pointer-identity membership of node x in an eq-identity set table in O(1) bucket probes.
+func xaeEqtHas(tab map[any]any, x any) bool {
+	b := alMapGetOr(tab, xaeNodeHash(x), nil)
+	return alAnd((!(b == nil)), func() any { return xaeMemq(x, alTail(b)) })
+}
+
+// Adds node x to an eq-identity set table, never dropping an existing entry and capping one bucket at 64
+// so a long run of shape-identical (and therefore unshared) list cells cannot make probes quadratic.
+func xaeEqtAdd(tab map[any]any, x any) map[any]any {
+	h := xaeNodeHash(x)
+	b := alMapGetOr(tab, h, nil)
+	if (b == nil) {
+		return alPut(tab, h, alCons(1, []any{x}))
+	} else if (alHead(b) >= 64) {
+		return tab
+	} else {
+		return alPut(tab, h, alCons(alWrap((alHead(b) + 1)), alCons(x, alTail(b))))
+	}
+}
+
+// Looks up the memoized (node . value) entry for x by pointer identity in an eq-identity memo table, or nil.
+func xaeEqtGet(tab map[any]any, x any) any {
+	b := alMapGetOr(tab, xaeNodeHash(x), nil)
+	if (b == nil) {
+		return nil
+	} else {
+		return xaeAssq(x, alTail(b))
+	}
+}
+
+// Records a (node . value) memo entry, never dropping an existing entry and capping one bucket at 64.
+func xaeEqtPut(tab map[any]any, x any, v any) map[any]any {
+	h := xaeNodeHash(x)
+	b := alMapGetOr(tab, h, nil)
+	if (b == nil) {
+		return alPut(tab, h, alCons(1, []any{alCons(x, v)}))
+	} else if (alHead(b) >= 64) {
+		return tab
+	} else {
+		return alPut(tab, h, alCons(alWrap((alHead(b) + 1)), alCons(alCons(x, v), alTail(b))))
+	}
+}
+
 // Pushes vector elements onto an iterative work stack.
 func xaePushVecWork[A any](v []A, idx int64, stk []A) []A {
 	if (idx < 0) {
@@ -1757,8 +1941,18 @@ func xaePushMapWork[K any, V any](m map[K]V, ks []K, stk []any) []any {
 	}
 }
 
-// Iteratively verifies that a value graph contains only pure immutable data (no closures or futures).
-func xaePureLoop(stk []any) bool {
+// Pushes keys and values from a (key . val) entry list onto an iterative work stack.
+func xaePushEntriesWork(entries []any, stk []any) []any {
+	if (entries == nil) {
+		return stk
+	} else {
+		e := alHead(entries)
+		return xaePushEntriesWork(alTail(entries), alCons(alHead(e), alCons(alTail(e), stk)))
+	}
+}
+
+// Iteratively verifies that a value graph contains only pure immutable data (DAG-safe via an eq-identity table).
+func xaePureLoop(stk []any, seen map[any]any) bool {
 	if (stk == nil) {
 		return true
 	} else {
@@ -1776,17 +1970,29 @@ func xaePureLoop(stk []any) bool {
 			f32Vecp(item) ||
 			i32Vecp(item) ||
 			u8Vecp(item)) {
-			return xaePureLoop(rem)
-		} else if pairp(item) {
-			return xaePureLoop(alCons(alHead(item), alCons(alTail(item), rem)))
-		} else if alTruthy(xaeRawStructP(item)) {
-			return xaePureLoop(alCons(xaeRawStructInner(item), rem))
-		} else if vecp(item) {
-			return xaePureLoop(xaePushVecWork(item, alWrap((alLen(item) - 1)), rem))
-		} else if mapp(item) {
-			return xaePureLoop(xaePushMapWork(item, mapKeys(item), rem))
+			return xaePureLoop(rem, seen)
 		} else if alTruthy(xaeFuturep(item)) {
 			return nil
+		} else if (pairp(item) || vecp(item) || mapp(item)) {
+			if alTruthy(xaeEqtHas(seen, item)) {
+				return xaePureLoop(rem, seen)
+			} else {
+				ns := xaeEqtAdd(seen, item)
+				if pairp(item) {
+					return xaePureLoop(alCons(alHead(item), alCons(alTail(item), rem)), ns)
+				} else if alTruthy(xaeRawStructP(item)) {
+					return xaePureLoop(alCons(xaeRawStructInner(item), rem), ns)
+				} else if alTruthy(xaeNanMapP(item)) {
+					base := xaeNanMapBase(item)
+					s1 := xaePushEntriesWork(xaeNanMapEntries(item), rem)
+					s2 := xaePushMapWork(base, mapKeys(base), s1)
+					return xaePureLoop(s2, ns)
+				} else if vecp(item) {
+					return xaePureLoop(xaePushVecWork(item, alWrap((alLen(item) - 1)), rem), ns)
+				} else {
+					return xaePureLoop(xaePushMapWork(item, mapKeys(item), rem), ns)
+				}
+			}
 		} else {
 			return nil
 		}
@@ -1795,7 +2001,7 @@ func xaePureLoop(stk []any) bool {
 
 // Returns true iff a value and all nested containers are pure immutable values safe to send across actors.
 func xaeIsPureP(val any) bool {
-	return xaePureLoop([]any{val})
+	return xaePureLoop([]any{val}, xaeEqtNew())
 }
 
 // Enforces pure immutability for actor message sends and spawn args, raising a descriptive error on failure.
@@ -1807,151 +2013,293 @@ func xaeCheckPure(val any, who string) any {
 	}
 }
 
-// Iteratively tests whether a value tree contains any raw-struct wrapper or reserved wire-marker vector.
-func xaeWireNeedsPackLoop(stk []any) bool {
+// Iteratively tests whether a value graph contains any raw-struct or nan-map wrapper (DAG-safe via an eq-identity table).
+func xaeWireNeedsPackLoop(stk []any, seen map[any]any) bool {
 	if (stk == nil) {
 		return nil
 	} else {
 		item := alHead(stk)
 		rem := alTail(stk)
-		if alTruthy(xaeRawStructP(item)) {
+		if (alTruthy(xaeRawStructP(item)) || alTruthy(xaeNanMapP(item))) {
 			return true
-		} else if vecp(item) {
-			if ((alLen(item) >= 1) &&
-				(alEq(alAt(item, 0), alSym("__xae_wire_raw")) || alEq(alAt(item, 0), alSym("__xae_wire_esc")))) {
-				return true
+		} else if (pairp(item) || vecp(item) || mapp(item)) {
+			if alTruthy(xaeEqtHas(seen, item)) {
+				return xaeWireNeedsPackLoop(rem, seen)
 			} else {
-				return xaeWireNeedsPackLoop(xaePushVecWork(item, alWrap((alLen(item) - 1)), rem))
+				ns := xaeEqtAdd(seen, item)
+				if vecp(item) {
+					return xaeWireNeedsPackLoop(xaePushVecWork(item, alWrap((alLen(item) - 1)), rem), ns)
+				} else if pairp(item) {
+					return xaeWireNeedsPackLoop(alCons(alHead(item), alCons(alTail(item), rem)), ns)
+				} else {
+					return xaeWireNeedsPackLoop(xaePushMapWork(item, mapKeys(item), rem), ns)
+				}
 			}
-		} else if pairp(item) {
-			return xaeWireNeedsPackLoop(alCons(alHead(item), alCons(alTail(item), rem)))
-		} else if mapp(item) {
-			return xaeWireNeedsPackLoop(xaePushMapWork(item, mapKeys(item), rem))
 		} else {
-			return xaeWireNeedsPackLoop(rem)
+			return xaeWireNeedsPackLoop(rem, seen)
 		}
 	}
 }
 
-// Packs each element of a boxed vector for pure actor wire transport.
-func xaeWirePackVec(v []any, i int64, n int64, acc []any) []any {
-	if (i >= n) {
-		return alApply(vec, reverse(acc))
+// Checks whether an actor payload needs DAG wire packing (raw-structs, nan-maps, or top-level wire marker collision).
+func xaeWireNeedsPackP(val any) bool {
+	return alOr(
+		(vecp(val) && (alLen(val) == 3) && alEq(alAt(val, 0), alSym("__xae_wire_dag"))),
+		func() any {
+			return xaeWireNeedsPackLoop([]any{val}, xaeEqtNew())
+		},
+	)
+}
+
+// Pops n slots off the post-order output stack, returning them in original child order plus the rest of the stack.
+func xaeWpTake(n int64, out []any, acc []any) (any, any) {
+	if (n <= 0) {
+		return acc, out
 	} else {
-		return xaeWirePackVec(v, alWrap((i + 1)), n, alCons(xaeWirePackGo(alAt(v, i)), acc))
+		return xaeWpTake(alWrap((n - 1)), alTail(out), alCons(alHead(out), acc))
 	}
 }
 
-// Packs all keys and values of a map for pure actor wire transport.
-func xaeWirePackMap(m map[any]any, ks []any, acc map[any]any) map[any]any {
-	if (ks == nil) {
-		return acc
+// Splits the first n slots off a child-order slot list, returning both halves in order.
+func xaeWpSplit(n int64, xs []any, acc []any) (any, any) {
+	if ((n <= 0) || (xs == nil)) {
+		return reverse(acc), xs
 	} else {
-		k := alHead(ks)
-		return xaeWirePackMap(m, alTail(ks), alPut(acc, xaeWirePackGo(k), xaeWirePackGo(alGet(m, k))))
+		return xaeWpSplit(alWrap((n - 1)), alTail(xs), alCons(alHead(xs), acc))
 	}
 }
 
-// Recursively encodes raw-struct wrappers and escapes colliding user wire markers into native-pure values.
-func xaeWirePackGo(val any) any {
-	if alTruthy(xaeRawStructP(val)) {
-		return []any{alSym("__xae_wire_raw"), xaeRawStructRkind(val), xaeRawStructInner(val)}
-	} else if vecp(val) {
-		pv := xaeWirePackVec(val, 0, alLen(val), nil)
-		if ((alLen(pv) >= 1) &&
-			(alEq(alAt(pv, 0), alSym("__xae_wire_raw")) || alEq(alAt(pv, 0), alSym("__xae_wire_esc")))) {
-			return []any{alSym("__xae_wire_esc"), pv}
-		} else {
-			return pv
-		}
-	} else if pairp(val) {
-		return alCons(xaeWirePackGo(alHead(val)), xaeWirePackGo(alTail(val)))
-	} else if mapp(val) {
-		return xaeWirePackMap(val, mapKeys(val), map[any]any{})
+// Re-pairs a flat (k0 v0 k1 v1 ...) slot list into (k-slot . v-slot) wire entry pairs.
+func xaeWpPairSlots(sls []any, acc []any) []any {
+	if ((sls == nil) || (alTail(sls) == nil)) {
+		return reverse(acc)
 	} else {
-		return val
+		return xaeWpPairSlots(alTail(alTail(sls)), alCons(alCons(alHead(sls), alHead(alTail(sls))), acc))
 	}
 }
 
-// Encodes raw-struct wrappers for OS-thread actor spawn/send with a zero-allocation fast path when absent.
-func xaeWirePack(val any) any {
-	if alTruthy(xaeWireNeedsPackLoop([]any{val})) {
-		return xaeWirePackGo(val)
+// Pushes visit frames for vector elements so element 0 is processed first.
+func xaeWpPushVec(v []any, i int64, stk []any) []any {
+	if (i < 0) {
+		return stk
 	} else {
-		return val
+		return xaeWpPushVec(v, alWrap((i - 1)), alCons(alCons(alSym("v"), alAt(v, i)), stk))
 	}
 }
 
-// Iteratively tests whether a received actor payload contains any wire-encoded raw-struct or escape markers.
-func xaeWireNeedsUnpackLoop(stk []any) bool {
+// Pushes key-then-value visit frames for a host map, taking keys reversed so they are processed in key order.
+func xaeWpPushMap(m map[any]any, rks []any, stk []any) []any {
+	if (rks == nil) {
+		return stk
+	} else {
+		k := alHead(rks)
+		return xaeWpPushMap(
+			m,
+			alTail(rks),
+			alCons(alCons(alSym("v"), k), alCons(alCons(alSym("v"), alGet(m, k)), stk)),
+		)
+	}
+}
+
+// Pushes key-then-value visit frames for reversed nan-map (key . val) entries, preserving entry order.
+func xaeWpPushEntries(rents []any, stk []any) []any {
+	if (rents == nil) {
+		return stk
+	} else {
+		e := alHead(rents)
+		return xaeWpPushEntries(
+			alTail(rents),
+			alCons(alCons(alSym("v"), alHead(e)), alCons(alCons(alSym("v"), alTail(e)), stk)),
+		)
+	}
+}
+
+// Assembles one completed post-order pack frame's wire node from its children's slots on the output stack.
+func xaeWpBuild(f []any, out []any) any {
+	k := alAt(f, 0)
+	if alEq(k, alSym("ep")) {
+		sls, rest := xaeWpTake(2, out, nil)
+		return alValues([]any{1, alHead(sls), alHead(alTail(sls))}, rest)
+	} else if alEq(k, alSym("ev")) {
+		sls, rest := xaeWpTake(alAt(f, 2), out, nil)
+		return alValues([]any{2, sls}, rest)
+	} else if alEq(k, alSym("em")) {
+		sls, rest := xaeWpTake(alWrap((alAt(f, 2) * 2)), out, nil)
+		return alValues([]any{3, xaeWpPairSlots(sls, nil)}, rest)
+	} else {
+		sls, rest := xaeWpTake(alWrap((alWrap((alAt(f, 2) + alAt(f, 3))) * 2)), out, nil)
+		bsl, nsl := xaeWpSplit(alWrap((alAt(f, 2) * 2)), sls, nil)
+		return alValues([]any{4, xaeWpPairSlots(bsl, nil), xaeWpPairSlots(nsl, nil)}, rest)
+	}
+}
+
+// Drives DAG wire packing from an explicit heap work stack of (v . value) visit frames and #(tag value ...)
+// post-order emit frames, so 50k-element lists pack with O(1) host call stack instead of recursing on cdr.
+func xaeWirePackLoop(stk []any, out []any, memo map[any]any, nodes []any, nid int64) (any, any, any, any) {
 	if (stk == nil) {
-		return nil
+		return alHead(out), memo, nodes, nid
 	} else {
-		item := alHead(stk)
+		f := alHead(stk)
 		rem := alTail(stk)
-		if vecp(item) {
-			if ((alLen(item) >= 1) &&
-				(alEq(alAt(item, 0), alSym("__xae_wire_raw")) || alEq(alAt(item, 0), alSym("__xae_wire_esc")))) {
-				return true
+		if pairp(f) {
+			val := alTail(f)
+			contp := (pairp(val) || vecp(val) || mapp(val))
+			hit := func() any { if alTruthy(contp) { return xaeEqtGet(memo, val) }; return nil }()
+			if (!alTruthy(contp)) {
+				return xaeWirePackLoop(rem, alCons(alCons(0, val), out), memo, nodes, nid)
+			} else if (!(hit == nil)) {
+				return xaeWirePackLoop(rem, alCons(alCons(1, alTail(hit)), out), memo, nodes, nid)
+			} else if alTruthy(xaeRawStructP(val)) {
+				return xaeWirePackLoop(
+					rem,
+					alCons(alCons(1, nid), out),
+					xaeEqtPut(memo, val, nid),
+					alCons([]any{0, xaeRawStructRkind(val), xaeRawStructInner(val)}, nodes),
+					alWrap((nid + 1)),
+				)
+			} else if alTruthy(xaeNanMapP(val)) {
+				base := xaeNanMapBase(val)
+				bks := mapKeys(base)
+				ents := xaeNanMapEntries(val)
+				s1 := xaeWpPushEntries(reverse(ents), alCons([]any{alSym("en"), val, alLen(bks), alLen(ents)}, rem))
+				s2 := xaeWpPushMap(base, reverse(bks), s1)
+				return xaeWirePackLoop(s2, out, memo, nodes, nid)
+			} else if vecp(val) {
+				return xaeWirePackLoop(
+					xaeWpPushVec(val, alWrap((alLen(val) - 1)), alCons([]any{alSym("ev"), val, alLen(val)}, rem)),
+					out,
+					memo,
+					nodes,
+					nid,
+				)
+			} else if pairp(val) {
+				return xaeWirePackLoop(
+					alCons(alCons(alSym("v"), alHead(val)), alCons(alCons(alSym("v"), alTail(val)), alCons([]any{alSym("ep"), val}, rem))),
+					out,
+					memo,
+					nodes,
+					nid,
+				)
 			} else {
-				return xaeWireNeedsUnpackLoop(xaePushVecWork(item, alWrap((alLen(item) - 1)), rem))
+				ks := mapKeys(val)
+				return xaeWirePackLoop(
+					xaeWpPushMap(val, reverse(ks), alCons([]any{alSym("em"), val, alLen(ks)}, rem)),
+					out,
+					memo,
+					nodes,
+					nid,
+				)
 			}
-		} else if pairp(item) {
-			return xaeWireNeedsUnpackLoop(alCons(alHead(item), alCons(alTail(item), rem)))
-		} else if mapp(item) {
-			return xaeWireNeedsUnpackLoop(xaePushMapWork(item, mapKeys(item), rem))
 		} else {
-			return xaeWireNeedsUnpackLoop(rem)
+			nd, rest := xaeWpBuild(f, out)
+			return xaeWirePackLoop(
+				rem,
+				alCons(alCons(1, nid), rest),
+				xaeEqtPut(memo, alAt(f, 1), nid),
+				alCons(nd, nodes),
+				alWrap((nid + 1)),
+			)
 		}
 	}
 }
 
-// Unpacks each element of a boxed vector received across an actor boundary.
-func xaeWireUnpackVec(v []any, i int64, n int64, acc []any) []any {
-	if (i >= n) {
-		return alApply(vec, reverse(acc))
-	} else {
-		return xaeWireUnpackVec(v, alWrap((i + 1)), n, alCons(xaeWireUnpackGo(alAt(v, i)), acc))
-	}
+// Encodes a value into a post-order DAG node table, sharing eq-identical containers so deep DAGs stay O(N) on the wire.
+func xaeWirePackGo(val any, memo map[any]any, nodes []any, nid int64) any {
+	return xaeWirePackLoop([]any{alCons(alSym("v"), val)}, nil, memo, nodes, nid)
 }
 
-// Unpacks all keys and values of a map received across an actor boundary.
-func xaeWireUnpackMap(m map[any]any, ks []any, acc map[any]any) map[any]any {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
-		return xaeWireUnpackMap(m, alTail(ks), alPut(acc, xaeWireUnpackGo(k), xaeWireUnpackGo(alGet(m, k))))
-	}
-}
-
-// Recursively decodes wire-packed raw-struct wrappers and unescapes user vectors after actor receipt.
-func xaeWireUnpackGo(val any) any {
-	if vecp(val) {
-		if ((alLen(val) == 3) &&
-			alEq(alAt(val, 0), alSym("__xae_wire_raw")) &&
-			symbolp(alAt(val, 1)) &&
-			vecp(alAt(val, 2))) {
-			return xaeMakeRawStruct(alAt(val, 1), alAt(val, 2))
-		} else if ((alLen(val) == 2) && alEq(alAt(val, 0), alSym("__xae_wire_esc")) && vecp(alAt(val, 1))) {
-			inner := alAt(val, 1)
-			return xaeWireUnpackVec(inner, 0, alLen(inner), nil)
-		} else {
-			return xaeWireUnpackVec(val, 0, alLen(val), nil)
-		}
-	} else if pairp(val) {
-		return alCons(xaeWireUnpackGo(alHead(val)), xaeWireUnpackGo(alTail(val)))
-	} else if mapp(val) {
-		return xaeWireUnpackMap(val, mapKeys(val), map[any]any{})
+// Encodes raw-struct and nan-map payloads as a shared DAG table for actor transport with a zero-alloc fast path when absent.
+func xaeWirePack(val any) any {
+	if alTruthy(xaeWireNeedsPackP(val)) {
+		rootSl, _m, nodes, _nid := xaeWirePackGo(val, xaeEqtNew(), nil, 0)
+		return []any{alSym("__xae_wire_dag"), rootSl, alApply(vec, reverse(nodes))}
 	} else {
 		return val
 	}
 }
 
-// Decodes wire-packed raw-struct wrappers after actor receipt with a zero-allocation fast path when absent.
+// Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
+func xaeDagResolve(sl any, tbl map[any]any) any {
+	if (alHead(sl) == 0) {
+		return alTail(sl)
+	} else {
+		return alGet(tbl, alTail(sl))
+	}
+}
+
+// Resolves a list of DAG wire slots into a proper list of unpacked element values.
+func xaeDagResolveList(sls []any, tbl map[any]any, acc []any) []any {
+	if (sls == nil) {
+		return reverse(acc)
+	} else {
+		return xaeDagResolveList(alTail(sls), tbl, alCons(xaeDagResolve(alHead(sls), tbl), acc))
+	}
+}
+
+// Resolves a list of (k-slot . v-slot) pairs into a native host map.
+func xaeDagResolveMap(kvs []any, tbl map[any]any, acc map[any]any) map[any]any {
+	if (kvs == nil) {
+		return acc
+	} else {
+		kv := alHead(kvs)
+		return xaeDagResolveMap(
+			alTail(kvs),
+			tbl,
+			alPut(acc, xaeDagResolve(alHead(kv), tbl), xaeDagResolve(alTail(kv), tbl)),
+		)
+	}
+}
+
+// Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
+func xaeDagResolveEntries(kvs []any, tbl map[any]any, acc []any) []any {
+	if (kvs == nil) {
+		return reverse(acc)
+	} else {
+		kv := alHead(kvs)
+		return xaeDagResolveEntries(
+			alTail(kvs),
+			tbl,
+			alCons(alCons(xaeDagResolve(alHead(kv), tbl), xaeDagResolve(alTail(kv), tbl)), acc),
+		)
+	}
+}
+
+// Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
+func xaeWireUnpackDagLoop(nodes []any, i int64, n int64, tbl map[any]any) map[any]any {
+	if (i >= n) {
+		return tbl
+	} else {
+		nd := alAt(nodes, i)
+		tag := alAt(nd, 0)
+		v := func() any {
+			if (tag == 0) {
+				return xaeMakeRawStruct(alAt(nd, 1), alAt(nd, 2))
+			} else if (tag == 1) {
+				return alCons(xaeDagResolve(alAt(nd, 1), tbl), xaeDagResolve(alAt(nd, 2), tbl))
+			} else if (tag == 2) {
+				return alApply(vec, xaeDagResolveList(alAt(nd, 1), tbl, nil))
+			} else if (tag == 3) {
+				return xaeDagResolveMap(alAt(nd, 1), tbl, map[any]any{})
+			} else {
+				return xaeMakeNanMap(
+					xaeDagResolveMap(alAt(nd, 1), tbl, map[any]any{}),
+					xaeDagResolveEntries(alAt(nd, 2), tbl, nil),
+				)
+			}
+		}()
+		return xaeWireUnpackDagLoop(nodes, alWrap((i + 1)), n, alPut(tbl, i, v))
+	}
+}
+
+// Decodes a wire-packed DAG payload back into live evaluator values with an O(1) root check when unpacked.
 func xaeWireUnpack(val any) any {
-	if alTruthy(xaeWireNeedsUnpackLoop([]any{val})) {
-		return xaeWireUnpackGo(val)
+	if (vecp(val) &&
+		(alLen(val) == 3) &&
+		alEq(alAt(val, 0), alSym("__xae_wire_dag")) &&
+		vecp(alAt(val, 2))) {
+		nodes := alAt(val, 2)
+		tbl := xaeWireUnpackDagLoop(nodes, 0, alLen(nodes), map[any]any{})
+		return xaeDagResolve(alAt(val, 1), tbl)
 	} else {
 		return val
 	}
@@ -1974,6 +2322,9 @@ func xaePidLocalId(pid AlPid) int64 {
 
 // Serializes an interpreted closure descriptor and its captured lexical snapshot into a pure vector for spawn.
 func xaeSnapClo(desc []any, sub XaeLenv) []any {
+	rt0 := alVecGetOr(desc, 10, nil)
+	rtWire := func() any { if alTruthy(xaeLamPtP(rt0)) { return alCons(alSym("__xae_wire_lamrt"), alTail(rt0)) }; return rt0 }()
+	isLam := (!((alVecGetOr(desc, 11, 0) & 8) == 0))
 	return []any{
 		alSym("sc"),
 		alAt(desc, 1),
@@ -1983,7 +2334,8 @@ func xaeSnapClo(desc []any, sub XaeLenv) []any {
 		alAt(desc, 6),
 		alAt(desc, 7),
 		alVecGetOr(desc, 9, nil),
-		alVecGetOr(desc, 10, nil),
+		rtWire,
+		isLam,
 	}
 }
 
@@ -2117,18 +2469,26 @@ func xaeRestoreVal(sval []any, genv []any) any {
 		rlenv := xaeRestoreLenv(alAt(sval, 3), genv, nil)
 		reqs := alVecGetOr(sval, 5, nil)
 		ens := alVecGetOr(sval, 6, nil)
-		return xaeMakeCloT(
-			alAt(sval, 1),
-			alAt(sval, 2),
-			rlenv,
-			genv,
-			alAt(sval, 4),
-			reqs,
-			ens,
-			nil,
-			alVecGetOr(sval, 7, nil),
-			alVecGetOr(sval, 8, nil),
-		)
+		ptypes := alVecGetOr(sval, 7, nil)
+		rtWire := alVecGetOr(sval, 8, nil)
+		rt := func() any { if (pairp(rtWire) && alEq(alHead(rtWire), alSym("__xae_wire_lamrt"))) { return alCons(xaeLamRetTag, alTail(rtWire)) }; return rtWire }()
+		isLam := alVecGetOr(sval, 9, nil)
+		if alTruthy(isLam) {
+			return xaeMakeLamClo(alAt(sval, 1), alAt(sval, 2), rlenv, genv, ptypes, rt)
+		} else {
+			return xaeMakeCloT(
+				alAt(sval, 1),
+				alAt(sval, 2),
+				rlenv,
+				genv,
+				alAt(sval, 4),
+				reqs,
+				ens,
+				nil,
+				ptypes,
+				rt,
+			)
+		}
 	}
 }
 
@@ -3141,7 +3501,7 @@ func xaeMatchPat(pat any, val any, lenv any, genv any) any {
 				nf := alTail(st)
 				if (!(nf == 0)) {
 					return xaeRaise(alCat("match: wrong arity for variant ", alStr(pat)))
-				} else if (vecp(val) && (!alTruthy(xaeRawStructP(val))) && (alLen(val) == 1) && alEq(alAt(val, 0), vtag)) {
+				} else if (alTruthy(xaePlainVecP(val)) && (alLen(val) == 1) && alEq(alAt(val, 0), vtag)) {
 					return alCons(true, lenv)
 				} else {
 					return nil
@@ -3190,7 +3550,7 @@ func xaeMatchPat(pat any, val any, lenv any, genv any) any {
 			}
 		} else if alEq(hd, alSym("vec")) {
 			k := xaeProperListLenLoop(pargs, 0)
-			if vecp(val) {
+			if alTruthy(xaeVecp(val)) {
 				iv := xaeVecUnwrap(val)
 				if (alLen(iv) == k) {
 					return xaeMatchVecElems(pargs, iv, 0, k, lenv, genv)
@@ -3212,7 +3572,7 @@ func xaeMatchPat(pat any, val any, lenv any, genv any) any {
 				np := xaeProperListLenLoop(pargs, 0)
 				if (!(np == nf)) {
 					return xaeRaise(alCat("match: wrong arity for struct ", alStr(hd)))
-				} else if vecp(val) {
+				} else if alTruthy(xaeVecp(val)) {
 					if symbolp(tag) {
 						rk := alMapGetOr(xaeGenvStructs(genv), alSym(alCat("__raw_tag:", alStr(tag))), nil)
 						if (!(rk == nil)) {
@@ -5363,11 +5723,12 @@ func xaeValuesTypeP(typ any) any {
 	return (pairp(typ) && symbolp(alHead(typ)) && alEqual(stringDowncase(alStr(alHead(typ))), "values"))
 }
 
-// Produces the return-type check marker for a -> annotation, expanding aliases and preserving multi-values for 2+-slot -> (values ...).
+// Produces the return-type check marker for a def -> annotation, truncating 1-slot (values T) and preserving multi-slot values.
 func xaeRetMarker(typ0 any, tpset any, smap any) any {
 	typ := xaeExpandType(typ0, smap, tpset, map[any]any{}, map[any]any{})
 	if alTruthy(xaeValuesTypeP(typ)) {
-		if (pairp(alTail(typ)) && (alTail(alTail(typ)) == nil)) {
+		slots := alTail(typ)
+		if (pairp(slots) && (alTail(slots) == nil)) {
 			return "any"
 		} else {
 			return nil
@@ -5391,21 +5752,8 @@ func xaeNormTypesList(ts any, tpset any, smap any, acc any) any {
 	}
 }
 
-// Checks whether every normalized multi-value lambda return slot imposes no runtime type guard.
-func xaeMvAllTrivialP(pts any) bool {
-	if (pts == nil) {
-		return true
-	} else if ((alHead(pts) == nil) ||
-		alEqual(alHead(pts), 0) ||
-		alEqual(alHead(pts), "any") ||
-		alEqual(alHead(pts), "bool")) {
-		return xaeMvAllTrivialP(alTail(pts))
-	} else {
-		return nil
-	}
-}
-
-// Produces the return-type check marker for a lambda -> annotation, encoding guarded 2+-slot (values T1 ... TN) for per-slot runtime checks and arity normalization while keeping unguarded 2+-slot (values ...) unwrapped for O(1) tail calls.
+// Produces the return-type check marker for a lambda -> annotation, matching 74277df AOT: plain normalized type
+// (or "any" for truncation) on single -> T and 1-slot (values T), and (mv pt0 ...) on guarded 2+-slot (values ...).
 func xaeLamRetMarker(typ0 any, tpset any, smap any) any {
 	typ := xaeExpandType(typ0, smap, tpset, map[any]any{}, map[any]any{})
 	if alTruthy(xaeValuesTypeP(typ)) {
@@ -5420,11 +5768,11 @@ func xaeLamRetMarker(typ0 any, tpset any, smap any) any {
 				return nt
 			}
 		} else {
-			nts := xaeNormTypesList(slots, tpset, smap, nil)
-			if alTruthy(xaeMvAllTrivialP(nts)) {
+			pts := xaeNormTypesList(slots, tpset, smap, nil)
+			if alTruthy(xaeListAllP(xaePtTrivialP, pts)) {
 				return nil
 			} else {
-				return alCons(alSym("mv"), nts)
+				return alCons(alSym("mv"), pts)
 			}
 		}
 	} else {
@@ -5501,10 +5849,12 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 		if ((!(st == nil)) && symbolp(alHead(st))) {
 			rk := xaeRawStructKind(alHead(st), smap)
 			if (rk == nil) {
-				return (vecp(v) &&
-					(!alTruthy(xaeRawStructP(v))) &&
-					(alLen(v) == alWrap((alTail(st) + 1))) &&
-					alEq(alAt(v, 0), alHead(st)))
+				return alAnd(
+					xaePlainVecP(v),
+					func() any {
+						return ((alLen(v) == alWrap((alTail(st) + 1))) && alEq(alAt(v, 0), alHead(st)))
+					},
+				)
 			} else {
 				return alAnd(
 					xaeRawStructP(v),
@@ -5537,30 +5887,25 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 				return true
 			} else {
 				return alAnd(
-					vecp(v),
+					xaePlainVecP(v),
 					func() any {
 						return alAnd(
-							(!alTruthy(xaeRawStructP(v))),
+							(alLen(v) >= 1),
 							func() any {
-								return alAnd(
-									(alLen(v) >= 1),
-									func() any {
-										return func() any {
-											tg := alAt(v, 0)
+								return func() any {
+									tg := alAt(v, 0)
+									return alAnd(
+										numberp(tg),
+										func() any {
 											return alAnd(
-												numberp(tg),
+												xaeFix61p(tg),
 												func() any {
-													return alAnd(
-														xaeFix61p(tg),
-														func() any {
-															return ((tg >= alHead(dt)) && (tg < alWrap((alHead(dt) + alTail(dt)))))
-														},
-													)
+													return ((tg >= alHead(dt)) && (tg < alWrap((alHead(dt) + alTail(dt)))))
 												},
 											)
-										}()
-									},
-								)
+										},
+									)
+								}()
 							},
 						)
 					},
@@ -5584,11 +5929,11 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 	} else if alEqual(pt, "future") {
 		return xaeFuturep(v)
 	} else if alEqual(pt, "vec") {
-		return vecp(v)
+		return xaeVecp(v)
 	} else if alEqual(pt, "pvec") {
-		return pvecp(v)
+		return alAnd(xaePlainVecP(v), func() any { return pvecp(v) })
 	} else if alEqual(pt, "map") {
-		return mapp(v)
+		return xaeMapp(v)
 	} else if alEqual(pt, "slice") {
 		return slicep(v)
 	} else if alEqual(pt, "pid") {
@@ -5607,7 +5952,12 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 		return xaeFix64p(v)
 	} else if (stringp(pt) && (alLen(pt) > 4) && alEqual(alSub(pt, 0, 4), "tup:")) {
 		tn := xaeParseUintLoop(pt, 4, alLen(pt), 0)
-		return ((tn >= 1) && vecp(v) && (!alTruthy(xaeRawStructP(v))) && (alLen(v) == tn))
+		return alAnd(
+			(tn >= 1),
+			func() any {
+				return alAnd(xaePlainVecP(v), func() any { return (alLen(v) == tn) })
+			},
+		)
 	} else if (stringp(pt) && (alLen(pt) > 4) && alEqual(alSub(pt, 0, 4), "opt:")) {
 		if (v == nil) {
 			return true
@@ -5673,18 +6023,17 @@ func xaeCheckRetValuesArity(typ any, smap any, tpset any) any {
 	}
 }
 
-// Recognizes a typed lambda's return marker (lamrt . pt), or (lamrt1 . pt) for a one-slot -> (values T): compiled lambdas
-// report their own return-guard failures ("lambda return failed", resp. "lambda return slot 0 failed").
-func xaeLamrtP(pt any) bool {
-	return (pairp(pt) && (alEq(alHead(pt), alSym("lamrt")) || alEq(alHead(pt), alSym("lamrt1"))))
-}
-
 // Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs.
 func xaeMvPtP(pt any) bool {
 	return (pairp(pt) && alEq(alHead(pt), alSym("mv")) && pairp(alTail(pt)))
 }
 
-// Validates and normalizes a multi-value lambda return against its declared per-slot type descriptors, truncating extras and padding missing slots with nil.
+// Recognizes a lambda single `-> T` return descriptor, whose AOT failure wording omits the expected/got detail.
+func xaeLamPtP(pt any) bool {
+	return (pairp(pt) && alEq(alHead(pt), xaeLamRetTag))
+}
+
+// Validates each slot of a multi-value lambda return, padding missing slots with nil and truncating extras to declared arity.
 func xaeCheckMvSlots(pts any, mvals any, idx int64, smap any, acc any) any {
 	if (pts == nil) {
 		return reverse(acc)
@@ -5699,50 +6048,24 @@ func xaeCheckMvSlots(pts any, mvals any, idx int64, smap any, acc any) any {
 	}
 }
 
-// Checks a function's return value against all accumulated tail-chain return-type descriptors, normalizing multi-value lambda arity and truncating single-value markers.
+// Checks a function's return value against all accumulated tail-chain return-type descriptors, preserving multi-values unless truncated by a return marker.
 func xaeCheckRets(pend any, v any, smap any, cname any) any {
 	if (pend == nil) {
 		return v
 	} else {
 		pt := alHead(pend)
-		if alTruthy(xaeLamrtP(pt)) {
-			ipt := alTail(pt)
-			if alTruthy(xaeMvPtP(ipt)) {
-				mvals := func() any { if alTruthy(xaeMvp(v)) { return alTail(v) }; return []any{v} }()
-				norm := xaeCheckMvSlots(alTail(ipt), mvals, 0, smap, nil)
-				nv := func() any {
-					if (norm == nil) {
-						return nil
-					} else if (alTail(norm) == nil) {
-						return alHead(norm)
-					} else {
-						return alCons(xaeMvSentinel, norm)
-					}
-				}()
-				return xaeCheckRets(alTail(pend), nv, smap, cname)
-			} else {
-				sv := xaeSingle(v)
-				if alTruthy(xaeTypeOkP(ipt, sv, smap)) {
-					return xaeCheckRets(alTail(pend), sv, smap, cname)
-				} else if alEq(alHead(pt), alSym("lamrt1")) {
-					return xaeRaiseNonl("Type error: lambda return slot 0 failed runtime type check")
-				} else {
-					return xaeRaiseNonl("Type error: lambda return failed runtime type check")
-				}
-			}
-		} else if alTruthy(xaeMvPtP(pt)) {
+		if alTruthy(xaeMvPtP(pt)) {
 			mvals := func() any { if alTruthy(xaeMvp(v)) { return alTail(v) }; return []any{v} }()
-			norm := xaeCheckMvSlots(alTail(pt), mvals, 0, smap, nil)
-			nv := func() any {
-				if (norm == nil) {
-					return nil
-				} else if (alTail(norm) == nil) {
-					return alHead(norm)
-				} else {
-					return alCons(xaeMvSentinel, norm)
-				}
-			}()
+			trunc := xaeCheckMvSlots(alTail(pt), mvals, 0, smap, nil)
+			nv := func() any { if (alTail(trunc) == nil) { return alHead(trunc) }; return alCons(xaeMvSentinel, trunc) }()
 			return xaeCheckRets(alTail(pend), nv, smap, cname)
+		} else if alTruthy(xaeLamPtP(pt)) {
+			sv := xaeSingle(v)
+			if alTruthy(xaeTypeOkP(alTail(pt), sv, smap)) {
+				return xaeCheckRets(alTail(pend), sv, smap, cname)
+			} else {
+				return xaeRaiseNonl("Type error: lambda return failed runtime type check")
+			}
 		} else {
 			sv := xaeSingle(v)
 			if alTruthy(xaeTypeOkP(pt, sv, smap)) {
@@ -6422,7 +6745,6 @@ func xaeEvalData(args any, genv any) (any, any) {
 						g2,
 					)
 				} else {
-					avec := alApply(vec, arities)
 					return xaeEnvDefineGlobal(
 						tpredsym,
 						xaeMakeClo(
@@ -6443,23 +6765,7 @@ func xaeEvalData(args any, genv any) (any, any) {
 												[]any{
 													alSym("and"),
 													[]any{alSym("__xae_b_>="), alSym("tg"), baseTag},
-													[]any{
-														alSym("and"),
-														[]any{alSym("__xae_b_<"), alSym("tg"), alWrap((baseTag + nv))},
-														[]any{
-															alSym("__xae_b_fx="),
-															[]any{alSym("__xae_b_vec-len"), alSym("v")},
-															[]any{
-																alSym("__xae_b_fx+"),
-																[]any{
-																	alSym("__xae_b_vec-ref"),
-																	[]any{alSym("quote"), avec},
-																	[]any{alSym("__xae_b_fx-"), alSym("tg"), baseTag},
-																},
-																1,
-															},
-														},
-													},
+													[]any{alSym("__xae_b_<"), alSym("tg"), alWrap((baseTag + nv))},
 												},
 											},
 										},
@@ -7462,6 +7768,15 @@ func xaeEvalCondClausesD(cls any, lenv any, genv any, d int64) any {
 	}
 }
 
+// Converts a parsed vector literal #(e0 ...) into a proper list of elements for AOT-parity case datum lists.
+func xaeVecToList(v []any, i int64, n int64, acc []any) []any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		return xaeVecToList(v, alWrap((i + 1)), n, alCons(alAt(v, i), acc))
+	}
+}
+
 // Dispatches case clauses in order with explicit unboxed depth `d` and tail-position body evaluation.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalCaseClausesD(key any, cls any, lenv any, genv any, d int64) any {
@@ -7472,7 +7787,8 @@ func xaeEvalCaseClausesD(key any, cls any, lenv any, genv any, d int64) any {
 		if (!pairp(cl)) {
 			return xaeRaise("Empty or malformed case clause")
 		} else {
-			chd := alHead(cl)
+			chd0 := alHead(cl)
+			chd := func() any { if alTruthy(xaeVecp(chd0)) { return alCons(alSym("__xa_vec_lit"), xaeVecToList(chd0, 0, alLen(chd0), nil)) }; return chd0 }()
 			cbody := alTail(cl)
 			hit := func() any {
 				if (alEq(chd, alSym("else")) || alEq(chd, true)) {
@@ -8013,7 +8329,7 @@ func xaePushEqVec(a []any, b []any, i int64, nd int64, stk []any) []any {
 func xaeMapFindEqKeyLoop(m map[any]any, k any, kHasRaw bool, ks []any) any {
 	if (ks == nil) {
 		return nil
-	} else if ((alTruthy(kHasRaw) || alTruthy(xaeValHasRawLoop([]any{alHead(ks)}, nil, 0))) &&
+	} else if ((alTruthy(kHasRaw) || alTruthy(xaeValHasRawLoop([]any{alHead(ks)}, xaeEqtNew()))) &&
 		alTruthy(xaeEqual(alHead(ks), k))) {
 		return alCons(true, alHead(ks))
 	} else {
@@ -8026,8 +8342,8 @@ func xaeMapFindEqKey(m map[any]any, k any, ks []any) any {
 	if (ks == nil) {
 		return nil
 	} else {
-		kRaw := xaeValHasRawLoop([]any{k}, nil, 0)
-		if (alTruthy(kRaw) || alTruthy(xaeValHasRawLoop(ks, nil, 0))) {
+		kRaw := xaeValHasRawLoop([]any{k}, xaeEqtNew())
+		if (alTruthy(kRaw) || alTruthy(xaeValHasRawLoop(ks, xaeEqtNew()))) {
 			return xaeMapFindEqKeyLoop(m, k, kRaw, ks)
 		} else {
 			return nil
@@ -8035,8 +8351,120 @@ func xaeMapFindEqKey(m map[any]any, k any, ks []any) any {
 	}
 }
 
-// Looks up key k in map m with raw-struct-vs-vec structural key parity, returning default on miss.
-func xaeMapGetEq(m map[any]any, k any, default_ any) any {
+// Tests whether any element of an f64-vec is IEEE NaN.
+func xaeF64VecHasNanP(v []float64, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		x := alVecRef(v, i)
+		return (!(x == x))
+	}()) {
+		return true
+	} else {
+		return xaeF64VecHasNanP(v, alWrap((i + 1)), n)
+	}
+}
+
+// Tests whether any element of an f32-vec is IEEE NaN.
+func xaeF32VecHasNanP(v []float32, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		x := alVecRef(v, i)
+		return (!(x == x))
+	}()) {
+		return true
+	} else {
+		return xaeF32VecHasNanP(v, alWrap((i + 1)), n)
+	}
+}
+
+// Iteratively tests whether a value graph contains any IEEE NaN (DAG-safe via an eq-identity table).
+func xaeHasNanLoop(stk []any, seen map[any]any) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		item := alHead(stk)
+		rem := alTail(stk)
+		if f64p(item) {
+			if (!(item == item)) {
+				return true
+			} else {
+				return xaeHasNanLoop(rem, seen)
+			}
+		} else if alTruthy(xaeNanMapP(item)) {
+			return true
+		} else if f64Vecp(item) {
+			if alTruthy(xaeF64VecHasNanP(item, 0, alLen(item))) {
+				return true
+			} else {
+				return xaeHasNanLoop(rem, seen)
+			}
+		} else if f32Vecp(item) {
+			if alTruthy(xaeF32VecHasNanP(item, 0, alLen(item))) {
+				return true
+			} else {
+				return xaeHasNanLoop(rem, seen)
+			}
+		} else if alTruthy(xaeRawStructP(item)) {
+			if alTruthy(xaeEqtHas(seen, item)) {
+				return xaeHasNanLoop(rem, seen)
+			} else {
+				return xaeHasNanLoop(alCons(xaeRawStructInner(item), rem), xaeEqtAdd(seen, item))
+			}
+		} else if (pairp(item) || vecp(item)) {
+			if alTruthy(xaeEqtHas(seen, item)) {
+				return xaeHasNanLoop(rem, seen)
+			} else {
+				ns := xaeEqtAdd(seen, item)
+				if pairp(item) {
+					return xaeHasNanLoop(alCons(alHead(item), alCons(alTail(item), rem)), ns)
+				} else {
+					return xaeHasNanLoop(xaePushVecWork(item, alWrap((alLen(item) - 1)), rem), ns)
+				}
+			}
+		} else {
+			return xaeHasNanLoop(rem, seen)
+		}
+	}
+}
+
+// Fast-path check for whether a value contains any IEEE NaN (O(1) for non-float scalars, plain host maps, and nan-maps).
+func xaeHasNanP(v any) bool {
+	if ((v == nil) ||
+		numberp(v) ||
+		symbolp(v) ||
+		stringp(v) ||
+		alTruthy(pidp(v)) ||
+		alTruthy(slicep(v)) ||
+		mapp(v) ||
+		i64Vecp(v) ||
+		i32Vecp(v) ||
+		u8Vecp(v) ||
+		alTruthy(functionp(v))) {
+		return nil
+	} else if f64p(v) {
+		return (!(v == v))
+	} else if alTruthy(xaeNanMapP(v)) {
+		return true
+	} else {
+		return xaeHasNanLoop([]any{v}, xaeEqtNew())
+	}
+}
+
+// Checks whether any value in host map m contains an IEEE NaN (base keys are guaranteed NaN-free).
+func xaeHostMapValsHaveNanP(m map[any]any, ks []any) bool {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaeHasNanP(alGet(m, alHead(ks)))) {
+		return true
+	} else {
+		return xaeHostMapValsHaveNanP(m, alTail(ks))
+	}
+}
+
+// Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
+func xaeHostMapGetEq(m map[any]any, k any, default_ any) any {
 	hit := alMapGetOr(m, k, xaeUnboundSentinel)
 	if (!(alEq(hit, xaeUnboundSentinel))) {
 		return hit
@@ -8059,13 +8487,26 @@ func xaeMapGetEq(m map[any]any, k any, default_ any) any {
 	}
 }
 
+// Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
+func xaeMapGetEq(m any, k any, default_ any) any {
+	if alTruthy(xaeHasNanP(k)) {
+		return default_
+	} else {
+		return xaeHostMapGetEq(
+			func() any { if alTruthy(xaeNanMapP(m)) { return xaeNanMapBase(m) }; return m }(),
+			k,
+			default_,
+		)
+	}
+}
+
 // Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
-func xaeMapHasEq(m map[any]any, k any) bool {
+func xaeMapHasEq(m any, k any) bool {
 	return (!(alEq(xaeMapGetEq(m, k, xaeUnboundSentinel), xaeUnboundSentinel)))
 }
 
-// Inserts k -> v into map m while replacing any existing key structurally equal to k.
-func xaeMapPutEq(m map[any]any, k any, v any) map[any]any {
+// Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k.
+func xaeHostMapPutEq(m map[any]any, k any, v any) map[any]any {
 	if alHas(m, k) {
 		return alPut(m, k, v)
 	} else if alTruthy(xaeRawStructP(k)) {
@@ -8087,8 +8528,33 @@ func xaeMapPutEq(m map[any]any, k any, v any) map[any]any {
 	}
 }
 
-// Removes any key structurally equal to k from map m, matching AOT raw-struct/vec map key hashing.
-func xaeMapDelEq(m map[any]any, k any) map[any]any {
+// Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
+func xaeMapPutEq(m any, k any, v any) any {
+	if alTruthy(xaeHasNanP(k)) {
+		if alTruthy(xaeNanMapP(m)) {
+			return xaeMakeNanMap(xaeNanMapBase(m), alCons(alCons(k, v), xaeNanMapEntries(m)))
+		} else {
+			return xaeMakeNanMap(m, []any{alCons(k, v)})
+		}
+	} else if alTruthy(xaeNanMapP(m)) {
+		nbase := xaeHostMapPutEq(xaeNanMapBase(m), k, v)
+		entries := xaeNanMapEntries(m)
+		if ((!(entries == nil)) ||
+			alTruthy(xaeHasNanP(v)) ||
+			alTruthy(xaeHostMapValsHaveNanP(nbase, mapKeys(nbase)))) {
+			return xaeMakeNanMap(nbase, entries)
+		} else {
+			return nbase
+		}
+	} else if alTruthy(xaeHasNanP(v)) {
+		return xaeMakeNanMap(xaeHostMapPutEq(m, k, v), nil)
+	} else {
+		return xaeHostMapPutEq(m, k, v)
+	}
+}
+
+// Removes any key structurally equal to non-NaN key k from host map m.
+func xaeHostMapDelEq(m map[any]any, k any) map[any]any {
 	if alHas(m, k) {
 		return alDel(m, k)
 	} else if alTruthy(xaeRawStructP(k)) {
@@ -8107,6 +8573,26 @@ func xaeMapDelEq(m map[any]any, k any) map[any]any {
 		}
 	} else {
 		return m
+	}
+}
+
+// Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
+func xaeMapDelEq(m any, k any) any {
+	if alTruthy(xaeHasNanP(k)) {
+		return m
+	} else if alTruthy(xaeNanMapP(m)) {
+		base := xaeNanMapBase(m)
+		entries := xaeNanMapEntries(m)
+		nbase := xaeHostMapDelEq(base, k)
+		if alEq(nbase, base) {
+			return m
+		} else if ((!(entries == nil)) || alTruthy(xaeHostMapValsHaveNanP(nbase, mapKeys(nbase)))) {
+			return xaeMakeNanMap(nbase, entries)
+		} else {
+			return nbase
+		}
+	} else {
+		return xaeHostMapDelEq(m, k)
 	}
 }
 
@@ -8165,10 +8651,12 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
 				aa := func() any { if alTruthy(xaeRawStructP(a)) { return xaeRawStructInner(a) }; return a }()
 				bb := func() any { if alTruthy(xaeRawStructP(b)) { return xaeRawStructInner(b) }; return b }()
 				rem2 := func() any { if alEq(a, b) { return alCons(alCons(-1, a), rem) }; return rem }()
-				if (pairp(aa) && pairp(bb)) {
+				if (alTruthy(xaeNanMapP(a)) || alTruthy(xaeNanMapP(b))) {
+					return nil
+				} else if (pairp(aa) && pairp(bb)) {
 					nd := alWrap((d + 1))
 					return xaeEqualLoop(
-						alCons(alCons(nd, alCons(alHead(aa), alHead(bb))), alCons(alCons(nd, alCons(alTail(aa), alTail(bb))), rem2)),
+						alCons(alCons(nd, alCons(alHead(aa), alHead(bb))), alCons(alCons(d, alCons(alTail(aa), alTail(bb))), rem2)),
 						okSelf,
 						okCnt,
 					)
@@ -8204,18 +8692,15 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
 }
 
 // Structural equality matching AOT semantics (512 recursion depth limit, DAG-safe NaN, raw-struct vs boxed-vec parity).
+// The root pair is depth 0 so a 512-link nested car/vec chain still compares and 513 raises, exactly as AOT does.
 func xaeEqual(a any, b any) bool {
-	return xaeEqualLoop([]any{alCons(1, alCons(a, b))}, nil, 0)
+	return xaeEqualLoop([]any{alCons(0, alCons(a, b))}, nil, 0)
 }
 
-// Builtin handler for equal delegating directly to native equal when no raw structs exist, or xae-equal otherwise.
+// Builtin handler for equal supporting raw structs, NaN maps, and DAG-safe 512-depth structural equality.
 func xaeBEqual(args any, genv any) any {
 	xaeArity2(args, "equal")
-	if alTruthy(xaeGenvHasRawP(genv)) {
-		return xaeEqual(alHead(args), alHead(alTail(args)))
-	} else {
-		return alEqual(alHead(args), alHead(alTail(args)))
-	}
+	return xaeEqual(alHead(args), alHead(alTail(args)))
 }
 
 // Validates that all non-final arguments to append are proper lists.
@@ -8258,15 +8743,20 @@ func init() {
 	xaeDefB(xaeBReverse, "reverse", reverse, any)
 }
 
-// Builtin handler for length unwrapping raw-struct wrappers so raw structs report `nf + 1` matching AOT.
-func xaeBLength(args any, genv any) any {
-	xaeArity1(args, "length")
-	v := alHead(args)
-	if alTruthy(xaeRawStructP(v)) {
+// Computes sequence length with raw-struct unwrapping (raw structs report `nf + 1`, matching AOT) and
+// nan-map isolation for AOT length parity.
+func xaeLengthVal(v any) int64 {
+	if alTruthy(xaeNanMapP(v)) {
+		return 0
+	} else if alTruthy(xaeRawStructP(v)) {
 		return alLen(xaeRawStructInner(v))
 	} else {
 		return alLen(v)
 	}
+}
+
+func init() {
+	xaeDefB(xaeBLength, "length", xaeLengthVal, any)
 }
 
 // Walks a list up to index idx, tolerating non-list tails by returning nil for out-of-range positions.
@@ -8294,15 +8784,13 @@ func xaeBNth(args any, genv any) any {
 	}
 }
 
-// Builtin handler for polymorphic sequence indexing across vectors, strings (with negative index), and lists.
-// Raw structs (AOT subtags 120/152) return nil to match compiled `rt_elt`.
+// Builtin handler for polymorphic sequence indexing across plain vectors, strings (with negative index), and lists.
+// Raw structs (AOT subtags 120/152) and nan-maps fall through to nil, matching compiled `rt_elt`.
 func xaeBElt(args any, genv any) any {
 	xaeArity2(args, "elt")
 	seq := alHead(args)
 	idx := xaeExpectIdx(alHead(alTail(args)), "elt")
-	if alTruthy(xaeRawStructP(seq)) {
-		return nil
-	} else if vecp(seq) {
+	if alTruthy(xaePlainVecP(seq)) {
 		return xaeBVecRef(args, genv)
 	} else if stringp(seq) {
 		n := alLen(seq)
@@ -8815,7 +9303,7 @@ func init() {
 }
 
 func init() {
-	xaeDefB(xaeBVecp, "vecp", vecp, any)
+	xaeDefB(xaeBVecp, "vecp", xaeVecp, any)
 }
 
 func init() {
@@ -8827,56 +9315,31 @@ func xaeBMapGet(args any, genv any) any {
 	xaeArity2(args, "map-get")
 	m := xaeExpectMap(alHead(args), "map-get")
 	k := alHead(alTail(args))
-	if alTruthy(xaeGenvHasRawP(genv)) {
+	if (alTruthy(xaeGenvHasRawP(genv)) || alTruthy(xaeNanMapP(m))) {
 		return xaeMapGetEq(m, k, nil)
 	} else {
 		return alMapGetOr(m, k, nil)
 	}
 }
 
-// Builtin handler for map-put delegating to native put when no raw structs exist, or xae-map-put-eq otherwise.
-func xaeBMapPut(args any, genv any) any {
-	xaeArity3(args, "map-put")
-	m := xaeExpectMap(alHead(args), "map-put")
-	k := alHead(alTail(args))
-	v := nth(2, args)
-	if alTruthy(xaeGenvHasRawP(genv)) {
-		return xaeMapPutEq(m, k, v)
-	} else {
-		return alPut(m, k, v)
-	}
-}
-
-// Builtin handler for map-del delegating to native del when no raw structs exist, or xae-map-del-eq otherwise.
-func xaeBMapDel(args any, genv any) any {
-	xaeArity2(args, "map-del")
-	m := xaeExpectMap(alHead(args), "map-del")
-	k := alHead(alTail(args))
-	if alTruthy(xaeGenvHasRawP(genv)) {
-		return xaeMapDelEq(m, k)
-	} else {
-		return alDel(m, k)
-	}
-}
-
-// Builtin handler for map-has delegating to native has when no raw structs exist, or xae-map-has-eq otherwise.
-func xaeBMapHas(args any, genv any) any {
-	xaeArity2(args, "map-has")
-	m := xaeExpectMap(alHead(args), "map-has")
-	k := alHead(alTail(args))
-	if alTruthy(xaeGenvHasRawP(genv)) {
-		return xaeMapHasEq(m, k)
-	} else {
-		return alHas(m, k)
-	}
+func init() {
+	xaeDefB(xaeBMapPut, "map-put", xaeMapPutEq, map_, any, any)
 }
 
 func init() {
-	xaeDefB(xaeBMapLen, "map-len", len, map_)
+	xaeDefB(xaeBMapDel, "map-del", xaeMapDelEq, map_, any)
 }
 
-// Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via eq-list seen set).
-func xaeValHasRawLoop(stk []any, seen []any, scnt int64) bool {
+func init() {
+	xaeDefB(xaeBMapHas, "map-has", xaeMapHasEq, map_, any)
+}
+
+func init() {
+	xaeDefB(xaeBMapLen, "map-len", xaeMapLenVal, map_)
+}
+
+// Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via an eq-identity table).
+func xaeValHasRawLoop(stk []any, seen map[any]any) bool {
 	if (stk == nil) {
 		return nil
 	} else {
@@ -8885,57 +9348,99 @@ func xaeValHasRawLoop(stk []any, seen []any, scnt int64) bool {
 		if alTruthy(xaeRawStructP(item)) {
 			return true
 		} else if (pairp(item) || vecp(item) || mapp(item)) {
-			if alTruthy(xaeMemq(item, seen)) {
-				return xaeValHasRawLoop(rem, seen, scnt)
+			if alTruthy(xaeEqtHas(seen, item)) {
+				return xaeValHasRawLoop(rem, seen)
 			} else {
-				ns := func() any { if (scnt < 1024) { return alCons(item, seen) }; return seen }()
-				nc := func() any { if (scnt < 1024) { return alWrap((scnt + 1)) }; return scnt }()
-				if pairp(item) {
-					return xaeValHasRawLoop(alCons(alHead(item), alCons(alTail(item), rem)), ns, nc)
+				ns := xaeEqtAdd(seen, item)
+				if alTruthy(xaeNanMapP(item)) {
+					base := xaeNanMapBase(item)
+					s1 := xaePushEntriesWork(xaeNanMapEntries(item), rem)
+					s2 := xaePushMapWork(base, mapKeys(base), s1)
+					return xaeValHasRawLoop(s2, ns)
+				} else if pairp(item) {
+					return xaeValHasRawLoop(alCons(alHead(item), alCons(alTail(item), rem)), ns)
 				} else if vecp(item) {
-					return xaeValHasRawLoop(xaePushVecWork(item, alWrap((alLen(item) - 1)), rem), ns, nc)
+					return xaeValHasRawLoop(xaePushVecWork(item, alWrap((alLen(item) - 1)), rem), ns)
 				} else {
-					return xaeValHasRawLoop(xaePushMapWork(item, mapKeys(item), rem), ns, nc)
+					return xaeValHasRawLoop(xaePushMapWork(item, mapKeys(item), rem), ns)
 				}
 			}
 		} else {
-			return xaeValHasRawLoop(rem, seen, scnt)
+			return xaeValHasRawLoop(rem, seen)
 		}
 	}
 }
 
-// Recursively unwraps raw-struct wrappers inside a vector for canonical map-keys sorting.
-func xaeUnwrapRawVec(v []any, i int64, n int64, acc []any) []any {
+// Recursively unwraps raw-struct wrappers inside a vector for canonical map-keys sorting (DAG-safe).
+func xaeUnwrapRawVec(v []any, i int64, n int64, acc []any, memo map[any]any) (any, any) {
 	if (i >= n) {
-		return alApply(vec, reverse(acc))
+		return alApply(vec, reverse(acc)), memo
 	} else {
-		return xaeUnwrapRawVec(v, alWrap((i + 1)), n, alCons(xaeUnwrapRawDeep(alAt(v, i)), acc))
+		ue, m1 := xaeUnwrapRawGo(alAt(v, i), memo)
+		return xaeUnwrapRawVec(v, alWrap((i + 1)), n, alCons(ue, acc), m1)
 	}
 }
 
-// Recursively unwraps raw-struct wrappers inside a map for canonical map-keys sorting.
-func xaeUnwrapRawMap(m map[any]any, ks []any, acc map[any]any) map[any]any {
+// Recursively unwraps raw-struct wrappers inside a host map for canonical map-keys sorting (DAG-safe).
+func xaeUnwrapRawMap(m map[any]any, ks []any, acc map[any]any, memo map[any]any) (any, any) {
 	if (ks == nil) {
-		return acc
+		return acc, memo
 	} else {
 		k := alHead(ks)
-		return xaeUnwrapRawMap(m, alTail(ks), alPut(acc, xaeUnwrapRawDeep(k), xaeUnwrapRawDeep(alGet(m, k))))
+		uk, m1 := xaeUnwrapRawGo(k, memo)
+		uv, m2 := xaeUnwrapRawGo(alGet(m, k), m1)
+		return xaeUnwrapRawMap(m, alTail(ks), alPut(acc, uk, uv), m2)
+	}
+}
+
+// Inserts unwrapped (key . val) entries from a nan-map into a host map for canonical map-keys sorting.
+func xaeUnwrapRawEntries(entries []any, acc map[any]any, memo map[any]any) (any, any) {
+	if (entries == nil) {
+		return acc, memo
+	} else {
+		e := alHead(entries)
+		uk, m1 := xaeUnwrapRawGo(alHead(e), memo)
+		uv, m2 := xaeUnwrapRawGo(alTail(e), m1)
+		return xaeUnwrapRawEntries(alTail(entries), alPut(acc, uk, uv), m2)
+	}
+}
+
+// Recursively unwraps raw-struct and nan-map wrappers into plain host containers for sort comparison,
+// memoizing by pointer identity in an eq-identity table so shared DAG nodes are rebuilt exactly once.
+func xaeUnwrapRawGo(v any, memo map[any]any) (any, any) {
+	if (!(pairp(v) || vecp(v) || mapp(v))) {
+		return v, memo
+	} else {
+		hit := xaeEqtGet(memo, v)
+		if (!(hit == nil)) {
+			return alTail(hit), memo
+		} else {
+			res, m1 := func() any {
+	if alTruthy(xaeRawStructP(v)) {
+		return xaeUnwrapRawGo(xaeRawStructInner(v), memo)
+	} else if alTruthy(xaeNanMapP(v)) {
+		base := xaeNanMapBase(v)
+		ub, m0 := xaeUnwrapRawMap(base, mapKeys(base), map[any]any{}, memo)
+		return xaeUnwrapRawEntries(xaeNanMapEntries(v), ub, m0)
+	} else if pairp(v) {
+		ua, m0 := xaeUnwrapRawGo(alHead(v), memo)
+		ud, ma := xaeUnwrapRawGo(alTail(v), m0)
+		return alValues(func() any { if (alEq(ua, alHead(v)) && alEq(ud, alTail(v))) { return v }; return alCons(ua, ud) }(), ma)
+	} else if vecp(v) {
+		return xaeUnwrapRawVec(v, 0, alLen(v), nil, memo)
+	} else {
+		return xaeUnwrapRawMap(v, mapKeys(v), map[any]any{}, memo)
+	}
+}()
+			return res, xaeEqtPut(m1, v, res)
+		}
 	}
 }
 
 // Recursively unwraps raw-struct wrappers to their inner boxed vectors for canonical sort comparison only.
 func xaeUnwrapRawDeep(v any) any {
-	if alTruthy(xaeRawStructP(v)) {
-		return xaeUnwrapRawDeep(xaeRawStructInner(v))
-	} else if pairp(v) {
-		return alCons(xaeUnwrapRawDeep(alHead(v)), xaeUnwrapRawDeep(alTail(v)))
-	} else if vecp(v) {
-		return xaeUnwrapRawVec(v, 0, alLen(v), nil)
-	} else if mapp(v) {
-		return xaeUnwrapRawMap(v, mapKeys(v), map[any]any{})
-	} else {
-		return v
-	}
+	res, _m := xaeUnwrapRawGo(v, xaeEqtNew())
+	return res
 }
 
 // Decorates each key with (xa-std-deco (xae-unwrap-raw-deep k)) while retaining original key identity.
@@ -9002,28 +9507,40 @@ func xaeRawSingles(xs []any, acc []any) []any {
 	}
 }
 
-// Returns map keys in canonical AOT order, sorting raw-struct keys by their unwrapped vector representation while preserving key identity.
-func xaeMapKeys(m map[any]any) []any {
-	ks := mapKeys(m)
-	if ((ks == nil) || (alTail(ks) == nil) || (!(alTruthy(xaeValHasRawLoop(ks, nil, 0))))) {
-		return ks
+// Prepends entry keys from a nan-map entry list onto an existing key list.
+func xaePrependEntryKeys(entries []any, acc []any) []any {
+	if (entries == nil) {
+		return acc
 	} else {
-		return xaeRawMsLoop(xaeRawSingles(xaeDecoKeysLoop(ks, nil), nil))
+		return xaePrependEntryKeys(alTail(entries), alCons(alHead(alHead(entries)), acc))
 	}
 }
 
-// Builtin handler for map-keys delegating directly to native map-keys when no raw structs exist.
-func xaeBMapKeys(args any, genv any) any {
-	m := xaeExpectMap(xaeArity1(args, "map-keys"), "map-keys")
-	if alTruthy(xaeGenvHasRawP(genv)) {
-		return xaeMapKeys(m)
+// Returns map keys in canonical AOT order, handling nan-maps and sorting raw-struct keys by unwrapped vector form.
+func xaeMapKeys(m any) []any {
+	if alTruthy(xaeNanMapP(m)) {
+		ks := xaePrependEntryKeys(xaeNanMapEntries(m), mapKeys(xaeNanMapBase(m)))
+		if ((ks == nil) || (alTail(ks) == nil)) {
+			return ks
+		} else {
+			return xaeRawMsLoop(xaeRawSingles(xaeDecoKeysLoop(ks, nil), nil))
+		}
 	} else {
-		return mapKeys(m)
+		ks := mapKeys(m)
+		if ((ks == nil) || (alTail(ks) == nil) || (!(alTruthy(xaeValHasRawLoop(ks, xaeEqtNew()))))) {
+			return ks
+		} else {
+			return xaeRawMsLoop(xaeRawSingles(xaeDecoKeysLoop(ks, nil), nil))
+		}
 	}
 }
 
 func init() {
-	xaeDefB(xaeBMapp, "mapp", mapp, any)
+	xaeDefB(xaeBMapKeys, "map-keys", xaeMapKeys, map_)
+}
+
+func init() {
+	xaeDefB(xaeBMapp, "mapp", xaeMapp, any)
 }
 
 func init() {
@@ -18542,7 +19059,7 @@ func xaeBPmapVec(args any, genv any) any {
 	v := alHead(alTail(args))
 	if ((!alTruthy(functionp(fn))) || alTruthy(xaeFuturep(fn))) {
 		return xaeRaise("Not callable")
-	} else if ((!vecp(v)) || alTruthy(xaeRawStructP(v))) {
+	} else if (!alTruthy(xaePlainVecP(v))) {
 		return xaeRaise("Runtime type error")
 	} else {
 		return xaePmapVecLoop(fn, v, 0, alLen(v), genv, nil)
@@ -18654,7 +19171,7 @@ func xaeBPfold(args any, genv any) any {
 		return xaeRaise("Not callable")
 	} else if alTruthy(xaeRawStructP(coll)) {
 		return xaeRaise("Runtime type error")
-	} else if vecp(coll) {
+	} else if alTruthy(xaeVecp(coll)) {
 		return xaePfoldRun(fn, combine, init, coll, alSym("vec"), alLen(coll), genv)
 	} else if i64Vecp(coll) {
 		return xaePfoldRun(fn, combine, init, coll, alSym("i64"), alLen(coll), genv)
@@ -18782,8 +19299,8 @@ func xaeCheckAlist(xs any) any {
 	}
 }
 
-// Inserts key-value pairs from a validated alist into acc with raw-struct key equivalence (stopping on any non-pair tail).
-func xaeMapFromPairsLoop(ps any, acc map[any]any) map[any]any {
+// Inserts key-value pairs from a validated alist into acc with raw-struct and NaN key equivalence (stopping on any non-pair tail).
+func xaeMapFromPairsLoop(ps any, acc any) any {
 	if (!pairp(ps)) {
 		return acc
 	} else {
@@ -18797,18 +19314,14 @@ func xaeBMapFromPairs(args any, genv any) any {
 	ps := xaeArity1(args, "map-from-pairs")
 	if ((ps == nil) || pairp(ps)) {
 		xaeCheckAlist(ps)
-		if alTruthy(xaeGenvHasRawP(genv)) {
-			return xaeMapFromPairsLoop(ps, map[any]any{})
-		} else {
-			return mapFromPairs(ps)
-		}
+		return xaeMapFromPairsLoop(ps, map[any]any{})
 	} else {
 		return map[any]any{}
 	}
 }
 
-// Merges entries of map b over map a with raw-struct key equivalence.
-func xaeMapMergeLoop(b map[any]any, ks []any, acc map[any]any) map[any]any {
+// Merges entries of host map b over acc with raw-struct and NaN key equivalence.
+func xaeMapMergeLoop(b map[any]any, ks []any, acc any) any {
 	if (ks == nil) {
 		return acc
 	} else {
@@ -18817,15 +19330,27 @@ func xaeMapMergeLoop(b map[any]any, ks []any, acc map[any]any) map[any]any {
 	}
 }
 
-// Builtin handler for map-merge overlaying b's keys onto a with raw-struct key equivalence.
+// Merges a list of (key . val) NaN-key entries into acc without host map get lookups.
+func xaeMapMergeEntries(entries []any, acc any) any {
+	if (entries == nil) {
+		return acc
+	} else {
+		e := alHead(entries)
+		return xaeMapMergeEntries(alTail(entries), xaeMapPutEq(acc, alHead(e), alTail(e)))
+	}
+}
+
+// Builtin handler for map-merge overlaying b's entries (including NaN-key entries) onto a.
 func xaeBMapMerge(args any, genv any) any {
 	xaeArity2(args, "map-merge")
 	a := xaeExpectMap(alHead(args), "map-merge")
 	b := xaeExpectMap(alHead(alTail(args)), "map-merge")
-	if alTruthy(xaeGenvHasRawP(genv)) {
-		return xaeMapMergeLoop(b, mapKeys(b), a)
+	bbase := func() any { if alTruthy(xaeNanMapP(b)) { return xaeNanMapBase(b) }; return b }()
+	acc1 := xaeMapMergeLoop(bbase, mapKeys(bbase), a)
+	if alTruthy(xaeNanMapP(b)) {
+		return xaeMapMergeEntries(xaeNanMapEntries(b), acc1)
 	} else {
-		return mapMerge(a, b)
+		return acc1
 	}
 }
 
@@ -19352,23 +19877,19 @@ func xaeBXaPvecRef(args any, genv any) any {
 }
 
 // Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
-func xaeMapKvLoop(xs any, acc any, hasRaw bool) any {
+func xaeMapKvLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return acc
 	} else if (alTail(xs) == nil) {
 		return xaeRaise("map expects even number of key/value arguments")
 	} else {
-		return xaeMapKvLoop(
-			alTail(alTail(xs)),
-			func() any { if alTruthy(hasRaw) { return xaeMapPutEq(acc, alHead(xs), alHead(alTail(xs))) }; return alPut(acc, alHead(xs), alHead(alTail(xs))) }(),
-			hasRaw,
-		)
+		return xaeMapKvLoop(alTail(alTail(xs)), xaeMapPutEq(acc, alHead(xs), alHead(alTail(xs))))
 	}
 }
 
 // Builtin handler for variadic (map k1 v1 ...) map construction.
 func xaeBMap(args any, genv any) any {
-	return xaeMapKvLoop(args, map[any]any{}, xaeGenvHasRawP(genv))
+	return xaeMapKvLoop(args, map[any]any{})
 }
 
 // Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists.
@@ -19378,6 +19899,8 @@ func xaeBLen(args any, genv any) any {
 		return 0
 	} else if stringp(x) {
 		return alLen(x)
+	} else if alTruthy(xaeMapp(x)) {
+		return xaeMapLenVal(x)
 	} else if vecp(x) {
 		return alLen(xaeVecUnwrap(x))
 	} else if i64Vecp(x) {
@@ -19389,8 +19912,6 @@ func xaeBLen(args any, genv any) any {
 	} else if i32Vecp(x) {
 		return alLen(x)
 	} else if u8Vecp(x) {
-		return alLen(x)
-	} else if mapp(x) {
 		return alLen(x)
 	} else if alTruthy(slicep(x)) {
 		return alLen(x)
@@ -19407,7 +19928,7 @@ func xaeBLen(args any, genv any) any {
 func xaeBAt(args any, genv any) any {
 	xaeArity2(args, "at")
 	seq := alHead(args)
-	if vecp(seq) {
+	if alTruthy(xaeVecp(seq)) {
 		return xaeBVecRef(args, genv)
 	} else if i64Vecp(seq) {
 		return xaeBI64VecRef(args, genv)
@@ -19441,12 +19962,8 @@ func xaeBAt(args any, genv any) any {
 func xaeBPut(args any, genv any) any {
 	xaeArity3(args, "put")
 	col := alHead(args)
-	if mapp(col) {
-		if alTruthy(xaeGenvHasRawP(genv)) {
-			return xaeMapPutEq(col, alHead(alTail(args)), nth(2, args))
-		} else {
-			return alPut(col, alHead(alTail(args)), nth(2, args))
-		}
+	if alTruthy(xaeMapp(col)) {
+		return xaeMapPutEq(col, alHead(alTail(args)), nth(2, args))
 	} else if vecp(col) {
 		return xaeBVecSet(args, genv)
 	} else if i64Vecp(col) {
@@ -19528,12 +20045,10 @@ func xaeBMapGetOr(args any, genv any) any {
 	m := alHead(args)
 	k := alHead(alTail(args))
 	default_ := nth(2, args)
-	if (!mapp(m)) {
+	if (!alTruthy(xaeMapp(m))) {
 		return xaeRaiseNonl("map-get-or: expected map")
-	} else if alTruthy(xaeGenvHasRawP(genv)) {
-		return xaeMapGetEq(m, k, default_)
 	} else {
-		return alMapGetOr(m, k, default_)
+		return xaeMapGetEq(m, k, default_)
 	}
 }
 
@@ -19543,7 +20058,7 @@ func xaeBVecGetOr(args any, genv any) any {
 	v := alHead(args)
 	i := alHead(alTail(args))
 	default_ := nth(2, args)
-	if (!vecp(v)) {
+	if (!alTruthy(xaeVecp(v))) {
 		return xaeRaiseNonl("vec-get-or: expected vec")
 	} else if (!numberp(i)) {
 		return xaeRaiseNonl("vec-get-or: expected integer index")
@@ -20027,8 +20542,7 @@ func xaeDispatchPure1(bname any, argVals any, genv any) any {
 	case alSym("vecp"):
 		return xaeBVecp(argVals, genv)
 	case alSym("plain-vec-p"):
-		v := alHead(argVals)
-		return (vecp(v) && (!alTruthy(xaeRawStructP(v))))
+		return xaePlainVecP(alHead(argVals))
 	case alSym("raw-f64-struct-p"):
 		v := alHead(argVals)
 		nf := alHead(alTail(argVals))
@@ -20110,15 +20624,25 @@ func xaeDispatchPure1(bname any, argVals any, genv any) any {
 	}
 }
 
-// Top-level builtin dispatcher handling effectful, state-threading, and higher-order builtins before pure fallback.
+// Unwraps a host-guarded leaf builtin result #(ok #(xae-ok-sentinel v ng)) or unwinds evaluator/host errors cleanly.
+func xaeUnwrapGuardMv(tr any) (any, any) {
+	if (vecp(tr) && alEq(alAt(tr, 0), alSym("ok"))) {
+		res := alAt(tr, 1)
+		if (vecp(res) && (alLen(res) == 3) && alEq(alAt(res, 0), xaeOkSentinel)) {
+			return alAt(res, 1), alAt(res, 2)
+		} else {
+			alReturnVal(res)
+		}
+	} else {
+		return xaeRaiseNonl(alAt(tr, 1))
+	}
+}
+
+// Dispatches leaf effectful and host-throwing builtins returning (values result new-genv) for guarded execution.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
+func xaeDispatchLeaf(bname any, argVals any, genv any) any {
 	__xar_case_k := bname
 	switch __xar_case_k {
-	case alSym("funcall"):
-		return xaeBFuncall(argVals, genv)
-	case alSym("apply"):
-		return xaeBApply(argVals, genv)
 	case alSym("read-file"):
 		return alValues(xaeBReadFile(argVals, genv), genv)
 	case alSym("mmap-file"):
@@ -20131,18 +20655,10 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return alValues(xaeBAppendFile(argVals, genv), genv)
 	case alSym("read-line"):
 		return alValues(xaeBReadLine(argVals, genv), genv)
-	case alSym("cli-args"):
-		return alValues(xaeBCliArgs(argVals, genv), genv)
-	case alSym("print"):
-		return alValues(xaeBPrint(argVals, genv), genv)
-	case alSym("print-err"):
-		return alValues(xaeBPrintErr(argVals, genv), genv)
 	case alSym("bytes-write-file"):
 		return alValues(xaeBBytesWriteFile(argVals, genv), genv)
 	case alSym("spawn"):
 		return alValues(xaeBSpawn(argVals, genv), genv)
-	case alSym("self"):
-		return alValues(xaeBSelf(argVals, genv), genv)
 	case alSym("make-pid"):
 		return alValues(xaeBMakePid(argVals, genv), genv)
 	case alSym("send"):
@@ -20157,10 +20673,6 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return xaeBNodeListen(argVals, genv)
 	case alSym("node-connect"):
 		return xaeBNodeConnect(argVals, genv)
-	case alSym("xa-jit-call"):
-		return alValues(xaeBXaJitCall(argVals, genv), genv)
-	case alSym("sys-argv"):
-		return alValues(xaeBSysArgv(argVals, genv), genv)
 	case alSym("sys-stat"):
 		return alValues(xaeBSysStat(argVals, genv), genv)
 	case alSym("sys-lstat"):
@@ -20175,8 +20687,6 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return alValues(xaeBSysRename(argVals, genv), genv)
 	case alSym("sys-unlink"):
 		return alValues(xaeBSysUnlink(argVals, genv), genv)
-	case alSym("sys-time-ns"):
-		return alValues(xaeBSysTimeNs(argVals, genv), genv)
 	case alSym("sys-readdir"):
 		return alValues(xaeBSysReaddir(argVals, genv), genv)
 	case alSym("sys-exec"):
@@ -20189,6 +20699,34 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return alValues(xaeBProcReadLine(argVals, genv), genv)
 	case alSym("proc-wait"):
 		return alValues(xaeBProcWait(argVals, genv), genv)
+	default:
+		return alValues(xaeDispatchPure1(bname, argVals, genv), genv)
+	}
+}
+
+// Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
+	__xar_case_k := bname
+	switch __xar_case_k {
+	case alSym("funcall"):
+		return xaeBFuncall(argVals, genv)
+	case alSym("apply"):
+		return xaeBApply(argVals, genv)
+	case alSym("cli-args"):
+		return alValues(xaeBCliArgs(argVals, genv), genv)
+	case alSym("print"):
+		return alValues(xaeBPrint(argVals, genv), genv)
+	case alSym("print-err"):
+		return alValues(xaeBPrintErr(argVals, genv), genv)
+	case alSym("self"):
+		return alValues(xaeBSelf(argVals, genv), genv)
+	case alSym("sys-argv"):
+		return alValues(xaeBSysArgv(argVals, genv), genv)
+	case alSym("sys-time-ns"):
+		return alValues(xaeBSysTimeNs(argVals, genv), genv)
+	case alSym("xa-jit-call"):
+		return alValues(xaeBXaJitCall(argVals, genv), genv)
 	case alSym("pmap"):
 		return xaeBPmap(argVals, genv)
 	case alSym("xa-try"):
@@ -20199,6 +20737,21 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return xaeBPfold(argVals, genv)
 	case alSym("force"):
 		return xaeBForce(argVals, genv)
+	case alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("write-stdout"), alSym("append-file"), alSym("read-line"), alSym("bytes-write-file"), alSym("spawn"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("f64"), alSym("f64->int"), alSym("int"), alSym("string-to-number"), alSym("f64->str"), alSym("f64sqrt"), alSym("f64-vec-from-list"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-sum"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vec-sum"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("bytes-i64-at"), alSym("sha256"), alSym("hmac-sha256"):
+		if (xaeGenvTryDepth(genv) > 0) {
+			return xaeDispatchLeaf(bname, argVals, genv)
+		} else {
+			return xaeUnwrapGuardMv(
+				xaTry(
+					func() any {
+						return alCatchReturn(func() any {
+								v, ng := xaeDispatchLeaf(bname, argVals, genv)
+								return []any{xaeOkSentinel, v, ng}
+							})
+					},
+				),
+			)
+		}
 	default:
 		return alValues(xaeDispatchPure1(bname, argVals, genv), genv)
 	}
@@ -20547,18 +21100,46 @@ func xaeMakeEnvCt() []any {
 	return xaeGenvWithCtr(xaeMakeEnvEx(nil), true)
 }
 
-// Returns (values ok-p val-or-err new-genv).
+// Strips a single trailing newline from a caught host runtime error string for clean CLI reporting.
+func xaeStripTrailingNl(s string) string {
+	n := alLen(s)
+	if ((n > 0) && (alAt(s, alWrap((n - 1))) == 10)) {
+		return alSub(s, 0, alWrap((n - 1)))
+	} else {
+		return s
+	}
+}
+
+// Evaluates Alien source inside catch-return with host-guarded parsing and builtins, returning (values ok-p val-or-err new-genv).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTryRunEx(src string, genv []any) any {
 	res := alCatchReturn(func() any {
-		forms := xaeParseLisp(src)
+		ptr := xaTry(
+			func() any {
+				return alCatchReturn(func() any {
+						return []any{xaeOkSentinel, xaeParseLisp(src)}
+					})
+			},
+		)
+		forms := func() any {
+			if (vecp(ptr) && alEq(alAt(ptr, 0), alSym("ok"))) {
+				pr := alAt(ptr, 1)
+				if (vecp(pr) && (alLen(pr) == 2) && alEq(alAt(pr, 0), xaeOkSentinel)) {
+					return alAt(pr, 1)
+				} else {
+					alReturnVal(pr)
+				}
+			} else {
+				return xaeRaiseNonl(alAt(ptr, 1))
+			}
+		}()
 		v, ng := xaeEvalProgram(forms, genv)
 		return []any{xaeOkSentinel, v, ng}
 	})
 	if (vecp(res) && (alLen(res) == 3) && alEq(alAt(res, 0), xaeOkSentinel)) {
 		return alValues(true, alAt(res, 1), alAt(res, 2))
 	} else if (pairp(res) && alEq(alHead(res), xaeErrSentinel)) {
-		return alValues(nil, xaeErrText(alTail(res)), genv)
+		return alValues(nil, xaeStripTrailingNl(xaeErrText(alTail(res))), genv)
 	} else {
 		return alValues(nil, "Uncaught return-val outside catch-return", genv)
 	}
@@ -20582,7 +21163,7 @@ func xaeTryCall(genv []any, fnName string, callArgs []any) XaeTryRes {
 	if (pairp(res) && alEq(alHead(res), xaeOkSentinel)) {
 		return alCons(true, alTail(res))
 	} else if (pairp(res) && alEq(alHead(res), xaeErrSentinel)) {
-		return alCons(nil, xaeErrText(alTail(res)))
+		return alCons(nil, xaeStripTrailingNl(xaeErrText(alTail(res))))
 	} else {
 		return alCons(nil, "Uncaught return-val outside catch-return")
 	}
@@ -24455,11 +25036,206 @@ func xaeParityT7Types() any {
 																																																																																																																																															xaeMakeEnv(),
 																																																																																																																																														),
 																																																																																																																																														func() any {
-																																																																																																																																															return xaeAssertRun(
-																																																																																																																																																"t7-m3-raw-struct-actor-roundtrip",
-																																																																																																																																																"(struct Pt (x i64) (y i64))\n       (def take-pt ((p Pt)) -> i64 (Pt-x p))\n       (def take-tup3 ((t (tuple any any any))) -> i64 99)\n       (def echo (dst p) !actors (send dst p))\n       (let* ((rp (make-Pt 41 42))\n              (me (self))\n              (_c (spawn echo (list me rp)))\n              (got (recv))\n              (r-tup (xa-try (lambda () (take-tup3 got)))))\n         (list (take-pt got) (at r-tup 0)))",
-																																																																																																																																																[]any{41, alSym("err")},
-																																																																																																																																																xaeMakeEnv(),
+																																																																																																																																															return alAnd(
+																																																																																																																																																xaeAssertRun(
+																																																																																																																																																	"t7-m3-raw-struct-actor-roundtrip",
+																																																																																																																																																	"(struct Pt (x i64) (y i64))\n       (def take-pt ((p Pt)) -> i64 (Pt-x p))\n       (def take-tup3 ((t (tuple any any any))) -> i64 99)\n       (def echo (dst p) !actors (send dst p))\n       (let* ((rp (make-Pt 41 42))\n              (me (self))\n              (_c (spawn echo (list me rp)))\n              (got (recv))\n              (r-tup (xa-try (lambda () (take-tup3 got)))))\n         (list (take-pt got) (at r-tup 0)))",
+																																																																																																																																																	[]any{41, alSym("err")},
+																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																),
+																																																																																																																																																func() any {
+																																																																																																																																																	return alAnd(
+																																																																																																																																																		xaeAssertRun(
+																																																																																																																																																			"w8-eval1-deep-list-equal",
+																																																																																																																																																			"(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
+																																																																																																																																																			true,
+																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																		),
+																																																																																																																																																		func() any {
+																																																																																																																																																			return alAnd(
+																																																																																																																																																				xaeAssertRun(
+																																																																																																																																																					"w8-eval2-nan-map-raw-send",
+																																																																																																																																																					"(struct Pt (x i64) (y i64))\n       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))\n         (send (self) m)\n         (let ((got (recv)))\n           (list (len got) (mapp got) (vecp got) (equal got got))))",
+																																																																																																																																																					[]any{1, true, nil, nil},
+																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																				),
+																																																																																																																																																				func() any {
+																																																																																																																																																					return alAnd(
+																																																																																																																																																						xaeAssertErr(
+																																																																																																																																																							"w8-eval2-nan-map-fpt-closure-send",
+																																																																																																																																																							"(struct FPt (x f64) (y f64))\n       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))\n         (send (self) m))",
+																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																						),
+																																																																																																																																																						func() any {
+																																																																																																																																																							return alAnd(
+																																																																																																																																																								xaeAssertErr(
+																																																																																																																																																									"w8-eval2-nan-map-merge-closure-send",
+																																																																																																																																																									"(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))\n              (m1 (map-merge (map) m0)))\n         (send (self) m1))",
+																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																								),
+																																																																																																																																																								func() any {
+																																																																																																																																																									return alAnd(
+																																																																																																																																																										xaeAssertRun(
+																																																																																																																																																											"w8-eval3-raw-length",
+																																																																																																																																																											"(struct P1 (a i64))\n       (struct P4 (a i64) (b i64) (c i64) (d i64))\n       (struct F4 (a f64) (b f64) (c f64) (d f64))\n       (list (length (make-P1 1))\n             (length (make-P4 1 2 3 4))\n             (length (make-F4 1.0 2.0 3.0 4.0)))",
+																																																																																																																																																											[]any{2, 5, 5},
+																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																										),
+																																																																																																																																																										func() any {
+																																																																																																																																																											return alAnd(
+																																																																																																																																																												xaeAssertRun(
+																																																																																																																																																													"w8-eval4-lam-def-mv-trunc",
+																																																																																																																																																													"(def (wrap a) ((x a))\n         (let ((f (lambda () -> a (values x 99))))\n           (bind (u v) (f) (list u v))))\n       (def d1 () -> (values i64) (values 10 20))\n       (def d2 () -> (values any) (values 10 20))\n       (let ((l-any (lambda () -> any (values 10 20)))\n             (l-bool (lambda () -> bool (values 10 20)))\n             (l-opt (lambda () -> (? any) (values 10 20)))\n             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))\n             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))\n             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))\n         (list\n           (bind (a b) (l-any) (list a b))\n           (bind (a b) (l-bool) (list a b))\n           (bind (a b) (l-opt) (list a b))\n           (wrap 42)\n           (bind (a b c) (l-mv1) (list a b c))\n           (bind (a b c) (l-mv2) (list a b c))\n           (bind (a b c) (l-mv-triv) (list a b c))\n           (bind (a b) (d1) (list a b))\n           (bind (a b) (d2) (list a b))))",
+																																																																																																																																																													[]any{
+																																																																																																																																																														[]any{10, nil},
+																																																																																																																																																														[]any{10, nil},
+																																																																																																																																																														[]any{10, nil},
+																																																																																																																																																														[]any{42, nil},
+																																																																																																																																																														[]any{10, "hi", nil},
+																																																																																																																																																														[]any{10, 20, nil},
+																																																																																																																																																														[]any{10, 20, 30},
+																																																																																																																																																														[]any{10, nil},
+																																																																																																																																																														[]any{10, nil},
+																																																																																																																																																													},
+																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																												),
+																																																																																																																																																												func() any {
+																																																																																																																																																													return alAnd(
+																																																																																																																																																														xaeAssertRun(
+																																																																																																																																																															"w8-eval4-lam-mv-nonl-err",
+																																																																																																																																																															"(let ((f (lambda () -> (values i64 str) (values 10 20))))\n         (xa-try (lambda () (f))))",
+																																																																																																																																																															[]any{alSym("err"), "Type error: lambda return slot 1 failed runtime type check"},
+																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																														),
+																																																																																																																																																														func() any {
+																																																																																																																																																															return alAnd(
+																																																																																																																																																																xaeAssertErrMsg(
+																																																																																																																																																																	"w8-eval5-host-err-caught",
+																																																																																																																																																																	"(f64->int (f64/ 0.0 0.0))",
+																																																																																																																																																																	"f64->int:",
+																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																),
+																																																																																																																																																																func() any {
+																																																																																																																																																																	return alAnd(
+																																																																																																																																																																		xaeAssertRun(
+																																																																																																																																																																			"w8-eval6-elt-raw-struct",
+																																																																																																																																																																			"(struct Pt (x i64) (y i64))\n       (let ((p (make-Pt 10 20)))\n         (list (elt p 0) (elt p 1) (elt p 2)))",
+																																																																																																																																																																			[]any{nil, nil, nil},
+																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																		),
+																																																																																																																																																																		func() any {
+																																																																																																																																																																			return alAnd(
+																																																																																																																																																																				xaeAssertRun(
+																																																																																																																																																																					"w8-eval8-case-vec-datum",
+																																																																																																																																																																					"(list\n         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))\n         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))\n         (case 1 (#(1 2) 'hit-1) (else 'miss-1))\n         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))",
+																																																																																																																																																																					[]any{alSym("miss-vec"), alSym("hit-sym"), alSym("hit-1"), alSym("hit-nested")},
+																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																				),
+																																																																																																																																																																				func() any {
+																																																																																																																																																																					return alAnd(
+																																																																																																																																																																						xaeAssertRun(
+																																																																																																																																																																							"w8-eval9-dag-send-raw",
+																																																																																																																																																																							"(struct Pt (x i64) (y i64))\n       (def mk-dag (n leaf)\n         (if (= n 0) leaf\n           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x)\n         (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (mk-dag 20 (make-Pt 7 8))))\n         (send (self) d)\n         (Pt-x (walk 20 (recv))))",
+																																																																																																																																																																							7,
+																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																						),
+																																																																																																																																																																						func() any {
+																																																																																																																																																																							return alAnd(
+																																																																																																																																																																								xaeAssertRun(
+																																																																																																																																																																									"w8-eval10-adt-pred-forged-len",
+																																																																																																																																																																									"(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))\n       (let* ((a (MkA 1))\n              (bad (vec (vec-ref a 0) 1 2 3)))\n         (list (MyT-p a) (MyT-p bad)))",
+																																																																																																																																																																									[]any{true, true},
+																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																								),
+																																																																																																																																																																								func() any {
+																																																																																																																																																																									return alAnd(
+																																																																																																																																																																										xaeAssertRun(
+																																																																																																																																																																											"w8-rev1-wire-pack-50k-iterative",
+																																																																																																																																																																											"(struct Pt (x i64) (y i64))\n       (def mk-list (n acc) (if (= n 0) acc (mk-list (- n 1) (cons 1 acc))))\n       (let ((d (cons (make-Pt 9 10) (mk-list 50000 nil))))\n         (send (self) d)\n         (let ((r (recv))) (list (Pt-x (car r)) (len (cdr r)))))",
+																																																																																																																																																																											[]any{9, 50000},
+																																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																																										),
+																																																																																																																																																																										func() any {
+																																																																																																																																																																											return alAnd(
+																																																																																																																																																																												xaeAssertRun(
+																																																																																																																																																																													"w8-spot-h1-spawn-typed-lambda",
+																																																																																																																																																																													"(let ((me (self)))\n         (spawn (lambda ((x i64)) -> i64 (send me (+ x 1)) (+ x 1)) (list 41))\n         (recv))",
+																																																																																																																																																																													42,
+																																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																																												),
+																																																																																																																																																																												func() any {
+																																																																																																																																																																													return alAnd(
+																																																																																																																																																																														xaeAssertRun(
+																																																																																																																																																																															"w8-spot-h2-nan-map-struct-pred",
+																																																																																																																																																																															"(struct Box (x any) (y any))\n       (def id (x) x)\n       (list (Box-p (id (put (map) (f64/ 0.0 0.0) 1)))\n             (Box-p (id (put (map) 1 (f64/ 0.0 0.0)))))",
+																																																																																																																																																																															[]any{nil, nil},
+																																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																																														),
+																																																																																																																																																																														func() any {
+																																																																																																																																																																															return alAnd(
+																																																																																																																																																																																xaeAssertRun(
+																																																																																																																																																																																	"w8-rev2-dag-behind-1024-nodes",
+																																																																																																																																																																																	"(struct Pt (x i64) (y i64))\n       (def mk-list (n acc) (if (= n 0) acc (mk-list (- n 1) (cons 1 acc))))\n       (def mk-dag (n leaf) (if (= n 0) leaf (let ((s (mk-dag (- n 1) leaf))) (cons s s))))\n       (def walk (n x) (if (= n 0) x (walk (- n 1) (car x))))\n       (let ((d (cons (mk-list 1100 nil) (mk-dag 20 (make-Pt 7 8))))\n             (nan-key (cons (mk-list 1100 nil) (mk-dag 22 1)))\n             (raw-key (cons (mk-list 1100 nil) (mk-dag 22 (make-Pt 1 2)))))\n         (send (self) d)\n         (list (Pt-x (walk 20 (cdr (recv))))\n               (get (put (map) nan-key 99) nan-key)\n               (len (map-keys (put (put (map) raw-key 10) (list 1) 20)))))",
+																																																																																																																																																																																	[]any{7, 99, 2},
+																																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																																),
+																																																																																																																																																																																func() any {
+																																																																																																																																																																																	return alAnd(
+																																																																																																																																																																																		xaeAssertRun(
+																																																																																																																																																																																			"w8-rev3-lam-vs-def-ret-wording",
+																																																																																																																																																																																			"(def id (x) x)\n       (def d-v1 () -> (values i64) (id \"bad\"))\n       (def d-1 () -> i64 (id \"bad\"))\n       (let ((l-1 (id (lambda () -> i64 (id \"bad\"))))\n             (l-v1 (id (lambda () -> (values i64) (id \"bad\"))))\n             (l-v2 (id (lambda () -> (values i64 str) (values (id \"bad\") (id 99)))))\n             (l-mv (id (lambda () -> (values i64) (funcall (id (lambda () (values \"bad\" 20))))))))\n         (list\n           (xa-try (lambda () (funcall (id d-v1))))\n           (xa-try (lambda () (funcall (id d-1))))\n           (xa-try (lambda () (funcall l-1)))\n           (xa-try (lambda () (funcall l-v1)))\n           (xa-try (lambda () (funcall l-v2)))\n           (xa-try (lambda () (funcall l-mv)))))",
+																																																																																																																																																																																			[]any{
+																																																																																																																																																																																				[]any{alSym("ok"), "bad"},
+																																																																																																																																																																																				[]any{alSym("err"), "Type error: expected i64, got string\n"},
+																																																																																																																																																																																				[]any{alSym("err"), "Type error: expected i64, got string\n"},
+																																																																																																																																																																																				[]any{alSym("err"), "Type error: expected i64, got string\n"},
+																																																																																																																																																																																				[]any{alSym("err"), "Type error: lambda return slot 0 failed runtime type check"},
+																																																																																																																																																																																				[]any{alSym("err"), "Type error: expected i64, got string\n"},
+																																																																																																																																																																																			},
+																																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																																		),
+																																																																																																																																																																																		func() any {
+																																																																																																																																																																																			return xaeAssertRun(
+																																																																																																																																																																																				"w8-rev4-equal-depth-512-boundary",
+																																																																																																																																																																																				"(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))\n       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))\n       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))\n       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))\n       (list (eq-car 511) (eq-car 512) (eq-car 513)\n             (eq-vec 511) (eq-vec 512) (eq-vec 513))",
+																																																																																																																																																																																				[]any{alSym("ok"), alSym("ok"), alSym("err"), alSym("ok"), alSym("ok"), alSym("err")},
+																																																																																																																																																																																				xaeMakeEnv(),
+																																																																																																																																																																																			)
+																																																																																																																																																																																		},
+																																																																																																																																																																																	)
+																																																																																																																																																																																},
+																																																																																																																																																																															)
+																																																																																																																																																																														},
+																																																																																																																																																																													)
+																																																																																																																																																																												},
+																																																																																																																																																																											)
+																																																																																																																																																																										},
+																																																																																																																																																																									)
+																																																																																																																																																																								},
+																																																																																																																																																																							)
+																																																																																																																																																																						},
+																																																																																																																																																																					)
+																																																																																																																																																																				},
+																																																																																																																																																																			)
+																																																																																																																																																																		},
+																																																																																																																																																																	)
+																																																																																																																																																																},
+																																																																																																																																																															)
+																																																																																																																																																														},
+																																																																																																																																																													)
+																																																																																																																																																												},
+																																																																																																																																																											)
+																																																																																																																																																										},
+																																																																																																																																																									)
+																																																																																																																																																								},
+																																																																																																																																																							)
+																																																																																																																																																						},
+																																																																																																																																																					)
+																																																																																																																																																				},
+																																																																																																																																																			)
+																																																																																																																																																		},
+																																																																																																																																																	)
+																																																																																																																																																},
 																																																																																																																																															)
 																																																																																																																																														},
 																																																																																																																																													)

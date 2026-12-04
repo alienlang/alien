@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 904 fns, 0 structs | 63 effectful]
+# [Alien pure view (python) | 919 fns, 0 structs | 66 effectful]
 # effects: sys-exec=6, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1809,14 +1809,22 @@ def xal_unwrap_opt_type(ty, is_opt):
     else:
         return cons(is_opt, ty)
 
-# Unwraps an explicit `(struct Name)` type wrapper to `Name`, leaving other types unchanged.
-def xal_unwrap_struct_type(ty):
+# Unwraps `(struct Name)` to `Name` only when `Name` is a declared struct or ADT in `tenv`.
+def xal_unwrap_struct_type(ty, tenv):
     if (pairp(ty) and
         al_truthy(xal_proper_list_p(ty)) and
         symbolp(head(ty)) and
         al_equal(xal_unbang_type_str(head(ty)), "struct") and
         pairp(tail(ty)) and
-        (tail(tail(ty)) is None)):
+        (tail(tail(ty)) is None) and
+        symbolp(head(tail(ty))) and
+        al_truthy((
+            lambda nm, smap, dmap:
+                (
+                    (al_bool((not (smap is None))) and al_bool((nm in smap))) or
+                    (al_bool((not (dmap is None))) and al_bool((nm in dmap)))
+                )
+        )(head(tail(ty)), xal_tenv_smap(tenv), xal_tenv_dmap(tenv)))):
         return head(tail(ty))
     else:
         return ty
@@ -2208,21 +2216,23 @@ def xal_type_expr_p_with_eff(expr, tmap, epset, allow_bang, in_arg):
             return (xal_type_expr_list_eff_p(args, tmap, epset, None) if (n >= 1) else None)
         elif al_equal(s, "struct"):
             return (
+                al_bool(al_num_eq(n, 1)) and
                 (
+                    symbolp(head(args)) and
                     (
+                        al_bool((not (head(args) is None))) and
                         (
-                            xal_type_expr_p_with_eff(head(args), tmap, epset, None, True)
-                            if (not al_eq(head(args), True))
-                            else None
+                            al_bool((not al_eq(head(args), True))) and
+                            (
+                                al_bool((not al_truthy(xal_known_type_sym_p(head(args))))) and
+                                (
+                                    al_bool((not (tmap is None))) and
+                                    (al_bool((head(args) in tmap)) and al_bool(al_num_eq(tmap.get(head(args)), 0)))
+                                )
+                            )
                         )
-                        if (not (head(args) is None))
-                        else None
                     )
-                    if symbolp(head(args))
-                    else None
                 )
-                if al_num_eq(n, 1)
-                else None
             )
         elif (al_equal(s, "fn") or al_equal(s, "function")):
             return (
@@ -4974,9 +4984,57 @@ def xal_emit_prelude_body():
             "  | [] => false\n",
             "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n",
             "end\n",
+            "@[simp] def aIsDataTagStr (s : String) : Bool :=\n",
+            "  match s.toList with\n",
+            "  | '_' :: '_' :: 'd' :: 'a' :: 't' :: 'a' :: '_' :: _ => true\n",
+            "  | _ => false\n",
+            "mutual\n",
+            "@[simp] def aHasDataTagIntCmp : AVal -> AVal -> Bool\n",
+            "  | .err s, .int _ => aIsDataTagStr s\n",
+            "  | .int _, .err s => aIsDataTagStr s\n",
+            "  | .pair a1 a2, .pair b1 b2 => aHasDataTagIntCmp a1 b1 || aHasDataTagIntCmp a2 b2\n",
+            "  | .vec xs, .vec ys => decide (xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n",
+            "  | .rawStruct _ t xs, .vec (.sym t' :: ys) => decide (t = t' ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n",
+            "  | .vec (.sym t' :: xs), .rawStruct _ t ys => decide (t' = t ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n",
+            "  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys => decide (k1 = k2 ∧ t1 = t2 ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys\n",
+            "  | .map xs, .map ys => aHasDataTagIntCmpMap xs ys\n",
+            "  | _, _ => false\n",
+            "@[simp] def aHasDataTagIntCmpList : List AVal -> List AVal -> Bool\n",
+            "  | [], [] => false\n",
+            "  | x :: xs, y :: ys => aHasDataTagIntCmp x y || aHasDataTagIntCmpList xs ys\n",
+            "  | _, _ => false\n",
+            "@[simp] def aHasDataTagIntCmpMap : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n",
+            "  | [], _ => false\n",
+            "  | (k, v) :: rest, ys => aPairListAny (fun q => aHasDataTagIntCmp k q.1 || aHasDataTagIntCmp v q.2) ys || aHasDataTagIntCmpMap rest ys\n",
+            "end\n",
             "@[simp] def aEqual (a b : AVal) : AVal :=\n",
-            "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b) else aBool (aValEq a b)\n",
-            "@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))\n\n",
+            "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b)\n",
+            "  else if aHasDataTagIntCmp a b then aUnmodelled \"equal-data-tag\" (AVal.pair a b)\n",
+            "  else aBool (aValEq a b)\n",
+            "@[simp] def aCaseHit (sc : AVal) : List AVal -> AVal\n",
+            "  | [] => AVal.nil\n",
+            "  | k :: rest =>\n",
+            "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque\" (AVal.pair sc k)\n",
+            "    else if aValEq sc k then aTrue\n",
+            "    else aCaseHit sc rest\n",
+            "@[simp] def aPatEq (a b : AVal) : Option Bool :=\n",
+            "  if aHasNaN a || aHasNaN b || aHasDataTagIntCmp a b then none else some (aValEq a b)\n",
+            "@[simp] def aPatAnd : Option Bool -> Option Bool -> Option Bool\n",
+            "  | some false, _ => some false\n",
+            "  | some true, b => b\n",
+            "  | none, some false => some false\n",
+            "  | none, _ => none\n",
+            "@[simp] def aPatOr : Option Bool -> Option Bool -> Option Bool\n",
+            "  | some true, _ => some true\n",
+            "  | some false, b => b\n",
+            "  | none, _ => none\n",
+            "-- Selects a `match` arm from its pattern test: a decided test picks the arm or the fallthrough outright, while\n",
+            "-- an undecidable (none) test yields the kernel-opaque marker u, so BOTH the arm body and the fallthrough stay\n",
+            "-- live under `if aTruth ...` and neither side's free variables can be discarded by the model.\n",
+            "@[simp] def aPatTake : Option Bool -> AVal -> AVal\n",
+            "  | some true, _ => aTrue\n",
+            "  | some false, _ => AVal.nil\n",
+            "  | none, u => u\n\n",
             "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n",
             "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n",
             "@[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err \"list-head-or\"\n",
@@ -5081,6 +5139,11 @@ def xal_emit_prelude_body():
             "  match aVecRaw v i with\n",
             "  | AVal.err _ => aUnmodelled \"vec-ref-err\" (AVal.pair v i)\n",
             "  | x => x\n",
+            "@[simp] def aPatDataTag (sv : AVal) (tag : String) : Option Bool :=\n",
+            "  match aVecRaw sv (AVal.int 0) with\n",
+            "  | AVal.err t => if aIsDataTagStr t then some (decide (t = tag)) else some false\n",
+            "  | AVal.int _ => none\n",
+            "  | _ => some false\n",
             "@[simp] def aVecGetOr (v i d : AVal) : AVal :=\n",
             "  match v, i with\n",
             "  | AVal.err _, _ => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n",
@@ -5623,7 +5686,7 @@ def xal_emit_prelude_exports():
             "aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit ",
             "aFxShrLit aLt aGt aLe aGe aNumEq aFxLt aFxGt aFxLe aFxGe ",
             "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq ",
-            "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aEqual aCaseHit aCons ",
+            "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons ",
             "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot ",
             "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
             "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
@@ -5863,32 +5926,38 @@ def xal_aval_pat_vec_conds(pats, sv, idx, vmap, smap, acc):
         acc1 = xal_aval_pat_conds(head(pats), ("(aVecRef " + sv + " (AVal.int " + str(idx) + "))"), vmap, smap, acc)
         return xal_aval_pat_vec_conds(tail(pats), sv, al_wrap((idx + 1)), vmap, smap, acc1)
 
-# Disjunctively combines per-alternative Lean boolean predicates for an `(or ...)` match pattern.
+# Combines a non-empty list of Lean `Option Bool` pattern-condition expressions using `aPatAnd`.
+def xal_aval_join_pat_conds(conds):
+    return xal_fold_left("aPatAnd", tail(conds), head(conds))
+
+# Disjunctively combines per-alternative Lean `Option Bool` predicates for an `(or ...)` match pattern.
 def xal_aval_or_conds(alts, sv, vmap, smap, acc):
     if (alts is None):
         return reverse(acc)
     else:
         cs = reverse(xal_aval_pat_conds(head(alts), sv, vmap, smap, None))
-        cstr = ("true" if (cs is None) else ("(" + xal_join(cs, " && ") + ")"))
+        cstr = ("(some true)" if (cs is None) else xal_aval_join_pat_conds(cs))
         return xal_aval_or_conds(tail(alts), sv, vmap, smap, cons(cstr, acc))
 
-# Compiles an Alien `match` pattern into Lean `Bool` predicates over the scrutinee (using `aVecRaw` for ADT tags).
+# Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled).
 def xal_aval_pat_conds(pat, sv, vmap, smap, acc):
     if (pat is None):
-        return cons(("decide (" + sv + " = AVal.nil)"), acc)
+        return cons(("(some (decide (" + sv + " = AVal.nil)))"), acc)
     elif al_eq(pat, True):
-        return cons(("decide (" + sv + " = aTrue)"), acc)
+        return cons(("(some (decide (" + sv + " = aTrue)))"), acc)
     elif (numberp(pat) or stringp(pat)):
-        return cons(("decide (" + sv + " = " + xal_emit_datum(pat) + ")"), acc)
+        return cons(("(some (decide (" + sv + " = " + xal_emit_datum(pat) + ")))"), acc)
+    elif vecp(pat):
+        return cons(("(aPatEq " + sv + " " + xal_emit_datum(pat) + ")"), acc)
     elif symbolp(pat):
         if al_eq(pat, sym("_")):
             return acc
         elif ((not (vmap is None)) and (pat in vmap) and (al_at(vmap.get(pat), 2) is None)):
             vi = vmap.get(pat)
             tag = xal_data_tag(al_at(vi, 0), al_at(vi, 1))
-            c0 = ("aTruth (aVecP " + sv + ")")
-            c1 = ("decide (aVecLen " + sv + " = AVal.int 1)")
-            c2 = ("decide (aVecRaw " + sv + " (AVal.int 0) = AVal.err " + xal_lean_str(tag) + ")")
+            c0 = ("(some (aTruth (aVecP " + sv + ")))")
+            c1 = ("(some (decide (aVecLen " + sv + " = AVal.int 1)))")
+            c2 = ("(aPatDataTag " + sv + " " + xal_lean_str(tag) + ")")
             return cons(c2, cons(c1, cons(c0, acc)))
         else:
             return acc
@@ -5896,51 +5965,53 @@ def xal_aval_pat_conds(pat, sv, vmap, smap, acc):
         hd = head(pat)
         args = tail(pat)
         if (al_eq(hd, sym("quote")) and al_num_eq(xal_proper_list_len(args), 1)):
-            return cons(("decide (" + sv + " = " + xal_emit_datum(head(args)) + ")"), acc)
+            return cons(("(aPatEq " + sv + " " + xal_emit_datum(head(args)) + ")"), acc)
+        elif al_eq(hd, sym("__xa_vec_lit")):
+            return cons(("(aPatEq " + sv + " " + xal_emit_datum(pat) + ")"), acc)
         elif al_eq(hd, sym("or")):
             if (args is None):
-                return cons("false", acc)
+                return cons("(some false)", acc)
             else:
                 aconds = xal_aval_or_conds(args, sv, vmap, smap, None)
-                return cons(("(" + xal_join(aconds, " || ") + ")"), acc)
+                return cons(xal_fold_left("aPatOr", tail(aconds), head(aconds)), acc)
         elif al_eq(hd, sym("list")):
             return xal_aval_pat_conds(xal_desugar_list_pat(args), sv, vmap, smap, acc)
         elif (al_eq(hd, sym("cons")) and al_num_eq(xal_proper_list_len(args), 2)):
             __th_1 = acc
-            __th_2 = cons(("aTruth (aPairp " + sv + ")"), __th_1)
+            __th_2 = cons(("(some (aTruth (aPairp " + sv + ")))"), __th_1)
             __th_3 = xal_aval_pat_conds(nth(0, args), ("(aCar " + sv + ")"), vmap, smap, __th_2)
             return xal_aval_pat_conds(nth(1, args), ("(aCdr " + sv + ")"), vmap, smap, __th_3)
         elif al_eq(hd, sym("vec")):
             k = xal_proper_list_len(args)
             acc1 = cons(
-                ("decide (aVecLen " + sv + " = AVal.int " + str(k) + ")"),
-                cons(("aTruth (aVecP " + sv + ")"), acc)
+                ("(some (decide (aVecLen " + sv + " = AVal.int " + str(k) + ")))"),
+                cons(("(some (aTruth (aVecP " + sv + ")))"), acc)
             )
             return xal_aval_pat_vec_conds(args, sv, 0, vmap, smap, acc1)
         elif ((not (vmap is None)) and (hd in vmap)):
             vi = vmap.get(hd)
             k = xal_proper_list_len(al_at(vi, 2))
             if (not al_num_eq(xal_proper_list_len(args), k)):
-                return cons("false", acc)
+                return cons("(some false)", acc)
             else:
                 tag = xal_data_tag(al_at(vi, 0), al_at(vi, 1))
-                c0 = ("aTruth (aVecP " + sv + ")")
-                c1 = ("decide (aVecLen " + sv + " = AVal.int " + str(al_wrap((k + 1))) + ")")
-                c2 = ("decide (aVecRaw " + sv + " (AVal.int 0) = AVal.err " + xal_lean_str(tag) + ")")
+                c0 = ("(some (aTruth (aVecP " + sv + ")))")
+                c1 = ("(some (decide (aVecLen " + sv + " = AVal.int " + str(al_wrap((k + 1))) + ")))")
+                c2 = ("(aPatDataTag " + sv + " " + xal_lean_str(tag) + ")")
                 return xal_aval_pat_vec_conds(args, sv, 1, vmap, smap, cons(c2, cons(c1, cons(c0, acc))))
         elif ((not (smap is None)) and (hd in smap)):
             sr = smap.get(hd)
             k = xal_proper_list_len(al_at(sr, 1))
             if (not al_num_eq(xal_proper_list_len(args), k)):
-                return cons("false", acc)
+                return cons("(some false)", acc)
             else:
                 gpred = xal_struct_guard_pred(hd, sr)
-                c0 = ("(" + gpred + " " + sv + ")")
+                c0 = ("(some (" + gpred + " " + sv + "))")
                 return xal_aval_pat_vec_conds(args, sv, 1, vmap, smap, cons(c0, acc))
         else:
-            return cons("false", acc)
+            return cons("(some false)", acc)
     else:
-        return cons("false", acc)
+        return cons("(some false)", acc)
 
 # Accumulates `aVecRef` field bindings for sub-patterns of a vector, struct, or data-variant pattern.
 def xal_aval_pat_vec_binds(pats, sv, idx, vmap, smap, bnds, bvs):
@@ -6065,6 +6136,39 @@ def xal_or_pat_flat_alts(pats, acc):
     else:
         return xal_or_pat_flat_alts(tail(pats), cons(head(pats), acc))
 
+# One masked 32-bit FNV-1a mixing step; the mask keeps every intermediate inside the 61-bit fixnum range.
+def xal_digest_step(h, b, p):
+    return (al_wrap(((h ^ b) * p)) & 4294967295)
+
+# Folds every byte of `s` into four independent 32-bit lanes (distinct primes) so unrelated emitted text
+# practically never shares a digest.
+def xal_digest_bytes(s, i, n, h0, h1, h2, h3):
+    if (i >= n):
+        return [h0, h1, h2, h3]
+    else:
+        b = al_at(s, i)
+        return xal_digest_bytes(s, al_wrap((i + 1)), n, xal_digest_step(h0, b, 16777619), xal_digest_step(h1, b, 16777639), xal_digest_step(h2, b, 16777213), xal_digest_step(h3, b, 16777259))
+
+# Digests one match arm's condition, body and fallthrough text into a short decimal tag; the three byte lengths
+# are carried in the tag so no other fragment triple can re-associate into the same digest input.
+def xal_arm_digest(cstr, bstr, rstr):
+    h0 = xal_digest_bytes(cstr, 0, al_len(cstr), 2166136261, 2166136287, 2166136243, 2166136301)
+    h1 = xal_digest_bytes(bstr, 0, al_len(bstr), al_at(h0, 0), al_at(h0, 1), al_at(h0, 2), al_at(h0, 3))
+    h2 = xal_digest_bytes(rstr, 0, al_len(rstr), al_at(h1, 0), al_at(h1, 1), al_at(h1, 2), al_at(h1, 3))
+    return (str(al_len(cstr)) + "-" + str(al_len(bstr)) + "-" + str(al_len(rstr)) + "-" + str(al_at(h2, 0)) + "-" + str(al_at(h2, 1)) + "-" + str(al_at(h2, 2)) + "-" + str(al_at(h2, 3)))
+
+# Builds one Lean `match` arm test: a decided pattern result picks the arm body or the fallthrough outright, while an
+# undecidable (`none`) result keeps BOTH branches live behind the kernel-opaque `aUnmodelled` marker. Collapsing the
+# `none` case to the marker alone would discard every free variable of the arm body, guard and fallthrough, letting
+# the kernel prove unrelated calls equal. `dstr` is the fallthrough text folded into the digest (the emitted `rstr`
+# may be a thunk call), so arms differing only in body or fallthrough never share one opaque condition.
+def xal_match_pat_test_as(cstr, bstr, dstr, rstr):
+    return ("(if aTruth (aPatTake " + cstr + " (aUnmodelled \"match:" + xal_arm_digest(cstr, bstr, dstr) + "\" __xal_m)) then " + bstr + " else " + rstr + ")")
+
+# Emits an arm test whose fallthrough text is also the digested fallthrough.
+def xal_match_pat_test(cstr, bstr, rstr):
+    return xal_match_pat_test_as(cstr, bstr, rstr, rstr)
+
 # Lowers the alternatives of a guarded `(or ...)` clause (F2): a failed pattern tries the next alternative, but the
 # guard runs once, for the first matching alternative, and on failure calls `__xal_ofall` (the clauses after the
 # whole `or` clause) exactly like the runtime, instead of retrying the guard on later alternatives.
@@ -6088,7 +6192,9 @@ def xal_emit_or_guard_alts(alts, guard, body, nf, int_vars, tenv, bvars):
         if (conds is None):
             return arm
         else:
-            return ("(if (" + xal_join(conds, " && ") + ") then " + arm + " else " + xal_emit_or_guard_alts(tail(alts), guard, body, nf, int_vars, tenv, bvars) + ")")
+            cstr = xal_aval_join_pat_conds(conds)
+            rstr = xal_emit_or_guard_alts(tail(alts), guard, body, nf, int_vars, tenv, bvars)
+            return xal_match_pat_test(cstr, arm, rstr)
 
 # Distributes nested `(or ...)` patterns inside constructor arguments into flat alternatives (bounded by `cap`).
 def xal_dist_pat_or(pat, cap):
@@ -6203,14 +6309,19 @@ def xal_emit_match_clauses(clauses, nf, int_vars, tenv, bvars, is_adt):
                     return ("(let __xal_fall := fun (_ : Unit) => " + next_str + "; " + (
                         gbody
                         if (conds is None)
-                        else ("if (" + xal_join(conds, " && ") + ") then " + gbody + " else __xal_fall ()")
+                        else (
+                            lambda cstr:
+                                xal_match_pat_test_as(cstr, gbody, next_str, "__xal_fall ()")
+                        )(xal_aval_join_pat_conds(conds))
                     ) + ")")
                 else:
                     bstr = xal_aval_wrap_binds_rev(rbnds, raw_bstr)
                     if (conds is None):
                         return bstr
                     else:
-                        return ("(if (" + xal_join(conds, " && ") + ") then " + bstr + " else " + xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt) + ")")
+                        cstr = xal_aval_join_pat_conds(conds)
+                        rstr = xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt)
+                        return xal_match_pat_test(cstr, bstr, rstr)
 
 # Translates a `match` form into Lean, propagating `AVal.err` scrutinees before testing pattern arms.
 def xal_emit_match(scrut, clauses, nf, int_vars, tenv, bvars):
@@ -6374,7 +6485,12 @@ def xal_aval_type_pred_fn(ty, tenv):
         elif al_equal(s, "map"):
             return "aIsMap"
         elif al_equal(s, "struct"):
-            return xal_aval_type_pred_fn(head(args), tenv)
+            nm = (head(args) if pairp(args) else None)
+            if (symbolp(nm) and
+                (((not (smap is None)) and (nm in smap)) or ((not (dmap is None)) and (nm in dmap)))):
+                return xal_aval_type_pred_fn(nm, tenv)
+            else:
+                return None
         elif ((not (smap is None)) and (hd in smap)):
             return xal_struct_guard_pred(hd, smap.get(hd))
         elif ((not (dmap is None)) and (hd in dmap)):
@@ -6397,7 +6513,7 @@ def xal_aval_wrap_val_guard(ty, val_expr, body_expr, tenv, allow_big):
     tps = (al_at(tenv, 4) if ((not (tenv is None)) and (al_len(tenv) >= 5)) else None)
     u = xal_unwrap_opt_type(ty, None)
     is_opt = head(u)
-    inner = xal_unwrap_struct_type(tail(u))
+    inner = xal_unwrap_struct_type(tail(u), tenv)
     unm_fn = ("aGuardOptUnmodelled" if al_truthy(is_opt) else "aGuardUnmodelled")
     if (inner is None):
         return body_expr
@@ -6431,7 +6547,7 @@ def xal_aval_wrap_val_guard(ty, val_expr, body_expr, tenv, allow_big):
         hd = head(inner)
         args = tail(inner)
         s = xal_unbang_type_str(head(inner))
-        if al_equal(s, "values"):
+        if (al_equal(s, "values") or al_equal(s, "struct")):
             return body_expr
         elif al_equal(s, "tuple"):
             n = xal_proper_list_len(args)
@@ -10692,7 +10808,22 @@ def xal_typed_match_clauses_with(clauses, scrut_str, orig_scrut, sk, vt, tsigs, 
                                                                                                                                                                                             ))
                                                                                                                                                                                 )(xal_match_cov_complete_p(bk, syc2, (syn_wild if al_truthy(syn_wild) else is_wild_syn), tenv))
                                                                                                                                                                         )((syn_ctors if (cv is None) else map_put(syn_ctors, cv, True)))))
-                                                                                                                                                                )((xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv) if (not (acc is None)) else None))
+                                                                                                                                                                )((
+                                                                                                                                                                        al_or(
+                                                                                                                                                                            xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv),
+                                                                                                                                                                            lambda: (
+                                                                                                                                                                                (
+                                                                                                                                                                                    xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
+                                                                                                                                                                                    if al_truthy(xaln_tag_p(bk, sym("data")))
+                                                                                                                                                                                    else None
+                                                                                                                                                                                )
+                                                                                                                                                                                if pairp(bk)
+                                                                                                                                                                                else None
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                        if (not (acc is None))
+                                                                                                                                                                        else None
+                                                                                                                                                                    ))
                                                                                                                                                         )((
                                                                                                                                                                 irref
                                                                                                                                                                 if al_truthy(irref)
@@ -10766,7 +10897,31 @@ def xal_typed_match_clauses_with(clauses, scrut_str, orig_scrut, sk, vt, tsigs, 
                                                                                                                             lambda syc2:
                                                                                                                                 (
                                                                                                                                     lambda su2:
-                                                                                                                                        xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (cov_wild if al_truthy(cov_wild) else is_wild_cov), syc2, (syn_wild if al_truthy(syn_wild) else is_wild_cov), cons(pat, ung_pats))
+                                                                                                                                        (
+                                                                                                                                            lambda prev_all_syn:
+                                                                                                                                                (
+                                                                                                                                                    lambda dup_ctor:
+                                                                                                                                                        (
+                                                                                                                                                            lambda acc2:
+                                                                                                                                                                xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, acc2, sc2, su2, (cov_wild if al_truthy(cov_wild) else is_wild_cov), syc2, (syn_wild if al_truthy(syn_wild) else is_wild_cov), cons(pat, ung_pats))
+                                                                                                                                                        )((acc if (al_truthy(prev_all_syn) or al_truthy(dup_ctor)) else cons(arm, acc)))
+                                                                                                                                                )((al_bool((not (cv is None))) and al_bool((cv in syn_ctors))))
+                                                                                                                                        )((
+                                                                                                                                                al_or(
+                                                                                                                                                    xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv),
+                                                                                                                                                    lambda: (
+                                                                                                                                                        (
+                                                                                                                                                            xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
+                                                                                                                                                            if al_truthy(xaln_tag_p(bk, sym("data")))
+                                                                                                                                                            else None
+                                                                                                                                                        )
+                                                                                                                                                        if pairp(bk)
+                                                                                                                                                        else None
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                                if (not (acc is None))
+                                                                                                                                                else None
+                                                                                                                                            ))
                                                                                                                                 )((seen_ung if (cv is None) else cons(cons(cv, item), seen_ung)))
                                                                                                                         )((syn_ctors if (cv is None) else map_put(syn_ctors, cv, True)))
                                                                                                                 )((seen_ctors if (cv is None) else map_put(seen_ctors, cv, True)))
@@ -13306,6 +13461,71 @@ def xal_pat_bool_lit_p(pat):
         )
     )
 
+# Structural pattern heads the AVal model lowers itself; they are never ADT constructors, so an unknown-head
+# check must not flag them.
+def xal_pat_builtin_head_p(hd):
+    return (
+        al_eq(hd, sym("quote")) or
+        (
+            al_eq(hd, sym("__xa_vec_lit")) or
+            (
+                al_eq(hd, sym("or")) or
+                (al_eq(hd, sym("list")) or (al_eq(hd, sym("cons")) or al_eq(hd, sym("vec"))))
+            )
+        )
+    )
+
+# Validates one `match` pattern head against the declared `data` constructor table (existence and field arity),
+# mirroring the macro expander so a source the Alien compiler refuses cannot be extracted at all.
+def xal_check_one_adt_pat(pat, has_adt, vmap, smap):
+    if (vmap is None):
+        return cons(True, None)
+    elif (symbolp(pat) and
+        (not (pat is None)) and
+        (not al_eq(pat, True)) and
+        (not al_eq(pat, sym("_"))) and
+        (not al_eq(pat, sym("else"))) and
+        (pat in vmap) and
+        (not (al_at(vmap.get(pat), 2) is None))):
+        return cons(
+            None,
+            ("Lean verify error: match variant " + str(pat) + " expects " + str(xal_proper_list_len(al_at(vmap.get(pat), 2))) + " fields, got 0")
+        )
+    elif (pairp(pat) and
+        al_truthy(xal_proper_list_p(pat)) and
+        symbolp(head(pat)) and
+        (head(pat) in vmap)):
+        k = xal_proper_list_len(al_at(vmap.get(head(pat)), 2))
+        got = xal_proper_list_len(tail(pat))
+        if al_num_eq(got, k):
+            return cons(True, None)
+        else:
+            return cons(
+                None,
+                ("Lean verify error: match variant " + str(head(pat)) + " expects " + str(k) + " fields, got " + str(got))
+            )
+    elif (al_truthy(has_adt) and
+        pairp(pat) and
+        al_truthy(xal_proper_list_p(pat)) and
+        symbolp(head(pat)) and
+        (not al_truthy(xal_pat_builtin_head_p(head(pat)))) and
+        ((smap is None) or (not (head(pat) in smap)))):
+        return cons(None, ("Lean verify error: unknown match constructor " + str(head(pat))))
+    else:
+        return cons(True, None)
+
+# Audits every expanded `match` arm, including arms earlier clauses already make unreachable, so a malformed or
+# wrong-arity constructor pattern fails closed instead of being silently dropped from the emitted Lean match.
+def xal_check_adt_pat_wf(items, has_adt, vmap, smap):
+    if (items is None):
+        return cons(True, None)
+    else:
+        r = xal_check_one_adt_pat(al_at(head(items), 0), has_adt, vmap, smap)
+        if (head(r) is None):
+            return r
+        else:
+            return xal_check_adt_pat_wf(tail(items), has_adt, vmap, smap)
+
 # Identifies the parent `data` type name if a pattern matches a declared ADT constructor.
 def xal_pat_adt_type(pat, vmap):
     if (symbolp(pat) and (not (vmap is None)) and (pat in vmap) and (al_at(vmap.get(pat), 2) is None)):
@@ -13634,7 +13854,8 @@ def xal_check_match_dups_loop(stk, tenv):
                 if (head(er) is None):
                     return cons(None, "Lean verify error: malformed match clause")
                 else:
-                    return xal_let_ok((exr(xal_match_exhaust_step(tail(er), xal_match_has_adt_p(cls, vmap), None, None, None, None, None, None, None, {}, None, True, tenv)))(), (
+                    hadt = xal_match_has_adt_p(cls, vmap)
+                    return xal_let_ok((wfr(xal_check_adt_pat_wf(tail(er), hadt, vmap, smap)))(exr(xal_match_exhaust_step(tail(er), hadt, None, None, None, None, None, None, None, {}, None, True, tenv))), (
                         lambda stk1:
                             xal_let_ok((cr(xal_check_match_dups_clauses(cls, vmap, smap, stk1, tenv)))(), xal_check_match_dups_loop(cr, tenv))
                     )(cons(head(tail(expr)), rem)))
@@ -13716,22 +13937,24 @@ def xal_check_struct_op_names(sn, fields, seen_top):
         fl = xal_lean_ident(fn)
         return xal_let_ok((r1(xal_reg_top_name(an, ("struct accessor " + sl + "." + fl), seen_top, None)))(r2(xal_reg_top_name(un, ("struct updater " + sl + "." + fl), r1, None))), xal_check_struct_op_names(sn, tail(fields), r2))
 
-# Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization.
-def xal_check_variants_sanitized(tname, vs, seen_vars):
+# Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization,
+# registering each variant name in `seen-top` so collisions with `def` or struct ops fail closed.
+def xal_check_variants_sanitized(tname, vs, seen_vars, seen_top):
     if (vs is None):
-        return cons(True, seen_vars)
+        return [True, seen_vars, seen_top]
     else:
         v = head(vs)
         vn = al_at(v, 0)
         lv = xal_lean_variant_ident(vn)
         if (lv in seen_vars):
             prev = seen_vars.get(lv)
-            return cons(
+            return [
                 None,
-                ("Lean identifier collision for data variant '" + str(vn) + "' -> '" + lv + "' (conflicts with '" + str(tail(prev)) + "' in " + str(head(prev)) + ")")
-            )
+                ("Lean identifier collision for data variant '" + str(vn) + "' -> '" + lv + "' (conflicts with '" + str(tail(prev)) + "' in " + str(head(prev)) + ")"),
+                None
+            ]
         else:
-            return xal_let_ok((fr(xal_check_unique_sanitized_syms(al_at(v, 1), {}, ("variant " + str(vn) + " field"))))(), xal_check_variants_sanitized(tname, tail(vs), map_put(seen_vars, lv, cons(tname, vn))))
+            return xal_let_ok_or(xal_fail_vec3, (_fr(xal_check_unique_sanitized_syms(al_at(v, 1), {}, ("variant " + str(vn) + " field"))))(top1(xal_reg_top_name(lv, ("data variant " + str(vn) + " of " + str(tname)), seen_top, None))), xal_check_variants_sanitized(tname, tail(vs), map_put(seen_vars, lv, cons(tname, vn)), top1))
 
 # Audits all struct and data declarations for post-sanitization collisions among types, variants, fields, and struct ops.
 def xal_check_tdecls_collisions(tdecls, seen_types, seen_vars, seen_top):
@@ -13749,7 +13972,11 @@ def xal_check_tdecls_collisions(tdecls, seen_types, seen_vars, seen_top):
             st1 = map_put(seen_types, lt, tn)
             top1 = map_put(seen_top, lt, ("type " + str(tn)))
             if al_eq(kind, sym("data")):
-                return xal_let_ok_or(xal_fail_vec3, (vr(xal_check_variants_sanitized(tn, al_at(rec, 1), seen_vars)))(), xal_check_tdecls_collisions(tail(tdecls), st1, vr, top1))
+                vr = xal_check_variants_sanitized(tn, al_at(rec, 1), seen_vars, top1)
+                if (al_at(vr, 0) is None):
+                    return vr
+                else:
+                    return xal_check_tdecls_collisions(tail(tdecls), st1, al_at(vr, 1), al_at(vr, 2))
             else:
                 fields = al_at(rec, 1)
                 return xal_let_ok_or(xal_fail_vec3, (fr(xal_check_unique_sanitized_syms(fields, {}, ("struct " + str(tn) + " field"))))(), (
@@ -15270,7 +15497,14 @@ def xal_mod_type_expr_p_with(expr, env, allow_bang, in_arg):
                 (
                     (
                         (
-                            xal_mod_type_expr_p_with(head(args), env, None, True)
+                            (
+                                (
+                                    lambda ar:
+                                        (al_bool((not (ar is None))) and al_bool(al_num_eq(ar, 0)))
+                                )(xal_mod_type_arity_sym(head(args), env))
+                                if (not al_truthy(xal_known_type_sym_p(head(args))))
+                                else None
+                            )
                             if (not al_eq(head(args), True))
                             else None
                         )
@@ -16685,7 +16919,7 @@ def xal_mnorm_match_form(e):
         return cons(True, e)
 
 # Explicit-stack rewriter applying `xal-mnorm-match-form` to every `match`/`recv-match` in an expression tree;
-# quoted data is left untouched. Returns `(t . expr)` or `(nil . err)`.
+# quoted data and `case` clause key datum lists are left untouched. Returns `(t . expr)` or `(nil . err)`.
 def xal_mnorm_eval(e, kstk):
     if ((not pairp(e)) or
         (not al_truthy(xal_proper_list_p(e))) or
@@ -16693,6 +16927,8 @@ def xal_mnorm_eval(e, kstk):
         al_eq(head(e), sym("__xa_vec_lit")) or
         al_eq(head(e), sym("quasiquote"))):
         return xal_mnorm_cont(cons(True, e), kstk)
+    elif (al_eq(head(e), sym("case")) and pairp(tail(e))):
+        return xal_mnorm_eval(head(tail(e)), cons([[head(e)], tail(tail(e)), True], kstk))
     else:
         r = (
             xal_mnorm_match_form(e)
@@ -16702,9 +16938,9 @@ def xal_mnorm_eval(e, kstk):
         if (head(r) is None):
             return r
         else:
-            return xal_mnorm_eval(head(tail(r)), cons([None, tail(tail(r))], kstk))
+            return xal_mnorm_eval(head(tail(r)), cons([None, tail(tail(r)), None], kstk))
 
-# Continuation step of `xal-mnorm-eval` rebuilding normalized lists bottom-up.
+# Continuation step of `xal-mnorm-eval` rebuilding normalized lists bottom-up while keeping `case` key datums verbatim.
 def xal_mnorm_cont(res, kstk):
     if (head(res) is None):
         return res
@@ -16714,10 +16950,18 @@ def xal_mnorm_cont(res, kstk):
         fr = head(kstk)
         done = cons(tail(res), al_at(fr, 0))
         todo = al_at(fr, 1)
+        is_case = al_at(fr, 2)
         if (todo is None):
             return xal_mnorm_cont(cons(True, reverse(done)), tail(kstk))
+        elif al_truthy(is_case):
+            cl = head(todo)
+            rem = tail(todo)
+            if (pairp(cl) and al_truthy(xal_proper_list_p(cl)) and pairp(tail(cl))):
+                return xal_mnorm_eval(head(tail(cl)), cons([[head(cl)], tail(tail(cl)), None], cons([done, rem, True], tail(kstk))))
+            else:
+                return xal_mnorm_cont(cons(True, cl), cons([done, rem, True], tail(kstk)))
         else:
-            return xal_mnorm_eval(head(todo), cons([done, tail(todo)], tail(kstk)))
+            return xal_mnorm_eval(head(todo), cons([done, tail(todo), None], tail(kstk)))
 
 # Packs a 4-slot failure vector `(vec nil msg 0 0)` for arena-wrapped translation steps.
 def xal_fail_vec4(msg):
@@ -19734,6 +19978,184 @@ def xal_st_finish_r6(lean_bin, tmp_dir, prep, res_map, use_pre):
             else ("rc=" + str(rc) + " has_specs=" + ("t" if al_truthy(has_specs) else "nil") + " extract_rejected=" + ("t" if al_truthy(ex_rej) else "nil") + " err=" + err + " out=" + out)
         ))
 
+# Positive Alien source for the Wave-8 soundness and codegen suite covering all 7 fixes.
+def xal_st_w8_pos_src():
+    return ("(struct RPtW8 (x i64) (y i64))\n" + "(def raw-q-direct (p) (match p ('#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n" + "(def raw-q-nested (p) (match (list p) ('(#(__struct_rptw8 1 2)) 'hit) (_ 'miss)))\n" + "(def raw-vl-match (p) (match p (#(__struct_rptw8 1 2) 'hit) (_ 'miss)))\n" + "(def veclit-match (x) (match x (#(1 2) 'hit) (_ 'miss)))\n" + "(def struct-wrap-ok ((p (struct RPtW8))) -> i64 (rptw8-x p))\n" + "(def case-mnorm-ok (x) (case x ((match y (else 1)) 'hit) (else 'miss)))\n" + "(def case-mnorm-body (x z) (case x ((match y (else 1)) (match z (else 'body-hit))) (else 'miss)))\n" + "(data W8Opt (W8None) (W8Some (v i64)))\n" + "(data W8Alt (W8AltNone))\n" + "(data W8Col (W8Red) (W8Green) (W8Blue))\n" + "(def w8-exhaustive-wild ((x W8Opt)) -> i64\n" + "  (ensures (= result 1))\n" + "  (match x ((W8None) 1) ((W8Some v) 1) (_ 999)))\n" + "(def w8-col-wild ((c W8Col)) -> i64\n" + "  (ensures (and (>= result 1) (<= result 3)))\n" + "  (match c ((W8Red) 1) ((W8Green) 2) ((W8Blue) 3) (_ 999)))\n" + "(def w8-dup-ctor ((x W8Opt)) -> i64\n" + "  (ensures (or (= result 1) (= result 3)))\n" + "  (match x ((W8None) 1) ((W8None) 2) ((W8Some v) 3)))\n" + "(def w8-guarded-fall ((x W8Opt)) -> i64\n" + "  (ensures (and (>= result 1) (<= result 3)))\n" + "  (match x ((W8None) 1) ((W8Some v) :when (> v 0) 2) (_ 3)))\n" + "(def w8-param-fall (x y) (match x ((W8None) 1) (_ y)))\n" + "(def w8-guard-param-fall (x y) (match x ((W8Some v) :when (> v 0) v) (_ y)))\n" + "(law true-w8-raw-quote () (raw-q-direct (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-raw-nested () (raw-q-nested (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-raw-veclit () (raw-vl-match (make-rptw8 1 2)) 'hit)\n" + "(law true-w8-veclit () (veclit-match (vec 1 2)) 'hit)\n" + "(law true-w8-struct-wrap () (struct-wrap-ok (make-rptw8 7 8)) 7)\n" + "(law true-w8-case-hit () (case-mnorm-ok '(else 1)) 'hit)\n" + "(law true-w8-case-miss () (case-mnorm-ok '(_ 1)) 'miss)\n" + "(law true-w8-case-body () (case-mnorm-body '(else 1) 42) 'body-hit)\n" + "(law true-w8-adt-eq-same () (equal (W8None) (W8None)) t)\n" + "(law true-w8-adt-eq-diff-arity () (equal (W8None) (W8Some 1)) nil)\n" + "(law true-w8-adt-eq-diff-tag () (equal (W8None) (W8AltNone)) nil)\n" + "(law true-w8-adt-eq-nonint () (equal (W8None) (vec 'not-an-int)) nil)\n" + "(law true-w8-adt-match-some () (match (W8Some 7) ((W8None) 0) ((W8Some v) v) (_ -1)) 7)\n" + "(law true-w8-adt-match-diff () (match (W8AltNone) ((W8None) 1) (_ 0)) 0)\n" + "(law true-w8-adt-match-sym () (match (vec 'not-an-int) ((W8None) 1) (_ 0)) 0)\n" + "(law true-w8-param-hit () (w8-param-fall (W8None) 9) 1)\n" + "(law true-w8-param-fall () (w8-param-fall (W8Some 3) 9) 9)\n" + "(law true-w8-guard-param-hit () (w8-guard-param-fall (W8Some 3) 9) 3)\n" + "(law true-w8-guard-param-fall () (w8-guard-param-fall (W8Some 0) 9) 9)\n" + "(law true-w8-guard-param-miss () (w8-guard-param-fall (W8None) 9) 9)\n")
+
+# Extraction-time negative cases for Wave-8 fixes (non-struct `(struct T)` and `data` variant collisions).
+def xal_st_w8_extract_negs():
+    return [
+        "(def f ((x (struct i64))) -> i64 1)",
+        "(def g (x) -> (struct i64) x)",
+        "(def h (x) ((lambda ((y (struct i64))) 1) x))",
+        "(def h (x) (let (((y (struct str)) x)) 1))",
+        "(def h ((x (? (struct i64)))) -> i64 1)",
+        "(def h ((x (struct UndeclaredStruct))) -> i64 1)",
+        "(type MyI i64) (def h ((x (struct MyI))) -> i64 1)",
+        "(data D (foo (x i64))) (def foo (x) (+ x 1))",
+        "(def foo (x) (+ x 1)) (data D (foo (x i64)))",
+        "(data D (foo-bar (x i64))) (def foo_bar (x) (+ x 1))",
+        "(struct Pt (x i64)) (data D (make-pt (x i64)))",
+        "(data D (pt-x (x i64))) (struct Pt (x i64))",
+        "(data W8Opt (W8None) (W8Some (v i64))) (def e1 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((NotACtor q) 3)))",
+        "(data W8Opt (W8None) (W8Some (v i64))) (def e3 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((W8Some a b c) 3)))"
+    ]
+
+# Wave-8 bogus laws that live Lean 4.36.0 must refute (rawStruct quote, `#(...)` pat, `case` mnorm, ADT tag forgery,
+# and opaque-pattern arms that must never collapse away the arm body, guard or fallthrough free variables).
+def xal_st_w8_kernel_negs():
+    return [
+        "(struct RPt (x i64) (y i64)) (def f (p) (match p ('#(__struct_rpt 1 2) 'hit) (_ 'miss))) (law bogus-w8-1a () (f (make-rpt 1 2)) 'miss)",
+        "(struct RPt (x i64) (y i64)) (def g (p) (match (list p) ('(#(__struct_rpt 1 2)) 'hit) (_ 'miss))) (law bogus-w8-1b () (g (make-rpt 1 2)) 'miss)",
+        "(def h (x) (match x (#(1 2) 'hit) (_ 'miss))) (law bogus-w8-3a () (h (vec 1 2)) 'miss)",
+        "(def f (x) (case x ((match y (else 1)) 'hit) (else 'miss))) (law bogus-w8-4a () (f '(else 1)) 'miss)",
+        "(def f (x) (case x ((match y (else 1)) 'hit) (else 'miss))) (law bogus-w8-4b () (f '(_ 1)) 'hit)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5a () (equal (MyNone) (vec 5301224)) nil)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5b () (equal (MyNone) (vec 5301224)) t)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5c () (equal (vec 5301224) (MyNone)) nil)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5d () (equal (list (MyNone)) (list (vec 5301224))) nil)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5e () (equal (MySome 1) (vec 5301224 1)) nil)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5f () (match (vec 5301224) ((MyNone) 1) (_ 0)) 0)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5g () (match (vec 5301224) ((MyNone) 1) (_ 0)) 1)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5h () (match (vec 5301224) (MyNone 1) (_ 0)) 0)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5i () (match (vec 5301224 7) ((MySome v) v) (_ 0)) 0)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5j () (match (MyNone) ('#(5301224) 'hit) (_ 'miss)) 'miss)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5k () (match (MyNone) (#(5301224) 'hit) (_ 'miss)) 'miss)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-w8-5l () (case (MyNone) ((#(5301224)) 'hit) (else 'miss)) 'miss)",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ((MyNone) 1) (_ 0))) (def g (x) (match x ((MyNone) 1) (_ 7))) (law bogus-w8-5m () (f (vec 5301224)) (g (vec 5301224)))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ((MySome v) v) (_ 0))) (def g (x) (match x ((MySome v) v) (_ 7))) (law bogus-w8-5n () (f (vec 5301224 3)) (g (vec 5301224 3)))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (case x ((#(5301224)) 'hit) (else 'a))) (def g (x) (case x ((#(5301224)) 'hit) (else 'b))) (law bogus-w8-5o () (f (MyNone)) (g (MyNone)))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (match x ('#(5301224) 'hit) (_ 'a))) (def g (x) (match x ('#(5301224) 'hit) (_ 'b))) (law bogus-w8-5p () (f (MyNone)) (g (MyNone)))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (law bogus-w8-6a () (f (vec 0) 10) (f (vec 0) 20))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (law bogus-w8-6b (y1 y2) (f (vec 0) y1) (f (vec 0) y2))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MySome v) :when (> v 0) v) (_ y))) (law bogus-w8-6c (y1 y2) (f (vec 0 5) y1) (f (vec 0 5) y2))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ('#(5301224) 'hit) (_ y))) (law bogus-w8-6d (y1 y2) (f (MyNone) y1) (f (MyNone) y2))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((or (MyNone) (MySome 1)) :when (> y 0) 1) (_ y))) (law bogus-w8-6e (y1 y2) (f (vec 0) y1) (f (vec 0) y2))",
+        "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))"
+    ]
+
+# Writes one Lean file per Wave-8 kernel-refutation negative into `tmp-dir` for parallel verification.
+# !caps: !fs
+def xal_st_w8_prep_negs(srcs, tmp_dir, idx, use_pre, jobs, keys):
+    if (srcs is None):
+        return cons(reverse(jobs), reverse(keys))
+    else:
+        pr = xal_parse_lisp(head(srcs))
+        if (head(pr) is None):
+            return xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
+        else:
+            ok, code, _dc, _lc = xal_translate_program_opts(tail(pr), ("W8Neg" + str(idx)), use_pre)
+            if (ok is None):
+                return xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, jobs, cons(None, keys))
+            else:
+                key = ("w8_neg_" + str(idx))
+                path = (tmp_dir + "/" + key + ".lean")
+                write_file(path, code)
+                return xal_st_w8_prep_negs(tail(srcs), tmp_dir, al_wrap((idx + 1)), use_pre, cons([key, path], jobs), cons(cons(key, path), keys))
+
+# Prepares the Wave-8 Lean 4 soundness and codegen suite (positive file, extraction rejections, and kernel negatives).
+# !caps: !fs
+def xal_st_prep_w8(lean_bin, tmp_dir, use_pre):
+    if (lean_bin is None):
+        return [sym("skip")]
+    else:
+        ex_rej = xal_st_all_rejected_p(xal_st_w8_extract_negs())
+        pres = xal_parse_lisp(xal_st_w8_pos_src())
+        if (head(pres) is None):
+            return [sym("done"), None, tail(pres)]
+        else:
+            ok, lean_code, dcnt, _lcnt = xal_translate_program_opts(tail(pres), "W8AuditTest", use_pre)
+            if (ok is None):
+                return [sym("done"), None, ("W8 positive suite failed to extract: " + lean_code)]
+            else:
+                ppath = (tmp_dir + "/w8_audit.lean")
+                has_specs = (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                xal_str_contains_p(lean_code, "theorem law_true_w8_guard_param_fall")
+                                                if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_param_fall"))
+                                                else None
+                                            )
+                                            if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_case_hit"))
+                                            else None
+                                        )
+                                        if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_veclit"))
+                                        else None
+                                    )
+                                    if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_raw_quote"))
+                                    else None
+                                )
+                                if al_truthy(xal_str_contains_p(lean_code, "theorem w8_guarded_fall_spec"))
+                                else None
+                            )
+                            if al_truthy(xal_str_contains_p(lean_code, "theorem w8_dup_ctor_spec"))
+                            else None
+                        )
+                        if al_truthy(xal_str_contains_p(lean_code, "theorem w8_col_wild_spec"))
+                        else None
+                    )
+                    if al_truthy(xal_str_contains_p(lean_code, "theorem w8_exhaustive_wild_spec"))
+                    else None
+                )
+                no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(lean_code, "sorry"))))
+                nr = (write_file(ppath, lean_code), xal_st_w8_prep_negs(xal_st_w8_kernel_negs(), tmp_dir, 0, use_pre, None, None))[-1]
+                return [
+                    sym("run"),
+                    cons(["w8_audit", ppath], head(nr)),
+                    [ppath, dcnt, no_sorry_src, has_specs, ex_rej, tail(nr)]
+                ]
+
+# Checks live Lean 4.36.0 kernel results for the Wave-8 suite (0 sorry, 0 warnings, all negatives rejected/refuted).
+# !caps: (!io !exec)
+def xal_st_finish_w8(lean_bin, tmp_dir, prep, res_map, use_pre):
+    tag = al_at(prep, 0)
+    if al_eq(tag, sym("skip")):
+        return xal_st_skip("w8-soundness-and-codegen-lean4")
+    elif al_eq(tag, sym("done")):
+        return xal_st_report("w8-soundness-and-codegen-lean4", al_at(prep, 1), al_at(prep, 2))
+    else:
+        st = al_at(prep, 2)
+        ppath = al_at(st, 0)
+        dcnt = al_at(st, 1)
+        no_sorry_src = al_at(st, 2)
+        has_specs = al_at(st, 3)
+        ex_rej = al_at(st, 4)
+        nkeys = al_at(st, 5)
+        rx = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, "w8_audit", ppath, use_pre)
+        rc = nth(0, rx)
+        out = nth(1, rx)
+        err = nth(2, rx)
+        no_sorry_ax = xal_st_no_sorry_ax_p(out, err)
+        no_warn = xal_st_no_warn_p(out, err)
+        kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre)
+        pass_ = (
+            (
+                (
+                    (
+                        ((kern_ok if al_truthy(ex_rej) else None) if al_truthy(has_specs) else None)
+                        if al_truthy(no_warn)
+                        else None
+                    )
+                    if al_truthy(no_sorry_ax)
+                    else None
+                )
+                if al_truthy(no_sorry_src)
+                else None
+            )
+            if al_num_eq(rc, 0)
+            else None
+        )
+        return xal_st_report("w8-soundness-and-codegen-lean4", pass_, (
+            ("exit=0 sorry=0 warnings=0 defuns=" + str(dcnt) + " extract_rejected=" + str(xal_proper_list_len(xal_st_w8_extract_negs())) + " kernel_refuted=" + str(xal_proper_list_len(nkeys)))
+            if al_truthy(pass_)
+            else ("rc=" + str(rc) + " warn_ok=" + ("t" if al_truthy(no_warn) else "nil") + " has_specs=" + ("t" if al_truthy(has_specs) else "nil") + " extract_rejected=" + ("t" if al_truthy(ex_rej) else "nil") + " kernel_refuted=" + ("t" if al_truthy(kern_ok) else "nil") + " err=" + err + " out=" + out)
+        ))
+
 # Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 # !caps: (!io !fs !exec)
 def xal_run_self_test_serial(lean_bin, tmp_dir):
@@ -19760,6 +20182,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, xal_st_prep_types_audit(lean_bin, tmp_dir, use_pre), None, use_pre)
         k17 = xal_st_finish_t7_types(lean_bin, tmp_dir, xal_st_prep_t7_types(lean_bin, tmp_dir, use_pre), None, use_pre)
         k18 = xal_st_finish_r6(lean_bin, tmp_dir, xal_st_prep_r6(lean_bin, tmp_dir, use_pre), None, use_pre)
+        k19 = xal_st_finish_w8(lean_bin, tmp_dir, xal_st_prep_w8(lean_bin, tmp_dir, use_pre), None, use_pre)
         return (
             (
                 (
@@ -19775,7 +20198,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                         (
                                                             (
                                                                 (
-                                                                    (((k18 if al_truthy(k17) else None) if al_truthy(k16) else None) if al_truthy(k15) else None)
+                                                                    (
+                                                                        (((k19 if al_truthy(k18) else None) if al_truthy(k17) else None) if al_truthy(k16) else None)
+                                                                        if al_truthy(k15)
+                                                                        else None
+                                                                    )
                                                                     if al_truthy(k14)
                                                                     else None
                                                                 )
@@ -19845,7 +20272,8 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs):
         p16 = xal_st_prep_types_audit(lean_bin, tmp_dir, True)
         p17 = xal_st_prep_t7_types(lean_bin, tmp_dir, True)
         p18 = xal_st_prep_r6(lean_bin, tmp_dir, True)
-        all_jobs = xal_st_collect_jobs([p8, p15, p9, p12, p3, p4, p7, p16, p17, p6, p2, p5, p13, p18], None)
+        p19 = xal_st_prep_w8(lean_bin, tmp_dir, True)
+        all_jobs = xal_st_collect_jobs([p8, p15, p9, p12, p3, p4, p7, p16, p17, p19, p6, p2, p5, p13, p18], None)
         res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, wthreads, True)
         k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, True)
         k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, True)
@@ -19864,6 +20292,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs):
         k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, p16, res_map, True)
         k17 = xal_st_finish_t7_types(lean_bin, tmp_dir, p17, res_map, True)
         k18 = xal_st_finish_r6(lean_bin, tmp_dir, p18, res_map, True)
+        k19 = xal_st_finish_w8(lean_bin, tmp_dir, p19, res_map, True)
         return (
             (
                 (
@@ -19879,7 +20308,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs):
                                                         (
                                                             (
                                                                 (
-                                                                    (((k18 if al_truthy(k17) else None) if al_truthy(k16) else None) if al_truthy(k15) else None)
+                                                                    (
+                                                                        (((k19 if al_truthy(k18) else None) if al_truthy(k17) else None) if al_truthy(k16) else None)
+                                                                        if al_truthy(k15)
+                                                                        else None
+                                                                    )
                                                                     if al_truthy(k14)
                                                                     else None
                                                                 )
@@ -19940,11 +20373,11 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     ms = xal_format_ms((sys_time_ns() - t0))
     print(
         ("SELF-TEST " + (
-            ("PASSED WITH 14 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
+            ("PASSED WITH 15 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
             if al_truthy(all_ok)
             else "FAILED"
         ) + " in " + ms + " ms" + (
-            " (14 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+            " (15 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
             if (lean_bin is None)
             else ""
         ))
