@@ -662,13 +662,15 @@
            ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num))
             (pda-pack 25 depth stk fields (fx+ sub 1)))
            (t (step-after-val b depth stk fields max-fields))))
+        ;; A fraction or exponent needs an integer part of at most 209 bytes: with the 2-digit exponent cap the value
+        ;; stays below 1e308, so exp.sjson/decode never sees a float literal that overflows f64.
         (22
          (cond
            ((and (digit-byte-p b) (fx< sub max-num))
             (pda-pack 22 depth stk fields (fx+ sub 1)))
-           ((and (fx= b 46) (fx< (fx+ sub 1) max-num))
+           ((and (fx= b 46) (fx< (fx+ sub 1) max-num) (fx< sub 210))
             (pda-pack 23 depth stk fields (fx+ sub 1)))
-           ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num))
+           ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num) (fx< sub 210))
             (pda-pack 25 depth stk fields (fx+ sub 1)))
            (t (step-after-val b depth stk fields max-fields))))
         (23
@@ -1078,17 +1080,31 @@
   ;; Grammar runtime interface (valid mask, advance, accept, min-close)
   ;; ---------------------------------------------------------------------------
 
-  ;; Mark all token IDs whose next state satisfies min_dist[next] <= max-next-dist in affine u8-vec m.
-  (def- mark-valid-trans-loop ((ts (list (pair i64 i64))) (dist i64-vec)
-                               (max-next-dist i64) (m !u8-vec)) -> u8-vec
+  ;; Mark budget-feasible transitions whose token does not complete a duplicate object key: the fallback used when
+  ;; the stuck-key lookahead rejects every token, so no mask ever admits a key exp.sjson/decode would reject.
+  (def- mark-valid-trans-nodup ((ts (list (pair i64 i64))) (gs GrammarState) (skey i64)
+                                (max-next-dist i64) (m !u8-vec)) -> u8-vec
     (if (null ts)
       m
       (let* ((e (car ts))
-             (tid (car e))
-             (nid (cdr e)))
-        (if (fx<= (at dist nid) max-next-dist)
-          (mark-valid-trans-loop (cdr ts) dist max-next-dist (put m tid 1))
-          (mark-valid-trans-loop (cdr ts) dist max-next-dist m)))))
+             (tid (car e)))
+        (cond
+          ((fx> (at (grammarstate-min-dist gs) (cdr e)) max-next-dist)
+           (mark-valid-trans-nodup (cdr ts) gs skey max-next-dist m))
+          ((fx= tid (grammarstate-eos-id gs))
+           (mark-valid-trans-nodup (cdr ts) gs skey max-next-dist (put m tid 1)))
+          (t
+           (let* ((tok-str (at (grammarstate-vocab gs) tid))
+                  (dr (dyn-step-bytes-loop skey tok-str 0 (len tok-str)
+                                           (grammarstate-max-depth gs)
+                                           (grammarstate-max-fields gs)
+                                           (grammarstate-max-str gs)
+                                           (grammarstate-max-num gs)
+                                           (grammarstate-obj-keys gs)
+                                           (grammarstate-cur-key gs))))
+             (if (eq (car dr) 'ok)
+               (mark-valid-trans-nodup (cdr ts) gs skey max-next-dist (put m tid 1))
+               (mark-valid-trans-nodup (cdr ts) gs skey max-next-dist m))))))))
 
   ;; Return t iff any open container frame on kstack has at least one recorded object key.
   (def- any-used-keys-p ((ks (list (map str bool)))) -> bool
@@ -1097,7 +1113,25 @@
       ((fx> (len (car ks)) 0) t)
       (t (any-used-keys-p (cdr ks)))))
 
-  ;; Build a cached budget-filtered boolean validity mask for the current grammar state and remaining token budget.
+  ;; Compute the JSON mask from key-aware transitions: duplicate-free, budget-feasible tokens that avoid stuck keys,
+  ;; else every duplicate-free budget-feasible token, else all-false (sample-probs then fails closed).
+  (def- json-mask-dyn ((gs GrammarState) (sid i64) (rem i64)) -> (list bool)
+    (let ((vsize (grammarstate-vocab-size gs))
+          (max-next (fx- rem 1)))
+      (if (fx< max-next 0)
+        (u8-mask-to-bool-list (u8-vec-make vsize 0) (fx- vsize 1) nil)
+        (let* ((ts (pvec-ref (grammarstate-trans gs) sid))
+               (skey (pvec-ref (grammarstate-state-keys gs) sid))
+               ((m0 !u8-vec) (u8-vec-make vsize 0))
+               (dr (mark-valid-trans-dyn ts gs skey max-next 0 m0)))
+          (if (fx> (car dr) 0)
+            (u8-mask-to-bool-list (cdr dr) (fx- vsize 1) nil)
+            (let* (((mf0 !u8-vec) (u8-vec-make vsize 0))
+                   (mf1 (mark-valid-trans-nodup ts gs skey max-next mf0)))
+              (u8-mask-to-bool-list mf1 (fx- vsize 1) nil)))))))
+
+  ;; Build a budget-filtered boolean validity mask for the current grammar state, caching JSON masks only while no
+  ;; key is open or recorded (a single token can still record a key and reopen it, so every JSON mask is key-aware).
   (def grammar-valid-mask ((gs GrammarState) (remaining-tokens i64)) -> (pair GrammarState (list bool))
     (if (eq (grammarstate-kind gs) 'allow-set)
       (let* ((cache (grammarstate-mask-cache gs))
@@ -1123,41 +1157,20 @@
                     0 0 0 0 nil nil)
                   ml))))
       (let* ((sid (grammarstate-cur-state gs))
-             (vsize (grammarstate-vocab-size gs))
              (rem (if (fx< remaining-tokens 0) 0 remaining-tokens))
-             (kstack (grammarstate-obj-keys gs))
-             (has-used (any-used-keys-p kstack)))
-        (if has-used
-          (let* ((max-next (fx- rem 1))
-                 (ts (pvec-ref (grammarstate-trans gs) sid)))
-            (if (fx< max-next 0)
-              (cons gs (u8-mask-to-bool-list (u8-vec-make vsize 0) (fx- vsize 1) nil))
-              (let* (((m0 !u8-vec) (u8-vec-make vsize 0))
-                     (skey (pvec-ref (grammarstate-state-keys gs) sid))
-                     (dr (mark-valid-trans-dyn ts gs skey max-next 0 m0)))
-                (if (fx> (car dr) 0)
-                  (cons gs (u8-mask-to-bool-list (cdr dr) (fx- vsize 1) nil))
-                  ;; Fail-safe fallback for degenerate 1-key-only vocabularies to guarantee non-deadlock.
-                  (let* (((mf0 !u8-vec) (u8-vec-make vsize 0))
-                         (mf1 (mark-valid-trans-loop ts (grammarstate-min-dist gs) max-next mf0)))
-                    (cons gs (u8-mask-to-bool-list mf1 (fx- vsize 1) nil)))))))
+             (kstack (grammarstate-obj-keys gs)))
+        (if (or (not (null (grammarstate-cur-key gs))) (any-used-keys-p kstack))
+          (cons gs (json-mask-dyn gs sid rem))
+          ;; Key-free context: the mask depends only on (sid, rem) and is constant once rem exceeds max-cap.
           (let* ((mcap (at (grammarstate-max-cap gs) sid))
-                 (eff-rem (if (fx>= rem mcap) -1 rem))
-                 (ckey (cons sid eff-rem))
+                 (ckey (cons sid (if (fx> rem mcap) -1 rem)))
                  (cache (grammarstate-mask-cache gs))
                  (cached (map-get-or cache ckey nil)))
             (if (not (null cached))
               (cons gs cached)
-              (let* ((max-next (fx- rem 1))
-                     ((m0 !u8-vec) (u8-vec-make vsize 0))
-                     (m1 (if (fx< max-next 0)
-                           m0
-                           (mark-valid-trans-loop (pvec-ref (grammarstate-trans gs) sid)
-                                                  (grammarstate-min-dist gs)
-                                                  max-next m0)))
-                     (ml (u8-mask-to-bool-list m1 (fx- vsize 1) nil))
+              (let* ((ml (json-mask-dyn gs sid rem))
                      (gs2 (make-grammarstate
-                            'json vsize
+                            'json (grammarstate-vocab-size gs)
                             (grammarstate-eos-id gs)
                             sid
                             (grammarstate-accept-state gs)
@@ -1184,7 +1197,7 @@
       ((fx= (car (car ts)) tok-id) (cdr (car ts)))
       (t (find-trans-next (cdr ts) tok-id))))
 
-  ;; Advance gs by one emitted token ID, returning ('ok . next-gs) or ('err . msg) if disallowed.
+  ;; Advance gs by one emitted token ID: ('ok . next-gs), or ('err . msg) if disallowed (duplicate keys included).
   (def grammar-advance ((gs GrammarState) (tok-id i64)) -> (pair sym any)
     (let ((vsize (grammarstate-vocab-size gs)))
       (cond
@@ -1229,26 +1242,10 @@
                                               (grammarstate-max-num gs)
                                               (grammarstate-obj-keys gs)
                                               (grammarstate-cur-key gs))))
-                (if (eq (car dr) 'dup)
-                  (cons 'ok (make-grammarstate
-                              'json vsize
-                              (grammarstate-eos-id gs)
-                              nid
-                              (grammarstate-accept-state gs)
-                              (grammarstate-done-state gs)
-                              (grammarstate-vocab gs)
-                              (grammarstate-allow-mask gs)
-                              (grammarstate-trans gs)
-                              (grammarstate-min-dist gs)
-                              (grammarstate-max-cap gs)
-                              (grammarstate-mask-cache gs)
-                              (grammarstate-state-keys gs)
-                              (grammarstate-max-depth gs)
-                              (grammarstate-max-fields gs)
-                              (grammarstate-max-str gs)
-                              (grammarstate-max-num gs)
-                              (grammarstate-obj-keys gs)
-                              nil))
+                (if (not (eq (car dr) 'ok))
+                  (if (eq (car dr) 'dup)
+                    (cons 'err "grammar-advance: token completes a duplicate object key")
+                    dr)
                   (let ((dp (cdr dr)))
                     (cons 'ok (make-grammarstate
                                 'json vsize

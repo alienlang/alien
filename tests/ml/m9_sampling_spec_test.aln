@@ -76,6 +76,11 @@
 (def mk-cfg ((temp f64) (seed i64)) -> samp/SamplingConfig
   (samp/make-samplingconfig temp 0 1.0 0.0 1.0 0.0 0.0 seed nil nil))
 
+;; Return prompt ++ tokens minus its last element: the exact KV content the pending-token invariant requires.
+(def expected-final-kv ((prompt (list i64)) (toks (list i64))) -> (list i64)
+  (let ((all (append prompt toks)))
+    (list-take-loop all (fx- (len all) 1) nil)))
+
 ;; ---------------------------------------------------------------------------
 ;; Test Group B: All 9 sampling stages, tie-breaking, invalid inputs, Philox determinism
 ;; ---------------------------------------------------------------------------
@@ -523,6 +528,8 @@
     (assert-eq (cat label " tokens==gold") gold (spec/specdecoderesult-tokens res))
     (assert-eq (cat label " draft_kv_len==target_kv_len") (len t-kv) (len d-kv))
     (assert-eq (cat label " draft_kv==target_kv") t-kv d-kv)
+    (assert-eq (cat label " target_kv==prompt++tokens minus pending")
+               (expected-final-kv prompt (spec/specdecoderesult-tokens res)) t-kv)
     res))
 
 ;; Run 10 prompts across aligned, partial-reject (every index i=1..4), adversarial, mid-EOS, and JSON rollback.
@@ -696,6 +703,354 @@
                  (f64< tv1 0.05))))
 
 ;; ---------------------------------------------------------------------------
+;; Test Group G: Regressions (pending-token KV invariant, duplicate keys, float bound, stop strings, joint law)
+;; ---------------------------------------------------------------------------
+
+;; Verify bonus-terminated rounds and max_new == 0 leave both KV caches at prompt ++ tokens minus the pending token.
+(def test-spec-kv-invariant () -> bool
+  (let* ((gcfg (mk-cfg 0.0 3))
+         (eos-cfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 5 (list 0) nil))
+         (r11 (check-greedy-parity "P11 bonus EOS stop" 'mid-eos-accept 'mid-eos-accept 8 501 2
+                                   (list 5) eos-cfg nil 2 10))
+         (r12 (check-greedy-parity "P12 bonus length stop L=1" 'aligned 'target 8 502 -1
+                                   (list 3) gcfg nil 4 5))
+         (r13 (check-greedy-parity "P13 bonus length stop L=3" 'aligned 'target 8 503 -1
+                                   (list 3 1 2) gcfg nil 2 3))
+         (r14 (check-greedy-parity "P14 max_new==0 prefills" 'aligned 'target 8 504 -1
+                                   (list 4 1 2) gcfg nil 2 0)))
+    (assert-eq "P11 bonus EOS (reason len last drafted accepted)" (list 'stop 3 0 2 2)
+               (list (spec/specdecoderesult-finish-reason r11)
+                     (len (spec/specdecoderesult-tokens r11))
+                     (car (reverse (spec/specdecoderesult-tokens r11)))
+                     (spec/specdecoderesult-drafted-count r11)
+                     (spec/specdecoderesult-accepted-count r11)))
+    (assert-eq "P12 bonus length (reason len drafted accepted rounds)" (list 'length 5 4 4 1)
+               (list (spec/specdecoderesult-finish-reason r12)
+                     (len (spec/specdecoderesult-tokens r12))
+                     (spec/specdecoderesult-drafted-count r12)
+                     (spec/specdecoderesult-accepted-count r12)
+                     (spec/specdecoderesult-rounds r12)))
+    (assert-eq "P13 bonus length (reason len rounds)" (list 'length 3 1)
+               (list (spec/specdecoderesult-finish-reason r13)
+                     (len (spec/specdecoderesult-tokens r13))
+                     (spec/specdecoderesult-rounds r13)))
+    (assert-eq "P14 max_new==0 emits nothing" nil (spec/specdecoderesult-tokens r14))
+    (assert-eq "P14 max_new==0 KV holds the prompt prefix" (list 4 1)
+               (mockmodelstate-kv (spec/specdecoderesult-draft-state r14)))))
+
+;; Advance gs through toks under a generous budget, asserting each token is allowed by the mask first.
+(def advance-masked-loop ((label str) (gs samp/GrammarState) (toks (list i64))) -> samp/GrammarState
+  (if (null toks)
+    gs
+    (let* ((gm (samp/grammar-valid-mask gs 1000))
+           (tok (car toks)))
+      (assert-true (cat label " token " (str tok) " allowed") (list-nth (cdr gm) tok))
+      (advance-masked-loop label (assert-ok (cat label " advance") (samp/grammar-advance (car gm) tok))
+                           (cdr toks)))))
+
+;; Return a list holding n copies of x.
+(def repeat-i64-loop ((x i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64-loop x (fx- n 1) (cons x acc))))
+
+;; Return t iff every entry of a boolean mask is nil.
+(def all-false-p ((m (list bool))) -> bool
+  (cond
+    ((null m) t)
+    ((car m) nil)
+    (t (all-false-p (cdr m)))))
+
+;; Verify no token or fallback admits a duplicate object key (which exp.sjson/decode rejects).
+(def test-json-duplicate-keys () -> bool
+  ;; A single token closing two equal keys is masked at START and rejected by grammar-advance.
+  (let ((ga (assert-ok "dupA init" (samp/grammar-json-init (list "{\"a\":1,\"a\":1}" "<eos>") 1 1 2 1 1))))
+    (assert-eq "dupA multi-key token masked" nil (list-nth (cdr (samp/grammar-valid-mask ga 10)) 0))
+    (assert-err "dupA multi-key token rejected" (samp/grammar-advance ga 0)))
+  ;; When every continuation repeats a key, the mask fails closed instead of falling back to the duplicate.
+  (let* ((gb0 (assert-ok "dupB init" (samp/grammar-json-init (list "{\"a\":1," "\"a\":1}" "<eos>") 2 1 2 1 1)))
+         (gb1 (advance-masked-loop "dupB" gb0 (list 0))))
+    (assert-true "dupB dead end masks everything" (all-false-p (cdr (samp/grammar-valid-mask gb1 10))))
+    (assert-err "dupB duplicate continuation rejected" (samp/grammar-advance gb1 1)))
+  ;; A fresh-key continuation stays allowed while the duplicate one is rejected by grammar-advance too.
+  (let* ((gc0 (assert-ok "dupC init"
+                (samp/grammar-json-init (list "{\"a\":1,\"" "a\":1}" "<eos>" "b\":1}") 2 1 2 2 1)))
+         (gc1 (advance-masked-loop "dupC" gc0 (list 0)))
+         (mc (cdr (samp/grammar-valid-mask gc1 10))))
+    (assert-eq "dupC mask" (list nil nil nil t) mc)
+    (assert-err "dupC duplicate rejected" (samp/grammar-advance gc1 1)))
+  ;; With max_str_len 0 only key "" exists: re-opening a key after committing "" in one token is a dead end.
+  (let* ((gd0 (assert-ok "dupD init"
+                (samp/grammar-json-init (list "{\"" "\":1,\"" "\":1}" "<eos>") 3 1 2 0 1)))
+         (gd1 (advance-masked-loop "dupD" gd0 (list 0)))
+         (md (cdr (samp/grammar-valid-mask gd1 10)))
+         (gd2 (advance-masked-loop "dupD" gd1 (list 2 3))))
+    (assert-eq "dupD stuck reopen masked, close allowed" (list nil nil t nil) md)
+    (assert-true "dupD reaches DONE" (samp/grammar-accept-p gd2)))
+  ;; Randomized vocabularies rich in multi-key tokens: every completed document decodes, every miss fails closed.
+  (let ((tally (dedup-fuzz-cfg-loop 0 40 10 (vec 0 0))))
+    (assert-true (cat "dedup fuzz produced valid documents (ok=" (str (at tally 0))
+                      " fail-closed=" (str (at tally 1)) ")")
+                 (fx> (at tally 0) (at tally 1)))))
+
+;; Return a deterministic integer in [0, n) keyed by (seed, a, b).
+(def fuzz-rint ((seed i64) (a i64) (b i64) (n i64)) -> i64
+  (int (f64* (samp/philox-uniform-4 seed a b 0) (f64 n))))
+
+;; JSON-relevant byte fragments used to assemble random vocabulary tokens.
+(def fuzz-alphabet () -> (vec str)
+  (vec "{" "}" "[" "]" "\"" ":" "," "a" "b" "0" "1" "-" "." "e" "t" "r" "u" "n" " " "\\"))
+
+;; Base fragments (including realistic multi-key BPE merges) from which each fuzz vocabulary drops a random subset.
+(def fuzz-base-vocab () -> (list str)
+  (list "{" "}" "[" "]" "\"" ":" "," "a" "b" "0" "1" "-" "true" "null" " " "\\" "n"
+        "\":1,\"" "\",\"" "\":\"" "\"a\"" "\":" ",\"" "{\"" "\"}" "1}" "1," "ab" "\"a\":0,\"a"))
+
+;; Assemble a random token of n fragments.
+(def fuzz-token-loop ((seed i64) (k i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    acc
+    (let ((al (fuzz-alphabet)))
+      (fuzz-token-loop seed k (fx- n 1) (cat acc (at al (fuzz-rint seed k n (len al))))))))
+
+;; Keep roughly 70% of the base fragments, deterministically per seed.
+(def fuzz-keep-loop ((seed i64) (xs (list str)) (i i64) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx< (fuzz-rint seed i 4242 10) 3) (fuzz-keep-loop seed (cdr xs) (fx+ i 1) acc))
+    (t (fuzz-keep-loop seed (cdr xs) (fx+ i 1) (cons (car xs) acc)))))
+
+;; Append n random tokens of 2..7 fragments.
+(def fuzz-extra-loop ((seed i64) (k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= k n)
+    acc
+    (fuzz-extra-loop seed (fx+ k 1) n
+                     (cons (fuzz-token-loop seed k (fx+ 2 (fuzz-rint seed k 999 6)) "") acc))))
+
+;; Build random logits biased toward tokens containing a quote or comma (to force many object keys).
+(def fuzz-logits-loop ((vv (vec str)) (seed i64) (step i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0)
+    acc
+    (let* ((s (at vv i))
+           (bias (if (or (fx>= (string-find s "\"" 0) 0) (fx>= (string-find s "," 0) 0)) 2.5 0.0))
+           (u (samp/philox-uniform-4 seed step 77 i)))
+      (fuzz-logits-loop vv seed step (fx- i 1) (cons (f64+ bias (f64- (f64* u 6.0) 3.0)) acc)))))
+
+;; Generate one masked document: ('ok . text) at EOS (asserting it decodes), or ('err . msg) if the mask fails closed.
+(def dedup-gen-loop ((gs samp/GrammarState) (vv (vec str)) (eos i64) (seed i64) (step i64) (budget i64)
+                     (txt str)) -> (pair sym any)
+  (let ((rem (fx- budget step)))
+    (assert-true "dedup fuzz never overruns its budget" (fx> rem 0))
+    (let* ((gm (samp/grammar-valid-mask gs rem))
+           (tr (samp/sample-token (fuzz-logits-loop vv seed step (fx- (len vv) 1) nil)
+                                  (mk-cfg 1.0 seed) (map) (cdr gm) seed step)))
+      (if (not (eq (car tr) 'ok))
+        (progn
+          (assert-eq "dedup fuzz miss is a fail-closed empty mask" "grammar mask empty" (cdr tr))
+          tr)
+        (let ((gs2 (assert-ok "dedup fuzz advance" (samp/grammar-advance (car gm) (cdr tr)))))
+          (if (fx= (cdr tr) eos)
+            (let ((d (sjson/decode txt)))
+              (assert-true (cat "dedup fuzz document decodes: " txt " -> " (format-sexp d))
+                           (and (eq (car d) 'ok) (mapp (cdr d))))
+              (cons 'ok txt))
+            (dedup-gen-loop gs2 vv eos seed (fx+ step 1) budget (cat txt (at vv (cdr tr))))))))))
+
+;; Run n generations for one compiled grammar, tallying #(ok fail-closed).
+(def dedup-trials-loop ((gs samp/GrammarState) (vv (vec str)) (eos i64) (c i64) (t i64) (n i64)
+                        (tally (vec i64))) -> (vec i64)
+  (if (fx>= t n)
+    tally
+    (let* ((seed (fx+ (fx* c 1000) t))
+           (r (dedup-gen-loop gs vv eos seed 0 (fx+ (samp/grammar-min-close gs) (fuzz-rint seed 3 3 40)) "")))
+      (dedup-trials-loop gs vv eos c (fx+ t 1) n
+                         (if (eq (car r) 'ok)
+                           (vec (fx+ (at tally 0) 1) (at tally 1))
+                           (vec (at tally 0) (fx+ (at tally 1) 1)))))))
+
+;; Compile random vocabularies/bounds and run the dedup generation trials for each reachable grammar.
+(def dedup-fuzz-cfg-loop ((c i64) (nc i64) (nt i64) (tally (vec i64))) -> (vec i64)
+  (if (fx>= c nc)
+    tally
+    (let* ((vocab (append (fuzz-keep-loop c (fuzz-base-vocab) 0 nil)
+                          (append (fuzz-extra-loop c 0 (fx+ 4 (fuzz-rint c 7 7 20)) nil) (list "<eos>"))))
+           (eos (fx- (len vocab) 1))
+           (g (samp/grammar-json-init vocab eos (fx+ 1 (fuzz-rint c 11 1 3)) (fx+ 2 (fuzz-rint c 12 1 7))
+                                      (fuzz-rint c 13 1 3) (fuzz-rint c 14 1 5))))
+      (dedup-fuzz-cfg-loop (fx+ c 1) nc nt
+                           (if (eq (car g) 'ok)
+                             (dedup-trials-loop (cdr g) (apply vec vocab) eos c 0 nt tally)
+                             tally)))))
+
+;; Verify a fraction or exponent needs an integer part <= 209 bytes so exp.sjson/decode never overflows f64.
+(def test-json-float-bound () -> bool
+  (let* ((vocab (list "{\"a\":" "9999999999" "9" "e99" "}" "<eos>"))
+         (vv (apply vec vocab))
+         (gs0 (assert-ok "float-bound init" (samp/grammar-json-init vocab 5 1 1 1 300)))
+         (g210 (advance-masked-loop "210 digits" gs0 (cons 0 (repeat-i64-loop 1 21 nil))))
+         (toks209 (cons 0 (append (repeat-i64-loop 1 20 nil) (repeat-i64-loop 2 9 nil))))
+         (g209 (advance-masked-loop "209 digits" gs0 (append toks209 (list 3 4 5))))
+         (txt (decode-tokens-loop (append toks209 (list 3 4 5)) vv 5 nil)))
+    (assert-eq "e99 masked after a 210-digit integer" nil
+               (list-nth (cdr (samp/grammar-valid-mask g210 1000)) 3))
+    (assert-err "e99 rejected after a 210-digit integer" (samp/grammar-advance g210 3))
+    (assert-true "209-digit float reaches DONE" (samp/grammar-accept-p g209))
+    (assert-eq "209-digit float decodes as finite f64" 'ok (car (sjson/decode txt)))))
+
+;; Verify stop_strings fail closed unless a JSON grammar vocabulary can detokenize them.
+(def test-stop-strings-need-vocab () -> bool
+  (let* ((m8 (make-mock-stepper 'target 8 1 0))
+         (scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 1 nil (list "x")))
+         (ecfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 1 nil (list "")))
+         (as0 (assert-ok "stop allow-set init" (samp/grammar-allow-set-init 8 (list 1 2))))
+         (vocab (make-bpe-json-vocab))
+         (vv (apply vec vocab))
+         (gs0 (assert-ok "stop json init" (samp/grammar-json-init vocab 15 3 4 10 8)))
+         (m36 (make-mock-stepper 'target 36 9 0))
+         (jcfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 9 nil (list "{")))
+         (rj (assert-ok "stop strings with JSON grammar"
+               (spec/spec-decode-generate m36 m36 (list 0 1) jcfg gs0 4 20)))
+         (toks (spec/specdecoderesult-tokens rj))
+         (txt (decode-tokens-loop toks vv 15 nil))
+         (before (decode-tokens-loop (list-take-loop toks (fx- (len toks) 1) nil) vv 15 nil)))
+    (assert-err "stop strings without a grammar" (spec/spec-decode-generate m8 m8 (list 0) scfg nil 2 4))
+    (assert-err "stop strings with an allow-set grammar" (spec/spec-decode-generate m8 m8 (list 0) scfg as0 2 4))
+    (assert-ok "empty stop string is inactive" (spec/spec-decode-generate m8 m8 (list 0) ecfg nil 2 4))
+    (assert-eq "JSON stop string stops the run" 'stop (spec/specdecoderesult-finish-reason rj))
+    (assert-true "stop string first appears in the last token"
+                 (and (fx>= (string-find txt "{" 0) 0) (fx< (string-find before "{" 0) 0)))))
+
+;; History-dependent bigram stepper state: KV token history plus the logit table it reads (0 target, 1 draft).
+(struct BigramState
+  (kv (list i64))
+  (table i64))
+
+;; Fixed 4x4 bigram logit tables keyed by the previous token; table 1 is a deliberately mismatched draft.
+(def bigram-row ((table i64) (tok i64)) -> (list f64)
+  (let ((rows (if (fx= table 0)
+                (vec (list 0.3 1.2 -0.4 0.9) (list 1.1 -0.2 0.8 0.1)
+                     (list -0.5 0.6 1.3 0.4) (list 0.7 0.2 0.1 1.0))
+                (vec (list 1.4 -0.6 0.2 0.3) (list -0.3 1.5 0.1 -0.2)
+                     (list 0.9 0.4 -0.7 1.1) (list -0.1 0.8 1.2 -0.9)))))
+    (at rows tok)))
+
+;; Map every input token to its bigram logit row.
+(def bigram-rows-loop ((table i64) (toks (list i64)) (acc (list (list f64)))) -> (list (list f64))
+  (if (null toks)
+    (reverse acc)
+    (bigram-rows-loop table (cdr toks) (cons (bigram-row table (car toks)) acc))))
+
+;; ModelStepper step-fn for BigramState, checking the first position against the KV length.
+(def bigram-step-fn ((st any) (toks (list i64)) (pos-ids (list i64))) -> (pair sym any)
+  (let ((kv (bigramstate-kv st)))
+    (if (not (fx= (car pos-ids) (len kv)))
+      (cons 'err "bigram-step pos mismatch")
+      (cons 'ok (cons (make-bigramstate (append kv toks) (bigramstate-table st))
+                      (bigram-rows-loop (bigramstate-table st) toks nil))))))
+
+;; ModelStepper trunc-fn for BigramState, enforcing 0 <= new-len <= current KV length.
+(def bigram-trunc-fn ((st any) (new-len i64)) -> (pair sym any)
+  (let ((kv (bigramstate-kv st)))
+    (if (or (fx< new-len 0) (fx> new-len (len kv)))
+      (cons 'err "bigram-trunc out of bounds")
+      (cons 'ok (make-bigramstate (list-take-loop kv new-len nil) (bigramstate-table st))))))
+
+;; Sampling config exercising temperature, top-k, top-p, min-p and all three penalties, with EOS = 0.
+(def joint-cfg ((seed i64)) -> samp/SamplingConfig
+  (samp/make-samplingconfig 0.9 3 0.95 0.05 1.3 0.2 0.1 seed (list 0) nil))
+
+;; Exact direct-target next-token distribution after token last under seen counts.
+(def joint-target-probs ((last i64) (seen (map i64 i64))) -> (list f64)
+  (assert-ok "joint target probs" (samp/sample-probs (bigram-row 0 last) (joint-cfg 0) seen nil)))
+
+;; Outcome index a*25 + b*5 + c of an EOS-terminated run of at most 3 tokens (absent positions encode as 4).
+(def joint-index ((toks (list i64))) -> i64
+  (let* ((a (if (null toks) 4 (car toks)))
+         (r1 (if (null toks) nil (cdr toks)))
+         (b (if (null r1) 4 (car r1)))
+         (r2 (if (null r1) nil (cdr r1)))
+         (c (if (null r2) 4 (car r2))))
+    (fx+ (fx* a 25) (fx+ (fx* b 5) c))))
+
+;; Fill exact[idx] for every third token c after (a, b) with weight w.
+(def joint-exact-c-loop ((a i64) (b i64) (c i64) (pc (list f64)) (w f64) (ex !f64-vec)) -> !f64-vec
+  (if (null pc)
+    ex
+    (joint-exact-c-loop a b (fx+ c 1) (cdr pc) w
+                        (put ex (fx+ (fx* a 25) (fx+ (fx* b 5) c)) (f64* w (car pc))))))
+
+;; Fill exact probabilities for every second token b after a (EOS stops, else recurse into the third token).
+(def joint-exact-b-loop ((a i64) (b i64) (pb (list f64)) (w f64) (ex !f64-vec)) -> !f64-vec
+  (cond
+    ((null pb) ex)
+    ((fx= b 0)
+     (joint-exact-b-loop a (fx+ b 1) (cdr pb) w (put ex (fx+ (fx* a 25) 4) (f64* w (car pb)))))
+    (t
+     (let ((seen (put (put (map) a 1) b (fx+ (if (fx= a b) 1 0) 1))))
+       (joint-exact-b-loop a (fx+ b 1) (cdr pb) w
+                           (joint-exact-c-loop a b 0 (joint-target-probs b seen) (f64* w (car pb)) ex))))))
+
+;; Fill exact probabilities for every first token a after prompt token last.
+(def joint-exact-a-loop ((a i64) (pa (list f64)) (ex !f64-vec)) -> !f64-vec
+  (cond
+    ((null pa) ex)
+    ((fx= a 0) (joint-exact-a-loop (fx+ a 1) (cdr pa) (put ex 24 (car pa))))
+    (t
+     (joint-exact-a-loop (fx+ a 1) (cdr pa)
+                         (joint-exact-b-loop a 0 (joint-target-probs a (put (map) a 1)) (car pa) ex)))))
+
+;; Run n stochastic speculative trials, asserting the KV invariant per trial and tallying outcome counts.
+(def joint-trials-loop ((k i64) (t i64) (n i64) (counts !i64-vec)) -> !i64-vec
+  (if (fx>= t n)
+    counts
+    (let* ((draft (spec/make-modelstepper 4 (make-bigramstate nil 1) bigram-step-fn bigram-trunc-fn))
+           (target (spec/make-modelstepper 4 (make-bigramstate nil 0) bigram-step-fn bigram-trunc-fn))
+           (prompt (list 2 3))
+           (res (assert-ok "joint trial"
+                  (spec/spec-decode-generate draft target prompt (joint-cfg (fx+ 9000 t)) nil k 3)))
+           (toks (spec/specdecoderesult-tokens res))
+           (want (expected-final-kv prompt toks))
+           (idx (joint-index toks)))
+      (assert-true "joint trial KV invariant (draft and target)"
+                   (and (equal want (bigramstate-kv (spec/specdecoderesult-target-state res)))
+                        (equal want (bigramstate-kv (spec/specdecoderesult-draft-state res)))))
+      (joint-trials-loop k (fx+ t 1) n (put counts idx (fx+ (at counts idx) 1))))))
+
+;; Accumulate #(chi2 support-cells zero-probability-hits) of observed counts against the exact law.
+(def joint-chi2-loop ((counts i64-vec) (ex f64-vec) (i i64) (n f64) (chi f64) (cells i64) (bad i64)) -> (vec any)
+  (if (fx>= i 125)
+    (vec chi cells bad)
+    (let* ((e (f64* n (at ex i)))
+           (o (f64 (at counts i)))
+           (d (f64- o e)))
+      (if (f64> e 0.0)
+        (joint-chi2-loop counts ex (fx+ i 1) n (f64+ chi (f64/ (f64* d d) e)) (fx+ cells 1) bad)
+        (joint-chi2-loop counts ex (fx+ i 1) n chi cells (if (f64> o 0.0) (fx+ bad 1) bad))))))
+
+;; Verify spec decoding reproduces the exact joint law of 3 EOS-terminated tokens with history-dependent logits.
+(def test-spec-joint-lossless () -> bool
+  (let* (((ex0 !f64-vec) (f64-vec-from-list (repeat-i64-loop 0 125 nil)))
+         (ex (joint-exact-a-loop 0 (joint-target-probs 3 (map)) ex0)))
+    (assert-near "exact joint law sums to 1" 1.0 (f64-vec-sum ex) 1e-9)
+    (assert-true "k=1 joint law" (joint-check-k ex 1 4000))
+    (assert-true "k=3 joint law" (joint-check-k ex 3 4000))))
+
+;; Run n trials at draft length k and require zero mass off-support and chi2 below the 0.1% critical value.
+(def joint-check-k ((ex f64-vec) (k i64) (n i64)) -> bool
+  (let* (((c0 !i64-vec) (i64-vec-make 125 0))
+         (counts (joint-trials-loop k 0 n c0))
+         (st (joint-chi2-loop counts ex 0 (f64 n) 0.0 0 0))
+         (df (fx- (at st 1) 1)))
+    (assert-eq (cat "k=" (str k) " never emits a zero-probability run") 0 (at st 2))
+    (assert-true (cat "k=" (str k) " chi2=" (str (at st 0)) " df=" (str df) " below 0.1% critical value")
+                 (f64< (at st 0) (chi2-crit-999 df)))))
+
+;; Wilson-Hilferty approximation of the chi-squared 99.9% quantile (z = 3.09) for df degrees of freedom.
+(def chi2-crit-999 ((df i64)) -> f64
+  (let* ((k (f64 df))
+         (a (f64/ 2.0 (f64* 9.0 k)))
+         (b (f64+ (f64- 1.0 a) (f64* 3.09 (f64sqrt a)))))
+    (f64* k (f64* b (f64* b b)))))
+
+;; ---------------------------------------------------------------------------
 ;; Pure entrypoint (--caps none): returns M9_SAMPLING_SPEC_ALL_PASSED
 ;; ---------------------------------------------------------------------------
 
@@ -707,4 +1062,9 @@
   (test-spec-greedy-and-kv)
   (test-zero-sum-residual)
   (test-spec-stochastic-tv)
+  (test-spec-kv-invariant)
+  (test-json-duplicate-keys)
+  (test-json-float-bound)
+  (test-stop-strings-need-vocab)
+  (test-spec-joint-lossless)
   "M9_SAMPLING_SPEC_ALL_PASSED")

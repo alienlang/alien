@@ -328,7 +328,9 @@ Two pure grammar modes:
      - If the start state `s_0` has no finite accepting path (`min_tokens_to_accept(s_0) == +inf`), `grammar-json-init` fails closed immediately with `('err . "grammar unreachable for supplied vocab")`!
      - On EVERY decode step with budget `remaining_tokens >= 1`, the mask allows token `t` **iff**:
        `pda-step-bytes(s, vocab[t]) = s'` **AND** `min_tokens_to_accept(s') <= remaining_tokens - 1` (for `t != eos_id`, or `s == ACCEPT` for `t == eos_id`)!
-     - Because `min_tokens_to_accept` is exact over actual vocabulary token transitions (covering `-`, `1e+`, partial `tru`/`nul`, `\`, multi-byte closing tokens like `"}}`, etc.), every legal transition is guaranteed by induction to stay strictly within remaining budget and reach `ACCEPT -> EOS` within `max_tokens` (providing BOTH immediate non-deadlock AND 100% completion to valid `exp.sjson` JSON whenever `max_tokens >= min_tokens_to_accept(s_0)`!).
+     - Because `min_tokens_to_accept` is exact over actual vocabulary token transitions (covering `-`, `1e+`, partial `tru`/`nul`, `\`, multi-byte closing tokens like `"}}`, etc.), every legal transition is guaranteed by induction to stay strictly within remaining budget and reach `ACCEPT -> EOS` within `max_tokens` (providing BOTH immediate non-deadlock AND 100% completion to valid `exp.sjson` JSON whenever `max_tokens >= min_tokens_to_accept(s_0)`, up to the duplicate-key dead ends below!).
+     - **Duplicate Object Keys**: `exp.sjson` rejects duplicate keys, which the key-agnostic PDA cannot see, so every JSON mask (and `grammar-advance`) tracks the decoded keys of each open object and never admits a token completing a duplicate, even inside one multi-key token. When the vocabulary or `max_str_len` leaves no fresh key, the mask fails closed (`grammar mask empty`) instead of emitting invalid JSON.
+     - **Finite Numbers**: a fraction or exponent requires an integer part of at most 209 bytes, so (with the 2-digit exponent cap) no emitted number literal overflows `f64` in `exp.sjson/decode`.
      - Transition lists per state are cached lazily (or computed once in `grammar-json-init`), making per-step budget-filtered mask generation O(|valid_transitions(s)|)!
 
 ---
@@ -366,7 +368,9 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
   - **Step 4 -- All-`d` Accepted Bonus Token + Draft KV Re-Sync**:
     - Apply canonical sampling pipeline to `L_{d+1}` under updated `(seen_counts, grammar_state)` -> `p_{d+1}`.
     - Sample bonus `x_{d+1} ~ p_{d+1}` via `Philox(seed, r, 4, 0)`. Commit `x_{d+1}`.
-    - Unless terminated: run **1 single-token draft sync forward on `x_d` at pos `N + d`** (so `draft_kv_len == target_kv_len == N + d + 1`!) and set `cur_tok = x_{d+1}` (pending for BOTH models -> **exact invariant restored at `N' = N + d + 1`!**).
+    - Run **1 single-token draft sync forward on `x_d` at pos `N + d`** (so `draft_kv_len == target_kv_len == N + d + 1`!), also when `x_{d+1}` terminates; unless terminated, set `cur_tok = x_{d+1}` (pending for BOTH models -> **exact invariant restored at `N' = N + d + 1`!**).
+  - **Final States**: every exit (including `max_new == 0`, which still prefills) returns draft and target states holding exactly `prompt ++ tokens` minus the last (pending) token.
+  - **Stop Strings**: detokenized through the JSON grammar vocabulary (the `ModelStepper` interface carries no tokenizer), so active `stop_strings` without a JSON grammar fail closed.
 
 ---
 
