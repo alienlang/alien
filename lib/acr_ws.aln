@@ -373,9 +373,9 @@
   ;; 4. Pure ASCII / HTTP Upgrade Header Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+  ;; Return t if byte b is HTTP optional whitespace (SP or HTAB).
   (def- ows-byte-p ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+    (or (fx= b 32) (fx= b 9)))
 
   ;; Advance index past leading HTTP optional whitespace.
   (def- trim-left ((s str) (i i64) (n i64)) -> i64
@@ -472,32 +472,36 @@
          (cr-paired-loop blk 0 (len blk))
          (lf-paired-loop blk 0)))
 
+  ;; Validate the field-name token directly in the source. No whitespace is allowed before the colon.
+  (def- header-name-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx= i end)
+      t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 48) (fx<= b 57))
+                 (ascii-upper-p b)
+                 (and (fx>= b 97) (fx<= b 122))
+                 (fx= b 33) (and (fx>= b 35) (fx<= b 39))
+                 (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+                 (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126))
+             (header-name-loop s (fx+ i 1) end)))))
+
   ;; Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-  ;; Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+  ;; Reject obs-fold, invalid field names, and control bytes in values.
   (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc (map str str))) -> (? (map str str))
     (if (fx>= pos n)
       acc
       (let* ((crlf (string-find raw "\r\n" pos))
              (eol (if (fx>= crlf 0) crlf n))
-             (next-pos (if (fx>= crlf 0) (fx+ crlf 2) n)))
-        (if (fx= eol pos)
-          (parse-headers-loop raw next-pos n acc)
-          (let ((colon (bytes-find-byte raw pos 58))
-                (b0 (byte raw pos)))
-            (if (or (fx= b0 32) (fx= b0 9)
-                    (fx<= colon pos) (fx>= colon eol)
-                    (not (no-ctl-loop raw pos eol)))
-              nil
-              (let* ((k (ascii-lower (trim-ows (sub raw pos colon))))
-                     (v (trim-ows (sub raw (fx+ colon 1) eol)))
-                     (acc1
-                       (cond
-                         ((fx= (len k) 0) nil)
-                         ((has acc k) (put acc k (cat (get acc k) ", " v)))
-                         (t (put acc k v)))))
-                (if (null acc1)
-                  nil
-                  (parse-headers-loop raw next-pos n acc1)))))))))
+             (next-pos (if (fx>= crlf 0) (fx+ crlf 2) n))
+             (colon (bytes-find-byte raw pos 58)))
+        (if (or (fx<= colon pos) (fx>= colon eol)
+                (not (header-name-loop raw pos colon))
+                (not (no-ctl-loop raw (fx+ colon 1) eol)))
+          nil
+          (let* ((k (ascii-lower (sub raw pos colon)))
+                 (v (trim-ows (sub raw (fx+ colon 1) eol)))
+                 (v1 (if (has acc k) (cat (get acc k) ", " v) v)))
+            (parse-headers-loop raw next-pos n (put acc k v1)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Buffered TCP Helpers for Handshake & RFC 6455 Framing
@@ -556,8 +560,8 @@
     (let ((blen (len buf)))
       (cond
         ((fx<= want 0) (WsExactOk "" buf))
-        ((fx>= blen want)
-         (WsExactOk (sub buf 0 want) (if (fx= blen want) "" (sub buf want blen))))
+        ((fx= blen want) (WsExactOk buf ""))
+        ((fx> blen want) (WsExactOk (sub buf 0 want) (sub buf want blen)))
         ((fx= blen 0)
          (read-exact-more fd want 0 timeout-ms nil))
         (t
@@ -572,23 +576,31 @@
   ;; 6. RFC 6455 Wire Frame Encoding & Decoding (Masking, 7/16/64-bit Lengths)
   ;; ---------------------------------------------------------------------------
 
-  ;; XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at.
-  (def- xor-mask-loop ((data str) (i i64) (n i64) (mask4 str) (mask-u32 i64) (acc (list str))) -> str
-    (cond
-      ((fx>= i n) (bytes-concat (reverse acc)))
-      ((fx<= (fx+ i 4) n)
-       (xor-mask-loop data (fx+ i 4) n mask4 mask-u32
-         (cons (bytes-u32 (fxxor (bytes-u32-at data i) mask-u32)) acc)))
-      (t
-       (xor-mask-loop data (fx+ i 1) n mask4 mask-u32
-         (cons (bytes-byte (fxxor (byte data i) (byte mask4 (fxand i 3)))) acc)))))
+  ;; Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
+  (def- xor-mask-tail ((data str) (end i64) (stop i64) (mask4 str) (acc (list str))) -> (list str)
+    (if (fx= end stop)
+      acc
+      (let ((i (fx- end 1)))
+        (xor-mask-tail data i stop mask4
+          (cons (bytes-byte (fxxor (byte data i) (byte mask4 (fxand i 3)))) acc)))))
 
-  ;; Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4.
+  ;; XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+  (def- xor-mask-words ((data str) (end i64) (mask-u32 i64) (acc (list str))) -> str
+    (if (fx= end 0)
+      (bytes-concat acc)
+      (let* ((i (fx- end 8))
+             (lo (bytes-u32 (fxxor (bytes-u32-at data i) mask-u32)))
+             (hi (bytes-u32 (fxxor (bytes-u32-at data (fx+ i 4)) mask-u32))))
+        (xor-mask-words data i mask-u32 (cons lo (cons hi acc))))))
+
+  ;; Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
   (def- ws-xor-mask ((data str) (mask4 str)) -> str
-    (let ((n (len data)))
+    (let* ((n (len data))
+           (aligned (fxand n -8)))
       (if (fx= n 0)
         ""
-        (xor-mask-loop data 0 n mask4 (bytes-u32-at mask4 0) nil))))
+        (xor-mask-words data aligned (bytes-u32-at mask4 0)
+          (xor-mask-tail data n aligned mask4 nil)))))
 
   ;; Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
   (def- encode-ws-frame ((opcode i64) (fin bool) (masked-p bool) (mask4 str) (payload str)) -> str
@@ -901,26 +913,27 @@
                      (make-wsreadstep (make-wsmessage 'close reason code) buf1 t))))))))
           ;; Continuation (0x0): only valid when a fragmented message is in progress.
           ((fx= opcode 0)
-           (if (fx= frag-op 0)
-             (progn
-               (writer-send-close writer 1002 "unexpected continuation frame" nil)
-               (make-wsreadstep (make-wsmessage 'error "unexpected continuation frame" 1002) buf1 t))
-             (let ((next-len (fx+ frag-len (len payload))))
-               (if (fx> next-len max-frame-bytes)
-                 (progn
-                   (writer-send-close writer 1009 "fragmented message exceeds max-frame-bytes" nil)
-                   (make-wsreadstep (make-wsmessage 'error "fragmented message exceeds max-frame-bytes" 1009) buf1 t))
-                 (let ((parts1 (cons payload frag-parts)))
-                   (if fin
-                     (let ((full (bytes-concat (reverse parts1))))
-                       (if (and (fx= frag-op 1) (not (ws-valid-utf8-p full)))
-                         (progn
-                           (writer-send-close writer 1007 "invalid UTF-8 in text message" nil)
-                           (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text message" 1007) buf1 t))
-                         (let ((kind (if (fx= frag-op 1) 'text 'binary)))
-                           (make-wsreadstep (make-wsmessage kind full 0) buf1 nil))))
-                     (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer
-                       frag-op next-len parts1)))))))
+           (cond
+             ((fx= frag-op 0)
+              (progn
+                (writer-send-close writer 1002 "unexpected continuation frame" nil)
+                (make-wsreadstep (make-wsmessage 'error "unexpected continuation frame" 1002) buf1 t)))
+             ((fx> (len payload) (fx- max-frame-bytes frag-len))
+              (progn
+                (writer-send-close writer 1009 "fragmented message exceeds max-frame-bytes" nil)
+                (make-wsreadstep (make-wsmessage 'error "fragmented message exceeds max-frame-bytes" 1009) buf1 t)))
+             (t
+              (let ((parts1 (if (fx= (len payload) 0) frag-parts (cons payload frag-parts))))
+                (if fin
+                  (let ((full (bytes-concat (reverse parts1))))
+                    (if (and (fx= frag-op 1) (not (ws-valid-utf8-p full)))
+                      (progn
+                        (writer-send-close writer 1007 "invalid UTF-8 in text message" nil)
+                        (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text message" 1007) buf1 t))
+                      (let ((kind (if (fx= frag-op 1) 'text 'binary)))
+                        (make-wsreadstep (make-wsmessage kind full 0) buf1 nil))))
+                  (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer
+                    frag-op (fx+ frag-len (len payload)) parts1))))))
           ;; Data frame (0x1 text or 0x2 binary): forbidden while a fragmented message is open.
           (t
            (cond
@@ -937,7 +950,7 @@
                   (make-wsreadstep (make-wsmessage kind payload 0) buf1 nil))))
              (t
               (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer
-                opcode (len payload) (list payload)))))))))
+                opcode (len payload) (if (fx= (len payload) 0) nil (list payload))))))))))
 
   ;; Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
   (def- ws-reader-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
@@ -1113,12 +1126,15 @@
                           (first-crlf (string-find block "\r\n" 0))
                           (sline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
                           (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
-                          (hdrs (if (ws-status-101-p sline)
+                          (hdrs (if (and (head-framing-ok-p block) (ws-status-101-p sline))
                                   (parse-headers-loop block hdr-start blen (map))
                                   nil)))
                      (if (and (not (null hdrs))
                               (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
                               (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
+                              ;; The client offered neither a subprotocol nor an extension.
+                              (not (has hdrs "sec-websocket-protocol"))
+                              (not (has hdrs "sec-websocket-extensions"))
                               (bytes-ct-eq (get-or hdrs "sec-websocket-accept" "") expected-accept))
                        (ws-make-conn fd t opts rest req-path hdrs nil)
                        (progn (net/acr-tcp-close fd) nil))))))))))))

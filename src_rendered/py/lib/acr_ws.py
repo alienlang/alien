@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 94 fns, 14 structs | 37 effectful]
+# [Alien pure view (python) | 96 fns, 14 structs | 37 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -515,13 +516,10 @@ def acr_ws__acr_ws_rand_bytes(n: int) -> str:
     else:
         return acr_ws__rand_bytes_loop(n, 0, None)
 
-# Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+# Return t if byte b is HTTP optional whitespace (SP or HTAB).
 # local
 def acr_ws__ows_byte_p(b: int) -> bool:
-    return (
-        al_bool(al_num_eq(b, 32)) or
-        (al_bool(al_num_eq(b, 9)) or (al_bool(al_num_eq(b, 13)) or al_bool(al_num_eq(b, 10))))
-    )
+    return (al_bool(al_num_eq(b, 32)) or al_bool(al_num_eq(b, 9)))
 
 # Advance index past leading HTTP optional whitespace.
 # local
@@ -655,8 +653,55 @@ def acr_ws__head_framing_ok_p(blk: str) -> bool:
         else None
     )
 
+# Validate the field-name token directly in the source. No whitespace is allowed before the colon.
+# local
+def acr_ws__header_name_loop(s: str, i: int, end: int) -> bool:
+    if al_num_eq(i, end):
+        return True
+    else:
+        b = al_at(s, i)
+        return (
+            acr_ws__header_name_loop(s, al_wrap((i + 1)), end)
+            if al_truthy((
+                True
+                if ((b >= 48) and (b <= 57))
+                else al_or(
+                    acr_ws__ascii_upper_p(b),
+                    lambda: (
+                        (al_bool((b >= 97)) and al_bool((b <= 122))) or
+                        (
+                            al_bool(al_num_eq(b, 33)) or
+                            (
+                                (al_bool((b >= 35)) and al_bool((b <= 39))) or
+                                (
+                                    al_bool(al_num_eq(b, 42)) or
+                                    (
+                                        al_bool(al_num_eq(b, 43)) or
+                                        (
+                                            al_bool(al_num_eq(b, 45)) or
+                                            (
+                                                al_bool(al_num_eq(b, 46)) or
+                                                (
+                                                    al_bool(al_num_eq(b, 94)) or
+                                                    (
+                                                        al_bool(al_num_eq(b, 95)) or
+                                                        (al_bool(al_num_eq(b, 96)) or (al_bool(al_num_eq(b, 124)) or al_bool(al_num_eq(b, 126))))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            ))
+            else None
+        )
+
 # Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-# Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+# Reject obs-fold, invalid field names, and control bytes in values.
 # local
 def acr_ws__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str]) -> dict[str, str] | None:
     if (pos >= n):
@@ -665,25 +710,17 @@ def acr_ws__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str]) 
         crlf = string_find(raw, "\r\n", pos)
         eol = (crlf if (crlf >= 0) else n)
         next_pos = (al_wrap((crlf + 2)) if (crlf >= 0) else n)
-        if al_num_eq(eol, pos):
-            return acr_ws__parse_headers_loop(raw, next_pos, n, acc)
+        colon = bytes_find_byte(raw, pos, 58)
+        if ((colon <= pos) or
+            (colon >= eol) or
+            (not al_truthy(acr_ws__header_name_loop(raw, pos, colon))) or
+            (not al_truthy(acr_ws__no_ctl_loop(raw, al_wrap((colon + 1)), eol)))):
+            return None
         else:
-            colon = bytes_find_byte(raw, pos, 58)
-            b0 = al_at(raw, pos)
-            if (al_num_eq(b0, 32) or
-                al_num_eq(b0, 9) or
-                (colon <= pos) or
-                (colon >= eol) or
-                (not al_truthy(acr_ws__no_ctl_loop(raw, pos, eol)))):
-                return None
-            else:
-                k = acr_ws__ascii_lower(acr_ws__trim_ows(al_sub(raw, pos, colon)))
-                v = acr_ws__trim_ows(al_sub(raw, al_wrap((colon + 1)), eol))
-                acc1 = (None if al_num_eq(al_len(k), 0) else (map_put(acc, k, (acc.get(k) + ", " + v)) if (k in acc) else map_put(acc, k, v)))
-                if (acc1 is None):
-                    return None
-                else:
-                    return acr_ws__parse_headers_loop(raw, next_pos, n, acc1)
+            k = acr_ws__ascii_lower(al_sub(raw, pos, colon))
+            v = acr_ws__trim_ows(al_sub(raw, al_wrap((colon + 1)), eol))
+            v1 = ((acc.get(k) + ", " + v) if (k in acc) else v)
+            return acr_ws__parse_headers_loop(raw, next_pos, n, map_put(acc, k, v1))
 
 # Read HTTP headers until "\r\n\r\n" (bounded by max-bytes), returning WsHdrReadRes.
 # local
@@ -754,8 +791,10 @@ def acr_ws__read_exact_buf(fd: int, buf: str, want: int, timeout_ms: int) -> Acr
     blen = al_len(buf)
     if (want <= 0):
         return AcrWs__WsExactOk("", buf)
-    elif (blen >= want):
-        return AcrWs__WsExactOk(al_sub(buf, 0, want), ("" if al_num_eq(blen, want) else al_sub(buf, want, blen)))
+    elif al_num_eq(blen, want):
+        return AcrWs__WsExactOk(buf, "")
+    elif (blen > want):
+        return AcrWs__WsExactOk(al_sub(buf, 0, want), al_sub(buf, want, blen))
     elif al_num_eq(blen, 0):
         return acr_ws__read_exact_more(fd, want, 0, timeout_ms, None)
     else:
@@ -768,24 +807,35 @@ def acr_ws__tcp_write_all(fd: int, data: str, timeout_ms: int) -> bool:
     nw = net.acr_tcp_write_opt(fd, data, timeout_ms)
     return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(data))))
 
-# XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at.
+# Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
 # local
-def acr_ws__xor_mask_loop(data: str, i: int, n: int, mask4: str, mask_u32: int, acc: list[str]) -> str:
-    if (i >= n):
-        return bytes_concat(reverse(acc))
-    elif (al_wrap((i + 4)) <= n):
-        return acr_ws__xor_mask_loop(data, al_wrap((i + 4)), n, mask4, mask_u32, cons(bytes_u32((bytes_u32_at(data, i) ^ mask_u32)), acc))
+def acr_ws__xor_mask_tail(data: str, end: int, stop: int, mask4: str, acc: list[str]) -> list[str]:
+    if al_num_eq(end, stop):
+        return acc
     else:
-        return acr_ws__xor_mask_loop(data, al_wrap((i + 1)), n, mask4, mask_u32, cons(bytes_byte((al_at(data, i) ^ al_at(mask4, (i & 3)))), acc))
+        i = al_wrap((end - 1))
+        return acr_ws__xor_mask_tail(data, i, stop, mask4, cons(bytes_byte((al_at(data, i) ^ al_at(mask4, (i & 3)))), acc))
 
-# Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4.
+# XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+# local
+def acr_ws__xor_mask_words(data: str, end: int, mask_u32: int, acc: list[str]) -> str:
+    if al_num_eq(end, 0):
+        return bytes_concat(acc)
+    else:
+        i = al_wrap((end - 8))
+        lo = bytes_u32((bytes_u32_at(data, i) ^ mask_u32))
+        hi = bytes_u32((bytes_u32_at(data, al_wrap((i + 4))) ^ mask_u32))
+        return acr_ws__xor_mask_words(data, i, mask_u32, cons(lo, cons(hi, acc)))
+
+# Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
 # local
 def acr_ws__ws_xor_mask(data: str, mask4: str) -> str:
     n = al_len(data)
+    aligned = (n & -8)
     if al_num_eq(n, 0):
         return ""
     else:
-        return acr_ws__xor_mask_loop(data, 0, n, mask4, bytes_u32_at(mask4, 0), None)
+        return acr_ws__xor_mask_words(data, aligned, bytes_u32_at(mask4, 0), acr_ws__xor_mask_tail(data, n, aligned, mask4, None))
 
 # Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
 # local
@@ -1168,31 +1218,29 @@ def acr_ws__ws_read_message_loop(fd: int, buf: str, is_client: bool, max_frame_b
                         buf1,
                         True
                     )
+                elif (al_len(payload) > al_wrap((max_frame_bytes - frag_len))):
+                    acr_ws__writer_send_close(writer, 1009, "fragmented message exceeds max-frame-bytes", None)
+                    return acr_ws__make_wsreadstep(
+                        acr_ws__make_wsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009),
+                        buf1,
+                        True
+                    )
                 else:
-                    next_len = al_wrap((frag_len + al_len(payload)))
-                    if (next_len > max_frame_bytes):
-                        acr_ws__writer_send_close(writer, 1009, "fragmented message exceeds max-frame-bytes", None)
-                        return acr_ws__make_wsreadstep(
-                            acr_ws__make_wsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009),
-                            buf1,
-                            True
-                        )
-                    else:
-                        parts1 = cons(payload, frag_parts)
-                        if al_truthy(fin):
-                            full = bytes_concat(reverse(parts1))
-                            if (al_num_eq(frag_op, 1) and (not al_truthy(acr_ws__ws_valid_utf8_p(full)))):
-                                acr_ws__writer_send_close(writer, 1007, "invalid UTF-8 in text message", None)
-                                return acr_ws__make_wsreadstep(
-                                    acr_ws__make_wsmessage(sym("error"), "invalid UTF-8 in text message", 1007),
-                                    buf1,
-                                    True
-                                )
-                            else:
-                                kind = (sym("text") if al_num_eq(frag_op, 1) else sym("binary"))
-                                return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(kind, full, 0), buf1, None)
+                    parts1 = (frag_parts if al_num_eq(al_len(payload), 0) else cons(payload, frag_parts))
+                    if al_truthy(fin):
+                        full = bytes_concat(reverse(parts1))
+                        if (al_num_eq(frag_op, 1) and (not al_truthy(acr_ws__ws_valid_utf8_p(full)))):
+                            acr_ws__writer_send_close(writer, 1007, "invalid UTF-8 in text message", None)
+                            return acr_ws__make_wsreadstep(
+                                acr_ws__make_wsmessage(sym("error"), "invalid UTF-8 in text message", 1007),
+                                buf1,
+                                True
+                            )
                         else:
-                            return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, next_len, parts1)
+                            kind = (sym("text") if al_num_eq(frag_op, 1) else sym("binary"))
+                            return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(kind, full, 0), buf1, None)
+                    else:
+                        return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, al_wrap((frag_len + al_len(payload))), parts1)
             else:
                 if (frag_op > 0):
                     acr_ws__writer_send_close(writer, 1002, "data frame interleaved in fragmented message", None)
@@ -1213,7 +1261,7 @@ def acr_ws__ws_read_message_loop(fd: int, buf: str, is_client: bool, max_frame_b
                         kind = (sym("text") if al_num_eq(opcode, 1) else sym("binary"))
                         return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(kind, payload, 0), buf1, None)
                 else:
-                    return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, opcode, al_len(payload), [payload])
+                    return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, opcode, al_len(payload), (None if al_num_eq(al_len(payload), 0) else [payload]))
 
 # Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
 # local
@@ -1399,12 +1447,14 @@ def acr_ws__acr_ws_connect_opts(host: str, port: int, path: str, opts: AcrWs__Ws
                         hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else blen)
                         hdrs = (
                             acr_ws__parse_headers_loop(block, hdr_start, blen, {})
-                            if al_truthy(acr_ws__ws_status_101_p(sline))
+                            if (al_truthy(acr_ws__head_framing_ok_p(block)) and al_truthy(acr_ws__ws_status_101_p(sline)))
                             else None
                         )
                         if ((not (hdrs is None)) and
                             al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "upgrade", ""), "websocket")) and
                             al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "connection", ""), "upgrade")) and
+                            (not ("sec-websocket-protocol" in hdrs)) and
+                            (not ("sec-websocket-extensions" in hdrs)) and
                             al_truthy(acr_ws__bytes_ct_eq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expected_accept))):
                             return acr_ws__ws_make_conn(fd, True, opts, rest, req_path, hdrs, None)
                         else:

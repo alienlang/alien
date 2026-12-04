@@ -20,6 +20,10 @@
 (def- handle-ping ((req map)) -> map
   (http/acr-http-text 200 "pong"))
 
+;; Handler returning the parsed Host field so keep-alive can check normalization.
+(def- handle-host ((req map)) -> map
+  (http/acr-http-text 200 (get (get req ':headers) "host")))
+
 ;; Handler for GET /info returning JSON with method, path, query, and x-req-id header.
 (def- handle-info ((req map)) -> map
   (let* ((hdrs (get req ':headers))
@@ -68,6 +72,7 @@
   (http/acr-http-router
     (list
       (list "GET" "/ping" handle-ping)
+      (list "GET" "/host" handle-host)
       (list "GET" "/info" handle-info)
       (list "POST" "/echo" handle-echo)
       (list 'prefix "GET" "/api/" handle-api-prefix)
@@ -159,9 +164,9 @@
 (def- run-phase-2 ((port i64)) -> i64 (!io !actors)
   (let* ((fd (net/acr-tcp-connect "127.0.0.1" port 10000))
          (_cf (assert-ok "p2-connect" (not (null fd))))
-         (req1 (cat "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: keep-alive\r\n\r\n"))
+         (req1 "GET /host HTTP/1.1\r\nHost: \t localhost \t\r\nConnection: keep-alive\r\n\r\n")
          (ex1 (raw-ka-exchange fd "" req1))
-         (_c1 (assert-ok "p2-req1" (and (nth 0 ex1) (equal (nth 1 ex1) "pong"))))
+         (_c1 (assert-ok "p2-fast-path-host-ows" (and (nth 0 ex1) (equal (nth 1 ex1) "localhost"))))
          ;; Partial TCP write split across 3 segments (headers + body split mid-stream).
          (body2 "{\"seq\":2,\"ka\":true,\"split\":\"partial-tcp-reads\"}")
          (p2a (cat "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\n"))
