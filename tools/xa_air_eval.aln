@@ -1071,11 +1071,12 @@
             (xaire-reify-mem-loop 'enter (car items)
               (cons (list 'vec-items (cdr items) nil) stk) mem))))
        ((mapp v)
-        (let ((ks (map-keys v)))
-          (if (null ks)
+        ;; Walk (key . value) entries, not keys plus lookups: an entry whose key contains NaN cannot be looked up.
+        (let ((kvs (xaire-map-plain-pairs v)))
+          (if (null kvs)
             (xaire-reify-mem-loop 'ret (map) stk mem)
-            (xaire-reify-mem-loop 'enter (car ks)
-              (cons (list 'map-kvs (cdr ks) v 'key (car ks) nil) stk) mem))))
+            (xaire-reify-mem-loop 'enter (car (car kvs))
+              (cons (list 'map-kvs (cdr kvs) nil 'key (cdr (car kvs)) nil) stk) mem))))
        (t (xaire-reify-mem-loop 'ret v stk mem))))
     ((null stk) v)
     (t
@@ -1108,24 +1109,215 @@
          ((eq ftag 'list-tail)
           (xaire-reify-mem-loop 'ret (xaire-rt-append-prefix (nth 1 fr) v) rest mem))
          (t
-          ;; 'map-kvs
-          (let ((rem-ks (nth 1 fr))
-                (orig-m (nth 2 fr))
+          ;; 'map-kvs: in phase 'key SLOT holds the entry's pending value (V is the reified key); in phase 'val SLOT
+          ;; holds the reified key (V is the reified value)
+          (let ((rem-kvs (nth 1 fr))
                 (phase (nth 3 fr))
                 (slot (nth 4 fr))
                 (rpairs (nth 5 fr)))
             (if (eq phase 'key)
-              (xaire-reify-mem-loop 'enter (get orig-m slot)
-                (cons (list 'map-kvs rem-ks orig-m 'val v rpairs) rest) mem)
+              (xaire-reify-mem-loop 'enter slot
+                (cons (list 'map-kvs rem-kvs nil 'val v rpairs) rest) mem)
               (let ((np (cons (cons slot v) rpairs)))
-                (if (null rem-ks)
-                  (xaire-reify-mem-loop 'ret (map-from-pairs (reverse np)) rest mem)
-                  (xaire-reify-mem-loop 'enter (car rem-ks)
-                    (cons (list 'map-kvs (cdr rem-ks) orig-m 'key (car rem-ks) np) rest) mem)))))))))))
+                (if (null rem-kvs)
+                  (xaire-reify-mem-loop 'ret (xaire-map-from-reified np (map)) rest mem)
+                  (xaire-reify-mem-loop 'enter (car (car rem-kvs))
+                    (cons (list 'map-kvs (cdr rem-kvs) nil 'key (cdr (car rem-kvs)) np) rest) mem)))))))))))
+
+;; Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
+;; registry (as xaire-map-put-key does), so displaying the reified map still shows it.
+(def xaire-map-from-reified ((ps (xaae-pair-list any any)) (m xaae-env-map)) -> xaae-env-map
+  (if (null ps)
+    m
+    (let ((k (car (car ps)))
+          (v (cdr (car ps))))
+      (xaire-map-from-reified (cdr ps)
+        (if (equal k k)
+          (put m k v)
+          (put (put m k xaire-mkv-tag) (xaire-nanreg-key) (cons (vec xaire-mkv-tag k v k) (xaire-map-nanreg m))))))))
 
 ;; Converts AIR-L heap hrefs (pairs, vecs, raw structs, boxed f64, BigInt) and arena wrappers into host values iteratively.
 (def xaire-reify-mem-val ((v any) (mem xaae-mem-map))
   (xaire-reify-mem-loop 'enter v nil mem))
+
+;; Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
+;; pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+(def xaire-key-canon-loop ((wl xaae-any-list) (top bool)) -> bool
+  (if (null wl)
+    nil
+    (let ((v (car wl))
+          (rem (cdr wl)))
+      (cond
+        ((xaire-tag-head-p v 'xaire-href) t)
+        ((xaire-tag-head-p v 'xaire-aobj) (if top (xaire-key-canon-loop (cons (nth 2 v) rem) nil) t))
+        ((and (pairp v) (not (xaire-raw-p v)) (not (xaire-special-val-p v)))
+         (xaire-key-canon-loop (cons (car v) (cons (cdr v) rem)) nil))
+        ((vecp v) (xaire-key-canon-loop (append (xaire-vec-to-list v) rem) nil))
+        ((mapp v) (xaire-key-canon-loop (xaire-push-map-wl (map-keys v) v rem) nil))
+        (t (xaire-key-canon-loop rem nil))))))
+
+;; Canonical host map key: a key reaching AIR-L heap hrefs (raw structs, pairs, vecs, boxed f64, BigInt) is reified to a
+;; host value, so lookups use the same structural `equal` (and map-keys the same order) as native code and alien-eval
+;; instead of the virtual address of one particular copy; other keys are used as-is.
+(def xaire-map-key (dk (mem xaae-mem-map))
+  (if (and (not (null mem)) (xaire-key-canon-loop (list dk) t)) (xaire-reify-mem-val dk mem) dk))
+
+;; Unforgeable private tag of a map entry stored under a canonical key: #(tag original-key value), or
+;; #(tag original-key value canonical-key) for an entry whose key contains NaN (see xaire-map-put-key).
+(def xaire-mkv-tag (x) x)
+
+;; True when a stored map value is a canonical-key entry box.
+(def xaire-mkv-p (v) -> bool
+  (and (vecp v) (>= (vec-len v) 3) (<= (vec-len v) 4) (eq (at v 0) xaire-mkv-tag)))
+
+;; Stored map value -> program value (unboxing a canonical-key entry).
+(def xaire-mkv-val (v)
+  (if (xaire-mkv-p v) (at v 2) v))
+
+;; Stored map key/value -> the key object the program inserted (raw-struct hrefs stay usable by accessors).
+(def xaire-mkv-key (k v)
+  (if (xaire-mkv-p v) (at v 1) k))
+
+;; Host key of a map's NaN-key registry: it holds a private host closure, so no program key is ever equal to it.
+(def xaire-nanreg-key () (vec xaire-mkv-tag 'nanreg))
+
+;; True for the registry key in a host key list.
+(def xaire-nanreg-key-p (k) -> bool
+  (and (vecp k) (= (vec-len k) 2) (eq (at k 0) xaire-mkv-tag)))
+
+;; The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
+(def xaire-map-nanreg ((m xaae-env-map)) -> xaae-any-list
+  (get-or m (xaire-nanreg-key) nil))
+
+;; Insert KEY -> VAL with structural key semantics. A key needing canonicalization is stored under its reified form with
+;; the value boxed together with the original key object, so map-keys returns what the program put. A key containing
+;; NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
+;; entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
+(def xaire-map-put-key ((m xaae-env-map) k v (mem xaae-mem-map)) -> xaae-env-map
+  (let ((ck (xaire-map-key k mem)))
+    (cond
+      ((not (equal ck ck))
+       (put (put m ck xaire-mkv-tag) (xaire-nanreg-key) (cons (vec xaire-mkv-tag k v ck) (xaire-map-nanreg m))))
+      ((eq ck k) (put m k v))
+      (t (put m ck (vec xaire-mkv-tag k v))))))
+
+;; Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent).
+(def xaire-map-get-key ((m xaae-env-map) k (mem xaae-mem-map))
+  (xaire-mkv-val (get m (xaire-map-key k mem))))
+
+;; Number of program entries of a host map (the NaN-key registry is not one).
+(def xaire-map-count ((m xaae-env-map)) -> i64
+  (if (has m (xaire-nanreg-key)) (- (map-len m) 1) (map-len m)))
+
+;; Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive.
+(def xaire-map-merge ((a xaae-env-map) (b xaae-env-map)) -> xaae-env-map
+  (let ((ra (xaire-map-nanreg a))
+        (rb (xaire-map-nanreg b))
+        (m (map-merge a b)))
+    (if (or (null ra) (null rb)) m (put m (xaire-nanreg-key) (append rb ra)))))
+
+;; Element-wise equality of two f64-vec or f32-vec values treating two NaNs as equal.
+(def xaire-fvec-nan-eq-p (a b (i i64) (n i64) (is-f32 bool)) -> bool
+  (if (>= i n)
+    t
+    (let ((x (if is-f32 (f32-vec-ref a i) (f64-vec-ref a i)))
+          (y (if is-f32 (f32-vec-ref b i) (f64-vec-ref b i))))
+      (if (or (and (xaire-f64-nan-p x) (xaire-f64-nan-p y)) (equal x y))
+        (xaire-fvec-nan-eq-p a b (+ i 1) n is-f32)
+        nil))))
+
+;; Structural equality treating two NaNs as equal (worklist of pairs), used to match a NaN host key to its registry box.
+(def xaire-nan-equal-wl ((wl (xaae-pair-list any any))) -> bool
+  (if (null wl)
+    t
+    (let ((a (car (car wl)))
+          (b (cdr (car wl)))
+          (rem (cdr wl)))
+      (cond
+        ((and (f64p a) (f64p b))
+         (if (or (and (xaire-f64-nan-p a) (xaire-f64-nan-p b)) (equal a b)) (xaire-nan-equal-wl rem) nil))
+        ((and (pairp a) (pairp b))
+         (xaire-nan-equal-wl (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rem))))
+        ((and (vecp a) (vecp b))
+         (if (= (vec-len a) (vec-len b))
+           (xaire-nan-equal-wl (xaire-push-zip-wl (xaire-vec-to-list a) (xaire-vec-to-list b) rem))
+           nil))
+        ((and (mapp a) (mapp b))
+         (if (= (xaire-map-count a) (xaire-map-count b))
+           (xaire-nan-equal-wl (xaire-push-zip-wl (xaire-map-plain-pairs a) (xaire-map-plain-pairs b) rem))
+           nil))
+        ((and (f64-vecp a) (f64-vecp b))
+         (if (and (= (f64-vec-len a) (f64-vec-len b)) (xaire-fvec-nan-eq-p a b 0 (f64-vec-len a) nil))
+           (xaire-nan-equal-wl rem)
+           nil))
+        ((and (f32-vecp a) (f32-vecp b))
+         (if (and (= (f32-vec-len a) (f32-vec-len b)) (xaire-fvec-nan-eq-p a b 0 (f32-vec-len a) t))
+           (xaire-nan-equal-wl rem)
+           nil))
+        ((equal a b) (xaire-nan-equal-wl rem))
+        (t nil)))))
+
+;; Remove and return the first registry box whose canonical key matches CK up to NaN: (values box rest-of-registry).
+(def xaire-nanreg-take ((reg xaae-any-list) ck (acc xaae-any-list))
+  (cond
+    ((null reg) (values nil (reverse acc)))
+    ((xaire-nan-equal-wl (list (cons (at (car reg) 3) ck))) (values (car reg) (append (reverse acc) (cdr reg))))
+    (t (xaire-nanreg-take (cdr reg) ck (cons (car reg) acc)))))
+
+;; (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
+;; each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
+(def xaire-map-entries-loop ((ks xaae-any-list) (m xaae-env-map) (reg xaae-any-list) (acc (xaae-pair-list any any))) -> (xaae-pair-list any any)
+  (cond
+    ((null ks) (reverse acc))
+    ((xaire-nanreg-key-p (car ks)) (xaire-map-entries-loop (cdr ks) m reg acc))
+    ((equal (car ks) (car ks)) (xaire-map-entries-loop (cdr ks) m reg (cons (cons (car ks) (get m (car ks))) acc)))
+    (t
+     (bind (box reg1) (xaire-nanreg-take reg (car ks) nil)
+       (xaire-map-entries-loop (cdr ks) m reg1 (cons (cons (car ks) box) acc))))))
+
+;; All program entries of a host map as (host-key . stored-value), in key order.
+(def xaire-map-entries ((m xaae-env-map)) -> (xaae-pair-list any any)
+  (xaire-map-entries-loop (map-keys m) m (xaire-map-nanreg m) nil))
+
+;; Original key objects of a host map in its (canonical, native-matching) key order.
+(def xaire-map-orig-keys ((m xaae-env-map)) -> xaae-any-list
+  (xaire-entries-orig-keys (xaire-map-entries m) nil))
+
+;; Original key objects of host-map entries.
+(def xaire-entries-orig-keys ((es (xaae-pair-list any any)) (acc xaae-any-list)) -> xaae-any-list
+  (if (null es)
+    (reverse acc)
+    (xaire-entries-orig-keys (cdr es) (cons (xaire-mkv-key (car (car es)) (cdr (car es))) acc))))
+
+;; True when any stored value of the map is a canonical-key entry box.
+(def xaire-map-has-mkv-p ((ks xaae-any-list) (m xaae-env-map)) -> bool
+  (cond
+    ((null ks) nil)
+    ((xaire-mkv-p (get m (car ks))) t)
+    (t (xaire-map-has-mkv-p (cdr ks) m))))
+
+;; Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
+;; and reification, where the canonical key prints and compares exactly like the original object).
+(def xaire-map-plain ((m xaae-env-map)) -> xaae-env-map
+  (if (and (not (has m (xaire-nanreg-key))) (not (xaire-map-has-mkv-p (map-keys m) m)))
+    m
+    (xaire-plain-from-entries (xaire-map-entries m) (map))))
+
+;; Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively).
+(def xaire-plain-from-entries ((es (xaae-pair-list any any)) (acc xaae-env-map)) -> xaae-env-map
+  (if (null es)
+    acc
+    (xaire-plain-from-entries (cdr es) (put acc (car (car es)) (xaire-mkv-val (cdr (car es)))))))
+
+;; (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries.
+(def xaire-map-plain-pairs ((m xaae-env-map)) -> (xaae-pair-list any any)
+  (xaire-entries-plain-pairs (xaire-map-entries m) nil))
+
+;; (host-key . program-value) pairs of host-map entries.
+(def xaire-entries-plain-pairs ((es (xaae-pair-list any any)) (acc (xaae-pair-list any any))) -> (xaae-pair-list any any)
+  (if (null es)
+    (reverse acc)
+    (xaire-entries-plain-pairs (cdr es) (cons (cons (car (car es)) (xaire-mkv-val (cdr (car es)))) acc))))
 
 ;; Reifies a list of return values from virtual memory before finalizing interpreter output.
 (def xaire-reify-mem-list ((vals xaae-any-list) (mem xaae-mem-map) (dgen xaae-gen-set) (acc xaae-any-list)) -> xaae-any-list
@@ -1256,9 +1448,9 @@
                  (xaire-deep-equal-wl (xaire-push-zip-wl (xaire-vec-to-list dx) (xaire-vec-to-list dy) rem) dead-gens mem)
                  (values t nil)))
               ((and (mapp dx) (mapp dy))
-               (if (not (= (map-len dx) (map-len dy)))
+               (if (not (= (xaire-map-count dx) (xaire-map-count dy)))
                  (values t nil)
-                 (bind (okm nwl) (xaire-push-map-cmp-wl (map-keys dx) dx dy rem)
+                 (bind (okm nwl) (xaire-push-map-cmp-wl (map-keys (xaire-map-plain dx)) (xaire-map-plain dx) (xaire-map-plain dy) rem)
                    (if (null okm) (values t nil) (xaire-deep-equal-wl nwl dead-gens mem)))))
               ((equal dx dy) (xaire-deep-equal-wl rem dead-gens mem))
               (t (values t nil)))))))))
@@ -1546,7 +1738,7 @@
          (let ((ks (map-keys item)))
            (if (null ks)
              (xaire-fmt-loop rem (cons "#{}" out))
-             (let ((kvs (xaire-evac-map-pairs ks item nil)))
+             (let ((kvs (xaire-map-plain-pairs item)))
                (xaire-fmt-loop
                  (xaire-push-map-fmt-rev (reverse kvs) (cons (cons 0 "}") rem))
                  (cons "#{" out))))))
@@ -1790,7 +1982,7 @@
       ((null ok) (values nil dv))
       ((vecp dv) (values t (vec-len dv)))
       ((stringp dv) (values t (len dv)))
-      ((mapp dv) (values t (map-len dv)))
+      ((mapp dv) (values t (xaire-map-count dv)))
       ((f64-vecp dv) (values t (f64-vec-len dv)))
       ((f32-vecp dv) (values t (f32-vec-len dv)))
       ((i64-vecp dv) (values t (i64-vec-len dv)))
@@ -3895,7 +4087,7 @@
                (cond
                  ((stringp v) (values t (list (len v))))
                  ((slicep v) (values t (list (slice-len v))))
-                 ((mapp v) (values t (list (len v))))
+                 ((mapp v) (values t (list (xaire-map-count v))))
                  ((= hkm 168) (xaire-call-rt "rt_b_map_len" vals st))
                  ((or (= hkm 56) (= hkm 88) (= hkm 136) (= hkm 184) (= hkm 248))
                   (values t (list (xaire-unwrap-int (xaire-mem-load mem (+ addr 8) "i64")))))
@@ -4013,7 +4205,7 @@
          (cond
            ((null ok) (values nil m))
            ((not (mapp m)) (values nil (list 'trap "type" "Expected map\n")))
-           (keys-p (values t (list (xaire-wrap-arena (map-keys m) astk))))
+           (keys-p (values t (list (xaire-wrap-arena (xaire-map-orig-keys m) astk))))
            (t
             (bind (ok2 k) (xaire-deref-mem (nth 1 vals) dgen mem)
               (cond
@@ -4021,10 +4213,10 @@
                 (merge-p
                  (if (not (mapp k))
                    (values nil (list 'trap "type" "Expected map\n"))
-                   (values t (list (xaire-wrap-arena (map-merge m k) astk)))))
+                   (values t (list (xaire-wrap-arena (xaire-map-merge m k) astk)))))
                 (t
                  (bind (ok3 err) (xaire-check-no-dead-wl (list (nth 1 vals)) dgen agen)
-                   (if ok3 (values t (list (xaire-wrap-arena (del m k) astk))) (values nil err)))))))))))))
+                   (if ok3 (values t (list (xaire-wrap-arena (del m (xaire-map-key k mem)) astk))) (values nil err)))))))))))))
 
 ;; Builds the map in source order so the last occurrence of each key wins.
 (def xaire-rt-map-pairs (xs (m xaae-env-map) (dgen xaae-gen-set) (agen xaae-int-map)
@@ -4043,7 +4235,7 @@
               (if (null okc)
                 (values nil err)
                 (bind (okk key) (xaire-deref-mem (car entry) dgen mem)
-                  (if okk (xaire-rt-map-pairs (cdr v) (put m key (cdr entry)) dgen agen mem astk)
+                  (if okk (xaire-rt-map-pairs (cdr v) (xaire-map-put-key m key (cdr entry) mem) dgen agen mem astk)
                     (values nil key))))))))))))
 
 ;; Host closure sentinel substituted for VM closures during format-sexp/format-program so nested functions print as #<fn>.
@@ -4181,7 +4373,7 @@
           (bind (okm err) (xaire-check-no-dead-wl (list dv) dgen agen)
             (if (null okm)
               (values nil err nil)
-              (xaire-reify-sexp-loop 'ret dv stk has-raw mem dgen agen))))
+              (xaire-reify-sexp-loop 'ret (xaire-map-plain dv) stk has-raw mem dgen agen))))
          (t (xaire-reify-sexp-loop 'ret dv stk has-raw mem dgen agen)))))
     ((null stk) (values t v has-raw))
     (t
@@ -4832,7 +5024,7 @@
          (bind (okm dm) (xaire-deref-live-href (nth 0 vals) dgen agen)
            (cond
              ((null okm) (values nil dm))
-             ((mapp dm) (values t (list (map-len dm))))
+             ((mapp dm) (values t (list (xaire-map-count dm))))
              ((and (xaire-tag-head-p dm 'xaire-href) (= (nth 2 dm) 5))
               (let* ((addr (nth 1 dm))
                      (kind (xaire-href-hdr-kind addr mem)))
@@ -4853,7 +5045,7 @@
                    (cond
                      ((null okd2) (values nil dk))
                      ((not (mapp dm)) (values nil (list 'trap "type" (cat rname " expects map"))))
-                     (t (values t (list (get dm dk))))))))))
+                     (t (values t (list (xaire-map-get-key dm dk mem))))))))))
          (values nil (list 'trap "arity" (cat rname " expects 2 args")))))
       ((or (equal rname "rt_b_map_has") (equal rname "rt_b_map_has_sym_raw") (equal rname "rt_b_map_has_raw"))
        (if (= (xaire-list-len vals) 2)
@@ -4868,7 +5060,7 @@
                   (bind (okd2 dk) (xaire-deref-mem (nth 1 vals) dgen mem)
                     (if (null okd2)
                       (values nil dk)
-                      (values t (list (if (has dm dk) t nil))))))))))
+                      (values t (list (if (has dm (xaire-map-key dk mem)) t nil))))))))))
          (values nil (list 'trap "arity" (cat rname " expects 2 args")))))
       ((or (equal rname "rt_b_map_put") (equal rname "rt_fbip_map_put"))
        (if (= (xaire-list-len vals) 3)
@@ -4882,7 +5074,7 @@
                    (cond
                      ((null okd2) (values nil dk))
                      ((not (mapp dm)) (values nil (list 'trap "type" (cat rname " expects map"))))
-                     (t (values t (list (xaire-wrap-arena (put dm dk (nth 2 vals)) astk))))))))))
+                     (t (values t (list (xaire-wrap-arena (xaire-map-put-key dm dk (nth 2 vals) mem) astk))))))))))
          (values nil (list 'trap "arity" (cat rname " expects 3 args")))))
       ((equal rname "rt_fbip_reverse")
        (if (or (< (xaire-list-len vals) 1) (> (xaire-list-len vals) 2))
@@ -4919,7 +5111,7 @@
               (bind (oks rinfo) (xaire-check-str-range (nth 1 vals) (nth 2 vals) (nth 3 vals) dgen rname)
                 (if (null oks)
                   (values nil rinfo)
-                  (values t (list (get dm (sub (nth 0 rinfo) (nth 1 rinfo) (nth 2 rinfo))))))))))
+                  (values t (list (xaire-mkv-val (get dm (sub (nth 0 rinfo) (nth 1 rinfo) (nth 2 rinfo)))))))))))
          (values nil (list 'trap "arity" "rt_map_get_str_range expects 4 args"))))
       ((equal rname "rt_str_range_eq")
        (if (= (xaire-list-len vals) 4)
@@ -4946,7 +5138,7 @@
                   (bind (ok2 dk) (xaire-deref-mem (nth 1 vals) dgen mem)
                     (if (null ok2)
                       (values nil dk)
-                      (values t (list (xaire-wrap-arena (put coll dk (nth 2 vals)) astk))))))))
+                      (values t (list (xaire-wrap-arena (xaire-map-put-key coll dk (nth 2 vals) mem) astk))))))))
              ((vecp coll)
               (bind (oki idx) (xaire-resolve-idx (nth 1 vals) (vec-len coll) "rt_b_put")
                 (if (null oki)
@@ -5230,9 +5422,9 @@
         ((and (stringp dv) (equal mty "i64") (>= off 14) (< (- off 14) (len dv)))
          (values t (xaire-mk-i64 (xaire-str-word dv (- off 14) 0 1 0))))
         ((and (mapp dv) (= off 3))
-         (values t (xaire-mk-i64 (map-len dv))))
+         (values t (xaire-mk-i64 (xaire-map-count dv))))
         ((and (mapp dv) (= off 11))
-         (if (= (map-len dv) 0)
+         (if (= (xaire-map-count dv) 0)
            (values t nil)
            (values t (list 'xaire-hamt-fallback))))
         ((and (xaire-tag-head-p dv 'xaire-hamt-fallback) (= off 3))
@@ -7314,7 +7506,7 @@
                           (values nil (list 'trap "type" "h.map.get expects map")))
                          (t
                           (bind (ok2 nenv)
-                            (xaire-bind-dsts-loop dsts (list (get dm dk)) env facts chkf dgen mem (nth 1 fn))
+                            (xaire-bind-dsts-loop dsts (list (xaire-map-get-key dm dk mem)) env facts chkf dgen mem (nth 1 fn))
                             (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))))
 
       ((or (equal op "h.map.put") (equal op "h.map.put.reuse"))
@@ -7335,7 +7527,7 @@
                          ((not (mapp dm))
                           (values nil (list 'trap "type" (cat op " expects map"))))
                          (t
-                          (let ((res (xaire-wrap-arena (put dm dk (nth 2 vals)) astk)))
+                          (let ((res (xaire-wrap-arena (xaire-map-put-key dm dk (nth 2 vals) mem) astk)))
                             (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                               (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))))))
 

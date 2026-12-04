@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 639 fns, 0 structs | 311 effectful]
-// effects: sys-exec=113, spawn=14, io=2
+// [Alien pure view (go) | 640 fns, 0 structs | 312 effectful]
+// effects: sys-exec=117, spawn=14, io=2
 package alien
 
 // Alien semantics helpers used below
@@ -17060,6 +17060,131 @@ func xatCheckP16cXao(linkerBin any, comp any, td any) any {
 	}
 }
 
+// Phase 17C XAO typed-effect check (Wave-T7 L-1): a top-level effectful function passed to another unit's typed-effect
+// `(fn ... !e)` parameter, or used as a cross-unit `spawn` target, is charged to its caller and links without !dyn like a
+// whole-program build; a pure caller still fails to compile, and an unsearchable --cache-dir is a clean diagnostic.
+// !caps: (!fs !exec)
+func xatCheckP16cXaoTarg(linkerBin any, comp any, td any) any {
+	if ((linkerBin == nil) || alEqual(linkerBin, "") || (xatStatExists(linkerBin) == nil)) {
+		return nil
+	} else {
+		xd := xatPathJoin(td, "p16c_xao_targ")
+		ua := xatPathJoin(xd, "ua.aln")
+		ub := xatPathJoin(xd, "ub.aln")
+		uc := xatPathJoin(xd, "uc.aln")
+		up := xatPathJoin(xd, "up.aln")
+		us := xatPathJoin(xd, "us.aln")
+		okMan := xatPathJoin(xd, "ok.manifest")
+		pureMan := xatPathJoin(xd, "pure.manifest")
+		spMan := xatPathJoin(xd, "spawn.manifest")
+		np := xatPathJoin(xd, "noperm")
+		sysMkdir(xd)
+		writeFile(ua, "(def (apply-it !e) ((f (fn () i64 !e))) -> i64 !e (f))\n")
+		writeFile(
+			ub,
+			alCat("(def io-th () -> i64 !io (progn (print \"IO-TH-RAN\") 7))\n", "(def wk (parent) (!io !actors) (progn (print \"WK-RAN\") (send parent 5)))\n"),
+		)
+		writeFile(
+			uc,
+			alCat("(def io-th2 () -> i64 !io (progn (print \"IO-TH2-RAN\") 8))\n", "(def main-t () -> i64 !io (+ (apply-it io-th) (apply-it io-th2)))\n"),
+		)
+		writeFile(up, "(def main-p () -> i64 (apply-it io-th))\n")
+		writeFile(
+			us,
+			alCat("(def wk2 (parent) (!io !actors) (progn (print \"WK2-RAN\") (send parent 6)))\n", "(def main-s () (!io !actors) (let ((a (spawn wk (list (self)))) (va (recv-match (x x))) (b (spawn wk2 (list (self)))) (vb (recv-match (y y)))) (+ va vb)))\n"),
+		)
+		writeFile(okMan, alCat(ua, "\n", ub, "\n", uc, "\n"))
+		writeFile(pureMan, alCat(ua, "\n", ub, "\n", up, "\n"))
+		writeFile(spMan, alCat(ub, "\n", us, "\n"))
+		link := func(man any, elf any, cdir any) any {
+			return []any{
+				linkerBin,
+				"--manifest",
+				man,
+				"--out-elf",
+				elf,
+				"--compiler",
+				comp,
+				"--cache-dir",
+				cdir,
+				"--workers",
+				"1",
+			}
+		}
+		okElf := xatPathJoin(xd, "ok_elf")
+		spElf := xatPathJoin(xd, "sp_elf")
+		e1 := xatExpectOkTokens(
+			link(okMan, okElf, xatPathJoin(xd, "c1")),
+			[]any{"Built"},
+			"Phase16C-xao-targ-link",
+		)
+		e2 := func() any {
+			if alTruthy(e1) {
+				return e1
+			} else {
+				return xatExpectOkTokens(
+					[]any{okElf, "--call", "main-t"},
+					[]any{"IO-TH-RAN", "IO-TH2-RAN", "15"},
+					"Phase16C-xao-targ-run",
+				)
+			}
+		}()
+		e3 := func() any {
+			if alTruthy(e2) {
+				return e2
+			} else {
+				return xatExpectFailTokens(
+					link(pureMan, xatPathJoin(xd, "pure_elf"), xatPathJoin(xd, "c2")),
+					[]any{"Capability error", "requires !io"},
+					"Phase16C-xao-targ-pure-rej",
+				)
+			}
+		}()
+		e4 := func() any {
+			if alTruthy(e3) {
+				return e3
+			} else {
+				return xatExpectOkTokens(
+					link(spMan, spElf, xatPathJoin(xd, "c3")),
+					[]any{"Built"},
+					"Phase16C-xao-spawn-link",
+				)
+			}
+		}()
+		e5 := func() any {
+			if alTruthy(e4) {
+				return e4
+			} else {
+				return xatExpectOkTokens(
+					[]any{spElf, "--call", "main-s"},
+					[]any{"WK-RAN", "WK2-RAN", "11"},
+					"Phase16C-xao-spawn-run",
+				)
+			}
+		}()
+		if alTruthy(e5) {
+			return e5
+		} else {
+			sysMkdir(np)
+			sysExec([]any{"/bin/chmod", "000", np}, "")
+			probe := sysExec([]any{"/bin/sh", "-c", "ls -- \"$1\" >/dev/null 2>&1", "_", np}, "")
+			res := func() any { if (alHead(probe) == 0) { return nil }; return sysExec(link(okMan, xatPathJoin(xd, "np_elf"), np), "") }()
+			comb := func() any { if (res == nil) { return "" }; return alCat(alHead(alTail(res)), nth(2, res)) }()
+			sysExec([]any{"/bin/chmod", "700", np}, "")
+			if (res == nil) {
+				return nil
+			} else if (alHead(res) == 0) {
+				return "Phase16C-xao-noperm-cache: link into an unsearchable --cache-dir succeeded"
+			} else if ((stringFind(comb, "Cannot access XAO cache directory", 0) < 0) ||
+				(stringFind(comb, "Backtrace", 0) >= 0)) {
+				return alCat("Phase16C-xao-noperm-cache: expected a clean cache-access diagnostic, got: ", xatTrunc(comb, 200))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
 // Phase 17C: verify pure-by-default `!caps`/`!dyn` builds, 23 static capability/purity/escape rejects, and cross-module XAO capability checks.
 // !caps: (!fs !exec)
 func xatCheckP16c(cliBin any, comp any, linkerBin any, td any) any {
@@ -17304,7 +17429,12 @@ func xatCheckP16c(cliBin any, comp any, linkerBin any, td any) any {
 					if (!(erej == nil)) {
 						return erej
 					} else {
-						return xatCheckP16cXao(linkerBin, comp, td)
+						ex := xatCheckP16cXao(linkerBin, comp, td)
+						if (!(ex == nil)) {
+							return ex
+						} else {
+							return xatCheckP16cXaoTarg(linkerBin, comp, td)
+						}
 					}
 				}
 			}
