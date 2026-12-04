@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; a262ae14 arena-CFG refusal, live through the allocators: each hand-built MIR fixture of
+;; `xa-air-ra-arena-edge-fixture` (src/xa_air_ra.aln) is allocated by `./build/alien-compiler --call
+;; xa-air-ra-arena-edge-refusal`. A normal jump, branch or back edge into a snapshot-seeded handler with another
+;; region stack (after its frame closed, or from inside it with no call to unwind from), and a merge into a handler
+;; only an unreachable `h.catch.enter` names, must make linear scan (x86-64 and AArch64) and the fast allocator raise
+;; the refusal naming the handler block; a block that unwinds there and closes the frame with the stack restored
+;; still allocates and passes the post-RA checker on all three.
+
+;; Output of the refusal entry point for fixture `which`, as `(rc . stdout+stderr)`.
+(def- run-fixture ((which str)) -> list !exec
+  (let ((r (sys-exec (list "./build/alien-compiler" "--call" "xa-air-ra-arena-edge-refusal" "--arg" which) "")))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; `t` when fixture `which` is refused with the ambiguity naming handler block `blk`.
+(def- refused-p ((which str) (blk str)) -> bool !exec
+  (let ((r (run-fixture which)))
+    (and (not (fx= (car r) 0))
+         (fx>= (string-find (cdr r) (cat "air-ra: ambiguous arena region stack at block " blk " (hnd)") 0) 0))))
+
+;; `t` when fixture `which` allocates and the post-RA checker reports `(t nil)`.
+(def- accepted-p ((which str)) -> bool !exec
+  (let ((r (run-fixture which)))
+    (and (fx= (car r) 0) (equal (cdr r) "(t nil)\n"))))
+
+;; Runs every fixture through the allocators that must refuse or accept it.
+(def main () -> (list bool) !exec
+  (list (refused-p "diamond" "3") (refused-p "a64-diamond" "3") (refused-p "fast-diamond" "3")
+        (refused-p "loop" "1") (refused-p "a64-loop" "1") (refused-p "fast-loop" "1")
+        (refused-p "open" "3") (refused-p "fast-open" "3")
+        (refused-p "reenter" "1") (refused-p "a64-reenter" "1")
+        (refused-p "unreached" "3") (refused-p "fast-unreached" "3")
+        (accepted-p "closed") (accepted-p "a64-closed") (accepted-p "fast-closed")))

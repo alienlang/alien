@@ -3728,10 +3728,11 @@
            (if (pairp (cdr (cdr args))) (nth 2 args) nil)))))
 
 ;; Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
-;; refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
-;; this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
-;; header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
-;; applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+;; refinement, or only the header word of a tag-N object when a `tag` refinement contradicts that kind. Facts that
+;; disagree describe a path no value takes, and the one access the compiler emits there is a union member guard
+;; reading the header of a tag-5 object it statically knows as a string, so every other offset fails closed and a
+;; contradicting non-pointer tag (0 or 7) admits none. Returns `(name tag min-off max-off var-size-p)`, or nil when
+;; no layout is known.
 (def xa-air-v-offset-window (bname valtbl blocks)
   (let ((kf (xa-air-v-chain-get-fact-loop bname "kind" valtbl blocks (map) 0)))
     (if (null kf)
@@ -3742,9 +3743,12 @@
           nil
           (let* ((tf (xa-air-v-chain-get-fact-loop bname "tag" valtbl blocks (map) 0))
                  (tg (if (null tf) nil (cdr tf))))
-            (if (and (numberp tg) (not (= tg (nth 1 kinfo))))
-              (list (cat "tag " (str tg)) tg (- 0 tg) -1 t)
-              (list kname (nth 1 kinfo) (nth 2 kinfo) (nth 3 kinfo) (nth 4 kinfo)))))))))
+            (cond
+              ((or (not (numberp tg)) (= tg (nth 1 kinfo)))
+               (list kname (nth 1 kinfo) (nth 2 kinfo) (nth 3 kinfo) (nth 4 kinfo)))
+              ((and (>= tg 1) (<= tg 6))
+               (list (cat kname (cat " refined to tag " (str tg))) tg (- 0 tg) (- 0 tg) nil))
+              (t (list (cat kname (cat " refined to non-pointer tag " (str tg))) tg 0 -8 nil)))))))))
 
 ;; Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width.
 (def xa-air-v-check-const-offset (opstr args valtbl blocks fn-name blk-name src errs)
@@ -8740,5 +8744,37 @@
                       (= (m2 i64) (v.movemask v))
                       (= (s i64) (l.add m1 m2))
                       (ret s))))")))
-         (e6 (xa-air-m4a-check-pass-all r1-pos-unpriv nil e5)))
-    (if (null e6) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e6)))))
+         (e6 (xa-air-m4a-check-pass-all r1-pos-unpriv nil e5))
+         ;; A `tag` refinement contradicting the value's `kind` admits only the header word of a tag-N object (the union
+         ;; member guard's subtag probe); offsets past it and any access through a non-pointer tag fail closed.
+         (ow-neg
+           (list
+             (list "rev-ow-pair-tag5-far"
+               "(air-module ow1 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))")
+             (list "rev-ow-pair-tag5-car"
+               "(air-module ow2 (func f ((x val)) -> (val) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))
+                    (= (w val) (l.load val q (i 7))) (ret w))))")
+             (list "rev-ow-string-tag5-past-hdr"
+               "(air-module ow3 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i 3))) (ret w))))")
+             (list "rev-ow-pair-tag0-word"
+               "(air-module ow4 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 0)))
+                    (= (w i64) (l.load i64 q (i 8))) (ret w))))")))
+         (e7 (xa-air-m4a-check-reject-all ow-neg nil e6))
+         (ow-pos
+           (list
+             (list "rev-ow-pos-string-tag5-hdr"
+               "(air-module ow5 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i -5))) (ret w))))")
+             (list "rev-ow-pos-pair-tag1-cdr"
+               "(air-module ow6 (func f ((x val)) -> (val) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 1)))
+                    (= (w val) (l.load val q (i 15))) (ret w))))")))
+         (e8 (xa-air-m4a-check-pass-all ow-pos nil e7)))
+    (if (null e8) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e8)))))
