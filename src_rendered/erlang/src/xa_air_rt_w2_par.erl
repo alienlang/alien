@@ -5529,8 +5529,15 @@ xa_air_rt_w2p_cls_binds(Fold, StrSafe, K) ->
 
 %% Alien-S statements probing the symbol table with hash h bound by the enclosing let*: load the bucket head (plain
 %% indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), walk the chain checking the
-%% exact name predicate `match` directly (no redundant [cur+16]==h compare for <=16B classes), else run `miss`.
+%% exact name predicate `match` directly (no redundant [cur+16]==h compare for <=16B classes). Probe the head
+%% before entering the chain loop, so a first-hit lookup falls through instead of jumping into a loop header.
 xa_air_rt_w2p_sym_probe(Match, Miss) ->
+    Probe = [
+        'let',
+        [[nvp, ptr, ['i64->ptr', [load, i64, ['i64->ptr', cur], 8]]]],
+        ['if', Match, [ret, ['i64->val', ['+', cur, 3]]]]
+    ],
+    Next = ['set!', cur, ['load-acq', i64, ['i64->ptr', cur], 24]],
     [
         [
             impl,
@@ -5566,16 +5573,7 @@ xa_air_rt_w2p_sym_probe(Match, Miss) ->
                 ]
             ]
         ],
-        [
-            while,
-            ['!=', cur, 0],
-            [
-                'let',
-                [[nvp, ptr, ['i64->ptr', [load, i64, ['i64->ptr', cur], 8]]]],
-                ['if', Match, [ret, ['i64->val', ['+', cur, 3]]]]
-            ],
-            ['set!', cur, ['load-acq', i64, ['i64->ptr', cur], 24]]
-        ],
+        ['if', ['!=', cur, 0], [progn, Probe, Next, [while, ['!=', cur, 0], Probe, Next]]],
         Miss
     ].
 
@@ -7193,33 +7191,29 @@ xa_air_rt_w2p_pool_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[tc, i64, ['tc-load', base]]],
+                'let*',
+                [[tc, i64, ['tc-load', base]], [sc, ptr, ['i64->ptr', ['+', tc, 69648]]]],
                 [
                     'if',
-                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0],
+                    ['!=', [load, i64, sc, 0], 0],
                     ['call-void', "rt_w2p_sbin_release_all", 0],
-                    [
-                        progn,
-                        [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0]
-                    ]
+                    [progn, [store, i64, sc, 56, 0], [store, i64, sc, 64, 0]]
                 ],
                 [
                     'if',
-                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 69720]], 0], 0],
+                    ['!=', [load, i64, sc, 72], 0],
                     [
                         progn,
                         ['call-void', "rt_w1s_fut_weak_release_all", tc, 0],
                         ['call-void', "rt_w2p_fut_drain_dead", tc]
                     ]
                 ],
-                [store, i64, ['i64->ptr', ['+', tc, 69752]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 69760]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 69768]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 69776]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 69784]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 69792]], 0, 0]
+                [store, i64, sc, 104, 0],
+                [store, i64, sc, 112, 0],
+                [store, i64, sc, 120, 0],
+                [store, i64, sc, 128, 0],
+                [store, i64, sc, 136, 0],
+                [store, i64, sc, 144, 0]
             ],
             [
                 'let',
@@ -7747,12 +7741,7 @@ xa_air_rt_w2p_pool_routines() ->
                         'let',
                         [[sp, ptr, ['i64->ptr', ['-', sw, 2]]]],
                         ['if', ['!=', [load, i64, sp, 8], 2], [ret, 0]],
-                        [
-                            'if',
-                            ['and', ['==', [zext, i64, [load, i8, sp, 16]], 111], ['==', [zext, i64, [load, i8, sp, 17]], 107]],
-                            [ret, 1],
-                            [ret, 0]
-                        ]
+                        [ret, [select, ['==', [zext, i64, [load, i16, sp, 16]], 27503], 1, 0]]
                     ]
                 ]
             ]
