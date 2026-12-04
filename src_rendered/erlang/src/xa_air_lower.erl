@@ -4116,8 +4116,9 @@ xa_air_l_res_to_vars(Vres, WantN, St) ->
         end
     end.
 
-%% Check whether indirect closure calls may be marked `pure` (verified pure closures and caller lacks the
-%% `dyn` cap bit 256).
+%% Check whether indirect closure calls may be marked `pure`: the per-function declared caps lack `!dyn`
+%% (bit 256) AND either the module-wide pure-clo flag is set or the capability checker already verified
+%% this module (pureclop = `'caps-verified`), so per-function declared caps are authoritative.
 xa_air_l_pure_clo_ok_p(St) ->
     ((not al_null(xa_air_l_st_pureclop(St))) andalso ((xa_air_l_st_fncaps(St) band 256) =:= 0)).
 
@@ -14862,19 +14863,12 @@ xa_air_l_scan_cmod(Cmod, TopFn, ExtSigs) ->
             end
     end.
 
-%% Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
-%% recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+%% Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
+%% checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the
+%% per-function declared-caps test in `xa-air-l-pure-clo-ok-p` is authoritative even when the
+%% module has escaping effectful closures (`" ?xe " = 1`).
 xa_air_l_cmod_pure_clo_p(Cmod, PureCloVerified) ->
-    case (PureCloVerified =:= nil orelse PureCloVerified =:= []) of
-        true -> nil;
-        false ->
-            Globs = xa_cmod_xcmglobs(Cmod),
-            Hit = case (Globs =:= nil orelse Globs =:= []) of
-                true -> nil;
-                false -> xa_sb_get(" ?xe ", Globs)
-            end,
-            ((not (Hit =:= nil orelse Hit =:= [])) andalso (al_cdr(Hit) =:= 0))
-    end.
+    (not (PureCloVerified =:= nil orelse PureCloVerified =:= [])).
 
 %% Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
 %% interprocedural effects.

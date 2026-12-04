@@ -4390,9 +4390,8 @@ func xaParFlushIr(mod any, sst any, sdefs any) any {
 		return []any{mod, sst, sdefs}
 	} else {
 		opt := xaPeepholeForMod(reverse(raw), mod)
-		nsst := xaStreamAddIr(opt, 0, sst)
-		nsdefs := xaParCollectStrDefs(opt, nth(1, nsst), sdefs)
-		return []any{xaParResetCode(mod), nsst, nsdefs}
+		out := xaParStreamFn(opt, sst, sdefs)
+		return []any{xaParResetCode(mod), alHead(out), alTail(out)}
 	}
 }
 
@@ -4687,6 +4686,8 @@ func xaParPreinternNode(cur any, rem any, mod any) any {
 		} else if (alEqual(name, "case") && pairp(tl)) {
 			pr := xaParPreinternCaseCls(alTail(tl), mod, alCons(alHead(tl), rem))
 			return xaParPreinternLoop(alTail(pr), alHead(pr))
+		} else if symbolp(hd) {
+			return xaParPreinternNode(tl, rem, mod)
 		} else {
 			return xaParPreinternNode(hd, alCons(tl, rem), mod)
 		}
