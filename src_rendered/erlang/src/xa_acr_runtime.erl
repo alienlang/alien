@@ -963,13 +963,13 @@ xa_acr_rt_sched_routines() ->
                     ['<', [load, i64, ['i64->ptr', act], 8], 0],
                     [
                         progn,
+                        ['if', ['!=', notify, 0], [xadd, i64, ['i64->ptr', act], 152, 1]],
+                        ['call-void', "rt_spin_unlock", mlk],
                         [
                             'if',
-                            ['!=', notify, 0],
-                            [store, i64, ['i64->ptr', act], 152, ['+', [load, i64, ['i64->ptr', act], 152], 1]]
+                            ['and', ['!=', notify, 0], ['!=', ['load-acq', i64, ['i64->ptr', act], 120], 0]],
+                            ['sys-void', futex, ['+', act, 152], 129, 1, 0, 0, 0]
                         ],
-                        ['call-void', "rt_spin_unlock", mlk],
-                        ['if', ['!=', notify, 0], ['sys-void', futex, ['+', act, 152], 129, 1, 0, 0, 0]],
                         [ret, 1]
                     ]
                 ],
@@ -1308,7 +1308,7 @@ xa_acr_rt_sched_routines() ->
                         ['if', ['==', act, 0], ['set!', act, [call, "rt_acr_try_steal", w]]],
                         [
                             'if',
-                            ['and', ['==', act, 0], ['>', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0], 1]],
+                            ['==', act, 0],
                             [
                                 'let',
                                 [[sp, i64, 0]],
@@ -2453,21 +2453,39 @@ xa_acr_rt_abi_routines() ->
                                                 ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc]
                                             ],
                                             [
-                                                'if',
-                                                ['>', dl_ns, 0],
+                                                'let',
+                                                [[sp, i64, 0]],
                                                 [
-                                                    'let*',
-                                                    [
-                                                        ['rem', i64, ['-', dl_ns, now]],
-                                                        [sec, i64, [udiv, 'rem', 1000000000]],
-                                                        [nsec, i64, ['-', 'rem', ['*', sec, 1000000000]]],
-                                                        [tsp, ptr, ['i64->ptr', ts_i]]
-                                                    ],
-                                                    [store, i64, tsp, 0, sec],
-                                                    [store, i64, tsp, 8, nsec],
-                                                    ['sys-void', futex, ['+', act, 152], 128, mseq, ts_i, 0, 0]
+                                                    while,
+                                                    ['and', ['<', sp, 4096], ['==', ['load-acq', i64, ['i64->ptr', act], 168], 0]],
+                                                    ['set!', sp, ['+', sp, 1]]
                                                 ],
-                                                ['sys-void', futex, ['+', act, 152], 128, mseq, 0, 0, 0]
+                                                [
+                                                    'if',
+                                                    ['>=', sp, 4096],
+                                                    [
+                                                        progn,
+                                                        [xchg, i64, ['i64->ptr', act], 120, 1],
+                                                        [
+                                                            'if',
+                                                            ['>', dl_ns, 0],
+                                                            [
+                                                                'let*',
+                                                                [
+                                                                    ['rem', i64, ['-', dl_ns, now]],
+                                                                    [sec, i64, [udiv, 'rem', 1000000000]],
+                                                                    [nsec, i64, ['-', 'rem', ['*', sec, 1000000000]]],
+                                                                    [tsp, ptr, ['i64->ptr', ts_i]]
+                                                                ],
+                                                                [store, i64, tsp, 0, sec],
+                                                                [store, i64, tsp, 8, nsec],
+                                                                ['sys-void', futex, ['+', act, 152], 128, mseq, ts_i, 0, 0]
+                                                            ],
+                                                            ['sys-void', futex, ['+', act, 152], 128, mseq, 0, 0, 0]
+                                                        ],
+                                                        ['store-rel', i64, ['i64->ptr', act], 120, 0]
+                                                    ]
+                                                ]
                                             ]
                                         ]
                                     ],

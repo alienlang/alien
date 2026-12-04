@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/acr/run-acr-a64-tests.aln -- End-to-end AArch64 ACR compilation & QEMU verification suite
-;;; Compiles t01..t07, t09..t22 and t25 (plus t02 O2 and --coop starvation ablation) to Linux AArch64 ELF64
+;;; Compiles t01..t07, t09..t22, t25 and t26 (plus t02 O2 and --coop starvation ablation) to Linux AArch64 ELF64
 ;;; binaries using build/alien-compiler and build/alien, and executes every binary under qemu-aarch64.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln [options]
@@ -136,12 +136,17 @@
 
 ;; Compile and run one module-importing AArch64 ACR fixture (t12, t13) via build/alien --acr --target aarch64-linux --lib-dir lib.
 (def- run-a64-lib-case ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (run-a64-lib-case-flags tly acr-comp alien-cli name workers tsecs verbose nil))
+
+;; Like run-a64-lib-case, passing extra compiler flags (e.g. --strict-types) to build/alien.
+(def- run-a64-lib-case-flags ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)
+                              (flags StrList)) -> Tally (!io !fs-ro !exec)
   (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
-         (label (cat name " [aarch64 O1 via alien --acr --lib-dir lib]"))
+         (label (cat name " [aarch64 O1 via alien --acr" (if (null flags) "" " --strict-types") " --lib-dir lib]"))
          (t0 (sys-time-ns))
          (rr (sh/exec-timeout tsecs nil
-               (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp
-                     "--lib-dir" "lib" "--acr-workers" workers "--file" src)
+               (append (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp)
+                       (append flags (list "--lib-dir" "lib" "--acr-workers" workers "--file" src)))
                ""))
          (t1 (sys-time-ns))
          (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
@@ -231,17 +236,22 @@
                      (run-a64-lib-case t25 acr-comp alien-cli "t21_acr_tls_https" "4" 120 verbose)
                      t25))
               (t27 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t26 acr-comp alien-cli "t22_acr_wave_t7_types" "4" 90 verbose)
+                     (run-a64-lib-case-flags t26 acr-comp alien-cli "t22_acr_wave_t7_types" "4" 90 verbose
+                       (list "--strict-types"))
                      t26))
               (t28 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t27 acr-comp alien-cli "t21_tc_lifetime_stress" "4" 90 verbose)
                      t27))
               (t29 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t28 acr-comp alien-cli "t25_reactor_dio_handoff" "2" 120 verbose)
-                     t28)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t29 0))
-                     " FAIL=" (str (at t29 1)) " ==="))
-         (if (fx= (at t29 1) 0) 0 1))))))
+                     t28))
+              (t30 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t29 acr-comp alien-cli "t26_acr_strict_libs" "2" 120 verbose
+                       (list "--strict-types"))
+                     t29)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t30 0))
+                     " FAIL=" (str (at t30 1)) " ==="))
+         (if (fx= (at t30 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
@@ -264,7 +274,7 @@
        2)
       ((get (cdr parsed) "help")
        (print (cli/format-usage "tests/acr/run-acr-a64-tests.aln"
-                "End-to-end AArch64 ACR compilation & QEMU verification suite (t01..t07, t09..t22, t25)." specs))
+                "End-to-end AArch64 ACR compilation & QEMU verification suite (t01..t07, t09..t22, t25, t26)." specs))
        0)
       (t
        (let* ((opts (cdr parsed))

@@ -15,6 +15,7 @@
           json-null-p json-true-p json-false-p json-bool-p json-bool
           json-escape encode encode-pretty decode
           jget-str jget-int jget-f64 jget-bool jget-map jget-vec)
+  (import exp.json_scan :as scan)
 
   ;; List of string chunks accumulated during JSON encoding.
   (type StrChunks (list str))
@@ -114,52 +115,6 @@
       ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
       (t -1)))
 
-  ;; Reads a continuation byte once, after confirming it is inside the input.
-  (def- cont-at-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-    (and (fx< i n)
-         (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
-
-  ;; Returns byte length (2..4) of a strictly valid RFC 3629 UTF-8 sequence starting at i, or 0 if invalid.
-  (def- utf8-len ((s str) (i i64) (n i64)) -> i64
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 194) (fx<= c 223))
-         (if (cont-at-p s (fx+ i 1) n 128 191) 2 0))
-        ((fx= c 224)
-         (if (and (cont-at-p s (fx+ i 1) n 160 191)
-                  (cont-at-p s (fx+ i 2) n 128 191))
-           3
-           0))
-        ((fx= c 237)
-         (if (and (cont-at-p s (fx+ i 1) n 128 159)
-                  (cont-at-p s (fx+ i 2) n 128 191))
-           3
-           0))
-        ((and (fx>= c 225) (fx<= c 239))
-         (if (and (cont-at-p s (fx+ i 1) n 128 191)
-                  (cont-at-p s (fx+ i 2) n 128 191))
-           3
-           0))
-        ((fx= c 240)
-         (if (and (cont-at-p s (fx+ i 1) n 144 191)
-                  (cont-at-p s (fx+ i 2) n 128 191)
-                  (cont-at-p s (fx+ i 3) n 128 191))
-           4
-           0))
-        ((fx= c 244)
-         (if (and (cont-at-p s (fx+ i 1) n 128 143)
-                  (cont-at-p s (fx+ i 2) n 128 191)
-                  (cont-at-p s (fx+ i 3) n 128 191))
-           4
-           0))
-        ((and (fx>= c 241) (fx<= c 243))
-         (if (and (cont-at-p s (fx+ i 1) n 128 191)
-                  (cont-at-p s (fx+ i 2) n 128 191)
-                  (cont-at-p s (fx+ i 3) n 128 191))
-           4
-           0))
-        (t 0))))
-
   ;; Formats a single special, control, or invalid UTF-8 byte as its RFC 8259 JSON escape sequence.
   (def- esc-byte ((cc i64)) -> str
     (cond
@@ -174,33 +129,26 @@
               (hex-nibble (fxand (fxshr cc 4) 15))
               (hex-nibble (fxand cc 15))))))
 
-  ;; Escapes strings in one pass; strict encoding errors at the first invalid UTF-8 sequence.
-  (def- json-escape-loop ((s str) (i i64) (n i64) (seg i64) (acc StrChunks) (strict bool)) -> str
-    (if (fx>= i n)
-      (if (null acc)
-        s
-        (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))
-      (let ((cc (byte s i)))
-        (cond
-          ((or (fx= cc 34) (fx= cc 92) (fx< cc 32))
-           (let ((chunks (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-             (json-escape-loop s (fx+ i 1) n (fx+ i 1) (cons (esc-byte cc) chunks) strict)))
-          ((fx< cc 128) (json-escape-loop s (fx+ i 1) n seg acc strict))
-          (t
-           (let ((ul (utf8-len s i n)))
-             (cond
-               ((fx> ul 0) (json-escape-loop s (fx+ i ul) n seg acc strict))
-               (strict (error "exp.sjson/encode: string is not valid UTF-8"))
-               (t (let ((chunks (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-                    (json-escape-loop s (fx+ i 1) n (fx+ i 1) (cons (esc-byte cc) chunks) strict))))))))))
+  ;; Escapes strings by copying plain runs; strict encoding rejects the first invalid UTF-8 sequence.
+  (def- json-escape-loop ((s str) (start i64) (n i64) (acc StrChunks) (strict bool)) -> str
+    (let ((i (scan/scan-plain s start n)))
+      (cond
+        ((and (fx= i n) (null acc)) s)
+        ((fx= i n) (bytes-concat (reverse (if (fx> i start) (cons (sub s start i) acc) acc))))
+        (t
+         (let ((b (byte s i)))
+           (if (and strict (fx>= b 128))
+             (error "exp.sjson/encode: string is not valid UTF-8")
+             (let ((chunks (if (fx> i start) (cons (sub s start i) acc) acc)))
+               (json-escape-loop s (fx+ i 1) n (cons (esc-byte b) chunks) strict))))))))
 
   ;; Escapes a JSON string body, mapping each invalid byte to \u00XX rather than rejecting it.
   (def json-escape ((s str)) -> str
-    (json-escape-loop s 0 (len s) 0 nil nil))
+    (json-escape-loop s 0 (len s) nil nil))
 
   ;; Escapes a string for encode without rewriting any invalid UTF-8 bytes.
   (def- encode-str ((s str)) -> str
-    (json-escape-loop s 0 (len s) 0 nil t))
+    (json-escape-loop s 0 (len s) nil t))
 
   ;; ---- JSON encoding ----
 
@@ -385,53 +333,55 @@
                (let ((cp (fx+ 65536
                               (fx+ (fxshl (fx- u1 55296) 10)
                                    (fx- u2 56320)))))
-                 (parse-str-loop s (fx+ i 12) n (fx+ i 12) (cons (encode-utf8-cp cp) acc)))
+                 (parse-str-loop s (fx+ i 12) n (cons (encode-utf8-cp cp) acc)))
                (cons 'err (cat "sjson: invalid low surrogate at offset " (str (fx+ i 6))))))
            (cons 'err (cat "sjson: lone high surrogate at offset " (str i)))))
         ((and (fx>= u1 56320) (fx<= u1 57343))
          (cons 'err (cat "sjson: lone low surrogate at offset " (str i))))
         (t
-         (parse-str-loop s (fx+ i 6) n (fx+ i 6) (cons (encode-utf8-cp u1) acc))))))
+         (parse-str-loop s (fx+ i 6) n (cons (encode-utf8-cp u1) acc))))))
 
-  ;; Scans a JSON string body after the opening quote, enforcing RFC 8259 control-char, escape, and UTF-8 rules.
-  (def- parse-str-loop ((s str) (i i64) (n i64) (seg i64) (acc StrChunks)) -> DecodeResult
-    (if (fx>= i n)
-      (cons 'err "sjson: unterminated string")
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34)
-           (let ((body (if (null acc)
-                         (sub s seg i)
-                         (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))))
-             (cons 'ok (cons body (fx+ i 1)))))
-          ((fx< b 32)
-           (cons 'err (cat "sjson: unescaped control character at offset " (str i))))
-          ((fx= b 92)
-           (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-             (if (fx>= (fx+ i 1) n)
-               (cons 'err "sjson: unterminated escape sequence")
-               (let ((esc (byte s (fx+ i 1))))
-                 (cond
-                   ((fx= esc 34) (parse-str-loop s (fx+ i 2) n (fx+ i 2) (cons "\"" acc2)))
-                   ((fx= esc 92) (parse-str-loop s (fx+ i 2) n (fx+ i 2) (cons "\\" acc2)))
-                   ((fx= esc 47) (parse-str-loop s (fx+ i 2) n (fx+ i 2) (cons "/" acc2)))
-                   ((fx= esc 98) (parse-str-loop s (fx+ i 2) n (fx+ i 2) (cons (bytes-byte 8) acc2)))
-                   ((fx= esc 102) (parse-str-loop s (fx+ i 2) n (fx+ i 2) (cons (bytes-byte 12) acc2)))
-                   ((fx= esc 110) (parse-str-loop s (fx+ i 2) n (fx+ i 2) (cons "\n" acc2)))
-                   ((fx= esc 114) (parse-str-loop s (fx+ i 2) n (fx+ i 2) (cons "\r" acc2)))
-                   ((fx= esc 116) (parse-str-loop s (fx+ i 2) n (fx+ i 2) (cons "\t" acc2)))
-                   ((fx= esc 117) (parse-str-unicode s i n acc2))
-                   (t (cons 'err (cat "sjson: invalid escape sequence at offset " (str i)))))))))
-          ((fx>= b 128)
-           (let ((ul (utf8-len s i n)))
-             (if (fx= ul 0)
-               (cons 'err (cat "sjson: invalid UTF-8 sequence at offset " (str i)))
-               (parse-str-loop s (fx+ i ul) n seg acc))))
-          (t (parse-str-loop s (fx+ i 1) n seg acc))))))
+  ;; Scans a JSON string body, copying plain runs only when an escape requires reconstruction.
+  (def- parse-str-loop ((s str) (start i64) (n i64) (acc StrChunks)) -> DecodeResult
+    (let ((i (scan/scan-plain s start n)))
+      (if (fx>= i n)
+        (cons 'err "sjson: unterminated string")
+        (let ((b (byte s i)))
+          (cond
+            ((fx= b 34)
+             (let ((body (if (null acc)
+                           (sub s start i)
+                           (bytes-concat (reverse (if (fx> i start) (cons (sub s start i) acc) acc))))))
+               (cons 'ok (cons body (fx+ i 1)))))
+            ((fx< b 32)
+             (cons 'err (cat "sjson: unescaped control character at offset " (str i))))
+            ((fx>= b 128)
+             (cons 'err (cat "sjson: invalid UTF-8 sequence at offset " (str i))))
+            ((fx>= (fx+ i 1) n) (cons 'err "sjson: unterminated escape sequence"))
+            (t
+             (let ((chunks (if (fx> i start) (cons (sub s start i) acc) acc))
+                   (next (fx+ i 2)))
+               (case (byte s (fx+ i 1))
+                 (34 (parse-str-loop s next n (cons "\"" chunks)))
+                 (92 (parse-str-loop s next n (cons "\\" chunks)))
+                 (47 (parse-str-loop s next n (cons "/" chunks)))
+                 (98 (parse-str-loop s next n (cons (bytes-byte 8) chunks)))
+                 (102 (parse-str-loop s next n (cons (bytes-byte 12) chunks)))
+                 (110 (parse-str-loop s next n (cons "\n" chunks)))
+                 (114 (parse-str-loop s next n (cons "\r" chunks)))
+                 (116 (parse-str-loop s next n (cons "\t" chunks)))
+                 (117 (parse-str-unicode s i n chunks))
+                 (else (cons 'err (cat "sjson: invalid escape sequence at offset " (str i))))))))))))
 
   ;; Parses a JSON string literal starting at the byte immediately after its opening quote.
   (def- parse-string ((s str) (i i64) (n i64)) -> DecodeResult
-    (parse-str-loop s i n i nil))
+    (parse-str-loop s i n nil))
+
+  ;; Folds a validated run of at most 18 digits directly, without a substring or general number parser.
+  (def- small-decimal ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (small-decimal s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
 
   ;; Parses optional exponent and finalizes an exact integer or finite f64 for a validated JSON number; integer
   ;; literals over 4300 digits are rejected (the BigInt conversion is quadratic, so this keeps decode linear).
@@ -456,10 +406,16 @@
            (cons 'ok (cons fv p3))
            (cons 'err (cat "sjson: number overflows f64 range at offset " (str start))))))
       (t
-       (let ((ndig (fx- p3 (if (fx= (byte s start) 45) (fx+ start 1) start))))
-         (if (fx> ndig 4300)
-           (cons 'err (cat "sjson: integer literal exceeds 4300 digits at offset " (str start)))
-           (cons 'ok (cons (string-to-number (sub s start p3)) p3)))))))
+       (let* ((neg (fx= (byte s start) 45))
+              (first (if neg (fx+ start 1) start))
+              (ndig (fx- p3 first)))
+         (cond
+           ((fx<= ndig 18)
+            (let ((v (small-decimal s first p3 0)))
+              (cons 'ok (cons (if neg (fx- 0 v) v) p3))))
+           ((fx> ndig 4300)
+            (cons 'err (cat "sjson: integer literal exceeds 4300 digits at offset " (str start))))
+           (t (cons 'ok (cons (string-to-number (sub s start p3)) p3))))))))
 
   ;; Parses optional fractional part after the validated integer digits of a JSON number.
   (def- parse-num-frac ((s str) (start i64) (p2 i64) (n i64)) -> DecodeResult

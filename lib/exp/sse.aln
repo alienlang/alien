@@ -69,10 +69,13 @@
       (sub s 3 (len s))
       s))
 
-  ;; Advances index i past valid UTF-8 sequences (using a 4-byte ASCII fast path), returning first invalid index or n.
+  ;; Advances past valid UTF-8; two byte words can share one ASCII test on long runs.
   (def- utf8-scan-valid ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
+      ((and (fx<= (fx+ i 8) n)
+            (fx= (fxand (fxor (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4))) 2155905152) 0))
+       (utf8-scan-valid s (fx+ i 8) n))
       ((and (fx<= (fx+ i 4) n)
             (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
        (utf8-scan-valid s (fx+ i 4) n))
@@ -382,36 +385,38 @@
   (def- field-end-p ((s str) (end i64) (eol i64)) -> bool
     (or (fx= end eol) (and (fx< end eol) (fx= (char-code-at s end) 58))))
 
-  ;; Feeds one decoded slice directly, ignoring unrecognized fields without copying them.
-  (def- sse-feed-clean-slice ((st map) (s str) (pos i64) (eol i64))
+  ;; Updates incremental state from one nonblank decoded slice without copying unknown fields or allocating a result pair.
+  (def- sse-update-line ((st (map str any)) (s str) (pos i64) (eol i64)) -> (map str any)
+    (case (byte s pos)
+      (100
+       (let ((end (fx+ pos 4)))
+         (if (and (field-end-p s end eol) (string-eq-at s pos "data"))
+           (put st "data-parts" (cons (field-value s end eol) (get st "data-parts")))
+           st)))
+      (101
+       (let ((end (fx+ pos 5)))
+         (if (and (field-end-p s end eol) (string-eq-at s pos "event"))
+           (put st "event-type" (field-value s end eol))
+           st)))
+      (105
+       (let ((end (fx+ pos 2)))
+         (if (and (field-end-p s end eol) (string-eq-at s pos "id"))
+           (let ((val (field-value s end eol)))
+             (if (fx< (bytes-find-byte val 0 0) 0) (put st "last-id" val) st))
+           st)))
+      (114
+       (let ((end (fx+ pos 5)))
+         (if (and (field-end-p s end eol) (string-eq-at s pos "retry"))
+           (let ((ms (parse-retry-ms (field-value s end eol))))
+             (if (fx>= ms 0) (put st "retry" ms) st))
+           st)))
+      (else st)))
+
+  ;; Feeds one decoded line, emitting an event only when the line is blank.
+  (def- sse-feed-clean-slice ((st (map str any)) (s str) (pos i64) (eol i64)) -> (pair (map str any) (? (map str str)))
     (if (fx>= pos eol)
       (sse-flush-line-state st)
-      (case (char-code-at s pos)
-        (100
-         (let ((end (fx+ pos 4)))
-           (if (and (field-end-p s end eol) (string-eq-at s pos "data"))
-             (cons (put st "data-parts" (cons (field-value s end eol) (get st "data-parts"))) nil)
-             (cons st nil))))
-        (101
-         (let ((end (fx+ pos 5)))
-           (if (and (field-end-p s end eol) (string-eq-at s pos "event"))
-             (cons (put st "event-type" (field-value s end eol)) nil)
-             (cons st nil))))
-        (105
-         (let ((end (fx+ pos 2)))
-           (if (and (field-end-p s end eol) (string-eq-at s pos "id"))
-             (let ((val (field-value s end eol)))
-               (if (fx< (bytes-find-byte val 0 0) 0)
-                 (cons (put st "last-id" val) nil)
-                 (cons st nil)))
-             (cons st nil))))
-        (114
-         (let ((end (fx+ pos 5)))
-           (if (and (field-end-p s end eol) (string-eq-at s pos "retry"))
-             (let ((ms (parse-retry-ms (field-value s end eol))))
-               (if (fx>= ms 0) (cons (put st "retry" ms) nil) (cons st nil)))
-             (cons st nil))))
-        (else (cons st nil)))))
+      (cons (sse-update-line st s pos eol) nil)))
 
   ;; Feeds one already UTF-8-decoded, BOM-handled, EOL-stripped line into parser state.
   (def- sse-feed-clean-line ((st map) (s str))
@@ -497,11 +502,7 @@
               ((fx= (char-code-at s pos) 58)
                (parse-events-scan s next-pos n lf cr st acc))
               (t
-               (let* ((step (sse-feed-clean-slice st s pos eol))
-                      (next-st (car step))
-                      (ev (cdr step))
-                      (next-acc (if (null ev) acc (cons ev acc))))
-                 (parse-events-scan s next-pos n lf cr next-st next-acc)))))))))
+               (parse-events-scan s next-pos n lf cr (sse-update-line st s pos eol) acc))))))))
 
   ;; Parses raw WHATWG SSE bytes into a list of event maps, decoding UTF-8, stripping BOM, and discarding EOF tails.
   (def parse-events ((raw-text str)) -> list

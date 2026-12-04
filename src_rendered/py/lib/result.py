@@ -17,6 +17,19 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
+def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+    if type(x) is int: return x
+    if type(x) is float:
+        if x != x or x == float("inf") or x == float("-inf"): raise ValueError("int of a non-finite float")
+        return int(x)
+    if type(x) is str:
+        i, n = 0, len(x)
+        while i < n and x[i] in " \t\n\r": i += 1
+        j = i + 1 if i < n and x[i] in "+-" else i
+        k = j
+        while k < n and "0" <= x[k] <= "9": k += 1
+        return int(x[i:k]) if k > j else 0
+    raise TypeError("int: unsupported operand")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
@@ -139,13 +152,14 @@ def result__map_get_opt[K, V](m: dict[K, V], key: K) -> Result__Option[V]:
     else:
         return Result__None()
 
-# Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index.
-def result__vec_get_opt[A](v: list[A], i) -> Result__Option[A]:
+# Checks a generic index without narrowing exact BigInts to fixnums at the function boundary.
+def result__vec_get_opt[A, Index](v: list[A], i: Index) -> Result__Option[A]:
     if (numberp(i) is None):
         raise RuntimeError("vec-get-opt: expected integer index")
     else:
         n = al_len(v)
-        idx = ((i + n) if (i < 0) else i)
+        pos = al_int(i)
+        idx = ((pos + n) if (pos < 0) else pos)
         if ((idx < 0) or (idx >= n)):
             return Result__None()
         else:
@@ -153,12 +167,13 @@ def result__vec_get_opt[A](v: list[A], i) -> Result__Option[A]:
 
 # Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
 # Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
-def result__pvec_get_opt[A](pv: list[A], i) -> Result__Option[A]:
+def result__pvec_get_opt[A, Index](pv: list[A], i: Index) -> Result__Option[A]:
     if (numberp(i) is None):
         raise RuntimeError("pvec-get-opt: expected integer index")
     else:
         n = xa_pvec_len(pv)
-        idx = ((i + n) if (i < 0) else i)
+        pos = al_int(i)
+        idx = ((pos + n) if (pos < 0) else pos)
         if ((idx < 0) or (idx >= n)):
             return Result__None()
         else:
