@@ -5696,7 +5696,8 @@ function xaAcrReactorNodeRoutines() {
             [sym("+"), sym("act"), 24n],
             sym("sched_rsp"),
             sym("sched_tc")
-          ]
+          ],
+          [sym("call-void"), "rt_acr_finish_handoff"]
         ]
       ]
     ],
@@ -8986,20 +8987,21 @@ function xaAcrReactorRtDepSigs(sigs) {
   const __th_4 = xaSbPut("rt_acr_wake_from_io", null, __th_3);
   const __th_5 = xaSbPut("rt_acr_desc_release", null, __th_4);
   const __th_6 = xaSbPut("rt_acr_ctx_switch", null, __th_5);
-  const __th_7 = xaSbPut("rt_acr_tbl_lookup", ["i64"], __th_6);
-  const __th_8 = xaSbPut("rt_acr_deliver_msg", ["i64"], __th_7);
-  const __th_9 = xaSbPut("rt_acr_ensure_sched", null, __th_8);
-  const __th_10 = xaSbPut("rt_acr_conn_alloc", ["i64"], __th_9);
-  const __th_11 = xaSbPut("rt_acr_conn_close", null, __th_10);
-  const __th_12 = xaSbPut("rt_acr_conn_release", null, __th_11);
-  const __th_13 = xaSbPut("rt_acr_rmon_add", ["i64"], __th_12);
-  const __th_14 = xaSbPut("rt_acr_rmon_handle_down", null, __th_13);
-  const __th_15 = xaSbPut("rt_acr_rmon_flush_node_gen", null, __th_14);
-  const __th_16 = xaSbPut("rt_acr_rwatch_attach", ["i64"], __th_15);
-  const __th_17 = xaSbPut("rt_acr_rwatch_remove", null, __th_16);
-  const __th_18 = xaSbPut("rt_acr_rwatch_purge_conn", null, __th_17);
-  const __th_19 = xaSbPut("rt_w2p_tcl_reserve", ["i64"], __th_18);
-  return xaSbPut("rt_w2p_cpend_claim", ["i64"], __th_19);
+  const __th_7 = xaSbPut("rt_acr_finish_handoff", null, __th_6);
+  const __th_8 = xaSbPut("rt_acr_tbl_lookup", ["i64"], __th_7);
+  const __th_9 = xaSbPut("rt_acr_deliver_msg", ["i64"], __th_8);
+  const __th_10 = xaSbPut("rt_acr_ensure_sched", null, __th_9);
+  const __th_11 = xaSbPut("rt_acr_conn_alloc", ["i64"], __th_10);
+  const __th_12 = xaSbPut("rt_acr_conn_close", null, __th_11);
+  const __th_13 = xaSbPut("rt_acr_conn_release", null, __th_12);
+  const __th_14 = xaSbPut("rt_acr_rmon_add", ["i64"], __th_13);
+  const __th_15 = xaSbPut("rt_acr_rmon_handle_down", null, __th_14);
+  const __th_16 = xaSbPut("rt_acr_rmon_flush_node_gen", null, __th_15);
+  const __th_17 = xaSbPut("rt_acr_rwatch_attach", ["i64"], __th_16);
+  const __th_18 = xaSbPut("rt_acr_rwatch_remove", null, __th_17);
+  const __th_19 = xaSbPut("rt_acr_rwatch_purge_conn", null, __th_18);
+  const __th_20 = xaSbPut("rt_w2p_tcl_reserve", ["i64"], __th_19);
+  return xaSbPut("rt_w2p_cpend_claim", ["i64"], __th_20);
 }
 
 /**

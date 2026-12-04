@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 982 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 988 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -14657,7 +14657,10 @@ export function xaBeA64PickFprTemp(forbid: XaBeA64I64List): bigint {
   return xaBeA64PickTempLoop([29n, 28n, 27n, 26n, 25n, 24n, 23n, 22n, 0n, 1n, 2n, 3n, 4n, 5n], forbid);
 }
 
-/** Load a resolved GPR, `x29`-relative stack slot, or FPR operand into GPR `reg`. */
+/**
+ * Load a resolved GPR, any `x29`-relative slot (8 bytes, the low lane of a 16-byte `mem-simd`/`mem-16tmp` slot such as
+ * a parcopy FP cycle temp), or FPR operand into GPR `reg`; a dead (nil) location is a no-op, anything else fails closed.
+ */
 export function xaBeA64LoadGpr(xloc: unknown, reg: unknown, st: unknown): unknown {
   const tag = head(xloc);
   const val = tail(xloc);
@@ -14667,18 +14670,20 @@ export function xaBeA64LoadGpr(xloc: unknown, reg: unknown, st: unknown): unknow
     } else {
       return xaBeA64Emit([sym("mov-rr"), reg, val], st);
     }
-  } else if (al_eq(tag, sym("mem"))) {
+  } else if ((al_eq(tag, sym("mem")) || al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp")))) {
     return xaBeA64EmitLoadOff(sym("x"), reg, 29n, val, ((reg === 17n) ? 16n : 17n), st);
   } else if (al_eq(tag, sym("fpr"))) {
     return xaBeA64Emit([sym("fmov-xd"), reg, val], st);
-  } else {
+  } else if ((tag === null)) {
     return st;
+  } else {
+    throw new Error(("a64: GPR load from unsupported location " + formatSexp(xloc)));
   }
 }
 
 /**
- * Store GPR `reg` into a resolved GPR, `x29`-relative stack slot, or FPR, preserving `x16`
- * via a temporary stack push if storing `x17` to a deep frame offset.
+ * Store GPR `reg` into a resolved GPR, any `x29`-relative slot (8 bytes, including `mem-simd`/`mem-16tmp`), or FPR,
+ * preserving `x16` via a temporary stack push if storing `x17` to a deep frame offset; nil is a no-op, else fail closed.
  */
 export function xaBeA64StoreGpr(xloc: unknown, reg: unknown, st: unknown): unknown {
   const tag = head(xloc);
@@ -14689,7 +14694,7 @@ export function xaBeA64StoreGpr(xloc: unknown, reg: unknown, st: unknown): unkno
     } else {
       return xaBeA64Emit([sym("mov-rr"), val, reg], st);
     }
-  } else if (al_eq(tag, sym("mem"))) {
+  } else if ((al_eq(tag, sym("mem")) || al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp")))) {
     if (((reg === 17n) && (!(al_truthy(xaBeA64OffDirectP(val, 8n)))))) {
       const __th_1 = st;
       const __th_2 = xaBeA64Emit([sym("sub-i"), 31n, 31n, 16n], __th_1);
@@ -14703,12 +14708,17 @@ export function xaBeA64StoreGpr(xloc: unknown, reg: unknown, st: unknown): unkno
     }
   } else if (al_eq(tag, sym("fpr"))) {
     return xaBeA64Emit([sym("fmov-dx"), val, reg], st);
-  } else {
+  } else if ((tag === null)) {
     return st;
+  } else {
+    throw new Error(("a64: GPR store to unsupported location " + formatSexp(xloc)));
   }
 }
 
-/** Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active. */
+/**
+ * Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active. A dead
+ * (nil) location is a no-op and any unknown location fails closed.
+ */
 export function xaBeA64LoadFpr(xloc: unknown, freg: unknown, fr: unknown, st: unknown): unknown {
   const tag = head(xloc);
   const val = tail(xloc);
@@ -14726,8 +14736,10 @@ export function xaBeA64LoadFpr(xloc: unknown, freg: unknown, fr: unknown, st: un
     return xaBeA64EmitLoadOff(sym("q"), freg, 29n, val, 17n, st);
   } else if (al_eq(tag, sym("gpr"))) {
     return xaBeA64Emit([sym("fmov-dx"), freg, val], st);
-  } else {
+  } else if ((tag === null)) {
     return st;
+  } else {
+    throw new Error(("a64: FPR load from unsupported location " + formatSexp(xloc)));
   }
 }
 
@@ -14741,7 +14753,10 @@ export function xaBeA64FprRestSt(fr: unknown, freg: unknown, base: unknown, off:
   return xaBeA64EmitLoadOff((al_truthy(xaBeA64FrHasSimd(fr)) ? sym("q") : sym("d")), freg, base, off, 17n, st);
 }
 
-/** Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active. */
+/**
+ * Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active. A dead (nil)
+ * location is a no-op and any unknown location fails closed.
+ */
 export function xaBeA64StoreFpr(xloc: unknown, freg: unknown, fr: unknown, st: unknown): unknown {
   const tag = head(xloc);
   const val = tail(xloc);
@@ -14759,8 +14774,10 @@ export function xaBeA64StoreFpr(xloc: unknown, freg: unknown, fr: unknown, st: u
     return xaBeA64EmitStoreOff(sym("q"), freg, 29n, val, 17n, st);
   } else if (al_eq(tag, sym("gpr"))) {
     return xaBeA64Emit([sym("fmov-xd"), val, freg], st);
-  } else {
+  } else if ((tag === null)) {
     return st;
+  } else {
+    throw new Error(("a64: FPR store to unsupported location " + formatSexp(xloc)));
   }
 }
 
@@ -36097,10 +36114,11 @@ export function xaBeA64CompileJit(forms: unknown, symalist: unknown, jitvbase: u
 /** @caps !io */
 export function xaBeA64CompileJitSandbox(forms0: unknown, symalist: unknown, jitvbase: unknown, caps: unknown): unknown {
   const forms = xaNormVecLits(forms0);
-  const _dchk = xaSbxCheckDepth(forms);
+  const mscratch = xaMacroScratchCapsP(caps);
+  const _dchk = (al_truthy(mscratch) ? true : xaSbxCheckDepth(forms));
   const _chk = xaCheckNoInternalOps(forms);
   const _pchk = xaCheckPureSyntax(forms);
-  const _sbok = xaSbValidateAst(forms);
+  const _sbok = (al_truthy(mscratch) ? true : xaSbValidateAst(forms));
   const _nchk = xaModChkNestedModimp(forms);
   const mforms = (al_truthy(xaModHasFormsP(forms)) ? xaExpandModules(forms) : forms);
   const _nomac = (
@@ -36108,8 +36126,8 @@ export function xaBeA64CompileJitSandbox(forms0: unknown, symalist: unknown, jit
       ? (() => { throw new Error("defmacro is not supported inside xa-jit-sandbox; pre-expand macros first"); })()
       : true
   );
-  const expanded = xaExpandMacrosLim(mforms, 20000n);
-  const _dchk2 = xaSbxCheckDepth(expanded);
+  const expanded = xaExpandMacrosLim(mforms, (al_truthy(mscratch) ? 0n : 20000n));
+  const _dchk2 = (al_truthy(mscratch) ? true : xaSbxCheckDepth(expanded));
   const _nstd = xaSbCheckNoStdRedef(expanded);
   const pforms = xaAppendFast(xaPrepStdForms(expanded), expanded);
   const cspec = xaSandboxCapsSpec(caps);
@@ -38409,6 +38427,206 @@ export function xaBeA64R5LocalPeepSelftest(): unknown {
   );
 }
 
+/**
+ * Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
+ * initially holds the location itself as a unique token.
+ */
+export function xaBeA64PcmixSeed(loc: unknown, regs: unknown, mem: unknown, fr: unknown): unknown {
+  if (stringp(loc)) {
+    return cons(mapPut(regs, loc, loc), mem);
+  } else {
+    return cons(regs, mapPut(mem, xaBeA64FrRawMap(fr).get(nth(1n, loc)), loc));
+  }
+}
+
+/** Seed every destination and source location of a parallel copy `copies` (`(dst . src)` pairs) with its own token. */
+export function xaBeA64PcmixInit(copies: unknown, regs: unknown, mem: unknown, fr: unknown): unknown {
+  if ((copies === null)) {
+    return cons(regs, mem);
+  } else {
+    const s1 = xaBeA64PcmixSeed(head(head(copies)), regs, mem, fr);
+    const s2 = xaBeA64PcmixSeed(tail(head(copies)), head(s1), tail(s1), fr);
+    return xaBeA64PcmixInit(tail(copies), head(s2), tail(s2), fr);
+  }
+}
+
+/**
+ * Execute the `x29`-relative move subset a lowered parallel copy may contain over register map `regs` and 8-byte slot
+ * map `mem` (a 16-byte `q` store also writes `hi` into the upper lane); returns `(cons regs mem)`, or nil on other ops.
+ */
+export function xaBeA64PcmixSim(xs: unknown, regs: unknown, mem: unknown): unknown {
+  if ((xs === null)) {
+    return cons(regs, mem);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const a = nth(1n, ins);
+    const b = nth(2n, ins);
+    const off = (pairp(tail(tail(tail(ins)))) ? nth(3n, ins) : 0n);
+    const memP = al_equal(b, 29n);
+    switch (op) {
+      case sym("mov-rr"):
+      {
+        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + String(a)), regs.get(("x" + String(b)))), mem);
+      }
+      case sym("fmov-dd"):
+      case sym("v-mov"):
+      {
+        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + String(a)), regs.get(("d" + String(b)))), mem);
+      }
+      case sym("fmov-xd"):
+      {
+        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + String(a)), regs.get(("d" + String(b)))), mem);
+      }
+      case sym("fmov-dx"):
+      {
+        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + String(a)), regs.get(("x" + String(b)))), mem);
+      }
+      case sym("ldur-x"):
+      case sym("ldr-x"):
+      {
+        if (al_truthy(memP)) {
+          return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + String(a)), mem.get(off)), mem);
+        } else {
+          return null;
+        }
+      }
+      case sym("stur-x"):
+      case sym("str-x"):
+      {
+        if (al_truthy(memP)) {
+          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mem, off, regs.get(("x" + String(a)))));
+        } else {
+          return null;
+        }
+      }
+      case sym("ldur-d"):
+      case sym("ldr-d"):
+      case sym("ldur-q"):
+      case sym("ldr-q"):
+      {
+        if (al_truthy(memP)) {
+          return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + String(a)), mem.get(off)), mem);
+        } else {
+          return null;
+        }
+      }
+      case sym("stur-d"):
+      case sym("str-d"):
+      {
+        if (al_truthy(memP)) {
+          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mem, off, regs.get(("d" + String(a)))));
+        } else {
+          return null;
+        }
+      }
+      case sym("stur-q"):
+      case sym("str-q"):
+      {
+        if (al_truthy(memP)) {
+          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mapPut(mem, off, regs.get(("d" + String(a)))), al_wrap((off + 8n)), sym("hi")));
+        } else {
+          return null;
+        }
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** True when every `(dst . src)` copy in `rem` finds `src`'s initial token at `dst` in the final simulator state. */
+export function xaBeA64PcmixCheck(rem: unknown, regs: unknown, mem: unknown, fr: unknown): unknown {
+  if ((rem === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const d = head(head(rem));
+    return al_equal((stringp(d) ? regs.get(d) : mem.get(xaBeA64FrRawMap(fr).get(nth(1n, d)))), tail(head(rem)));
+  })())) {
+    return xaBeA64PcmixCheck(tail(rem), regs, mem, fr);
+  } else {
+    return null;
+  }
+}
+
+/** Resolve, lower and simulate one AArch64 parallel copy, returning true when it delivers every source to its destination. */
+export function xaBeA64PcmixRun(copies: unknown, fr: unknown): unknown {
+  const movs = xaAirRaResolveParcopy(copies, "x16");
+  const ins = reverse(head(xaBeA64EmitParcopyMovs(movs, fr, [null, null, null])));
+  const init = xaBeA64PcmixInit(copies, new Map(), new Map(), fr);
+  const fin = xaBeA64PcmixSim(ins, head(init), tail(init));
+  return ((!(fin === null)) ? xaBeA64PcmixCheck(copies, head(fin), tail(fin), fr) : null);
+}
+
+/**
+ * Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
+ * instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
+ */
+export function xaBeA64ParcopyMixedSelftest(): unknown {
+  const fr = [
+    sym("a64-frame"),
+    null,
+    null,
+    0n,
+    0n,
+    0n,
+    0n,
+    null,
+    null,
+    null,
+    null,
+    mapPut(mapPut(new Map(), 0n, -96n), 1n, -104n),
+    -32n,
+    -48n,
+    -64n,
+    -80n,
+    112n,
+    new Map(),
+    null,
+    new Map(),
+    null,
+    null,
+    null,
+    null,
+    null,
+    new Map()
+  ];
+  const s0 = [null, null, null];
+  const c1 = [cons("d3", [sym("raw-slot"), 0n]), cons([sym("raw-slot"), 0n], "x5"), cons("x5", "d3")];
+  const c2 = [cons("x5", [sym("raw-slot"), 0n]), cons([sym("raw-slot"), 0n], "d3"), cons("d3", "x5")];
+  const c3 = [
+    cons("x5", [sym("raw-slot"), 1n]),
+    cons([sym("raw-slot"), 1n], "d2"),
+    cons("d2", [sym("raw-slot"), 0n]),
+    cons([sym("raw-slot"), 0n], "x5"),
+    cons("x6", "x7"),
+    cons("x7", "x6")
+  ];
+  return (
+    al_equal(head(xaBeA64MovXloc(cons(sym("gpr"), 5n), cons(sym("mem-16tmp"), -32n), fr, s0)), [[sym("ldur-x"), 5n, 29n, -32n]])
+      ? (
+        al_equal(head(xaBeA64MovXloc(cons(sym("mem-16tmp"), -48n), cons(sym("gpr"), 6n), fr, s0)), [[sym("stur-x"), 6n, 29n, -48n]])
+          ? (
+            al_equal(head(xaBeA64MovXloc(cons(sym("gpr"), 7n), cons(sym("mem-simd"), -64n), fr, s0)), [[sym("ldur-x"), 7n, 29n, -64n]])
+              ? (
+                al_equal(head(xaBeA64MovXloc(cons(sym("mem-simd"), -80n), cons(sym("gpr"), 8n), fr, s0)), [[sym("stur-x"), 8n, 29n, -80n]])
+                  ? (
+                    al_truthy(xaBeA64PcmixRun(c1, fr))
+                      ? (al_truthy(xaBeA64PcmixRun(c2, fr)) ? xaBeA64PcmixRun(c3, fr) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit). */
 export function xaBeA64Cmp0TstCase(tail_2: unknown): unknown {
   return xaBeA64Peephole(append([[sym("lbl"), "cmp0_fn"], [sym("and-bm"), 9n, 10n, 0n, 0n], [sym("cmp-i"), 9n, 0n]], tail_2));
@@ -39272,6 +39490,11 @@ export function xaBeA64Selftest(): unknown {
     al_truthy(xaBeA64R5LocalPeepSelftest())
       ? true
       : (() => { throw new Error("a64 R5 local peephole selftest failed"); })()
+  );
+  const _pcMixedCheck = (
+    al_truthy(xaBeA64ParcopyMixedSelftest())
+      ? true
+      : (() => { throw new Error("a64 mixed GPR/FP parcopy selftest failed"); })()
   );
   const _cmp0TstCheck = xaBeA64Cmp0TstSelftest();
   const _r11PeepFail = xaBeA64R11PeepEdgeSelftest();

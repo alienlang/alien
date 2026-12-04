@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 353 fns, 0 structs | 49 effectful]
+// [Alien pure view (go) | 390 fns, 0 structs | 49 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -725,12 +725,15 @@ func xavRslotsMergeVal(va any, vb any) any {
 		return alSym("uninit")
 	} else if (alEq(va, alSym("nfx")) || alEq(vb, alSym("nfx"))) {
 		return alSym("nfx")
+	} else if (alEq(va, alSym("fx")) && alEq(vb, alSym("fx"))) {
+		return alSym("fx")
 	} else {
 		return nil
 	}
 }
 
-// Update only left-hand slots whose taint changes in the join.
+// Update only left-hand slots whose taint changes in the join; a slot that becomes clean (nil) is removed, since every
+// reader treats a present key with an unknown tag as raw.
 func xavRslotsMergeLeft(ks XaiIntList, a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
 	if (ks == nil) {
 		return a
@@ -740,21 +743,30 @@ func xavRslotsMergeLeft(ks XaiIntList, a XaiRslotsMap, b XaiRslotsMap) XaiRslots
 		v := xavRslotsMergeVal(old, alGet(b, k))
 		return xavRslotsMergeLeft(
 			alTail(ks),
-			func() any { if alEq(v, old) { return a }; return alPut(a, k, v) }(),
+			func() any {
+				if alEq(v, old) {
+					return a
+				} else if (v == nil) {
+					return alDel(a, k)
+				} else {
+					return alPut(a, k, v)
+				}
+			}(),
 			b,
 		)
 	}
 }
 
-// Add right-only slots, demoting allocation pointers that lack left-hand proof.
+// Add right-only slots, demoting allocation pointers that lack left-hand proof (a right-only 'fx slot joins clean).
 func xavRslotsMergeRight(ks XaiIntList, acc XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
 	if (ks == nil) {
 		return acc
 	} else {
 		k := alHead(ks)
+		v := func() any { if alHas(acc, k) { return nil }; return xavRslotsMergeVal(nil, alGet(b, k)) }()
 		return xavRslotsMergeRight(
 			alTail(ks),
-			func() any { if alHas(acc, k) { return acc }; return alPut(acc, k, xavRslotsMergeVal(nil, alGet(b, k))) }(),
+			func() any { if (v == nil) { return acc }; return alPut(acc, k, v) }(),
 			b,
 		)
 	}
@@ -2433,7 +2445,7 @@ func xavFrameLoadKind(roff int64, top int64, rslots XaiRslotsMap, gcP bool) int6
 		}
 	} else {
 		rtag := alGet(rslots, roff)
-		if alEq(rtag, alSym("nfx")) {
+		if (alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("fx"))) {
 			return 1
 		} else if alEq(rtag, alSym("uninit")) {
 			if alTruthy(gcP) {
@@ -3265,10 +3277,423 @@ func xavVidMatchMaskLoop(vids XaiIntIntMap, v1 int64, v2 int64, r int64, acc int
 	}
 }
 
+// Copy-equivalence partitions: a list of 16 class representatives (the lowest-numbered GPR holding the same 64-bit
+// value), so `(0 1 ... 15)` means no two registers are known equal.
+func xavEqIdentity() []any {
+	return []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+}
+
+// Seed vid map for a partition (each register mapped to its representative, singletons left implicit); nil is identity.
+func xavEqToVids(eq0 any, r int64, m XaiIntIntMap) XaiIntIntMap {
+	if (!pairp(eq0)) {
+		return m
+	} else if (alHead(eq0) == r) {
+		return xavEqToVids(alTail(eq0), alWrap((r + 1)), m)
+	} else {
+		return xavEqToVids(alTail(eq0), alWrap((r + 1)), alPut(m, r, alHead(eq0)))
+	}
+}
+
+// Canonical partition of a simulated vid map: each register maps to the lowest register sharing its vid (`first`
+// remembers the first register seen per vid), in one pass.
+func xavEqCanon(vids XaiIntIntMap, r int64, first XaiIntIntMap, acc []any) []any {
+	if (r >= 16) {
+		return reverse(acc)
+	} else {
+		id := alMapGetOr(vids, r, r)
+		f := alGet(first, id)
+		if (f == nil) {
+			return xavEqCanon(vids, alWrap((r + 1)), alPut(first, id, r), alCons(r, acc))
+		} else {
+			return xavEqCanon(vids, alWrap((r + 1)), first, alCons(f, acc))
+		}
+	}
+}
+
+// One-pass meet of two partitions keyed by the representative pair `16 * a + b`: registers stay equal only when equal
+// in both.
+func xavEqMeetLoop(a []any, b []any, r int64, first XaiIntIntMap, acc []any) []any {
+	if ((a == nil) || (b == nil)) {
+		return reverse(acc)
+	} else {
+		k := alWrap((alWrap((alHead(a) * 16)) + alHead(b)))
+		f := alGet(first, k)
+		if (f == nil) {
+			return xavEqMeetLoop(alTail(a), alTail(b), alWrap((r + 1)), alPut(first, k, r), alCons(r, acc))
+		} else {
+			return xavEqMeetLoop(alTail(a), alTail(b), alWrap((r + 1)), first, alCons(f, acc))
+		}
+	}
+}
+
+// Meet (intersection) of two copy partitions at a CFG join.
+func xavEqMeet(a []any, b []any) []any {
+	if alEqual(a, b) {
+		return a
+	} else {
+		return xavEqMeetLoop(a, b, 0, map[any]any{}, nil)
+	}
+}
+
+// Fixnum-test implications: an alist of `(f . w)` sorted by `f`, each meaning register `f` nonzero proves register `w`
+// a fixnum (the flag a `(1 t w) (31 t 7) (140 "e" f) (141 f)` test leaves for a later `test f, f` branch).
+func xavImplKill(impl []any, wm int64, acc []any) []any {
+	if (impl == nil) {
+		return reverse(acc)
+	} else if ((!((wm & xavBit(alHead(alHead(impl)))) == 0)) || (!((wm & xavBit(alTail(alHead(impl)))) == 0))) {
+		return xavImplKill(alTail(impl), wm, acc)
+	} else {
+		return xavImplKill(alTail(impl), wm, alCons(alHead(impl), acc))
+	}
+}
+
+// Insert implication `(f . w)` into a sorted alist that holds no entry for `f`.
+func xavImplAdd(impl []any, f int64, w int64, acc []any) []any {
+	if ((impl == nil) || (alHead(alHead(impl)) > f)) {
+		return xavAppendFast(reverse(acc), alCons(alCons(f, w), impl))
+	} else {
+		return xavImplAdd(alTail(impl), f, w, alCons(alHead(impl), acc))
+	}
+}
+
+// Witness register an implication alist records for flag `f`, or -1.
+func xavImplGet(impl []any, f int64) int64 {
+	if (impl == nil) {
+		return -1
+	} else if (alHead(alHead(impl)) == f) {
+		return alTail(alHead(impl))
+	} else {
+		return xavImplGet(alTail(impl), f)
+	}
+}
+
+// Meet of sorted implication alists at a CFG join: keep the entries both paths carry.
+func xavImplMeet(a []any, b []any, acc []any) []any {
+	if ((a == nil) || (b == nil)) {
+		return reverse(acc)
+	} else if (alHead(alHead(a)) < alHead(alHead(b))) {
+		return xavImplMeet(alTail(a), b, acc)
+	} else if (alHead(alHead(a)) > alHead(alHead(b))) {
+		return xavImplMeet(a, alTail(b), acc)
+	} else if (alTail(alHead(a)) == alTail(alHead(b))) {
+		return xavImplMeet(alTail(a), alTail(b), alCons(alHead(a), acc))
+	} else {
+		return xavImplMeet(alTail(a), alTail(b), acc)
+	}
+}
+
+// Witness `w` when the `(141 f)` at `idx` completes `(1 t w) (31 t 7) (140 "e" f) (141 f)` inside the block range that
+// starts at `lo` (so f = 1 exactly when `w & 7 == 0`), else -1. `w` must survive the test (w != t, w != f).
+func xavImplIdiomW(imap XaiInstVec, lo int64, idx int64, f int64) int64 {
+	if (alWrap((idx - 3)) < lo) {
+		return -1
+	} else {
+		i1 := alAt(imap, alWrap((idx - 1)))
+		i2 := alAt(imap, alWrap((idx - 2)))
+		i3 := alAt(imap, alWrap((idx - 3)))
+		if ((alHead(i1) == 140) &&
+			alEqual(nth(1, i1), "e") &&
+			alEqual(nth(2, i1), f) &&
+			(alHead(i2) == 31) &&
+			alEqual(nth(2, i2), 7) &&
+			(alHead(i3) == 1) &&
+			alEqual(nth(1, i3), nth(1, i2)) &&
+			numberp(nth(2, i3)) &&
+			(!(alEqual(nth(2, i3), nth(1, i2)))) &&
+			(!(alEqual(nth(2, i3), f)))) {
+			return nth(2, i3)
+		} else {
+			return -1
+		}
+	}
+}
+
+// Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
+// (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
+// touches before a completed fixnum test adds one), returning `(values vids impl)`.
+func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIntIntMap, nid int64, impl []any) (any, any) {
+	if (idx >= limit) {
+		return vids, impl
+	} else {
+		ins := alAt(imap, idx)
+		op := alHead(ins)
+		if (op == 1) {
+			d := nth(1, ins)
+			s := nth(2, ins)
+			return xavEqiSimLoop(
+				imap,
+				lo,
+				alWrap((idx + 1)),
+				limit,
+				alPut(vids, d, alMapGetOr(vids, s, s)),
+				nid,
+				func() any { if (impl == nil) { return impl }; return xavImplKill(impl, xavBit(d), nil) }(),
+			)
+		} else {
+			wm := xavGprWriteSuperset(ins)
+			if (wm == 0) {
+				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, impl)
+			} else if (wm == 65535) {
+				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, map[any]any{}, 16, nil)
+			} else {
+				v2, nid2 := xavVidKillMask(vids, wm, 0, nid)
+				k := func() any { if (impl == nil) { return impl }; return xavImplKill(impl, wm, nil) }()
+				w := func() any { if ((op == 141) && numberp(nth(1, ins))) { return xavImplIdiomW(imap, lo, idx, nth(1, ins)) }; return -1 }()
+				return xavEqiSimLoop(
+					imap,
+					lo,
+					alWrap((idx + 1)),
+					limit,
+					v2,
+					nid2,
+					func() any { if (w < 0) { return k }; return xavImplAdd(k, nth(1, ins), w, nil) }(),
+				)
+			}
+		}
+	}
+}
+
+// Entry facts of the must pre-pass: the identity copy partition paired with no implications.
+func xavEqiIdentity() []any {
+	return alCons(xavEqIdentity(), nil)
+}
+
+// Meet of pre-pass facts `(partition . implications)` at a CFG join.
+func xavEqiMeet(a []any, b []any) []any {
+	if alEqual(a, b) {
+		return a
+	} else {
+		return alCons(xavEqMeet(alHead(a), alHead(b)), xavImplMeet(alTail(a), alTail(b), nil))
+	}
+}
+
+// Exit facts of block `[s, e)` entered with pre-pass facts `st`.
+func xavEqiTransfer(imap XaiInstVec, s int64, e int64, st []any) []any {
+	vids, impl := xavEqiSimLoop(imap, s, s, e, xavEqToVids(alHead(st), 0, map[any]any{}), 16, alTail(st))
+	return alCons(func() any { if (alLen(vids) == 0) { return xavEqIdentity() }; return xavEqCanon(vids, 0, map[any]any{}, nil) }(), impl)
+}
+
+// Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
+// local target), as `(values blk mask)` with the bit of the witness that the implications reaching the test prove a
+// fixnum there; `(values -1 0)` when the block has no such test or no implication covers `f`.
+func xavImplGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, impl0 any) (any, any) {
+	i0 := alWrap((e - 1))
+	if ((!pairp(impl0)) || (alWrap((i0 - 1)) < s)) {
+		return -1, 0
+	} else {
+		ins0 := alAt(imap, i0)
+		ins1 := alAt(imap, alWrap((i0 - 1)))
+		if (!(((alHead(ins0) == 5) || (alHead(ins0) == 6)) &&
+			(alHead(ins1) == 28) &&
+			numberp(nth(1, ins1)) &&
+			alEqual(nth(1, ins1), nth(2, ins1)))) {
+			return -1, 0
+		} else {
+			f := nth(1, ins1)
+			cc := nth(1, ins0)
+			tgt := nth(2, ins0)
+			tk := xavLblKey(tgt)
+			blk := func() any {
+				if alEqual(cc, "e") {
+					if (alTruthy(xavTrapLabelP(tgt)) || (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))) {
+						return fallBlk
+					} else {
+						return -1
+					}
+				} else if alEqual(cc, "ne") {
+					if (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk))) {
+						return alGet(l2b, tk)
+					} else {
+						return -1
+					}
+				} else {
+					return -1
+				}
+			}()
+			if (blk < 0) {
+				return -1, 0
+			} else {
+				_vids, impl := xavEqiSimLoop(imap, s, s, alWrap((i0 - 1)), map[any]any{}, 16, impl0)
+				w := xavImplGet(impl, f)
+				if (w < 0) {
+					return -1, 0
+				} else {
+					return blk, xavBit(w)
+				}
+			}
+		}
+	}
+}
+
+// Blocks entered through lea-rip-taken local labels (catch handlers and any other address-taken target): their
+// entry facts stay identity because such edges carry no register copies or tests the pre-pass can see.
+func xavEqAddrBlks(imap XaiInstVec, i int64, n int64, l2b XaiStrIntMap, acc XaiIntSet) XaiIntSet {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alAt(imap, i)
+		return xavEqAddrBlks(
+			imap,
+			alWrap((i + 1)),
+			n,
+			l2b,
+			func() any { if ((alHead(ins) == 15) && alHas(l2b, xavLblKey(nth(2, ins)))) { return alPut(acc, alGet(l2b, xavLblKey(nth(2, ins))), true) }; return acc }(),
+		)
+	}
+}
+
+// True when the function holds a fixnum tag test (`(13 r 7)` or `(31 r 7)`), the only shapes whose guard edges read
+// the pre-pass facts; other functions skip the pre-pass.
+func xavEqHasFxTestP(imap XaiInstVec, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alAt(imap, i)
+		if (((alHead(ins) == 13) || (alHead(ins) == 31)) && alEqual(nth(2, ins), 7)) {
+			return true
+		} else {
+			return xavEqHasFxTestP(imap, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Propagate block exit facts `out` to successors, meeting at joins and pinning address-taken blocks to identity.
+func xavEqProp(succs XaiIntList, out []any, addr XaiIntSet, inM map[any]any, wl XaiIntList) (any, any) {
+	if (succs == nil) {
+		return inM, wl
+	} else {
+		sb := alHead(succs)
+		old := alGet(inM, sb)
+		new_2 := func() any {
+			if alHas(addr, sb) {
+				return xavEqiIdentity()
+			} else if (old == nil) {
+				return out
+			} else {
+				return xavEqiMeet(old, out)
+			}
+		}()
+		if alEqual(new_2, old) {
+			return xavEqProp(alTail(succs), out, addr, inM, wl)
+		} else {
+			return xavEqProp(alTail(succs), out, addr, alPut(inM, sb, new_2), alCons(sb, wl))
+		}
+	}
+}
+
+// Worklist for the must pre-pass; on a step-budget overrun it returns an empty map (every block identity).
+func xavEqWl(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, hasJtblMeta bool, jtblMap XaiJtblMap, addr XaiIntSet, inM map[any]any, steps int64) any {
+	if (wl == nil) {
+		return inM
+	} else if (steps <= 0) {
+		return map[any]any{}
+	} else {
+		b := alHead(wl)
+		br := alGet(bmap, b)
+		out := xavEqiTransfer(imap, nth(0, br), nth(1, br), alGet(inM, b))
+		succs, _isJtbl, err, _disp := xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap)
+		if (!(err == nil)) {
+			return xavEqWl(
+				alTail(wl),
+				nb,
+				bmap,
+				imap,
+				llist,
+				l2b,
+				fnName,
+				hasJtblMeta,
+				jtblMap,
+				addr,
+				inM,
+				alWrap((steps - 1)),
+			)
+		} else {
+			in2, wl2 := xavEqProp(succs, out, addr, inM, alTail(wl))
+			return xavEqWl(
+				wl2,
+				nb,
+				bmap,
+				imap,
+				llist,
+				l2b,
+				fnName,
+				hasJtblMeta,
+				jtblMap,
+				addr,
+				in2,
+				alWrap((steps - 1)),
+			)
+		}
+	}
+}
+
+// Seed the pre-pass with identity facts at every block in `bs` (the address-taken roots).
+func xavEqSeedRoots(bs XaiIntList, inM map[any]any) map[any]any {
+	if (bs == nil) {
+		return inM
+	} else {
+		return xavEqSeedRoots(alTail(bs), alPut(inM, alHead(bs), xavEqiIdentity()))
+	}
+}
+
+// Must pre-pass for one MIR function: block -> `(partition . implications)`, the GPRs proven bit-identical and the
+// fixnum-test flags valid on every path into the block (meet = intersection). The entry and every address-taken block
+// (catch handlers, entered by unwinding rather than by a CFG edge) are roots with identity facts, so a handler's
+// successors meet the handler path too. Only fixnum-guard edges consume the result.
+func xavAmirCopyEq(n int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, hasJtblMeta bool, jtblMap XaiJtblMap) map[any]any {
+	if (!(alTruthy(xavEqHasFxTestP(imap, 0, n)))) {
+		return map[any]any{}
+	} else {
+		addr := xavEqAddrBlks(imap, 0, n, l2b, map[any]any{})
+		roots := mapKeys(addr)
+		return xavEqWl(
+			alCons(0, roots),
+			nb,
+			bmap,
+			imap,
+			llist,
+			l2b,
+			fnName,
+			hasJtblMeta,
+			jtblMap,
+			addr,
+			xavEqSeedRoots(roots, alPut(map[any]any{}, 0, xavEqiIdentity())),
+			alWrap((1000 + alWrap((64 * nb)))),
+		)
+	}
+}
+
+// rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
+// ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
+// slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) any {
+	i0 := alWrap((e - 1))
+	if (alWrap((i0 - 2)) < s) {
+		return nil
+	} else {
+		ins1 := alAt(imap, alWrap((i0 - 1)))
+		ins2 := alAt(imap, alWrap((i0 - 2)))
+		if ((alHead(ins1) == 13) &&
+			(nth(2, ins1) == 7) &&
+			(alHead(ins2) == 2) &&
+			(nth(1, ins2) == nth(1, ins1)) &&
+			(!(nth(1, ins2) == 5)) &&
+			(nth(2, ins2) == 5) &&
+			numberp(nth(3, ins2)) &&
+			((nth(3, ins2) & 7) == 0) &&
+			(nth(3, ins2) <= -16)) {
+			return nth(3, ins2)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
 // Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
-// Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none).
-func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) (any, any) {
+// Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
+// simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
+func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, eq0 any) (any, any) {
 	i0 := alWrap((e - 1))
 	if (i0 < alWrap((s + 1))) {
 		return -1, 0
@@ -3316,12 +3741,12 @@ func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk
 					}())) {
 					ins2 := alAt(imap, alWrap((i0 - 2)))
 					r2 := nth(2, ins2)
-					vids := xavVidSimLoop(imap, s, alWrap((i0 - 2)), map[any]any{}, 16)
+					vids := xavVidSimLoop(imap, s, alWrap((i0 - 2)), xavEqToVids(eq0, 0, map[any]any{}), 16)
 					v1 := alMapGetOr(vids, tr, tr)
 					v2 := alMapGetOr(vids, r2, r2)
 					return fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0, 0)
 				} else {
-					vids := xavVidSimLoop(imap, s, alWrap((i0 - 1)), map[any]any{}, 16)
+					vids := xavVidSimLoop(imap, s, alWrap((i0 - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
 					v1 := alMapGetOr(vids, tr, tr)
 					return fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
 				}
@@ -3340,17 +3765,70 @@ func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk
 					}())) {
 					ins3 := alAt(imap, alWrap((i0 - 3)))
 					r2 := nth(2, ins3)
-					vids := xavVidSimLoop(imap, s, alWrap((i0 - 3)), map[any]any{}, 16)
+					vids := xavVidSimLoop(imap, s, alWrap((i0 - 3)), xavEqToVids(eq0, 0, map[any]any{}), 16)
 					v1 := alMapGetOr(vids, tmp, tmp)
 					v2 := alMapGetOr(vids, r2, r2)
 					return fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0, 0)
 				} else {
-					vids := xavVidSimLoop(imap, s, alWrap((i0 - 2)), map[any]any{}, 16)
+					vids := xavVidSimLoop(imap, s, alWrap((i0 - 2)), xavEqToVids(eq0, 0, map[any]any{}), 16)
 					v1 := alMapGetOr(vids, tmp, tmp)
 					return fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
 				}
 			} else {
 				return -1, 0
+			}
+		}
+	}
+}
+
+// Identify a 64-bit zero-equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`) or `(10 r 0)` (`cmpq r, 0`)
+// followed by `(5|6 "e"|"ne" tgt)`. On the ZF=1 successor edge (`z-blk`), `r` is provably 64-bit 0 (Alien tagged
+// fixnum 0), returning `(values z-blk (xav-bit r))` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) (any, any) {
+	i0 := alWrap((e - 1))
+	if (i0 < alWrap((s + 1))) {
+		return -1, 0
+	} else {
+		ins0 := alAt(imap, i0)
+		op0 := alHead(ins0)
+		ins1 := alAt(imap, alWrap((i0 - 1)))
+		op1 := alHead(ins1)
+		r := func() any {
+			if ((op1 == 28) && numberp(nth(1, ins1)) && alEqual(nth(1, ins1), nth(2, ins1))) {
+				return nth(1, ins1)
+			} else if ((op1 == 10) && numberp(nth(1, ins1)) && alEqual(nth(2, ins1), 0)) {
+				return nth(1, ins1)
+			} else {
+				return -1
+			}
+		}()
+		if ((r < 0) || (r >= 16) || (!((op0 == 5) || (op0 == 6)))) {
+			return -1, 0
+		} else {
+			cc := nth(1, ins0)
+			tgt := nth(2, ins0)
+			tk := xavLblKey(tgt)
+			zBlk := func() any {
+				if alEqual(cc, "ne") {
+					if (alTruthy(xavTrapLabelP(tgt)) || (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))) {
+						return fallBlk
+					} else {
+						return -1
+					}
+				} else if alEqual(cc, "e") {
+					if (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk))) {
+						return alGet(l2b, tk)
+					} else {
+						return -1
+					}
+				} else {
+					return -1
+				}
+			}()
+			if (zBlk < 0) {
+				return -1, 0
+			} else {
+				return zBlk, xavBit(r)
 			}
 		}
 	}
@@ -5634,6 +6112,13 @@ func xavAirTermIsSafepointP(term []any, fnEffMap XaiStrSet) bool {
 	}
 }
 
+// Worklist step budget for the Rule P1 dataflow of an `nblks`-block function. The union lattice is monotone, so the
+// budget only guards against runaway input; it grows with the function (a 1047-block recv-match-heavy `xa-cli-main`
+// converges in about 25k block visits) instead of a flat 20000 that falsely rejected valid large functions.
+func xavAirP1StepBound(nblks int64) int64 {
+	return alWrap((20000 + alWrap((64 * nblks))))
+}
+
 // Worklist dataflow driver verifying Rule P1 and Alloc-Init-Tag across all reachable blocks, terminators, and handler edges of an AIR function.
 func xavAirP1WlLoop(wl XaiIntList, blkM XaiInstMap, b2i XaiStrIntMap, fnEffMap XaiStrSet, inM XaiP1StateMap, fnName string, steps int64) any {
 	if (wl == nil) {
@@ -5756,7 +6241,7 @@ func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet) (any, any) {
 									blkM := xavAirIndexBlksM(blks, map[any]any{})
 									eDefd := xavAirP1AddParamPtrs(fparams, map[any]any{})
 									in0 := alPut(map[any]any{}, 0, []any{eDefd, map[any]any{}, map[any]any{}})
-									p1Err := xavAirP1WlLoop([]any{0}, blkM, b2i, fnEffMap, in0, fnName, 20000)
+									p1Err := xavAirP1WlLoop([]any{0}, blkM, b2i, fnEffMap, in0, fnName, xavAirP1StepBound(xavListLen(blks)))
 									if (!(p1Err == nil)) {
 										return nil, p1Err
 									} else {
@@ -5939,7 +6424,13 @@ func xavAirEffFixpt(fns []any, fnEffMap XaiStrSet, iters int64) (any, any, any) 
 }
 
 // Verify a parsed (air-module ...) S-expression
-func xavAirVerifyMod(modForm any) (any, any, any) {
+func xavAirVerifyMod(modForm any) any {
+	return xavAirVerifyModOpts(modForm, nil)
+}
+
+// Verify a parsed (air-module ...) S-expression; `allow-empty` accepts a well-formed module with zero functions (a
+// macro-only source whose dump has no MIR either, so nothing is left unverified) instead of rejecting it.
+func xavAirVerifyModOpts(modForm any, allowEmpty bool) (any, any, any) {
 	if ((!pairp(modForm)) ||
 		(!(alEqual(xavAirId(alHead(modForm)), "air-module"))) ||
 		(xavListLen(modForm) < 2)) {
@@ -5948,6 +6439,8 @@ func xavAirVerifyMod(modForm any) (any, any, any) {
 		okS, fns, fnEff0, errS := xavAirScanModItems(alTail(alTail(modForm)), nil, map[any]any{})
 		if (okS == nil) {
 			return nil, errS, 0
+		} else if ((fns == nil) && alTruthy(allowEmpty)) {
+			return true, "OK", 0
 		} else if (fns == nil) {
 			return nil, "air-module contains zero functions", 0
 		} else {
@@ -6358,6 +6851,26 @@ func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, 
 	return xavAmirPackAux(h1, fx1, u1)
 }
 
+// Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written
+// with a proven fixnum, see the AIR mov-mr rule) sets the destination's `fx` bit in packed provenance mask `aux`.
+func xavAmirFxSlotLoad(aux int64, ins []any, rsp int64, framed bool, rslots XaiRslotsMap, fpm XaiFpMap) int64 {
+	if ((!alTruthy(framed)) || (!(alHead(ins) == 2)) || (alLen(rslots) == 0)) {
+		return aux
+	} else {
+		be := xavFpBaseEa(nth(2, ins), rsp, framed, fpm)
+		if (!numberp(be)) {
+			return aux
+		} else {
+			roff := alWrap((alWrap((be + nth(3, ins))) + 8))
+			if (((roff & 7) == 0) && alEq(alGet(rslots, roff), alSym("fx"))) {
+				return (aux | alWrap(alShl(xavBit(nth(1, ins)), 16)))
+			} else {
+				return aux
+			}
+		}
+	}
+}
+
 // Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its saved-status bit in the MIR abstract state flags.
 func xavAmirCsSavedBit(r int64) int64 {
 	__xar_case_k := r
@@ -6430,6 +6943,7 @@ func xavAmirRslotsHasGcLoop(ks XaiIntList, rslots XaiRslotsMap, framed bool, has
 	if (ks == nil) {
 		return nil
 	} else if ((!(alEq(alGet(rslots, alHead(ks)), alSym("nfx")))) &&
+		(!(alEq(alGet(rslots, alHead(ks)), alSym("fx")))) &&
 		alTruthy(xavAmirIsGcSlotP(framed, hasPushi, nslots, alHead(ks)))) {
 		return true
 	} else {
@@ -6608,7 +7122,7 @@ func xavAmirRslotsBadLoop(ks any, rslots any, framed any, hasPushi any, lo any, 
 		return nil
 	} else if alTruthy(func() any {
 		v := alGet(rslots, alHead(ks))
-		if alEq(v, alSym("nfx")) {
+		if (alEq(v, alSym("nfx")) || alEq(v, alSym("fx"))) {
 			return nil
 		} else if alEq(v, alSym("uninit")) {
 			return xavAmirIsGcSlotP(framed, hasPushi, lo, alHead(ks))
@@ -6793,7 +7307,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 				if alEqual(imm, 7) {
 					return alValues(vk, alPut(rslots, roff, alSym("nfx")), nfx)
 				} else if alEqual(alMod(imm, 8), 0) {
-					return alValues(vk, func() any { if alHas(rslots, roff) { return alDel(rslots, roff) }; return rslots }(), nfx)
+					return alValues(vk, alPut(rslots, roff, alSym("fx")), nfx)
 				} else {
 					return alValues(vk, alPut(rslots, roff, true), nfx)
 				}
@@ -6966,7 +7480,9 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 			roff := alWrap((alWrap((be + off)) + 8))
 			if (((roff & 7) == 0) && (roff <= -16)) {
 				sk := xavVkGet(vk, src)
-				if ((sk == 2) || (sk == 0)) {
+				if ((sk == 1) && alTruthy(xavAmirFxHasP(aux, src))) {
+					return alValues(vk, alPut(rslots, roff, alSym("fx")), nfx)
+				} else if ((sk == 2) || (sk == 0)) {
 					return alValues(vk, alPut(rslots, roff, true), nfx)
 				} else if alTruthy(xavNfxP(nfx, src)) {
 					return alValues(vk, alPut(rslots, roff, alSym("nfx")), nfx)
@@ -7319,7 +7835,14 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 					}
 				}
 			}()
-			aux1 := xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask)
+			aux1 := xavAmirFxSlotLoad(
+				xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask),
+				ins,
+				rsp,
+				framed,
+				rslots,
+				fpm,
+			)
 			fpm1 := xavStepFpm(ins, rsp, framed, fpm, wmask)
 			if (op == 18) {
 				r := nth(1, ins)
@@ -7480,7 +8003,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 							return 2
 						} else if (poff > -16) {
 							return 2
-						} else if alEq(rtag, alSym("nfx")) {
+						} else if (alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("fx"))) {
 							return 1
 						} else if alEq(rtag, alSym("uninit")) {
 							if ((!(alTruthy(xavFlagP(f4, 1024)))) || alTruthy(xavAmirIsGcSlotP(framed, hasPushi, nhi, poff))) {
@@ -7724,6 +8247,38 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 	}
 }
 
+// Mark every GPR whose bit is set in `mask` tagged (`1`): on a fixnum-guard edge those registers are proven to hold a
+// value with its low 3 bits clear, i.e. a valid fixnum, whatever raw producer (imul by an odd constant, add of a raw
+// operand) last wrote them, so R1 may root them and arithmetic on two of them stays tagged.
+func xavVkFxMaskLoop(vk int64, mask int64, r int64) int64 {
+	if (r >= 16) {
+		return vk
+	} else {
+		return xavVkFxMaskLoop(
+			func() any { if ((mask & xavBit(r)) == 0) { return vk }; return xavVkSet(vk, r, 1) }(),
+			mask,
+			alWrap((r + 1)),
+		)
+	}
+}
+
+// Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
+// frame-derived copies (`fpm`, field 10) and allocation-pointer copies (`amask`, field 3) of state `st`.
+func xavFxVkMask(mask int64, st []any) int64 {
+	return xavFxVkMaskLoop((mask & ((12336 ^ 65535) & ((nth(3, st) & 65535) ^ 65535))), nth(10, st), 0)
+}
+
+// Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
+func xavFxVkMaskLoop(mask int64, fpm XaiFpMap, r int64) int64 {
+	if ((r >= 16) || (alLen(fpm) == 0)) {
+		return mask
+	} else if ((!((mask & xavBit(r)) == 0)) && alHas(fpm, r)) {
+		return xavFxVkMaskLoop((mask ^ xavBit(r)), fpm, alWrap((r + 1)))
+	} else {
+		return xavFxVkMaskLoop(mask, fpm, alWrap((r + 1)))
+	}
+}
+
 // Set the value-kind of every GPR whose bit is set in `mask` to raw (`2`) after a call or exception clobber.
 func xavVkClobberMaskLoop(vk int64, mask int64, r int64) int64 {
 	if (r >= 16) {
@@ -7910,8 +8465,90 @@ func xavAmirCatchRetTailP(imap XaiInstVec, idx int64, end int64) bool {
 	)
 }
 
+// Raw-slot map without its 'fx proofs (they become clean, i.e. tagged): a catch handler sees the frame as it is at the
+// throw, not at the lea that registered it, so it gets no fixnum proof a later store in the region could have voided.
+func xavRslotsDropFx(rslots XaiRslotsMap) XaiRslotsMap {
+	if (alLen(rslots) == 0) {
+		return rslots
+	} else {
+		return xavRslotsDropFxLoop(mapKeys(rslots), rslots)
+	}
+}
+
+// Delete the 'fx entries among keys `ks` of `rslots`.
+func xavRslotsDropFxLoop(ks XaiIntList, rslots XaiRslotsMap) XaiRslotsMap {
+	if (ks == nil) {
+		return rslots
+	} else if alEq(alGet(rslots, alHead(ks)), alSym("fx")) {
+		return xavRslotsDropFxLoop(alTail(ks), alDel(rslots, alHead(ks)))
+	} else {
+		return xavRslotsDropFxLoop(alTail(ks), rslots)
+	}
+}
+
+// Static data label whose raw address register `r` still holds from an earlier same-block `lea-rip`, or nil.
+func xavAmirLripGet(lrip []any, r int64) any {
+	if (lrip == nil) {
+		return nil
+	} else if (alHead(alHead(lrip)) == r) {
+		return alTail(alHead(lrip))
+	} else {
+		return xavAmirLripGet(alTail(lrip), r)
+	}
+}
+
+// Keep the lea-rip provenance entries whose register is outside the write mask `wm`.
+func xavAmirLripKill(lrip []any, wm int64, acc []any) []any {
+	if (lrip == nil) {
+		return reverse(acc)
+	} else if ((wm & xavBit(alHead(alHead(lrip)))) == 0) {
+		return xavAmirLripKill(alTail(lrip), wm, alCons(alHead(lrip), acc))
+	} else {
+		return xavAmirLripKill(alTail(lrip), wm, acc)
+	}
+}
+
+// Advance same-block lea-rip provenance across `ins`: drop every register `ins` may write (fail-closed superset, all
+// registers on calls and unknown ops), then record `(15 r L)` as `r` holding label L's raw address.
+func xavAmirLripStep(ins []any, lrip []any) []any {
+	wm := xavGprWriteSuperset(ins)
+	kept := func() any { if ((lrip == nil) || (wm == 0)) { return lrip }; return xavAmirLripKill(lrip, wm, nil) }()
+	if ((alHead(ins) == 15) && numberp(nth(1, ins)) && stringp(nth(2, ins))) {
+		return alCons(alCons(nth(1, ins), nth(2, ins)), kept)
+	} else {
+		return kept
+	}
+}
+
+// Previous instruction handed to the static-object tagging rules: when `ins` tags (lea-rm 14 / add-ri 11) a register
+// that still holds a lea-rip raw address from earlier in the block (a scheduler or the Rule-5d move commute may slot
+// independent instructions in between), the synthetic adjacent `(15 r L)`; otherwise the real previous instruction.
+func xavAmirLripPrev(ins []any, prevIns any, lrip []any) any {
+	if (lrip == nil) {
+		return prevIns
+	} else {
+		op := alHead(ins)
+		r := func() any {
+			if (op == 14) {
+				return nth(2, ins)
+			} else if (op == 11) {
+				return nth(1, ins)
+			} else {
+				return -1
+			}
+		}()
+		lbl := func() any { if (r < 0) { return nil }; return xavAmirLripGet(lrip, r) }()
+		if (lbl == nil) {
+			return prevIns
+		} else {
+			return []any{15, r, lbl}
+		}
+	}
+}
+
 // Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName string, metaNgc any, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevAux int64, prevNfx int64) any {
+// `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
+func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName string, metaNgc any, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevAux int64, prevNfx int64, lrip []any) any {
 	if (idx >= end) {
 		return alValues(true, st, catchEdges, nil)
 	} else if (alTruthy(xavAmirCatchArenaUnwindP(imap, idx, end)) &&
@@ -7983,7 +8620,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName stri
 		curNfx := nth(9, st)
 		ok, nst, err := xavAmirStepInst(
 	ins,
-	prevIns,
+	xavAmirLripPrev(ins, prevIns, lrip),
 	prevVk,
 	prevAux,
 	prevNfx,
@@ -8010,7 +8647,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName stri
 						4096,
 						0,
 						hvk,
-						nth(6, nst),
+						xavRslotsDropFx(nth(6, nst)),
 						nth(7, nst),
 						xavAmirPackAux(0, (alShr(nth(8, nst), 16) & 49160), 0),
 						(nth(9, nst) & 53256),
@@ -8037,6 +8674,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName stri
 				curVk,
 				curAux,
 				curNfx,
+				xavAmirLripStep(ins, lrip),
 			)
 		}
 	}
@@ -8233,14 +8871,26 @@ func xavAmirBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, l
 	}
 }
 
-// Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the ZF=1 edge (`fx-blk`)
-// and setting `r9-catch-ptr` (2048) / `mv-marker-ok` (4096) along `fall-blk` when proven on the block exit.
-func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, fxMask int64, catchFallP bool, mvFallP bool, acc XaiEdgeList) XaiEdgeList {
+// Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
+// slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+// / `mv-marker-ok` (4096) along `fall-blk`.
+func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, fxMask int64, fxSlot any, zBlk int64, zMask int64, catchFallP bool, mvFallP bool, acc XaiEdgeList) XaiEdgeList {
 	if (succs == nil) {
 		return acc
 	} else {
 		sb := alHead(succs)
-		doFx := ((!(fxMask == 0)) && (sb == fxBlk))
+		doFx1 := ((!(fxMask == 0)) && (sb == fxBlk))
+		doZ := ((!alTruthy(doFx1)) && (!(zMask == 0)) && (sb == zBlk))
+		doFx := alOr(doFx1, func() any { return doZ })
+		em := func() any {
+			if alTruthy(doFx1) {
+				return fxMask
+			} else if alTruthy(doZ) {
+				return zMask
+			} else {
+				return 0
+			}
+		}()
 		doCp := alAnd(catchFallP, func() any { return (sb == fallBlk) })
 		doMv := alAnd(mvFallP, func() any { return (sb == fallBlk) })
 		est := func() any {
@@ -8249,12 +8899,13 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, 
 				fl1 := func() any { if alTruthy(doCp) { return xavFlagSet(fl0, 2048) }; return fl0 }()
 				nfl := func() any { if alTruthy(doMv) { return xavFlagSet(fl1, 4096) }; return fl1 }()
 				aux := nth(8, st)
-				nfxm := ((fxMask ^ 65535) & 65535)
+				fvm := func() any { if alTruthy(doFx) { return xavFxVkMask(em, st) }; return 0 }()
+				nfxm := ((fvm ^ 65535) & 65535)
 				naux := func() any {
 					if alTruthy(doFx) {
 						return xavAmirPackAux(
 							(aux & 65535),
-							((alShr(aux, 16) & 65535) | fxMask),
+							((alShr(aux, 16) & 65535) | fvm),
 							((alShr(aux, 32) & 65535) & nfxm),
 						)
 					} else {
@@ -8262,14 +8913,27 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, 
 					}
 				}()
 				nnfx := func() any { if alTruthy(doFx) { return (nth(9, st) & nfxm) }; return nth(9, st) }()
+				nvk := func() any { if alTruthy(doFx) { return xavVkFxMaskLoop(nth(5, st), fvm, 0) }; return nth(5, st) }()
+				rtag := func() any { if (alTruthy(doFx1) && (!(fvm == 0)) && (!(fxSlot == nil))) { return alGet(nth(6, st), fxSlot) }; return true }()
+				nrs := func() any {
+					if (alTruthy(doFx1) &&
+						(!(fvm == 0)) &&
+						(!(fxSlot == nil)) &&
+						alTruthy(xavFlagP(fl0, 1)) &&
+						((rtag == nil) || alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("fx")))) {
+						return alPut(nth(6, st), fxSlot, alSym("fx"))
+					} else {
+						return nth(6, st)
+					}
+				}()
 				return xavAmirMkSt(
 					nth(0, st),
 					nth(1, st),
 					nfl,
 					nth(3, st),
 					nth(4, st),
-					nth(5, st),
-					nth(6, st),
+					nvk,
+					nrs,
 					nth(7, st),
 					naux,
 					nnfx,
@@ -8285,6 +8949,9 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, 
 			fallBlk,
 			fxBlk,
 			fxMask,
+			fxSlot,
+			zBlk,
+			zMask,
 			catchFallP,
 			mvFallP,
 			alCons(alCons(sb, est), acc),
@@ -8293,7 +8960,7 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, 
 }
 
 // Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
-func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, inStates XaiStateMap, fnName string, metaNgc any, rtTbls []any, codeLbls XaiStrSet, hasJtblMeta bool, jtblMap XaiJtblMap, seenJtbls XaiStrSet, steps int64) any {
+func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, inStates XaiStateMap, fnName string, metaNgc any, rtTbls []any, codeLbls XaiStrSet, hasJtblMeta bool, jtblMap XaiJtblMap, seenJtbls XaiStrSet, steps int64, eqM map[any]any) any {
 	if (wl == nil) {
 		if alTruthy(hasJtblMeta) {
 			uerr := xavAmirCheckUnreachedJtbls(mapKeys(jtblMap), seenJtbls, fnName)
@@ -8334,15 +9001,57 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec,
 	0,
 	0,
 	0,
+	nil,
 )
 			if (okB == nil) {
 				return alValues(nil, errB)
 			} else {
-				fxBlk, fxMask := xavFxGuardEdge(imap, s, e, l2b, alWrap((b + 1)))
+				fxBlk, fxMask, zBlk, zMask := func() any {
+	pre := alGet(eqM, b)
+	gb, gm := xavFxGuardEdge(
+	imap,
+	s,
+	e,
+	l2b,
+	alWrap((b + 1)),
+	func() any { if pairp(pre) { return alHead(pre) }; return nil }(),
+)
+	if (gb >= 0) {
+		return alValues(gb, gm, -1, 0)
+	} else {
+		ib, im := xavImplGuardEdge(
+	imap,
+	s,
+	e,
+	l2b,
+	alWrap((b + 1)),
+	func() any { if pairp(pre) { return alTail(pre) }; return nil }(),
+)
+		zb, zm := xavZeroGuardEdge(imap, s, e, l2b, alWrap((b + 1)))
+		if (ib >= 0) {
+			return alValues(ib, im, zb, zm)
+		} else {
+			return alValues(zb, zm, -1, 0)
+		}
+	}
+}()
 				catchFallP := xavAmirFallthroughCatchPtrP(imap, s, e)
 				mvFallP := xavAmirFallthroughMvMarkerP(imap, s, e, l2b, alWrap((b + 1)))
+				fxSlot := func() any { if (fxBlk < 0) { return nil }; return xavFxGuardSlot(imap, s, e) }()
 				allEdges := xavAppendFast(
-					xavAmirMakeEdgesFx(succs, outSt, alWrap((b + 1)), fxBlk, fxMask, catchFallP, mvFallP, nil),
+					xavAmirMakeEdgesFx(
+						succs,
+						outSt,
+						alWrap((b + 1)),
+						fxBlk,
+						fxMask,
+						fxSlot,
+						zBlk,
+						zMask,
+						catchFallP,
+						mvFallP,
+						nil,
+					),
 					cedges,
 				)
 				okP, is2, wl2, errP := xavAmirPropEdges(allEdges, inStates, rem, fnName)
@@ -8365,6 +9074,7 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec,
 						jtblMap,
 						seen2,
 						alWrap((steps - 1)),
+						eqM,
 					)
 				}
 			}
@@ -8515,6 +9225,7 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 	jtblMap,
 	map[any]any{},
 	40000,
+	xavAmirCopyEq(n, nb, bmap, imap, llist, l2b, fnName, true, jtblMap),
 )
 							if alTruthy(ok) {
 								return true, "OK", n
@@ -8540,6 +9251,7 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 	map[any]any{},
 	map[any]any{},
 	40000,
+	xavAmirCopyEq(n, nb, bmap, imap, llist, l2b, fnName, nil, map[any]any{}),
 )
 					if alTruthy(ok) {
 						return true, "OK", n
@@ -8709,11 +9421,11 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 			hmod := nth(2, form)
 			lmod := nth(3, form)
 			mirFns := nth(4, form)
-			okH, msgH, nfH := func() any { if (hmod == nil) { return alValues(true, "OK", 0) }; return xavAirVerifyMod(hmod) }()
+			okH, msgH, nfH := func() any { if (hmod == nil) { return alValues(true, "OK", 0) }; return xavAirVerifyModOpts(hmod, (mirFns == nil)) }()
 			if (okH == nil) {
 				return alValues(nil, alCat("[", alStr(mode), " AIR-H] ", msgH), 0, 0, 0)
 			} else {
-				okL, msgL, nfL := func() any { if (lmod == nil) { return alValues(true, "OK", 0) }; return xavAirVerifyMod(lmod) }()
+				okL, msgL, nfL := func() any { if (lmod == nil) { return alValues(true, "OK", 0) }; return xavAirVerifyModOpts(lmod, (mirFns == nil)) }()
 				if (okL == nil) {
 					return alValues(nil, alCat("[", alStr(mode), " AIR-L] ", msgL), nfH, 0, 0)
 				} else if ((!(mirFns == nil)) && (xavListLen(mirFns) < 0)) {
@@ -11983,6 +12695,923 @@ func xavAirNegativeTests() any {
 			[]any{19, 5},
 			[]any{21},
 		),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-vk-other-reg",
+			"xfn_aneg123",
+			2,
+			true,
+			[]any{0, "xfn_aneg123"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{13, 1, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-lea-rip-base-overwritten",
+			"xfn_aneg124",
+			2,
+			true,
+			[]any{0, "xfn_aneg124"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{15, 1, "xstr_pos2"},
+			[]any{4, 1, 328},
+			[]any{14, 6, 1, 2},
+			[]any{3, 5, -24, 6},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-copy-eq-one-pred",
+			"xfn_aneg125",
+			2,
+			true,
+			[]any{0, "xfn_aneg125"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 2, 7},
+			[]any{4, 11, 3},
+			[]any{37, 2, 11},
+			[]any{10, 6, 0},
+			[]any{5, "e", 1},
+			[]any{1, 0, 2},
+			[]any{7, 2},
+			[]any{0, 1},
+			[]any{1, 0, 1},
+			[]any{0, 2},
+			[]any{13, 2, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-slot-overwritten-raw",
+			"xfn_aneg126",
+			2,
+			true,
+			[]any{0, "xfn_aneg126"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 2, 7},
+			[]any{4, 11, 3},
+			[]any{37, 2, 11},
+			[]any{13, 2, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -56, 2},
+			[]any{1, 1, 7},
+			[]any{4, 11, 3},
+			[]any{37, 1, 11},
+			[]any{3, 5, -56, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 0, 5, -56},
+			[]any{4, 11, 4},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-slot-merge-tagged",
+			"xfn_aneg127",
+			2,
+			true,
+			[]any{0, "xfn_aneg127"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 2, 7},
+			[]any{4, 11, 3},
+			[]any{37, 2, 11},
+			[]any{13, 2, 7},
+			[]any{5, "ne", 9},
+			[]any{10, 6, 0},
+			[]any{5, "e", 1},
+			[]any{3, 5, -56, 2},
+			[]any{7, 2},
+			[]any{0, 1},
+			[]any{3, 5, -56, 7},
+			[]any{0, 2},
+			[]any{2, 0, 5, -56},
+			[]any{4, 11, 4},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-slot-other-slot",
+			"xfn_aneg128",
+			2,
+			true,
+			[]any{0, "xfn_aneg128"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -56, 7},
+			[]any{2, 1, 5, -64},
+			[]any{13, 1, 7},
+			[]any{5, "ne", 9},
+			[]any{2, 0, 5, -56},
+			[]any{4, 11, 4},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-flag-polarity",
+			"xfn_aneg129",
+			2,
+			true,
+			[]any{0, "xfn_aneg129"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{10, 6, 0},
+			[]any{5, "e", 1},
+			[]any{4, 1, 5},
+			[]any{7, 2},
+			[]any{0, 1},
+			[]any{4, 8, 9},
+			[]any{0, 2},
+			[]any{28, 2, 2},
+			[]any{5, "ne", 9},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-flag-witness-killed",
+			"xfn_aneg130",
+			2,
+			true,
+			[]any{0, "xfn_aneg130"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{10, 6, 0},
+			[]any{5, "e", 1},
+			[]any{4, 1, 5},
+			[]any{7, 2},
+			[]any{0, 1},
+			[]any{1, 0, 6},
+			[]any{0, 2},
+			[]any{28, 2, 2},
+			[]any{5, "e", 9},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-flag-sete-ne",
+			"xfn_aneg131",
+			2,
+			true,
+			[]any{0, "xfn_aneg131"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "ne", 2},
+			[]any{141, 2},
+			[]any{10, 6, 0},
+			[]any{5, "e", 1},
+			[]any{4, 1, 5},
+			[]any{7, 2},
+			[]any{0, 1},
+			[]any{4, 8, 9},
+			[]any{0, 2},
+			[]any{28, 2, 2},
+			[]any{5, "e", 9},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-flag-redefined",
+			"xfn_aneg132",
+			2,
+			true,
+			[]any{0, "xfn_aneg132"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{10, 6, 0},
+			[]any{5, "e", 1},
+			[]any{4, 1, 5},
+			[]any{7, 2},
+			[]any{0, 1},
+			[]any{4, 2, 1},
+			[]any{0, 2},
+			[]any{28, 2, 2},
+			[]any{5, "e", 9},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		alCons("air-mir-neg-empty-air-with-mir", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			[]any{alSym("air-module"), alSym("m")},
+			nil,
+			[]any{
+				[]any{
+					"xfn_aneg133",
+					2,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_aneg133"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 2},
+						[]any{18, 3},
+						[]any{20, 7},
+						[]any{12, 4, 64},
+						[]any{9, "rt_b_cons"},
+						[]any{2, 3, 5, -16},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+			},
+		}),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-rbp-copy",
+			"xfn_aneg134",
+			2,
+			true,
+			[]any{0, "xfn_aneg134"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{13, 0, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-alloc-copy",
+			"xfn_aneg135",
+			2,
+			true,
+			[]any{0, "xfn_aneg135"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 12},
+			[]any{13, 0, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-slot-rbp-copy",
+			"xfn_aneg136",
+			2,
+			true,
+			[]any{0, "xfn_aneg136"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{13, 0, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -56, 0},
+			[]any{2, 1, 5, -56},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-slot-raw-slot",
+			"xfn_aneg137",
+			2,
+			true,
+			[]any{0, "xfn_aneg137"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 1, 7},
+			[]any{4, 11, 3},
+			[]any{37, 1, 11},
+			[]any{3, 5, -56, 1},
+			[]any{2, 1, 5, -56},
+			[]any{13, 1, 7},
+			[]any{5, "ne", 9},
+			[]any{2, 0, 5, -56},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-copy-eq-handler-path",
+			"xfn_aneg138",
+			2,
+			true,
+			[]any{0, "xfn_aneg138"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 2, 7},
+			[]any{4, 11, 3},
+			[]any{37, 2, 11},
+			[]any{15, 1, 77},
+			[]any{1, 0, 2},
+			[]any{7, 2},
+			[]any{0, 77},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{7, 2},
+			[]any{0, 2},
+			[]any{13, 2, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-flag-handler-path",
+			"xfn_aneg139",
+			2,
+			true,
+			[]any{0, "xfn_aneg139"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{15, 1, 77},
+			[]any{7, 2},
+			[]any{0, 77},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{7, 2},
+			[]any{0, 2},
+			[]any{28, 2, 2},
+			[]any{5, "e", 9},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-slot-stale-at-handler",
+			"xfn_aneg140",
+			2,
+			true,
+			[]any{0, "xfn_aneg140"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 2, 7},
+			[]any{4, 11, 3},
+			[]any{37, 2, 11},
+			[]any{13, 2, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -56, 2},
+			[]any{15, 1, 77},
+			[]any{3, 5, -56, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{7, 9},
+			[]any{0, 77},
+			[]any{2, 0, 5, -56},
+			[]any{4, 11, 4},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-rbp-imul-launder",
+			"xfn_aneg141",
+			2,
+			true,
+			[]any{0, "xfn_aneg141"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{13, 0, 7},
+			[]any{5, "ne", 9},
+			[]any{4, 11, 1},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-alloc-imul-launder",
+			"xfn_aneg142",
+			2,
+			true,
+			[]any{0, "xfn_aneg142"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 12},
+			[]any{13, 0, 7},
+			[]any{5, "ne", 9},
+			[]any{4, 11, 1},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-slot-rbp-imul-launder",
+			"xfn_aneg143",
+			2,
+			true,
+			[]any{0, "xfn_aneg143"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{13, 0, 7},
+			[]any{5, "ne", 9},
+			[]any{4, 11, 1},
+			[]any{37, 0, 11},
+			[]any{3, 5, -56, 0},
+			[]any{2, 1, 5, -56},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-zero-guard-polarity",
+			"xfn_aneg144",
+			2,
+			true,
+			[]any{0, "xfn_aneg144"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{10, 7, 7},
+			[]any{140, "e", 0},
+			[]any{141, 0},
+			[]any{28, 0, 0},
+			[]any{5, "e", 9},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-zero-guard-rbp-copy",
+			"xfn_aneg145",
+			2,
+			true,
+			[]any{0, "xfn_aneg145"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{28, 0, 0},
+			[]any{5, "ne", 9},
+			[]any{4, 11, 1},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+	}
+}
+
+// Helper for AIR positive MIR cases: a one-function (xa-air-mir-dump "pos" ...) like xav-amir-neg that must verify.
+// macro
+func xavAmirPos(name any, fnLbl any, metaNgc any, noguard any, insts ...any) any {
+	return alQuasiquote(alList(alSym("cons"), alUnquote(name), alList(alSym("list"), alList(alSym("quote"), alSym("xa-air-mir-dump")), "pos", nil, nil, alList(alSym("list"), alList(alSym("list"), alUnquote(fnLbl), alUnquote(metaNgc), 80, alUnquote(noguard), alList(alSym("list"), alUnquoteSplice(insts)))))))
+}
+
+// Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
+// --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
+func xavAirMirPositiveTests() any {
+	return []any{
+		xavAmirPos(
+			"air-mir-pos-fx-guard-raw-producer",
+			"xfn_apos1",
+			2,
+			true,
+			[]any{0, "xfn_apos1"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{13, 0, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-lea-rip-commuted",
+			"xfn_apos2",
+			2,
+			true,
+			[]any{0, "xfn_apos2"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{15, 1, "xstr_pos2"},
+			[]any{4, 2, 328},
+			[]any{14, 6, 1, 2},
+			[]any{3, 5, -24, 6},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-copy-eq-join",
+			"xfn_apos3",
+			2,
+			true,
+			[]any{0, "xfn_apos3"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 2, 7},
+			[]any{4, 11, 3},
+			[]any{37, 2, 11},
+			[]any{10, 6, 0},
+			[]any{5, "e", 1},
+			[]any{1, 0, 2},
+			[]any{7, 2},
+			[]any{0, 1},
+			[]any{1, 0, 2},
+			[]any{0, 2},
+			[]any{13, 2, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-fx-slot-roundtrip",
+			"xfn_apos4",
+			2,
+			true,
+			[]any{0, "xfn_apos4"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 2, 7},
+			[]any{4, 11, 3},
+			[]any{37, 2, 11},
+			[]any{13, 2, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -56, 2},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 0, 5, -56},
+			[]any{4, 11, 4},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-fx-guard-slot-retest",
+			"xfn_apos5",
+			2,
+			true,
+			[]any{0, "xfn_apos5"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -56, 7},
+			[]any{2, 1, 5, -56},
+			[]any{13, 1, 7},
+			[]any{5, "ne", 9},
+			[]any{2, 0, 5, -56},
+			[]any{4, 11, 4},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-fx-flag-join",
+			"xfn_apos6",
+			2,
+			true,
+			[]any{0, "xfn_apos6"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{1, 1, 0},
+			[]any{31, 1, 7},
+			[]any{140, "e", 2},
+			[]any{141, 2},
+			[]any{10, 6, 0},
+			[]any{5, "e", 1},
+			[]any{4, 1, 5},
+			[]any{7, 2},
+			[]any{0, 1},
+			[]any{4, 8, 9},
+			[]any{0, 2},
+			[]any{28, 2, 2},
+			[]any{5, "e", 9},
+			[]any{4, 11, 3},
+			[]any{37, 0, 11},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		alCons("air-mir-pos-empty-dump", []any{
+			alSym("xa-air-mir-dump"),
+			"m4b",
+			[]any{alSym("air-module"), alSym("m")},
+			[]any{alSym("air-module"), alSym("m")},
+			nil,
+		}),
+		xavAmirPos(
+			"air-mir-pos-zero-guard-reuse",
+			"xfn_apos8",
+			2,
+			true,
+			[]any{0, "xfn_apos8"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{10, 7, 7},
+			[]any{140, "e", 0},
+			[]any{141, 0},
+			[]any{28, 0, 0},
+			[]any{5, "e", 1},
+			[]any{7, 9},
+			[]any{0, 1},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+	}
+}
+
+// Verify every positive MIR fixture, failing on the first false rejection.
+func xavRunAirPosRtLoop(tests XaiNegCaseList, rtTbls []any, verbose any, logsRev XaiStrList) (any, any, any) {
+	if (tests == nil) {
+		return true, reverse(logsRev), nil
+	} else {
+		name := alHead(alHead(tests))
+		ok, msg, _af, _mf, _mi := xavVerifyAirFormRt(alTail(alHead(tests)), rtTbls)
+		if (ok == nil) {
+			return nil, reverse(logsRev), alCat("AIR positive MIR test falsely rejected: ", name, " (", msg, ")")
+		} else {
+			return xavRunAirPosRtLoop(
+				alTail(tests),
+				rtTbls,
+				verbose,
+				func() any { if alTruthy(verbose) { return alCons(alCat("  [ACCEPT OK] ", name), logsRev) }; return logsRev }(),
+			)
+		}
 	}
 }
 
@@ -12127,6 +13756,29 @@ func xavAirNegExpected() XaiStrPairList {
 		alCons("air-mir-neg-rdtsc-launder", "xfn_aneg133@9: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-pop-rbp-launder", "xfn_aneg134@13: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-unframed-caller-arg-launder", "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-guard-vk-other-reg", "xfn_aneg123@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-lea-rip-base-overwritten", "xfn_aneg124@11: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-copy-eq-one-pred", "xfn_aneg125@20: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-slot-overwritten-raw", "xfn_aneg126@22: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-slot-merge-tagged", "xfn_aneg127@23: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-guard-slot-other-slot", "xfn_aneg128@15: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-flag-polarity", "xfn_aneg129@24: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-flag-witness-killed", "xfn_aneg130@24: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-flag-sete-ne", "xfn_aneg131@24: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-flag-redefined", "xfn_aneg132@24: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-empty-air-with-mir", "[neg AIR-H] air-module contains zero functions"),
+		alCons("air-mir-neg-fx-guard-rbp-copy", "xfn_aneg134@11: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-guard-alloc-copy", "xfn_aneg135@11: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-slot-rbp-copy", "xfn_aneg136@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-guard-slot-raw-slot", "xfn_aneg137@16: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-copy-eq-handler-path", "xfn_aneg138@21: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-flag-handler-path", "xfn_aneg139@24: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-slot-stale-at-handler", "xfn_aneg140@22: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-guard-rbp-imul-launder", "xfn_aneg141@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-guard-alloc-imul-launder", "xfn_aneg142@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-slot-rbp-imul-launder", "xfn_aneg143@15: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-zero-guard-polarity", "xfn_aneg144@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot"),
 	}
 }
 
@@ -12200,8 +13852,8 @@ func xavStCrashRes(kind any, msg string) any {
 	}
 }
 
-// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`) using shared runtime
-// tables.
+// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
+// the positive MIR fixtures) using shared runtime tables.
 // !caps: (!fs !exec !try)
 func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) any {
 	kind := alAt(job, 0)
@@ -12234,7 +13886,12 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 	} else if alEq(kind, alSym("neg-air")) {
 		negs := xavAirNegativeTests()
 		ok, ncnt, logs, err := xavRunAirNegRtLoop(negs, rtTbls, 0, verbose, nil)
-		return []any{ok, ncnt, xavListLen(negs), logs, err}
+		if (ok == nil) {
+			return []any{ok, ncnt, xavListLen(negs), logs, err}
+		} else {
+			pok, plogs, perr := xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, nil)
+			return []any{pok, ncnt, xavListLen(negs), xavAppendFast(logs, plogs), perr}
+		}
 	} else {
 		return []any{nil, alCat("unknown self-test job kind: ", alStr(kind))}
 	}

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 16 fns, 2 structs | 5 effectful]
+// [Alien pure view (ts) | 17 fns, 2 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -33,7 +33,7 @@ function al_int(x: any): any { // int: integers unchanged, f64 truncated toward 
 }
 
 export namespace result {
-  // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
+  // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-or-else, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
   /** Optional value ADT representing either absence (`None`) or a present payload (`Some`). */
   export type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
@@ -152,6 +152,21 @@ export namespace result {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
       const e = __xar_m.err;
       return Err(e);
+    }
+    return null;
+  }
+
+  /** Recovers from Err with an effect-polymorphic callback, preserving a successful payload unchanged. */
+  /** @caps !e */
+  export function resultOrElse<Ok, Err, Err2>(r: Result<Ok, Err>, f: ((a0: Err) => Result<Ok, Err2>)): Result<Ok, Err2> {
+    const __xar_m = r;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
+      const v = __xar_m.val;
+      return Ok(v);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+      const e = __xar_m.err;
+      return f(e);
     }
     return null;
   }

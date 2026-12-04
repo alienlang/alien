@@ -28456,10 +28456,17 @@ xa_be_x64_compile_jit(Forms, Symalist, Jitvbase) ->
 % !caps: !io
 xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Forms = xa_norm_vec_lits(Forms0),
-    _Dchk = xa_sbx_check_depth(Forms),
+    Mscratch = xa_macro_scratch_caps_p(Caps),
+    _Dchk = case al_truthy(Mscratch) of
+        true -> true;
+        false -> xa_sbx_check_depth(Forms)
+    end,
     _Chk = xa_check_no_internal_ops(Forms),
     _Pchk = xa_check_pure_syntax(Forms),
-    _Sbok = xa_sb_validate_ast(Forms),
+    _Sbok = case al_truthy(Mscratch) of
+        true -> true;
+        false -> xa_sb_validate_ast(Forms)
+    end,
     _Nchk = xa_mod_chk_nested_modimp(Forms),
     Mforms = case al_truthy(xa_mod_has_forms_p(Forms)) of
         true -> xa_expand_modules(Forms);
@@ -28469,8 +28476,17 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
         true -> error("defmacro is not supported inside xa-jit-sandbox; pre-expand macros first");
         false -> true
     end,
-    Expanded = xa_expand_macros_lim(Mforms, 20000),
-    _Dchk2 = xa_sbx_check_depth(Expanded),
+    Expanded = xa_expand_macros_lim(
+        Mforms,
+        case al_truthy(Mscratch) of
+            true -> 0;
+            false -> 20000
+        end
+    ),
+    _Dchk2 = case al_truthy(Mscratch) of
+        true -> true;
+        false -> xa_sbx_check_depth(Expanded)
+    end,
     _Nstd = xa_sb_check_no_std_redef(Expanded),
     Pforms = xa_append_fast(xa_prep_std_forms(Expanded), Expanded),
     Cspec = xa_sandbox_caps_spec(Caps),

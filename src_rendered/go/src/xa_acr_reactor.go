@@ -7737,6 +7737,7 @@ func xaAcrReactorNodeRoutines() any {
 						alSym("sched_rsp"),
 						alSym("sched_tc"),
 					},
+					[]any{alSym("call-void"), "rt_acr_finish_handoff"},
 				},
 			},
 		},
@@ -11938,20 +11939,21 @@ func xaAcrReactorRtDepSigs(sigs any) any {
 	__th_4 := xaSbPut("rt_acr_wake_from_io", nil, __th_3)
 	__th_5 := xaSbPut("rt_acr_desc_release", nil, __th_4)
 	__th_6 := xaSbPut("rt_acr_ctx_switch", nil, __th_5)
-	__th_7 := xaSbPut("rt_acr_tbl_lookup", []any{"i64"}, __th_6)
-	__th_8 := xaSbPut("rt_acr_deliver_msg", []any{"i64"}, __th_7)
-	__th_9 := xaSbPut("rt_acr_ensure_sched", nil, __th_8)
-	__th_10 := xaSbPut("rt_acr_conn_alloc", []any{"i64"}, __th_9)
-	__th_11 := xaSbPut("rt_acr_conn_close", nil, __th_10)
-	__th_12 := xaSbPut("rt_acr_conn_release", nil, __th_11)
-	__th_13 := xaSbPut("rt_acr_rmon_add", []any{"i64"}, __th_12)
-	__th_14 := xaSbPut("rt_acr_rmon_handle_down", nil, __th_13)
-	__th_15 := xaSbPut("rt_acr_rmon_flush_node_gen", nil, __th_14)
-	__th_16 := xaSbPut("rt_acr_rwatch_attach", []any{"i64"}, __th_15)
-	__th_17 := xaSbPut("rt_acr_rwatch_remove", nil, __th_16)
-	__th_18 := xaSbPut("rt_acr_rwatch_purge_conn", nil, __th_17)
-	__th_19 := xaSbPut("rt_w2p_tcl_reserve", []any{"i64"}, __th_18)
-	return xaSbPut("rt_w2p_cpend_claim", []any{"i64"}, __th_19)
+	__th_7 := xaSbPut("rt_acr_finish_handoff", nil, __th_6)
+	__th_8 := xaSbPut("rt_acr_tbl_lookup", []any{"i64"}, __th_7)
+	__th_9 := xaSbPut("rt_acr_deliver_msg", []any{"i64"}, __th_8)
+	__th_10 := xaSbPut("rt_acr_ensure_sched", nil, __th_9)
+	__th_11 := xaSbPut("rt_acr_conn_alloc", []any{"i64"}, __th_10)
+	__th_12 := xaSbPut("rt_acr_conn_close", nil, __th_11)
+	__th_13 := xaSbPut("rt_acr_conn_release", nil, __th_12)
+	__th_14 := xaSbPut("rt_acr_rmon_add", []any{"i64"}, __th_13)
+	__th_15 := xaSbPut("rt_acr_rmon_handle_down", nil, __th_14)
+	__th_16 := xaSbPut("rt_acr_rmon_flush_node_gen", nil, __th_15)
+	__th_17 := xaSbPut("rt_acr_rwatch_attach", []any{"i64"}, __th_16)
+	__th_18 := xaSbPut("rt_acr_rwatch_remove", nil, __th_17)
+	__th_19 := xaSbPut("rt_acr_rwatch_purge_conn", nil, __th_18)
+	__th_20 := xaSbPut("rt_w2p_tcl_reserve", []any{"i64"}, __th_19)
+	return xaSbPut("rt_w2p_cpend_claim", []any{"i64"}, __th_20)
 }
 
 // Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,

@@ -10,7 +10,7 @@
   (export Option None Some option-p none-p some-p some-val
           Result Ok Err result-p ok-p err-p ok-val err-err
           option-unwrap-or option-map option-and-then option-or
-          result-unwrap-or result-map result-map-err result-and-then
+          result-unwrap-or result-map result-map-err result-and-then result-or-else
           result-to-option option-to-result
           map-get-opt vec-get-opt pvec-get-opt list-head-opt
           from-try parse-lisp-result)
@@ -72,6 +72,12 @@
     (match r
       ((Ok v) (f v))
       ((Err e) (Err e))))
+
+  ;; Recovers from Err with an effect-polymorphic callback, preserving a successful payload unchanged.
+  (def (result-or-else ok err err2 !e) ((r (Result ok err)) (f (fn (err) (Result ok err2) !e))) -> (Result ok err2) !e
+    (match r
+      ((Ok v) (Ok v))
+      ((Err e) (f e))))
 
   ;; Converts Ok to Some and discards any Err payload as None.
   (def (result-to-option ok err) ((r (Result ok err))) -> (Option ok)

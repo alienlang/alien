@@ -2195,7 +2195,9 @@
                (sched_tc i64 (load i64 (i64->ptr w) 48)))
           (store i64 (i64->ptr (+ tc 122928)) 0 2)
           (store i64 (i64->ptr (+ tc 122936)) 0 wake_ns)
-          (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc))))
+          (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+          ;; Every green resume point completes a pending direct recv handoff (finish_task_switch).
+          (call-void "rt_acr_finish_handoff"))))
 
     ;; Take peer's write lock (+16) by CAS, backing off through the scheduler while it is held.
     ;; Returns 0 once held, or -1 when the absolute deadline dl_ns passes first.
@@ -3436,6 +3438,7 @@
     (xa-sb-put "rt_acr_wake_from_io" nil)
     (xa-sb-put "rt_acr_desc_release" nil)
     (xa-sb-put "rt_acr_ctx_switch" nil)
+    (xa-sb-put "rt_acr_finish_handoff" nil)
     (xa-sb-put "rt_acr_tbl_lookup" (list "i64"))
     (xa-sb-put "rt_acr_deliver_msg" (list "i64"))
     (xa-sb-put "rt_acr_ensure_sched" nil)

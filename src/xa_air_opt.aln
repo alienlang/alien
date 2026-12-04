@@ -1637,7 +1637,11 @@
                        (xa-air-opt-fmap-add-list fm1p d0
                          (xa-air-opt-fmap-get fm1p (xa-air-v-op-arg1 (car args))))
                        fm1p))
+                (is-aexit (equal opstr "h.arena.exit"))
+                (nchk (if is-aexit (xa-air-opt-fmap-empty) chk-m))
+                (npre-chk2 (if (and is-aexit nhas-ce) (xa-air-opt-fmap-empty) npre-chk))
                 (ncarcdr (cond
+                           (is-aexit (map))
                            ((and single-dst (stringp d0)
                                  (or (equal opstr "h.car") (equal opstr "h.cdr"))
                                  (pairp args) (eq (xa-air-v-op-tag (nth 0 args)) 'var))
@@ -1661,8 +1665,8 @@
                                (xa-air-opt-h-op-shr1-p (car args) shr1-m))
                           (xa-air-opt-pmap-put shr1-m d0 t))
                          (t shr1-m))))
-           (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m (xa-air-opt-h-note-cond-src cond-m opstr d0 args) ncarcdr
-             ncint nshr1 subst npre-fm npre-chk nhas-ce (cons nins acc) (or chg sub-chg fchg))))))))
+           (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm nchk (xa-air-opt-h-note-cond-src cond-m opstr d0 args) ncarcdr
+             ncint nshr1 subst npre-fm npre-chk2 nhas-ce (cons nins acc) (or chg sub-chg fchg))))))))
 
 ;; Checks whether an AIR-H opcode consumes two fixnum-fast-path operands (for k0/k1 fixnum attribute hints).
 (def xa-air-opt-h-fix2-op-p (opstr)
@@ -7679,11 +7683,162 @@
               (cons blocks nil)
               (cons (xa-air-opt-l-fd-rebuild blocks 0 nb (car lr) nil) t))))))))
 
+;; Kind-Contradicted Guard Folding
+;; Defining instruction of SSA value `vname` from its valtbl block/index, or nil for params and unknown names.
+(def xa-air-opt-l-kgf-def (vname valtbl blocks)
+  (let ((ve (xa-air-v-val-entry vname valtbl)))
+    (if (null ve)
+      nil
+      (let ((db (nth 3 ve))
+            (di (nth 4 ve)))
+        (if (and (numberp db) (numberp di) (fx>= db 0) (fx>= di 0) (fx< db (vec-len blocks)))
+          (let ((insts (xa-air-blk-insts (vec-ref blocks db))))
+            (if (fx< di (xa-air-v-ninsts insts)) (xa-air-v-inst-at insts di) nil))
+          nil)))))
+
+;; Mnemonic string of an instruction whose op may be a string or a symbol ("" for nil).
+(def xa-air-opt-l-kgf-op (ins)
+  (if (null ins)
+    ""
+    (let ((op (xa-air-inst-op ins)))
+      (if (stringp op) op (str op)))))
+
+;; `(var-name . imm)` for a two-operand list holding one SSA var and one `imm-i` in either order, else nil.
+(def xa-air-opt-l-kgf-var-imm (args)
+  (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
+    (let ((a (car args))
+          (b (nth 1 args)))
+      (cond
+        ((and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'imm-i))
+         (cons (xa-air-v-op-arg1 a) (xa-air-v-op-arg1 b)))
+        ((and (eq (xa-air-v-op-tag b) 'var) (eq (xa-air-v-op-tag a) 'imm-i))
+         (cons (xa-air-v-op-arg1 b) (xa-air-v-op-arg1 a)))
+        (t nil)))
+    nil))
+
+;; Base SSA name of a raw tag-5 header read `(l.load (type i64) x (i -5))`, or nil for any other load.
+(def xa-air-opt-l-kgf-hdr-base (args)
+  (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args))))
+           (eq (xa-air-v-op-tag (car args)) 'imm-type)
+           (equal (str (xa-air-v-op-arg1 (car args))) "i64")
+           (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+           (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
+           (equal (xa-air-v-op-arg1 (nth 2 args)) -5))
+    (xa-air-v-op-arg1 (nth 1 args))
+    nil))
+
+;; True when integer `x` is one of the subtag codes in `xs`.
+(def xa-air-opt-l-kgf-memq (x xs)
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (xa-air-opt-l-kgf-memq x (cdr xs)))))
+
+;; True when every value admitted by kind spec `spec` (xa-air-h2l-kind-spec, the representation test `h.is`/`h.check`
+;; lower to) fails a guard comparing the masked low tag (`mask` 7) or header subtag (`mask` 248) with `want`. A family
+;; kind admits each of its members: "vec" and "struct" cover subtags 104, 120 and 152 (raw structs pass `vec` checks
+;; and keep their raw subtag through `vec-set`), so a raw-struct predicate on a `vec` value never folds.
+(def xa-air-opt-l-kgf-contra-p (spec mask want)
+  (cond
+    ((not (pairp spec)) nil)
+    ((equal mask 7)
+     (cond
+       ((eq (car spec) 'tag) (not (equal (cdr spec) want)))
+       ((eq (car spec) 'subtags) (not (equal want 5)))
+       ((eq (car spec) 'word) (not (equal (fxand (cdr spec) 7) want)))
+       (t nil)))
+    (t (and (eq (car spec) 'subtags) (not (xa-air-opt-l-kgf-memq want (cdr spec)))))))
+
+;; Static value of branch condition `cname` when it is an H-to-L fast-path guard that the tested value's `kind`
+;; fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
+;; `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
+(def xa-air-opt-l-kgf-cond (cname valtbl blocks)
+  (let* ((ci (xa-air-opt-l-kgf-def cname valtbl blocks))
+         (cop (xa-air-opt-l-kgf-op ci))
+         (is-eq (equal cop "l.eq")))
+    (if (not (or is-eq (equal cop "l.ne")))
+      nil
+      (let ((vk (xa-air-opt-l-kgf-var-imm (xa-air-inst-args ci))))
+        (if (null vk)
+          nil
+          (let* ((mi (xa-air-opt-l-kgf-def (car vk) valtbl blocks))
+                 (mk (if (equal (xa-air-opt-l-kgf-op mi) "l.and") (xa-air-opt-l-kgf-var-imm (xa-air-inst-args mi)) nil))
+                 (mask (if (null mk) nil (cdr mk)))
+                 (si (if (or (equal mask 7) (equal mask 248)) (xa-air-opt-l-kgf-def (car mk) valtbl blocks) nil))
+                 (sop (xa-air-opt-l-kgf-op si))
+                 (sargs (if (null si) nil (xa-air-inst-args si)))
+                 (x (cond
+                      ((and (equal mask 7) (equal sop "l.val.bits") (pairp sargs) (null (cdr sargs))
+                            (eq (xa-air-v-op-tag (car sargs)) 'var))
+                       (xa-air-v-op-arg1 (car sargs)))
+                      ((and (equal mask 248) (equal sop "l.load")) (xa-air-opt-l-kgf-hdr-base sargs))
+                      (t nil)))
+                 (kf (if (null x) nil (xa-air-v-chain-get-fact-loop x "kind" valtbl blocks (map) 0)))
+                 (spec (if (or (null kf) (not (stringp (cdr kf)))) nil (xa-air-h2l-kind-spec (cdr kf))))
+                 (contra (xa-air-opt-l-kgf-contra-p spec mask (cdr vk))))
+            (cond
+              ((not contra) nil)
+              (is-eq 'false)
+              (t 'true))))))))
+
+;; Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
+(def xa-air-opt-l-kgf-scan (blocks b nb valtbl acc)
+  (if (fx>= b nb)
+    acc
+    (let* ((term (xa-air-blk-term (vec-ref blocks b)))
+           (args (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")) (xa-air-term-args term) nil))
+           (c-op (if (pairp args) (car args) nil))
+           (cv (if (eq (xa-air-v-op-tag c-op) 'var) (xa-air-opt-l-kgf-cond (xa-air-v-op-arg1 c-op) valtbl blocks) nil)))
+      (xa-air-opt-l-kgf-scan blocks (fx+ b 1) nb valtbl
+        (if (null cv)
+          acc
+          (cons (cons b (xa-air-opt-cfold-term term (put (map) (xa-air-v-op-arg1 c-op) cv))) acc))))))
+
+;; Copies the block vector, replacing the terminator of each block listed in `fm` (a block-index -> term map).
+(def xa-air-opt-l-kgf-rebuild (blocks b nb fm acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks b))
+           (nt (get fm b)))
+      (xa-air-opt-l-kgf-rebuild blocks (fx+ b 1) nb fm
+        (cons (if (null nt)
+                blk
+                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                  (xa-air-blk-insts blk) nt (xa-air-blk-attrs blk)))
+          acc)))))
+
+;; Converts a `(block-index . term)` list into a block-index -> term map.
+(def xa-air-opt-l-kgf-pairs-map (fl m)
+  (if (null fl)
+    m
+    (xa-air-opt-l-kgf-pairs-map (cdr fl) (put m (car (car fl)) (cdr (car fl))))))
+
+;; Folds fast-path guards whose tested tag or header subtag contradicts the operand's kind fact into jumps to the
+;; generic path, so statically dead inline fast paths (fixed-offset loads past the known kind's bounds, e.g. `at`
+;; on a map or a symbol-key `get` with an f64 key) are pruned before the AIR verifier sees them. Only contradicted
+;; guards fold, never a passing one, so every surviving path keeps its dynamic checks. A folding function is cleaned
+;; (xa-air-opt-l-cfg-dce) at once, so a guard block left with only its dead test empties into a pass-through the main
+;; pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
+;; threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
+(def xa-air-opt-l-kind-guard-fold (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (vec-len blocks)))
+    (if (fx<= nb 1)
+      fn
+      (let ((fl (xa-air-opt-l-kgf-scan blocks 0 nb (xa-air-fn-valtbl fn) nil)))
+        (if (null fl)
+          fn
+          (xa-air-opt-l-cfg-dce
+            (xa-air-opt-rebuild-fn fn
+              (xa-air-opt-l-kgf-rebuild blocks 0 nb (xa-air-opt-l-kgf-pairs-map fl (map)) nil))))))))
+
 ;; Public AIR-L Entry Points
-;; Main AIR-L pipeline: strength reduction, jump threading, CFG/param simplification, availability GVN,
-;; consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE, and alloc coalescing.
-(def xa-air-opt-l-fn (fn)
-  (let* ((blocks0 (xa-air-fn-blocks fn))
+;; Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
+;; availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
+;; and alloc coalescing.
+(def xa-air-opt-l-fn (fn0)
+  (let* ((fn (xa-air-opt-l-kind-guard-fold fn0))
+         (blocks0 (xa-air-fn-blocks fn))
          (valtbl0 (xa-air-fn-valtbl fn))
          (blkidx0 (xa-air-fn-blkidx fn))
          (nb (vec-len blocks0))

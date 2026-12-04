@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 16 fns, 2 structs | 5 effectful]
+% [Alien pure view (erlang) | 17 fns, 2 structs | 6 effectful]
 -module(result).
--export([option_unwrap_or/2, option_map/2, option_and_then/2, option_or/2, result_unwrap_or/2, result_map/2, result_map_err/2, result_and_then/2, result_to_option/1, option_to_result/2, map_get_opt/2, vec_get_opt/2, pvec_get_opt/2, list_head_opt/1, from_try/1, parse_lisp_result/1]).
+-export([option_unwrap_or/2, option_map/2, option_and_then/2, option_or/2, result_unwrap_or/2, result_map/2, result_map_err/2, result_and_then/2, result_or_else/2, result_to_option/1, option_to_result/2, map_get_opt/2, vec_get_opt/2, pvec_get_opt/2, list_head_opt/1, from_try/1, parse_lisp_result/1]).
 
 %% Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 %% -type option(A) :: {none} | {some, A}.
@@ -84,6 +84,16 @@ result_and_then(R, F) ->
     case R of
         {ok, V} -> F(V);
         {err, E} -> {err, E};
+        _ -> nil
+    end.
+
+%% Recovers from Err with an effect-polymorphic callback, preserving a successful payload unchanged.
+% !caps: !e
+% -spec result_or_else(result(Ok, Err), fun((Err) -> result(Ok, Err2))) -> result(Ok, Err2).
+result_or_else(R, F) ->
+    case R of
+        {ok, V} -> {ok, V};
+        {err, E} -> F(E);
         _ -> nil
     end.
 

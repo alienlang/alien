@@ -1019,8 +1019,76 @@ func xaAcrDioPoolRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_acr_dio_wait_fd",
+			[]any{
+				[]any{alSym("fd"), alSym("i64")},
+				[]any{alSym("events"), alSym("i64")},
+				[]any{alSym("job"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("pfd"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 8}}},
+					[]any{alSym("ts"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("=="), 1, 1},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
+						[]any{alSym("ret"), 0},
+					},
+					[]any{
+						alSym("store"),
+						alSym("i32"),
+						[]any{alSym("i64->ptr"), alSym("pfd")},
+						0,
+						[]any{alSym("trunc"), alSym("i32"), alSym("fd")},
+					},
+					[]any{
+						alSym("store"),
+						alSym("i16"),
+						[]any{alSym("i64->ptr"), alSym("pfd")},
+						4,
+						[]any{alSym("trunc"), alSym("i16"), alSym("events")},
+					},
+					[]any{
+						alSym("store"),
+						alSym("i16"),
+						[]any{alSym("i64->ptr"), alSym("pfd")},
+						6,
+						[]any{alSym("trunc"), alSym("i16"), 0},
+					},
+					[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts")}, 0, 0},
+					[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts")}, 8, 20000000},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("prc"),
+								alSym("i64"),
+								[]any{alSym("sys"), alSym("ppoll"), alSym("pfd"), 1, alSym("ts"), 0, 8},
+							},
+						},
+						[]any{alSym("if"), []any{alSym(">"), alSym("prc"), 0}, []any{alSym("ret"), 1}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("and"), []any{alSym("<"), alSym("prc"), 0}, []any{alSym("!="), alSym("prc"), -4}},
+							[]any{alSym("ret"), 1},
+						},
+					},
+				},
+				[]any{alSym("ret"), 1},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_acr_dio_rl_lookahead",
-			[]any{[]any{alSym("fd"), alSym("i64")}},
+			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("job"), alSym("i64")}},
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
@@ -1043,6 +1111,19 @@ func xaAcrDioPoolRoutines() any {
 							},
 						},
 						[]any{alSym("if"), []any{alSym("=="), alSym("rc"), -4}, []any{alSym("continue")}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("rc"), -11},
+							[]any{
+								alSym("progn"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("call"), "rt_acr_dio_wait_fd", alSym("fd"), 1, alSym("job")}, 0},
+									[]any{alSym("ret"), 4},
+								},
+								[]any{alSym("continue")},
+							},
+						},
 						[]any{
 							alSym("if"),
 							[]any{alSym("=="), alSym("rc"), 0},
@@ -1194,7 +1275,11 @@ func xaAcrDioPoolRoutines() any {
 									[]any{alSym("u>="), alSym("cap"), 16777216},
 									[]any{
 										alSym("progn"),
-										[]any{alSym("set!"), alSym("lim"), []any{alSym("call"), "rt_acr_dio_rl_lookahead", alSym("fd")}},
+										[]any{
+											alSym("set!"),
+											alSym("lim"),
+											[]any{alSym("call"), "rt_acr_dio_rl_lookahead", alSym("fd"), alSym("job")},
+										},
 										[]any{alSym("break")},
 									},
 								},
@@ -1237,6 +1322,15 @@ func xaAcrDioPoolRoutines() any {
 							},
 						},
 						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("=="), []any{alSym("and"), alSym("n"), 4095}, 0},
+								[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
+							},
+							[]any{alSym("progn"), []any{alSym("set!"), alSym("got"), 0}, []any{alSym("break")}},
+						},
+						[]any{
 							alSym("let"),
 							[]any{
 								[]any{
@@ -1246,6 +1340,19 @@ func xaAcrDioPoolRoutines() any {
 								},
 							},
 							[]any{alSym("if"), []any{alSym("=="), alSym("rc"), -4}, []any{alSym("continue")}},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), alSym("rc"), -11},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("=="), []any{alSym("call"), "rt_acr_dio_wait_fd", alSym("fd"), 1, alSym("job")}, 0},
+										[]any{alSym("progn"), []any{alSym("set!"), alSym("got"), 0}, []any{alSym("break")}},
+									},
+									[]any{alSym("continue")},
+								},
+							},
 							[]any{alSym("if"), []any{alSym("=="), alSym("rc"), 0}, []any{alSym("break")}},
 							[]any{
 								alSym("if"),
@@ -1830,7 +1937,6 @@ func xaAcrDioPoolRoutines() any {
 								[]any{alSym("pbuf"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 512}}},
 							},
 							[]any{alSym("call-void"), "rt_w1s_sig_dfl_child"},
-							[]any{alSym("sys-void"), alSym("setpgid"), 0, 0},
 							[]any{
 								alSym("if"),
 								[]any{alSym("!="), alSym("in_rd"), 0},
@@ -1940,7 +2046,6 @@ func xaAcrDioPoolRoutines() any {
 							},
 						},
 					},
-					[]any{alSym("sys-void"), alSym("setpgid"), alSym("pid"), alSym("pid")},
 					[]any{alSym("call"), "rt_acr_dio_publish_child", alSym("job"), alSym("pid")},
 					[]any{alSym("sys-void"), alSym("close"), alSym("in_rd")},
 					[]any{alSym("sys-void"), alSym("close"), alSym("out_wr")},
@@ -1960,6 +2065,7 @@ func xaAcrDioPoolRoutines() any {
 							[]any{alSym("err_cap"), alSym("i64"), 65536},
 							[]any{alSym("grow_rc"), alSym("i64"), 0},
 							[]any{alSym("pfd"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 24}}},
+							[]any{alSym("ts"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
 							[]any{alSym("wst"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 8}}},
 						},
 						[]any{
@@ -1986,6 +2092,11 @@ func xaAcrDioPoolRoutines() any {
 									alSym("!="),
 									[]any{alSym("or"), []any{alSym("or"), alSym("out_open"), alSym("err_open")}, alSym("in_open")},
 									0,
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
+									[]any{alSym("break")},
 								},
 								[]any{
 									alSym("store"),
@@ -2074,9 +2185,17 @@ func xaAcrDioPoolRoutines() any {
 									22,
 									[]any{alSym("trunc"), alSym("i16"), 0},
 								},
+								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts")}, 0, 0},
+								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts")}, 8, 20000000},
 								[]any{
 									alSym("let"),
-									[]any{[]any{alSym("prc"), alSym("i64"), []any{alSym("sys"), alSym("ppoll"), alSym("pfd"), 3, 0, 0, 8}}},
+									[]any{
+										[]any{
+											alSym("prc"),
+											alSym("i64"),
+											[]any{alSym("sys"), alSym("ppoll"), alSym("pfd"), 3, alSym("ts"), 0, 8},
+										},
+									},
 									[]any{alSym("if"), []any{alSym("=="), alSym("prc"), -4}, []any{alSym("continue")}},
 									[]any{alSym("if"), []any{alSym("<"), alSym("prc"), 0}, []any{alSym("break")}},
 									[]any{
@@ -2349,7 +2468,7 @@ func xaAcrDioPoolRoutines() any {
 							[]any{alSym("<"), alSym("grow_rc"), 0},
 							[]any{
 								alSym("progn"),
-								[]any{alSym("sys-void"), alSym("kill"), []any{alSym("-"), 0, alSym("pid")}, 9},
+								[]any{alSym("sys-void"), alSym("kill"), alSym("pid"), 9},
 								[]any{alSym("call"), "rt_acr_dio_reap_child", alSym("job"), alSym("pid"), alSym("wst"), -1},
 								[]any{
 									alSym("if"),
@@ -2458,20 +2577,23 @@ func xaAcrDioPoolRoutines() any {
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
-				alSym("store-rel"),
-				alSym("i64"),
-				[]any{alSym("i64->ptr"), alSym("job")},
-				120,
-				alSym("pid"),
-			},
-			[]any{
-				alSym("let"),
+				alSym("let*"),
 				[]any{
 					[]any{
 						alSym("act"),
 						alSym("i64"),
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 8},
 					},
+					[]any{alSym("mlk"), alSym("i64"), []any{alSym("+"), alSym("act"), 64}},
+					[]any{alSym("marked"), alSym("i64"), 0},
+				},
+				[]any{alSym("call-void"), "rt_spin_lock", alSym("mlk")},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), alSym("job")},
+					120,
+					alSym("pid"),
 				},
 				[]any{
 					alSym("if"),
@@ -2480,14 +2602,16 @@ func xaAcrDioPoolRoutines() any {
 						[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 192},
 						2,
 					},
-					[]any{
-						alSym("progn"),
-						[]any{alSym("sys-void"), alSym("kill"), []any{alSym("-"), 0, alSym("pid")}, 9},
-						[]any{alSym("ret"), 1},
-					},
+					[]any{alSym("set!"), alSym("marked"), 1},
 				},
+				[]any{alSym("call-void"), "rt_spin_unlock", alSym("mlk")},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("marked"), 0},
+					[]any{alSym("sys-void"), alSym("kill"), alSym("pid"), 9},
+				},
+				[]any{alSym("ret"), alSym("marked")},
 			},
-			[]any{alSym("ret"), 0},
 		},
 		[]any{
 			alSym("routine"),
@@ -2884,7 +3008,6 @@ func xaAcrDioPoolRoutines() any {
 									[]any{alSym("pbuf"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 512}}},
 								},
 								[]any{alSym("call-void"), "rt_w1s_sig_dfl_child"},
-								[]any{alSym("sys-void"), alSym("setpgid"), 0, 0},
 								[]any{
 									alSym("if"),
 									[]any{alSym("=="), alSym("in_rd"), 0},
@@ -2986,9 +3109,10 @@ func xaAcrDioPoolRoutines() any {
 								},
 							},
 						},
-						[]any{alSym("sys-void"), alSym("setpgid"), alSym("pid"), alSym("pid")},
 						[]any{alSym("sys-void"), alSym("close"), alSym("in_rd")},
 						[]any{alSym("sys-void"), alSym("close"), alSym("out_wr")},
+						[]any{alSym("sys-void"), alSym("fcntl"), alSym("in_wr"), 4, 2048},
+						[]any{alSym("sys-void"), alSym("fcntl"), alSym("out_rd"), 4, 2048},
 						[]any{alSym("call-void"), "rt_w1s_proc_lock"},
 						[]any{
 							alSym("let"),
@@ -3039,22 +3163,6 @@ func xaAcrDioPoolRoutines() any {
 							-1,
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
-							[]any{
-								alSym("progn"),
-								[]any{
-									alSym("store"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), alSym("job")},
-									24,
-									alSym("handle_i"),
-								},
-								[]any{alSym("call-void"), "rt_acr_dio_exec_proc_wait", alSym("job")},
-								[]any{alSym("ret")},
-							},
-						},
-						[]any{
 							alSym("store"),
 							alSym("i64"),
 							[]any{alSym("i64->ptr"), alSym("job")},
@@ -3062,6 +3170,11 @@ func xaAcrDioPoolRoutines() any {
 							alSym("handle_i"),
 						},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 88, 0},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
+							[]any{alSym("call-void"), "rt_acr_dio_cancel_proc", alSym("job"), alSym("handle_i")},
+						},
 					},
 				},
 			},
@@ -3217,7 +3330,14 @@ func xaAcrDioPoolRoutines() any {
 								[]any{
 									alSym("rc"),
 									alSym("i64"),
-									[]any{alSym("call"), "rt_w1s_write_all_chk", alSym("dupfd"), alSym("dbuf"), alSym("dlen")},
+									[]any{
+										alSym("call"),
+										"rt_acr_dio_write_all",
+										alSym("dupfd"),
+										alSym("dbuf"),
+										alSym("dlen"),
+										alSym("job"),
+									},
 								},
 							},
 							[]any{alSym("sys-void"), alSym("close"), alSym("dupfd")},
@@ -3237,20 +3357,16 @@ func xaAcrDioPoolRoutines() any {
 								-1,
 							},
 							[]any{
-								alSym("if"),
-								[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
-								[]any{
-									alSym("progn"),
-									[]any{alSym("call-void"), "rt_acr_dio_exec_proc_wait", alSym("job")},
-									[]any{alSym("ret")},
-								},
-							},
-							[]any{
 								alSym("store"),
 								alSym("i64"),
 								[]any{alSym("i64->ptr"), alSym("job")},
 								88,
 								[]any{alSym("if"), []any{alSym("<"), alSym("rc"), 0}, 1, 0},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
+								[]any{alSym("call-void"), "rt_acr_dio_cancel_proc", alSym("job"), alSym("hi")},
 							},
 						},
 					},
@@ -3393,14 +3509,97 @@ func xaAcrDioPoolRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
-							[]any{
-								alSym("progn"),
-								[]any{alSym("call-void"), "rt_acr_dio_exec_proc_wait", alSym("job")},
-								[]any{alSym("ret")},
-							},
+							[]any{alSym("call-void"), "rt_acr_dio_cancel_proc", alSym("job"), alSym("hi")},
 						},
 					},
 				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_dio_write_all",
+			[]any{
+				[]any{alSym("fd"), alSym("i64")},
+				[]any{alSym("buf"), alSym("i64")},
+				[]any{alSym("n"), alSym("i64")},
+				[]any{alSym("job"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("off"), alSym("i64"), 0}},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<"), alSym("off"), alSym("n")},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("rc"),
+								alSym("i64"),
+								[]any{
+									alSym("sys"),
+									alSym("write"),
+									alSym("fd"),
+									[]any{alSym("+"), alSym("buf"), alSym("off")},
+									[]any{alSym("-"), alSym("n"), alSym("off")},
+								},
+							},
+						},
+						[]any{alSym("if"), []any{alSym("=="), alSym("rc"), -4}, []any{alSym("continue")}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("rc"), -11},
+							[]any{
+								alSym("progn"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("call"), "rt_acr_dio_wait_fd", alSym("fd"), 4, alSym("job")}, 0},
+									[]any{alSym("ret"), -1},
+								},
+								[]any{alSym("continue")},
+							},
+						},
+						[]any{alSym("if"), []any{alSym("<="), alSym("rc"), 0}, []any{alSym("ret"), -1}},
+						[]any{alSym("set!"), alSym("off"), []any{alSym("+"), alSym("off"), alSym("rc")}},
+					},
+				},
+				[]any{alSym("ret"), 0},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_dio_cancel_proc",
+			[]any{[]any{alSym("job"), alSym("i64")}, []any{alSym("hi"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("a0"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 24},
+					},
+					[]any{
+						alSym("r0"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56},
+					},
+					[]any{
+						alSym("e0"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 88},
+					},
+				},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 24, alSym("hi")},
+				[]any{alSym("call-void"), "rt_acr_dio_exec_proc_wait", alSym("job")},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 24, alSym("a0")},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56, alSym("r0")},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 88, alSym("e0")},
 			},
 		},
 		[]any{
@@ -3494,6 +3693,11 @@ func xaAcrDioPoolRoutines() any {
 								alSym("while"),
 								[]any{alSym("=="), 1, 1},
 								[]any{
+									alSym("if"),
+									[]any{alSym("!="), []any{alSym("call"), "rt_acr_dio_cancelled", alSym("job")}, 0},
+									[]any{alSym("break")},
+								},
+								[]any{
 									alSym("let"),
 									[]any{
 										[]any{
@@ -3503,6 +3707,23 @@ func xaAcrDioPoolRoutines() any {
 										},
 									},
 									[]any{alSym("if"), []any{alSym("=="), alSym("rc"), -4}, []any{alSym("continue")}},
+									[]any{
+										alSym("if"),
+										[]any{alSym("=="), alSym("rc"), -11},
+										[]any{
+											alSym("progn"),
+											[]any{
+												alSym("if"),
+												[]any{
+													alSym("=="),
+													[]any{alSym("call"), "rt_acr_dio_wait_fd", alSym("out_r"), 1, alSym("job")},
+													0,
+												},
+												[]any{alSym("break")},
+											},
+											[]any{alSym("continue")},
+										},
+									},
 									[]any{alSym("if"), []any{alSym("<="), alSym("rc"), 0}, []any{alSym("break")}},
 								},
 							},
@@ -6962,7 +7183,8 @@ func xaAcrDioExpectedSigs() any {
 		[]any{"rt_acr_dio_sb_rem", nil, []any{"i64"}},
 		[]any{"rt_acr_dio_detach_argv", []any{"val", "i64"}, []any{"i64", "i64"}},
 		[]any{"rt_acr_dio_grow_buf", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_rl_lookahead", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_dio_wait_fd", []any{"i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_dio_rl_lookahead", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_dio_rl_poison", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_fd_read_line", []any{"i64", "i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_dio_exec_readdir", []any{"i64", "i64"}, nil},
@@ -6971,6 +7193,8 @@ func xaAcrDioExpectedSigs() any {
 		[]any{"rt_acr_dio_cancelled", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_dio_unpublish_child", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_reap_child", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_dio_write_all", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_dio_cancel_proc", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_dio_exec_proc_spawn", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_exec_proc_write", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_exec_proc_read_line", []any{"i64"}, nil},

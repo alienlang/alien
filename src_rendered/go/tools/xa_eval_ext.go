@@ -3864,7 +3864,7 @@ func xaeValidateMatchClauses(cls any, genv any, isAdt any) any {
 func xaeEvalMatchClausesD(scrut any, cls any, lenv any, genv any, isAdt any, d int64) any {
 	if (cls == nil) {
 		if alTruthy(isAdt) {
-			return xaeRaise("Match failure")
+			return xaeRaiseNonl("Match failure")
 		} else {
 			return alValues(nil, genv)
 		}
@@ -7037,7 +7037,7 @@ func xaeDataFieldsLoop(vlow any, fields any, idx any, nf any, vtag any, genv any
 			alSym("if"),
 			chk,
 			[]any{alSym("__xae_b_vec-ref"), alSym("v"), idx},
-			[]any{alSym("__xa_b_error"), alCat(vlow, "-", fstr, ": wrong variant")},
+			[]any{alSym("__xa_b_error"), alCat("ADT accessor tag mismatch: ", vlow, "-", fstr)},
 		}
 		g1 := xaeEnvDefineGlobal(
 			accsym,
@@ -9639,8 +9639,8 @@ func init() {
 func xaeBStringEqAt(args any, genv any) any {
 	xaeArity3(args, "string-eq-at")
 	s := xaeExpectStr(alHead(args), "string-eq-at")
-	off := xaeExpectInt(alHead(alTail(args)), "string-eq-at")
 	pat := xaeExpectStr(nth(2, args), "string-eq-at")
+	off := xaeExpectInt(alHead(alTail(args)), "string-eq-at")
 	if ((off < 0) || (!alTruthy(xaeFix61p(off)))) {
 		return nil
 	} else {

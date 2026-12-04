@@ -159,11 +159,14 @@
     (run-modes repo-dir alien "exp_fs_safe" "tests/exp_fs_safe_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_r18_audit" "tests/exp_r18_audit_test.aln" nil "ALL_TESTS_PASSED" (all-modes))))
 
-;; Section pure: exp.str/exp.sjson/exp.cli suite under --caps none and the raising-path regressions, in every mode.
+;; Section pure: exp.str/exp.sjson/exp.cli and stdlib regression tests, in every mode.
 (def run-pure (repo-dir alien tally) (!io !exec)
   (->> tally
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
-    (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))))
+    (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "stdlib_result_recovery --caps none" "tests/stdlib_result_recovery_test.aln" (list "--caps" "none") "(t t t t t t)" (all-modes))
+    (run-modes repo-dir alien "stdlib_macros --strict-types --caps none" "tests/stdlib_macros_strict_test.aln"
+      (list "--strict-types" "--caps" "none") "(t t t t t t t t t t)" (all-modes))))
 
 ;; /bin/sh harness: create dir $1, enter it, remove it, then exec $2 with the remaining arguments, so the program
 ;; starts in a deleted current directory (getcwd fails with ENOENT).

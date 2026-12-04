@@ -156,7 +156,7 @@ pub fn xa_acr_links_routines() -> Val {
                                                     vec![
                                                         sym("if"),
                                                         vec![sym(">"), sym("child_pid"), 1],
-                                                        vec![sym("sys-void"), sym("kill"), vec![sym("-"), 0, sym("child_pid")], 9]
+                                                        vec![sym("sys-void"), sym("kill"), sym("child_pid"), 9]
                                                     ]
                                                 ]
                                             ]

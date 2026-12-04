@@ -23002,10 +23002,11 @@ pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
 // !caps: !io
 pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
-    let _dchk = xa_sbx_check_depth(forms);
+    let mscratch = xa_macro_scratch_caps_p(caps);
+    let _dchk = (if al_truthy(mscratch) { true } else { xa_sbx_check_depth(forms) });
     let _chk = xa_check_no_internal_ops(forms);
     let _pchk = xa_check_pure_syntax(forms);
-    let _sbok = xa_sb_validate_ast(forms);
+    let _sbok = (if al_truthy(mscratch) { true } else { xa_sb_validate_ast(forms) });
     let _nchk = xa_mod_chk_nested_modimp(forms);
     let mforms = (if al_truthy(xa_mod_has_forms_p(forms)) { xa_expand_modules(forms) } else { forms });
     let _nomac = if al_truthy(xa_umac_has_defmacro_p(mforms)) {
@@ -23013,8 +23014,8 @@ pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     } else {
         true
     };
-    let expanded = xa_expand_macros_lim(mforms, 20000);
-    let _dchk2 = xa_sbx_check_depth(expanded);
+    let expanded = xa_expand_macros_lim(mforms, (if al_truthy(mscratch) { 0 } else { 20000 }));
+    let _dchk2 = (if al_truthy(mscratch) { true } else { xa_sbx_check_depth(expanded) });
     let _nstd = xa_sb_check_no_std_redef(expanded);
     let pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded);
     let cspec = xa_sandbox_caps_spec(caps);

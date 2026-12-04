@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 854 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 859 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -16755,6 +16755,77 @@ func xaAirH2lOpIsKindP(origOp any, kindMap any, targetKind any) any {
 		alEqual(xaSbGetVal(xaAirVOpArg1(origOp), kindMap), targetKind))
 }
 
+// Normalize short kind aliases (`str`/`sym`/`clo`/`struct`) before kind-disjointness checks.
+func xaAirH2lNormKind(k any) any {
+	if alEqual(k, "str") {
+		return "string"
+	} else if alEqual(k, "sym") {
+		return "symbol"
+	} else if alEqual(k, "clo") {
+		return "closure"
+	} else if alEqual(k, "struct") {
+		return "vec"
+	} else {
+		return k
+	}
+}
+
+// Return the known static kind string of a variable operand from `kind-map` or the verifier fact chain, else nil.
+func xaAirH2lOpKnownKind(op any, kindMap any, valtbl any, blocks any) any {
+	if (!(alEq(xaAirVOpTag(op), alSym("var")))) {
+		return nil
+	} else {
+		vn := xaAirVOpArg1(op)
+		km := xaSbGetVal(vn, kindMap)
+		if stringp(km) {
+			return km
+		} else if ((valtbl == nil) || (blocks == nil)) {
+			return nil
+		} else {
+			kf := xaAirVChainGetFactLoop(vn, "kind", valtbl, blocks, map[any]any{}, 0)
+			if (kf == nil) {
+				return nil
+			} else {
+				return alStr(alTail(kf))
+			}
+		}
+	}
+}
+
+// Test whether a value statically known to have kind `known` (or nil if unknown) can possibly match `target`.
+func xaAirH2lKindMayBeP(known any, target any) any {
+	if (known == nil) {
+		return true
+	} else {
+		kk := xaAirH2lNormKind(known)
+		tk := xaAirH2lNormKind(target)
+		if alEqual(kk, tk) {
+			return true
+		} else if alEqual(tk, "vec") {
+			return (alEqual(kk, "raw-f64-struct") || alEqual(kk, "raw-i64-struct"))
+		} else if (alEqual(tk, "raw-f64-struct") || alEqual(tk, "raw-i64-struct")) {
+			return alEqual(kk, "vec")
+		} else if alEqual(tk, "pair") {
+			return alEqual(kk, "list")
+		} else if alEqual(tk, "nil") {
+			return alEqual(kk, "list")
+		} else if alEqual(tk, "list") {
+			return (alEqual(kk, "pair") || alEqual(kk, "nil"))
+		} else if alEqual(tk, "number") {
+			return (alEqual(kk, "fix") || alEqual(kk, "bigint") || alEqual(kk, "f64"))
+		} else if (alEqual(tk, "fix") || alEqual(tk, "bigint") || alEqual(tk, "f64")) {
+			return alEqual(kk, "number")
+		} else {
+			return nil
+		}
+	}
+}
+
+// Test whether `op` can possibly have runtime kind `target`, avoiding dead tagged loads on conflicting `(kind ...)` facts.
+func xaAirH2lOpMayBeKindP(op any, kindMap any, valtbl any, blocks any, target any) any {
+	return xaAirH2lKindMayBeP(xaAirH2lOpKnownKind(op, kindMap, valtbl, blocks), target)
+}
+
 // Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
 // payload, or runtime callee.
 func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any {
@@ -17616,13 +17687,11 @@ func xaAirH2lEmitIsJoinRes(dstOpt any, st any) any {
 // Lower an `h.is` / `h.check` runtime kind test into AIR-L low-tag, word, or tag-5 header subtag comparisons.
 func xaAirH2lEmitIs(kind any, xOp any, dstOpt any, st any) any {
 	spec := xaAirH2lKindSpec(kind)
+	known := xaAirH2lOpKnownKind(xOp, xaAirH2lStKmap(st), nil, nil)
 	src := xaAirH2lStSrc(st)
-	wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{xOp}, st)
-	wv := alHead(wr)
-	st1 := alTail(wr)
-	if (spec == nil) {
+	if ((spec == nil) || (!(alTruthy(xaAirH2lKindMayBeP(known, kind))))) {
 		if (dstOpt == nil) {
-			return xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 1}}, st1)
+			return xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 1}}, st)
 		} else {
 			return alCons(dstOpt, xaAirH2lEmitDst(
 				dstOpt,
@@ -17630,155 +17699,177 @@ func xaAirH2lEmitIs(kind any, xOp any, dstOpt any, st any) any {
 				"l.eq",
 				[]any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 1}},
 				nil,
-				st1,
+				st,
 			))
 		}
-	} else if alEq(alHead(spec), alSym("word")) {
+	} else if (alEq(alHead(spec), alSym("number")) &&
+		(alEqual(known, "fix") ||
+			alEqual(known, "bigint") ||
+			alEqual(known, "f64") ||
+			alEqual(known, "number"))) {
 		if (dstOpt == nil) {
-			return xaAirH2lEmitFresh(
-				"b1",
-				"l.eq",
-				[]any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), alTail(spec)}},
-				st1,
-			)
+			return xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 0}}, st)
 		} else {
 			return alCons(dstOpt, xaAirH2lEmitDst(
 				dstOpt,
 				"b1",
 				"l.eq",
-				[]any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), alTail(spec)}},
+				[]any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 0}},
 				nil,
-				st1,
+				st,
 			))
 		}
-	} else if alEq(alHead(spec), alSym("tag")) {
-		tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st1)
-		tv := alHead(tr)
-		st2 := alTail(tr)
-		if (dstOpt == nil) {
-			return xaAirH2lEmitFresh(
-				"b1",
-				"l.eq",
-				[]any{[]any{alSym("var"), tv}, []any{alSym("imm-i"), alTail(spec)}},
-				st2,
-			)
-		} else {
-			return alCons(dstOpt, xaAirH2lEmitDst(
-				dstOpt,
-				"b1",
-				"l.eq",
-				[]any{[]any{alSym("var"), tv}, []any{alSym("imm-i"), alTail(spec)}},
-				nil,
-				st2,
-			))
-		}
-	} else if alEq(alHead(spec), alSym("list")) {
-		nr := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st1)
-		isNil := alHead(nr)
-		brp := xaAirH2lFreshBlk(alTail(nr))
-		pblk := alHead(brp)
-		brj := xaAirH2lFreshBlk(alTail(brp))
-		jblk := alHead(brj)
-		st2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(isNil, jblk, []any{isNil}, pblk, nil, src), alTail(brj))
-		st3 := xaAirH2lOpenBlk(pblk, nil, nil, st2)
-		tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st3)
-		pr := xaAirH2lEmitFresh(
-			"b1",
-			"l.eq",
-			[]any{[]any{alSym("var"), alHead(tr)}, []any{alSym("imm-i"), 1}},
-			alTail(tr),
-		)
-		st4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(pr)}, src), alTail(pr))
-		rr := xaAirH2lEmitIsJoinRes(dstOpt, st4)
-		rv := alHead(rr)
-		return alCons(rv, xaAirH2lOpenBlk(jblk, []any{[]any{rv, "b1", nil}}, nil, alTail(rr)))
-	} else if alEq(alHead(spec), alSym("subtags")) {
-		tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st1)
-		t5r := xaAirH2lEmitFresh(
-			"b1",
-			"l.eq",
-			[]any{[]any{alSym("var"), alHead(tr)}, []any{alSym("imm-i"), 5}},
-			alTail(tr),
-		)
-		isT5 := alHead(t5r)
-		brh := xaAirH2lFreshBlk(alTail(t5r))
-		hblk := alHead(brh)
-		brj := xaAirH2lFreshBlk(alTail(brh))
-		jblk := alHead(brj)
-		st2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(isT5, hblk, nil, jblk, []any{isT5}, src), alTail(brj))
-		st3 := xaAirH2lOpenBlk(hblk, nil, nil, st2)
-		rfr := xaAirH2lRefineTag5(xOp, st3)
-		hr := xaAirH2lEmitFresh(
-			"i64",
-			"l.load",
-			[]any{[]any{alSym("imm-type"), "i64"}, alHead(rfr), []any{alSym("imm-i"), -5}},
-			alTail(rfr),
-		)
-		sr := xaAirH2lEmitFresh(
-			"i64",
-			"l.and",
-			[]any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 248}},
-			alTail(hr),
-		)
-		st4 := xaAirH2lEmitSubtagLoop(alHead(sr), alTail(spec), jblk, src, alTail(sr))
-		rr := xaAirH2lEmitIsJoinRes(dstOpt, st4)
-		rv := alHead(rr)
-		return alCons(rv, xaAirH2lOpenBlk(jblk, []any{[]any{rv, "b1", nil}}, nil, alTail(rr)))
 	} else {
-		tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st1)
-		tg := alHead(tr)
-		fr := xaAirH2lEmitFresh(
-			"b1",
-			"l.eq",
-			[]any{[]any{alSym("var"), tg}, []any{alSym("imm-i"), 0}},
-			alTail(tr),
-		)
-		isFix := alHead(fr)
-		brb := xaAirH2lFreshBlk(alTail(fr))
-		bblk := alHead(brb)
-		br5 := xaAirH2lFreshBlk(alTail(brb))
-		t5blk := alHead(br5)
-		brh := xaAirH2lFreshBlk(alTail(br5))
-		hblk := alHead(brh)
-		brj := xaAirH2lFreshBlk(alTail(brh))
-		jblk := alHead(brj)
-		st2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(isFix, jblk, []any{isFix}, bblk, nil, src), alTail(brj))
-		st3 := xaAirH2lOpenBlk(bblk, nil, nil, st2)
-		bir := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), tg}, []any{alSym("imm-i"), 6}}, st3)
-		st4 := xaAirH2lCloseBlk(
-			xaAirH2lBrTerm(alHead(bir), jblk, []any{alHead(bir)}, t5blk, nil, src),
-			alTail(bir),
-		)
-		st5 := xaAirH2lOpenBlk(t5blk, nil, nil, st4)
-		t5r := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), tg}, []any{alSym("imm-i"), 5}}, st5)
-		st6 := xaAirH2lCloseBlk(
-			xaAirH2lBrTerm(alHead(t5r), hblk, nil, jblk, []any{alHead(t5r)}, src),
-			alTail(t5r),
-		)
-		st7 := xaAirH2lOpenBlk(hblk, nil, nil, st6)
-		rfr := xaAirH2lRefineTag5(xOp, st7)
-		hr := xaAirH2lEmitFresh(
-			"i64",
-			"l.load",
-			[]any{[]any{alSym("imm-type"), "i64"}, alHead(rfr), []any{alSym("imm-i"), -5}},
-			alTail(rfr),
-		)
-		sr := xaAirH2lEmitFresh(
-			"i64",
-			"l.and",
-			[]any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 248}},
-			alTail(hr),
-		)
-		f64r := xaAirH2lEmitFresh(
-			"b1",
-			"l.eq",
-			[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("imm-i"), 216}},
-			alTail(sr),
-		)
-		st8 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(f64r)}, src), alTail(f64r))
-		rr := xaAirH2lEmitIsJoinRes(dstOpt, st8)
-		rv := alHead(rr)
-		return alCons(rv, xaAirH2lOpenBlk(jblk, []any{[]any{rv, "b1", nil}}, nil, alTail(rr)))
+		wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{xOp}, st)
+		wv := alHead(wr)
+		st1 := alTail(wr)
+		if alEq(alHead(spec), alSym("word")) {
+			if (dstOpt == nil) {
+				return xaAirH2lEmitFresh(
+					"b1",
+					"l.eq",
+					[]any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), alTail(spec)}},
+					st1,
+				)
+			} else {
+				return alCons(dstOpt, xaAirH2lEmitDst(
+					dstOpt,
+					"b1",
+					"l.eq",
+					[]any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), alTail(spec)}},
+					nil,
+					st1,
+				))
+			}
+		} else if alEq(alHead(spec), alSym("tag")) {
+			tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st1)
+			tv := alHead(tr)
+			st2 := alTail(tr)
+			if (dstOpt == nil) {
+				return xaAirH2lEmitFresh(
+					"b1",
+					"l.eq",
+					[]any{[]any{alSym("var"), tv}, []any{alSym("imm-i"), alTail(spec)}},
+					st2,
+				)
+			} else {
+				return alCons(dstOpt, xaAirH2lEmitDst(
+					dstOpt,
+					"b1",
+					"l.eq",
+					[]any{[]any{alSym("var"), tv}, []any{alSym("imm-i"), alTail(spec)}},
+					nil,
+					st2,
+				))
+			}
+		} else if alEq(alHead(spec), alSym("list")) {
+			nr := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st1)
+			isNil := alHead(nr)
+			brp := xaAirH2lFreshBlk(alTail(nr))
+			pblk := alHead(brp)
+			brj := xaAirH2lFreshBlk(alTail(brp))
+			jblk := alHead(brj)
+			st2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(isNil, jblk, []any{isNil}, pblk, nil, src), alTail(brj))
+			st3 := xaAirH2lOpenBlk(pblk, nil, nil, st2)
+			tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st3)
+			pr := xaAirH2lEmitFresh(
+				"b1",
+				"l.eq",
+				[]any{[]any{alSym("var"), alHead(tr)}, []any{alSym("imm-i"), 1}},
+				alTail(tr),
+			)
+			st4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(pr)}, src), alTail(pr))
+			rr := xaAirH2lEmitIsJoinRes(dstOpt, st4)
+			rv := alHead(rr)
+			return alCons(rv, xaAirH2lOpenBlk(jblk, []any{[]any{rv, "b1", nil}}, nil, alTail(rr)))
+		} else if alEq(alHead(spec), alSym("subtags")) {
+			tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st1)
+			t5r := xaAirH2lEmitFresh(
+				"b1",
+				"l.eq",
+				[]any{[]any{alSym("var"), alHead(tr)}, []any{alSym("imm-i"), 5}},
+				alTail(tr),
+			)
+			isT5 := alHead(t5r)
+			brh := xaAirH2lFreshBlk(alTail(t5r))
+			hblk := alHead(brh)
+			brj := xaAirH2lFreshBlk(alTail(brh))
+			jblk := alHead(brj)
+			st2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(isT5, hblk, nil, jblk, []any{isT5}, src), alTail(brj))
+			st3 := xaAirH2lOpenBlk(hblk, nil, nil, st2)
+			rfr := xaAirH2lRefineTag5(xOp, st3)
+			hr := xaAirH2lEmitFresh(
+				"i64",
+				"l.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, alHead(rfr), []any{alSym("imm-i"), -5}},
+				alTail(rfr),
+			)
+			sr := xaAirH2lEmitFresh(
+				"i64",
+				"l.and",
+				[]any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 248}},
+				alTail(hr),
+			)
+			st4 := xaAirH2lEmitSubtagLoop(alHead(sr), alTail(spec), jblk, src, alTail(sr))
+			rr := xaAirH2lEmitIsJoinRes(dstOpt, st4)
+			rv := alHead(rr)
+			return alCons(rv, xaAirH2lOpenBlk(jblk, []any{[]any{rv, "b1", nil}}, nil, alTail(rr)))
+		} else {
+			tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), wv}, []any{alSym("imm-i"), 7}}, st1)
+			tg := alHead(tr)
+			fr := xaAirH2lEmitFresh(
+				"b1",
+				"l.eq",
+				[]any{[]any{alSym("var"), tg}, []any{alSym("imm-i"), 0}},
+				alTail(tr),
+			)
+			isFix := alHead(fr)
+			brb := xaAirH2lFreshBlk(alTail(fr))
+			bblk := alHead(brb)
+			br5 := xaAirH2lFreshBlk(alTail(brb))
+			t5blk := alHead(br5)
+			brh := xaAirH2lFreshBlk(alTail(br5))
+			hblk := alHead(brh)
+			brj := xaAirH2lFreshBlk(alTail(brh))
+			jblk := alHead(brj)
+			st2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(isFix, jblk, []any{isFix}, bblk, nil, src), alTail(brj))
+			st3 := xaAirH2lOpenBlk(bblk, nil, nil, st2)
+			bir := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), tg}, []any{alSym("imm-i"), 6}}, st3)
+			st4 := xaAirH2lCloseBlk(
+				xaAirH2lBrTerm(alHead(bir), jblk, []any{alHead(bir)}, t5blk, nil, src),
+				alTail(bir),
+			)
+			st5 := xaAirH2lOpenBlk(t5blk, nil, nil, st4)
+			t5r := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), tg}, []any{alSym("imm-i"), 5}}, st5)
+			st6 := xaAirH2lCloseBlk(
+				xaAirH2lBrTerm(alHead(t5r), hblk, nil, jblk, []any{alHead(t5r)}, src),
+				alTail(t5r),
+			)
+			st7 := xaAirH2lOpenBlk(hblk, nil, nil, st6)
+			rfr := xaAirH2lRefineTag5(xOp, st7)
+			hr := xaAirH2lEmitFresh(
+				"i64",
+				"l.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, alHead(rfr), []any{alSym("imm-i"), -5}},
+				alTail(rfr),
+			)
+			sr := xaAirH2lEmitFresh(
+				"i64",
+				"l.and",
+				[]any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 248}},
+				alTail(hr),
+			)
+			f64r := xaAirH2lEmitFresh(
+				"b1",
+				"l.eq",
+				[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("imm-i"), 216}},
+				alTail(sr),
+			)
+			st8 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(f64r)}, src), alTail(f64r))
+			rr := xaAirH2lEmitIsJoinRes(dstOpt, st8)
+			rv := alHead(rr)
+			return alCons(rv, xaAirH2lOpenBlk(jblk, []any{[]any{rv, "b1", nil}}, nil, alTail(rr)))
+		}
 	}
 }
 
@@ -18772,7 +18863,7 @@ func xaAirH2lEmitListField(off any, xOp any, dst any, st any) any {
 }
 
 // Lower pair access without computing arithmetic metadata, selecting the weakest check needed by the operand facts.
-func xaAirH2lLowerCarCdr(op any, dsts any, origArgs any, args any, attrs any, st any) any {
+func xaAirH2lLowerCarCdr(op any, dsts any, origArgs any, args any, attrs any, valtbl any, blocks any, st any) any {
 	x := alHead(args)
 	o := alHead(origArgs)
 	kmap := xaAirH2lStKmap(st)
@@ -18780,6 +18871,7 @@ func xaAirH2lLowerCarCdr(op any, dsts any, origArgs any, args any, attrs any, st
 	nn := (!(xaAirVGetAttr(attrs, "non-nil") == nil))
 	dst := func() any { if pairp(dsts) { return alHead(alHead(dsts)) }; return nil }()
 	off := func() any { if alEqual(op, "h.car") { return 7 }; return 15 }()
+	xk := xaAirH2lOpKnownKind(x, kmap, valtbl, blocks)
 	kp := alOr(
 		alEqual(alTail(k), "pair"),
 		func() any {
@@ -18807,7 +18899,26 @@ func xaAirH2lLowerCarCdr(op any, dsts any, origArgs any, args any, attrs any, st
 			)
 		},
 	)
-	if (alTruthy(kl) && (!alTruthy(nn))) {
+	if ((!alTruthy(kp)) && (!alTruthy(kl)) && (!(alTruthy(xaAirH2lKindMayBeP(xk, "pair"))))) {
+		if alEqual(xk, "nil") {
+			return xaAirH2lEmitDst(dst, "val", "h.const", []any{[]any{alSym("imm-nil")}}, nil, st)
+		} else {
+			return xaAirH2lEmitFacts(
+				dsts,
+				"call.rt",
+				[]any{
+					[]any{
+						alSym("imm-sym"),
+						func() any { if alEqual(op, "h.car") { return "rt_b_car" }; return "rt_b_cdr" }(),
+					},
+					x,
+				},
+				nil,
+				attrs,
+				st,
+			)
+		}
+	} else if (alTruthy(kl) && (!alTruthy(nn))) {
 		return xaAirH2lEmitListField(off, x, dst, st)
 	} else {
 		return xaAirH2lEmitCarCdr(
@@ -20582,6 +20693,43 @@ func xaAirH2lEmitSkipWs(sOp any, iOp any, knownStr any, knownFix any, dst any, s
 	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st10)
 }
 
+// Inline empty-root fast path for h.map.get when map kind is known and key is statically known non-symbol.
+func xaAirH2lEmitMapGetRaw(mOp any, kOp any, dst any, st any) any {
+	src := xaAirH2lStSrc(st)
+	bre := xaAirH2lFreshBlk(st)
+	eblk := alHead(bre)
+	brs := xaAirH2lFreshBlk(alTail(bre))
+	sblk := alHead(brs)
+	brj := xaAirH2lFreshBlk(alTail(brs))
+	jblk := alHead(brj)
+	rootr := xaAirH2lEmitFresh(
+		"val",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "val"}, mOp, []any{alSym("imm-i"), 11}},
+		alTail(brj),
+	)
+	rwr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{[]any{alSym("var"), alHead(rootr)}}, alTail(rootr))
+	ier := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(rwr)}, []any{alSym("imm-i"), 7}},
+		alTail(rwr),
+	)
+	st1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(ier), eblk, nil, sblk, nil, src), alTail(ier))
+	st2 := xaAirH2lOpenBlk(eblk, nil, nil, st1)
+	nilr := xaAirH2lEmitFresh("val", "h.const", []any{[]any{alSym("imm-nil")}}, st2)
+	st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(nilr)}, src), alTail(nilr))
+	st4 := xaAirH2lOpenBlk(sblk, nil, nil, st3)
+	rvr := xaAirH2lEmitFresh(
+		"val",
+		"call.rt",
+		[]any{[]any{alSym("imm-sym"), "rt_b_map_get_raw"}, mOp, kOp},
+		st4,
+	)
+	st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(rvr)}, src), alTail(rvr))
+	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st5)
+}
+
 // Inline 1-level HAMT root lookup for h.map.get when map kind is known
 func xaAirH2lEmitMapGet(mOp any, kOp any, knownSym any, dst any, st any) any {
 	src := xaAirH2lStSrc(st)
@@ -21460,9 +21608,15 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 				attrs,
 				alTail(wr),
 			)
-		} else if ((!(s1 == nil)) && alTruthy(hasA0) && alEq(xaAirVOpTag(nth(0, args)), alSym("var"))) {
+		} else if ((!(s1 == nil)) &&
+			alTruthy(hasA0) &&
+			alEq(xaAirVOpTag(nth(0, args)), alSym("var")) &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), xaAirH2lStKmap(st0), valtbl, blocks, "string"))) {
 			return xaAirH2lEmitEqualStr(nth(0, args), s1, dst, st0)
-		} else if ((!(s0 == nil)) && alTruthy(hasA1) && alEq(xaAirVOpTag(nth(1, args)), alSym("var"))) {
+		} else if ((!(s0 == nil)) &&
+			alTruthy(hasA1) &&
+			alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(1, args), xaAirH2lStKmap(st0), valtbl, blocks, "string"))) {
 			return xaAirH2lEmitEqualStr(nth(1, args), s0, dst, st0)
 		} else {
 			srr := xaAirH2lEmitFresh("val", "call.rt", alCons([]any{alSym("imm-sym"), "rt_b_equal"}, args), st0)
@@ -21477,7 +21631,7 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 			)
 		}
 	} else if (alEqual(op, "h.car") || alEqual(op, "h.cdr")) {
-		return xaAirH2lLowerCarCdr(op, dsts, origArgs, args, attrs, st0)
+		return xaAirH2lLowerCarCdr(op, dsts, origArgs, args, attrs, valtbl, blocks, st0)
 	} else if (alEqual(op, "h.vec.new") && (xaListLen(args) <= 12)) {
 		return xaAirH2lEmitVecNew(
 			args,
@@ -21536,7 +21690,9 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 	ak1 := func() any { if (ak1h == nil) { return nil }; return alTail(ak1h) }()
 	ak2h := xaAirVGetAttr(attrs, "k2")
 	ak2 := func() any { if (ak2h == nil) { return nil }; return alTail(ak2h) }()
-	if alEqual(op, "h.vec.len") {
+	if (alEqual(op, "h.vec.len") &&
+		alTruthy(hasA0) &&
+		alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "vec"))) {
 		kvn := alOr(
 			xaAirH2lKnownVecNewP(nth(0, args), valtbl),
 			func() any {
@@ -21565,7 +21721,9 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			},
 		)
 		return xaAirH2lEmitVecLen(nth(0, args), dst, kvn, kv, st0)
-	} else if alEqual(op, "h.vec.ref") {
+	} else if (alEqual(op, "h.vec.ref") &&
+		alTruthy(hasA0) &&
+		alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "vec"))) {
 		isI64 := alEqual(xaAirVOpType(nth(1, args), valtbl), "i64")
 		bConst := func() any { if alTruthy(isI64) { return nil }; return xaAirH2lConstFixnum(nth(1, args), valtbl, blocks) }()
 		kfix1 := alOr(
@@ -21603,7 +21761,9 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		)
 		ck := xaAirH2lConstNonnegIdx(nth(1, args), isI64, bConst, 268435454)
 		return xaAirH2lEmitVecRef(nth(0, args), nth(1, args), isI64, kfix1, kvn, kv, ck, dst, st0)
-	} else if alEqual(op, "h.str.len") {
+	} else if (alEqual(op, "h.str.len") &&
+		alTruthy(hasA0) &&
+		alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "string"))) {
 		ks := alOr(
 			alEqual(ak0, "string"),
 			func() any {
@@ -21621,7 +21781,9 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			},
 		)
 		return xaAirH2lEmitStrLen(nth(0, args), dst, ks, st0)
-	} else if alEqual(op, "h.str.byte") {
+	} else if (alEqual(op, "h.str.byte") &&
+		alTruthy(hasA0) &&
+		alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "string"))) {
 		ks := alOr(
 			alEqual(ak0, "string"),
 			func() any {
@@ -21688,7 +21850,17 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 				)
 			},
 		)
-		return xaAirH2lEmitMapGet(nth(0, args), nth(1, args), ksym, dst, st0)
+		maySym := alOr(
+			(!alTruthy(hasA1)),
+			func() any {
+				return xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "symbol")
+			},
+		)
+		if (alTruthy(ksym) || alTruthy(maySym)) {
+			return xaAirH2lEmitMapGet(nth(0, args), nth(1, args), ksym, dst, st0)
+		} else {
+			return xaAirH2lEmitMapGetRaw(nth(0, args), nth(1, args), dst, st0)
+		}
 	} else if (alEqual(op, "h.f64.box") &&
 		(xaListLen(args) == 1) &&
 		alEqual(xaAirVOpType(nth(0, args), valtbl), "f64") &&
@@ -21709,7 +21881,8 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 	} else if (alEqual(op, "h.f64.unbox") &&
 		(xaListLen(args) == 1) &&
 		alEqual(xaAirVOpType(nth(0, args), valtbl), "val") &&
-		alEqual(d0ty, "f64")) {
+		alEqual(d0ty, "f64") &&
+		alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "f64"))) {
 		kf := alOr(
 			alEqual(ak0, "f64"),
 			func() any {
@@ -21753,7 +21926,14 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			(xaListLen(args) == 2) &&
 			alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
-			(!(dst == nil))) {
+			(!(dst == nil)) &&
+			alTruthy(xaAirH2lOpMayBeKindP(
+				nth(1, args),
+				kmap,
+				valtbl,
+				blocks,
+				func() any { if alEqual(cname, "rt_b_i64_vec_len") { return "i64-vec" }; return "f64-vec" }(),
+			))) {
 			kd := func() any { if alEqual(cname, "rt_b_i64_vec_len") { return "i64-vec" }; return "f64-vec" }()
 			return xaAirH2lEmitTvecLen(
 				nth(1, args),
@@ -21763,7 +21943,15 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 				dst,
 				st0,
 			)
-		} else if (!(tvk == nil)) {
+		} else if ((!(tvk == nil)) &&
+			(((!(dst == nil)) && alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st0)))) ||
+				alTruthy(xaAirH2lOpMayBeKindP(
+					nth(1, args),
+					kmap,
+					valtbl,
+					blocks,
+					func() any { if alEq(tvk, alSym("f64")) { return "f64-vec" }; return "i64-vec" }(),
+				)))) {
 			a1 := nth(2, args)
 			c2 := xaAirH2lConstFixnum(a1, valtbl, blocks)
 			kf2 := alOr(
@@ -21860,6 +22048,7 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			(xaListLen(args) == 3) &&
 			alEq(xaAirVOpTag(nth(2, args)), alSym("var")) &&
 			alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "pair")) &&
 			alTruthy(func() any {
 				c := xaAirH2lConstFixnum(nth(1, args), valtbl, blocks)
 				return (pairp(c) && (alTail(c) >= 0) && (alTail(c) <= 3))
@@ -21942,7 +22131,10 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 				return xaAirH2lEmitStrByte(a0, a1, nil, true, kf2, ck, dst, st0)
 			} else if alTruthy(kv) {
 				return xaAirH2lEmitVecRef(a0, a1, nil, kf2, kvn, true, ck, dst, st0)
-			} else if (alEq(xaAirVOpTag(a0), alSym("var")) && alEq(xaAirVOpTag(a1), alSym("var")) && (!(dst == nil))) {
+			} else if (alEq(xaAirVOpTag(a0), alSym("var")) &&
+				alEq(xaAirVOpTag(a1), alSym("var")) &&
+				(!(dst == nil)) &&
+				alTruthy(xaAirH2lOpMayBeKindP(a0, kmap, valtbl, blocks, "vec"))) {
 				return xaAirH2lEmitAtFast(a0, a1, ck, kf2, dst, st0)
 			} else {
 				return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
@@ -21952,7 +22144,8 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
 			alEq(xaAirVOpTag(nth(2, args)), alSym("var")) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
-			alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
+			alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "string"))) {
 			a0 := nth(1, args)
 			a1 := nth(2, args)
 			oa0 := func() any { if (pairp(origArgs) && pairp(alTail(origArgs))) { return nth(1, origArgs) }; return a0 }()
@@ -22026,7 +22219,9 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		} else if ((!(blop == nil)) &&
 			(xaListLen(args) == 3) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
-			alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
+			alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64")) &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "f64"))) {
 			ka := alOr(
 				xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64"),
 				func() any {
@@ -22042,7 +22237,8 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			return xaAirH2lEmitF64Bin(blop, cname, nth(1, args), nth(2, args), ka, kb, dst, facts, attrs, st0)
 		} else if (alEqual(cname, "rt_b_f64_sqrt") &&
 			(xaListLen(args) == 2) &&
-			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
+			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64"))) {
 			ka := alOr(
 				xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64"),
 				func() any {
@@ -22053,7 +22249,9 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		} else if ((!(cpred == nil)) &&
 			(xaListLen(args) == 3) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
-			alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
+			alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64")) &&
+			alTruthy(xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "f64"))) {
 			ka := alOr(
 				xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64"),
 				func() any {

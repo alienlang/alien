@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 26 fns, 0 structs | 19 effectful]
-# effects: spawn=3
+# [Alien pure view (python) | 30 fns, 0 structs | 20 effectful]
+# effects: spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -98,7 +99,7 @@ def acr_supervisor__unlink(p: Pid) -> bool:
 def acr_supervisor__trap_exit(flag: bool) -> bool:
     return acr_supervisor____acr_rt_trap_exit(flag)
 
-# Send an supervision exit signal with reason to target pid p.
+# Send a supervision exit signal with reason to target pid p.
 # !caps: !actors
 def acr_supervisor__exit_actor[A](p: Pid, reason: A) -> bool:
     return acr_supervisor____acr_rt_exit_signal(p, reason)
@@ -112,7 +113,38 @@ def acr_supervisor__sup_spawn_child[F, A](fn: F, args: A) -> Pid:
     send(p, sym("start"))
     return p
 
-# Spawn and link every child spec (list id fn args), returning list of ChildEntry tuples.
+# Check that apply can consume the argument list before starting any actors.
+# local
+def acr_supervisor__sup_proper_list_p[A](xs0: A) -> bool:
+    xs = (sym("xs") if al_num_eq(0, 1) else xs0)
+    if (xs is None):
+        return True
+    elif pairp(xs):
+        return acr_supervisor__sup_proper_list_p(tail(xs))
+    else:
+        return None
+
+# A child spec is exactly three fields, with a callable and proper argument list.
+# local
+def acr_supervisor__sup_child_spec_p[A](spec0: A) -> bool:
+    spec = (sym("spec") if al_num_eq(0, 1) else spec0)
+    match spec:
+        case [_, fn, args]:
+            return (acr_supervisor__sup_proper_list_p(args) if al_truthy(functionp(fn)) else None)
+        case _:
+            return None
+
+# Reject a malformed child spec before starting the supervisor or any of its children.
+# local
+def acr_supervisor__sup_check_child_specs[E](specs: list[E]) -> bool:
+    if (specs is None):
+        return True
+    elif al_truthy(acr_supervisor__sup_child_spec_p(head(specs))):
+        return acr_supervisor__sup_check_child_specs(tail(specs))
+    else:
+        raise RuntimeError("supervisor: child spec must be (list id fn args)")
+
+# Spawn and link every validated child spec (list id fn args), preserving order.
 # local
 # !caps: (!actors !dyn)
 def acr_supervisor__sup_spawn_all[E](specs: list[E], acc: list[AcrSupervisor__ChildEntry[E]]) -> list[AcrSupervisor__ChildEntry[E]]:
@@ -382,16 +414,21 @@ def acr_supervisor__sup_entry[E](parent: Pid, strategy: str, child_specs: list[E
     send(parent, [sym("sup-ready"), self(), acr_supervisor__sup_child_summary(children, None)])
     return acr_supervisor__sup_loop(parent, strategy, children, None, max_restarts, max_seconds)
 
+# Validate the complete child list in the caller, then spawn with the requested notification parent.
+# local
+# !caps: (!io !actors !dyn)
+def acr_supervisor__sup_start[E](parent: Pid, strategy: str, child_specs: list[E], max_restarts: int, max_seconds: int) -> Pid:
+    acr_supervisor__sup_check_child_specs(child_specs)
+    return spawn(
+        (lambda : acr_supervisor__sup_entry(parent, strategy, child_specs, max_restarts, max_seconds)),
+        None
+    )
+
 # Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
 # child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
 # !caps: (!io !actors !dyn)
 def acr_supervisor__start_supervisor_opts[E](strategy: str, child_specs: list[E], max_restarts: int, max_seconds: int) -> Pid:
-    strat = acr_supervisor__sup_check_strategy(strategy)
-    parent = self()
-    return spawn(
-        (lambda : acr_supervisor__sup_entry(parent, strat, child_specs, max_restarts, max_seconds)),
-        None
-    )
+    return acr_supervisor__sup_start(self(), acr_supervisor__sup_check_strategy(strategy), child_specs, max_restarts, max_seconds)
 
 # Start a supervisor actor with a default 60-second sliding restart-intensity window.
 # Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
@@ -399,10 +436,7 @@ def acr_supervisor__start_supervisor_opts[E](strategy: str, child_specs: list[E]
 def acr_supervisor__start_supervisor[S, E](strategy_or_parent: S, child_specs: list[E], max_restarts: int) -> Pid:
     if al_truthy(pidp(strategy_or_parent)):
         parent: Pid = nth(0, [strategy_or_parent, sym("pid")])
-        return spawn(
-            (lambda : acr_supervisor__sup_entry(parent, sym("one-for-one"), child_specs, max_restarts, 60)),
-            None
-        )
+        return acr_supervisor__sup_start(parent, sym("one-for-one"), child_specs, max_restarts, 60)
     elif symbolp(strategy_or_parent):
         return acr_supervisor__start_supervisor_opts(string_to_symbol(str(strategy_or_parent)), child_specs, max_restarts, 60)
     else:

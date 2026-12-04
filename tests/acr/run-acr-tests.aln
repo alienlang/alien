@@ -533,8 +533,11 @@
                                  "t_hunt2a_kill_read_hang"
                                  "t_hunt3a_refcount_cap"
                                  "t_hunt3a_ws_close_code"
-                                 "t_hunt3b_kill_proc_read"))
-             ;; Built with --strict-types: Wave-T7 interop, recv-match TCO, TLS/WS/Dist v2, and ACR lib regressions.
+                                 "t_hunt3b_kill_proc_read"
+                                 "t_hunt14_kill_proc_line"
+                                 "t_hunt14_proc_pgrp"
+                                 "t29_acr_kind_guard_fold"))
+             ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"
                                     "t22_acr_wave_t7_types"
                                     "t26_acr_strict_libs"

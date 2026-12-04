@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 16 fns, 2 structs | 5 effectful]
+// [Alien pure view (go) | 17 fns, 2 structs | 6 effectful]
 package result
 
 // Alien semantics helpers used below
@@ -88,7 +88,7 @@ func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 
 // module result
 
-// export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
+// export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-or-else, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
 // Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 type Option[A any] interface {
@@ -239,6 +239,23 @@ func resultAndThen[Ok any, Ok2 any, Err any](r Result[Ok, Err], f func(Ok) Resul
 		e := __xar_v.Err
 		_ = e
 		return Err[Ok2, Err]{Err: e}
+	}
+	panic("non-exhaustive")
+}
+
+// Recovers from Err with an effect-polymorphic callback, preserving a successful payload unchanged.
+// !caps: !e
+func resultOrElse[Ok any, Err any, Err2 any](r Result[Ok, Err], f func(Err) Result[Ok, Err2]) Result[Ok, Err2] {
+	__xar_m := r
+	if __xar_v, ok := __xar_m.(Ok[Ok, Err]); ok {
+		v := __xar_v.Val
+		_ = v
+		return Ok[Ok, Err2]{Val: v}
+	}
+	if __xar_v, ok := __xar_m.(Err[Ok, Err]); ok {
+		e := __xar_v.Err
+		_ = e
+		return f(e)
 	}
 	panic("non-exhaustive")
 }
