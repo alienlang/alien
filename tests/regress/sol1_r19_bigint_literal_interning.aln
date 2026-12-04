@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; The compiler merges BigInt literals by value, whatever their spelling (leading zeros, quoted, inside #(...)), so eq
+;; holds between them; alien-eval interned by spelling and returned nil for every probe below except the vector pair,
+;; which is never merged in either pipeline.
+
+;; Compares differently spelled BigInt literals with eq.
+(def main ()
+  (list (eq 100000000000000000000 0100000000000000000000)
+        (eq 100000000000000000000 (car '(0100000000000000000000)))
+        (eq -100000000000000000000 -0100000000000000000000)
+        (eq 00000000000000000000123456789012345678901234567890 123456789012345678901234567890)
+        (eq (at '#(0100000000000000000000) 0) 100000000000000000000)
+        (eq 1152921504606846976 01152921504606846976)
+        (eq '#(100000000000000000000) '#(100000000000000000000))))

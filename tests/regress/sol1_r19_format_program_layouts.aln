@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; alien-eval's format-program uses exactly the native 88-column layouts: defun (with () for empty params) is measured on
+;; its header; over-long let, if (3 or 4 elements), while and list/catch-return/progn/and/or blocks break at their minimum
+;; lengths; def, def-, defun-local, par-let, cond and short or under-length forms stay flat. A let whose binding list is
+;; improper also stays flat instead of silently dropping its dotted tail.
+
+;; A 61-column call that pushes every probe past 88 columns.
+(def- w () '(sixty-one-column-call-name-xxxxxxxxxxxx argument-a argument-b))
+
+;; Builds the layout probes around the long call.
+(def- probes ()
+  (let ((b (w)))
+    (list (list 'def 'f '(x) b b) (list 'def- 'f '(x) b b) (list 'defun-local 'f '(x) b b) (list 'defun 'f nil 1)
+          (list 'defun 'f nil b b) (list 'defun 'f '(x)) (list 'while 'c b b) (list 'list b b 1) (list 'list b b)
+          (list 'and b b) (list 'catch-return b b) (list 'progn b b) (list 'par-let (list (list 'a b)) b)
+          (list 'let (list (list 'a b) (list 'c (list 'if b b))) (list 'or b b)) (list 'if b b b) (list 'if b b b b)
+          (list 'cond (list b b)) (list 'let (cons (list 'a b) 'rest) b))))
+
+;; Prints every probe with format-program.
+(def main () (format-program (probes)))

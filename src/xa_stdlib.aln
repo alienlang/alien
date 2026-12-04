@@ -248,7 +248,7 @@
              (totlen (+ (len flat) ind)))
         (cond
           ((<= totlen 88) (xa-std-pr-loop stk (cons flat out) lp rp))
-          ((and (equal hd 'let) (>= n 3) (pairp (nth 1 val)))
+          ((and (equal hd 'let) (>= n 3) (pairp (nth 1 val)) (xa-std-proper-list-p (nth 1 val)))
            (xa-std-pr-let val ind stk out lp rp))
           ((and (equal hd 'if) (equal n 3))
            (xa-std-pr-if val ind stk out lp rp))

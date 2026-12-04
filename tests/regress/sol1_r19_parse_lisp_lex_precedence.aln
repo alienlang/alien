@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; parse-lisp, try-parse-lisp and alien-eval agree on every malformed input: a later unterminated string or |symbol|
+;; takes precedence over an earlier structural error (Unexpected ')', dangling quote, dotted vector), while a quote or bar
+;; hidden in a comment, a string, or the middle of an atom does not.
+
+;; Opaque identity helper keeping each source a runtime value.
+(def- hide ((x any)) -> any x)
+
+;; Returns (parse-lisp-agrees-with-try-parse-lisp . reported-message) for one source.
+(def- probe ((src str)) !try
+  (let ((r1 (try-parse-lisp (hide src)))
+        (r2 (xa-try (lambda () (parse-lisp (hide src))))))
+    (cons (equal r1 r2) (at r1 1))))
+
+;; Runs every precedence probe.
+(def main () !try
+  (list (probe ") \"x")
+        (probe ") |x")
+        (probe "(') \"x")
+        (probe "#(1 . 2) |x")
+        (probe "(a))) \"z")
+        (probe ") ,@|x")
+        (probe ") 'x \"a\\\"")
+        (probe ") ; \"x\n")
+        (probe ") a|b")
+        (probe ") #|x")
+        (probe ") \"ok\" |ok| ; \"")))

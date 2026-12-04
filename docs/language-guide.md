@@ -180,7 +180,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L4830) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L4867) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -189,6 +189,8 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 - `alien-verify` (native certifying formal verifier)
 - `alien-link` (incremental XAO linker & CLI pre-scanner)
 - `alien-lean` (agrees on all constructs except float literals, which fail closed as unmodeled)
+
+The native reader, the embedded stdlib reader (`try-parse-lisp`) and `alien-eval` also report the same syntax error for malformed input: a later unterminated string or `|symbol|` takes precedence over an earlier structural error (`Unexpected ')'`, `Dangling quote before ')'`, a dotted vector literal), so `(parse-lisp ") \"x")` raises `Unterminated string literal` everywhere.
 
 ---
 

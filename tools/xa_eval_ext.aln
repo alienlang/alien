@@ -706,53 +706,60 @@
     (let ((s (cat pad (xae-format-pretty (car xs) ind))))
       (xae-fmt-pretty-items (cdr xs) ind pad (cons s acc)))))
 
-;; 88-column pretty printer for def/let/par-let/if/progn forms matching native format-program.
+;; Prints an empty defun parameter list as `()` (never `nil`), as native format-program does.
+(def- xae-fmt-params (ps) -> str
+  (if (null ps) "()" (xae-format-sexp ps)))
+
+;; Names the native format-program block layout (list >= 4, catch-return/progn >= 2, and/or >= 3 elements) for an
+;; over-long form, or nil when the form keeps its flat text.
+(def- xae-fmt-block-kw (hd (n i64)) -> (? str)
+  (cond
+    ((and (eq hd 'list) (fx>= n 4)) "list")
+    ((and (eq hd 'catch-return) (fx>= n 2)) "catch-return")
+    ((and (eq hd 'progn) (fx>= n 2)) "progn")
+    ((and (eq hd 'and) (fx>= n 3)) "and")
+    ((and (eq hd 'or) (fx>= n 3)) "or")
+    (t nil)))
+
+;; Breaks an over-long proper list of n elements like native format-program (let with a proper binding list, if, while,
+;; block forms); any other head, including def, def-, defun-local and par-let, keeps its flat text.
+(def- xae-format-broken (val (n i64) (ind i64) (flat str)) -> str
+  (let* ((hd (car val))
+         (nind (fx+ ind 2))
+         (pad (cat "\n" (xae-spaces nind))))
+    (cond
+      ((and (eq hd 'let) (fx>= n 3) (pairp (nth 1 val)) (fx>= (xae-proper-list-len-loop (nth 1 val) 0) 0))
+       (let* ((bnds (nth 1 val))
+              (bindind (fx+ ind 6))
+              (bpad (cat "\n" (xae-spaces bindind))))
+         (cat "(let (" (xae-format-pretty (car bnds) bindind) (xae-fmt-pretty-items (cdr bnds) bindind bpad nil) ")"
+              (xae-fmt-pretty-items (cddr val) nind pad nil) ")")))
+      ((and (eq hd 'if) (or (fx= n 3) (fx= n 4)))
+       (cat "(if " (xae-format-pretty (nth 1 val) (fx+ ind 4)) pad (xae-format-pretty (nth 2 val) nind)
+            (if (fx= n 4) (cat pad (xae-format-pretty (nth 3 val) nind)) "") ")"))
+      ((and (eq hd 'while) (fx>= n 3))
+       (cat "(while " (xae-format-pretty (nth 1 val) (fx+ ind 7)) (xae-fmt-pretty-items (cddr val) nind pad nil) ")"))
+      (t
+       (let ((kw (xae-fmt-block-kw hd n)))
+         (if (null kw) flat (cat "(" kw (xae-fmt-pretty-items (cdr val) nind pad nil) ")")))))))
+
+;; 88-column pretty printer with exactly the native format-program layouts: defun (>= 4 elements, `()` for empty
+;; params) is measured on its own header; let, if, while and block forms break only when their flat text is too long.
 (def xae-format-pretty (val (ind i64)) -> str
-  (if (and (pairp val) (or (eq (car val) 'defun) (eq (car val) 'defun-local) (eq (car val) 'def) (eq (car val) 'def-)))
-    (let ((n (xae-proper-list-len-loop val 0)))
-      (if (fx>= n 4)
-        (let* ((kw (str (car val)))
-               (nm (xae-format-sexp (nth 1 val)))
-               (ps (nth 2 val))
-               (pstr (xae-format-sexp ps))
-               (body (cdr (cddr val)))
-               (hdr (cat "(" kw " " nm " " pstr))
-               (flat (cat hdr " " (xae-fmt-list-sep body " " nil) ")")))
-          (if (fx<= (fx+ (len flat) ind) 88)
-            flat
-            (let* ((nind (fx+ ind 2))
-                   (pad (cat "\n" (xae-spaces nind))))
-              (cat hdr (xae-fmt-pretty-items body nind pad nil) ")"))))
-        (xae-format-sexp val)))
-    (let ((flat (xae-format-sexp val)))
-      (if (or (fx<= (fx+ (len flat) ind) 88) (not (pairp val)))
-        flat
-        (let ((n (xae-proper-list-len-loop val 0)))
-          (if (fx< n 0)
-            flat
-            (let* ((hd (car val))
-                   (nind (fx+ ind 2))
-                   (pad (cat "\n" (xae-spaces nind))))
-              (cond
-                ((and (or (eq hd 'let) (eq hd 'par-let)) (fx>= n 3) (pairp (nth 1 val)))
-                 (let* ((kw (str hd))
-                        (bnds (nth 1 val))
-                        (bindind (fx+ ind (if (eq hd 'let) 6 10)))
-                        (bpad (cat "\n" (xae-spaces bindind)))
-                        (first-b (xae-format-pretty (car bnds) bindind))
-                        (rest-b (xae-fmt-pretty-items (cdr bnds) bindind bpad nil))
-                        (body (cddr val)))
-                   (cat "(" kw " (" first-b rest-b ")"
-                                  (xae-fmt-pretty-items body nind pad nil) ")")))
-                ((and (eq hd 'if) (or (fx= n 3) (fx= n 4)))
-                 (let ((tst (xae-format-pretty (nth 1 val) (fx+ ind 4)))
-                       (thn (xae-format-pretty (nth 2 val) nind)))
-                   (if (fx= n 4)
-                     (cat "(if " tst pad thn pad (xae-format-pretty (nth 3 val) nind) ")")
-                     (cat "(if " tst pad thn ")"))))
-                ((and (eq hd 'progn) (fx>= n 2))
-                 (cat "(progn" (xae-fmt-pretty-items (cdr val) nind pad nil) ")"))
-                (t flat)))))))))
+  (let ((n (if (pairp val) (xae-proper-list-len-loop val 0) -1)))
+    (cond
+      ((fx< n 0) (xae-format-sexp val))
+      ((and (eq (car val) 'defun) (fx>= n 4))
+       (let* ((hdr (cat "(defun " (xae-format-sexp (nth 1 val)) " " (xae-fmt-params (nth 2 val))))
+              (body (cdr (cddr val)))
+              (flat (cat hdr " " (xae-fmt-list-sep body " " nil) ")"))
+              (nind (fx+ ind 2)))
+         (if (fx<= (fx+ (len flat) ind) 88)
+           flat
+           (cat hdr (xae-fmt-pretty-items body nind (cat "\n" (xae-spaces nind)) nil) ")"))))
+      (t
+       (let ((flat (xae-format-sexp val)))
+         (if (fx<= (fx+ (len flat) ind) 88) flat (xae-format-broken val n ind flat)))))))
 
 ;; Formats top-level forms separated by blank lines with a single trailing newline.
 (def xae-format-program-loop ((forms (list any)) (acc xae-str-list)) -> str
@@ -998,8 +1005,8 @@
         (10 (xae-parse-attach (sym val) stk kstk qstk rem))
         (else (xae-parse-attach (xae-parse-atom val) stk kstk qstk rem))))))
 
-;; The compiler merges identical string / BigInt literals into one constant, so
-;; (eq "ab" "ab") is t in compiled code: intern literals per source text.
+;; The compiler merges equal string / BigInt literals into one constant, so (eq "ab" "ab") and
+;; (eq 100000000000000000000 0100000000000000000000) are t in compiled code: intern strings by content, BigInts by value.
 (def xae-intern-toks ((toks xae-tagged-list) (m map) (acc xae-tagged-list)) -> xae-tagged-list
   (if (null toks)
     (reverse acc)
@@ -1013,10 +1020,11 @@
              (xae-intern-toks (cdr toks) (put m val val) (cons tok acc))
              (xae-intern-toks (cdr toks) m (cons (cons 4 hit) acc)))))
         ((and (fx= kind 5) (fx>= (len val) 19) (xae-is-int-str val))
-         (let* ((key (list 'big val))
-                (hit (get m key))
-                (n (if (null hit) (int val) hit)))
-           (xae-intern-toks (cdr toks) (if (null hit) (put m key n) m) (cons (cons 4 n) acc))))
+         (let* ((n (int val))
+                (hit (get m n)))
+           (if (null hit)
+             (xae-intern-toks (cdr toks) (put m n n) (cons (cons 4 n) acc))
+             (xae-intern-toks (cdr toks) m (cons (cons 4 hit) acc)))))
         (t (xae-intern-toks (cdr toks) m (cons tok acc)))))))
 
 ;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).

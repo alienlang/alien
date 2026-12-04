@@ -86,7 +86,7 @@
     (cons
       "`val ind stk out lp rp$\n  `let ``hd `car val$$$\n    `let ``n `xa-std-list-len-loop val 0$$$\n      `if `and `equal hd 'defun$ `>= n 4$$\n        `xa-std-pr-defun val ind stk out lp rp$\n        `let ``flat `xa-std-format-sexp val$$$\n          `let ``totlen `+ `string-length flat$ ind$$$\n            `if")
     (cons
-      " `<= totlen 88$\n              `xa-std-pr-loop stk `cons flat out$ lp rp$\n              `if `and `and `equal hd 'let$ `>= n 3$$ `pairp `nth 1 val$$$\n                `xa-std-pr-let val ind stk out lp rp$\n                `if `and `equal hd 'if$ `equal n 3$$\n                  `xa-std-pr-if val ind stk o")
+      " `<= totlen 88$\n              `xa-std-pr-loop stk `cons flat out$ lp rp$\n              `if `and `and `and `equal hd 'let$ `>= n 3$$ `pairp `nth 1 val$$$ `xa-std-proper-list-p `nth 1 val$$$\n                `xa-std-pr-let val ind stk out lp rp$\n                `if `and `equal hd 'if$ `equal n 3$$\n                  `xa-std-pr-if val ind stk o")
     (cons
       "ut lp rp$\n                  `if `and `equal hd 'if$ `equal n 4$$\n                    `xa-std-pr-if val ind stk out lp rp$\n                    `if `and `equal hd 'list$ `>= n 4$$\n                      `xa-std-pr-block \"list\" `cdr val$ ind stk out lp rp$\n                      `if `and `equal hd 'catch")
     (cons

@@ -1,0 +1,71 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; One-reader differential pins for the bytes-skip-ws / bytes-scan-atom / bytes-find-byte reader paths: alien-eval's
+;; try-parse-lisp and parse-lisp must agree byte for byte with the compiled embedded-stdlib and native readers on NUL,
+;; VT, FF and non-UTF-8 atom bytes, CR/TAB separators, EOF comments, |...| bodies, mid-token bars, dots and shebangs.
+
+;; Lowercase hex digits for the printer-independent fingerprint below.
+(def- hexd ((d i64)) -> str (sub "0123456789abcdef" d (fx+ d 1)))
+
+;; Hex-encodes bytes [i, n) of s onto acc in reverse.
+(def- hexs-loop ((s str) (i i64) (n i64) acc)
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((b (byte s i)))
+      (hexs-loop s (fx+ i 1) n (cons (cat (hexd (fxshr b 4)) (hexd (fxand b 15))) acc)))))
+
+;; Hex-encodes a whole string.
+(def- hexs ((s str)) -> str (hexs-loop s 0 (len s) nil))
+
+;; Type-tagged ASCII fingerprint of a read datum, independent of format-sexp.
+(def- fp (x) -> str
+  (cond
+    ((null x) "N")
+    ((eq x t) "T")
+    ((f64p x) (cat "F" (str x)))
+    ((numberp x) (cat "I" (str x)))
+    ((stringp x) (cat "S" (hexs x)))
+    ((symbolp x) (cat "Y" (hexs (str x))))
+    ((pairp x) (cat "(" (fp (car x)) " . " (fp (cdr x)) ")"))
+    ((vecp x) (cat "V[" (string-join (fp-list (vec-to-list x) nil) " ") "]"))
+    (t "?")))
+
+;; Fingerprints each list element.
+(def- fp-list (xs acc)
+  (if (null xs) (reverse acc) (fp-list (cdr xs) (cons (fp (car xs)) acc))))
+
+;; Converts a vector to a list.
+(def- vec-to-list (v) (vtl v (fx- (len v) 1) nil))
+
+;; Collects vector elements from the back.
+(def- vtl (v (i i64) acc) (if (fx< i 0) acc (vtl v (fx- i 1) (cons (at v i) acc))))
+
+;; Joins byte codes and string pieces into one source text.
+(def- src (parts) -> str
+  (bytes-concat (map-parts parts nil)))
+
+;; Maps integers to one-byte strings and keeps strings.
+(def- map-parts (ps acc)
+  (if (null ps) (reverse acc) (map-parts (cdr ps) (cons (if (stringp (car ps)) (car ps) (bytes-byte (car ps))) acc))))
+
+;; Fingerprints try-parse-lisp and checks that parse-lisp raises or returns the same result.
+(def- probe ((s str)) !try
+  (let* ((r1 (try-parse-lisp s))
+         (r2 (xa-try (lambda () (parse-lisp s)))))
+    (cat (if (equal r1 r2) "=" "!") (fp (at r1 0)) ":" (if (eq (at r1 0) 'ok) (fp (at r1 1)) (at r1 1)))))
+
+;; Runs every reader probe.
+(def main () !try
+  (list (probe (src (list "a" 0 "b c")))
+        (probe (src (list 11 "x" 12)))
+        (probe (src (list "(a ; c")))
+        (probe (src (list "x ;; trailing comment, no newline")))
+        (probe (src (list "|a\"b;c" 10 "d|")))
+        (probe (src (list "#(1 #2 3) # #a")))
+        (probe (src (list "'#(a) `(b ,c ,@d)")))
+        (probe (src (list "(a . b) (c .d) (e. f) (g |.| h)")))
+        (probe (src (list "123456789012345678901234567890 -0 +5 1e3 1.e3 -.5")))
+        (probe (src (list 195 169 "t" 195 169 " " 255 " " 128)))
+        (probe (src (list "a" 13 "b" 9 "c")))
+        (probe (src (list "#!shebang ignored" 10 "(x)")))
+        (probe (src (list "(a ,@")))
+        (probe (src (list "(a|b c|)")))))

@@ -4554,6 +4554,43 @@
         (call-void "rt_b_error" 1 av)
         (ret)))
 
+    ;; Lexes src from idx with the parser's token rules (comments, `,@`, delimiters, bare atoms, escapes) and returns
+    ;; 1 or 2 for the first unterminated string or |symbol|, else 0. Allocation-free, so the raw byte pointer is safe.
+    (routine "rt_w1s_pl_lex_tail" ((src val) (idx i64)) -> (i64)
+      (attrs noguard)
+      (let ((slen i64 (load i64 (i64->ptr (- (val->i64 src) 2)) 8))
+            (bp ptr (i64->ptr (+ (- (val->i64 src) 2) 16)))
+            (delim_p ptr (i64->ptr (val->i64 (data "rt_d_w1s_pl_delim"))))
+            (i i64 idx))
+        (while (< i slen)
+          (let ((c i64 (zext i64 (load i8 bp i))))
+            (set! i (+ i 1))
+            (if (== c 59)
+              (while (and (< i slen) (!= (zext i64 (load i8 bp i)) 10))
+                (set! i (+ i 1)))
+              (if (or (== c 34) (== c 124))
+                (progn
+                  (while (and (< i slen) (!= (zext i64 (load i8 bp i)) c))
+                    (set! i (+ i (if (== (zext i64 (load i8 bp i)) 92) 2 1))))
+                  (if (>= i slen) (ret (if (== c 34) 1 2)))
+                  (set! i (+ i 1)))
+                (if (and (== c 44) (< i slen) (== (zext i64 (load i8 bp i)) 64))
+                  (set! i (+ i 1))
+                  (if (== (zext i64 (load i8 delim_p c)) 0)
+                    (while (and (< i slen) (== (zext i64 (load i8 delim_p (zext i64 (load i8 bp i)))) 0))
+                      (set! i (+ i 1)))))))))
+        (ret 0)))
+
+    ;; Raises a structural error found at a ')' unless a later lexical error exists, which takes precedence exactly as in
+    ;; try-parse-lisp and alien-eval, so parse-lisp and try-parse-lisp report byte-identical text.
+    (routine "rt_w1s_pl_err_at" ((msg val) (src val) (idx i64)) -> ()
+      (attrs noguard noreturn)
+      (let ((code i64 (call "rt_w1s_pl_lex_tail" src idx)))
+        (if (== code 1) (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_ustr")))
+        (if (== code 2) (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_ubar")))
+        (call-void "rt_w1s_pl_err" msg)
+        (ret)))
+
     (routine "rt_w1s_parse_lisp_core" ((src val) (as_val i64)) -> (val)
       (if (!= (and (val->i64 src) 7) 2)
         (progn (call-void "rt_err_not_str") (ret (nil))))
@@ -4655,9 +4692,9 @@
                     (progn
                       (set! idx (+ idx 1))
                       (if (== depth 0)
-                        (progn (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_unexp")) (ret (nil))))
+                        (progn (call-void "rt_w1s_pl_err_at" (data "rt_d_w1s_pl_unexp") src idx) (ret (nil))))
                       (if (!= (val->i64 cur_q) 7)
-                        (progn (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_dang")) (ret (nil))))
+                        (progn (call-void "rt_w1s_pl_err_at" (data "rt_d_w1s_pl_dang") src idx) (ret (nil))))
                       (let* ((fl i64 cur_k)
                              (fkind i64 (and fl 3))
                              (dot_penult b1 (!= (and fl 8) 0))
@@ -4675,7 +4712,7 @@
                         (if (== fkind 2)
                           (progn
                             (if dot_penult
-                              (progn (call-void "rt_w1s_pl_err" (data "rt_d_w1s_pl_vdot")) (ret (nil))))
+                              (progn (call-void "rt_w1s_pl_err_at" (data "rt_d_w1s_pl_vdot") src idx) (ret (nil))))
                             (if (== as_val 0)
                               (let ((rev val (call "rt_fbip_reverse" ritems)))
                                 (set! item (call "rt_b_cons" sym_veclit rev)))
@@ -4948,7 +4985,8 @@
                         (set! out (call "rt_b_cons" flat out))
                         (let ((rp_job val (call "rt_b_cons" (i64->val 0) (call "rt_b_cons" (data "rt_d_rparen") (i64->val 0)))))
                           (if (and (== (val->i64 hd) (val->i64 k_let)) (>= n 3)
-                                   (== (and (val->i64 (call "rt_b_cadr" v)) 7) 1))
+                                   (== (and (val->i64 (call "rt_b_cadr" v)) 7) 1)
+                                   (!= (call "rt_w1s_proper_list_p" (call "rt_b_cadr" v)) 0))
                             (let* ((bnds val (call "rt_b_cadr" v))
                                    (body val (call "rt_b_cddr" v))
                                    (bindind i64 (+ ind 6))
