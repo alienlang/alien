@@ -4,17 +4,19 @@
 ;;; Reads:
 ;;;   - bench/results.json
 ;;;   - bench/verify/verif_results.json
+;;;   - bench/acr/conc_bench/results.json
 ;;;
-;;; Generates 5 self-contained publication-grade SVG charts under docs/assets/:
+;;; Generates 6 self-contained publication-grade SVG charts under docs/assets/:
 ;;;   - docs/assets/bench-compile-time.svg
 ;;;   - docs/assets/bench-steady-state.svg
+;;;   - docs/assets/bench-concurrency.svg
 ;;;   - docs/assets/bench-verification.svg
 ;;;   - docs/assets/bench-tokens.svg
 ;;;   - docs/assets/bench-code-and-binary.svg
 ;;;
-;;; Updates delimited BENCH:* marker blocks in README.md and docs/benchmarks.md.
-;;; Validates every generated SVG as well-formed XML with bounds checks, writes
-;;; atomically with symlink/confinement guards, and supports --check.
+;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md, and
+;;; docs/concurrency-guide.md. Validates every generated SVG as well-formed XML with
+;;; bounds checks, writes atomically with symlink/confinement guards, and supports --check.
 
 (import exp.str :as s)
 (import exp.sjson :as j)
@@ -206,6 +208,37 @@
   (if (f64-ge x 1.0)
     (floor-log10-up x 0)
     (floor-log10-down x -1)))
+
+;; Scales positive finite y by exact powers of 2 into [sqrt(0.5), sqrt(2)], tracking exponent k.
+(def- f64-log-reduce-loop (y k)
+  (let ((two64 (f64* 4294967296.0 4294967296.0)))
+    (cond
+      ((f64< y 1.0e-18) (f64-log-reduce-loop (f64* y two64) (fx- k 64)))
+      ((f64< y 1.0e-4) (f64-log-reduce-loop (f64* y 65536.0) (fx- k 16)))
+      ((f64< y 0.7071067811865475) (f64-log-reduce-loop (f64* y 2.0) (fx- k 1)))
+      ((f64> y 1.0e18) (f64-log-reduce-loop (f64/ y two64) (fx+ k 64)))
+      ((f64> y 1.0e4) (f64-log-reduce-loop (f64/ y 65536.0) (fx+ k 16)))
+      ((f64> y 1.4142135623730951) (f64-log-reduce-loop (f64* y 0.5) (fx+ k 1)))
+      (t (cons y k)))))
+
+;; Tail-recursively sums the odd-power atanh series t*(1 + t^2/3 + t^4/5 + ...) to f64 precision.
+(def- atanh-series-loop (t2 term denom iters acc)
+  (if (fx>= iters 12)
+    acc
+    (atanh-series-loop t2 (f64* term t2) (fx+ denom 2) (fx+ iters 1)
+      (f64+ acc (f64/ term (f64 denom))))))
+
+;; Computes base-10 logarithm for positive finite x via power-of-2 reduction and atanh series.
+(def- f64-log10 (x)
+  (if (or (not (f64-finite-p x)) (f64-le x 0.0))
+    (error "f64-log10: expected positive finite f64")
+    (let* ((yk (f64-log-reduce-loop x 0))
+           (y (car yk))
+           (k (cdr yk))
+           (tv (f64/ (f64- y 1.0) (f64+ y 1.0)))
+           (lny (f64* 2.0 (atanh-series-loop (f64* tv tv) tv 1 0 0.0)))
+           (lnx (f64+ lny (f64* (f64 k) 0.6931471805599453))))
+      (f64* lnx 0.4342944819032518))))
 
 ;; Computes base^exp via tail-recursive binary exponentiation over arbitrary-precision integers.
 (def- int-pow-loop (base exp acc)
@@ -514,13 +547,16 @@
     (cat (fmt-f64-dec (f64/ (int->finite-f64 n) 1000.0) 1 nil) "k")
     (str n)))
 
-;; Formats a ratio num/den with trailing "x", or "n/a" if invalid.
+;; Formats a ratio num/den with trailing "x", or "n/a" if invalid or overflowing f64.
 (def- fmt-ratio (num den decimals)
   (let ((n (valid-nonneg-float num))
         (d (valid-pos-float den)))
     (if (or (null n) (null d))
       "n/a"
-      (cat (fmt-f64-dec (f64/ n d) decimals nil) "x"))))
+      (let ((r (f64/ n d)))
+        (if (f64-finite-p r)
+          (cat (fmt-f64-dec r decimals nil) "x")
+          "n/a")))))
 
 ;; Formats percentage reduction (baseline - target) / baseline * 100 as "<N>%" when target < baseline, or nil otherwise.
 (def- fmt-pct-better (target baseline)
@@ -1983,6 +2019,331 @@
                     (text-muted) "\">Source: bench/results.json " (u-mdot) " Python ("
                     (xesc py-ldd) ") is interpreted " (u-mdot)
                     " Erlang is BEAM bytecode (.beam) " (u-mdot) " Decimal SI KB/MB</text>")))
+    (svg-finish (cons foot acc7))))
+
+;; ===========================================================================
+;; Chart 7: 5-Language ACR Concurrency Comparison (2x2 Grid)
+;; ===========================================================================
+
+;; Reads a trimmed non-blank metadata string from conc.meta, or returns default.
+(def- get-conc-meta-str (conc key default)
+  (let* ((meta (j/jget-map conc "meta" (map)))
+         (v (jget-raw meta key)))
+    (if (and (stringp v) (not (s/blank-p v))) (s/trim v) default)))
+
+;; Reads a short language version string from conc.meta.versions, or returns default.
+(def- get-conc-ver (conc key default)
+  (let* ((meta (j/jget-map conc "meta" (map)))
+         (vers (j/jget-map meta "versions" (map)))
+         (v (jget-raw vers key)))
+    (if (and (stringp v) (not (s/blank-p v))) (s/trim v) default)))
+
+;; Reads a positive integer workload parameter from conc.workloads.<wkey>.params, or default.
+(def- get-conc-param-int (conc wkey pkey default)
+  (let* ((ws (j/jget-map conc "workloads" (map)))
+         (w (j/jget-map ws wkey (map)))
+         (params (j/jget-map w "params" (map)))
+         (v (valid-nonneg-int (jget-raw params pkey))))
+    (if (pos-int-p v) v default)))
+
+;; Returns the result map for language lkey inside conc.workloads.<wkey>.results, or an empty map.
+(def- get-conc-result (conc wkey lkey)
+  (let* ((ws (j/jget-map conc "workloads" (map)))
+         (w (j/jget-map ws wkey (map)))
+         (res (j/jget-map w "results" (map))))
+    (j/jget-map res lkey (map))))
+
+;; Reads a strictly positive finite float metric from a concurrency workload result, or nil.
+(def- get-conc-float (conc wkey lkey fkey)
+  (valid-pos-float (jget-raw (get-conc-result conc wkey lkey) fkey)))
+
+;; Reads a non-negative integer metric from a concurrency workload result, or nil.
+(def- get-conc-nonneg-int (conc wkey lkey fkey)
+  (valid-nonneg-int (jget-raw (get-conc-result conc wkey lkey) fkey)))
+
+;; Formats an extreme positive float (>= 1e9) in compact scientific notation for SVG labels.
+(def- conc-fmt-sci (v unit)
+  (let* ((e (f64-floor-log10 v))
+         (m (f64/ v (f64-pow10 e))))
+    (cat (fmt1 m) "e" (str e) " " unit)))
+
+;; Formats a nanosecond latency figure cleanly (1 decimal under 1,000 ns, comma integer under 1e9).
+(def- conc-fmt-ns (v)
+  (cond
+    ((null v) "n/a")
+    ((f64-ge v 1.0e9) (conc-fmt-sci v "ns"))
+    ((f64-ge v 1000.0) (cat (fmt-f64-dec v 0 t) " ns"))
+    (t (cat (fmt1 v) " ns"))))
+
+;; Formats a microsecond latency figure cleanly (2 decimals under 1,000 us, comma integer under 1e9).
+(def- conc-fmt-us (v)
+  (cond
+    ((null v) "n/a")
+    ((f64-ge v 1.0e9) (conc-fmt-sci v "us"))
+    ((f64-ge v 1000.0) (cat (fmt-f64-dec v 0 t) " us"))
+    (t (cat (fmt2 v) " us"))))
+
+;; Formats HTTP throughput in compact req/s notation (1-decimal k suffix at or above 1,000).
+(def- conc-fmt-rps (v)
+  (cond
+    ((null v) "n/a")
+    ((f64-ge v 1.0e9) (conc-fmt-sci v "req/s"))
+    ((f64-ge v 1000.0) (cat (fmt1 (f64/ v 1000.0)) "k req/s"))
+    (t (cat (fmt0 v) " req/s"))))
+
+;; Tests whether num/den is a finite ratio at least 1.0051 (displaying >= 1.01x).
+(def- conc-beats-p (num den)
+  (if (and (pos-f64-p num) (pos-f64-p den))
+    (let ((r (f64/ num den)))
+      (and (f64-finite-p r) (f64-ge r 1.0051) (f64< r 1.0e9)))
+    nil))
+
+;; Appends a parenthesized version tag to a legend label when compact enough to fit safely.
+(def- conc-legend-label (base ver max-len)
+  (if (and (stringp ver) (fx> (len ver) 0) (fx<= (len ver) max-len))
+    (cat base " (" ver ")")
+    base))
+
+;; Collects 5-language rows #(lkey label val color bold) for one concurrency benchmark panel.
+(def- conc-collect-rows (conc wkey fkey specs acc)
+  (if (null specs)
+    (reverse acc)
+    (let* ((sp (car specs))
+           (lkey (at sp 0))
+           (val (get-conc-float conc wkey lkey fkey)))
+      (conc-collect-rows conc wkey fkey (cdr specs)
+        (cons (vec lkey (at sp 1) val (at sp 2) (at sp 3)) acc)))))
+
+;; Extracts all non-nil positive float values from collected concurrency panel rows.
+(def- conc-pos-vals (rows acc)
+  (if (null rows)
+    acc
+    (let ((v (at (car rows) 2)))
+      (conc-pos-vals (cdr rows) (if (pos-f64-p v) (cons v acc) acc)))))
+
+;; Computes normalized bar fraction in [0.0, 1.0] for either log10 or linear scale.
+(def- conc-bar-frac (val is-log scale-lo scale-span)
+  (if (or (null val) (not (f64> val 0.0)) (not (f64> scale-span 0.0)))
+    0.0
+    (let ((raw (if is-log
+                 (f64/ (f64- (f64-log10 val) scale-lo) scale-span)
+                 (f64/ val scale-span))))
+      (f64-max 0.0 (f64-min 1.0 raw)))))
+
+;; Emits all 5 language bar tracks for one concurrency panel onto acc.
+(def- emit-conc-panel-rows (rows idx px panel-y panel-w is-log scale-lo scale-span fmt-fn acc)
+  (if (null rows)
+    acc
+    (let* ((r (car rows))
+           (lbl (at r 1))
+           (v (at r 2))
+           (col (at r 3))
+           (bold (at r 4))
+           (ry (f64+ (f64+ panel-y 58.0) (f64* (f64 idx) 28.0)))
+           (bx (f64+ px 14.0))
+           (bw-max (f64- panel-w 28.0))
+           (fw (if bold "700" "600"))
+           (lcol (if bold (text-primary) (text-secondary)))
+           (vcol (if bold (arm-color "alien_pure") (text-primary)))
+           (ty (f64+ ry 5.5))
+           (th 9.5)
+           (vstr (funcall fmt-fn v))
+           (acc1 (push-lines
+                   (list
+                     (cat "  <text x=\"" (fmt1 bx) "\" y=\"" (fmt1 ry)
+                          "\" font-size=\"10.8\" font-weight=\"" fw "\" fill=\"" lcol
+                          "\">" (xesc lbl) "</text>")
+                     (cat "  <text x=\"" (fmt1 (f64+ bx bw-max)) "\" y=\"" (fmt1 ry)
+                          "\" text-anchor=\"end\" font-size=\"10.8\" font-weight=\"700\" fill=\""
+                          vcol "\">" (xesc vstr) "</text>")
+                     (cat "  <rect x=\"" (fmt1 bx) "\" y=\"" (fmt1 ty) "\" width=\"" (fmt1 bw-max)
+                          "\" height=\"" (fmt1 th) "\" rx=\"3\" fill=\"" (grid-color) "\"/>"))
+                   acc))
+           (acc2 (if (and (pos-f64-p v) (f64> scale-span 0.0))
+                   (let* ((frac (conc-bar-frac v is-log scale-lo scale-span))
+                          (fill-w (f64-max 4.0 (f64-min bw-max (f64* frac bw-max)))))
+                     (cons (cat "  <rect x=\"" (fmt1 bx) "\" y=\"" (fmt1 ty)
+                                "\" width=\"" (fmt1 fill-w) "\" height=\"" (fmt1 th)
+                                "\" rx=\"3\" fill=\"" col "\"/>")
+                           acc1))
+                   acc1)))
+      (emit-conc-panel-rows (cdr rows) (fx+ idx 1) px panel-y panel-w
+        is-log scale-lo scale-span fmt-fn acc2))))
+
+;; Joins percentage-faster comparison pairs using "faster than" for the lead item and "vs" after.
+(def- format-faster-pairs (pairs first-p acc)
+  (if (null pairs)
+    (string-join (reverse acc) (cat " " (u-mdot) " "))
+    (let* ((pr (car pairs))
+           (seg (cat (car pr) (if first-p " faster than " " vs ") (cdr pr))))
+      (format-faster-pairs (cdr pairs) nil (cons seg acc)))))
+
+;; Builds a dynamic percent-faster callout badge for a lower-is-better latency panel, or nil.
+(def- conc-lower-badge (al go erl c rust)
+  (if (not (pos-f64-p al))
+    nil
+    (let* ((cr-pair (cond
+                      ((and (pos-f64-p c) (pos-f64-p rust)) (cons (f64-min c rust) "C/Rust"))
+                      ((pos-f64-p c) (cons c "C"))
+                      ((pos-f64-p rust) (cons rust "Rust"))
+                      (t nil)))
+           (p-go (fmt-pct-better al go))
+           (p-erl (fmt-pct-better al erl))
+           (p-cr (if (null cr-pair) nil (fmt-pct-better al (car cr-pair))))
+           (ps1 (if (null p-cr) nil (list (cons p-cr (cdr cr-pair)))))
+           (ps2 (if (null p-erl) ps1 (cons (cons p-erl "Erlang") ps1)))
+           (pairs (if (null p-go) ps2 (cons (cons p-go "Go") ps2))))
+      (if (null pairs) nil (format-faster-pairs pairs t nil)))))
+
+;; Builds a dynamic multiplier callout badge for the higher-is-better HTTP keep-alive panel, or nil.
+(def- conc-http-badge (al go erl)
+  (if (not (pos-f64-p al))
+    nil
+    (let* ((p2 (if (conc-beats-p al erl)
+                 (list (cat (fmt-ratio al erl 2) " Erlang"))
+                 nil))
+           (parts (if (conc-beats-p al go)
+                    (cons (cat (fmt-ratio al go 2) " Go net/http") p2)
+                    p2)))
+      (if (null parts)
+        nil
+        (cat (string-join parts (cat " " (u-mdot) " ")) " (actor isolation)")))))
+
+;; Emits one complete concurrency panel card with frame, 5 bars, and optional bottom badge.
+(def- emit-conc-panel (px py panel-w panel-h title subtitle rows is-log log-floor fmt-fn badge acc)
+  (let* ((acc1 (emit-panel-frame px py panel-w panel-h title subtitle acc))
+         (vals (conc-pos-vals rows nil))
+         (scale-pair
+           (cond
+             ((null vals) (cons 0.0 0.0))
+             (is-log
+              (let* ((vmin (list-min-f64 vals))
+                     (vmax (list-max-f64 vals))
+                     (log-lo (f64-min (f64-log10 log-floor)
+                               (f64- (f64-log10 vmin) 0.3010299956639812)))
+                     (log-hi (f64-max (f64+ log-lo 1.0)
+                               (f64+ (f64-log10 vmax) 0.146128035678238))))
+                (cons log-lo (f64- log-hi log-lo))))
+             (t (cons 0.0 (list-max-f64 vals)))))
+         (acc2 (emit-conc-panel-rows rows 0 px py panel-w is-log
+                 (car scale-pair) (cdr scale-pair) fmt-fn acc1)))
+    (if (null badge)
+      acc2
+      (emit-two-panel-badge px py panel-w panel-h "9.5" badge acc2))))
+
+;; Builds Chart 7: 2x2 5-language concurrency comparison (Alien ACR vs Go, Erlang, C, and Rust).
+(def- build-svg-concurrency (conc)
+  (let* ((w 820)
+         (h 586)
+         (meta (j/jget-map conc "meta" (map)))
+         (workers-v (valid-nonneg-int (jget-raw meta "workers")))
+         (workers (if (pos-int-p workers-v) workers-v 4))
+         (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
+         (runs (if (pos-int-p runs-v) runs-v 3))
+         (commit (get-conc-meta-str conc "alien_commit" ""))
+         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (go-ver (get-conc-ver conc "go" ""))
+         (erl-ver (get-conc-ver conc "erlang" ""))
+         (lang-specs (list
+                       (vec "alien" "Alien ACR" (arm-color "alien_pure") t)
+                       (vec "go" "Go" (arm-color "go") nil)
+                       (vec "erl" "Erlang" (arm-color "erlang") nil)
+                       (vec "c" "C" (arm-color "c_o2") nil)
+                       (vec "rust" "Rust" (arm-color "rust_o") nil)))
+         (legend-arms (list
+                        (vec "alien_pure" "Alien ACR (--acr -O2)")
+                        (vec "go" (conc-legend-label "Go" go-ver 10))
+                        (vec "erlang" (conc-legend-label "Erlang" erl-ver 9))
+                        (vec "c_o2" "C (pthreads/epoll)")
+                        (vec "rust_o" "Rust (std)")))
+         (pp-rows (conc-collect-rows conc "pingpong" "ns_per_hop" lang-specs nil))
+         (ht-rows (conc-collect-rows conc "http_ka" "req_per_sec" lang-specs nil))
+         (rg-rows (conc-collect-rows conc "ring" "ns_per_hop" lang-specs nil))
+         (ch-rows (conc-collect-rows conc "churn" "us_per_actor" lang-specs nil))
+         (has-any (or (not (null (conc-pos-vals pp-rows nil)))
+                      (not (null (conc-pos-vals ht-rows nil)))
+                      (not (null (conc-pos-vals rg-rows nil)))
+                      (not (null (conc-pos-vals ch-rows nil)))))
+         (mdot-sep (cat " " (u-mdot) " "))
+         (sub-txt (if has-any
+                    (cat "W=" (str workers) " workers" mdot-sep
+                         "Median of " (str runs) " runs" mdot-sep
+                         "Stdlib-only (0 external packages)"
+                         (if chk-ok (cat mdot-sep "Verified identical checksums") ""))
+                    "Concurrency data unavailable (run ./bench/acr/conc_bench/run_conc_bench.sh to populate)"))
+         (title "Concurrency Comparison (Alien ACR vs. Go, Erlang, C & Rust)")
+         (desc "Four-panel comparison of actor ping-pong, HTTP/1.1 keep-alive throughput, 1,000-actor ring, and actor churn across Alien ACR, Go, Erlang, C, and Rust.")
+         (acc0 (svg-header-rev w h title desc))
+         (acc1 (push-lines
+                 (list
+                   (cat "  <text x=\"22\" y=\"29\" font-size=\"15.5\" font-weight=\"700\" fill=\""
+                        (text-primary) "\">" (xesc title) "</text>")
+                   (cat "  <text x=\"22\" y=\"46\" font-size=\"11.2\" fill=\"" (text-secondary)
+                        "\">" (xesc sub-txt) "</text>"))
+                 acc0))
+         (acc2 (emit-legend-loop legend-arms (list 168 144 164 160 110) 22.0 65.0 "10.8" acc1))
+         (acc3 (cons (cat "  <line x1=\"22\" y1=\"76\" x2=\"" (str (- w 22))
+                          "\" y2=\"76\" stroke=\"" (grid-color) "\" stroke-width=\"1\"/>")
+                     acc2))
+         (panel-w 382.0)
+         (panel-h 226.0)
+         (p1 22.0)
+         (p2 416.0)
+         (y1 86.0)
+         (y2 326.0)
+         (pp-rounds (get-conc-param-int conc "pingpong" "rounds" 100000))
+         (pp-hops (get-conc-param-int conc "pingpong" "hops" (* pp-rounds 2)))
+         (pp-sub (cat (fmt-count-short pp-rounds) " rounds (" (fmt-count-short pp-hops)
+                      " hops)" mdot-sep "Log scale" mdot-sep "Lower is better"))
+         (pp-badge (conc-lower-badge
+                     (get-conc-float conc "pingpong" "alien" "ns_per_hop")
+                     (get-conc-float conc "pingpong" "go" "ns_per_hop")
+                     (get-conc-float conc "pingpong" "erl" "ns_per_hop")
+                     (get-conc-float conc "pingpong" "c" "ns_per_hop")
+                     (get-conc-float conc "pingpong" "rust" "ns_per_hop")))
+         (acc4 (emit-conc-panel p1 y1 panel-w panel-h "Actor Ping-Pong (ns/hop)" pp-sub
+                 pp-rows t 10.0 conc-fmt-ns pp-badge acc3))
+         (ht-clients (get-conc-param-int conc "http_ka" "clients" 64))
+         (ht-reqs (get-conc-param-int conc "http_ka" "reqs_per_client" 200))
+         (ht-sub (cat (str ht-clients) " clients x " (str ht-reqs) " reqs"
+                      mdot-sep "Linear scale" mdot-sep "Higher is better"))
+         (ht-badge (conc-http-badge
+                     (get-conc-float conc "http_ka" "alien" "req_per_sec")
+                     (get-conc-float conc "http_ka" "go" "req_per_sec")
+                     (get-conc-float conc "http_ka" "erl" "req_per_sec")))
+         (acc5 (emit-conc-panel p2 y1 panel-w panel-h "HTTP/1.1 Keep-Alive (req/s)" ht-sub
+                 ht-rows nil 0.0 conc-fmt-rps ht-badge acc4))
+         (rg-n (get-conc-param-int conc "ring" "n" 1000))
+         (rg-m (get-conc-param-int conc "ring" "m" 100))
+         (rg-hops (get-conc-param-int conc "ring" "hops" (* rg-n rg-m)))
+         (rg-title (cat (s/fmt-commas rg-n) "-Actor Ring (ns/hop)"))
+         (rg-sub (cat "N=" (s/fmt-commas rg-n) ", M=" (s/fmt-commas rg-m)
+                      " (" (fmt-count-short rg-hops) " hops)"
+                      mdot-sep "Log scale" mdot-sep "Lower is better"))
+         (rg-badge (conc-lower-badge
+                     (get-conc-float conc "ring" "alien" "ns_per_hop")
+                     (get-conc-float conc "ring" "go" "ns_per_hop")
+                     (get-conc-float conc "ring" "erl" "ns_per_hop")
+                     (get-conc-float conc "ring" "c" "ns_per_hop")
+                     (get-conc-float conc "ring" "rust" "ns_per_hop")))
+         (acc6 (emit-conc-panel p1 y2 panel-w panel-h rg-title rg-sub
+                 rg-rows t 10.0 conc-fmt-ns rg-badge acc5))
+         (ch-n (get-conc-param-int conc "churn" "n" 10000))
+         (ch-sub (cat (s/fmt-commas ch-n) " spawn+reply+exit"
+                      mdot-sep "Log scale" mdot-sep "Lower is better"))
+         (ch-badge (conc-lower-badge
+                     (get-conc-float conc "churn" "alien" "us_per_actor")
+                     (get-conc-float conc "churn" "go" "us_per_actor")
+                     (get-conc-float conc "churn" "erl" "us_per_actor")
+                     (get-conc-float conc "churn" "c" "us_per_actor")
+                     (get-conc-float conc "churn" "rust" "us_per_actor")))
+         (acc7 (emit-conc-panel p2 y2 panel-w panel-h "Actor Churn (us/actor)" ch-sub
+                 ch-rows t 0.5 conc-fmt-us ch-badge acc6))
+         (fan-n (get-conc-param-int conc "fanout" "green_n" 50000))
+         (commit-tag (if (fx> (len commit) 0) (cat " (" commit ")") ""))
+         (foot (cat "  <text x=\"22\" y=\"572.0\" font-size=\"9.8\" fill=\"" (text-muted)
+                    "\">Source: bench/acr/conc_bench/results.json" (xesc commit-tag) mdot-sep
+                    (fmt-count-short fan-n) " live fanout &amp; VmHWM RSS in table below</text>")))
     (svg-finish (cons foot acc7))))
 
 ;; ===========================================================================
@@ -3500,6 +3861,402 @@
       "\n")))
 
 ;; ===========================================================================
+;; Markdown Builders (9-10): 5-Language ACR Concurrency Table & Summary
+;; ===========================================================================
+
+;; Collects strictly positive float values from a list of optional floats.
+(def- filter-pos-f64 (xs acc)
+  (if (null xs)
+    acc
+    (let ((v (car xs)))
+      (filter-pos-f64 (cdr xs) (if (pos-f64-p v) (cons v acc) acc)))))
+
+;; Returns the minimum strictly positive float across xs, or nil when none exist.
+(def- conc-min-pos (xs)
+  (let ((vs (filter-pos-f64 xs nil)))
+    (if (null vs) nil (list-min-f64 vs))))
+
+;; Returns the maximum strictly positive float across xs, or nil when none exist.
+(def- conc-max-pos (xs)
+  (let ((vs (filter-pos-f64 xs nil)))
+    (if (null vs) nil (list-max-f64 vs))))
+
+;; Tests whether optional float v matches target best within tiny rounding tolerance.
+(def- conc-near-p (v best)
+  (and (pos-f64-p v) (pos-f64-p best)
+       (f64-le (f64-abs (f64- v best)) (f64-max 1.0e-9 (f64* best 1.0e-9)))))
+
+;; Formats a latency table cell "<metric> (<wall> ms)", bolding the metric when it leads the row.
+(def- conc-lat-cell (conc wkey lkey fkey dec best)
+  (let ((mv (get-conc-float conc wkey lkey fkey))
+        (ms (get-conc-float conc wkey lkey "elapsed_ms")))
+    (if (null mv)
+      "n/a"
+      (let* ((ms-part (if (null ms) "" (cat " (" (fmt2c ms) " ms)")))
+             (mstr (fmt-f64-dec mv dec t))
+             (mfmt (if (conc-near-p mv best) (cat "**" mstr "**") mstr)))
+        (cat mfmt ms-part)))))
+
+;; Formats a fanout table cell with wall time, peak VmHWM, KB/actor, and N or OS-limit label.
+(def- conc-fanout-cell (conc lkey best-green)
+  (let* ((res (get-conc-result conc "fanout" lkey))
+         (ms (valid-pos-float (jget-raw res "elapsed_ms")))
+         (rss0 (valid-nonneg-int (jget-raw res "vmhwm_kb")))
+         (rss (if (pos-int-p rss0) rss0 nil))
+         (kpa (valid-pos-float (jget-raw res "kb_per_actor")))
+         (nv (valid-nonneg-int (jget-raw res "n")))
+         (os-lim (eq (jget-bool-tri res "os_thread_limit") 'true)))
+    (if (and (null ms) (null rss))
+      "n/a"
+      (let* ((ms-s (if (null ms) "n/a" (cat (fmt2c ms) " ms")))
+             (rss-s (if (null rss) "n/a" (cat (s/fmt-commas rss) " KB")))
+             (lead (cat ms-s " / " rss-s))
+             (lead-fmt (if (and (not os-lim) (conc-near-p ms best-green))
+                         (cat "**" lead "**")
+                         lead))
+             (n-tag
+               (cond
+                 ((pos-int-p nv)
+                  (cat "N=" (fmt-count-short nv) (if os-lim " OS-limit" "")))
+                 (os-lim "OS-limit")
+                 (t "")))
+             (d2 (if (fx> (len n-tag) 0) (list n-tag) nil))
+             (d1 (if (null kpa) d2 (cons (cat (fmt2 kpa) " KB/act") d2))))
+        (if (null d1)
+          lead-fmt
+          (cat lead-fmt " (" (string-join d1 ", ") ")"))))))
+
+;; Formats an http_ka table cell with throughput req/s, p50/p99 us latency, and server VmHWM.
+(def- conc-http-cell (conc lkey best-rps)
+  (let* ((res (get-conc-result conc "http_ka" lkey))
+         (rps (valid-pos-float (jget-raw res "req_per_sec")))
+         (p50 (valid-pos-float (jget-raw res "p50_us")))
+         (p99 (valid-pos-float (jget-raw res "p99_us")))
+         (rss (valid-nonneg-int (jget-raw res "server_vmhwm_kb"))))
+    (if (null rps)
+      "n/a"
+      (let* ((rps-s (fmt1c rps))
+             (rps-fmt (if (conc-near-p rps best-rps) (cat "**" rps-s "**") rps-s))
+             (lat-s (if (and (not (null p50)) (not (null p99)))
+                      (cat (fmt1c p50) " / " (fmt1c p99) " us")
+                      nil))
+             (rss-s (if (pos-int-p rss) (cat (s/fmt-commas rss) " KB") nil))
+             (p2 (if (null rss-s) nil (list rss-s)))
+             (parts (if (null lat-s) p2 (cons lat-s p2))))
+        (if (null parts)
+          rps-fmt
+          (cat rps-fmt " (" (string-join parts ", ") ")"))))))
+
+;; Formats a compact integer speedup ratio ("85x" at or above 10, else "2.47x") for prose.
+(def- conc-fmt-speedup (num den)
+  (let ((r (f64/ num den)))
+    (if (f64-ge r 10.0)
+      (cat (fmt0 r) "x")
+      (cat (fmt2 r) "x"))))
+
+;; Builds the CONCURRENCY_TABLE Markdown block covering all 5 ACR workloads and checksums.
+(def- build-concurrency-table (conc)
+  (let* ((meta (j/jget-map conc "meta" (map)))
+         (workers-v (valid-nonneg-int (jget-raw meta "workers")))
+         (workers (if (pos-int-p workers-v) workers-v 4))
+         (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
+         (runs (if (pos-int-p runs-v) runs-v 3))
+         (commit (get-conc-meta-str conc "alien_commit" ""))
+         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (go-ver (get-conc-ver conc "go" ""))
+         (erl-ver (get-conc-ver conc "erlang" ""))
+         (go-hdr (if (fx> (len go-ver) 0) (cat "Go (`" go-ver "`)") "Go"))
+         (erl-hdr (if (fx> (len erl-ver) 0) (cat "Erlang (`" erl-ver "`)") "Erlang"))
+         (pp-rounds (get-conc-param-int conc "pingpong" "rounds" 100000))
+         (pp-hops (get-conc-param-int conc "pingpong" "hops" (* pp-rounds 2)))
+         (rg-n (get-conc-param-int conc "ring" "n" 1000))
+         (rg-m (get-conc-param-int conc "ring" "m" 100))
+         (rg-hops (get-conc-param-int conc "ring" "hops" (* rg-n rg-m)))
+         (ch-n (get-conc-param-int conc "churn" "n" 10000))
+         (ch-batch (get-conc-param-int conc "churn" "batch" 64))
+         (ht-c (get-conc-param-int conc "http_ka" "clients" 64))
+         (ht-r (get-conc-param-int conc "http_ka" "reqs_per_client" 200))
+         (ht-tot (get-conc-param-int conc "http_ka" "total_reqs" (* ht-c ht-r)))
+         (pp-best (conc-min-pos
+                    (list (get-conc-float conc "pingpong" "alien" "ns_per_hop")
+                          (get-conc-float conc "pingpong" "go" "ns_per_hop")
+                          (get-conc-float conc "pingpong" "erl" "ns_per_hop")
+                          (get-conc-float conc "pingpong" "c" "ns_per_hop")
+                          (get-conc-float conc "pingpong" "rust" "ns_per_hop"))))
+         (rg-best (conc-min-pos
+                    (list (get-conc-float conc "ring" "alien" "ns_per_hop")
+                          (get-conc-float conc "ring" "go" "ns_per_hop")
+                          (get-conc-float conc "ring" "erl" "ns_per_hop")
+                          (get-conc-float conc "ring" "c" "ns_per_hop")
+                          (get-conc-float conc "ring" "rust" "ns_per_hop"))))
+         (fn-best (conc-min-pos
+                    (list (if (eq (jget-bool-tri (get-conc-result conc "fanout" "alien") "os_thread_limit") 'true)
+                            nil (get-conc-float conc "fanout" "alien" "elapsed_ms"))
+                          (if (eq (jget-bool-tri (get-conc-result conc "fanout" "go") "os_thread_limit") 'true)
+                            nil (get-conc-float conc "fanout" "go" "elapsed_ms"))
+                          (if (eq (jget-bool-tri (get-conc-result conc "fanout" "erl") "os_thread_limit") 'true)
+                            nil (get-conc-float conc "fanout" "erl" "elapsed_ms")))))
+         (ch-best (conc-min-pos
+                    (list (get-conc-float conc "churn" "alien" "us_per_actor")
+                          (get-conc-float conc "churn" "go" "us_per_actor")
+                          (get-conc-float conc "churn" "erl" "us_per_actor")
+                          (get-conc-float conc "churn" "c" "us_per_actor")
+                          (get-conc-float conc "churn" "rust" "us_per_actor"))))
+         (ht-best (conc-max-pos
+                    (list (get-conc-float conc "http_ka" "alien" "req_per_sec")
+                          (get-conc-float conc "http_ka" "go" "req_per_sec")
+                          (get-conc-float conc "http_ka" "erl" "req_per_sec")
+                          (get-conc-float conc "http_ka" "c" "req_per_sec")
+                          (get-conc-float conc "http_ka" "rust" "req_per_sec"))))
+         (rows
+           (list
+             (cat "| Workload | Metric | **Alien ACR** | " go-hdr " | " erl-hdr
+                  " | C (`pthreads`/`epoll`) | Rust (`std`) |")
+             "|---|---|---:|---:|---:|---:|---:|"
+             (cat "| `pingpong` (`" (fmt-count-short pp-rounds) "` rounds / `" (fmt-count-short pp-hops)
+                  "` hops) | ns/hop (wall ms) | "
+                  (conc-lat-cell conc "pingpong" "alien" "ns_per_hop" 2 pp-best) " | "
+                  (conc-lat-cell conc "pingpong" "go" "ns_per_hop" 2 pp-best) " | "
+                  (conc-lat-cell conc "pingpong" "erl" "ns_per_hop" 2 pp-best) " | "
+                  (conc-lat-cell conc "pingpong" "c" "ns_per_hop" 2 pp-best) " | "
+                  (conc-lat-cell conc "pingpong" "rust" "ns_per_hop" 2 pp-best) " |")
+             (cat "| `ring` (`N=" (s/fmt-commas rg-n) "`, `M=" (s/fmt-commas rg-m) "` / `"
+                  (fmt-count-short rg-hops) "` hops) | ns/hop (wall ms) | "
+                  (conc-lat-cell conc "ring" "alien" "ns_per_hop" 2 rg-best) " | "
+                  (conc-lat-cell conc "ring" "go" "ns_per_hop" 2 rg-best) " | "
+                  (conc-lat-cell conc "ring" "erl" "ns_per_hop" 2 rg-best) " | "
+                  (conc-lat-cell conc "ring" "c" "ns_per_hop" 2 rg-best) " | "
+                  (conc-lat-cell conc "ring" "rust" "ns_per_hop" 2 rg-best) " |")
+             (cat "| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | "
+                  (conc-fanout-cell conc "alien" fn-best) " | "
+                  (conc-fanout-cell conc "go" fn-best) " | "
+                  (conc-fanout-cell conc "erl" fn-best) " | "
+                  (conc-fanout-cell conc "c" fn-best) " | "
+                  (conc-fanout-cell conc "rust" fn-best) " |")
+             (cat "| `churn` (`N=" (s/fmt-commas ch-n) "`, `batch=" (str ch-batch)
+                  "`) | us/actor (wall ms) | "
+                  (conc-lat-cell conc "churn" "alien" "us_per_actor" 2 ch-best) " | "
+                  (conc-lat-cell conc "churn" "go" "us_per_actor" 2 ch-best) " | "
+                  (conc-lat-cell conc "churn" "erl" "us_per_actor" 2 ch-best) " | "
+                  (conc-lat-cell conc "churn" "c" "us_per_actor" 2 ch-best) " | "
+                  (conc-lat-cell conc "churn" "rust" "us_per_actor" 2 ch-best) " |")
+             (cat "| `http_ka` (`" (str ht-c) "x" (str ht-r) "` = `" (s/fmt-commas ht-tot)
+                  "` reqs) | req/s (`p50` / `p99` us, server VmHWM) | "
+                  (conc-http-cell conc "alien" ht-best) " | "
+                  (conc-http-cell conc "go" ht-best) " | "
+                  (conc-http-cell conc "erl" ht-best) " | "
+                  (conc-http-cell conc "c" ht-best) " | "
+                  (conc-http-cell conc "rust" ht-best) " |")))
+         (pp-chk (get-conc-param-int conc "pingpong" "expected_checksum" 0))
+         (rg-chk (get-conc-param-int conc "ring" "expected_checksum" 0))
+         (fg-chk (get-conc-param-int conc "fanout" "expected_green_checksum" 0))
+         (fo-chk (get-conc-param-int conc "fanout" "expected_os_checksum" 0))
+         (ch-chk (get-conc-param-int conc "churn" "expected_checksum" 0))
+         (ht-chk (get-conc-param-int conc "http_ka" "expected_checksum" 0))
+         (fan-gn (get-conc-param-int conc "fanout" "green_n" 50000))
+         (fan-on (get-conc-param-int conc "fanout" "os_thread_n" 1000))
+         (chk-note
+           (if (and chk-ok (> pp-chk 0) (> rg-chk 0) (> fg-chk 0) (> ch-chk 0) (> ht-chk 0))
+             (let ((ctag (if (fx> (len commit) 0) (cat ", commit `" commit "`") ""))
+                   (os-chk-part
+                     (if (> fo-chk 0)
+                       (cat " / `" (str fo-chk) "` (`N=" (s/fmt-commas fan-on) "` OS-limit)")
+                       "")))
+               (list ""
+                     (cat "Verified bit-for-bit identical checksums across all 5 languages (`W="
+                          (str workers) "` workers, median of " (str runs)
+                          " runs, stdlib-only with zero external packages" ctag "): "
+                          "`pingpong=" (str pp-chk) "`, `ring=" (str rg-chk) "`, `fanout="
+                          (str fg-chk) "` (`N=" (s/fmt-commas fan-gn) "`)" os-chk-part
+                          ", `churn=" (str ch-chk) "`, `http_ka=" (str ht-chk) "`.")))
+             nil)))
+    (string-join (append rows chk-note) "\n")))
+
+;; Builds the CONCURRENCY_SUMMARY narrative paragraph shared by README.md and docs/benchmarks.md.
+(def- build-concurrency-summary (conc)
+  (let* ((meta (j/jget-map conc "meta" (map)))
+         (workers-v (valid-nonneg-int (jget-raw meta "workers")))
+         (workers (if (pos-int-p workers-v) workers-v 4))
+         (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
+         (runs (if (pos-int-p runs-v) runs-v 3))
+         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (pp-a (get-conc-float conc "pingpong" "alien" "ns_per_hop"))
+         (pp-g (get-conc-float conc "pingpong" "go" "ns_per_hop"))
+         (pp-e (get-conc-float conc "pingpong" "erl" "ns_per_hop"))
+         (pp-c (get-conc-float conc "pingpong" "c" "ns_per_hop"))
+         (pp-r (get-conc-float conc "pingpong" "rust" "ns_per_hop"))
+         (pp-rss (get-conc-nonneg-int conc "pingpong" "alien" "vmhwm_kb"))
+         (ht-a (get-conc-float conc "http_ka" "alien" "req_per_sec"))
+         (ht-g (get-conc-float conc "http_ka" "go" "req_per_sec"))
+         (ht-e (get-conc-float conc "http_ka" "erl" "req_per_sec"))
+         (rg-a (get-conc-float conc "ring" "alien" "ns_per_hop"))
+         (rg-g (get-conc-float conc "ring" "go" "ns_per_hop"))
+         (rg-e (get-conc-float conc "ring" "erl" "ns_per_hop"))
+         (ch-a (get-conc-float conc "churn" "alien" "us_per_actor"))
+         (ch-e (get-conc-float conc "churn" "erl" "us_per_actor"))
+         (ch-c (get-conc-float conc "churn" "c" "us_per_actor"))
+         (ch-r (get-conc-float conc "churn" "rust" "us_per_actor"))
+         (fn-n (get-conc-nonneg-int conc "fanout" "alien" "n"))
+         (fn-kpa-a (get-conc-float conc "fanout" "alien" "kb_per_actor"))
+         (fn-kpa-g (get-conc-float conc "fanout" "go" "kb_per_actor"))
+         (fn-kpa-e (get-conc-float conc "fanout" "erl" "kb_per_actor"))
+         (fn-c-os (if (eq (jget-bool-tri (get-conc-result conc "fanout" "c") "os_thread_limit") 'true)
+                    (get-conc-nonneg-int conc "fanout" "c" "n")
+                    nil))
+         (fn-r-os (if (eq (jget-bool-tri (get-conc-result conc "fanout" "rust") "os_thread_limit") 'true)
+                    (get-conc-nonneg-int conc "fanout" "rust" "n")
+                    nil))
+         (pp-wins4 (if (conc-beats-p pp-r pp-a)
+                     (list (cat "**" (conc-fmt-speedup pp-r pp-a) "** faster than Rust `std`"))
+                     nil))
+         (pp-wins3 (if (conc-beats-p pp-c pp-a)
+                     (cons (cat "**" (conc-fmt-speedup pp-c pp-a) "** faster than C pthreads") pp-wins4)
+                     pp-wins4))
+         (pp-wins2 (if (conc-beats-p pp-e pp-a)
+                     (cons (cat "**" (conc-fmt-speedup pp-e pp-a) "** faster than Erlang") pp-wins3)
+                     pp-wins3))
+         (pp-wins (if (conc-beats-p pp-g pp-a)
+                    (cons (cat "**" (conc-fmt-speedup pp-g pp-a) "** faster than Go") pp-wins2)
+                    pp-wins2))
+         (pp-rss-s (if (pos-int-p pp-rss)
+                     (cat ", at `" (fmt-bytes-si (* pp-rss 1000) nil) "` VmHWM")
+                     ""))
+         (pp-leads (and (pos-f64-p pp-a)
+                        (or (pos-f64-p pp-g) (pos-f64-p pp-e) (pos-f64-p pp-c) (pos-f64-p pp-r))
+                        (or (null pp-g) (f64< pp-a pp-g))
+                        (or (null pp-e) (f64< pp-a pp-e))
+                        (or (null pp-c) (f64< pp-a pp-c))
+                        (or (null pp-r) (f64< pp-a pp-r))))
+         (cl-pp (if (pos-f64-p pp-a)
+                  (let ((win-s (if (null pp-wins)
+                                 ""
+                                 (cat " (" (join-oxford pp-wins) pp-rss-s ")"))))
+                    (cat (if pp-leads "leads `pingpong` at **" "runs `pingpong` at **")
+                         (conc-fmt-ns pp-a) "/hop**" win-s))
+                  nil))
+         (ht-w2 (if (conc-beats-p ht-a ht-e)
+                  (list (cat "**" (fmt-ratio ht-a ht-e 2) "** Erlang"))
+                  nil))
+         (ht-wins (if (conc-beats-p ht-a ht-g)
+                    (cons (cat "**" (fmt-ratio ht-a ht-g 2) "** Go `net/http`") ht-w2)
+                    ht-w2))
+         (cl-ht (if (pos-f64-p ht-a)
+                  (let ((win-s (if (null ht-wins)
+                                 ""
+                                 (cat " (" (string-join ht-wins " and ")
+                                      " with full actor-per-connection isolation)"))))
+                    (cat "delivers **" (conc-fmt-rps ht-a) "** on HTTP/1.1 keep-alive" win-s))
+                  nil))
+         (rg-beats-erl (and (pos-f64-p rg-a) (pos-f64-p rg-e) (f64> rg-e rg-a)))
+         (ch-beats-erl (and (pos-f64-p ch-a) (pos-f64-p ch-e) (f64> ch-e ch-a)))
+         (rc-has-rg (pos-f64-p rg-a))
+         (rc-has-ch (pos-f64-p ch-a))
+         (erl-in-verb (cond
+                        ((and rc-has-rg rc-has-ch) (and rg-beats-erl ch-beats-erl))
+                        (rc-has-rg rg-beats-erl)
+                        (rc-has-ch ch-beats-erl)
+                        (t nil)))
+         (rg-part (if rc-has-rg
+                    (let* ((vs-erl (if rg-beats-erl
+                                     (cat "`" (fmt1 rg-a) "` vs "
+                                          (if erl-in-verb "" "Erlang ")
+                                          "`" (fmt1 rg-e) " ns/hop`")
+                                     (cat "`" (fmt1 rg-a) " ns/hop`")))
+                           (vs-go (cond
+                                    ((conc-beats-p rg-g rg-a)
+                                     (cat ", **" (conc-fmt-speedup rg-g rg-a) "** faster than Go"))
+                                    ((and (pos-f64-p rg-g) (f64> rg-g rg-a))
+                                     ", matching Go")
+                                    ((and (pos-f64-p rg-g) (f64-ge rg-a rg-g))
+                                     (let ((pct (f64* (f64/ (f64- rg-a rg-g) rg-g) 100.0)))
+                                       (if (and (f64-finite-p pct) (f64-le pct 50.5))
+                                         (let ((gap (round-even-int pct)))
+                                           (cond
+                                             ((= gap 0) ", matching Go")
+                                             ((and (>= gap 1) (<= gap 50))
+                                              (cat ", within " (str gap) "% of Go"))
+                                             (t "")))
+                                         "")))
+                                    (t ""))))
+                      (cat "`ring` (" vs-erl vs-go ")"))
+                    nil))
+         (ch-part (if rc-has-ch
+                    (let* ((vs-erl (if ch-beats-erl
+                                     (cat "`" (fmt2 ch-a) "` vs "
+                                          (if erl-in-verb "" "Erlang ")
+                                          "`" (fmt2 ch-e) " us/actor`")
+                                     (cat "`" (fmt2 ch-a) " us/actor`")))
+                           (c-win (and (pos-f64-p ch-c)
+                                       (let ((r (f64/ ch-c ch-a)))
+                                         (and (f64-finite-p r) (f64-ge r 1.051) (f64< r 1.0e9)))))
+                           (r-win (and (pos-f64-p ch-r)
+                                       (let ((r (f64/ ch-r ch-a)))
+                                         (and (f64-finite-p r) (f64-ge r 1.051) (f64< r 1.0e9)))))
+                           (vs-cr (cond
+                                    ((and c-win r-win)
+                                     (let* ((lo-s (fmt1 (f64/ (f64-min ch-c ch-r) ch-a)))
+                                            (hi-s (fmt1 (f64/ (f64-max ch-c ch-r) ch-a))))
+                                       (if (equal lo-s hi-s)
+                                         (cat ", **" lo-s "x** faster than C/Rust")
+                                         (cat ", **" lo-s "x" (u-ndash) hi-s "x** faster than C/Rust"))))
+                                    (c-win
+                                     (cat ", **" (fmt1 (f64/ ch-c ch-a)) "x** faster than C"))
+                                    (r-win
+                                     (cat ", **" (fmt1 (f64/ ch-r ch-a)) "x** faster than Rust"))
+                                    (t ""))))
+                      (cat "`churn` (" vs-erl vs-cr ")"))
+                    nil))
+         (cl-rc (cond
+                  ((and rc-has-rg rc-has-ch)
+                   (cat (if erl-in-verb "beats Erlang on both " "runs ")
+                        rg-part " and " ch-part))
+                  (rc-has-rg
+                   (cat (if erl-in-verb "beats Erlang on " "runs ") rg-part))
+                  (rc-has-ch
+                   (cat (if erl-in-verb "beats Erlang on " "runs ") ch-part))
+                  (t nil)))
+         (cl-fn (if (pos-int-p fn-n)
+                  (let* ((os-clause
+                           (cond
+                             ((and (pos-int-p fn-c-os) (pos-int-p fn-r-os))
+                              (if (= fn-c-os fn-r-os)
+                                (cat "where C/Rust hit OS-thread limits at `"
+                                     (s/fmt-commas fn-c-os) "`")
+                                (cat "where C/Rust hit OS-thread limits at `"
+                                     (s/fmt-commas fn-c-os) "`/`" (s/fmt-commas fn-r-os) "`")))
+                             ((pos-int-p fn-c-os)
+                              (cat "where C hits OS-thread limits at `" (s/fmt-commas fn-c-os) "`"))
+                             ((pos-int-p fn-r-os)
+                              (cat "where Rust hits OS-thread limits at `" (s/fmt-commas fn-r-os) "`"))
+                             (t nil)))
+                         (rss-clause
+                           (if (and (pos-f64-p fn-kpa-a) (pos-f64-p fn-kpa-g) (pos-f64-p fn-kpa-e))
+                             (cat "Go and Erlang use `" (fmt2 fn-kpa-g) "` and `"
+                                  (fmt2 fn-kpa-e) " KB/actor` vs Alien's `" (fmt2 fn-kpa-a)
+                                  " KB/actor` guarded stacks")
+                             nil))
+                         (fn-paren
+                           (cond
+                             ((and (not (null os-clause)) (not (null rss-clause)))
+                              (cat " (" os-clause ", while " rss-clause ")"))
+                             ((not (null os-clause)) (cat " (" os-clause ")"))
+                             ((not (null rss-clause)) (cat " (" rss-clause ")"))
+                             (t ""))))
+                    (cat "scales to `" (s/fmt-commas fn-n) "` simultaneously live actors on "
+                         (str workers) " workers" fn-paren))
+                  nil))
+         (c4 (if (null cl-fn) nil (list cl-fn)))
+         (c3 (if (null cl-rc) c4 (cons cl-rc c4)))
+         (c2 (if (null cl-ht) c3 (cons cl-ht c3)))
+         (clauses (if (null cl-pp) c2 (cons cl-pp c2))))
+    (if (null clauses)
+      "Concurrency benchmark summary is unavailable (run `./bench/acr/conc_bench/run_conc_bench.sh` to populate)."
+      (cat "On `W=" (str workers) "` workers (median of " (str runs)
+           " runs, zero external packages"
+           (if chk-ok ", verified identical checksums" "")
+           "), Alien ACR (`--acr -O2`) " (join-oxford clauses) "."))))
+
+;; ===========================================================================
 ;; Marker Block Replacement, Safe Confinement, Atomic Write & Diff Reporting
 ;; ===========================================================================
 
@@ -3852,14 +4609,16 @@
         r
         (preflight-safe-outputs (cdr outputs) root)))))
 
-;; Generates all 5 SVG charts and all 8 Markdown marker blocks purely (caller guards with single-depth xa-try).
-(def- generate-all-artifacts (assets-dir results verif)
+;; Generates all 6 SVG charts and all 10 Markdown marker blocks purely (caller guards with single-depth xa-try).
+(def- generate-all-artifacts (assets-dir results verif conc)
   (let ((svg-outputs
           (list
             (cons (sh/path-join assets-dir "bench-compile-time.svg")
                   (build-svg-compile-time results))
             (cons (sh/path-join assets-dir "bench-steady-state.svg")
                   (build-svg-steady-state results))
+            (cons (sh/path-join assets-dir "bench-concurrency.svg")
+                  (build-svg-concurrency conc))
             (cons (sh/path-join assets-dir "bench-verification.svg")
                   (build-svg-verification verif))
             (cons (sh/path-join assets-dir "bench-tokens.svg")
@@ -3867,19 +4626,21 @@
             (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
                   (build-svg-code-and-binary results))))
         (blocks
-          (put (put (put (put (put (put (put (put (map)
+          (put (put (put (put (put (put (put (put (put (put (map)
             "HIGHLIGHTS_SPEED" (build-highlights-speed results))
             "HIGHLIGHTS_TOKENS" (build-highlights-tokens results))
             "HEADLINE_TABLE" (build-headline-table results verif))
             "STEADY_SUMMARY" (build-steady-summary results))
             "STEADY_TABLE" (build-steady-table results))
+            "CONCURRENCY_SUMMARY" (build-concurrency-summary conc))
+            "CONCURRENCY_TABLE" (build-concurrency-table conc))
             "VERIF_TABLE" (build-verif-table verif))
             "TOKEN_TABLE" (build-token-table results))
             "CODE_TABLE" (build-code-table results))))
     (cons svg-outputs blocks)))
 
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
-(def- run-update (root results-path verif-path require-verif check-mode quiet) (!io !fs !exec !try)
+(def- run-update (root results-path verif-path require-verif conc-path require-conc check-mode quiet) (!io !fs !exec !try)
   (if (not (sh/file-p results-path))
     (progn
       (print-err (cat "ERROR: benchmark results not found: " results-path))
@@ -3894,58 +4655,70 @@
                        (t (cons 'ok (map))))))
           (if (not (eq (car ver-r) 'ok))
             (progn (print-err (cdr ver-r)) 1)
-            (let* ((results (cdr res-r))
-                   (verif (cdr ver-r))
-                   (assets-dir (sh/path-join root "docs/assets"))
-                   (gen-tr (xa-try (lambda () (generate-all-artifacts assets-dir results verif)))))
-              (if (not (eq (at gen-tr 0) 'ok))
-                (progn (print-err (cat "ERROR: generation failed: " (str (at gen-tr 1)))) 1)
-                (let* ((svg-outputs (car (at gen-tr 1)))
-                       (blocks (cdr (at gen-tr 1)))
-                       (vr (validate-all-svgs svg-outputs)))
-                  (if (not (eq (car vr) 'ok))
-                    (progn (print-err (cat "ERROR: SVG validation failed: " (cdr vr))) 1)
-                    (let* ((md-targets
-                             (list
-                               (cons (sh/path-join root "README.md")
-                                     (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
-                                           "HEADLINE_TABLE" "STEADY_SUMMARY"))
-                               (cons (sh/path-join root "docs/benchmarks.md")
-                                     (list "STEADY_SUMMARY" "STEADY_TABLE"
-                                           "VERIF_TABLE" "TOKEN_TABLE" "CODE_TABLE"))))
-                           (md-r (build-md-outputs md-targets blocks nil)))
-                      (if (not (eq (car md-r) 'ok))
-                        (progn (print-err (cdr md-r)) 1)
-                        (let* ((all-outputs (append svg-outputs (cdr md-r)))
-                               (total-n (length all-outputs)))
-                          (if check-mode
-                            (let ((stale-cnt (run-check-loop all-outputs root quiet 0)))
-                              (if (> stale-cnt 0)
-                                (progn
-                                  (if (not quiet)
-                                    (print-err
-                                      (cat "[FAIL] " (str stale-cnt)
-                                           " benchmark doc/chart file(s) out of date. Run `./scripts/update-bench-docs.aln` (or `make update-bench-docs`)."))
-                                    nil)
-                                  1)
-                                (progn
-                                  (if (not quiet)
-                                    (print (cat "[OK] All " (str total-n)
-                                                " benchmark output files (SVG charts and Markdown) are up to date."))
-                                    nil)
-                                  0)))
-                            (let ((pf-r (preflight-safe-outputs all-outputs root)))
-                              (if (not (eq (car pf-r) 'ok))
-                                (progn (print-err (cat "ERROR: " (cdr pf-r))) 1)
-                                (let ((wr (run-write-loop all-outputs root quiet 0)))
-                                  (if (not (eq (car wr) 'ok))
-                                    (progn (print-err (cat "ERROR: " (cdr wr))) 1)
-                                    (let ((changed (cdr wr)))
+            (let ((conc-r (cond
+                            ((sh/file-p conc-path) (load-json-object conc-path "concurrency results"))
+                            ((or require-conc (sys-stat conc-path))
+                             (cons 'err (cat "ERROR: concurrency results not found or not a regular file: " conc-path)))
+                            (t (cons 'ok (map))))))
+              (if (not (eq (car conc-r) 'ok))
+                (progn (print-err (cdr conc-r)) 1)
+                (let* ((results (cdr res-r))
+                       (verif (cdr ver-r))
+                       (conc (cdr conc-r))
+                       (assets-dir (sh/path-join root "docs/assets"))
+                       (gen-tr (xa-try (lambda () (generate-all-artifacts assets-dir results verif conc)))))
+                  (if (not (eq (at gen-tr 0) 'ok))
+                    (progn (print-err (cat "ERROR: generation failed: " (str (at gen-tr 1)))) 1)
+                    (let* ((svg-outputs (car (at gen-tr 1)))
+                           (blocks (cdr (at gen-tr 1)))
+                           (vr (validate-all-svgs svg-outputs)))
+                      (if (not (eq (car vr) 'ok))
+                        (progn (print-err (cat "ERROR: SVG validation failed: " (cdr vr))) 1)
+                        (let* ((md-targets
+                                 (list
+                                   (cons (sh/path-join root "README.md")
+                                         (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
+                                               "HEADLINE_TABLE" "STEADY_SUMMARY"
+                                               "CONCURRENCY_SUMMARY"))
+                                   (cons (sh/path-join root "docs/benchmarks.md")
+                                         (list "STEADY_SUMMARY" "STEADY_TABLE"
+                                               "CONCURRENCY_TABLE" "CONCURRENCY_SUMMARY"
+                                               "VERIF_TABLE" "TOKEN_TABLE" "CODE_TABLE"))
+                                   (cons (sh/path-join root "docs/concurrency-guide.md")
+                                         (list "CONCURRENCY_TABLE"))))
+                               (md-r (build-md-outputs md-targets blocks nil)))
+                          (if (not (eq (car md-r) 'ok))
+                            (progn (print-err (cdr md-r)) 1)
+                            (let* ((all-outputs (append svg-outputs (cdr md-r)))
+                                   (total-n (length all-outputs)))
+                              (if check-mode
+                                (let ((stale-cnt (run-check-loop all-outputs root quiet 0)))
+                                  (if (> stale-cnt 0)
+                                    (progn
                                       (if (not quiet)
-                                        (print (cat "[PASS] Benchmark docs updated (" (str changed)
-                                                    " changed, " (str (- total-n changed)) " unchanged)."))
+                                        (print-err
+                                          (cat "[FAIL] " (str stale-cnt)
+                                               " benchmark doc/chart file(s) out of date. Run `./scripts/update-bench-docs.aln` (or `make update-bench-docs`)."))
                                         nil)
-                                      0)))))))))))))))))))
+                                      1)
+                                    (progn
+                                      (if (not quiet)
+                                        (print (cat "[OK] All " (str total-n)
+                                                    " benchmark output files (SVG charts and Markdown) are up to date."))
+                                        nil)
+                                      0)))
+                                (let ((pf-r (preflight-safe-outputs all-outputs root)))
+                                  (if (not (eq (car pf-r) 'ok))
+                                    (progn (print-err (cat "ERROR: " (cdr pf-r))) 1)
+                                    (let ((wr (run-write-loop all-outputs root quiet 0)))
+                                      (if (not (eq (car wr) 'ok))
+                                        (progn (print-err (cat "ERROR: " (cdr wr))) 1)
+                                        (let ((changed (cdr wr)))
+                                          (if (not quiet)
+                                            (print (cat "[PASS] Benchmark docs updated (" (str changed)
+                                                        " changed, " (str (- total-n changed)) " unchanged)."))
+                                            nil)
+                                          0)))))))))))))))))))))
 
 ;; Standalone CLI entrypoint for scripts/update-bench-docs.aln.
 (def xa-cli-main () (!io !fs !exec !try)
@@ -3953,6 +4726,7 @@
                   (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
                   (list "results" 'str nil nil "Path to bench/results.json")
                   (list "verify-results" 'str nil nil "Path to verification results JSON (the default file is optional)")
+                  (list "conc-results" 'str nil nil "Path to ACR concurrency results JSON (the default file is optional)")
                   (list "check" 'flag nil nil "Exit 0 if all SVGs and Markdown marker blocks are up to date; exit 1 if stale")
                   (list "quiet" 'flag nil nil "Suppress routine status output")))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
@@ -3984,13 +4758,20 @@
                       (raw-ver (if (null (get opts "verify-results"))
                                  (sh/path-join root "bench/verify/verif_results.json")
                                  (get opts "verify-results")))
+                      (raw-conc (if (null (get opts "conc-results"))
+                                  (sh/path-join root "bench/acr/conc_bench/results.json")
+                                  (get opts "conc-results")))
                       (res-r (resolve-path-strict raw-res))
-                      (ver-r (resolve-path-strict raw-ver)))
+                      (ver-r (resolve-path-strict raw-ver))
+                      (conc-r (resolve-path-strict raw-conc)))
                  (cond
                    ((not (eq (car res-r) 'ok))
                     (progn (print-err (cat "ERROR: " (cdr res-r))) 1))
                    ((not (eq (car ver-r) 'ok))
                     (progn (print-err (cat "ERROR: " (cdr ver-r))) 1))
+                   ((not (eq (car conc-r) 'ok))
+                    (progn (print-err (cat "ERROR: " (cdr conc-r))) 1))
                    (t
                     (run-update root (cdr res-r) (cdr ver-r) (not (null (get opts "verify-results")))
+                      (cdr conc-r) (not (null (get opts "conc-results")))
                       (get opts "check") (get opts "quiet")))))))))))))

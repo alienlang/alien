@@ -927,9 +927,15 @@
          (f4 (chk (and (fx= (at r3 0) 1) (s/contains (at r3 2) diag)
                        (fx= (at r4 0) 1) (s/contains (at r4 2) diag))
                "update-bench-docs rejects missing and non-regular explicit verification files" f3))
+         (r4b (sh/exec-env env-base (append bench (list "--check" "--conc-results" missing)) ""))
+         (r4c (sh/exec-env env-base (append bench (list "--check" "--conc-results" tdir)) ""))
+         (cdiag "concurrency results not found or not a regular file")
+         (f4b (chk (and (fx= (at r4b 0) 1) (s/contains (at r4b 2) cdiag)
+                        (fx= (at r4c 0) 1) (s/contains (at r4c 2) cdiag))
+                "update-bench-docs rejects missing and non-regular explicit concurrency files" f4))
          (r5 (sh/exec-env env-base (append bench (list "--check")) "")))
-    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "7 benchmark output files"))
-         "update-bench-docs counts charts plus Markdown files, not seven SVGs" f4)))
+    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "9 benchmark output files"))
+         "update-bench-docs counts charts plus Markdown files, not nine SVGs" f4b)))
 
 ;; Assemble real sources in scratch and compare the fresh output with the Makefile aggregate.
 (def- run-assemble-parity ((alien str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
