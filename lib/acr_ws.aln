@@ -576,50 +576,62 @@
   ;; 6. RFC 6455 Wire Frame Encoding & Decoding (Masking, 7/16/64-bit Lengths)
   ;; ---------------------------------------------------------------------------
 
-  ;; Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
-  (def- xor-mask-tail ((data str) (end i64) (stop i64) (mask4 str) (acc (list str))) -> (list str)
+  ;; Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
+  (def- xor-mask-tail ((data str) (base i64) (end i64) (stop i64) (mask4 str) (acc (list str))) -> (list str)
     (if (fx= end stop)
       acc
       (let ((i (fx- end 1)))
-        (xor-mask-tail data i stop mask4
-          (cons (bytes-byte (fxxor (byte data i) (byte mask4 (fxand i 3)))) acc)))))
+        (xor-mask-tail data base i stop mask4
+          (cons (bytes-byte (fxxor (byte data (fx+ base i)) (byte mask4 (fxand i 3)))) acc)))))
 
-  ;; XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
-  (def- xor-mask-words ((data str) (end i64) (mask-u32 i64) (acc (list str))) -> str
+  ;; XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
+  ;; without a reversal; returns the chunk list.
+  (def- xor-mask-words ((data str) (base i64) (end i64) (mask-u32 i64) (acc (list str))) -> (list str)
     (if (fx= end 0)
-      (bytes-concat acc)
+      acc
       (let* ((i (fx- end 8))
-             (lo (bytes-u32 (fxxor (bytes-u32-at data i) mask-u32)))
-             (hi (bytes-u32 (fxxor (bytes-u32-at data (fx+ i 4)) mask-u32))))
-        (xor-mask-words data i mask-u32 (cons lo (cons hi acc))))))
+             (lo (bytes-u32 (fxxor (bytes-u32-at data (fx+ base i)) mask-u32)))
+             (hi (bytes-u32 (fxxor (bytes-u32-at data (fx+ base (fx+ i 4))) mask-u32))))
+        (xor-mask-words data base i mask-u32 (cons lo (cons hi acc))))))
+
+  ;; RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
+  ;; list (masking is relative to the payload start, so base only selects where the payload lies).
+  (def- ws-xor-mask-chunks ((data str) (base i64) (n i64) (mask4 str)) -> (list str)
+    (let ((aligned (fxand n -8)))
+      (if (fx= n 0)
+        nil
+        (xor-mask-words data base aligned (bytes-u32-at mask4 0)
+          (xor-mask-tail data base n aligned mask4 nil)))))
 
   ;; Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
   (def- ws-xor-mask ((data str) (mask4 str)) -> str
-    (let* ((n (len data))
-           (aligned (fxand n -8)))
-      (if (fx= n 0)
-        ""
-        (xor-mask-words data aligned (bytes-u32-at mask4 0)
-          (xor-mask-tail data n aligned mask4 nil)))))
+    (if (fx= (len data) 0)
+      ""
+      (bytes-concat (ws-xor-mask-chunks data 0 (len data) mask4))))
 
-  ;; Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
+  ;; Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
+  (def- ws-len-hdr ((plen i64) (mbit i64)) -> str
+    (cond
+      ((fx<= plen 125)
+       (bytes-byte (fxor mbit plen)))
+      ((fx<= plen 65535)
+       (cat (bytes-byte (fxor mbit 126)) (bytes-u16-be plen)))
+      (t
+       (cat (bytes-byte (fxor mbit 127))
+            (bytes-u32-be (fxshr plen 32))
+            (bytes-u32-be (fxand plen 4294967295))))))
+
+  ;; Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true); a masked frame is
+  ;; assembled in one concatenation of the header and the masked payload chunks.
   (def- encode-ws-frame ((opcode i64) (fin bool) (masked-p bool) (mask4 str) (payload str)) -> str
     (let* ((b0 (fxor (if fin 128 0) (fxand opcode 15)))
-           (plen (len payload))
-           (mbit (if masked-p 128 0))
-           (len-hdr (cond
-                      ((fx<= plen 125)
-                       (bytes-byte (fxor mbit plen)))
-                      ((fx<= plen 65535)
-                       (cat (bytes-byte (fxor mbit 126)) (bytes-u16-be plen)))
-                      (t
-                       (cat (bytes-byte (fxor mbit 127))
-                            (bytes-u32-be (fxshr plen 32))
-                            (bytes-u32-be (fxand plen 4294967295))))))
-           (body (if masked-p (ws-xor-mask payload mask4) payload)))
+           (plen (len payload)))
       (if masked-p
-        (cat (bytes-byte b0) len-hdr mask4 body)
-        (cat (bytes-byte b0) len-hdr body))))
+        (bytes-concat
+          (cons (bytes-byte b0)
+            (cons (ws-len-hdr plen 128)
+              (cons mask4 (ws-xor-mask-chunks payload 0 plen mask4)))))
+        (cat (bytes-byte b0) (ws-len-hdr plen 0) payload))))
 
   ;; Return t if byte b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF).
   (def- utf8-cont-p ((b i64)) -> bool
@@ -706,13 +718,12 @@
   (def- ws-valid-opcode-p ((op i64)) -> bool
     (or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 8) (fx= op 9) (fx= op 10)))
 
-  ;; Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
-  ;; Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
-  ;; Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
+  ;; Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code under the IANA
+  ;; WebSocket Close Code registry: 1000-1003, 1007-1014 (assigned), and 3000-4999 (registered/private use).
+  ;; Rejects 0-999, 1004-1006 and 1015 (reserved, MUST NOT appear on the wire), unassigned 1016-2999, and 5000+.
   (def- ws-valid-close-code-p ((code i64)) -> bool
     (or (and (fx>= code 1000) (fx<= code 1003))
-        (and (fx>= code 1007) (fx<= code 1011))
-        (and (fx>= code 1012) (fx<= code 2999) (not (fx= code 1015)))
+        (and (fx>= code 1007) (fx<= code 1014))
         (and (fx>= code 3000) (fx<= code 4999))))
 
   ;; Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes.
@@ -731,10 +742,76 @@
          (WsFrameOk fin rsv opcode nil raw buf1))
         (_ (WsFrameEof)))))
 
+  ;; Payload length of a frame whose header starts buf when it passes every check read-one-frame applies (the
+  ;; 7/16/64-bit forms, minimal encoding, 64-bit MSB clear, max-frame-bytes), else -1; ext is the extended-length
+  ;; byte count (0, 2 or 8) and buf holds at least 2 + ext bytes.
+  (def- ws-fast-plen ((buf str) (len7 i64) (ext i64) (max-frame-bytes i64)) -> i64
+    (cond
+      ((fx= ext 0) (if (fx> len7 max-frame-bytes) -1 len7))
+      ((fx= ext 2)
+       (let ((plen (u16-be-at buf 2)))
+         (if (or (fx< plen 126) (fx> plen max-frame-bytes)) -1 plen)))
+      (t
+       (let ((hi (u32-be-at buf 2))
+             (lo (u32-be-at buf 6))
+             (max-hi (fxshr max-frame-bytes 32))
+             (max-lo (fxand max-frame-bytes 4294967295)))
+         (if (or (not (fx= (fxand hi 2147483648) 0))
+                 (and (fx= hi 0) (fx< lo 65536))
+                 (fx> hi max-hi)
+                 (and (fx= hi max-hi) (fx> lo max-lo)))
+           -1
+           (fxor (fxshl hi 32) lo))))))
+
+  ;; Decode a valid frame lying entirely in buf in place: the header fields, mask and payload are read at their
+  ;; offsets, so only the payload and the leftover bytes are copied (the incremental path copies the remaining
+  ;; buffer once per header field). Returns nil when a check fails or bytes are missing; read-one-frame then runs
+  ;; the incremental path, which yields the canonical result (the same WsFrameOk for every frame accepted here).
+  (def- read-frame-fast ((buf str) (is-client bool) (max-frame-bytes i64)) -> (? WsFrameRes)
+    (let ((blen (len buf)))
+      (if (fx< blen 2)
+        nil
+        (let* ((b0 (byte buf 0))
+               (b1 (byte buf 1))
+               (fin (not (fx= (fxand b0 128) 0)))
+               (opcode (fxand b0 15))
+               (masked (not (fx= (fxand b1 128) 0)))
+               (len7 (fxand b1 127))
+               (is-ctrl (fx>= opcode 8))
+               (ext (cond ((fx<= len7 125) 0) ((fx= len7 126) 2) (t 8)))
+               (hdr (fx+ 2 ext)))
+          (if (or (not (fx= (fxand b0 112) 0))
+                  (not (ws-valid-opcode-p opcode))
+                  (and is-ctrl (not fin))
+                  (and is-ctrl (fx> len7 125))
+                  (not (eq masked (not is-client)))
+                  (fx< blen hdr))
+            nil
+            (let* ((plen (ws-fast-plen buf len7 ext max-frame-bytes))
+                   (start (if masked (fx+ hdr 4) hdr))
+                   (end (fx+ start plen)))
+              (if (or (fx< plen 0) (fx> end blen))
+                nil
+                (WsFrameOk fin 0 opcode masked
+                  (cond
+                    ((fx= plen 0) "")
+                    (masked (bytes-concat (ws-xor-mask-chunks buf start plen (sub buf hdr start))))
+                    (t (sub buf start end)))
+                  (if (fx= end blen) "" (sub buf end blen))))))))))
+
   ;; Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
   ;; Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
   ;; minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
+  ;; A complete valid frame already buffered is decoded in place by read-frame-fast.
   (def- read-one-frame ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64) (timeout-ms i64)) -> WsFrameRes !io
+    (let ((fast (read-frame-fast buf is-client max-frame-bytes)))
+      (if (not (null fast))
+        fast
+        (read-one-frame-slow fd buf is-client max-frame-bytes timeout-ms))))
+
+  ;; Incremental frame reader behind read-one-frame: consumes the header fields one read-exact-buf at a time,
+  ;; reading more bytes from fd as needed, and reports every protocol violation with its leftover buffer.
+  (def- read-one-frame-slow ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64) (timeout-ms i64)) -> WsFrameRes !io
     (match (read-exact-buf fd buf 2 timeout-ms)
       ((WsExactTimeout) (WsFrameTimeout))
       ((WsExactErr) (WsFrameEof))
