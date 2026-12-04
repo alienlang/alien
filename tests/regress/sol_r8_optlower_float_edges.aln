@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A loop-carried f64 can stay raw while the zero-iteration exit returns its original value.
+(def- accumulate ((v f64-vec) (i i64) (l_0 f64)) -> f64
+  (if (fx<= i 0)
+    l_0
+    (accumulate v (fx- i 1) (f64+ l_0 (f64+ (at v i) (f64-vec-ref v (fx- i 1)))))))
+
+;; Uses a loop backedge and a multi-predecessor join while leaving a dead arithmetic result.
+(def- branch-sum ((i i64) (acc i64) (xs list)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((amount (case (mod i 4)
+                     (0 (car xs))
+                     (1 (car (cdr xs)))
+                     (2 (fx+ (car xs) (car (cdr xs))))
+                     (t (fx- (car xs) (car (cdr xs))))))
+           (unused (fx* amount 100)))
+      (branch-sum (fx- i 1) (fx+ acc amount) xs))))
+
+;; Exercise both parameter and typed-vector boxes, plus a multi-predecessor join feeding a tail jump.
+(def main ()
+  (let ((v (f64-vec-from-list (list 1.0 2.0 4.0))))
+    (list (accumulate v 0 -0.0) (accumulate v 2 0.5) (branch-sum 8 0 (list 2 5)))))

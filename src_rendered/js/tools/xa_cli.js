@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 451 fns, 0 structs | 169 effectful]
+// [Alien pure view (js) | 455 fns, 0 structs | 170 effectful]
 // effects: sys-exec=58, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1005,14 +1005,30 @@ function xacAbsPathP(p) {
   return (al_bool((!(p === null))) && (al_bool((al_len(p) > 0n)) && al_bool((al_at(p, 0n) === 47n))));
 }
 
+/** Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit. */
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
+function xacRegularExecP(path) {
+  const st = xacTryStat(path);
+  return (
+    (!(st === null))
+      ? (
+        (!(al_truthy(nth(3n, st))))
+          ? (() => {
+            const mode = nth(2n, st);
+            return (al_bool(((mode & 61440n) === 32768n)) && al_bool((!((mode & 73n) === 0n))));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
 /** Return the first absolute, regular, executable path from a candidate list. */
 /** @param {XacStrList} paths @caps (!fs-ro !try) @returns {unknown} */
 function xacProbeExec(paths) {
   if ((paths === null)) {
     return null;
-  } else if ((al_truthy(xacAbsPathP(head(paths))) &&
-    al_truthy(xacRegularFileP(head(paths))) &&
-    al_truthy(xacExecutableP(head(paths))))) {
+  } else if ((al_truthy(xacAbsPathP(head(paths))) && al_truthy(xacRegularExecP(head(paths))))) {
     return head(paths);
   } else {
     return xacProbeExec(tail(paths));
@@ -3695,11 +3711,7 @@ function xacRunElfCompile(opts, compiler, binPath) {
           : (
             (!(opts.get("check-contracts") === null))
               ? true
-              : (
-                (!(opts.get("trace") === null))
-                  ? true
-                  : al_or(opts.get("shake"), () => al_or(opts.get("no-shake"), () => opts.get("o2")))
-              )
+              : ((!(opts.get("trace") === null)) ? true : opts.get("no-shake"))
           )
       )
     );
@@ -3725,6 +3737,14 @@ function xacRunElfCompile(opts, compiler, binPath) {
       inFlags,
       ["--args", xacAirFullProfArgs(opts)],
       tail_2
+    ) : (al_truthy(opts.get("o2")) ? append(
+      [
+        compiler,
+        "--call",
+        (al_truthy(isA64) ? "xa-compile-air-a64-to-elf-o2" : "xa-compile-air-m4b-elf-o2")
+      ],
+      inFlags,
+      tail_2
     ) : append(
       [
         compiler,
@@ -3733,7 +3753,7 @@ function xacRunElfCompile(opts, compiler, binPath) {
       ],
       inFlags,
       tail_2
-    )));
+    ))));
     return sysExec(cmd, "");
   }
 }
@@ -5838,6 +5858,69 @@ function xacFindImportCase(s, i, last, lead) {
   );
 }
 
+/** Advance past a double-quoted string literal body starting at i, returning the index after the closing quote or -1 on EOF. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xacSkipStrBody(s, i, n) {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 34n)) {
+      return al_wrap((i + 1n));
+    } else if ((c === 92n)) {
+      if ((al_wrap((i + 1n)) >= n)) {
+        return -1n;
+      } else {
+        return xacSkipStrBody(s, al_wrap((i + 2n)), n);
+      }
+    } else {
+      return xacSkipStrBody(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Zero-allocation scan outside strings and ';' comments for '|', '\', or case-insensitive "import". */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} last @returns {boolean} */
+function xacScanCodeImportLoop(s, i, n, last) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 34n)) {
+      const nxt = xacSkipStrBody(s, al_wrap((i + 1n)), n);
+      if ((nxt < 0n)) {
+        return true;
+      } else {
+        return xacScanCodeImportLoop(s, nxt, n, last);
+      }
+    } else if ((c === 59n)) {
+      const nl = bytesFindByte(s, al_wrap((i + 1n)), 10n);
+      if ((nl < 0n)) {
+        return null;
+      } else {
+        return xacScanCodeImportLoop(s, al_wrap((nl + 1n)), n, last);
+      }
+    } else if (((c === 124n) || (c === 92n))) {
+      return true;
+    } else if ((((c === 105n) || (c === 73n)) &&
+      (i <= last) &&
+      ((bytesU32At(s, i) & 3755991007n) === 1330662729n) &&
+      ((bytesU32At(s, al_wrap((i + 2n))) & 3755991007n) === 1414680400n))) {
+      return true;
+    } else {
+      return xacScanCodeImportLoop(s, al_wrap((i + 1n)), n, last);
+    }
+  }
+}
+
+/** Return nil when no '|', '\', or case-insensitive "import" occurs outside strings and comments, skipping full AST parse. */
+/** @param {string} s @returns {boolean} */
+function xacSrcMayHaveImportCodeP(s) {
+  const n = al_len(s);
+  const st = xacSkipShebang(s, n);
+  return xacScanCodeImportLoop(s, st, n, al_wrap((n - 6n)));
+}
+
 /** Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse. */
 /** @param {unknown} s @returns {boolean} */
 function xacMayHaveImportP(s) {
@@ -6467,7 +6550,7 @@ function xacResolveEntryDeps(opts, entryPath) {
     return cons(sym("err"), libErr);
   } else {
     const src = readFile(entryPath);
-    if ((!al_truthy(xacMayHaveImportP(src)))) {
+    if (((!al_truthy(xacMayHaveImportP(src))) || (!al_truthy(xacSrcMayHaveImportCodeP(src))))) {
       return cons(sym("direct"), cons(entryPath, src));
     } else {
       return xacLetOkWith(e(cons(sym("err"), e)), (info(xacScanFileImports(entryPath, src)))(), (() => {

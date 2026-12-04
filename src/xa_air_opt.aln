@@ -380,28 +380,22 @@
 (def xa-air-opt-subst-inst (ins subst)
   (if (fx= (map-len subst) 0)
     ins
-    (let* ((op (xa-air-inst-op ins))
-           (opstr (if (stringp op) op (str op)))
-           (args (xa-air-inst-args ins))
-           (nargs
-             (if (equal opstr "h.refine")
-               (if (pairp args)
-                 (let* ((a0 (car args))
-                        (r0 (xa-air-opt-subst-op a0 subst))
-                        (na0 (if (eq (xa-air-v-op-tag r0) 'var) r0 a0)))
-                   (if (eq r0 a0)
-                     (xa-air-opt-subst-ops-if-changed args args subst)
-                     (cons na0 (xa-air-opt-subst-ops-if-changed (cdr args) (cdr args) subst))))
-                 args)
-               (xa-air-opt-subst-ops-if-changed args args subst)))
+    (let* ((args (xa-air-inst-args ins))
+           (nargs (xa-air-opt-subst-ops-if-changed args args subst))
            (facts (xa-air-inst-facts ins))
            (nfacts (if (and (pairp facts) (xa-air-opt-subst-facts-need-p facts subst))
                      (xa-air-opt-subst-facts facts subst nil)
                      facts)))
       (if (and (eq nargs args) (eq nfacts facts))
         ins
-        (xa-air-mk-inst (xa-air-inst-dsts ins) op nargs
-          nfacts (xa-air-inst-src ins) (xa-air-inst-attrs ins))))))
+        (let* ((op (xa-air-inst-op ins))
+               (kept-args (if (and (not (eq args nargs)) (pairp nargs)
+                                   (or (equal op "h.refine") (eq op 'h.refine))
+                                   (not (eq (xa-air-v-op-tag (car nargs)) 'var)))
+                            (cons (car args) (cdr nargs))
+                            nargs)))
+          (xa-air-mk-inst (xa-air-inst-dsts ins) op kept-args
+            nfacts (xa-air-inst-src ins) (xa-air-inst-attrs ins)))))))
 
 ;; Applies operand substitution to every instruction in a block's instruction vector.
 (def xa-air-opt-subst-insts-loop (insts i n subst acc)
@@ -2487,6 +2481,73 @@
           (cons blocks nil)
           (cons (car dr) t))))))
 
+;; Mark operands of a retained instruction or terminator in the reverse-SSA sweep.
+(def- xa-air-opt-dce-live-ops (wl live)
+  (if (null wl)
+    live
+    (let* ((op (car wl))
+           (rem (cdr wl)))
+      (if (not (pairp op))
+        (xa-air-opt-dce-live-ops rem live)
+        (let ((tag (car op)))
+          (cond
+            ((eq tag 'var) (xa-air-opt-dce-live-ops rem (put live (cadr op) 1)))
+            ((eq tag 'blk-ref)
+             (let ((args (nth 2 op)))
+               (xa-air-opt-dce-live-ops (if (null rem) args (xa-rev-prepend args rem)) live)))
+            ((eq tag 'sw-arm)
+             (let ((bref (nth 2 op)))
+               (if (and (pairp bref) (eq (car bref) 'blk-ref))
+                 (let ((args (nth 2 bref)))
+                   (xa-air-opt-dce-live-ops (if (null rem) args (xa-rev-prepend args rem)) live))
+                 (xa-air-opt-dce-live-ops rem live))))
+            (t (xa-air-opt-dce-live-ops rem live))))))))
+
+;; Sweep one block backwards, marking operands only for instructions that survive.
+(def- xa-air-opt-dce-live-insts (insts i live acc changed)
+  (if (fx< i 0)
+    (list (if changed (xa-air-list-to-vec acc) insts) live changed)
+    (let ((ins (vec-ref insts i)))
+      (if (xa-air-opt-dce-droppable-p ins live)
+        (xa-air-opt-dce-live-insts insts (fx- i 1) live
+          (if changed acc (xa-air-opt-dce-copy-suffix insts (fx+ i 1) (fx- (vec-len insts) 1) nil)) t)
+        (xa-air-opt-dce-live-insts insts (fx- i 1)
+          (xa-air-opt-dce-live-ops (xa-air-inst-args ins) live)
+          (if changed (cons ins acc) nil) changed)))))
+
+;; In reverse RPO of reachable SSA, all uses of an instruction result have already been visited at its def.
+;; Block parameters are retained; all edge operands remain uses, including loop backedge arguments.
+(def- xa-air-opt-dce-live-blks (rev-rpo blocks live edits)
+  (if (null rev-rpo)
+    (if (fx= (map-len edits) 0)
+      (cons blocks nil)
+      (cons (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) edits nil) t))
+    (let* ((b (car rev-rpo))
+           (blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (l1 (if (null term) live (xa-air-opt-dce-live-ops (xa-air-term-args term) live)))
+           (insts (xa-air-blk-insts blk))
+           (n (vec-len insts)))
+      (if (fx= n 0)
+        (xa-air-opt-dce-live-blks (cdr rev-rpo) blocks l1 edits)
+        (let ((r (xa-air-opt-dce-live-insts insts (fx- n 1) l1 nil nil)))
+          (xa-air-opt-dce-live-blks (cdr rev-rpo) blocks (nth 1 r)
+            (if (nth 2 r)
+              (put edits b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
+                            (xa-air-blk-params blk) (car r) term (xa-air-blk-attrs blk)))
+              edits)))))))
+
+;; DCE after unreachable pruning. Keep use-count semantics on exceptional CFGs, or if no full RPO is available.
+(def- xa-air-opt-dce-after-prune (pr exceptional)
+  (let* ((blocks (nth 0 pr))
+         (nb (vec-len blocks))
+         (rpo (nth 3 pr)))
+    (cond
+      ((and (not exceptional) (fx= nb 1)) (xa-air-opt-dce-live-blks (list 0) blocks (map) (map)))
+      ((and (not exceptional) (pairp rpo) (fx= (xa-list-len rpo) nb))
+       (xa-air-opt-dce-live-blks (reverse rpo) blocks (map) (map)))
+      (t (xa-air-opt-dce-with-rpo blocks (nth 1 pr) rpo)))))
+
 ;; Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
 (def xa-air-opt-dce-core (blocks blkidx)
   (xa-air-opt-dce-with-rpo blocks blkidx nil))
@@ -3420,7 +3481,7 @@
          (gv-rr (if pre-chg nil (nth 3 gv)))
          (cr (xa-air-opt-h-cfold-with-rpo pre-blks blkidx1 (if (null gv-rr) nil (car gv-rr))))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx1 (if (or pre-chg (cdr cr)) nil gv-rr)))
-         (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr)))
+         (dr (xa-air-opt-dce-after-prune pr has-hnd))
          (rf (if (or (cdr pt) (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
                (xa-air-opt-h-refold (car dr) (nth 1 pr))
                nil)))
@@ -7622,7 +7683,7 @@
          (tr1 (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) has-hcase) (cons (car gv) nil)))
          (fd (xa-air-opt-l-fuse-diamonds-core (car tr1) sc-blkidx has-hnd has-hcase))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car fd) sc-blkidx (if (or (cdr tr1) (cdr fd)) nil (nth 3 gv))))
-         (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr)))
+         (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
     (cond
       ((or sr-chg (cdr tr) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr))

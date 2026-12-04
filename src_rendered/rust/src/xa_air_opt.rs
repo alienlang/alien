@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 529 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 533 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -542,27 +542,8 @@ pub fn xa_air_opt_subst_inst(ins: Val, subst: Val) -> Val {
     if (subst.len() == 0) {
         ins
     } else {
-        let op = xa_air_inst_op(ins);
-        let opstr = (if stringp(op) { op } else { op.to_string() });
         let args = xa_air_inst_args(ins);
-        let nargs = if (opstr == "h.refine") {
-            if pairp(args) {
-                {
-                    let a0 = head(args);
-                    let r0 = xa_air_opt_subst_op(a0, subst);
-                    let na0 = (if al_eq(xa_air_v_op_tag(r0), sym("var")) { r0 } else { a0 });
-                    if al_eq(r0, a0) {
-                        xa_air_opt_subst_ops_if_changed(args, args, subst)
-                    } else {
-                        cons(na0, xa_air_opt_subst_ops_if_changed(tail(args), tail(args), subst))
-                    }
-                }
-            } else {
-                args
-            }
-        } else {
-            xa_air_opt_subst_ops_if_changed(args, args, subst)
-        };
+        let nargs = xa_air_opt_subst_ops_if_changed(args, args, subst);
         let facts = xa_air_inst_facts(ins);
         let nfacts = if (pairp(facts) && al_truthy(xa_air_opt_subst_facts_need_p(facts, subst))) {
             xa_air_opt_subst_facts(facts, subst, None)
@@ -572,10 +553,19 @@ pub fn xa_air_opt_subst_inst(ins: Val, subst: Val) -> Val {
         if (al_eq(nargs, args) && al_eq(nfacts, facts)) {
             ins
         } else {
+            let op = xa_air_inst_op(ins);
+            let kept_args = if ((!(al_eq(args, nargs))) &&
+                    pairp(nargs) &&
+                    ((op == "h.refine") || al_eq(op, sym("h.refine"))) &&
+                    (!(al_eq(xa_air_v_op_tag(head(nargs)), sym("var"))))) {
+                cons(head(args), tail(nargs))
+            } else {
+                nargs
+            };
             xa_air_mk_inst(
                 xa_air_inst_dsts(ins),
                 op,
-                nargs,
+                kept_args,
                 nfacts,
                 xa_air_inst_src(ins),
                 xa_air_inst_attrs(ins)
@@ -3565,6 +3555,109 @@ pub fn xa_air_opt_dce_with_rpo(blocks: Val, blkidx: Val, rpo_opt: Val) -> Val {
     }
 }
 
+/// Mark operands of a retained instruction or terminator in the reverse-SSA sweep.
+// local
+fn xa_air_opt_dce_live_ops(wl: Val, live: Val) -> Val {
+    if wl.is_none() {
+        live
+    } else {
+        let op = head(wl);
+        let rem = tail(wl);
+        if (!pairp(op)) {
+            xa_air_opt_dce_live_ops(rem, live)
+        } else {
+            let tag = head(op);
+            if al_eq(tag, sym("var")) {
+                xa_air_opt_dce_live_ops(rem, map_put(live, head(tail(op)), 1))
+            } else if al_eq(tag, sym("blk-ref")) {
+                let args = nth(2, op);
+                xa_air_opt_dce_live_ops((if rem.is_none() { args } else { xa_rev_prepend(args, rem) }), live)
+            } else if al_eq(tag, sym("sw-arm")) {
+                let bref = nth(2, op);
+                if (pairp(bref) && al_eq(head(bref), sym("blk-ref"))) {
+                    let args = nth(2, bref);
+                    xa_air_opt_dce_live_ops((if rem.is_none() { args } else { xa_rev_prepend(args, rem) }), live)
+                } else {
+                    xa_air_opt_dce_live_ops(rem, live)
+                }
+            } else {
+                xa_air_opt_dce_live_ops(rem, live)
+            }
+        }
+    }
+}
+
+/// Sweep one block backwards, marking operands only for instructions that survive.
+// local
+fn xa_air_opt_dce_live_insts(insts: Val, i: Val, live: Val, acc: Val, changed: Val) -> Val {
+    if (i < 0) {
+        vec![(if al_truthy(changed) { xa_air_list_to_vec(acc) } else { insts }), live, changed]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        if al_truthy(xa_air_opt_dce_droppable_p(ins, live)) {
+            xa_air_opt_dce_live_insts(insts, al_wrap((i - 1)), live, if al_truthy(changed) {
+                acc
+            } else {
+                xa_air_opt_dce_copy_suffix(insts, al_wrap((i + 1)), al_wrap((insts.len() - 1)), None)
+            }, true)
+        } else {
+            xa_air_opt_dce_live_insts(insts, al_wrap((i - 1)), xa_air_opt_dce_live_ops(xa_air_inst_args(ins), live), (if al_truthy(changed) { cons(ins, acc) } else { None }), changed)
+        }
+    }
+}
+
+/// In reverse RPO of reachable SSA, all uses of an instruction result have already been visited at its def.
+/// Block parameters are retained; all edge operands remain uses, including loop backedge arguments.
+// local
+fn xa_air_opt_dce_live_blks(rev_rpo: Val, blocks: Val, live: Val, edits: Val) -> Val {
+    if rev_rpo.is_none() {
+        if (edits.len() == 0) {
+            cons(blocks, None)
+        } else {
+            cons(xa_air_opt_h_merge_blks(blocks, 0, blocks.len(), edits, None), true)
+        }
+    } else {
+        let b = head(rev_rpo);
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let l1 = (if term.is_none() { live } else { xa_air_opt_dce_live_ops(xa_air_term_args(term), live) });
+        let insts = xa_air_blk_insts(blk);
+        let n = insts.len();
+        if (n == 0) {
+            xa_air_opt_dce_live_blks(tail(rev_rpo), blocks, l1, edits)
+        } else {
+            let r = xa_air_opt_dce_live_insts(insts, al_wrap((n - 1)), l1, None, None);
+            xa_air_opt_dce_live_blks(tail(rev_rpo), blocks, nth(1, r), if al_truthy(nth(2, r)) {
+                map_put(edits, b, xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    head(r),
+                    term,
+                    xa_air_blk_attrs(blk)
+                ))
+            } else {
+                edits
+            })
+        }
+    }
+}
+
+/// DCE after unreachable pruning. Keep use-count semantics on exceptional CFGs, or if no full RPO is available.
+// local
+fn xa_air_opt_dce_after_prune(pr: Val, exceptional: Val) -> Val {
+    let blocks = nth(0, pr);
+    let nb = blocks.len();
+    let rpo = nth(3, pr);
+    if ((!al_truthy(exceptional)) && (nb == 1)) {
+        xa_air_opt_dce_live_blks(vec![0], blocks, HashMap::new(), HashMap::new())
+    } else if ((!al_truthy(exceptional)) && pairp(rpo) && (xa_list_len(rpo) == nb)) {
+        xa_air_opt_dce_live_blks(reverse(rpo), blocks, HashMap::new(), HashMap::new())
+    } else {
+        xa_air_opt_dce_with_rpo(blocks, nth(1, pr), rpo)
+    }
+}
+
 /// Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
 pub fn xa_air_opt_dce_core(blocks: Val, blkidx: Val) -> Val {
     xa_air_opt_dce_with_rpo(blocks, blkidx, None)
@@ -4875,7 +4968,7 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
     let gv_rr = (if al_truthy(pre_chg) { None } else { nth(3, gv) });
     let cr = xa_air_opt_h_cfold_with_rpo(pre_blks, blkidx1, (if gv_rr.is_none() { None } else { head(gv_rr) }));
     let pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx1, (if (al_truthy(pre_chg) || al_truthy(tail(cr))) { None } else { gv_rr }));
-    let dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr));
+    let dr = xa_air_opt_dce_after_prune(pr, has_hnd);
     let rf = if (al_truthy(tail(pt)) ||
             al_truthy(nth(2, gv)) ||
             al_truthy(pre_chg) ||
@@ -11092,7 +11185,7 @@ pub fn xa_air_opt_l_fn(fn_: Val) -> Val {
     };
     let fd = xa_air_opt_l_fuse_diamonds_core(head(tr1), sc_blkidx, has_hnd, has_hcase);
     let pr = xa_air_opt_prune_unreachable_with_rpo(head(fd), sc_blkidx, (if (al_truthy(tail(tr1)) || al_truthy(tail(fd))) { None } else { nth(3, gv) }));
-    let dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr));
+    let dr = xa_air_opt_dce_after_prune(pr, (if al_truthy(has_hnd) { has_hnd } else { has_hcase }));
     let cr = xa_air_opt_l_coalesce_blks(head(dr), 0, head(dr).len(), None, None);
     if (al_truthy(sr_chg) ||
         al_truthy(tail(tr)) ||
