@@ -13,7 +13,9 @@
   (import exp.ml.runtime :as rt)
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.cuda_ops :as cops)
-  (export ml-upload-tensor! ml-to-host-list! ml-run!)
+  (export ml-upload-tensor! ml-to-host-list! ml-run!
+          RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs
+          ml-plan-compile! ml-plan-run! ml-plan-free!)
 
   ;; ---------------------------------------------------------------------------
   ;; Scalar and wire-format helpers
@@ -750,6 +752,53 @@
          (let ((right-p (car attrs)))
            (cons 'ok (emit-op st (cat "BUCKETIZE " (car in-refs) " " (car (cdr in-refs)) " "
                                       (if right-p "1" "0"))))))
+        ((eq op 'hstu-attn-fwd)
+         (let* ((q (car ins))
+                (offs (car (cdr (cdr (cdr ins)))))
+                (qsh (ten/tensor-shape q))
+                (total-l (car qsh))
+                (h (list-nth-i64 qsh 1))
+                (d (list-nth-i64 qsh 2))
+                (b (fx- (ten/tensor-numel offs) 1))
+                (b-ref (if (pairp (cdr (cdr (cdr (cdr in-refs)))))
+                         (car (cdr (cdr (cdr (cdr in-refs)))))
+                         "none"))
+                (scale-f (format-fill-scalar 'f64 (car attrs)))
+                (norm-mode (car (cdr attrs)))
+                (causal-p (car (cdr (cdr attrs))))
+                (max-s (car (cdr (cdr (cdr attrs)))))
+                (bias-h (car (cdr (cdr (cdr (cdr attrs)))))))
+           (if (eq (car scale-f) 'err)
+             (cons 'err (cons (cdr scale-f) st))
+             (cons 'ok (emit-op st (cat "HSTU_ATTN_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                        (car (cdr (cdr in-refs))) " " (car (cdr (cdr (cdr in-refs)))) " "
+                                        b-ref " " (str b) " " (str total-l) " " (str h) " " (str d) " "
+                                        (str max-s) " " (str bias-h) " " (cdr scale-f) " "
+                                        (str norm-mode) " " (if causal-p "1" "0")))))))
+        ((eq op 'hstu-attn-bwd)
+         (let* ((q (car (cdr ins)))
+                (offs (car (cdr (cdr (cdr (cdr ins))))))
+                (qsh (ten/tensor-shape q))
+                (total-l (car qsh))
+                (h (list-nth-i64 qsh 1))
+                (d (list-nth-i64 qsh 2))
+                (b (fx- (ten/tensor-numel offs) 1))
+                (b-ref (if (pairp (cdr (cdr (cdr (cdr (cdr in-refs))))))
+                         (car (cdr (cdr (cdr (cdr (cdr in-refs))))))
+                         "none"))
+                (scale-f (format-fill-scalar 'f64 (car attrs)))
+                (norm-mode (car (cdr attrs)))
+                (causal-p (car (cdr (cdr attrs))))
+                (max-s (car (cdr (cdr (cdr attrs)))))
+                (bias-h (car (cdr (cdr (cdr (cdr attrs)))))))
+           (if (eq (car scale-f) 'err)
+             (cons 'err (cons (cdr scale-f) st))
+             (cons 'ok (emit-op st (cat "HSTU_ATTN_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                        (car (cdr (cdr in-refs))) " " (car (cdr (cdr (cdr in-refs)))) " "
+                                        (car (cdr (cdr (cdr (cdr in-refs))))) " " b-ref " "
+                                        (str b) " " (str total-l) " " (str h) " " (str d) " "
+                                        (str max-s) " " (str bias-h) " " (cdr scale-f) " "
+                                        (str norm-mode) " " (if causal-p "1" "0")))))))
         ((eq op 'concat)
          (let* ((axis (car attrs))
                 (first-sh (ten/tensor-shape (car ins)))
@@ -1942,4 +1991,111 @@
                            (_fr (free-handles-loop! sess (lowerstate-temp-hs st2))))
                       (if (eq (car rb) 'err)
                         rb
-                        (cons 'ok (wrap-output-tensors outputs (cdr rb) nil))))))))))))))
+                        (cons 'ok (wrap-output-tensors outputs (cdr rb) nil)))))))))))))
+
+  ;; Compiled daemon-side PLAN_CREATE handle with output metadata and captured constant handles.
+  (struct RtPlan
+    (plan-id i64)
+    (n-inputs i64)
+    (out-dtypes (list sym))
+    (out-shapes (list (list i64)))
+    (temp-hs (list i64)))
+
+  ;; Seeds memo map with input tensor IDs mapped to plan placeholder refs "p:0", "p:1", ...
+  (def- seed-plan-inputs ((ins (list ten/Tensor)) (idx i64) (memo any)) -> (pair sym any)
+    (if (null ins)
+      (cons 'ok memo)
+      (let ((k (ten/tensor-id (car ins))))
+        (if (has memo k)
+          (cons 'err "ml-plan-compile!: duplicate input tensor in input list")
+          (seed-plan-inputs (cdr ins) (fx+ idx 1) (put memo k (cat "p:" (str idx))))))))
+
+  ;; Extracts output dtypes from a list of output Tensors.
+  (def- collect-out-dtypes ((outs (list ten/Tensor)) (acc (list sym))) -> (list sym)
+    (if (null outs)
+      (reverse acc)
+      (collect-out-dtypes (cdr outs) (cons (ten/tensor-dtype (car outs)) acc))))
+
+  ;; Extracts output shapes from a list of output Tensors.
+  (def- collect-out-shapes ((outs (list ten/Tensor)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null outs)
+      (reverse acc)
+      (collect-out-shapes (cdr outs) (cons (ten/tensor-shape (car outs)) acc))))
+
+  ;; Extracts contiguous zero-offset rt-handle integers for plan runtime inputs.
+  (def- collect-plan-input-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (pair sym any)
+    (if (null ts)
+      (cons 'ok (reverse acc))
+      (let ((tn (car ts)))
+        (cond
+          ((not (ten/tensor-is-rt-p tn))
+           (cons 'err "ml-plan-run!: input tensor is not backed by rt-handle"))
+          ((or (not (ten/tensor-contiguous-p tn)) (not (fx= (ten/tensor-offset tn) 0)))
+           (cons 'err "ml-plan-run!: input tensor must be contiguous with zero offset"))
+          (t
+           (collect-plan-input-handles (cdr ts) (cons (ten/tensor-rt-handle tn) acc)))))))
+
+  ;; Wraps returned plan handles into realized Tensors using stored output dtypes and shapes.
+  (def- wrap-plan-outputs ((dts (list sym)) (shs (list (list i64))) (hs (list i64))
+                           (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null hs)
+      (reverse acc)
+      (wrap-plan-outputs (cdr dts) (cdr shs) (cdr hs)
+                         (cons (ten/tensor-from-rt-handle (car hs) (car dts) (car shs)) acc))))
+
+  ;; Compiles a Tensor DAG once via daemon PLAN_CREATE for repeated zero-overhead PLAN_RUN execution.
+  (def ml-plan-compile! ((sess rt/RtSession) (inputs (list ten/Tensor))
+                         (outputs (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+    (let ((sm (seed-plan-inputs inputs 0 (map))))
+      (if (eq (car sm) 'err)
+        sm
+        (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
+               (has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
+               (has-cublas-gemm-ex (if is-cuda (rt/rt-session-has-cublas-gemm-ex sess) nil))
+               (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
+               (st0 (make-lowerstate nil 0 (cdr sm) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) nil))
+               (rl (lower-tensor-list! sess outputs st0 nil)))
+          (if (eq (car rl) 'err)
+            (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr rl))))))
+              (cons 'err (car (cdr rl))))
+            (let* ((out-refs (car (cdr rl)))
+                   (st1 (cdr (cdr rl)))
+                   (er (ensure-output-regs! sess outputs out-refs (map) st1 nil)))
+              (if (eq (car er) 'err)
+                (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr er))))))
+                  (cons 'err (car (cdr er))))
+                (let* ((out-regs (car (cdr er)))
+                       (st2 (cdr (cdr er)))
+                       (n-in (length inputs))
+                       (rp (rt/rt-plan-create sess n-in out-regs (reverse (lowerstate-ops st2)))))
+                  (if (eq (car rp) 'err)
+                    (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs st2))))
+                      rp)
+                    (cons 'ok (make-rtplan (cdr rp) n-in
+                                           (collect-out-dtypes outputs nil)
+                                           (collect-out-shapes outputs nil)
+                                           (lowerstate-temp-hs st2))))))))))))
+
+  ;; Runs a compiled daemon RtPlan on realized input Tensors and optional donated Tensors.
+  (def ml-plan-run! ((sess rt/RtSession) (plan RtPlan) (inputs (list ten/Tensor))
+                     (donate-tensors (list ten/Tensor))) -> (pair sym any) (!io !net !try)
+    (if (not (fx= (length inputs) (rtplan-n-inputs plan)))
+      (cons 'err "ml-plan-run!: input count mismatch")
+      (let ((ri (collect-plan-input-handles inputs nil)))
+        (if (eq (car ri) 'err)
+          ri
+          (let ((rd (collect-donate-handles donate-tensors nil)))
+            (if (eq (car rd) 'err)
+              rd
+              (let ((rr (rt/rt-plan-run sess (rtplan-plan-id plan) (cdr ri) (cdr rd))))
+                (if (eq (car rr) 'err)
+                  rr
+                  (cons 'ok (wrap-plan-outputs (rtplan-out-dtypes plan)
+                                               (rtplan-out-shapes plan)
+                                               (cdr rr) nil))))))))))
+
+  ;; Frees a compiled daemon RtPlan and any constant tensor handles captured during compilation.
+  (def ml-plan-free! ((sess rt/RtSession) (plan RtPlan)) -> (pair sym any) (!io !net !try)
+    (let* ((rf (rt/rt-plan-free sess (rtplan-plan-id plan)))
+           (_fr (free-handles-loop! sess (rtplan-temp-hs plan))))
+      rf)))

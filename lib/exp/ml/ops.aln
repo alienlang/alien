@@ -19,6 +19,7 @@
           t-rowwise-adagrad-state t-rowwise-adagrad-param
           t-jagged-to-padded t-padded-to-jagged
           t-argsort t-bucketize
+          t-hstu-attn t-hstu-attn-bwd
           t-softmax t-log-softmax t-rmsnorm t-layernorm
           t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-mask-causal-scores t-causal-sdpa)
 
@@ -856,4 +857,96 @@
         ((or (not (fx= (ten/tensor-rank boundaries) 1)) (not (eq (ten/tensor-dtype boundaries) dt)))
          (error "t-bucketize: boundaries must be 1D with matching dtype"))
         (t
-         (ten/make-op-tensor 'bucketize 'i64 (ten/tensor-shape x) (list x boundaries) (list right-p)))))))
+         (ten/make-op-tensor 'bucketize 'i64 (ten/tensor-shape x) (list x boundaries) (list right-p))))))
+
+  ;; Fused tiled jagged Flash-HSTU forward attention on Q, K, V [total_L, H, D] with CSR seq-offsets [B+1].
+  ;; norm-mode: 0 = 1/max_S (standard HSTU), 1 = 1/L_b, 2 = 1.0 (unnormalized).
+  (def t-hstu-attn ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
+                    (seq-offsets ten/Tensor) (rel-bias-opt (? ten/Tensor))
+                    (scale f64) (norm-mode i64) (causal-p bool) (max-s i64)) -> ten/Tensor
+    (let* ((qsh (ten/tensor-shape q))
+           (qdt (ten/tensor-dtype q))
+           (osh (ten/tensor-shape seq-offsets))
+           (odt (ten/tensor-dtype seq-offsets)))
+      (cond
+        ((not (fx= (ten/tensor-rank q) 3))
+         (error "t-hstu-attn: Q must have rank 3 (total_L, H, D)"))
+        ((not (eq qdt 'f32))
+         (error "t-hstu-attn: Q, K, V must have dtype f32"))
+        ((or (not (eq (ten/tensor-dtype k) 'f32)) (not (list-i64-eq (ten/tensor-shape k) qsh)))
+         (error "t-hstu-attn: K must match Q dtype and shape"))
+        ((or (not (eq (ten/tensor-dtype v) 'f32)) (not (list-i64-eq (ten/tensor-shape v) qsh)))
+         (error "t-hstu-attn: V must match Q dtype and shape"))
+        ((or (fx<= (nth-i64 qsh 1) 0) (fx<= (nth-i64 qsh 2) 0))
+         (error "t-hstu-attn: H and D must be positive"))
+        ((or (not (fx= (ten/tensor-rank seq-offsets) 1)) (not (int-index-dtype-p odt)) (fx< (car osh) 1))
+         (error "t-hstu-attn: seq-offsets must be 1D i32/i64 of length B+1 >= 1"))
+        ((not (num/f64-finite-p scale))
+         (error "t-hstu-attn: scale must be finite"))
+        ((or (fx< norm-mode 0) (fx> norm-mode 2))
+         (error "t-hstu-attn: norm-mode must be 0, 1, or 2"))
+        ((or (fx< max-s 0) (and (fx= norm-mode 0) (fx<= max-s 0)))
+         (error "t-hstu-attn: invalid max-s"))
+        ((and (not (null rel-bias-opt))
+              (or (not (eq (ten/tensor-dtype rel-bias-opt) 'f32))
+                  (not (fx= (ten/tensor-rank rel-bias-opt) 2))
+                  (fx<= max-s 0)
+                  (and (not (fx= (car (ten/tensor-shape rel-bias-opt)) 1))
+                       (not (fx= (car (ten/tensor-shape rel-bias-opt)) (nth-i64 qsh 1))))
+                  (not (fx= (nth-i64 (ten/tensor-shape rel-bias-opt) 1) (fx- (fx* 2 max-s) 1)))))
+         (error "t-hstu-attn: rel-bias must be f32 with shape (1 or H, 2*max_S - 1)"))
+        (t
+         (let* ((bias-h (if (null rel-bias-opt) 0 (car (ten/tensor-shape rel-bias-opt))))
+                (ins (if (null rel-bias-opt)
+                       (list q k v seq-offsets)
+                       (list q k v seq-offsets rel-bias-opt))))
+           (ten/make-op-tensor 'hstu-attn-fwd 'f32 qsh ins
+                               (list scale norm-mode causal-p max-s bias-h)))))))
+
+  ;; Fused tiled jagged Flash-HSTU backward returning packed 1D f32 [dQ | dK | dV | d_rel_bias].
+  (def t-hstu-attn-bwd ((dout ten/Tensor) (q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
+                        (seq-offsets ten/Tensor) (rel-bias-opt (? ten/Tensor))
+                        (scale f64) (norm-mode i64) (causal-p bool) (max-s i64)) -> ten/Tensor
+    (let* ((qsh (ten/tensor-shape q))
+           (qdt (ten/tensor-dtype q))
+           (osh (ten/tensor-shape seq-offsets))
+           (odt (ten/tensor-dtype seq-offsets)))
+      (cond
+        ((not (fx= (ten/tensor-rank q) 3))
+         (error "t-hstu-attn-bwd: Q must have rank 3 (total_L, H, D)"))
+        ((not (eq qdt 'f32))
+         (error "t-hstu-attn-bwd: Q, K, V, dO must have dtype f32"))
+        ((or (not (eq (ten/tensor-dtype dout) 'f32)) (not (list-i64-eq (ten/tensor-shape dout) qsh)))
+         (error "t-hstu-attn-bwd: dO must match Q dtype and shape"))
+        ((or (not (eq (ten/tensor-dtype k) 'f32)) (not (list-i64-eq (ten/tensor-shape k) qsh)))
+         (error "t-hstu-attn-bwd: K must match Q dtype and shape"))
+        ((or (not (eq (ten/tensor-dtype v) 'f32)) (not (list-i64-eq (ten/tensor-shape v) qsh)))
+         (error "t-hstu-attn-bwd: V must match Q dtype and shape"))
+        ((or (fx<= (nth-i64 qsh 1) 0) (fx<= (nth-i64 qsh 2) 0))
+         (error "t-hstu-attn-bwd: H and D must be positive"))
+        ((or (not (fx= (ten/tensor-rank seq-offsets) 1)) (not (int-index-dtype-p odt)) (fx< (car osh) 1))
+         (error "t-hstu-attn-bwd: seq-offsets must be 1D i32/i64 of length B+1 >= 1"))
+        ((not (num/f64-finite-p scale))
+         (error "t-hstu-attn-bwd: scale must be finite"))
+        ((or (fx< norm-mode 0) (fx> norm-mode 2))
+         (error "t-hstu-attn-bwd: norm-mode must be 0, 1, or 2"))
+        ((or (fx< max-s 0) (and (fx= norm-mode 0) (fx<= max-s 0)))
+         (error "t-hstu-attn-bwd: invalid max-s"))
+        ((and (not (null rel-bias-opt))
+              (or (not (eq (ten/tensor-dtype rel-bias-opt) 'f32))
+                  (not (fx= (ten/tensor-rank rel-bias-opt) 2))
+                  (fx<= max-s 0)
+                  (and (not (fx= (car (ten/tensor-shape rel-bias-opt)) 1))
+                       (not (fx= (car (ten/tensor-shape rel-bias-opt)) (nth-i64 qsh 1))))
+                  (not (fx= (nth-i64 (ten/tensor-shape rel-bias-opt) 1) (fx- (fx* 2 max-s) 1)))))
+         (error "t-hstu-attn-bwd: rel-bias must be f32 with shape (1 or H, 2*max_S - 1)"))
+        (t
+         (let* ((bias-h (if (null rel-bias-opt) 0 (car (ten/tensor-shape rel-bias-opt))))
+                (n-qkv (ten/tensor-numel q))
+                (bias-num (if (null rel-bias-opt) 0 (ten/tensor-numel rel-bias-opt)))
+                (total-out (fx+ (fx* 3 n-qkv) bias-num))
+                (ins (if (null rel-bias-opt)
+                       (list dout q k v seq-offsets)
+                       (list dout q k v seq-offsets rel-bias-opt))))
+           (ten/make-op-tensor 'hstu-attn-bwd 'f32 (list total-out) ins
+                               (list scale norm-mode causal-p max-s bias-h))))))))
