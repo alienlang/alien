@@ -702,7 +702,12 @@ pub fn xrt_record_step(st: XrtState, label: String, combined: String, rc: i64, d
     let _sv = xrt_save_log(log_save, combined, rc);
     let st1 = xrt_emit_line(st, concat(">>> ", label));
     let st2 = xrt_emit_output(st1, combined);
-    let skips = tk::skip_scan(combined);
+    let skips = if ((string_find(combined, "[SKIP]", 0) >= 0) ||
+            (string_find(combined, "elf_vs_gas=SKIPPED(", 0) >= 0)) {
+        tk::skip_scan(combined)
+    } else {
+        None
+    };
     let nsk = skips.len();
     let dur_sfx = (if (dur_str.len() > 0) { concat(" (", dur_str, ")") } else { "" });
     if (!(rc == 0)) {
@@ -1724,17 +1729,24 @@ pub fn xrt_jobs_to_sh_specs(jobs: Vec<XrtJob>, acc: Val) -> Val {
     }
 }
 
-/// Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state.
+/// Replay ordered subprocess results; missing or mismatched records must never turn into a passing wave.
 // !caps: (!io !fs !try)
 pub fn xrt_record_sh_results(st: XrtState, jobs: Vec<XrtJob>, results: Val) -> XrtState {
-    if (jobs.is_none() || results.is_none()) {
-        st
+    if jobs.is_none() {
+        if results.is_none() {
+            st
+        } else {
+            xrt_record_step(st, "unexpected extra wave result", "", 1, "", "")
+        }
     } else {
         let j = head(jobs);
+        let label = al_at(j, 1);
         let r = head(results);
-        let comb = xrt_combine_output(al_at(r, 2), al_at(r, 3));
-        let sec_str = concat((al_div(al_at(r, 4), 1000)).to_string(), "s");
-        let st2 = xrt_record_step(st, al_at(j, 1), comb, al_at(r, 1), sec_str, al_at(j, 2));
+        let st2 = (if results.is_none() { xrt_record_step(st, label, "[FAIL] wave job produced no result\n", 1, "", al_at(j, 2)) } else { (if (!(al_at(r, 0) == label)) { xrt_record_step(st, label, "[FAIL] wave result does not match its job\n", 1, "", al_at(j, 2)) } else { {
+            let comb = xrt_combine_output(al_at(r, 2), al_at(r, 3));
+            let sec_str = concat((al_div(al_at(r, 4), 1000)).to_string(), "s");
+            xrt_record_step(st, label, comb, al_at(r, 1), sec_str, al_at(j, 2))
+        } }) });
         xrt_record_sh_results(st2, tail(jobs), tail(results))
     }
 }
@@ -2718,8 +2730,18 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
             (xrt_cap16(34) == 16) &&
             ((xrt_cap16(3) == 3) && ((xrt_cap16(0) == 1) && (xrt_cap16(-5) == 1)))
         ), "case7 cap16 broken", f36);
+        let probe_jobs = vec![xrt_cmd_job("expected", "", None, None, None, None)];
+        let probe_results = vec![vec!["wrong", 0, "", "", 0]];
+        let probe_state = xrt_new_state(true);
+        let f38 = xrt_st_check((
+            (head(xrt_summary(xrt_record_sh_results(probe_state, probe_jobs, None))) == 1) &&
+            (
+                (head(xrt_summary(xrt_record_sh_results(probe_state, probe_jobs, probe_results))) == 1) &&
+                (head(xrt_summary(xrt_record_sh_results(probe_state, None, probe_results))) == 1)
+            )
+        ), "case8 missing, mismatched, or extra results must fail", f37);
         sh::rm_rf(tdir);
-        if (f37 == 0) {
+        if (f38 == 0) {
             print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)");
             0
         } else {

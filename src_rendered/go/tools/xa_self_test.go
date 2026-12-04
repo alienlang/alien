@@ -2713,11 +2713,12 @@ func xatStdDefNames(forms any, acc any) any {
 	}
 }
 
-// Return the first element of one name list absent from another for set-parity checks.
-func xatFirstMissing(xs any, ys any) any {
+// Find the first name absent from the indexed side of the embedded-stdlib parity check.
+// local
+func xatFirstMissing(xs []string, ys map[string]bool) *string {
 	if (xs == nil) {
 		return nil
-	} else if (member(alHead(xs), ys) == nil) {
+	} else if (!(alHas(ys, alHead(xs)))) {
 		return alHead(xs)
 	} else {
 		return xatFirstMissing(alTail(xs), ys)
@@ -2738,8 +2739,8 @@ func xatCheckStdEmbedParity(dir any) any {
 		dec := xatDecodeEmb(raw, 0, alLen(raw), bytesFindByte(raw, 0, 96), bytesFindByte(raw, 0, 36), nil)
 		en := xatStdDefNames(xaStdParseLisp(dec), nil)
 		sn := xatStdDefNames(srcForms, nil)
-		m1 := xatFirstMissing(en, sn)
-		m2 := xatFirstMissing(sn, en)
+		m1 := xatFirstMissing(en, xatMapPutList(map[any]any{}, sn))
+		m2 := func() any { if (m1 == nil) { return xatFirstMissing(sn, xatMapPutList(map[any]any{}, en)) }; return nil }()
 		if alTruthy(m1) {
 			return alCat("Phase 0 embedded-stdlib parity: ", m1, " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln")
 		} else if alTruthy(m2) {
@@ -2989,6 +2990,8 @@ func xatRunPhase0(cfg any) any {
 					dups := xatFindCollisionsLoop(names, sibMap, nil)
 					w12Sc := xatPhase0Wave12Selfcheck()
 					t7Sc := xatPhase0T7Selfcheck()
+					objErr := func() any { if (alTruthy(dups) || alTruthy(w12Sc) || alTruthy(t7Sc)) { return nil }; return xatObjdumpSelfcheck() }()
+					embedErr := func() any { if (alTruthy(dups) || alTruthy(w12Sc) || alTruthy(t7Sc) || alTruthy(objErr)) { return nil }; return xatCheckStdEmbedParity(dir) }()
 					ms := xatMsSince(t0)
 					if (!(dups == nil)) {
 						return alCat("Phase 0 tools/src name collision: ", alHead(dups))
@@ -2996,10 +2999,10 @@ func xatRunPhase0(cfg any) any {
 						return alCat("Phase 0 Wave 1+2 auditor self-check: ", w12Sc)
 					} else if (!(t7Sc == nil)) {
 						return alCat("Phase 0 Wave T7 auditor self-check: ", t7Sc)
-					} else if (!(xatObjdumpSelfcheck() == nil)) {
-						return alCat("Phase 0 objdump sanity self-check: ", xatObjdumpSelfcheck())
-					} else if (!(xatCheckStdEmbedParity(dir) == nil)) {
-						return xatCheckStdEmbedParity(dir)
+					} else if alTruthy(objErr) {
+						return alCat("Phase 0 objdump sanity self-check: ", objErr)
+					} else if alTruthy(embedErr) {
+						return embedErr
 					} else if (fcnt < 8) {
 						return alCat("Phase 0 tools scan found only ", alStr(fcnt), " tools/*.aln files (expected >= 8) in ", toolsDir)
 					} else {

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 738 fns, 0 structs | 27 effectful]
+// [Alien pure view (ts) | 741 fns, 0 structs | 27 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -10235,9 +10235,53 @@ export function xanSCollectTidsLoop(i: unknown, n: unknown, acc: unknown): unkno
   }
 }
 
+/** Find an exact opposing coefficient vector in a short hypothesis prefix. A miss still goes to full search. */
+// local
+function xanSQuickOpposite(hyps: readonly unknown[], idx: bigint, cs: readonly unknown[], threshold: unknown): bigint | null {
+  if (((hyps === null) || (idx > 32n))) {
+    return null;
+  } else if (((caar(hyps) > threshold) && al_equal(cdar(hyps), cs))) {
+    return idx;
+  } else {
+    return xanSQuickOpposite(tail(hyps), al_wrap((idx + 1n)), cs, threshold);
+  }
+}
+
+/**
+ * Build a plain CG certificate for a constant contradiction or two exact opposing inequalities.
+ * Bank indices are in input order; the unmodified kernel replays all arithmetic and checks the conclusion.
+ */
+// local
+function xanSQuickCg(hyps: readonly unknown[]): unknown {
+  if ((hyps === null)) {
+    return null;
+  } else {
+    const h = head(hyps);
+    if ((tail(h) === null)) {
+      if ((head(h) > 0n)) {
+        return [sym("cg"), null, 0n];
+      } else {
+        return null;
+      }
+    } else if ((tail(hyps) === null)) {
+      return null;
+    } else {
+      const idx = xanSQuickOpposite(tail(hyps), 1n, xanLinNegCoeffs(tail(h), null), (0n - head(h)));
+      if ((idx === null)) {
+        return null;
+      } else {
+        return [sym("cg"), [[sym("comb"), [cons(0n, 1n), cons(idx, 1n)]]], xanProperListLen(hyps)];
+      }
+    }
+  }
+}
+
 /** Attempt a pure LIA refutation using precomputed nonlinear metadata and return the certificate only if the kernel checker verifies it. */
 export function xanSProveLiaOnlyEx(hypsLe: unknown, hypsTeq: unknown, allTids: unknown, terms: unknown, nlInfo: unknown): unknown {
-  const cert = xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, null, nlInfo, 0n);
+  const cert = al_or(
+    xanSQuickCg(hypsLe),
+    () => xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, null, nlInfo, 0n)
+  );
   if (((!(cert === null)) && al_truthy(xanKCheckRefutation(hypsLe, hypsTeq, null, terms, cert, 0n)))) {
     return cert;
   } else {
@@ -10517,11 +10561,18 @@ export function xanProveRefutationCore(hypsLe: unknown, hypsTeq: unknown, hypsTn
   }
 }
 
-/** Run the EUF+LIA+NL refutation prover inside a scratch arena so temporary solver structures are reclaimed immediately after proof generation. */
+/** Run the refutation prover in a scratch arena, avoiding graph construction for a direct CG contradiction. */
 export function xanProveRefutation(hypsLe: unknown, hypsTeq: unknown, hypsTne: unknown, nextId: unknown, terms: unknown): unknown {
   {
     // with-arena
-    return xanProveRefutationCore(hypsLe, hypsTeq, hypsTne, nextId, terms);
+    const cert = xanSQuickCg(hypsLe);
+    if ((cert === null)) {
+      return xanProveRefutationCore(hypsLe, hypsTeq, hypsTne, nextId, terms);
+    } else if (al_truthy(xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, 0n))) {
+      return cons(sym("ok"), cert);
+    } else {
+      return cons(sym("kernel-err"), "Internal kernel rejection on direct CG certificate");
+    }
   }
 }
 
@@ -17356,6 +17407,34 @@ export function xanStAllRejected(srcs: XanStrList, idx: bigint): XanResPair {
   }
 }
 
+/** Assert that the direct CG candidate shares the kernel's exact arithmetic and indexing. */
+// local
+function xanStDirectCg(): boolean {
+  const big = 1152921504606846976n;
+  const h1 = cons(big, [cons(0n, 1n), cons(1n, -2n)]);
+  const h2 = cons((1n - big), [cons(0n, -1n), cons(1n, 2n)]);
+  const zeroSum = cons((0n - big), tail(h2));
+  const hyps = [h1, xanLinConst(0n), h2];
+  const cert = xanSQuickCg(hyps);
+  return (
+    (!(cert === null))
+      ? (
+        al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), cert, 0n))
+          ? (
+            (xanSQuickCg([h1, zeroSum]) === null)
+              ? (
+                (!(al_truthy(xanKCheckRefutation([h1, xanLinConst(0n), zeroSum], null, null, new Map(), cert, 0n))))
+                  ? xanKCheckRefutation([xanLinConst(big)], null, null, new Map(), xanSQuickCg([xanLinConst(big)]), 0n)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing. */
 // local
 function xanStSolverKeys(): boolean {
@@ -17381,7 +17460,11 @@ function xanStSolverKeys(): boolean {
                             al_equal(xanSCsOppositeKey(xanSCsKey(mixed)), [cons(0n, 1n), cons(1n, -1n)])
                               ? (
                                 al_eq(head(first), 1n)
-                                  ? xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n)
+                                  ? (
+                                    al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
+                                      ? xanStDirectCg()
+                                      : null
+                                  )
                                   : null
                               )
                               : null
