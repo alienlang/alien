@@ -233,6 +233,67 @@
                       nil)
                     t)))))))))))
 
+;; Raw-struct map keys: alien-air-eval (AIR-H and AIR-L) must use structural `equal` like native code (equal copies, boxed
+;; vector twins, keys nested in pairs/vectors, del/merge/from-pairs, map-keys order) and map-keys must hand back keys
+;; that typed accessors still accept, instead of hashing each raw struct by its virtual address; keys containing NaN
+;; never match (each put adds an entry) yet stay enumerable with usable struct keys.
+(def check-emit-air-map-keys (w comp alien eval-bin) (!io !fs !exec)
+  (let* ((src-path (sh/path-join w "emit_mapkeys.aln"))
+         (h-path (sh/path-join w "emit_mapkeys_h.air"))
+         (l-path (sh/path-join w "emit_mapkeys_l.air"))
+         (nat-bin (sh/path-join w "emit_mapkeys.elf"))
+         (src (string-join
+                (list "(struct Pt (x i64) (y i64))"
+                      "(struct Fp (x f64) (y f64))"
+                      "(def run ()"
+                      "  (let* ((m1 (put (map) (cons (make-pt 1 2) 3) 'a))"
+                      "         (m2 (put (map) (vec (make-pt 1 2) (make-pt 3 4)) 'b))"
+                      "         (m3 (put (map) (make-pt 5 6) 'c))"
+                      "         (m4 (put (put (map) (make-fp 0.0 1.0) 'z) (make-fp -0.0 1.0) 'nz))"
+                      "         (m5 (map-from-pairs (list (cons (make-pt 7 8) 'p) (cons (make-pt 7 8) 'q))))"
+                      "         (m6 (map-merge m3 (put (map) (make-pt 5 6) 'd)))"
+                      "         (m7 (del (put m3 (make-pt 9 9) 'e) (make-pt 5 6)))"
+                      "         (mo (map (make-pt 10 0) 'a '#(__struct_pt 3 0) 'b (make-pt 2 10) 'c (make-pt 2 2) 'd))"
+                      "         (knan (make-fp (/ 0.0 0.0) 1.0))"
+                      "         (mn (put (put (map) knan 'a) knan 'b))"
+                      "         (mp (put (map) (cons (make-pt 1 2) (/ 0.0 0.0)) 'c))"
+                      "         (mi (put (map) (make-fp (/ 0.0 0.0) 3.0) 'iv))"
+                      "         (mmo (put (map) mi 'outer-val))"
+                      "         (mfv (put (map) (f64-vec-from-list (list (/ 0.0 0.0) 1.0)) 'fv))"
+                      "         (mf3 (put (map) (f32-vec-from-list (list (/ 0.0 0.0) 2.0)) 'f3))"
+                      "         (k (car (map-keys m7))))"
+                      "    (list (get m1 (cons (make-pt 1 2) 3)) (get m2 (vec (make-pt 1 2) (make-pt 3 4)))"
+                      "          (get m3 '#(__struct_pt 5 6)) (has m3 (make-pt 5 6)) (len m4) (get m4 (make-fp 0.0 1.0))"
+                      "          (len m5) (get m5 (make-pt 7 8)) (len m6) (get m6 (make-pt 5 6)) (map-keys m7)"
+                      "          (pt-p k) (pt-x k) (get-or m3 (make-pt 5 6) 'none) (map-keys mo)"
+                      "          (equal (put (map) (make-pt 1 2) 'a) (put (map) '#(__struct_pt 1 2) 'a))"
+                      "          (len mn) (fp-y (car (map-keys mn))) (get mn knan) (has mn knan) (str mn)"
+                      "          (pt-y (car (car (map-keys mp)))) (len (map-merge mn mp)) (len (del mn knan))"
+                      "          (fp-y (car (map-keys (car (map-keys mmo))))) (str mmo) (str mfv) (str mf3))))")
+                "\n"))
+         (_w (write-file src-path (cat src "\n")))
+         (eh (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--file" src-path "--out" h-path) ""))
+         (el (sh/exec-cmd (list alien "--compiler" comp "--emit-air-l" "--file" src-path "--out" l-path) ""))
+         (cn (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil src-path nat-bin) "")))
+    (if (or (not (fx= (at eh 0) 0)) (not (fx= (at el 0) 0)) (not (fx= (at cn 0) 0)))
+      (progn
+        (print (cat "FAIL: emit_mapkeys emit/compile failed: " (s/rstrip-nl (cat (at eh 2) (at el 2) (at cn 2)))))
+        nil)
+      (let* ((rn (sh/exec-cmd (list nat-bin "--call" "run") ""))
+             (rh (sh/exec-cmd (list eval-bin "--file" h-path "--call" "run") ""))
+             (rl (sh/exec-cmd (list eval-bin "--file" l-path "--call" "run") ""))
+             (nat (s/rstrip-nl (at rn 1)))
+             (ev-h (s/rstrip-nl (at rh 1)))
+             (ev-l (s/rstrip-nl (at rl 1)))
+             (want (cat "(a b c t 1 nz 1 q 1 d (#(__struct_pt 9 9)) t 9 c (#(__struct_pt 2 2) #(__struct_pt 2 10) "
+                        "#(__struct_pt 3 0) #(__struct_pt 10 0)) t 2 1.0 nil nil \"#<map:2>\" 2 3 2)")))
+        (if (and (fx= (at rn 0) 0) (fx= (at rh 0) 0) (fx= (at rl 0) 0)
+                 (equal nat want) (equal ev-h want) (equal ev-l want))
+          t
+          (progn
+            (print (cat "FAIL: raw-struct map keys 3-way mismatch: nat=" nat " air-h=" ev-h " air-l=" ev-l))
+            nil))))))
+
 ;; Return the first 16 differential programs (Tests 1-15 including catch_return_indirect_values).
 (def m2-diff-specs-main ()
   (list
@@ -751,6 +812,7 @@
            (print (cat "FAIL: xa-be-x64-selftest (rc=" (str be-rc) "): " be-out))
            1))
         ((not (check-emit-air w comp alien eval-bin)) 1)
+        ((not (check-emit-air-map-keys w comp alien eval-bin)) 1)
         (t
          (let ((p1 (run-diff-specs w comp alien (m2-diff-specs-main) 0)))
            (cond
