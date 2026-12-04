@@ -196,7 +196,7 @@
         (cond
           ((eq v t) 1)
           ((null v) 0)
-          ((numberp v) (if (fx= v 0) 0 1))
+          ((numberp v) (if (= v 0) 0 1))
           (t 1)))
       (t v)))
 
@@ -1244,6 +1244,7 @@
     (pvec-fill-loop bdim 0 (pvec-empty)))
 
   ;; Copies global slice sname[gidx] to shared array aname[sidx] across active lanes with bounds and race checks.
+  ;; On global OOB with in-bounds sidx, sets err-flag and zero-fills smem[sidx] to match ptx_emit.
   (def- cp-async-lanes-loop ((ctx SimCtx) (st BlkState) (mask any) (aname str) (ty sym)
                               (vsi any) (sname str) (vgi any) (tid i64) (bdim i64)) -> (pair sym any)
     (cond
@@ -1254,12 +1255,8 @@
        (let* ((sidx (pvec-ref vsi tid))
               (gidx-u64 (pvec-ref vgi tid))
               (arr (get (blkstate-smem st) aname))
-              (scnt (smemarr-count arr))
-              (bid (get (simctx-param-bid ctx) sname))
-              (blen (pvec-len (get (blkstate-gbufs st) bid)))
-              (gidx-opt (num/u64-to-fixnum-opt gidx-u64)))
-         (if (or (fx< sidx 0) (fx>= sidx scnt)
-                 (null gidx-opt) (fx< (cdr gidx-opt) 0) (fx>= (cdr gidx-opt) blen))
+              (scnt (smemarr-count arr)))
+         (if (or (fx< sidx 0) (fx>= sidx scnt))
            (cp-async-lanes-loop ctx (blkstate-with-err-flag st 1) mask aname ty vsi sname vgi (fx+ tid 1) bdim)
            (let ((rl (global-load ctx st tid sname ty gidx-u64)))
              (if (eq (car rl) 'err)
@@ -1629,6 +1626,12 @@
           (check-extra-arg-keys (cdr ks) senv pbid)
           (cons 'err (cat "unknown kernel argument: " (str k)))))))
 
+  ;; Normalizes every element of a bool SimBuf persistent vector via (norm-scalar 'bool ...) to 0 or 1.
+  (def- norm-bool-pvec-loop ((pv any) (i i64) (n i64) (acc any)) -> any
+    (if (fx>= i n)
+      acc
+      (norm-bool-pvec-loop pv (fx+ i 1) n (pvec-push acc (norm-scalar 'bool (pvec-ref pv i))))))
+
   ;; Binds all kernel parameters into scalar-env, param-bid, bid-ty, gbufs, and orig-ids.
   (def- bind-args-loop ((ps (list ir/GirParam)) (args any) (pos-args (list any))
                         (senv any) (pbid any) (bty any) (gbufs any) (oids any)
@@ -1701,7 +1704,10 @@
                                   (not (fx= (pvec-len (get gbufs bid)) (pvec-len bdata))))
                               (cons 'err (cat "aliased SimBuf length mismatch for " pname)))
                             (t
-                              (let ((gbufs2 (if (has gbufs bid) gbufs (put gbufs bid bdata))))
+                              (let* ((nbdata (if (and (not (has gbufs bid)) (eq pty 'bool))
+                                               (norm-bool-pvec-loop bdata 0 (pvec-len bdata) (pvec-empty))
+                                               bdata))
+                                     (gbufs2 (if (has gbufs bid) gbufs (put gbufs bid nbdata))))
                                 (bind-args-loop (cdr ps) args rest-pos
                                                 senv
                                                 (put pbid pname bid)
