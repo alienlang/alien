@@ -16,6 +16,7 @@
 (import exp.ml.cpu_emit :as ce)
 (import exp.ml.runtime :as rt)
 (import exp.ml.flash_attn :as fa)
+(import exp.ml.kernels :as kern)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and collection helpers
@@ -233,9 +234,12 @@
          (ptx-90 (nth 2 spec))
          (in-f32 (list 0.0 -0.0 1.0 -1.0 0.5 -2.25 3.1415927 100.5
                        65504.0 65520.0 -65504.0 1.0e-5 6.103515625e-5 5.960464477539063e-8
-                       0.00390625 1234.5))
+                       0.00390625 1234.5
+                       (bc/bits-to-f32 65536) (bc/bits-to-f32 2147549184)
+                       (num/f64-inf) (num/f64-ninf) (num/f64-nan)))
          (in-u32 (list 0 32768 16256 49024 15360 48128 16457 16968
-                       31743 1024 1 13653 22080 50176 32639 128))
+                       31743 1024 1 13653 22080 50176 32639 128
+                       32769 31744 64512 32640 65535))
          (n (len in-f32))
          (exp-bf16 (map-list (lambda (x) (bc/bf16-to-bits (num/f32-round x))) in-f32))
          (exp-f16 (map-list (lambda (x) (bc/f16-to-bits (num/f32-round x))) in-f32))
@@ -731,6 +735,43 @@
 (def arg-scalar (dtype val)
   (list 's dtype val))
 
+;; Checks one batch of exact sums against SIMT, PTX, and native CPU executions.
+(def- check-reduce-lengths! ((sess rt/RtSession) (k ir/GirKernel) (ptx str) (kid i64)
+                            (h-out i64) (ns (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ns)
+    t
+    (let* ((n (car ns))
+           (grid '(1 1 1))
+           (buf (sim/buf-f32-make n 2.0))
+           (args (list (sim/sim-arg-slice 'f32 buf)
+                       (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0))
+                       (sim/sim-arg-scalar 'i32 n)))
+           (s (assert-ok "simt reduce" (sim/sim-launch k grid args 200000)))
+           (p (assert-ok "PTX reduce" (pi/ptx-launch-for-kernel ptx k grid args 200000)))
+           (h-in (assert-ok "upload reduction input" (upload-f32 sess (sim/buf-f32-to-list buf))))
+           (err (assert-ok "launch CPU reduction"
+                  (rt/rt-kernel-launch sess kid grid '(64 1 1) nil
+                    (list (arg-ro 'f32 h-in) (arg-mut 'f32 h-out) (arg-scalar 'i32 n)))))
+           (cpu (assert-ok "download CPU reduction" (rt/rt-download-f32 sess h-out)))
+           (expected (list (f64 (fx* n 2))))
+           (label (cat "reduce N=" (str n))))
+      (assert-eq (cat label " fault flags") '(0 0 0) (list (car s) (car p) err))
+      (assert-f32-bits-eq (cat label " SIMT") expected (sim/buf-f32-to-list (get (cadr s) "out")))
+      (assert-f32-bits-eq (cat label " PTX") expected (sim/buf-f32-to-list (get (cadr p) "out")))
+      (assert-f32-bits-eq (cat label " CPU") expected (vec-to-list cpu))
+      (check-reduce-lengths! sess k ptx kid h-out (cdr ns)))))
+
+;; Runs the strided reduction at boundaries around each warp and block size.
+(def- test-reduce-lengths! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((k (parse-and-verify "reduce-lengths" (kern/kernel-reduce-sum-f32)))
+         (ptx (assert-ok "emit reduction PTX" (pe/emit-ptx k 'sm_80)))
+         (kid (assert-ok "load CPU reduction" (rt/rt-kernel-load sess k))))
+    (assert-ok "reduction parity epoch" (rt/with-ml-epoch sess
+      (lambda ()
+        (let ((h-out (assert-ok "allocate reduction output" (rt/rt-fill sess 'f32 1 0.0))))
+          (check-reduce-lengths! sess k ptx kid h-out '(1 2 3 31 33 65))))
+      nil))))
+
 ;; Execute flash-attn-fwd-kernel and mma-bf16-gemm-kernel natively via cpu_emit on alien-ml-rt and compare to simt_sim.
 (def test-cpu-emit-rt (tmpdir k-fwd-nc k-fwd-c q-list k-list v-list bh seq-len br d scale
                        sim-out-nc sim-lse-nc sim-out-c sim-lse-c
@@ -742,6 +783,7 @@
          (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu"))))
     (let ((tr (xa-try
                 (lambda ()
+                  (test-reduce-lengths! sess)
                   (let ((kid-nc (assert-ok "load fwd-nc" (rt/rt-kernel-load sess k-fwd-nc)))
                         (kid-c (assert-ok "load fwd-c" (rt/rt-kernel-load sess k-fwd-c)))
                         (kid-mma (assert-ok "load mma" (rt/rt-kernel-load sess k-mma)))
@@ -893,11 +935,12 @@
               (print "M7b-1: BF16/F16 conversion ops (ptx_interp == simt_sim == bin_codec)...")
               (test-flash-large-negative)
               (test-flash-leading-neg-inf)
+              ;; Odd tile sizes exercise barrier participation by lanes outside the final tile.
               (let* ((spec-cvt (test-cvt-ops))
                      (bh 2)
-                     (seq-len 6)
-                     (br 4)
-                     (bc 4)
+                     (seq-len 7)
+                     (br 3)
+                     (bc 5)
                      (d 8)
                      (scale (mp/rsqrt (f64 d)))
                      (n-elem (fx* (fx* bh seq-len) d))

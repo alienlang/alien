@@ -180,7 +180,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L4889) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L4898) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -869,11 +869,19 @@ Prefixing a supported collection type with `!` marks a value as **affinely uniqu
 When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5423) in-place mutation** while preserving pure value semantics:
 
 ```lisp
+;; Increments each slot in the supplied range while retaining the unique handle.
 (def- bump-i32 ((iv !i32-vec) (i i64) (n i64)) -> !i32-vec
   (if (>= i n)
     iv
     (bump-i32 (put iv i (+ (at iv i) 1)) (+ i 1) n)))
+
+;; Uses a fresh packed vector as a unique input and reads back one updated slot.
+(def bump-demo () -> i64
+  (at (bump-i32 (i32-vec-make 3 2) 0 3) 1))
+; => 3
 ```
+
+Save the snippet as `unique_i32.aln` and run `build/alien --file unique_i32.aln --strict-types --run bump-demo`.
 
 Enforcement rules:
 - Checked statically at compile time within a module (`XIF1` interface metadata) and across `.xao2` object boundaries at link time (`UNIQ_EXPORT` / `UNIQ_CHECKED`).
@@ -1010,11 +1018,21 @@ For typed, composable error handling, import the standard modules with `--lib-di
 (import result)
 (import macros)
 
-(def parse-and-add ((m (map str str)) (k1 str) (k2 str)) -> (Result i64 str)
-  (let-result ((f1 (parse-lisp-result (map-get-or m k1 "0")))
-               (f2 (parse-lisp-result (map-get-or m k2 "0"))))
-    (Ok (+ (list-head-or f1 0) (list-head-or f2 0)))))
+;; Parse exactly one small integer and keep syntax and value errors in Result.
+(def- parse-small-int ((text str)) -> (Result i64 str)
+  (let-result ((forms (parse-lisp-result text)))
+    (match forms
+      ((list n) :when (and (numberp n) (not (f64p n)) (<= -1000000 n) (<= n 1000000))
+       (Ok n))
+      (_ (Err "expected one integer between -1000000 and 1000000")))))
 
+;; Add two validated fields, defaulting missing keys to zero.
+(def parse-and-add ((m (map str str)) (k1 str) (k2 str)) -> (Result i64 str)
+  (let-result ((a (parse-small-int (map-get-or m k1 "0")))
+               (b (parse-small-int (map-get-or m k2 "0"))))
+    (Ok (+ a b))))
+
+;; Add two present scores, or return None if either key is missing.
 (def lookup-pair ((m (map str i64)) (k1 str) (k2 str)) -> (Option i64)
   (let-some ((a (map-get-opt m k1))
              (b (map-get-opt m k2)))
@@ -1259,11 +1277,19 @@ Then wire parsing (`lib/result.aln` + `lib/macros.aln`) and `!io` printing in a 
 (import result)
 (import macros)
 
-;; Parse two integer fields from a config map and enforce a non-negative total.
+;; Reject fields that are not exactly one bounded integer before adding them.
+(def- parse-budget-field ((text str)) -> (Result i64 str)
+  (let-result ((forms (parse-lisp-result text)))
+    (match forms
+      ((list n) :when (and (numberp n) (not (f64p n)) (<= -1000000 n) (<= n 1000000))
+       (Ok n))
+      (_ (Err "expected one integer between -1000000 and 1000000")))))
+
+;; Parse two budget fields and enforce a non-negative total.
 (def- total-budget ((cfg (map str str)) (k1 str) (k2 str)) -> (Result i64 str)
-  (let-result ((a (parse-lisp-result (map-get-or cfg k1 "0")))
-               (b (parse-lisp-result (map-get-or cfg k2 "0"))))
-    (let ((sum (+ (list-head-or a 0) (list-head-or b 0))))
+  (let-result ((a (parse-budget-field (map-get-or cfg k1 "0")))
+               (b (parse-budget-field (map-get-or cfg k2 "0"))))
+    (let ((sum (+ a b)))
       (if (< sum 0)
         (Err "budget must be non-negative")
         (Ok sum)))))

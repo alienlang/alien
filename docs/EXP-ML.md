@@ -125,7 +125,7 @@ Core Alien provides `f64` scalar floats (no scalar `f32`, no `exp`/`log`/`sin`/`
   - `maximum`/`minimum`: **propagate NaN** everywhere (`max.NaN.f32`/`min.NaN.f32` on `sm_80+`; for `f64` in M2 where PTX 7.0/7.8 lacks `max.NaN.f64`, emit `setp.nan.f64` + `selp`).
   - Fully-masked softmax row (`-inf` everywhere): returns `NaN` (matching PyTorch `softmax`).
   - Empty reductions: `sum([]) = 0.0`, `mean([]) = NaN`, `max([]) = error`.
-  - Explicit separation of IEEE-rounded ops (`div`, `sqrt`, `fma`) from approximate GPU intrinsics (`exp2-approx`, `log2-approx`, `rsqrt-approx`, `<= 2 ULP`).
+  - Explicit separation of IEEE-rounded ops (`div`, `sqrt`, `fma`) from approximate GPU intrinsics (`exp2-approx`, `log2-approx`, `rsqrt-approx`, `f32` only, `<= 2 ULP`).
 - **Four Distinct Verification Claims (Never Conflated)**:
   1. **Emitter faithfulness**: `ptx_interp(ptx_emit(ir)) == simt_sim(ir)` bit-for-bit on deterministic non-atomic ops (verifies exact NaN/signed-zero/rounding agreement between emitted PTX and GPU-IR; uses identical deterministic block/lane order for `atomic-add` parity).
   2. **Single-op numerical accuracy**: Well-conditioned committed golden fixtures generated from `f64` single-threaded deterministic PyTorch (`torch.set_num_threads(1)`, `torch.use_deterministic_algorithms(True)`) plus `decimal`/`mpmath` fixtures for M0 libm. Tolerances: exact elementwise `rtol=1e-6, atol=1e-7`; approx elementwise `rtol=1e-5, atol=1e-6`; reductions/GEMM of length `K` on well-conditioned inputs (bounded condition number, separate from catastrophic-cancellation tests) `rtol=1e-5 * sqrt(K), atol=1e-5`; atomic kernels compared under tolerance.
@@ -335,10 +335,10 @@ Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 12
 
 ## 7. Tier 3: Model Development Layer (`nn`, `optim`, `ckpt`)
 
-- **Canonical PyTrees (`lib/exp/ml/nn.aln`)**:
-  - Nested Alien immutable `map`s (keys traversed in **lexicographically sorted key order**, guaranteeing identical paths and bucket ordering across independent processes/ranks!), `list`s, `vec`s, `pair`s, and leaf `Tensor`s.
-  - Combinators: `tree-map`, `tree-map-with-path`, `tree-map2`, `tree-fold`, `tree-leaves`, `tree-count-params`.
-  - Pure `--caps none` layers: `Linear`, `Embedding`, `RMSNorm`, `LayerNorm`, `SwiGLU`, `RoPE`, `CausalSDPA` / `MultiHeadAttention`, `TransformerBlock`, `MiniGPT` (verified human-readable via `alien --render py`).
+- **Canonical PyTrees ([`lib/exp/ml/autograd.aln`](../lib/exp/ml/autograd.aln))**:
+  - Nested Alien maps, lists, vectors, pairs, and structs with Tensor leaves. String map keys are traversed lexicographically; distinct compound keys that print alike get separate paths in canonical map-key order.
+  - Combinators: `tree-map`, `tree-map-with-path`, `tree-map2`, `tree-fold`, `tree-leaves`, `tree-count-params`. Flattening and unflattening are in [`lib/exp/ml/pytree_uniq.aln`](../lib/exp/ml/pytree_uniq.aln).
+- **Layers ([`lib/exp/ml/nn.aln`](../lib/exp/ml/nn.aln))**: Pure `--caps none` layers: `Linear`, `Embedding`, `RMSNorm`, `LayerNorm`, `SwiGLU`, `RoPE`, `CausalSDPA` / `MultiHeadAttention`, `TransformerBlock`, `MiniGPT` (verified human-readable via `alien --render py`).
 - **Optimizers (`lib/exp/ml/optim.aln`)**:
   - `SGD` (momentum + weight decay), `AdamW` (decoupled weight decay, bias correction, `step` in immutable `AdamState`), cosine warmup LR, and distributed-aware `clip-grad-norm` (sums replicated parameter norms once + `all-reduce`s sharded parameter norms across `tp-pg`/`fsdp-pg`, never double-counting replicated params!).
   - Realize outputs with `(xrt/ml-run! sess outputs donated)`, where `outputs` and `donated` are flat lists of tensors (or `nil` for no donations). Returns `(ok . realized-tensors)` in output order or `(err . message)`. Flatten optimizer and parameter PyTrees explicitly, as in the [MiniGPT guide example](../examples/ml/guide/guide_01_minigpt.aln).

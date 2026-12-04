@@ -22,6 +22,10 @@
 (import exp.ml.bpe :as bpe)
 (import exp.ml.hf_gpt2 :as gpt)
 (import exp.ml.lora :as lr)
+(import exp.ml.autograd :as ag)
+
+;; An ordinary record nested inside a mixed-container PyTree.
+(struct ModelEdgeRecord (weight any))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and test harness helpers
@@ -257,11 +261,11 @@
   (let* ((form '(routine air-grid-ownership ((n i64) (out (slice f32 mut)))
                  (par-for (i 1 n)
                    (atomic-add out 0 1.0))))
-         (r (assert-ok "lower AIR grid ownership" (ap/air-routine->ptx form 2 'sm_80)))
-         (args (list (sim/sim-arg-scalar 'i64 10)
+         (r (assert-ok "lower AIR grid ownership" (ap/air-routine->ptx form 3 'sm_80)))
+         (args (list (sim/sim-arg-scalar 'i64 17)
                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))))
-         (out (verify-sim-eq-ptx "air-grid-ownership" (car r) (cdr r) '(2 2 2) args "out")))
-    (assert-allclose "par-for iterations owned once" '(9.0) out 0.0)))
+         (out (verify-sim-eq-ptx "air-grid-ownership" (car r) (cdr r) '(3 3 2) args "out")))
+    (assert-allclose "par-for iterations owned once" '(16.0) out 0.0)))
 
 ;; Checks that an induction variable cannot collide with a generated loop bound.
 (def test-air-loop-vars () -> bool
@@ -591,6 +595,128 @@
     (assert-true "rank mismatch rejected" (and (not (eq (at wrong 0) 'ok))
                                             (strx/contains (str (at wrong 1)) "configured rank")))))
 
+;; Checks a trapped error's diagnostic rather than accepting an unrelated failure.
+(def- assert-trapped ((label str) (needle str) (res any)) -> bool
+  (assert-true label (and (eq (at res 0) 'err) (strx/contains (at res 1) needle))))
+
+;; Verifies raw text does not implicitly emit reserved IDs, even when spellings overlap merges.
+(def- test-bpe-special-boundaries () -> bool (!try)
+  (let* ((empty (bpe/bpe-train "" 0))
+         (single (bpe/bpe-train (bytes-byte 0) 100))
+         (corpus "<|endoftext|>X<|endoftext|>Y")
+         (trained (bpe/bpe-train corpus 40))
+         (eos (bpe/bpetokenizer-eos-id trained))
+         (text "ababc")
+         (overlap (bpe/bpe-make-byte-tokenizer-with-specials '((97 . 98)) '("ab" "abc" "babc")))
+         (reserved (bpe/bpetokenizer-vocab overlap)))
+    (assert-eq "empty corpus retains all bytes plus EOS" 257 (bpe/bpe-vocab-size empty))
+    (assert-eq "empty text encodes to no IDs" nil (bpe/bpe-encode empty ""))
+    (assert-eq "single byte corpus needs no merges" 257 (bpe/bpe-vocab-size single))
+    (assert-eq "single NUL byte stays byte ID zero" '(0) (bpe/bpe-encode single (bytes-byte 0)))
+    (assert-eq "literal EOS spelling can be learned as an ordinary merge" "<|endoftext|>"
+      (bpe/bpe-decode trained (bpe/bpe-encode trained "<|endoftext|>")))
+    (assert-true "literal EOS does not emit the reserved ID" (not (member eos (bpe/bpe-encode trained corpus))))
+    (assert-eq "explicit EOS keeps its spelling" "<|endoftext|>" (bpe/bpe-decode trained (list eos)))
+    (assert-eq "overlapping special spellings are literal text by default" '(256 256 99) (bpe/bpe-encode overlap text))
+    (assert-eq "special spelling collisions retain distinct IDs" "ababcbabc"
+      (bpe/bpe-decode overlap (list (get reserved "ab") (get reserved "abc") (get reserved "babc"))))
+    (assert-trapped "duplicate special rejected" "duplicate"
+      (xa-try (lambda () (bpe/bpe-make-byte-tokenizer-with-specials nil '("ab" "ab")))))))
+
+;; Compares each single-token decode, including the last valid position, with one full forward.
+(def- check-cached-logits ((cfg gpt/Gpt2Config) (params (map str ten/Tensor))
+                           (full ten/Tensor) (ids (list i64)) (i i64) (cache gpt/KvCache)) -> bool
+  (if (null ids)
+    t
+    (let ((step (gpt/gpt2-decode-step cfg params (car ids) cache)))
+      (assert-eq "cached sequence length" (fx+ i 1) (gpt/kvcache-seq-len (cdr step)))
+      (assert-allclose (cat "cached logits at position " (str i))
+        (ten/tensor-to-list (ten/t-slice full 1 i (fx+ i 1))) (ten/tensor-to-list (car step)) 1.0e-6)
+      (check-cached-logits cfg params full (cdr ids) (fx+ i 1) (gpt/gpt2-kvcache-eval-pure (cdr step))))))
+
+;; Checks causal prefix invariance and cache parity at lengths 1 through the configured limit.
+(def- test-gpt2-context-boundaries ((conv1d bool)) -> bool (!try)
+  (let* ((cfg (gpt/make-gpt2config 11 8 8 2 2 1.0e-5 conv1d))
+         (params (gpt/gpt2-init-params cfg 38))
+         (ids '(1 6 2 7 3 8 4 9))
+         (prefill (gpt/gpt2-prefill cfg params '(1)))
+         (full (gpt/gpt2-prefill cfg params ids))
+         (logits (ten/ml-eval-pure (car full)))
+         (prefix (gpt/gpt2-forward cfg params '(1 6 2 7 3 8 4)))
+         (empty (ten/tensor-from-i64-list '(1 0) nil))
+         (zero-batch (ten/tensor-from-i64-list '(0 1) nil)))
+    (assert-allclose "one-token prefill masks future tokens"
+      (ten/tensor-to-list (ten/t-slice logits 1 0 1)) (ten/tensor-to-list (car prefill)) 1.0e-6)
+    (assert-allclose "length-seven prefix masks the final position"
+      (ten/tensor-to-list (ten/t-slice logits 1 0 7)) (ten/tensor-to-list prefix) 1.0e-6)
+    (check-cached-logits cfg params logits (cdr ids) 1 (gpt/gpt2-kvcache-eval-pure (cdr prefill)))
+    (assert-trapped "max-position decode rejected" "seq-len out of range"
+      (xa-try (lambda () (gpt/gpt2-decode-step cfg params 1 (cdr full)))))
+    (assert-trapped "overlong prefill rejected" "sequence length exceeds n-positions"
+      (xa-try (lambda () (gpt/gpt2-prefill cfg params (cons 0 ids)))))
+    (assert-trapped "position outside the loaded embedding table rejected" "gather index out of bounds"
+      (xa-try (lambda ()
+        (let ((short-wpe (ten/t-slice (get params "transformer.wpe.weight") 0 0 7)))
+          (ten/tensor-to-list (gpt/gpt2-forward cfg (put params "transformer.wpe.weight" short-wpe) ids))))))
+    (assert-trapped "empty list prompt rejected" "non-empty"
+      (xa-try (lambda () (gpt/gpt2-prefill cfg params nil))))
+    (assert-trapped "empty sequence rejected" "sequence length must be positive"
+      (xa-try (lambda () (gpt/gpt2-prefill cfg params empty))))
+    (assert-trapped "empty batch has no valid cache" "batch size must be positive"
+      (xa-try (lambda () (gpt/gpt2-prefill cfg params zero-batch))))
+    (assert-trapped "empty vocabulary has no greedy token" "vocabulary size must be positive"
+      (xa-try (lambda () (gpt/gpt2-logits-argmax (ten/tensor-zeros '(1 2 0) 'f32)))))
+    (assert-trapped "empty logits sequence has no greedy token" "sequence length and vocabulary"
+      (xa-try (lambda () (gpt/gpt2-logits-argmax (ten/tensor-zeros '(1 0 2) 'f32)))))))
+
+;; Ensures alpha zero is an exact no-op even when finite factors would overflow matmul.
+(def- test-lora-disabled () -> bool (!try)
+  (let* ((cfg (lr/make-loraconfig 1 0.0 '("w")))
+         (base (map "w" (ten/tensor-from-f32-list '(1 1) '(7.0))))
+         (large (ten/tensor-from-f32-list '(1 1) '(1.0e30)))
+         (adapters (map "w.lora_A" large "w.lora_B" large))
+         (initial (lr/lora-init-adapters base cfg 38)))
+    (assert-eq "initial LoRA B is exactly zero" '(0.0) (ten/tensor-to-list (get initial "w.lora_B")))
+    (assert-eq "disabled LoRA leaves weights unchanged" '(7.0)
+      (ten/tensor-to-list (get (lr/lora-apply-params base adapters cfg) "w")))
+    (assert-eq "disabled LoRA merge leaves weights unchanged" '(7.0)
+      (ten/tensor-to-list (get (lr/lora-merge-into-base base adapters cfg) "w")))
+    (assert-trapped "rank zero is rejected" "rank must be positive"
+      (xa-try (lambda () (lr/lora-init-adapters base (lr/make-loraconfig 0 1.0 '("w")) 38))))
+    (assert-trapped "negative rank is rejected" "rank must be positive"
+      (xa-try (lambda () (lr/lora-init-adapters base (lr/make-loraconfig -1 1.0 '("w")) 38))))))
+
+;; Keeps distinct same-printed map keys, empty containers, and typed records through tree transforms.
+(def- test-pytree-structural-edges () -> bool (!try)
+  (let* ((key-a (map "a" 1))
+         (key-b (map "b" 2))
+         (one (ten/tensor-from-f32-list '(1) '(1.0)))
+         (two (ten/tensor-from-f32-list '(1) '(2.0)))
+         (identity-fn (lambda ((x ten/Tensor)) -> ten/Tensor x))
+         (first-fn (lambda ((x ten/Tensor) (_ ten/Tensor)) -> ten/Tensor x))
+         (nested (map key-b (list (vec two)) key-a (make-modeledgerecord one)))
+         (tree (map "nested" nested "empties" (vec nil (map) (vec))))
+         (flat (pu/pytree-flatten-with-paths tree))
+         (leaves (car flat))
+         (td (cdr flat))
+         (rebuilt (pu/pytree-unflatten! td (list (cdar leaves) (cdr (cadr leaves))))))
+    (assert-eq "compound keys display alike" (format-sexp key-a) (format-sexp key-b))
+    (assert-true "compound keys have distinct leaf paths" (not (equal (caar leaves) (car (cadr leaves)))))
+    (assert-eq "autograd and donation paths agree" leaves (ag/tree-leaves-with-paths tree))
+    (assert-eq "tree-map preserves both colliding keys" tree (ag/tree-map identity-fn tree))
+    (assert-eq "tree-map2 preserves both colliding keys" tree (ag/tree-map2 first-fn tree tree))
+    (assert-eq "round-trip keeps distinct values and empties" tree rebuilt)
+    (assert-true "round-trip keeps the struct tag" (modeledgerecord-p (get (get rebuilt "nested") key-a)))
+    (assert-trapped "tree-map2 rejects different same-size maps" "map key mismatch"
+      (xa-try (lambda () (ag/tree-map2 first-fn (map key-a one) (map key-b two)))))
+    (assert-eq "unflatten rejects missing leaves" 'err (car (pu/pytree-unflatten td (list one))))
+    (assert-eq "unflatten rejects wrong vector size" 'err
+      (car (pu/pytree-unflatten (pu/make-pytreedef 'vec 2 nil 0) nil)))
+    (assert-eq "unflatten rejects missing map child" 'err
+      (car (pu/pytree-unflatten (pu/make-pytreedef 'map '("a") nil 0) nil)))
+    (assert-eq "unflatten rejects missing pair children" 'err
+      (car (pu/pytree-unflatten (pu/make-pytreedef 'pair nil nil 0) nil)))))
+
 ;; Runs M7 Track 3 and model/tokenizer regressions; prints the marker only on success.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (let* ((ptxas-bin (find-ptxas))
@@ -598,8 +724,13 @@
          (res (xa-try
                (lambda ()
                  (test-bpe-edges)
+                 (test-bpe-special-boundaries)
                  (test-gpt2-hf-activation-and-cache)
+                 (test-gpt2-context-boundaries t)
+                 (test-gpt2-context-boundaries nil)
                  (test-lora-update-validation)
+                 (test-lora-disabled)
+                 (test-pytree-structural-edges)
                  (test-track1-defkernel! ptxas-bin tmpdir)
                  (test-track2-air-ptx! ptxas-bin tmpdir)
                  (test-track3-pytree-uniq! tmpdir)

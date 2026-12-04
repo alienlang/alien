@@ -62,7 +62,14 @@
       pv
       (pvec-fill (fx- n 1) val (pvec-push pv val))))
 
-  ;; Replaces dashes with underscores to match PTX identifier sanitization.
+  ;; Returns t iff ASCII code c is an alphanumeric character or underscore.
+  (def- ident-char-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 95)))
+
+  ;; Sanitizes every non-[A-Za-z0-9_] byte to '_' exactly like ptx_emit's ptx-ident.
   (def- ptx-ident-local ((s str)) -> str
     (let* ((n (len s)))
       (ptx-ident-loop s 0 n "")))
@@ -72,7 +79,7 @@
     (if (fx>= i n)
       acc
       (let* ((ch (byte s i))
-             (piece (if (fx= ch 45) "_" (sub s i (fx+ i 1)))))
+             (piece (if (ident-char-p ch) (sub s i (fx+ i 1)) "_")))
         (ptx-ident-loop s (fx+ i 1) n (cat acc piece)))))
 
   ;; Returns t if s starts with prefix.
@@ -199,7 +206,9 @@
       ((eq pty 'f64) (if (numberp val) (f64 val) val))
       ((eq pty 's32) (num/u32-to-i32 val))
       ((or (eq pty 'u32) (eq pty 'b32))
-       (if (eq arg-ty 'bool) (if val 1 0) (num/u32-mask val)))
+       (if (eq arg-ty 'bool)
+         (if (or (null val) (and (numberp val) (= val 0))) 0 1)
+         (num/u32-mask val)))
       ((pairp val) (num/u64-make (car val) (cdr val)))
       (t (num/u64-from-fixnum val))))
 
@@ -754,9 +763,9 @@
         ((equal op "sqrt.rn.f64")
          (cons 'ok (f64sqrt (eval-op ctx tid regs a 'f64))))
         ((equal op "fma.rn.f64")
-         (cons 'ok (f64+ (f64* (eval-op ctx tid regs a 'f64)
-                               (eval-op ctx tid regs (nth 2 args) 'f64))
-                         (eval-op ctx tid regs (nth 3 args) 'f64))))
+         (cons 'ok (sim/sim-f64-fma (eval-op ctx tid regs a 'f64)
+                                    (eval-op ctx tid regs (nth 2 args) 'f64)
+                                    (eval-op ctx tid regs (nth 3 args) 'f64))))
         ((equal op "max.NaN.f64")
          (cons 'ok (num/f64-max-nan (eval-op ctx tid regs a 'f64)
                                     (eval-op ctx tid regs (nth 2 args) 'f64))))

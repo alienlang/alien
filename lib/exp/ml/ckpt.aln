@@ -448,7 +448,7 @@
       ((eq dt 'bool) "BOOL")
       (t "")))
 
-  ;; Returns element byte size for a valid safetensors dtype string, or 0 if invalid.
+  ;; Returns the byte size of a supported safetensors dtype, or zero otherwise.
   (def- dtype-str-elem-bytes ((ds str)) -> i64
     (cond
       ((equal ds "F32") 4)
@@ -671,7 +671,7 @@
            (err (cat "safetensors: dtype must be string for " name))
            (let ((ebytes (dtype-str-elem-bytes dstr)))
              (if (fx= ebytes 0)
-               (err (cat "safetensors: invalid dtype " dstr))
+               (err (cat "safetensors: unsupported dtype " dstr " for tensor " name))
                (let ((sres (validate-shape-loop shape 0 1 nil)))
                  (if (not (ok-p sres))
                    sres

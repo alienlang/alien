@@ -4043,9 +4043,14 @@ function xaBeX64MirBlocksLoop(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdgesM
     const abnSuccs = abnEdgesM.get(i);
     const succs = xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(head(hcaseRefs), head(trefs))));
     const ecs = xaAppendFast(tail(hcaseRefs), tail(trefs));
+    const ceTargets = (
+      (!((bodyFmask & 64n) === 0n))
+        ? xaAirRaBridgeCatchEntersInsts(insts, 0n, ni, bmap, null)
+        : null
+    );
     const blkCatch = (al_truthy(handlerP) ? handlerP : ((!((allFmask & 192n) === 0n)) ? true : cretP));
     const blkSp = (al_truthy(blkCatch) ? blkCatch : al_bool((!((allFmask & 1n) === 0n))));
-    const mblk = xaAirRaMkMblkH(i, bname, coldP, handlerP, params, minsts, succs, ecs);
+    const mblk = xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets);
     return xaBeX64MirBlocksLoop(blocks, al_wrap((i + 1n)), n, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, cloSelfVids, cons(mblk, blkAcc), (al_truthy(spP) ? spP : blkSp), (al_truthy(catchP) ? catchP : blkCatch));
   }
 }
@@ -4373,15 +4378,15 @@ function xaBeX64ExtraArgSlotOkP(eidx, rk) {
 }
 
 /**
- * Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM) and gs:[512..]
- * overflow loads, skipping dead parameters.
+ * Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM), gs:[512..]
+ * overflow loads (skipping dead parameters), and `has-extra-p` so stale gs:[200] is always cleared.
  */
 function xaBeX64EntryParamSplit(params, gidx, fidx, eidx, locMap, vmap, liveM, target, regPairs, extras) {
   if ((params === null)) {
     if ((eidx > 1024n)) {
       throw new Error(("x64 entry extra-args overflow: max 1024 qwords, got " + String(eidx)));
     } else {
-      return [reverse(regPairs), reverse(extras)];
+      return [reverse(regPairs), reverse(extras), al_bool((eidx > 0n))];
     }
   } else {
     const p = head(params);
@@ -4424,9 +4429,12 @@ function xaBeX64EntryParamSplit(params, gidx, fidx, eidx, locMap, vmap, liveM, t
   }
 }
 
-/** Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc. */
-function xaBeX64LoadExtraParams(extras, fr, st) {
-  if ((extras === null)) {
+/**
+ * Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc whenever
+ * any overflow slot exists, even if all overflow parameters are dead.
+ */
+function xaBeX64LoadExtraParams(hasExtraP, extras, fr, st) {
+  if ((!al_truthy(hasExtraP))) {
     return st;
   } else {
     const __th_1 = st;
@@ -4508,12 +4516,13 @@ function xaBeX64EmitEntryParams(airFn, raRes, locMap, vmap, fr, target, cloSelfV
   const cloPairs = xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, null);
   const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
   const extras = nth(1n, sp);
+  const hasExtraP = nth(2n, sp);
   const movs = ((regPairs === null) ? null : xaAirRaResolveParcopy(regPairs, "r11"));
   if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
     throw new Error(("Entry parcopy error: " + nth(1n, movs)));
   } else {
     const st1 = xaBeX64EmitParcopyMovs(movs, fr, st);
-    return xaBeX64LoadExtraParams(extras, fr, st1);
+    return xaBeX64LoadExtraParams(hasExtraP, extras, fr, st1);
   }
 }
 
@@ -24993,7 +25002,13 @@ function xaBeX64Selftest() {
   const r2Ok = al_eq(r2St, true);
   const cg3St = xaBeX64Cg3Selftest();
   const cg3Ok = al_eq(cg3St, true);
-  const rawOk = (al_truthy(xaBeX64RawStrAlignOkP(24n)) ? xaBeX64BcloAlignOkP() : null);
+  const lepSt = xaBeX64LoadExtraParams(true, null, sxSpFr, [null, null, cmod0]);
+  const lepOk = xaBeX64IrHasExactOpP(nth(0n, lepSt), [150n, 200n, 0n]);
+  const rawOk = (
+    al_truthy(lepOk)
+      ? (al_truthy(xaBeX64RawStrAlignOkP(24n)) ? xaBeX64BcloAlignOkP() : null)
+      : null
+  );
   const jitRes = xaBeX64JitSelftest(cmod0);
   const jitOk = al_eq(jitRes, true);
   const simdSt = xaBeX64SimdSelftest();

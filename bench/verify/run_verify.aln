@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/run_verify.aln -- Pure Alien Workload 5 Formal Verifiability & Security Proof Harness
-;;; Ports bench/verify/run_verify.sh completely with zero python3 dependency.
+;;; Runs the Workload 5 verification benchmark without a Python dependency.
 ;;; Supports --summary-selftest, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
 
 (import macros)
