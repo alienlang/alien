@@ -1,6 +1,6 @@
-;;; tests/acr/dist_rtt_bench.aln -- Distributed ACR node round-trip and one-way throughput benchmark
-;;; Node 1 (this process) re-executes itself as node 2, then measures remote request/reply round trips
-;;; and a one-way burst, checking every reply so dropped or duplicated messages fail the run.
+;;; tests/acr/dist_rtt_bench.aln -- Distributed ACR node round-trip, monitor, and one-way throughput benchmark
+;;; Node 1 re-executes itself as node 2, then checks remote request/reply round trips, normal-exit
+;;; monitor deliveries, and a one-way burst so dropped or duplicated messages fail the run.
 ;;; Usage:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/acr/dist_rtt_bench.aln --bin /tmp/dist_rtt
 ;;;   /tmp/dist_rtt [rtt-rounds] [burst-msgs]
@@ -34,14 +34,18 @@
       ((fx<= tries 1) (error (cat "dist_rtt_bench: node-listen failed: " (str r))))
       (t (listen-any-port nid base (fx- tries 1))))))
 
-;; Echo actor on node 2: reply with each request's sequence number until told to stop.
+;; Echo sequence-number RPCs and create short-lived targets for the remote-monitor workload.
 (def- echo-loop () (!io !actors)
   (let ((m (recv)))
-    (if (eq m 'stop)
-      'stopped
-      (progn
-        (send (nth 0 m) (nth 1 m))
-        (echo-loop)))))
+    (cond
+      ((eq m 'stop) 'stopped)
+      ((and (pairp m) (eq (car m) 'spawn-monitor-target))
+       (let ((target (spawn (lambda () (recv) 'done) nil)))
+         (send (nth 1 m) (list 'monitor-target target))
+         (echo-loop)))
+      (t
+       (send (nth 0 m) (nth 1 m))
+       (echo-loop)))))
 
 ;; Sink actor on node 2: sum n one-way messages, then report the total to reply-to.
 (def- sink-loop ((reply-to pid) (n i64) (sum i64)) (!io !actors)
@@ -77,6 +81,25 @@
         (if (not (equal v i)) (error (cat "dist_rtt_bench: bad echo " (str v) " for " (str i))) nil)
         (rtt-loop echo me (fx+ i 1) n)))))
 
+;; Time remote monitor delivery end to end: spawn a live peer actor, monitor it, ask it to exit, and
+;; verify the watcher receives the exact reference, target PID, and normal-exit reason.
+(def- monitor-loop ((echo pid) (me pid) (rem i64)) -> i64 !actors
+  (if (fx<= rem 0)
+    0
+    (progn
+      (send echo (list 'spawn-monitor-target me))
+      (let* ((target (recv-match
+                       ((list 'monitor-target p) :when (pidp p) p)
+                       ((:after 5000) (error "dist_rtt_bench: target timeout"))))
+             (ref (monitor target)))
+        (send target 'finish)
+        (recv-match
+          ((list ':DOWN got pid reason)
+           (if (and (equal got ref) (equal pid target) (eq reason 'normal))
+             (monitor-loop echo me (fx- rem 1))
+             (error "dist_rtt_bench: wrong monitor delivery")))
+          ((:after 5000) (error "dist_rtt_bench: monitor delivery timeout")))))))
+
 ;; Send n one-way messages 1..n to the remote sink.
 (def- burst-loop ((sink pid) (i i64) (n i64)) (!io !actors)
   (if (fx> i n)
@@ -106,6 +129,9 @@
            (t0 (sys-time-ns))
            (_n (rtt-loop echo me 1 rounds))
            (t1 (sys-time-ns))
+           (monitor-rounds (if (fx< rounds 1000) rounds 1000))
+           (_mon (monitor-loop echo me monitor-rounds))
+           (t-mon (sys-time-ns))
            (_x (send (make-pid 2 1) (list 'sink me burst)))
            (sink (recv-match ((list 'sink-pid sp) sp) ((:after 15000) nil)))
            (t2 (sys-time-ns))
@@ -123,6 +149,7 @@
       (proc-wait h)
       (print (cat "DIST_RTT rounds=" (str rounds) " rtt_us=" (str rtt-us)
                   " rtt_ns_total=" (str (fx- t1 t0))))
+      (print (cat "DIST_MONITOR rounds=" (str monitor-rounds) " elapsed_ns=" (str (fx- t-mon t1))))
       (print (cat "DIST_BURST msgs=" (str burst) " ms=" (str burst-ms) " msgs_per_sec=" (str rate)))
       0)))
 

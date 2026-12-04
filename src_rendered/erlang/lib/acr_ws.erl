@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 94 fns, 14 structs | 37 effectful]
+% [Alien pure view (erlang) | 96 fns, 14 structs | 37 effectful]
 % effects: spawn=4
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1]).
@@ -449,11 +449,11 @@ acr_ws_rand_bytes(N) ->
         end
     end.
 
-%% Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+%% Return t if byte b is HTTP optional whitespace (SP or HTAB).
 % local
 % -spec ows_byte_p(integer()) -> boolean().
 ows_byte_p(B) ->
-    ((B =:= 32) orelse (B =:= 9) orelse (B =:= 13) orelse (B =:= 10)).
+    ((B =:= 32) orelse (B =:= 9)).
 
 %% Advance index past leading HTTP optional whitespace.
 % local
@@ -625,8 +625,36 @@ head_framing_ok_p(Blk) ->
         false -> nil
     end.
 
+%% Validate the field-name token directly in the source. No whitespace is allowed before the colon.
+% local
+% -spec header_name_loop(string(), integer(), integer()) -> boolean().
+header_name_loop(S, I, End) ->
+    case (I =:= End) of
+        true -> true;
+        false ->
+            B = al_at(S, I),
+            case (((B >= 48) andalso (B =< 57)) orelse
+                al_truthy(ascii_upper_p(B)) orelse
+                ((B >= 97) andalso (B =< 122)) orelse
+                (B =:= 33) orelse
+                ((B >= 35) andalso (B =< 39)) orelse
+                (B =:= 42) orelse
+                (B =:= 43) orelse
+                (B =:= 45) orelse
+                (B =:= 46) orelse
+                (B =:= 94) orelse
+                (B =:= 95) orelse
+                (B =:= 96) orelse
+                (B =:= 124) orelse
+                (B =:= 126)) of
+                true ->
+                    header_name_loop(S, al_wrap((I + 1)), End);
+                false -> nil
+            end
+    end.
+
 %% Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-%% Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+%% Reject obs-fold, invalid field names, and control bytes in values.
 % local
 % -spec parse_headers_loop(string(), integer(), integer(), #{string() => string()}) -> #{string() => string()} | nil.
 parse_headers_loop(Raw, Pos, N, Acc) ->
@@ -642,32 +670,20 @@ parse_headers_loop(Raw, Pos, N, Acc) ->
                 true -> al_wrap((Crlf + 2));
                 false -> N
             end,
-            case (Eol =:= Pos) of
-                true -> parse_headers_loop(Raw, NextPos, N, Acc);
+            Colon = bytes_find_byte(Raw, Pos, 58),
+            case ((Colon =< Pos) orelse
+                (Colon >= Eol) orelse
+                (not al_truthy(header_name_loop(Raw, Pos, Colon))) orelse
+                (not al_truthy(no_ctl_loop(Raw, al_wrap((Colon + 1)), Eol)))) of
+                true -> nil;
                 false ->
-                    Colon = bytes_find_byte(Raw, Pos, 58),
-                    B0 = al_at(Raw, Pos),
-                    case ((B0 =:= 32) orelse
-                        (B0 =:= 9) orelse
-                        (Colon =< Pos) orelse
-                        (Colon >= Eol) orelse
-                        (not al_truthy(no_ctl_loop(Raw, Pos, Eol)))) of
-                        true -> nil;
-                        false ->
-                            K = ascii_lower(trim_ows(al_sub(Raw, Pos, Colon))),
-                            V = trim_ows(al_sub(Raw, al_wrap((Colon + 1)), Eol)),
-                            Acc1 = case (al_len(K) =:= 0) of
-                                true -> nil;
-                                false -> case maps:is_key(K, Acc) of
-                                    true -> al_put(Acc, K, (maps:get(K, Acc, nil) ++ ", " ++ V));
-                                    false -> al_put(Acc, K, V)
-                                end
-                            end,
-                            case (Acc1 =:= nil orelse Acc1 =:= []) of
-                                true -> nil;
-                                false -> parse_headers_loop(Raw, NextPos, N, Acc1)
-                            end
-                    end
+                    K = ascii_lower(al_sub(Raw, Pos, Colon)),
+                    V = trim_ows(al_sub(Raw, al_wrap((Colon + 1)), Eol)),
+                    V1 = case maps:is_key(K, Acc) of
+                        true -> (maps:get(K, Acc, nil) ++ ", " ++ V);
+                        false -> V
+                    end,
+                    parse_headers_loop(Raw, NextPos, N, al_put(Acc, K, V1))
             end
     end.
 
@@ -770,14 +786,14 @@ read_exact_buf(Fd, Buf, Want, TimeoutMs) ->
     Blen = al_len(Buf),
     case (Want =< 0) of
         true -> {wsexactok, "", Buf};
-        false -> case (Blen >= Want) of
-            true -> {wsexactok, al_sub(Buf, 0, Want), case (Blen =:= Want) of
-    true -> "";
-    false -> al_sub(Buf, Want, Blen)
-end};
-            false -> case (Blen =:= 0) of
-                true -> read_exact_more(Fd, Want, 0, TimeoutMs, nil);
-                false -> read_exact_more(Fd, Want, Blen, TimeoutMs, [Buf])
+        false -> case (Blen =:= Want) of
+            true -> {wsexactok, Buf, ""};
+            false -> case (Blen > Want) of
+                true -> {wsexactok, al_sub(Buf, 0, Want), al_sub(Buf, Want, Blen)};
+                false -> case (Blen =:= 0) of
+                    true -> read_exact_more(Fd, Want, 0, TimeoutMs, nil);
+                    false -> read_exact_more(Fd, Want, Blen, TimeoutMs, [Buf])
+                end
             end
         end
     end.
@@ -790,40 +806,45 @@ tcp_write_all(Fd, Data, TimeoutMs) ->
     Nw = acr_net:acr_tcp_write_opt(Fd, Data, TimeoutMs),
     ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Data))).
 
-%% XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at.
+%% Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
 % local
-% -spec xor_mask_loop(string(), integer(), integer(), string(), integer(), list(string())) -> string().
-xor_mask_loop(Data, I, N, Mask4, MaskU32, Acc) ->
-    case (I >= N) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> case (al_wrap((I + 4)) =< N) of
-            true -> xor_mask_loop(
+% -spec xor_mask_tail(string(), integer(), integer(), string(), list(string())) -> list(string()).
+xor_mask_tail(Data, End, Stop, Mask4, Acc) ->
+    case (End =:= Stop) of
+        true -> Acc;
+        false ->
+            I = al_wrap((End - 1)),
+            xor_mask_tail(
                 Data,
-                al_wrap((I + 4)),
-                N,
+                I,
+                Stop,
                 Mask4,
-                MaskU32,
-                al_cons(bytes_u32((bytes_u32_at(Data, I) bxor MaskU32)), Acc)
-            );
-            false -> xor_mask_loop(
-                Data,
-                al_wrap((I + 1)),
-                N,
-                Mask4,
-                MaskU32,
                 al_cons(bytes_byte((al_at(Data, I) bxor al_at(Mask4, (I band 3)))), Acc)
             )
-        end
     end.
 
-%% Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4.
+%% XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+% local
+% -spec xor_mask_words(string(), integer(), integer(), list(string())) -> string().
+xor_mask_words(Data, End, MaskU32, Acc) ->
+    case (End =:= 0) of
+        true -> bytes_concat(Acc);
+        false ->
+            I = al_wrap((End - 8)),
+            Lo = bytes_u32((bytes_u32_at(Data, I) bxor MaskU32)),
+            Hi = bytes_u32((bytes_u32_at(Data, al_wrap((I + 4))) bxor MaskU32)),
+            xor_mask_words(Data, I, MaskU32, [Lo | al_cons(Hi, Acc)])
+    end.
+
+%% Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
 % local
 % -spec ws_xor_mask(string(), string()) -> string().
 ws_xor_mask(Data, Mask4) ->
     N = al_len(Data),
+    Aligned = (N band -8),
     case (N =:= 0) of
         true -> "";
-        false -> xor_mask_loop(Data, 0, N, Mask4, bytes_u32_at(Mask4, 0), nil)
+        false -> xor_mask_words(Data, Aligned, bytes_u32_at(Mask4, 0), xor_mask_tail(Data, N, Aligned, Mask4, nil))
     end.
 
 %% Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
@@ -1258,49 +1279,47 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp
                     end;
                     false -> case (Opcode =:= 0) of
                         true -> case (FragOp =:= 0) of
-                            true ->
-                                writer_send_close(Writer, 1002, "unexpected continuation frame", nil),
-                                make_wsreadstep(make_wsmessage(error, "unexpected continuation frame", 1002), Buf1_1, true);
-                            false ->
-                                NextLen = al_wrap((FragLen + al_len(Payload))),
-                                case (NextLen > MaxFrameBytes) of
+                            true -> writer_send_close(Writer, 1002, "unexpected continuation frame", nil),
+                            make_wsreadstep(make_wsmessage(error, "unexpected continuation frame", 1002), Buf1_1, true);
+                            false -> case (al_len(Payload) > al_wrap((MaxFrameBytes - FragLen))) of
+                                true -> writer_send_close(Writer, 1009, "fragmented message exceeds max-frame-bytes", nil),
+                                make_wsreadstep(
+                                    make_wsmessage(error, "fragmented message exceeds max-frame-bytes", 1009),
+                                    Buf1_1,
+                                    true
+                                );
+                                false -> Parts1 = case (al_len(Payload) =:= 0) of
+                                    true -> FragParts;
+                                    false -> al_cons(Payload, FragParts)
+                                end,
+                                case al_truthy(Fin) of
                                     true ->
-                                        writer_send_close(Writer, 1009, "fragmented message exceeds max-frame-bytes", nil),
-                                        make_wsreadstep(
-                                            make_wsmessage(error, "fragmented message exceeds max-frame-bytes", 1009),
-                                            Buf1_1,
-                                            true
-                                        );
-                                    false ->
-                                        Parts1 = al_cons(Payload, FragParts),
-                                        case al_truthy(Fin) of
+                                        Full = bytes_concat(lists:reverse(Parts1)),
+                                        case ((FragOp =:= 1) andalso (not al_truthy(ws_valid_utf8_p(Full)))) of
                                             true ->
-                                                Full = bytes_concat(lists:reverse(Parts1)),
-                                                case ((FragOp =:= 1) andalso (not al_truthy(ws_valid_utf8_p(Full)))) of
-                                                    true ->
-                                                        writer_send_close(Writer, 1007, "invalid UTF-8 in text message", nil),
-                                                        make_wsreadstep(make_wsmessage(error, "invalid UTF-8 in text message", 1007), Buf1_1, true);
-                                                    false ->
-                                                        Kind = case (FragOp =:= 1) of
-                                                            true -> text;
-                                                            false -> binary
-                                                        end,
-                                                        make_wsreadstep(make_wsmessage(Kind, Full, 0), Buf1_1, nil)
-                                                end;
+                                                writer_send_close(Writer, 1007, "invalid UTF-8 in text message", nil),
+                                                make_wsreadstep(make_wsmessage(error, "invalid UTF-8 in text message", 1007), Buf1_1, true);
                                             false ->
-                                                ws_read_message_loop(
-                                                    Fd,
-                                                    Buf1_1,
-                                                    IsClient,
-                                                    MaxFrameBytes,
-                                                    TimeoutMs,
-                                                    Writer,
-                                                    FragOp,
-                                                    NextLen,
-                                                    Parts1
-                                                )
-                                        end
+                                                Kind = case (FragOp =:= 1) of
+                                                    true -> text;
+                                                    false -> binary
+                                                end,
+                                                make_wsreadstep(make_wsmessage(Kind, Full, 0), Buf1_1, nil)
+                                        end;
+                                    false ->
+                                        ws_read_message_loop(
+                                            Fd,
+                                            Buf1_1,
+                                            IsClient,
+                                            MaxFrameBytes,
+                                            TimeoutMs,
+                                            Writer,
+                                            FragOp,
+                                            al_wrap((FragLen + al_len(Payload))),
+                                            Parts1
+                                        )
                                 end
+                            end
                         end;
                         false -> case (FragOp > 0) of
                             true -> writer_send_close(Writer, 1002, "data frame interleaved in fragmented message", nil),
@@ -1330,7 +1349,10 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp
                                     Writer,
                                     Opcode,
                                     al_len(Payload),
-                                    [Payload]
+                                    case (al_len(Payload) =:= 0) of
+                                        true -> nil;
+                                        false -> [Payload]
+                                    end
                                 )
                             end
                         end
@@ -1577,13 +1599,15 @@ acr_ws_connect_opts(Host, Port, Path, Opts) ->
                                     true -> al_wrap((FirstCrlf + 2));
                                     false -> Blen
                                 end,
-                                Hdrs = case al_truthy(ws_status_101_p(Sline)) of
+                                Hdrs = case (al_truthy(head_framing_ok_p(Block)) andalso al_truthy(ws_status_101_p(Sline))) of
                                     true -> parse_headers_loop(Block, HdrStart, Blen, #{});
                                     false -> nil
                                 end,
                                 case ((not (Hdrs =:= nil orelse Hdrs =:= [])) andalso
                                     al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "upgrade", ""), "websocket")) andalso
                                     al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "connection", ""), "upgrade")) andalso
+                                    (not maps:is_key("sec-websocket-protocol", Hdrs)) andalso
+                                    (not maps:is_key("sec-websocket-extensions", Hdrs)) andalso
                                     al_truthy(bytes_ct_eq(al_map_get_or(Hdrs, "sec-websocket-accept", ""), ExpectedAccept))) of
                                     true -> ws_make_conn(Fd, true, Opts, Rest, ReqPath, Hdrs, nil);
                                     false ->

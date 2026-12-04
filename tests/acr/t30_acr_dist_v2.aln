@@ -521,12 +521,18 @@
               (error "t30 FAIL: tls-rpc1 failed")
               (progn
                 (assert-ok "tls-rpc1-body" (equal (cdr r1) "ENC_OK:hello-dist-v2"))
-                (let ((r2 (cluster/cluster-tls-send (car r1) "second-frame-99" 10000)))
+                (let* ((payload (cat (dbl-str (bytes-u32 3758163456) 12) "tail"))
+                       (r2 (cluster/cluster-tls-send (car r1) payload 10000)))
                   (if (null r2)
-                    (error "t30 FAIL: tls-rpc2 failed")
+                    (error "t30 FAIL: multirecord TLS RPC failed")
                     (progn
-                      (assert-ok "tls-rpc2-body" (equal (cdr r2) "ENC_OK:second-frame-99"))
-                      (cluster/cluster-tls-close (car r2))))))))))
+                      (assert-ok "tls-multirecord-body" (equal (cdr r2) (cat "ENC_OK:" payload)))
+                      (let ((r3 (cluster/cluster-tls-send (car r2) "" 10000)))
+                        (if (null r3)
+                          (error "t30 FAIL: empty TLS RPC failed")
+                          (progn
+                            (assert-ok "tls-empty-body" (equal (cdr r3) "ENC_OK:"))
+                            (cluster/cluster-tls-close (car r3)))))))))))))
       ;; TLS error cleanup 1: server handler exception closes accepted & client sockets cleanly.
       (let ((tc-err (cluster/cluster-tls-connect-pinned "127.0.0.1" tls-port pub-key 10000)))
         (assert-ok "tls-err-connect" (not (null tc-err)))

@@ -1,4 +1,4 @@
-;;; tests/ml/m9_formal_infer_test.aln -- M9 PagedKV, Radix cache, and 34+ Lean 4 0-sorry theorem verification suite
+;;; tests/ml/m9_formal_infer_test.aln -- M9 PagedKV, Radix cache, and 35 Lean 4 theorem checks
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_formal_infer_test.aln --run main
 
@@ -135,8 +135,8 @@
 ;; Section 1: Live --verify-native and Lean 4 --verify (0 sorry) on 34+ theorems
 ;; ---------------------------------------------------------------------------
 
-;; Run both --verify-native and real Lean 4 --verify on one standalone proof file and check theorem count.
-(def verify-proof-module! ((path str) (min-theorems i64) (env-pairs (list (pair str str)))) -> i64 (!io !exec)
+;; Require every expected spec and law to reach both the native verifier and the Lean kernel.
+(def verify-proof-module! ((path str) (expected-theorems i64) (env-pairs (list (pair str str)))) -> i64 (!io !exec)
   (let* ((r-nat (sh/exec-in-dir "." env-pairs
                   (list "build/alien" "--verify-native" "--file" path "--json") ""))
          (_rc-nat (assert-eq (cat path " --verify-native rc") 0 (at r-nat 0)))
@@ -157,18 +157,21 @@
          (_lexit (assert-eq (cat path " --verify (Lean 4) lean_exit") 0 (get j-lean "lean_exit")))
          (_sorry (assert-eq (cat path " --verify (Lean 4) sorry == 0") 0 (get j-lean "sorry")))
          (thms (get j-lean "theorems")))
-    (assert-true (cat path " theorems >= min") (fx>= thms min-theorems))
+    (assert-eq (cat path " native specs match contracts") c-nat (get j-nat "specs"))
+    (assert-eq (cat path " native specs plus laws") expected-theorems (fx+ c-nat (get j-nat "laws")))
+    (assert-eq (cat path " exact Lean theorem count") expected-theorems thms)
+    (assert-true (cat path " native proof certificates") (fx> certs 0))
     (print (cat "  [PASS] " path ": native(" (str c-nat) " contracts, " (str vcs) " VCs, "
                 (str certs) " certs) + Lean 4(" (str thms) " theorems, 0 sorry)"))
     thms))
 
-;; Verify both M9 formal proof modules (verify_paged_kv >= 18, verify_infer >= 16, total >= 34, 0 sorry).
+;; Require all 35 M9 theorems, including the VNNI bias law.
 (def test-formal-proofs! () -> any (!io !exec)
   (let* ((env-pairs (lean-env-pairs))
          (t-kv (verify-proof-module! "lib/exp/ml/verify_paged_kv.aln" 18 env-pairs))
-         (t-inf (verify-proof-module! "lib/exp/ml/verify_infer.aln" 16 env-pairs))
+         (t-inf (verify-proof-module! "lib/exp/ml/verify_infer.aln" 17 env-pairs))
          (tot (fx+ t-kv t-inf)))
-    (assert-true "total M9 Lean 4 0-sorry theorems >= 34" (fx>= tot 34))
+    (assert-eq "total M9 Lean theorems" 35 tot)
     (print (cat "  [PASS] M9 formal proofs verified: " (str tot)
                 " Lean 4 0-sorry theorems (" (str t-kv) " paged_kv + " (str t-inf) " infer)"))))
 
@@ -696,10 +699,84 @@
                 " mutating ops, " (str oom2)
                 " OOM/cap rollbacks, incl. 80 forced-collision steps, 100% invariants & full block reclamation)"))))
 
-;; Entrypoint executing all M9 formal proof and PagedKV verification suites.
-(def main () -> i64 (!io !exec)
-  (print "=== M9-B Formal Proofs & PagedKV Radix Verification Suite ===")
-  (test-formal-proofs!)
+;; Use zero and one-block pools to exercise exact errors, idempotent free, and block-table bounds.
+(def test-pool-boundaries! () -> any (!io !try)
+  (let* ((zero (xa-try (lambda () (kp/pager-init 0 1 1))))
+         (ns (kp/make-cachenamespace 7 "" 0 'f32))
+         (st0 (check-inv! "one-block init" (kp/pager-init 1 1 2)))
+         (st1 (assert-ok "one-block admit" (kp/pager-alloc-seq st0 -1 ns (list 5))))
+         (st2 (write-and-commit-one! "one-block write" st1 -1 (list 5))))
+    (assert-eq "zero capacity rejects" 'err (at zero 0))
+    (assert-eq "duplicate live seq id" "duplicate seq_id"
+               (assert-err "duplicate live seq" (kp/pager-alloc-seq st2 -1 ns (list 7))))
+    (assert-eq "duplicate batch request" "duplicate seq_id in write reqs"
+               (assert-err "duplicate zero writes" (kp/pager-prepare-writes st2 (list (cons -1 0) (cons -1 0)))))
+    (assert-eq "matched block cannot be evicted to satisfy its own prompt" "OOM"
+               (assert-err "one block prefix plus tail cannot fit" (kp/pager-alloc-seq st2 2 ns (list 5 7))))
+    (assert-eq "zero table limit" '() (kp/pager-seq-block-table st2 -1 0))
+    (assert-eq "negative table limit" '() (kp/pager-seq-block-table st2 -1 -2))
+    (assert-eq "one-block table with padding" (list 0 -1 -1) (kp/pager-seq-block-table st2 -1 3))
+    (let* ((st3 (kp/pager-free-seq st2 -1))
+           (st4 (check-inv! "idempotent free" (kp/pager-free-seq st3 -1)))
+           (st5 (assert-ok "one block evict then admit" (kp/pager-alloc-seq st4 2 ns (list 7))))
+           (st6 (write-and-commit-one! "one block recycle" st5 2 (list 7))))
+      (assert-eq "double free changes nothing" st3 st4)
+      (assert-eq "only physical block reused" (list 0) (kp/pager-seq-block-table st6 2 1))
+      (assert-eq "old entry was evicted" 0 (at (cdr (kp/pager-match-prefix st6 ns (list 5 7))) 2)))
+    (let* ((limit 1152921504606846975)
+           (s0 (kp/pager-init 1 limit 1))
+           (s1 (assert-ok "max block size alloc" (kp/pager-alloc-seq s0 1 ns (list 9 8))))
+           (s2 (write-and-commit-one! "max block size write" s1 1 (list 9 8))))
+      (assert-eq "ceiling division does not wrap" (list 0) (kp/pager-seq-block-table s2 1 1))
+      (assert-eq "wrapped pending length rejects before allocation" "write exceeds fixnum length"
+                 (assert-err "oversized append" (kp/pager-prepare-writes s2 (list (cons 1 limit))))))
+    (print "  [PASS] zero/one capacity, duplicate seq ids, idempotent free, table bounds, and fixnum limits")))
+
+;; Canonicalize multiple full blocks in one commit without losing the unchanged physical suffix.
+(def test-multi-block-dedup! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 2 "" 0 'f32))
+         (st0 (kp/pager-init 6 3 3))
+         (a (list 1 2 3 4 5 6 7))
+         (b (list 1 2 3 4 5 6 8))
+         (st1 (assert-ok "dedup A alloc" (kp/pager-alloc-seq st0 1 ns a)))
+         (st2 (assert-ok "dedup B alloc" (kp/pager-alloc-seq st1 2 ns b)))
+         (r (assert-ok "dedup prepare" (kp/pager-prepare-writes st2 (list (cons 1 7) (cons 2 7)))))
+         (prep (check-inv! "dedup prepared" (car r)))
+         (done (check-inv! "dedup committed"
+                           (assert-ok "dedup commit" (kp/pager-commit-writes prep (list (cons 2 b) (cons 1 a)))))))
+    (check-apply-plan! "dedup plan" prep (cdr r))
+    (assert-eq "A uses B's two full blocks, keeps A's partial block" (list 3 4 2)
+               (kp/pager-seq-block-table done 1 3))
+    (assert-eq "B retains its original blocks" (list 3 4 5) (kp/pager-seq-block-table done 2 3))
+    (assert-eq "released duplicates retain the free-list order" (list 1 0) (kp/kvpagerstate-free-list done))
+    (assert-eq "exact prefix with non-power-of-two size leaves one token" 6
+               (at (cdr (kp/pager-match-prefix done ns a)) 2))
+    (print "  [PASS] multi-block dedup, original tail, canonical IDs and free-list order")))
+
+;; Reject malformed snapshots whose ownership tallies alone would look consistent.
+(def test-invariant-rejections! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 3 "" 0 'f32))
+         (cfg (kp/make-pagedkvconfig 2 1 2))
+         (aliased (kp/make-seqkventry ns (list 0 0) 2 (list -1 -1) nil))
+         (bad-alias (kp/make-kvpagerstate cfg (list 1) (map 0 2) (map) (map 1 aliased)
+                                        (map) (map) 1 0 (map 1 (list 6 5)) (map) nil))
+         (e1 (kp/make-radixentry 1 2 1 ns (list 10) 0 1))
+         (e2 (kp/make-radixentry 2 1 1 ns (list 11) 1 2))
+         (cycle (kp/make-kvpagerstate cfg '() (map) (map 0 t 1 t) (map)
+                                     (map "forced" (list 1 2)) (map 1 e1 2 e2) 3 2 (map) (map) "forced"))
+         (root (kp/make-radixentry 1 -1 0 ns (list 10) 0 1))
+         (dup-bucket (kp/make-kvpagerstate cfg (list 1) (map) (map 0 t) (map)
+                                          (map "forced" (list 1 1)) (map 1 root) 2 1 (map) (map) "forced"))
+         (bad-pending (kp/make-kvpagerstate cfg (list 0 1) (map) (map) (map) (map) (map)
+                                            1 0 (map) (map 1 1) nil)))
+    (assert-err "aliased table" (kp/pager-check-invariants bad-alias))
+    (assert-err "cyclic Radix ancestry" (kp/pager-check-invariants cycle))
+    (assert-err "duplicate Radix bucket id" (kp/pager-check-invariants dup-bucket))
+    (assert-err "pending write on missing sequence" (kp/pager-check-invariants bad-pending))
+    (print "  [PASS] malformed snapshots: aliased table, cycle, duplicate bucket ID and orphan pending write")))
+
+;; Entrypoint executing all runtime pager checks without invoking host-side Lean tools.
+(def test-runtime! () -> i64 (!io !try)
   (test-basic-and-exact-multiple!)
   (test-forced-hash-collisions!)
   (test-cascading-leaf-lru-eviction!)
@@ -707,6 +784,16 @@
   (test-truncate-into-radix-cow!)
   (test-namespace-invalidation-live!)
   (test-oom-atomicity!)
+  (test-pool-boundaries!)
+  (test-multi-block-dedup!)
+  (test-invariant-rejections!)
   (test-exhaustive-fuzz!)
+  0)
+
+;; Run both the kernel audit and the pager verification suite.
+(def main () -> i64 (!io !exec !try)
+  (print "=== M9-B Formal Proofs & PagedKV Radix Verification Suite ===")
+  (test-formal-proofs!)
+  (test-runtime!)
   (print "M9_FORMAL_INFER_ALL_PASSED")
   0)

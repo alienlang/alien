@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 35 fns, 2 structs | 28 effectful]
+# [Alien pure view (python) | 36 fns, 2 structs | 29 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -493,21 +493,46 @@ def acr_cluster__tls_encode_u32_be(n: int) -> str:
 def acr_cluster__tls_decode_u32_be(s: str) -> int:
     return (al_wrap((al_at(s, 0) << 24)) | (al_wrap((al_at(s, 1) << 16)) | (al_wrap((al_at(s, 2) << 8)) | al_at(s, 3))))
 
-# Read decrypted TLS 1.3 records until at least want bytes are buffered in acc.
+# Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
+# as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+# local
+# !caps: !io
+def acr_cluster__tls_read_chunks(conn: tls.Tlsconnection, want: int, timeout_ms: int, parts: list[str], empty_left: int) -> AcrCluster__TlsReadChunk | None:
+    rd = tls.acr_tls_read(conn, timeout_ms)
+    if (rd is None):
+        return None
+    elif al_eq(tail(rd), sym("eof")):
+        return None
+    else:
+        chunk: str = tail(rd)
+        n = al_len(chunk)
+        next = head(rd)
+        if al_num_eq(n, 0):
+            if al_num_eq(empty_left, 0):
+                return None
+            else:
+                return acr_cluster__tls_read_chunks(next, want, timeout_ms, parts, al_wrap((empty_left - 1)))
+        elif (n < want):
+            return acr_cluster__tls_read_chunks(next, al_wrap((want - n)), timeout_ms, cons(chunk, parts), 16)
+        else:
+            piece = (chunk if al_num_eq(want, n) else al_sub(chunk, 0, want))
+            rest = ("" if al_num_eq(want, n) else al_sub(chunk, want, n))
+            payload = (piece if (parts is None) else bytes_concat(reverse(cons(piece, parts))))
+            return cons(next, cons(payload, rest))
+
+# Consume an already-buffered frame without joining or copying bytes beyond its end.
 # local
 # !caps: !io
 def acr_cluster__tls_read_exact(conn: tls.Tlsconnection, want: int, timeout_ms: int, acc: str) -> AcrCluster__TlsReadChunk | None:
-    if (al_len(acc) >= want):
-        return cons(conn, cons(al_sub(acc, 0, want), al_sub(acc, want, al_len(acc))))
+    n = al_len(acc)
+    if al_num_eq(want, n):
+        return cons(conn, cons(acc, ""))
+    elif al_num_eq(want, 0):
+        return cons(conn, cons("", acc))
+    elif (want < n):
+        return cons(conn, cons(al_sub(acc, 0, want), al_sub(acc, want, n)))
     else:
-        rd = tls.acr_tls_read(conn, timeout_ms)
-        if (rd is None):
-            return None
-        elif al_eq(tail(rd), sym("eof")):
-            return None
-        else:
-            chunk: str = tail(rd)
-            return acr_cluster__tls_read_exact(head(rd), want, timeout_ms, (acc + chunk))
+        return acr_cluster__tls_read_chunks(conn, al_wrap((want - n)), timeout_ms, (None if al_num_eq(n, 0) else [acc]), 16)
 
 # Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
 # Caller retains ownership of conn on nil and must close it.
