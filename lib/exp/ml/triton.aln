@@ -1504,11 +1504,13 @@
                 (smem-x (if use-smem (list (list 'sx 'f32 ld-k)) nil))
                 (smem-red (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
                 (smem-decl (append smem-x smem-red))
-                (total-smem-bytes (fx* (fx+ (if use-smem ld-k 0) (if (fx> num-warps 1) num-warps 0)) 4))
-                (red-stmts (build-block-reduce 'p-acc 'row-sum 'add num-warps 'sred))
-                (x-load-expr (if use-smem
-                               '(shared-at sx (+ (* (- widx w-start) 4) r))
-                               '(at x (cast i64 (+ (* widx 4) r)))))
+                (total-smem-bytes (fx* (fx+ (if use-smem ld-k 0) (if (fx> num-warps 1) num-warps 0)) 4)))
+           (if (fx> total-smem-bytes 49152)
+             (err (cat "tile-q8-gemv shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+             (let* ((red-stmts (build-block-reduce 'p-acc 'row-sum 'add num-warps 'sred))
+                    (x-load-expr (if use-smem
+                                   '(shared-at sx (+ (* (- widx w-start) 4) r))
+                                   '(at x (cast i64 (+ (* widx 4) r)))))
                 (compute-chunk
                  (list 'if '(< row n)
                    (list 'let '((widx i32 (+ w-start tid)))
@@ -1594,7 +1596,7 @@
                    (list 'tl-scale-epilogue)
                    1
                    passes)))
-           (ok (list ast report)))))))
+           (ok (list ast report)))))))))
 
   ;; Lowers a 32-bit word-packed groupwise W4A32 GEMV TileSpec (8 int4 nibbles per u32 load).
   (def- lower-q4-gemv ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
@@ -1623,11 +1625,13 @@
                 (smem-x (if use-smem (list (list 'sx 'f32 ld-k)) nil))
                 (smem-red (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
                 (smem-decl (append smem-x smem-red))
-                (total-smem-bytes (fx* (fx+ (if use-smem ld-k 0) (if (fx> num-warps 1) num-warps 0)) 4))
-                (red-stmts (build-block-reduce 'p-acc 'row-sum 'add num-warps 'sred))
-                (x-load-expr (if use-smem
-                               '(shared-at sx (+ (* (- widx w-start) 8) r))
-                               '(at x (cast i64 (+ (* widx 8) r)))))
+                (total-smem-bytes (fx* (fx+ (if use-smem ld-k 0) (if (fx> num-warps 1) num-warps 0)) 4)))
+           (if (fx> total-smem-bytes 49152)
+             (err (cat "tile-q4-gemv shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+             (let* ((red-stmts (build-block-reduce 'p-acc 'row-sum 'add num-warps 'sred))
+                    (x-load-expr (if use-smem
+                                   '(shared-at sx (+ (* (- widx w-start) 8) r))
+                                   '(at x (cast i64 (+ (* widx 8) r)))))
                 (compute-chunk
                  (list 'if '(< row n)
                    (list 'let '((widx i32 (+ w-start tid)))
@@ -1718,7 +1722,7 @@
                    (list 'tl-group-dequant)
                    1
                    passes)))
-           (ok (list ast report)))))))
+           (ok (list ast report)))))))))
 
   ;; Lowers single-token GQA PagedAttention decode with bank-conflict-free SMEM & online softmax.
   (def- lower-paged-attn-decode ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
@@ -1751,8 +1755,10 @@
                 (total-smem-bytes
                  (fx* (fx+ (fx* (if use-smem-kv 4 2) ld-d)
                            (if (fx> num-warps 1) num-warps 0))
-                      4))
-                (red-stmts (build-block-reduce 'p-dot 'dot 'add num-warps 'sred))
+                      4)))
+           (if (fx> total-smem-bytes 49152)
+             (err (cat "tile-paged-attn-decode shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+             (let* ((red-stmts (build-block-reduce 'p-dot 'dot 'add num-warps 'sred))
                 (kv-stage-stmts
                   (cond
                     ((not use-smem-kv) nil)
@@ -1832,28 +1838,34 @@
                                  '(d-init i32 tid)
                                  '(kp i32 0))
                            (list
-                             (list 'while '(< d-init head-dim)
-                               '(shared-put! sq d-init (at q (+ q-base (cast i64 d-init))))
-                               '(shared-put! so d-init 0.0)
-                               (list 'set! 'd-init (list '+ 'd-init block-threads)))
-                             '(sync-threads)
-                             (list 'while '(< kp sl)
-                               (cons 'let*
-                                     (cons
-                                       (list '(blk-idx i32 (/ kp block-size))
-                                             '(blk-off i32 (% kp block-size))
-                                             '(phys i32 (at block-table (cast i64 (+ bt-base blk-idx))))
-                                             '(kv-tok i64 (cast i64 (+ (* (+ (* phys n-kv-heads) kv-h) block-size) blk-off)))
-                                             '(kv-base i64 (* kv-tok (cast i64 head-dim))))
-                                       kp-step-stmts))
-                               '(set! kp (+ kp 1)))
-                             '(sync-threads)
-                             (list 'if '(> l-i 0.0)
-                               (list 'let '((inv-l f32 (/ 1.0 l-i))
-                                            (d-out i32 tid))
-                                 (list 'while '(< d-out head-dim)
-                                   '(put! out (+ q-base (cast i64 d-out)) (* (shared-at so d-out) inv-l))
-                                   (list 'set! 'd-out (list '+ 'd-out block-threads))))))))))
+                             (list 'if '(< qh n-heads)
+                               (list 'progn
+                                 (list 'while '(< d-init head-dim)
+                                   '(shared-put! sq d-init (at q (+ q-base (cast i64 d-init))))
+                                   '(shared-put! so d-init 0.0)
+                                   (list 'set! 'd-init (list '+ 'd-init block-threads)))
+                                 '(sync-threads)
+                                 (list 'while '(< kp sl)
+                                   (cons 'let*
+                                         (cons
+                                           (list '(blk-idx i32 (/ kp block-size))
+                                                 '(blk-off i32 (% kp block-size))
+                                                 '(phys i32 (at block-table (cast i64 (+ bt-base blk-idx))))
+                                                 '(kv-tok i64 (+ (* (+ (* (cast i64 phys) (cast i64 n-kv-heads)) (cast i64 kv-h)) (cast i64 block-size)) (cast i64 blk-off)))
+                                                 '(kv-base i64 (* kv-tok (cast i64 head-dim))))
+                                           kp-step-stmts))
+                                   '(set! kp (+ kp 1)))
+                                 '(sync-threads)
+                                 (list 'if '(> l-i 0.0)
+                                   (list 'let '((inv-l f32 (/ 1.0 l-i))
+                                                (d-out i32 tid))
+                                     (list 'while '(< d-out head-dim)
+                                       '(put! out (+ q-base (cast i64 d-out)) (* (shared-at so d-out) inv-l))
+                                       (list 'set! 'd-out (list '+ 'd-out block-threads))))
+                                   (list 'let '((d-out i32 tid))
+                                     (list 'while '(< d-out head-dim)
+                                       '(put! out (+ q-base (cast i64 d-out)) 0.0)
+                                       (list 'set! 'd-out (list '+ 'd-out block-threads))))))))))))
                 (passes
                  (append
                    (list "pass1:coalesced-paged-kv-load"
@@ -1880,7 +1892,7 @@
                    (list 'tl-online-softmax)
                    2
                    passes)))
-           (ok (list ast report)))))))
+           (ok (list ast report)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Top-level Pure Auto-Optimizing Tile Compiler Entrypoint
