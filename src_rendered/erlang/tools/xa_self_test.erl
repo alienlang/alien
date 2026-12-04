@@ -8731,11 +8731,7 @@ xat_rtfix_err_cases() ->
             "(addi 1152921504606846975 (hide 1))",
             "i64 overflow: value is outside the 61-bit i64 range"
         ],
-        [
-            "jit-call",
-            "(xa-jit-call \"(def f () 1)\" \"f\" nil)",
-            "JIT compiler is not available in this binary"
-        ],
+        ["jit-call", "(xa-jit-call \"(def f () 1)\" \"f\" nil)", "JIT compiler not available in binary"],
         ["funcall-arity", "(funcall (hide sq) 1)", "Arity mismatch: sq expects 2 arguments, got 1"],
         ["apply-arity", "(apply (hide sq) (list 1 2 3))", "Arity mismatch: sq expects 2 arguments, got 3"],
         [

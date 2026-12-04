@@ -279,6 +279,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - Direct and sandboxed JIT: `--jit-aln`, `--jit-aln --sandbox`, and Tier 2 `--jit-aln --safe-jit` (propagated to the isolated worker without weakening `fork`/`RLIMIT_*`/`seccomp-bpf` boundaries)
   - Warm daemon: `--fast` (per-request flag in the `compile-v2` RPC) and `--eval-fast` (per-request flag in the `eval` RPC)
   - Executable scripts: `alien-run --no-typecheck` (separates SHA-256 cache keys between typechecked and `--no-typecheck` builds, and works with `--no-cache` and `--build-only`)
+  - Standalone incremental linker: `alien-link --no-typecheck` (isolates cache keys per typecheck mode; `alien --xao-cache` / `--auto-xao` still rejects `--no-typecheck`)
 - **Rejected modes (fail closed)**:
   - Verification & extraction: `--verify`, `--verify-native`, `--lean`
   - Source/IR/tooling utilities: `--fmt` (`--fmt-in-place`/`--fmt-check`), `--xao-cache` / `--auto-xao`, `--emit-air` / `--emit-air-l`, `--expand-macros` (`--macroexpand`), `--render`, `--setup-git-diff`, `--reader-self-test`, standalone `--assemble`
@@ -295,14 +296,15 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - Explicit `any` or `t` in user signatures, `struct`/`data` fields, `(type ...)` targets, and inline `let`/`bind`/`lambda` annotations.
   - Bare unparameterized containers, function/future types, or generic user types (`vec`, `vector`, `list`, `map`, `pair`, `pvec`, `fn`, `function`, `future`, `tuple`, or bare generic `struct`/`data` names like `Option`).
   - Unconstrained untyped `lambda` parameters (an untyped parameter on `lambda` is allowed only when constrained by a concrete expected `(fn (E ...) R)` context).
-- **Import and macro limitations**: The check also covers imported runtime definitions, not just the entry point. Most experimental modules still use gradual types; a strict entry point cannot import them unchanged. In cold compilation, user macros can currently hit a strict-type error in the generated macro expansion helpers before the expanded user code is checked.
-- **Conflict with `--no-typecheck`**: Combining `--strict-types` and `--no-typecheck` is always an error (`--strict-types cannot be combined with --no-typecheck`) across `alien`, `alien-run`, and `alien-compiler`.
+- **Import scope and macros**: The check covers imported runtime definitions, not just the entry point, so gradual modules (such as most `lib/exp/*` modules) cannot be imported unchanged. User `defmacro` expansion helpers run in a scratch sandbox without `--strict-types`, and the expanded user code is then checked under `--strict-types`.
+- **Conflict with `--no-typecheck`**: Combining `--strict-types` and `--no-typecheck` is always an error (`--strict-types cannot be combined with --no-typecheck`) across `alien`, `alien-run`, `alien-link`, and `alien-compiler`.
 - **Supported modes**:
   - AOT `--file` and `--aln-manifest` (`-O1` and `-O2`) on both targets (`x86-64-linux` and `aarch64-linux`)
   - Direct and sandboxed JIT: `--jit-aln`, `--jit-aln --sandbox`, and Tier 2 `--jit-aln --safe-jit`
   - Warm daemon: `--fast` (`compile-v2` RPC passing `strict` in the typecheck slot) and `--eval-fast` (`eval` RPC passing `strict` in the typecheck slot)
   - Verification & AIR emission: `--verify`, `--verify-native`, `--emit-air`, and `--emit-air-l`
   - Executable scripts: `alien-run --strict-types` (uses a distinct `strict` SHA-256 cache key separate from default `tc` and `--no-typecheck` `no-tc` builds, and works with `--no-cache` and `--build-only`)
+  - Standalone incremental linker: `alien-link --strict-types` (isolates cache keys per typecheck mode; `alien --xao-cache` / `--auto-xao` still rejects `--strict-types`)
 - **Rejected modes (fail closed)**:
   - `--no-typecheck` (mutually exclusive)
   - `--xao-cache` / `--auto-xao`
@@ -367,7 +369,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L8338)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L8465)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
@@ -456,6 +458,8 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 | `--target <x86_64-linux\|aarch64-linux>` | Target architecture of the `XAO7` objects and output binary (default `x86_64-linux`). |
 | `--workers <0..64>` | Parallel compile worker count. |
 | `--bss-size <N>` | Override `.bss` size. |
+| `--strict-types` | Compile user units with `--strict-types` (uses isolated cache keys; mutually exclusive with `--no-typecheck`). |
+| `--no-typecheck` | Compile user units with `--no-typecheck` (uses isolated cache keys; mutually exclusive with `--strict-types`). |
 | `--json` | Emit single-line JSON status/diagnostics. |
 | `--self-test` | Run built-in linker verification suite. |
 | `--help` | Print usage. |
@@ -613,7 +617,7 @@ All 14 native tools are written in pure-by-default Alien, compile to zero-libc s
 | Tool | Source | Purpose & Key Flags |
 |---|---|---|
 | `alien` | [`tools/xa_cli.aln`](../tools/xa_cli.aln) | Unified compiler/JIT/sandbox/verify/render/fmt/daemon CLI (see [Section 3](#3-the-alien-cli-buildalien)). |
-| `alien-link` | [`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln) | Parallel HMAC-authenticated `.xao` (`XAO7`/`XSG8`/`XPL2`/`XIF1`) linker: `--manifest <file>`, `--out-elf <path>`, `--compiler <path>`, `--cache-dir <dir>`, `--target x86_64-linux\|aarch64-linux`, `--workers 0..64`, `--bss-size <N>`, `--json`, `--self-test`. |
+| `alien-link` | [`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln) | Parallel HMAC-authenticated `.xao` (`XAO7`/`XSG8`/`XPL2`/`XIF1`) linker: `--manifest <file>`, `--out-elf <path>`, `--compiler <path>`, `--cache-dir <dir>`, `--target x86_64-linux\|aarch64-linux`, `--workers 0..64`, `--bss-size <N>`, `--strict-types`, `--no-typecheck`, `--json`, `--self-test`. |
 | `alien-opt` | [`tools/xa_opt.aln`](../tools/xa_opt.aln) | Proof-carrying parallel E-Graph AST optimizer: `--file <in.aln>`, `--out <out.aln>`, `--lib-dir <dir>` (repeatable), `--emit-lean-proof <out.lean>`, `--laws <laws.aln>`, `--iters <N>` (default `4`), `--node-cap <N>` (default `250`), `--stats`, `--list-builtin-laws`, `--list-builtin-law-definitions`, `--self-test`. |
 | `alien-lean` | [`tools/xa_lean.aln`](../tools/xa_lean.aln) | Mechanized pure Alien -> Lean 4 extractor: `--file <in.aln>`, `--out <out.lean>`, `--module <Name>` (default `AlienExtracted`), `--lean <path>`, `--jobs <1..16>` (default `6`), `--stats`, `--self-test`. |
 | `alien-verify` | [`tools/xa_verify.aln`](../tools/xa_verify.aln) | Zero-dependency native certifying formal verifier (0 Lean, 0 Python, 0 libc): `--file <path>`, `--equiv-orig <orig.aln>`, `--json`, `--stats`, `--self-test` (16 checks). |
