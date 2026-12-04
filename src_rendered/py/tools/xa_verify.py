@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 780 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 783 fns, 0 structs | 28 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -8106,6 +8106,34 @@ def xan_k_replay_cg(steps, bank, bank_n, hyps_le, hyps_teq, terms, depth):
         else:
             return cons(None, None)
 
+# Index the immutable hypothesis list directly for the sparse, no-derivation proof path.
+# local
+def xan_k_hyp_at(hyps: list[Any], idx: int) -> Any:
+    if (hyps is None):
+        return None
+    elif al_num_eq(idx, 0):
+        return head(hyps)
+    else:
+        return xan_k_hyp_at(tail(hyps), al_wrap((idx - 1)))
+
+# Replay a single combination using the same positive integral weights and exact linear arithmetic as the bank.
+# local
+def xan_k_comb_hyps(weights: list[Any], hyps: list[Any], n: int, acc) -> tuple[bool, Any]:
+    if (weights is None):
+        return cons(True, acc)
+    else:
+        p = head(weights)
+        if (not (pairp(p) and
+            numberp(head(p)) and
+            numberp(tail(p)) and
+            (head(p) >= 0) and
+            (head(p) < n) and
+            (tail(p) > 0))):
+            return cons(None, None)
+        else:
+            scaled = xan_lin_scale(xan_k_hyp_at(hyps, head(p)), tail(p))
+            return xan_k_comb_hyps(tail(weights), hyps, n, xan_lin_add(acc, scaled))
+
 # Main Zero-Trust Proof Kernel Entrypoint
 def xan_k_check_refutation(hyps_le, hyps_teq, hyps_tne, terms, cert, depth):
     if ((depth > 64) or (not pairp(cert)) or (not al_truthy(xan_proper_list_p(cert)))):
@@ -8115,21 +8143,40 @@ def xan_k_check_refutation(hyps_le, hyps_teq, hyps_tne, terms, cert, depth):
         if (al_eq(tag, sym("cg")) and al_num_eq(xan_proper_list_len(cert), 3)):
             steps = nth(1, cert)
             cidx = nth(2, cert)
-            if (not al_truthy(xan_proper_list_p(steps))):
+            if (not (numberp(cidx) and (cidx >= 0) and al_truthy(xan_proper_list_p(steps)))):
                 return None
+            elif (steps is None):
+                return (
+                    xan_lin_is_contra_p(xan_k_hyp_at(hyps_le, cidx))
+                    if (cidx < xan_proper_list_len(hyps_le))
+                    else None
+                )
+            elif ((tail(steps) is None) and
+                pairp(head(steps)) and
+                al_eq(caar(steps), sym("comb")) and
+                al_num_eq(xan_proper_list_len(head(steps)), 2) and
+                al_num_eq(cidx, xan_proper_list_len(hyps_le))):
+                weights = head(tail(head(steps)))
+                return (
+                    (
+                        (
+                            lambda r:
+                                (xan_lin_is_contra_p(tail(r)) if al_truthy(head(r)) else None)
+                        )(xan_k_comb_hyps(weights, hyps_le, cidx, xan_lin_const(0)))
+                        if al_truthy(xan_proper_list_p(weights))
+                        else None
+                    )
+                    if pairp(weights)
+                    else None
+                )
             else:
                 loaded = xan_k_load_bank(hyps_le, 0, {})
                 rr = xan_k_replay_cg(steps, tail(loaded), head(loaded), hyps_le, hyps_teq, terms, depth)
-                if (head(rr) is None):
-                    return None
-                else:
-                    bn = head(tail(rr))
-                    bk = tail(tail(rr))
-                    return (
-                        ((xan_lin_is_contra_p(bk.get(cidx)) if (cidx < bn) else None) if (cidx >= 0) else None)
-                        if numberp(cidx)
-                        else None
-                    )
+                return (
+                    (xan_lin_is_contra_p(tail(tail(rr)).get(cidx)) if (cidx < head(tail(rr))) else None)
+                    if al_truthy(head(rr))
+                    else None
+                )
         elif (al_eq(tag, sym("split")) and al_num_eq(xan_proper_list_len(cert), 5)):
             lexpr = nth(1, cert)
             k = nth(2, cert)
@@ -9509,12 +9556,14 @@ def xan_s_refute_lia(hyps_le, hyps_teq, all_tids, terms, cc_eqs, bb_depth):
     return xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, cc_eqs, xan_s_classify_nl(all_tids, terms), bb_depth)
 
 # Full VC Refuter: CC + Vector Read-Over-Write + LIA + Mandatory Kernel Gate
-# Build the ordered list of term IDs 0..n-1 for congruence closure and nonlinear enrichment passes.
-def xan_s_collect_tids_loop(i, n, acc):
-    if (i >= n):
-        return reverse(acc)
+# Build the ordered term ID list without allocating a second copy to reverse it.
+# local
+def xan_s_collect_tids_loop(n: int, acc: XanIntList) -> XanIntList:
+    if (n <= 0):
+        return acc
     else:
-        return xan_s_collect_tids_loop(al_wrap((i + 1)), n, cons(i, acc))
+        i = al_wrap((n - 1))
+        return xan_s_collect_tids_loop(i, cons(i, acc))
 
 # Find an exact opposing coefficient vector in a short hypothesis prefix. A miss still goes to full search.
 # local
@@ -9728,7 +9777,7 @@ def xan_s_cc_add_lia_eqs_loop(tids, all_tids, hyps_le, hyps_teq, terms, nl_info,
 # MANDATORY KERNEL-GATED REFUTATION ENTRYPOINT
 # Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 def xan_prove_refutation_core(hyps_le, hyps_teq, hyps_tne, next_id, terms):
-    all_tids = xan_s_collect_tids_loop(0, next_id, None)
+    all_tids = xan_s_collect_tids_loop(next_id, None)
     nl_info = xan_s_classify_nl(all_tids, terms)
     buckets = xan_s_cc_build_buckets(all_tids, terms)
     adj0 = xan_s_cc_init_hyps(hyps_teq, {})
@@ -15797,9 +15846,31 @@ def xan_mnorm_cont(res, kstk):
         else:
             return xan_mnorm_eval(head(todo), cons([done, tail(todo)], tail(kstk)))
 
+# Most files have no match syntax; skip the rebuilding traversal unless a match head may be present.
+# local
+def xan_mnorm_needed_p(e, pending: list[Any]) -> bool:
+    if pairp(e):
+        hd = head(e)
+        return (
+            True
+            if al_eq(hd, sym("match"))
+            else (True if al_eq(hd, sym("recv-match")) else xan_mnorm_needed_p(hd, cons(tail(e), pending)))
+        )
+    elif (pending is None):
+        return None
+    else:
+        return xan_mnorm_needed_p(head(pending), tail(pending))
+
 # Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 def xan_prepare_forms(raw_forms):
-    return xan_let_ok((nforms(xan_mnorm_eval(xan_norm_struct_forms(raw_forms, None), None)))(
+    struct_forms = xan_norm_struct_forms(raw_forms, None)
+    return xan_let_ok((nforms(
+        (
+            xan_mnorm_eval(struct_forms, None)
+            if al_truthy(xan_mnorm_needed_p(struct_forms, None))
+            else cons(True, struct_forms)
+        )
+    ))(
         flat(xan_flatten_modules(nforms)),
         forms(xan_expand_thread_forms(flat)),
         tav(xan_collect_type_arities(forms, {}, {}, None, {})),

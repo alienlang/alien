@@ -160,7 +160,7 @@ Key rules for `f64` literals:
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4354) model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4357) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
@@ -193,13 +193,13 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4354) / [`aSymRepr`](../tools/xa_lean.aln#L4340)).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4357) / [`aSymRepr`](../tools/xa_lean.aln#L4343)).
 
 ### One-Reader Parity Across the Toolchain
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L5353) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L5615) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -1122,7 +1122,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10714); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10717); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.

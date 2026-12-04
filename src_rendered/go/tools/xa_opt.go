@@ -8401,7 +8401,7 @@ func xaoMatchActiveDrs(drs any, emptyEnv any, eg any, shadow any, t1 any, t2 any
 		if ((t1 == nil) && (t2 == nil) && (t3 == nil)) {
 			return nil
 		} else {
-			return xaoAppendFast(reverse(t1), xaoAppendFast(reverse(t2), reverse(t3)))
+			return xaoRevAppend(t1, xaoRevAppend(t2, reverse(t3)))
 		}
 	} else {
 		dr := alHead(drs)
@@ -9860,7 +9860,9 @@ func xaoEgraphOptimizeSingle(expr any, laws any, maxIters any, nodeCap any, impu
 
 // E-graph optimization under root class `k` and effect/alias context `tctx`.
 func xaoEgraphOptimizeSingleKCtx(expr any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, k any, tctx any) (any, any, any, any) {
-	if ((!pairp(expr)) ||
+	if ((maxIters <= 0) ||
+		(nodeCap <= 0) ||
+		(!pairp(expr)) ||
 		(!symbolp(alHead(expr))) ||
 		(!alTruthy(xaoProperListP(expr))) ||
 		alTruthy(xaoSpecialOpaqueHeadP(alHead(expr))) ||
@@ -20686,7 +20688,7 @@ func xaoStTestR2Fixes(laws any, tmpDir any) any {
 // Self-test review round 3: the declared-return root exception (cancel-demo in plain and Lean-cert mode, no exception
 // without a plain matching return type or below the root), trivial dropped if branches, and the run_verify live module.
 // !caps: (!io !fs !exec !try)
-func xaoStTestR3Root(laws any, tmpDir any) any {
+func xaoStTestR3Root(laws any, tmpDir any, rulesResult any) any {
 	cdSrc := "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))"
 	cdExp := []any{
 		[]any{
@@ -20964,7 +20966,7 @@ func xaoStTestR3Root(laws any, tmpDir any) any {
 			ocThmOk,
 			"run_verify live module: rewritten=6 verified=6 with all 8 required theorems and a direct fx closure guard",
 		),
-		func() any { if (alLen(ocLean) == 0) { return xaoStReport("r3-live-module-lean-kernel", nil, "no certificate emitted") }; return xaoStLeanKernelCheckNamed("r3-live-module-lean-kernel", ocLean, tmpDir) }(),
+		func() any { if (alLen(ocLean) == 0) { return xaoStReport("r3-live-module-lean-kernel", nil, "no certificate emitted") }; return xaoStLeanKernelCheckNamed("r3-live-module-lean-kernel", ocLean, tmpDir, rulesResult) }(),
 	)
 }
 
@@ -20995,39 +20997,53 @@ func xaoStRulesFile() any {
 	}
 }
 
-// Kernel-check an emitted certificate with lean against the checkout's alien_opt_rules.lean ([SKIP] without lean or
-// the rules file): build the rules olean in tmp-dir, then require exit 0 and no sorry.
-// !caps: (!io !fs !exec !try)
-func xaoStLeanKernelCheck(leanTxt any, tmpDir any) any {
-	return xaoStLeanKernelCheckNamed("opt-e2e-lean-kernel", leanTxt, tmpDir)
-}
-
-// xao-st-lean-kernel-check reporting under a given test name (each call uses its own scratch subdirectory).
-// !caps: (!io !fs !exec !try)
-func xaoStLeanKernelCheckNamed(name any, leanTxt any, tmpDir any) any {
+// Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean.
+// local
+// !caps: (!fs !exec)
+func xaoStPrepareLean(tmpDir string) []any {
 	lean := xaoStProbeLean()
 	rules := xaoStRulesFile()
 	if (lean == nil) {
-		print(alCat("[SKIP] ", name, ": lean not found"))
-		return true
+		return []any{alSym("skip"), "lean not found"}
 	} else if (rules == nil) {
-		print(alCat("[SKIP] ", name, ": bench/verify/alien_opt_rules.lean not found"))
-		return true
+		return []any{alSym("skip"), "bench/verify/alien_opt_rules.lean not found"}
 	} else {
-		ldir := xaoPathJoin(tmpDir, alCat("leanchk-", name))
-		_m := sysMkdir(ldir)
-		rl := xaoPathJoin(ldir, "alien_opt_rules.lean")
-		_w1 := writeFile(rl, readFile(rules))
-		c1 := sysExec([]any{lean, "-R", ldir, "-o", xaoPathJoin(ldir, "alien_opt_rules.olean"), rl}, "")
-		cp := xaoPathJoin(ldir, "cert.lean")
-		_w2 := writeFile(cp, leanTxt)
-		c2 := func() any { if (alHead(c1) == 0) { return sysExec([]any{"/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", ldir, lean, cp}, "") }; return c1 }()
-		out := nth(1, c2)
-		ok := ((alHead(c1) == 0) && (alHead(c2) == 0) && (!(alTruthy(xaoStrContainsP(out, "sorry")))))
+		rl := xaoPathJoin(tmpDir, "alien_opt_rules.lean")
+		_w := writeFile(rl, readFile(rules))
+		r := sysExec([]any{lean, "-R", tmpDir, "-o", xaoPathJoin(tmpDir, "alien_opt_rules.olean"), rl}, "")
+		diag := alCat(nth(1, r), nth(2, r))
+		if ((alHead(r) == 0) && (!(alTruthy(xaoStrContainsP(diag, "sorry"))))) {
+			return []any{alSym("ok"), lean}
+		} else {
+			return []any{alSym("fail"), alCat("Lean rule module: ", alStr(alHead(r)), " ", diag)}
+		}
+	}
+}
+
+// Kernel-check each independently emitted certificate against the same verified rules, without recompiling them.
+// local
+// !caps: (!io !fs !exec)
+func xaoStLeanKernelCheckNamed(name string, leanTxt string, tmpDir string, rulesResult []any) bool {
+	status := alAt(rulesResult, 0)
+	detail := alAt(rulesResult, 1)
+	if alEq(status, alSym("skip")) {
+		print(alCat("[SKIP] ", name, ": ", detail))
+		return true
+	} else if (!(alEq(status, alSym("ok")))) {
+		return xaoStReport(name, nil, detail)
+	} else {
+		cp := xaoPathJoin(tmpDir, alCat(name, ".lean"))
+		_w := writeFile(cp, leanTxt)
+		r := sysExec(
+			[]any{"/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", tmpDir, detail, cp},
+			"",
+		)
+		diag := alCat(nth(1, r), nth(2, r))
+		ok := ((alHead(r) == 0) && (!(alTruthy(xaoStrContainsP(diag, "sorry")))))
 		return xaoStReport(
 			name,
 			ok,
-			func() any { if alTruthy(ok) { return "Lean-mode certificate kernel-checked (exit 0, no sorry)" }; return alCat("lean exit ", alStr(alHead(c1)), "/", alStr(alHead(c2)), " ", func() any { if (alLen(out) < 300) { return out }; return alSub(out, 0, 300) }()) }(),
+			func() any { if alTruthy(ok) { return "Lean-mode certificate kernel-checked (exit 0, no sorry)" }; return alCat("lean exit ", alStr(alHead(r)), " ", func() any { if (alLen(diag) < 300) { return diag }; return alSub(diag, 0, 300) }()) }(),
 		)
 	}
 }
@@ -21035,7 +21051,7 @@ func xaoStLeanKernelCheckNamed(name any, leanTxt any, tmpDir any) any {
 // E2E parity in Lean-certificate mode: the cert-mode output compiles and runs like the original, the type-narrowing
 // cases get no theorem, and the certificate kernel-checks with lean when it is installed.
 // !caps: (!io !fs !exec !try)
-func xaoStTestOptE2eLean(laws any, tmpDir any) any {
+func xaoStTestOptE2eLean(laws any, tmpDir any, rulesResult any) any {
 	comp := xaoResolveCompiler()
 	if (comp == nil) {
 		return xaoStReport("opt-e2e-lean-parity", nil, "alien-compiler binary not found")
@@ -21104,7 +21120,7 @@ func xaoStTestOptE2eLean(laws any, tmpDir any) any {
 					alCat("cert-mode rewritten=", alStr(alAt(sv, 1)), " verified=", alStr(alAt(sv, 2)), func() any { if alTruthy(par) { return " parity=EXACT" }; return " parity=MISMATCH" }(), func() any { if alTruthy(thm) { return "" }; return " theorems=WRONG" }()),
 				),
 				func() any {
-					return xaoStLeanKernelCheck(leanTxt, tmpDir)
+					return xaoStLeanKernelCheckNamed("opt-e2e-lean-kernel", leanTxt, tmpDir, rulesResult)
 				},
 			)
 		}
@@ -23092,6 +23108,7 @@ func xaoStTestT9a(laws any, tmpDir any) any {
 func xaoRunSelfTestIn(tmpDir any) any {
 	t0 := sysTimeNs()
 	laws := xaoBuiltinLaws()
+	rulesResult := xaoStPrepareLean(tmpDir)
 	allOk := xaoAllPass(
 		xaoStCheckProg(
 			"greedy-trap-factor",
@@ -23398,9 +23415,9 @@ func xaoRunSelfTestIn(tmpDir any) any {
 		xaoStTestMacroGuard2(laws, tmpDir),
 		xaoStTestRedteamFixes(laws, tmpDir),
 		xaoStTestR2Fixes(laws, tmpDir),
-		xaoStTestR3Root(laws, tmpDir),
+		xaoStTestR3Root(laws, tmpDir, rulesResult),
 		xaoStTestOptE2e(laws, tmpDir),
-		xaoStTestOptE2eLean(laws, tmpDir),
+		xaoStTestOptE2eLean(laws, tmpDir, rulesResult),
 		xaoStTestW8Fixes(laws, tmpDir),
 		xaoStTestT9a(laws, tmpDir),
 		func() any {

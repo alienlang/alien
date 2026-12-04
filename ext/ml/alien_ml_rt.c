@@ -1964,7 +1964,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALL_TO_ALL_V args");
             return true;
         }
-        int64_t ss[RT_DIST_MAX_WORLD], rs[RT_DIST_MAX_WORLD];
+        int64_t ss[RT_DIST_MAX_WORLD] = {0}, rs[RT_DIST_MAX_WORLD] = {0};
         for (int i = 0; i < W; ++i) {
             if (!rt_parse_i64(dtoks[4 + i], &ss[i]) || !rt_parse_i64(dtoks[4 + W + i], &rs[i])) {
                 send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALL_TO_ALL_V split integer");
@@ -1972,7 +1972,16 @@ static bool handle_line(RtState *st, int fd, char *line) {
             }
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, ss, rs, &out_h, errcode, errbuf, sizeof(errbuf))) {
+        RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, sizeof(errbuf));
+        if (!pg) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INVALID_ARG", errbuf);
+            return true;
+        }
+        if (W != pg->world_size) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALL_TO_ALL_V split count mismatch");
+            return true;
+        }
+        if (!rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, W, ss, rs, &out_h, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -2001,7 +2010,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
-                 "session_dir=%s cache_dir=%s",
+                 "cpu_threads=%d session_dir=%s cache_dir=%s",
                  st->is_cuda ? "cuda" : "cpu",
                  st->is_cuda ? st->device_id : 0,
                  (st->is_cuda && st->device_name[0]) ? st->device_name : "cpu",
@@ -2015,7 +2024,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,
                  st->cuda_launches, st->cuda_syncs,
                  st->cublas_calls, st->last_batch_ms,
-                 st->session_dir, st->cache_dir);
+                 rt_pool_default_threads(), st->session_dir, st->cache_dir);
         send_ok(fd, req_id, payload);
         return true;
     }

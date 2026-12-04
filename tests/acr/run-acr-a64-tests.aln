@@ -13,14 +13,14 @@
 (type StrList (list str))
 (type Tally (vec i64))
 
-;; Return an initial #(pass fail) counter vector.
+;; Return an initial #(pass fail skip) counter vector.
 (def- mk-tally () -> Tally
-  (vec 0 0))
+  (vec 0 0 0))
 
 ;; Increment the pass counter in tally and print a [PASS] status line.
 (def- record-pass ((tly Tally) (msg str)) -> Tally !io
   (print (cat "[PASS] " msg))
-  (vec (fx+ (at tly 0) 1) (at tly 1)))
+  (vec (fx+ (at tly 0) 1) (at tly 1) (at tly 2)))
 
 ;; Increment the fail counter in tally and print a [FAIL] diagnostic line.
 (def- record-fail ((tly Tally) (msg str) (detail str)) -> Tally !io
@@ -28,7 +28,12 @@
   (if (fx> (len detail) 0)
     (print (cat "       " detail))
     nil)
-  (vec (at tly 0) (fx+ (at tly 1) 1)))
+  (vec (at tly 0) (fx+ (at tly 1) 1) (at tly 2)))
+
+;; Increment the skip counter in tally and print a [SKIP] diagnostic line.
+(def- record-skip ((tly Tally) (msg str)) -> Tally !io
+  (print (cat "[SKIP] " msg))
+  (vec (at tly 0) (at tly 1) (fx+ (at tly 2) 1)))
 
 ;; Return the first executable file path from candidates, or nil if none exist.
 (def- find-first-exec ((cands StrList)) !fs-ro
@@ -191,11 +196,17 @@
          (rc (at rr 0))
          (out (at rr 1))
          (err (at rr 2)))
-    (if (and (fx= rc 0) (s/contains out (cat "PASS " name)))
-      (progn
-        (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
-        (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out))))
-      (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err))))))
+    (cond
+      ((and (fx= rc 0) (s/contains out "[SKIP] "))
+       (progn
+         (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+         (record-skip tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
+      ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
+       (progn
+         (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+         (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
+      (t
+       (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err)))))))
 
 ;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
 (def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
@@ -379,10 +390,13 @@
                      t56))
               (t58 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t57 acr-comp alien-cli "t29_acr_kind_guard_fold" "4" 120 verbose)
-                     t57)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t58 0))
-                     " FAIL=" (str (at t58 1)) " ==="))
-         (if (fx= (at t58 1) 0) 0 1))))))
+                     t57))
+              (t59 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t58 acr-comp alien-cli "t_r12_acr_kill_handoff" "4" 90 verbose)
+                     t58)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t59 0))
+                     " FAIL=" (str (at t59 1)) " SKIP=" (str (at t59 2)) " ==="))
+         (if (fx= (at t59 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

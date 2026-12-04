@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Exercise both contract backends and the optimizer without changing the return guard.
+(def bounded ((x i64)) -> i64
+  (requires (and (>= x 0) (<= x 10)))
+  (ensures (= result x))
+  (+ 0 x))
+
+;; The typed call discharges bounded's precondition before using its postcondition.
+(def main () -> i64
+  (ensures (= result 7))
+  (bounded 7))

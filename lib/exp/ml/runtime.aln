@@ -370,30 +370,69 @@
             (hash-rt-sources-loop src-dir (cdr files) (cons entry acc)))
           (hash-rt-sources-loop src-dir (cdr files) acc)))))
 
-  ;; Computes a deterministic SHA-256 hex digest over all ext/ml/*.c and *.h sources and build mode.
+  ;; Returns t iff a /proc/cpuinfo flag names an ISA extension that -march=native code may use.
+  (def- isa-flag-p ((f str)) -> bool
+    (or (s/starts-with f "avx") (s/starts-with f "sse") (s/starts-with f "amx")
+        (s/starts-with f "bmi") (s/starts-with f "sve") (s/starts-with f "asimd")
+        (equal f "fma") (equal f "f16c") (equal f "popcnt") (equal f "movbe") (equal f "adx")
+        (equal f "aes") (equal f "pclmulqdq") (equal f "gfni") (equal f "vaes")
+        (equal f "vpclmulqdq") (equal f "sha_ni") (equal f "abm") (equal f "fphp")
+        (equal f "atomics") (equal f "sha2") (equal f "sha3") (equal f "i8mm") (equal f "bf16")))
+
+  ;; Keeps the ISA-extension flags of a cpuinfo flag list, in order.
+  (def- filter-isa-flags ((fs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null fs) (reverse acc))
+      ((isa-flag-p (car fs)) (filter-isa-flags (cdr fs) (cons (car fs) acc)))
+      (t (filter-isa-flags (cdr fs) acc))))
+
+  ;; Returns the first cpuinfo line listing CPU flags (x86 "flags", AArch64 "Features"), or "".
+  (def- cpuinfo-flags-line ((lines (list str))) -> str
+    (cond
+      ((null lines) "")
+      ((or (s/starts-with (car lines) "flags") (s/starts-with (car lines) "Features")) (car lines))
+      (t (cpuinfo-flags-line (cdr lines)))))
+
+  ;; Fingerprints the host's ISA extensions so a -march=native daemon cached in a shared tree is
+  ;; rebuilt, never reused (SIGILL), on a host whose CPU lacks an extension it was built for.
+  (def- host-isa-tag () -> str !fs-ro
+    (if (not (sh/file-p "/proc/cpuinfo"))
+      "isa=unknown"
+      (let* ((line (cpuinfo-flags-line (s/split-lines (read-file "/proc/cpuinfo"))))
+             (isa (s/sort-strings (filter-isa-flags (s/split-ws line) nil))))
+        (cat "isa=" (string-join isa ",")))))
+
+  ;; Computes a deterministic SHA-256 hex digest over all ext/ml/*.c and *.h sources, build mode and host ISA.
   (def- compute-rt-src-hash ((src-dir str) (asan-p bool)) -> str !fs-ro
     (let* ((entries (sys-readdir src-dir))
            (c-h-files (s/sort-strings (filter-c-h-files entries nil)))
-           (mode-tag (if asan-p "rt-v2:asan=1:no-recover:-ffp-contract=off" "rt-v2:asan=0:-O3-march=native-ffp-contract=off"))
+           (mode-tag (cat (if asan-p
+                            "rt-v3:asan=1:no-recover:-march=native-ffp-contract=off"
+                            "rt-v3:asan=0:-O3-march=native-ffp-contract=off")
+                          ":"
+                          (host-isa-tag)))
            (parts (cons mode-tag (hash-rt-sources-loop src-dir c-h-files nil))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 
   ;; Tries compiling src-path into out-path with the first working compiler in ccs.
   ;; Non-ASan builds prefer -O3 -march=native -ffp-contract=off -fno-fast-math and fall back to -O2;
-  ;; ASan builds make UBSan reports fatal so a sanitizer gate cannot pass with a printed report.
+  ;; ASan builds make UBSan reports fatal so a sanitizer gate cannot pass with a printed report, and
+  ;; also prefer -march=native so the sanitized daemon exercises the same AVX2/AVX-512 kernels.
   (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!exec)
     (if (null ccs)
       (cons 'err (cat "rt-build-daemon failed: " last-err))
       (let ((cc (car ccs)))
         (if asan-p
-          (let* ((argv (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
-                             "-fno-sanitize-recover=undefined"
-                             "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                             src-path "-o" out-path "-pthread" "-ldl" "-lm"))
-                 (res (sh/exec-cmd argv "")))
+          (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                   "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                   src-path "-o" out-path "-pthread" "-ldl" "-lm"))
+                 (res (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-march=native") asan-flags) "")))
             (if (fx= (at res 0) 0)
               (cons 'ok out-path)
-              (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res 2))))
+              (let ((res-fb (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g") asan-flags) "")))
+                (if (fx= (at res-fb 0) 0)
+                  (cons 'ok out-path)
+                  (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))
           (let* ((argv-opt (list cc "-std=c11" "-O3" "-march=native"
                                  "-ffp-contract=off" "-fno-fast-math"
                                  "-Wall" "-Wextra" "-Werror"
@@ -1036,25 +1075,6 @@
   ;; Kernel loading, kernel launching, and batch execution
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns t iff s is a reserved PTX keyword or bare underscore that cannot be an entry name.
-  (def- ptx-keyword-p ((s str)) -> bool
-    (or (equal s "add") (equal s "sub") (equal s "mul") (equal s "div") (equal s "rem")
-        (equal s "mov") (equal s "ret") (equal s "bra") (equal s "ld") (equal s "st")
-        (equal s "cvt") (equal s "setp") (equal s "selp") (equal s "and") (equal s "or")
-        (equal s "xor") (equal s "not") (equal s "shl") (equal s "shr") (equal s "abs")
-        (equal s "neg") (equal s "min") (equal s "max") (equal s "bar") (equal s "shfl")
-        (equal s "atom") (equal s "red") (equal s "fma") (equal s "_")))
-
-  ;; Sanitizes a kernel name identically to ptx_emit so cuModuleGetFunction matches .entry.
-  (def- sanitize-kernel-name ((name str)) -> str
-    (let ((san (ptx/ptx-ident name)))
-      (if (or (fx= (len san) 0)
-              (let ((c0 (byte san 0)))
-                (and (fx>= c0 48) (fx<= c0 57)))
-              (ptx-keyword-p san))
-        (cat "k_" san)
-        san)))
-
   ;; Finds the 0-based parameter index matching name in params, or -1 if absent.
   (def- find-param-idx ((params (list ir/GirParam)) (name str) (idx i64)) -> i64
     (cond
@@ -1098,7 +1118,7 @@
                     rb
                     (let* ((blob-id (cdr rb))
                            (alias-toks (cdr ral))
-                           (kname (sanitize-kernel-name (ir/girkernel-name k)))
+                           (kname (ptx/sanitize-kernel-name (ir/girkernel-name k)))
                            (head-toks (list "KERNEL_LOAD"
                                             kind
                                             kname

@@ -14,7 +14,7 @@
           tensor-strides tensor-offset tensor-storage tensor-node
           tensor-id tensor-numel tensor-rank tensor-contiguous-p
           tensor-is-symbolic-p tensor-is-pure-p tensor-is-rt-p tensor-rt-handle
-          hash-op-id make-op-tensor make-view-tensor
+          hash-op-id make-op-tensor make-view-tensor make-lora-eff-tensor
           tensor-from-f32-list tensor-from-f64-list
           tensor-from-i32-list tensor-from-i64-list tensor-from-bool-list
           tensor-scalar-f32 tensor-scalar-f64
@@ -63,16 +63,37 @@
       ((null v) 0)
       (t (error "tensor: cannot convert value to i64"))))
 
-  ;; Rounds or normalizes a scalar value according to target dtype.
+  ;; Truncates a float toward zero and saturates it into [lo, hi], mapping NaN to 0.
+  ;; Matches the runtime CAST's float-to-integer saturation and PTX cvt.rzi saturation.
+  (def- f64-to-int-sat ((x f64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((num/f64-nan-p x) 0)
+      ((num/f64-le x (f64 lo)) lo)
+      ((num/f64-ge x (f64 hi)) hi)
+      (t (f64->int (num/f64-trunc x)))))
+
+  ;; Saturates to the full signed 64-bit tensor range, using boxed integers outside fixnum range.
+  (def- f64-to-tensor-i64 ((x f64)) -> any
+    (cond
+      ((num/f64-nan-p x) 0)
+      ((num/f64-le x -9223372036854775808.0) -9223372036854775808)
+      ((num/f64-ge x 9223372036854775808.0) 9223372036854775807)
+      (t (f64->int x))))
+
+  ;; Rounds or normalizes a scalar value according to target dtype. Integer sources wrap
+  ;; modulo 2^w; float sources truncate toward zero and saturate into i32/i64/u8 (NaN -> 0).
   (def- normalize-scalar ((dt sym) (v any)) -> any
     (cond
       ((eq dt 'f32) (num/f32-round (to-f64 v)))
       ((eq dt 'f64) (to-f64 v))
       ((eq dt 'bf16) (bc/bits-to-bf16 (bc/bf16-to-bits (to-f64 v))))
       ((eq dt 'f16) (bc/bits-to-f16 (bc/f16-to-bits (to-f64 v))))
-      ((eq dt 'i32) (num/u32-to-i32 (num/i32-to-u32 (to-i64 v))))
-      ((eq dt 'i64) (to-i64 v))
-      ((eq dt 'u8) (fxand (to-i64 v) 255))
+      ((eq dt 'i32)
+       (if (f64p v)
+         (f64-to-int-sat v -2147483648 2147483647)
+         (num/u32-to-i32 (num/i32-to-u32 (to-i64 v)))))
+      ((eq dt 'i64) (if (f64p v) (f64-to-tensor-i64 v) (to-i64 v)))
+      ((eq dt 'u8) (if (f64p v) (f64-to-int-sat v 0 255) (fxand (to-i64 v) 255)))
       ((eq dt 'bool) (if (or (null v) (and (numberp v) (fx= v 0)) (and (f64p v) (f64= v 0.0))) 0 1))
       (t (error "tensor: unsupported dtype"))))
 
@@ -167,8 +188,8 @@
            (h3 (hash-tensor-list h2 inputs)))
       (hash-any h3 attrs)))
 
-  ;; Builds a lazy op Tensor with contiguous strides and nil storage.
-  (def make-op-tensor ((op-sym sym) (dtype sym) (shape (list i64)) (inputs (list Tensor)) (attrs any)) -> Tensor
+  ;; Builds a lazy op Tensor node with contiguous strides and nil storage (no rewrites).
+  (def- make-op-tensor-raw ((op-sym sym) (dtype sym) (shape (list i64)) (inputs (list Tensor)) (attrs any)) -> Tensor
     (let* ((id (hash-op-id op-sym inputs (list dtype shape attrs)))
            (strides (sh/shape-contiguous-strides shape)))
       (make-tensor (car id) (cdr id) dtype shape strides 0 nil (list 'op op-sym inputs attrs))))
@@ -325,13 +346,13 @@
     (if (not (sh/shape-valid-p shape))
       (error "tensor-full: invalid shape")
       (let* ((nv (normalize-scalar dtype val)))
-        (make-op-tensor 'fill dtype shape '() (list nv)))))
+        (make-op-tensor-raw 'fill dtype shape '() (list nv)))))
 
   ;; Creates a lazy 1D Tensor containing [0, 1, ..., n-1] of the given dtype.
   (def tensor-arange ((n i64) (dtype sym)) -> Tensor
     (if (fx< n 0)
       (error "tensor-arange: length must be non-negative")
-      (make-op-tensor 'arange dtype (list n) '() (list n))))
+      (make-op-tensor-raw 'arange dtype (list n) '() (list n))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-copy views and materialization
@@ -426,7 +447,101 @@
   (def t-contiguous ((t Tensor)) -> Tensor
     (if (and (tensor-contiguous-p t) (fx= (tensor-offset t) 0))
       t
-      (make-op-tensor 'contiguous (tensor-dtype t) (tensor-shape t) (list t) '())))
+      (make-op-tensor-raw 'contiguous (tensor-dtype t) (tensor-shape t) (list t) '())))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public op constructor and LoRA low-rank matmul rewrite
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a lazy op Tensor with contiguous strides and nil storage. A matmul whose
+  ;; right operand is a LoRA effective weight (see make-lora-eff-tensor) is built in its
+  ;; low-rank activation form instead, so the full LoRA delta is never materialized.
+  (def make-op-tensor ((op-sym sym) (dtype sym) (shape (list i64)) (inputs (list Tensor)) (attrs any)) -> Tensor
+    (let ((lowrank (if (eq op-sym 'matmul) (lora-lowrank-matmul dtype shape inputs) nil)))
+      (if (null lowrank)
+        (make-op-tensor-raw op-sym dtype shape inputs attrs)
+        lowrank)))
+
+  ;; Builds a lazy effective weight with validated metadata for both evaluation paths.
+  ;; The caller supplies delta = s * (a @ b); the attrs let consuming matmuls use the low-rank form.
+  (def make-lora-eff-tensor ((w Tensor) (delta Tensor) (a Tensor) (b Tensor) (s Tensor)) -> Tensor
+    (let ((ws (tensor-shape w))
+          (as (tensor-shape a))
+          (bs (tensor-shape b))
+          (dt (tensor-dtype w)))
+      (cond
+        ((or (not (fx= (tensor-rank w) 2)) (not (fx= (tensor-rank a) 2))
+             (not (fx= (tensor-rank b) 2)) (not (equal (tensor-shape delta) ws))
+             (not (fx= (tensor-rank s) 0)))
+         (error "lora: effective weight requires rank-2 matrices, matching delta shape, and scalar scale"))
+        ((or (not (fx= (car ws) (car as))) (not (fx= (cadr as) (car bs)))
+             (not (fx= (cadr bs) (cadr ws))))
+         (error "lora: effective weight adapter shape mismatch"))
+        ((or (not (eq dt (tensor-dtype delta))) (not (eq dt (tensor-dtype a)))
+             (not (eq dt (tensor-dtype b))) (not (eq dt (tensor-dtype s))))
+         (error "lora: effective weight dtype mismatch"))
+        (t (make-op-tensor-raw 'add dt ws (list w delta) (list 'lora-eff a b s))))))
+
+  ;; Returns the (lora-eff a b s) attrs of an unrealized rank-2 LoRA effective weight, else nil.
+  (def- lora-eff-attrs ((e Tensor)) -> any
+    (let ((node (tensor-node e)))
+      (if (and (null (tensor-storage e))
+               (fx= (sh/shape-rank (tensor-shape e)) 2)
+               (pairp node)
+               (eq (car node) 'op)
+               (eq (car (cdr node)) 'add))
+        (let ((attrs (car (cdr (cdr (cdr node))))))
+          (if (and (pairp attrs) (eq (car attrs) 'lora-eff)) attrs nil))
+        nil)))
+
+  ;; Builds the matmul node x @ y with its broadcast output shape.
+  (def- lowrank-matmul-node ((x Tensor) (y Tensor)) -> Tensor
+    (let ((info (unwrap-shape-res "lora low-rank matmul"
+                  (sh/shape-matmul (tensor-shape x) (tensor-shape y)))))
+      (make-op-tensor 'matmul (tensor-dtype x) (car info) (list x y) '())))
+
+  ;; Builds x @ e (or x @ e^T when transposed) for e = w + s*(a @ b) as
+  ;; x@w + ((x@a)*s)@b (or x@w^T + ((x@b^T)*s)@a^T): the (.., r) activation is scaled,
+  ;; so a forward or backward pass costs O(r * (d0 + d1)) per row instead of O(d0 * d1 * r).
+  (def- lora-lowrank-expand ((x Tensor) (e Tensor) (attrs any) (transposed bool) (dtype sym) (shape (list i64))) -> Tensor
+    (let* ((w (car (car (cdr (cdr (tensor-node e))))))
+           (a (car (cdr attrs)))
+           (b (car (cdr (cdr attrs))))
+           (s (car (cdr (cdr (cdr attrs)))))
+           (w-side (if transposed (t-transpose w -2 -1) w))
+           (in-proj (if transposed (t-transpose b -2 -1) a))
+           (out-proj (if transposed (t-transpose a -2 -1) b))
+           (base (lowrank-matmul-node x w-side))
+           (z (lowrank-matmul-node x in-proj))
+           (z-shape (tensor-shape z))
+           (z-scaled (make-op-tensor-raw 'mul dtype z-shape (list z (t-expand s z-shape)) '()))
+           (update (lowrank-matmul-node z-scaled out-proj)))
+      (make-op-tensor-raw 'add dtype shape (list base update) '())))
+
+  ;; Returns the low-rank expansion of matmul inputs (x e) or (x e^T) when e is a LoRA
+  ;; effective weight (e^T as a 2D transpose view), else nil.
+  (def- lora-lowrank-matmul ((dtype sym) (shape (list i64)) (inputs (list Tensor))) -> (? Tensor)
+    (if (not (fx= (length inputs) 2))
+      nil
+      (let* ((x (car inputs))
+             (rhs (car (cdr inputs)))
+             (direct (lora-eff-attrs rhs)))
+        (if (not (null direct))
+          (lora-lowrank-expand x rhs direct nil dtype shape)
+          (let ((node (tensor-node rhs)))
+            (if (and (pairp node) (eq (car node) 'op) (eq (car (cdr node)) 'transpose)
+                     (fx= (sh/shape-rank (tensor-shape rhs)) 2))
+              (let* ((src (car (car (cdr (cdr node)))))
+                     (tattrs (car (cdr (cdr (cdr node)))))
+                     (d0 (car tattrs))
+                     (d1 (car (cdr tattrs)))
+                     (n0 (if (fx< d0 0) (fx+ d0 2) d0))
+                     (n1 (if (fx< d1 0) (fx+ d1 2) d1))
+                     (src-attrs (lora-eff-attrs src)))
+                (if (and (not (fx= n0 n1)) (not (null src-attrs)))
+                  (lora-lowrank-expand x src src-attrs t dtype shape)
+                  nil))
+              nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure strided indexing and materialization helpers
@@ -494,11 +609,11 @@
       pv
       (fill-pvec-loop (fx- n 1) val (pvec-push pv val))))
 
-  ;; Builds a pvec containing [0, 1, ..., n-1] normalized to dtype.
+  ;; Builds a pvec containing [0, 1, ..., n-1] normalized to dtype (u8 wraps, bool is 0/1).
   (def- arange-pvec-loop ((i i64) (n i64) (dt sym) (pv any)) -> any
     (if (fx>= i n)
       pv
-      (let* ((v (if (float-dtype-p dt) (round-float-dtype dt (f64 i)) i)))
+      (let* ((v (if (float-dtype-p dt) (round-float-dtype dt (f64 i)) (normalize-scalar dt i))))
         (arange-pvec-loop (fx+ i 1) n dt (pvec-push pv v)))))
 
   ;; Applies a unary op to a single scalar element.

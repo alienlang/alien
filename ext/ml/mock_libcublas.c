@@ -79,7 +79,9 @@ static void colmajor_sgemm_one(cublasOperation_t transa, cublasOperation_t trans
                                const float *B, int ldb,
                                float beta,
                                float *C, int ldc) {
-    if (alpha == 0.0f) {
+    /* Reference BLAS skips alpha * A * B when alpha == 0 or k == 0, so a NaN or
+     * Inf alpha never turns the empty product into NaN: C = beta * C. */
+    if (alpha == 0.0f || k == 0) {
         for (int j = 0; j < n; ++j) {
             for (int i = 0; i < m; ++i) {
                 ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
@@ -117,7 +119,8 @@ static void colmajor_dgemm_one(cublasOperation_t transa, cublasOperation_t trans
                                const double *B, int ldb,
                                double beta,
                                double *C, int ldc) {
-    if (alpha == 0.0) {
+    /* Same reference-BLAS rule as colmajor_sgemm_one for alpha == 0 or k == 0. */
+    if (alpha == 0.0 || k == 0) {
         for (int j = 0; j < n; ++j) {
             for (int i = 0; i < m; ++i) {
                 ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
@@ -500,7 +503,7 @@ static void colmajor_gemm_ex_one(cublasOperation_t transa, cublasOperation_t tra
                                b, (double *)C, ldc);
             return;
         }
-        if (a == 0.0) {
+        if (a == 0.0 || k == 0) {
             for (int j = 0; j < n; ++j) {
                 for (int i = 0; i < m; ++i) {
                     ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
@@ -539,7 +542,7 @@ static void colmajor_gemm_ex_one(cublasOperation_t transa, cublasOperation_t tra
                            b, (float *)C, ldc);
         return;
     }
-    if (a == 0.0f) {
+    if (a == 0.0f || k == 0) {
         for (int j = 0; j < n; ++j) {
             for (int i = 0; i < m; ++i) {
                 ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;

@@ -2685,7 +2685,12 @@ fn xa_acr_dio_pool_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), vec![sym("call"), "rt_acr_dio_cancelled", sym("job")], 0],
-                            vec![sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("handle_i")]
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("handle_i")],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56, 0],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 6]
+                            ]
                         ]
                     ]
                 ]
@@ -2831,7 +2836,12 @@ fn xa_acr_dio_pool_routines() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("!="), vec![sym("call"), "rt_acr_dio_cancelled", sym("job")], 0],
-                                vec![sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")]
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56, 0],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 6]
+                                ]
                             ]
                         ]
                     ]
@@ -2946,7 +2956,31 @@ fn xa_acr_dio_pool_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), vec![sym("call"), "rt_acr_dio_cancelled", sym("job")], 0],
-                            vec![sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")]
+                            vec![
+                                sym("progn"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88], 0],
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![sym("rbuf"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56]],
+                                            vec![sym("rcap"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 72]]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("and"), vec![sym("!="), sym("rbuf"), 0], vec![sym(">"), sym("rcap"), 0]],
+                                            vec![sym("sys-void"), sym("munmap"), sym("rbuf"), sym("rcap")]
+                                        ]
+                                    ]
+                                ],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56, 0],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 64, 0],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 72, 0],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 80, 0],
+                                vec![sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 6]
+                            ]
                         ]
                     ]
                 ]

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 391 fns, 0 structs | 49 effectful]
+// [Alien pure view (rust) | 394 fns, 0 structs | 49 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4082,28 +4082,48 @@ pub fn xav_build_enc_all114_ir() -> Vec<Val> {
     xav_append_fast(xav_build_enc_code_ir(), tail_2)
 }
 
-/// Collapse runs of spaces and tabs into single spaces for deterministic objdump comparison.
-pub fn xav_collapse_ws_loop(s: String, i: i64, n: i64, prev_sp: bool, acc: XaiStrList) -> String {
-    if (i >= n) {
-        bytes_concat(reverse(acc))
+/// Skip one horizontal whitespace run without constructing a list of individual bytes.
+// local
+fn xav_skip_hws(s: String, i: i64, n: i64) -> i64 {
+    if ((i < n) &&
+        al_truthy({
+            let b = al_at(s, i);
+            ((b == 32) || (b == 9))
+        })) {
+        xav_skip_hws(s, al_wrap((i + 1)), n)
     } else {
-        let cc = al_at(s, i);
-        if ((cc == 32) || (cc == 9)) {
-            if al_truthy(prev_sp) {
-                xav_collapse_ws_loop(s, al_wrap((i + 1)), n, true, acc)
+        i
+    }
+}
+
+/// Preserve existing single spaces and slice only at tabs or runs that actually need normalizing.
+// local
+fn xav_collapse_ws_loop(s: String, i: i64, n: i64, start: i64, acc: XaiStrList) -> String {
+    if (i >= n) {
+        if acc.is_none() {
+            s
+        } else {
+            bytes_concat(reverse(cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+        }
+    } else {
+        let b = al_at(s, i);
+        if ((b == 32) || (b == 9)) {
+            let end = xav_skip_hws(s, al_wrap((i + 1)), n);
+            if ((b == 32) && (end == al_wrap((i + 1)))) {
+                xav_collapse_ws_loop(s, end, n, start, acc)
             } else {
-                xav_collapse_ws_loop(s, al_wrap((i + 1)), n, true, cons(" ", acc))
+                xav_collapse_ws_loop(s, end, n, end, cons(" ", cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
             }
         } else {
-            xav_collapse_ws_loop(s, al_wrap((i + 1)), n, None, cons(bytes_byte(cc), acc))
+            xav_collapse_ws_loop(s, al_wrap((i + 1)), n, start, acc)
         }
     }
 }
 
-/// Trim and normalize internal horizontal whitespace in a disassembled instruction line.
+/// Trim and normalize horizontal whitespace without changing instruction boundaries or operands.
 pub fn xav_collapse_ws(s: String) -> String {
     let t1 = xav_trim(s);
-    xav_collapse_ws_loop(t1, 0, t1.len(), None, None)
+    xav_collapse_ws_loop(t1, 0, t1.len(), 0, None)
 }
 
 /// Truncate a disassembly line at the first occurrence of a delimiter byte (e.g. '#' or '<').
@@ -5562,7 +5582,73 @@ pub fn xav_air_check_all_dom(blks: Vec<Val>, reach: XaiIntSet, dom_m: XaiDomMap,
     }
 }
 
-/// Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p)
+/// These operations safepoint independently of their operands, attributes and callees.
+// local
+fn xav_air_op_always_sp_p(op: String) -> bool {
+    (
+        (op == "call.clo") ||
+        (
+            (op == "h.mv.call") ||
+            (
+                (op == "tailcall.clo") ||
+                (
+                    (op == "l.alloc") ||
+                    (
+                        (op == "l.alloc.fill") ||
+                        (
+                            (op == "h.cons") ||
+                            (
+                                (op == "h.clo.new") ||
+                                (
+                                    (op == "h.add") ||
+                                    (
+                                        (op == "h.sub") ||
+                                        (
+                                            (op == "h.mul") ||
+                                            (
+                                                (op == "h.div") ||
+                                                (
+                                                    (op == "h.mod") ||
+                                                    (
+                                                        (op == "h.f64.box") ||
+                                                        (
+                                                            (op == "h.map.put") ||
+                                                            (
+                                                                (op == "h.map.put.reuse") ||
+                                                                (
+                                                                    (op == "h.rev.reuse") ||
+                                                                    (
+                                                                        (op == "h.str.cat") ||
+                                                                        (
+                                                                            (op == "h.struct.new") ||
+                                                                            (
+                                                                                (op == "h.vec.new") ||
+                                                                                (
+                                                                                    (op == "h.vec.set") ||
+                                                                                    ((op == "h.vec.set.reuse") || ((op == "h.arena.exit") || (op == "h.catch.exit")))
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p).
 pub fn xav_air_inst_is_safepoint_p(ins: Vec<Val>, fn_eff_map: XaiStrSet) -> bool {
     let op = nth(1, ins);
     let args = nth(2, ins);
@@ -5586,29 +5672,8 @@ pub fn xav_air_inst_is_safepoint_p(ins: Vec<Val>, fn_eff_map: XaiStrSet) -> bool
     } else if (op == "call.rt") {
         (!(al_truthy(xav_air_clauses_has_attr_p(cls, "nogc")) &&
             (!(al_truthy(xav_air_clauses_has_attr_p(cls, "safepoint"))))))
-    } else if ((op == "l.alloc") ||
-        (op == "l.alloc.fill") ||
-        (op == "h.cons") ||
-        (op == "h.clo.new") ||
-        (op == "h.add") ||
-        (op == "h.sub") ||
-        (op == "h.mul") ||
-        (op == "h.div") ||
-        (op == "h.mod") ||
-        (op == "h.f64.box") ||
-        (op == "h.map.put") ||
-        (op == "h.map.put.reuse") ||
-        (op == "h.rev.reuse") ||
-        (op == "h.str.cat") ||
-        (op == "h.struct.new") ||
-        (op == "h.vec.new") ||
-        (op == "h.vec.set") ||
-        (op == "h.vec.set.reuse") ||
-        (op == "h.arena.exit") ||
-        (op == "h.catch.exit")) {
-        true
     } else {
-        None
+        xav_air_op_always_sp_p(op)
     }
 }
 
@@ -5672,13 +5737,26 @@ pub fn xav_air_p1_step_insts(insts: Vec<Val>, defd: XaiStrSet, pois: XaiStrSet, 
         let dsts = nth(0, ins);
         let op = nth(1, ins);
         let args = nth(2, ins);
-        let uvs = xav_air_opnds_vars_loop(args, None);
+        let sp_p = if ((defd.len() > 0) || (untag.len() > 0)) {
+            xav_air_inst_is_safepoint_p(ins, fn_eff_map)
+        } else {
+            None
+        };
+        let check_call = if al_truthy(sp_p) {
+            (if al_truthy(xav_air_is_any_call_p(op)) { (defd.len() > 0) } else { None })
+        } else {
+            None
+        };
+        let uvs = if (al_truthy(check_call) || (pois.len() > 0)) {
+            xav_air_opnds_vars_loop(args, None)
+        } else {
+            None
+        };
         let e1 = xav_air_p1_check_poisoned(uvs, pois, fn_name, bname);
         if (!e1.is_none()) {
             (None, None, e1)
         } else {
-            let sp_p = xav_air_inst_is_safepoint_p(ins, fn_eff_map);
-            let e2 = if (al_truthy(sp_p) && al_truthy(xav_air_is_any_call_p(op))) {
+            let e2 = if al_truthy(check_call) {
                 xav_air_p1_check_call_args(uvs, defd, op, fn_name, bname)
             } else {
                 None
@@ -5972,12 +6050,16 @@ pub fn xav_air_scan_mod_items(items: Val, fns: Vec<Val>, fn_eff_map: XaiStrSet) 
                 let fn_name = xav_air_id(nth(1, it));
                 let body0 = tail(tail(tail(tail(tail(it)))));
                 let has_attrs = (pairp(body0) && (pairp(head(body0)) && (xav_air_id(head(head(body0))) == "attrs")));
-                if (al_truthy(has_attrs) &&
+                if fn_name.is_none() {
+                    (None, None, fn_eff_map, "invalid AIR function name")
+                } else if fn_eff_map.contains_key(fn_name) {
+                    (None, None, fn_eff_map, concat("duplicate AIR function name: ", fn_name))
+                } else if (al_truthy(has_attrs) &&
                     ((xav_list_len(head(body0)) < 1) || (!al_truthy(xav_air_clauses_proper_p(tail(head(body0))))))) {
                     (None, None, fn_eff_map, "malformed function (attrs ...) form")
                 } else {
                     let alloc_p = (if al_truthy(has_attrs) { xav_air_fn_has_alloc_eff_p(tail(head(body0))) } else { None });
-                    xav_air_scan_mod_items(tail(items), cons(it, fns), (if fn_name.is_none() { fn_eff_map } else { map_put(fn_eff_map, fn_name, alloc_p) }))
+                    xav_air_scan_mod_items(tail(items), cons(it, fns), map_put(fn_eff_map, fn_name, alloc_p))
                 }
             }
         } else {
@@ -6000,19 +6082,27 @@ pub fn xav_air_verify_fns_loop(fns: Vec<Val>, fn_eff_map: XaiStrSet, cnt: i64) -
     }
 }
 
-/// Compute actual transitive safepointing effects from function bodies (never blindly trust attrs!)
+/// The effect pass only needs to parse operands and clauses for calls that may or may not safepoint.
+/// The later structural pass still parses and validates every statement, including faulting shapes here.
 pub fn xav_air_eff_raw_inst_sp_p(form: Val, fn_eff_map: XaiStrSet) -> bool {
     if (!pairp(form)) {
         None
     } else {
-        let (ok, ins, _e) = xav_air_parse_inst(form);
-        if ok.is_none() {
+        let head_2 = xav_air_id(head(form));
+        let rhs = (if (head_2 == "=") { nth(2, form) } else { None });
+        let op = (if (head_2 == "=") { (if pairp(rhs) { xav_air_id(head(rhs)) } else { None }) } else { head_2 });
+        if op.is_none() {
             None
+        } else if al_truthy(xav_air_op_always_sp_p(op)) {
+            true
+        } else if ((op == "call") || (op == "call.u") || (op == "call.rt")) {
+            let (ok, ins, _e) = xav_air_parse_inst(form);
+            (if al_truthy(ok) { xav_air_inst_is_safepoint_p(ins, fn_eff_map) } else { None })
+        } else if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.rt")) {
+            let (ok, ins, _e) = xav_air_parse_inst(form);
+            (if al_truthy(ok) { xav_air_term_is_safepoint_p(ins, fn_eff_map) } else { None })
         } else {
-            al_or(
-                xav_air_inst_is_safepoint_p(ins, fn_eff_map),
-                || xav_air_term_is_safepoint_p(ins, fn_eff_map)
-            )
+            None
         }
     }
 }
@@ -8687,6 +8777,8 @@ pub fn xav_amir_shape_err(fents: Val) -> Val {
 pub fn xav_amir_dump_shape_err(form: Val) -> Val {
     if (!(xav_list_len(form) == 5)) {
         "malformed xa-air-mir-dump (expected 5 elements)"
+    } else if ((nth(2, form)).is_none() && (nth(3, form)).is_none() && (nth(4, form)).is_none()) {
+        "empty xa-air-mir-dump (no AIR or MIR input)"
     } else {
         let e = xav_amir_shape_err(nth(4, form));
         if e.is_none() {
@@ -10066,8 +10158,41 @@ pub fn xav_st_crash_res(kind: Val, msg: String) -> Val {
     }
 }
 
+/// Check malformed module boundaries without changing the numbered negative corpus or its manifest.
+// local
+fn xav_st_shape_errors(rt_tbls: Vec<Val>) -> Option<String> {
+    let (ok1, err1, _a1, _f1, _i1) = xav_verify_air_form_rt(vec![
+    sym("air-module"),
+    sym("r12"),
+    vec![
+        sym("func"),
+        sym("same"),
+        None,
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("block"), sym("entry"), None, vec![sym("ret"), None]]
+    ],
+    vec![
+        sym("func"),
+        sym("same"),
+        None,
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("block"), sym("entry"), None, vec![sym("ret"), None]]
+    ]
+], rt_tbls);
+    let (ok2, err2, _a2, _f2, _i2) = xav_verify_air_form_rt(vec![sym("xa-air-mir-dump"), sym("air"), None, None, None], rt_tbls);
+    if (al_truthy(ok1) || (!(err1 == "duplicate AIR function name: same"))) {
+        "duplicate AIR function was not rejected"
+    } else if (al_truthy(ok2) || (!(err2 == "empty xa-air-mir-dump (no AIR or MIR input)"))) {
+        "empty AIR/MIR dump was not rejected"
+    } else {
+        None
+    }
+}
+
 /// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
-/// the positive MIR fixtures) using shared runtime tables.
+/// the positive MIR fixtures and module-shape checks) using shared runtime tables.
 // !caps: (!fs !exec !try)
 pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val) -> Val {
     let kind = al_at(job, 0);
@@ -10103,8 +10228,13 @@ pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>,
         if ok.is_none() {
             vec![ok, ncnt, xav_list_len(negs), logs, err]
         } else {
-            let (pok, plogs, perr) = xav_run_air_pos_rt_loop(xav_air_mir_positive_tests(), rt_tbls, verbose, None);
-            vec![pok, ncnt, xav_list_len(negs), xav_append_fast(logs, plogs), perr]
+            let shape_error = xav_st_shape_errors(rt_tbls);
+            if (!shape_error.is_none()) {
+                vec![None, ncnt, xav_list_len(negs), logs, shape_error]
+            } else {
+                let (pok, plogs, perr) = xav_run_air_pos_rt_loop(xav_air_mir_positive_tests(), rt_tbls, verbose, None);
+                vec![pok, ncnt, xav_list_len(negs), xav_append_fast(logs, plogs), perr]
+            }
         }
     } else {
         vec![None, concat("unknown self-test job kind: ", kind.to_string())]

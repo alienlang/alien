@@ -167,6 +167,33 @@
     (assert-true "p1-loss-drop" (f64< l2 (car pln-l)))
     (print "  [OK] P1 Daemon PLAN_CREATE / PLAN_RUN / PLAN_FREE + ml-compile-fast exact parity & donate")))
 
+;; Uses an explicitly supplied binary for strict/sanitizer runs, including child ranks.
+(def test-daemon-bin! () -> str (!fs !fs-ro !exec)
+  (let ((bin (sh/getenv "ALIEN_M9B_RT_BIN")))
+    (if (null bin) (assert-ok "build-rt" (rt/rt-build-daemon "." nil)) bin)))
+
+;; Reads the number of live handles so error cases check allocation rollback as well as errors.
+(def active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (s/parse-int-strict (get (assert-ok "rt-info" (rt/rt-info sess)) "active_handles")))
+
+;; Failed operations must release both live scratch and pending outputs without donating inputs.
+(def test-plan-rollback! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((before (active-handles! sess))
+         (input (assert-ok "plan-rollback-input" (rt/rt-fill sess 'f32 1 2.0)))
+         (plan (assert-ok "plan-rollback-create"
+                 (rt/rt-plan-create sess 1 '(1)
+                   '("FILL f32 1 3" "EW_BINARY add p:0 r:0" "FILL f32 -1 0"))))
+         (bad (rt/rt-plan-run sess plan (list input) (list input)))
+         (dup (rt/rt-plan-run sess plan (list input) (list input input))))
+    (assert-true "failed plan reports an error" (eq (car bad) 'err))
+    (assert-true "duplicate donation rejected" (eq (car dup) 'err))
+    (assert-true "only the input survives rollback" (fx= (active-handles! sess) (fx+ before 1)))
+    (assert-ok "rollback preserves donated input" (rt/rt-free sess input))
+    (assert-ok "failed plan can be freed" (rt/rt-plan-free sess plan))
+    (assert-true "forward register reference rejected"
+      (eq (car (rt/rt-plan-create sess 0 '(0) '("EW_UNARY neg r:0"))) 'err))
+    (assert-true "rollback restored handle count" (fx= (active-handles! sess) before))))
+
 ;; ---------------------------------------------------------------------------
 ;; P2: Fused C11 EMBEDDING_BAG / EMBEDDING_BAG_BWD / ROWWISE_ADAGRAD vs PyTorch
 ;; ---------------------------------------------------------------------------
@@ -369,8 +396,58 @@
 ;; P5: 2-Rank Live TCP AllToAll, AllToAllv, & Table-Wise Sharded EmbeddingBag
 ;; ---------------------------------------------------------------------------
 
+;; Exercises local validation (including BigInt splits and daemon W != world_size) and an empty-rank live exchange.
+(def test-a2av-empty! ((pg dist/DistGroup) (seq i64) (rank i64)) -> i64 (!io !fs !net !try)
+  (let* ((rank0 (fx= rank 0))
+         (sess (dist/distgroup-sess pg))
+         (pg-id (dist/distgroup-pg-id pg))
+         (x (if rank0 (ten/tensor-from-f32-list '(0) nil) (ten/tensor-from-f32-list '(1) '(42.0))))
+         (ss (if rank0 '(0 0) '(1 0)))
+         (rs (if rank0 '(0 1) '(0 0)))
+         (shape (if rank0 '(1) '(0)))
+         (big (+ 1152921504606846975 1))
+         (neg-big (- -1152921504606846976 1))
+         (live (active-handles! sess)))
+    (assert-true "negative or short split list rejected"
+      (and (eq (car (dist/dist-all-to-all-v! pg seq x '(-1 1) rs shape)) 'err)
+           (eq (car (dist/dist-all-to-all-v! pg seq x '(0) rs shape)) 'err)))
+    (assert-true "oversized split sum and invalid output shape rejected"
+      (and (eq (car (dist/dist-all-to-all-v! pg seq x '(1152921504606846975 2) rs shape)) 'err)
+           (eq (car (dist/dist-all-to-all-v! pg seq x ss rs '(0 -1))) 'err)))
+    (assert-true "BigInt send/recv splits and output shape rejected without trapping"
+      (and (eq (car (dist/dist-all-to-all-v! pg seq x (list big 0) rs shape)) 'err)
+           (eq (car (dist/dist-all-to-all-v! pg seq x (list neg-big 0) rs shape)) 'err)
+           (eq (car (dist/dist-all-to-all-v! pg seq x ss (list big 0) shape)) 'err)
+           (eq (car (dist/dist-all-to-all-v! pg seq x ss rs (list big))) 'err)
+           (eq (car (dist/sharded-embedding-bag-fwd! pg seq nil nil nil (list big 0) 2 2 'sum)) 'err)
+           (eq (car (dist/sharded-embedding-bag-fwd! pg seq nil nil nil (list neg-big 0) 2 2 'sum)) 'err)))
+    (let* ((h1 (assert-ok "a2av-badw-in" (rt/rt-fill sess 'f32 1 7.0)))
+           (bad-short (rt/rt-dist-all-to-all-v sess pg-id seq h1 '(1) '(1)))
+           (bad-long (rt/rt-dist-all-to-all-v sess pg-id seq h1 '(1 0 0) '(1 0 0)))
+           (bad-asym (rt/rt-dist-all-to-all-v sess pg-id seq h1 '(1) '(1 0)))
+           (forged-pg (dist/make-distgroup sess pg-id 0 1 "tcp"))
+           (bad-forged (dist/dist-all-to-all-v! forged-pg seq (ten/tensor-from-f32-list '(1) '(7.0)) '(1) '(1) '(1)))
+           (_f1 (assert-ok "a2av-badw-free" (rt/rt-free sess h1))))
+      (assert-true "daemon rejects W < world_size with ERR_INVALID_ARG"
+        (and (eq (car bad-short) 'err) (s/contains (cdr bad-short) "ERR_INVALID_ARG")))
+      (assert-true "daemon rejects W > world_size with ERR_INVALID_ARG"
+        (and (eq (car bad-long) 'err) (s/contains (cdr bad-long) "ERR_INVALID_ARG")))
+      (assert-true "rt-dist-all-to-all-v rejects mismatched send/recv lengths"
+        (eq (car bad-asym) 'err))
+      (assert-true "forged smaller DistGroup rejected by daemon with ERR_INVALID_ARG"
+        (and (eq (car bad-forged) 'err) (s/contains (cdr bad-forged) "ERR_INVALID_ARG")))
+      (assert-true "wire split-length rejections leak zero handles"
+        (fx= live (active-handles! sess))))
+    (let* ((out (assert-ok "a2av-empty" (dist/dist-all-to-all-v! pg seq x ss rs shape)))
+           (got (assert-ok "a2av-empty-download" (xrt/ml-to-host-list! sess (car out)))))
+      (assert-allclose "a2av-empty-data" got (if rank0 '(42.0) nil) 0.0 0.0)
+      (free-tensors! sess (list (car out)))
+      (assert-true "a2av-empty handle count restored" (fx= live (active-handles! sess)))
+      (cdr out))))
+
+;; Runs the real two-process collective sequence against the same daemon build as the parent.
 (def run-dist-worker! (rank port) (!io !fs !fs-ro !net !exec !try)
-  (let* ((rt-bin (assert-ok "w-build" (rt/rt-build-daemon "." nil)))
+  (let* ((rt-bin (test-daemon-bin!))
          (sess (assert-ok "w-start" (rt/rt-start rt-bin "cpu")))
          (res (xa-try
                 (lambda ()
@@ -420,33 +497,84 @@
                                         (ten/t-slice ref-all 0 (fx* rank 2) (fx* (fx+ rank 1) 2)))))
                          (_ (assert-allclose "w-sharded-eq" got3 ref-slice 1e-6 1e-6))
                          (_f3 (assert-ok "w-f3" (rt/rt-free sess (ten/tensor-rt-handle (car r3)))))
-                         (_d (assert-ok "w-dest" (dist/dist-destroy! pg))))
+                         (seq (test-a2av-empty! pg (cdr r3) rank))
+                         (live (active-handles! sess))
+                         ;; Both ranks disagree with the peer's receive length, never with their self split.
+                         (x (ten/tensor-from-f32-list '(1) '(9.0)))
+                         (bad (dist/dist-all-to-all-v! pg seq x
+                                (if (fx= rank 0) '(0 1) '(1 0))
+                                (if (fx= rank 0) '(0 2) '(2 0)) '(2)))
+                         (_ (assert-true "peer split mismatch rejected" (eq (car bad) 'err)))
+                         (_ (assert-true "mismatch released all temporary handles" (fx= live (active-handles! sess))))
+                         (_d (assert-ok "w-dest" (dist/dist-destroy! pg)))
+                         (_ (assert-true "dist worker leaked zero handles" (fx= (active-handles! sess) 0))))
                     t))))
          (_stop (rt/rt-stop sess)))
     (if (eq (at res 0) 'ok)
       (progn (print (cat "WORKER_OK_" (str rank))) 0)
       (error (cat "WORKER_FAIL_" (str rank) ": " (str (at res 1)))))))
 
+;; Propagates the suite's GC stress heap to both native child processes.
+(def- dist-worker-gc-flags ((args (list str))) -> (list str)
+  (cond
+    ((or (null args) (equal (car args) "--")) nil)
+    ((and (equal (car args) "--gc-size") (pairp (cdr args))) (list "--gc-size" (cadr args)))
+    (t (dist-worker-gc-flags (cdr args)))))
+
+;; Calls main explicitly and requires each rank's completion marker, not just exit 0.
 (def test-p5-dist-alltoall-sharded! () (!io !fs !fs-ro !net !exec !try)
-  (let* ((exe (car (sys-argv)))
-         (port (fx+ 23100 (fxmod (fxand (sys-time-ns) 1048575) 10000)))
-         (p0 (proc-spawn (list exe "--" "--dist-worker" "0" (str port))))
-         (p1 (proc-spawn (list exe "--" "--dist-worker" "1" (str port))))
+  (let* ((argv (sys-argv))
+         (command (append (list (car argv) "--call" "main")
+                          (append (dist-worker-gc-flags (cdr argv)) '("--" "--dist-worker"))))
+         (port (str (fx+ 23100 (fxmod (fxand (sys-time-ns) 1048575) 10000))))
+         (p0 (proc-spawn (append command (list "0" port))))
+         (p1 (proc-spawn (append command (list "1" port))))
+         (m0 (proc-read-line p0))
+         (m1 (proc-read-line p1))
          (rc0 (proc-wait p0))
          (rc1 (proc-wait p1)))
-    (assert-true "p5-rank0-ok" (fx= rc0 0))
-    (assert-true "p5-rank1-ok" (fx= rc1 0))
+    (assert-true "p5-rank0-ok" (and (fx= rc0 0) (stringp m0) (equal (s/trim m0) "WORKER_OK_0")))
+    (assert-true "p5-rank1-ok" (and (fx= rc1 0) (stringp m1) (equal (s/trim m1) "WORKER_OK_1")))
     (print "  [OK] P5 2-Rank live TCP AllToAll, AllToAllv, & Table-Wise Sharded EmbeddingBag == single-rank ref")))
 
 ;; ---------------------------------------------------------------------------
 ;; P6: ALNDATA1 Zero-Copy Columnar Binary Shard + SHA-256 Inference Bundle
 ;; ---------------------------------------------------------------------------
 
+;; Writes an isolated byte fixture so ALNDATA1 parsing can be checked without the writer normalizing it.
+(def write-shard-fixture! ((path str) (header str) (payload str)) -> any !fs
+  (bytes-write-file (bytes-concat (list "ALNDATA1" (bytes-u64 (len header)) header payload)) path 384))
+
+;; Verifies bad envelopes and descriptor types return Results, and CSR is validated when read.
+(def test-alndata-validation! ((path str)) -> bool (!fs !fs-ro !try)
+  (bytes-write-file "ALNDATA1" path 384)
+  (assert-true "truncated envelope rejected" (eq (car (mdata/alndata-open path)) 'err))
+  (bytes-write-file (bytes-concat (list "ALNDATA2" (bytes-u64 2) "{}")) path 384)
+  (assert-true "unknown format version rejected" (eq (car (mdata/alndata-open path)) 'err))
+  (bytes-write-file (bytes-concat (list "ALNDATA1" (bytes-u64 64) "{}")) path 384)
+  (assert-true "truncated JSON header rejected" (eq (car (mdata/alndata-open path)) 'err))
+  (write-shard-fixture! path "{\"num_rows\":0,\"dense\":[]}" "")
+  (assert-true "metadata must be an object" (eq (car (mdata/alndata-open path)) 'err))
+  (write-shard-fixture! path "{\"num_rows\":\"1\"}" "")
+  (assert-true "row count must be an integer" (eq (car (mdata/alndata-open path)) 'err))
+  (write-shard-fixture! path
+    "{\"num_rows\":2,\"dense\":{\"x\":{\"dtype\":\"i32\",\"dim\":0,\"offset\":4,\"nbytes\":8}}}"
+    (bytes-u64 0))
+  (assert-true "dense descriptor cannot exceed payload" (eq (car (mdata/alndata-open path)) 'err))
+  (write-shard-fixture! path
+    "{\"num_rows\":3,\"jagged\":{\"x\":{\"values_dtype\":\"i32\",\"offsets_offset\":0,\"offsets_nbytes\":32,\"values_offset\":32,\"values_nbytes\":8}}}"
+    (bytes-concat (list (bytes-u64 0) (bytes-u64 2) (bytes-u64 1) (bytes-u64 2) (bytes-u64 0))))
+  (let ((shard (assert-ok "open CSR descriptor" (mdata/alndata-open path))))
+    (assert-true "nonmonotonic interior CSR offsets rejected as a Result"
+      (eq (car (mdata/alndata-read-jagged-batch shard "x" 0 3)) 'err))))
+
+;; Exercises dense, jagged and weighted slices, then validates serving and digest checks.
 (def test-p6-data-and-bundle! (sess) (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m9b-data"))
          (res (xa-try
                 (lambda ()
-                  (let* ((shard-path (sh/path-join tmpdir "train.alndata"))
+                  (let* ((_validate (test-alndata-validation! (sh/path-join tmpdir "validation.alndata")))
+                         (shard-path (sh/path-join tmpdir "train.alndata"))
                          (dx (ten/tensor-from-f32-list '(6 2) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0)))
                          (ys (ten/tensor-from-f32-list '(6) '(1.0 0.0 1.0 0.0 1.0 0.0)))
                          (bag (rec/csr-bag-from-offsets '(0 2 2 5 6 8 9) '(1 4 0 2 3 7 1 5 2)
@@ -465,6 +593,9 @@
                          (_ (assert-true "p6-j-offs" (equal (ten/tensor-to-list (rec/csrbag-offsets b-cat)) '(0 3 4 6))))
                          (_ (assert-true "p6-j-vals" (equal (ten/tensor-to-list (rec/csrbag-values b-cat)) '(0 2 3 7 1 5))))
                          (bw (rec/csrbag-weights b-cat))
+                         (empty (assert-ok "p6-empty-bag" (mdata/alndata-read-jagged-batch shd "cat0" 1 2)))
+                         (_ (assert-true "empty weighted bag preserves weights"
+                              (not (null (rec/csrbag-weights empty)))))
                          (_ (assert-allclose "p6-j-ws"
                               (if (null bw) (error "expected weights") (ten/tensor-to-list bw))
                               '(1.0 2.0 0.25 1.0 0.5 0.5) 1e-6 1e-6))
@@ -510,15 +641,17 @@
         (run-dist-worker! rank port))
       (let* ((raw (read-file "tests/ml/fixtures/m9b_prod_golden.json"))
              (golden (assert-ok "decode m9b_prod_golden.json" (sjson/decode raw)))
-             (rt-bin (assert-ok "build-rt" (rt/rt-build-daemon "." nil)))
-             (sess (assert-ok "start-rt" (rt/rt-start rt-bin "auto")))
+             (rt-bin (test-daemon-bin!))
+             (sess (assert-ok "start-rt" (rt/rt-start rt-bin "cpu")))
              (tr (xa-try
                    (lambda ()
                      (test-p1-compiled-plan! sess)
+                     (test-plan-rollback! sess)
                      (test-p2-fused-eb-rwa! sess golden)
                      (test-p3-jagged-sort-bucket! sess golden)
                      (test-p4-hstu-parity! sess golden)
                      (test-p6-data-and-bundle! sess)
+                     (assert-true "m9b session leaked zero handles" (fx= (active-handles! sess) 0))
                      t)))
              (_stop (rt/rt-stop sess))
              (_chk (if (eq (at tr 0) 'ok) t (error (cat "m9b failed: " (str (at tr 1))))))

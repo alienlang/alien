@@ -11,6 +11,7 @@
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.simt_sim :as sim)
   (import exp.ml.ptx_parse :as pp)
+  (import exp.ml.ptx_emit :as pe)
   (export ptx-parse ptx-launch ptx-launch-for-kernel)
 
   ;; ---------------------------------------------------------------------------
@@ -61,26 +62,6 @@
     (if (fx<= n 0)
       pv
       (pvec-fill (fx- n 1) val (pvec-push pv val))))
-
-  ;; Returns t iff ASCII code c is an alphanumeric character or underscore.
-  (def- ident-char-p ((c i64)) -> bool
-    (or (and (fx>= c 48) (fx<= c 57))
-        (and (fx>= c 65) (fx<= c 90))
-        (and (fx>= c 97) (fx<= c 122))
-        (fx= c 95)))
-
-  ;; Sanitizes every non-[A-Za-z0-9_] byte to '_' exactly like ptx_emit's ptx-ident.
-  (def- ptx-ident-local ((s str)) -> str
-    (let* ((n (len s)))
-      (ptx-ident-loop s 0 n "")))
-
-  ;; Helper loop for ptx-ident-local.
-  (def- ptx-ident-loop ((s str) (i i64) (n i64) (acc str)) -> str
-    (if (fx>= i n)
-      acc
-      (let* ((ch (byte s i))
-             (piece (if (ident-char-p ch) (sub s i (fx+ i 1)) "_")))
-        (ptx-ident-loop s (fx+ i 1) n (cat acc piece)))))
 
   ;; Returns t if s starts with prefix.
   (def- str-starts-with ((s str) (prefix str)) -> bool
@@ -1483,7 +1464,7 @@
              (kind (ir/girparam-kind p)))
         (if (or (eq kind 'slice-ro) (eq kind 'slice-mut))
           (let* ((orig (ir/girparam-name p))
-                 (san (ptx-ident-local orig)))
+                 (san (pe/ptx-ident orig)))
             (if (has san-pbid san)
               (build-kernel-pbid (cdr params) san-pbid (put acc orig (get san-pbid san)))
               (cons 'err (cat "PTX launch: missing bound slice param for " orig))))
@@ -1537,7 +1518,7 @@
              (kind (ir/girparam-kind p)))
         (if (or (eq kind 'slice-ro) (eq kind 'slice-mut))
           (let* ((orig (ir/girparam-name p))
-                 (san (ptx-ident-local orig))
+                 (san (pe/ptx-ident orig))
                  (acc1 (if (has raw-bufs san)
                          (put acc orig (get raw-bufs san))
                          acc)))

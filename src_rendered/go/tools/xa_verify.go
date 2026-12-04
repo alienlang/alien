@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 780 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 783 fns, 0 structs | 28 effectful]
 // effects: pmap=2
 package alien
 
@@ -10017,6 +10017,39 @@ func xanKReplayCg(steps any, bank any, bankN any, hypsLe any, hypsTeq any, terms
 	}
 }
 
+// Index the immutable hypothesis list directly for the sparse, no-derivation proof path.
+// local
+func xanKHypAt(hyps []any, idx int64) any {
+	if (hyps == nil) {
+		return nil
+	} else if (idx == 0) {
+		return alHead(hyps)
+	} else {
+		return xanKHypAt(alTail(hyps), alWrap((idx - 1)))
+	}
+}
+
+// Replay a single combination using the same positive integral weights and exact linear arithmetic as the bank.
+// local
+func xanKCombHyps(weights []any, hyps []any, n int64, acc any) struct{ Head bool; Tail any } {
+	if (weights == nil) {
+		return alCons(true, acc)
+	} else {
+		p := alHead(weights)
+		if (!(pairp(p) &&
+			numberp(alHead(p)) &&
+			numberp(alTail(p)) &&
+			(alHead(p) >= 0) &&
+			(alHead(p) < n) &&
+			(alTail(p) > 0))) {
+			return alCons(nil, nil)
+		} else {
+			scaled := xanLinScale(xanKHypAt(hyps, alHead(p)), alTail(p))
+			return xanKCombHyps(alTail(weights), hyps, n, xanLinAdd(acc, scaled))
+		}
+	}
+}
+
 // Main Zero-Trust Proof Kernel Entrypoint
 func xanKCheckRefutation(hypsLe any, hypsTeq any, hypsTne any, terms any, cert any, depth any) any {
 	if ((depth > 64) || (!pairp(cert)) || (!alTruthy(xanProperListP(cert)))) {
@@ -10026,28 +10059,49 @@ func xanKCheckRefutation(hypsLe any, hypsTeq any, hypsTne any, terms any, cert a
 		if (alEq(tag, alSym("cg")) && (xanProperListLen(cert) == 3)) {
 			steps := nth(1, cert)
 			cidx := nth(2, cert)
-			if (!alTruthy(xanProperListP(steps))) {
+			if (!(numberp(cidx) && (cidx >= 0) && alTruthy(xanProperListP(steps)))) {
 				return nil
+			} else if (steps == nil) {
+				return alAnd(
+					(cidx < xanProperListLen(hypsLe)),
+					func() any {
+						return xanLinIsContraP(xanKHypAt(hypsLe, cidx))
+					},
+				)
+			} else if ((alTail(steps) == nil) &&
+				pairp(alHead(steps)) &&
+				alEq(caar(steps), alSym("comb")) &&
+				(xanProperListLen(alHead(steps)) == 2) &&
+				(cidx == xanProperListLen(hypsLe))) {
+				weights := alHead(alTail(alHead(steps)))
+				return alAnd(
+					pairp(weights),
+					func() any {
+						return alAnd(
+							xanProperListP(weights),
+							func() any {
+								return func() any {
+									r := xanKCombHyps(weights, hypsLe, cidx, xanLinConst(0))
+									return alAnd(alHead(r), func() any { return xanLinIsContraP(alTail(r)) })
+								}()
+							},
+						)
+					},
+				)
 			} else {
 				loaded := xanKLoadBank(hypsLe, 0, map[any]any{})
 				rr := xanKReplayCg(steps, alTail(loaded), alHead(loaded), hypsLe, hypsTeq, terms, depth)
-				if (alHead(rr) == nil) {
-					return nil
-				} else {
-					bn := alHead(alTail(rr))
-					bk := alTail(alTail(rr))
-					return alAnd(
-						numberp(cidx),
-						func() any {
-							return alAnd(
-								(cidx >= 0),
-								func() any {
-									return alAnd((cidx < bn), func() any { return xanLinIsContraP(alGet(bk, cidx)) })
-								},
-							)
-						},
-					)
-				}
+				return alAnd(
+					alHead(rr),
+					func() any {
+						return alAnd(
+							(cidx < alHead(alTail(rr))),
+							func() any {
+								return xanLinIsContraP(alGet(alTail(alTail(rr)), cidx))
+							},
+						)
+					},
+				)
 			}
 		} else if (alEq(tag, alSym("split")) && (xanProperListLen(cert) == 5)) {
 			lexpr := nth(1, cert)
@@ -11764,12 +11818,14 @@ func xanSRefuteLia(hypsLe any, hypsTeq any, allTids any, terms any, ccEqs any, b
 }
 
 // Full VC Refuter: CC + Vector Read-Over-Write + LIA + Mandatory Kernel Gate
-// Build the ordered list of term IDs 0..n-1 for congruence closure and nonlinear enrichment passes.
-func xanSCollectTidsLoop(i any, n any, acc any) any {
-	if (i >= n) {
-		return reverse(acc)
+// Build the ordered term ID list without allocating a second copy to reverse it.
+// local
+func xanSCollectTidsLoop(n int64, acc XanIntList) XanIntList {
+	if (n <= 0) {
+		return acc
 	} else {
-		return xanSCollectTidsLoop(alWrap((i + 1)), n, alCons(i, acc))
+		i := alWrap((n - 1))
+		return xanSCollectTidsLoop(i, alCons(i, acc))
 	}
 }
 
@@ -12106,7 +12162,7 @@ func xanSCcAddLiaEqsLoop(tids any, allTids any, hypsLe any, hypsTeq any, terms a
 // MANDATORY KERNEL-GATED REFUTATION ENTRYPOINT
 // Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 func xanProveRefutationCore(hypsLe any, hypsTeq any, hypsTne any, nextId any, terms any) any {
-	allTids := xanSCollectTidsLoop(0, nextId, nil)
+	allTids := xanSCollectTidsLoop(nextId, nil)
 	nlInfo := xanSClassifyNl(allTids, terms)
 	buckets := xanSCcBuildBuckets(allTids, terms)
 	adj0 := xanSCcInitHyps(hypsTeq, map[any]any{})
@@ -20060,10 +20116,34 @@ func xanMnormCont(res any, kstk any) any {
 	}
 }
 
+// Most files have no match syntax; skip the rebuilding traversal unless a match head may be present.
+// local
+func xanMnormNeededP(e any, pending []any) bool {
+	if pairp(e) {
+		hd := alHead(e)
+		return alOr(
+			alEq(hd, alSym("match")),
+			func() any {
+				return alOr(
+					alEq(hd, alSym("recv-match")),
+					func() any {
+						return xanMnormNeededP(hd, alCons(alTail(e), pending))
+					},
+				)
+			},
+		)
+	} else if (pending == nil) {
+		return nil
+	} else {
+		return xanMnormNeededP(alHead(pending), alTail(pending))
+	}
+}
+
 // Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 func xanPrepareForms(rawForms any) any {
+	structForms := xanNormStructForms(rawForms, nil)
 	return xanLetOk(
-		(nforms(xanMnormEval(xanNormStructForms(rawForms, nil), nil)))(
+		(nforms(func() any { if alTruthy(xanMnormNeededP(structForms, nil)) { return xanMnormEval(structForms, nil) }; return alCons(true, structForms) }()))(
 			flat(xanFlattenModules(nforms)),
 			forms(xanExpandThreadForms(flat)),
 			tav(xanCollectTypeArities(forms, map[any]any{}, map[any]any{}, nil, map[any]any{})),

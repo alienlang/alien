@@ -8,7 +8,7 @@
   (import exp.ml.num :as num)
   (import exp.ml.bin_codec :as bc)
   (import exp.ml.gpu_ir :as ir)
-  (export ptx-ident emit-ptx)
+  (export ptx-ident sanitize-kernel-name emit-ptx)
 
   ;; ---------------------------------------------------------------------------
   ;; Identifier sanitization and numeric literal formatting
@@ -44,7 +44,8 @@
         (equal s "cp") (equal s "mma") (equal s "_")))
 
   ;; Sanitizes a kernel entry name so it is never empty, digit-leading, or a PTX keyword.
-  (def- sanitize-kernel-name ((name str)) -> str
+  ;; Exported so runtime.aln asks cuModuleGetFunction for exactly the emitted .entry name.
+  (def sanitize-kernel-name ((name str)) -> str
     (let ((san (ptx-ident name)))
       (if (or (fx= (len san) 0)
               (let ((c0 (byte san 0)))
