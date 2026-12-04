@@ -124,7 +124,55 @@
                    (ok (cons (utf8-encode-cp full) (fx+ p2 6)))))))))
         (t (ok (cons (utf8-encode-cp cp) (fx+ pos 4)))))))
 
-  ;; Loops over JSON string characters after the opening quote, collecting reversed chunks.
+  ;; Identifies continuation bytes when validating UTF-8 in checkpoint JSON.
+  (def- utf8-continuation-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Advances over a valid UTF-8 code point, rejecting overlong, surrogate, and out-of-range encodings.
+  (def- utf8-next ((raw str) (pos i64) (n i64) (b i64)) -> i64
+    (let* ((size (cond
+                   ((fx< b 128) 1)
+                   ((fx< b 194) 0)
+                   ((fx< b 224) 2)
+                   ((fx< b 240) 3)
+                   ((fx<= b 244) 4)
+                   (t 0)))
+           (end (fx+ pos size)))
+      (cond
+        ((or (fx= size 0) (fx> end n)) -1)
+        ((fx= size 1) end)
+        (t
+         (let ((second (byte raw (fx+ pos 1))))
+           (if (and (utf8-continuation-p second)
+                    (or (not (fx= b 224)) (fx>= second 160))
+                    (or (not (fx= b 237)) (fx< second 160))
+                    (or (not (fx= b 240)) (fx>= second 144))
+                    (or (not (fx= b 244)) (fx< second 144))
+                    (or (fx< size 3) (utf8-continuation-p (byte raw (fx+ pos 2))))
+                    (or (fx< size 4) (utf8-continuation-p (byte raw (fx+ pos 3)))))
+             end
+             -1))))))
+
+  ;; Tests strings before using them as serialized JSON keys or values.
+  (def- utf8-valid-loop ((raw str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      t
+      (let ((next (utf8-next raw pos n (byte raw pos))))
+        (and (fx> next pos) (utf8-valid-loop raw next n)))))
+
+  ;; Scans an ordinary UTF-8 run so JSON keys and names allocate one chunk, not one per byte.
+  (def- json-plain-end ((raw str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n)
+      pos
+      (let ((b (byte raw pos)))
+        (cond
+          ((or (fx= b 34) (fx= b 92) (fx< b 32)) pos)
+          ((fx< b 128) (json-plain-end raw (fx+ pos 1) n))
+          (t
+           (let ((next (utf8-next raw pos n b)))
+             (if (fx< next 0) -1 (json-plain-end raw next n))))))))
+
+  ;; Loops over JSON string runs and escapes after the opening quote.
   (def- json-parse-str-loop ((raw str) (pos i64) (n i64) (acc (list str))) -> (pair sym any)
     (if (fx>= pos n)
       (err "json: unterminated string")
@@ -153,7 +201,10 @@
                         (json-parse-str-loop raw (cdr p) n (cons (car p) acc))))))
                  (t (err "json: invalid escape sequence"))))))
           (t
-           (json-parse-str-loop raw (fx+ pos 1) n (cons (bytes-byte b) acc)))))))
+           (let ((end (json-plain-end raw pos n)))
+             (if (fx< end 0)
+               (err "json: invalid UTF-8 in string")
+               (json-parse-str-loop raw end n (cons (sub raw pos end) acc)))))))))
 
   ;; Parses a JSON string starting at the opening quote at pos.
   (def- json-parse-string ((raw str) (pos i64) (n i64)) -> (pair sym any)
@@ -346,10 +397,13 @@
       (ok (cat "{" (cat (bytes-concat (reverse acc)) "}")))
       (let* ((k (car keys))
              (v (map-get m k)))
-        (if (not (stringp v))
-          (err (cat "safetensors-encode: metadata value must be string for key " k))
-          (let ((entry (cat (if first "" ",") (cat (json-quote k) (cat ":" (json-quote v))))))
-            (json-str-map-loop (cdr keys) m nil (cons entry acc)))))))
+        (cond
+          ((not (stringp v)) (err (cat "safetensors-encode: metadata value must be string for key " k)))
+          ((not (and (utf8-valid-loop k 0 (len k)) (utf8-valid-loop v 0 (len v))))
+           (err "safetensors-encode: metadata key or value is not UTF-8"))
+          (t
+           (let ((entry (cat (if first "" ",") (cat (json-quote k) (cat ":" (json-quote v))))))
+             (json-str-map-loop (cdr keys) m nil (cons entry acc))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Dtype and little-endian byte packing/unpacking helpers
@@ -415,7 +469,7 @@
       (bytes-concat (reverse acc))
       (let* ((v (car xs))
              (chunk (cond
-                      ((eq dt 'f32) (bytes-u32 (bc/f32-to-bits (val-to-f64 v))))
+                      ((eq dt 'f32) (bytes-u32 (bc/f32-rounded-to-bits (val-to-f64 v))))
                       ((eq dt 'f64)
                        (let ((b (bc/f64-to-bits (val-to-f64 v))))
                          (cat (bytes-u32 (car b)) (bytes-u32 (cdr b)))))
@@ -448,8 +502,12 @@
         (cond
           ((equal k "__metadata__")
            (err "safetensors-encode: tensor name cannot be __metadata__"))
+          ((not (utf8-valid-loop k 0 (len k)))
+           (err "safetensors-encode: tensor name is not UTF-8"))
           ((not (ten/tensor-p tval))
            (err (cat "safetensors-encode: value is not a Tensor for key " k)))
+          ((fx> (ten/tensor-rank tval) (max-tensor-rank))
+           (err "safetensors-encode: tensor rank exceeds 8"))
           (t
            (let* ((dt (ten/tensor-dtype tval))
                   (dstr (dtype-sym->str dt)))
@@ -772,6 +830,8 @@
                (err "safetensors: header length exceeds 64 MiB limit"))
               ((or (fx<= lo 0) (fx> (fx+ 8 lo) total-len))
                (err "safetensors: header length out of bounds"))
+              ((not (fx= (byte raw-bytes 8) 123))
+               (err "safetensors: header must start with '{'"))
               (t
                (let* ((hlen lo)
                       (data-start (fx+ 8 hlen))

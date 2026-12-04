@@ -89,10 +89,15 @@
   ;; Handle management helpers (zero handle leaks)
   ;; ---------------------------------------------------------------------------
 
+  ;; A contiguous view can still cover only part of its backing allocation.
+  (def- full-rt-handle-p ((x ten/Tensor)) -> bool
+    (and (ten/tensor-is-rt-p x) (ten/tensor-contiguous-p x) (fx= (ten/tensor-offset x) 0)
+         (equal (ten/tensor-node x) '(const))))
+
   ;; Ensures tensor t has a contiguous runtime handle, returning (ok . (handle . owned-p)).
   (def- ensure-rt-handle! ((sess rt/RtSession) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
     (cond
-      ((and (ten/tensor-is-rt-p t) (ten/tensor-contiguous-p t))
+      ((full-rt-handle-p t)
        (cons 'ok (cons (ten/tensor-rt-handle t) nil)))
       ((ten/tensor-is-pure-p t)
        (let* ((ct (if (ten/tensor-contiguous-p t) t (ten/t-contiguous t)))
@@ -148,9 +153,9 @@
             (cons 'ok 0.0)
             (cons 'ok (to-f64 (car xs))))))))
 
-  ;; Materializes a single lazy or pure Tensor on sess via ml-run! or upload.
+  ;; Reuses a full runtime buffer or materializes a Tensor as a fresh handle.
   (def- eval-one-rt! ((sess rt/RtSession) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
-    (if (and (ten/tensor-is-rt-p t) (ten/tensor-contiguous-p t))
+    (if (full-rt-handle-p t)
       (cons 'ok t)
       (let ((r (ex/ml-run! sess (list t) nil)))
         (if (eq (car r) 'err)
@@ -169,15 +174,37 @@
       acc
       (zip-to-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
 
-  ;; Materializes all tensors in map m (for keys ks) in one ml-run! batch.
-  (def- eval-map-rt! ((sess rt/RtSession) (m any) (ks (list str))) -> (pair sym any) (!io !fs !net !try)
-    (if (null ks)
-      (cons 'ok (map))
-      (let* ((vals (map-vals-by-keys m ks '()))
-             (r (ex/ml-run! sess vals nil)))
-        (if (eq (car r) 'err)
-          r
-          (cons 'ok (zip-to-map ks (cdr r) (map)))))))
+  ;; Returns true only for pre-execution daemon limits on the number of ops or outputs.
+  (def- batch-limit-p ((r (pair sym any))) -> bool
+    (and (eq (car r) 'err) (stringp (cdr r)) (s/starts-with (cdr r) "ERR ")
+         (or (s/ends-with (cdr r) " 0 ERR_PARSE malformed OUTPUTS line")
+             (s/ends-with (cdr r) " 0 ERR_PARSE malformed NOPS line or op count mismatch"))))
+
+  ;; Falls back to the original two transactions when the shared DAG exceeds daemon limits.
+  (def- eval-loss-and-grads-separate! ((sess rt/RtSession) (loss ten/Tensor)
+                                      (grad-vals (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (ex/ml-run! sess (list loss) nil)))
+      (if (eq (car r) 'err)
+        r
+        (let ((g (ex/ml-run! sess grad-vals nil)))
+          (if (eq (car g) 'err)
+            (let ((_free (free-tensor-list! sess (cdr r)))) g)
+            (cons 'ok (cons (cadr r) (cdr g))))))))
+
+  ;; Realizes the loss and gradients together so their shared forward DAG runs once.
+  (def- eval-loss-and-grads! ((sess rt/RtSession) (loss ten/Tensor) (grads any)
+                              (ks (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((grad-vals (map-vals-by-keys grads ks nil))
+           (joint (ex/ml-run! sess (cons loss grad-vals) nil))
+           (r (if (batch-limit-p joint) (eval-loss-and-grads-separate! sess loss grad-vals) joint)))
+      (if (eq (car r) 'err)
+        r
+        (let* ((outs (cdr r))
+               (lv (tensor-to-scalar-f64! sess (car outs)))
+               (_free (free-tensor! sess (car outs))))
+          (if (eq (car lv) 'err)
+            (let ((_free-grads (free-tensor-list! sess (cdr outs)))) lv)
+            (cons 'ok (cons (cdr lv) (zip-to-map ks (cdr outs) (map)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Process group lifecycle and barrier
@@ -356,17 +383,42 @@
         (zeros-like-param-map params (cdr ks)
                               (put acc k (ten/tensor-zeros (ten/tensor-shape p) (ten/tensor-dtype p)))))))
 
-  ;; Materializes an AdamState's m and v maps on sess.
-  (def- eval-adam-state-rt! ((sess rt/RtSession) (st opt/AdamState)
-                             (ks (list str))) -> (pair sym any) (!io !fs !net !try)
-    (let ((mr (eval-map-rt! sess (opt/adamstate-m st) ks)))
-      (if (eq (car mr) 'err)
-        mr
-        (let ((vr (eval-map-rt! sess (opt/adamstate-v st) ks)))
-          (if (eq (car vr) 'err)
-            (let ((_dm (free-tensor-map! sess (cdr mr))))
-              vr)
-            (cons 'ok (opt/make-adamstate (opt/adamstate-step st) (cdr mr) (cdr vr))))))))
+  ;; Skips one output tensor for each parameter key to reach the next result group.
+  (def- skip-output-group ((ks (list str)) (vs (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ks) vs (skip-output-group (cdr ks) (cdr vs))))
+
+  ;; Materializes the three update groups separately when the combined batch exceeds daemon limits.
+  (def- eval-adam-separate! ((sess rt/RtSession) (ps (list ten/Tensor)) (ms (list ten/Tensor))
+                             (vs (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+    (let ((pr (ex/ml-run! sess ps nil)))
+      (if (eq (car pr) 'err)
+        pr
+        (let ((mr (ex/ml-run! sess ms nil)))
+          (if (eq (car mr) 'err)
+            (let ((_free-p (free-tensor-list! sess (cdr pr)))) mr)
+            (let ((vr (ex/ml-run! sess vs nil)))
+              (if (eq (car vr) 'err)
+                (let* ((_free-p (free-tensor-list! sess (cdr pr)))
+                       (_free-m (free-tensor-list! sess (cdr mr))))
+                  vr)
+                (cons 'ok (append (cdr pr) (append (cdr mr) (cdr vr)))))))))))
+
+  ;; Realizes updated parameters and both moments in one transaction, reusing moment DAGs.
+  (def- eval-adam-update! ((sess rt/RtSession) (params any) (st opt/AdamState)
+                           (ks (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((ps (map-vals-by-keys params ks nil))
+           (ms (map-vals-by-keys (opt/adamstate-m st) ks nil))
+           (vs (map-vals-by-keys (opt/adamstate-v st) ks nil))
+           (joint (ex/ml-run! sess (append ps (append ms vs)) nil))
+           (r (if (batch-limit-p joint) (eval-adam-separate! sess ps ms vs) joint)))
+      (if (eq (car r) 'err)
+        r
+        (let* ((values (cdr r))
+               (moments (skip-output-group ks values))
+               (new-p (zip-to-map ks values (map)))
+               (new-m (zip-to-map ks moments (map)))
+               (new-v (zip-to-map ks (skip-output-group ks moments) (map))))
+          (cons 'ok (cons new-p (opt/make-adamstate (opt/adamstate-step st) new-m new-v)))))))
 
   ;; Runs one DDP Mini-GPT step with exact global valid-token weighting and AdamW update.
   (def ddp-minigpt-step! ((pg DistGroup) (seq i64) (cfg nn/MiniGptCfg)
@@ -390,19 +442,8 @@
                                              (ten/tensor-full '() 'f32 lv-f)))
                                 params))
                           (loss-t (car vg))
-                          (raw-grads (cdr vg))
-                          (lr-rt (eval-one-rt! sess loss-t)))
-                     (if (eq (car lr-rt) 'err)
-                       lr-rt
-                       (let* ((loss-rt (cdr lr-rt))
-                              (lv-r (tensor-to-scalar-f64! sess loss-rt))
-                              (_d9 (free-tensor! sess loss-rt)))
-                         (if (eq (car lv-r) 'err)
-                           lv-r
-                           (let ((gr-rt (eval-map-rt! sess raw-grads ks)))
-                             (if (eq (car gr-rt) 'err)
-                               gr-rt
-                               (cons 'ok (cons (cdr lv-r) (cdr gr-rt))))))))))))
+                          (raw-grads (cdr vg)))
+                     (eval-loss-and-grads! sess loss-t raw-grads ks)))))
           (if (eq (car fwd-bwd-r) 'err)
             fwd-bwd-r
             (let* ((local-loss-sum (car (cdr fwd-bwd-r)))
@@ -433,16 +474,11 @@
                               (cons 'ok (list 0.0 params opt-state seq2)))
                             (let* ((global-loss (f64/ g-loss-sum g-valid))
                                    (upd (opt/adamw-step params synced-grads opt-state lr beta1 beta2 eps wd))
-                                   (np-r (eval-map-rt! sess (car upd) ks)))
-                              (if (eq (car np-r) 'err)
-                                (let ((_d14a (free-tensor-map! sess synced-grads)))
-                                  np-r)
-                                (let* ((no-r (eval-adam-state-rt! sess (cdr upd) ks))
-                                       (_d14 (free-tensor-map! sess synced-grads)))
-                                  (if (eq (car no-r) 'err)
-                                    (let ((_d14b (free-tensor-map! sess (cdr np-r))))
-                                      no-r)
-                                    (cons 'ok (list global-loss (cdr np-r) (cdr no-r) seq2)))))))))))))))))))
+                                   (ur (eval-adam-update! sess (car upd) (cdr upd) ks))
+                                   (_d14 (free-tensor-map! sess synced-grads)))
+                              (if (eq (car ur) 'err)
+                                ur
+                                (cons 'ok (list global-loss (car (cdr ur)) (cdr (cdr ur)) seq2)))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ZeRO-1 (sharded optimizer states)

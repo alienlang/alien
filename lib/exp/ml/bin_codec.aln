@@ -6,7 +6,7 @@
 
 (module exp.ml.bin_codec
   (import exp.ml.num :as num)
-  (export f32-to-bits
+  (export f32-to-bits f32-rounded-to-bits
           bits-to-f32
           f64-to-bits
           bits-to-f64
@@ -238,25 +238,28 @@
 
   ;; Encodes an f64 (rounded to IEEE f32) into unsigned 32-bit binary32 bits; canonical NaN is 0x7fc00000.
   (def f32-to-bits ((x f64)) -> i64
-    (let ((r (num/f32-round x)))
-      (if (num/f64-nan-p r)
-        2143289344
-        (let* ((sign (num/f64-signbit r))
-               (sign-bit (if (fx= sign 1) 2147483648 0)))
-          (if (num/f64-inf-p r)
-            (fxor sign-bit 2139095040)
-            (let ((ar (num/f64-abs r)))
-              (if (f64= ar 0.0)
-                sign-bit
-                (let* ((me (frexp-pos ar))
-                       (m (car me))
-                       (e (cdr me)))
-                  (if (fx>= e -126)
-                    (let* ((exp-field (fx+ e 127))
-                           (mant23 (f64->int (f64* (f64- m 1.0) 8388608.0))))
-                      (fxor sign-bit (fxor (fxshl exp-field 23) mant23)))
-                    (let ((mant23 (f64->int (scale-pow2 m (fx+ e 149)))))
-                      (fxor sign-bit mant23)))))))))))
+    (f32-rounded-to-bits (num/f32-round x)))
+
+  ;; Encodes an already-rounded f32 value widened to f64 without narrowing a second time.
+  (def f32-rounded-to-bits ((r f64)) -> i64
+    (if (num/f64-nan-p r)
+      2143289344
+      (let* ((sign (num/f64-signbit r))
+             (sign-bit (if (fx= sign 1) 2147483648 0)))
+        (if (num/f64-inf-p r)
+          (fxor sign-bit 2139095040)
+          (let ((ar (num/f64-abs r)))
+            (if (f64= ar 0.0)
+              sign-bit
+              (let* ((me (frexp-pos ar))
+                     (m (car me))
+                     (e (cdr me)))
+                (if (fx>= e -126)
+                  (let* ((exp-field (fx+ e 127))
+                         (mant23 (f64->int (f64* (f64- m 1.0) 8388608.0))))
+                    (fxor sign-bit (fxor (fxshl exp-field 23) mant23)))
+                  (let ((mant23 (f64->int (scale-pow2 m (fx+ e 149)))))
+                    (fxor sign-bit mant23))))))))))
 
   ;; Decodes unsigned 32-bit IEEE-754 binary32 bits into an exact f64 value.
   (def bits-to-f32 ((u i64)) -> f64
@@ -536,7 +539,7 @@
   (def- pack-f32-loop ((fv f32-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
       out
-      (let (((out1 !u8-vec) (put-u32-le out (fx* i 4) (f32-to-bits (f32-vec-ref fv i)))))
+      (let (((out1 !u8-vec) (put-u32-le out (fx* i 4) (f32-rounded-to-bits (f32-vec-ref fv i)))))
         (pack-f32-loop fv out1 (fx+ i 1) n))))
 
   ;; Packs an f32-vec into a little-endian u8-vec of length 4 * len.

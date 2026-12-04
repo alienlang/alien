@@ -177,26 +177,20 @@
   (def u32-sub ((a i64) (b i64)) -> i64
     (u32-mask (fx- (u32-mask a) (u32-mask b))))
 
-  ;; Computes exact 32x32->64 unsigned product as (cons lo32 hi32) via 16-bit limbs.
+  ;; Computes exact 32x32->64 unsigned product as (cons lo32 hi32) inside fixnum range.
   (def u32-mul-wide ((a i64) (b i64)) -> U64
     (let* ((ua (u32-mask a))
            (ub (u32-mask b))
-           (a0 (fxand ua 65535))
-           (a1 (fxshr ua 16))
-           (b0 (fxand ub 65535))
-           (b1 (fxshr ub 16))
-           (p00 (fx* a0 b0))
-           (p01 (fx* a0 b1))
-           (p10 (fx* a1 b0))
-           (p11 (fx* a1 b1))
-           (mid (fx+ (fx+ (fxshr p00 16) (fxand p01 65535)) (fxand p10 65535)))
-           (lo (fxor (fxand p00 65535) (fxshl (fxand mid 65535) 16)))
-           (hi (fx+ (fx+ (fx+ p11 (fxshr p01 16)) (fxshr p10 16)) (fxshr mid 16))))
-      (cons lo hi)))
+           ;; 32 x 28 bits fits in a non-negative 61-bit signed fixnum.
+           (low (fx* ua (fxand ub 268435455)))
+           (high (fx* ua (fxshr ub 28)))
+           (upper (fx+ (fxshr low 28) high)))
+      (cons (fxor (fxand low 268435455) (fxshl (fxand upper 15) 28))
+            (fxshr upper 4))))
 
-  ;; Returns the low 32 bits of the unsigned 32x32 product.
+  ;; Returns the low 32 bits; any fixnum wrap leaves those bits unchanged.
   (def u32-mul ((a i64) (b i64)) -> i64
-    (car (u32-mul-wide a b)))
+    (u32-mask (fx* a b)))
 
   ;; Returns the high 32 bits of the unsigned 32x32 product.
   (def u32-mul-hi ((a i64) (b i64)) -> i64

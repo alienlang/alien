@@ -197,7 +197,7 @@
     (if (null xs)
       (cons pv h)
       (let* ((v (num/f32-round (to-f64 (car xs))))
-             (bits (bc/f32-to-bits v))
+             (bits (bc/f32-rounded-to-bits v))
              (h1 (num/hash120-mix-int h bits)))
         (build-f32-pvec (cdr xs) (pvec-push pv v) h1))))
 
@@ -580,12 +580,26 @@
           ((eq op 'ge) (if (fx>= a b) 1 0))
           (t (error "ml-eval-pure: unsupported int binary op"))))))
 
-  ;; Evaluates a binary op elementwise across two contiguous pvecs.
-  (def- eval-binary-loop ((op sym) (in-dt sym) (out-dt sym) (apv any) (bpv any) (i i64) (n i64) (dst any)) -> any
-    (if (fx>= i n)
+  ;; Detects a scalar broadcast without allocating the repeated values.
+  (def- all-zero-strides-p ((strides (list i64))) -> bool
+    (or (null strides) (and (fx= (car strides) 0) (all-zero-strides-p (cdr strides)))))
+
+  ;; Returns (storage . step) for a scalar broadcast or dense operand with base offset zero.
+  (def- binary-operand ((x Tensor) (n i64)) -> (pair any i64)
+    (if (and (fx> n 0) (fx= (tensor-offset x) 0) (all-zero-strides-p (tensor-strides x)))
+      (cons (tensor-pure-vec x) 0)
+      (cons (ensure-pure-contiguous-vec x) 1)))
+
+  ;; Evaluates a binary op elementwise, keeping scalar broadcasts as stride-zero reads.
+  (def- eval-binary-loop ((op sym) (in-dt sym) (out-dt sym) (apv any) (bpv any)
+                          (ai i64) (bi i64) (ast i64) (bst i64) (left i64) (dst any)) -> any
+    (if (fx= left 0)
       dst
-      (eval-binary-loop op in-dt out-dt apv bpv (fx+ i 1) n
-                        (pvec-push dst (apply-binary-elem op in-dt out-dt (pvec-ref apv i) (pvec-ref bpv i))))))
+      (let* ((a (pvec-ref apv ai))
+             (b (pvec-ref bpv bi))
+             (v (apply-binary-elem op in-dt out-dt a b)))
+        (eval-binary-loop op in-dt out-dt apv bpv (fx+ ai ast) (fx+ bi bst) ast bst (fx- left 1)
+                          (pvec-push dst v)))))
 
   ;; Evaluates a ternary where op elementwise across three contiguous pvecs.
   (def- eval-where-loop ((cpv any) (xpv any) (ypv any) (i i64) (n i64) (dst any)) -> any
@@ -607,31 +621,37 @@
       xs
       (list-drop-i64 (cdr xs) (fx- k 1))))
 
-  ;; Computes dot product for a single (i, j) entry of matmul.
-  (def- matmul-dot-loop ((apv any) (bpv any) (a-row-off i64) (b-col-off i64) (n i64) (p i64) (k i64) (acc f64)) -> f64
-    (if (fx>= p k)
+  ;; Copies boxed floats into packed storage once per operand, not once per dot-product term.
+  (def- pack-matmul-input ((pv any) (i i64) (acc (list f64))) -> f64-vec
+    (if (fx< i 0)
+      (f64-vec-from-list acc)
+      (pack-matmul-input pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Accumulates a dot product left to right without SIMD reassociation or fused rounding.
+  (def- matmul-dot-loop ((a f64-vec) (b f64-vec) (ai i64) (bi i64) (n i64) (left i64) (acc f64)) -> f64
+    (if (fx= left 0)
       acc
-      (let* ((av (to-f64 (pvec-ref apv (fx+ a-row-off p))))
-             (bv (to-f64 (pvec-ref bpv (fx+ b-col-off (fx* p n))))))
-        (matmul-dot-loop apv bpv a-row-off b-col-off n (fx+ p 1) k (f64+ acc (f64* av bv))))))
+      (let* ((av (f64-vec-ref a ai))
+             (bv (f64-vec-ref b bi)))
+        (matmul-dot-loop a b (fx+ ai 1) (fx+ bi n) n (fx- left 1) (f64+ acc (f64* av bv))))))
 
   ;; Loops over output columns j in [0, n) for a single matmul row i.
-  (def- matmul-col-loop ((apv any) (bpv any) (a-row-off i64) (b-base i64) (dt sym) (k i64) (j i64) (n i64) (dst any)) -> any
+  (def- matmul-col-loop ((apv f64-vec) (bpv f64-vec) (a-row-off i64) (b-base i64) (dt sym) (k i64) (j i64) (n i64) (dst any)) -> any
     (if (fx>= j n)
       dst
-      (let* ((dot (matmul-dot-loop apv bpv a-row-off (fx+ b-base j) n 0 k 0.0))
+      (let* ((dot (matmul-dot-loop apv bpv a-row-off (fx+ b-base j) n k 0.0))
              (val (round-float-dtype dt dot)))
         (matmul-col-loop apv bpv a-row-off b-base dt k (fx+ j 1) n (pvec-push dst val)))))
 
   ;; Loops over output rows i in [0, m) for a single matmul batch slice.
-  (def- matmul-row-loop ((apv any) (bpv any) (a-base i64) (b-base i64) (dt sym) (i i64) (m i64) (k i64) (n i64) (dst any)) -> any
+  (def- matmul-row-loop ((apv f64-vec) (bpv f64-vec) (a-base i64) (b-base i64) (dt sym) (i i64) (m i64) (k i64) (n i64) (dst any)) -> any
     (if (fx>= i m)
       dst
       (let* ((dst2 (matmul-col-loop apv bpv (fx+ a-base (fx* i k)) b-base dt k 0 n dst)))
         (matmul-row-loop apv bpv a-base b-base dt (fx+ i 1) m k n dst2))))
 
   ;; Loops over all batch indices for 2D or batched ND matmul with broadcast leading dims.
-  (def- matmul-batch-loop ((apv any) (bpv any) (bsh-rev (list i64)) (ast-rev (list i64)) (bst-rev (list i64))
+  (def- matmul-batch-loop ((apv f64-vec) (bpv f64-vec) (bsh-rev (list i64)) (ast-rev (list i64)) (bst-rev (list i64))
                            (dt sym) (b i64) (nb i64) (m i64) (k i64) (n i64) (dst any)) -> any
     (if (fx>= b nb)
       dst
@@ -642,8 +662,10 @@
 
   ;; Evaluates 2D or batched ND matmul / bmm on two realized pure Tensors.
   (def- eval-matmul ((a Tensor) (b Tensor) (dt sym)) -> any
-    (let* ((apv (ensure-pure-contiguous-vec a))
-           (bpv (ensure-pure-contiguous-vec b))
+    (let* ((a-store (ensure-pure-contiguous-vec a))
+           (b-store (ensure-pure-contiguous-vec b))
+           (apv (pack-matmul-input a-store (fx- (pvec-len a-store) 1) nil))
+           (bpv (pack-matmul-input b-store (fx- (pvec-len b-store) 1) nil))
            (info (unwrap-shape-res "eval-matmul" (sh/shape-matmul (tensor-shape a) (tensor-shape b))))
            (batch-shape (car (cdr info)))
            (m (car (cdr (cdr info))))
@@ -897,10 +919,12 @@
              (eq op 'pow) (eq op 'max) (eq op 'min)
              (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge))
          (let* ((a (car ins))
-                (b (car (cdr ins)))
-                (apv (ensure-pure-contiguous-vec a))
-                (bpv (ensure-pure-contiguous-vec b)))
-           (realize-with-pvec t (eval-binary-loop op (tensor-dtype a) dt apv bpv 0 (pvec-len apv) (pvec-empty)))))
+                (b (cadr ins))
+                (n (tensor-numel t))
+                (av (binary-operand a n))
+                (bv (binary-operand b n)))
+           (realize-with-pvec t (eval-binary-loop op (tensor-dtype a) dt (car av) (car bv)
+                                                  0 0 (cdr av) (cdr bv) n (pvec-empty)))))
         ((eq op 'where)
          (let* ((cpv (ensure-pure-contiguous-vec (car ins)))
                 (xpv (ensure-pure-contiguous-vec (car (cdr ins))))
