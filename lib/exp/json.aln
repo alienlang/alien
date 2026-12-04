@@ -24,10 +24,11 @@
           parse-array-item parse-unique parse-unique-array-item)
   (import exp.json_scan :as scan)
 
-  ;; Persistent map representing a decoded JSON object with string keys.
+  ;; Persistent map representing a decoded JSON object with string keys. Values stay gradual because a JSON
+  ;; value is recursive and Alien rejects the cyclic alias `(map str JsonValue)` would need.
   (type JsonObj (map str any))
 
-  ;; Flat vector representing a decoded JSON array.
+  ;; Flat vector representing a decoded JSON array (elements gradual for the same reason as JsonObj).
   (type JsonArr (vec any))
 
   ;; Accumulated string fragments joined during JSON string serialization.
@@ -36,8 +37,20 @@
   ;; String key membership set used for duplicate-key tracking during parsing.
   (type KeySet (map str bool))
 
-  ;; Tagged JSON parse result: `(t . value)` on success, `(nil . err-msg)` on failure.
+  ;; Tagged JSON parse result: `(t . value)` on success, `(nil . err-msg)` on failure. The payload is
+  ;; gradual: it carries a whole JSON value, including exact integers wider than a 61-bit fixnum.
   (type ParseResult (pair bool any))
+
+  ;; One decoded JSON value: a sentinel symbol, str, exact integer, finite f64, JsonArr, or JsonObj. It stays
+  ;; gradual rather than a closed union because a union naming its own containers is a cyclic alias, and
+  ;; because exact integers wider than a 61-bit fixnum have no `(or ...)` member to match.
+  (type JsonValue any)
+
+  ;; Exact JSON integer, up to the 4300-digit serialization limit. Gradual for the fixnum-width reason above.
+  (type JsonInt any)
+
+  ;; Reserved symbol representation of JSON null, true, and false.
+  (type JsonAtom sym)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal character & string utilities
@@ -475,7 +488,7 @@
                                   depth)))))))
 
   ;; Builds the first unencodable integer via binary squaring, without decimal parsing or formatting.
-  (def- pow-int-loop (base (e i64) acc)
+  (def- pow-int-loop ((base JsonInt) (e i64) (acc JsonInt)) -> JsonInt
     (cond
       ((fx<= e 0) acc)
       ((fx= e 1) (* acc base))
@@ -484,7 +497,7 @@
          (pow-int-loop (* base base) (fxshr e 1) next-acc)))))
 
   ;; Integers with magnitude below 2^128 fit; build the exact decimal bound only for larger BigInts.
-  (def- stringify-int (val) -> str
+  (def- stringify-int ((val JsonInt)) -> str
     (let ((negative (< val 0)))
       (if (if negative
             (> val -340282366920938463463374607431768211456)
@@ -496,7 +509,8 @@
             (error "exp.json/stringify: integer exceeds 4300 digits"))))))
 
   ;; Serializes one value at container depth depth, enforcing the same depth and integer limits as parse.
-  (def- stringify-d (val (depth i64)) -> str
+  ;; val is any Alien value, not only decoded JSON: symbols and unsupported values become JSON strings.
+  (def- stringify-d ((val any) (depth i64)) -> str
     (cond
       ((eq val 'json-null) "null")
       ((eq val 'json-true) "true")
@@ -521,11 +535,11 @@
 
   ;; Serializes any Alien value to RFC 8259 JSON: non-finite floats become null, symbols and other values become
   ;; strings, non-string map keys are coerced without ever duplicating a member name, nesting is capped at 128.
-  (def stringify (val) -> str
+  (def stringify ((val any)) -> str
     (stringify-d val 0))
 
   ;; Serializes any Alien data structure to RFC 8259 JSON (alias for stringify).
-  (def json-stringify (val) -> str (stringify val))
+  (def json-stringify ((val any)) -> str (stringify val))
 
   ;; ---------------------------------------------------------------------------
   ;; Safe getters & value helpers
@@ -533,18 +547,18 @@
 
   ;; Retrieves the string at key k of a parsed JSON object, or fallback when the document is not an object (any
   ;; parsed value is accepted, so untrusted input can never crash the caller), the key is missing, or not a string.
-  (def get-str (m (k str) (fallback str)) -> str
+  (def get-str ((m JsonValue) (k str) (fallback str)) -> str
     (if (mapp m)
       (let ((v (get m k)))
         (if (stringp v) v fallback))
       fallback))
 
   ;; Retrieves string value at key from a parsed JSON value (convenience alias for get-str).
-  (def json-get-str (m (k str) (fallback str)) -> str (get-str m k fallback))
+  (def json-get-str ((m JsonValue) (k str) (fallback str)) -> str (get-str m k fallback))
 
   ;; Retrieves an exact integer within the 61-bit fixnum range at key k, or fallback for non-objects, missing keys,
   ;; floats, and bignums (so `-> i64` callers never overflow).
-  (def get-int (m (k str) (fallback i64)) -> i64
+  (def get-int ((m JsonValue) (k str) (fallback i64)) -> i64
     (if (mapp m)
       (let ((v (get m k)))
         (if (and (numberp v) (not (f64p v))
@@ -555,11 +569,11 @@
       fallback))
 
   ;; Retrieves integer value at key with fixnum bounds protection (alias for get-int).
-  (def json-get-int (m (k str) (fallback i64)) -> i64 (get-int m k fallback))
+  (def json-get-int ((m JsonValue) (k str) (fallback i64)) -> i64 (get-int m k fallback))
 
   ;; Retrieves a boolean at key k ('json-true/t -> t, 'json-false/nil -> nil), or fallback for non-objects, missing
   ;; keys, and non-boolean values.
-  (def get-bool (m (k str) (fallback bool)) -> bool
+  (def get-bool ((m JsonValue) (k str) (fallback bool)) -> bool
     (if (and (mapp m) (has m k))
       (let ((v (get m k)))
         (cond
@@ -569,19 +583,20 @@
       fallback))
 
   ;; Retrieves boolean value at key from a parsed JSON value (convenience alias for get-bool).
-  (def json-get-bool (m (k str) (fallback bool)) -> bool (get-bool m k fallback))
+  (def json-get-bool ((m JsonValue) (k str) (fallback bool)) -> bool (get-bool m k fallback))
 
   ;; Constructs the canonical representation for JSON null ('json-null).
-  (def json-null () -> sym 'json-null)
+  (def json-null () -> JsonAtom 'json-null)
   ;; Constructs the canonical representation for JSON true ('json-true).
-  (def json-true () -> sym 'json-true)
+  (def json-true () -> JsonAtom 'json-true)
   ;; Constructs the canonical representation for JSON false ('json-false).
-  (def json-false () -> sym 'json-false)
-  ;; Predicate testing whether value equals the canonical JSON null representation.
-  (def json-null-p (v) -> bool (eq v 'json-null))
+  (def json-false () -> JsonAtom 'json-false)
+  ;; Predicate testing whether value equals the canonical JSON null representation. Accepts any value, so
+  ;; callers can test raw decoded JSON without a prior type check; the three predicates below match.
+  (def json-null-p ((v any)) -> bool (eq v 'json-null))
   ;; Predicate testing whether value equals the canonical JSON true representation.
-  (def json-true-p (v) -> bool (eq v 'json-true))
+  (def json-true-p ((v any)) -> bool (eq v 'json-true))
   ;; Predicate testing whether value equals the canonical JSON false representation.
-  (def json-false-p (v) -> bool (eq v 'json-false))
+  (def json-false-p ((v any)) -> bool (eq v 'json-false))
   ;; Predicate testing whether value equals either canonical JSON boolean representation.
-  (def json-bool-p (v) -> bool (or (eq v 'json-true) (eq v 'json-false))))
+  (def json-bool-p ((v any)) -> bool (or (eq v 'json-true) (eq v 'json-false))))
