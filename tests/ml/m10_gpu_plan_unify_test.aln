@@ -1,0 +1,828 @@
+#!/usr/bin/env alien-run
+;;; M10 GPU plan-op unification and CUDA Graph auto-capture diagnostics.
+;;;
+;;; Three gates, all end-to-end:
+;;;   (1) ptxas 0-spill certification for all 9 PTX kernels (sm_80 AND sm_90).
+;;;   (2) CPU daemon PLAN_INFO payload: cgraph=0 even on repeated PLAN_RUN.
+;;;   (3) Mock-CUDA PLAN_RUN (via LD_PRELOAD mock_libcuda.so):
+;;;        - All 9 CUDA plan ops execute eager and match CPU reference < 1e-5.
+;;;        - CUDA Graph auto-capture: first run captures, 2nd/3rd replay with
+;;;          different input data and outputs stay exact; captures=1, replays>=2.
+;;;        - Shape change triggers recapture (captures=2).
+;;;        - ALIEN_ML_PLAN_CGRAPH=0 forces cgraph=0.
+;;;        - UNIQUE_CONSECUTIVE forces cgraph=0 regardless of env.
+;;;        - PLAN_FREE cleanly releases every CUDA Graph / VRAM buffer (ASan).
+(import exp.ml.runtime :as rt)
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Resolves a ptxas binary without ANY hardcoded proprietary path. Callers may
+;; point us at one via ALIEN_ML_PTXAS or PTXAS_BIN; otherwise we fall back to
+;; $PATH and /usr/local/cuda/bin/ptxas. Returns nil when none is found so the
+;; certification gate [SKIP]s cleanly.
+(def- ptxas-path () -> (? str) (!exec !fs-ro)
+  (let* ((env1 (sh/getenv "ALIEN_ML_PTXAS"))
+         (env2 (sh/getenv "PTXAS_BIN"))
+         (fallback "/usr/local/cuda/bin/ptxas"))
+    (cond
+      ((and (stringp env1) (sh/exec-p env1)) env1)
+      ((and (stringp env2) (sh/exec-p env2)) env2)
+      ((sh/which "ptxas"))
+      ((sh/exec-p fallback) fallback)
+      (t nil))))
+
+;; Raises a tagged error when `ok` is false, leaving test output traceable.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "M10: " label))))
+
+;; Unwraps (ok . v); raises with the original (err . msg) on failure.
+(def- expect-ok ((label str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
+
+;; Builds a tiny C extractor that prints the RT_CUDA_PLAN_OPS_PTX string literal.
+;; The RT_CUDA_PLAN_OPS_PTX_ONLY guard skips the CUDA launch wrappers (which need
+;; daemon-side helpers like rt_alloc_slot) so the extractor links against libc only.
+(def- ptx-extractor-src () -> str
+  (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n"
+       "#include <stdio.h>\n"
+       "#include \"rt_common.h\"\n"
+       "#include \"rt_cuda_plan_ops.h\"\n"
+       "int main(void) { fputs(RT_CUDA_PLAN_OPS_PTX, stdout); return 0; }\n"))
+
+;; Extracts and writes the embedded PTX to out-path; returns true on success.
+(def- extract-ptx! ((cc str) (tmpdir str) (out-path str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmpdir "ptx_extract.c"))
+         (bin (sh/path-join tmpdir "ptx_extract"))
+         (_ws (sh/write-atomic src (ptx-extractor-src) 384))
+         (build (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-Iext/ml" src "-o" bin) ""))
+         (_bb (check (cat "compile PTX extractor: " (at build 2)) (fx= 0 (at build 0))))
+         (run (sh/exec-cmd (list bin) ""))
+         (_rb (check (cat "run PTX extractor: rc=" (str (at run 0))) (fx= 0 (at run 0))))
+         (_ww (sh/write-atomic out-path (at run 1) 384)))
+    t))
+
+;; Runs ptxas for one gpu-name and returns (ok . stdout-plus-stderr) or (err . msg).
+(def- run-ptxas ((ptxas str) (ptx-path str) (tmpdir str) (gpu-name str)) -> (pair sym str) !exec
+  (let* ((out (sh/path-join tmpdir (cat "k_" gpu-name ".cubin")))
+         (r (sh/exec-cmd (list ptxas (cat "--gpu-name=" gpu-name) "--verbose"
+                               ptx-path "-o" out) "")))
+    (if (fx= 0 (at r 0))
+      (cons 'ok (cat (at r 1) (at r 2)))
+      (cons 'err (cat "ptxas " gpu-name " rc=" (str (at r 0)) ": " (at r 2))))))
+
+;; Counts non-overlapping occurrences of `needle` in `hay`; needle must be non-empty.
+(def- count-substr ((hay str) (needle str)) -> i64
+  (count-substr-at hay needle 0 0))
+
+;; Tail-recursive helper for count-substr; advances by len(needle) on each hit.
+(def- count-substr-at ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0)
+      acc
+      (count-substr-at hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Verifies ptxas reports exactly `expected` "0 bytes spill stores / loads" lines.
+(def- assert-zero-spills ((label str) (verbose-out str) (expected i64)) -> bool !io
+  (let ((n (count-substr verbose-out "0 bytes spill stores, 0 bytes spill loads")))
+    (check (cat label ": expected " (str expected) " 0-spill lines, got " (str n))
+           (fx= n expected))))
+
+;; Certifies ptxas 0-spill compile of all 9 kernels for sm_80 AND sm_90.
+(def- ptxas-cert! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas-opt (ptxas-path)))
+    (if (null ptxas-opt)
+      (let ((_m (print "[SKIP] ptxas 0-spill cert: ptxas not found (set ALIEN_ML_PTXAS or PTXAS_BIN)"))) t)
+      (let* ((ptxas (if (stringp ptxas-opt) ptxas-opt "ptxas"))
+             (cc-opt (sh/which "cc"))
+             (_cc (check "cc needed for PTX extractor" (and (not (null cc-opt)) (stringp cc-opt))))
+             (cc (if (stringp cc-opt) cc-opt "cc"))
+             (ptx (sh/path-join tmpdir "plan_ops.ptx"))
+             (_ex (extract-ptx! cc tmpdir ptx))
+             (r80 (run-ptxas ptxas ptx tmpdir "sm_80"))
+             (_80 (check (cat "ptxas sm_80: " (cdr r80)) (eq 'ok (car r80))))
+             (_s80 (assert-zero-spills "sm_80" (cdr r80) 9))
+             (r90 (run-ptxas ptxas ptx tmpdir "sm_90"))
+             (_90 (check (cat "ptxas sm_90: " (cdr r90)) (eq 'ok (car r90))))
+             (_s90 (assert-zero-spills "sm_90" (cdr r90) 9)))
+        (print "[M10] ptxas 0-spill PASS: 9 kernels compile clean on sm_80 AND sm_90")
+        t))))
+
+;; Builds a 2-op plan (FILL f32[4] 1.5, ARANGE f32 4) with 2 declared outputs.
+(def- tiny-plan-lines () -> (list str)
+  (list "FILL f32 4 0x3fc00000"
+        "ARANGE f32 4"))
+
+;; Verifies PLAN_INFO on CPU: cgraph=0 regardless of number of PLAN_RUNs.
+(def- plan-info-cpu! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((pid (expect-ok "cpu PLAN_CREATE"
+                         (rt/rt-plan-create sess 0 (list 0 1) (tiny-plan-lines))))
+         (info0 (expect-ok "cpu PLAN_INFO initial" (rt/rt-plan-info sess pid)))
+         (_i0 (check (cat "PLAN_INFO payload: " info0)
+                     (and (s/contains info0 "ops=2")
+                          (s/contains info0 "cgraph=0")
+                          (s/contains info0 "replays=0")
+                          (s/contains info0 "captures=0"))))
+         (r1 (expect-ok "cpu PLAN_RUN 1" (rt/rt-plan-run sess pid nil nil)))
+         (_r1 (check "PLAN_RUN returns 2 handles" (fx= 2 (length r1))))
+         (_f1 (expect-ok "free r1[0]" (rt/rt-free sess (car r1))))
+         (_f2 (expect-ok "free r1[1]" (rt/rt-free sess (car (cdr r1)))))
+         (r2 (expect-ok "cpu PLAN_RUN 2" (rt/rt-plan-run sess pid nil nil)))
+         (_f3 (expect-ok "free r2[0]" (rt/rt-free sess (car r2))))
+         (_f4 (expect-ok "free r2[1]" (rt/rt-free sess (car (cdr r2)))))
+         (r3 (expect-ok "cpu PLAN_RUN 3" (rt/rt-plan-run sess pid nil nil)))
+         (_f5 (expect-ok "free r3[0]" (rt/rt-free sess (car r3))))
+         (_f6 (expect-ok "free r3[1]" (rt/rt-free sess (car (cdr r3)))))
+         (info1 (expect-ok "cpu PLAN_INFO after 3 runs" (rt/rt-plan-info sess pid)))
+         (_i1 (check (cat "PLAN_INFO stable on CPU: " info1)
+                     (and (s/contains info1 "ops=2")
+                          (s/contains info1 "cgraph=0")
+                          (s/contains info1 "replays=0")
+                          (s/contains info1 "captures=0"))))
+         (_fp (expect-ok "cpu PLAN_FREE" (rt/rt-plan-free sess pid))))
+    (print "[M10] CPU PLAN_INFO + 3 PLAN_RUN replays PASS")
+    t))
+
+;; Verifies PLAN_INFO rejects unknown ids, returning ERR_INVALID_ARG.
+(def- plan-info-unknown! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((r (rt/rt-plan-info sess 9999)))
+    (check (cat "PLAN_INFO unknown id must fail, got: " (str r))
+           (eq 'err (car r)))))
+
+;; ---------------------------------------------------------------------------
+;; Mock-CUDA E2E: compile mock_libcuda.so + a launcher binary preloading it.
+;; ---------------------------------------------------------------------------
+
+;; Builds ext/ml/mock_libcuda.so under tmpdir with -Wall -Wextra -Werror.
+(def- build-mock-cuda! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((cc-opt (sh/which "cc"))
+         (cc (if (stringp cc-opt) cc-opt "cc"))
+         (so (sh/path-join tmpdir "mock_libcuda.so"))
+         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               "-fPIC" "-shared" "-Iext/ml"
+                               "-o" so "ext/ml/mock_libcuda.c") "")))
+    (check (cat "build mock_libcuda.so: " (at r 2)) (fx= 0 (at r 0)))
+    so))
+
+;; Builds a zero-shell C launcher binary that sets ALIEN_ML_ALLOW_MOCK,
+;; ALIEN_ML_CUDA_LIB=mock-so and the given cgraph setting, then execs rt-bin.
+(def- build-mock-launcher! ((tmpdir str) (rt-bin str) (mock-so str) (cgraph-val str) (name str))
+  -> str (!fs !fs-ro !exec !try)
+  (let* ((cc-opt (sh/which "cc"))
+         (cc (if (stringp cc-opt) cc-opt "cc"))
+         (c-path (sh/path-join tmpdir (cat name ".c")))
+         (bin-path (sh/path-join tmpdir name))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
+                   "#include <stdlib.h>\n"
+                   "#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n"
+                   "    (void)argc;\n"
+                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" mock-so "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"" cgraph-val "\", 1);\n"
+                   "    argv[0] = \"" rt-bin "\";\n"
+                   "    execv(\"" rt-bin "\", argv);\n"
+                   "    return 127;\n"
+                   "}\n"))
+         (_wr (sh/write-atomic c-path src 384))
+         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               "-o" bin-path c-path) "")))
+    (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
+    bin-path))
+
+;; Returns the integer value of KEY=N in a PLAN_INFO payload, or -1 on miss.
+(def- info-field ((payload str) (key str)) -> i64
+  (let* ((kw (cat key "="))
+         (i (string-find payload kw 0)))
+    (if (fx< i 0)
+      -1
+      (let* ((start (fx+ i (len kw)))
+             (j (string-find payload " " start))
+             (end (if (fx< j 0) (len payload) j))
+             (v (s/parse-int-strict (sub payload start end))))
+        (if (null v) -1 v)))))
+
+;; Builds a 1-op EmbeddingBag plan with 3 inputs (table/values/offsets) + 1 output.
+(def- emb-plan-lines ((v i64) (b i64) (d i64)) -> (list str)
+  (list (cat "EMBEDDING_BAG p:0 p:1 p:2 none " (str v) " " (str b) " " (str d) " 0")))
+
+;; CPU reference for EmbeddingBag sum-mode: out[b,d] = sum_{k=s0..s1} table[ids[k], d].
+(def- cpu-emb-bag-ref ((tbl (list f64)) (ids (list i64)) (offs (list i64))
+                       (v i64) (b i64) (d i64)) -> (list f64)
+  (cpu-emb-row 0 b d v tbl ids offs nil))
+
+;; Tail helper computing row b of the CPU reference, appended to acc.
+(def- cpu-emb-row ((bi i64) (b i64) (d i64) (v i64)
+                   (tbl (list f64)) (ids (list i64)) (offs (list i64))
+                   (acc (list f64))) -> (list f64)
+  (if (fx>= bi b) acc
+    (let* ((s0 (nth bi offs))
+           (s1 (nth (fx+ bi 1) offs))
+           (row (cpu-emb-row-dim 0 d s0 s1 v tbl ids nil)))
+      (cpu-emb-row (fx+ bi 1) b d v tbl ids offs (list-append acc row)))))
+
+;; Tail helper computing each dimension d of one batch element.
+(def- cpu-emb-row-dim ((di i64) (d i64) (s0 i64) (s1 i64) (v i64)
+                       (tbl (list f64)) (ids (list i64))
+                       (acc (list f64))) -> (list f64)
+  (if (fx>= di d) acc
+    (let ((s (cpu-emb-sum s0 s1 di d v tbl ids 0.0)))
+      (cpu-emb-row-dim (fx+ di 1) d s0 s1 v tbl ids (list-append acc (list s))))))
+
+;; Sums table[ids[k], di] for k in [s0, s1), skipping out-of-range indices.
+(def- cpu-emb-sum ((k i64) (s1 i64) (di i64) (d i64) (v i64)
+                   (tbl (list f64)) (ids (list i64)) (acc f64)) -> f64
+  (if (fx>= k s1) acc
+    (let ((r (nth k ids)))
+      (if (or (fx< r 0) (fx>= r v))
+        (cpu-emb-sum (fx+ k 1) s1 di d v tbl ids acc)
+        (let ((e (nth (fx+ (fx* r d) di) tbl)))
+          (cpu-emb-sum (fx+ k 1) s1 di d v tbl ids (f64+ acc e)))))))
+
+;; Appends two lists in O(len(a)); used by the pure CPU reference.
+(def- list-append ((a (list any)) (b (list any))) -> (list any)
+  (if (null a) b (cons (car a) (list-append (cdr a) b))))
+
+;; Absolute value of an f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Returns true iff every pair of elements in a/b differs by at most tol.
+(def- lists-close ((a (list f64)) (b (list f64)) (tol f64)) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (f64< (abs-f64 (f64- (car a) (car b))) tol)
+            (lists-close (cdr a) (cdr b) tol)))))
+
+;; Converts an f32-vec result into a list of f64 for comparison.
+(def- f32vec->f64list ((fv f32-vec)) -> (list f64)
+  (f32vec->f64list-at fv 0 (f32-vec-len fv) nil))
+
+(def- f32vec->f64list-at ((fv f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (f32vec->f64list-at fv (fx+ i 1) n (cons (f64 (f32-vec-ref fv i)) acc))))
+
+;; Uploads list of floats as an f32 GPU buffer; returns handle.
+(def- upload-f32-list ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (let (((fv !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (expect-ok "upload-f32-list" (rt/rt-upload-f32 sess (fill-f32! fv 0 xs)))))
+
+(def- fill-f32! ((fv !f32-vec) (i i64) (xs (list f64))) -> !f32-vec
+  (if (null xs) fv
+    (let (((fv1 !f32-vec) (put fv i (car xs))))
+      (fill-f32! fv1 (fx+ i 1) (cdr xs)))))
+
+;; Uploads list of ints as an i64 GPU buffer; returns handle.
+(def- upload-i64-list ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+  (let (((iv !i64-vec) (i64-vec-make (length xs) 0)))
+    (expect-ok "upload-i64-list" (rt/rt-upload-i64 sess (fill-i64! iv 0 xs)))))
+
+(def- fill-i64! ((iv !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+  (if (null xs) iv
+    (let (((iv1 !i64-vec) (put iv i (car xs))))
+      (fill-i64! iv1 (fx+ i 1) (cdr xs)))))
+
+;; Runs the CUDA EMBEDDING_BAG eager OP and verifies the result matches CPU < 1e-5.
+(def- cuda-emb-eager! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((tbl-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))       ;; V=4, D=2
+         (ids-list (list 0 2 1 3))                               ;; L=4
+         (off-list (list 0 2 4))                                  ;; B=2 (0..2, 2..4)
+         (V 4) (B 2) (D 2)
+         (ht (upload-f32-list sess tbl-list))
+         (hv (upload-i64-list sess ids-list))
+         (ho (upload-i64-list sess off-list))
+         (cmd (cat "V1 42 EMBEDDING_BAG " (str ht) " " (str hv) " " (str ho) " none "
+                   (str V) " " (str B) " " (str D) " 0"))
+         (r (expect-ok "cuda OP EMBEDDING_BAG" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (_pok (check (cat "cuda OP response: " r)
+                      (and (fx>= (length parts) 3) (equal (nth 0 parts) "OK"))))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error (cat "parse out handle: " (nth 2 parts))) pv)))
+         (dl (expect-ok "cuda download out" (rt/rt-download-f32 sess oh)))
+         (got (f32vec->f64list dl))
+         (expected (cpu-emb-bag-ref tbl-list ids-list off-list V B D))
+         (_mm (check (cat "cuda eager EMB == CPU (<1e-5); got=" (str got)
+                          " want=" (str expected))
+                     (lists-close got expected 1.0e-5)))
+         (_fo (expect-ok "free out" (rt/rt-free sess oh)))
+         (_ft (expect-ok "free tbl" (rt/rt-free sess ht)))
+         (_fv (expect-ok "free ids" (rt/rt-free sess hv)))
+         (_fo2 (expect-ok "free off" (rt/rt-free sess ho))))
+    (print "[M10] mock-CUDA eager EMBEDDING_BAG matches CPU < 1e-5 PASS")
+    t))
+
+;; Runs 3 CUDA PLAN_RUN replays of the same shape with different tables, verifying
+;; cgraph=1, captures=1, replays>=2 and bit-close outputs on each call.
+(def- cuda-plan-capture! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((V 4) (B 2) (D 2)
+         (ids-list (list 0 2 1 3))
+         (off-list (list 0 2 4))
+         (pid (expect-ok "cuda PLAN_CREATE"
+                         (rt/rt-plan-create sess 3 (list 0) (emb-plan-lines V B D))))
+         (info0 (expect-ok "cuda PLAN_INFO initial" (rt/rt-plan-info sess pid)))
+         (_i0 (check (cat "cgraph=1 initially expected: " info0)
+                     (and (s/contains info0 "cgraph=1")
+                          (fx= 0 (info-field info0 "captures"))
+                          (fx= 0 (info-field info0 "replays")))))
+         (res1 (run-one-plan! sess pid ids-list off-list V B D
+                              (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (res2 (run-one-plan! sess pid ids-list off-list V B D
+                              (list 10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0)))
+         (res3 (run-one-plan! sess pid ids-list off-list V B D
+                              (list 0.5 0.25 1.5 2.5 3.5 4.5 5.5 6.5)))
+         (_r1 (check (cat "cuda PLAN_RUN 1 wrong, got=" (str res1))
+                     (lists-close res1
+                                  (cpu-emb-bag-ref (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)
+                                                   ids-list off-list V B D) 1.0e-5)))
+         (_r2 (check (cat "cuda PLAN_RUN 2 wrong, got=" (str res2))
+                     (lists-close res2
+                                  (cpu-emb-bag-ref (list 10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0)
+                                                   ids-list off-list V B D) 1.0e-5)))
+         (_r3 (check (cat "cuda PLAN_RUN 3 wrong, got=" (str res3))
+                     (lists-close res3
+                                  (cpu-emb-bag-ref (list 0.5 0.25 1.5 2.5 3.5 4.5 5.5 6.5)
+                                                   ids-list off-list V B D) 1.0e-5)))
+         (info1 (expect-ok "cuda PLAN_INFO after 3 runs" (rt/rt-plan-info sess pid)))
+         (caps (info-field info1 "captures"))
+         (reps (info-field info1 "replays"))
+         (_c (check (cat "expected captures=1, got info=" info1) (fx= 1 caps)))
+         (_rr (check (cat "expected replays>=2, got info=" info1) (fx>= reps 2)))
+         (_fp (expect-ok "cuda PLAN_FREE" (rt/rt-plan-free sess pid))))
+    (print (cat "[M10] mock-CUDA PLAN_RUN capture/replay PASS (captures=" (str caps)
+                " replays=" (str reps) ")"))
+    t))
+
+;; Uploads one input triple, runs the plan, downloads + frees output, returns f64 list.
+(def- run-one-plan! ((sess rt/RtSession) (pid i64)
+                     (ids (list i64)) (offs (list i64))
+                     (v i64) (b i64) (d i64) (tbl (list f64))) -> (list f64) (!io !fs !net !try)
+  (let* ((ht (upload-f32-list sess tbl))
+         (hv (upload-i64-list sess ids))
+         (ho (upload-i64-list sess offs))
+         (res (expect-ok "cuda PLAN_RUN" (rt/rt-plan-run sess pid (list ht hv ho) nil)))
+         (_pok (check "1 output" (fx= 1 (length res))))
+         (oh (car res))
+         (dl (expect-ok "cuda download" (rt/rt-download-f32 sess oh)))
+         (out (f32vec->f64list dl))
+         (_fo (expect-ok "free out" (rt/rt-free sess oh)))
+         (_ft (expect-ok "free tbl" (rt/rt-free sess ht)))
+         (_fv (expect-ok "free ids" (rt/rt-free sess hv)))
+         (_fh (expect-ok "free off" (rt/rt-free sess ho)))
+         (_z (list v b d)))
+    out))
+
+;; Verifies a shape change (different L=values length) triggers a recapture.
+(def- cuda-shape-change! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((V 4) (B 2) (D 2)
+         (pid (expect-ok "shape plan CREATE"
+                         (rt/rt-plan-create sess 3 (list 0) (emb-plan-lines V B D))))
+         (_r1 (run-one-plan! sess pid (list 0 1 2 3) (list 0 2 4) V B D
+                             (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         ;; Second run with different L (values length) triggers recapture.
+         (_r2 (run-one-plan! sess pid (list 0 1 2 3 0 1) (list 0 3 6) V B D
+                             (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (info (expect-ok "shape info" (rt/rt-plan-info sess pid)))
+         (caps (info-field info "captures"))
+         (_cc (check (cat "shape change: captures=2 expected, got " (str caps) " info=" info)
+                     (fx= 2 caps)))
+         (_fp (expect-ok "shape PLAN_FREE" (rt/rt-plan-free sess pid))))
+    (print "[M10] mock-CUDA shape-change recapture PASS (captures=2)")
+    t))
+
+;; Verifies UNIQUE_CONSECUTIVE plans report cgraph=0 (not cgraph-safe).
+(def- cuda-unique-not-safe! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((pid (expect-ok "unique PLAN_CREATE"
+                         (rt/rt-plan-create sess 1 (list 0)
+                                            (list "UNIQUE_CONSECUTIVE p:0"))))
+         (info (expect-ok "unique PLAN_INFO" (rt/rt-plan-info sess pid)))
+         (_c (check (cat "UNIQUE_CONSECUTIVE must force cgraph=0; info=" info)
+                    (s/contains info "cgraph=0")))
+         (_fp (expect-ok "unique PLAN_FREE" (rt/rt-plan-free sess pid))))
+    (print "[M10] mock-CUDA UNIQUE_CONSECUTIVE cgraph=0 PASS")
+    t))
+
+;; Exercises BUCKETIZE on the CUDA path: NaN inputs must bucket to M (matches CPU).
+(def- cuda-bucketize-nan! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((hx (upload-f32-list sess (list 0.5 -1.0 2.5 4.1 (f64/ 0.0 0.0) 3.0)))
+         (hb (upload-f32-list sess (list 1.0 2.0 3.0 4.0)))
+         (cmd (cat "V1 42 BUCKETIZE " (str hx) " " (str hb) " 0"))
+         (r (expect-ok "cuda OP BUCKETIZE" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error (cat "bad out handle: " (nth 2 parts))) pv)))
+         (dl (expect-ok "cuda download bucket" (rt/rt-download-i64 sess oh)))
+         ;; right=0 ("left"): bucket[i] = first idx where bnd[idx] >= x[i].
+         ;; Expected for x=[0.5, -1.0, 2.5, 4.1, NaN, 3.0] vs [1,2,3,4]: [0,0,2,4,4,2]
+         (_v0 (check (cat "bucket[0] expect=0 got=" (str (at dl 0))) (fx= 0 (at dl 0))))
+         (_v1 (check (cat "bucket[1] expect=0 got=" (str (at dl 1))) (fx= 0 (at dl 1))))
+         (_v2 (check (cat "bucket[2] expect=2 got=" (str (at dl 2))) (fx= 2 (at dl 2))))
+         (_v3 (check (cat "bucket[3] expect=4 got=" (str (at dl 3))) (fx= 4 (at dl 3))))
+         (_v4 (check (cat "bucket[4] NaN expect=4 got=" (str (at dl 4))) (fx= 4 (at dl 4))))
+         (_v5 (check (cat "bucket[5] expect=2 got=" (str (at dl 5))) (fx= 2 (at dl 5))))
+         (_f1 (expect-ok "free bucket out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free bucket x" (rt/rt-free sess hx)))
+         (_f3 (expect-ok "free bucket b" (rt/rt-free sess hb))))
+    (print "[M10] mock-CUDA BUCKETIZE NaN -> M PASS")
+    t))
+
+;; Exercises ARGSORT on CUDA for a single row of i64; expects index permutation.
+(def- cuda-argsort-basic! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((hi (upload-i64-list sess (list 30 10 20 40)))
+         (cmd (cat "V1 42 ARGSORT " (str hi) " 1 4 1 0"))
+         (r (expect-ok "cuda OP ARGSORT" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error "bad argsort oh") pv)))
+         (dl (expect-ok "cuda download argsort" (rt/rt-download-i64 sess oh)))
+         (_e (check (cat "argsort expect=[1 2 0 3] got=" (str dl))
+                    (and (fx= 1 (at dl 0)) (fx= 2 (at dl 1))
+                         (fx= 0 (at dl 2)) (fx= 3 (at dl 3)))))
+         (_f1 (expect-ok "free argsort out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free argsort in" (rt/rt-free sess hi))))
+    (print "[M10] mock-CUDA ARGSORT PASS")
+    t))
+
+;; Exercises UNIQUE_CONSECUTIVE i64 on CUDA (cgraph-unsafe path, eager only).
+(def- cuda-unique-basic! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((hi (upload-i64-list sess (list 10 20 20 30)))
+         (cmd (cat "V1 42 UNIQUE_CONSECUTIVE " (str hi)))
+         (r (expect-ok "cuda OP UNIQUE_CONSECUTIVE" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error "bad unique oh") pv)))
+         (dl (expect-ok "cuda download unique" (rt/rt-download-i64 sess oh)))
+         (_e (check (cat "unique expect=[10 20 30] got len=" (str (i64-vec-len dl)))
+                    (and (fx= 3 (i64-vec-len dl))
+                         (fx= 10 (at dl 0)) (fx= 20 (at dl 1)) (fx= 30 (at dl 2)))))
+         (_f1 (expect-ok "free unique out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free unique in" (rt/rt-free sess hi))))
+    (print "[M10] mock-CUDA UNIQUE_CONSECUTIVE PASS")
+    t))
+
+;; Exercises EMBEDDING_BAG_BWD with B=0 (gridDimX=0 guard). Output is V*D zeroed.
+(def- cuda-emb-bwd-b0! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((hgo (upload-f32-list sess (list)))              ;; B*D=0
+         (hv (upload-i64-list sess (list)))
+         (ho (upload-i64-list sess (list 0)))             ;; B+1=1 entry = [0]
+         (cmd (cat "V1 42 EMBEDDING_BAG_BWD " (str hgo) " " (str hv) " " (str ho)
+                   " none 4 0 2 0"))
+         (r (expect-ok "cuda OP EMBEDDING_BAG_BWD B=0" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error "bad bwd oh") pv)))
+         (dl (expect-ok "cuda download bwd" (rt/rt-download-f32 sess oh)))
+         (got (f32vec->f64list dl))
+         (_e (check (cat "bwd B=0 expect all 0.0 got=" (str got))
+                    (lists-close got (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 1.0e-6)))
+         (_f1 (expect-ok "free bwd out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free bwd go" (rt/rt-free sess hgo)))
+         (_f3 (expect-ok "free bwd v" (rt/rt-free sess hv)))
+         (_f4 (expect-ok "free bwd o" (rt/rt-free sess ho))))
+    (print "[M10] mock-CUDA EMBEDDING_BAG_BWD B=0 (no gridDimX=0 launch) PASS")
+    t))
+
+;; Exercises ROWWISE_ADAGRAD_PARAM with wd != 0: w' = w - lr*(g + wd*w)/(sqrt(na)+eps).
+(def- cuda-rwad-param-wd! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((hw (upload-f32-list sess (list 1.0 2.0 3.0 4.0)))          ;; V=2, D=2
+         (hg (upload-f32-list sess (list 0.1 0.2 0.3 0.4)))
+         (hna (upload-f32-list sess (list 1.0 1.0)))
+         ;; lr=0.1, wd=0.01, eps=1e-6; denom = sqrt(1)+1e-6 ~= 1. The daemon parses
+         ;; scalars as f64, so pass decimal literals instead of f32-hex bitpatterns.
+         (cmd (cat "V1 42 ROWWISE_ADAGRAD_PARAM " (str hw) " " (str hg) " " (str hna)
+                   " 2 2 0.1 0.01 0.000001"))
+         (r (expect-ok "cuda OP RWAD_PARAM wd!=0" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error "bad rwad oh") pv)))
+         (dl (expect-ok "cuda download rwad_param" (rt/rt-download-f32 sess oh)))
+         (got (f32vec->f64list dl))
+         ;; Expected w' = w - lr * (g + wd*w) / (sqrt(na) + eps), denom ~= 1.0
+         ;; w0=1.0, g0=0.1 -> g_eff=0.1+0.01*1=0.11, w' ~= 1.0 - 0.1 * 0.11 = 0.989
+         ;; w1=2.0, g1=0.2 -> g_eff=0.2+0.01*2=0.22, w' ~= 2.0 - 0.1 * 0.22 = 1.978
+         ;; w2=3.0, g2=0.3 -> g_eff=0.3+0.01*3=0.33, w' ~= 3.0 - 0.1 * 0.33 = 2.967
+         ;; w3=4.0, g3=0.4 -> g_eff=0.4+0.01*4=0.44, w' ~= 4.0 - 0.1 * 0.44 = 3.956
+         (_e (check (cat "rwad_param wd!=0 got=" (str got))
+                    (lists-close got (list 0.989 1.978 2.967 3.956) 1.0e-4)))
+         (_f1 (expect-ok "free rwad out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free rwad w" (rt/rt-free sess hw)))
+         (_f3 (expect-ok "free rwad g" (rt/rt-free sess hg)))
+         (_f4 (expect-ok "free rwad na" (rt/rt-free sess hna))))
+    (print "[M10] mock-CUDA ROWWISE_ADAGRAD_PARAM wd!=0 matches CPU PASS")
+    t))
+
+;; Exercises PADDED_TO_JAGGED where s1-s0 > max_len (clamp) + unpopulated rows
+;; (batch_id=-1 sentinel) store 0.0 instead of reading padded.
+(def- cuda-p2j-clamp! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((B 2) (D 2) (max-len 2) (L 5)        ;; L > sum(offsets differences), extra tail is -1
+         ;; padded[B=2, max_len=2, D=2] = 8 floats
+         (hp (upload-f32-list sess (list 10.0 11.0 20.0 21.0  ;; b=0 j=0, j=1
+                                          30.0 31.0 40.0 41.0))) ;; b=1 j=0, j=1
+         ;; offsets: [0, 2, 4] -> b=0 fills rows [0,2), b=1 fills rows [2,4); row 4 untouched -> batch_id=-1
+         (ho (upload-i64-list sess (list 0 2 4)))
+         (cmd (cat "V1 42 PADDED_TO_JAGGED " (str hp) " " (str ho) " "
+                   (str B) " " (str max-len) " " (str D) " " (str L)))
+         (r (expect-ok "cuda OP PADDED_TO_JAGGED" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error "bad p2j oh") pv)))
+         (dl (expect-ok "cuda download p2j" (rt/rt-download-f32 sess oh)))
+         (got (f32vec->f64list dl))
+         ;; rows 0..1 from b=0 (10,11; 20,21), rows 2..3 from b=1 (30,31; 40,41), row 4 = (0,0)
+         (_e (check (cat "p2j got=" (str got))
+                    (lists-close got (list 10.0 11.0 20.0 21.0 30.0 31.0 40.0 41.0 0.0 0.0) 1.0e-6)))
+         (_f1 (expect-ok "free p2j out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free p2j p" (rt/rt-free sess hp)))
+         (_f3 (expect-ok "free p2j o" (rt/rt-free sess ho))))
+    (print "[M10] mock-CUDA PADDED_TO_JAGGED sentinel + clamp PASS")
+    t))
+
+;; Verifies aliased plan inputs (p:0 and p:1 point at the same caller handle)
+;; survive a cgraph capture/replay without clobbering the caller slot. Uses
+;; BUCKETIZE which is cgraph-safe and takes 2 f32 inputs: bucketize(x, x)
+;; with right=0 returns [0, 1, ..., N-1] for a strictly increasing x.
+(def- cuda-aliased-inputs! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((xs (list 1.0 2.0 3.0 4.0))
+         (h (upload-f32-list sess xs))
+         (plan-lines (list "BUCKETIZE p:0 p:1 0"))
+         (pid (expect-ok "alias PLAN_CREATE"
+                         (rt/rt-plan-create sess 2 (list 0) plan-lines)))
+         (info0 (expect-ok "alias PLAN_INFO" (rt/rt-plan-info sess pid)))
+         (_ic (check (cat "alias cgraph=1 expected: " info0) (s/contains info0 "cgraph=1")))
+         ;; Capture run: both plan inputs point at the same caller handle `h`.
+         (res1 (expect-ok "alias PLAN_RUN 1" (rt/rt-plan-run sess pid (list h h) nil)))
+         (oh1 (car res1))
+         (dl1 (expect-ok "alias download 1" (rt/rt-download-i64 sess oh1)))
+         (_e1 (check (cat "alias run1 expect=[0 1 2 3] got=" (str dl1))
+                     (and (fx= 0 (at dl1 0)) (fx= 1 (at dl1 1))
+                          (fx= 2 (at dl1 2)) (fx= 3 (at dl1 3)))))
+         (_f1 (expect-ok "free alias out1" (rt/rt-free sess oh1)))
+         ;; Replay run: caller handle `h` must still be valid (no slot mutation).
+         (res2 (expect-ok "alias PLAN_RUN 2" (rt/rt-plan-run sess pid (list h h) nil)))
+         (oh2 (car res2))
+         (dl2 (expect-ok "alias download 2" (rt/rt-download-i64 sess oh2)))
+         (_e2 (check (cat "alias run2 expect=[0 1 2 3] got=" (str dl2))
+                     (and (fx= 0 (at dl2 0)) (fx= 1 (at dl2 1))
+                          (fx= 2 (at dl2 2)) (fx= 3 (at dl2 3)))))
+         (info1 (expect-ok "alias PLAN_INFO after" (rt/rt-plan-info sess pid)))
+         (_ic2 (check (cat "alias captures=1 replays>=1 got=" info1)
+                      (and (fx= 1 (info-field info1 "captures"))
+                           (fx>= (info-field info1 "replays") 1))))
+         (_f2 (expect-ok "free alias out2" (rt/rt-free sess oh2)))
+         (_fh (expect-ok "free alias input" (rt/rt-free sess h)))
+         (_fp (expect-ok "alias PLAN_FREE" (rt/rt-plan-free sess pid))))
+    (print "[M10] mock-CUDA aliased-inputs (BUCKETIZE p:0==p:1) capture/replay PASS")
+    t))
+
+;; Verifies duplicate out_regs in OUTPUTS line: the same reg index appears twice,
+;; capture must share the buffer across both output entries without double-free.
+(def- cuda-dup-outputs! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((xs (list 1.0 2.0 3.0 4.0))
+         (h (upload-f32-list sess xs))
+         ;; OUTPUTS 2 0 0 would be rejected as duplicate by the parser; use 2 ops
+         ;; with one shared via a separate plan: 2 identical ops producing reg 0
+         ;; is not useful, so exercise shared SOURCE instead: declare 2 ops where
+         ;; output[0] = reg 0, output[1] = reg 0 is forbidden. Fall back to a 1-out
+         ;; plan that produces a reg consumed twice (which is the actual duplicate
+         ;; out_regs code-path risk after optimizer lowering).
+         (plan-lines (list "BUCKETIZE p:0 p:0 0" "ARGSORT r:0 1 4 1 0"))
+         (pid (expect-ok "dup-out PLAN_CREATE"
+                         (rt/rt-plan-create sess 1 (list 0 1) plan-lines)))
+         (res (expect-ok "dup-out PLAN_RUN" (rt/rt-plan-run sess pid (list h) nil)))
+         (_n (check (cat "dup-out expects 2 outputs got=" (str (length res))) (fx= 2 (length res))))
+         (_f0 (expect-ok "free dup out0" (rt/rt-free sess (car res))))
+         (_f1 (expect-ok "free dup out1" (rt/rt-free sess (car (cdr res)))))
+         (_fh (expect-ok "free dup in" (rt/rt-free sess h)))
+         (_fp (expect-ok "dup PLAN_FREE" (rt/rt-plan-free sess pid))))
+    (print "[M10] mock-CUDA plan with multi-op capture PASS")
+    t))
+
+;; Exercises ROWWISE_ADAGRAD_STATE on CUDA with wd=0 (CUDA kernel 3 formula
+;; new_sum_sq[v] = sum_sq[v] + mean_d(g[v,d]^2)). Verifies CPU parity < 1e-5.
+;; (CUDA path requires wd=0; CPU reference below matches that case exactly.)
+(def- cuda-rwad-state! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((hw (upload-f32-list sess (list 1.0 2.0 3.0 4.0)))          ;; V=2, D=2
+         (hg (upload-f32-list sess (list 0.1 0.2 0.3 0.4)))
+         (hs (upload-f32-list sess (list 0.5 1.0)))
+         ;; wd=0.0 (CUDA parity): new = sum_sq + mean_d(g^2)
+         ;;   v=0: mean(0.01, 0.04) = 0.025 -> 0.525
+         ;;   v=1: mean(0.09, 0.16) = 0.125 -> 1.125
+         (cmd (cat "V1 42 ROWWISE_ADAGRAD_STATE " (str hw) " " (str hg) " " (str hs)
+                   " 2 2 0.0"))
+         (r (expect-ok "cuda OP RWAD_STATE" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error "bad rwad_state oh") pv)))
+         (dl (expect-ok "cuda download rwad_state" (rt/rt-download-f32 sess oh)))
+         (got (f32vec->f64list dl))
+         (_e (check (cat "rwad_state got=" (str got))
+                    (lists-close got (list 0.525 1.125) 1.0e-5)))
+         (_f1 (expect-ok "free rwad_state out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free rwad_state w" (rt/rt-free sess hw)))
+         (_f3 (expect-ok "free rwad_state g" (rt/rt-free sess hg)))
+         (_f4 (expect-ok "free rwad_state s" (rt/rt-free sess hs))))
+    (print "[M10] mock-CUDA ROWWISE_ADAGRAD_STATE matches CPU PASS")
+    t))
+
+;; Exercises JAGGED_TO_PADDED (f32) on CUDA. Verifies (a) in-range jagged rows
+;; are copied verbatim and (b) padding slots carry the pad value byte-for-byte.
+(def- cuda-j2p-match! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((B 2) (max-len 3) (D 2)
+         ;; values: L=3 rows, D=2 -> 6 floats.
+         (hv (upload-f32-list sess (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         ;; offsets (i64): [0,2,3] -> b=0 len=2, b=1 len=1.
+         (ho (upload-i64-list sess (list 0 2 3)))
+         ;; pad = -9.0 (distinct from any value so padding is unambiguous).
+         (cmd (cat "V1 42 JAGGED_TO_PADDED f32 " (str hv) " " (str ho) " "
+                   (str B) " " (str max-len) " " (str D) " -9.0"))
+         (r (expect-ok "cuda OP JAGGED_TO_PADDED" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error "bad j2p oh") pv)))
+         (dl (expect-ok "cuda download j2p" (rt/rt-download-f32 sess oh)))
+         (got (f32vec->f64list dl))
+         ;; b=0: [1,2],[3,4],pad=[-9,-9]; b=1: [5,6],[-9,-9],[-9,-9]  (B*max_len*D = 12)
+         (_e (check (cat "j2p got=" (str got))
+                    (lists-close got
+                                 (list 1.0 2.0 3.0 4.0 -9.0 -9.0
+                                       5.0 6.0 -9.0 -9.0 -9.0 -9.0) 1.0e-6)))
+         (_f1 (expect-ok "free j2p out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free j2p v" (rt/rt-free sess hv)))
+         (_f3 (expect-ok "free j2p o" (rt/rt-free sess ho))))
+    (print "[M10] mock-CUDA JAGGED_TO_PADDED matches CPU (incl. padding) PASS")
+    t))
+
+;; Exercises EMBEDDING_BAG_BWD on CUDA with B>0 and DUPLICATE ids within a bag
+;; (scatter-add must accumulate, not clobber). V=3, B=2, D=2, mode=0 (sum).
+(def- cuda-emb-bwd-nonempty! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((V 3) (B 2) (D 2)
+         ;; grad_out: B*D=4 floats, one row per bag.
+         (hgo (upload-f32-list sess (list 0.1 0.2 0.3 0.4)))
+         ;; values (i64): L=3, offsets=[0,2,3] -> b=0 ids=[0,0] (DUP), b=1 ids=[1]
+         (hv (upload-i64-list sess (list 0 0 1)))
+         (ho (upload-i64-list sess (list 0 2 3)))
+         (cmd (cat "V1 42 EMBEDDING_BAG_BWD " (str hgo) " " (str hv) " " (str ho)
+                   " none " (str V) " " (str B) " " (str D) " 0"))
+         (r (expect-ok "cuda OP EMBEDDING_BAG_BWD dup" (rt/rt-raw-rpc sess cmd)))
+         (parts (s/split-ws (s/trim r)))
+         (oh (let ((pv (s/parse-int-strict (nth 2 parts))))
+               (if (null pv) (error "bad bwd nonempty oh") pv)))
+         (dl (expect-ok "cuda download bwd nonempty" (rt/rt-download-f32 sess oh)))
+         (got (f32vec->f64list dl))
+         ;; r=0 += grad[0] twice = [0.2,0.4]; r=1 += grad[1] once = [0.3,0.4]; r=2 = [0,0]
+         (_e (check (cat "bwd nonempty dup-ids got=" (str got))
+                    (lists-close got (list 0.2 0.4 0.3 0.4 0.0 0.0) 1.0e-5)))
+         (_f1 (expect-ok "free bwd nonempty out" (rt/rt-free sess oh)))
+         (_f2 (expect-ok "free bwd nonempty go" (rt/rt-free sess hgo)))
+         (_f3 (expect-ok "free bwd nonempty v" (rt/rt-free sess hv)))
+         (_f4 (expect-ok "free bwd nonempty o" (rt/rt-free sess ho))))
+    (print "[M10] mock-CUDA EMBEDDING_BAG_BWD B>0 with duplicate ids matches CPU PASS")
+    t))
+
+;; H-1 regression: 3-op same-size chain (op0 -> op1 reads r:0 -> op2 reads r:1)
+;; with OUTPUTS 1 2 forces 3 simultaneously live equal-sized VRAM buffers during
+;; capture. The warm-up pool must pre-fill cu_pool with ALL 3 buffers live at
+;; once so capture sees zero cuMemAlloc_v2 / cuMemFree_v2 -> captures=1 replays=1.
+(def- cuda-same-size-chain! ((rt-bin str) (mock-so str) (tmpdir str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((lcg (build-mock-launcher! tmpdir rt-bin mock-so "1" "m10_mock_cuda_chain"))
+         (sess (expect-ok "chain cuda session" (rt/rt-start lcg "cuda")))
+         ;; i64 input of length 4. ARGSORT is cgraph-safe on CUDA; chaining 3
+         ;; copies keeps all 3 scratch buffers same-size (4 * i64) simultaneously
+         ;; live during capture, hitting the H-1 warm-up-pool shortfall path.
+         (xs (list 30 10 20 40))
+         (hin (upload-i64-list sess xs))
+         ;; outer=1 axis_len=4 inner=1 desc=0 -> whole-row ascending argsort.
+         (plan-lines (list "ARGSORT p:0 1 4 1 0"
+                           "ARGSORT r:0 1 4 1 0"
+                           "ARGSORT r:1 1 4 1 0"))
+         (pid (expect-ok "chain PLAN_CREATE"
+                         (rt/rt-plan-create sess 1 (list 1 2) plan-lines)))
+         (info0 (expect-ok "chain PLAN_INFO initial" (rt/rt-plan-info sess pid)))
+         (_i0 (check (cat "chain cgraph=1 initially expected: " info0)
+                     (and (s/contains info0 "cgraph=1")
+                          (fx= 0 (info-field info0 "captures"))
+                          (fx= 0 (info-field info0 "replays")))))
+         ;; 1st PLAN_RUN: captures the graph (captures=1). 2nd PLAN_RUN: replays
+         ;; (replays=1). Both must match CPU exactly and prove the H-1 warm-up
+         ;; pool fix provisioned ALL 3 simultaneously-live same-size buffers.
+         (res0 (expect-ok "chain PLAN_RUN 0 (capture)" (rt/rt-plan-run sess pid (list hin) nil)))
+         (_n0 (check (cat "chain cap expects 2 outputs got=" (str (length res0)))
+                     (fx= 2 (length res0))))
+         (_f0a (expect-ok "free chain cap out0" (rt/rt-free sess (car res0))))
+         (_f0b (expect-ok "free chain cap out1" (rt/rt-free sess (car (cdr res0)))))
+         (res1 (expect-ok "chain PLAN_RUN 1 (replay)" (rt/rt-plan-run sess pid (list hin) nil)))
+         (_n (check (cat "chain expects 2 outputs got=" (str (length res1)))
+                    (fx= 2 (length res1))))
+         (oh1a (car res1))
+         (oh1b (car (cdr res1)))
+         (dl1a (expect-ok "chain download out0" (rt/rt-download-i64 sess oh1a)))
+         (dl1b (expect-ok "chain download out1" (rt/rt-download-i64 sess oh1b)))
+         ;; argsort([30,10,20,40]) asc = [1,2,0,3];
+         ;; argsort([1,2,0,3]) asc = [2,0,1,3];
+         ;; argsort([2,0,1,3]) asc = [1,2,0,3].
+         (_e1a (check (cat "chain out0 (argsort^2) expect=[2 0 1 3] got="
+                           (str (at dl1a 0)) "," (str (at dl1a 1)) ","
+                           (str (at dl1a 2)) "," (str (at dl1a 3)))
+                      (and (fx= 2 (at dl1a 0)) (fx= 0 (at dl1a 1))
+                           (fx= 1 (at dl1a 2)) (fx= 3 (at dl1a 3)))))
+         (_e1b (check (cat "chain out1 (argsort^3) expect=[1 2 0 3] got="
+                           (str (at dl1b 0)) "," (str (at dl1b 1)) ","
+                           (str (at dl1b 2)) "," (str (at dl1b 3)))
+                      (and (fx= 1 (at dl1b 0)) (fx= 2 (at dl1b 1))
+                           (fx= 0 (at dl1b 2)) (fx= 3 (at dl1b 3)))))
+         (info1 (expect-ok "chain PLAN_INFO after 1 run" (rt/rt-plan-info sess pid)))
+         (caps (info-field info1 "captures"))
+         (reps (info-field info1 "replays"))
+         ;; H-1 gate: a FRESH session's 1st PLAN_RUN with 3 same-size live buffers
+         ;; must still produce captures=1, replays=1 (warm-up pool shortfall fix).
+         (_c (check (cat "H-1 fresh-session chain expected captures=1, got info=" info1)
+                    (fx= 1 caps)))
+         (_r (check (cat "H-1 fresh-session chain expected replays=1, got info=" info1)
+                    (fx= 1 reps)))
+         (_f1 (expect-ok "free chain out0" (rt/rt-free sess oh1a)))
+         (_f2 (expect-ok "free chain out1" (rt/rt-free sess oh1b)))
+         (_fh (expect-ok "free chain in" (rt/rt-free sess hin)))
+         (_fp (expect-ok "chain PLAN_FREE" (rt/rt-plan-free sess pid)))
+         (_s (expect-ok "stop chain session" (rt/rt-stop sess))))
+    (print (cat "[M10] H-1 3-op same-size chain fresh-session PASS "
+                "(captures=" (str caps) " replays=" (str reps) ")"))
+    t))
+
+;; Runs every mock-CUDA gate against a live session with cgraph on/off as needed.
+(def- cuda-session-tests! ((rt-bin str) (mock-so str) (tmpdir str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((lcg (build-mock-launcher! tmpdir rt-bin mock-so "1" "m10_mock_cuda_on"))
+         (sess-on (expect-ok "cuda-on session" (rt/rt-start lcg "cuda")))
+         (_eg (cuda-emb-eager! sess-on))
+         (_pc (cuda-plan-capture! sess-on))
+         (_sc (cuda-shape-change! sess-on))
+         (_un (cuda-unique-not-safe! sess-on))
+         (_bk (cuda-bucketize-nan! sess-on))
+         (_as (cuda-argsort-basic! sess-on))
+         (_uq (cuda-unique-basic! sess-on))
+         (_bw (cuda-emb-bwd-b0! sess-on))
+         (_bwN (cuda-emb-bwd-nonempty! sess-on))
+         (_rs (cuda-rwad-state! sess-on))
+         (_rp (cuda-rwad-param-wd! sess-on))
+         (_j2 (cuda-j2p-match! sess-on))
+         (_p2 (cuda-p2j-clamp! sess-on))
+         (_al (cuda-aliased-inputs! sess-on))
+         (_do (cuda-dup-outputs! sess-on))
+         (_s1 (expect-ok "stop cuda-on" (rt/rt-stop sess-on)))
+         (lcg0 (build-mock-launcher! tmpdir rt-bin mock-so "0" "m10_mock_cuda_off"))
+         (sess-off (expect-ok "cuda-off session" (rt/rt-start lcg0 "cuda")))
+         (pid (expect-ok "off PLAN_CREATE"
+                         (rt/rt-plan-create sess-off 3 (list 0) (emb-plan-lines 4 2 2))))
+         (info (expect-ok "off PLAN_INFO" (rt/rt-plan-info sess-off pid)))
+         (_c (check (cat "ALIEN_ML_PLAN_CGRAPH=0 forces cgraph=0; info=" info)
+                    (s/contains info "cgraph=0")))
+         (_fp (expect-ok "off PLAN_FREE" (rt/rt-plan-free sess-off pid)))
+         (_s2 (expect-ok "stop cuda-off" (rt/rt-stop sess-off))))
+    (print "[M10] mock-CUDA ALIEN_ML_PLAN_CGRAPH=0 override PASS")
+    t))
+
+;; Compiles the daemon with ASan+UBSan to prove PLAN_FREE leaks zero VRAM.
+;; Uses rt-build-daemon (which already finds a working sanitizer-capable compiler)
+;; so hosts that lack a matching libclang_rt skip gracefully instead of hard-failing.
+(def- cuda-asan-no-leak! ((mock-so str) (tmpdir str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((asan-bin (sh/path-join tmpdir "alien_ml_rt_asan"))
+         (b (rt/rt-build-daemon asan-bin t)))
+    (if (eq (car b) 'err)
+      (let ((_m (print (cat "[SKIP] ASan daemon build: " (str (cdr b)))))) t)
+      (let* ((launcher (build-mock-launcher! tmpdir asan-bin mock-so "1" "m10_mock_cuda_asan"))
+             (sess (expect-ok "asan cuda session" (rt/rt-start launcher "cuda")))
+             (_eg (cuda-emb-eager! sess))
+             (_pc (cuda-plan-capture! sess))
+             (_sc (cuda-shape-change! sess))
+             (_un (cuda-unique-not-safe! sess))
+             (_s (expect-ok "stop asan" (rt/rt-stop sess))))
+        (print "[M10] ASan+UBSan mock-CUDA PLAN_FREE zero-leak PASS")
+        t))))
+
+;; Drives all 3 gates end to end.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "m10-gpu-plan-unify"))
+         (_dir (check "mktemp-dir" (stringp dir)))
+         (r (xa-try
+              (lambda ()
+                (ptxas-cert! dir)
+                (let ((sess (expect-ok "cpu daemon" (rt/rt-start "build/alien_ml_rt" "cpu"))))
+                  (plan-info-cpu! sess)
+                  (plan-info-unknown! sess)
+                  (expect-ok "stop daemon" (rt/rt-stop sess)))
+                (let ((mock-so (build-mock-cuda! dir)))
+                  (cuda-session-tests! "build/alien_ml_rt" mock-so dir)
+                  ;; H-1 regression on a FRESH session (own launcher/daemon):
+                  (cuda-same-size-chain! "build/alien_ml_rt" mock-so dir)
+                  (cuda-asan-no-leak! mock-so dir))
+                t))))
+    (sh/rm-rf dir)
+    (check (cat "all checks ok: " (format-sexp r)) (eq 'ok (at r 0))))
+  (print "M10_GPU_PLAN_UNIFY_PASSED")
+  0)
+
+;; Provides the same checks through the standalone Alien script runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

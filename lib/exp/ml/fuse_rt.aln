@@ -17,7 +17,8 @@
   (import exp.ml.cuda_ops :as cops)
   (export CompiledGraph make-compiledgraph compiledgraph-p
           compiled-graph-plan compiled-graph-kernel-ids
-          ml-compile-plan ml-compile-fast ml-exec-compiled! ml-free-compiled!)
+          ml-compile-plan ml-compile-fast ml-exec-compiled! ml-free-compiled!
+          ml-plan-info)
 
   ;; ---------------------------------------------------------------------------
   ;; CompiledGraph struct and accessors
@@ -571,6 +572,11 @@
                            (final-sk (attach-daemon-plan! sess plan sk-owned nil))
                            (final-kids (reverse (cdr opair))))
                       (cons 'ok (make-compiledgraph plan final-sk final-kids))))))))))))
+
+  ;; Returns daemon PLAN_INFO payload ("ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph, or nil when no daemon plan is attached.
+  (def ml-plan-info ((sess rt/RtSession) (cg CompiledGraph)) -> (pair sym any) (!io !net !try)
+    (let ((pid (map-get-or (compiledgraph-step-kids cg) "__plan:id" 0)))
+      (if (fx> pid 0) (rt/rt-plan-info sess pid) (cons 'ok ""))))
 
   ;; Releases daemon-side compiled plan, pinned constants, and any client-side resources.
   (def ml-free-compiled! ((sess rt/RtSession) (cg CompiledGraph)) -> (pair sym any) (!io !net !try)
