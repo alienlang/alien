@@ -438,7 +438,17 @@
     (assert-err "neg9: zero-dim stride overflow" (ckpt/safetensors-decode zero-ovf))
     (assert-err "neg10: unicode-escape duplicate key" (ckpt/safetensors-decode dup-uni))
     (assert-err "neg11: lone surrogate key" (ckpt/safetensors-decode lone-sur))
-    (print "  [OK] 11 negative .safetensors security tests rejected")))
+    (assert-err "raw invalid UTF-8 in JSON" (ckpt/safetensors-decode
+                (make-raw-st (cat "{\"__metadata__\":{\"k\":\"" (bytes-byte 255) "\"}}") "")))
+    (assert-err "reject invalid UTF-8 on encode" (ckpt/safetensors-encode (map) (put (map) "k" (bytes-byte 255))))
+    (assert-err "reject bytes before opening brace" (ckpt/safetensors-decode (make-raw-st " {}" "")))
+    (assert-err "encode rejects rank above decoder limit"
+                (ckpt/safetensors-encode (put (map) "x" (ten/tensor-ones '(1 1 1 1 1 1 1 1 1) 'f32)) nil))
+    (let* ((utf8 (cat "line\n" (bytes-byte 240) (bytes-byte 159) (bytes-byte 137) (bytes-byte 179)))
+           (enc (assert-ok "encode UTF-8" (ckpt/safetensors-encode (map) (put (map) "k" utf8))))
+           (dec (assert-ok "decode UTF-8" (ckpt/safetensors-decode enc))))
+      (assert-eq "UTF-8 metadata with escape roundtrips" utf8 (get (cdr dec) "k")))
+    (print "  [OK] Safetensors negative validation and UTF-8 roundtrip")))
 
 ;; Runs focused regression tests for ckpt dtypes/IDs/resumable validation, optim, and nn validation.
 (def test-audit-regressions! (sess tmpdir) (!io !fs !fs-ro !net !try !dyn)
@@ -501,6 +511,11 @@
          (sp1-real (car (assert-ok "sgd realize" (xrt/ml-run! sess (list sp1) nil))))
          (sp1-vals (assert-ok "sgd dl" (xrt/ml-to-host-list! sess sp1-real)))
          (_fs (free-tensor-list! sess (list p-rt g-rt sp1-real)))
+         (bad-grads (put (map) "w" (ten/tensor-scalar-f32 1.0)))
+         (_bad-shape (assert-err "AdamW refuses broadcastable gradient shape"
+                      (xa-try (lambda () (opt/adamw-step pmap bad-grads (opt/adamw-init pmap) 0.1 0.9 0.999 1e-8 0.01)))))
+         (_bad-lr (assert-err "SGD refuses NaN learning rate"
+                   (xa-try (lambda () (opt/sgd-step pmap gmap sst0 (f64/ 0.0 0.0) 0.9 0.01)))))
          ;; Expected: p - 0.1 * (g + 0.01 * p) = [1 - 0.1*0.51, 2 - 0.1*(-0.48)] = [0.949, 2.048]
          (_csgd (assert-allclose-rtol "sgd-step values" sp1-vals '(0.949 2.048) 1e-4 1e-4))
          ;; layernorm-fwd

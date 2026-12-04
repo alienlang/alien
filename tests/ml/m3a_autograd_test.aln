@@ -786,6 +786,14 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Checks that a size-1 input expanded to an empty axis still receives a zero cotangent.
+(def test-empty-broadcast-grad! () !io
+  (let* ((p (ten/tensor-from-f32-list '(1 2) '(3.0 4.0)))
+         (empty (ten/tensor-zeros '(0 2) 'f32))
+         (g (ag/grad (lambda (x) (ops/t-sum (ops/t-add x empty) nil nil)) p)))
+    (assert-eq "empty broadcast gradient shape" '(1 2) (ten/tensor-shape g))
+    (assert-eq "empty broadcast gradient zeros" '(0.0 0.0) (ten/tensor-to-list g))))
+
 ;; Runs all M3a autograd hard-gate tests on cpu-pure and cpu-rt and checks zero leaked handles.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (print "=== M3a Autograd Test Suite ===")
@@ -806,6 +814,7 @@
     (test-ad-soundness-9-to-10! sess)
     (test-audit-regressions-1! sess)
     (test-audit-regressions-2! sess)
+    (test-empty-broadcast-grad!)
     (let ((leaked (get-active-handles sess)))
       (assert-eq "zero leaked handles" 0 leaked)
       (print "  [PASS] active_handles == 0 (zero leaked handles)"))
