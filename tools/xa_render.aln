@@ -17984,6 +17984,26 @@
     (t (or (xar-cpp-form-refs-sym-p target-raw (car expr))
            (xar-cpp-form-refs-sym-p target-raw (cdr expr))))))
 
+;; Collect struct forward declarations for a scope so forward-declared functions can reference structs defined later.
+(def xar-cpp-collect-struct-fwds-loop (forms env stbl acc)
+  (if (null forms)
+    (bytes-concat (reverse acc))
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (if (and (pairp f) (symbolp (car f))
+               (or (eq (car f) 'struct) (eq (car f) 'defstruct))
+               (pairp (cdr f))
+               (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+        (bind (_ssym sname-raw tparams) (xar-split-type-hdr (cadr f))
+          (let* ((kw (xar-env-kw env))
+                 (cm (xar-env-curmod env))
+                 (cname (xar-cpp-decl-pascal sname-raw cm stbl kw)))
+            (bind (tvars _tpset) (xar-disambig-tparams tparams kw t)
+              (let ((tdecl (xar-cpp-fmt-tparams-decl tvars nil)))
+                (xar-cpp-collect-struct-fwds-loop rem env stbl
+                  (cons (cat tdecl "struct " cname ";\n") acc))))))
+        (xar-cpp-collect-struct-fwds-loop rem env stbl acc)))))
+
 ;; Collect forward declarations only for functions in `forms` that are referenced by an earlier code form in the same scope.
 (def xar-cpp-collect-fwd-decls-loop (forms seen-earlier env stbl acc)
   (if (null forms)
@@ -18004,6 +18024,13 @@
                  (acc2 (if (fx> (len proto) 0) (cons proto acc) acc)))
             (xar-cpp-collect-fwd-decls-loop rem next-seen env stbl acc2)))
         (xar-cpp-collect-fwd-decls-loop rem next-seen env stbl acc)))))
+
+;; Emit struct forward declarations followed by function forward declarations when any function prototype is needed.
+(def xar-cpp-collect-fwd-decls (forms env stbl)
+  (let ((fn-fwds (xar-cpp-collect-fwd-decls-loop forms nil env stbl nil)))
+    (if (fx= (len fn-fwds) 0)
+      ""
+      (cat (xar-cpp-collect-struct-fwds-loop forms env stbl nil) fn-fwds))))
 
 ;; Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
 (def xar-cpp-render-defun-env (form kind-tag env0 stbl)
@@ -18269,7 +18296,7 @@
          (body (cddr form))
          (menv0 (xar-env-with-mod (xar-env-with-used (xar-cpp-env-empty stbl) (xar-env-used env)) mlow (map) (map)))
          (menv (xar-cpp-env-seed-top-defs body menv0))
-         (fwds (xar-cpp-collect-fwd-decls-loop body nil menv stbl nil))
+         (fwds (xar-cpp-collect-fwd-decls body menv stbl))
          (bstr (xar-cpp-render-top-loop body stbl annotate menv docmap doc-pfx 0 nil)))
     (cat "namespace " ns " {\n\n" fwds bstr "}  // namespace " ns "\n\n")))
 
@@ -18344,7 +18371,7 @@
            "  bool operator==(const AlSym&) const = default;\n"
            "};\n"
            "template <> struct std::hash<AlSym> {\n"
-           "  size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n"
+           "  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n"
            "};\n\n")
       "")
     (if (has used "AlPid")
@@ -18387,7 +18414,7 @@
            "inline bool operator>(const AlVal&, const AlVal&) { return false; }\n"
            "inline bool operator>=(const AlVal&, const AlVal&) { return false; }\n"
            "template <> struct std::hash<AlVal> {\n"
-           "  size_t operator()(const AlVal&) const noexcept { return 0; }\n"
+           "  std::size_t operator()(const AlVal&) const noexcept { return 0; }\n"
            "};\n\n")
       "")
     (if (has used "AlPair")
@@ -18642,6 +18669,7 @@
 ;; Emit minimal standard C++20 `#include` headers (plus `<stdexcept>`/`<limits>`/`<tuple>`/`<type_traits>` when referenced).
 (def xar-cpp-render-includes (full-body)
   (cat
+    (if (xar-str-contains-p full-body "std::size_t") "#include <cstddef>\n" "")
     "#include <cstdint>\n"
     "#include <functional>\n"
     (if (xar-str-contains-p full-body "std::numeric_limits") "#include <limits>\n" "")
@@ -18777,7 +18805,7 @@
                     (stbl (xar-cpp-prescan-extras forms nil kw stbl0 cases))
                     (banner (xar-cpp-render-banner stats))
                     (env0 (xar-cpp-env-seed-top-defs forms (xar-cpp-env-empty stbl)))
-                    (fwds (xar-cpp-collect-fwd-decls-loop forms nil env0 stbl nil))
+                    (fwds (xar-cpp-collect-fwd-decls forms env0 stbl))
                     (body0 (xar-cpp-render-top-loop forms stbl annotate env0 docs "t:" 0 nil))
                     (body (cat fwds body0))
                     (prelude (xar-cpp-render-prelude body))
