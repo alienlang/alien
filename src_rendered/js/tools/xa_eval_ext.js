@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1037 fns, 0 structs | 142 effectful]
+// [Alien pure view (js) | 1035 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1394,57 +1394,15 @@ function xaeFormatProgram(forms) {
   }
 }
 
-/** Tests whether an ASCII byte code is S-expression whitespace (space, tab, LF, CR). */
-/** @param {bigint} cc @returns {boolean} */
-function xaeIsWs(cc) {
-  return (
-    al_bool((cc === 32n)) ||
-    (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n))))
-  );
-}
-
-/** Tests whether an ASCII byte code terminates an unquoted atom token. */
-/** @param {bigint} cc @returns {boolean} */
-function xaeIsDelim(cc) {
-  return al_or(
-    xaeIsWs(cc),
-    () => (
-      al_bool((cc === 40n)) ||
-      (
-        al_bool((cc === 41n)) ||
-        (
-          al_bool((cc === 59n)) ||
-          (
-            al_bool((cc === 34n)) ||
-            (al_bool((cc === 39n)) || (al_bool((cc === 44n)) || al_bool((cc === 96n))))
-          )
-        )
-      )
-    )
-  );
-}
-
-/** Advances the scanner index past a semicolon line comment up to the terminating newline or EOF. */
+/** Finds the terminating newline of a comment without allocating a substring. */
+// local
 /** @param {string} s @param {bigint} idx @param {bigint} n @returns {bigint} */
 function xaeSkipComment(s, idx, n) {
-  if ((idx >= n)) {
-    return idx;
-  } else if ((al_at(s, idx) === 10n)) {
-    return idx;
+  const end = bytesFindByte(s, idx, 10n);
+  if ((end < 0n)) {
+    return n;
   } else {
-    return xaeSkipComment(s, al_wrap((idx + 1n)), n);
-  }
-}
-
-/** Advances the scanner index across an unquoted symbol or numeric atom until the next delimiter. */
-/** @param {string} s @param {bigint} idx @param {bigint} n @returns {bigint} */
-function xaeScanAtom(s, idx, n) {
-  if ((idx >= n)) {
-    return idx;
-  } else if (al_truthy(xaeIsDelim(al_at(s, idx)))) {
-    return idx;
-  } else {
-    return xaeScanAtom(s, al_wrap((idx + 1n)), n);
+    return end;
   }
 }
 
@@ -1506,45 +1464,78 @@ function xaeScanStr(s, idx, n, segStart, acc, term) {
 
 /**
  * Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
- * Lexes Alien source text into tagged tokens covering parens, #(...), quotes, strings, |syms|, and atoms.
+ * Lexes complete input before parsing so a later lexical error still takes precedence over a structural error.
  */
-/** @param {string} s @param {bigint} idx @param {bigint} n @param {XaeTaggedList} acc @returns {XaeTaggedList} */
-function xaeTokLoop(s, idx, n, acc) {
+// local
+/** @param {string} s @param {bigint} start @param {bigint} n @param {XaeTaggedList} acc @returns {XaeTaggedList} */
+function xaeTokLoop(s, start, n, acc) {
+  const idx = bytesSkipWs(s, start);
   if ((idx >= n)) {
     return reverse(acc);
   } else {
     const cc = al_at(s, idx);
-    if (al_truthy(xaeIsWs(cc))) {
-      return xaeTokLoop(s, al_wrap((idx + 1n)), n, acc);
-    } else if ((cc === 59n)) {
-      return xaeTokLoop(s, xaeSkipComment(s, al_wrap((idx + 1n)), n), n, acc);
-    } else if (((cc === 35n) && (al_wrap((idx + 1n)) < n) && (al_at(s, al_wrap((idx + 1n))) === 40n))) {
-      return xaeTokLoop(s, al_wrap((idx + 2n)), n, cons(cons(6n, null), acc));
-    } else if ((cc === 40n)) {
-      return xaeTokLoop(s, al_wrap((idx + 1n)), n, cons(cons(1n, null), acc));
-    } else if ((cc === 41n)) {
-      return xaeTokLoop(s, al_wrap((idx + 1n)), n, cons(cons(2n, null), acc));
-    } else if ((cc === 39n)) {
-      return xaeTokLoop(s, al_wrap((idx + 1n)), n, cons(cons(3n, null), acc));
-    } else if ((cc === 96n)) {
-      return xaeTokLoop(s, al_wrap((idx + 1n)), n, cons(cons(7n, null), acc));
-    } else if ((cc === 44n)) {
-      if (((al_wrap((idx + 1n)) < n) && (al_at(s, al_wrap((idx + 1n))) === 64n))) {
-        return xaeTokLoop(s, al_wrap((idx + 2n)), n, cons(cons(9n, null), acc));
-      } else {
-        return xaeTokLoop(s, al_wrap((idx + 1n)), n, cons(cons(8n, null), acc));
+    const next = al_wrap((idx + 1n));
+    switch (cc) {
+      case 59n:
+      {
+        return xaeTokLoop(s, xaeSkipComment(s, next, n), n, acc);
       }
-    } else if ((cc === 34n)) {
-      const res = xaeScanStr(s, al_wrap((idx + 1n)), n, al_wrap((idx + 1n)), null, 34n);
-      return xaeTokLoop(s, head(res), n, cons(cons(4n, tail(res)), acc));
-    } else if ((cc === 124n)) {
-      const res = xaeScanStr(s, al_wrap((idx + 1n)), n, al_wrap((idx + 1n)), null, 124n);
-      return xaeTokLoop(s, head(res), n, cons(cons(10n, tail(res)), acc));
-    } else {
-      const end = xaeScanAtom(s, idx, n);
-      return xaeTokLoop(s, end, n, cons(cons(5n, al_sub(s, idx, end)), acc));
+      case 35n:
+      {
+        if (((next < n) && (al_at(s, next) === 40n))) {
+          return xaeTokLoop(s, al_wrap((next + 1n)), n, cons([6n], acc));
+        } else {
+          return xaeTokAtom(s, idx, next, n, acc);
+        }
+      }
+      case 40n:
+      {
+        return xaeTokLoop(s, next, n, cons([1n], acc));
+      }
+      case 41n:
+      {
+        return xaeTokLoop(s, next, n, cons([2n], acc));
+      }
+      case 39n:
+      {
+        return xaeTokLoop(s, next, n, cons([3n], acc));
+      }
+      case 96n:
+      {
+        return xaeTokLoop(s, next, n, cons([7n], acc));
+      }
+      case 44n:
+      {
+        if (((next < n) && (al_at(s, next) === 64n))) {
+          return xaeTokLoop(s, al_wrap((next + 1n)), n, cons([9n], acc));
+        } else {
+          return xaeTokLoop(s, next, n, cons([8n], acc));
+        }
+      }
+      case 34n:
+      {
+        const res = xaeScanStr(s, next, n, next, null, 34n);
+        return xaeTokLoop(s, head(res), n, cons(cons(4n, tail(res)), acc));
+      }
+      case 124n:
+      {
+        const res = xaeScanStr(s, next, n, next, null, 124n);
+        return xaeTokLoop(s, head(res), n, cons(cons(10n, tail(res)), acc));
+      }
+      default:
+      {
+        return xaeTokAtom(s, idx, next, n, acc);
+      }
     }
   }
+}
+
+/** Scans the remaining bytes of a bare atom with the runtime reader's delimiter set. */
+// local
+/** @param {string} s @param {bigint} idx @param {bigint} next @param {bigint} n @param {XaeTaggedList} acc @returns {XaeTaggedList} */
+function xaeTokAtom(s, idx, next, n, acc) {
+  const end = bytesScanAtom(s, next);
+  return xaeTokLoop(s, end, n, cons(cons(5n, al_sub(s, idx, end)), acc));
 }
 
 /** Checks whether every byte in a string slice is an ASCII decimal digit. */
@@ -1638,19 +1629,25 @@ function xaeFlLitP(s) {
   }
 }
 
-/** Converts a bare atom token into nil, t, Fixnum/BigInt, f64, dotted-pair sentinel, or symbol. */
+/** Classifies numbers only when the first byte can start one, without lowercasing ordinary symbols. */
+// local
 /** @param {string} s */
 function xaeParseAtom(s) {
-  const low = stringDowncase(s);
-  if (al_equal(low, "nil")) {
-    return null;
-  } else if (al_equal(low, "t")) {
+  const n = al_len(s);
+  const cc = ((n > 0n) ? al_at(s, 0n) : 0n);
+  if (((n === 1n) && ((cc === 116n) || (cc === 84n)))) {
     return true;
-  } else if (al_truthy(xaeIsIntStr(s))) {
-    return al_int(s);
-  } else if (al_truthy(xaeFlLitP(s))) {
-    return f64_2(s);
-  } else if (al_equal(s, ".")) {
+  } else if (((n === 3n) && ((cc === 110n) || (cc === 78n)) && al_equal(stringDowncase(s), "nil"))) {
+    return null;
+  } else if (((cc === 45n) || (cc === 43n) || ((cc >= 48n) && (cc <= 57n)))) {
+    if (al_truthy(xaeIsIntStr(s))) {
+      return al_int(s);
+    } else if (al_truthy(xaeFlLitP(s))) {
+      return f64_2(s);
+    } else {
+      return stringToSymbol(s);
+    }
+  } else if (((n === 1n) && (cc === 46n))) {
     return xaeDotMarker();
   } else {
     return stringToSymbol(s);
@@ -1840,19 +1837,15 @@ function xaeInternToks(toks, m, acc) {
     if ((kind === 4n)) {
       const hit = m.get(val);
       if ((hit === null)) {
-        return xaeInternToks(tail(toks), mapPut(m, val, [val]), cons(tok, acc));
+        return xaeInternToks(tail(toks), mapPut(m, val, val), cons(tok, acc));
       } else {
-        return xaeInternToks(tail(toks), m, cons(cons(4n, head(hit)), acc));
+        return xaeInternToks(tail(toks), m, cons(cons(4n, hit), acc));
       }
     } else if (((kind === 5n) && (al_len(val) >= 19n) && al_truthy(xaeIsIntStr(val)))) {
-      const n = al_int(val);
       const key = [sym("big"), val];
       const hit = m.get(key);
-      if ((hit === null)) {
-        return xaeInternToks(tail(toks), mapPut(m, key, [n]), cons(cons(4n, n), acc));
-      } else {
-        return xaeInternToks(tail(toks), m, cons(cons(4n, head(hit)), acc));
-      }
+      const n = ((hit === null) ? al_int(val) : hit);
+      return xaeInternToks(tail(toks), ((hit === null) ? mapPut(m, key, n) : m), cons(cons(4n, n), acc));
     } else {
       return xaeInternToks(tail(toks), m, cons(tok, acc));
     }

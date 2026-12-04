@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 469 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 470 fns, 0 structs | 28 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4885,6 +4885,23 @@ func xaireParseDsts(dstForm any) XaaeParseRes {
 	}
 }
 
+// Cache the opcode for case dispatch while retaining the spelling for traps and sub-operations.
+// local
+func xaireInstTag(head any, op *string) any {
+	if symbolp(head) {
+		return head
+	} else if (op == nil) {
+		return nil
+	} else {
+		tag := alSym(op)
+		if alEqual(alStr(tag), op) {
+			return tag
+		} else {
+			return nil
+		}
+	}
+}
+
 // Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
 func xaireParseInst(form any) XaaeParseRes {
 	if (!(pairp(form) && alTruthy(xaireProperListP(form)))) {
@@ -4912,7 +4929,17 @@ func xaireParseInst(form any) XaaeParseRes {
 						return cr
 					} else {
 						ci := alTail(cr)
-						return xaireOk([]any{alSym("inst"), alTail(dr), op, alTail(ar), nth(0, ci), nth(1, ci), nth(2, ci)})
+						return xaireOk(
+							[]any{
+								xaireInstTag(alHead(opform), op),
+								alTail(dr),
+								op,
+								alTail(ar),
+								nth(0, ci),
+								nth(1, ci),
+								nth(2, ci),
+							},
+						)
 					}
 				}
 			}
@@ -4928,7 +4955,7 @@ func xaireParseInst(form any) XaaeParseRes {
 				return cr
 			} else {
 				ci := alTail(cr)
-				return xaireOk([]any{alSym("inst"), nil, hd, alTail(ar), nth(0, ci), nth(1, ci), nth(2, ci)})
+				return xaireOk([]any{xaireInstTag(alHead(form), hd), nil, hd, alTail(ar), nth(0, ci), nth(1, ci), nth(2, ci)})
 			}
 		}
 	}
@@ -11775,7 +11802,9 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 	chkf := xaireStChkf(st)
 	mdata := xaireStData(st)
 	fmap := xaireStFmap(st)
-	if alEqual(op, "h.const") {
+	__xar_case_k := alHead(inst)
+	switch __xar_case_k {
+	case alSym("h.const"):
 		if (args == nil) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.const expects 1 arg"})
 		} else {
@@ -11809,7 +11838,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.null?") {
+	case alSym("h.null?"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.null? expects 1 arg"})
 		} else {
@@ -11830,7 +11859,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.is") {
+	case alSym("h.is"):
 		if ((xaireListLen(args) < 2) || (!(alEq(alHead(nth(0, args)), alSym("imm-kind"))))) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.is expects kind and val"})
 		} else {
@@ -11852,7 +11881,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.check") {
+	case alSym("h.check"):
 		if ((xaireListLen(args) < 2) || (!(alEq(alHead(nth(0, args)), alSym("imm-kind"))))) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.check expects kind and val"})
 		} else {
@@ -11876,7 +11905,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.refine") {
+	case alSym("h.refine"):
 		if ((xaireListLen(args) < 2) || (!(alEq(alHead(nth(1, args)), alSym("imm-fact"))))) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.refine expects val and fact"})
 		} else {
@@ -11898,11 +11927,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "h.add") ||
-		alEqual(op, "h.sub") ||
-		alEqual(op, "h.mul") ||
-		alEqual(op, "h.div") ||
-		alEqual(op, "h.mod")) {
+	case alSym("h.add"), alSym("h.sub"), alSym("h.mul"), alSym("h.div"), alSym("h.mod"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 2 args")})
 		} else {
@@ -11933,16 +11958,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "h.fx.add") ||
-		alEqual(op, "h.fx.sub") ||
-		alEqual(op, "h.fx.mul") ||
-		alEqual(op, "h.fx.div") ||
-		alEqual(op, "h.fx.mod") ||
-		alEqual(op, "h.fx.and") ||
-		alEqual(op, "h.fx.or") ||
-		alEqual(op, "h.fx.xor") ||
-		alEqual(op, "h.fx.shl") ||
-		alEqual(op, "h.fx.shr")) {
+	case alSym("h.fx.add"), alSym("h.fx.sub"), alSym("h.fx.mul"), alSym("h.fx.div"), alSym("h.fx.mod"), alSym("h.fx.and"), alSym("h.fx.or"), alSym("h.fx.xor"), alSym("h.fx.shl"), alSym("h.fx.shr"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 2 args")})
 		} else {
@@ -11968,19 +11984,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "h.lt") ||
-		alEqual(op, "h.le") ||
-		alEqual(op, "h.gt") ||
-		alEqual(op, "h.ge") ||
-		alEqual(op, "h.num.eq") ||
-		alEqual(op, "h.fx.eq") ||
-		alEqual(op, "h.fx.lt") ||
-		alEqual(op, "h.fx.le") ||
-		alEqual(op, "h.fx.gt") ||
-		alEqual(op, "h.fx.ge") ||
-		alEqual(op, "h.eq") ||
-		alEqual(op, "h.ne") ||
-		alEqual(op, "h.equal")) {
+	case alSym("h.lt"), alSym("h.le"), alSym("h.gt"), alSym("h.ge"), alSym("h.num.eq"), alSym("h.fx.eq"), alSym("h.fx.lt"), alSym("h.fx.le"), alSym("h.fx.gt"), alSym("h.fx.ge"), alSym("h.eq"), alSym("h.ne"), alSym("h.equal"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 2 args")})
 		} else {
@@ -12006,7 +12010,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.f64.box") {
+	case alSym("h.f64.box"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.f64.box expects 1 arg"})
 		} else {
@@ -12028,7 +12032,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.f64.unbox") {
+	case alSym("h.f64.unbox"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.f64.unbox expects 1 arg"})
 		} else {
@@ -12062,7 +12066,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.cons") {
+	case alSym("h.cons"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.cons expects 2 args"})
 		} else {
@@ -12079,7 +12083,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "h.car") || alEqual(op, "h.cdr")) {
+	case alSym("h.car"), alSym("h.cdr"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 1 arg")})
 		} else {
@@ -12110,7 +12114,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.vec.new") {
+	case alSym("h.vec.new"):
 		ok, vals := xaireEvalOps(args, env, mdata, vt)
 		if (ok == nil) {
 			return alValues(nil, vals)
@@ -12123,7 +12127,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 			}
 		}
-	} else if alEqual(op, "h.vec.len") {
+	case alSym("h.vec.len"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.vec.len expects 1 arg"})
 		} else {
@@ -12184,7 +12188,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.vec.ref") {
+	case alSym("h.vec.ref"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.vec.ref expects 2 args"})
 		} else {
@@ -12280,7 +12284,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "h.vec.set") || alEqual(op, "h.vec.set.reuse")) {
+	case alSym("h.vec.set"), alSym("h.vec.set.reuse"):
 		if (xaireListLen(args) < 3) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 3 args")})
 		} else {
@@ -12323,7 +12327,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.str.len") {
+	case alSym("h.str.len"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.str.len expects 1 arg"})
 		} else {
@@ -12346,7 +12350,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.str.byte") {
+	case alSym("h.str.byte"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.str.byte expects 2 args"})
 		} else {
@@ -12374,7 +12378,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.str.cat") {
+	case alSym("h.str.cat"):
 		ok, vals := xaireEvalOps(args, env, mdata, vt)
 		if (ok == nil) {
 			return alValues(nil, vals)
@@ -12394,7 +12398,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.map.get") {
+	case alSym("h.map.get"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.map.get expects 2 args"})
 		} else {
@@ -12436,7 +12440,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "h.map.put") || alEqual(op, "h.map.put.reuse")) {
+	case alSym("h.map.put"), alSym("h.map.put.reuse"):
 		if (xaireListLen(args) < 3) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 3 args")})
 		} else {
@@ -12470,7 +12474,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.rev.reuse") {
+	case alSym("h.rev.reuse"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"})
 		} else {
@@ -12493,7 +12497,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.struct.new") {
+	case alSym("h.struct.new"):
 		hasK := (pairp(args) && alEq(alHead(nth(0, args)), alSym("imm-kind")))
 		kname := func() any { if alTruthy(hasK) { return nth(1, nth(0, args)) }; return "vec" }()
 		fargs := func() any { if alTruthy(hasK) { return alTail(args) }; return args }()
@@ -12509,7 +12513,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 			}
 		}
-	} else if alEqual(op, "h.struct.get") {
+	case alSym("h.struct.get"):
 		hasK := (pairp(args) && alEq(alHead(nth(0, args)), alSym("imm-kind")))
 		kname := func() any { if alTruthy(hasK) { return nth(1, nth(0, args)) }; return nil }()
 		rem := func() any { if alTruthy(hasK) { return alTail(args) }; return args }()
@@ -12560,7 +12564,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.clo.new") {
+	case alSym("h.clo.new"):
 		if ((xaireListLen(args) < 1) || (nth(1, nth(0, args)) == nil)) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.clo.new expects closure fn name"})
 		} else {
@@ -12579,7 +12583,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.catch.enter") {
+	case alSym("h.catch.enter"):
 		if ((xaireListLen(args) < 1) || (!(alEq(alHead(nth(0, args)), alSym("blk-ref"))))) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.catch.enter expects handler block"})
 		} else {
@@ -12619,7 +12623,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				})
 			}
 		}
-	} else if alEqual(op, "h.catch.exit") {
+	case alSym("h.catch.exit"):
 		kstk := xaireStKstk(st)
 		if ((kstk == nil) || (!(nth(0, alHead(kstk)) == xaireStCfid(st)))) {
 			return alValues(nil, []any{alSym("trap"), "user", "h.catch.exit without active catch frame in current call"})
@@ -12664,7 +12668,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.arena.enter") {
+	case alSym("h.arena.enter"):
 		nastk := alCons(alCons(ngen, xaireStCfid(st)), astk)
 		return alValues(true, []any{
 			fn,
@@ -12690,7 +12694,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 			alVecRef(st, 20),
 			alVecRef(st, 21),
 		})
-	} else if alEqual(op, "h.arena.exit") {
+	case alSym("h.arena.exit"):
 		if ((astk == nil) || (!(alTail(alHead(astk)) == xaireStCfid(st)))) {
 			return alValues(nil, []any{alSym("trap"), "user", "h.arena.exit without active arena in current frame"})
 		} else {
@@ -12747,7 +12751,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.fuel") {
+	case alSym("h.fuel"):
 		ok1, amt := func() any {
 	if (args == nil) {
 		return alValues(true, 1)
@@ -12801,7 +12805,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				})
 			}
 		}
-	} else if alEqual(op, "h.case") {
+	case alSym("h.case"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.case expects scrutinee"})
 		} else {
@@ -12822,7 +12826,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "call") || alEqual(op, "call.u")) {
+	case alSym("call"), alSym("call.u"):
 		if ((xaireListLen(args) < 1) || (nth(1, nth(0, args)) == nil)) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects callee")})
 		} else {
@@ -12839,7 +12843,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "call.clo") {
+	case alSym("call.clo"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "call.clo expects closure"})
 		} else {
@@ -12850,7 +12854,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				return xaireExecCloCall(alHead(vals), alTail(vals), dsts, nil, st)
 			}
 		}
-	} else if alEqual(op, "call.rt") {
+	case alSym("call.rt"):
 		if ((xaireListLen(args) < 1) || (nth(1, nth(0, args)) == nil)) {
 			return alValues(nil, []any{alSym("trap"), "arity", "call.rt expects runtime fn"})
 		} else {
@@ -12898,7 +12902,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "h.mv.call") {
+	case alSym("h.mv.call"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "h.mv.call expects target"})
 		} else {
@@ -12925,22 +12929,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.shr") ||
-		alEqual(op, "l.sar") ||
-		alEqual(op, "l.sdiv") ||
-		alEqual(op, "l.udiv") ||
-		alEqual(op, "l.srem") ||
-		alEqual(op, "l.urem") ||
-		alEqual(op, "l.mulh") ||
-		alEqual(op, "l.umulh") ||
-		alEqual(op, "l.rotr32")) {
+	case alSym("l.add"), alSym("l.sub"), alSym("l.mul"), alSym("l.and"), alSym("l.or"), alSym("l.xor"), alSym("l.shl"), alSym("l.shr"), alSym("l.sar"), alSym("l.sdiv"), alSym("l.udiv"), alSym("l.srem"), alSym("l.urem"), alSym("l.mulh"), alSym("l.umulh"), alSym("l.rotr32"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 2 args")})
 		} else {
@@ -12972,11 +12961,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "l.add.ovf") ||
-		alEqual(op, "l.sub.ovf") ||
-		alEqual(op, "l.mul.ovf") ||
-		alEqual(op, "l.add.c") ||
-		alEqual(op, "l.sub.c")) {
+	case alSym("l.add.ovf"), alSym("l.sub.ovf"), alSym("l.mul.ovf"), alSym("l.add.c"), alSym("l.sub.c"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 2 args")})
 		} else {
@@ -13007,12 +12992,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "l.not") ||
-		alEqual(op, "l.neg") ||
-		alEqual(op, "l.popcnt") ||
-		alEqual(op, "l.clz") ||
-		alEqual(op, "l.ctz") ||
-		alEqual(op, "l.bswap")) {
+	case alSym("l.not"), alSym("l.neg"), alSym("l.popcnt"), alSym("l.clz"), alSym("l.ctz"), alSym("l.bswap"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 1 arg")})
 		} else {
@@ -13053,16 +13033,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.ult") ||
-		alEqual(op, "l.ule") ||
-		alEqual(op, "l.ugt") ||
-		alEqual(op, "l.uge")) {
+	case alSym("l.eq"), alSym("l.ne"), alSym("l.lt"), alSym("l.le"), alSym("l.gt"), alSym("l.ge"), alSym("l.ult"), alSym("l.ule"), alSym("l.ugt"), alSym("l.uge"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(op, " expects 2 args")})
 		} else {
@@ -13089,7 +13060,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.select") {
+	case alSym("l.select"):
 		if (xaireListLen(args) < 3) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.select expects 3 args"})
 		} else {
@@ -13106,7 +13077,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "l.zext") || alEqual(op, "l.sext") || alEqual(op, "l.trunc")) {
+	case alSym("l.zext"), alSym("l.sext"), alSym("l.trunc"):
 		dty := func() any { if pairp(dsts) { return nth(1, alHead(dsts)) }; return "i64" }()
 		mr := xaireExtractMtyAndRest(args, dty)
 		mty := alHead(mr)
@@ -13144,7 +13115,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.bitcast") {
+	case alSym("l.bitcast"):
 		dty := func() any { if pairp(dsts) { return nth(1, alHead(dsts)) }; return "i64" }()
 		mr := xaireExtractMtyAndRest(args, dty)
 		mty := alHead(mr)
@@ -13240,7 +13211,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.val.bits") {
+	case alSym("l.val.bits"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.val.bits expects 1 operand"})
 		} else {
@@ -13294,7 +13265,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.fix.word") {
+	case alSym("l.fix.word"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.fix.word expects 1 operand"})
 		} else {
@@ -13315,16 +13286,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "l.fadd") ||
-		alEqual(op, "l.fsub") ||
-		alEqual(op, "l.fmul") ||
-		alEqual(op, "l.fdiv") ||
-		alEqual(op, "l.fsqrt") ||
-		alEqual(op, "l.fma") ||
-		alEqual(op, "l.cvt.i64.f64") ||
-		alEqual(op, "l.cvt.f64.i64") ||
-		alEqual(op, "l.cvt.f32.f64") ||
-		alEqual(op, "l.cvt.f64.f32")) {
+	case alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
 		d0ty := func() any { if pairp(dsts) { return nth(1, alHead(dsts)) }; return "f64" }()
 		ok, vals := xaireEvalOps(args, env, mdata, vt)
 		if (ok == nil) {
@@ -13342,7 +13304,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.fcmp") {
+	case alSym("l.fcmp"):
 		hasP := (pairp(args) && alEq(alHead(alHead(args)), alSym("imm-sym")))
 		pred := func() any { if alTruthy(hasP) { return nth(1, alHead(args)) }; return "eq" }()
 		rem := func() any { if alTruthy(hasP) { return alTail(args) }; return args }()
@@ -13372,7 +13334,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.cycles") {
+	case alSym("l.cycles"):
 		ok2, nenv := xaireBindDstsLoop(
 	dsts,
 	[]any{xaireMkI64(xaireStCyc(st))},
@@ -13388,7 +13350,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 		}
-	} else if alEqual(op, "l.clo.self") {
+	case alSym("l.clo.self"):
 		cclo := xaireStCurClo(st)
 		if (cclo == nil) {
 			return alValues(nil, []any{alSym("trap"), "type", "l.clo.self called outside closure invocation"})
@@ -13400,7 +13362,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 			}
 		}
-	} else if alEqual(op, "l.cpu.has") {
+	case alSym("l.cpu.has"):
 		if ((xaireListLen(args) < 1) || (nth(1, nth(0, args)) == nil)) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.cpu.has expects feature name"})
 		} else {
@@ -13421,7 +13383,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 			}
 		}
-	} else if alEqual(op, "l.ptr.to.i64") {
+	case alSym("l.ptr.to.i64"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"})
 		} else {
@@ -13442,7 +13404,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.i64.to.ptr") {
+	case alSym("l.i64.to.ptr"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.i64.to.ptr expects 1 operand"})
 		} else {
@@ -13463,7 +13425,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.ptr.add") {
+	case alSym("l.ptr.add"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.ptr.add expects 2 operands"})
 		} else {
@@ -13489,7 +13451,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.val.from.i64") {
+	case alSym("l.val.from.i64"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.val.from.i64 expects 1 operand"})
 		} else {
@@ -13519,7 +13481,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.hp.get") {
+	case alSym("l.hp.get"):
 		ok2, nenv := xaireBindDstsLoop(
 	dsts,
 	[]any{xaireMkI64(xaireStHp(st))},
@@ -13535,7 +13497,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 		}
-	} else if alEqual(op, "l.hp.set") {
+	case alSym("l.hp.set"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.hp.set expects 1 operand"})
 		} else {
@@ -13561,7 +13523,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.hl.get") {
+	case alSym("l.hl.get"):
 		tc := xaireStTc(st)
 		hl0 := alGet(tc, -1)
 		hl := func() any {
@@ -13582,7 +13544,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 		}
-	} else if alEqual(op, "l.hl.set") {
+	case alSym("l.hl.set"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.hl.set expects 1 operand"})
 		} else {
@@ -13609,7 +13571,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.fp.get") {
+	case alSym("l.fp.get"):
 		fp := (140737488355328 - ((1 + xaireStCfid(st)) * 64))
 		ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(fp)}, env, facts, chkf, dgen, mem, nth(1, fn))
 		if (ok2 == nil) {
@@ -13617,7 +13579,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 		}
-	} else if alEqual(op, "l.sym.addr") {
+	case alSym("l.sym.addr"):
 		if ((xaireListLen(args) < 1) ||
 			(!(alEq(alHead(nth(0, args)), alSym("imm-sym")))) ||
 			(!(stringp(nth(1, nth(0, args)))))) {
@@ -13632,7 +13594,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 			}
 		}
-	} else if alEqual(op, "l.alloca") {
+	case alSym("l.alloca"):
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.alloca expects 1 operand"})
 		} else {
@@ -13672,7 +13634,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if alEqual(op, "l.icache.flush") {
+	case alSym("l.icache.flush"):
 		if (xaireListLen(args) < 2) {
 			return alValues(nil, []any{alSym("trap"), "arity", "l.icache.flush expects 2 operands"})
 		} else {
@@ -13693,49 +13655,16 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				}
 			}
 		}
-	} else if (alEqual(op, "l.fence") || alEqual(op, "l.spin-hint")) {
+	case alSym("l.fence"), alSym("l.spin-hint"):
 		return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), env))
-	} else if alEqual(op, "l.sys") {
+	case alSym("l.sys"):
 		sname := func() any { if (pairp(args) && stringp(nth(1, nth(0, args)))) { return nth(1, nth(0, args)) }; return "" }()
 		return alValues(nil, []any{alSym("trap"), "cap", alCat("l.sys syscall not permitted in interpreter: ", sname)})
-	} else if (alEqual(op, "l.alloc") ||
-		alEqual(op, "l.alloc.fill") ||
-		alEqual(op, "l.tag") ||
-		alEqual(op, "l.addr") ||
-		alEqual(op, "l.load") ||
-		alEqual(op, "l.load.imm") ||
-		alEqual(op, "l.load.vol") ||
-		alEqual(op, "l.store") ||
-		alEqual(op, "l.loadx") ||
-		alEqual(op, "l.storex") ||
-		alEqual(op, "l.store.wb") ||
-		alEqual(op, "l.memcpy") ||
-		alEqual(op, "l.memset") ||
-		alEqual(op, "l.tc.load") ||
-		alEqual(op, "l.tc.store") ||
-		alEqual(op, "l.load.acq") ||
-		alEqual(op, "l.load.sc") ||
-		alEqual(op, "l.store.rel") ||
-		alEqual(op, "l.store.sc") ||
-		alEqual(op, "l.cas") ||
-		alEqual(op, "l.xchg") ||
-		alEqual(op, "l.xadd")) {
+	case alSym("l.alloc"), alSym("l.alloc.fill"), alSym("l.tag"), alSym("l.addr"), alSym("l.load"), alSym("l.load.imm"), alSym("l.load.vol"), alSym("l.store"), alSym("l.loadx"), alSym("l.storex"), alSym("l.store.wb"), alSym("l.memcpy"), alSym("l.memset"), alSym("l.tc.load"), alSym("l.tc.store"), alSym("l.load.acq"), alSym("l.load.sc"), alSym("l.store.rel"), alSym("l.store.sc"), alSym("l.cas"), alSym("l.xchg"), alSym("l.xadd"):
 		return xaireEvalLMem(inst, st)
-	} else if (alEqual(op, "v.load") ||
-		alEqual(op, "v.store") ||
-		alEqual(op, "v.add") ||
-		alEqual(op, "v.mul") ||
-		alEqual(op, "v.fma") ||
-		alEqual(op, "v.broadcast") ||
-		alEqual(op, "v.cmpeq") ||
-		alEqual(op, "v.movemask") ||
-		alEqual(op, "v.reduce") ||
-		alEqual(op, "v.or") ||
-		alEqual(op, "v.widen") ||
-		alEqual(op, "v.extract") ||
-		alEqual(op, "v.zeroupper")) {
+	case alSym("v.load"), alSym("v.store"), alSym("v.add"), alSym("v.mul"), alSym("v.fma"), alSym("v.broadcast"), alSym("v.cmpeq"), alSym("v.movemask"), alSym("v.reduce"), alSym("v.or"), alSym("v.widen"), alSym("v.extract"), alSym("v.zeroupper"):
 		return xaireEvalSimd(inst, st)
-	} else {
+	default:
 		return alValues(nil, []any{alSym("trap"), "user", alCat("unsupported instruction: ", op)})
 	}
 }

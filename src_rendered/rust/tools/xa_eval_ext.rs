@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1037 fns, 0 structs | 142 effectful]
+// [Alien pure view (rust) | 1035 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1167,41 +1167,14 @@ pub fn xae_format_program(forms: Val) -> String {
     }
 }
 
-/// Tests whether an ASCII byte code is S-expression whitespace (space, tab, LF, CR).
-pub fn xae_is_ws(cc: i64) -> bool {
-    ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
-}
-
-/// Tests whether an ASCII byte code terminates an unquoted atom token.
-pub fn xae_is_delim(cc: i64) -> bool {
-    al_or(
-        xae_is_ws(cc),
-        || (
-            (cc == 40) ||
-            ((cc == 41) || ((cc == 59) || ((cc == 34) || ((cc == 39) || ((cc == 44) || (cc == 96))))))
-        )
-    )
-}
-
-/// Advances the scanner index past a semicolon line comment up to the terminating newline or EOF.
-pub fn xae_skip_comment(s: String, idx: i64, n: i64) -> i64 {
-    if (idx >= n) {
-        idx
-    } else if (al_at(s, idx) == 10) {
-        idx
+/// Finds the terminating newline of a comment without allocating a substring.
+// local
+fn xae_skip_comment(s: String, idx: i64, n: i64) -> i64 {
+    let end = bytes_find_byte(s, idx, 10);
+    if (end < 0) {
+        n
     } else {
-        xae_skip_comment(s, al_wrap((idx + 1)), n)
-    }
-}
-
-/// Advances the scanner index across an unquoted symbol or numeric atom until the next delimiter.
-pub fn xae_scan_atom(s: String, idx: i64, n: i64) -> i64 {
-    if (idx >= n) {
-        idx
-    } else if al_truthy(xae_is_delim(al_at(s, idx))) {
-        idx
-    } else {
-        xae_scan_atom(s, al_wrap((idx + 1)), n)
+        end
     }
 }
 
@@ -1262,43 +1235,65 @@ pub fn xae_scan_str(s: String, idx: i64, n: i64, seg_start: i64, acc: XaeStrList
 }
 
 /// Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
-/// Lexes Alien source text into tagged tokens covering parens, #(...), quotes, strings, |syms|, and atoms.
-pub fn xae_tok_loop(s: String, idx: i64, n: i64, acc: XaeTaggedList) -> XaeTaggedList {
+/// Lexes complete input before parsing so a later lexical error still takes precedence over a structural error.
+// local
+fn xae_tok_loop(s: String, start: i64, n: i64, acc: XaeTaggedList) -> XaeTaggedList {
+    let idx = bytes_skip_ws(s, start);
     if (idx >= n) {
         reverse(acc)
     } else {
         let cc = al_at(s, idx);
-        if al_truthy(xae_is_ws(cc)) {
-            xae_tok_loop(s, al_wrap((idx + 1)), n, acc)
-        } else if (cc == 59) {
-            xae_tok_loop(s, xae_skip_comment(s, al_wrap((idx + 1)), n), n, acc)
-        } else if ((cc == 35) && (al_wrap((idx + 1)) < n) && (al_at(s, al_wrap((idx + 1))) == 40)) {
-            xae_tok_loop(s, al_wrap((idx + 2)), n, cons(cons(6, None), acc))
-        } else if (cc == 40) {
-            xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(1, None), acc))
-        } else if (cc == 41) {
-            xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(2, None), acc))
-        } else if (cc == 39) {
-            xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(3, None), acc))
-        } else if (cc == 96) {
-            xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(7, None), acc))
-        } else if (cc == 44) {
-            if ((al_wrap((idx + 1)) < n) && (al_at(s, al_wrap((idx + 1))) == 64)) {
-                xae_tok_loop(s, al_wrap((idx + 2)), n, cons(cons(9, None), acc))
-            } else {
-                xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(8, None), acc))
+        let next = al_wrap((idx + 1));
+        match cc {
+            59 => {
+                xae_tok_loop(s, xae_skip_comment(s, next, n), n, acc)
             }
-        } else if (cc == 34) {
-            let res = xae_scan_str(s, al_wrap((idx + 1)), n, al_wrap((idx + 1)), None, 34);
-            xae_tok_loop(s, head(res), n, cons(cons(4, tail(res)), acc))
-        } else if (cc == 124) {
-            let res = xae_scan_str(s, al_wrap((idx + 1)), n, al_wrap((idx + 1)), None, 124);
-            xae_tok_loop(s, head(res), n, cons(cons(10, tail(res)), acc))
-        } else {
-            let end = xae_scan_atom(s, idx, n);
-            xae_tok_loop(s, end, n, cons(cons(5, (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), acc))
+            35 => {
+                if ((next < n) && (al_at(s, next) == 40)) {
+                    xae_tok_loop(s, al_wrap((next + 1)), n, cons(vec![6], acc))
+                } else {
+                    xae_tok_atom(s, idx, next, n, acc)
+                }
+            }
+            40 => {
+                xae_tok_loop(s, next, n, cons(vec![1], acc))
+            }
+            41 => {
+                xae_tok_loop(s, next, n, cons(vec![2], acc))
+            }
+            39 => {
+                xae_tok_loop(s, next, n, cons(vec![3], acc))
+            }
+            96 => {
+                xae_tok_loop(s, next, n, cons(vec![7], acc))
+            }
+            44 => {
+                if ((next < n) && (al_at(s, next) == 64)) {
+                    xae_tok_loop(s, al_wrap((next + 1)), n, cons(vec![9], acc))
+                } else {
+                    xae_tok_loop(s, next, n, cons(vec![8], acc))
+                }
+            }
+            34 => {
+                let res = xae_scan_str(s, next, n, next, None, 34);
+                xae_tok_loop(s, head(res), n, cons(cons(4, tail(res)), acc))
+            }
+            124 => {
+                let res = xae_scan_str(s, next, n, next, None, 124);
+                xae_tok_loop(s, head(res), n, cons(cons(10, tail(res)), acc))
+            }
+            _ => {
+                xae_tok_atom(s, idx, next, n, acc)
+            }
         }
     }
+}
+
+/// Scans the remaining bytes of a bare atom with the runtime reader's delimiter set.
+// local
+fn xae_tok_atom(s: String, idx: i64, next: i64, n: i64, acc: XaeTaggedList) -> XaeTaggedList {
+    let end = bytes_scan_atom(s, next);
+    xae_tok_loop(s, end, n, cons(cons(5, (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), acc))
 }
 
 /// Checks whether every byte in a string slice is an ASCII decimal digit.
@@ -1385,18 +1380,24 @@ pub fn xae_fl_lit_p(s: String) -> bool {
     }
 }
 
-/// Converts a bare atom token into nil, t, Fixnum/BigInt, f64, dotted-pair sentinel, or symbol.
-pub fn xae_parse_atom(s: String) -> Val {
-    let low = string_downcase(s);
-    if (low == "nil") {
-        None
-    } else if (low == "t") {
+/// Classifies numbers only when the first byte can start one, without lowercasing ordinary symbols.
+// local
+fn xae_parse_atom(s: String) -> Val {
+    let n = s.len();
+    let cc = (if (n > 0) { al_at(s, 0) } else { 0 });
+    if ((n == 1) && ((cc == 116) || (cc == 84))) {
         true
-    } else if al_truthy(xae_is_int_str(s)) {
-        (s as i64)
-    } else if al_truthy(xae_fl_lit_p(s)) {
-        f64(s)
-    } else if (s == ".") {
+    } else if ((n == 3) && ((cc == 110) || (cc == 78)) && (string_downcase(s) == "nil")) {
+        None
+    } else if ((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))) {
+        if al_truthy(xae_is_int_str(s)) {
+            (s as i64)
+        } else if al_truthy(xae_fl_lit_p(s)) {
+            f64(s)
+        } else {
+            string_to_symbol(s)
+        }
+    } else if ((n == 1) && (cc == 46)) {
         xae_dot_marker()
     } else {
         string_to_symbol(s)
@@ -1564,19 +1565,15 @@ pub fn xae_intern_toks(toks: XaeTaggedList, m: HashMap<Val, Val>, acc: XaeTagged
         if (kind == 4) {
             let hit = m.get(val);
             if hit.is_none() {
-                xae_intern_toks(tail(toks), map_put(m, val, vec![val]), cons(tok, acc))
+                xae_intern_toks(tail(toks), map_put(m, val, val), cons(tok, acc))
             } else {
-                xae_intern_toks(tail(toks), m, cons(cons(4, head(hit)), acc))
+                xae_intern_toks(tail(toks), m, cons(cons(4, hit), acc))
             }
         } else if ((kind == 5) && (val.len() >= 19) && al_truthy(xae_is_int_str(val))) {
-            let n = (val as i64);
             let key = vec![sym("big"), val];
             let hit = m.get(key);
-            if hit.is_none() {
-                xae_intern_toks(tail(toks), map_put(m, key, vec![n]), cons(cons(4, n), acc))
-            } else {
-                xae_intern_toks(tail(toks), m, cons(cons(4, head(hit)), acc))
-            }
+            let n = (if hit.is_none() { (val as i64) } else { hit });
+            xae_intern_toks(tail(toks), (if hit.is_none() { map_put(m, key, n) } else { m }), cons(cons(4, n), acc))
         } else {
             xae_intern_toks(tail(toks), m, cons(tok, acc))
         }

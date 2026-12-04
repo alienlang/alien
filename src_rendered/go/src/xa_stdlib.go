@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -719,7 +719,7 @@ func xaStdTokLoop(s string, idx int64, n int64, msg string) []any {
 }
 
 // Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
-func xaStdAllDigits(s any, idx any, n any) any {
+func xaStdAllDigits(s string, idx int64, n int64) bool {
 	if (idx >= n) {
 		return true
 	} else {
@@ -733,18 +733,14 @@ func xaStdAllDigits(s any, idx any, n any) any {
 }
 
 // Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
-func xaStdIsIntStr(s any) any {
+func xaStdIsIntStr(s string) bool {
 	n := alLen(s)
-	if alEqual(n, 0) {
-		return nil
-	} else {
-		c0 := charCode(stringRef(s, 0))
-		if (alEqual(c0, 45) && (n > 1)) {
-			return xaStdAllDigits(s, 1, n)
-		} else {
-			return xaStdAllDigits(s, 0, n)
-		}
-	}
+	return alAnd(
+		(n > 0),
+		func() any {
+			return xaStdAllDigits(s, func() any { if ((n > 1) && (alAt(s, 0) == 45)) { return 1 }; return 0 }(), n)
+		},
+	)
 }
 
 // ---- f64 literal syntax ----
@@ -1484,13 +1480,30 @@ func xaStdJxAscii(s any, i any, c any) any {
 	}
 }
 
-// Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx.
+// Scans a run of ordinary ASCII for the compiler's JSON writer, outside the embedded stdlib interface.
+func xaJsonAsciiEnd(s string, i int64, n int64) int64 {
+	if (i >= n) {
+		return i
+	} else {
+		c := alAt(s, i)
+		if ((c < 32) || (c >= 128) || (c == 34) || (c == 92)) {
+			return i
+		} else {
+			return xaJsonAsciiEnd(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Walks string bytes, preserving valid multi-byte UTF-8 and escaping control or invalid bytes as \u00xx.
 func xaStdJxLoop(s any, i any, n any, acc any) any {
 	if (i >= n) {
 		return xaStdJoinRev(acc)
 	} else {
 		c := alAt(s, i)
-		if (c < 128) {
+		if ((c >= 32) && (c < 128) && (!(c == 34)) && (!(c == 92))) {
+			end := xaJsonAsciiEnd(s, alWrap((i + 1)), n)
+			return xaStdJxLoop(s, end, n, alCons(alSub(s, i, end), acc))
+		} else if (c < 128) {
 			return xaStdJxLoop(s, alWrap((i + 1)), n, alCons(xaStdJxAscii(s, i, c), acc))
 		} else {
 			k := xaStdJxSeq(s, i, n, c)
@@ -1875,26 +1888,20 @@ func xaStdDeco(k any) any {
 	}(), k))
 }
 
-// Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
-func xaStdDcmpAux(r any, x any, y any) any {
+// Dispatches using the ranks already computed when decorating the keys.
+func xaStdDcmpAux(r int64, x any, y any) int64 {
 	a := alHead(alTail(x))
 	b := alHead(alTail(y))
-	if (r == 2) {
+	if ((r == 2) || (r == 3) || (r == 8) || (r == 10)) {
 		return xaStdCmpStr(a, b)
 	} else if (r == 0) {
 		return xaStdCmpNum(a, b)
-	} else if (r == 3) {
-		return xaStdCmpStr(a, b)
 	} else if (r == 1) {
 		return xaStdCmpF64(a, b)
 	} else if (r == 4) {
 		return 0
-	} else if (r == 8) {
-		return xaStdCmpStr(a, b)
-	} else if (r == 10) {
-		return xaStdCmpStr(a, b)
 	} else {
-		return xaStdKcmpLoop([]any{alCons(alTail(alTail(x)), alTail(alTail(y)))})
+		return xaStdKcmpStep(r, a, b, nil)
 	}
 }
 

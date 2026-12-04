@@ -688,7 +688,7 @@ function xaAcrA64IntP(v: unknown): unknown {
  * or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
  */
 // local
-function xaAcrA64FrameBytes(irList: unknown, acc: unknown): unknown {
+function xaAcrA64CFrameBytes(irList: unknown, acc: unknown): unknown {
   if ((irList === null)) {
     return acc;
   } else {
@@ -733,7 +733,7 @@ function xaAcrA64FrameBytes(irList: unknown, acc: unknown): unknown {
     if ((next > 1073741824n)) {
       throw new Error("acr-compile-a64: frame stack claim exceeds 1 GiB limit");
     } else {
-      return xaAcrA64FrameBytes(tail(irList), next);
+      return xaAcrA64CFrameBytes(tail(irList), next);
     }
   }
 }
@@ -741,7 +741,7 @@ function xaAcrA64FrameBytes(irList: unknown, acc: unknown): unknown {
 /** Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR. */
 // local
 function xaAcrA64MaxFrame(mf: unknown, irList: unknown): unknown {
-  const fb = xaAcrA64FrameBytes(irList, 16n);
+  const fb = xaAcrA64CFrameBytes(irList, 16n);
   if ((fb > mf)) {
     return fb;
   } else {
@@ -1051,7 +1051,7 @@ export function xaAcrSelftestA64(): unknown {
           [sym("bl"), "rt_acr_poll"],
           [sym("ret")]
         ];
-        const fb = xaAcrA64FrameBytes(fgIr, 16n);
+        const fb = xaAcrA64CFrameBytes(fgIr, 16n);
         const expectedFb = (16n + (16n + (4095n + 8192n)));
         const mf = xaAcrA64MaxFrame(xaAcrA64MaxFrame(0n, fgIr), [[sym("ret")]]);
         const dn = xaNormInsts(xaAcrRtDataIr());
@@ -1073,42 +1073,42 @@ export function xaAcrSelftestA64(): unknown {
         );
         const badExt = xaTry(
           (() => {
-            return xaAcrA64FrameBytes([[sym("sub-ext"), 31n, 31n, 16n]], 16n);
+            return xaAcrA64CFrameBytes([[sym("sub-ext"), 31n, 31n, 16n]], 16n);
           })
         );
         const badAext = xaTry(
           (() => {
-            return xaAcrA64FrameBytes([[sym("add-ext"), 31n, 31n, 16n]], 16n);
+            return xaAcrA64CFrameBytes([[sym("add-ext"), 31n, 31n, 16n]], 16n);
           })
         );
         const badSubr = xaTry(
           (() => {
-            return xaAcrA64FrameBytes([[sym("sub-r"), 31n, 31n, 16n]], 16n);
+            return xaAcrA64CFrameBytes([[sym("sub-r"), 31n, 31n, 16n]], 16n);
           })
         );
         const badSubsi = xaTry(
           (() => {
-            return xaAcrA64FrameBytes([[sym("subs-i"), 31n, 31n, 16n]], 16n);
+            return xaAcrA64CFrameBytes([[sym("subs-i"), 31n, 31n, 16n]], 16n);
           })
         );
         const badSubsi12 = xaTry(
           (() => {
-            return xaAcrA64FrameBytes([[sym("subs-i12"), 31n, 31n, 1n]], 16n);
+            return xaAcrA64CFrameBytes([[sym("subs-i12"), 31n, 31n, 1n]], 16n);
           })
         );
         const badFlt = xaTry(
           (() => {
-            return xaAcrA64FrameBytes([[sym("sub-i"), 31n, 31n, 0.5]], 16n);
+            return xaAcrA64CFrameBytes([[sym("sub-i"), 31n, 31n, 0.5]], 16n);
           })
         );
         const badNeg = xaTry(
           (() => {
-            return xaAcrA64FrameBytes([[sym("sub-i"), 31n, 31n, -16n]], 16n);
+            return xaAcrA64CFrameBytes([[sym("sub-i"), 31n, 31n, -16n]], 16n);
           })
         );
         const badOvf = xaTry(
           (() => {
-            return xaAcrA64FrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
+            return xaAcrA64CFrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
           })
         );
         if ((!(al_equal(fb, expectedFb)))) {

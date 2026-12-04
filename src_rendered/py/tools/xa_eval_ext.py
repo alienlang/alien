@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1037 fns, 0 structs | 142 effectful]
+# [Alien pure view (python) | 1035 fns, 0 structs | 142 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1052,49 +1052,14 @@ def xae_format_program(forms) -> str:
     else:
         return xae_format_program_loop(forms, None)
 
-# Tests whether an ASCII byte code is S-expression whitespace (space, tab, LF, CR).
-def xae_is_ws(cc: int) -> bool:
-    return (
-        al_bool(al_num_eq(cc, 32)) or
-        (al_bool(al_num_eq(cc, 9)) or (al_bool(al_num_eq(cc, 10)) or al_bool(al_num_eq(cc, 13))))
-    )
-
-# Tests whether an ASCII byte code terminates an unquoted atom token.
-def xae_is_delim(cc: int) -> bool:
-    return al_or(
-        xae_is_ws(cc),
-        lambda: (
-            al_bool(al_num_eq(cc, 40)) or
-            (
-                al_bool(al_num_eq(cc, 41)) or
-                (
-                    al_bool(al_num_eq(cc, 59)) or
-                    (
-                        al_bool(al_num_eq(cc, 34)) or
-                        (al_bool(al_num_eq(cc, 39)) or (al_bool(al_num_eq(cc, 44)) or al_bool(al_num_eq(cc, 96))))
-                    )
-                )
-            )
-        )
-    )
-
-# Advances the scanner index past a semicolon line comment up to the terminating newline or EOF.
+# Finds the terminating newline of a comment without allocating a substring.
+# local
 def xae_skip_comment(s: str, idx: int, n: int) -> int:
-    if (idx >= n):
-        return idx
-    elif al_num_eq(al_at(s, idx), 10):
-        return idx
+    end = bytes_find_byte(s, idx, 10)
+    if (end < 0):
+        return n
     else:
-        return xae_skip_comment(s, al_wrap((idx + 1)), n)
-
-# Advances the scanner index across an unquoted symbol or numeric atom until the next delimiter.
-def xae_scan_atom(s: str, idx: int, n: int) -> int:
-    if (idx >= n):
-        return idx
-    elif al_truthy(xae_is_delim(al_at(s, idx))):
-        return idx
-    else:
-        return xae_scan_atom(s, al_wrap((idx + 1)), n)
+        return end
 
 # Translates backslash escape characters inside string and |symbol| literals.
 def xae_unesc_char(cc: int, ch: str) -> str:
@@ -1138,40 +1103,50 @@ def xae_scan_str(s: str, idx: int, n: int, seg_start: int, acc: XaeStrList, term
             return xae_scan_str(s, al_wrap((idx + 1)), n, seg_start, acc, term)
 
 # Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
-# Lexes Alien source text into tagged tokens covering parens, #(...), quotes, strings, |syms|, and atoms.
-def xae_tok_loop(s: str, idx: int, n: int, acc: XaeTaggedList) -> XaeTaggedList:
+# Lexes complete input before parsing so a later lexical error still takes precedence over a structural error.
+# local
+def xae_tok_loop(s: str, start: int, n: int, acc: XaeTaggedList) -> XaeTaggedList:
+    idx = bytes_skip_ws(s, start)
     if (idx >= n):
         return reverse(acc)
     else:
         cc = al_at(s, idx)
-        if al_truthy(xae_is_ws(cc)):
-            return xae_tok_loop(s, al_wrap((idx + 1)), n, acc)
-        elif al_num_eq(cc, 59):
-            return xae_tok_loop(s, xae_skip_comment(s, al_wrap((idx + 1)), n), n, acc)
-        elif (al_num_eq(cc, 35) and (al_wrap((idx + 1)) < n) and al_num_eq(al_at(s, al_wrap((idx + 1))), 40)):
-            return xae_tok_loop(s, al_wrap((idx + 2)), n, cons(cons(6, None), acc))
-        elif al_num_eq(cc, 40):
-            return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(1, None), acc))
-        elif al_num_eq(cc, 41):
-            return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(2, None), acc))
-        elif al_num_eq(cc, 39):
-            return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(3, None), acc))
-        elif al_num_eq(cc, 96):
-            return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(7, None), acc))
-        elif al_num_eq(cc, 44):
-            if ((al_wrap((idx + 1)) < n) and al_num_eq(al_at(s, al_wrap((idx + 1))), 64)):
-                return xae_tok_loop(s, al_wrap((idx + 2)), n, cons(cons(9, None), acc))
+        next = al_wrap((idx + 1))
+        __xar_case_k = cc
+        if al_equal(__xar_case_k, 59):
+            return xae_tok_loop(s, xae_skip_comment(s, next, n), n, acc)
+        elif al_equal(__xar_case_k, 35):
+            if ((next < n) and al_num_eq(al_at(s, next), 40)):
+                return xae_tok_loop(s, al_wrap((next + 1)), n, cons([6], acc))
             else:
-                return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(8, None), acc))
-        elif al_num_eq(cc, 34):
-            res = xae_scan_str(s, al_wrap((idx + 1)), n, al_wrap((idx + 1)), None, 34)
+                return xae_tok_atom(s, idx, next, n, acc)
+        elif al_equal(__xar_case_k, 40):
+            return xae_tok_loop(s, next, n, cons([1], acc))
+        elif al_equal(__xar_case_k, 41):
+            return xae_tok_loop(s, next, n, cons([2], acc))
+        elif al_equal(__xar_case_k, 39):
+            return xae_tok_loop(s, next, n, cons([3], acc))
+        elif al_equal(__xar_case_k, 96):
+            return xae_tok_loop(s, next, n, cons([7], acc))
+        elif al_equal(__xar_case_k, 44):
+            if ((next < n) and al_num_eq(al_at(s, next), 64)):
+                return xae_tok_loop(s, al_wrap((next + 1)), n, cons([9], acc))
+            else:
+                return xae_tok_loop(s, next, n, cons([8], acc))
+        elif al_equal(__xar_case_k, 34):
+            res = xae_scan_str(s, next, n, next, None, 34)
             return xae_tok_loop(s, head(res), n, cons(cons(4, tail(res)), acc))
-        elif al_num_eq(cc, 124):
-            res = xae_scan_str(s, al_wrap((idx + 1)), n, al_wrap((idx + 1)), None, 124)
+        elif al_equal(__xar_case_k, 124):
+            res = xae_scan_str(s, next, n, next, None, 124)
             return xae_tok_loop(s, head(res), n, cons(cons(10, tail(res)), acc))
         else:
-            end = xae_scan_atom(s, idx, n)
-            return xae_tok_loop(s, end, n, cons(cons(5, al_sub(s, idx, end)), acc))
+            return xae_tok_atom(s, idx, next, n, acc)
+
+# Scans the remaining bytes of a bare atom with the runtime reader's delimiter set.
+# local
+def xae_tok_atom(s: str, idx: int, next: int, n: int, acc: XaeTaggedList) -> XaeTaggedList:
+    end = bytes_scan_atom(s, next)
+    return xae_tok_loop(s, end, n, cons(cons(5, al_sub(s, idx, end)), acc))
 
 # Checks whether every byte in a string slice is an ASCII decimal digit.
 def xae_all_digits(s: str, idx: int, n: int) -> bool:
@@ -1242,18 +1217,25 @@ def xae_fl_lit_p(s: str) -> bool:
             e3 = xae_fl_exp_end(s, e2, n)
             return ((dot if al_truthy(dot) else al_bool((e3 > e2))) if al_equal(e3, n) else None)
 
-# Converts a bare atom token into nil, t, Fixnum/BigInt, f64, dotted-pair sentinel, or symbol.
+# Classifies numbers only when the first byte can start one, without lowercasing ordinary symbols.
+# local
 def xae_parse_atom(s: str):
-    low = string_downcase(s)
-    if al_equal(low, "nil"):
-        return None
-    elif al_equal(low, "t"):
+    n = al_len(s)
+    cc = (al_at(s, 0) if (n > 0) else 0)
+    if (al_num_eq(n, 1) and (al_num_eq(cc, 116) or al_num_eq(cc, 84))):
         return True
-    elif al_truthy(xae_is_int_str(s)):
-        return al_int(s)
-    elif al_truthy(xae_fl_lit_p(s)):
-        return f64(s)
-    elif al_equal(s, "."):
+    elif (al_num_eq(n, 3) and
+        (al_num_eq(cc, 110) or al_num_eq(cc, 78)) and
+        al_equal(string_downcase(s), "nil")):
+        return None
+    elif (al_num_eq(cc, 45) or al_num_eq(cc, 43) or ((cc >= 48) and (cc <= 57))):
+        if al_truthy(xae_is_int_str(s)):
+            return al_int(s)
+        elif al_truthy(xae_fl_lit_p(s)):
+            return f64(s)
+        else:
+            return string_to_symbol(s)
+    elif (al_num_eq(n, 1) and al_num_eq(cc, 46)):
         return xae_dot_marker()
     else:
         return string_to_symbol(s)
@@ -1388,17 +1370,14 @@ def xae_intern_toks(toks: XaeTaggedList, m: dict[Any, Any], acc: XaeTaggedList) 
         if al_num_eq(kind, 4):
             hit = m.get(val)
             if (hit is None):
-                return xae_intern_toks(tail(toks), map_put(m, val, [val]), cons(tok, acc))
+                return xae_intern_toks(tail(toks), map_put(m, val, val), cons(tok, acc))
             else:
-                return xae_intern_toks(tail(toks), m, cons(cons(4, head(hit)), acc))
+                return xae_intern_toks(tail(toks), m, cons(cons(4, hit), acc))
         elif (al_num_eq(kind, 5) and (al_len(val) >= 19) and al_truthy(xae_is_int_str(val))):
-            n = al_int(val)
             key = [sym("big"), val]
             hit = m.get(key)
-            if (hit is None):
-                return xae_intern_toks(tail(toks), map_put(m, key, [n]), cons(cons(4, n), acc))
-            else:
-                return xae_intern_toks(tail(toks), m, cons(cons(4, head(hit)), acc))
+            n = (al_int(val) if (hit is None) else hit)
+            return xae_intern_toks(tail(toks), (map_put(m, key, n) if (hit is None) else m), cons(cons(4, n), acc))
         else:
             return xae_intern_toks(tail(toks), m, cons(tok, acc))
 

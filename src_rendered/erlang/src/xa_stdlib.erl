@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_std_lparen/0, xa_std_rparen/0, xa_std_join_pass/2, xa_std_join_chunks/1, xa_std_join_rev/1, xa_std_spaces_loop/2, xa_std_spaces/1, xa_std_list_len_loop/2, xa_std_proper_list_p/1, xa_std_esc_char/2, xa_std_esc_run/3, xa_std_esc_loop/4, xa_std_escape_str/1, xa_std_is_quote_form/1, xa_std_collect_list/2, xa_std_push_rev_elems/2, xa_std_fmt_pair/5, xa_std_fmt_pair_tail/2, xa_std_fmt_loop/4, xa_std_format_sexp/1, xa_std_push_pretty_rev/4, xa_std_fmt_defun_flat/2, xa_std_pr_defun/6, xa_std_pr_params/3, xa_std_pr_let/6, xa_std_pr_if/6, xa_std_pr_if_alt/4, xa_std_pr_block/7, xa_std_pr_while/6, xa_std_pr_dispatch/6, xa_std_pr_loop/4, xa_std_format_prog_loop/4, xa_std_format_program/1, xa_std_is_ws/1, xa_std_is_delim/1, xa_std_skip_comment/3, xa_std_scan_atom/3, xa_std_unesc/1, xa_std_scan_run/4, xa_std_scan_str/5, xa_std_scan_str_esc/5, xa_std_read_delimited/4, xa_std_tok_str/3, xa_std_tok_bar/3, xa_std_tok_comment/3, xa_std_unclosed_token/1, xa_std_tok_loop/4, xa_std_all_digits/3, xa_std_is_int_str/1, xa_std_fl_exp_end/3, xa_std_fl_lit_p/1, xa_std_parse_atom/4, xa_std_wrap_quotes/2, xa_std_dot_marker/0, xa_std_dot_p/1, xa_std_undot/1, xa_std_fix_dots/2, xa_std_build_list_rev/2, xa_std_dot_penult_p/1, xa_std_close_list/1, xa_std_close_vec/1, xa_std_close_frame/2, xa_std_parse_end/3, xa_std_attach/8, xa_std_parse_rparen/7, xa_std_parse_delimited/8, xa_std_parse_loop/7, xa_std_parse_lisp_try/1, xa_std_parse_lisp/1, xa_std_sym_bad_char/1, xa_std_sym_scan/3, xa_std_sym_needs_bar/1, xa_std_sym_bar_run/3, xa_std_sym_bar_esc/4, xa_std_sym_repr/1, xa_std_pow/3, xa_std_f_two64/0, xa_std_bitlen_lo/2, xa_std_bitlen/3, xa_std_nd_scaled/3, xa_std_f64_ldexp/2, xa_std_f64_build/3, xa_std_f64_round/4, xa_std_f64_from_ratio/3, xa_std_f64_conv/4, xa_std_f64_skipws/3, xa_std_f64_scan_digits/3, xa_std_f64_exp_val/4, xa_std_f64_exp/3, xa_std_f64_lead0/3, xa_std_f64_any_nz/3, xa_std_f64_from_digits/4, xa_std_f64_parse/1, xa_std_jx_hex/1, xa_std_jx_u00/1, xa_std_jx_cont/3, xa_std_jx_in/5, xa_std_jx_seq4/4, xa_std_jx_seq3/4, xa_std_jx_seq/4, xa_std_jx_ascii/3, xa_std_jx_loop/4, xa_std_json_str/1, xa_std_f64v_name_p/1, xa_std_kr_tail/1, xa_std_kr/1, xa_std_cmp_num/2, xa_std_cmp_f64/2, xa_std_cmp_str_loop/4, xa_std_cmp_str_u32/4, xa_std_cmp_str/2, xa_std_pk_loop/5, xa_std_pk_cmp/3, xa_std_atom_cmp/3, xa_std_push_elems/4, xa_std_map_vals/3, xa_std_kcmp_vec/5, xa_std_kcmp_map/3, xa_std_fv_loop/5, xa_std_fv_cmp/3, xa_std_kcmp_raw/4, xa_std_kcmp_step/4, xa_std_kcmp_loop/1, xa_std_deco/1, xa_std_dcmp_aux/3, xa_std_dcmp/2, xa_std_ms_rev_onto/2, xa_std_ms_merge/4, xa_std_ms_pass/3, xa_std_undeco_rev/2, xa_std_ms_loop/2, xa_std_ms_singles/2, xa_std_ms_pairs/2, xa_std_sort_decorated/1, xa_std_all_str_p/1, xa_std_sort2/3, xa_std_sort3_str/4, xa_std_sort3_str_desc/3, xa_std_sort4_str/4, xa_std_sort4_str_desc/4, xa_std_sms_merge_asc/3, xa_std_sms_merge_desc/3, xa_std_sms_pass_asc/2, xa_std_sms_pass_desc/2, xa_std_sms_loop/2, xa_std_sms_runs4/2, xa_std_sort_str_keys/5, xa_std_sort_keys/1]).
+-export([xa_std_lparen/0, xa_std_rparen/0, xa_std_join_pass/2, xa_std_join_chunks/1, xa_std_join_rev/1, xa_std_spaces_loop/2, xa_std_spaces/1, xa_std_list_len_loop/2, xa_std_proper_list_p/1, xa_std_esc_char/2, xa_std_esc_run/3, xa_std_esc_loop/4, xa_std_escape_str/1, xa_std_is_quote_form/1, xa_std_collect_list/2, xa_std_push_rev_elems/2, xa_std_fmt_pair/5, xa_std_fmt_pair_tail/2, xa_std_fmt_loop/4, xa_std_format_sexp/1, xa_std_push_pretty_rev/4, xa_std_fmt_defun_flat/2, xa_std_pr_defun/6, xa_std_pr_params/3, xa_std_pr_let/6, xa_std_pr_if/6, xa_std_pr_if_alt/4, xa_std_pr_block/7, xa_std_pr_while/6, xa_std_pr_dispatch/6, xa_std_pr_loop/4, xa_std_format_prog_loop/4, xa_std_format_program/1, xa_std_is_ws/1, xa_std_is_delim/1, xa_std_skip_comment/3, xa_std_scan_atom/3, xa_std_unesc/1, xa_std_scan_run/4, xa_std_scan_str/5, xa_std_scan_str_esc/5, xa_std_read_delimited/4, xa_std_tok_str/3, xa_std_tok_bar/3, xa_std_tok_comment/3, xa_std_unclosed_token/1, xa_std_tok_loop/4, xa_std_all_digits/3, xa_std_is_int_str/1, xa_std_fl_exp_end/3, xa_std_fl_lit_p/1, xa_std_parse_atom/4, xa_std_wrap_quotes/2, xa_std_dot_marker/0, xa_std_dot_p/1, xa_std_undot/1, xa_std_fix_dots/2, xa_std_build_list_rev/2, xa_std_dot_penult_p/1, xa_std_close_list/1, xa_std_close_vec/1, xa_std_close_frame/2, xa_std_parse_end/3, xa_std_attach/8, xa_std_parse_rparen/7, xa_std_parse_delimited/8, xa_std_parse_loop/7, xa_std_parse_lisp_try/1, xa_std_parse_lisp/1, xa_std_sym_bad_char/1, xa_std_sym_scan/3, xa_std_sym_needs_bar/1, xa_std_sym_bar_run/3, xa_std_sym_bar_esc/4, xa_std_sym_repr/1, xa_std_pow/3, xa_std_f_two64/0, xa_std_bitlen_lo/2, xa_std_bitlen/3, xa_std_nd_scaled/3, xa_std_f64_ldexp/2, xa_std_f64_build/3, xa_std_f64_round/4, xa_std_f64_from_ratio/3, xa_std_f64_conv/4, xa_std_f64_skipws/3, xa_std_f64_scan_digits/3, xa_std_f64_exp_val/4, xa_std_f64_exp/3, xa_std_f64_lead0/3, xa_std_f64_any_nz/3, xa_std_f64_from_digits/4, xa_std_f64_parse/1, xa_std_jx_hex/1, xa_std_jx_u00/1, xa_std_jx_cont/3, xa_std_jx_in/5, xa_std_jx_seq4/4, xa_std_jx_seq3/4, xa_std_jx_seq/4, xa_std_jx_ascii/3, xa_json_ascii_end/3, xa_std_jx_loop/4, xa_std_json_str/1, xa_std_f64v_name_p/1, xa_std_kr_tail/1, xa_std_kr/1, xa_std_cmp_num/2, xa_std_cmp_f64/2, xa_std_cmp_str_loop/4, xa_std_cmp_str_u32/4, xa_std_cmp_str/2, xa_std_pk_loop/5, xa_std_pk_cmp/3, xa_std_atom_cmp/3, xa_std_push_elems/4, xa_std_map_vals/3, xa_std_kcmp_vec/5, xa_std_kcmp_map/3, xa_std_fv_loop/5, xa_std_fv_cmp/3, xa_std_kcmp_raw/4, xa_std_kcmp_step/4, xa_std_kcmp_loop/1, xa_std_deco/1, xa_std_dcmp_aux/3, xa_std_dcmp/2, xa_std_ms_rev_onto/2, xa_std_ms_merge/4, xa_std_ms_pass/3, xa_std_undeco_rev/2, xa_std_ms_loop/2, xa_std_ms_singles/2, xa_std_ms_pairs/2, xa_std_sort_decorated/1, xa_std_all_str_p/1, xa_std_sort2/3, xa_std_sort3_str/4, xa_std_sort3_str_desc/3, xa_std_sort4_str/4, xa_std_sort4_str_desc/4, xa_std_sms_merge_asc/3, xa_std_sms_merge_desc/3, xa_std_sms_pass_asc/2, xa_std_sms_pass_desc/2, xa_std_sms_loop/2, xa_std_sms_runs4/2, xa_std_sort_str_keys/5, xa_std_sort_keys/1]).
 
 %% Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
 xa_std_lparen() ->
@@ -574,6 +574,7 @@ xa_std_tok_loop(S, Idx, N, Msg) ->
     end.
 
 %% Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
+% -spec xa_std_all_digits(string(), integer(), integer()) -> boolean().
 xa_std_all_digits(S, Idx, N) ->
     case (Idx >= N) of
         true -> true;
@@ -586,16 +587,20 @@ xa_std_all_digits(S, Idx, N) ->
     end.
 
 %% Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
+% -spec xa_std_is_int_str(string()) -> boolean().
 xa_std_is_int_str(S) ->
     N = al_len(S),
-    case (N =:= 0) of
-        true -> nil;
-        false ->
-            C0 = char_code(string_ref(S, 0)),
-            case ((C0 =:= 45) andalso (N > 1)) of
-                true -> xa_std_all_digits(S, 1, N);
-                false -> xa_std_all_digits(S, 0, N)
-            end
+    case (N > 0) of
+        true ->
+            xa_std_all_digits(
+                S,
+                case ((N > 1) andalso (al_at(S, 0) =:= 45)) of
+                    true -> 1;
+                    false -> 0
+                end,
+                N
+            );
+        false -> nil
     end.
 
 %% ---- f64 literal syntax ----
@@ -1346,20 +1351,36 @@ xa_std_jx_ascii(S, I, C) ->
         end
     end.
 
-%% Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx.
+%% Scans a run of ordinary ASCII for the compiler's JSON writer, outside the embedded stdlib interface.
+% -spec xa_json_ascii_end(string(), integer(), integer()) -> integer().
+xa_json_ascii_end(S, I, N) ->
+    case (I >= N) of
+        true -> I;
+        false ->
+            C = al_at(S, I),
+            case ((C < 32) orelse (C >= 128) orelse (C =:= 34) orelse (C =:= 92)) of
+                true -> I;
+                false -> xa_json_ascii_end(S, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Walks string bytes, preserving valid multi-byte UTF-8 and escaping control or invalid bytes as \u00xx.
 xa_std_jx_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> xa_std_join_rev(Acc);
         false ->
             C = al_at(S, I),
-            case (C < 128) of
-                true -> xa_std_jx_loop(S, al_wrap((I + 1)), N, al_cons(xa_std_jx_ascii(S, I, C), Acc));
-                false ->
-                    K = xa_std_jx_seq(S, I, N, C),
+            case ((C >= 32) andalso (C < 128) andalso (not (C =:= 34)) andalso (not (C =:= 92))) of
+                true -> End = xa_json_ascii_end(S, al_wrap((I + 1)), N),
+                xa_std_jx_loop(S, End, N, al_cons(al_sub(S, I, End), Acc));
+                false -> case (C < 128) of
+                    true -> xa_std_jx_loop(S, al_wrap((I + 1)), N, al_cons(xa_std_jx_ascii(S, I, C), Acc));
+                    false -> K = xa_std_jx_seq(S, I, N, C),
                     case (K > 0) of
                         true -> xa_std_jx_loop(S, al_wrap((I + K)), N, al_cons(al_sub(S, I, al_wrap((I + K))), Acc));
                         false -> xa_std_jx_loop(S, al_wrap((I + 1)), N, al_cons(xa_std_jx_u00(C), Acc))
                     end
+                end
             end
     end.
 
@@ -1748,28 +1769,20 @@ xa_std_deco(K) ->
     end
 end, K)].
 
-%% Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
+%% Dispatches using the ranks already computed when decorating the keys.
+% -spec xa_std_dcmp_aux(integer(), any(), any()) -> integer().
 xa_std_dcmp_aux(R, X, Y) ->
     A = al_car(al_cdr(X)),
     B = al_car(al_cdr(Y)),
-    case (R =:= 2) of
+    case ((R =:= 2) orelse (R =:= 3) orelse (R =:= 8) orelse (R =:= 10)) of
         true -> xa_std_cmp_str(A, B);
         false -> case (R =:= 0) of
             true -> xa_std_cmp_num(A, B);
-            false -> case (R =:= 3) of
-                true -> xa_std_cmp_str(A, B);
-                false -> case (R =:= 1) of
-                    true -> xa_std_cmp_f64(A, B);
-                    false -> case (R =:= 4) of
-                        true -> 0;
-                        false -> case (R =:= 8) of
-                            true -> xa_std_cmp_str(A, B);
-                            false -> case (R =:= 10) of
-                                true -> xa_std_cmp_str(A, B);
-                                false -> xa_std_kcmp_loop([al_cons(al_cdr(al_cdr(X)), al_cdr(al_cdr(Y)))])
-                            end
-                        end
-                    end
+            false -> case (R =:= 1) of
+                true -> xa_std_cmp_f64(A, B);
+                false -> case (R =:= 4) of
+                    true -> 0;
+                    false -> xa_std_kcmp_step(R, A, B, nil)
                 end
             end
         end
