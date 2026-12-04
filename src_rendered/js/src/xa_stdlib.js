@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 149 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -667,6 +667,7 @@ function xaStdTokLoop(s, idx, n, msg) {
 }
 
 /** Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'. */
+/** @param {string} s @param {bigint} idx @param {bigint} n @returns {boolean} */
 function xaStdAllDigits(s, idx, n) {
   if ((idx >= n)) {
     return true;
@@ -681,18 +682,10 @@ function xaStdAllDigits(s, idx, n) {
 }
 
 /** Recognizes base-10 integer literals (optional leading '-' followed by one or more digits). */
+/** @param {string} s @returns {boolean} */
 function xaStdIsIntStr(s) {
   const n = al_len(s);
-  if (al_equal(n, 0n)) {
-    return null;
-  } else {
-    const c0 = charCode(stringRef(s, 0n));
-    if ((al_equal(c0, 45n) && (n > 1n))) {
-      return xaStdAllDigits(s, 1n, n);
-    } else {
-      return xaStdAllDigits(s, 0n, n);
-    }
-  }
+  return ((n > 0n) ? xaStdAllDigits(s, (((n > 1n) && (al_at(s, 0n) === 45n)) ? 1n : 0n), n) : null);
 }
 
 /**
@@ -1372,13 +1365,31 @@ function xaStdJxAscii(s, i, c) {
   }
 }
 
-/** Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx. */
+/** Scans a run of ordinary ASCII for the compiler's JSON writer, outside the embedded stdlib interface. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xaJsonAsciiEnd(s, i, n) {
+  if ((i >= n)) {
+    return i;
+  } else {
+    const c = al_at(s, i);
+    if (((c < 32n) || (c >= 128n) || (c === 34n) || (c === 92n))) {
+      return i;
+    } else {
+      return xaJsonAsciiEnd(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Walks string bytes, preserving valid multi-byte UTF-8 and escaping control or invalid bytes as \u00xx. */
 function xaStdJxLoop(s, i, n, acc) {
   if ((i >= n)) {
     return xaStdJoinRev(acc);
   } else {
     const c = al_at(s, i);
-    if ((c < 128n)) {
+    if (((c >= 32n) && (c < 128n) && (!(c === 34n)) && (!(c === 92n)))) {
+      const end = xaJsonAsciiEnd(s, al_wrap((i + 1n)), n);
+      return xaStdJxLoop(s, end, n, cons(al_sub(s, i, end), acc));
+    } else if ((c < 128n)) {
       return xaStdJxLoop(s, al_wrap((i + 1n)), n, cons(xaStdJxAscii(s, i, c), acc));
     } else {
       const k = xaStdJxSeq(s, i, n, c);
@@ -1752,26 +1763,21 @@ function xaStdDeco(k) {
   );
 }
 
-/** Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop. */
+/** Dispatches using the ranks already computed when decorating the keys. */
+/** @param {bigint} r @returns {bigint} */
 function xaStdDcmpAux(r, x, y) {
   const a = head(tail(x));
   const b = head(tail(y));
-  if ((r === 2n)) {
+  if (((r === 2n) || (r === 3n) || (r === 8n) || (r === 10n))) {
     return xaStdCmpStr(a, b);
   } else if ((r === 0n)) {
     return xaStdCmpNum(a, b);
-  } else if ((r === 3n)) {
-    return xaStdCmpStr(a, b);
   } else if ((r === 1n)) {
     return xaStdCmpF64(a, b);
   } else if ((r === 4n)) {
     return 0n;
-  } else if ((r === 8n)) {
-    return xaStdCmpStr(a, b);
-  } else if ((r === 10n)) {
-    return xaStdCmpStr(a, b);
   } else {
-    return xaStdKcmpLoop([cons(tail(tail(x)), tail(tail(y)))]);
+    return xaStdKcmpStep(r, a, b, null);
   }
 }
 

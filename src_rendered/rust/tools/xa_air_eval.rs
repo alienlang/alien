@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 469 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 470 fns, 0 structs | 28 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4437,6 +4437,23 @@ pub fn xaire_parse_dsts(dst_form: Val) -> XaaeParseRes {
     }
 }
 
+/// Cache the opcode for case dispatch while retaining the spelling for traps and sub-operations.
+// local
+fn xaire_inst_tag(head_2: Val, op: Option<String>) -> Val {
+    if symbolp(head_2) {
+        head_2
+    } else if op.is_none() {
+        None
+    } else {
+        let tag = string_to_symbol(op);
+        if (tag.to_string() == op) {
+            tag
+        } else {
+            None
+        }
+    }
+}
+
 /// Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
 pub fn xaire_parse_inst(form: Val) -> XaaeParseRes {
     if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)))) {
@@ -4464,7 +4481,7 @@ pub fn xaire_parse_inst(form: Val) -> XaaeParseRes {
                         cr
                     } else {
                         let ci = tail(cr);
-                        xaire_ok(vec![sym("inst"), tail(dr), op, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
+                        xaire_ok(vec![xaire_inst_tag(head(opform), op), tail(dr), op, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
                     }
                 }
             }
@@ -4480,7 +4497,7 @@ pub fn xaire_parse_inst(form: Val) -> XaaeParseRes {
                 cr
             } else {
                 let ci = tail(cr);
-                xaire_ok(vec![sym("inst"), None, hd, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
+                xaire_ok(vec![xaire_inst_tag(head(form), hd), None, hd, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
             }
         }
     }
@@ -10745,7 +10762,8 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
     let chkf = xaire_st_chkf(st);
     let mdata = xaire_st_data(st);
     let fmap = xaire_st_fmap(st);
-    if (op == "h.const") {
+    let __xar_case_k = head(inst);
+    if __xar_case_k == sym("h.const") {
         if args.is_none() {
             (None, vec![sym("trap"), "arity", "h.const expects 1 arg"])
         } else {
@@ -10779,7 +10797,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.null?") {
+    } else if __xar_case_k == sym("h.null?") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.null? expects 1 arg"])
         } else {
@@ -10800,7 +10818,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.is") {
+    } else if __xar_case_k == sym("h.is") {
         if ((xaire_list_len(args) < 2) || (!(al_eq(head(nth(0, args)), sym("imm-kind"))))) {
             (None, vec![sym("trap"), "arity", "h.is expects kind and val"])
         } else {
@@ -10822,7 +10840,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.check") {
+    } else if __xar_case_k == sym("h.check") {
         if ((xaire_list_len(args) < 2) || (!(al_eq(head(nth(0, args)), sym("imm-kind"))))) {
             (None, vec![sym("trap"), "arity", "h.check expects kind and val"])
         } else {
@@ -10846,7 +10864,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.refine") {
+    } else if __xar_case_k == sym("h.refine") {
         if ((xaire_list_len(args) < 2) || (!(al_eq(head(nth(1, args)), sym("imm-fact"))))) {
             (None, vec![sym("trap"), "arity", "h.refine expects val and fact"])
         } else {
@@ -10872,7 +10890,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "h.add") || (op == "h.sub") || (op == "h.mul") || (op == "h.div") || (op == "h.mod")) {
+    } else if __xar_case_k == sym("h.add") || __xar_case_k == sym("h.sub") || __xar_case_k == sym("h.mul") || __xar_case_k == sym("h.div") || __xar_case_k == sym("h.mod") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
@@ -10903,16 +10921,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "h.fx.add") ||
-        (op == "h.fx.sub") ||
-        (op == "h.fx.mul") ||
-        (op == "h.fx.div") ||
-        (op == "h.fx.mod") ||
-        (op == "h.fx.and") ||
-        (op == "h.fx.or") ||
-        (op == "h.fx.xor") ||
-        (op == "h.fx.shl") ||
-        (op == "h.fx.shr")) {
+    } else if __xar_case_k == sym("h.fx.add") || __xar_case_k == sym("h.fx.sub") || __xar_case_k == sym("h.fx.mul") || __xar_case_k == sym("h.fx.div") || __xar_case_k == sym("h.fx.mod") || __xar_case_k == sym("h.fx.and") || __xar_case_k == sym("h.fx.or") || __xar_case_k == sym("h.fx.xor") || __xar_case_k == sym("h.fx.shl") || __xar_case_k == sym("h.fx.shr") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
@@ -10938,19 +10947,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "h.lt") ||
-        (op == "h.le") ||
-        (op == "h.gt") ||
-        (op == "h.ge") ||
-        (op == "h.num.eq") ||
-        (op == "h.fx.eq") ||
-        (op == "h.fx.lt") ||
-        (op == "h.fx.le") ||
-        (op == "h.fx.gt") ||
-        (op == "h.fx.ge") ||
-        (op == "h.eq") ||
-        (op == "h.ne") ||
-        (op == "h.equal")) {
+    } else if __xar_case_k == sym("h.lt") || __xar_case_k == sym("h.le") || __xar_case_k == sym("h.gt") || __xar_case_k == sym("h.ge") || __xar_case_k == sym("h.num.eq") || __xar_case_k == sym("h.fx.eq") || __xar_case_k == sym("h.fx.lt") || __xar_case_k == sym("h.fx.le") || __xar_case_k == sym("h.fx.gt") || __xar_case_k == sym("h.fx.ge") || __xar_case_k == sym("h.eq") || __xar_case_k == sym("h.ne") || __xar_case_k == sym("h.equal") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
@@ -10976,7 +10973,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.f64.box") {
+    } else if __xar_case_k == sym("h.f64.box") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.f64.box expects 1 arg"])
         } else {
@@ -10998,7 +10995,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.f64.unbox") {
+    } else if __xar_case_k == sym("h.f64.unbox") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.f64.unbox expects 1 arg"])
         } else {
@@ -11024,7 +11021,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.cons") {
+    } else if __xar_case_k == sym("h.cons") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "h.cons expects 2 args"])
         } else {
@@ -11041,7 +11038,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "h.car") || (op == "h.cdr")) {
+    } else if __xar_case_k == sym("h.car") || __xar_case_k == sym("h.cdr") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 1 arg")])
         } else {
@@ -11072,7 +11069,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.vec.new") {
+    } else if __xar_case_k == sym("h.vec.new") {
         let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
         if ok.is_none() {
             (None, vals)
@@ -11085,7 +11082,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
             }
         }
-    } else if (op == "h.vec.len") {
+    } else if __xar_case_k == sym("h.vec.len") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.vec.len expects 1 arg"])
         } else {
@@ -11129,7 +11126,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.vec.ref") {
+    } else if __xar_case_k == sym("h.vec.ref") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "h.vec.ref expects 2 args"])
         } else {
@@ -11210,7 +11207,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "h.vec.set") || (op == "h.vec.set.reuse")) {
+    } else if __xar_case_k == sym("h.vec.set") || __xar_case_k == sym("h.vec.set.reuse") {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 3 args")])
         } else {
@@ -11253,7 +11250,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.str.len") {
+    } else if __xar_case_k == sym("h.str.len") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.str.len expects 1 arg"])
         } else {
@@ -11276,7 +11273,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.str.byte") {
+    } else if __xar_case_k == sym("h.str.byte") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "h.str.byte expects 2 args"])
         } else {
@@ -11304,7 +11301,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.str.cat") {
+    } else if __xar_case_k == sym("h.str.cat") {
         let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
         if ok.is_none() {
             (None, vals)
@@ -11324,7 +11321,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.map.get") {
+    } else if __xar_case_k == sym("h.map.get") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "h.map.get expects 2 args"])
         } else {
@@ -11357,7 +11354,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "h.map.put") || (op == "h.map.put.reuse")) {
+    } else if __xar_case_k == sym("h.map.put") || __xar_case_k == sym("h.map.put.reuse") {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 3 args")])
         } else {
@@ -11391,7 +11388,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.rev.reuse") {
+    } else if __xar_case_k == sym("h.rev.reuse") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"])
         } else {
@@ -11414,7 +11411,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.struct.new") {
+    } else if __xar_case_k == sym("h.struct.new") {
         let has_k = (pairp(args) && al_eq(head(nth(0, args)), sym("imm-kind")));
         let kname = (if al_truthy(has_k) { nth(1, nth(0, args)) } else { "vec" });
         let fargs = (if al_truthy(has_k) { tail(args) } else { args });
@@ -11430,7 +11427,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
             }
         }
-    } else if (op == "h.struct.get") {
+    } else if __xar_case_k == sym("h.struct.get") {
         let has_k = (pairp(args) && al_eq(head(nth(0, args)), sym("imm-kind")));
         let kname = (if al_truthy(has_k) { nth(1, nth(0, args)) } else { None });
         let rem = (if al_truthy(has_k) { tail(args) } else { args });
@@ -11481,7 +11478,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.clo.new") {
+    } else if __xar_case_k == sym("h.clo.new") {
         if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
             (None, vec![sym("trap"), "arity", "h.clo.new expects closure fn name"])
         } else {
@@ -11511,7 +11508,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.catch.enter") {
+    } else if __xar_case_k == sym("h.catch.enter") {
         if ((xaire_list_len(args) < 1) || (!(al_eq(head(nth(0, args)), sym("blk-ref"))))) {
             (None, vec![sym("trap"), "arity", "h.catch.enter expects handler block"])
         } else {
@@ -11551,7 +11548,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 ])
             }
         }
-    } else if (op == "h.catch.exit") {
+    } else if __xar_case_k == sym("h.catch.exit") {
         let kstk = xaire_st_kstk(st);
         if (kstk.is_none() || (!(nth(0, head(kstk)) == xaire_st_cfid(st)))) {
             (None, vec![sym("trap"), "user", "h.catch.exit without active catch frame in current call"])
@@ -11595,7 +11592,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.arena.enter") {
+    } else if __xar_case_k == sym("h.arena.enter") {
         let nastk = cons(cons(ngen, xaire_st_cfid(st)), astk);
         (true, vec![
             fn_,
@@ -11621,7 +11618,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             st[20],
             st[21]
         ])
-    } else if (op == "h.arena.exit") {
+    } else if __xar_case_k == sym("h.arena.exit") {
         if (astk.is_none() || (!(tail(head(astk)) == xaire_st_cfid(st)))) {
             (None, vec![sym("trap"), "user", "h.arena.exit without active arena in current frame"])
         } else {
@@ -11682,7 +11679,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.fuel") {
+    } else if __xar_case_k == sym("h.fuel") {
         let (ok1, amt) = if args.is_none() {
     (true, 1)
 } else {
@@ -11736,7 +11733,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 ])
             }
         }
-    } else if (op == "h.case") {
+    } else if __xar_case_k == sym("h.case") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.case expects scrutinee"])
         } else {
@@ -11757,7 +11754,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "call") || (op == "call.u")) {
+    } else if __xar_case_k == sym("call") || __xar_case_k == sym("call.u") {
         if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
             (None, vec![sym("trap"), "arity", concat(op, " expects callee")])
         } else {
@@ -11774,7 +11771,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "call.clo") {
+    } else if __xar_case_k == sym("call.clo") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "call.clo expects closure"])
         } else {
@@ -11785,7 +11782,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
             }
         }
-    } else if (op == "call.rt") {
+    } else if __xar_case_k == sym("call.rt") {
         if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
             (None, vec![sym("trap"), "arity", "call.rt expects runtime fn"])
         } else {
@@ -11833,7 +11830,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.mv.call") {
+    } else if __xar_case_k == sym("h.mv.call") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.mv.call expects target"])
         } else {
@@ -11860,22 +11857,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "l.add") ||
-        (op == "l.sub") ||
-        (op == "l.mul") ||
-        (op == "l.and") ||
-        (op == "l.or") ||
-        (op == "l.xor") ||
-        (op == "l.shl") ||
-        (op == "l.shr") ||
-        (op == "l.sar") ||
-        (op == "l.sdiv") ||
-        (op == "l.udiv") ||
-        (op == "l.srem") ||
-        (op == "l.urem") ||
-        (op == "l.mulh") ||
-        (op == "l.umulh") ||
-        (op == "l.rotr32")) {
+    } else if __xar_case_k == sym("l.add") || __xar_case_k == sym("l.sub") || __xar_case_k == sym("l.mul") || __xar_case_k == sym("l.and") || __xar_case_k == sym("l.or") || __xar_case_k == sym("l.xor") || __xar_case_k == sym("l.shl") || __xar_case_k == sym("l.shr") || __xar_case_k == sym("l.sar") || __xar_case_k == sym("l.sdiv") || __xar_case_k == sym("l.udiv") || __xar_case_k == sym("l.srem") || __xar_case_k == sym("l.urem") || __xar_case_k == sym("l.mulh") || __xar_case_k == sym("l.umulh") || __xar_case_k == sym("l.rotr32") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
@@ -11907,11 +11889,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "l.add.ovf") ||
-        (op == "l.sub.ovf") ||
-        (op == "l.mul.ovf") ||
-        (op == "l.add.c") ||
-        (op == "l.sub.c")) {
+    } else if __xar_case_k == sym("l.add.ovf") || __xar_case_k == sym("l.sub.ovf") || __xar_case_k == sym("l.mul.ovf") || __xar_case_k == sym("l.add.c") || __xar_case_k == sym("l.sub.c") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
@@ -11942,12 +11920,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "l.not") ||
-        (op == "l.neg") ||
-        (op == "l.popcnt") ||
-        (op == "l.clz") ||
-        (op == "l.ctz") ||
-        (op == "l.bswap")) {
+    } else if __xar_case_k == sym("l.not") || __xar_case_k == sym("l.neg") || __xar_case_k == sym("l.popcnt") || __xar_case_k == sym("l.clz") || __xar_case_k == sym("l.ctz") || __xar_case_k == sym("l.bswap") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 1 arg")])
         } else {
@@ -11971,16 +11944,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "l.eq") ||
-        (op == "l.ne") ||
-        (op == "l.lt") ||
-        (op == "l.le") ||
-        (op == "l.gt") ||
-        (op == "l.ge") ||
-        (op == "l.ult") ||
-        (op == "l.ule") ||
-        (op == "l.ugt") ||
-        (op == "l.uge")) {
+    } else if __xar_case_k == sym("l.eq") || __xar_case_k == sym("l.ne") || __xar_case_k == sym("l.lt") || __xar_case_k == sym("l.le") || __xar_case_k == sym("l.gt") || __xar_case_k == sym("l.ge") || __xar_case_k == sym("l.ult") || __xar_case_k == sym("l.ule") || __xar_case_k == sym("l.ugt") || __xar_case_k == sym("l.uge") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
@@ -12007,7 +11971,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.select") {
+    } else if __xar_case_k == sym("l.select") {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", "l.select expects 3 args"])
         } else {
@@ -12024,7 +11988,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "l.zext") || (op == "l.sext") || (op == "l.trunc")) {
+    } else if __xar_case_k == sym("l.zext") || __xar_case_k == sym("l.sext") || __xar_case_k == sym("l.trunc") {
         let dty = (if pairp(dsts) { nth(1, head(dsts)) } else { "i64" });
         let mr = xaire_extract_mty_and_rest(args, dty);
         let mty = head(mr);
@@ -12054,7 +12018,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.bitcast") {
+    } else if __xar_case_k == sym("l.bitcast") {
         let dty = (if pairp(dsts) { nth(1, head(dsts)) } else { "i64" });
         let mr = xaire_extract_mty_and_rest(args, dty);
         let mty = head(mr);
@@ -12140,7 +12104,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.val.bits") {
+    } else if __xar_case_k == sym("l.val.bits") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.val.bits expects 1 operand"])
         } else {
@@ -12176,7 +12140,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.fix.word") {
+    } else if __xar_case_k == sym("l.fix.word") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.fix.word expects 1 operand"])
         } else {
@@ -12197,16 +12161,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "l.fadd") ||
-        (op == "l.fsub") ||
-        (op == "l.fmul") ||
-        (op == "l.fdiv") ||
-        (op == "l.fsqrt") ||
-        (op == "l.fma") ||
-        (op == "l.cvt.i64.f64") ||
-        (op == "l.cvt.f64.i64") ||
-        (op == "l.cvt.f32.f64") ||
-        (op == "l.cvt.f64.f32")) {
+    } else if __xar_case_k == sym("l.fadd") || __xar_case_k == sym("l.fsub") || __xar_case_k == sym("l.fmul") || __xar_case_k == sym("l.fdiv") || __xar_case_k == sym("l.fsqrt") || __xar_case_k == sym("l.fma") || __xar_case_k == sym("l.cvt.i64.f64") || __xar_case_k == sym("l.cvt.f64.i64") || __xar_case_k == sym("l.cvt.f32.f64") || __xar_case_k == sym("l.cvt.f64.f32") {
         let d0ty = (if pairp(dsts) { nth(1, head(dsts)) } else { "f64" });
         let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
         if ok.is_none() {
@@ -12224,7 +12179,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.fcmp") {
+    } else if __xar_case_k == sym("l.fcmp") {
         let has_p = (pairp(args) && al_eq(head(head(args)), sym("imm-sym")));
         let pred = (if al_truthy(has_p) { nth(1, head(args)) } else { "eq" });
         let rem = (if al_truthy(has_p) { tail(args) } else { args });
@@ -12254,14 +12209,14 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.cycles") {
+    } else if __xar_case_k == sym("l.cycles") {
         let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(xaire_st_cyc(st))], env, facts, chkf, dgen, mem, nth(1, fn_));
         if ok2.is_none() {
             (None, nenv)
         } else {
             (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
         }
-    } else if (op == "l.clo.self") {
+    } else if __xar_case_k == sym("l.clo.self") {
         let cclo = xaire_st_cur_clo(st);
         if cclo.is_none() {
             (None, vec![sym("trap"), "type", "l.clo.self called outside closure invocation"])
@@ -12273,7 +12228,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
             }
         }
-    } else if (op == "l.cpu.has") {
+    } else if __xar_case_k == sym("l.cpu.has") {
         if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
             (None, vec![sym("trap"), "arity", "l.cpu.has expects feature name"])
         } else {
@@ -12285,7 +12240,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
             }
         }
-    } else if (op == "l.ptr.to.i64") {
+    } else if __xar_case_k == sym("l.ptr.to.i64") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"])
         } else {
@@ -12306,7 +12261,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.i64.to.ptr") {
+    } else if __xar_case_k == sym("l.i64.to.ptr") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"])
         } else {
@@ -12327,7 +12282,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.ptr.add") {
+    } else if __xar_case_k == sym("l.ptr.add") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "l.ptr.add expects 2 operands"])
         } else {
@@ -12353,7 +12308,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.val.from.i64") {
+    } else if __xar_case_k == sym("l.val.from.i64") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.val.from.i64 expects 1 operand"])
         } else {
@@ -12374,14 +12329,14 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.hp.get") {
+    } else if __xar_case_k == sym("l.hp.get") {
         let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(xaire_st_hp(st))], env, facts, chkf, dgen, mem, nth(1, fn_));
         if ok2.is_none() {
             (None, nenv)
         } else {
             (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
         }
-    } else if (op == "l.hp.set") {
+    } else if __xar_case_k == sym("l.hp.set") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.hp.set expects 1 operand"])
         } else {
@@ -12397,7 +12352,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.hl.get") {
+    } else if __xar_case_k == sym("l.hl.get") {
         let tc = xaire_st_tc(st);
         let hl0 = tc.get(-1);
         let hl = if numberp(hl0) {
@@ -12418,7 +12373,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         } else {
             (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
         }
-    } else if (op == "l.hl.set") {
+    } else if __xar_case_k == sym("l.hl.set") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.hl.set expects 1 operand"])
         } else {
@@ -12435,7 +12390,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.fp.get") {
+    } else if __xar_case_k == sym("l.fp.get") {
         let fp = (140737488355328 - ((1 + xaire_st_cfid(st)) * 64));
         let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_mk_i64(fp)], env, facts, chkf, dgen, mem, nth(1, fn_));
         if ok2.is_none() {
@@ -12443,7 +12398,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         } else {
             (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
         }
-    } else if (op == "l.sym.addr") {
+    } else if __xar_case_k == sym("l.sym.addr") {
         if ((xaire_list_len(args) < 1) ||
             (!(al_eq(head(nth(0, args)), sym("imm-sym")))) ||
             (!(stringp(nth(1, nth(0, args)))))) {
@@ -12458,7 +12413,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
             }
         }
-    } else if (op == "l.alloca") {
+    } else if __xar_case_k == sym("l.alloca") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.alloca expects 1 operand"])
         } else {
@@ -12488,7 +12443,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "l.icache.flush") {
+    } else if __xar_case_k == sym("l.icache.flush") {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "l.icache.flush expects 2 operands"])
         } else {
@@ -12509,47 +12464,14 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "l.fence") || (op == "l.spin-hint")) {
+    } else if __xar_case_k == sym("l.fence") || __xar_case_k == sym("l.spin-hint") {
         (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), env))
-    } else if (op == "l.sys") {
+    } else if __xar_case_k == sym("l.sys") {
         let sname = (if (pairp(args) && stringp(nth(1, nth(0, args)))) { nth(1, nth(0, args)) } else { "" });
         (None, vec![sym("trap"), "cap", concat("l.sys syscall not permitted in interpreter: ", sname)])
-    } else if ((op == "l.alloc") ||
-        (op == "l.alloc.fill") ||
-        (op == "l.tag") ||
-        (op == "l.addr") ||
-        (op == "l.load") ||
-        (op == "l.load.imm") ||
-        (op == "l.load.vol") ||
-        (op == "l.store") ||
-        (op == "l.loadx") ||
-        (op == "l.storex") ||
-        (op == "l.store.wb") ||
-        (op == "l.memcpy") ||
-        (op == "l.memset") ||
-        (op == "l.tc.load") ||
-        (op == "l.tc.store") ||
-        (op == "l.load.acq") ||
-        (op == "l.load.sc") ||
-        (op == "l.store.rel") ||
-        (op == "l.store.sc") ||
-        (op == "l.cas") ||
-        (op == "l.xchg") ||
-        (op == "l.xadd")) {
+    } else if __xar_case_k == sym("l.alloc") || __xar_case_k == sym("l.alloc.fill") || __xar_case_k == sym("l.tag") || __xar_case_k == sym("l.addr") || __xar_case_k == sym("l.load") || __xar_case_k == sym("l.load.imm") || __xar_case_k == sym("l.load.vol") || __xar_case_k == sym("l.store") || __xar_case_k == sym("l.loadx") || __xar_case_k == sym("l.storex") || __xar_case_k == sym("l.store.wb") || __xar_case_k == sym("l.memcpy") || __xar_case_k == sym("l.memset") || __xar_case_k == sym("l.tc.load") || __xar_case_k == sym("l.tc.store") || __xar_case_k == sym("l.load.acq") || __xar_case_k == sym("l.load.sc") || __xar_case_k == sym("l.store.rel") || __xar_case_k == sym("l.store.sc") || __xar_case_k == sym("l.cas") || __xar_case_k == sym("l.xchg") || __xar_case_k == sym("l.xadd") {
         xaire_eval_l_mem(inst, st)
-    } else if ((op == "v.load") ||
-        (op == "v.store") ||
-        (op == "v.add") ||
-        (op == "v.mul") ||
-        (op == "v.fma") ||
-        (op == "v.broadcast") ||
-        (op == "v.cmpeq") ||
-        (op == "v.movemask") ||
-        (op == "v.reduce") ||
-        (op == "v.or") ||
-        (op == "v.widen") ||
-        (op == "v.extract") ||
-        (op == "v.zeroupper")) {
+    } else if __xar_case_k == sym("v.load") || __xar_case_k == sym("v.store") || __xar_case_k == sym("v.add") || __xar_case_k == sym("v.mul") || __xar_case_k == sym("v.fma") || __xar_case_k == sym("v.broadcast") || __xar_case_k == sym("v.cmpeq") || __xar_case_k == sym("v.movemask") || __xar_case_k == sym("v.reduce") || __xar_case_k == sym("v.or") || __xar_case_k == sym("v.widen") || __xar_case_k == sym("v.extract") || __xar_case_k == sym("v.zeroupper") {
         xaire_eval_simd(inst, st)
     } else {
         (None, vec![sym("trap"), "user", concat("unsupported instruction: ", op)])

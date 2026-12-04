@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -597,7 +597,7 @@ pub fn xa_std_tok_loop(s: String, idx: i64, n: i64, msg: String) -> (Symbol, Val
 }
 
 /// Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
-pub fn xa_std_all_digits(s: Val, idx: Val, n: Val) -> Val {
+pub fn xa_std_all_digits(s: String, idx: i64, n: i64) -> bool {
     if (idx >= n) {
         true
     } else {
@@ -611,17 +611,12 @@ pub fn xa_std_all_digits(s: Val, idx: Val, n: Val) -> Val {
 }
 
 /// Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
-pub fn xa_std_is_int_str(s: Val) -> Val {
+pub fn xa_std_is_int_str(s: String) -> bool {
     let n = s.len();
-    if (n == 0) {
-        None
+    if (n > 0) {
+        xa_std_all_digits(s, (if ((n > 1) && (al_at(s, 0) == 45)) { 1 } else { 0 }), n)
     } else {
-        let c0 = char_code(string_ref(s, 0));
-        if ((c0 == 45) && (n > 1)) {
-            xa_std_all_digits(s, 1, n)
-        } else {
-            xa_std_all_digits(s, 0, n)
-        }
+        None
     }
 }
 
@@ -1302,13 +1297,30 @@ pub fn xa_std_jx_ascii(s: Val, i: Val, c: Val) -> Val {
     }
 }
 
-/// Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx.
+/// Scans a run of ordinary ASCII for the compiler's JSON writer, outside the embedded stdlib interface.
+pub fn xa_json_ascii_end(s: String, i: i64, n: i64) -> i64 {
+    if (i >= n) {
+        i
+    } else {
+        let c = al_at(s, i);
+        if ((c < 32) || (c >= 128) || (c == 34) || (c == 92)) {
+            i
+        } else {
+            xa_json_ascii_end(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Walks string bytes, preserving valid multi-byte UTF-8 and escaping control or invalid bytes as \u00xx.
 pub fn xa_std_jx_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         xa_std_join_rev(acc)
     } else {
         let c = al_at(s, i);
-        if (c < 128) {
+        if ((c >= 32) && (c < 128) && (!(c == 34)) && (!(c == 92))) {
+            let end = xa_json_ascii_end(s, al_wrap((i + 1)), n);
+            xa_std_jx_loop(s, end, n, cons((&s[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+        } else if (c < 128) {
             xa_std_jx_loop(s, al_wrap((i + 1)), n, cons(xa_std_jx_ascii(s, i, c), acc))
         } else {
             let k = xa_std_jx_seq(s, i, n, c);
@@ -1684,26 +1696,20 @@ pub fn xa_std_deco(k: Val) -> Val {
     )
 }
 
-/// Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
-pub fn xa_std_dcmp_aux(r: Val, x: Val, y: Val) -> Val {
+/// Dispatches using the ranks already computed when decorating the keys.
+pub fn xa_std_dcmp_aux(r: i64, x: Val, y: Val) -> i64 {
     let a = head(tail(x));
     let b = head(tail(y));
-    if (r == 2) {
+    if ((r == 2) || (r == 3) || (r == 8) || (r == 10)) {
         xa_std_cmp_str(a, b)
     } else if (r == 0) {
         xa_std_cmp_num(a, b)
-    } else if (r == 3) {
-        xa_std_cmp_str(a, b)
     } else if (r == 1) {
         xa_std_cmp_f64(a, b)
     } else if (r == 4) {
         0
-    } else if (r == 8) {
-        xa_std_cmp_str(a, b)
-    } else if (r == 10) {
-        xa_std_cmp_str(a, b)
     } else {
-        xa_std_kcmp_loop(vec![cons(tail(tail(x)), tail(tail(y)))])
+        xa_std_kcmp_step(r, a, b, None)
     }
 }
 

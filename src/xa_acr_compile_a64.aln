@@ -460,7 +460,7 @@
 ;; Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
 ;; stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 ;; or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
-(def- xa-acr-a64-frame-bytes (ir-list acc)
+(def- xa-acr-a64-c-frame-bytes (ir-list acc)
   (if (null ir-list)
     acc
     (let* ((ins (car ir-list))
@@ -494,11 +494,11 @@
            (next (+ acc add)))
       (if (> next 1073741824)
         (error "acr-compile-a64: frame stack claim exceeds 1 GiB limit")
-        (xa-acr-a64-frame-bytes (cdr ir-list) next)))))
+        (xa-acr-a64-c-frame-bytes (cdr ir-list) next)))))
 
 ;; Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 (def- xa-acr-a64-max-frame (mf ir-list)
-  (let ((fb (xa-acr-a64-frame-bytes ir-list 16)))
+  (let ((fb (xa-acr-a64-c-frame-bytes ir-list 16)))
     (if (> fb mf) fb mf)))
 
 ;; Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
@@ -767,7 +767,7 @@
                                   (list 'stp-pre 29 30 31 -2) (list 'mov-rr 29 31)
                                   (list 'sub-i 31 31 4095) (list 'sub-i12 31 31 2)
                                   (list 'bl "rt_acr_poll") (list 'ret)))
-                     (fb (xa-acr-a64-frame-bytes fg-ir 16))
+                     (fb (xa-acr-a64-c-frame-bytes fg-ir 16))
                      (expected-fb (+ 16 (+ 16 (+ 4095 8192))))
                      (mf (xa-acr-a64-max-frame (xa-acr-a64-max-frame 0 fg-ir) (list (list 'ret))))
                      (dn (xa-norm-insts (xa-acr-rt-data-ir)))
@@ -778,21 +778,21 @@
                      (bad-q (xa-try (lambda ()
                               (xa-acr-a64-patch-max-frame (list (list 0 "acr_max_frame") (list 0 "other")) 1 nil))))
                      (bad-ext (xa-try (lambda ()
-                                (xa-acr-a64-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
+                                (xa-acr-a64-c-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
                      (bad-aext (xa-try (lambda ()
-                                 (xa-acr-a64-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
+                                 (xa-acr-a64-c-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
                      (bad-subr (xa-try (lambda ()
-                                 (xa-acr-a64-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
+                                 (xa-acr-a64-c-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
                      (bad-subsi (xa-try (lambda ()
-                                  (xa-acr-a64-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
+                                  (xa-acr-a64-c-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
                      (bad-subsi12 (xa-try (lambda ()
-                                    (xa-acr-a64-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
+                                    (xa-acr-a64-c-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
                      (bad-flt (xa-try (lambda ()
-                                (xa-acr-a64-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
+                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
                      (bad-neg (xa-try (lambda ()
-                                (xa-acr-a64-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
+                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
                      (bad-ovf (xa-try (lambda ()
-                                (xa-acr-a64-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824)))))
+                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824)))))
                 (cond
                   ((not (equal fb expected-fb))
                    (error (cat "acr-a64-selftest: frame bytes " (cat (str fb) (cat " != " (str expected-fb))))))
