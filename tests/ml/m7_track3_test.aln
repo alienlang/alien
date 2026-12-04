@@ -18,6 +18,9 @@
 (import exp.ml.runtime :as rt)
 (import exp.ml.exec_rt :as ex)
 (import exp.ml.pytree_uniq :as pu)
+(import exp.ml.bpe :as bpe)
+(import exp.ml.hf_gpt2 :as gpt)
+(import exp.ml.lora :as lr)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and test harness helpers
@@ -248,9 +251,32 @@
 ;; Track 2: air_ptx Typed Alien-S / AIR-L -> GirKernel -> PTX 7.x
 ;; ---------------------------------------------------------------------------
 
+;; Verifies an AIR grid-stride loop visits each element once in a multi-dimensional launch.
+(def test-air-grid-ownership () -> bool
+  (let* ((form '(routine air-grid-ownership ((n i64) (out (slice f32 mut)))
+                 (par-for (i 1 n)
+                   (atomic-add out 0 1.0))))
+         (r (assert-ok "lower AIR grid ownership" (ap/air-routine->ptx form 2 'sm_80)))
+         (args (list (sim/sim-arg-scalar 'i64 10)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))))
+         (out (verify-sim-eq-ptx "air-grid-ownership" (car r) (cdr r) '(2 2 2) args "out")))
+    (assert-allclose "par-for iterations owned once" '(9.0) out 0.0)))
+
+;; Checks that an induction variable cannot collide with a generated loop bound.
+(def test-air-loop-vars () -> bool
+  (let* ((form '(routine air-loop-vars ((out (slice f32 mut)))
+                 (par-for (__air_pf_end_0 1 4)
+                   (atomic-add out 0 1.0))))
+         (r (assert-ok "lower AIR loop variable" (ap/air-routine->ptx form 2 'sm_80)))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))))
+         (out (verify-sim-eq-ptx "air-loop-vars" (car r) (cdr r) '(1 1 1) args "out")))
+    (assert-allclose "par-for induction variable is distinct from loop end" '(3.0) out 0.0)))
+
 ;; Runs Gate 2: verifies saxpy, relu-inplace, dot-partial, and affine-transform via air_ptx, ptxas 0-spill, and sim==ptx.
 (def test-track2-air-ptx! (ptxas-bin tmpdir) (!io !fs !fs-ro !exec)
   (print "[Track 2] Testing air_ptx (saxpy, relu-inplace, dot-partial, affine-transform)...")
+  (test-air-grid-ownership)
+  (test-air-loop-vars)
 
   ;; 2a. saxpy: y[i] = fma(a, x[i], y[i])
   (let* ((form-saxpy '(routine saxpy ((n i64) (a f32) (x (slice f32)) (y (slice f32 mut)))
@@ -465,12 +491,77 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; Runs all 3 M7 Track 3 gates and prints M7_TRACK3_ALL_PASSED on success.
+;; Exercises merge priority, overlapping pairs, and lossless raw UTF-8 and NUL bytes.
+(def- test-bpe-edges () -> bool
+  (let* ((tok (bpe/bpe-make-byte-tokenizer '((97 . 97) (98 . 97) (256 . 97) (195 . 169))))
+         (raw (cat "baaa" (bytes-byte 0) (bytes-byte 195) (bytes-byte 169)))
+         (plain (bpe/bpe-make-byte-tokenizer nil)))
+    (assert-eq "rank ordering and embedded NUL" '(98 258 0 259) (bpe/bpe-encode tok raw))
+    (assert-eq "overlapping identical pairs merge left to right" '(256 258) (bpe/bpe-encode tok "aaaaa"))
+    (assert-eq "UTF-8 bytes round trip" raw (bpe/bpe-decode tok (bpe/bpe-encode tok raw)))
+    (assert-eq "zero-merge tokenizer returns raw byte IDs" '(98 97 97 97 0 195 169) (bpe/bpe-encode plain raw))
+    (assert-eq "vocabulary includes specials" 261 (bpe/bpe-vocab-size tok))))
+
+;; Isolates GPT-2's activation with zeroed attention and one active MLP channel.
+(def- test-gpt2-hf-activation-and-cache () -> bool (!try)
+  (let* ((cfg (gpt/make-gpt2config 2 3 2 1 1 1.0 t))
+         (p0 (gpt/gpt2-init-params cfg 1))
+         (p1 (put p0 "transformer.wte.weight" (ten/tensor-from-f32-list '(2 2) '(0.0 0.0 1.0 0.0))))
+         (p2 (put p1 "transformer.wpe.weight" (ten/tensor-zeros '(3 2) 'f32)))
+         (p3 (put p2 "transformer.h.0.attn.c_proj.weight" (ten/tensor-zeros '(2 2) 'f32)))
+         (p4 (put p3 "transformer.h.0.mlp.c_fc.weight" (ten/tensor-zeros '(2 8) 'f32)))
+         (p5 (put p4 "transformer.h.0.mlp.c_fc.bias"
+                  (ten/tensor-from-f32-list '(8) '(-2.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+         (params (put p5 "transformer.h.0.mlp.c_proj.weight"
+                      (ten/tensor-from-f32-list '(8 2) '(1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+         (prefill (gpt/gpt2-prefill cfg params '(0)))
+         (cache (gpt/gpt2-kvcache-eval-pure (cdr prefill)))
+         (decode (gpt/gpt2-decode-step cfg params 0 cache))
+         (expected '(0.0 -0.022695305783281862))
+         (bad (gpt/make-kvcache (gpt/kvcache-layers cache) 0 1))
+         (bad-result (xa-try (lambda () (gpt/gpt2-decode-step cfg params 0 bad)))))
+    (assert-allclose "HuggingFace gelu_new prefill logits" expected
+      (ten/tensor-to-list (ten/ml-eval-pure (car prefill))) 1.0e-6)
+    (assert-allclose "HuggingFace gelu_new cached logits" expected
+      (ten/tensor-to-list (ten/ml-eval-pure (car decode))) 1.0e-6)
+    (assert-eq "cache seq-len grows by one" 2 (gpt/kvcache-seq-len (cdr decode)))
+    (assert-eq "cache layer tensors grow by one" '(1 1 2 2)
+      (ten/tensor-shape (caar (gpt/kvcache-layers (cdr decode)))))
+    (assert-true "cache metadata must agree with actual K/V shapes"
+      (and (not (eq (at bad-result 0) 'ok)) (strx/contains (str (at bad-result 1)) "KV layer shape")))))
+
+;; Checks that incomplete or wrong-rank adapters cannot silently change the effective scale.
+(def- test-lora-update-validation () -> bool (!try)
+  (let* ((cfg (lr/make-loraconfig 2 4.0 '("weight")))
+         (w (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (base (map "weight" w))
+         (a (ten/tensor-from-f32-list '(2 2) '(1.0 0.0 0.0 2.0)))
+         (b (ten/tensor-from-f32-list '(2 2) '(3.0 4.0 5.0 6.0)))
+         (adapters (map "weight.lora_A" a "weight.lora_B" b))
+         (effective (get (lr/lora-apply-params base adapters cfg) "weight"))
+         (merged (get (lr/lora-merge-into-base base adapters cfg) "weight"))
+         (missing (xa-try (lambda () (lr/lora-apply-params base (map "weight.lora_A" a) cfg))))
+         (wrong (xa-try (lambda ()
+                  (lr/lora-merge-into-base base (map "weight.lora_A" (ten/tensor-ones '(2 1) 'f32)
+                                                 "weight.lora_B" (ten/tensor-ones '(1 2) 'f32)) cfg)))))
+    (assert-allclose "effective LoRA weights" '(7.0 10.0 23.0 28.0)
+      (ten/tensor-to-list (ten/ml-eval-pure effective)) 0.0)
+    (assert-allclose "merged LoRA weights" '(7.0 10.0 23.0 28.0) (ten/tensor-to-list merged) 0.0)
+    (assert-allclose "LoRA merge leaves base immutable" '(1.0 2.0 3.0 4.0) (ten/tensor-to-list w) 0.0)
+    (assert-true "missing B adapter rejected" (and (not (eq (at missing 0) 'ok))
+                                                (strx/contains (str (at missing 1)) "missing A or B")))
+    (assert-true "rank mismatch rejected" (and (not (eq (at wrong 0) 'ok))
+                                            (strx/contains (str (at wrong 1)) "configured rank")))))
+
+;; Runs M7 Track 3 and model/tokenizer regressions; prints the marker only on success.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (let* ((ptxas-bin (find-ptxas))
          (tmpdir (sh/mktemp-dir "m7-track3"))
          (res (xa-try
                (lambda ()
+                 (test-bpe-edges)
+                 (test-gpt2-hf-activation-and-cache)
+                 (test-lora-update-validation)
                  (test-track1-defkernel! ptxas-bin tmpdir)
                  (test-track2-air-ptx! ptxas-bin tmpdir)
                  (test-track3-pytree-uniq! tmpdir)

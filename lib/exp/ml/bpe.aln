@@ -195,9 +195,9 @@
   ;; Public BPE tokenizer API
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns the total vocabulary size (256 bytes + merges + special tokens).
+  ;; Returns the total number of token IDs without materializing the vocabulary keys.
   (def bpe-vocab-size ((tok BpeTokenizer)) -> i64
-    (length (map-keys (bpetokenizer-inv-vocab tok))))
+    (map-len (bpetokenizer-inv-vocab tok)))
 
   ;; Builds a byte-level BPE tokenizer from ordered merge pairs and custom special token strings.
   (def bpe-make-byte-tokenizer-with-specials ((merges (list (pair i64 i64)))
@@ -228,8 +228,11 @@
 
   ;; Encodes text into a list of BPE token IDs by iteratively applying lowest-rank merges.
   (def bpe-encode ((tok BpeTokenizer) (text str)) -> (list i64)
-    (let ((init-ids (str-to-byte-ids text)))
-      (encode-merge-loop init-ids (bpetokenizer-merges tok))))
+    (let ((ids (str-to-byte-ids text))
+          (merges (bpetokenizer-merges tok)))
+      (if (fx= (map-len merges) 0)
+        ids
+        (encode-merge-loop ids merges))))
 
   ;; Losslessly decodes a list of BPE token IDs back into the exact UTF-8 byte string.
   (def bpe-decode ((tok BpeTokenizer) (ids (list i64))) -> str

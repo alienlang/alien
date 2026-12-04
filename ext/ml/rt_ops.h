@@ -1095,38 +1095,96 @@ static void rt_gemm_f64(const double *A, const double *B, double *C,
     rt_gemm_f64_range(A, B, C, M, N, K, trans_a, trans_b, 0, M);
 }
 
-static void rt_gemm_f16_range(const uint16_t *A, const uint16_t *B, uint16_t *C,
-                              int64_t M, int64_t N, int64_t K,
-                              bool trans_a, bool trans_b,
-                              int64_t m_start, int64_t m_end) {
-    for (int64_t m = m_start; m < m_end; ++m) {
-        for (int64_t n = 0; n < N; ++n) {
-            float acc = 0.0f;
-            for (int64_t k = 0; k < K; ++k) {
-                float av = rt_f16_to_f32(trans_a ? A[k * M + m] : A[m * K + k]);
-                float bv = rt_f16_to_f32(trans_b ? B[n * K + k] : B[k * N + n]);
-                acc += av * bv;
-            }
-            C[m * N + n] = rt_f32_to_f16(acc);
+/* Accumulate an unpacked FP32 tile in monotonically increasing K order. */
+static void rt_half_tile_accumulate(const float *a, const float *b, float *c,
+                                    int64_t mc, int64_t nc, int64_t kc) {
+#if defined(__AVX2__)
+    rt_gemm_f32_kernel_avx2(a, kc, b, nc, c, nc, mc, nc, kc);
+#else
+    for (int64_t i = 0; i < mc; ++i) {
+        float *row = c + i * nc;
+        for (int64_t k = 0; k < kc; ++k) {
+            float av = a[i * kc + k];
+            const float *brow = b + k * nc;
+            for (int64_t j = 0; j < nc; ++j) row[j] += av * brow[j];
         }
+    }
+#endif
+}
+
+static inline float rt_half_decode(uint16_t x, bool bf16) {
+    return bf16 ? rt_bf16_to_f32(x) : rt_f16_to_f32(x);
+}
+
+static inline uint16_t rt_half_encode(float x, bool bf16) {
+    return bf16 ? rt_f32_to_bf16(x) : rt_f32_to_f16(x);
+}
+
+/* Packing amortizes half-to-float conversions over a tile. Keep the FP32
+ * accumulators across all K panels and narrow each result exactly once. */
+static inline void rt_gemm_half_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
+                                      int64_t m, int64_t n, int64_t k,
+                                      bool ta, bool tb, bool bf16,
+                                      int64_t m_start, int64_t m_end) {
+    if (m_end - m_start < 4 || n < 8 || k < 8) {
+        for (int64_t i = m_start; i < m_end; ++i) {
+            for (int64_t j = 0; j < n; ++j) {
+                float acc = 0.0f;
+                for (int64_t p = 0; p < k; ++p) {
+                    float av = rt_half_decode(ta ? a[p * m + i] : a[i * k + p], bf16);
+                    float bv = rt_half_decode(tb ? b[j * k + p] : b[p * n + j], bf16);
+                    acc += av * bv;
+                }
+                c[i * n + j] = rt_half_encode(acc, bf16);
+            }
+        }
+        return;
+    }
+    enum { TM = 8, TN = 32, TK = 64 };
+    float pa[TM * TK], pb[TK * TN], acc[TM * TN];
+    for (int64_t i = m_start; i < m_end; ) {
+        int64_t mc = m_end - i < TM ? m_end - i : TM;
+        for (int64_t j = 0; j < n; ) {
+            int64_t nc = n - j < TN ? n - j : TN;
+            memset(acc, 0, (size_t)(mc * nc) * sizeof(float));
+            for (int64_t p = 0; p < k; ) {
+                int64_t kc = k - p < TK ? k - p : TK;
+                for (int64_t r = 0; r < mc; ++r) {
+                    for (int64_t q = 0; q < kc; ++q) {
+                        pa[r * kc + q] = rt_half_decode(
+                            ta ? a[(p + q) * m + i + r] : a[(i + r) * k + p + q], bf16);
+                    }
+                }
+                for (int64_t q = 0; q < kc; ++q) {
+                    for (int64_t s = 0; s < nc; ++s) {
+                        pb[q * nc + s] = rt_half_decode(
+                            tb ? b[(j + s) * k + p + q] : b[(p + q) * n + j + s], bf16);
+                    }
+                }
+                rt_half_tile_accumulate(pa, pb, acc, mc, nc, kc);
+                p += kc;
+            }
+            for (int64_t r = 0; r < mc; ++r) {
+                for (int64_t s = 0; s < nc; ++s) {
+                    c[(i + r) * n + j + s] = rt_half_encode(acc[r * nc + s], bf16);
+                }
+            }
+            j += nc;
+        }
+        i += mc;
     }
 }
 
-static void rt_gemm_bf16_range(const uint16_t *A, const uint16_t *B, uint16_t *C,
-                               int64_t M, int64_t N, int64_t K,
-                               bool trans_a, bool trans_b,
+static void rt_gemm_f16_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
+                              int64_t m, int64_t n, int64_t k, bool ta, bool tb,
+                              int64_t m_start, int64_t m_end) {
+    rt_gemm_half_range(a, b, c, m, n, k, ta, tb, false, m_start, m_end);
+}
+
+static void rt_gemm_bf16_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
+                               int64_t m, int64_t n, int64_t k, bool ta, bool tb,
                                int64_t m_start, int64_t m_end) {
-    for (int64_t m = m_start; m < m_end; ++m) {
-        for (int64_t n = 0; n < N; ++n) {
-            float acc = 0.0f;
-            for (int64_t k = 0; k < K; ++k) {
-                float av = rt_bf16_to_f32(trans_a ? A[k * M + m] : A[m * K + k]);
-                float bv = rt_bf16_to_f32(trans_b ? B[n * K + k] : B[k * N + n]);
-                acc += av * bv;
-            }
-            C[m * N + n] = rt_f32_to_bf16(acc);
-        }
-    }
+    rt_gemm_half_range(a, b, c, m, n, k, ta, tb, true, m_start, m_end);
 }
 
 typedef struct {
@@ -1178,7 +1236,9 @@ static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
     int slot = rt_alloc_slot(st, a->dtype, mn, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
-    if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
+    /* CPU slots are zeroed by allocation. An empty result or inner dimension
+     * needs no traversal, irrespective of the nominal matrix dimensions. */
+    if (mn == 0 || K == 0) return true;
     if (M >= 2 && (double)M * (double)N * (double)K >= 65536.0) {
         RtGemmPoolCtx gctx = {
             a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,
@@ -1267,7 +1327,7 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
     int slot = rt_alloc_slot(st, a->dtype, bmn, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
-    if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
+    if (bmn == 0 || K == 0) return true;
     if (B >= 2 && (double)B * (double)M * (double)N * (double)K >= 32768.0) {
         RtBmmPoolCtx bctx = {
             a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,

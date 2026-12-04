@@ -80,6 +80,19 @@
             (init-adapters-loop (cdr ks) base-params lora-cfg key (fx+ idx 1) acc2))
           (init-adapters-loop (cdr ks) base-params lora-cfg key idx acc)))))
 
+  ;; Checks a target update before applying it, avoiding accidental broadcasting or the wrong rank scale.
+  (def- validate-lora-update ((w ten/Tensor) (a ten/Tensor) (b ten/Tensor) (rank i64) (key str)) -> bool
+    (let ((shape (ten/tensor-shape w))
+          (dt (ten/tensor-dtype w)))
+      (cond
+        ((not (fx= (ten/tensor-rank w) 2)) (error (cat "lora: expected 2D target weight " key)))
+        ((or (not (eq dt (ten/tensor-dtype a))) (not (eq dt (ten/tensor-dtype b))))
+         (error (cat "lora: adapter dtype does not match target " key)))
+        ((or (not (equal (ten/tensor-shape a) (list (car shape) rank)))
+             (not (equal (ten/tensor-shape b) (list rank (cadr shape)))))
+         (error (cat "lora: adapter shape does not match target and configured rank for " key)))
+        (t t))))
+
   ;; Builds effective or materialized merged parameters from base-params and adapters.
   (def- apply-or-merge-loop ((ks (list str)) (base-params (map str ten/Tensor))
                              (adapters (map str ten/Tensor)) (lora-cfg LoraConfig)
@@ -90,10 +103,17 @@
       (let* ((k (car ks))
              (w (get base-params k))
              (ka (cat k ".lora_A"))
-             (kb (cat k ".lora_B")))
-        (if (and (lora-target-key-p k lora-cfg) (has adapters ka) (has adapters kb))
+             (kb (cat k ".lora_B"))
+             (target (lora-target-key-p k lora-cfg))
+             (has-a (has adapters ka))
+             (has-b (has adapters kb)))
+        (if (and target (not (eq has-a has-b)))
+          (error (cat "lora: missing A or B adapter for " k))
+          nil)
+        (if (and target has-a)
           (let* ((a (get adapters ka))
                  (b (get adapters kb))
+                 (_ (validate-lora-update w a b (loraconfig-rank lora-cfg) k))
                  (dt (ten/tensor-dtype w))
                  (scale-t (ten/tensor-full '() dt scale))
                  (delta (ops/t-mul (ops/t-matmul a b) scale-t))

@@ -222,6 +222,42 @@
   (check-half-bmm-one! sess tag-pfx dt t t)
   t)
 
+;; Creates deterministic, exactly representable samples without relying on random tolerances.
+(def- half-tile-values ((i i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx= i 0)
+    acc
+    (let ((v (f64/ (f64 (fx- (fxmod (fx* i seed) 37) 18)) 16.0)))
+      (half-tile-values (fx- i 1) seed (cons v acc)))))
+
+;; Exercises full and partial output tiles and a K-panel boundary in both half dtypes.
+(def- check-half-tiled! ((sess rt/RtSession) (dt sym) (ta bool) (tb bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 9)
+         (n 35)
+         (k 65)
+         (xs (half-tile-values (fx* m k) 13 nil))
+         (ys (half-tile-values (fx* n k) 11 nil))
+         (ha (upload-half! sess dt xs))
+         (hb (upload-half! sess dt ys))
+         (hc (assert-ok "tiled half GEMM" (rt/rt-gemm sess ha hb m n k ta tb)))
+         (expected (pure-half-gemm-ref dt xs ys m n k ta tb)))
+    (assert-allclose "tiled half GEMM" expected (download-half! sess dt hc) 0.0 0.0)
+    (assert-ok "free tiled GEMM lhs" (rt/rt-free sess ha))
+    (assert-ok "free tiled GEMM rhs" (rt/rt-free sess hb))
+    (assert-ok "free tiled GEMM result" (rt/rt-free sess hc))
+    t))
+
+;; Checks both empty output and nonempty zero-inner-dimension output without nominal batch traversal.
+(def- check-empty-half-bmm! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs-ro !net !try)
+  (let* ((h (assert-ok "empty half input" (rt/rt-fill sess dt 0 0.0)))
+         (empty (assert-ok "empty half BMM" (rt/rt-bmm sess h h 1000000000 0 0 0 nil nil)))
+         (zeros (assert-ok "zero-K half BMM" (rt/rt-bmm sess h h 2 2 1 0 nil nil))))
+    (assert-eq "empty BMM output len" 0 (len (download-half! sess dt empty)))
+    (assert-allclose "zero-K BMM yields +0" '(0.0 0.0 0.0 0.0) (download-half! sess dt zeros) 0.0 0.0)
+    (assert-ok "free empty BMM input" (rt/rt-free sess h))
+    (assert-ok "free empty BMM result" (rt/rt-free sess empty))
+    (assert-ok "free zero-K BMM result" (rt/rt-free sess zeros))
+    t))
+
 ;; Runs Gate M7-1: CPU f16/bf16 upload/download/fill/cast/GEMM/BMM + effect-polymorphic with-ml-epoch.
 (def test-gate-m7-1-cpu-half! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (print "[Gate M7-1] CPU f16/bf16 upload/download/fill/cast/GEMM/BMM vs bin_codec...")
@@ -269,6 +305,10 @@
     ;; 1c. All 4 (ta, tb) GEMM and BMM suites for bf16 and f16 on CPU
     (check-half-gemm-bmm-suite! sess "cpu" 'bf16)
     (check-half-gemm-bmm-suite! sess "cpu" 'f16)
+    (check-half-tiled! sess 'bf16 nil nil)
+    (check-half-tiled! sess 'f16 t t)
+    (check-empty-half-bmm! sess 'bf16)
+    (check-empty-half-bmm! sess 'f16)
     ;; 1d. Lazy ml-run! matmul in bf16 and f16
     (let* ((a-f32 (ten/tensor-from-f32-list '(2 4) '(1.0 -2.0 3.0 0.5 -1.5 2.5 0.25 4.0)))
            (b-f32 (ten/tensor-from-f32-list '(4 3) '(0.5 1.5 -1.0 2.0 -0.5 3.0 1.25 -2.25 0.75 1.0 -3.0 2.5)))
@@ -320,17 +360,26 @@
     (assert-true (cat "build " name " failed: " (at res 2)) (fx= (at res 0) 0))
     bin-path))
 
+;; Resolves the C compiler and flags. In ABI-check mode the daemon and mocks use the same sanitizer runtime.
+(def- mock-build-flags () -> (list str) !exec
+  (let ((cc (sh/getenv "ALIEN_ML_TEST_SAN_CC")))
+    (if (and (stringp cc) (fx> (len cc) 0))
+      (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+            "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
+      (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"))))
+
+;; Builds a mock DSO using the same instrumented C ABI mode as the daemon when requested.
+(def- build-mock-so! ((out str) (src str)) -> bool !exec
+  (let ((res (sh/exec-cmd (append (mock-build-flags) (list "-fPIC" "-shared" "-o" out src)) "")))
+    (assert-true (cat "build " src " failed: " (at res 2)) (fx= (at res 0) 0))))
+
 ;; Runs Gate M7-2: mock CUDA + cublasGemmEx/cublasGemmStridedBatchedEx for bf16 & f16.
 (def test-gate-m7-2-mock-cublas-gemm-ex! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (print "[Gate M7-2] Mock CUDA + cublasGemmEx/cublasGemmStridedBatchedEx (bf16 & f16)...")
   (let* ((mock-cuda-so (sh/path-join tmpdir "mock_libcuda.so"))
          (mock-cublas-so (sh/path-join tmpdir "mock_libcublas.so"))
-         (r-cu (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-fPIC" "-shared" "-o" mock-cuda-so "ext/ml/mock_libcuda.c") ""))
-         (_c1 (assert-true (cat "build mock_libcuda.so failed: " (at r-cu 2)) (fx= (at r-cu 0) 0)))
-         (r-cb (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-fPIC" "-shared" "-o" mock-cublas-so "ext/ml/mock_libcublas.c") ""))
-         (_c2 (assert-true (cat "build mock_libcublas.so failed: " (at r-cb 2)) (fx= (at r-cb 0) 0)))
+         (_c1 (build-mock-so! mock-cuda-so "ext/ml/mock_libcuda.c"))
+         (_c2 (build-mock-so! mock-cublas-so "ext/ml/mock_libcublas.c"))
          (cuda-log (sh/path-join tmpdir "m7_mock_cuda.log"))
          (cublas-log (sh/path-join tmpdir "m7_mock_cublas.log"))
          (launcher (build-mock-cuda-launcher! tmpdir "mock_cuda_gemmex_launcher"
@@ -779,9 +828,7 @@
   ;; 5b. 2-rank mock-NCCL allreduce for bf16 & f16
   (let* ((me (self))
          (nccl-so (sh/path-join tmpdir "mock_libnccl.so"))
-         (r-cc (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-fPIC" "-shared" "-o" nccl-so "ext/ml/mock_libnccl.c") ""))
-         (_cc (assert-true (cat "build mock_libnccl.so failed: " (at r-cc 2)) (fx= (at r-cc 0) 0)))
+         (_cc (build-mock-so! nccl-so "ext/ml/mock_libnccl.c"))
          (nccl-log (sh/path-join tmpdir "m7_mock_nccl.log"))
          (launcher (build-mock-nccl-launcher! tmpdir "mock_nccl_half_launcher" rt-bin nccl-so nccl-log))
          (nccl-port (pick-free-port!))
@@ -817,12 +864,21 @@
 ;; Entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Builds both sides of the dynamically loaded ABI with sanitizers when ALIEN_ML_TEST_SAN_CC is set.
+(def- build-test-daemon! ((rt-bin str)) -> any (!fs !fs-ro !exec)
+  (let ((cc (sh/getenv "ALIEN_ML_TEST_SAN_CC")))
+    (if (and (stringp cc) (fx> (len cc) 0))
+      (let ((res (sh/exec-cmd (append (mock-build-flags)
+                               (list "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")) "")))
+        (assert-true (cat "build sanitized alien-ml-rt failed: " (at res 2)) (fx= (at res 0) 0)))
+      (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))))
+
 ;; Builds alien-ml-rt into a temp directory and runs all 5 Milestone M7a mixed-precision gates.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
   (sh/with-temp-dir "alien_m7_mp_"
     (lambda (tmpdir)
       (let* ((rt-bin (sh/path-join tmpdir "alien-ml-rt"))
-             (_b (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))
+             (_b (build-test-daemon! rt-bin))
              (sess (assert-ok "start cpu alien-ml-rt" (rt/rt-start rt-bin "cpu")))
              (tr (xa-try
                    (lambda ()
