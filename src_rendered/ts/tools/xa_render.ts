@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1288 fns, 0 structs | 101 effectful]
+// [Alien pure view (ts) | 1290 fns, 0 structs | 101 effectful]
 // effects: sys-exec=49, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -747,11 +747,20 @@ export function xarFindNonAsciiTail(s: unknown, i: unknown, n: unknown): unknown
   }
 }
 
-/**
- * Tail-recursively pass valid UTF-8 spans through verbatim while escaping every ill-formed byte and
- * stripping raw NUL bytes that break host parsers such as Python.
- */
-export function xarFixBytesLoop(s: unknown, i: unknown, n: unknown, seg: unknown, lang: unknown, acc: unknown): unknown {
+/** Find the next NUL once per span; n is the sentinel when no more remain. */
+// local
+function xarFindNul(s: string, i: bigint, n: bigint): bigint {
+  const p = bytesFindByte(s, i, 0n);
+  if ((p < 0n)) {
+    return n;
+  } else {
+    return p;
+  }
+}
+
+/** Preserve valid UTF-8, escaping malformed bytes and replacing raw NULs without rescanning the suffix. */
+// local
+function xarFixBytesLoop(s: string, i: bigint, n: bigint, seg: bigint, nul: bigint, lang: string, acc: XarStrList): string {
   if ((i >= n)) {
     if (((acc === null) && (seg === 0n))) {
       return s;
@@ -761,18 +770,16 @@ export function xarFixBytesLoop(s: unknown, i: unknown, n: unknown, seg: unknown
   } else {
     const c = al_at(s, i);
     if ((c === 0n)) {
-      return xarFixBytesLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), lang, cons("?", ((i > seg) ? cons(al_sub(s, seg, i), acc) : acc)));
+      const next = al_wrap((i + 1n));
+      return xarFixBytesLoop(s, next, n, next, xarFindNul(s, next, n), lang, cons("?", ((i > seg) ? cons(al_sub(s, seg, i), acc) : acc)));
     } else if ((c < 128n)) {
-      const pHi = xarFindNonAscii(s, al_wrap((i + 1n)), n);
-      const pNul = bytesFindByte(s, al_wrap((i + 1n)), 0n);
-      const nxt = (((pNul >= 0n) && (pNul < pHi)) ? pNul : pHi);
-      return xarFixBytesLoop(s, nxt, n, seg, lang, acc);
+      return xarFixBytesLoop(s, xarFindNonAscii(s, al_wrap((i + 1n)), nul), n, seg, nul, lang, acc);
     } else {
       const k = xarUtf8SeqLen(s, i, n);
       if ((k > 0n)) {
-        return xarFixBytesLoop(s, al_wrap((i + k)), n, seg, lang, acc);
+        return xarFixBytesLoop(s, al_wrap((i + k)), n, seg, nul, lang, acc);
       } else {
-        return xarFixBytesLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), lang, cons(xarBadByteEsc(c, lang), ((i > seg) ? cons(al_sub(s, seg, i), acc) : acc)));
+        return xarFixBytesLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), nul, lang, cons(xarBadByteEsc(c, lang), ((i > seg) ? cons(al_sub(s, seg, i), acc) : acc)));
       }
     }
   }
@@ -782,15 +789,14 @@ export function xarFixBytesLoop(s: unknown, i: unknown, n: unknown, seg: unknown
  * Sanitize rendered target source so every non-UTF-8 byte becomes a valid host escape sequence and
  * zero raw NUL bytes remain.
  */
-export function xarFixBytes(s: unknown, lang: unknown): unknown {
+export function xarFixBytes(s: string, lang: string): string {
   const n = al_len(s);
-  const pHi = xarFindNonAscii(s, 0n, n);
-  const pNul = bytesFindByte(s, 0n, 0n);
-  const p = (((pNul >= 0n) && (pNul < pHi)) ? pNul : pHi);
+  const nul = xarFindNul(s, 0n, n);
+  const p = xarFindNonAscii(s, 0n, nul);
   if ((p >= n)) {
     return s;
   } else {
-    return xarFixBytesLoop(s, p, n, 0n, lang, null);
+    return xarFixBytesLoop(s, p, n, 0n, nul, lang, null);
   }
 }
 
@@ -964,57 +970,6 @@ export function xarSkipWs(s: unknown, idx: unknown, n: unknown): unknown {
   }
 }
 
-/** Decode a single backslash-escaped character inside an Alien string literal. */
-export function xarUnescChar(ncc: unknown, s: unknown, idx1: unknown): unknown {
-  switch (ncc) {
-    case 110n:
-    {
-      return "\n";
-    }
-    case 116n:
-    {
-      return "\t";
-    }
-    case 114n:
-    {
-      return "\r";
-    }
-    case 34n:
-    {
-      return "\"";
-    }
-    case 92n:
-    {
-      return "\\";
-    }
-    default:
-    {
-      return stringRef(s, idx1);
-    }
-  }
-}
-
-/** Slow-path string literal scanner handling backslash escapes after a `\` is encountered. */
-export function xarScanStrEsc(s: unknown, idx: unknown, n: unknown, segStart: unknown, acc: unknown): unknown {
-  if ((idx >= n)) {
-    return cons(null, "unterminated string literal");
-  } else {
-    const cc = al_at(s, idx);
-    if ((cc === 34n)) {
-      const acc2 = ((idx > segStart) ? cons(al_sub(s, segStart, idx), acc) : acc);
-      return cons(true, cons(al_wrap((idx + 1n)), bytesConcat(reverse(acc2))));
-    } else if (((cc === 92n) && (al_wrap((idx + 1n)) < n))) {
-      const acc2 = ((idx > segStart) ? cons(al_sub(s, segStart, idx), acc) : acc);
-      const idx1 = al_wrap((idx + 1n));
-      const rep = xarUnescChar(al_at(s, idx1), s, idx1);
-      const nxt = al_wrap((idx + 2n));
-      return xarScanStrEsc(s, nxt, n, nxt, cons(rep, acc2));
-    } else {
-      return xarScanStrEsc(s, al_wrap((idx + 1n)), n, segStart, acc);
-    }
-  }
-}
-
 /**
  * Locate the first backslash before a closing quote, or return -1 when the string needs no
  * unescaping.
@@ -1026,21 +981,6 @@ export function xarFindBsBefore(s: unknown, idx: unknown, end: unknown): unknown
     return idx;
   } else {
     return xarFindBsBefore(s, al_wrap((idx + 1n)), end);
-  }
-}
-
-/** Fast-path string literal scanner that slices directly when no backslash precedes the closing quote. */
-export function xarScanStrFast(s: unknown, start: unknown, n: unknown): unknown {
-  const q = bytesFindByte(s, start, 34n);
-  if ((q < 0n)) {
-    return cons(null, "unterminated string literal");
-  } else {
-    const bs = xarFindBsBefore(s, start, q);
-    if ((bs < 0n)) {
-      return cons(true, cons(al_wrap((q + 1n)), al_sub(s, start, q)));
-    } else {
-      return xarScanStrEsc(s, bs, n, start, null);
-    }
   }
 }
 
@@ -2082,33 +2022,36 @@ export function xarEnvLookupStr(raw: unknown, env: unknown, lang: unknown): unkn
   return xarEnvLookupIn(raw, env, null, lang);
 }
 
-/**
- * Depth-first worklist walk collecting every unique symbol in first-occurrence order for
- * deterministic injective mangling.
- */
-export function xarCollectSymsLoop(stk: unknown, seen: unknown, acc: unknown): unknown {
-  if ((stk === null)) {
-    return reverse(acc);
-  } else {
-    const x = head(stk);
-    const rest = tail(stk);
-    if ((x === null)) {
-      return xarCollectSymsLoop(rest, seen, acc);
-    } else if (al_eq(x, true)) {
-      return xarCollectSymsLoop(rest, seen, acc);
-    } else if (symbolp(x)) {
-      const nm = String(x);
-      if (seen.has(nm)) {
-        return xarCollectSymsLoop(rest, seen, acc);
-      } else {
-        return xarCollectSymsLoop(rest, mapPut(seen, nm, true), cons(nm, acc));
-      }
-    } else if (pairp(x)) {
-      return xarCollectSymsLoop(cons(head(x), cons(tail(x), rest)), seen, acc);
-    } else if (vecp(x)) {
-      return xarCollectSymsLoop(xarAppendFast(xarVecToList(x), rest), seen, acc);
+/** Exclude the reader's two distinguished constants from identifier mangling. */
+// local
+function xarMangleSymbolP(x: unknown): boolean {
+  return (symbolp(x) && (al_bool((!(x === null))) && al_bool((!(al_eq(x, true))))));
+}
+
+/** Walk list spines directly, saving a continuation only for a compound child with remaining siblings. */
+// local
+/** @unique seen: (!map any bool) */
+function xarCollectSyms(x: unknown, stk: readonly unknown[], seen: ReadonlyMap<unknown, boolean>, acc: XarStrList): XarStrList {
+  if (pairp(x)) {
+    const head_2 = head(x);
+    const tail_2 = tail(x);
+    if ((pairp(head_2) || vecp(head_2))) {
+      return xarCollectSyms(head_2, ((tail_2 === null) ? stk : cons(tail_2, stk)), seen, acc);
+    } else if ((al_truthy(xarMangleSymbolP(head_2)) && (!seen.has(head_2)))) {
+      return xarCollectSyms(tail_2, stk, mapPut(seen, head_2, true), cons(String(head_2), acc));
     } else {
-      return xarCollectSymsLoop(rest, seen, acc);
+      return xarCollectSyms(tail_2, stk, seen, acc);
+    }
+  } else if (vecp(x)) {
+    return xarCollectSyms(xarVecToList(x), stk, seen, acc);
+  } else {
+    const found = (al_truthy(xarMangleSymbolP(x)) ? al_bool((!seen.has(x))) : null);
+    if ((stk === null)) {
+      return reverse((al_truthy(found) ? cons(String(x), acc) : acc));
+    } else if (al_truthy(found)) {
+      return xarCollectSyms(head(stk), tail(stk), mapPut(seen, x, true), cons(String(x), acc));
+    } else {
+      return xarCollectSyms(head(stk), tail(stk), seen, acc);
     }
   }
 }
@@ -2465,7 +2408,7 @@ export function xarNameSet(names: XarStrList, acc: XarStrSet): XarStrSet {
 export function xarBuildMangle(forms: unknown, lang: string, stbl: unknown): ReadonlyMap<unknown, unknown> {
   const kw00 = mapPut(xarKwMap(lang), "qm-on", true);
   const kw0 = xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, new Map())));
-  const names0 = xarCollectSymsLoop([forms], new Map(), null);
+  const names0 = xarCollectSyms(forms, null, new Map(), null);
   const names = (
     al_equal(lang, "rust")
       ? xarAppendFast(names0, xarSynthCtorNames(forms, xarNameSet(names0, new Map()), null))
@@ -3826,11 +3769,19 @@ export function xarDataSelfFlags(fields: unknown, tlow: unknown, acc: unknown): 
   }
 }
 
+/** Record the original spelling only for tokens that contribute to the casing map. */
+// local
+function xarDeclCasePut(src: string, start: bigint, end: bigint, cases: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  const tok = al_sub(src, start, end);
+  return mapPut(cases, stringDowncase(tok), tok);
+}
+
 /**
  * Single-pass raw-source scanner capturing original declaration casing of `data`, `struct`, and
  * variant names before reader case-folding.
  */
-export function xarScanDeclCasesLoop(src: unknown, idx: unknown, n: unknown, depth: unknown, kind: unknown, inmod: unknown, quoted: unknown, cases: unknown): unknown {
+// local
+function xarScanDeclCasesLoop(src: string, idx: bigint, n: bigint, depth: bigint, kind: bigint, inmod: boolean, quoted: boolean, cases: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   const p = xarSkipWs(src, idx, n);
   if ((p >= n)) {
     return cases;
@@ -3841,13 +3792,9 @@ export function xarScanDeclCasesLoop(src: unknown, idx: unknown, n: unknown, dep
     if ((cc === 39n)) {
       return xarScanDeclCasesLoop(src, al_wrap((p + 1n)), n, depth, kind, inmod, ((depth === 0n) ? true : quoted), cases);
     } else if ((cc === 34n)) {
-      const sr = xarScanStrFast(src, al_wrap((p + 1n)), n);
-      if ((head(sr) === null)) {
-        return cases;
-      } else {
-        const nkind = (((depth === dTop) && ((kind === 1n) || (kind === 2n) || (kind === 3n))) ? 0n : kind);
-        return xarScanDeclCasesLoop(src, head(tail(sr)), n, depth, nkind, inmod, null, cases);
-      }
+      const end = xarCsSkipStr(src, al_wrap((p + 1n)), n);
+      const nkind = (((depth === dTop) && ((kind === 1n) || (kind === 2n) || (kind === 3n))) ? 0n : kind);
+      return xarScanDeclCasesLoop(src, end, n, depth, nkind, inmod, null, cases);
     } else if (((cc === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
       const nkind = ((depth === 0n) ? 0n : (((depth === dTop) && (kind === 4n)) ? 6n : (((depth === dTop) && ((kind === 1n) || (kind === 2n) || (kind === 3n))) ? 0n : kind)));
       return xarScanDeclCasesLoop(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)), nkind, inmod, null, cases);
@@ -3867,25 +3814,24 @@ export function xarScanDeclCasesLoop(src: unknown, idx: unknown, n: unknown, dep
     } else {
       const end0 = xarAtomEnd(src, p, n, p);
       const end = ((end0 <= p) ? al_wrap((p + 1n)) : end0);
-      const tok = al_sub(src, p, end);
-      const low = stringDowncase(tok);
       if (((depth === dTop) && (kind === 1n))) {
+        const low = stringDowncase(al_sub(src, p, end));
         const nk = (al_equal(low, "data") ? 2n : ((al_equal(low, "struct") || al_equal(low, "defstruct") || al_equal(low, "type")) ? 3n : (((depth === 1n) && al_equal(low, "module")) ? 10n : 0n)));
         return xarScanDeclCasesLoop(src, end, n, depth, nk, inmod, null, cases);
       } else if (((depth === 1n) && (kind === 10n))) {
         return xarScanDeclCasesLoop(src, end, n, depth, 11n, true, null, cases);
       } else if (((depth === dTop) && (kind === 2n))) {
-        return xarScanDeclCasesLoop(src, end, n, depth, 4n, inmod, null, mapPut(cases, low, tok));
+        return xarScanDeclCasesLoop(src, end, n, depth, 4n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dTop) && (kind === 3n))) {
-        return xarScanDeclCasesLoop(src, end, n, depth, 0n, inmod, null, mapPut(cases, low, tok));
+        return xarScanDeclCasesLoop(src, end, n, depth, 0n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dHdr) && (kind === 7n))) {
-        return xarScanDeclCasesLoop(src, end, n, depth, 9n, inmod, null, mapPut(cases, low, tok));
+        return xarScanDeclCasesLoop(src, end, n, depth, 9n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dHdr) && (kind === 8n))) {
-        return xarScanDeclCasesLoop(src, end, n, depth, 0n, inmod, null, mapPut(cases, low, tok));
+        return xarScanDeclCasesLoop(src, end, n, depth, 0n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dTop) && (kind === 4n))) {
-        return xarScanDeclCasesLoop(src, end, n, depth, 4n, inmod, null, mapPut(cases, low, tok));
+        return xarScanDeclCasesLoop(src, end, n, depth, 4n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dHdr) && (kind === 5n))) {
-        return xarScanDeclCasesLoop(src, end, n, depth, 6n, inmod, null, mapPut(cases, low, tok));
+        return xarScanDeclCasesLoop(src, end, n, depth, 6n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else {
         return xarScanDeclCasesLoop(src, end, n, depth, kind, inmod, null, cases);
       }
@@ -13825,8 +13771,9 @@ export function xarMnormMatchForm(e: unknown, vars: unknown, lang: unknown): unk
   }
 }
 
-/** Explicit-stack rewriter applying `xar-mnorm-match-form` to every `match`/`recv-match`; quoted data untouched. */
-export function xarMnormEval(e: unknown, vars: unknown, lang: unknown, kstk: unknown): unknown {
+/** Walk proper lists in depth-first order, retaining the original spine unless a descendant changed. */
+// local
+function xarMnormEval(e: unknown, vars: ReadonlyMap<unknown, unknown>, lang: string, kstk: readonly (readonly unknown[])[]): unknown {
   if (((!pairp(e)) ||
     (!al_truthy(xarProperListP(e))) ||
     al_eq(head(e), sym("quote")) ||
@@ -13834,28 +13781,50 @@ export function xarMnormEval(e: unknown, vars: unknown, lang: unknown, kstk: unk
     al_eq(head(e), sym("quasiquote")))) {
     return xarMnormCont(e, vars, lang, kstk);
   } else {
-    const e2 = (
+    const forms = (
       (al_eq(head(e), sym("match")) || al_eq(head(e), sym("recv-match")))
         ? xarMnormMatchForm(e, vars, lang)
         : e
     );
-    return xarMnormEval(head(e2), vars, lang, cons([null, tail(e2)], kstk));
+    return xarMnormItems(forms, forms, null, vars, lang, kstk);
   }
 }
 
-/** Continuation step of `xar-mnorm-eval` rebuilding normalized lists bottom-up. */
-export function xarMnormCont(val: unknown, vars: unknown, lang: unknown, kstk: unknown): unknown {
+/** Visit only compound children; atoms never need match normalization or a continuation frame. */
+// local
+function xarMnormItems(forms: unknown, rest: unknown, edits: readonly [unknown, unknown][], vars: ReadonlyMap<unknown, unknown>, lang: string, kstk: readonly (readonly unknown[])[]): unknown {
+  if ((rest === null)) {
+    return xarMnormCont(((edits === null) ? forms : xarMnormPatch(forms, reverse(edits), null)), vars, lang, kstk);
+  } else if (pairp(head(rest))) {
+    return xarMnormEval(head(rest), vars, lang, cons([forms, rest, edits], kstk));
+  } else {
+    return xarMnormItems(forms, tail(rest), edits, vars, lang, kstk);
+  }
+}
+
+/** Record just the changed child and the identity of its original list cell. */
+// local
+function xarMnormCont(val: unknown, vars: ReadonlyMap<unknown, unknown>, lang: string, kstk: readonly (readonly unknown[])[]): unknown {
   if ((kstk === null)) {
     return val;
   } else {
     const fr = head(kstk);
-    const done = cons(val, al_at(fr, 0n));
-    const todo = al_at(fr, 1n);
-    if ((todo === null)) {
-      return xarMnormCont(reverse(done), vars, lang, tail(kstk));
-    } else {
-      return xarMnormEval(head(todo), vars, lang, cons([done, tail(todo)], tail(kstk)));
-    }
+    const cell = al_at(fr, 1n);
+    const edits = al_at(fr, 2n);
+    const next = (al_eq(val, head(cell)) ? edits : cons(cons(cell, val), edits));
+    return xarMnormItems(al_at(fr, 0n), tail(cell), next, vars, lang, tail(kstk));
+  }
+}
+
+/** Rebuild through the last edited cell, sharing the untouched suffix with the input. */
+// local
+function xarMnormPatch(forms: unknown, edits: readonly [unknown, unknown][], acc: readonly unknown[]): unknown {
+  if ((edits === null)) {
+    return xarRevAppend(acc, forms);
+  } else if (al_eq(forms, caar(edits))) {
+    return xarMnormPatch(tail(forms), tail(edits), cons(cdar(edits), acc));
+  } else {
+    return xarMnormPatch(tail(forms), edits, cons(head(forms), acc));
   }
 }
 
@@ -14550,7 +14519,7 @@ export function xarGoMangleAssign(names: unknown, kw: unknown, bases: unknown, t
 export function xarGoBuildMangle(forms: unknown, stbl: unknown): unknown {
   const kw00 = mapPut(xarGoKwMap(), "qm-on", true);
   const kw0 = xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, new Map())));
-  const names = xarCollectSymsLoop([forms], new Map(), null);
+  const names = xarCollectSyms(forms, null, new Map(), null);
   const bases = xarGoMangleBases(names, kw0, new Map());
   const udefs = xarGoUserDefsLoop(forms, new Map());
   const inames = xarGoInternalNames();
@@ -18361,7 +18330,7 @@ export function xarErlCollectAllUdefs(stk: unknown, acc: unknown): unknown {
 export function xarErlBuildMangle(forms: unknown, stbl: unknown): unknown {
   const kw00 = mapPut(xarErlKw(), "qm-on", true);
   const kw0 = xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, new Map())));
-  const names = xarCollectSymsLoop([forms], new Map(), null);
+  const names = xarCollectSyms(forms, null, new Map(), null);
   const bases = xarErlMangleBases(names, kw0, new Map());
   const udefs = xarErlCollectAllUdefs(forms, new Map());
   const bifs = xarErlBifs();
@@ -22224,7 +22193,7 @@ export function xarCppMangleAssign(names: unknown, kw: unknown, bases: unknown, 
 export function xarCppBuildMangle(forms: unknown): unknown {
   const kw00 = mapPut(xarCppKwMap(), "qm-on", true);
   const kw0 = xarMergeMap(kw00, xarQualModsLoop(forms, new Map()));
-  const names = xarCollectSymsLoop([forms], new Map(), null);
+  const names = xarCollectSyms(forms, null, new Map(), null);
   const bases = xarCppMangleBases(names, kw0, new Map());
   const udefs = xarCppUserDefsLoop(forms, new Map());
   const inames = xarCppInternalNames();

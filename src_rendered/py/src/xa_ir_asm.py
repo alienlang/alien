@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 354 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 355 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4959,7 +4959,8 @@ def xa_enc_aluri_raw(op, dst, imm, acc):
     else:
         return cons(xa_pk3_u32(rex, 129, mrm, xa_chk_i32(imm, "alu-ri")), acc)
 
-# Assembler pass 1: walk an IR stream computing exact section size and recording label virtual addresses.
+# Assembler pass 1: walk numeric IR computing exact section size and recording label addresses.
+# Return nil on a symbolic opcode so callers with mixed input can normalize and retry.
 def xa_pass1_loop(insts, pos, vbase, tbl):
     if (insts is None):
         return cons(pos, tbl)
@@ -4979,7 +4980,21 @@ def xa_pass1_loop(insts, pos, vbase, tbl):
         elif al_equal(__xar_case_k, 50):
             return xa_pass1_loop(rest, al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
         else:
-            return xa_pass1_loop(rest, al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
+            if numberp(op):
+                return xa_pass1_loop(rest, al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
+            else:
+                return None
+
+# Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
+# position and label table, returning `(numeric-insts size . labels)` for pass 2.
+# local
+def xa_pass1_data(insts, pos, vbase, tbl):
+    p1 = xa_pass1_loop(insts, pos, vbase, tbl)
+    if (p1 is None):
+        norm = xa_norm_insts_loop(insts, None)
+        return cons(norm, xa_pass1_loop(norm, pos, vbase, tbl))
+    else:
+        return cons(insts, p1)
 
 # Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
 def xa_push_data_u64_raw(n, acc):
@@ -5903,15 +5918,15 @@ def xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, note_desc):
     codeend = head(sst)
     tbl1 = nth(1, sst)
     codeacc = nth(2, sst)
-    rtnorm = xa_norm_insts(rtdata)
-    unorm = xa_norm_insts(udata)
     dataoff = xa_page_align(codeend)
     datavaddr = (vbase + dataoff)
-    p1rd = xa_pass1_loop(rtnorm, 0, datavaddr, tbl1)
-    rtdsz = head(p1rd)
-    p1ud = xa_pass1_loop(unorm, rtdsz, datavaddr, tail(p1rd))
-    datasz = head(p1ud)
-    tbl2 = tail(p1ud)
+    prd = xa_pass1_data(rtdata, 0, datavaddr, tbl1)
+    rtnorm = head(prd)
+    rtdsz = head(tail(prd))
+    pud = xa_pass1_data(udata, rtdsz, datavaddr, tail(tail(prd)))
+    unorm = head(pud)
+    datasz = head(tail(pud))
+    tbl2 = tail(tail(pud))
     bsspad = xa_align8_pad(datasz)
     bssvaddr = ((datavaddr + datasz) + bsspad)
     tbl3 = xa_lbl_put("xa_bss_base", bssvaddr, tbl2)

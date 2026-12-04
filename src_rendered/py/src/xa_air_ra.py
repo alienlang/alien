@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 670 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 671 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2493,22 +2493,22 @@ def xa_air_ra_liv_bm_precompute_loop(blks, i, nblks, use_acc, def_acc, param_acc
                     pm1 = xa_air_ra_liv_add_preds(xa_air_ra_mblk_succs(blk), i, nblks, preds_map)
                     return xa_air_ra_liv_bm_precompute_loop(blks, al_wrap((i + 1)), nblks, cons(nth(0, ud), use_acc), cons(nth(1, ud), def_acc), cons(p_bm, param_acc), cons(ec_map, ec_acc), pm1, nth(2, ud))
 
-# Evaluates `live-out(B)` via O(1) bitwise `andnot`/`or` operations over successor bitmasks.
-def xa_air_ra_liv_bm_compute_out(succs, nblks, live_in, param_vec, ec_map, acc):
+# Evaluates `live-out(B)` from a shared block-id table of `(in-mask . out-mask)` states.
+def xa_air_ra_liv_bm_compute_out(succs, nblks, states, param_vec, ec_map, acc):
     if (succs is None):
         return acc
     else:
         s = head(succs)
         if ((s >= 0) and (s < nblks)):
-            s_in0 = live_in.get(s)
-            s_in = (0 if (s_in0 is None) else s_in0)
+            st = states.get(s)
+            s_in = (0 if (st is None) else head(st))
             s_params = al_vec_ref(param_vec, s)
             ec0 = (None if vecp(ec_map) else xa_air_ra_alist_get_int(s, ec_map))
             ec_srcs = (0 if (ec0 is None) else ec0)
             edge_live = (xa_air_ra_bm_andnot(s_in, s_params) | ec_srcs)
-            return xa_air_ra_liv_bm_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, (acc | edge_live))
+            return xa_air_ra_liv_bm_compute_out(tail(succs), nblks, states, param_vec, ec_map, (acc | edge_live))
         else:
-            return xa_air_ra_liv_bm_compute_out(tail(succs), nblks, live_in, param_vec, ec_map, acc)
+            return xa_air_ra_liv_bm_compute_out(tail(succs), nblks, states, param_vec, ec_map, acc)
 
 # Enqueues predecessor blocks onto the bitmask liveness queue using either a 60-bit or map worklist membership set.
 def xa_air_ra_liv_bm_q_push(bs, q, in_wl, bm_wl_p):
@@ -2527,12 +2527,13 @@ def xa_air_ra_liv_bm_q_push(bs, q, in_wl, bm_wl_p):
         else:
             return xa_air_ra_liv_bm_q_push(tail(bs), q, in_wl, None)
 
-# Backward FIFO worklist solving liveness fixpoints using 60-bit integer bitmasks and bounded iterations.
-def xa_air_ra_liv_bm_wl_loop(q, in_wl, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out, iters, max_iters):
+# The 60-bit solver shares one `(in . out)` entry for each block: one lookup and at most
+# one update per work item. The FIFO and its truncation/reenqueue rule are unchanged.
+def xa_air_ra_liv_bm_wl_loop(q, in_wl, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, states, iters, max_iters):
     if al_truthy(xa_air_ra_q_empty_p(q)):
-        return [live_in, live_out, iters, None]
+        return [states, iters, None]
     elif ((max_iters > 0) and (iters >= max_iters)):
-        return [live_in, live_out, iters, True]
+        return [states, iters, True]
     else:
         pop = xa_air_ra_q_pop(q)
         bid = head(pop)
@@ -2545,26 +2546,33 @@ def xa_air_ra_liv_bm_wl_loop(q, in_wl, bm_wl_p, blks, nblks, use_vec, def_vec, p
         blk = al_vec_ref(blks, bid)
         succs = xa_air_ra_mblk_succs(blk)
         ec_map = al_vec_ref(ec_vec, bid)
-        new_out = xa_air_ra_liv_bm_compute_out(succs, nblks, live_in, param_vec, ec_map, 0)
+        new_out = xa_air_ra_liv_bm_compute_out(succs, nblks, states, param_vec, ec_map, 0)
         new_in = (al_vec_ref(use_vec, bid) | xa_air_ra_bm_andnot(new_out, al_vec_ref(def_vec, bid)))
-        old_in0 = live_in.get(bid)
-        old_in = (0 if (old_in0 is None) else old_in0)
-        old_out0 = live_out.get(bid)
-        old_out = (0 if (old_out0 is None) else old_out0)
-        live_out1 = (live_out if al_num_eq(old_out, new_out) else map_put(live_out, bid, new_out))
-        if al_num_eq(old_in, new_in):
-            return xa_air_ra_liv_bm_wl_loop(q1, in_wl1, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in, live_out1, al_wrap((iters + 1)), max_iters)
+        old = states.get(bid)
+        same_in = al_bool(al_num_eq(new_in, (0 if (old is None) else head(old))))
+        same_out = al_bool(al_num_eq(new_out, (0 if (old is None) else tail(old))))
+        next = (
+            states
+            if (al_truthy(same_in) and al_truthy(same_out))
+            else map_put(states, bid, cons(new_in, new_out))
+        )
+        if al_truthy(same_in):
+            return xa_air_ra_liv_bm_wl_loop(q1, in_wl1, bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, next, al_wrap((iters + 1)), max_iters)
         else:
-            live_in1 = map_put(live_in, bid, new_in)
             pr = xa_air_ra_liv_bm_q_push(al_vec_ref(preds_vec, bid), q1, in_wl1, bm_wl_p)
-            return xa_air_ra_liv_bm_wl_loop(head(pr), tail(pr), bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, live_in1, live_out1, al_wrap((iters + 1)), max_iters)
+            return xa_air_ra_liv_bm_wl_loop(head(pr), tail(pr), bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, next, al_wrap((iters + 1)), max_iters)
 
-# Decodes each block's converged bitmask back into a canonical sorted integer-set list vector.
-def xa_air_ra_liv_bm_map_to_vec_loop(i, n, m, acc):
+# Decode both mask columns in block order, sharing one table lookup for each pair of sets.
+# local
+def xa_air_ra_liv_bm_decode(i, n, states, ins, outs):
     if (i >= n):
-        return xa_air_list_to_vec(reverse(acc))
+        return cons(xa_air_list_to_vec(reverse(ins)), xa_air_list_to_vec(reverse(outs)))
     else:
-        return xa_air_ra_liv_bm_map_to_vec_loop(al_wrap((i + 1)), n, m, cons(xa_air_ra_bm_to_list(m.get(i)), acc))
+        st = states.get(i)
+        if (st is None):
+            return xa_air_ra_liv_bm_decode(al_wrap((i + 1)), n, states, cons(None, ins), cons(None, outs))
+        else:
+            return xa_air_ra_liv_bm_decode(al_wrap((i + 1)), n, states, cons(xa_air_ra_bm_to_list(head(st)), ins), cons(xa_air_ra_bm_to_list(tail(st)), outs))
 
 # General unbounded-vreg backward liveness solver using sorted integer sets and a bounded FIFO worklist.
 def xa_air_ra_liveness_general(mfn, order, max_iters):
@@ -3061,14 +3069,9 @@ def xa_air_ra_liveness(mfn, order, max_iters):
             )
             eff_bm_wl_p = (numberp(init_in_wl) if al_truthy(bm_wl_p) else None)
             eff_max = (max_iters if (numberp(max_iters) and (max_iters > 0)) else al_wrap((nblks * 32)))
-            res = xa_air_ra_liv_bm_wl_loop(init_q, init_in_wl, eff_bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, {}, {}, 0, eff_max)
-            return [
-                xa_air_ra_liv_bm_map_to_vec_loop(0, nblks, nth(0, res), None),
-                xa_air_ra_liv_bm_map_to_vec_loop(0, nblks, nth(1, res), None),
-                nth(2, res),
-                nth(3, res),
-                nth(5, bm_pre)
-            ]
+            res = xa_air_ra_liv_bm_wl_loop(init_q, init_in_wl, eff_bm_wl_p, blks, nblks, use_vec, def_vec, param_vec, ec_vec, preds_vec, {}, 0, eff_max)
+            sets = xa_air_ra_liv_bm_decode(0, nblks, head(res), None, None)
+            return [head(sets), tail(sets), nth(1, res), nth(2, res), nth(5, bm_pre)]
     elif ((nv <= 120) and al_truthy(xa_air_ra_liv_vregs_lim_ok_p(vregs, 0, nv, 120))):
         pre = xa_air_ra_liv_bm2_precompute(blks, 0, nblks, None, None, None, None, {}, None)
         if (pre is None):
@@ -5405,14 +5408,19 @@ def xa_air_ra_occ_live(occ, s, acc):
     else:
         return xa_air_ra_occ_live(tail(occ), s, cons(head(occ), acc))
 
-# Unexpired occupants whose live ranges meet `rs` (those a new interval starting at `s` conflicts with), reversed.
-def xa_air_ra_lx_conflicts(occ, rs, s, acc):
+# Returns nil for no conflict, the only conflicting occupancy record, or 'many. Eviction can never
+# take a second conflicting occupant, so stop there instead of materializing and traversing a list.
+# local
+def xa_air_ra_lx_conflict(occ, rs, s, first):
     if (occ is None):
-        return acc
+        return first
     elif ((head(head(occ)) >= s) and al_truthy(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs))):
-        return xa_air_ra_lx_conflicts(tail(occ), rs, s, cons(head(occ), acc))
+        if (first is None):
+            return xa_air_ra_lx_conflict(tail(occ), rs, s, head(occ))
+        else:
+            return sym("many")
     else:
-        return xa_air_ra_lx_conflicts(tail(occ), rs, s, acc)
+        return xa_air_ra_lx_conflict(tail(occ), rs, s, first)
 
 # Occupancy list without the entry `ent` (identity), reversed.
 def xa_air_ra_occ_drop(occ, ent, acc):
@@ -5501,13 +5509,12 @@ def xa_air_ra_ls_spill_iv(iv, st):
 def xa_air_ra_lx_evict_and_take(iv, rs, i, nm, st):
     s = xa_air_ra_iv_start(iv)
     occ = al_vec_ref(st[1], i)
-    conf = xa_air_ra_lx_conflicts(occ, rs, s, None)
-    if (conf is None):
+    ent = xa_air_ra_lx_conflict(occ, rs, s, None)
+    if (ent is None):
         return xa_air_ra_lx_assign(iv, rs, i, nm, st)
-    elif (not (tail(conf) is None)):
+    elif al_eq(ent, sym("many")):
         return None
     else:
-        ent = head(conf)
         other = tail(tail(ent))
         if (not (xa_air_ra_iv_fixed(other) is None)):
             return None
@@ -5698,16 +5705,14 @@ def xa_air_ra_lx_assign(iv, rs, i, nm, st):
     )
     return [map_put(st[0], xa_air_ra_iv_vid(iv), nm), ar1, st[2], st[3], (st[4] | al_wrap((1 << (i & 63))))]
 
-# Density of the single non-fixed occupant in conflict set `conf` when evicting it for an interval of end `e` and
-# density `iv-w` is worthwhile (`(oend > e && ow <= iv-w)` or `2 * ow < iv-w`), else -1.
-def xa_air_ra_evict_one_w(conf, e, iv_w, weight_m):
-    if ((conf is None) or
-        (not (tail(conf) is None)) or
-        (not (xa_air_ra_iv_fixed(tail(tail(head(conf)))) is None))):
+# Density of the sole non-fixed conflict `ent` when spilling it is worthwhile, or -1 when
+# `ent` is nil, 'many, fixed, or too valuable to evict.
+def xa_air_ra_evict_one_w(ent, e, iv_w, weight_m):
+    if ((not pairp(ent)) or (not (xa_air_ra_iv_fixed(tail(tail(ent))) is None))):
         return -1
     else:
-        oend = head(head(conf))
-        ow = xa_air_ra_iv_density(tail(tail(head(conf))), weight_m)
+        oend = head(ent)
+        ow = xa_air_ra_iv_density(tail(tail(ent)), weight_m)
         if (((oend > e) and (ow <= iv_w)) or (al_wrap((ow * 2)) < iv_w)):
             return ow
         else:
@@ -5721,15 +5726,15 @@ def xa_air_ra_lx_find_evict(cands, active, rs, s, cm, e, iv_w, weight_m, best, b
         return best
     else:
         i = head(cands)
-        conf = (
-            xa_air_ra_lx_conflicts(al_vec_ref(active, i), rs, s, None)
+        ent = (
+            xa_air_ra_lx_conflict(al_vec_ref(active, i), rs, s, None)
             if al_num_eq((cm & al_wrap((1 << (i & 63)))), 0)
             else None
         )
-        ow = xa_air_ra_evict_one_w(conf, e, iv_w, weight_m)
+        ow = xa_air_ra_evict_one_w(ent, e, iv_w, weight_m)
         if ((ow >= 0) and
-            ((best < 0) or (ow < best_w) or (al_num_eq(ow, best_w) and (head(head(conf)) > best_end)))):
-            return xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_w, weight_m, i, ow, head(head(conf)))
+            ((best < 0) or (ow < best_w) or (al_num_eq(ow, best_w) and (head(ent) > best_end)))):
+            return xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_w, weight_m, i, ow, head(ent))
         else:
             return xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_w, weight_m, best, best_w, best_end)
 
@@ -5827,7 +5832,23 @@ def xa_air_ra_lx_partner(iv, cmask, active, rs, s, cm, loc_map, idx_m):
         if (locs is None):
             return -1
         else:
-            return xa_air_ra_lx_partner_best(reverse(locs), locs, cmask, active, rs, s, cm, -1, 0)
+            eligible = xa_air_ra_bm_andnot(cmask, cm)
+            if al_num_eq(eligible, 0):
+                return -1
+            elif (tail(locs) is None):
+                i = head(locs)
+                if ((not al_num_eq((eligible & al_wrap((1 << (i & 63)))), 0)) and
+                    al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))):
+                    return i
+                else:
+                    return -1
+            else:
+                counts = (
+                    locs
+                    if (nth(8, locs) is None)
+                    else (lambda a: xa_air_ra_lx_partner_hist(locs, a))(([0] * al_len(active)))
+                )
+                return xa_air_ra_lx_partner_best(reverse(locs), counts, eligible, active, rs, s, -1, 0)
 
 # Prepends the register indices of the partners `ps` held in registers to `acc`.
 def xa_air_ra_lx_partner_idxs(ps, loc_map, idx_m, acc):
@@ -5838,7 +5859,7 @@ def xa_air_ra_lx_partner_idxs(ps, loc_map, idx_m, acc):
         i = (idx_m.get(l) if stringp(l) else None)
         return xa_air_ra_lx_partner_idxs(tail(ps), loc_map, idx_m, (acc if (i is None) else cons(i, acc)))
 
-# Number of occurrences of register index `x` in `xs`.
+# Number of occurrences of register index `x` in a short partner list.
 def xa_air_ra_lx_count_eq(x, xs, k):
     if (xs is None):
         return k
@@ -5847,21 +5868,34 @@ def xa_air_ra_lx_count_eq(x, xs, k):
     else:
         return xa_air_ra_lx_count_eq(x, tail(xs), k)
 
-# Scans partner registers `ps` (first-listed first) for the candidate (mask `cmask`), unclobbered (mask `cm`), fitting
-# one with the highest partner count over `all`.
-def xa_air_ra_lx_partner_best(ps, all, cmask, active, rs, s, cm, best, best_k):
+# Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
+# local
+# !unique: counts: !i64-vec, -> !i64-vec
+def xa_air_ra_lx_partner_hist(ps, counts: list[int]) -> list[int]:
     if (ps is None):
+        return counts
+    else:
+        i = head(ps)
+        n = al_vec_ref(counts, i)
+        return xa_air_ra_lx_partner_hist(tail(ps), i64_vec_set(counts, i, al_wrap((n + 1))))
+
+# Visit only the first occurrence of each eligible register. A strict count comparison preserves
+# the original edge order as the tie breaker, including when some candidate registers do not fit.
+def xa_air_ra_lx_partner_best(ps, all, eligible, active, rs, s, best, best_k):
+    if ((ps is None) or al_num_eq(eligible, 0)):
         return best
     else:
         i = head(ps)
-        k = xa_air_ra_lx_count_eq(i, all, 0)
-        if ((k > best_k) and
-            (not al_num_eq((cmask & al_wrap((1 << (i & 63)))), 0)) and
-            al_num_eq((cm & al_wrap((1 << (i & 63)))), 0) and
-            al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))):
-            return xa_air_ra_lx_partner_best(tail(ps), all, cmask, active, rs, s, cm, i, k)
+        bit = al_wrap((1 << (i & 63)))
+        if al_num_eq((eligible & bit), 0):
+            return xa_air_ra_lx_partner_best(tail(ps), all, eligible, active, rs, s, best, best_k)
         else:
-            return xa_air_ra_lx_partner_best(tail(ps), all, cmask, active, rs, s, cm, best, best_k)
+            k = (xa_air_ra_lx_count_eq(i, all, 0) if pairp(all) else al_vec_ref(all, i))
+            rest_mask = al_wrap((eligible - bit))
+            if ((k > best_k) and al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))):
+                return xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, i, k)
+            else:
+                return xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, best, best_k)
 
 # Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
 # caller-mask softv)`: the register numbering of `target`, the clobber structure's call/default-safepoint vector, its
@@ -6053,7 +6087,7 @@ def xa_air_ra_lx_step_live(iv, s, cands, cmask, cx, st):
                 wm = xa_air_ra_lx_weights(st)
                 st1 = xa_air_ra_lx_with_weights(st, wm)
                 iv_w = xa_air_ra_iv_density(iv, wm)
-                fconf = xa_air_ra_lx_conflicts(al_vec_ref(active, fi), rs, s, None)
+                fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None)
                 ev = (
                     fi
                     if (xa_air_ra_evict_one_w(fconf, e, iv_w, wm) >= 0)

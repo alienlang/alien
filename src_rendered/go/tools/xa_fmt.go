@@ -776,31 +776,17 @@ func xafScanTriviaLoop(src string, i int64, n int64, nls int64, ls int64, acc an
 	}
 }
 
-// Attach a complete node, carrying leaf trivia directly instead of copying the parent frame.
-func xafAttachNode(src string, node any, endPos int64, fstk any, qstk any, pendingTriv any) (any, any, any, any) {
-	if (pairp(qstk) && pairp(alHead(qstk))) {
-		qf := alHead(alHead(qstk))
-		qrem := alTail(alHead(qstk))
-		qtriv := alAt(qf, 0)
-		qstr := alAt(qf, 1)
-		qstart := alAt(qf, 2)
-		qcol := alAt(qf, 3)
-		itTriv := alAt(qf, 4)
-		innerIt := xafMkItem(itTriv, node, "")
-		qnode := []any{alSym("quote"), qstr, innerIt, qstart, endPos, qcol}
-		return xafAttachNode(src, qnode, endPos, fstk, alCons(qrem, alTail(qstk)), pendingTriv)
-	} else {
+// Wrap pending quote prefixes inside-out, scanning for trailing comments only on the complete item.
+// local
+func xafAttachNode(src string, node []any, endPos int64, quotes [][]any, triv []AlPair) (any, any) {
+	if (quotes == nil) {
 		eol, nxt := xafScanEolCmt(src, endPos, alLen(src))
-		fr := alHead(fstk)
-		ds := alAt(fr, 5)
-		if (ds == 2) {
-			return nil, "Expected ')' after dotted pair tail", fstk, qstk
-		} else {
-			item := xafMkItem(pendingTriv, node, eol)
-			nds := func() any { if (ds == 1) { return 2 }; return ds }()
-			nfr := []any{alAt(fr, 0), alCons(item, alAt(fr, 1)), alAt(fr, 2), alAt(fr, 3), nil, nds}
-			return true, nxt, alCons(nfr, alTail(fstk)), qstk
-		}
+		return nxt, xafMkItem(triv, node, eol)
+	} else {
+		q := alHead(quotes)
+		inner := xafMkItem(triv, node, "")
+		wrapped := []any{alSym("quote"), alAt(q, 0), inner, alAt(q, 1), endPos, alAt(q, 2)}
+		return xafAttachNode(src, wrapped, endPos, alTail(quotes), alAt(q, 3))
 	}
 }
 
@@ -845,190 +831,147 @@ func xafMergeDotTail(dotIt any, tailIt any) any {
 	)
 }
 
-// Finalize a closed list's reversed items into either a proper list or a dotted pair.
-func xafCloseListItems(ritems any) (any, any, any) {
-	if alTruthy(xafDotPenultP(ritems)) {
-		return true, reverse(alTail(alTail(ritems))), xafMergeDotTail(alHead(alTail(ritems)), alHead(ritems))
-	} else {
-		return true, reverse(ritems), nil
-	}
+// Attach a completed item to the current list, then advance without rebuilding a frame.
+// local
+func xafParseAddNode(src string, endPos int64, n int64, ls int64, frames [][]any, quotes [][]any, triv []AlPair, ritems [][]any, node []any) any {
+	next, item := xafAttachNode(src, node, endPos, quotes, triv)
+	return xafParseLoop(src, next, n, ls, frames, nil, alCons(item, ritems))
 }
 
-// Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks.
-func xafParseLoop(src string, i int64, n int64, ls int64, fstk any, qstk any) (any, any, any) {
+// Save only suspended parents on the stack. The current items and quotes stay in the loop arguments.
+// local
+func xafParseLoop(src string, i int64, n int64, ls int64, frames [][]any, quotes [][]any, ritems [][]any) (any, any, any) {
 	triv, p, ls1 := xafScanTriviaLoop(src, i, n, 0, ls, nil)
 	if (p >= n) {
-		if ((!(alTail(fstk) == nil)) || (pairp(qstk) && pairp(alHead(qstk)))) {
+		if (pairp(frames) || pairp(quotes)) {
 			return nil, "Unclosed '(' or '#(' or dangling quote", nil
 		} else {
-			top := alHead(fstk)
-			return true, reverse(alAt(top, 1)), triv
+			return true, reverse(ritems), triv
 		}
 	} else {
 		c := alAt(src, p)
 		if ((c == 39) || (c == 96) || (c == 44)) {
-			isSpl := ((c == 44) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 64))
+			splice := ((c == 44) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 64))
 			qstr := func() any {
 				if (c == 39) {
 					return "'"
 				} else if (c == 96) {
 					return "`"
-				} else if alTruthy(isSpl) {
+				} else if alTruthy(splice) {
 					return ",@"
 				} else {
 					return ","
 				}
 			}()
-			nxtP := func() any { if alTruthy(isSpl) { return alWrap((p + 2)) }; return alWrap((p + 1)) }()
-			col := alWrap((p - ls1))
-			fr := alHead(fstk)
-			hasQ := (pairp(qstk) && pairp(alHead(qstk)))
-			nqTop := func() any {
-				if alTruthy(hasQ) {
-					qf := alHead(alHead(qstk))
-					qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
-					qframe := []any{nil, qstr, p, col, nil}
-					return alCons(qframe, alCons(qf2, alTail(alHead(qstk))))
-				} else {
-					return alCons([]any{triv, qstr, p, col, nil}, alHead(qstk))
-				}
-			}()
-			nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
+			next := alWrap((p + func() any { if alTruthy(splice) { return 2 }; return 1 }()))
 			return xafParseLoop(
 				src,
-				nxtP,
+				next,
 				n,
 				ls1,
-				func() any { if alTruthy(hasQ) { return fstk }; return alCons(nfr, alTail(fstk)) }(),
-				alCons(nqTop, alTail(qstk)),
+				frames,
+				alCons([]any{qstr, p, alWrap((p - ls1)), triv}, quotes),
+				ritems,
 			)
-		} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
-			col := alWrap((p - ls1))
-			fr := alHead(fstk)
-			hasQ := (pairp(qstk) && pairp(alHead(qstk)))
-			nqstk := func() any {
-				if alTruthy(hasQ) {
-					qf := alHead(alHead(qstk))
-					qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
-					return alCons(nil, alCons(alCons(qf2, alTail(alHead(qstk))), alTail(qstk)))
-				} else {
-					return alCons(nil, qstk)
-				}
-			}()
-			nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
-			child := []any{alSym("vec"), nil, p, col, nil, 0}
-			return xafParseLoop(src, alWrap((p + 2)), n, ls1, alCons(child, alCons(nfr, alTail(fstk))), nqstk)
-		} else if (c == 40) {
-			col := alWrap((p - ls1))
-			fr := alHead(fstk)
-			hasQ := (pairp(qstk) && pairp(alHead(qstk)))
-			nqstk := func() any {
-				if alTruthy(hasQ) {
-					qf := alHead(alHead(qstk))
-					qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
-					return alCons(nil, alCons(alCons(qf2, alTail(alHead(qstk))), alTail(qstk)))
-				} else {
-					return alCons(nil, qstk)
-				}
-			}()
-			nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
-			child := []any{alSym("list"), nil, p, col, nil, 0}
-			return xafParseLoop(src, alWrap((p + 1)), n, ls1, alCons(child, alCons(nfr, alTail(fstk))), nqstk)
+		} else if ((c == 40) || ((c == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40))) {
+			fr := []any{
+				func() any { if (c == 40) { return alSym("list") }; return alSym("vec") }(),
+				p,
+				alWrap((p - ls1)),
+				ritems,
+				quotes,
+				triv,
+			}
+			return xafParseLoop(
+				src,
+				alWrap((p + func() any { if (c == 40) { return 1 }; return 2 }())),
+				n,
+				ls1,
+				alCons(fr, frames),
+				nil,
+				nil,
+			)
 		} else if (c == 41) {
-			if ((alTail(fstk) == nil) || (pairp(qstk) && pairp(alHead(qstk)))) {
+			if ((frames == nil) || pairp(quotes)) {
 				return nil, "Unexpected ')'", nil
 			} else {
-				fr := alHead(fstk)
-				fk := alAt(fr, 0)
-				ritems := alAt(fr, 1)
-				st := alAt(fr, 2)
-				col := alAt(fr, 3)
-				endP := alWrap((p + 1))
-				if alEq(fk, alSym("vec")) {
-					if alTruthy(xafDotPenultP(ritems)) {
-						return nil, "Dotted pair syntax not allowed inside vector literal", nil
-					} else {
-						nd := []any{alSym("vec"), reverse(ritems), triv, st, endP, col}
-						ok, nxt, nf, nq := xafAttachNode(src, nd, endP, alTail(fstk), alTail(qstk), alAt(alHead(alTail(fstk)), 4))
-						if (ok == nil) {
-							return nil, nxt, nil
-						} else {
-							return xafParseLoop(src, nxt, n, ls1, nf, nq)
-						}
-					}
+				fr := alHead(frames)
+				kind := alAt(fr, 0)
+				start := alAt(fr, 1)
+				col := alAt(fr, 2)
+				endPos := alWrap((p + 1))
+				dotted := xafDotPenultP(ritems)
+				if (alTruthy(dotted) && alEq(kind, alSym("vec"))) {
+					return nil, "Dotted pair syntax not allowed inside vector literal", nil
 				} else {
-					ok, items, tailIt := xafCloseListItems(ritems)
-					if (ok == nil) {
-						return nil, items, nil
-					} else {
-						nd := func() any { if alTruthy(tailIt) { return []any{alSym("dot"), items, tailIt, triv, st, endP, col} }; return []any{alSym("list"), items, triv, st, endP, col} }()
-						ok2, nxt, nf, nq := xafAttachNode(src, nd, endP, alTail(fstk), alTail(qstk), alAt(alHead(alTail(fstk)), 4))
-						if (ok2 == nil) {
-							return nil, nxt, nil
+					node := func() any {
+						if alTruthy(dotted) {
+							return []any{
+								alSym("dot"),
+								reverse(alTail(alTail(ritems))),
+								xafMergeDotTail(alHead(alTail(ritems)), alHead(ritems)),
+								triv,
+								start,
+								endPos,
+								col,
+							}
 						} else {
-							return xafParseLoop(src, nxt, n, ls1, nf, nq)
+							return []any{kind, reverse(ritems), triv, start, endPos, col}
 						}
-					}
+					}()
+					return xafParseAddNode(
+						src,
+						endPos,
+						n,
+						ls1,
+						alTail(frames),
+						alAt(fr, 4),
+						alAt(fr, 5),
+						alAt(fr, 3),
+						node,
+					)
 				}
 			}
 		} else if ((c == 34) || (c == 124)) {
-			ok, endP, ls2 := xafSkipLitLoop(src, alWrap((p + 1)), n, c, ls1)
+			ok, endPos, ls2 := xafSkipLitLoop(src, alWrap((p + 1)), n, c, ls1)
 			if (ok == nil) {
-				return nil, endP, nil
+				return nil, endPos, nil
 			} else {
-				col := alWrap((p - ls1))
-				raw := alSub(src, p, endP)
-				nd := []any{
+				raw := alSub(src, p, endPos)
+				node := []any{
 					alSym("atom"),
 					raw,
 					func() any { if (c == 34) { return raw }; return xafBarLow(raw) }(),
 					p,
-					endP,
-					col,
+					endPos,
+					alWrap((p - ls1)),
 					(!(c == 34)),
 				}
-				fr := alHead(fstk)
-				hasQ := (pairp(qstk) && pairp(alHead(qstk)))
-				nqstk := func() any {
-					if alTruthy(hasQ) {
-						qf := alHead(alHead(qstk))
-						qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
-						return alCons(alCons(qf2, alTail(alHead(qstk))), alTail(qstk))
-					} else {
-						return qstk
-					}
-				}()
-				pendingTriv := func() any { if alTruthy(hasQ) { return alAt(fr, 4) }; return triv }()
-				ok2, nxt, nf, nq := xafAttachNode(src, nd, endP, fstk, nqstk, pendingTriv)
-				if (ok2 == nil) {
-					return nil, nxt, nil
-				} else {
-					return xafParseLoop(src, nxt, n, ls2, nf, nq)
-				}
+				return xafParseAddNode(src, endPos, n, ls2, frames, quotes, triv, ritems, node)
 			}
 		} else {
-			endP := bytesScanAtom(src, p)
-			raw := alSub(src, p, endP)
-			col := alWrap((p - ls1))
-			low := stringDowncase(raw)
-			nd := []any{alSym("atom"), raw, low, p, endP, col, (!alTruthy(xafAtomIsNumP(raw)))}
-			fr := alHead(fstk)
-			hasQ := (pairp(qstk) && pairp(alHead(qstk)))
-			nqstk := func() any {
-				if alTruthy(hasQ) {
-					qf := alHead(alHead(qstk))
-					qf2 := []any{alAt(qf, 0), alAt(qf, 1), alAt(qf, 2), alAt(qf, 3), triv}
-					return alCons(alCons(qf2, alTail(alHead(qstk))), alTail(qstk))
-				} else {
-					return qstk
-				}
-			}()
-			pendingTriv := func() any { if alTruthy(hasQ) { return alAt(fr, 4) }; return triv }()
-			ok2, nxt, nf, nq := xafAttachNode(src, nd, endP, fstk, nqstk, pendingTriv)
-			if (ok2 == nil) {
-				return nil, nxt, nil
+			endPos := bytesScanAtom(src, p)
+			raw := alSub(src, p, endPos)
+			numeric := alAnd(
+				((c == 45) || (c == 43) || ((c >= 48) && (c <= 57))),
+				func() any {
+					return xafAtomIsNumP(raw)
+				},
+			)
+			node := []any{
+				alSym("atom"),
+				raw,
+				stringDowncase(raw),
+				p,
+				endPos,
+				alWrap((p - ls1)),
+				(!alTruthy(numeric)),
+			}
+			if (quotes == nil) {
+				eol, next := xafScanEolCmt(src, endPos, n)
+				return xafParseLoop(src, next, n, ls1, frames, nil, alCons(xafMkItem(triv, node, eol), ritems))
 			} else {
-				return xafParseLoop(src, nxt, n, ls1, nf, nq)
+				return xafParseAddNode(src, endPos, n, ls1, frames, quotes, triv, ritems, node)
 			}
 		}
 	}
@@ -1054,7 +997,7 @@ func xafParseCst(src any) any {
 	n := alLen(src)
 	sbEnd := xafShebangEnd(src)
 	start := func() any { if ((sbEnd > 0) && (alAt(src, alWrap((sbEnd - 1))) == 10)) { return alWrap((sbEnd - 1)) }; return sbEnd }()
-	return xafParseLoop(src, start, n, sbEnd, []any{[]any{alSym("top"), nil, 0, 0, nil, 0}}, []any{nil})
+	return xafParseLoop(src, start, n, sbEnd, nil, nil, nil)
 }
 
 // Reject special forms and control constructs that cannot be safely rewritten into `->>` steps.
@@ -2142,30 +2085,36 @@ func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, seen any) any 
 	}
 }
 
-// Detect `!Type` annotations or `import` forms in a file to conservatively disable unsafe unwrapping.
-func xafItemsHaveUqOrImpLoop(stk any) any {
-	if (stk == nil) {
-		return nil
+// Walk the CST list spines to find uniqueness annotations or imports without a work cell per token.
+// local
+func xafItemsHaveUqOrImpLoop(items [][]any, stack [][][]any) bool {
+	if (items == nil) {
+		return alAnd(pairp(stack), func() any { return xafItemsHaveUqOrImpLoop(alHead(stack), alTail(stack)) })
 	} else {
-		nd := alHead(stk)
-		rem := alTail(stk)
-		k := alAt(nd, 0)
-		if alTruthy(xafIsSymNode(nd)) {
-			s := alAt(nd, 2)
-			if ((alLen(s) > 1) && (alAt(s, 0) == 33) && (!alTruthy(xafCapSymP(s)))) {
+		nd := xafItemNode(alHead(items))
+		rest := alTail(items)
+		kind := alAt(nd, 0)
+		if alEq(kind, alSym("list")) {
+			children := alAt(nd, 1)
+			if (children == nil) {
+				return xafItemsHaveUqOrImpLoop(rest, stack)
+			} else if alEqual(xafSymLow(xafItemNode(alHead(children))), "import") {
 				return true
 			} else {
-				return xafItemsHaveUqOrImpLoop(rem)
+				return xafItemsHaveUqOrImpLoop(
+					children,
+					func() any { if (rest == nil) { return stack }; return alCons(rest, stack) }(),
+				)
 			}
-		} else if alEq(k, alSym("list")) {
-			items := alAt(nd, 1)
-			if (pairp(items) && alEqual(xafSymLow(xafItemNode(alHead(items))), "import")) {
-				return true
-			} else {
-				return xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, rem))
-			}
+		} else if (alEq(kind, alSym("atom")) &&
+			alTruthy(alAt(nd, 6)) &&
+			alTruthy(func() any {
+				name := alAt(nd, 2)
+				return ((alLen(name) > 1) && (alAt(name, 0) == 33) && (!alTruthy(xafCapSymP(name))))
+			}())) {
+			return true
 		} else {
-			return xafItemsHaveUqOrImpLoop(rem)
+			return xafItemsHaveUqOrImpLoop(rest, stack)
 		}
 	}
 }
@@ -6784,7 +6733,7 @@ func xafFormatChecked(src string, flags []any) (any, any, any) {
 		return nil, alCat("internal reader disagreement (parse-lisp accepts this source): ", items), nil
 	} else {
 		sbPfx := alSub(src, 0, xafShebangEnd(src))
-		hasUq := xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, nil))
+		hasUq := xafItemsHaveUqOrImpLoop(items, nil)
 		initB := func() any { if alTruthy(hasUq) { return alPut(map[any]any{}, "__xaf_uq_file__", true) }; return map[any]any{} }()
 		b0, mmods, mexports := xafCollectMacrosWithMods(items, initB)
 		if alTruthy(alVecGetOr(flags, 4, nil)) {
@@ -7840,7 +7789,7 @@ func xafDiscParseAllFiles(srcPairs any, fileIdx any, accSites any, used any) (an
 		if (ok == nil) {
 			return nil, alCat("alien-fmt parse error in ", path, ": ", items), used
 		} else {
-			hasUq := xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, nil))
+			hasUq := xafItemsHaveUqOrImpLoop(items, nil)
 			initB := func() any { if alTruthy(hasUq) { return alPut(map[any]any{}, "__xaf_uq_file__", true) }; return map[any]any{} }()
 			b0, mmods, mexports := xafCollectMacrosWithMods(items, initB)
 			fctx0 := xafBuildFoldCtxInit(items, nil, nil)
