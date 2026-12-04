@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 391 fns, 0 structs | 49 effectful]
+// [Alien pure view (go) | 394 fns, 0 structs | 49 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -4376,28 +4376,48 @@ func xavBuildEncAll114Ir() []any {
 	return xavAppendFast(xavBuildEncCodeIr(), tail)
 }
 
-// Collapse runs of spaces and tabs into single spaces for deterministic objdump comparison.
-func xavCollapseWsLoop(s string, i int64, n int64, prevSp bool, acc XaiStrList) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
+// Skip one horizontal whitespace run without constructing a list of individual bytes.
+// local
+func xavSkipHws(s string, i int64, n int64) int64 {
+	if ((i < n) &&
+		alTruthy(func() any {
+			b := alAt(s, i)
+			return ((b == 32) || (b == 9))
+		}())) {
+		return xavSkipHws(s, alWrap((i + 1)), n)
 	} else {
-		cc := alAt(s, i)
-		if ((cc == 32) || (cc == 9)) {
-			if alTruthy(prevSp) {
-				return xavCollapseWsLoop(s, alWrap((i + 1)), n, true, acc)
+		return i
+	}
+}
+
+// Preserve existing single spaces and slice only at tabs or runs that actually need normalizing.
+// local
+func xavCollapseWsLoop(s string, i int64, n int64, start int64, acc XaiStrList) string {
+	if (i >= n) {
+		if (acc == nil) {
+			return s
+		} else {
+			return bytesConcat(reverse(alCons(alSub(s, start, n), acc)))
+		}
+	} else {
+		b := alAt(s, i)
+		if ((b == 32) || (b == 9)) {
+			end := xavSkipHws(s, alWrap((i + 1)), n)
+			if ((b == 32) && (end == alWrap((i + 1)))) {
+				return xavCollapseWsLoop(s, end, n, start, acc)
 			} else {
-				return xavCollapseWsLoop(s, alWrap((i + 1)), n, true, alCons(" ", acc))
+				return xavCollapseWsLoop(s, end, n, end, alCons(" ", alCons(alSub(s, start, i), acc)))
 			}
 		} else {
-			return xavCollapseWsLoop(s, alWrap((i + 1)), n, nil, alCons(bytesByte(cc), acc))
+			return xavCollapseWsLoop(s, alWrap((i + 1)), n, start, acc)
 		}
 	}
 }
 
-// Trim and normalize internal horizontal whitespace in a disassembled instruction line.
+// Trim and normalize horizontal whitespace without changing instruction boundaries or operands.
 func xavCollapseWs(s string) string {
 	t1 := xavTrim(s)
-	return xavCollapseWsLoop(t1, 0, alLen(t1), nil, nil)
+	return xavCollapseWsLoop(t1, 0, alLen(t1), 0, nil)
 }
 
 // Truncate a disassembly line at the first occurrence of a delimiter byte (e.g. '#' or '<').
@@ -5910,7 +5930,35 @@ func xavAirCheckAllDom(blks []any, reach XaiIntSet, domM XaiDomMap, defBlk XaiSt
 	}
 }
 
-// Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p)
+// These operations safepoint independently of their operands, attributes and callees.
+// local
+func xavAirOpAlwaysSpP(op string) bool {
+	return (alEqual(op, "call.clo") ||
+		alEqual(op, "h.mv.call") ||
+		alEqual(op, "tailcall.clo") ||
+		alEqual(op, "l.alloc") ||
+		alEqual(op, "l.alloc.fill") ||
+		alEqual(op, "h.cons") ||
+		alEqual(op, "h.clo.new") ||
+		alEqual(op, "h.add") ||
+		alEqual(op, "h.sub") ||
+		alEqual(op, "h.mul") ||
+		alEqual(op, "h.div") ||
+		alEqual(op, "h.mod") ||
+		alEqual(op, "h.f64.box") ||
+		alEqual(op, "h.map.put") ||
+		alEqual(op, "h.map.put.reuse") ||
+		alEqual(op, "h.rev.reuse") ||
+		alEqual(op, "h.str.cat") ||
+		alEqual(op, "h.struct.new") ||
+		alEqual(op, "h.vec.new") ||
+		alEqual(op, "h.vec.set") ||
+		alEqual(op, "h.vec.set.reuse") ||
+		alEqual(op, "h.arena.exit") ||
+		alEqual(op, "h.catch.exit"))
+}
+
+// Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p).
 func xavAirInstIsSafepointP(ins []any, fnEffMap XaiStrSet) bool {
 	op := nth(1, ins)
 	args := nth(2, ins)
@@ -5934,29 +5982,8 @@ func xavAirInstIsSafepointP(ins []any, fnEffMap XaiStrSet) bool {
 	} else if alEqual(op, "call.rt") {
 		return (!(alTruthy(xavAirClausesHasAttrP(cls, "nogc")) &&
 			(!(alTruthy(xavAirClausesHasAttrP(cls, "safepoint"))))))
-	} else if (alEqual(op, "l.alloc") ||
-		alEqual(op, "l.alloc.fill") ||
-		alEqual(op, "h.cons") ||
-		alEqual(op, "h.clo.new") ||
-		alEqual(op, "h.add") ||
-		alEqual(op, "h.sub") ||
-		alEqual(op, "h.mul") ||
-		alEqual(op, "h.div") ||
-		alEqual(op, "h.mod") ||
-		alEqual(op, "h.f64.box") ||
-		alEqual(op, "h.map.put") ||
-		alEqual(op, "h.map.put.reuse") ||
-		alEqual(op, "h.rev.reuse") ||
-		alEqual(op, "h.str.cat") ||
-		alEqual(op, "h.struct.new") ||
-		alEqual(op, "h.vec.new") ||
-		alEqual(op, "h.vec.set") ||
-		alEqual(op, "h.vec.set.reuse") ||
-		alEqual(op, "h.arena.exit") ||
-		alEqual(op, "h.catch.exit")) {
-		return true
 	} else {
-		return nil
+		return xavAirOpAlwaysSpP(op)
 	}
 }
 
@@ -6022,13 +6049,24 @@ func xavAirP1StepInsts(insts []any, defd XaiStrSet, pois XaiStrSet, untag XaiStr
 		dsts := nth(0, ins)
 		op := nth(1, ins)
 		args := nth(2, ins)
-		uvs := xavAirOpndsVarsLoop(args, nil)
+		spP := alAnd(
+			((alLen(defd) > 0) || (alLen(untag) > 0)),
+			func() any {
+				return xavAirInstIsSafepointP(ins, fnEffMap)
+			},
+		)
+		checkCall := alAnd(
+			spP,
+			func() any {
+				return alAnd(xavAirIsAnyCallP(op), func() any { return (alLen(defd) > 0) })
+			},
+		)
+		uvs := func() any { if (alTruthy(checkCall) || (alLen(pois) > 0)) { return xavAirOpndsVarsLoop(args, nil) }; return nil }()
 		e1 := xavAirP1CheckPoisoned(uvs, pois, fnName, bname)
 		if (!(e1 == nil)) {
 			return nil, nil, e1
 		} else {
-			spP := xavAirInstIsSafepointP(ins, fnEffMap)
-			e2 := func() any { if (alTruthy(spP) && alTruthy(xavAirIsAnyCallP(op))) { return xavAirP1CheckCallArgs(uvs, defd, op, fnName, bname) }; return nil }()
+			e2 := func() any { if alTruthy(checkCall) { return xavAirP1CheckCallArgs(uvs, defd, op, fnName, bname) }; return nil }()
 			if (!(e2 == nil)) {
 				return nil, nil, e2
 			} else if (alTruthy(spP) && (alLen(untag) > 0)) {
@@ -6347,16 +6385,16 @@ func xavAirScanModItems(items any, fns []any, fnEffMap XaiStrSet) (bool, []any, 
 				fnName := xavAirId(nth(1, it))
 				body0 := alTail(alTail(alTail(alTail(alTail(it)))))
 				hasAttrs := (pairp(body0) && pairp(alHead(body0)) && alEqual(xavAirId(alHead(alHead(body0))), "attrs"))
-				if (alTruthy(hasAttrs) &&
+				if (fnName == nil) {
+					return nil, nil, fnEffMap, "invalid AIR function name"
+				} else if alHas(fnEffMap, fnName) {
+					return nil, nil, fnEffMap, alCat("duplicate AIR function name: ", fnName)
+				} else if (alTruthy(hasAttrs) &&
 					((xavListLen(alHead(body0)) < 1) || (!alTruthy(xavAirClausesProperP(alTail(alHead(body0))))))) {
 					return nil, nil, fnEffMap, "malformed function (attrs ...) form"
 				} else {
 					allocP := func() any { if alTruthy(hasAttrs) { return xavAirFnHasAllocEffP(alTail(alHead(body0))) }; return nil }()
-					return xavAirScanModItems(
-						alTail(items),
-						alCons(it, fns),
-						func() any { if (fnName == nil) { return fnEffMap }; return alPut(fnEffMap, fnName, allocP) }(),
-					)
+					return xavAirScanModItems(alTail(items), alCons(it, fns), alPut(fnEffMap, fnName, allocP))
 				}
 			}
 		} else {
@@ -6379,21 +6417,27 @@ func xavAirVerifyFnsLoop(fns []any, fnEffMap XaiStrSet, cnt int64) (bool, string
 	}
 }
 
-// Compute actual transitive safepointing effects from function bodies (never blindly trust attrs!)
+// The effect pass only needs to parse operands and clauses for calls that may or may not safepoint.
+// The later structural pass still parses and validates every statement, including faulting shapes here.
 func xavAirEffRawInstSpP(form any, fnEffMap XaiStrSet) bool {
 	if (!pairp(form)) {
 		return nil
 	} else {
-		ok, ins, _e := xavAirParseInst(form)
-		if (ok == nil) {
+		head := xavAirId(alHead(form))
+		rhs := func() any { if alEqual(head, "=") { return nth(2, form) }; return nil }()
+		op := func() any { if alEqual(head, "=") { return func() any { if pairp(rhs) { return xavAirId(alHead(rhs)) }; return nil }() }; return head }()
+		if (op == nil) {
 			return nil
+		} else if alTruthy(xavAirOpAlwaysSpP(op)) {
+			return true
+		} else if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
+			ok, ins, _e := xavAirParseInst(form)
+			return alAnd(ok, func() any { return xavAirInstIsSafepointP(ins, fnEffMap) })
+		} else if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
+			ok, ins, _e := xavAirParseInst(form)
+			return alAnd(ok, func() any { return xavAirTermIsSafepointP(ins, fnEffMap) })
 		} else {
-			return alOr(
-				xavAirInstIsSafepointP(ins, fnEffMap),
-				func() any {
-					return xavAirTermIsSafepointP(ins, fnEffMap)
-				},
-			)
+			return nil
 		}
 	}
 }
@@ -9437,6 +9481,8 @@ func xavAmirShapeErr(fents any) any {
 func xavAmirDumpShapeErr(form any) any {
 	if (!(xavListLen(form) == 5)) {
 		return "malformed xa-air-mir-dump (expected 5 elements)"
+	} else if ((nth(2, form) == nil) && (nth(3, form) == nil) && (nth(4, form) == nil)) {
+		return "empty xa-air-mir-dump (no AIR or MIR input)"
 	} else {
 		e := xavAmirShapeErr(nth(4, form))
 		if (e == nil) {
@@ -13894,8 +13940,44 @@ func xavStCrashRes(kind any, msg string) any {
 	}
 }
 
+// Check malformed module boundaries without changing the numbered negative corpus or its manifest.
+// local
+func xavStShapeErrors(rtTbls []any) *string {
+	ok1, err1, _a1, _f1, _i1 := xavVerifyAirFormRt(
+	[]any{
+		alSym("air-module"),
+		alSym("r12"),
+		[]any{
+			alSym("func"),
+			alSym("same"),
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("block"), alSym("entry"), nil, []any{alSym("ret"), nil}},
+		},
+		[]any{
+			alSym("func"),
+			alSym("same"),
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("block"), alSym("entry"), nil, []any{alSym("ret"), nil}},
+		},
+	},
+	rtTbls,
+)
+	ok2, err2, _a2, _f2, _i2 := xavVerifyAirFormRt([]any{alSym("xa-air-mir-dump"), alSym("air"), nil, nil, nil}, rtTbls)
+	if (alTruthy(ok1) || (!(alEqual(err1, "duplicate AIR function name: same")))) {
+		return "duplicate AIR function was not rejected"
+	} else if (alTruthy(ok2) || (!(alEqual(err2, "empty xa-air-mir-dump (no AIR or MIR input)")))) {
+		return "empty AIR/MIR dump was not rejected"
+	} else {
+		return nil
+	}
+}
+
 // Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
-// the positive MIR fixtures) using shared runtime tables.
+// the positive MIR fixtures and module-shape checks) using shared runtime tables.
 // !caps: (!fs !exec !try)
 func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) any {
 	kind := alAt(job, 0)
@@ -13931,8 +14013,13 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 		if (ok == nil) {
 			return []any{ok, ncnt, xavListLen(negs), logs, err}
 		} else {
-			pok, plogs, perr := xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, nil)
-			return []any{pok, ncnt, xavListLen(negs), xavAppendFast(logs, plogs), perr}
+			shapeError := xavStShapeErrors(rtTbls)
+			if (!(shapeError == nil)) {
+				return []any{nil, ncnt, xavListLen(negs), logs, shapeError}
+			} else {
+				pok, plogs, perr := xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, nil)
+				return []any{pok, ncnt, xavListLen(negs), xavAppendFast(logs, plogs), perr}
+			}
 		}
 	} else {
 		return []any{nil, alCat("unknown self-test job kind: ", alStr(kind))}

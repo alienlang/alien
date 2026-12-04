@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 780 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 783 fns, 0 structs | 28 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9006,6 +9006,39 @@ pub fn xan_k_replay_cg(steps: Val, bank: Val, bank_n: Val, hyps_le: Val, hyps_te
     }
 }
 
+/// Index the immutable hypothesis list directly for the sparse, no-derivation proof path.
+// local
+fn xan_k_hyp_at(hyps: Vec<Val>, idx: i64) -> Val {
+    if hyps.is_none() {
+        None
+    } else if (idx == 0) {
+        head(hyps)
+    } else {
+        xan_k_hyp_at(tail(hyps), al_wrap((idx - 1)))
+    }
+}
+
+/// Replay a single combination using the same positive integral weights and exact linear arithmetic as the bank.
+// local
+fn xan_k_comb_hyps(weights: Vec<Val>, hyps: Vec<Val>, n: i64, acc: Val) -> (bool, Val) {
+    if weights.is_none() {
+        cons(true, acc)
+    } else {
+        let p = head(weights);
+        if (!(pairp(p) &&
+            numberp(head(p)) &&
+            numberp(tail(p)) &&
+            (head(p) >= 0) &&
+            (head(p) < n) &&
+            (tail(p) > 0))) {
+            cons(None, None)
+        } else {
+            let scaled = xan_lin_scale(xan_k_hyp_at(hyps, head(p)), tail(p));
+            xan_k_comb_hyps(tail(weights), hyps, n, xan_lin_add(acc, scaled))
+        }
+    }
+}
+
 /// Main Zero-Trust Proof Kernel Entrypoint
 pub fn xan_k_check_refutation(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, terms: Val, cert: Val, depth: Val) -> Val {
     if ((depth > 64) || (!pairp(cert)) || (!al_truthy(xan_proper_list_p(cert)))) {
@@ -9015,25 +9048,39 @@ pub fn xan_k_check_refutation(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, terms:
         if (al_eq(tag, sym("cg")) && (xan_proper_list_len(cert) == 3)) {
             let steps = nth(1, cert);
             let cidx = nth(2, cert);
-            if (!al_truthy(xan_proper_list_p(steps))) {
+            if (!(numberp(cidx) && (cidx >= 0) && al_truthy(xan_proper_list_p(steps)))) {
                 None
-            } else {
-                let loaded = xan_k_load_bank(hyps_le, 0, HashMap::new());
-                let rr = xan_k_replay_cg(steps, tail(loaded), head(loaded), hyps_le, hyps_teq, terms, depth);
-                if head(rr).is_none() {
-                    None
+            } else if steps.is_none() {
+                if (cidx < xan_proper_list_len(hyps_le)) {
+                    xan_lin_is_contra_p(xan_k_hyp_at(hyps_le, cidx))
                 } else {
-                    let bn = head(tail(rr));
-                    let bk = tail(tail(rr));
-                    if numberp(cidx) {
-                        if (cidx >= 0) {
-                            (if (cidx < bn) { xan_lin_is_contra_p(bk.get(cidx)) } else { None })
-                        } else {
-                            None
+                    None
+                }
+            } else if (tail(steps).is_none() &&
+                pairp(head(steps)) &&
+                al_eq(caar(steps), sym("comb")) &&
+                (xan_proper_list_len(head(steps)) == 2) &&
+                (cidx == xan_proper_list_len(hyps_le))) {
+                let weights = head(tail(head(steps)));
+                if pairp(weights) {
+                    if al_truthy(xan_proper_list_p(weights)) {
+                        {
+                            let r = xan_k_comb_hyps(weights, hyps_le, cidx, xan_lin_const(0));
+                            (if al_truthy(head(r)) { xan_lin_is_contra_p(tail(r)) } else { None })
                         }
                     } else {
                         None
                     }
+                } else {
+                    None
+                }
+            } else {
+                let loaded = xan_k_load_bank(hyps_le, 0, HashMap::new());
+                let rr = xan_k_replay_cg(steps, tail(loaded), head(loaded), hyps_le, hyps_teq, terms, depth);
+                if al_truthy(head(rr)) {
+                    (if (cidx < head(tail(rr))) { xan_lin_is_contra_p(tail(tail(rr)).get(cidx)) } else { None })
+                } else {
+                    None
                 }
             }
         } else if (al_eq(tag, sym("split")) && (xan_proper_list_len(cert) == 5)) {
@@ -10623,12 +10670,14 @@ pub fn xan_s_refute_lia(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Val, 
 }
 
 /// Full VC Refuter: CC + Vector Read-Over-Write + LIA + Mandatory Kernel Gate
-/// Build the ordered list of term IDs 0..n-1 for congruence closure and nonlinear enrichment passes.
-pub fn xan_s_collect_tids_loop(i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        reverse(acc)
+/// Build the ordered term ID list without allocating a second copy to reverse it.
+// local
+fn xan_s_collect_tids_loop(n: i64, acc: XanIntList) -> XanIntList {
+    if (n <= 0) {
+        acc
     } else {
-        xan_s_collect_tids_loop(al_wrap((i + 1)), n, cons(i, acc))
+        let i = al_wrap((n - 1));
+        xan_s_collect_tids_loop(i, cons(i, acc))
     }
 }
 
@@ -10889,7 +10938,7 @@ pub fn xan_s_cc_add_lia_eqs_loop(tids: Val, all_tids: Val, hyps_le: Val, hyps_te
 /// MANDATORY KERNEL-GATED REFUTATION ENTRYPOINT
 /// Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 pub fn xan_prove_refutation_core(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, next_id: Val, terms: Val) -> Val {
-    let all_tids = xan_s_collect_tids_loop(0, next_id, None);
+    let all_tids = xan_s_collect_tids_loop(next_id, None);
     let nl_info = xan_s_classify_nl(all_tids, terms);
     let buckets = xan_s_cc_build_buckets(all_tids, terms);
     let adj0 = xan_s_cc_init_hyps(hyps_teq, HashMap::new());
@@ -17658,9 +17707,37 @@ pub fn xan_mnorm_cont(res: Val, kstk: Val) -> Val {
     }
 }
 
+/// Most files have no match syntax; skip the rebuilding traversal unless a match head may be present.
+// local
+fn xan_mnorm_needed_p(e: Val, pending: Vec<Val>) -> bool {
+    if pairp(e) {
+        let hd = head(e);
+        if al_eq(hd, sym("match")) {
+            true
+        } else {
+            if al_eq(hd, sym("recv-match")) {
+                true
+            } else {
+                xan_mnorm_needed_p(hd, cons(tail(e), pending))
+            }
+        }
+    } else if pending.is_none() {
+        None
+    } else {
+        xan_mnorm_needed_p(head(pending), tail(pending))
+    }
+}
+
 /// Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 pub fn xan_prepare_forms(raw_forms: Val) -> Val {
-    xan_let_ok((nforms(xan_mnorm_eval(xan_norm_struct_forms(raw_forms, None), None)))(
+    let struct_forms = xan_norm_struct_forms(raw_forms, None);
+    xan_let_ok((nforms(
+        if al_truthy(xan_mnorm_needed_p(struct_forms, None)) {
+            xan_mnorm_eval(struct_forms, None)
+        } else {
+            cons(true, struct_forms)
+        }
+    ))(
         flat(xan_flatten_modules(nforms)),
         forms(xan_expand_thread_forms(flat)),
         tav(xan_collect_type_arities(forms, HashMap::new(), HashMap::new(), None, HashMap::new())),

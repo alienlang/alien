@@ -146,11 +146,17 @@
     (xal-check-range buf pos rlen what)
     (xal-slice-opt buf pos (fx+ pos rlen))))
 
-;; Read a u32-length-prefixed string at pos and return the string plus the next byte offset.
-(def xal-read-str-at ((buf str) (pos i64))
-  (let* ((slen (xal-read-u32-at buf pos))
-         (s0 (fx+ pos 4)))
-    (values (xal-read-slice-at buf s0 slen "string") (fx+ s0 slen))))
+;; Decode a length-prefixed string and its next offset, checking both fields against one buffer length.
+(def- xal-read-str-at ((buf str) (pos i64))
+  (let ((n (len buf)))
+    (if (or (fx< pos 0) (fx> pos (fx- n 4)))
+      (error "Truncated or malformed binary u32")
+      (let* ((slen (bytes-u32-at buf pos))
+             (s0 (fx+ pos 4)))
+        (if (or (fx> slen 268435456) (fx> slen (fx- n s0)))
+          (error "Truncated or malformed binary string")
+          (let ((s1 (fx+ s0 slen)))
+            (values (if (fx= slen 0) "" (sub buf s0 s1)) s1)))))))
 
 ;;; 2-level 256-way vector (O(1) lookup, <= 2KB stack for any size!)
 ;; Split up to remaining elements off the front of a list for 256-way vector chunking.
@@ -756,23 +762,31 @@
       (xal-hex-ch (fxand (fxshr u 4) 15))
       (xal-hex-ch (fxand u 15)))))
 
-;; Tail-recursively hex-encode a raw byte string into lowercase ASCII hex.
-(def xal-hex-bytes-loop ((d str) (i i64) (n i64) (acc xal-StrList)) -> str
+;; Pack one byte's two lowercase hex digits into a little-endian 16-bit word.
+(def- xal-hex-pair-word ((b i64)) -> i64
+  (let* ((digits "0123456789abcdef")
+         (hi (byte digits (fxshr b 4)))
+         (lo (byte digits (fxand b 15))))
+    (fxor hi (fxshl lo 8))))
+
+;; Encode pairs of digest bytes with a single string allocation per four hex digits.
+(def- xal-digest-hex-loop ((d str) (i i64) (n i64) (acc xal-StrList)) -> str
   (if (fx>= i n)
     (bytes-concat (reverse acc))
-    (let ((b (at d i)))
-      (xal-hex-bytes-loop d (fx+ i 1) n
-        (cons (xal-hex-ch (fxand b 15)) (cons (xal-hex-ch (fxand (fxshr b 4) 15)) acc))))))
+    (let* ((a (xal-hex-pair-word (byte d i)))
+           (b (xal-hex-pair-word (byte d (fx+ i 1))))
+           (four (bytes-u32 (fxor a (fxshl b 16)))))
+      (xal-digest-hex-loop d (fx+ i 2) n (cons four acc)))))
 
 ;;; Content identity = full SHA-256 digest as 64 lowercase hex chars.
 
 ;; Compute the full 64-character lowercase SHA-256 hex digest of a byte string.
 (def xal-hash16 ((s str)) -> str
-  (xal-hex-bytes-loop (sha256 s) 0 32 nil))
+  (xal-digest-hex-loop (sha256 s) 0 32 nil))
 
 ;; Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming.
 (def xal-hash8 ((s str)) -> str
-  (sub (xal-hash16 s) 0 8))
+  (xal-digest-hex-loop (sha256 s) 0 4 nil))
 
 ;;; SHA-256 over an unambiguous (u64 length-prefixed) encoding of the parts.
 (def xal-hash16-multi-loop ((xs xal-StrList) (acc xal-StrList)) -> str
@@ -784,19 +798,9 @@
 (def xal-hash16-multi ((xs xal-StrList)) -> str
   (xal-hash16-multi-loop xs nil))
 
-;; Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters.
-(def xal-bytes-hex-loop ((b str) (i i64) (n i64) (acc xal-StrList)) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (let ((v (at b i)))
-      (xal-bytes-hex-loop b (fx+ i 1) n
-        (cons (xal-hex-ch (fxand v 15))
-              (cons (xal-hex-ch (fxand (fxshr v 4) 15)) acc))))))
-
 ;; Hash a string with SHA-256 and return its lowercase hex digest.
 (def xal-sha256-hex ((s str)) -> str
-  (let ((d (sha256 s)))
-    (xal-bytes-hex-loop d 0 (len d) nil)))
+  (xal-hash16 s))
 
 ;; Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing.
 (def xal-frame-parts-loop ((xs xal-StrList) (acc xal-StrList)) -> str
@@ -5575,39 +5579,36 @@
     ((fx= (at s i) 0) t)
     (t (xal-has-nul-p s (fx+ i 1) n))))
 
-;; Reject empty, '.', or '..' path segments when validating paths stored in the plan cache.
-(def xal-bad-rel-segs-p ((s str) (i i64) (n i64) (seg-start i64)) -> bool
-  (cond
-    ((fx>= i n)
-     (let ((seg (sub s seg-start n)))
-       (or (fx= (len seg) 0) (equal seg ".") (equal seg ".."))))
-    ((fx= (at s i) 47)
-     (let ((seg (sub s seg-start i)))
-       (if (or (fx= (len seg) 0) (equal seg ".") (equal seg ".."))
-         t
-         (xal-bad-rel-segs-p s (fx+ i 1) n (fx+ i 1)))))
-    (t (xal-bad-rel-segs-p s (fx+ i 1) n seg-start))))
+;; Compare a segment by length and bytes so validation never copies the path.
+(def- xal-bad-plan-segment-p ((s str) (start i64) (end i64)) -> bool
+  (let ((width (fx- end start)))
+    (or (fx= width 0)
+        (and (fx<= width 2) (fx= (byte s start) 46)
+             (or (fx= width 1) (fx= (byte s (fx+ start 1)) 46))))))
 
-;; Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes.
-(def xal-valid-plan-path-p ((p str) (cache-dir str)) -> bool
-  (let ((pn (len p)))
-    (if (or (fx= pn 0) (xal-has-nul-p p 0 pn))
-      nil
-      (let* ((is-dot (or (fx= (len cache-dir) 0) (equal cache-dir ".")))
-             (pfx
-               (cond
-                 (is-dot "")
-                 ((fx= (at cache-dir (fx- (len cache-dir) 1)) 47) cache-dir)
-                 (t (cat cache-dir "/"))))
-             (plen (len pfx)))
-        (if is-dot
-          (and (not (fx= (at p 0) 47))
-               (not (xal-bad-rel-segs-p p 0 pn 0)))
-          (and (fx> pn plen)
-               (string-eq-at p 0 pfx)
-               (let ((rel (sub p plen pn)))
-                 (and (fx< (string-find rel "/" 0) 0)
-                      (not (xal-bad-rel-segs-p rel 0 (len rel) 0))))))))))
+;; Reject empty, '.', or '..' path segments by jumping from separator to separator.
+(def- xal-bad-rel-segs-p ((s str) (n i64) (start i64)) -> bool
+  (let ((slash (bytes-find-byte s start 47)))
+    (if (fx< slash 0)
+      (xal-bad-plan-segment-p s start n)
+      (or (xal-bad-plan-segment-p s start slash)
+          (xal-bad-rel-segs-p s n (fx+ slash 1))))))
+
+;; Validate plan paths without building a prefix or copying the basename out of the packed path.
+(def- xal-valid-plan-path-p ((p str) (cache-dir str)) -> bool
+  (let ((pn (len p))
+        (cn (len cache-dir)))
+    (cond
+      ((or (fx= pn 0) (fx>= (bytes-find-byte p 0 0) 0)) nil)
+      ((or (fx= cn 0) (equal cache-dir "."))
+       (not (xal-bad-rel-segs-p p pn 0)))
+      (t
+       (let ((start (if (fx= (byte cache-dir (fx- cn 1)) 47) cn (fx+ cn 1))))
+         (and (fx< start pn)
+              (string-eq-at p 0 cache-dir)
+              (fx= (byte p (fx- start 1)) 47)
+              (fx< (bytes-find-byte p start 47) 0)
+              (not (xal-bad-plan-segment-p p start pn))))))))
 
 ;; Decode and validate each object path, reporting a cache miss if any path lies outside cache-dir
 ;; (e.g. after moving or copying a cache directory) or is absent/inaccessible. Reuses the stat size
@@ -9955,8 +9956,22 @@
          (p-stale (xal-prep-sources (list "m/a.aln") fa m-stale nil nil (map) nil))
          (p-cur (xal-prep-sources (list "m/a.aln") fa m-cur nil nil (map) nil)))
     (cond
-      ((not (equal (xal-hash16 "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
-       "cache self-test: xal-hash16 is not SHA-256")
+      ((not (and (equal (xal-hash16 "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                 (equal (xal-sha256-hex "") "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+                 (equal (xal-hash8 "abc") "ba7816bf")))
+       "cache self-test: unexpected SHA-256 hex encoding")
+      ((not (and (xal-valid-plan-path-p "/cache/object.xao2" "/cache")
+                 (xal-valid-plan-path-p "/cache/.object" "/cache/")
+                 (xal-valid-plan-path-p "nested/object.xao2" ".")
+                 (not (xal-valid-plan-path-p "/cache2/object.xao2" "/cache"))
+                 (not (xal-valid-plan-path-p "/cache/nested/object.xao2" "/cache"))
+                 (not (xal-valid-plan-path-p "/cache/.." "/cache/"))
+                 (not (xal-valid-plan-path-p "/cache/" "/cache"))
+                 (not (xal-valid-plan-path-p "/object.xao2" "."))
+                 (not (xal-valid-plan-path-p "nested//object.xao2" "."))
+                 (not (xal-valid-plan-path-p "nested/" "."))
+                 (not (xal-valid-plan-path-p (cat "object" (bytes-byte 0)) "."))))
+       "cache self-test: plan path validation mismatch")
       ((not (xal-st-hex-ok-p k1)) "cache self-test: manifest key is not a 256-bit hex digest")
       ((equal k1 k2) "cache self-test: manifest key unchanged after a one-byte source change")
       ((equal k1 k3) "cache self-test: manifest key ignores the compiler key")

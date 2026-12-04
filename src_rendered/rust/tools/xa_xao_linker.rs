@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 692 fns, 0 structs | 193 effectful]
+// [Alien pure view (rust) | 693 fns, 0 structs | 193 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -234,11 +234,26 @@ pub fn xal_read_slice_at(buf: String, pos: i64, rlen: i64, what: String) -> Stri
     xal_slice_opt(buf, pos, al_wrap((pos + rlen)))
 }
 
-/// Read a u32-length-prefixed string at pos and return the string plus the next byte offset.
-pub fn xal_read_str_at(buf: String, pos: i64) -> Val {
-    let slen = xal_read_u32_at(buf, pos);
-    let s0 = al_wrap((pos + 4));
-    (xal_read_slice_at(buf, s0, slen, "string"), al_wrap((s0 + slen)))
+/// Decode a length-prefixed string and its next offset, checking both fields against one buffer length.
+// local
+fn xal_read_str_at(buf: String, pos: i64) -> Val {
+    let n = buf.len();
+    if ((pos < 0) || (pos > al_wrap((n - 4)))) {
+        panic!("{}", "Truncated or malformed binary u32");
+    } else {
+        let slen = bytes_u32_at(buf, pos);
+        let s0 = al_wrap((pos + 4));
+        if ((slen > 268435456) || (slen > al_wrap((n - s0)))) {
+            panic!("{}", "Truncated or malformed binary string");
+        } else {
+            let s1 = al_wrap((s0 + slen));
+            (if (slen == 0) {
+                ""
+            } else {
+                (&buf[s0..s1] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            }, s1)
+        }
+    }
 }
 
 /// 2-level 256-way vector (O(1) lookup, <= 2KB stack for any size!)
@@ -1163,24 +1178,36 @@ pub fn xal_u32_hex8(u: i64) -> String {
     )
 }
 
-/// Tail-recursively hex-encode a raw byte string into lowercase ASCII hex.
-pub fn xal_hex_bytes_loop(d: String, i: i64, n: i64, acc: XalStrList) -> String {
+/// Pack one byte's two lowercase hex digits into a little-endian 16-bit word.
+// local
+fn xal_hex_pair_word(b: i64) -> i64 {
+    let digits = "0123456789abcdef";
+    let hi = al_at(digits, (b >> 4));
+    let lo = al_at(digits, (b & 15));
+    (hi | al_wrap((lo << 8)))
+}
+
+/// Encode pairs of digest bytes with a single string allocation per four hex digits.
+// local
+fn xal_digest_hex_loop(d: String, i: i64, n: i64, acc: XalStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(acc))
     } else {
-        let b = al_at(d, i);
-        xal_hex_bytes_loop(d, al_wrap((i + 1)), n, cons(xal_hex_ch((b & 15)), cons(xal_hex_ch(((b >> 4) & 15)), acc)))
+        let a = xal_hex_pair_word(al_at(d, i));
+        let b = xal_hex_pair_word(al_at(d, al_wrap((i + 1))));
+        let four = bytes_u32((a | al_wrap((b << 16))));
+        xal_digest_hex_loop(d, al_wrap((i + 2)), n, cons(four, acc))
     }
 }
 
 /// Compute the full 64-character lowercase SHA-256 hex digest of a byte string.
 pub fn xal_hash16(s: String) -> String {
-    xal_hex_bytes_loop(sha256(s), 0, 32, None)
+    xal_digest_hex_loop(sha256(s), 0, 32, None)
 }
 
 /// Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming.
 pub fn xal_hash8(s: String) -> String {
-    (&xal_hash16(s)[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    xal_digest_hex_loop(sha256(s), 0, 4, None)
 }
 
 /// SHA-256 over an unambiguous (u64 length-prefixed) encoding of the parts.
@@ -1197,20 +1224,9 @@ pub fn xal_hash16_multi(xs: XalStrList) -> String {
     xal_hash16_multi_loop(xs, None)
 }
 
-/// Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters.
-pub fn xal_bytes_hex_loop(b: String, i: i64, n: i64, acc: XalStrList) -> String {
-    if (i >= n) {
-        bytes_concat(reverse(acc))
-    } else {
-        let v = al_at(b, i);
-        xal_bytes_hex_loop(b, al_wrap((i + 1)), n, cons(xal_hex_ch((v & 15)), cons(xal_hex_ch(((v >> 4) & 15)), acc)))
-    }
-}
-
 /// Hash a string with SHA-256 and return its lowercase hex digest.
 pub fn xal_sha256_hex(s: String) -> String {
-    let d = sha256(s);
-    xal_bytes_hex_loop(d, 0, d.len(), None)
+    xal_hash16(s)
 }
 
 /// Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing.
@@ -7978,47 +7994,55 @@ pub fn xal_has_nul_p(s: String, i: i64, n: i64) -> bool {
     }
 }
 
-/// Reject empty, '.', or '..' path segments when validating paths stored in the plan cache.
-pub fn xal_bad_rel_segs_p(s: String, i: i64, n: i64, seg_start: i64) -> bool {
-    if (i >= n) {
-        let seg = (&s[seg_start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        ((seg.len() == 0) || ((seg == ".") || (seg == "..")))
-    } else if (al_at(s, i) == 47) {
-        let seg = (&s[seg_start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        if ((seg.len() == 0) || (seg == ".") || (seg == "..")) {
-            true
-        } else {
-            xal_bad_rel_segs_p(s, al_wrap((i + 1)), n, al_wrap((i + 1)))
-        }
+/// Compare a segment by length and bytes so validation never copies the path.
+// local
+fn xal_bad_plan_segment_p(s: String, start: i64, end: i64) -> bool {
+    let width = al_wrap((end - start));
+    (
+        (width == 0) ||
+        (
+            (width <= 2) &&
+            ((al_at(s, start) == 46) && ((width == 1) || (al_at(s, al_wrap((start + 1))) == 46)))
+        )
+    )
+}
+
+/// Reject empty, '.', or '..' path segments by jumping from separator to separator.
+// local
+fn xal_bad_rel_segs_p(s: String, n: i64, start: i64) -> bool {
+    let slash = bytes_find_byte(s, start, 47);
+    if (slash < 0) {
+        xal_bad_plan_segment_p(s, start, n)
     } else {
-        xal_bad_rel_segs_p(s, al_wrap((i + 1)), n, seg_start)
+        al_or(
+            xal_bad_plan_segment_p(s, start, slash),
+            || xal_bad_rel_segs_p(s, n, al_wrap((slash + 1)))
+        )
     }
 }
 
-/// Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes.
-pub fn xal_valid_plan_path_p(p: String, cache_dir: String) -> bool {
+/// Validate plan paths without building a prefix or copying the basename out of the packed path.
+// local
+fn xal_valid_plan_path_p(p: String, cache_dir: String) -> bool {
     let pn = p.len();
-    if ((pn == 0) || al_truthy(xal_has_nul_p(p, 0, pn))) {
+    let cn = cache_dir.len();
+    if ((pn == 0) || (bytes_find_byte(p, 0, 0) >= 0)) {
         None
+    } else if ((cn == 0) || (cache_dir == ".")) {
+        (!(al_truthy(xal_bad_rel_segs_p(p, pn, 0))))
     } else {
-        let is_dot = ((cache_dir.len() == 0) || (cache_dir == "."));
-        let pfx = (if al_truthy(is_dot) { "" } else { (if (al_at(cache_dir, al_wrap((cache_dir.len() - 1))) == 47) { cache_dir } else { concat(cache_dir, "/") }) });
-        let plen = pfx.len();
-        if al_truthy(is_dot) {
-            ((!(al_at(p, 0) == 47)) && (!(al_truthy(xal_bad_rel_segs_p(p, 0, pn, 0)))))
-        } else {
-            if (pn > plen) {
-                if al_truthy(string_eq_at(p, 0, pfx)) {
-                    {
-                        let rel = (&p[plen..pn] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                        ((string_find(rel, "/", 0) < 0) && (!(al_truthy(xal_bad_rel_segs_p(rel, 0, rel.len(), 0)))))
-                    }
-                } else {
-                    None
-                }
+        let start = (if (al_at(cache_dir, al_wrap((cn - 1))) == 47) { cn } else { al_wrap((cn + 1)) });
+        if (start < pn) {
+            if al_truthy(string_eq_at(p, 0, cache_dir)) {
+                (
+                    (al_at(p, al_wrap((start - 1))) == 47) &&
+                    ((bytes_find_byte(p, start, 47) < 0) && (!(al_truthy(xal_bad_plan_segment_p(p, start, pn)))))
+                )
             } else {
                 None
             }
+        } else {
+            None
         }
     }
 }
@@ -14109,8 +14133,22 @@ pub fn xal_st_cache_checks_1() -> Val {
     let m_cur = xal_dec_sig_entries(b_cur, 8, b_cur.len(), 1, HashMap::new());
     let p_stale = xal_prep_sources(vec!["m/a.aln"], fa, m_stale, None, None, HashMap::new(), None);
     let p_cur = xal_prep_sources(vec!["m/a.aln"], fa, m_cur, None, None, HashMap::new(), None);
-    if (!(xal_hash16("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) {
-        "cache self-test: xal-hash16 is not SHA-256"
+    if (!((xal_hash16("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") &&
+        (xal_sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") &&
+        (xal_hash8("abc") == "ba7816bf"))) {
+        "cache self-test: unexpected SHA-256 hex encoding"
+    } else if (!(al_truthy(xal_valid_plan_path_p("/cache/object.xao2", "/cache")) &&
+        al_truthy(xal_valid_plan_path_p("/cache/.object", "/cache/")) &&
+        al_truthy(xal_valid_plan_path_p("nested/object.xao2", ".")) &&
+        (!(al_truthy(xal_valid_plan_path_p("/cache2/object.xao2", "/cache")))) &&
+        (!(al_truthy(xal_valid_plan_path_p("/cache/nested/object.xao2", "/cache")))) &&
+        (!(al_truthy(xal_valid_plan_path_p("/cache/..", "/cache/")))) &&
+        (!(al_truthy(xal_valid_plan_path_p("/cache/", "/cache")))) &&
+        (!(al_truthy(xal_valid_plan_path_p("/object.xao2", ".")))) &&
+        (!(al_truthy(xal_valid_plan_path_p("nested//object.xao2", ".")))) &&
+        (!(al_truthy(xal_valid_plan_path_p("nested/", ".")))) &&
+        (!(al_truthy(xal_valid_plan_path_p(concat("object", bytes_byte(0)), ".")))))) {
+        "cache self-test: plan path validation mismatch"
     } else if (!al_truthy(xal_st_hex_ok_p(k1))) {
         "cache self-test: manifest key is not a 256-bit hex digest"
     } else if (k1 == k2) {

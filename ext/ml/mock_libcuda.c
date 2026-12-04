@@ -8,9 +8,11 @@
 #include <unistd.h>
 
 #include "rt_device_abi.h"
+#include "rt_ptx_entry.h"
 
 #define CUDA_ERROR_INVALID_VALUE 1
 #define CUDA_ERROR_OUT_OF_MEMORY 2
+#define CUDA_ERROR_NOT_FOUND 500
 
 struct CUctx_st {
     int dev;
@@ -24,8 +26,15 @@ struct CUfunc_st {
 
 struct CUmod_st {
     size_t image_len;
+    char *image;
     struct CUfunc_st *funcs;
 };
+
+/* Shares the daemon's .entry lexer so whitespace, comments and quoted strings
+ * have the same meaning when a test resolves a kernel through the mock. */
+static int mock_ptx_has_entry(const char *image, const char *name) {
+    return rt_ptx_find_entry(image, name) != NULL;
+}
 
 struct CUstream_st {
     unsigned int flags;
@@ -320,6 +329,12 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int nu
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     m->image_len = strlen((const char *)image);
+    m->image = (char *)malloc(m->image_len + 1);
+    if (!m->image) {
+        free(m);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    memcpy(m->image, image, m->image_len + 1);
     *module = m;
     return CUDA_SUCCESS;
 }
@@ -328,6 +343,9 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
     mock_log_call("cuModuleGetFunction");
     if (!hfunc || !hmod || !name) {
         return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (!hmod->image || !mock_ptx_has_entry(hmod->image, name)) {
+        return CUDA_ERROR_NOT_FOUND;
     }
     struct CUfunc_st *f = (struct CUfunc_st *)calloc(1, sizeof(*f));
     if (!f) {
@@ -356,6 +374,7 @@ CUresult cuModuleUnload(CUmodule hmod) {
         free(cur);
         cur = next;
     }
+    free(hmod->image);
     free(hmod);
     return CUDA_SUCCESS;
 }

@@ -33,6 +33,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 #define RT_HANDLE_SLOT_BITS 13
 #define RT_MAX_SLOTS (1 << RT_HANDLE_SLOT_BITS)
@@ -901,12 +904,12 @@ static void rt_pool_destroy(RtPool *p);
 
 static int rt_pool_default_threads(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    int nt = (n > 0) ? (int)n : 1;
-    if (nt > RT_POOL_DEFAULT_THREADS) nt = RT_POOL_DEFAULT_THREADS;
+    int nt = (n > 0) ? (int)(n < RT_POOL_DEFAULT_THREADS ? n : RT_POOL_DEFAULT_THREADS) : 1;
     const char *env = getenv("ALIEN_ML_THREADS");
     if (env && env[0] != '\0') {
+        /* Clamp in long before narrowing: (int)4294967297L would wrap to 1. */
         long v = strtol(env, NULL, 10);
-        if (v > 0) nt = (int)v;
+        if (v > 0) nt = (int)(v < RT_POOL_MAX_THREADS ? v : RT_POOL_MAX_THREADS);
     }
     if (nt < 1) nt = 1;
     if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
@@ -1157,15 +1160,20 @@ static const char ALIEN_KERNEL_PROLOGUE[] =
 "static inline uint32_t alien_f32_to_u32(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }\n"
 "static inline float alien_u32_to_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }\n"
 "static inline float alien_exp2f(float x) {\n"
-"    int in_range = (x >= -127.0f) & (x < 128.0f);\n"
-"    float xc = in_range ? x : 0.0f;\n"
-"    int32_t bi = (int32_t)(xc + 127.5f);\n"
-"    if (bi > 254) bi = 254;\n"
-"    float f = xc - (float)(bi - 127);\n"
+"    /* Branch-free so fused loops stay vectorized. The clamp keeps x only when the compare\n"
+"     * holds, so NaN becomes a safe -150 before the int conversion and is restored at the end;\n"
+"     * [-150, 129] covers 2^-150 (rounds to 0) through 2^129 (overflows); 2^k is applied as two\n"
+"     * normal-range factors, exact while the result is normal, so subnormal and overflowing\n"
+"     * results round once instead of flushing to 0 or saturating finite values to +inf. */\n"
+"    float xl = (x > -150.0f) ? x : -150.0f;\n"
+"    float xc = (xl < 129.0f) ? xl : 129.0f;\n"
+"    int32_t kb = (int32_t)(xc + 150.5f);\n"
+"    float f = xc - (float)(kb - 150);\n"
 "    float f2 = f * f;\n"
 "    float p = (1.0f + 0.69314718f * f) + f2 * (0.24022651f + 0.05550411f * f) + (f2 * f2) * (0.00961813f + 0.00133336f * f);\n"
-"    float r = p * alien_u32_to_f32((uint32_t)bi << 23);\n"
-"    return in_range ? r : ((x < -127.0f) ? 0.0f : ((x >= 128.0f) ? (float)INFINITY : x));\n"
+"    int32_t h = kb >> 1;\n"
+"    float r = (p * alien_u32_to_f32((uint32_t)(h + 52) << 23)) * alien_u32_to_f32((uint32_t)(kb - h + 52) << 23);\n"
+"    return (x == x) ? r : x;\n"
 "}\n"
 "static inline uint64_t alien_f64_to_u64(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }\n"
 "static inline double alien_u64_to_f64(uint64_t u) { double x; memcpy(&x, &u, 8); return x; }\n"

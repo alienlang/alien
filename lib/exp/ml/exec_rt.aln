@@ -1757,6 +1757,60 @@
                       (cons 'ok (emit-op st2 (cat "GEMM " a-ref " " b-ref " "
                                                   (str m-out) " " (str n-out) " " (str k-flat) " 1 0")))))))))))))
 
+  ;; Normalizes a rank-2 transpose axis (-2..1) to 0/1, or -1 when out of range.
+  (def- norm-axis2 ((a any)) -> i64
+    (cond
+      ((not (numberp a)) -1)
+      ((and (fx>= a 0) (fx<= a 1)) a)
+      ((and (fx>= a -2) (fx<= a -1)) (fx+ a 2))
+      (t -1)))
+
+  ;; Returns the rank-2 source of a rank-2 transpose view that swaps its two axes, or nil.
+  (def- transpose2d-source ((t ten/Tensor)) -> any
+    (let ((node (ten/tensor-node t)))
+      (if (and (pairp node) (eq (car node) 'op) (eq (car (cdr node)) 'transpose))
+        (let* ((ins (car (cdr (cdr node))))
+               (attrs (car (cdr (cdr (cdr node)))))
+               (src (if (pairp ins) (car ins) nil)))
+          (if (and (not (null src))
+                   (pairp attrs)
+                   (pairp (cdr attrs))
+                   (fx= (length (ten/tensor-shape t)) 2)
+                   (fx= (length (ten/tensor-shape src)) 2)
+                   (fx>= (norm-axis2 (car attrs)) 0)
+                   (fx>= (norm-axis2 (car (cdr attrs))) 0)
+                   (not (fx= (norm-axis2 (car attrs)) (norm-axis2 (car (cdr attrs))))))
+            src
+            nil))
+        nil)))
+
+  ;; For a CPU 2D x 2D matmul, returns (list a-src b-src) naming the sources of operands that are
+  ;; plain 2D transpose views (nil entries otherwise), or nil when no operand qualifies.
+  (def- gemm-trans-sources ((op sym) (inputs (list ten/Tensor)) (st LowerState)) -> any
+    (if (and (eq op 'matmul)
+             (not (lowerstate-is-cuda st))
+             (fx= (length inputs) 2)
+             (fx= (length (ten/tensor-shape (car inputs))) 2)
+             (fx= (length (ten/tensor-shape (car (cdr inputs)))) 2))
+      (let ((sa (transpose2d-source (car inputs)))
+            (sb (transpose2d-source (car (cdr inputs)))))
+        (if (or (not (null sa)) (not (null sb))) (list sa sb) nil))
+      nil))
+
+  ;; Emits GEMM with transpose flags, avoiding a full weight copy for x @ W^T each decode step.
+  ;; The transpose kernel may accumulate in a different order than GEMM on a materialized transpose.
+  (def- lower-gemm-trans ((inputs (list ten/Tensor)) (src-refs (list str)) (ta bool) (tb bool) (st LowerState)) -> (pair sym any)
+    (let ((mr (sh/shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape (car (cdr inputs))))))
+      (if (not (eq (car mr) 'ok))
+        (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
+        (let* ((info (cdr mr))
+               (m (car (cdr (cdr info))))
+               (k (car (cdr (cdr (cdr info)))))
+               (n (car (cdr (cdr (cdr (cdr info)))))))
+          (cons 'ok (emit-op st (cat "GEMM " (car src-refs) " " (car (cdr src-refs)) " "
+                                     (str m) " " (str n) " " (str k) " "
+                                     (if ta "1" "0") " " (if tb "1" "0"))))))))
+
   ;; Lowers a Tensor node in deterministic topological order with 120-bit ID memoization.
   (def- lower-node! ((sess rt/RtSession) (tn ten/Tensor) (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((key (ten/tensor-id tn))
@@ -1811,7 +1865,9 @@
                   (and (lowerstate-is-cuda st)
                        (eq op 'expand)
                        (let ((snode (ten/tensor-node (car inputs))))
-                         (and (pairp snode) (eq (car snode) 'op) (eq (car (cdr snode)) 'fill))))))
+                         (and (pairp snode) (eq (car snode) 'op) (eq (car (cdr snode)) 'fill)))))
+                ;; CPU only: (a-src b-src) when a matmul operand is a plain 2D transpose view.
+                (tsrc (gemm-trans-sources op inputs st)))
            (cond
              (expand-fill-p
               (let* ((sattrs (car (cdr (cdr (cdr (ten/tensor-node (car inputs)))))))
@@ -1848,6 +1904,22 @@
                            (let* ((ref (car (cdr ro)))
                                   (st2 (memo-put (cdr (cdr ro)) key ref)))
                              (cons 'ok (cons ref st2)))))))))))
+             ((not (null tsrc))
+              (let ((ri (lower-tensor-list! sess
+                                            (list (if (null (car tsrc)) (car inputs) (car tsrc))
+                                                  (if (null (car (cdr tsrc))) (car (cdr inputs)) (car (cdr tsrc))))
+                                            st
+                                            nil)))
+                (if (eq (car ri) 'err)
+                  ri
+                  (let* ((in-refs (car (cdr ri)))
+                         (st1 (cdr (cdr ri)))
+                         (ro (lower-gemm-trans inputs in-refs (not (null (car tsrc))) (not (null (car (cdr tsrc)))) st1)))
+                    (if (eq (car ro) 'err)
+                      ro
+                      (let* ((ref (car (cdr ro)))
+                             (st2 (memo-put (cdr (cdr ro)) key ref)))
+                        (cons 'ok (cons ref st2))))))))
              (t
               (let ((ri (lower-tensor-list! sess inputs st nil)))
                 (if (eq (car ri) 'err)

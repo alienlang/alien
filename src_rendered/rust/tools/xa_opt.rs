@@ -8005,7 +8005,7 @@ pub fn xao_match_active_drs(drs: Val, empty_env: Val, eg: Val, shadow: Val, t1: 
         if (t1.is_none() && t2.is_none() && t3.is_none()) {
             None
         } else {
-            xao_append_fast(reverse(t1), xao_append_fast(reverse(t2), reverse(t3)))
+            xao_rev_append(t1, xao_rev_append(t2, reverse(t3)))
         }
     } else {
         let dr = head(drs);
@@ -9144,7 +9144,9 @@ pub fn xao_egraph_optimize_single(expr: Val, laws: Val, max_iters: Val, node_cap
 
 /// E-graph optimization under root class `k` and effect/alias context `tctx`.
 pub fn xao_egraph_optimize_single_k_ctx(expr: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val, k: Val, tctx: Val) -> Val {
-    if ((!pairp(expr)) ||
+    if ((max_iters <= 0) ||
+        (node_cap <= 0) ||
+        (!pairp(expr)) ||
         (!symbolp(head(expr))) ||
         (!al_truthy(xao_proper_list_p(expr))) ||
         al_truthy(xao_special_opaque_head_p(head(expr))) ||
@@ -16776,7 +16778,7 @@ pub fn xao_st_test_r2_fixes(laws: Val, tmp_dir: Val) -> Val {
 /// Self-test review round 3: the declared-return root exception (cancel-demo in plain and Lean-cert mode, no exception
 /// without a plain matching return type or below the root), trivial dropped if branches, and the run_verify live module.
 // !caps: (!io !fs !exec !try)
-pub fn xao_st_test_r3_root(laws: Val, tmp_dir: Val) -> Val {
+pub fn xao_st_test_r3_root(laws: Val, tmp_dir: Val, rules_result: Val) -> Val {
     let cd_src = "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))";
     let cd_exp = vec![
         vec![
@@ -16904,7 +16906,7 @@ pub fn xao_st_test_r3_root(laws: Val, tmp_dir: Val) -> Val {
     ], 5, tmp_dir, laws), xao_st_check_text("r3-root-float", "(def d () -> float (or nil 1.5)) (def k () -> f64 (+ 1.5 0))", "(def d nil -> float 1.5)\n\n(def k nil -> f64 (+ 1.5 0))\n", laws), xao_st_kept_guarded("r3-root-kept-cases", concat("(def a () (+ 1 2)) (def b () -> str (+ 1 2)) (def c ((x i64) (y i64)) -> i64 (car (cons x (fx+ y 1))))", " (def d ((x i64)) -> i64 (if t x \"s\")) (def e ((x i64) (c bool)) -> i64 (if c (+ x 0) x))", " (def f ((x i64)) -> i64 (list (+ x 0))) (def g () -> i64 (car (cons 1 undefined-var)))"), tmp_dir, laws), xao_st_report("r3-root-verifier", vk_ok, "root narrowing and generic folds verify only on the whole expression with the declared class; nested narrowing never"), xao_st_kept_guarded("r3-if-drop-trivial", "(def f () (if t 1 (fx+ undefined 1))) (def g ((x i64)) (if nil (fx+ x 1) 5))", tmp_dir, laws), xao_st_report("r3-live-module-8-theorems", oc_thm_ok, "run_verify live module: rewritten=6 verified=6 with all 8 required theorems and a direct fx closure guard"), if (oc_lean.len() == 0) {
         xao_st_report("r3-live-module-lean-kernel", None, "no certificate emitted")
     } else {
-        xao_st_lean_kernel_check_named("r3-live-module-lean-kernel", oc_lean, tmp_dir)
+        xao_st_lean_kernel_check_named("r3-live-module-lean-kernel", oc_lean, tmp_dir, rules_result)
     })
 }
 
@@ -16939,46 +16941,56 @@ pub fn xao_st_rules_file() -> Val {
     }
 }
 
-/// Kernel-check an emitted certificate with lean against the checkout's alien_opt_rules.lean ([SKIP] without lean or
-/// the rules file): build the rules olean in tmp-dir, then require exit 0 and no sorry.
-// !caps: (!io !fs !exec !try)
-pub fn xao_st_lean_kernel_check(lean_txt: Val, tmp_dir: Val) -> Val {
-    xao_st_lean_kernel_check_named("opt-e2e-lean-kernel", lean_txt, tmp_dir)
-}
-
-/// xao-st-lean-kernel-check reporting under a given test name (each call uses its own scratch subdirectory).
-// !caps: (!io !fs !exec !try)
-pub fn xao_st_lean_kernel_check_named(name: Val, lean_txt: Val, tmp_dir: Val) -> Val {
+/// Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean.
+// local
+// !caps: (!fs !exec)
+fn xao_st_prepare_lean(tmp_dir: String) -> Vec<Val> {
     let lean = xao_st_probe_lean();
     let rules = xao_st_rules_file();
     if lean.is_none() {
-        print(concat("[SKIP] ", name, ": lean not found"));
-        true
+        vec![sym("skip"), "lean not found"]
     } else if rules.is_none() {
-        print(concat("[SKIP] ", name, ": bench/verify/alien_opt_rules.lean not found"));
-        true
+        vec![sym("skip"), "bench/verify/alien_opt_rules.lean not found"]
     } else {
-        let ldir = xao_path_join(tmp_dir, concat("leanchk-", name));
-        let _m = sys_mkdir(ldir);
-        let rl = xao_path_join(ldir, "alien_opt_rules.lean");
-        let _w1 = write_file(rl, read_file(rules));
-        let c1 = sys_exec(vec![lean, "-R", ldir, "-o", xao_path_join(ldir, "alien_opt_rules.olean"), rl], "");
-        let cp = xao_path_join(ldir, "cert.lean");
-        let _w2 = write_file(cp, lean_txt);
-        let c2 = if (head(c1) == 0) {
-            sys_exec(vec!["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", ldir, lean, cp], "")
+        let rl = xao_path_join(tmp_dir, "alien_opt_rules.lean");
+        let _w = write_file(rl, read_file(rules));
+        let r = sys_exec(vec![lean, "-R", tmp_dir, "-o", xao_path_join(tmp_dir, "alien_opt_rules.olean"), rl], "");
+        let diag = concat(nth(1, r), nth(2, r));
+        if ((head(r) == 0) && (!(al_truthy(xao_str_contains_p(diag, "sorry"))))) {
+            vec![sym("ok"), lean]
         } else {
-            c1
-        };
-        let out = nth(1, c2);
-        let ok = ((head(c1) == 0) && ((head(c2) == 0) && (!(al_truthy(xao_str_contains_p(out, "sorry"))))));
+            vec![sym("fail"), concat("Lean rule module: ", head(r).to_string(), " ", diag)]
+        }
+    }
+}
+
+/// Kernel-check each independently emitted certificate against the same verified rules, without recompiling them.
+// local
+// !caps: (!io !fs !exec)
+fn xao_st_lean_kernel_check_named(name: String, lean_txt: String, tmp_dir: String, rules_result: Vec<Val>) -> bool {
+    let status = al_at(rules_result, 0);
+    let detail = al_at(rules_result, 1);
+    if al_eq(status, sym("skip")) {
+        print(concat("[SKIP] ", name, ": ", detail));
+        true
+    } else if (!(al_eq(status, sym("ok")))) {
+        xao_st_report(name, None, detail)
+    } else {
+        let cp = xao_path_join(tmp_dir, concat(name, ".lean"));
+        let _w = write_file(cp, lean_txt);
+        let r = sys_exec(
+            vec!["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", tmp_dir, detail, cp],
+            ""
+        );
+        let diag = concat(nth(1, r), nth(2, r));
+        let ok = ((head(r) == 0) && (!(al_truthy(xao_str_contains_p(diag, "sorry")))));
         xao_st_report(name, ok, if al_truthy(ok) {
             "Lean-mode certificate kernel-checked (exit 0, no sorry)"
         } else {
-            concat("lean exit ", head(c1).to_string(), "/", head(c2).to_string(), " ", if (out.len() < 300) {
-                out
+            concat("lean exit ", head(r).to_string(), " ", if (diag.len() < 300) {
+                diag
             } else {
-                (&out[0..300] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                (&diag[0..300] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             })
         })
     }
@@ -16987,7 +16999,7 @@ pub fn xao_st_lean_kernel_check_named(name: Val, lean_txt: Val, tmp_dir: Val) ->
 /// E2E parity in Lean-certificate mode: the cert-mode output compiles and runs like the original, the type-narrowing
 /// cases get no theorem, and the certificate kernel-checks with lean when it is installed.
 // !caps: (!io !fs !exec !try)
-pub fn xao_st_test_opt_e2e_lean(laws: Val, tmp_dir: Val) -> Val {
+pub fn xao_st_test_opt_e2e_lean(laws: Val, tmp_dir: Val, rules_result: Val) -> Val {
     let comp = xao_resolve_compiler();
     if comp.is_none() {
         xao_st_report("opt-e2e-lean-parity", None, "alien-compiler binary not found")
@@ -17048,7 +17060,7 @@ pub fn xao_st_test_opt_e2e_lean(laws: Val, tmp_dir: Val) -> Val {
                 None
             };
             if al_truthy(xao_st_report("opt-e2e-lean-parity", ok, concat("cert-mode rewritten=", (al_at(sv, 1)).to_string(), " verified=", (al_at(sv, 2)).to_string(), (if al_truthy(par) { " parity=EXACT" } else { " parity=MISMATCH" }), (if al_truthy(thm) { "" } else { " theorems=WRONG" })))) {
-                xao_st_lean_kernel_check(lean_txt, tmp_dir)
+                xao_st_lean_kernel_check_named("opt-e2e-lean-kernel", lean_txt, tmp_dir, rules_result)
             } else {
                 None
             }
@@ -18616,6 +18628,7 @@ pub fn xao_st_test_t9a(laws: Val, tmp_dir: Val) -> Val {
 pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
     let t0 = sys_time_ns();
     let laws = xao_builtin_laws();
+    let rules_result = xao_st_prepare_lean(tmp_dir);
     let all_ok = xao_all_pass(xao_st_check_prog("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", vec![
         vec![
             sym("def"),
@@ -18769,7 +18782,7 @@ pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
                 vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"], vec![sym("+"), sym("x"), 0]]
             ]
         ]
-    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir), xao_st_test_w8_fixes(laws, tmp_dir), xao_st_test_t9a(laws, tmp_dir), {
+    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir, rules_result), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir, rules_result), xao_st_test_w8_fixes(laws, tmp_dir), xao_st_test_t9a(laws, tmp_dir), {
         let bad_ver = xao_verify_one_step_ctx(vec![sym("->>"), 5, vec![sym("-"), sym("x"), 0]], vec![sym("->>"), 5, sym("x")], "sub_zero_r", 0, xao_build_law_map(laws), HashMap::new(), HashMap::new(), map_put(HashMap::new(), sym("x"), true));
         print(concat("  [", (if bad_ver.is_none() { "PASS" } else { "FAIL" }), "] thread-last-verify-reject"));
         bad_ver.is_none()

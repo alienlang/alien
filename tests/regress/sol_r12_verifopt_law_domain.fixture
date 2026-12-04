@@ -1,0 +1,6 @@
+;; The runtime value is ordinary; a law must not silently discard bounded's requires.
+(def bounded ((x i64)) -> i64
+  (requires (> x 0))
+  (ensures (= result 7))
+  7)
+(verify-theorem outside-domain () (bounded 0) 7)

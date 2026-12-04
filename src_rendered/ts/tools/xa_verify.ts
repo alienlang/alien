@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 780 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 783 fns, 0 structs | 28 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9343,6 +9343,39 @@ export function xanKReplayCg(steps: unknown, bank: unknown, bankN: unknown, hyps
   }
 }
 
+/** Index the immutable hypothesis list directly for the sparse, no-derivation proof path. */
+// local
+function xanKHypAt(hyps: readonly unknown[], idx: bigint): unknown {
+  if ((hyps === null)) {
+    return null;
+  } else if ((idx === 0n)) {
+    return head(hyps);
+  } else {
+    return xanKHypAt(tail(hyps), al_wrap((idx - 1n)));
+  }
+}
+
+/** Replay a single combination using the same positive integral weights and exact linear arithmetic as the bank. */
+// local
+function xanKCombHyps(weights: readonly unknown[], hyps: readonly unknown[], n: bigint, acc: unknown): [boolean, unknown] {
+  if ((weights === null)) {
+    return cons(true, acc);
+  } else {
+    const p = head(weights);
+    if ((!(pairp(p) &&
+      numberp(head(p)) &&
+      numberp(tail(p)) &&
+      (head(p) >= 0n) &&
+      (head(p) < n) &&
+      (tail(p) > 0n)))) {
+      return cons(null, null);
+    } else {
+      const scaled = xanLinScale(xanKHypAt(hyps, head(p)), tail(p));
+      return xanKCombHyps(tail(weights), hyps, n, xanLinAdd(acc, scaled));
+    }
+  }
+}
+
 /** Main Zero-Trust Proof Kernel Entrypoint */
 export function xanKCheckRefutation(hypsLe: unknown, hypsTeq: unknown, hypsTne: unknown, terms: unknown, cert: unknown, depth: unknown): unknown {
   if (((depth > 64n) || (!pairp(cert)) || (!al_truthy(xanProperListP(cert))))) {
@@ -9352,22 +9385,36 @@ export function xanKCheckRefutation(hypsLe: unknown, hypsTeq: unknown, hypsTne: 
     if ((al_eq(tag, sym("cg")) && (xanProperListLen(cert) === 3n))) {
       const steps = nth(1n, cert);
       const cidx = nth(2n, cert);
-      if ((!al_truthy(xanProperListP(steps)))) {
+      if ((!(numberp(cidx) && (cidx >= 0n) && al_truthy(xanProperListP(steps))))) {
         return null;
+      } else if ((steps === null)) {
+        return ((cidx < xanProperListLen(hypsLe)) ? xanLinIsContraP(xanKHypAt(hypsLe, cidx)) : null);
+      } else if (((tail(steps) === null) &&
+        pairp(head(steps)) &&
+        al_eq(caar(steps), sym("comb")) &&
+        (xanProperListLen(head(steps)) === 2n) &&
+        (cidx === xanProperListLen(hypsLe)))) {
+        const weights = head(tail(head(steps)));
+        return (
+          pairp(weights)
+            ? (
+              al_truthy(xanProperListP(weights))
+                ? (() => {
+                  const r = xanKCombHyps(weights, hypsLe, cidx, xanLinConst(0n));
+                  return (al_truthy(head(r)) ? xanLinIsContraP(tail(r)) : null);
+                })()
+                : null
+            )
+            : null
+        );
       } else {
         const loaded = xanKLoadBank(hypsLe, 0n, new Map());
         const rr = xanKReplayCg(steps, tail(loaded), head(loaded), hypsLe, hypsTeq, terms, depth);
-        if ((head(rr) === null)) {
-          return null;
-        } else {
-          const bn = head(tail(rr));
-          const bk = tail(tail(rr));
-          return (
-            numberp(cidx)
-              ? ((cidx >= 0n) ? ((cidx < bn) ? xanLinIsContraP(bk.get(cidx)) : null) : null)
-              : null
-          );
-        }
+        return (
+          al_truthy(head(rr))
+            ? ((cidx < head(tail(rr))) ? xanLinIsContraP(tail(tail(rr)).get(cidx)) : null)
+            : null
+        );
       }
     } else if ((al_eq(tag, sym("split")) && (xanProperListLen(cert) === 5n))) {
       const lexpr = nth(1n, cert);
@@ -10969,13 +11016,15 @@ export function xanSRefuteLia(hypsLe: unknown, hypsTeq: unknown, allTids: unknow
 
 /**
  * Full VC Refuter: CC + Vector Read-Over-Write + LIA + Mandatory Kernel Gate
- * Build the ordered list of term IDs 0..n-1 for congruence closure and nonlinear enrichment passes.
+ * Build the ordered term ID list without allocating a second copy to reverse it.
  */
-export function xanSCollectTidsLoop(i: unknown, n: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return reverse(acc);
+// local
+function xanSCollectTidsLoop(n: bigint, acc: XanIntList): XanIntList {
+  if ((n <= 0n)) {
+    return acc;
   } else {
-    return xanSCollectTidsLoop(al_wrap((i + 1n)), n, cons(i, acc));
+    const i = al_wrap((n - 1n));
+    return xanSCollectTidsLoop(i, cons(i, acc));
   }
 }
 
@@ -11243,7 +11292,7 @@ export function xanSCcAddLiaEqsLoop(tids: unknown, allTids: unknown, hypsLe: unk
  * Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
  */
 export function xanProveRefutationCore(hypsLe: unknown, hypsTeq: unknown, hypsTne: unknown, nextId: unknown, terms: unknown): unknown {
-  const allTids = xanSCollectTidsLoop(0n, nextId, null);
+  const allTids = xanSCollectTidsLoop(nextId, null);
   const nlInfo = xanSClassifyNl(allTids, terms);
   const buckets = xanSCcBuildBuckets(allTids, terms);
   const adj0 = xanSCcInitHyps(hypsTeq, new Map());
@@ -18162,9 +18211,33 @@ export function xanMnormCont(res: unknown, kstk: unknown): unknown {
   }
 }
 
+/** Most files have no match syntax; skip the rebuilding traversal unless a match head may be present. */
+// local
+function xanMnormNeededP(e: unknown, pending: readonly unknown[]): boolean {
+  if (pairp(e)) {
+    const hd = head(e);
+    return (
+      al_eq(hd, sym("match"))
+        ? true
+        : (al_eq(hd, sym("recv-match")) ? true : xanMnormNeededP(hd, cons(tail(e), pending)))
+    );
+  } else if ((pending === null)) {
+    return null;
+  } else {
+    return xanMnormNeededP(head(pending), tail(pending));
+  }
+}
+
 /** Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err) */
 export function xanPrepareForms(rawForms: unknown): unknown {
-  return xanLetOk((nforms(xanMnormEval(xanNormStructForms(rawForms, null), null)))(
+  const structForms = xanNormStructForms(rawForms, null);
+  return xanLetOk((nforms(
+    (
+      al_truthy(xanMnormNeededP(structForms, null))
+        ? xanMnormEval(structForms, null)
+        : cons(true, structForms)
+    )
+  ))(
     flat(xanFlattenModules(nforms)),
     forms(xanExpandThreadForms(flat)),
     tav(xanCollectTypeArities(forms, new Map(), new Map(), null, new Map())),

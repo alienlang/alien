@@ -1591,7 +1591,12 @@ xa_acr_dio_pool_routines() ->
                         [
                             'if',
                             ['!=', [call, "rt_acr_dio_cancelled", job], 0],
-                            ['call-void', "rt_acr_dio_cancel_proc", job, handle_i]
+                            [
+                                progn,
+                                ['call-void', "rt_acr_dio_cancel_proc", job, handle_i],
+                                [store, i64, ['i64->ptr', job], 56, 0],
+                                [store, i64, ['i64->ptr', job], 88, 6]
+                            ]
                         ]
                     ]
                 ]
@@ -1670,7 +1675,12 @@ xa_acr_dio_pool_routines() ->
                             [
                                 'if',
                                 ['!=', [call, "rt_acr_dio_cancelled", job], 0],
-                                ['call-void', "rt_acr_dio_cancel_proc", job, hi]
+                                [
+                                    progn,
+                                    ['call-void', "rt_acr_dio_cancel_proc", job, hi],
+                                    [store, i64, ['i64->ptr', job], 56, 0],
+                                    [store, i64, ['i64->ptr', job], 88, 6]
+                                ]
                             ]
                         ]
                     ]
@@ -1729,7 +1739,24 @@ xa_acr_dio_pool_routines() ->
                         [
                             'if',
                             ['!=', [call, "rt_acr_dio_cancelled", job], 0],
-                            ['call-void', "rt_acr_dio_cancel_proc", job, hi]
+                            [
+                                progn,
+                                [
+                                    'if',
+                                    ['==', [load, i64, ['i64->ptr', job], 88], 0],
+                                    [
+                                        'let',
+                                        [[rbuf, i64, [load, i64, ['i64->ptr', job], 56]], [rcap, i64, [load, i64, ['i64->ptr', job], 72]]],
+                                        ['if', ['and', ['!=', rbuf, 0], ['>', rcap, 0]], ['sys-void', munmap, rbuf, rcap]]
+                                    ]
+                                ],
+                                [store, i64, ['i64->ptr', job], 56, 0],
+                                [store, i64, ['i64->ptr', job], 64, 0],
+                                [store, i64, ['i64->ptr', job], 72, 0],
+                                [store, i64, ['i64->ptr', job], 80, 0],
+                                ['call-void', "rt_acr_dio_cancel_proc", job, hi],
+                                [store, i64, ['i64->ptr', job], 88, 6]
+                            ]
                         ]
                     ]
                 ]

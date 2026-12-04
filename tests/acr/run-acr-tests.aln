@@ -156,11 +156,17 @@
          (out (at res 1))
          (err (at res 2))
          (ms (at res 3)))
-    (if (and (fx= rc 0) (s/contains out (cat "PASS " name)))
-      (progn
-        (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
-        (cons (record-pass tly (cat tag " (" (str ms) " ms)")) (put outputs key out)))
-      (cons (record-fail tly tag (cat "rc=" (str rc) " " (short-diag out err))) outputs))))
+    (cond
+      ((and (fx= rc 0) (s/contains out "[SKIP] "))
+       (progn
+         (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+         (cons (record-skip tly (cat tag " (" (str ms) " ms)")) outputs)))
+      ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
+       (progn
+         (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+         (cons (record-pass tly (cat tag " (" (str ms) " ms)")) (put outputs key out))))
+      (t
+       (cons (record-fail tly tag (cat "rc=" (str rc) " " (short-diag out err))) outputs)))))
 
 ;; Compile and run one fixture across O1/O2 and W=1/W=4, returning (cons tally outputs-map).
 (def- run-one-fixture-matrix ((tly Tally) (acr-comp str) (work-dir str) (name str) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
@@ -536,7 +542,8 @@
                                  "t_hunt3b_kill_proc_read"
                                  "t_hunt14_kill_proc_line"
                                  "t_hunt14_proc_pgrp"
-                                 "t29_acr_kind_guard_fold"))
+                                 "t29_acr_kind_guard_fold"
+                                 "t_r12_acr_kill_handoff"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"
                                     "t22_acr_wave_t7_types"

@@ -2696,21 +2696,28 @@
 
 ;; ---- Objdump Disassembly Normalization (Exact 1-to-1 + Branch/RIP Target Cross-Check) ----
 
-;; Collapse runs of spaces and tabs into single spaces for deterministic objdump comparison.
-(def xav-collapse-ws-loop ((s str) (i i64) (n i64) (prev-sp bool) (acc xai-str-list)) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (let ((cc (at s i)))
-      (if (or (fx= cc 32) (fx= cc 9))
-        (if prev-sp
-          (xav-collapse-ws-loop s (fx+ i 1) n t acc)
-          (xav-collapse-ws-loop s (fx+ i 1) n t (cons " " acc)))
-        (xav-collapse-ws-loop s (fx+ i 1) n nil (cons (bytes-byte cc) acc))))))
+;; Skip one horizontal whitespace run without constructing a list of individual bytes.
+(def- xav-skip-hws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((b (at s i))) (or (fx= b 32) (fx= b 9))))
+    (xav-skip-hws s (fx+ i 1) n)
+    i))
 
-;; Trim and normalize internal horizontal whitespace in a disassembled instruction line.
+;; Preserve existing single spaces and slice only at tabs or runs that actually need normalizing.
+(def- xav-collapse-ws-loop ((s str) (i i64) (n i64) (start i64) (acc xai-str-list)) -> str
+  (if (fx>= i n)
+    (if (null acc) s (bytes-concat (reverse (cons (sub s start n) acc))))
+    (let ((b (at s i)))
+      (if (or (fx= b 32) (fx= b 9))
+        (let ((end (xav-skip-hws s (fx+ i 1) n)))
+          (if (and (fx= b 32) (fx= end (fx+ i 1)))
+            (xav-collapse-ws-loop s end n start acc)
+            (xav-collapse-ws-loop s end n end (cons " " (cons (sub s start i) acc)))))
+        (xav-collapse-ws-loop s (fx+ i 1) n start acc)))))
+
+;; Trim and normalize horizontal whitespace without changing instruction boundaries or operands.
 (def xav-collapse-ws ((s str)) -> str
   (let ((t1 (xav-trim s)))
-    (xav-collapse-ws-loop t1 0 (len t1) nil nil)))
+    (xav-collapse-ws-loop t1 0 (len t1) 0 nil)))
 
 ;; Truncate a disassembly line at the first occurrence of a delimiter byte (e.g. '#' or '<').
 (def xav-strip-from-char ((s str) (ch-byte i64)) -> str
@@ -3228,22 +3235,23 @@
 
 ;; Validate the 2 leading metadata operands `(sym C_NAME) (i nfixed)` for `call.ext` and `call.ext.raw`.
 (def xav-air-check-call-ext-args (op args)
-  (if (not (or (equal op "call.ext") (equal op "call.ext.raw")))
-    nil
-    (if (fx< (xav-list-len args) 2)
-      (cat op " requires at least 2 metadata operands: (sym C_NAME) (i nfixed)")
-      (let ((a0 (nth 0 args))
-            (a1 (nth 1 args)))
-        (cond
-          ((not (and (pairp a0) (equal (xav-air-id (car a0)) "sym")
-                     (pairp (cdr a0)) (null (cddr a0))
-                     (or (symbolp (nth 1 a0)) (stringp (nth 1 a0)))))
-           (cat op " operand 0 must be (sym C_NAME)"))
-          ((not (and (pairp a1) (equal (xav-air-id (car a1)) "i")
-                     (pairp (cdr a1)) (null (cddr a1))
-                     (numberp (nth 1 a1)) (>= (nth 1 a1) 0)))
-           (cat op " operand 1 must be non-negative (i nfixed)"))
-          (t nil))))))
+  (cond
+    ((not (or (equal op "call.ext") (equal op "call.ext.raw"))) nil)
+    ((fx< (xav-list-len args) 2)
+     (cat op " requires at least 2 metadata operands: (sym C_NAME) (i nfixed)"))
+    (t
+     (let ((a0 (nth 0 args))
+           (a1 (nth 1 args)))
+       (cond
+         ((not (and (pairp a0) (equal (xav-air-id (car a0)) "sym")
+                    (pairp (cdr a0)) (null (cddr a0))
+                    (or (symbolp (nth 1 a0)) (stringp (nth 1 a0)))))
+          (cat op " operand 0 must be (sym C_NAME)"))
+         ((not (and (pairp a1) (equal (xav-air-id (car a1)) "i")
+                    (pairp (cdr a1)) (null (cddr a1))
+                    (numberp (nth 1 a1)) (>= (nth 1 a1) 0)))
+          (cat op " operand 1 must be non-negative (i nfixed)"))
+         (t nil))))))
 
 ;; Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 (def xav-air-parse-inst (form)
@@ -3742,7 +3750,18 @@
                   e2
                   (xav-air-check-all-dom (cdr blks) reach dom-m def-blk def-pos fn-name))))))))))
 
-;; Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p)
+;; These operations safepoint independently of their operands, attributes and callees.
+(def- xav-air-op-always-sp-p ((op str)) -> bool
+  (or (equal op "call.clo") (equal op "h.mv.call") (equal op "tailcall.clo")
+      (equal op "l.alloc") (equal op "l.alloc.fill")
+      (equal op "h.cons") (equal op "h.clo.new")
+      (equal op "h.add") (equal op "h.sub") (equal op "h.mul") (equal op "h.div") (equal op "h.mod")
+      (equal op "h.f64.box") (equal op "h.map.put") (equal op "h.map.put.reuse")
+      (equal op "h.rev.reuse") (equal op "h.str.cat") (equal op "h.struct.new")
+      (equal op "h.vec.new") (equal op "h.vec.set") (equal op "h.vec.set.reuse")
+      (equal op "h.arena.exit") (equal op "h.catch.exit")))
+
+;; Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p).
 (def xav-air-inst-is-safepoint-p ((ins list) (fn-eff-map xai-str-set)) -> bool
   (let* ((op (nth 1 ins))
          (args (nth 2 ins))
@@ -3761,15 +3780,7 @@
       ((equal op "call.rt")
        (not (and (xav-air-clauses-has-attr-p cls "nogc")
                  (not (xav-air-clauses-has-attr-p cls "safepoint")))))
-      ((or (equal op "l.alloc") (equal op "l.alloc.fill")
-           (equal op "h.cons") (equal op "h.clo.new")
-           (equal op "h.add") (equal op "h.sub") (equal op "h.mul") (equal op "h.div") (equal op "h.mod")
-           (equal op "h.f64.box") (equal op "h.map.put") (equal op "h.map.put.reuse")
-           (equal op "h.rev.reuse") (equal op "h.str.cat") (equal op "h.struct.new")
-           (equal op "h.vec.new") (equal op "h.vec.set") (equal op "h.vec.set.reuse")
-           (equal op "h.arena.exit") (equal op "h.catch.exit"))
-       t)
-      (t nil))))
+      (t (xav-air-op-always-sp-p op)))))
 
 ;; Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext`, `call.ext.raw`, `h.mv.call`) subject to Rule P1 call-argument checks.
 (def xav-air-is-any-call-p ((op str)) -> bool
@@ -3814,12 +3825,14 @@
            (dsts (nth 0 ins))
            (op (nth 1 ins))
            (args (nth 2 ins))
-           (uvs (xav-air-opnds-vars-loop args nil))
+           (sp-p (and (or (fx> (map-len defd) 0) (fx> (map-len untag) 0))
+                      (xav-air-inst-is-safepoint-p ins fn-eff-map)))
+           (check-call (and sp-p (xav-air-is-any-call-p op) (fx> (map-len defd) 0)))
+           (uvs (if (or check-call (fx> (map-len pois) 0)) (xav-air-opnds-vars-loop args nil) nil))
            (e1 (xav-air-p1-check-poisoned uvs pois fn-name bname)))
       (if (not (null e1))
         (values nil nil e1)
-        (let* ((sp-p (xav-air-inst-is-safepoint-p ins fn-eff-map))
-               (e2 (if (and sp-p (xav-air-is-any-call-p op))
+        (let ((e2 (if check-call
                      (xav-air-p1-check-call-args uvs defd op fn-name bname)
                      nil)))
           (cond
@@ -4040,11 +4053,14 @@
            (let* ((fn-name (xav-air-id (nth 1 it)))
                   (body0 (cdr (cdr (cdr (cdr (cdr it))))))
                   (has-attrs (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))))
-             (if (and has-attrs (or (fx< (xav-list-len (car body0)) 1) (not (xav-air-clauses-proper-p (cdr (car body0))))))
-               (values nil nil fn-eff-map "malformed function (attrs ...) form")
-               (let ((alloc-p (if has-attrs (xav-air-fn-has-alloc-eff-p (cdr (car body0))) nil)))
-                 (xav-air-scan-mod-items (cdr items) (cons it fns)
-                   (if (null fn-name) fn-eff-map (put fn-eff-map fn-name alloc-p)))))))
+             (cond
+               ((null fn-name) (values nil nil fn-eff-map "invalid AIR function name"))
+               ((has fn-eff-map fn-name) (values nil nil fn-eff-map (cat "duplicate AIR function name: " fn-name)))
+               ((and has-attrs (or (fx< (xav-list-len (car body0)) 1) (not (xav-air-clauses-proper-p (cdr (car body0))))))
+                (values nil nil fn-eff-map "malformed function (attrs ...) form"))
+               (t
+                (let ((alloc-p (if has-attrs (xav-air-fn-has-alloc-eff-p (cdr (car body0))) nil)))
+                  (xav-air-scan-mod-items (cdr items) (cons it fns) (put fn-eff-map fn-name alloc-p)))))))
          (xav-air-scan-mod-items (cdr items) fns fn-eff-map))))))
 
 ;; Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
@@ -4056,15 +4072,24 @@
         (values nil err cnt)
         (xav-air-verify-fns-loop (cdr fns) fn-eff-map (fx+ cnt 1))))))
 
-;; Compute actual transitive safepointing effects from function bodies (never blindly trust attrs!)
+;; The effect pass only needs to parse operands and clauses for calls that may or may not safepoint.
+;; The later structural pass still parses and validates every statement, including faulting shapes here.
 (def xav-air-eff-raw-inst-sp-p (form (fn-eff-map xai-str-set)) -> bool
   (if (not (pairp form))
     nil
-    (bind (ok ins _e) (xav-air-parse-inst form)
-      (if (null ok)
-        nil
-        (or (xav-air-inst-is-safepoint-p ins fn-eff-map)
-            (xav-air-term-is-safepoint-p ins fn-eff-map))))))
+    (let* ((head (xav-air-id (car form)))
+           (rhs (if (equal head "=") (nth 2 form) nil))
+           (op (if (equal head "=") (if (pairp rhs) (xav-air-id (car rhs)) nil) head)))
+      (cond
+        ((null op) nil)
+        ((xav-air-op-always-sp-p op) t)
+        ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
+         (bind (ok ins _e) (xav-air-parse-inst form)
+           (and ok (xav-air-inst-is-safepoint-p ins fn-eff-map))))
+        ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
+         (bind (ok ins _e) (xav-air-parse-inst form)
+           (and ok (xav-air-term-is-safepoint-p ins fn-eff-map))))
+        (t nil)))))
 
 ;; Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
 (def xav-air-eff-scan-stmts ((stmts any) (fn-eff-map xai-str-set)) -> bool
@@ -5857,10 +5882,14 @@
 ;; Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it: nil, or the
 ;; diagnostic for a wrong element count or a malformed MIR function entry / instruction stream (xav-amir-shape-err).
 (def xav-amir-dump-shape-err (form)
-  (if (not (fx= (xav-list-len form) 5))
-    "malformed xa-air-mir-dump (expected 5 elements)"
-    (let ((e (xav-amir-shape-err (nth 4 form))))
-      (if (null e) nil (cat "[" (str (nth 1 form)) " MIR] " e)))))
+  (cond
+    ((not (fx= (xav-list-len form) 5))
+     "malformed xa-air-mir-dump (expected 5 elements)")
+    ((and (null (nth 2 form)) (null (nth 3 form)) (null (nth 4 form)))
+     "empty xa-air-mir-dump (no AIR or MIR input)")
+    (t
+     (let ((e (xav-amir-shape-err (nth 4 form))))
+       (if (null e) nil (cat "[" (str (nth 1 form)) " MIR] " e))))))
 
 ;; Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
 (def xav-verify-air-form-rt (form (rt-tbls list))
@@ -7384,8 +7413,20 @@
      (vec nil msg nil))
     (t (vec nil msg 0 0 0))))
 
+;; Check malformed module boundaries without changing the numbered negative corpus or its manifest.
+(def- xav-st-shape-errors ((rt-tbls list)) -> (? str)
+  (bind (ok1 err1 _a1 _f1 _i1)
+    (xav-verify-air-form-rt
+      '(air-module r12 (func same () -> (val) (block entry () (ret nil)))
+         (func same () -> (val) (block entry () (ret nil)))) rt-tbls)
+    (bind (ok2 err2 _a2 _f2 _i2) (xav-verify-air-form-rt '(xa-air-mir-dump air nil nil nil) rt-tbls)
+      (cond
+        ((or ok1 (not (equal err1 "duplicate AIR function name: same"))) "duplicate AIR function was not rejected")
+        ((or ok2 (not (equal err2 "empty xa-air-mir-dump (no AIR or MIR input)"))) "empty AIR/MIR dump was not rejected")
+        (t nil)))))
+
 ;; Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
-;; the positive MIR fixtures) using shared runtime tables.
+;; the positive MIR fixtures and module-shape checks) using shared runtime tables.
 (def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
   (let ((kind (at job 0)))
     (cond
@@ -7416,8 +7457,11 @@
          (bind (ok ncnt logs err) (xav-run-air-neg-rt-loop negs rt-tbls 0 verbose nil)
            (if (null ok)
              (vec ok ncnt (xav-list-len negs) logs err)
-             (bind (pok plogs perr) (xav-run-air-pos-rt-loop (xav-air-mir-positive-tests) rt-tbls verbose nil)
-               (vec pok ncnt (xav-list-len negs) (xav-append-fast logs plogs) perr))))))
+             (let ((shape-error (xav-st-shape-errors rt-tbls)))
+               (if (not (null shape-error))
+                 (vec nil ncnt (xav-list-len negs) logs shape-error)
+                 (bind (pok plogs perr) (xav-run-air-pos-rt-loop (xav-air-mir-positive-tests) rt-tbls verbose nil)
+                   (vec pok ncnt (xav-list-len negs) (xav-append-fast logs plogs) perr))))))))
       (t (vec nil (cat "unknown self-test job kind: " (str kind)))))))
 
 ;; Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.

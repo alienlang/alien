@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 391 fns, 0 structs | 49 effectful]
+# [Alien pure view (python) | 394 fns, 0 structs | 49 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3534,24 +3534,38 @@ def xav_build_enc_all114_ir() -> list[Any]:
     tail_2: list[Any] = [[50], [46, 123456789], [47, "_start"], [48, "hello_alien"], [49, 13], [50], [51]]
     return xav_append_fast(xav_build_enc_code_ir(), tail_2)
 
-# Collapse runs of spaces and tabs into single spaces for deterministic objdump comparison.
-def xav_collapse_ws_loop(s: str, i: int, n: int, prev_sp: bool, acc: XaiStrList) -> str:
-    if (i >= n):
-        return bytes_concat(reverse(acc))
+# Skip one horizontal whitespace run without constructing a list of individual bytes.
+# local
+def xav_skip_hws(s: str, i: int, n: int) -> int:
+    if ((i < n) and
+        al_truthy((lambda b: (al_bool(al_num_eq(b, 32)) or al_bool(al_num_eq(b, 9))))(al_at(s, i)))):
+        return xav_skip_hws(s, al_wrap((i + 1)), n)
     else:
-        cc = al_at(s, i)
-        if (al_num_eq(cc, 32) or al_num_eq(cc, 9)):
-            if al_truthy(prev_sp):
-                return xav_collapse_ws_loop(s, al_wrap((i + 1)), n, True, acc)
-            else:
-                return xav_collapse_ws_loop(s, al_wrap((i + 1)), n, True, cons(" ", acc))
-        else:
-            return xav_collapse_ws_loop(s, al_wrap((i + 1)), n, None, cons(bytes_byte(cc), acc))
+        return i
 
-# Trim and normalize internal horizontal whitespace in a disassembled instruction line.
+# Preserve existing single spaces and slice only at tabs or runs that actually need normalizing.
+# local
+def xav_collapse_ws_loop(s: str, i: int, n: int, start: int, acc: XaiStrList) -> str:
+    if (i >= n):
+        if (acc is None):
+            return s
+        else:
+            return bytes_concat(reverse(cons(al_sub(s, start, n), acc)))
+    else:
+        b = al_at(s, i)
+        if (al_num_eq(b, 32) or al_num_eq(b, 9)):
+            end = xav_skip_hws(s, al_wrap((i + 1)), n)
+            if (al_num_eq(b, 32) and al_num_eq(end, al_wrap((i + 1)))):
+                return xav_collapse_ws_loop(s, end, n, start, acc)
+            else:
+                return xav_collapse_ws_loop(s, end, n, end, cons(" ", cons(al_sub(s, start, i), acc)))
+        else:
+            return xav_collapse_ws_loop(s, al_wrap((i + 1)), n, start, acc)
+
+# Trim and normalize horizontal whitespace without changing instruction boundaries or operands.
 def xav_collapse_ws(s: str) -> str:
     t1 = xav_trim(s)
-    return xav_collapse_ws_loop(t1, 0, al_len(t1), None, None)
+    return xav_collapse_ws_loop(t1, 0, al_len(t1), 0, None)
 
 # Truncate a disassembly line at the first occurrence of a delimiter byte (e.g. '#' or '<').
 def xav_strip_from_char(s: str, ch_byte: int) -> str:
@@ -4810,7 +4824,75 @@ def xav_air_check_all_dom(blks: list[Any], reach: XaiIntSet, dom_m: XaiDomMap, d
                 else:
                     return xav_air_check_all_dom(tail(blks), reach, dom_m, def_blk, def_pos, fn_name)
 
-# Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p)
+# These operations safepoint independently of their operands, attributes and callees.
+# local
+def xav_air_op_always_sp_p(op: str) -> bool:
+    return (
+        al_equal(op, "call.clo") or
+        (
+            al_equal(op, "h.mv.call") or
+            (
+                al_equal(op, "tailcall.clo") or
+                (
+                    al_equal(op, "l.alloc") or
+                    (
+                        al_equal(op, "l.alloc.fill") or
+                        (
+                            al_equal(op, "h.cons") or
+                            (
+                                al_equal(op, "h.clo.new") or
+                                (
+                                    al_equal(op, "h.add") or
+                                    (
+                                        al_equal(op, "h.sub") or
+                                        (
+                                            al_equal(op, "h.mul") or
+                                            (
+                                                al_equal(op, "h.div") or
+                                                (
+                                                    al_equal(op, "h.mod") or
+                                                    (
+                                                        al_equal(op, "h.f64.box") or
+                                                        (
+                                                            al_equal(op, "h.map.put") or
+                                                            (
+                                                                al_equal(op, "h.map.put.reuse") or
+                                                                (
+                                                                    al_equal(op, "h.rev.reuse") or
+                                                                    (
+                                                                        al_equal(op, "h.str.cat") or
+                                                                        (
+                                                                            al_equal(op, "h.struct.new") or
+                                                                            (
+                                                                                al_equal(op, "h.vec.new") or
+                                                                                (
+                                                                                    al_equal(op, "h.vec.set") or
+                                                                                    (
+                                                                                        al_equal(op, "h.vec.set.reuse") or
+                                                                                        (al_equal(op, "h.arena.exit") or al_equal(op, "h.catch.exit"))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p).
 def xav_air_inst_is_safepoint_p(ins: list[Any], fn_eff_map: XaiStrSet) -> bool:
     op = nth(1, ins)
     args = nth(2, ins)
@@ -4832,29 +4914,8 @@ def xav_air_inst_is_safepoint_p(ins: list[Any], fn_eff_map: XaiStrSet) -> bool:
     elif al_equal(op, "call.rt"):
         return al_bool((not (al_truthy(xav_air_clauses_has_attr_p(cls, "nogc")) and
             (not al_truthy(xav_air_clauses_has_attr_p(cls, "safepoint"))))))
-    elif (al_equal(op, "l.alloc") or
-        al_equal(op, "l.alloc.fill") or
-        al_equal(op, "h.cons") or
-        al_equal(op, "h.clo.new") or
-        al_equal(op, "h.add") or
-        al_equal(op, "h.sub") or
-        al_equal(op, "h.mul") or
-        al_equal(op, "h.div") or
-        al_equal(op, "h.mod") or
-        al_equal(op, "h.f64.box") or
-        al_equal(op, "h.map.put") or
-        al_equal(op, "h.map.put.reuse") or
-        al_equal(op, "h.rev.reuse") or
-        al_equal(op, "h.str.cat") or
-        al_equal(op, "h.struct.new") or
-        al_equal(op, "h.vec.new") or
-        al_equal(op, "h.vec.set") or
-        al_equal(op, "h.vec.set.reuse") or
-        al_equal(op, "h.arena.exit") or
-        al_equal(op, "h.catch.exit")):
-        return True
     else:
-        return None
+        return xav_air_op_always_sp_p(op)
 
 # Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext`, `call.ext.raw`, `h.mv.call`) subject to Rule P1 call-argument checks.
 def xav_air_is_any_call_p(op: str) -> bool:
@@ -4912,17 +4973,22 @@ def xav_air_p1_step_insts(insts: list[Any], defd: XaiStrSet, pois: XaiStrSet, un
         dsts = nth(0, ins)
         op = nth(1, ins)
         args = nth(2, ins)
-        uvs = xav_air_opnds_vars_loop(args, None)
+        sp_p = (
+            xav_air_inst_is_safepoint_p(ins, fn_eff_map)
+            if ((al_len(defd) > 0) or (al_len(untag) > 0))
+            else None
+        )
+        check_call = (
+            (al_bool((al_len(defd) > 0)) if al_truthy(xav_air_is_any_call_p(op)) else None)
+            if al_truthy(sp_p)
+            else None
+        )
+        uvs = (xav_air_opnds_vars_loop(args, None) if (al_truthy(check_call) or (al_len(pois) > 0)) else None)
         e1 = xav_air_p1_check_poisoned(uvs, pois, fn_name, bname)
         if (not (e1 is None)):
             return (None, None, e1)
         else:
-            sp_p = xav_air_inst_is_safepoint_p(ins, fn_eff_map)
-            e2 = (
-                xav_air_p1_check_call_args(uvs, defd, op, fn_name, bname)
-                if (al_truthy(sp_p) and al_truthy(xav_air_is_any_call_p(op)))
-                else None
-            )
+            e2 = (xav_air_p1_check_call_args(uvs, defd, op, fn_name, bname) if al_truthy(check_call) else None)
             if (not (e2 is None)):
                 return (None, None, e2)
             elif (al_truthy(sp_p) and (al_len(untag) > 0)):
@@ -5159,13 +5225,17 @@ def xav_air_scan_mod_items(items: Any, fns: list[Any], fn_eff_map: XaiStrSet) ->
                 fn_name = xav_air_id(nth(1, it))
                 body0 = tail(tail(tail(tail(tail(it)))))
                 has_attrs = (pairp(body0) and (pairp(head(body0)) and al_equal(xav_air_id(head(head(body0))), "attrs")))
-                if (al_truthy(has_attrs) and
+                if (fn_name is None):
+                    return (None, None, fn_eff_map, "invalid AIR function name")
+                elif (fn_name in fn_eff_map):
+                    return (None, None, fn_eff_map, ("duplicate AIR function name: " + fn_name))
+                elif (al_truthy(has_attrs) and
                     ((xav_list_len(head(body0)) < 1) or
                         (not al_truthy(xav_air_clauses_proper_p(tail(head(body0))))))):
                     return (None, None, fn_eff_map, "malformed function (attrs ...) form")
                 else:
                     alloc_p = (xav_air_fn_has_alloc_eff_p(tail(head(body0))) if al_truthy(has_attrs) else None)
-                    return xav_air_scan_mod_items(tail(items), cons(it, fns), (fn_eff_map if (fn_name is None) else map_put(fn_eff_map, fn_name, alloc_p)))
+                    return xav_air_scan_mod_items(tail(items), cons(it, fns), map_put(fn_eff_map, fn_name, alloc_p))
         else:
             return xav_air_scan_mod_items(tail(items), fns, fn_eff_map)
 
@@ -5180,19 +5250,27 @@ def xav_air_verify_fns_loop(fns: list[Any], fn_eff_map: XaiStrSet, cnt: int) -> 
         else:
             return xav_air_verify_fns_loop(tail(fns), fn_eff_map, al_wrap((cnt + 1)))
 
-# Compute actual transitive safepointing effects from function bodies (never blindly trust attrs!)
+# The effect pass only needs to parse operands and clauses for calls that may or may not safepoint.
+# The later structural pass still parses and validates every statement, including faulting shapes here.
 def xav_air_eff_raw_inst_sp_p(form, fn_eff_map: XaiStrSet) -> bool:
     if (not pairp(form)):
         return None
     else:
-        ok, ins, _e = xav_air_parse_inst(form)
-        if (ok is None):
+        head_2 = xav_air_id(head(form))
+        rhs = (nth(2, form) if al_equal(head_2, "=") else None)
+        op = ((xav_air_id(head(rhs)) if pairp(rhs) else None) if al_equal(head_2, "=") else head_2)
+        if (op is None):
             return None
+        elif al_truthy(xav_air_op_always_sp_p(op)):
+            return True
+        elif (al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt")):
+            ok, ins, _e = xav_air_parse_inst(form)
+            return (xav_air_inst_is_safepoint_p(ins, fn_eff_map) if al_truthy(ok) else None)
+        elif (al_equal(op, "tailcall") or al_equal(op, "tailcall.u") or al_equal(op, "tailcall.rt")):
+            ok, ins, _e = xav_air_parse_inst(form)
+            return (xav_air_term_is_safepoint_p(ins, fn_eff_map) if al_truthy(ok) else None)
         else:
-            return al_or(
-                xav_air_inst_is_safepoint_p(ins, fn_eff_map),
-                lambda: xav_air_term_is_safepoint_p(ins, fn_eff_map)
-            )
+            return None
 
 # Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
 def xav_air_eff_scan_stmts(stmts: Any, fn_eff_map: XaiStrSet) -> bool:
@@ -7652,6 +7730,8 @@ def xav_amir_shape_err(fents):
 def xav_amir_dump_shape_err(form):
     if (not al_num_eq(xav_list_len(form), 5)):
         return "malformed xa-air-mir-dump (expected 5 elements)"
+    elif ((nth(2, form) is None) and (nth(3, form) is None) and (nth(4, form) is None)):
+        return "empty xa-air-mir-dump (no AIR or MIR input)"
     else:
         e = xav_amir_shape_err(nth(4, form))
         if (e is None):
@@ -8954,8 +9034,39 @@ def xav_st_crash_res(kind, msg: str):
     else:
         return [None, msg, 0, 0, 0]
 
+# Check malformed module boundaries without changing the numbered negative corpus or its manifest.
+# local
+def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
+    ok1, err1, _a1, _f1, _i1 = xav_verify_air_form_rt([
+    sym("air-module"),
+    sym("r12"),
+    [
+        sym("func"),
+        sym("same"),
+        None,
+        sym("->"),
+        [sym("val")],
+        [sym("block"), sym("entry"), None, [sym("ret"), None]]
+    ],
+    [
+        sym("func"),
+        sym("same"),
+        None,
+        sym("->"),
+        [sym("val")],
+        [sym("block"), sym("entry"), None, [sym("ret"), None]]
+    ]
+], rt_tbls)
+    ok2, err2, _a2, _f2, _i2 = xav_verify_air_form_rt([sym("xa-air-mir-dump"), sym("air"), None, None, None], rt_tbls)
+    if (al_truthy(ok1) or (not al_equal(err1, "duplicate AIR function name: same"))):
+        return "duplicate AIR function was not rejected"
+    elif (al_truthy(ok2) or (not al_equal(err2, "empty xa-air-mir-dump (no AIR or MIR input)"))):
+        return "empty AIR/MIR dump was not rejected"
+    else:
+        return None
+
 # Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
-# the positive MIR fixtures) using shared runtime tables.
+# the positive MIR fixtures and module-shape checks) using shared runtime tables.
 # !caps: (!fs !exec !try)
 def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
     kind = al_at(job, 0)
@@ -8989,8 +9100,12 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
         if (ok is None):
             return [ok, ncnt, xav_list_len(negs), logs, err]
         else:
-            pok, plogs, perr = xav_run_air_pos_rt_loop(xav_air_mir_positive_tests(), rt_tbls, verbose, None)
-            return [pok, ncnt, xav_list_len(negs), xav_append_fast(logs, plogs), perr]
+            shape_error = xav_st_shape_errors(rt_tbls)
+            if (not (shape_error is None)):
+                return [None, ncnt, xav_list_len(negs), logs, shape_error]
+            else:
+                pok, plogs, perr = xav_run_air_pos_rt_loop(xav_air_mir_positive_tests(), rt_tbls, verbose, None)
+                return [pok, ncnt, xav_list_len(negs), xav_append_fast(logs, plogs), perr]
     else:
         return [None, ("unknown self-test job kind: " + str(kind))]
 

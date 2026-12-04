@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 761 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 764 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12758,7 +12758,9 @@ func xaBeX64EmitFcmp2Br(pred any, bid any, tbref0 any, fbref0 any, nextBid any, 
 }
 
 // Count vreg uses inside a `blk-ref` or `sw-arm` without allocating a worklist.
-func xaBeX64CountBargs(ops any, m any) any {
+// local
+// !unique: m: !map, -> !map
+func xaBeX64CountBargs(ops any, m map[any]any) map[any]any {
 	if (ops == nil) {
 		return m
 	} else {
@@ -12777,7 +12779,9 @@ func xaBeX64CountBargs(ops any, m any) any {
 }
 
 // Direct traversal counting vreg occurrences across operands, block refs, and switch arms.
-func xaBeX64CountOpsWl(wl any, m any) any {
+// local
+// !unique: m: !map, -> !map
+func xaBeX64CountOpsWl(wl any, m map[any]any) map[any]any {
 	if (wl == nil) {
 		return m
 	} else {
@@ -12810,7 +12814,9 @@ func xaBeX64CountOpsWl(wl any, m any) any {
 }
 
 // Accumulate vreg use counts across all instructions in a block.
-func xaBeX64CountInstsUses(insts any, i any, n any, m any) any {
+// local
+// !unique: m: !map, -> !map
+func xaBeX64CountInstsUses(insts any, i any, n any, m map[any]any) map[any]any {
 	if (i >= n) {
 		return m
 	} else {
@@ -12820,16 +12826,21 @@ func xaBeX64CountInstsUses(insts any, i any, n any, m any) any {
 }
 
 // Compute per-vreg use counts across a whole function to identify single-use compare/ovf flags for branch fusion.
-func xaBeX64CountFnUsesBlks(blks any, i any, n any, m any) any {
+// local
+// !unique: m: !map
+func xaBeX64CountFnUsesBlks(blks any, i any, n any, m map[any]any) map[any]any {
 	if (i >= n) {
 		return m
 	} else {
 		blk := xaAirVBlkAt(blks, i)
 		insts := xaAirBlkInsts(blk)
-		m1 := xaBeX64CountInstsUses(insts, 0, xaAirVNinsts(insts), m)
+		var m1 map[any]any = xaBeX64CountInstsUses(insts, 0, xaAirVNinsts(insts), m) // !unique
 		tm := xaAirBlkTerm(blk)
-		m2 := func() any { if (tm == nil) { return m1 }; return xaBeX64CountOpsWl(xaAirTermArgs(tm), m1) }()
-		return xaBeX64CountFnUsesBlks(blks, alWrap((i + 1)), n, m2)
+		if (tm == nil) {
+			return xaBeX64CountFnUsesBlks(blks, alWrap((i + 1)), n, m1)
+		} else {
+			return xaBeX64CountFnUsesBlks(blks, alWrap((i + 1)), n, xaBeX64CountOpsWl(xaAirTermArgs(tm), m1))
+		}
 	}
 }
 
@@ -16253,17 +16264,17 @@ func xaBeX64PeepRecordEdgeEx(tgt any, copyM any, slotM any, constM any, backM an
 		return edgeCm
 	} else {
 		prev := alGet(edgeCm, tgt)
-		return alPut(edgeCm, tgt, func() any {
-			if (prev == nil) {
-				return []any{copyM, slotM, constM}
-			} else {
-				return []any{
-					xaBeX64PeepAlIsect(alHead(prev), copyM, nil),
-					xaBeX64PeepAlIsect(alHead(alTail(prev)), slotM, nil),
-					xaBeX64PeepAlIsect(nth(2, prev), constM, nil),
-				}
-			}
-		}())
+		if (prev == nil) {
+			return alPut(edgeCm, tgt, []any{copyM, slotM, constM})
+		} else if ((alHead(prev) == nil) && (alHead(alTail(prev)) == nil) && (nth(2, prev) == nil)) {
+			return edgeCm
+		} else {
+			return alPut(edgeCm, tgt, []any{
+				xaBeX64PeepAlIsect(alHead(prev), copyM, nil),
+				xaBeX64PeepAlIsect(alHead(alTail(prev)), slotM, nil),
+				xaBeX64PeepAlIsect(nth(2, prev), constM, nil),
+			})
+		}
 	}
 }
 
@@ -18687,6 +18698,17 @@ func xaBeX64LvCallUseMask(tgt any, callArityM any) any {
 	}
 }
 
+// A lane of -1 was never written. Some cold-call root checks distinguish an absent lane from an explicit zero.
+// local
+func xaBeX64LvGet(liveIn any, bid any) any {
+	v := alVecRef(liveIn, bid)
+	if (v < 0) {
+		return nil
+	} else {
+		return v
+	}
+}
+
 // Compute the 17-bit liveness mask (bits 0..15 = GPRs, bit 16 = RFLAGS) immediately BEFORE `ins` given `live` after.
 // Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
 // reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
@@ -18700,7 +18722,7 @@ func xaBeX64LvStep(ins any, live any, lblToBid any, liveInM any, callArityM any,
 	case 5, 6:
 		tgt := nth(2, ins)
 		tbid := alGet(lblToBid, tgt)
-		tRaw := func() any { if (tbid == nil) { return nil }; return alGet(liveInM, tbid) }()
+		tRaw := func() any { if (tbid == nil) { return nil }; return xaBeX64LvGet(liveInM, tbid) }()
 		tIn := func() any {
 			if (!(tbid == nil)) {
 				if (tRaw == nil) {
@@ -18719,7 +18741,7 @@ func xaBeX64LvStep(ins any, live any, lblToBid any, liveInM any, callArityM any,
 		tgt := alHead(alTail(ins))
 		tbid := alGet(lblToBid, tgt)
 		if (!(tbid == nil)) {
-			tr := alGet(liveInM, tbid)
+			tr := xaBeX64LvGet(liveInM, tbid)
 			if (tr == nil) {
 				return 0
 			} else {
@@ -18831,9 +18853,8 @@ func xaBeX64LvStep(ins any, live any, lblToBid any, liveInM any, callArityM any,
 	}
 }
 
-// Summarize a straight-line basic-block body (reversed, excluding trailing terminator) in one O(|blk|) pass,
-// returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration (calls read
-// the GC root registers exactly as in xa-be-x64-lv-step).
+// Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
+// Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
 func xaBeX64LvBodyUd(revBody any, u any, k any, callArityM any) any {
 	if (revBody == nil) {
 		return (u | alWrap(alShl(k, 17)))
@@ -18843,6 +18864,8 @@ func xaBeX64LvBodyUd(revBody any, u any, k any, callArityM any) any {
 		rem := alTail(revBody)
 		__xar_case_k := op
 		switch __xar_case_k {
+		case 5, 6:
+			return alCons((u | alWrap(alShl(k, 17))), revBody)
 		case 0, 51, 75, 150, 82, 83, 85, 86, 87, 88, 89, 90, 94, 99, 100, 101, 102, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176:
 			return xaBeX64LvBodyUd(rem, u, k, callArityM)
 		case 9:
@@ -19122,41 +19145,58 @@ func xaBeX64LvSplit(xs any, refM any, coldFirst any, bid any, curLbls any, curRe
 	}
 }
 
-// Walk one block's reversed instruction list backward to compute its live-in 17-bit mask (for blocks with mid-block jccs).
-// Treats adjacent `(140 cc r); (141 r)` (`setcc` + `movzx-rb`) as a complete 64-bit kill of `r` reading only RFLAGS.
-func xaBeX64LvBlkIn(revInsts any, live any, lblToBid any, liveInM any, callArityM any, retMask any) any {
-	if (revInsts == nil) {
-		return live
+// Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
+// The segments are consumed backwards, in the same order as the original instruction transfers.
+// local
+func xaBeX64LvJccSegments(revBody any, lblToBid any, callArityM any, acc any) any {
+	uk := xaBeX64LvBodyUd(revBody, 0, 0, callArityM)
+	if (!pairp(uk)) {
+		return alCons(uk, reverse(acc))
 	} else {
-		ins := alHead(revInsts)
-		rem := alTail(revInsts)
-		if ((alHead(ins) == 141) &&
-			pairp(rem) &&
-			(alHead(alHead(rem)) == 140) &&
-			(nth(2, alHead(rem)) == nth(1, ins))) {
-			return xaBeX64LvBlkIn(
-				alTail(rem),
-				((live & (131071 ^ alWrap(alShl(1, nth(1, ins))))) | 65536),
-				lblToBid,
-				liveInM,
-				callArityM,
-				retMask,
-			)
-		} else {
-			return xaBeX64LvBlkIn(
-				rem,
-				xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask),
-				lblToBid,
-				liveInM,
-				callArityM,
-				retMask,
-			)
-		}
+		rest := alTail(uk)
+		tgt := nth(2, alHead(rest))
+		bid := alGet(lblToBid, tgt)
+		edge := func() any { if (bid == nil) { return func() any { if alEqual(tgt, "rt_sb_stack_err") { return -13361 }; return -65536 }() }; return bid }()
+		return xaBeX64LvJccSegments(alTail(rest), lblToBid, callArityM, alCons(alCons(alHead(uk), edge), acc))
 	}
 }
 
-// Precompute per-block `(blk-use, blk-kill, term-kind, term-arg)` summaries for blocks without mid-block jccs so
-// fixpoint sweeps run in O(1)/block; blocks with mid-block jccs use `term-kind = 4` (`lv-blk-in`).
+// Prepare the terminal transfer and the ordered straight-line summaries of a block with internal branches.
+// local
+func xaBeX64LvPrepJcc(revInsts any, lblToBid any, callArityM any, retMask any) any {
+	ins := alHead(revInsts)
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 7, 8:
+		tgt := alHead(alTail(ins))
+		bid := alGet(lblToBid, tgt)
+		segs := xaBeX64LvJccSegments(alTail(revInsts), lblToBid, callArityM, nil)
+		if (bid == nil) {
+			return []any{
+				alHead(segs),
+				3,
+				((retMask & 49160) | xaBeX64LvCallUseMask(tgt, callArityM)),
+				alTail(segs),
+			}
+		} else {
+			return []any{alHead(segs), 2, bid, alTail(segs)}
+		}
+	case 21, 60:
+		segs := xaBeX64LvJccSegments(alTail(revInsts), lblToBid, callArityM, nil)
+		return []any{
+			alHead(segs),
+			3,
+			func() any { if (op == 21) { return retMask }; return 65535 }(),
+			alTail(segs),
+		}
+	default:
+		segs := xaBeX64LvJccSegments(revInsts, lblToBid, callArityM, nil)
+		return []any{alHead(segs), 0, 0, alTail(segs)}
+	}
+}
+
+// Precompute body and terminal transfers once so the sweeps visit only blocks and conditional edges.
 func xaBeX64LvPrepBlks(blksList any, lblToBid any, callArityM any, retMask any, acc any) any {
 	if (blksList == nil) {
 		return xaAirListToVec(reverse(acc))
@@ -19166,12 +19206,14 @@ func xaBeX64LvPrepBlks(blksList any, lblToBid any, callArityM any, retMask any, 
 		ftP := alAt(b, 3)
 		hasJcc := alAt(b, 4)
 		if alTruthy(hasJcc) {
+			summary := xaBeX64LvPrepJcc(revInsts, lblToBid, callArityM, retMask)
+			uk := alHead(summary)
 			return xaBeX64LvPrepBlks(
 				alTail(blksList),
 				lblToBid,
 				callArityM,
 				retMask,
-				alCons([]any{alAt(b, 0), alAt(b, 1), revInsts, ftP, 0, 0, 4, 0}, acc),
+				alCons([]any{alAt(b, 0), alAt(b, 1), revInsts, ftP, (uk & 131071), alShr(uk, 17), 4, alTail(summary)}, acc),
 			)
 		} else {
 			lastIns := func() any { if pairp(revInsts) { return alHead(revInsts) }; return nil }()
@@ -19238,71 +19280,96 @@ func xaBeX64LvPrepBlks(blksList any, lblToBid any, callArityM any, retMask any, 
 	}
 }
 
-// One backward sweep over blocks `nb-1 .. 0` using O(1) summaries for straight-line blocks and `lv-blk-in` for jcc blocks.
-func xaBeX64LvSweep(blks any, i any, nb any, lblToBid any, liveInM any, callArityM any, retMask any, chg any) any {
+// Apply the precomputed straight-line transfer after the terminator or the last internal edge.
+// local
+func xaBeX64LvBlockIn(blk any, tailIn any) any {
+	return (alAt(blk, 4) | (tailIn & (131071 ^ alAt(blk, 5))))
+}
+
+// Apply each cached conditional edge, threading ownership back to the descending block sweep.
+// local
+// !unique: liveIn: !i64-vec
+func xaBeX64LvSweepJcc(blks any, i any, nb any, liveIn []int64, iter any, chg any, segs any, live any) any {
+	if (segs == nil) {
+		old := alVecRef(liveIn, i)
+		newIn := xaBeX64LvBlockIn(alVecRef(blks, i), live)
+		if (newIn == func() any { if (old < 0) { return 0 }; return old }()) {
+			return xaBeX64LvSweep(blks, alWrap((i - 1)), nb, liveIn, iter, chg)
+		} else {
+			return xaBeX64LvSweep(blks, alWrap((i - 1)), nb, i64VecSet(liveIn, i, newIn), iter, true)
+		}
+	} else {
+		seg := alHead(segs)
+		uk := alHead(seg)
+		edge := alTail(seg)
+		edgeIn := func() any { if (edge < 0) { return alWrap((-1 - edge)) }; return alVecRef(liveIn, edge) }()
+		v := ((uk & 131071) | (live & (131071 ^ alShr(uk, 17))))
+		return xaBeX64LvSweepJcc(
+			blks,
+			i,
+			nb,
+			liveIn,
+			iter,
+			chg,
+			alTail(segs),
+			(65536 | (v | func() any { if (edgeIn < 0) { return 0 }; return edgeIn }())),
+		)
+	}
+}
+
+// Sweep backwards using dense live-in masks. Keep the original update order and 24-sweep fail-closed bound.
+// local
+// !unique: liveIn: !i64-vec
+func xaBeX64LvSweep(blks any, i any, nb any, liveIn []int64, iter any, chg any) any {
 	if (i < 0) {
-		return alCons(liveInM, chg)
+		if (!alTruthy(chg)) {
+			return liveIn
+		} else if (iter >= 23) {
+			return nil
+		} else {
+			return xaBeX64LvSweep(blks, alWrap((nb - 1)), nb, liveIn, alWrap((iter + 1)), nil)
+		}
 	} else {
 		blk := alVecRef(blks, i)
-		ftP := alAt(blk, 3)
-		tk := alAt(blk, 6)
-		ftRaw := func() any { if (alTruthy(ftP) && (alWrap((i + 1)) < nb)) { return alGet(liveInM, alWrap((i + 1))) }; return nil }()
-		ftIn := func() any { if (ftRaw == nil) { return 0 }; return ftRaw }()
-		oldRaw := alGet(liveInM, i)
-		oldIn := func() any { if (oldRaw == nil) { return 0 }; return oldRaw }()
-		newIn := func() any {
-			if (tk == 4) {
-				return xaBeX64LvBlkIn(alAt(blk, 2), ftIn, lblToBid, liveInM, callArityM, retMask)
-			} else {
-				ta := alAt(blk, 7)
-				liveTerm := func() any {
-					__xar_case_k := tk
-					switch __xar_case_k {
-					case 0:
-						return ftIn
-					case 2:
-						tr := alGet(liveInM, ta)
-						if (tr == nil) {
-							return 0
-						} else {
-							return tr
-						}
-					default:
-						return ta
-					}
-				}()
-				return (alAt(blk, 4) | (liveTerm & (131071 ^ alAt(blk, 5))))
+		tk0 := alAt(blk, 6)
+		ta0 := alAt(blk, 7)
+		mixedP := (tk0 == 4)
+		tk := func() any { if alTruthy(mixedP) { return alHead(ta0) }; return tk0 }()
+		ta := func() any { if alTruthy(mixedP) { return nth(1, ta0) }; return ta0 }()
+		next := alWrap((i + 1))
+		raw := func() any {
+			__xar_case_k := tk
+			switch __xar_case_k {
+			case 0:
+				if (alTruthy(alAt(blk, 3)) && (next < nb)) {
+					return alVecRef(liveIn, next)
+				} else {
+					return 0
+				}
+			case 2:
+				return alVecRef(liveIn, ta)
+			default:
+				return ta
 			}
 		}()
-		if (newIn == oldIn) {
-			return xaBeX64LvSweep(blks, alWrap((i - 1)), nb, lblToBid, liveInM, callArityM, retMask, chg)
+		tailIn := func() any { if (raw < 0) { return 0 }; return raw }()
+		if alTruthy(mixedP) {
+			return xaBeX64LvSweepJcc(blks, i, nb, liveIn, iter, chg, nth(2, ta0), tailIn)
 		} else {
-			return xaBeX64LvSweep(
-				blks,
-				alWrap((i - 1)),
-				nb,
-				lblToBid,
-				alPut(liveInM, i, newIn),
-				callArityM,
-				retMask,
-				true,
-			)
+			old := alVecRef(liveIn, i)
+			newIn := xaBeX64LvBlockIn(blk, tailIn)
+			if (newIn == func() any { if (old < 0) { return 0 }; return old }()) {
+				return xaBeX64LvSweep(blks, alWrap((i - 1)), nb, liveIn, iter, chg)
+			} else {
+				return xaBeX64LvSweep(blks, alWrap((i - 1)), nb, i64VecSet(liveIn, i, newIn), iter, true)
+			}
 		}
 	}
 }
 
-// Run backward liveness fixpoint (bounded at 24 iterations; returns nil on non-convergence to fail closed).
-func xaBeX64LvSolve(blks any, nb any, lblToBid any, liveInM any, callArityM any, retMask any, iter any) any {
-	if (iter >= 24) {
-		return nil
-	} else {
-		sr := xaBeX64LvSweep(blks, alWrap((nb - 1)), nb, lblToBid, liveInM, callArityM, retMask, nil)
-		if alTruthy(alTail(sr)) {
-			return xaBeX64LvSolve(blks, nb, lblToBid, alHead(sr), callArityM, retMask, alWrap((iter + 1)))
-		} else {
-			return alHead(sr)
-		}
-	}
+// Solve from an untouched live-in table; retain unwritten lanes for the cold-call root analysis.
+func xaBeX64LvSolve(blks any, nb any) any {
+	return xaBeX64LvSweep(blks, alWrap((nb - 1)), nb, i64VecMake(nb, -1), 0, nil)
 }
 
 // Check whether `ins` is a pure single-GPR-defining instruction safe to delete when its destination is dead
@@ -20007,7 +20074,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 																			(!(tbid == nil)),
 																			func() any {
 																				return func() any {
-																					tr := alGet(liveInM, tbid)
+																					tr := xaBeX64LvGet(liveInM, tbid)
 																					return ((func() any { if (tr == nil) { return 0 }; return tr }() & 65536) == 0)
 																				}()
 																			},
@@ -20227,7 +20294,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 																												(!(tbid == nil)),
 																												func() any {
 																													return func() any {
-																														tr := alGet(liveInM, tbid)
+																														tr := xaBeX64LvGet(liveInM, tbid)
 																														return ((func() any { if (tr == nil) { return 0 }; return tr }() & 65536) == 0)
 																													}()
 																												},
@@ -20476,7 +20543,7 @@ func xaBeX64LvEmitBlks(blks any, i any, nb any, lblToBid any, liveInM any, callA
 		hdrLbls := alAt(blk, 1)
 		revInsts := alAt(blk, 2)
 		ftP := alAt(blk, 3)
-		ftRaw := func() any { if (alTruthy(ftP) && (alWrap((i + 1)) < nb)) { return alGet(liveInM, alWrap((i + 1))) }; return nil }()
+		ftRaw := func() any { if (alTruthy(ftP) && (alWrap((i + 1)) < nb)) { return xaBeX64LvGet(liveInM, alWrap((i + 1))) }; return nil }()
 		liveOut := func() any { if (ftRaw == nil) { return 0 }; return ftRaw }()
 		rwInsts := xaBeX64LvRewriteBlk(
 			revInsts,
@@ -20525,21 +20592,11 @@ func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, s
 			lop := func() any { if pairp(rev0) { return alHead(alHead(rev0)) }; return -1 }()
 			selfJmp := (((lop == 7) || (lop == 8)) && alHas(lblToBid, nth(1, alHead(rev0))))
 			if (!alTruthy(selfJmp)) {
-				rw0 := xaBeX64LvRewriteBlk(
-					rev0,
-					0,
-					nil,
-					nil,
-					lblToBid,
-					map[any]any{},
-					callArityM,
-					retMask,
-					safeSlotMin,
-				)
+				rw0 := xaBeX64LvRewriteBlk(rev0, 0, nil, nil, lblToBid, nil, callArityM, retMask, safeSlotMin)
 				return xaAppendFast(alAt(b0, 1), rw0)
 			} else {
 				blks := xaBeX64LvPrepBlks(blksRaw, lblToBid, callArityM, retMask, nil)
-				liveInM := xaBeX64LvSolve(blks, 1, lblToBid, map[any]any{}, callArityM, retMask, 0)
+				liveInM := xaBeX64LvSolve(blks, 1)
 				if (liveInM == nil) {
 					return irList
 				} else {
@@ -20549,7 +20606,7 @@ func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, s
 		} else {
 			blks := xaBeX64LvPrepBlks(blksRaw, lblToBid, callArityM, retMask, nil)
 			nb := alLen(blks)
-			liveInM := xaBeX64LvSolve(blks, nb, lblToBid, map[any]any{}, callArityM, retMask, 0)
+			liveInM := xaBeX64LvSolve(blks, nb)
 			if (liveInM == nil) {
 				return irList
 			} else {
@@ -22413,7 +22470,7 @@ func xaBeX64RcsInterfBlks(blks any, i any, nb any, csList any, lblToBid any, liv
 	} else {
 		blk := alVecRef(blks, i)
 		ftP := alAt(blk, 3)
-		ftRaw := func() any { if (alTruthy(ftP) && (alWrap((i + 1)) < nb)) { return alGet(liveInM, alWrap((i + 1))) }; return nil }()
+		ftRaw := func() any { if (alTruthy(ftP) && (alWrap((i + 1)) < nb)) { return xaBeX64LvGet(liveInM, alWrap((i + 1))) }; return nil }()
 		liveOut := func() any { if (ftRaw == nil) { return 0 }; return ftRaw }()
 		i1 := xaBeX64RcsInterfBlk(
 			alAt(blk, 2),
@@ -22732,11 +22789,11 @@ func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, cal
 			} else {
 				blks := xaBeX64LvPrepBlks(blksRaw, lblToBid, callArityM, retMask, nil)
 				nb := alLen(blks)
-				liveInM := xaBeX64LvSolve(blks, nb, lblToBid, map[any]any{}, callArityM, retMask, 0)
+				liveInM := xaBeX64LvSolve(blks, nb)
 				if (liveInM == nil) {
 					return ir
 				} else {
-					entryIn0 := alGet(liveInM, 0)
+					entryIn0 := xaBeX64LvGet(liveInM, 0)
 					entryIn := (func() any { if (entryIn0 == nil) { return 0 }; return entryIn0 }() | func() any { if pairp(cloSelfVids) { return 1024 }; return 0 }())
 					initInterf := xaBeX64RcsBanEntryLive(csList, entryIn, map[any]any{})
 					i0 := xaBeX64RcsInterfBlks(blks, 0, nb, csList, lblToBid, liveInM, callArityM, retMask, initInterf)
@@ -22886,14 +22943,22 @@ func xaBeX64SwSubstBody(body any, csCopyM any, written any, forbidWm any, allowG
 	}
 }
 
-// Verify local label `tgt` appears in `xs` and immediately discards incoming RFLAGS.
-func xaBeX64SwLblFlagsDeadP(xs any, tgt any) any {
+// Index the first occurrence of each local label for split-exit checks. IR tails are shared, not copied.
+// local
+func xaBeX64SwLocalTails(xs any, m any) any {
 	if (xs == nil) {
-		return nil
-	} else if ((alHead(alHead(xs)) == 0) && alEqual(nth(1, alHead(xs)), tgt)) {
-		return xaBeX64PeepFlagsDeadNextP(alTail(xs), nil, 16)
+		return m
 	} else {
-		return xaBeX64SwLblFlagsDeadP(alTail(xs), tgt)
+		ins := alHead(xs)
+		if ((alHead(ins) == 0) && alTruthy(xaBeX64PeepLocalLblP(nth(1, ins)))) {
+			lbl := nth(1, ins)
+			return xaBeX64SwLocalTails(
+				alTail(xs),
+				func() any { if alHas(m, lbl) { return m }; return alPut(m, lbl, alTail(xs)) }(),
+			)
+		} else {
+			return xaBeX64SwLocalTails(alTail(xs), m)
+		}
 	}
 }
 
@@ -23039,17 +23104,15 @@ func xaBeX64SwParseExitBody(xs any, k any, acc any, allowEmptyTailP any) any {
 	}
 }
 
-// Parse a 1-hop split early-exit block (`0..3` pure ops + `(5 cc2 L_framed)` with flags dead at `L_framed` + clean exit),
-// returning `(list 'split chk-body cc2 L_framed eb)` or nil.
-func xaBeX64SwParseSplitExit(xs any, k any, acc any, allowEmptyTailP any, fullRest any) any {
+// Parse the bounded 1-hop split shape before looking up its continuation. The caller still checks incoming RFLAGS.
+// Returns `(list 'split chk-body cc2 L_framed eb)` or nil.
+func xaBeX64SwParseSplitExit(xs any, k any, acc any, allowEmptyTailP any) any {
 	if (xs == nil) {
 		return nil
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
-		if ((op == 5) &&
-			alTruthy(xaBeX64PeepLocalLblP(nth(2, ins))) &&
-			alTruthy(xaBeX64SwLblFlagsDeadP(fullRest, nth(2, ins)))) {
+		if ((op == 5) && alTruthy(xaBeX64PeepLocalLblP(nth(2, ins)))) {
 			eb := xaBeX64SwParseExitBody(alTail(xs), 0, nil, allowEmptyTailP)
 			if (eb == nil) {
 				return nil
@@ -23061,13 +23124,7 @@ func xaBeX64SwParseSplitExit(xs any, k any, acc any, allowEmptyTailP any, fullRe
 		} else {
 			pi := xaBeX64SwPureInfo(ins, nil)
 			if ((!(pi == nil)) && ((alHead(pi) & 48) == 0) && ((alTail(pi) & 61496) == 0)) {
-				return xaBeX64SwParseSplitExit(
-					alTail(xs),
-					alWrap((k + 1)),
-					alCons(ins, acc),
-					allowEmptyTailP,
-					fullRest,
-				)
+				return xaBeX64SwParseSplitExit(alTail(xs), alWrap((k + 1)), alCons(ins, acc), allowEmptyTailP)
 			} else {
 				return nil
 			}
@@ -23122,33 +23179,37 @@ func xaBeX64SwPrefixCands(xs any, csCopyM any, forbidWm any, written any, candM 
 	}
 }
 
-// Collect clean direct or 1-hop split early-exit blocks ONLY for local labels present in `cand-m`.
-func xaBeX64SwCollectExits(xs any, fullRest any, candM any, allowEmptyTailP any, allowSplitP any, m any) any {
+// Collect clean direct or 1-hop split early exits, indexing continuations only after a split shape matches.
+func xaBeX64SwCollectExits(xs any, fullRest any, candM any, allowEmptyTailP any, allowSplitP any, tails any, m any) any {
 	if (xs == nil) {
 		return m
 	} else {
 		ins := alHead(xs)
 		if ((alHead(ins) == 0) && alHas(candM, nth(1, ins))) {
 			eb := xaBeX64SwParseExitBody(alTail(xs), 0, nil, allowEmptyTailP)
-			spec := func() any {
-				if (!(eb == nil)) {
-					return alCons(alSym("direct"), eb)
-				} else if alTruthy(allowSplitP) {
-					return xaBeX64SwParseSplitExit(alTail(xs), 0, nil, allowEmptyTailP, fullRest)
+			if (!(eb == nil)) {
+				return xaBeX64SwCollectExits(
+					alTail(xs),
+					fullRest,
+					candM,
+					allowEmptyTailP,
+					allowSplitP,
+					tails,
+					alPut(m, nth(1, ins), alCons(alSym("direct"), eb)),
+				)
+			} else {
+				split := func() any { if alTruthy(allowSplitP) { return xaBeX64SwParseSplitExit(alTail(xs), 0, nil, allowEmptyTailP) }; return nil }()
+				if (split == nil) {
+					return xaBeX64SwCollectExits(alTail(xs), fullRest, candM, allowEmptyTailP, allowSplitP, tails, m)
 				} else {
-					return nil
+					index := func() any { if (tails == nil) { return xaBeX64SwLocalTails(fullRest, map[any]any{}) }; return tails }()
+					target := alGet(index, nth(3, split))
+					m1 := func() any { if alTruthy(xaBeX64PeepFlagsDeadNextP(target, nil, 16)) { return alPut(m, nth(1, ins), split) }; return m }()
+					return xaBeX64SwCollectExits(alTail(xs), fullRest, candM, allowEmptyTailP, allowSplitP, index, m1)
 				}
-			}()
-			return xaBeX64SwCollectExits(
-				alTail(xs),
-				fullRest,
-				candM,
-				allowEmptyTailP,
-				allowSplitP,
-				func() any { if (spec == nil) { return m }; return alPut(m, nth(1, ins), spec) }(),
-			)
+			}
 		} else {
-			return xaBeX64SwCollectExits(alTail(xs), fullRest, candM, allowEmptyTailP, allowSplitP, m)
+			return xaBeX64SwCollectExits(alTail(xs), fullRest, candM, allowEmptyTailP, allowSplitP, tails, m)
 		}
 	}
 }
@@ -23787,7 +23848,7 @@ func xaBeX64ShrinkWrapEx(ir any, airLFn any, fr any, fnLbl any, noguardP any, sv
 					},
 				)
 				allowSplit := (xaListLen(pro) <= 16)
-				cleanExits := xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, map[any]any{})
+				cleanExits := xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, nil, map[any]any{})
 				if (alLen(cleanExits) == 0) {
 					return alCons(ir, cmod)
 				} else {
@@ -23834,7 +23895,7 @@ func xaBeX64ShrinkWrap(ir any, fr any, fnLbl any, noguardP any, cmod any) any {
 }
 
 // Collect the label set of the maximal trailing all-cold suffix of `ord` (non-entry `(attrs cold)` / `bjoin-m` blocks)
-// so `xa-be-x64-gcd-cold-idx` and `xa-be-x64-cold-call-wrap` find the exact hot/cold boundary.
+// Return nil if there is no trailing cold block, so hot blocks do not allocate empty maps.
 func xaBeX64ColdLblSet(ord any, blks any, bjoinM any, blkLblMap any, m any) any {
 	if (ord == nil) {
 		return m
@@ -23862,7 +23923,7 @@ func xaBeX64ColdLblSet(ord any, blks any, bjoinM any, blkLblMap any, m any) any 
 			blks,
 			bjoinM,
 			blkLblMap,
-			func() any { if alTruthy(coldP) { return alPut(m, xaBeX64BlockLabel(blkLblMap, bid), true) }; return map[any]any{} }(),
+			func() any { if alTruthy(coldP) { return alPut(func() any { if (m == nil) { return map[any]any{} }; return m }(), xaBeX64BlockLabel(blkLblMap, bid), true) }; return nil }(),
 		)
 	}
 }
@@ -24011,25 +24072,40 @@ func xaBeX64CcwEntryMask(gcnt any) any {
 	}
 }
 
-// Split function IR at the first label present in `cold-m`, returning `(cons hot-ir cold-ir)` or nil.
+// Split at the cold boundary only if the hot prefix contains no calls and cannot fall through.
+// Check the last hot instruction on the reversed prefix, before reversing or indexing any labels.
 func xaBeX64CcwSplitCold(xs any, coldM any, acc any) any {
 	if (xs == nil) {
 		return nil
-	} else if ((alHead(alHead(xs)) == 0) && alHas(coldM, nth(1, alHead(xs)))) {
-		return alCons(reverse(acc), xs)
 	} else {
-		return xaBeX64CcwSplitCold(alTail(xs), coldM, alCons(alHead(xs), acc))
-	}
-}
-
-// Return the last instruction of a non-empty list, or nil.
-func xaBeX64CcwLast(xs any) any {
-	if (xs == nil) {
-		return nil
-	} else if (alTail(xs) == nil) {
-		return alHead(xs)
-	} else {
-		return xaBeX64CcwLast(alTail(xs))
+		ins := alHead(xs)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 9, 59:
+			return nil
+		case 0:
+			if alHas(coldM, nth(1, ins)) {
+				return alAnd(
+					pairp(acc),
+					func() any {
+						return func() any {
+							__xar_case_k_2 := alHead(alHead(acc))
+							switch __xar_case_k_2 {
+							case 7, 8, 21, 60, 75:
+								return alCons(reverse(acc), xs)
+							default:
+								return nil
+							}
+						}()
+					},
+				)
+			} else {
+				return xaBeX64CcwSplitCold(alTail(xs), coldM, alCons(ins, acc))
+			}
+		default:
+			return xaBeX64CcwSplitCold(alTail(xs), coldM, alCons(ins, acc))
+		}
 	}
 }
 
@@ -24440,17 +24516,17 @@ func xaBeX64CcwR11DeadP(xs any, lvL2b any, lvIn any, fuel any) any {
 			return true
 		} else if (op == 0) {
 			bid := alGet(lvL2b, nth(1, ins))
-			return ((!(bid == nil)) && ((alGet(lvIn, bid) & 2048) == 0))
+			return ((!(bid == nil)) && ((xaBeX64LvGet(lvIn, bid) & 2048) == 0))
 		} else if ((op == 7) || (op == 8)) {
 			bid := alGet(lvL2b, nth(1, ins))
-			return ((!(bid == nil)) && ((alGet(lvIn, bid) & 2048) == 0))
+			return ((!(bid == nil)) && ((xaBeX64LvGet(lvIn, bid) & 2048) == 0))
 		} else if ((op == 5) || (op == 6)) {
 			bid := alGet(lvL2b, nth(2, ins))
 			return alAnd(
 				(!(bid == nil)),
 				func() any {
 					return alAnd(
-						((alGet(lvIn, bid) & 2048) == 0),
+						((xaBeX64LvGet(lvIn, bid) & 2048) == 0),
 						func() any {
 							return xaBeX64CcwR11DeadP(alTail(xs), lvL2b, lvIn, alWrap((fuel - 1)))
 						},
@@ -24485,7 +24561,7 @@ func xaBeX64CcwColdLiveU(tgts any, lvL2b any, lvIn any, acc any) any {
 		if (bid == nil) {
 			return 65535
 		} else {
-			return xaBeX64CcwColdLiveU(alTail(tgts), lvL2b, lvIn, (acc | alGet(lvIn, bid)))
+			return xaBeX64CcwColdLiveU(alTail(tgts), lvL2b, lvIn, (acc | xaBeX64LvGet(lvIn, bid)))
 		}
 	}
 }
@@ -24952,7 +25028,7 @@ func xaBeX64CcwHcDefsOkP(tgts any, csAllM any, lblToBid any, liveInM any, hcR an
 	} else {
 		lc := alHead(tgts)
 		bid := alGet(lblToBid, lc)
-		lr0 := func() any { if (bid == nil) { return nil }; return alGet(liveInM, bid) }()
+		lr0 := func() any { if (bid == nil) { return nil }; return xaBeX64LvGet(liveInM, bid) }()
 		liveLc := func() any { if (lr0 == nil) { return 65535 }; return lr0 }()
 		mustLc := func() any { if alHas(hcR, lc) { return alGet(hcM, lc) }; return 0 }()
 		mayLc := func() any { if alHas(hcR, lc) { return alGet(hcY, lc) }; return 0 }()
@@ -25006,7 +25082,7 @@ func xaBeX64CcwBuildHc(tgts any, proFrame any, csOffs any, csRemap any, rawOffs 
 		lc := alHead(tgts)
 		blbl := alGet(hcLblM, lc)
 		bid := alGet(lblToBid, lc)
-		lr0 := func() any { if (bid == nil) { return nil }; return alGet(liveInM, bid) }()
+		lr0 := func() any { if (bid == nil) { return nil }; return xaBeX64LvGet(liveInM, bid) }()
 		liveLc := func() any { if (lr0 == nil) { return 65535 }; return lr0 }()
 		mustLc := func() any { if alHas(hcR, lc) { return alGet(hcM, lc) }; return 0 }()
 		a1 := xaRevPrepend(proFrame, alCons([]any{0, blbl}, acc))
@@ -25161,10 +25237,7 @@ func xaBeX64ColdCallWrap(ir any, airLFn any, fr any, gcdColdM any, cloSelfVids a
 		} else {
 			hotIr := alHead(sc)
 			coldIr := alTail(sc)
-			lastH := xaBeX64CcwLast(hotIr)
-			lastHop := func() any { if pairp(lastH) { return alHead(lastH) }; return -1 }()
-			if ((!((lastHop == 7) || (lastHop == 8) || (lastHop == 21) || (lastHop == 60) || (lastHop == 75))) ||
-				(!(alTruthy(xaBeX64CcwCheckCold(coldIr, nil))))) {
+			if (!(alTruthy(xaBeX64CcwCheckCold(coldIr, nil)))) {
 				return alCons(ir, cmod)
 			} else {
 				sp := xaBeX64CcwSplitPro(hotIr, 0, nil, nil, 0, nil)
@@ -25215,7 +25288,7 @@ func xaBeX64ColdCallWrap(ir any, airLFn any, fr any, gcdColdM any, cloSelfVids a
 								lvL2b := nth(1, lvSp)
 								lvRmask := func() any { if alTruthy(nth(2, lvSp)) { return 61759 }; return 61497 }()
 								lvBlks := func() any { if (lvBlksRaw == nil) { return nil }; return xaBeX64LvPrepBlks(lvBlksRaw, lvL2b, callArityM, lvRmask, nil) }()
-								lvIn := func() any { if (lvBlks == nil) { return nil }; return xaBeX64LvSolve(lvBlks, alLen(lvBlks), lvL2b, map[any]any{}, callArityM, lvRmask, 0) }()
+								lvIn := func() any { if (lvBlks == nil) { return nil }; return xaBeX64LvSolve(lvBlks, alLen(lvBlks)) }()
 								if (lvIn == nil) {
 									return alCons(ir, cmod)
 								} else {
@@ -25341,8 +25414,8 @@ func xaBeX64EmitFnBodySv(airLFn any, raRes any, locMap any, vmap any, fr any, fn
 	coldIr := reverse(nth(1, st3))
 	irRaw := xaRevPrepend(nth(0, st3), coldIr)
 	coldFirst := func() any { if (coldIr == nil) { return nil }; return alHead(coldIr) }()
-	coldSet0 := xaBeX64ColdLblSet(alHead(layout), blks, bjoinM, blkLblMap, map[any]any{})
-	gcdColdM := func() any { if (pairp(coldFirst) && (alHead(coldFirst) == 0)) { return alPut(coldSet0, nth(1, coldFirst), true) }; return coldSet0 }()
+	coldSet0 := xaBeX64ColdLblSet(alHead(layout), blks, bjoinM, blkLblMap, nil)
+	gcdColdM := func() any { if (pairp(coldFirst) && (alHead(coldFirst) == 0)) { return alPut(func() any { if (coldSet0 == nil) { return map[any]any{} }; return coldSet0 }(), nth(1, coldFirst), true) }; return coldSet0 }()
 	callArM := func() any { if ((func() any { if (fscanFl == nil) { return 17 }; return fscanFl }() & 17) == 0) { return nil }; return xaBeX64CollectFnArities(blks, 0, xaAirVNblks(blks), fnLblMap, map[any]any{}) }()
 	irPeep := xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2, st3), coldFirst, callArM, svM)
 	irRcs := xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM)
