@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 743 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 772 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_fixnum_fits/1, xa_air_l_sym_eq/2, xa_air_l_head_name/1, xa_air_l_join_errs/2, xa_air_l_n_vals/2, xa_air_l_take_n/3, xa_air_l_map_vars/2, xa_air_l_bang_sym_p/1, xa_air_l_kw_free_p/3, xa_air_l_mk_st/4, xa_air_l_st_fn/1, xa_air_l_st_arity/1, xa_air_l_st_retcnt/1, xa_air_l_st_fnsigs/1, xa_air_l_st_datatbl/1, xa_air_l_st_datarev/1, xa_air_l_st_dataid/1, xa_air_l_st_vid/1, xa_air_l_st_bid/1, xa_air_l_st_used/1, xa_air_l_st_bname/1, xa_air_l_st_bparams/1, xa_air_l_st_binsts/1, xa_air_l_st_battrs/1, xa_air_l_st_fblks/1, xa_air_l_st_loophdr/1, xa_air_l_st_adepth/1, xa_air_l_st_cstack/1, xa_air_l_st_rcaps/1, xa_air_l_st_fncaps/1, xa_air_l_st_retguards/1, xa_air_l_st_selftgt/1, xa_air_l_st_pguards/1, xa_air_l_st_pureclop/1, xa_air_l_st_ismainp/1, xa_air_l_st_lamid/1, xa_air_l_st_lifted/1, xa_air_l_st_setqnames/1, xa_air_l_st_mutkeys/1, xa_air_l_st_mutvals/1, xa_air_l_st_mutid/1, xa_air_l_st_rootfn/1, xa_air_l_st_fbip/1, xa_air_l_st_with_cold/2, xa_air_l_st_reset_fn/9, xa_air_l_st_set_blk/5, xa_air_l_st_add_fblk/2, xa_air_l_st_set_vid/3, xa_air_l_st_set_vid_only/2, xa_air_l_st_set_vid_inst/3, xa_air_l_st_push_inst/2, xa_air_l_st_set_bid/2, xa_air_l_st_set_data/4, xa_air_l_st_set_loophdr/1, xa_air_l_st_set_adepth/2, xa_air_l_st_set_cstack/2, xa_air_l_st_add_cap/2, xa_air_l_st_set_opts/5, xa_air_l_st_set_fbip/2, xa_air_l_st_set_mut/4, xa_air_l_st_set_lam/4, xa_air_l_st_mk_lam/11, xa_air_l_st_restore_lam/4, xa_air_l_fresh_val_loop/3, xa_air_l_fresh_val/2, xa_air_l_fresh_vals_loop/4, xa_air_l_fresh_blk/2, xa_air_l_intern_data/5, xa_air_l_alloc_data/4, xa_air_l_small_vec_push/4, xa_air_l_small_sexp_p/3, xa_air_l_caps_attrs/1, xa_air_l_open_blk/4, xa_air_l_emit_inst/2, xa_air_l_close_blk/2, xa_air_l_emit1/5, xa_air_l_emit1_attrs/6, xa_air_l_emit1_facts/6, xa_air_l_mk_dst_specs/2, xa_air_l_emit_mv/6, xa_air_l_emit_0/3, xa_air_l_emit_str_const/2, xa_air_l_emit_nil/1, xa_air_l_emit_t/1, xa_air_l_emit_int/2, xa_air_l_emit_f64/2, xa_air_l_emit_pair_data/2, xa_air_l_emit_vec_data/2, xa_air_l_emit_sym/2, xa_air_l_b1_to_val/2, xa_air_l_pad_vals_loop/4, xa_air_l_guard_kind_sym/1, xa_air_l_guard_kind/1, xa_air_l_valid_ssa_nm_p/1, xa_air_l_fresh_param_name/3, xa_air_l_var_sym_str/1, xa_air_l_parse_param/1, xa_air_l_parse_params_collect/3, xa_air_l_finalize_params_loop/6, xa_air_l_parse_params_full/1, xa_air_l_parse_params_loop/4, xa_air_l_parse_one_cap/1, xa_air_l_parse_cap_list/2, xa_air_l_parse_caps/1, xa_air_l_strip_contracts/1, xa_air_l_ret_count_from_type/1, xa_air_l_ret_guards_list/3, xa_air_l_ret_guards_from_type/1, xa_air_l_let_bind_name/1, xa_air_l_special_form_p/1, xa_air_l_push_all_mode/5, xa_air_l_push_seq_mode/5, xa_air_l_bind_let_names/2, xa_air_l_bind_sym_names/2, xa_air_l_push_let_binds/6, xa_air_l_push_cond_clauses/5, xa_air_l_push_case_clauses/6, xa_air_l_push_thread_nonlast/3, xa_air_l_retcnt_capacity/1, xa_air_l_infer_call_retcnt/3, xa_air_l_infer_call_retcnt_args/4, xa_air_l_infer_retcnt_loop/4, xa_air_l_seed_param_names_set/2, xa_air_l_infer_expr_retcnt/3, xa_air_l_infer_fn_retcnt/3, xa_air_l_fnsigs_to_retmap_defs/2, xa_air_l_call_can_mv_p/4, xa_air_l_call_can_mv_p_args/5, xa_air_l_expr_can_mv_loop/3, xa_air_l_build_mv_cand_set/2, xa_air_l_filter_mv_defs/4, xa_air_l_retcnt_fp_pass/3, xa_air_l_retcnt_fp_loop/3, xa_air_l_apply_retcnt_defs/5, xa_air_l_def_tail/2, xa_air_l_parse_def/1, xa_air_l_resolve_retcnts/2, xa_air_l_exact_mv_loop/5, xa_air_l_exact_cands/3, xa_air_l_exact_fp_pass/5, xa_air_l_exact_fp_loop/5, xa_air_l_scan_top_loop/5, xa_air_l_validate_thread_steps/1, xa_air_l_const_vec_loop/1, xa_air_l_const_vec_elems/1, xa_air_l_quote_eval/2, xa_air_l_pred_kind/1, xa_air_l_cmp_op/1, xa_air_l_unary_h_op/1, xa_air_l_compound_pair_ops/1, xa_air_l_binary_h_op/1, xa_air_l_ternary_h_op/1, xa_air_l_rt_builtin/1, xa_air_l_fold_binop_loop/4, xa_air_l_build_list_loop/3, xa_air_l_build_map_loop/3, xa_air_l_check_let_binds/2, xa_air_l_check_mv_vars/2, xa_air_l_lookup_var/2, xa_air_l_bind_lex/4, xa_air_l_bind_parallel_env_st/3, xa_air_l_bind_mv_env_st/4, xa_air_l_bind_parallel_env/2, xa_air_l_bind_mv_env/3, xa_air_l_mut_blk_args_keys/3, xa_air_l_mut_blk_args/1, xa_air_l_put_mut_params/3, xa_air_l_open_blk_mut/4, xa_air_l_jump_term/3, xa_air_l_br_term/4, xa_air_l_apply_refine/4, xa_air_l_apply_pguards_loop/4, xa_air_l_emit_br_plain/3, xa_air_l_emit_one_retguard/3, xa_air_l_emit_pvec_retguard/2, xa_air_l_apply_retguards_loop/4, xa_air_l_tail_retguard_kind/1, xa_air_l_result_count/1, xa_air_l_emit_catch_exit/3, xa_air_l_finish_val/4, xa_air_l_ret_guards_covered_p/2, xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_eval_cond/8, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_emit/6, xa_air_l_case_fx_runs/2, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_eval_call/6, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4, xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/1, xa_air_l_cmod_raw_i64_ctor_p/3, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_struct_ret_guard/2, xa_air_l_cmod_build_def/6, xa_air_l_cmod_uniq_params/3, xa_air_l_cmod_uniq_params_loop/3, xa_air_l_cmod_param_descs/4, xa_air_l_cmod_raw_struct_params/4, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_cw_list_k_p/1, xa_air_l_cw_num_k_p/1, xa_air_l_cw_st_p/1, xa_air_l_cw_st_base/1, xa_air_l_cw_desc_kind/1, xa_air_l_cw_st_sat_p/2, xa_air_l_cw_st_join/2, xa_air_l_cw_vec_k_p/1, xa_air_l_cw_mv_p/1, xa_air_l_cw_k1/1, xa_air_l_cw_join_slots/3, xa_air_l_cw_join/2, xa_air_l_cw_sat_p/2, xa_air_l_cw_datum_kind/1, xa_air_l_cw_fact_kind/1, xa_air_l_cw_bi_kind/3, xa_air_l_cw_raw_ctor_kind/3, xa_air_l_cw_vec_lit_kind/2, xa_air_l_cw_ret_kind/2, xa_air_l_cw_ctx_set/3, xa_air_l_cw_escape/2, xa_air_l_cw_note_call/2, xa_air_l_cw_bind/4, xa_air_l_cw_bind_all/4, xa_air_l_cw_bind_unknown/3, xa_air_l_cw_bind_mv/4, xa_air_l_cw_forget/2, xa_air_l_cw_sym_kind/3, xa_air_l_cw_push_args/3, xa_air_l_cw_push_args_rev/3, xa_air_l_cw_push_seq/3, xa_air_l_cw_push_seq_rev/4, xa_air_l_cw_take/3, xa_air_l_cw_drop/2, xa_air_l_cw_pop_join/3, xa_air_l_cw_bi_head/3, xa_air_l_cw_narrow/3, xa_air_l_cw_refine_atom/3, xa_air_l_cw_refine_and/3, xa_air_l_cw_refine/3, xa_air_l_cw_and_scopes/4, xa_air_l_cw_push_scoped_rev/3, xa_air_l_cw_push_or_rev/4, xa_air_l_cw_cond_has_def/3, xa_air_l_cw_push_cond_rev/4, xa_air_l_cw_push_case_rev/3, xa_air_l_cw_case_has_def/1, xa_air_l_cw_let_pairs/2, xa_air_l_cw_pair_col/3, xa_air_l_cw_lets_step/6, xa_air_l_cw_thread/5, xa_air_l_cw_ev_call/7, xa_air_l_cw_ev_list/5, xa_air_l_cw_ev/5, xa_air_l_cw_and_proofs/4, xa_air_l_cw_record/3, xa_air_l_cw_k1_all/2, xa_air_l_cw_run/3, xa_air_l_cw_param_env/4, xa_air_l_cw_mark_names/2, xa_air_l_cw_walk_def/2, xa_air_l_cw_scan_defs/3, xa_air_l_cw_strip_defs/2, xa_air_l_cw_infer_defs/3, xa_air_l_cw_bot_kinds/2, xa_air_l_cw_enqueue/3, xa_air_l_cw_fix/5, xa_air_l_cw_none_kinds/2, xa_air_l_cw_hook_name_p/1, xa_air_l_cw_guards/1, xa_air_l_cw_guards_loop/3, xa_air_l_cw_cands/5, xa_air_l_cw_export_set/2, xa_air_l_cw_init_proofs/3, xa_air_l_cw_trues/2, xa_air_l_cw_kind_fact/1, xa_air_l_cw_rewrite_params/6, xa_air_l_cw_st_drops/3, xa_air_l_cw_drop_types/3, xa_air_l_cw_rewrap_body/3, xa_air_l_cw_ret_proven_p/3, xa_air_l_cw_first_n/3, xa_air_l_cw_rewrite_defs/5, xa_air_l_rcc_body_bad_p/1, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_l_rcc_push_clauses/2, xa_air_l_rcc_tails/3, xa_air_l_rcc_lambdas/2, xa_air_l_rcc_tail_map/3, xa_air_l_rcc_lam_tails/3, xa_air_l_rcc_add_callers/3, xa_air_l_rcc_bad_caller_p/3, xa_air_l_rcc_ret_pass/4, xa_air_l_rcc_ret_fix/3, xa_air_l_rcc_ptys/5, xa_air_l_rcc_any_f64_p/1, xa_air_l_rcc_seed/4, xa_air_l_rcc_head/1, xa_air_l_rcc_f64_op_class/2, xa_air_l_rcc_known_f64_p/3, xa_air_l_rcc_push_body/3, xa_air_l_rcc_push_none/2, xa_air_l_rcc_push_clauses_ctx/4, xa_air_l_rcc_push_f64_args/6, xa_air_l_rcc_push_call_args/4, xa_air_l_rcc_uses_ok_p/6, xa_air_l_rcc_push_none_ctx/3, xa_air_l_rcc_fpar/3, xa_air_l_rcc_recheck/8, xa_air_l_rcc_param_pass/7, xa_air_l_rcc_param_fix/6, xa_air_l_rcc_fpars/3, xa_air_l_rcc_attach/5, xa_air_l_rcc_arities/2, xa_air_l_rcc_apply/3, xa_air_l_rcc_union/2, xa_air_l_rcc_name_set/2, xa_air_l_rcc_union_loop/3, xa_air_l_rcc_of/2, xa_air_l_cw_apply/3, xa_air_l_scan_cmod/3, xa_air_l_cmod_pure_clo_p/2, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2, xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_bname/1, xa_air_h2l_st_bparams/1, xa_air_h2l_st_battrs/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_seed_params/3, xa_air_h2l_seed_dsts/2, xa_air_h2l_seed_insts/7, xa_air_h2l_seed_blks/8, xa_air_h2l_rec_term_preds/4, xa_air_h2l_scan_preds/5, xa_air_h2l_prop_param_kinds/3, xa_air_h2l_prop_single_pred/7, xa_air_h2l_rec_edge_args/2, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_scan_inst_blkrefs/4, xa_air_h2l_scan_edges/5, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mp_cands/6, xa_air_h2l_mp_cset_params/3, xa_air_h2l_mp_cset/3, xa_air_h2l_mp_arg_kind/4, xa_air_h2l_mp_meet/2, xa_air_h2l_mp_edges_meet/6, xa_air_h2l_mp_update_params/7, xa_air_h2l_mp_pass/5, xa_air_h2l_mp_fix/5, xa_air_h2l_mp_merge/3, xa_air_h2l_prop_multi_pred/4, xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/3, xa_air_h2l_kind_spec/1, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_cond/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_emit_gen_arith_body/10, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_inst/4, xa_air_h2l_inst_slow/11, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_scan_f64_defs_insts/10, xa_air_h2l_scan_f64_defs_blks/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/10, xa_air_h2l_scan_f64_uses_insts/10, xa_air_h2l_fp_mark_edge_args/7, xa_air_h2l_fp_mark_term/7, xa_air_h2l_scan_f64_uses_blks/11, xa_air_h2l_build_elide_set/3, xa_air_h2l_f64_elide_set/8, xa_air_h2l_pbox_map/5, xa_air_h2l_pbox_insts/4, xa_air_h2l_localf_set/2, xa_air_h2l_localf_cands/4, xa_air_h2l_localf_cands_insts/4, xa_air_h2l_localf_prune/4, xa_air_h2l_localf_prune_insts/4, xa_air_h2l_localf_prune_ops/3, xa_air_h2l_merge_maps/3, xa_air_h2l_fp_bparams/4, xa_air_h2l_fp_all_vars_p/1, xa_air_h2l_fp_edges_ok_p/2, xa_air_h2l_fp_cand_params/3, xa_air_h2l_fp_cond_tgts/4, xa_air_h2l_fp_cands/8, xa_air_h2l_fp_bad_ops/3, xa_air_h2l_fp_bin_opnd/6, xa_air_h2l_fp_scan_insts/8, xa_air_h2l_fp_edge_uses/5, xa_air_h2l_fp_scan_term/5, xa_air_h2l_fp_scan_blks/11, xa_air_h2l_fp_keep/4, xa_air_h2l_fp_prune/4, xa_air_h2l_fp_all_in_p/2, xa_air_h2l_fp_prune_fix/2, xa_air_h2l_fp_memo_fix/4, xa_air_h2l_fp_memo_pass/5, xa_air_h2l_fp_any_in_p/2, xa_air_h2l_fp_only_kept/3, xa_air_h2l_fp_select/7, xa_air_h2l_fp_names/5, xa_air_h2l_fp_block_params/4, xa_air_h2l_fp_edge_arg/4, xa_air_h2l_fp_edge_args/6, xa_air_h2l_fp_term_ops/5, xa_air_h2l_fp_close/4, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/7, xa_air_h2l_insts_has_region_p/3, xa_air_h2l_fn_has_region_p/3, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_vs_root/2, xa_air_h2l_vs_const_idx/3, xa_air_h2l_vs_desc/4, xa_air_h2l_vs_blocker/1, xa_air_h2l_vs_scan_blks/6, xa_air_h2l_vs_scan_insts/6, xa_air_h2l_vs_key/3, xa_air_h2l_vs_def_inst/3, xa_air_h2l_vs_rel/1, xa_air_h2l_vs_flip/1, xa_air_h2l_vs_raise/3, xa_air_h2l_vs_bound/3, xa_air_h2l_vs_cond_fact/6, xa_air_h2l_vs_edge_fact/6, xa_air_h2l_vs_insts/9, xa_air_h2l_vs_walk/9, xa_air_h2l_vs_analyze/3, xa_air_h2l_vs_hdr_get/2, xa_air_h2l_vs_hdr/2, xa_air_h2l_vs_inb_p/2, xa_air_h2l_vs_skip_p/2, xa_air_h2l_vs_enter/2, xa_air_h2l_vs_merge_subst/3, xa_air_h2l_vs_leave/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn/1, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_lower_to_l_mod_forms/3, xa_air_lower_to_l_forms/2, xa_air_lower_to_l_text/2]).
+-export([xa_air_l_fixnum_fits/1, xa_air_l_sym_eq/2, xa_air_l_head_name/1, xa_air_l_join_errs/2, xa_air_l_n_vals/2, xa_air_l_take_n/3, xa_air_l_map_vars/2, xa_air_l_bang_sym_p/1, xa_air_l_kw_free_p/3, xa_air_l_mk_st/4, xa_air_l_st_fn/1, xa_air_l_st_arity/1, xa_air_l_st_retcnt/1, xa_air_l_st_fnsigs/1, xa_air_l_st_datatbl/1, xa_air_l_st_datarev/1, xa_air_l_st_dataid/1, xa_air_l_st_vid/1, xa_air_l_st_bid/1, xa_air_l_st_used/1, xa_air_l_st_bname/1, xa_air_l_st_bparams/1, xa_air_l_st_binsts/1, xa_air_l_st_battrs/1, xa_air_l_st_fblks/1, xa_air_l_st_loophdr/1, xa_air_l_st_adepth/1, xa_air_l_st_cstack/1, xa_air_l_st_rcaps/1, xa_air_l_st_fncaps/1, xa_air_l_st_retguards/1, xa_air_l_st_selftgt/1, xa_air_l_st_pguards/1, xa_air_l_st_pureclop/1, xa_air_l_st_ismainp/1, xa_air_l_st_lamid/1, xa_air_l_st_lifted/1, xa_air_l_st_setqnames/1, xa_air_l_st_mutkeys/1, xa_air_l_st_mutvals/1, xa_air_l_st_mutid/1, xa_air_l_st_rootfn/1, xa_air_l_st_fbip/1, xa_air_l_st_with_cold/2, xa_air_l_st_reset_fn/9, xa_air_l_st_set_blk/5, xa_air_l_st_add_fblk/2, xa_air_l_st_set_vid/3, xa_air_l_st_set_vid_only/2, xa_air_l_st_set_vid_inst/3, xa_air_l_st_push_inst/2, xa_air_l_st_set_bid/2, xa_air_l_st_set_data/4, xa_air_l_st_set_loophdr/1, xa_air_l_st_set_adepth/2, xa_air_l_st_set_cstack/2, xa_air_l_st_add_cap/2, xa_air_l_st_set_opts/5, xa_air_l_st_set_fbip/2, xa_air_l_st_set_mut/4, xa_air_l_st_set_lam/4, xa_air_l_st_mk_lam/11, xa_air_l_st_restore_lam/4, xa_air_l_fresh_val_loop/3, xa_air_l_fresh_val/2, xa_air_l_fresh_vals_loop/4, xa_air_l_fresh_blk/2, xa_air_l_intern_data/5, xa_air_l_alloc_data/4, xa_air_l_small_vec_push/4, xa_air_l_small_sexp_p/3, xa_air_l_caps_attrs/1, xa_air_l_open_blk/4, xa_air_l_emit_inst/2, xa_air_l_close_blk/2, xa_air_l_emit1/5, xa_air_l_emit1_attrs/6, xa_air_l_emit1_facts/6, xa_air_l_mk_dst_specs/2, xa_air_l_emit_mv/6, xa_air_l_emit_0/3, xa_air_l_emit_str_const/2, xa_air_l_emit_nil/1, xa_air_l_emit_t/1, xa_air_l_emit_int/2, xa_air_l_emit_f64/2, xa_air_l_emit_pair_data/2, xa_air_l_emit_vec_data/2, xa_air_l_emit_sym/2, xa_air_l_b1_to_val/2, xa_air_l_pad_vals_loop/4, xa_air_l_guard_kind_sym/1, xa_air_l_guard_kind/1, xa_air_l_valid_ssa_nm_p/1, xa_air_l_fresh_param_name/3, xa_air_l_var_sym_str/1, xa_air_l_parse_param/1, xa_air_l_parse_params_collect/3, xa_air_l_finalize_params_loop/6, xa_air_l_parse_params_full/1, xa_air_l_parse_params_loop/4, xa_air_l_parse_one_cap/1, xa_air_l_parse_cap_list/2, xa_air_l_parse_caps/1, xa_air_l_strip_contracts/1, xa_air_l_ret_count_from_type/1, xa_air_l_ret_guards_list/3, xa_air_l_ret_guards_from_type/1, xa_air_l_let_bind_name/1, xa_air_l_special_form_p/1, xa_air_l_push_all_mode/5, xa_air_l_push_seq_mode/5, xa_air_l_bind_let_names/2, xa_air_l_bind_sym_names/2, xa_air_l_push_let_binds/6, xa_air_l_push_cond_clauses/5, xa_air_l_push_case_clauses/6, xa_air_l_push_thread_nonlast/3, xa_air_l_retcnt_capacity/1, xa_air_l_infer_call_retcnt/3, xa_air_l_infer_call_retcnt_args/4, xa_air_l_infer_retcnt_loop/4, xa_air_l_seed_param_names_set/2, xa_air_l_infer_expr_retcnt/3, xa_air_l_infer_fn_retcnt/3, xa_air_l_fnsigs_to_retmap_defs/2, xa_air_l_call_can_mv_p/4, xa_air_l_call_can_mv_p_args/5, xa_air_l_expr_can_mv_loop/3, xa_air_l_build_mv_cand_set/2, xa_air_l_filter_mv_defs/4, xa_air_l_retcnt_fp_pass/3, xa_air_l_retcnt_fp_loop/3, xa_air_l_apply_retcnt_defs/5, xa_air_l_def_tail/2, xa_air_l_parse_def/1, xa_air_l_resolve_retcnts/2, xa_air_l_exact_mv_loop/5, xa_air_l_exact_cands/3, xa_air_l_exact_fp_pass/5, xa_air_l_exact_fp_loop/5, xa_air_l_scan_top_loop/5, xa_air_l_validate_thread_steps/1, xa_air_l_const_vec_loop/1, xa_air_l_const_vec_elems/1, xa_air_l_quote_eval/2, xa_air_l_pred_kind/1, xa_air_l_cmp_op/1, xa_air_l_unary_h_op/1, xa_air_l_compound_pair_ops/1, xa_air_l_binary_h_op/1, xa_air_l_ternary_h_op/1, xa_air_l_rt_builtin/1, xa_air_l_fold_binop_loop/4, xa_air_l_build_list_loop/3, xa_air_l_build_map_loop/3, xa_air_l_check_let_binds/2, xa_air_l_check_mv_vars/2, xa_air_l_lookup_var/2, xa_air_l_bind_lex/4, xa_air_l_bind_parallel_env_st/3, xa_air_l_bind_mv_env_st/4, xa_air_l_bind_parallel_env/2, xa_air_l_bind_mv_env/3, xa_air_l_mut_blk_args_keys/3, xa_air_l_mut_blk_args/1, xa_air_l_put_mut_params/3, xa_air_l_open_blk_mut/4, xa_air_l_jump_term/3, xa_air_l_br_term/4, xa_air_l_apply_refine/4, xa_air_l_apply_pguards_loop/4, xa_air_l_emit_br_plain/3, xa_air_l_emit_one_retguard/3, xa_air_l_emit_pvec_retguard/2, xa_air_l_apply_retguards_loop/4, xa_air_l_tail_retguard_kind/1, xa_air_l_result_count/1, xa_air_l_emit_catch_exit/3, xa_air_l_finish_val/4, xa_air_l_ret_guards_covered_p/2, xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_eval_cond/8, xa_air_l_eval_cond_body/9, xa_air_l_cond_let_ok_p/3, xa_air_l_cond_let_binds_ok_p/2, xa_air_l_eval_cond_let/9, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_emit/6, xa_air_l_case_fx_runs/2, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_eval_call/6, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4, xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/1, xa_air_l_cmod_raw_i64_ctor_p/3, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_struct_ret_guard/2, xa_air_l_cmod_build_def/6, xa_air_l_cmod_uniq_params/3, xa_air_l_cmod_uniq_params_loop/3, xa_air_l_cmod_param_descs/4, xa_air_l_cmod_raw_struct_params/4, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_cw_list_k_p/1, xa_air_l_cw_num_k_p/1, xa_air_l_cw_st_p/1, xa_air_l_cw_st_base/1, xa_air_l_cw_desc_kind/1, xa_air_l_cw_st_sat_p/2, xa_air_l_cw_st_join/2, xa_air_l_cw_vec_k_p/1, xa_air_l_cw_mv_p/1, xa_air_l_cw_k1/1, xa_air_l_cw_join_slots/3, xa_air_l_cw_join/2, xa_air_l_cw_sat_p/2, xa_air_l_cw_datum_kind/1, xa_air_l_cw_fact_kind/1, xa_air_l_cw_bi_kind/3, xa_air_l_cw_raw_ctor_kind/3, xa_air_l_cw_vec_lit_kind/2, xa_air_l_cw_ret_kind/2, xa_air_l_cw_ctx_set/3, xa_air_l_cw_escape/2, xa_air_l_cw_note_call/2, xa_air_l_cw_bind/4, xa_air_l_cw_bind_all/4, xa_air_l_cw_bind_unknown/3, xa_air_l_cw_bind_mv/4, xa_air_l_cw_forget/2, xa_air_l_cw_sym_kind/3, xa_air_l_cw_push_args/3, xa_air_l_cw_push_args_rev/3, xa_air_l_cw_push_seq/3, xa_air_l_cw_push_seq_rev/4, xa_air_l_cw_take/3, xa_air_l_cw_drop/2, xa_air_l_cw_pop_join/3, xa_air_l_cw_bi_head/3, xa_air_l_cw_narrow/3, xa_air_l_cw_refine_atom/3, xa_air_l_cw_refine_and/3, xa_air_l_cw_refine/3, xa_air_l_cw_and_scopes/4, xa_air_l_cw_push_scoped_rev/3, xa_air_l_cw_push_or_rev/4, xa_air_l_cw_cond_has_def/3, xa_air_l_cw_push_cond_rev/4, xa_air_l_cw_push_case_rev/3, xa_air_l_cw_case_has_def/1, xa_air_l_cw_let_pairs/2, xa_air_l_cw_pair_col/3, xa_air_l_cw_lets_step/6, xa_air_l_cw_thread/5, xa_air_l_cw_ev_call/7, xa_air_l_cw_ev_list/5, xa_air_l_cw_ev/5, xa_air_l_cw_and_proofs/4, xa_air_l_cw_record/3, xa_air_l_cw_k1_all/2, xa_air_l_cw_run/3, xa_air_l_cw_param_env/4, xa_air_l_cw_mark_names/2, xa_air_l_cw_walk_def/2, xa_air_l_cw_scan_defs/3, xa_air_l_cw_strip_defs/2, xa_air_l_cw_infer_defs/3, xa_air_l_cw_bot_kinds/2, xa_air_l_cw_enqueue/3, xa_air_l_cw_fix/5, xa_air_l_cw_none_kinds/2, xa_air_l_cw_hook_name_p/1, xa_air_l_cw_guards/1, xa_air_l_cw_guards_loop/3, xa_air_l_cw_cands/5, xa_air_l_cw_export_set/2, xa_air_l_cw_init_proofs/3, xa_air_l_cw_trues/2, xa_air_l_cw_kind_fact/1, xa_air_l_cw_rewrite_params/6, xa_air_l_cw_st_drops/3, xa_air_l_cw_drop_types/3, xa_air_l_cw_rewrap_body/3, xa_air_l_cw_ret_proven_p/3, xa_air_l_cw_first_n/3, xa_air_l_cw_rewrite_defs/5, xa_air_l_rcc_body_bad_p/1, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_l_rcc_push_clauses/2, xa_air_l_rcc_tails/3, xa_air_l_rcc_lambdas/2, xa_air_l_rcc_tail_map/3, xa_air_l_rcc_lam_tails/3, xa_air_l_rcc_add_callers/3, xa_air_l_rcc_bad_caller_p/3, xa_air_l_rcc_ret_pass/4, xa_air_l_rcc_ret_fix/3, xa_air_l_rcc_ptys/5, xa_air_l_rcc_any_f64_p/1, xa_air_l_rcc_seed/4, xa_air_l_rcc_head/1, xa_air_l_rcc_f64_op_class/2, xa_air_l_rcc_known_f64_p/3, xa_air_l_rcc_push_body/3, xa_air_l_rcc_push_none/2, xa_air_l_rcc_push_clauses_ctx/4, xa_air_l_rcc_push_f64_args/6, xa_air_l_rcc_push_call_args/4, xa_air_l_rcc_uses_ok_p/6, xa_air_l_rcc_push_none_ctx/3, xa_air_l_rcc_fpar/3, xa_air_l_rcc_recheck/8, xa_air_l_rcc_param_pass/7, xa_air_l_rcc_param_fix/6, xa_air_l_rcc_fpars/3, xa_air_l_rcc_attach/5, xa_air_l_rcc_arities/2, xa_air_l_rcc_apply/3, xa_air_l_rcc_union/2, xa_air_l_rcc_name_set/2, xa_air_l_rcc_union_loop/3, xa_air_l_rcc_of/2, xa_air_l_cw_apply/3, xa_air_l_scan_cmod/3, xa_air_l_cmod_pure_clo_p/2, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2, xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_bname/1, xa_air_h2l_st_bparams/1, xa_air_h2l_st_battrs/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_seed_params/3, xa_air_h2l_seed_dsts/2, xa_air_h2l_seed_insts/7, xa_air_h2l_seed_blks/8, xa_air_h2l_rec_term_preds/4, xa_air_h2l_scan_preds/5, xa_air_h2l_prop_param_kinds/3, xa_air_h2l_prop_single_pred/7, xa_air_h2l_rec_edge_args/2, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_scan_inst_blkrefs/4, xa_air_h2l_scan_edges/5, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mp_cands/6, xa_air_h2l_mp_cset_params/3, xa_air_h2l_mp_cset/3, xa_air_h2l_mp_kind/1, xa_air_h2l_mp_list_fam_p/1, xa_air_h2l_mp_vec_fam_p/1, xa_air_h2l_mp_arg_kind/4, xa_air_h2l_mp_meet/2, xa_air_h2l_mp_edges_meet/6, xa_air_h2l_mp_update_params/7, xa_air_h2l_mp_pass/5, xa_air_h2l_mp_fix/5, xa_air_h2l_mp_merge/3, xa_air_h2l_prop_multi_pred/4, xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/3, xa_air_h2l_kind_spec/1, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_cond/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_emit_gen_arith_body/10, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_emit_tvec_ref/11, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_inst/4, xa_air_h2l_inst_slow/11, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_scan_f64_defs_insts/10, xa_air_h2l_scan_f64_defs_blks/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/10, xa_air_h2l_scan_f64_uses_insts/10, xa_air_h2l_fp_mark_edge_args/7, xa_air_h2l_fp_mark_term/7, xa_air_h2l_scan_f64_uses_blks/11, xa_air_h2l_build_elide_set/3, xa_air_h2l_f64_elide_set/8, xa_air_h2l_pbox_map/5, xa_air_h2l_pbox_insts/4, xa_air_h2l_localf_set/2, xa_air_h2l_localf_cands/4, xa_air_h2l_localf_cands_insts/4, xa_air_h2l_localf_prune/4, xa_air_h2l_localf_prune_insts/4, xa_air_h2l_localf_prune_ops/3, xa_air_h2l_merge_maps/3, xa_air_h2l_fp_bparams/4, xa_air_h2l_fp_all_vars_p/1, xa_air_h2l_fp_edges_ok_p/2, xa_air_h2l_fp_cand_params/3, xa_air_h2l_fp_cond_tgts/4, xa_air_h2l_fp_cands/8, xa_air_h2l_fp_bad_ops/3, xa_air_h2l_fp_bin_opnd/6, xa_air_h2l_fp_scan_insts/8, xa_air_h2l_fp_edge_uses/5, xa_air_h2l_fp_scan_term/5, xa_air_h2l_fp_scan_blks/11, xa_air_h2l_fp_keep/4, xa_air_h2l_fp_prune/4, xa_air_h2l_fp_all_in_p/2, xa_air_h2l_fp_prune_fix/2, xa_air_h2l_fp_memo_fix/4, xa_air_h2l_fp_memo_pass/5, xa_air_h2l_fp_any_in_p/2, xa_air_h2l_fp_only_kept/3, xa_air_h2l_fp_select/7, xa_air_h2l_fp_names/5, xa_air_h2l_fp_block_params/4, xa_air_h2l_fp_edge_arg/4, xa_air_h2l_fp_edge_args/6, xa_air_h2l_fp_term_ops/5, xa_air_h2l_fp_close/4, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/7, xa_air_h2l_blks_loop_term/10, xa_air_h2l_insts_has_region_p/3, xa_air_h2l_fn_has_region_p/3, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_vs_root/2, xa_air_h2l_vs_const_idx/3, xa_air_h2l_vs_desc/4, xa_air_h2l_vs_blocker/1, xa_air_h2l_vs_scan_blks/6, xa_air_h2l_vs_scan_insts/6, xa_air_h2l_vs_key/3, xa_air_h2l_vs_def_inst/3, xa_air_h2l_vs_rel/1, xa_air_h2l_vs_flip/1, xa_air_h2l_vs_raise/3, xa_air_h2l_vs_bound/3, xa_air_h2l_vs_cond_fact/6, xa_air_h2l_vs_edge_fact/6, xa_air_h2l_vs_cmp_truth/5, xa_air_h2l_vs_insts/9, xa_air_h2l_vs_walk/9, xa_air_h2l_vs_analyze/3, xa_air_h2l_vs_hdr_get/2, xa_air_h2l_vs_hdr/2, xa_air_h2l_vs_inb_p/2, xa_air_h2l_vs_cmp_known/2, xa_air_h2l_vs_skip_p/2, xa_air_h2l_vs_enter/2, xa_air_h2l_fuse_blocks/5, xa_air_h2l_fuse_cands/7, xa_air_h2l_fuse_cand/4, xa_air_h2l_fuse_cvars/3, xa_air_h2l_fuse_uses/5, xa_air_h2l_fuse_uses_insts/5, xa_air_h2l_fuse_count_ops/3, xa_air_h2l_fuse_keep/4, xa_air_h2l_emit_is_br/2, xa_air_h2l_emit_subtag_br/6, xa_air_h2l_vs_with/3, xa_air_h2l_vs_merge_subst/3, xa_air_h2l_vs_leave/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn/1, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_lower_to_l_mod_forms/3, xa_air_lower_to_l_forms/2, xa_air_lower_to_l_text/2]).
 -export_type([xa_air_l_str_list/0, xa_air_l_sym_list/0, xa_air_l_str_pair/0, xa_air_l_str_map/0, xa_air_l_str_set/0, xa_air_l_eff_map/0]).
 
 %% List of SSA variable names, diagnostic messages, or reserved identifier strings.
@@ -2984,7 +2984,8 @@ xa_air_l_quote_eval(Qval, St) ->
         end
     end.
 
-%% Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name.
+%% Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `__xa_fixp` is
+%% the fixnum test that only compiler-synthesized guards use (user code cannot name `__xa_` operators).
 xa_air_l_pred_kind(Hn) ->
     case (Hn =:= "pairp") of
         true -> "pair";
@@ -3016,7 +3017,10 @@ xa_air_l_pred_kind(Hn) ->
                                                             true -> "u8-vec";
                                                             false -> case (Hn =:= "futurep") of
                                                                 true -> "future";
-                                                                false -> nil
+                                                                false -> case (Hn =:= "__xa_fixp") of
+                                                                    true -> "fix";
+                                                                    false -> nil
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -3612,14 +3616,30 @@ xa_air_l_br_term(Cvar, TBlk, FBlk, St) ->
     Margs = xa_air_l_mut_blk_args(St),
     xa_air_mk_term("br", [[var, Cvar], ['blk-ref', TBlk, Margs], ['blk-ref', FBlk, Margs]], nil, nil).
 
-%% Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable.
+%% Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
+%% (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
 xa_air_l_apply_refine(Bname, RefInfo, Env, St) ->
     case ((not (RefInfo =:= nil orelse RefInfo =:= [])) andalso (Bname =:= al_nth(0, RefInfo))) of
         true ->
             Sym = al_nth(1, RefInfo),
             OrigV = al_nth(2, RefInfo),
             Kind = al_nth(3, RefInfo),
-            Rr = xa_air_l_emit1((Sym ++ "_r"), "val", "h.refine", [[var, OrigV], ['imm-fact', ["kind", Kind]]], St),
+            Rr = xa_air_l_emit1(
+                (Sym ++ "_r"),
+                "val",
+                "h.refine",
+                [
+                    [var, OrigV],
+                    [
+                        'imm-fact',
+                        case (Kind =:= "fix") of
+                            true -> "fix";
+                            false -> ["kind", Kind]
+                        end
+                    ]
+                ],
+                St
+            ),
             al_cons(xa_sb_put(Sym, al_car(Rr), Env), al_cdr(Rr));
         false -> al_cons(Env, St)
     end.
@@ -4164,46 +4184,54 @@ xa_air_l_eval_cond(Test, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
                             )
                         end
                     end;
-                    false -> case ((not al_truthy(IsAlias)) andalso (not al_truthy(xa_air_l_kw_free_p(Hn, Env, FnSigs)))) of
-                        true -> xa_air_l_eval(Test, Env, nil, 1, al_cons(['cond-val', TrueBlk, FalseBlk, Env], Kstk), St);
-                        false -> case ((Hn =:= "not") andalso (xa_list_len(Args) =:= 1)) of
-                            true -> xa_air_l_eval_cond(
-                                al_car(Args),
-                                Env,
-                                FalseBlk,
-                                TrueBlk,
-                                AllowF,
-                                AllowT,
-                                al_cons(['cond-swap'], Kstk),
-                                St
-                            );
-                            false -> case ((Hn =:= "null") andalso (xa_list_len(Args) =:= 1)) of
-                                true -> xa_air_l_eval(al_car(Args), Env, nil, 1, al_cons(['cond-null', TrueBlk, FalseBlk, Env], Kstk), St);
-                                false -> case ((not al_null(xa_air_l_cmp_op(Hn))) andalso (xa_list_len(Args) =:= 2)) of
-                                    true -> Cop = xa_air_l_cmp_op(Hn),
-                                    xa_air_l_eval(
+                    false -> case ((not al_truthy(IsAlias)) andalso (Hn =:= "progn")) of
+                        true -> xa_air_l_eval_cond_body(Args, Env, TrueBlk, FalseBlk, AllowT, AllowF, nil, Kstk, St);
+                        false -> case ((not al_truthy(IsAlias)) andalso
+                            ((Hn =:= "let") orelse (Hn =:= "let*")) andalso
+                            al_truthy(xa_air_l_cond_let_ok_p((Hn =:= "let*"), Args, St))) of
+                            true -> xa_air_l_eval_cond_let((Hn =:= "let*"), Args, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St);
+                            false -> case ((not al_truthy(IsAlias)) andalso (not al_truthy(xa_air_l_kw_free_p(Hn, Env, FnSigs)))) of
+                                true -> xa_air_l_eval(Test, Env, nil, 1, al_cons(['cond-val', TrueBlk, FalseBlk, Env], Kstk), St);
+                                false -> case ((Hn =:= "not") andalso (xa_list_len(Args) =:= 1)) of
+                                    true -> xa_air_l_eval_cond(
                                         al_car(Args),
                                         Env,
-                                        nil,
-                                        1,
-                                        al_cons(['cond-cmp-l', Cop, al_nth(1, Args), Env, TrueBlk, FalseBlk], Kstk),
+                                        FalseBlk,
+                                        TrueBlk,
+                                        AllowF,
+                                        AllowT,
+                                        al_cons(['cond-swap'], Kstk),
                                         St
                                     );
-                                    false -> case ((not al_null(xa_air_l_pred_kind(Hn))) andalso (xa_list_len(Args) =:= 1)) of
-                                        true -> Pk = xa_air_l_pred_kind(Hn),
-                                        A0 = al_car(Args),
-                                        RefSym = case (al_truthy(AllowT) andalso (not (Pk =:= "number")) andalso is_atom(A0)) of
-                                            true ->
-                                                Sn = symbol_to_string(A0),
-                                                Vh = xa_sb_get_val(Sn, Env),
-                                                case is_list(Vh) of
-                                                    true -> Sn;
+                                    false -> case ((Hn =:= "null") andalso (xa_list_len(Args) =:= 1)) of
+                                        true -> xa_air_l_eval(al_car(Args), Env, nil, 1, al_cons(['cond-null', TrueBlk, FalseBlk, Env], Kstk), St);
+                                        false -> case ((not al_null(xa_air_l_cmp_op(Hn))) andalso (xa_list_len(Args) =:= 2)) of
+                                            true -> Cop = xa_air_l_cmp_op(Hn),
+                                            xa_air_l_eval(
+                                                al_car(Args),
+                                                Env,
+                                                nil,
+                                                1,
+                                                al_cons(['cond-cmp-l', Cop, al_nth(1, Args), Env, TrueBlk, FalseBlk], Kstk),
+                                                St
+                                            );
+                                            false -> case ((not al_null(xa_air_l_pred_kind(Hn))) andalso (xa_list_len(Args) =:= 1)) of
+                                                true -> Pk = xa_air_l_pred_kind(Hn),
+                                                A0 = al_car(Args),
+                                                RefSym = case (al_truthy(AllowT) andalso (not (Pk =:= "number")) andalso is_atom(A0)) of
+                                                    true ->
+                                                        Sn = symbol_to_string(A0),
+                                                        Vh = xa_sb_get_val(Sn, Env),
+                                                        case is_list(Vh) of
+                                                            true -> Sn;
+                                                            false -> nil
+                                                        end;
                                                     false -> nil
-                                                end;
-                                            false -> nil
-                                        end,
-                                        xa_air_l_eval(A0, Env, nil, 1, al_cons(['cond-is', Pk, RefSym, TrueBlk, FalseBlk, Env], Kstk), St);
-                                        false -> xa_air_l_eval(Test, Env, nil, 1, al_cons(['cond-val', TrueBlk, FalseBlk, Env], Kstk), St)
+                                                end,
+                                                xa_air_l_eval(A0, Env, nil, 1, al_cons(['cond-is', Pk, RefSym, TrueBlk, FalseBlk, Env], Kstk), St);
+                                                false -> xa_air_l_eval(Test, Env, nil, 1, al_cons(['cond-val', TrueBlk, FalseBlk, Env], Kstk), St)
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -4211,6 +4239,102 @@ xa_air_l_eval_cond(Test, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
                     end
                 end
             end
+    end.
+
+%% Lower a `progn`/`let` body in test position: earlier forms as discarded values, the final form as the condition.
+%% `outer-env` is nil when the body binds nothing (its branch scopes then stand), else the scope of the `let` itself:
+%% the condition's scopes and refinement mention the `let` names, so the `cond-env-exit` frame reports `outer-env`.
+xa_air_l_eval_cond_body(Body, Env, TrueBlk, FalseBlk, AllowT, AllowF, OuterEnv, Kstk, St) ->
+    case (Body =:= nil orelse Body =:= []) of
+        true -> St1 = xa_air_l_close_blk(xa_air_l_jump_term(FalseBlk, nil, St), St),
+        Oe = case (OuterEnv =:= nil orelse OuterEnv =:= []) of
+            true -> Env;
+            false -> OuterEnv
+        end,
+        xa_air_l_cont(['cond-done', nil, nil, true, Oe, Oe], Kstk, St1);
+        false -> case al_null(al_cdr(Body)) of
+            true -> xa_air_l_eval_cond(
+                al_car(Body),
+                Env,
+                TrueBlk,
+                FalseBlk,
+                AllowT,
+                AllowF,
+                case (OuterEnv =:= nil orelse OuterEnv =:= []) of
+                    true -> Kstk;
+                    false -> al_cons(['cond-env-exit', OuterEnv], Kstk)
+                end,
+                St
+            );
+            false -> xa_air_l_eval(
+                al_car(Body),
+                Env,
+                nil,
+                1,
+                al_cons(['cond-seq', al_cdr(Body), Env, TrueBlk, FalseBlk, AllowT, AllowF, OuterEnv], Kstk),
+                St
+            )
+        end
+    end.
+
+%% True for a well-formed `let`/`let*` (proper binding list, every binding parseable, no duplicate `let` names) that
+%% binds no `__xa_setq`-assigned name (whose mutable slot would add block arguments to the condition's edges).
+xa_air_l_cond_let_ok_p(SeqP, Args, St) ->
+    case (is_list(Args) andalso Args =/= []) of
+        true ->
+            case al_truthy(xa_air_proper_list_p(al_car(Args))) of
+                true ->
+                    case al_truthy(xa_air_l_cond_let_binds_ok_p(al_car(Args), xa_air_l_st_setqnames(St))) of
+                        true ->
+                            case SeqP of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    (not al_truthy(xa_air_err_p(xa_air_l_check_let_binds(al_car(Args), #{}))))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when every binding parses and none of the bound names is in the setq name set `sq`.
+xa_air_l_cond_let_binds_ok_p(Bs, Sq) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> true;
+        false ->
+            Bn = xa_air_l_let_bind_name(al_car(Bs)),
+            case (not (Bn =:= nil orelse Bn =:= [])) of
+                true ->
+                    case ((Sq =:= nil orelse Sq =:= []) orelse al_null(xa_sb_has_p(al_car(Bn), Sq))) of
+                        true ->
+                            xa_air_l_cond_let_binds_ok_p(al_cdr(Bs), Sq);
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Lower a well-formed `let`/`let*` in test position: bindings evaluate exactly as in value position, then the body
+%% runs in test position (`xa-air-l-eval-cond-body`) and the branch scopes revert to `env`.
+xa_air_l_eval_cond_let(SeqP, Args, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
+    Bs = al_car(Args),
+    Body = al_cdr(Args),
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> xa_air_l_eval_cond_body(Body, Env, TrueBlk, FalseBlk, AllowT, AllowF, nil, Kstk, St);
+        false ->
+            B0 = xa_air_l_let_bind_name(al_car(Bs)),
+            xa_air_l_eval(
+                al_nth(1, B0),
+                Env,
+                nil,
+                1,
+                al_cons(case al_truthy(SeqP) of
+                    true -> ['cond-letstar-rhs', al_car(B0), al_cdr(Bs), Body, Env, TrueBlk, FalseBlk, AllowT, AllowF, Env];
+                    false -> ['cond-let-rhs', al_car(B0), al_cdr(Bs), nil, Body, Env, TrueBlk, FalseBlk, AllowT, AllowF]
+                end, Kstk),
+                St
+            )
     end.
 
 %% Emit a chain of `h.null?`/`h.eq`/`h.equal` branches testing a `case` subject against one clause's literal keys.
@@ -8467,6 +8591,10 @@ xa_air_l_cont_term_pass_p(Tag) ->
         (Tag =:= 'cond-cmp-l') orelse
         (Tag =:= 'cond-cmp-r') orelse
         (Tag =:= 'cond-is') orelse
+        (Tag =:= 'cond-seq') orelse
+        (Tag =:= 'cond-env-exit') orelse
+        (Tag =:= 'cond-let-rhs') orelse
+        (Tag =:= 'cond-letstar-rhs') orelse
         (Tag =:= 'case-subj') orelse
         (Tag =:= 'ret-val-done') orelse
         (Tag =:= 'val-null') orelse
@@ -8922,708 +9050,810 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                 St
                                                                                                             )
                                                                                                     end;
-                                                                                                    false -> case (Tag =:= 'if-after-test') of
-                                                                                                        true -> case (al_car(Vres) =:= term) of
-                                                                                                            true -> xa_air_l_cont(Vres, Rem, St);
-                                                                                                            false ->
-                                                                                                                ThnB = al_nth(1, Fr),
-                                                                                                                ElsB = al_nth(2, Fr),
-                                                                                                                Thn = al_nth(3, Fr),
-                                                                                                                Els = al_nth(4, Fr),
-                                                                                                                InTail_7 = al_nth(6, Fr),
-                                                                                                                WantMv_7 = al_nth(7, Fr),
-                                                                                                                Rinfo_4 = al_nth(1, Vres),
-                                                                                                                Ht_1 = al_nth(2, Vres),
-                                                                                                                Hf_2 = al_nth(3, Vres),
-                                                                                                                Tenv_1 = al_nth(4, Vres),
-                                                                                                                Fenv_1 = al_nth(5, Vres),
-                                                                                                                case (al_truthy(Ht_1) andalso al_truthy(Hf_2)) of
-                                                                                                                    true -> St1_14 = xa_air_l_open_blk_mut(ThnB, nil, nil, St),
-                                                                                                                    Ar_4 = xa_air_l_apply_refine(ThnB, Rinfo_4, Tenv_1, St1_14),
-                                                                                                                    xa_air_l_eval(
-                                                                                                                        Thn,
-                                                                                                                        al_car(Ar_4),
-                                                                                                                        InTail_7,
-                                                                                                                        WantMv_7,
-                                                                                                                        al_cons(['if-after-then', ElsB, Els, Fenv_1, Rinfo_4, InTail_7, WantMv_7], Rem),
-                                                                                                                        al_cdr(Ar_4)
-                                                                                                                    );
-                                                                                                                    false -> case al_truthy(Ht_1) of
-                                                                                                                        true -> St1_15 = xa_air_l_open_blk_mut(ThnB, nil, nil, St),
-                                                                                                                        Ar_5 = xa_air_l_apply_refine(ThnB, Rinfo_4, Tenv_1, St1_15),
-                                                                                                                        xa_air_l_eval(Thn, al_car(Ar_5), InTail_7, WantMv_7, Rem, al_cdr(Ar_5));
-                                                                                                                        false -> case al_truthy(Hf_2) of
-                                                                                                                            true -> St1_16 = xa_air_l_open_blk_mut(ElsB, nil, nil, St),
-                                                                                                                            Ar_6 = xa_air_l_apply_refine(ElsB, Rinfo_4, Fenv_1, St1_16),
-                                                                                                                            xa_air_l_eval(Els, al_car(Ar_6), InTail_7, WantMv_7, Rem, al_cdr(Ar_6));
-                                                                                                                            false -> xa_air_l_cont([term], Rem, St)
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                        end;
-                                                                                                        false -> case (Tag =:= 'if-after-then') of
-                                                                                                            true -> ElsB_1 = al_nth(1, Fr),
-                                                                                                            Els_1 = al_nth(2, Fr),
-                                                                                                            Env_11 = al_nth(3, Fr),
-                                                                                                            Rinfo_5 = al_nth(4, Fr),
-                                                                                                            InTail_8 = al_nth(5, Fr),
-                                                                                                            WantMv_8 = al_nth(6, Fr),
-                                                                                                            case (al_truthy(InTail_8) orelse (al_car(Vres) =:= term)) of
-                                                                                                                true ->
-                                                                                                                    St1_17 = xa_air_l_open_blk_mut(ElsB_1, nil, nil, St),
-                                                                                                                    Ar_7 = xa_air_l_apply_refine(ElsB_1, Rinfo_5, Env_11, St1_17),
-                                                                                                                    xa_air_l_eval(
-                                                                                                                        Els_1,
-                                                                                                                        al_car(Ar_7),
-                                                                                                                        InTail_8,
-                                                                                                                        WantMv_8,
-                                                                                                                        al_cons(['if-after-else', nil, nil, WantMv_8], Rem),
-                                                                                                                        al_cdr(Ar_7)
-                                                                                                                    );
-                                                                                                                false ->
-                                                                                                                    Brj = xa_air_l_fresh_blk("ifj_", St),
-                                                                                                                    Jblk = al_car(Brj),
-                                                                                                                    Pr_1 = xa_air_l_res_to_vars(Vres, WantMv_8, al_cdr(Brj)),
-                                                                                                                    Tvs = al_car(Pr_1),
-                                                                                                                    St1_18 = xa_air_l_close_blk(xa_air_l_jump_result(Jblk, Tvs, Vres, WantMv_8, al_cdr(Pr_1)), al_cdr(Pr_1)),
-                                                                                                                    St2_3 = xa_air_l_open_blk_mut(ElsB_1, nil, nil, St1_18),
-                                                                                                                    Ar_8 = xa_air_l_apply_refine(ElsB_1, Rinfo_5, Env_11, St2_3),
-                                                                                                                    xa_air_l_eval(
-                                                                                                                        Els_1,
-                                                                                                                        al_car(Ar_8),
-                                                                                                                        nil,
-                                                                                                                        WantMv_8,
-                                                                                                                        al_cons(['if-after-else', Jblk, true, WantMv_8], Rem),
-                                                                                                                        al_cdr(Ar_8)
-                                                                                                                    )
-                                                                                                            end;
-                                                                                                            false -> case (Tag =:= 'if-after-else') of
-                                                                                                                true -> Jblk_1 = al_nth(1, Fr),
-                                                                                                                ThnJoined = al_nth(2, Fr),
-                                                                                                                WantMv_9 = al_nth(3, Fr),
-                                                                                                                case (ThnJoined =:= nil orelse ThnJoined =:= []) of
-                                                                                                                    true -> xa_air_l_cont(Vres, Rem, St);
-                                                                                                                    false -> case (al_car(Vres) =:= term) of
-                                                                                                                        true -> xa_air_l_open_join_return(Jblk_1, WantMv_9, nil, Rem, St);
-                                                                                                                        false -> Pr_2 = xa_air_l_res_to_vars(Vres, WantMv_9, St),
-                                                                                                                        Evs = al_car(Pr_2),
-                                                                                                                        St1_19 = xa_air_l_close_blk(xa_air_l_jump_result(Jblk_1, Evs, Vres, WantMv_9, al_cdr(Pr_2)), al_cdr(Pr_2)),
-                                                                                                                        xa_air_l_open_join_return(Jblk_1, WantMv_9, nil, Rem, St1_19)
-                                                                                                                    end
+                                                                                                    false -> case (Tag =:= 'cond-seq') of
+                                                                                                        true -> xa_air_l_eval_cond_body(
+                                                                                                            al_nth(1, Fr),
+                                                                                                            al_nth(2, Fr),
+                                                                                                            al_nth(3, Fr),
+                                                                                                            al_nth(4, Fr),
+                                                                                                            al_nth(5, Fr),
+                                                                                                            al_nth(6, Fr),
+                                                                                                            al_nth(7, Fr),
+                                                                                                            Rem,
+                                                                                                            St
+                                                                                                        );
+                                                                                                        false -> case (Tag =:= 'cond-env-exit') of
+                                                                                                            true -> xa_air_l_cont(
+                                                                                                                ['cond-done', nil, al_nth(2, Vres), al_nth(3, Vres), al_nth(1, Fr), al_nth(1, Fr)],
+                                                                                                                Rem,
+                                                                                                                St
+                                                                                                            );
+                                                                                                            false -> case (Tag =:= 'cond-let-rhs') of
+                                                                                                                true -> Todo_3 = al_nth(2, Fr),
+                                                                                                                Done_2 = al_cons(al_cons(al_nth(1, Fr), al_nth(1, Vres)), al_nth(3, Fr)),
+                                                                                                                Env_11 = al_nth(5, Fr),
+                                                                                                                case (Todo_3 =:= nil orelse Todo_3 =:= []) of
+                                                                                                                    true ->
+                                                                                                                        Br_5 = xa_air_l_bind_parallel_env_st(lists:reverse(Done_2), Env_11, St),
+                                                                                                                        xa_air_l_eval_cond_body(
+                                                                                                                            al_nth(4, Fr),
+                                                                                                                            al_car(Br_5),
+                                                                                                                            al_nth(6, Fr),
+                                                                                                                            al_nth(7, Fr),
+                                                                                                                            al_nth(8, Fr),
+                                                                                                                            al_nth(9, Fr),
+                                                                                                                            Env_11,
+                                                                                                                            Rem,
+                                                                                                                            al_cdr(Br_5)
+                                                                                                                        );
+                                                                                                                    false ->
+                                                                                                                        Bn_2 = xa_air_l_let_bind_name(al_car(Todo_3)),
+                                                                                                                        xa_air_l_eval(
+                                                                                                                            al_nth(1, Bn_2),
+                                                                                                                            Env_11,
+                                                                                                                            nil,
+                                                                                                                            1,
+                                                                                                                            al_cons([
+                                                                                                                                'cond-let-rhs',
+                                                                                                                                al_car(Bn_2),
+                                                                                                                                al_cdr(Todo_3),
+                                                                                                                                Done_2,
+                                                                                                                                al_nth(4, Fr),
+                                                                                                                                Env_11,
+                                                                                                                                al_nth(6, Fr),
+                                                                                                                                al_nth(7, Fr),
+                                                                                                                                al_nth(8, Fr),
+                                                                                                                                al_nth(9, Fr)
+                                                                                                                            ], Rem),
+                                                                                                                            St
+                                                                                                                        )
                                                                                                                 end;
-                                                                                                                false -> case (Tag =:= 'cond-after-test') of
-                                                                                                                    true -> case (al_car(Vres) =:= term) of
+                                                                                                                false -> case (Tag =:= 'cond-letstar-rhs') of
+                                                                                                                    true -> Todo_4 = al_nth(2, Fr),
+                                                                                                                    Br_6 = xa_air_l_bind_lex(al_nth(1, Fr), al_nth(1, Vres), al_nth(4, Fr), St),
+                                                                                                                    Nenv_3 = al_car(Br_6),
+                                                                                                                    St1_14 = al_cdr(Br_6),
+                                                                                                                    case (Todo_4 =:= nil orelse Todo_4 =:= []) of
                                                                                                                         true ->
-                                                                                                                            InTail_9 = al_nth(6, Fr),
-                                                                                                                            WantMv_10 = al_nth(7, Fr),
-                                                                                                                            Jblk_2 = al_nth(8, Fr),
-                                                                                                                            Jcnt = al_nth(9, Fr),
-                                                                                                                            case ((InTail_9 =:= nil orelse InTail_9 =:= []) andalso (Jcnt > 0)) of
-                                                                                                                                true -> xa_air_l_open_join_return(Jblk_2, WantMv_10, nil, Rem, St);
-                                                                                                                                false -> xa_air_l_cont(Vres, Rem, St)
-                                                                                                                            end;
+                                                                                                                            xa_air_l_eval_cond_body(
+                                                                                                                                al_nth(3, Fr),
+                                                                                                                                Nenv_3,
+                                                                                                                                al_nth(5, Fr),
+                                                                                                                                al_nth(6, Fr),
+                                                                                                                                al_nth(7, Fr),
+                                                                                                                                al_nth(8, Fr),
+                                                                                                                                al_nth(9, Fr),
+                                                                                                                                Rem,
+                                                                                                                                St1_14
+                                                                                                                            );
                                                                                                                         false ->
-                                                                                                                            ThnB_1 = al_nth(1, Fr),
-                                                                                                                            ElsB_2 = al_nth(2, Fr),
-                                                                                                                            Body_4 = al_nth(3, Fr),
-                                                                                                                            Remcls = al_nth(4, Fr),
-                                                                                                                            InTail_10 = al_nth(6, Fr),
-                                                                                                                            WantMv_11 = al_nth(7, Fr),
-                                                                                                                            Jblk_3 = al_nth(8, Fr),
-                                                                                                                            Jcnt_1 = al_nth(9, Fr),
-                                                                                                                            Rinfo_6 = al_nth(1, Vres),
-                                                                                                                            Ht_2 = al_nth(2, Vres),
-                                                                                                                            Hf_3 = al_nth(3, Vres),
-                                                                                                                            Tenv_2 = al_nth(4, Vres),
-                                                                                                                            Fenv_2 = al_nth(5, Vres),
-                                                                                                                            case (al_truthy(Ht_2) andalso al_truthy(Hf_3)) of
-                                                                                                                                true -> St1_20 = xa_air_l_open_blk_mut(ThnB_1, nil, nil, St),
-                                                                                                                                Ar_9 = xa_air_l_apply_refine(ThnB_1, Rinfo_6, Tenv_2, St1_20),
-                                                                                                                                xa_air_l_eval_seq(
-                                                                                                                                    Body_4,
-                                                                                                                                    al_car(Ar_9),
-                                                                                                                                    InTail_10,
-                                                                                                                                    WantMv_11,
-                                                                                                                                    al_cons(['cond-after-body', ElsB_2, Remcls, Fenv_2, Rinfo_6, InTail_10, WantMv_11, Jblk_3, Jcnt_1], Rem),
-                                                                                                                                    al_cdr(Ar_9)
-                                                                                                                                );
-                                                                                                                                false -> case al_truthy(Ht_2) of
-                                                                                                                                    true -> St1_21 = xa_air_l_open_blk_mut(ThnB_1, nil, nil, St),
-                                                                                                                                    Ar_10 = xa_air_l_apply_refine(ThnB_1, Rinfo_6, Tenv_2, St1_21),
-                                                                                                                                    xa_air_l_eval_seq(
-                                                                                                                                        Body_4,
-                                                                                                                                        al_car(Ar_10),
-                                                                                                                                        InTail_10,
-                                                                                                                                        WantMv_11,
-                                                                                                                                        al_cons(['cond-def-end', InTail_10, WantMv_11, Jblk_3, Jcnt_1], Rem),
-                                                                                                                                        al_cdr(Ar_10)
+                                                                                                                            Bn_3 = xa_air_l_let_bind_name(al_car(Todo_4)),
+                                                                                                                            xa_air_l_eval(
+                                                                                                                                al_nth(1, Bn_3),
+                                                                                                                                Nenv_3,
+                                                                                                                                nil,
+                                                                                                                                1,
+                                                                                                                                al_cons([
+                                                                                                                                    'cond-letstar-rhs',
+                                                                                                                                    al_car(Bn_3),
+                                                                                                                                    al_cdr(Todo_4),
+                                                                                                                                    al_nth(3, Fr),
+                                                                                                                                    Nenv_3,
+                                                                                                                                    al_nth(5, Fr),
+                                                                                                                                    al_nth(6, Fr),
+                                                                                                                                    al_nth(7, Fr),
+                                                                                                                                    al_nth(8, Fr),
+                                                                                                                                    al_nth(9, Fr)
+                                                                                                                                ], Rem),
+                                                                                                                                St1_14
+                                                                                                                            )
+                                                                                                                    end;
+                                                                                                                    false -> case (Tag =:= 'if-after-test') of
+                                                                                                                        true -> case (al_car(Vres) =:= term) of
+                                                                                                                            true -> xa_air_l_cont(Vres, Rem, St);
+                                                                                                                            false ->
+                                                                                                                                ThnB = al_nth(1, Fr),
+                                                                                                                                ElsB = al_nth(2, Fr),
+                                                                                                                                Thn = al_nth(3, Fr),
+                                                                                                                                Els = al_nth(4, Fr),
+                                                                                                                                InTail_7 = al_nth(6, Fr),
+                                                                                                                                WantMv_7 = al_nth(7, Fr),
+                                                                                                                                Rinfo_4 = al_nth(1, Vres),
+                                                                                                                                Ht_1 = al_nth(2, Vres),
+                                                                                                                                Hf_2 = al_nth(3, Vres),
+                                                                                                                                Tenv_1 = al_nth(4, Vres),
+                                                                                                                                Fenv_1 = al_nth(5, Vres),
+                                                                                                                                case (al_truthy(Ht_1) andalso al_truthy(Hf_2)) of
+                                                                                                                                    true -> St1_15 = xa_air_l_open_blk_mut(ThnB, nil, nil, St),
+                                                                                                                                    Ar_4 = xa_air_l_apply_refine(ThnB, Rinfo_4, Tenv_1, St1_15),
+                                                                                                                                    xa_air_l_eval(
+                                                                                                                                        Thn,
+                                                                                                                                        al_car(Ar_4),
+                                                                                                                                        InTail_7,
+                                                                                                                                        WantMv_7,
+                                                                                                                                        al_cons(['if-after-then', ElsB, Els, Fenv_1, Rinfo_4, InTail_7, WantMv_7], Rem),
+                                                                                                                                        al_cdr(Ar_4)
                                                                                                                                     );
-                                                                                                                                    false -> case al_truthy(Hf_3) of
-                                                                                                                                        true -> St1_22 = xa_air_l_open_blk_mut(ElsB_2, nil, nil, St),
-                                                                                                                                        Ar_11 = xa_air_l_apply_refine(ElsB_2, Rinfo_6, Fenv_2, St1_22),
-                                                                                                                                        xa_air_l_step_cond_clause(
-                                                                                                                                            Remcls,
-                                                                                                                                            al_car(Ar_11),
-                                                                                                                                            InTail_10,
-                                                                                                                                            WantMv_11,
-                                                                                                                                            Jblk_3,
-                                                                                                                                            Jcnt_1,
-                                                                                                                                            Rem,
-                                                                                                                                            al_cdr(Ar_11)
-                                                                                                                                        );
-                                                                                                                                        false -> xa_air_l_cont([term], Rem, St)
+                                                                                                                                    false -> case al_truthy(Ht_1) of
+                                                                                                                                        true -> St1_16 = xa_air_l_open_blk_mut(ThnB, nil, nil, St),
+                                                                                                                                        Ar_5 = xa_air_l_apply_refine(ThnB, Rinfo_4, Tenv_1, St1_16),
+                                                                                                                                        xa_air_l_eval(Thn, al_car(Ar_5), InTail_7, WantMv_7, Rem, al_cdr(Ar_5));
+                                                                                                                                        false -> case al_truthy(Hf_2) of
+                                                                                                                                            true -> St1_17 = xa_air_l_open_blk_mut(ElsB, nil, nil, St),
+                                                                                                                                            Ar_6 = xa_air_l_apply_refine(ElsB, Rinfo_4, Fenv_1, St1_17),
+                                                                                                                                            xa_air_l_eval(Els, al_car(Ar_6), InTail_7, WantMv_7, Rem, al_cdr(Ar_6));
+                                                                                                                                            false -> xa_air_l_cont([term], Rem, St)
+                                                                                                                                        end
                                                                                                                                     end
                                                                                                                                 end
-                                                                                                                            end
-                                                                                                                    end;
-                                                                                                                    false -> case (Tag =:= 'cond-after-body') of
-                                                                                                                        true -> ElsB_3 = al_nth(1, Fr),
-                                                                                                                        Remcls_1 = al_nth(2, Fr),
-                                                                                                                        Env_12 = al_nth(3, Fr),
-                                                                                                                        Rinfo_7 = al_nth(4, Fr),
-                                                                                                                        InTail_11 = al_nth(5, Fr),
-                                                                                                                        WantMv_12 = al_nth(6, Fr),
-                                                                                                                        Jblk_4 = al_nth(7, Fr),
-                                                                                                                        Jcnt_2 = al_nth(8, Fr),
-                                                                                                                        case (al_truthy(InTail_11) orelse (al_car(Vres) =:= term)) of
-                                                                                                                            true ->
-                                                                                                                                St1_23 = xa_air_l_open_blk_mut(ElsB_3, nil, nil, St),
-                                                                                                                                Ar_12 = xa_air_l_apply_refine(ElsB_3, Rinfo_7, Env_12, St1_23),
-                                                                                                                                xa_air_l_step_cond_clause(
-                                                                                                                                    Remcls_1,
-                                                                                                                                    al_car(Ar_12),
-                                                                                                                                    InTail_11,
-                                                                                                                                    WantMv_12,
-                                                                                                                                    Jblk_4,
-                                                                                                                                    Jcnt_2,
-                                                                                                                                    Rem,
-                                                                                                                                    al_cdr(Ar_12)
-                                                                                                                                );
-                                                                                                                            false ->
-                                                                                                                                Pr_3 = xa_air_l_res_to_vars(Vres, WantMv_12, St),
-                                                                                                                                St1_24 = xa_air_l_close_blk(
-                                                                                                                                    xa_air_l_jump_result(Jblk_4, al_car(Pr_3), Vres, WantMv_12, al_cdr(Pr_3)),
-                                                                                                                                    al_cdr(Pr_3)
-                                                                                                                                ),
-                                                                                                                                St2_4 = xa_air_l_open_blk_mut(ElsB_3, nil, nil, St1_24),
-                                                                                                                                Ar_13 = xa_air_l_apply_refine(ElsB_3, Rinfo_7, Env_12, St2_4),
-                                                                                                                                xa_air_l_step_cond_clause(
-                                                                                                                                    Remcls_1,
-                                                                                                                                    al_car(Ar_13),
-                                                                                                                                    nil,
-                                                                                                                                    WantMv_12,
-                                                                                                                                    Jblk_4,
-                                                                                                                                    al_wrap((Jcnt_2 + 1)),
-                                                                                                                                    Rem,
-                                                                                                                                    al_cdr(Ar_13)
-                                                                                                                                )
                                                                                                                         end;
-                                                                                                                        false -> case (Tag =:= 'cond-1test') of
-                                                                                                                            true -> Remcls_2 = al_nth(1, Fr),
-                                                                                                                            Env_13 = al_nth(2, Fr),
-                                                                                                                            InTail_12 = al_nth(3, Fr),
-                                                                                                                            WantMv_13 = al_nth(4, Fr),
-                                                                                                                            Jblk_5 = al_nth(5, Fr),
-                                                                                                                            Jcnt_3 = al_nth(6, Fr),
-                                                                                                                            case (al_car(Vres) =:= term) of
+                                                                                                                        false -> case (Tag =:= 'if-after-then') of
+                                                                                                                            true -> ElsB_1 = al_nth(1, Fr),
+                                                                                                                            Els_1 = al_nth(2, Fr),
+                                                                                                                            Env_12 = al_nth(3, Fr),
+                                                                                                                            Rinfo_5 = al_nth(4, Fr),
+                                                                                                                            InTail_8 = al_nth(5, Fr),
+                                                                                                                            WantMv_8 = al_nth(6, Fr),
+                                                                                                                            case (al_truthy(InTail_8) orelse (al_car(Vres) =:= term)) of
                                                                                                                                 true ->
-                                                                                                                                    case ((InTail_12 =:= nil orelse InTail_12 =:= []) andalso (Jcnt_3 > 0)) of
-                                                                                                                                        true -> xa_air_l_open_join_return(Jblk_5, WantMv_13, nil, Rem, St);
-                                                                                                                                        false -> xa_air_l_cont(Vres, Rem, St)
-                                                                                                                                    end;
+                                                                                                                                    St1_18 = xa_air_l_open_blk_mut(ElsB_1, nil, nil, St),
+                                                                                                                                    Ar_7 = xa_air_l_apply_refine(ElsB_1, Rinfo_5, Env_12, St1_18),
+                                                                                                                                    xa_air_l_eval(
+                                                                                                                                        Els_1,
+                                                                                                                                        al_car(Ar_7),
+                                                                                                                                        InTail_8,
+                                                                                                                                        WantMv_8,
+                                                                                                                                        al_cons(['if-after-else', nil, nil, WantMv_8], Rem),
+                                                                                                                                        al_cdr(Ar_7)
+                                                                                                                                    );
                                                                                                                                 false ->
-                                                                                                                                    Tv_2 = al_nth(1, Vres),
-                                                                                                                                    Brh = xa_air_l_fresh_blk("ch1_", St),
-                                                                                                                                    Hblk = al_car(Brh),
-                                                                                                                                    Brn = xa_air_l_fresh_blk("cn1_", al_cdr(Brh)),
-                                                                                                                                    Nblk = al_car(Brn),
-                                                                                                                                    Rc_4 = xa_air_l_emit1("c", "b1", "h.null?", [[var, Tv_2]], al_cdr(Brn)),
-                                                                                                                                    St1_25 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Rc_4), Nblk, Hblk, al_cdr(Rc_4)), al_cdr(Rc_4)),
-                                                                                                                                    St2_5 = xa_air_l_open_blk_mut(Hblk, nil, nil, St1_25),
-                                                                                                                                    case al_truthy(InTail_12) of
-                                                                                                                                        true ->
-                                                                                                                                            _Th1 = St2_5,
-                                                                                                                                            _Th2 = xa_air_l_finish_val([ok, Tv_2], true, WantMv_13, _Th1),
-                                                                                                                                            _Th3 = al_cdr(_Th2),
-                                                                                                                                            _Th4 = xa_air_l_open_blk_mut(Nblk, nil, nil, _Th3),
-                                                                                                                                            xa_air_l_step_cond_clause(Remcls_2, Env_13, true, WantMv_13, Jblk_5, Jcnt_3, Rem, _Th4);
-                                                                                                                                        false ->
-                                                                                                                                            Pr_4 = xa_air_l_res_to_vars([ok, Tv_2], WantMv_13, St2_5),
-                                                                                                                                            _Th1_1 = xa_air_l_close_blk(
-                                                                                                                                                xa_air_l_jump_result(Jblk_5, al_car(Pr_4), [ok, Tv_2], WantMv_13, al_cdr(Pr_4)),
-                                                                                                                                                al_cdr(Pr_4)
-                                                                                                                                            ),
-                                                                                                                                            _Th2_1 = xa_air_l_open_blk_mut(Nblk, nil, nil, _Th1_1),
-                                                                                                                                            xa_air_l_step_cond_clause(
-                                                                                                                                                Remcls_2,
-                                                                                                                                                Env_13,
-                                                                                                                                                nil,
-                                                                                                                                                WantMv_13,
-                                                                                                                                                Jblk_5,
-                                                                                                                                                al_wrap((Jcnt_3 + 1)),
-                                                                                                                                                Rem,
-                                                                                                                                                _Th2_1
-                                                                                                                                            )
-                                                                                                                                    end
+                                                                                                                                    Brj = xa_air_l_fresh_blk("ifj_", St),
+                                                                                                                                    Jblk = al_car(Brj),
+                                                                                                                                    Pr_1 = xa_air_l_res_to_vars(Vres, WantMv_8, al_cdr(Brj)),
+                                                                                                                                    Tvs = al_car(Pr_1),
+                                                                                                                                    St1_19 = xa_air_l_close_blk(xa_air_l_jump_result(Jblk, Tvs, Vres, WantMv_8, al_cdr(Pr_1)), al_cdr(Pr_1)),
+                                                                                                                                    St2_3 = xa_air_l_open_blk_mut(ElsB_1, nil, nil, St1_19),
+                                                                                                                                    Ar_8 = xa_air_l_apply_refine(ElsB_1, Rinfo_5, Env_12, St2_3),
+                                                                                                                                    xa_air_l_eval(
+                                                                                                                                        Els_1,
+                                                                                                                                        al_car(Ar_8),
+                                                                                                                                        nil,
+                                                                                                                                        WantMv_8,
+                                                                                                                                        al_cons(['if-after-else', Jblk, true, WantMv_8], Rem),
+                                                                                                                                        al_cdr(Ar_8)
+                                                                                                                                    )
                                                                                                                             end;
-                                                                                                                            false -> case ((Tag =:= 'cond-arm-end') orelse (Tag =:= 'cond-def-end') orelse (Tag =:= 'case-arm-end')) of
-                                                                                                                                true -> InTail_13 = case (Tag =:= 'cond-arm-end') of
-                                                                                                                                    true -> al_nth(3, Fr);
-                                                                                                                                    false -> al_nth(1, Fr)
-                                                                                                                                end,
-                                                                                                                                WantMv_14 = case (Tag =:= 'cond-arm-end') of
-                                                                                                                                    true -> al_nth(4, Fr);
-                                                                                                                                    false -> al_nth(2, Fr)
-                                                                                                                                end,
-                                                                                                                                Jblk_6 = case (Tag =:= 'cond-arm-end') of
-                                                                                                                                    true -> al_nth(5, Fr);
-                                                                                                                                    false -> al_nth(3, Fr)
-                                                                                                                                end,
-                                                                                                                                Jcnt_4 = case (Tag =:= 'cond-arm-end') of
-                                                                                                                                    true -> al_nth(6, Fr);
-                                                                                                                                    false -> al_nth(4, Fr)
-                                                                                                                                end,
-                                                                                                                                Res = case (Tag =:= 'cond-arm-end') of
-                                                                                                                                    true -> al_nth(1, Fr);
-                                                                                                                                    false -> Vres
-                                                                                                                                end,
-                                                                                                                                case (al_car(Res) =:= term) of
-                                                                                                                                    true -> case (Jcnt_4 =:= 0) of
-                                                                                                                                        true -> xa_air_l_cont(Res, Rem, St);
-                                                                                                                                        false -> xa_air_l_open_join_return(Jblk_6, WantMv_14, InTail_13, Rem, St)
-                                                                                                                                    end;
-                                                                                                                                    false -> case (Jcnt_4 =:= 0) of
-                                                                                                                                        true -> xa_air_l_return(Res, InTail_13, WantMv_14, Rem, St);
-                                                                                                                                        false -> Pr_5 = xa_air_l_res_to_vars(Res, WantMv_14, St),
-                                                                                                                                        St1_26 = xa_air_l_close_blk(
-                                                                                                                                            xa_air_l_jump_result(Jblk_6, al_car(Pr_5), Res, WantMv_14, al_cdr(Pr_5)),
-                                                                                                                                            al_cdr(Pr_5)
-                                                                                                                                        ),
-                                                                                                                                        xa_air_l_open_join_return(Jblk_6, WantMv_14, InTail_13, Rem, St1_26)
+                                                                                                                            false -> case (Tag =:= 'if-after-else') of
+                                                                                                                                true -> Jblk_1 = al_nth(1, Fr),
+                                                                                                                                ThnJoined = al_nth(2, Fr),
+                                                                                                                                WantMv_9 = al_nth(3, Fr),
+                                                                                                                                case (ThnJoined =:= nil orelse ThnJoined =:= []) of
+                                                                                                                                    true -> xa_air_l_cont(Vres, Rem, St);
+                                                                                                                                    false -> case (al_car(Vres) =:= term) of
+                                                                                                                                        true -> xa_air_l_open_join_return(Jblk_1, WantMv_9, nil, Rem, St);
+                                                                                                                                        false -> Pr_2 = xa_air_l_res_to_vars(Vres, WantMv_9, St),
+                                                                                                                                        Evs = al_car(Pr_2),
+                                                                                                                                        St1_20 = xa_air_l_close_blk(xa_air_l_jump_result(Jblk_1, Evs, Vres, WantMv_9, al_cdr(Pr_2)), al_cdr(Pr_2)),
+                                                                                                                                        xa_air_l_open_join_return(Jblk_1, WantMv_9, nil, Rem, St1_20)
                                                                                                                                     end
                                                                                                                                 end;
-                                                                                                                                false -> case (Tag =:= 'case-subj') of
-                                                                                                                                    true -> Cls = al_nth(1, Fr),
-                                                                                                                                    Env_14 = al_nth(2, Fr),
-                                                                                                                                    InTail_14 = al_nth(3, Fr),
-                                                                                                                                    WantMv_15 = al_nth(4, Fr),
-                                                                                                                                    Subj = al_nth(1, Vres),
-                                                                                                                                    case (Cls =:= nil orelse Cls =:= []) of
+                                                                                                                                false -> case (Tag =:= 'cond-after-test') of
+                                                                                                                                    true -> case (al_car(Vres) =:= term) of
                                                                                                                                         true ->
-                                                                                                                                            Nr_2 = xa_air_l_emit_nil(St),
-                                                                                                                                            xa_air_l_return([ok, al_car(Nr_2)], InTail_14, WantMv_15, Rem, al_cdr(Nr_2));
+                                                                                                                                            InTail_9 = al_nth(6, Fr),
+                                                                                                                                            WantMv_10 = al_nth(7, Fr),
+                                                                                                                                            Jblk_2 = al_nth(8, Fr),
+                                                                                                                                            Jcnt = al_nth(9, Fr),
+                                                                                                                                            case ((InTail_9 =:= nil orelse InTail_9 =:= []) andalso (Jcnt > 0)) of
+                                                                                                                                                true -> xa_air_l_open_join_return(Jblk_2, WantMv_10, nil, Rem, St);
+                                                                                                                                                false -> xa_air_l_cont(Vres, Rem, St)
+                                                                                                                                            end;
                                                                                                                                         false ->
-                                                                                                                                            Plan = xa_air_l_case_plan(Cls),
-                                                                                                                                            case (not (Plan =:= nil orelse Plan =:= [])) of
-                                                                                                                                                true -> xa_air_l_emit_case_plan(Subj, Plan, Env_14, InTail_14, WantMv_15, Rem, St);
-                                                                                                                                                false ->
-                                                                                                                                                    Brj_1 = xa_air_l_fresh_blk("csj_", St),
-                                                                                                                                                    xa_air_l_step_case_clause(
-                                                                                                                                                        Cls,
-                                                                                                                                                        Subj,
-                                                                                                                                                        Env_14,
-                                                                                                                                                        InTail_14,
-                                                                                                                                                        WantMv_15,
-                                                                                                                                                        al_car(Brj_1),
-                                                                                                                                                        0,
-                                                                                                                                                        Rem,
-                                                                                                                                                        al_cdr(Brj_1)
-                                                                                                                                                    )
+                                                                                                                                            ThnB_1 = al_nth(1, Fr),
+                                                                                                                                            ElsB_2 = al_nth(2, Fr),
+                                                                                                                                            Body_4 = al_nth(3, Fr),
+                                                                                                                                            Remcls = al_nth(4, Fr),
+                                                                                                                                            InTail_10 = al_nth(6, Fr),
+                                                                                                                                            WantMv_11 = al_nth(7, Fr),
+                                                                                                                                            Jblk_3 = al_nth(8, Fr),
+                                                                                                                                            Jcnt_1 = al_nth(9, Fr),
+                                                                                                                                            Rinfo_6 = al_nth(1, Vres),
+                                                                                                                                            Ht_2 = al_nth(2, Vres),
+                                                                                                                                            Hf_3 = al_nth(3, Vres),
+                                                                                                                                            Tenv_2 = al_nth(4, Vres),
+                                                                                                                                            Fenv_2 = al_nth(5, Vres),
+                                                                                                                                            case (al_truthy(Ht_2) andalso al_truthy(Hf_3)) of
+                                                                                                                                                true -> St1_21 = xa_air_l_open_blk_mut(ThnB_1, nil, nil, St),
+                                                                                                                                                Ar_9 = xa_air_l_apply_refine(ThnB_1, Rinfo_6, Tenv_2, St1_21),
+                                                                                                                                                xa_air_l_eval_seq(
+                                                                                                                                                    Body_4,
+                                                                                                                                                    al_car(Ar_9),
+                                                                                                                                                    InTail_10,
+                                                                                                                                                    WantMv_11,
+                                                                                                                                                    al_cons(['cond-after-body', ElsB_2, Remcls, Fenv_2, Rinfo_6, InTail_10, WantMv_11, Jblk_3, Jcnt_1], Rem),
+                                                                                                                                                    al_cdr(Ar_9)
+                                                                                                                                                );
+                                                                                                                                                false -> case al_truthy(Ht_2) of
+                                                                                                                                                    true -> St1_22 = xa_air_l_open_blk_mut(ThnB_1, nil, nil, St),
+                                                                                                                                                    Ar_10 = xa_air_l_apply_refine(ThnB_1, Rinfo_6, Tenv_2, St1_22),
+                                                                                                                                                    xa_air_l_eval_seq(
+                                                                                                                                                        Body_4,
+                                                                                                                                                        al_car(Ar_10),
+                                                                                                                                                        InTail_10,
+                                                                                                                                                        WantMv_11,
+                                                                                                                                                        al_cons(['cond-def-end', InTail_10, WantMv_11, Jblk_3, Jcnt_1], Rem),
+                                                                                                                                                        al_cdr(Ar_10)
+                                                                                                                                                    );
+                                                                                                                                                    false -> case al_truthy(Hf_3) of
+                                                                                                                                                        true -> St1_23 = xa_air_l_open_blk_mut(ElsB_2, nil, nil, St),
+                                                                                                                                                        Ar_11 = xa_air_l_apply_refine(ElsB_2, Rinfo_6, Fenv_2, St1_23),
+                                                                                                                                                        xa_air_l_step_cond_clause(
+                                                                                                                                                            Remcls,
+                                                                                                                                                            al_car(Ar_11),
+                                                                                                                                                            InTail_10,
+                                                                                                                                                            WantMv_11,
+                                                                                                                                                            Jblk_3,
+                                                                                                                                                            Jcnt_1,
+                                                                                                                                                            Rem,
+                                                                                                                                                            al_cdr(Ar_11)
+                                                                                                                                                        );
+                                                                                                                                                        false -> xa_air_l_cont([term], Rem, St)
+                                                                                                                                                    end
+                                                                                                                                                end
                                                                                                                                             end
                                                                                                                                     end;
-                                                                                                                                    false -> case (Tag =:= 'switch-after-arm') of
-                                                                                                                                        true -> RemArms = al_nth(1, Fr),
-                                                                                                                                        DefB = al_nth(2, Fr),
-                                                                                                                                        DefBody = al_nth(3, Fr),
-                                                                                                                                        Env_15 = al_nth(4, Fr),
-                                                                                                                                        InTail_15 = al_nth(5, Fr),
-                                                                                                                                        WantMv_16 = al_nth(6, Fr),
-                                                                                                                                        Jblk_7 = al_nth(7, Fr),
-                                                                                                                                        Jcnt_5 = al_nth(8, Fr),
-                                                                                                                                        case (al_truthy(InTail_15) orelse (al_car(Vres) =:= term)) of
-                                                                                                                                            true -> xa_air_l_step_sw_arm(RemArms, DefB, DefBody, Env_15, InTail_15, WantMv_16, Jblk_7, Jcnt_5, Rem, St);
-                                                                                                                                            false ->
-                                                                                                                                                Pr_6 = xa_air_l_res_to_vars(Vres, WantMv_16, St),
-                                                                                                                                                St1_27 = xa_air_l_close_blk(
-                                                                                                                                                    xa_air_l_jump_result(Jblk_7, al_car(Pr_6), Vres, WantMv_16, al_cdr(Pr_6)),
-                                                                                                                                                    al_cdr(Pr_6)
-                                                                                                                                                ),
-                                                                                                                                                xa_air_l_step_sw_arm(
-                                                                                                                                                    RemArms,
-                                                                                                                                                    DefB,
-                                                                                                                                                    DefBody,
-                                                                                                                                                    Env_15,
-                                                                                                                                                    nil,
-                                                                                                                                                    WantMv_16,
-                                                                                                                                                    Jblk_7,
-                                                                                                                                                    al_wrap((Jcnt_5 + 1)),
+                                                                                                                                    false -> case (Tag =:= 'cond-after-body') of
+                                                                                                                                        true -> ElsB_3 = al_nth(1, Fr),
+                                                                                                                                        Remcls_1 = al_nth(2, Fr),
+                                                                                                                                        Env_13 = al_nth(3, Fr),
+                                                                                                                                        Rinfo_7 = al_nth(4, Fr),
+                                                                                                                                        InTail_11 = al_nth(5, Fr),
+                                                                                                                                        WantMv_12 = al_nth(6, Fr),
+                                                                                                                                        Jblk_4 = al_nth(7, Fr),
+                                                                                                                                        Jcnt_2 = al_nth(8, Fr),
+                                                                                                                                        case (al_truthy(InTail_11) orelse (al_car(Vres) =:= term)) of
+                                                                                                                                            true ->
+                                                                                                                                                St1_24 = xa_air_l_open_blk_mut(ElsB_3, nil, nil, St),
+                                                                                                                                                Ar_12 = xa_air_l_apply_refine(ElsB_3, Rinfo_7, Env_13, St1_24),
+                                                                                                                                                xa_air_l_step_cond_clause(
+                                                                                                                                                    Remcls_1,
+                                                                                                                                                    al_car(Ar_12),
+                                                                                                                                                    InTail_11,
+                                                                                                                                                    WantMv_12,
+                                                                                                                                                    Jblk_4,
+                                                                                                                                                    Jcnt_2,
                                                                                                                                                     Rem,
-                                                                                                                                                    St1_27
+                                                                                                                                                    al_cdr(Ar_12)
+                                                                                                                                                );
+                                                                                                                                            false ->
+                                                                                                                                                Pr_3 = xa_air_l_res_to_vars(Vres, WantMv_12, St),
+                                                                                                                                                St1_25 = xa_air_l_close_blk(
+                                                                                                                                                    xa_air_l_jump_result(Jblk_4, al_car(Pr_3), Vres, WantMv_12, al_cdr(Pr_3)),
+                                                                                                                                                    al_cdr(Pr_3)
+                                                                                                                                                ),
+                                                                                                                                                St2_4 = xa_air_l_open_blk_mut(ElsB_3, nil, nil, St1_25),
+                                                                                                                                                Ar_13 = xa_air_l_apply_refine(ElsB_3, Rinfo_7, Env_13, St2_4),
+                                                                                                                                                xa_air_l_step_cond_clause(
+                                                                                                                                                    Remcls_1,
+                                                                                                                                                    al_car(Ar_13),
+                                                                                                                                                    nil,
+                                                                                                                                                    WantMv_12,
+                                                                                                                                                    Jblk_4,
+                                                                                                                                                    al_wrap((Jcnt_2 + 1)),
+                                                                                                                                                    Rem,
+                                                                                                                                                    al_cdr(Ar_13)
                                                                                                                                                 )
                                                                                                                                         end;
-                                                                                                                                        false -> case (Tag =:= 'case-after-keys') of
-                                                                                                                                            true -> HitB = al_nth(1, Fr),
-                                                                                                                                            NxtB = al_nth(2, Fr),
-                                                                                                                                            Body_5 = al_nth(3, Fr),
-                                                                                                                                            Remcls_3 = al_nth(4, Fr),
-                                                                                                                                            Subj_1 = al_nth(5, Fr),
-                                                                                                                                            Env_16 = al_nth(6, Fr),
-                                                                                                                                            InTail_16 = al_nth(7, Fr),
-                                                                                                                                            WantMv_17 = al_nth(8, Fr),
-                                                                                                                                            Jblk_8 = al_nth(9, Fr),
-                                                                                                                                            Jcnt_6 = al_nth(10, Fr),
-                                                                                                                                            St1_28 = xa_air_l_open_blk_mut(HitB, nil, nil, St),
-                                                                                                                                            case (Body_5 =:= nil orelse Body_5 =:= []) of
+                                                                                                                                        false -> case (Tag =:= 'cond-1test') of
+                                                                                                                                            true -> Remcls_2 = al_nth(1, Fr),
+                                                                                                                                            Env_14 = al_nth(2, Fr),
+                                                                                                                                            InTail_12 = al_nth(3, Fr),
+                                                                                                                                            WantMv_13 = al_nth(4, Fr),
+                                                                                                                                            Jblk_5 = al_nth(5, Fr),
+                                                                                                                                            Jcnt_3 = al_nth(6, Fr),
+                                                                                                                                            case (al_car(Vres) =:= term) of
                                                                                                                                                 true ->
-                                                                                                                                                    Nr_3 = xa_air_l_emit_nil(St1_28),
-                                                                                                                                                    xa_air_l_return(
-                                                                                                                                                        [ok, al_car(Nr_3)],
-                                                                                                                                                        InTail_16,
-                                                                                                                                                        WantMv_17,
-                                                                                                                                                        al_cons(['case-after-body', NxtB, Remcls_3, Subj_1, Env_16, InTail_16, WantMv_17, Jblk_8, Jcnt_6], Rem),
-                                                                                                                                                        al_cdr(Nr_3)
-                                                                                                                                                    );
+                                                                                                                                                    case ((InTail_12 =:= nil orelse InTail_12 =:= []) andalso (Jcnt_3 > 0)) of
+                                                                                                                                                        true -> xa_air_l_open_join_return(Jblk_5, WantMv_13, nil, Rem, St);
+                                                                                                                                                        false -> xa_air_l_cont(Vres, Rem, St)
+                                                                                                                                                    end;
                                                                                                                                                 false ->
-                                                                                                                                                    xa_air_l_eval_seq(
-                                                                                                                                                        Body_5,
-                                                                                                                                                        Env_16,
-                                                                                                                                                        InTail_16,
-                                                                                                                                                        WantMv_17,
-                                                                                                                                                        al_cons(['case-after-body', NxtB, Remcls_3, Subj_1, Env_16, InTail_16, WantMv_17, Jblk_8, Jcnt_6], Rem),
-                                                                                                                                                        St1_28
-                                                                                                                                                    )
-                                                                                                                                            end;
-                                                                                                                                            false -> case (Tag =:= 'case-after-body') of
-                                                                                                                                                true -> NxtB_1 = al_nth(1, Fr),
-                                                                                                                                                Remcls_4 = al_nth(2, Fr),
-                                                                                                                                                Subj_2 = al_nth(3, Fr),
-                                                                                                                                                Env_17 = al_nth(4, Fr),
-                                                                                                                                                InTail_17 = al_nth(5, Fr),
-                                                                                                                                                WantMv_18 = al_nth(6, Fr),
-                                                                                                                                                Jblk_9 = al_nth(7, Fr),
-                                                                                                                                                Jcnt_7 = al_nth(8, Fr),
-                                                                                                                                                case (al_truthy(InTail_17) orelse (al_car(Vres) =:= term)) of
-                                                                                                                                                    true ->
-                                                                                                                                                        St1_29 = xa_air_l_open_blk_mut(NxtB_1, nil, nil, St),
-                                                                                                                                                        xa_air_l_step_case_clause(
-                                                                                                                                                            Remcls_4,
-                                                                                                                                                            Subj_2,
-                                                                                                                                                            Env_17,
-                                                                                                                                                            InTail_17,
-                                                                                                                                                            WantMv_18,
-                                                                                                                                                            Jblk_9,
-                                                                                                                                                            Jcnt_7,
-                                                                                                                                                            Rem,
-                                                                                                                                                            St1_29
-                                                                                                                                                        );
-                                                                                                                                                    false ->
-                                                                                                                                                        Pr_7 = xa_air_l_res_to_vars(Vres, WantMv_18, St),
-                                                                                                                                                        _Th1_2 = xa_air_l_close_blk(
-                                                                                                                                                            xa_air_l_jump_result(Jblk_9, al_car(Pr_7), Vres, WantMv_18, al_cdr(Pr_7)),
-                                                                                                                                                            al_cdr(Pr_7)
-                                                                                                                                                        ),
-                                                                                                                                                        _Th2_2 = xa_air_l_open_blk_mut(NxtB_1, nil, nil, _Th1_2),
-                                                                                                                                                        xa_air_l_step_case_clause(
-                                                                                                                                                            Remcls_4,
-                                                                                                                                                            Subj_2,
-                                                                                                                                                            Env_17,
-                                                                                                                                                            nil,
-                                                                                                                                                            WantMv_18,
-                                                                                                                                                            Jblk_9,
-                                                                                                                                                            al_wrap((Jcnt_7 + 1)),
-                                                                                                                                                            Rem,
-                                                                                                                                                            _Th2_2
-                                                                                                                                                        )
-                                                                                                                                                end;
-                                                                                                                                                false -> case (Tag =:= 'and-next') of
-                                                                                                                                                    true -> Todo_3 = al_nth(1, Fr),
-                                                                                                                                                    Env_18 = al_nth(2, Fr),
-                                                                                                                                                    InTail_18 = al_nth(3, Fr),
-                                                                                                                                                    WantMv_19 = al_nth(4, Fr),
-                                                                                                                                                    Jblk_10 = al_nth(5, Fr),
-                                                                                                                                                    Jcnt_8 = al_nth(6, Fr),
-                                                                                                                                                    case (al_car(Vres) =:= term) of
+                                                                                                                                                    Tv_2 = al_nth(1, Vres),
+                                                                                                                                                    Brh = xa_air_l_fresh_blk("ch1_", St),
+                                                                                                                                                    Hblk = al_car(Brh),
+                                                                                                                                                    Brn = xa_air_l_fresh_blk("cn1_", al_cdr(Brh)),
+                                                                                                                                                    Nblk = al_car(Brn),
+                                                                                                                                                    Rc_4 = xa_air_l_emit1("c", "b1", "h.null?", [[var, Tv_2]], al_cdr(Brn)),
+                                                                                                                                                    St1_26 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Rc_4), Nblk, Hblk, al_cdr(Rc_4)), al_cdr(Rc_4)),
+                                                                                                                                                    St2_5 = xa_air_l_open_blk_mut(Hblk, nil, nil, St1_26),
+                                                                                                                                                    case al_truthy(InTail_12) of
                                                                                                                                                         true ->
-                                                                                                                                                            case (al_truthy(InTail_18) orelse (Jcnt_8 =:= 0)) of
-                                                                                                                                                                true -> xa_air_l_cont(Vres, Rem, St);
-                                                                                                                                                                false -> xa_air_l_open_join_return(Jblk_10, WantMv_19, nil, Rem, St)
-                                                                                                                                                            end;
+                                                                                                                                                            _Th1 = St2_5,
+                                                                                                                                                            _Th2 = xa_air_l_finish_val([ok, Tv_2], true, WantMv_13, _Th1),
+                                                                                                                                                            _Th3 = al_cdr(_Th2),
+                                                                                                                                                            _Th4 = xa_air_l_open_blk_mut(Nblk, nil, nil, _Th3),
+                                                                                                                                                            xa_air_l_step_cond_clause(Remcls_2, Env_14, true, WantMv_13, Jblk_5, Jcnt_3, Rem, _Th4);
                                                                                                                                                         false ->
-                                                                                                                                                            V_1 = al_nth(1, Vres),
-                                                                                                                                                            Rc_5 = xa_air_l_emit1("c", "b1", "h.null?", [[var, V_1]], St),
-                                                                                                                                                            Brf = xa_air_l_fresh_blk("af_", al_cdr(Rc_5)),
-                                                                                                                                                            Fblk = al_car(Brf),
-                                                                                                                                                            Brn_1 = xa_air_l_fresh_blk("an_", al_cdr(Brf)),
-                                                                                                                                                            Nblk_1 = al_car(Brn_1),
-                                                                                                                                                            St1_30 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Rc_5), Fblk, Nblk_1, al_cdr(Brn_1)), al_cdr(Brn_1)),
-                                                                                                                                                            St2_6 = xa_air_l_open_blk_mut(Fblk, nil, nil, St1_30),
-                                                                                                                                                            case al_truthy(InTail_18) of
-                                                                                                                                                                true ->
-                                                                                                                                                                    Fr1 = xa_air_l_finish_val([ok, V_1], true, WantMv_19, St2_6),
-                                                                                                                                                                    St3 = xa_air_l_open_blk_mut(Nblk_1, nil, nil, al_cdr(Fr1)),
-                                                                                                                                                                    case al_null(al_cdr(Todo_3)) of
-                                                                                                                                                                        true -> xa_air_l_eval(al_car(Todo_3), Env_18, true, WantMv_19, Rem, St3);
-                                                                                                                                                                        false ->
-                                                                                                                                                                            xa_air_l_eval(
-                                                                                                                                                                                al_car(Todo_3),
-                                                                                                                                                                                Env_18,
-                                                                                                                                                                                nil,
-                                                                                                                                                                                1,
-                                                                                                                                                                                al_cons(['and-next', al_cdr(Todo_3), Env_18, true, WantMv_19, Jblk_10, Jcnt_8], Rem),
-                                                                                                                                                                                St3
-                                                                                                                                                                            )
-                                                                                                                                                                    end;
+                                                                                                                                                            Pr_4 = xa_air_l_res_to_vars([ok, Tv_2], WantMv_13, St2_5),
+                                                                                                                                                            _Th1_1 = xa_air_l_close_blk(
+                                                                                                                                                                xa_air_l_jump_result(Jblk_5, al_car(Pr_4), [ok, Tv_2], WantMv_13, al_cdr(Pr_4)),
+                                                                                                                                                                al_cdr(Pr_4)
+                                                                                                                                                            ),
+                                                                                                                                                            _Th2_1 = xa_air_l_open_blk_mut(Nblk, nil, nil, _Th1_1),
+                                                                                                                                                            xa_air_l_step_cond_clause(
+                                                                                                                                                                Remcls_2,
+                                                                                                                                                                Env_14,
+                                                                                                                                                                nil,
+                                                                                                                                                                WantMv_13,
+                                                                                                                                                                Jblk_5,
+                                                                                                                                                                al_wrap((Jcnt_3 + 1)),
+                                                                                                                                                                Rem,
+                                                                                                                                                                _Th2_1
+                                                                                                                                                            )
+                                                                                                                                                    end
+                                                                                                                                            end;
+                                                                                                                                            false -> case ((Tag =:= 'cond-arm-end') orelse (Tag =:= 'cond-def-end') orelse (Tag =:= 'case-arm-end')) of
+                                                                                                                                                true -> InTail_13 = case (Tag =:= 'cond-arm-end') of
+                                                                                                                                                    true -> al_nth(3, Fr);
+                                                                                                                                                    false -> al_nth(1, Fr)
+                                                                                                                                                end,
+                                                                                                                                                WantMv_14 = case (Tag =:= 'cond-arm-end') of
+                                                                                                                                                    true -> al_nth(4, Fr);
+                                                                                                                                                    false -> al_nth(2, Fr)
+                                                                                                                                                end,
+                                                                                                                                                Jblk_6 = case (Tag =:= 'cond-arm-end') of
+                                                                                                                                                    true -> al_nth(5, Fr);
+                                                                                                                                                    false -> al_nth(3, Fr)
+                                                                                                                                                end,
+                                                                                                                                                Jcnt_4 = case (Tag =:= 'cond-arm-end') of
+                                                                                                                                                    true -> al_nth(6, Fr);
+                                                                                                                                                    false -> al_nth(4, Fr)
+                                                                                                                                                end,
+                                                                                                                                                Res = case (Tag =:= 'cond-arm-end') of
+                                                                                                                                                    true -> al_nth(1, Fr);
+                                                                                                                                                    false -> Vres
+                                                                                                                                                end,
+                                                                                                                                                case (al_car(Res) =:= term) of
+                                                                                                                                                    true -> case (Jcnt_4 =:= 0) of
+                                                                                                                                                        true -> xa_air_l_cont(Res, Rem, St);
+                                                                                                                                                        false -> xa_air_l_open_join_return(Jblk_6, WantMv_14, InTail_13, Rem, St)
+                                                                                                                                                    end;
+                                                                                                                                                    false -> case (Jcnt_4 =:= 0) of
+                                                                                                                                                        true -> xa_air_l_return(Res, InTail_13, WantMv_14, Rem, St);
+                                                                                                                                                        false -> Pr_5 = xa_air_l_res_to_vars(Res, WantMv_14, St),
+                                                                                                                                                        St1_27 = xa_air_l_close_blk(
+                                                                                                                                                            xa_air_l_jump_result(Jblk_6, al_car(Pr_5), Res, WantMv_14, al_cdr(Pr_5)),
+                                                                                                                                                            al_cdr(Pr_5)
+                                                                                                                                                        ),
+                                                                                                                                                        xa_air_l_open_join_return(Jblk_6, WantMv_14, InTail_13, Rem, St1_27)
+                                                                                                                                                    end
+                                                                                                                                                end;
+                                                                                                                                                false -> case (Tag =:= 'case-subj') of
+                                                                                                                                                    true -> Cls = al_nth(1, Fr),
+                                                                                                                                                    Env_15 = al_nth(2, Fr),
+                                                                                                                                                    InTail_14 = al_nth(3, Fr),
+                                                                                                                                                    WantMv_15 = al_nth(4, Fr),
+                                                                                                                                                    Subj = al_nth(1, Vres),
+                                                                                                                                                    case (Cls =:= nil orelse Cls =:= []) of
+                                                                                                                                                        true ->
+                                                                                                                                                            Nr_2 = xa_air_l_emit_nil(St),
+                                                                                                                                                            xa_air_l_return([ok, al_car(Nr_2)], InTail_14, WantMv_15, Rem, al_cdr(Nr_2));
+                                                                                                                                                        false ->
+                                                                                                                                                            Plan = xa_air_l_case_plan(Cls),
+                                                                                                                                                            case (not (Plan =:= nil orelse Plan =:= [])) of
+                                                                                                                                                                true -> xa_air_l_emit_case_plan(Subj, Plan, Env_15, InTail_14, WantMv_15, Rem, St);
                                                                                                                                                                 false ->
-                                                                                                                                                                    Pr_8 = xa_air_l_res_to_vars([ok, V_1], WantMv_19, St2_6),
-                                                                                                                                                                    St3_1 = xa_air_l_close_blk(
-                                                                                                                                                                        xa_air_l_jump_result(Jblk_10, al_car(Pr_8), [ok, V_1], WantMv_19, al_cdr(Pr_8)),
-                                                                                                                                                                        al_cdr(Pr_8)
-                                                                                                                                                                    ),
-                                                                                                                                                                    St4 = xa_air_l_open_blk_mut(Nblk_1, nil, nil, St3_1),
-                                                                                                                                                                    case al_null(al_cdr(Todo_3)) of
-                                                                                                                                                                        true ->
-                                                                                                                                                                            xa_air_l_eval(
-                                                                                                                                                                                al_car(Todo_3),
-                                                                                                                                                                                Env_18,
-                                                                                                                                                                                nil,
-                                                                                                                                                                                WantMv_19,
-                                                                                                                                                                                al_cons(['cond-def-end', nil, WantMv_19, Jblk_10, al_wrap((Jcnt_8 + 1))], Rem),
-                                                                                                                                                                                St4
-                                                                                                                                                                            );
-                                                                                                                                                                        false ->
-                                                                                                                                                                            xa_air_l_eval(
-                                                                                                                                                                                al_car(Todo_3),
-                                                                                                                                                                                Env_18,
-                                                                                                                                                                                nil,
-                                                                                                                                                                                1,
-                                                                                                                                                                                al_cons(['and-next', al_cdr(Todo_3), Env_18, nil, WantMv_19, Jblk_10, al_wrap((Jcnt_8 + 1))], Rem),
-                                                                                                                                                                                St4
-                                                                                                                                                                            )
-                                                                                                                                                                    end
+                                                                                                                                                                    Brj_1 = xa_air_l_fresh_blk("csj_", St),
+                                                                                                                                                                    xa_air_l_step_case_clause(
+                                                                                                                                                                        Cls,
+                                                                                                                                                                        Subj,
+                                                                                                                                                                        Env_15,
+                                                                                                                                                                        InTail_14,
+                                                                                                                                                                        WantMv_15,
+                                                                                                                                                                        al_car(Brj_1),
+                                                                                                                                                                        0,
+                                                                                                                                                                        Rem,
+                                                                                                                                                                        al_cdr(Brj_1)
+                                                                                                                                                                    )
                                                                                                                                                             end
                                                                                                                                                     end;
-                                                                                                                                                    false -> case (Tag =:= 'or-next') of
-                                                                                                                                                        true -> Todo_4 = al_nth(1, Fr),
-                                                                                                                                                        Env_19 = al_nth(2, Fr),
-                                                                                                                                                        InTail_19 = al_nth(3, Fr),
-                                                                                                                                                        WantMv_20 = al_nth(4, Fr),
-                                                                                                                                                        Jblk_11 = al_nth(5, Fr),
-                                                                                                                                                        Jcnt_9 = al_nth(6, Fr),
-                                                                                                                                                        case (al_car(Vres) =:= term) of
-                                                                                                                                                            true ->
-                                                                                                                                                                case (al_truthy(InTail_19) orelse (Jcnt_9 =:= 0)) of
-                                                                                                                                                                    true -> xa_air_l_cont(Vres, Rem, St);
-                                                                                                                                                                    false -> xa_air_l_open_join_return(Jblk_11, WantMv_20, nil, Rem, St)
-                                                                                                                                                                end;
+                                                                                                                                                    false -> case (Tag =:= 'switch-after-arm') of
+                                                                                                                                                        true -> RemArms = al_nth(1, Fr),
+                                                                                                                                                        DefB = al_nth(2, Fr),
+                                                                                                                                                        DefBody = al_nth(3, Fr),
+                                                                                                                                                        Env_16 = al_nth(4, Fr),
+                                                                                                                                                        InTail_15 = al_nth(5, Fr),
+                                                                                                                                                        WantMv_16 = al_nth(6, Fr),
+                                                                                                                                                        Jblk_7 = al_nth(7, Fr),
+                                                                                                                                                        Jcnt_5 = al_nth(8, Fr),
+                                                                                                                                                        case (al_truthy(InTail_15) orelse (al_car(Vres) =:= term)) of
+                                                                                                                                                            true -> xa_air_l_step_sw_arm(RemArms, DefB, DefBody, Env_16, InTail_15, WantMv_16, Jblk_7, Jcnt_5, Rem, St);
                                                                                                                                                             false ->
-                                                                                                                                                                V_2 = al_nth(1, Vres),
-                                                                                                                                                                Rc_6 = xa_air_l_emit1("c", "b1", "h.null?", [[var, V_2]], St),
-                                                                                                                                                                Brh_1 = xa_air_l_fresh_blk("oh_", al_cdr(Rc_6)),
-                                                                                                                                                                Hblk_1 = al_car(Brh_1),
-                                                                                                                                                                Brn_2 = xa_air_l_fresh_blk("on_", al_cdr(Brh_1)),
-                                                                                                                                                                Nblk_2 = al_car(Brn_2),
-                                                                                                                                                                St1_31 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Rc_6), Nblk_2, Hblk_1, al_cdr(Brn_2)), al_cdr(Brn_2)),
-                                                                                                                                                                St2_7 = xa_air_l_open_blk_mut(Hblk_1, nil, nil, St1_31),
-                                                                                                                                                                case al_truthy(InTail_19) of
-                                                                                                                                                                    true ->
-                                                                                                                                                                        Fr1_1 = xa_air_l_finish_val([ok, V_2], true, WantMv_20, St2_7),
-                                                                                                                                                                        St3_2 = xa_air_l_open_blk_mut(Nblk_2, nil, nil, al_cdr(Fr1_1)),
-                                                                                                                                                                        case al_null(al_cdr(Todo_4)) of
-                                                                                                                                                                            true -> xa_air_l_eval(al_car(Todo_4), Env_19, true, WantMv_20, Rem, St3_2);
-                                                                                                                                                                            false ->
-                                                                                                                                                                                xa_air_l_eval(
-                                                                                                                                                                                    al_car(Todo_4),
-                                                                                                                                                                                    Env_19,
-                                                                                                                                                                                    nil,
-                                                                                                                                                                                    1,
-                                                                                                                                                                                    al_cons(['or-next', al_cdr(Todo_4), Env_19, true, WantMv_20, Jblk_11, Jcnt_9], Rem),
-                                                                                                                                                                                    St3_2
-                                                                                                                                                                                )
-                                                                                                                                                                        end;
-                                                                                                                                                                    false ->
-                                                                                                                                                                        Pr_9 = xa_air_l_res_to_vars([ok, V_2], WantMv_20, St2_7),
-                                                                                                                                                                        St3_3 = xa_air_l_close_blk(
-                                                                                                                                                                            xa_air_l_jump_result(Jblk_11, al_car(Pr_9), [ok, V_2], WantMv_20, al_cdr(Pr_9)),
-                                                                                                                                                                            al_cdr(Pr_9)
-                                                                                                                                                                        ),
-                                                                                                                                                                        St4_1 = xa_air_l_open_blk_mut(Nblk_2, nil, nil, St3_3),
-                                                                                                                                                                        case al_null(al_cdr(Todo_4)) of
-                                                                                                                                                                            true ->
-                                                                                                                                                                                xa_air_l_eval(
-                                                                                                                                                                                    al_car(Todo_4),
-                                                                                                                                                                                    Env_19,
-                                                                                                                                                                                    nil,
-                                                                                                                                                                                    WantMv_20,
-                                                                                                                                                                                    al_cons(['cond-def-end', nil, WantMv_20, Jblk_11, al_wrap((Jcnt_9 + 1))], Rem),
-                                                                                                                                                                                    St4_1
-                                                                                                                                                                                );
-                                                                                                                                                                            false ->
-                                                                                                                                                                                xa_air_l_eval(
-                                                                                                                                                                                    al_car(Todo_4),
-                                                                                                                                                                                    Env_19,
-                                                                                                                                                                                    nil,
-                                                                                                                                                                                    1,
-                                                                                                                                                                                    al_cons(['or-next', al_cdr(Todo_4), Env_19, nil, WantMv_20, Jblk_11, al_wrap((Jcnt_9 + 1))], Rem),
-                                                                                                                                                                                    St4_1
-                                                                                                                                                                                )
-                                                                                                                                                                        end
-                                                                                                                                                                end
-                                                                                                                                                        end;
-                                                                                                                                                        false -> case (Tag =:= 'arena-end') of
-                                                                                                                                                            true -> OldAd = al_nth(1, Fr),
-                                                                                                                                                            InTail_20 = al_nth(2, Fr),
-                                                                                                                                                            WantMv_21 = al_nth(3, Fr),
-                                                                                                                                                            St1_32 = xa_air_l_st_set_adepth(St, OldAd),
-                                                                                                                                                            case (al_car(Vres) =:= term) of
-                                                                                                                                                                true -> xa_air_l_cont(Vres, Rem, St1_32);
-                                                                                                                                                                false ->
-                                                                                                                                                                    Vs = case (al_car(Vres) =:= ok) of
-                                                                                                                                                                        true -> [al_nth(1, Vres)];
-                                                                                                                                                                        false -> al_nth(1, Vres)
-                                                                                                                                                                    end,
-                                                                                                                                                                    Nvs = xa_list_len(Vs),
-                                                                                                                                                                    case (Nvs =:= 0) of
-                                                                                                                                                                        true ->
-                                                                                                                                                                            Nr_4 = xa_air_l_emit_nil(St1_32),
-                                                                                                                                                                            Er = xa_air_l_emit1("ev", "val", "h.arena.exit", [[var, al_car(Nr_4)]], al_cdr(Nr_4)),
-                                                                                                                                                                            xa_air_l_return([mv, nil], InTail_20, WantMv_21, Rem, al_cdr(Er));
-                                                                                                                                                                        false ->
-                                                                                                                                                                            Attrs = case (Nvs > 1) of
-                                                                                                                                                                                true -> [["catch-result-count", xa_air_l_result_count(Vres)]];
-                                                                                                                                                                                false -> nil
-                                                                                                                                                                            end,
-                                                                                                                                                                            Er_1 = xa_air_l_emit_mv("ev", Nvs, "h.arena.exit", xa_air_l_map_vars(Vs, nil), Attrs, St1_32),
-                                                                                                                                                                            xa_air_l_return(
-                                                                                                                                                                                case (Nvs =:= 1) of
-                                                                                                                                                                                    true -> [ok, al_car(al_car(Er_1))];
-                                                                                                                                                                                    false -> [mv, al_car(Er_1), nil, "call"]
-                                                                                                                                                                                end,
-                                                                                                                                                                                InTail_20,
-                                                                                                                                                                                WantMv_21,
-                                                                                                                                                                                Rem,
-                                                                                                                                                                                al_cdr(Er_1)
-                                                                                                                                                                            )
-                                                                                                                                                                    end
-                                                                                                                                                            end;
-                                                                                                                                                            false -> case (Tag =:= 'catch-end') of
-                                                                                                                                                                true -> Hblk_2 = al_nth(1, Fr),
-                                                                                                                                                                Jblk_12 = al_nth(2, Fr),
-                                                                                                                                                                Bmv = al_nth(3, Fr),
-                                                                                                                                                                OldCs = al_nth(4, Fr),
-                                                                                                                                                                InTail_21 = al_nth(5, Fr),
-                                                                                                                                                                WantMv_22 = al_nth(6, Fr),
-                                                                                                                                                                CatchMkeys = al_nth(7, Fr),
-                                                                                                                                                                PreMvals = al_nth(8, Fr),
-                                                                                                                                                                St1_33 = xa_air_l_st_set_cstack(St, OldCs),
-                                                                                                                                                                St2_8 = case (al_car(Vres) =:= term) of
-                                                                                                                                                                    true -> St1_33;
-                                                                                                                                                                    false ->
-                                                                                                                                                                        Pr_10 = xa_air_l_res_to_vars(Vres, Bmv, St1_33),
-                                                                                                                                                                        Handler = case (Bmv > 1) of
-                                                                                                                                                                            true -> Hblk_2;
-                                                                                                                                                                            false -> nil
-                                                                                                                                                                        end,
-                                                                                                                                                                        StEx = xa_air_l_emit_catch_exit(Handler, Vres, al_cdr(Pr_10)),
-                                                                                                                                                                        Vargs = xa_air_l_map_vars(al_car(Pr_10), nil),
-                                                                                                                                                                        Margs = case (CatchMkeys =:= nil orelse CatchMkeys =:= []) of
-                                                                                                                                                                            true -> nil;
-                                                                                                                                                                            false -> xa_air_l_mut_blk_args_keys(CatchMkeys, xa_air_l_st_mutvals(StEx), nil)
-                                                                                                                                                                        end,
-                                                                                                                                                                        Jargs = case (Margs =:= nil orelse Margs =:= []) of
-                                                                                                                                                                            true -> Vargs;
-                                                                                                                                                                            false -> xa_append_fast(Vargs, Margs)
-                                                                                                                                                                        end,
-                                                                                                                                                                        xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', Jblk_12, Jargs]], nil, nil), StEx)
-                                                                                                                                                                end,
-                                                                                                                                                                Hvr = xa_air_l_fresh_vals_loop("ch_", Bmv, St2_8, nil),
-                                                                                                                                                                Hpnames = al_car(Hvr),
-                                                                                                                                                                Hparams = xa_air_l_params_add_nil_facts(xa_air_l_mk_dst_specs(Hpnames, nil), nil),
-                                                                                                                                                                St3_4 = xa_air_l_open_blk(Hblk_2, Hparams, ["handler"], al_cdr(Hvr)),
-                                                                                                                                                                Hvargs = xa_air_l_map_vars(Hpnames, nil),
-                                                                                                                                                                Hmargs = case (CatchMkeys =:= nil orelse CatchMkeys =:= []) of
-                                                                                                                                                                    true -> nil;
-                                                                                                                                                                    false -> xa_air_l_mut_blk_args_keys(CatchMkeys, PreMvals, nil)
-                                                                                                                                                                end,
-                                                                                                                                                                Hjargs = case (Hmargs =:= nil orelse Hmargs =:= []) of
-                                                                                                                                                                    true -> Hvargs;
-                                                                                                                                                                    false -> xa_append_fast(Hvargs, Hmargs)
-                                                                                                                                                                end,
-                                                                                                                                                                St4_2 = xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', Jblk_12, Hjargs]], nil, nil), St3_4),
-                                                                                                                                                                St4m = xa_air_l_st_set_mut(St4_2, CatchMkeys, xa_air_l_st_mutvals(St4_2), xa_air_l_st_mutid(St4_2)),
-                                                                                                                                                                Vr = xa_air_l_fresh_vals_loop("cr_", Bmv, St4m, nil),
-                                                                                                                                                                Pnames = al_car(Vr),
-                                                                                                                                                                Jparams = xa_air_l_params_add_nil_facts(xa_air_l_mk_dst_specs(Pnames, nil), nil),
-                                                                                                                                                                St5 = xa_air_l_open_blk_mut(Jblk_12, Jparams, nil, al_cdr(Vr)),
-                                                                                                                                                                xa_air_l_return(
-                                                                                                                                                                    case (Bmv =:= 1) of
-                                                                                                                                                                        true -> [ok, al_car(Pnames)];
-                                                                                                                                                                        false -> [mv, Pnames, [["catch-result-handler", Hblk_2]], ["handler", Hblk_2]]
-                                                                                                                                                                    end,
-                                                                                                                                                                    InTail_21,
-                                                                                                                                                                    WantMv_22,
+                                                                                                                                                                Pr_6 = xa_air_l_res_to_vars(Vres, WantMv_16, St),
+                                                                                                                                                                St1_28 = xa_air_l_close_blk(
+                                                                                                                                                                    xa_air_l_jump_result(Jblk_7, al_car(Pr_6), Vres, WantMv_16, al_cdr(Pr_6)),
+                                                                                                                                                                    al_cdr(Pr_6)
+                                                                                                                                                                ),
+                                                                                                                                                                xa_air_l_step_sw_arm(
+                                                                                                                                                                    RemArms,
+                                                                                                                                                                    DefB,
+                                                                                                                                                                    DefBody,
+                                                                                                                                                                    Env_16,
+                                                                                                                                                                    nil,
+                                                                                                                                                                    WantMv_16,
+                                                                                                                                                                    Jblk_7,
+                                                                                                                                                                    al_wrap((Jcnt_5 + 1)),
                                                                                                                                                                     Rem,
-                                                                                                                                                                    St5
-                                                                                                                                                                );
-                                                                                                                                                                false -> case (Tag =:= 'ret-val-done') of
-                                                                                                                                                                    true -> Cs = xa_air_l_st_cstack(St),
-                                                                                                                                                                    case (Cs =:= nil orelse Cs =:= []) of
+                                                                                                                                                                    St1_28
+                                                                                                                                                                )
+                                                                                                                                                        end;
+                                                                                                                                                        false -> case (Tag =:= 'case-after-keys') of
+                                                                                                                                                            true -> HitB = al_nth(1, Fr),
+                                                                                                                                                            NxtB = al_nth(2, Fr),
+                                                                                                                                                            Body_5 = al_nth(3, Fr),
+                                                                                                                                                            Remcls_3 = al_nth(4, Fr),
+                                                                                                                                                            Subj_1 = al_nth(5, Fr),
+                                                                                                                                                            Env_17 = al_nth(6, Fr),
+                                                                                                                                                            InTail_16 = al_nth(7, Fr),
+                                                                                                                                                            WantMv_17 = al_nth(8, Fr),
+                                                                                                                                                            Jblk_8 = al_nth(9, Fr),
+                                                                                                                                                            Jcnt_6 = al_nth(10, Fr),
+                                                                                                                                                            St1_29 = xa_air_l_open_blk_mut(HitB, nil, nil, St),
+                                                                                                                                                            case (Body_5 =:= nil orelse Body_5 =:= []) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    Nr_3 = xa_air_l_emit_nil(St1_29),
+                                                                                                                                                                    xa_air_l_return(
+                                                                                                                                                                        [ok, al_car(Nr_3)],
+                                                                                                                                                                        InTail_16,
+                                                                                                                                                                        WantMv_17,
+                                                                                                                                                                        al_cons(['case-after-body', NxtB, Remcls_3, Subj_1, Env_17, InTail_16, WantMv_17, Jblk_8, Jcnt_6], Rem),
+                                                                                                                                                                        al_cdr(Nr_3)
+                                                                                                                                                                    );
+                                                                                                                                                                false ->
+                                                                                                                                                                    xa_air_l_eval_seq(
+                                                                                                                                                                        Body_5,
+                                                                                                                                                                        Env_17,
+                                                                                                                                                                        InTail_16,
+                                                                                                                                                                        WantMv_17,
+                                                                                                                                                                        al_cons(['case-after-body', NxtB, Remcls_3, Subj_1, Env_17, InTail_16, WantMv_17, Jblk_8, Jcnt_6], Rem),
+                                                                                                                                                                        St1_29
+                                                                                                                                                                    )
+                                                                                                                                                            end;
+                                                                                                                                                            false -> case (Tag =:= 'case-after-body') of
+                                                                                                                                                                true -> NxtB_1 = al_nth(1, Fr),
+                                                                                                                                                                Remcls_4 = al_nth(2, Fr),
+                                                                                                                                                                Subj_2 = al_nth(3, Fr),
+                                                                                                                                                                Env_18 = al_nth(4, Fr),
+                                                                                                                                                                InTail_17 = al_nth(5, Fr),
+                                                                                                                                                                WantMv_18 = al_nth(6, Fr),
+                                                                                                                                                                Jblk_9 = al_nth(7, Fr),
+                                                                                                                                                                Jcnt_7 = al_nth(8, Fr),
+                                                                                                                                                                case (al_truthy(InTail_17) orelse (al_car(Vres) =:= term)) of
+                                                                                                                                                                    true ->
+                                                                                                                                                                        St1_30 = xa_air_l_open_blk_mut(NxtB_1, nil, nil, St),
+                                                                                                                                                                        xa_air_l_step_case_clause(
+                                                                                                                                                                            Remcls_4,
+                                                                                                                                                                            Subj_2,
+                                                                                                                                                                            Env_18,
+                                                                                                                                                                            InTail_17,
+                                                                                                                                                                            WantMv_18,
+                                                                                                                                                                            Jblk_9,
+                                                                                                                                                                            Jcnt_7,
+                                                                                                                                                                            Rem,
+                                                                                                                                                                            St1_30
+                                                                                                                                                                        );
+                                                                                                                                                                    false ->
+                                                                                                                                                                        Pr_7 = xa_air_l_res_to_vars(Vres, WantMv_18, St),
+                                                                                                                                                                        _Th1_2 = xa_air_l_close_blk(
+                                                                                                                                                                            xa_air_l_jump_result(Jblk_9, al_car(Pr_7), Vres, WantMv_18, al_cdr(Pr_7)),
+                                                                                                                                                                            al_cdr(Pr_7)
+                                                                                                                                                                        ),
+                                                                                                                                                                        _Th2_2 = xa_air_l_open_blk_mut(NxtB_1, nil, nil, _Th1_2),
+                                                                                                                                                                        xa_air_l_step_case_clause(
+                                                                                                                                                                            Remcls_4,
+                                                                                                                                                                            Subj_2,
+                                                                                                                                                                            Env_18,
+                                                                                                                                                                            nil,
+                                                                                                                                                                            WantMv_18,
+                                                                                                                                                                            Jblk_9,
+                                                                                                                                                                            al_wrap((Jcnt_7 + 1)),
+                                                                                                                                                                            Rem,
+                                                                                                                                                                            _Th2_2
+                                                                                                                                                                        )
+                                                                                                                                                                end;
+                                                                                                                                                                false -> case (Tag =:= 'and-next') of
+                                                                                                                                                                    true -> Todo_5 = al_nth(1, Fr),
+                                                                                                                                                                    Env_19 = al_nth(2, Fr),
+                                                                                                                                                                    InTail_18 = al_nth(3, Fr),
+                                                                                                                                                                    WantMv_19 = al_nth(4, Fr),
+                                                                                                                                                                    Jblk_10 = al_nth(5, Fr),
+                                                                                                                                                                    Jcnt_8 = al_nth(6, Fr),
+                                                                                                                                                                    case (al_car(Vres) =:= term) of
                                                                                                                                                                         true ->
-                                                                                                                                                                            Vs_1 = case (al_car(Vres) =:= ok) of
-                                                                                                                                                                                true -> [al_nth(1, Vres)];
-                                                                                                                                                                                false -> al_nth(1, Vres)
-                                                                                                                                                                            end,
-                                                                                                                                                                            case (xa_list_len(Vs_1) > 8) of
-                                                                                                                                                                                true -> xa_air_l_cont([err, "air-lower: h.catch-ret exceeds max 8 return values"], Rem, St);
-                                                                                                                                                                                false ->
-                                                                                                                                                                                    St1_34 = xa_air_l_close_blk(
-                                                                                                                                                                                        xa_air_mk_term(
-                                                                                                                                                                                            "h.catch-ret",
-                                                                                                                                                                                            xa_air_l_map_vars(Vs_1, nil),
-                                                                                                                                                                                            nil,
-                                                                                                                                                                                            case al_null(al_nth(3, Vres)) of
-                                                                                                                                                                                                true -> nil;
-                                                                                                                                                                                                false -> [["catch-result-count", al_nth(3, Vres)]]
-                                                                                                                                                                                            end
-                                                                                                                                                                                        ),
-                                                                                                                                                                                        St
-                                                                                                                                                                                    ),
-                                                                                                                                                                                    xa_air_l_cont([term], Rem, St1_34)
+                                                                                                                                                                            case (al_truthy(InTail_18) orelse (Jcnt_8 =:= 0)) of
+                                                                                                                                                                                true -> xa_air_l_cont(Vres, Rem, St);
+                                                                                                                                                                                false -> xa_air_l_open_join_return(Jblk_10, WantMv_19, nil, Rem, St)
                                                                                                                                                                             end;
                                                                                                                                                                         false ->
-                                                                                                                                                                            Cf = al_car(Cs),
-                                                                                                                                                                            Jblk_13 = al_nth(0, Cf),
-                                                                                                                                                                            CatchAd = al_nth(1, Cf),
-                                                                                                                                                                            CatchMv = al_nth(2, Cf),
-                                                                                                                                                                            CatchMkeys_1 = al_nth(3, Cf),
-                                                                                                                                                                            CurAd = xa_air_l_st_adepth(St),
-                                                                                                                                                                            UnwindCnt = al_wrap((CurAd - CatchAd)),
-                                                                                                                                                                            Pr_11 = xa_air_l_res_to_vars(Vres, CatchMv, St),
-                                                                                                                                                                            Ur = xa_air_l_unwind_arenas_loop(UnwindCnt, al_car(Pr_11), al_cdr(Pr_11)),
-                                                                                                                                                                            St1_35 = xa_air_l_emit_catch_exit(al_nth(4, Cf), Vres, al_cdr(Ur)),
-                                                                                                                                                                            Vargs_1 = xa_air_l_map_vars(al_car(Ur), nil),
-                                                                                                                                                                            Margs_1 = case (CatchMkeys_1 =:= nil orelse CatchMkeys_1 =:= []) of
-                                                                                                                                                                                true -> nil;
-                                                                                                                                                                                false -> xa_air_l_mut_blk_args_keys(CatchMkeys_1, xa_air_l_st_mutvals(St1_35), nil)
-                                                                                                                                                                            end,
-                                                                                                                                                                            Jargs_1 = case (Margs_1 =:= nil orelse Margs_1 =:= []) of
-                                                                                                                                                                                true -> Vargs_1;
-                                                                                                                                                                                false -> xa_append_fast(Vargs_1, Margs_1)
-                                                                                                                                                                            end,
-                                                                                                                                                                            St2_9 = xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', Jblk_13, Jargs_1]], nil, nil), St1_35),
-                                                                                                                                                                            xa_air_l_cont([term], Rem, St2_9)
+                                                                                                                                                                            V_1 = al_nth(1, Vres),
+                                                                                                                                                                            Rc_5 = xa_air_l_emit1("c", "b1", "h.null?", [[var, V_1]], St),
+                                                                                                                                                                            Brf = xa_air_l_fresh_blk("af_", al_cdr(Rc_5)),
+                                                                                                                                                                            Fblk = al_car(Brf),
+                                                                                                                                                                            Brn_1 = xa_air_l_fresh_blk("an_", al_cdr(Brf)),
+                                                                                                                                                                            Nblk_1 = al_car(Brn_1),
+                                                                                                                                                                            St1_31 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Rc_5), Fblk, Nblk_1, al_cdr(Brn_1)), al_cdr(Brn_1)),
+                                                                                                                                                                            St2_6 = xa_air_l_open_blk_mut(Fblk, nil, nil, St1_31),
+                                                                                                                                                                            case al_truthy(InTail_18) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    Fr1 = xa_air_l_finish_val([ok, V_1], true, WantMv_19, St2_6),
+                                                                                                                                                                                    St3 = xa_air_l_open_blk_mut(Nblk_1, nil, nil, al_cdr(Fr1)),
+                                                                                                                                                                                    case al_null(al_cdr(Todo_5)) of
+                                                                                                                                                                                        true -> xa_air_l_eval(al_car(Todo_5), Env_19, true, WantMv_19, Rem, St3);
+                                                                                                                                                                                        false ->
+                                                                                                                                                                                            xa_air_l_eval(
+                                                                                                                                                                                                al_car(Todo_5),
+                                                                                                                                                                                                Env_19,
+                                                                                                                                                                                                nil,
+                                                                                                                                                                                                1,
+                                                                                                                                                                                                al_cons(['and-next', al_cdr(Todo_5), Env_19, true, WantMv_19, Jblk_10, Jcnt_8], Rem),
+                                                                                                                                                                                                St3
+                                                                                                                                                                                            )
+                                                                                                                                                                                    end;
+                                                                                                                                                                                false ->
+                                                                                                                                                                                    Pr_8 = xa_air_l_res_to_vars([ok, V_1], WantMv_19, St2_6),
+                                                                                                                                                                                    St3_1 = xa_air_l_close_blk(
+                                                                                                                                                                                        xa_air_l_jump_result(Jblk_10, al_car(Pr_8), [ok, V_1], WantMv_19, al_cdr(Pr_8)),
+                                                                                                                                                                                        al_cdr(Pr_8)
+                                                                                                                                                                                    ),
+                                                                                                                                                                                    St4 = xa_air_l_open_blk_mut(Nblk_1, nil, nil, St3_1),
+                                                                                                                                                                                    case al_null(al_cdr(Todo_5)) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            xa_air_l_eval(
+                                                                                                                                                                                                al_car(Todo_5),
+                                                                                                                                                                                                Env_19,
+                                                                                                                                                                                                nil,
+                                                                                                                                                                                                WantMv_19,
+                                                                                                                                                                                                al_cons(['cond-def-end', nil, WantMv_19, Jblk_10, al_wrap((Jcnt_8 + 1))], Rem),
+                                                                                                                                                                                                St4
+                                                                                                                                                                                            );
+                                                                                                                                                                                        false ->
+                                                                                                                                                                                            xa_air_l_eval(
+                                                                                                                                                                                                al_car(Todo_5),
+                                                                                                                                                                                                Env_19,
+                                                                                                                                                                                                nil,
+                                                                                                                                                                                                1,
+                                                                                                                                                                                                al_cons(['and-next', al_cdr(Todo_5), Env_19, nil, WantMv_19, Jblk_10, al_wrap((Jcnt_8 + 1))], Rem),
+                                                                                                                                                                                                St4
+                                                                                                                                                                                            )
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
                                                                                                                                                                     end;
-                                                                                                                                                                    false -> case (Tag =:= 'raw-struct-p') of
-                                                                                                                                                                        true -> xa_air_l_emit_raw_struct_p(
-                                                                                                                                                                            al_nth(1, Vres),
-                                                                                                                                                                            al_nth(1, Fr),
-                                                                                                                                                                            al_nth(2, Fr),
-                                                                                                                                                                            al_nth(3, Fr),
-                                                                                                                                                                            al_nth(4, Fr),
-                                                                                                                                                                            al_nth(5, Fr),
-                                                                                                                                                                            Rem,
-                                                                                                                                                                            St
-                                                                                                                                                                        );
-                                                                                                                                                                        false -> xa_air_l_cont([err, "air-lower: unknown continuation frame"], Rem, St)
+                                                                                                                                                                    false -> case (Tag =:= 'or-next') of
+                                                                                                                                                                        true -> Todo_6 = al_nth(1, Fr),
+                                                                                                                                                                        Env_20 = al_nth(2, Fr),
+                                                                                                                                                                        InTail_19 = al_nth(3, Fr),
+                                                                                                                                                                        WantMv_20 = al_nth(4, Fr),
+                                                                                                                                                                        Jblk_11 = al_nth(5, Fr),
+                                                                                                                                                                        Jcnt_9 = al_nth(6, Fr),
+                                                                                                                                                                        case (al_car(Vres) =:= term) of
+                                                                                                                                                                            true ->
+                                                                                                                                                                                case (al_truthy(InTail_19) orelse (Jcnt_9 =:= 0)) of
+                                                                                                                                                                                    true -> xa_air_l_cont(Vres, Rem, St);
+                                                                                                                                                                                    false -> xa_air_l_open_join_return(Jblk_11, WantMv_20, nil, Rem, St)
+                                                                                                                                                                                end;
+                                                                                                                                                                            false ->
+                                                                                                                                                                                V_2 = al_nth(1, Vres),
+                                                                                                                                                                                Rc_6 = xa_air_l_emit1("c", "b1", "h.null?", [[var, V_2]], St),
+                                                                                                                                                                                Brh_1 = xa_air_l_fresh_blk("oh_", al_cdr(Rc_6)),
+                                                                                                                                                                                Hblk_1 = al_car(Brh_1),
+                                                                                                                                                                                Brn_2 = xa_air_l_fresh_blk("on_", al_cdr(Brh_1)),
+                                                                                                                                                                                Nblk_2 = al_car(Brn_2),
+                                                                                                                                                                                St1_32 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Rc_6), Nblk_2, Hblk_1, al_cdr(Brn_2)), al_cdr(Brn_2)),
+                                                                                                                                                                                St2_7 = xa_air_l_open_blk_mut(Hblk_1, nil, nil, St1_32),
+                                                                                                                                                                                case al_truthy(InTail_19) of
+                                                                                                                                                                                    true ->
+                                                                                                                                                                                        Fr1_1 = xa_air_l_finish_val([ok, V_2], true, WantMv_20, St2_7),
+                                                                                                                                                                                        St3_2 = xa_air_l_open_blk_mut(Nblk_2, nil, nil, al_cdr(Fr1_1)),
+                                                                                                                                                                                        case al_null(al_cdr(Todo_6)) of
+                                                                                                                                                                                            true -> xa_air_l_eval(al_car(Todo_6), Env_20, true, WantMv_20, Rem, St3_2);
+                                                                                                                                                                                            false ->
+                                                                                                                                                                                                xa_air_l_eval(
+                                                                                                                                                                                                    al_car(Todo_6),
+                                                                                                                                                                                                    Env_20,
+                                                                                                                                                                                                    nil,
+                                                                                                                                                                                                    1,
+                                                                                                                                                                                                    al_cons(['or-next', al_cdr(Todo_6), Env_20, true, WantMv_20, Jblk_11, Jcnt_9], Rem),
+                                                                                                                                                                                                    St3_2
+                                                                                                                                                                                                )
+                                                                                                                                                                                        end;
+                                                                                                                                                                                    false ->
+                                                                                                                                                                                        Pr_9 = xa_air_l_res_to_vars([ok, V_2], WantMv_20, St2_7),
+                                                                                                                                                                                        St3_3 = xa_air_l_close_blk(
+                                                                                                                                                                                            xa_air_l_jump_result(Jblk_11, al_car(Pr_9), [ok, V_2], WantMv_20, al_cdr(Pr_9)),
+                                                                                                                                                                                            al_cdr(Pr_9)
+                                                                                                                                                                                        ),
+                                                                                                                                                                                        St4_1 = xa_air_l_open_blk_mut(Nblk_2, nil, nil, St3_3),
+                                                                                                                                                                                        case al_null(al_cdr(Todo_6)) of
+                                                                                                                                                                                            true ->
+                                                                                                                                                                                                xa_air_l_eval(
+                                                                                                                                                                                                    al_car(Todo_6),
+                                                                                                                                                                                                    Env_20,
+                                                                                                                                                                                                    nil,
+                                                                                                                                                                                                    WantMv_20,
+                                                                                                                                                                                                    al_cons(['cond-def-end', nil, WantMv_20, Jblk_11, al_wrap((Jcnt_9 + 1))], Rem),
+                                                                                                                                                                                                    St4_1
+                                                                                                                                                                                                );
+                                                                                                                                                                                            false ->
+                                                                                                                                                                                                xa_air_l_eval(
+                                                                                                                                                                                                    al_car(Todo_6),
+                                                                                                                                                                                                    Env_20,
+                                                                                                                                                                                                    nil,
+                                                                                                                                                                                                    1,
+                                                                                                                                                                                                    al_cons(['or-next', al_cdr(Todo_6), Env_20, nil, WantMv_20, Jblk_11, al_wrap((Jcnt_9 + 1))], Rem),
+                                                                                                                                                                                                    St4_1
+                                                                                                                                                                                                )
+                                                                                                                                                                                        end
+                                                                                                                                                                                end
+                                                                                                                                                                        end;
+                                                                                                                                                                        false -> case (Tag =:= 'arena-end') of
+                                                                                                                                                                            true -> OldAd = al_nth(1, Fr),
+                                                                                                                                                                            InTail_20 = al_nth(2, Fr),
+                                                                                                                                                                            WantMv_21 = al_nth(3, Fr),
+                                                                                                                                                                            St1_33 = xa_air_l_st_set_adepth(St, OldAd),
+                                                                                                                                                                            case (al_car(Vres) =:= term) of
+                                                                                                                                                                                true -> xa_air_l_cont(Vres, Rem, St1_33);
+                                                                                                                                                                                false ->
+                                                                                                                                                                                    Vs = case (al_car(Vres) =:= ok) of
+                                                                                                                                                                                        true -> [al_nth(1, Vres)];
+                                                                                                                                                                                        false -> al_nth(1, Vres)
+                                                                                                                                                                                    end,
+                                                                                                                                                                                    Nvs = xa_list_len(Vs),
+                                                                                                                                                                                    case (Nvs =:= 0) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            Nr_4 = xa_air_l_emit_nil(St1_33),
+                                                                                                                                                                                            Er = xa_air_l_emit1("ev", "val", "h.arena.exit", [[var, al_car(Nr_4)]], al_cdr(Nr_4)),
+                                                                                                                                                                                            xa_air_l_return([mv, nil], InTail_20, WantMv_21, Rem, al_cdr(Er));
+                                                                                                                                                                                        false ->
+                                                                                                                                                                                            Attrs = case (Nvs > 1) of
+                                                                                                                                                                                                true -> [["catch-result-count", xa_air_l_result_count(Vres)]];
+                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                            end,
+                                                                                                                                                                                            Er_1 = xa_air_l_emit_mv("ev", Nvs, "h.arena.exit", xa_air_l_map_vars(Vs, nil), Attrs, St1_33),
+                                                                                                                                                                                            xa_air_l_return(
+                                                                                                                                                                                                case (Nvs =:= 1) of
+                                                                                                                                                                                                    true -> [ok, al_car(al_car(Er_1))];
+                                                                                                                                                                                                    false -> [mv, al_car(Er_1), nil, "call"]
+                                                                                                                                                                                                end,
+                                                                                                                                                                                                InTail_20,
+                                                                                                                                                                                                WantMv_21,
+                                                                                                                                                                                                Rem,
+                                                                                                                                                                                                al_cdr(Er_1)
+                                                                                                                                                                                            )
+                                                                                                                                                                                    end
+                                                                                                                                                                            end;
+                                                                                                                                                                            false -> case (Tag =:= 'catch-end') of
+                                                                                                                                                                                true -> Hblk_2 = al_nth(1, Fr),
+                                                                                                                                                                                Jblk_12 = al_nth(2, Fr),
+                                                                                                                                                                                Bmv = al_nth(3, Fr),
+                                                                                                                                                                                OldCs = al_nth(4, Fr),
+                                                                                                                                                                                InTail_21 = al_nth(5, Fr),
+                                                                                                                                                                                WantMv_22 = al_nth(6, Fr),
+                                                                                                                                                                                CatchMkeys = al_nth(7, Fr),
+                                                                                                                                                                                PreMvals = al_nth(8, Fr),
+                                                                                                                                                                                St1_34 = xa_air_l_st_set_cstack(St, OldCs),
+                                                                                                                                                                                St2_8 = case (al_car(Vres) =:= term) of
+                                                                                                                                                                                    true -> St1_34;
+                                                                                                                                                                                    false ->
+                                                                                                                                                                                        Pr_10 = xa_air_l_res_to_vars(Vres, Bmv, St1_34),
+                                                                                                                                                                                        Handler = case (Bmv > 1) of
+                                                                                                                                                                                            true -> Hblk_2;
+                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                        end,
+                                                                                                                                                                                        StEx = xa_air_l_emit_catch_exit(Handler, Vres, al_cdr(Pr_10)),
+                                                                                                                                                                                        Vargs = xa_air_l_map_vars(al_car(Pr_10), nil),
+                                                                                                                                                                                        Margs = case (CatchMkeys =:= nil orelse CatchMkeys =:= []) of
+                                                                                                                                                                                            true -> nil;
+                                                                                                                                                                                            false -> xa_air_l_mut_blk_args_keys(CatchMkeys, xa_air_l_st_mutvals(StEx), nil)
+                                                                                                                                                                                        end,
+                                                                                                                                                                                        Jargs = case (Margs =:= nil orelse Margs =:= []) of
+                                                                                                                                                                                            true -> Vargs;
+                                                                                                                                                                                            false -> xa_append_fast(Vargs, Margs)
+                                                                                                                                                                                        end,
+                                                                                                                                                                                        xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', Jblk_12, Jargs]], nil, nil), StEx)
+                                                                                                                                                                                end,
+                                                                                                                                                                                Hvr = xa_air_l_fresh_vals_loop("ch_", Bmv, St2_8, nil),
+                                                                                                                                                                                Hpnames = al_car(Hvr),
+                                                                                                                                                                                Hparams = xa_air_l_params_add_nil_facts(xa_air_l_mk_dst_specs(Hpnames, nil), nil),
+                                                                                                                                                                                St3_4 = xa_air_l_open_blk(Hblk_2, Hparams, ["handler"], al_cdr(Hvr)),
+                                                                                                                                                                                Hvargs = xa_air_l_map_vars(Hpnames, nil),
+                                                                                                                                                                                Hmargs = case (CatchMkeys =:= nil orelse CatchMkeys =:= []) of
+                                                                                                                                                                                    true -> nil;
+                                                                                                                                                                                    false -> xa_air_l_mut_blk_args_keys(CatchMkeys, PreMvals, nil)
+                                                                                                                                                                                end,
+                                                                                                                                                                                Hjargs = case (Hmargs =:= nil orelse Hmargs =:= []) of
+                                                                                                                                                                                    true -> Hvargs;
+                                                                                                                                                                                    false -> xa_append_fast(Hvargs, Hmargs)
+                                                                                                                                                                                end,
+                                                                                                                                                                                St4_2 = xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', Jblk_12, Hjargs]], nil, nil), St3_4),
+                                                                                                                                                                                St4m = xa_air_l_st_set_mut(St4_2, CatchMkeys, xa_air_l_st_mutvals(St4_2), xa_air_l_st_mutid(St4_2)),
+                                                                                                                                                                                Vr = xa_air_l_fresh_vals_loop("cr_", Bmv, St4m, nil),
+                                                                                                                                                                                Pnames = al_car(Vr),
+                                                                                                                                                                                Jparams = xa_air_l_params_add_nil_facts(xa_air_l_mk_dst_specs(Pnames, nil), nil),
+                                                                                                                                                                                St5 = xa_air_l_open_blk_mut(Jblk_12, Jparams, nil, al_cdr(Vr)),
+                                                                                                                                                                                xa_air_l_return(
+                                                                                                                                                                                    case (Bmv =:= 1) of
+                                                                                                                                                                                        true -> [ok, al_car(Pnames)];
+                                                                                                                                                                                        false -> [mv, Pnames, [["catch-result-handler", Hblk_2]], ["handler", Hblk_2]]
+                                                                                                                                                                                    end,
+                                                                                                                                                                                    InTail_21,
+                                                                                                                                                                                    WantMv_22,
+                                                                                                                                                                                    Rem,
+                                                                                                                                                                                    St5
+                                                                                                                                                                                );
+                                                                                                                                                                                false -> case (Tag =:= 'ret-val-done') of
+                                                                                                                                                                                    true -> Cs = xa_air_l_st_cstack(St),
+                                                                                                                                                                                    case (Cs =:= nil orelse Cs =:= []) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            Vs_1 = case (al_car(Vres) =:= ok) of
+                                                                                                                                                                                                true -> [al_nth(1, Vres)];
+                                                                                                                                                                                                false -> al_nth(1, Vres)
+                                                                                                                                                                                            end,
+                                                                                                                                                                                            case (xa_list_len(Vs_1) > 8) of
+                                                                                                                                                                                                true -> xa_air_l_cont([err, "air-lower: h.catch-ret exceeds max 8 return values"], Rem, St);
+                                                                                                                                                                                                false ->
+                                                                                                                                                                                                    St1_35 = xa_air_l_close_blk(
+                                                                                                                                                                                                        xa_air_mk_term(
+                                                                                                                                                                                                            "h.catch-ret",
+                                                                                                                                                                                                            xa_air_l_map_vars(Vs_1, nil),
+                                                                                                                                                                                                            nil,
+                                                                                                                                                                                                            case al_null(al_nth(3, Vres)) of
+                                                                                                                                                                                                                true -> nil;
+                                                                                                                                                                                                                false -> [["catch-result-count", al_nth(3, Vres)]]
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                        ),
+                                                                                                                                                                                                        St
+                                                                                                                                                                                                    ),
+                                                                                                                                                                                                    xa_air_l_cont([term], Rem, St1_35)
+                                                                                                                                                                                            end;
+                                                                                                                                                                                        false ->
+                                                                                                                                                                                            Cf = al_car(Cs),
+                                                                                                                                                                                            Jblk_13 = al_nth(0, Cf),
+                                                                                                                                                                                            CatchAd = al_nth(1, Cf),
+                                                                                                                                                                                            CatchMv = al_nth(2, Cf),
+                                                                                                                                                                                            CatchMkeys_1 = al_nth(3, Cf),
+                                                                                                                                                                                            CurAd = xa_air_l_st_adepth(St),
+                                                                                                                                                                                            UnwindCnt = al_wrap((CurAd - CatchAd)),
+                                                                                                                                                                                            Pr_11 = xa_air_l_res_to_vars(Vres, CatchMv, St),
+                                                                                                                                                                                            Ur = xa_air_l_unwind_arenas_loop(UnwindCnt, al_car(Pr_11), al_cdr(Pr_11)),
+                                                                                                                                                                                            St1_36 = xa_air_l_emit_catch_exit(al_nth(4, Cf), Vres, al_cdr(Ur)),
+                                                                                                                                                                                            Vargs_1 = xa_air_l_map_vars(al_car(Ur), nil),
+                                                                                                                                                                                            Margs_1 = case (CatchMkeys_1 =:= nil orelse CatchMkeys_1 =:= []) of
+                                                                                                                                                                                                true -> nil;
+                                                                                                                                                                                                false -> xa_air_l_mut_blk_args_keys(CatchMkeys_1, xa_air_l_st_mutvals(St1_36), nil)
+                                                                                                                                                                                            end,
+                                                                                                                                                                                            Jargs_1 = case (Margs_1 =:= nil orelse Margs_1 =:= []) of
+                                                                                                                                                                                                true -> Vargs_1;
+                                                                                                                                                                                                false -> xa_append_fast(Vargs_1, Margs_1)
+                                                                                                                                                                                            end,
+                                                                                                                                                                                            St2_9 = xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', Jblk_13, Jargs_1]], nil, nil), St1_36),
+                                                                                                                                                                                            xa_air_l_cont([term], Rem, St2_9)
+                                                                                                                                                                                    end;
+                                                                                                                                                                                    false -> case (Tag =:= 'raw-struct-p') of
+                                                                                                                                                                                        true -> xa_air_l_emit_raw_struct_p(
+                                                                                                                                                                                            al_nth(1, Vres),
+                                                                                                                                                                                            al_nth(1, Fr),
+                                                                                                                                                                                            al_nth(2, Fr),
+                                                                                                                                                                                            al_nth(3, Fr),
+                                                                                                                                                                                            al_nth(4, Fr),
+                                                                                                                                                                                            al_nth(5, Fr),
+                                                                                                                                                                                            Rem,
+                                                                                                                                                                                            St
+                                                                                                                                                                                        );
+                                                                                                                                                                                        false -> xa_air_l_cont([err, "air-lower: unknown continuation frame"], Rem, St)
+                                                                                                                                                                                    end
+                                                                                                                                                                                end
+                                                                                                                                                                            end
+                                                                                                                                                                        end
                                                                                                                                                                     end
                                                                                                                                                                 end
                                                                                                                                                             end
@@ -10858,9 +11088,25 @@ xa_air_l_cmod_struct_guard_expr(VarSym, Pt, Cmod) ->
                                 'and',
                                 ['__xa_b_vecp', VarSym],
                                 ['__xa_b_fx>=', ['__xa_b_vec-len', VarSym], 1],
-                                ['__xa_b_numberp', ['__xa_b_vec-ref', VarSym, 0]],
-                                ['__xa_b_>=', ['__xa_b_vec-ref', VarSym, 0], Base],
-                                ['__xa_b_<', ['__xa_b_vec-ref', VarSym, 0], (Base + Nvars)]
+                                [
+                                    'let',
+                                    [['__air_tag', ['__xa_b_vec-ref', VarSym, 0]]],
+                                    [
+                                        'or',
+                                        [
+                                            'and',
+                                            ['__xa_fixp', '__air_tag'],
+                                            ['__xa_b_fx>=', '__air_tag', Base],
+                                            ['__xa_b_fx<', '__air_tag', (Base + Nvars)]
+                                        ],
+                                        [
+                                            'and',
+                                            ['__xa_b_numberp', '__air_tag'],
+                                            ['__xa_b_>=', '__air_tag', Base],
+                                            ['__xa_b_<', '__air_tag', (Base + Nvars)]
+                                        ]
+                                    ]
+                                ]
                             ]
                     end;
                     false -> nil
@@ -10950,6 +11196,8 @@ xa_air_l_cmod_guard_reserved_names() ->
         "__xa_b_fxshr",
         "__xa_b_null",
         "__xa_b_error",
+        "__xa_b_fx<",
+        "__xa_fixp",
         "and",
         "or",
         "if",
@@ -14764,7 +15012,7 @@ xa_air_h2l_st_set_subst(St, Subst) ->
         ])
     ).
 
-%% Read the per-function vector shape facts `(vec skip inb hdr-cur hdr-ends idom)`, or nil when disabled.
+%% Read the per-function vector shape facts (`xa-air-h2l-vs-analyze`), or nil when disabled.
 xa_air_h2l_st_vs(St) ->
     al_at(al_at(St, 3), 11).
 
@@ -15067,16 +15315,24 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                             true -> "string";
                                                             false -> case ((Rtn =:= "rt_b_vec") orelse (Rtn =:= "rt_b_vec_set") orelse (Rtn =:= "rt_fbip_vec_set")) of
                                                                 true -> "vec";
-                                                                false -> case ((Rtn =:= "rt_b_len") orelse
-                                                                    (Rtn =:= "rt_b_length") orelse
-                                                                    (Rtn =:= "rt_b_vec_len") orelse
-                                                                    (Rtn =:= "rt_b_string_length") orelse
-                                                                    (Rtn =:= "rt_b_bytes_skip_ws") orelse
-                                                                    (Rtn =:= "rt_b_bytes_scan_atom") orelse
-                                                                    (Rtn =:= "rt_b_bytes_find_byte") orelse
-                                                                    (Rtn =:= "rt_b_bytes_u32_at")) of
-                                                                    true -> "fix";
-                                                                    false -> nil
+                                                                false -> case ((Rtn =:= "rt_b_f64_vec_ref") orelse
+                                                                    ((Rtn =:= "rt_b_at") andalso
+                                                                        (xa_list_len(Args) =:= 3) andalso
+                                                                        al_truthy(xa_air_h2l_op_is_kind_p(al_nth(1, Args), KindMap, "f64-vec")))) of
+                                                                    true -> "f64";
+                                                                    false -> case ((Rtn =:= "rt_b_len") orelse
+                                                                        (Rtn =:= "rt_b_length") orelse
+                                                                        (Rtn =:= "rt_b_i64_vec_len") orelse
+                                                                        (Rtn =:= "rt_b_f64_vec_len") orelse
+                                                                        (Rtn =:= "rt_b_vec_len") orelse
+                                                                        (Rtn =:= "rt_b_string_length") orelse
+                                                                        (Rtn =:= "rt_b_bytes_skip_ws") orelse
+                                                                        (Rtn =:= "rt_b_bytes_scan_atom") orelse
+                                                                        (Rtn =:= "rt_b_bytes_find_byte") orelse
+                                                                        (Rtn =:= "rt_b_bytes_u32_at")) of
+                                                                        true -> "fix";
+                                                                        false -> nil
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -15439,8 +15695,49 @@ xa_air_h2l_mp_cset(Cands, KindMap, Acc) ->
             )
     end.
 
-%% Kind of one edge argument under the current assumption: "fix", 'top (undecided candidate param) or 'none.
-%% Only the fixnum kind is propagated (fixnum literals count); every other kind is treated as unknown.
+%% Canonical name of a kind that edge-based param inference propagates (fixnums, the list family, the vector family,
+%% strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize), else nil. Boxed
+%% `f64` stays out: an `f64` param kind selects the unboxed-loop rewrite.
+xa_air_h2l_mp_kind(K) ->
+    case (K =:= "str") of
+        true -> "string";
+        false -> case (K =:= "sym") of
+            true -> "symbol";
+            false -> case ((K =:= "fix") orelse
+                (K =:= "pair") orelse
+                (K =:= "nil") orelse
+                (K =:= "list") orelse
+                (K =:= "vec") orelse
+                (K =:= "struct") orelse
+                (K =:= "raw-f64-struct") orelse
+                (K =:= "raw-i64-struct") orelse
+                (K =:= "string") orelse
+                (K =:= "symbol") orelse
+                (K =:= "map") orelse
+                (K =:= "i64-vec") orelse
+                (K =:= "f64-vec") orelse
+                (K =:= "f32-vec") orelse
+                (K =:= "i32-vec") orelse
+                (K =:= "u8-vec")) of
+                true -> K;
+                false -> nil
+            end
+        end
+    end.
+
+%% True for the members of the list family (`pair`, `nil`, `list`).
+xa_air_h2l_mp_list_fam_p(K) ->
+    ((K =:= "pair") orelse (K =:= "nil") orelse (K =:= "list")).
+
+%% True for the members of the vector family (every one a tag-5 object with subtag 104, 120 or 152).
+xa_air_h2l_mp_vec_fam_p(K) ->
+    ((K =:= "vec") orelse
+        (K =:= "struct") orelse
+        (K =:= "raw-f64-struct") orelse
+        (K =:= "raw-i64-struct")).
+
+%% Kind of one edge argument under the current assumption: a propagated kind (`xa-air-h2l-mp-kind`; fixnum literals
+%% count as "fix"), 'top (undecided candidate param) or 'none.
 xa_air_h2l_mp_arg_kind(A, KindMap, Cset, Pk) ->
     Tg = xa_air_v_op_tag(A),
     case (Tg =:= 'imm-i') of
@@ -15448,27 +15745,32 @@ xa_air_h2l_mp_arg_kind(A, KindMap, Cset, Pk) ->
             true -> "fix";
             false -> none
         end;
-        false -> case (Tg =:= var) of
-            true -> Vn = xa_air_v_op_arg1(A),
-            K = xa_sb_get_val(Vn, KindMap),
-            case (not (K =:= nil orelse K =:= [])) of
-                true -> case (K =:= "fix") of
-                    true -> "fix";
-                    false -> none
-                end;
-                false -> case al_truthy(xa_sb_has_p(Vn, Pk)) of
-                    true -> xa_sb_get_val(Vn, Pk);
-                    false -> case al_truthy(xa_sb_has_p(Vn, Cset)) of
-                        true -> top;
-                        false -> none
+        false -> case (Tg =:= 'imm-nil') of
+            true -> "nil";
+            false -> case (Tg =:= var) of
+                true -> Vn = xa_air_v_op_arg1(A),
+                K = xa_sb_get_val(Vn, KindMap),
+                case (not (K =:= nil orelse K =:= [])) of
+                    true -> Ck = xa_air_h2l_mp_kind(K),
+                    case (Ck =:= nil orelse Ck =:= []) of
+                        true -> none;
+                        false -> Ck
+                    end;
+                    false -> case al_truthy(xa_sb_has_p(Vn, Pk)) of
+                        true -> xa_sb_get_val(Vn, Pk);
+                        false -> case al_truthy(xa_sb_has_p(Vn, Cset)) of
+                            true -> top;
+                            false -> none
+                        end
                     end
-                end
-            end;
-            false -> none
+                end;
+                false -> none
+            end
         end
     end.
 
-%% Lattice meet: 'top is the identity, 'none absorbs, two different kinds meet to 'none.
+%% Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
+%% family widen to `list` or `vec`, and any other pair is 'none.
 xa_air_h2l_mp_meet(Acc, K) ->
     case (K =:= top) of
         true -> Acc;
@@ -15478,7 +15780,13 @@ xa_air_h2l_mp_meet(Acc, K) ->
                 true -> none;
                 false -> case (Acc =:= K) of
                     true -> Acc;
-                    false -> none
+                    false -> case (al_truthy(xa_air_h2l_mp_list_fam_p(Acc)) andalso al_truthy(xa_air_h2l_mp_list_fam_p(K))) of
+                        true -> "list";
+                        false -> case (al_truthy(xa_air_h2l_mp_vec_fam_p(Acc)) andalso al_truthy(xa_air_h2l_mp_vec_fam_p(K))) of
+                            true -> "vec";
+                            false -> none
+                        end
+                    end
                 end
             end
         end
@@ -15499,7 +15807,8 @@ xa_air_h2l_mp_edges_meet(Edges, J, KindMap, Cset, Pk, Acc) ->
             )
     end.
 
-%% Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> none).
+%% Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
+%% kind -> none).
 xa_air_h2l_mp_update_params(Ps, J, Edges, KindMap, Cset, Pk, Changed) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(Pk, Changed);
@@ -15566,17 +15875,17 @@ xa_air_h2l_mp_merge(Ks, Pk, KindMap) ->
             )
     end.
 
-%% Edge-based fixnum kinds for params of multi-predecessor blocks (loop headers, joins): a param is fix iff every
-%% incoming terminator edge passes a fix value, with params passed around a cycle optimistically assumed fix until
-%% some edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop fixnum tag checks on loop-carried
-%% typed accumulators and counters.
+%% Edge-based kinds for params of multi-predecessor blocks (loop headers, joins): a param gets the join of the kinds
+%% every incoming terminator edge passes, with params passed around a cycle optimistically assumed to agree until some
+%% edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop tag checks on loop-carried typed counters,
+%% accumulators and lists (a `list` param tested non-nil is a pair).
 xa_air_h2l_prop_multi_pred(Blocks, Nb, Sc, KindMap) ->
     Cands = xa_air_h2l_mp_cands(Blocks, 1, Nb, al_car(Sc), al_cdr(Sc), nil),
     Cset = xa_air_h2l_mp_cset(Cands, KindMap, #{}),
     case (al_len(Cset) =:= 0) of
         true -> KindMap;
         false ->
-            Pk = xa_air_h2l_mp_fix(Cands, KindMap, Cset, #{}, al_wrap((al_wrap((2 * al_len(Cset))) + 2))),
+            Pk = xa_air_h2l_mp_fix(Cands, KindMap, Cset, #{}, al_wrap((al_wrap((3 * al_len(Cset))) + 3))),
             xa_air_h2l_mp_merge(maps:keys(Pk), Pk, KindMap)
     end.
 
@@ -16671,6 +16980,268 @@ xa_air_h2l_emit_at_fast(XOp, IOp, ConstK, KnownFix, Dst, St) ->
     Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_b_at"], XOp, IOp], St6),
     St7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr)], Src), al_cdr(Svr)),
     xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St7).
+
+%% Emit the tag-5 and header-subtag `sub` checks on `x-op`, branching to `fail-blk` on a mismatch; returns the state
+%% positioned in the block where both checks passed.
+xa_air_h2l_emit_subtag_guard(XOp, Sub, FailBlk, Src, St) ->
+    Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [XOp], St),
+    Tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wr)], ['imm-i', 7]], al_cdr(Wr)),
+    I5r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr)], ['imm-i', 5]], al_cdr(Tgr)),
+    Brh = xa_air_h2l_fresh_blk(al_cdr(I5r)),
+    St1 = begin
+        _Th1 = al_cdr(Brh),
+        _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(I5r), al_car(Brh), nil, FailBlk, nil, Src), _Th1),
+        xa_air_h2l_open_blk(al_car(Brh), nil, nil, _Th2)
+    end,
+    Hdrr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', -5]], St1),
+    Subr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Hdrr)], ['imm-i', 248]], al_cdr(Hdrr)),
+    Isr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Subr)], ['imm-i', Sub]], al_cdr(Subr)),
+    Brl = xa_air_h2l_fresh_blk(al_cdr(Isr)),
+    _Th1_1 = al_cdr(Brl),
+    _Th2_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Isr), al_car(Brl), nil, FailBlk, nil, Src), _Th1_1),
+    xa_air_h2l_open_blk(al_car(Brl), nil, nil, _Th2_1).
+
+%% Emit the fixnum-tag check on `i-op`, branching to `fail-blk` otherwise; returns the state positioned in the block
+%% where it passed.
+xa_air_h2l_emit_fix_guard(IOp, FailBlk, Src, St) ->
+    Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St),
+    Itr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wir)], ['imm-i', 7]], al_cdr(Wir)),
+    Ifr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Itr)], ['imm-i', 0]], al_cdr(Itr)),
+    Bri = xa_air_h2l_fresh_blk(al_cdr(Ifr)),
+    _Th1 = al_cdr(Bri),
+    _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ifr), al_car(Bri), nil, FailBlk, nil, Src), _Th1),
+    xa_air_h2l_open_blk(al_car(Bri), nil, nil, _Th2).
+
+%% Lower the length of a typed vector or map (`rt_b_len` on a known one, `rt_b_i64_vec_len`, `rt_b_f64_vec_len`) inline
+%% as the element count at +3, the runtime's own formula. Unless `known`, the tag-5/subtag-`sub` check comes first and a
+%% mismatch calls `rtn` (cold) for its result or error.
+xa_air_h2l_emit_tvec_len(XOp, Sub, Known, Rtn, Dst, St) ->
+    case al_truthy(Known) of
+        true ->
+            Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], St),
+            Shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr)], ['imm-i', 3]], al_cdr(Lr)),
+            xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Shr)]], [["tag0", true]], al_cdr(Shr));
+        false ->
+            Src = xa_air_h2l_st_src(St),
+            Brs = xa_air_h2l_fresh_blk(St),
+            Sblk = al_car(Brs),
+            Brj = xa_air_h2l_fresh_blk(al_cdr(Brs)),
+            Jblk = al_car(Brj),
+            St1 = xa_air_h2l_emit_subtag_guard(XOp, Sub, Sblk, Src, al_cdr(Brj)),
+            Lr_1 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], St1),
+            Shr_1 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr_1)], ['imm-i', 3]], al_cdr(Lr_1)),
+            Fwr = xa_air_h2l_emit_fresh_attrs(
+                "val",
+                "l.fix.word",
+                [[var, al_car(Shr_1)]],
+                [["tag0", true]],
+                al_cdr(Shr_1)
+            ),
+            St2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr)], Src), al_cdr(Fwr)),
+            St3 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St2),
+            Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp], St3),
+            St4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr)], Src), al_cdr(Svr)),
+            xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St4)
+    end.
+
+%% Lower an element read of an `f64-vec` (`ek` 'f64) or `i64-vec` ('i64) inline: fixnum index, unsigned bounds check
+%% against the count at +3, raw element load at +11 (the runtime routines' fast path). Every other case calls `rtn`
+%% (cold): an unproven kind (`known` nil) failing the subtag check, a negative or out-of-range index, and an i64 element
+%% outside the fixnum range. An f64 element joins unboxed into `f64-unbox-map`, boxed unless the box is elided.
+xa_air_h2l_emit_tvec_ref(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Dst, Facts, Attrs, St) ->
+    Src = xa_air_h2l_st_src(St),
+    Brs = xa_air_h2l_fresh_blk(St),
+    Sblk = al_car(Brs),
+    Brj = xa_air_h2l_fresh_blk(al_cdr(Brs)),
+    Jblk = al_car(Brj),
+    St1 = case al_truthy(Known) of
+        true -> al_cdr(Brj);
+        false ->
+            xa_air_h2l_emit_subtag_guard(
+                XOp,
+                case (Ek =:= f64) of
+                    true -> 56;
+                    false -> 136
+                end,
+                Sblk,
+                Src,
+                al_cdr(Brj)
+            )
+    end,
+    St2 = case ((not (ConstK =:= nil orelse ConstK =:= [])) orelse al_truthy(KnownFix)) of
+        true -> St1;
+        false -> xa_air_h2l_emit_fix_guard(IOp, Sblk, Src, St1)
+    end,
+    Uir = case (not (ConstK =:= nil orelse ConstK =:= [])) of
+        true -> al_cons(['imm-i', ConstK], St2);
+        false ->
+            Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St2),
+            Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
+            al_cons([var, al_car(Sr)], al_cdr(Sr))
+    end,
+    UiOp = al_car(Uir),
+    Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], al_cdr(Uir)),
+    Bndr = xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr)),
+    Brf = xa_air_h2l_fresh_blk(al_cdr(Bndr)),
+    St3 = begin
+        _Th1 = al_cdr(Brf),
+        _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Bndr), al_car(Brf), nil, Sblk, nil, Src), _Th1),
+        xa_air_h2l_open_blk(al_car(Brf), nil, nil, _Th2)
+    end,
+    Ety = case (Ek =:= f64) of
+        true -> "f64";
+        false -> "i64"
+    end,
+    Er = case (not (ConstK =:= nil orelse ConstK =:= [])) of
+        true -> xa_air_h2l_emit_fresh(Ety, "l.load", [['imm-type', Ety], XOp, ['imm-i', (11 + (8 * ConstK))]], St3);
+        false ->
+            xa_air_h2l_emit_fresh(
+                Ety,
+                "l.loadx",
+                [['imm-type', Ety], XOp, UiOp, ['imm-i', 8], ['imm-i', 11]],
+                St3
+            )
+    end,
+    case (Ek =:= f64) of
+        true ->
+            St4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Er)], Src), al_cdr(Er)),
+            St5 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St4),
+            Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp, IOp], St5),
+            Uvr = xa_air_h2l_emit_fresh(
+                "f64",
+                "call.rt",
+                [['imm-sym', "rt_f64_unbox"], [var, al_car(Svr)]],
+                al_cdr(Svr)
+            ),
+            St6 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Uvr)], Src), al_cdr(Uvr)),
+            Fvr = xa_air_h2l_fresh_val(St6),
+            St7 = xa_air_h2l_open_blk(Jblk, [[al_car(Fvr), "f64", nil]], nil, al_cdr(Fvr)),
+            al_cdr(xa_air_h2l_box_f64_to(al_car(Fvr), Dst, Facts, Attrs, St7));
+        false ->
+            Sxr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Er)], ['imm-i', 3]], al_cdr(Er)),
+            Bxr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Sxr)], ['imm-i', 3]], al_cdr(Sxr)),
+            Okr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Bxr)], [var, al_car(Er)]], al_cdr(Bxr)),
+            Bro = xa_air_h2l_fresh_blk(al_cdr(Okr)),
+            St4_1 = begin
+                _Th1_1 = al_cdr(Bro),
+                _Th2_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Okr), al_car(Bro), nil, Sblk, nil, Src), _Th1_1),
+                xa_air_h2l_open_blk(al_car(Bro), nil, nil, _Th2_1)
+            end,
+            Fwr = xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[var, al_car(Sxr)]], [["tag0", true]], St4_1),
+            St5_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr)], Src), al_cdr(Fwr)),
+            St6_1 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St5_1),
+            Svr_1 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp, IOp], St6_1),
+            St7_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr_1)], Src), al_cdr(Svr_1)),
+            xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St7_1)
+    end.
+
+%% True when argument `j` of an instruction is known to have `kind`: its `kJ` attribute value `ak`, or the kind map
+%% entry of the operand before or after substitution.
+xa_air_h2l_arg_kind_p(J, Ak, OrigArgs, Args, Kmap, Kind) ->
+    case (Ak =:= Kind) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case case (J < xa_list_len(OrigArgs)) of
+                true ->
+                    xa_air_h2l_op_is_kind_p(al_nth(J, OrigArgs), Kmap, Kind);
+                false -> nil
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (J < xa_list_len(Args)) of
+                        true ->
+                            xa_air_h2l_op_is_kind_p(al_nth(J, Args), Kmap, Kind);
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Typed element read lowered by `xa-air-h2l-emit-tvec-ref`: 'f64 or 'i64 for an explicit `f64-vec-ref`/`i64-vec-ref`
+%% or an `at` on a vector known to be an `f64-vec`/`i64-vec`, else nil. The f64 box-elision scan uses it too, so the
+%% reads it lets join unboxed are exactly the ones lowered that way.
+xa_air_h2l_tvec_ref_kind(Cname, Args, OrigArgs, Dsts, Attrs, Kmap, Valtbl) ->
+    case (not ((xa_list_len(Args) =:= 3) andalso
+        (is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts)) andalso
+        (not al_null(al_nth(0, al_car(Dsts)))) andalso
+        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+        (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val"))) of
+        true -> nil;
+        false ->
+            Ak1h = xa_air_v_get_attr(Attrs, "k1"),
+            Ak1 = case (Ak1h =:= nil orelse Ak1h =:= []) of
+                true -> nil;
+                false -> al_cdr(Ak1h)
+            end,
+            case (Cname =:= "rt_b_f64_vec_ref") of
+                true -> f64;
+                false -> case (Cname =:= "rt_b_i64_vec_ref") of
+                    true -> i64;
+                    false -> case (not (Cname =:= "rt_b_at")) of
+                        true -> nil;
+                        false -> case al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64-vec")) of
+                            true -> f64;
+                            false -> case al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "i64-vec")) of
+                                true -> i64;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Header subtag of a typed vector or map kind whose length `rt_b_len` reads at +3, else nil.
+xa_air_h2l_tlen_subtag(K) ->
+    case (K =:= "i64-vec") of
+        true -> 136;
+        false -> case (K =:= "f64-vec") of
+            true -> 56;
+            false -> case (K =:= "f32-vec") of
+                true -> 88;
+                false -> case (K =:= "i32-vec") of
+                    true -> 184;
+                    false -> case (K =:= "u8-vec") of
+                        true -> 248;
+                        false -> case (K =:= "map") of
+                            true -> 168;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Proven typed vector or map kind (`xa-air-h2l-tlen-subtag`) of argument `j`, else nil.
+xa_air_h2l_arg_tlen_kind(J, Ak, OrigArgs, Args, Kmap) ->
+    Oa = case (J < xa_list_len(OrigArgs)) of
+        true -> al_nth(J, OrigArgs);
+        false -> nil
+    end,
+    A = case (J < xa_list_len(Args)) of
+        true -> al_nth(J, Args);
+        false -> nil
+    end,
+    Ko = case ((not (Oa =:= nil orelse Oa =:= [])) andalso (xa_air_v_op_tag(Oa) =:= var)) of
+        true -> xa_sb_get_val(xa_air_v_op_arg1(Oa), Kmap);
+        false -> nil
+    end,
+    Ka = case ((not (A =:= nil orelse A =:= [])) andalso (xa_air_v_op_tag(A) =:= var)) of
+        true -> xa_sb_get_val(xa_air_v_op_arg1(A), Kmap);
+        false -> nil
+    end,
+    case (not al_null(xa_air_h2l_tlen_subtag(Ak))) of
+        true -> Ak;
+        false -> case (not al_null(xa_air_h2l_tlen_subtag(Ko))) of
+            true -> Ko;
+            false -> case (not al_null(xa_air_h2l_tlen_subtag(Ka))) of
+                true -> Ka;
+                false -> nil
+            end
+        end
+    end.
 
 %% Lower `(nth k lst)` for a constant 0 <= k <= 3 inline: k pair-guarded cdr steps then a pair-guarded car, any
 %% non-pair yielding nil, exactly rt_b_nth's walk for a non-negative fixnum index; no allocation or call.
@@ -18021,171 +18592,190 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
     St0 = xa_air_h2l_st_set_src(St, Src),
     case al_truthy(xa_air_h2l_vs_skip_p(Dsts, St0)) of
         true -> St0;
-        false -> case (((al_len(Op) >= 2) andalso (al_at(Op, 0) =:= 108) andalso (al_at(Op, 1) =:= 46)) orelse
-            (Op =:= "h.const") orelse
-            (Op =:= "call") orelse
-            (Op =:= "call.clo")) of
-            true -> xa_air_h2l_emit_inst(
-                case (Args =:= OrigArgs) of
-                    true -> Ins;
-                    false -> xa_air_mk_inst(Dsts, Op0, Args, Facts, Src, Attrs)
-                end,
+        false -> case (not al_null(xa_air_h2l_vs_cmp_known(Dsts, St0))) of
+            true -> xa_air_h2l_emit_dst(
+                al_car(al_car(Dsts)),
+                "b1",
+                "l.eq",
+                [
+                    ['imm-i', 0],
+                    [
+                        'imm-i',
+                        case (xa_air_h2l_vs_cmp_known(Dsts, St0) =:= true) of
+                            true -> 0;
+                            false -> 1
+                        end
+                    ]
+                ],
+                nil,
                 St0
             );
-            false -> case (Op =:= "h.refine") of
-                true -> A0 = al_nth(0, Args),
-                case (xa_air_v_op_tag(A0) =:= var) of
-                    true -> St0;
-                    false ->
-                        D0ty = case (is_list(Dsts) andalso Dsts =/= []) of
-                            true -> xa_air_v_dst_type(al_car(Dsts));
-                            false -> nil
-                        end,
-                        Ty = case (D0ty =:= nil orelse D0ty =:= []) of
-                            true -> "val";
-                            false -> D0ty
-                        end,
-                        case (Ty =:= "i64") of
-                            true -> xa_air_h2l_emit_facts(Dsts, "l.add", [A0, ['imm-i', 0]], Facts, Attrs, St0);
-                            false -> xa_air_h2l_emit_facts(Dsts, "h.const", [A0], Facts, Attrs, St0)
-                        end
-                end;
-                false -> case (Op =:= "h.check") of
-                    true -> Kind = xa_air_v_op_arg1(al_nth(0, Args)),
-                    XOp = al_nth(1, Args),
-                    IsVar = (xa_air_v_op_tag(XOp) =:= var),
-                    Imr = case al_truthy(IsVar) of
-                        true -> al_cons(nil, St0);
-                        false -> xa_air_h2l_emit_fresh("val", "h.const", [XOp], St0)
+            false -> case (((al_len(Op) >= 2) andalso (al_at(Op, 0) =:= 108) andalso (al_at(Op, 1) =:= 46)) orelse
+                (Op =:= "h.const") orelse
+                (Op =:= "call") orelse
+                (Op =:= "call.clo")) of
+                true -> xa_air_h2l_emit_inst(
+                    case (Args =:= OrigArgs) of
+                        true -> Ins;
+                        false -> xa_air_mk_inst(Dsts, Op0, Args, Facts, Src, Attrs)
                     end,
-                    ChkOp = case al_truthy(IsVar) of
-                        true -> XOp;
-                        false -> [var, al_car(Imr)]
-                    end,
-                    Ir = xa_air_h2l_emit_is(Kind, ChkOp, nil, al_cdr(Imr)),
-                    Cvar = al_car(Ir),
-                    Bro = xa_air_h2l_fresh_blk(al_cdr(Ir)),
-                    Oblk = al_car(Bro),
-                    I64P = (Kind =:= "fix"),
-                    Brt = case al_truthy(I64P) of
-                        true -> xa_air_h2l_fresh_blk(al_cdr(Bro));
-                        false -> xa_air_h2l_ensure_type_trap_blk("type", Src, al_cdr(Bro))
-                    end,
-                    Tblk = al_car(Brt),
-                    St1 = case al_truthy(I64P) of
-                        true ->
-                            _Th1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(Cvar, Oblk, nil, Tblk, nil, Src), al_cdr(Brt)),
-                            _Th2 = xa_air_h2l_emit_trap_blk_val(Tblk, "i64", ChkOp, Src, _Th1),
-                            xa_air_h2l_open_blk(Oblk, nil, nil, _Th2);
+                    St0
+                );
+                false -> case (Op =:= "h.refine") of
+                    true -> A0 = al_nth(0, Args),
+                    case (xa_air_v_op_tag(A0) =:= var) of
+                        true -> St0;
                         false ->
-                            _Th1_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(Cvar, Oblk, nil, Tblk, nil, Src), al_cdr(Brt)),
-                            _Th2_1 = xa_air_h2l_finish_local_trap_blk("type", Tblk, Src, _Th1_1),
-                            xa_air_h2l_open_blk(Oblk, nil, nil, _Th2_1)
-                    end,
-                    case al_truthy(IsVar) of
-                        true -> St1;
-                        false -> xa_air_h2l_emit_facts(Dsts, "h.const", [XOp], Facts, Attrs, St1)
+                            D0ty = case (is_list(Dsts) andalso Dsts =/= []) of
+                                true -> xa_air_v_dst_type(al_car(Dsts));
+                                false -> nil
+                            end,
+                            Ty = case (D0ty =:= nil orelse D0ty =:= []) of
+                                true -> "val";
+                                false -> D0ty
+                            end,
+                            case (Ty =:= "i64") of
+                                true -> xa_air_h2l_emit_facts(Dsts, "l.add", [A0, ['imm-i', 0]], Facts, Attrs, St0);
+                                false -> xa_air_h2l_emit_facts(Dsts, "h.const", [A0], Facts, Attrs, St0)
+                            end
                     end;
-                    false -> case (Op =:= "h.null?") of
-                        true -> Dst = case (is_list(Dsts) andalso Dsts =/= []) of
-                            true -> al_nth(0, al_car(Dsts));
-                            false -> nil
+                    false -> case (Op =:= "h.check") of
+                        true -> Kind = xa_air_v_op_arg1(al_nth(0, Args)),
+                        XOp = al_nth(1, Args),
+                        IsVar = (xa_air_v_op_tag(XOp) =:= var),
+                        Imr = case al_truthy(IsVar) of
+                            true -> al_cons(nil, St0);
+                            false -> xa_air_h2l_emit_fresh("val", "h.const", [XOp], St0)
                         end,
-                        Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(0, Args)], St0),
-                        xa_air_h2l_emit_dst(Dst, "b1", "l.eq", [[var, al_car(Wr)], ['imm-i', 7]], Attrs, al_cdr(Wr));
-                        false -> case ((Op =:= "h.eq") orelse (Op =:= "h.ne")) of
-                            true -> Dst_1 = case (is_list(Dsts) andalso Dsts =/= []) of
+                        ChkOp = case al_truthy(IsVar) of
+                            true -> XOp;
+                            false -> [var, al_car(Imr)]
+                        end,
+                        Ir = xa_air_h2l_emit_is(Kind, ChkOp, nil, al_cdr(Imr)),
+                        Cvar = al_car(Ir),
+                        Bro = xa_air_h2l_fresh_blk(al_cdr(Ir)),
+                        Oblk = al_car(Bro),
+                        I64P = (Kind =:= "fix"),
+                        Brt = case al_truthy(I64P) of
+                            true -> xa_air_h2l_fresh_blk(al_cdr(Bro));
+                            false -> xa_air_h2l_ensure_type_trap_blk("type", Src, al_cdr(Bro))
+                        end,
+                        Tblk = al_car(Brt),
+                        St1 = case al_truthy(I64P) of
+                            true ->
+                                _Th1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(Cvar, Oblk, nil, Tblk, nil, Src), al_cdr(Brt)),
+                                _Th2 = xa_air_h2l_emit_trap_blk_val(Tblk, "i64", ChkOp, Src, _Th1),
+                                xa_air_h2l_open_blk(Oblk, nil, nil, _Th2);
+                            false ->
+                                _Th1_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(Cvar, Oblk, nil, Tblk, nil, Src), al_cdr(Brt)),
+                                _Th2_1 = xa_air_h2l_finish_local_trap_blk("type", Tblk, Src, _Th1_1),
+                                xa_air_h2l_open_blk(Oblk, nil, nil, _Th2_1)
+                        end,
+                        case al_truthy(IsVar) of
+                            true -> St1;
+                            false -> xa_air_h2l_emit_facts(Dsts, "h.const", [XOp], Facts, Attrs, St1)
+                        end;
+                        false -> case (Op =:= "h.null?") of
+                            true -> Dst = case (is_list(Dsts) andalso Dsts =/= []) of
                                 true -> al_nth(0, al_car(Dsts));
                                 false -> nil
                             end,
-                            Lcmp = case (Op =:= "h.eq") of
-                                true -> "l.eq";
-                                false -> "l.ne"
-                            end,
-                            Ar = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(0, Args)], St0),
-                            Br = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(1, Args)], al_cdr(Ar)),
-                            xa_air_h2l_emit_dst(Dst_1, "b1", Lcmp, [[var, al_car(Ar)], [var, al_car(Br)]], Attrs, al_cdr(Br));
-                            false -> case (Op =:= "h.is") of
-                                true -> Dst_2 = case (is_list(Dsts) andalso Dsts =/= []) of
+                            Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(0, Args)], St0),
+                            xa_air_h2l_emit_dst(Dst, "b1", "l.eq", [[var, al_car(Wr)], ['imm-i', 7]], Attrs, al_cdr(Wr));
+                            false -> case ((Op =:= "h.eq") orelse (Op =:= "h.ne")) of
+                                true -> Dst_1 = case (is_list(Dsts) andalso Dsts =/= []) of
                                     true -> al_nth(0, al_car(Dsts));
                                     false -> nil
                                 end,
-                                Kind_1 = xa_air_v_op_arg1(al_nth(0, Args)),
-                                XOp_1 = al_nth(1, Args),
-                                al_cdr(xa_air_h2l_emit_is(Kind_1, XOp_1, Dst_2, St0));
-                                false -> case (Op =:= "h.cons") of
-                                    true -> xa_air_h2l_emit_cons(
-                                        al_nth(0, Args),
-                                        al_nth(1, Args),
-                                        case (is_list(Dsts) andalso Dsts =/= []) of
-                                            true -> al_nth(0, al_car(Dsts));
-                                            false -> nil
-                                        end,
-                                        Facts,
-                                        Attrs,
-                                        St0
-                                    );
-                                    false -> case (Op =:= "h.equal") of
-                                        true -> Dst_3 = case (is_list(Dsts) andalso Dsts =/= []) of
-                                            true -> al_nth(0, al_car(Dsts));
-                                            false -> nil
-                                        end,
-                                        HasA0 = (is_list(Args) andalso Args =/= []),
-                                        HasA1 = case al_truthy(HasA0) of true -> al_pairp(al_cdr(Args)); false -> nil end,
-                                        Dkm = xa_air_h2l_st_dkmap(St0),
-                                        Kb1 = case al_truthy(HasA1) of
-                                            true -> xa_air_h2l_eqv_imm_bits(al_nth(1, Args), Valtbl, Blocks);
-                                            false -> nil
-                                        end,
-                                        Kb0 = case ((Kb1 =:= nil orelse Kb1 =:= []) andalso al_truthy(HasA0)) of
-                                            true -> xa_air_h2l_eqv_imm_bits(al_nth(0, Args), Valtbl, Blocks);
-                                            false -> nil
-                                        end,
-                                        S1 = case al_truthy(HasA1) of
-                                            true -> xa_air_h2l_short_str_const(al_nth(1, Args), Valtbl, Blocks, Dkm);
-                                            false -> nil
-                                        end,
-                                        S0 = case ((S1 =:= nil orelse S1 =:= []) andalso al_truthy(HasA0)) of
-                                            true -> xa_air_h2l_short_str_const(al_nth(0, Args), Valtbl, Blocks, Dkm);
-                                            false -> nil
-                                        end,
-                                        case ((not (Kb1 =:= nil orelse Kb1 =:= [])) andalso
-                                            al_truthy(HasA0) andalso
-                                            (xa_air_v_op_tag(al_nth(0, Args)) =:= var)) of
-                                            true -> Wr_1 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(0, Args)], St0),
-                                            xa_air_h2l_emit_dst(Dst_3, "b1", "l.eq", [[var, al_car(Wr_1)], ['imm-i', Kb1]], Attrs, al_cdr(Wr_1));
-                                            false -> case ((not (Kb0 =:= nil orelse Kb0 =:= [])) andalso
-                                                al_truthy(HasA1) andalso
-                                                (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
-                                                true -> Wr_2 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(1, Args)], St0),
-                                                xa_air_h2l_emit_dst(Dst_3, "b1", "l.eq", [[var, al_car(Wr_2)], ['imm-i', Kb0]], Attrs, al_cdr(Wr_2));
-                                                false -> case ((not (S1 =:= nil orelse S1 =:= [])) andalso
-                                                    al_truthy(HasA0) andalso
-                                                    (xa_air_v_op_tag(al_nth(0, Args)) =:= var)) of
-                                                    true -> xa_air_h2l_emit_equal_str(al_nth(0, Args), S1, Dst_3, St0);
-                                                    false -> case ((not (S0 =:= nil orelse S0 =:= [])) andalso
-                                                        al_truthy(HasA1) andalso
-                                                        (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
-                                                        true -> xa_air_h2l_emit_equal_str(al_nth(1, Args), S0, Dst_3, St0);
-                                                        false -> Srr = xa_air_h2l_emit_fresh("val", "call.rt", al_cons(['imm-sym', "rt_b_equal"], Args), St0),
-                                                        Swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[var, al_car(Srr)]], al_cdr(Srr)),
-                                                        xa_air_h2l_emit_dst(Dst_3, "b1", "l.ne", [[var, al_car(Swr)], ['imm-i', 7]], Attrs, al_cdr(Swr))
+                                Lcmp = case (Op =:= "h.eq") of
+                                    true -> "l.eq";
+                                    false -> "l.ne"
+                                end,
+                                Ar = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(0, Args)], St0),
+                                Br = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(1, Args)], al_cdr(Ar)),
+                                xa_air_h2l_emit_dst(Dst_1, "b1", Lcmp, [[var, al_car(Ar)], [var, al_car(Br)]], Attrs, al_cdr(Br));
+                                false -> case (Op =:= "h.is") of
+                                    true -> Dst_2 = case (is_list(Dsts) andalso Dsts =/= []) of
+                                        true -> al_nth(0, al_car(Dsts));
+                                        false -> nil
+                                    end,
+                                    Kind_1 = xa_air_v_op_arg1(al_nth(0, Args)),
+                                    XOp_1 = al_nth(1, Args),
+                                    al_cdr(xa_air_h2l_emit_is(Kind_1, XOp_1, Dst_2, St0));
+                                    false -> case (Op =:= "h.cons") of
+                                        true -> xa_air_h2l_emit_cons(
+                                            al_nth(0, Args),
+                                            al_nth(1, Args),
+                                            case (is_list(Dsts) andalso Dsts =/= []) of
+                                                true -> al_nth(0, al_car(Dsts));
+                                                false -> nil
+                                            end,
+                                            Facts,
+                                            Attrs,
+                                            St0
+                                        );
+                                        false -> case (Op =:= "h.equal") of
+                                            true -> Dst_3 = case (is_list(Dsts) andalso Dsts =/= []) of
+                                                true -> al_nth(0, al_car(Dsts));
+                                                false -> nil
+                                            end,
+                                            HasA0 = (is_list(Args) andalso Args =/= []),
+                                            HasA1 = case al_truthy(HasA0) of true -> al_pairp(al_cdr(Args)); false -> nil end,
+                                            Dkm = xa_air_h2l_st_dkmap(St0),
+                                            Kb1 = case al_truthy(HasA1) of
+                                                true -> xa_air_h2l_eqv_imm_bits(al_nth(1, Args), Valtbl, Blocks);
+                                                false -> nil
+                                            end,
+                                            Kb0 = case ((Kb1 =:= nil orelse Kb1 =:= []) andalso al_truthy(HasA0)) of
+                                                true -> xa_air_h2l_eqv_imm_bits(al_nth(0, Args), Valtbl, Blocks);
+                                                false -> nil
+                                            end,
+                                            S1 = case al_truthy(HasA1) of
+                                                true -> xa_air_h2l_short_str_const(al_nth(1, Args), Valtbl, Blocks, Dkm);
+                                                false -> nil
+                                            end,
+                                            S0 = case ((S1 =:= nil orelse S1 =:= []) andalso al_truthy(HasA0)) of
+                                                true -> xa_air_h2l_short_str_const(al_nth(0, Args), Valtbl, Blocks, Dkm);
+                                                false -> nil
+                                            end,
+                                            case ((not (Kb1 =:= nil orelse Kb1 =:= [])) andalso
+                                                al_truthy(HasA0) andalso
+                                                (xa_air_v_op_tag(al_nth(0, Args)) =:= var)) of
+                                                true -> Wr_1 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(0, Args)], St0),
+                                                xa_air_h2l_emit_dst(Dst_3, "b1", "l.eq", [[var, al_car(Wr_1)], ['imm-i', Kb1]], Attrs, al_cdr(Wr_1));
+                                                false -> case ((not (Kb0 =:= nil orelse Kb0 =:= [])) andalso
+                                                    al_truthy(HasA1) andalso
+                                                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
+                                                    true -> Wr_2 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [al_nth(1, Args)], St0),
+                                                    xa_air_h2l_emit_dst(Dst_3, "b1", "l.eq", [[var, al_car(Wr_2)], ['imm-i', Kb0]], Attrs, al_cdr(Wr_2));
+                                                    false -> case ((not (S1 =:= nil orelse S1 =:= [])) andalso
+                                                        al_truthy(HasA0) andalso
+                                                        (xa_air_v_op_tag(al_nth(0, Args)) =:= var)) of
+                                                        true -> xa_air_h2l_emit_equal_str(al_nth(0, Args), S1, Dst_3, St0);
+                                                        false -> case ((not (S0 =:= nil orelse S0 =:= [])) andalso
+                                                            al_truthy(HasA1) andalso
+                                                            (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
+                                                            true -> xa_air_h2l_emit_equal_str(al_nth(1, Args), S0, Dst_3, St0);
+                                                            false -> Srr = xa_air_h2l_emit_fresh("val", "call.rt", al_cons(['imm-sym', "rt_b_equal"], Args), St0),
+                                                            Swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[var, al_car(Srr)]], al_cdr(Srr)),
+                                                            xa_air_h2l_emit_dst(Dst_3, "b1", "l.ne", [[var, al_car(Swr)], ['imm-i', 7]], Attrs, al_cdr(Swr))
+                                                        end
                                                     end
                                                 end
+                                            end;
+                                            false -> case ((Op =:= "h.vec.new") andalso (xa_list_len(Args) =< 12)) of
+                                                true -> xa_air_h2l_emit_vec_new(
+                                                    Args,
+                                                    case (is_list(Dsts) andalso Dsts =/= []) of
+                                                        true -> al_nth(0, al_car(Dsts));
+                                                        false -> nil
+                                                    end,
+                                                    Facts,
+                                                    Attrs,
+                                                    St0
+                                                );
+                                                false -> xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, Blocks, St0)
                                             end
-                                        end;
-                                        false -> case ((Op =:= "h.vec.new") andalso (xa_list_len(Args) =< 12)) of
-                                            true -> xa_air_h2l_emit_vec_new(
-                                                Args,
-                                                case (is_list(Dsts) andalso Dsts =/= []) of
-                                                    true -> al_nth(0, al_car(Dsts));
-                                                    false -> nil
-                                                end,
-                                                Facts,
-                                                Attrs,
-                                                St0
-                                            );
-                                            false -> xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, Blocks, St0)
                                         end
                                     end
                                 end
@@ -18362,7 +18952,8 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                 St0
                             );
                             false -> case ((Op =:= "h.car") orelse (Op =:= "h.cdr")) of
-                                true -> Kp = case (Ak0 =:= "pair") of
+                                true -> Nn = (not al_null(xa_air_v_get_attr(Attrs, "non-nil"))),
+                                Kp = case (Ak0 =:= "pair") of
                                     AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                     _ ->
                                         case case (is_list(OrigArgs) andalso OrigArgs =/= []) of
@@ -18372,14 +18963,37 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                         end of
                                             AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                             _ ->
-                                                case al_truthy(HasA0) of
+                                                case case al_truthy(HasA0) of
                                                     true ->
                                                         xa_air_h2l_op_is_kind_p(al_nth(0, Args), Kmap, "pair");
                                                     false -> nil
+                                                end of
+                                                    AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                    _ ->
+                                                        case al_truthy(Nn) of
+                                                            true ->
+                                                                case (Ak0 =:= "list") of
+                                                                    AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                    _ ->
+                                                                        case case (is_list(OrigArgs) andalso OrigArgs =/= []) of
+                                                                            true ->
+                                                                                xa_air_h2l_op_is_kind_p(al_nth(0, OrigArgs), Kmap, "list");
+                                                                            false -> nil
+                                                                        end of
+                                                                            AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                            _ ->
+                                                                                case al_truthy(HasA0) of
+                                                                                    true ->
+                                                                                        xa_air_h2l_op_is_kind_p(al_nth(0, Args), Kmap, "list");
+                                                                                    false -> nil
+                                                                                end
+                                                                        end
+                                                                end;
+                                                            false -> nil
+                                                        end
                                                 end
                                         end
                                 end,
-                                Nn = (not al_null(xa_air_v_get_attr(Attrs, "non-nil"))),
                                 xa_air_h2l_emit_car_cdr(
                                     case (Op =:= "h.car") of
                                         true -> 7;
@@ -18394,24 +19008,24 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                 false -> case (Op =:= "h.vec.len") of
                                     true -> Kvn = xa_air_h2l_known_vec_new_p(al_nth(0, Args), Valtbl),
                                     Kv = case Kvn of
-                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                                         _ ->
                                             case (Ak0 =:= "vec") of
-                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
                                                 _ ->
                                                     case case (is_list(OrigArgs) andalso OrigArgs =/= []) of
                                                         true ->
                                                             xa_air_h2l_op_is_kind_p(al_nth(0, OrigArgs), Kmap, "vec");
                                                         false -> nil
                                                     end of
-                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                        AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
                                                         _ ->
                                                             case case al_truthy(HasA0) of
                                                                 true ->
                                                                     xa_air_h2l_op_is_kind_p(al_nth(0, Args), Kmap, "vec");
                                                                 false -> nil
                                                             end of
-                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
                                                                 _ ->
                                                                     case al_truthy(HasA0) of
                                                                         true ->
@@ -18427,24 +19041,24 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                         true -> IsI64 = (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "i64"),
                                         Kvn_1 = xa_air_h2l_known_vec_new_p(al_nth(0, Args), Valtbl),
                                         Kv_1 = case Kvn_1 of
-                                            AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                            AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
                                             _ ->
                                                 case (Ak0 =:= "vec") of
-                                                    AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                    AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
                                                     _ ->
                                                         case case (is_list(OrigArgs) andalso OrigArgs =/= []) of
                                                             true ->
                                                                 xa_air_h2l_op_is_kind_p(al_nth(0, OrigArgs), Kmap, "vec");
                                                             false -> nil
                                                         end of
-                                                            AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                            AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
                                                             _ ->
                                                                 case case al_truthy(HasA0) of
                                                                     true ->
                                                                         xa_air_h2l_op_is_kind_p(al_nth(0, Args), Kmap, "vec");
                                                                     false -> nil
                                                                 end of
-                                                                    AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                    AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
                                                                     _ ->
                                                                         case al_truthy(HasA0) of
                                                                             true ->
@@ -18459,14 +19073,14 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                         xa_air_h2l_emit_vec_ref(al_nth(0, Args), al_nth(1, Args), IsI64, Kfix1, Kvn_1, Kv_1, Ck, Dst, St0);
                                         false -> case (Op =:= "h.str.len") of
                                             true -> Ks = case (Ak0 =:= "string") of
-                                                AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
                                                 _ ->
                                                     case case (is_list(OrigArgs) andalso OrigArgs =/= []) of
                                                         true ->
                                                             xa_air_h2l_op_is_kind_p(al_nth(0, OrigArgs), Kmap, "string");
                                                         false -> nil
                                                     end of
-                                                        AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
                                                         _ ->
                                                             case al_truthy(HasA0) of
                                                                 true ->
@@ -18478,14 +19092,14 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                             xa_air_h2l_emit_str_len(al_nth(0, Args), Dst, Ks, St0);
                                             false -> case (Op =:= "h.str.byte") of
                                                 true -> Ks_1 = case (Ak0 =:= "string") of
-                                                    AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                    AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
                                                     _ ->
                                                         case case (is_list(OrigArgs) andalso OrigArgs =/= []) of
                                                             true ->
                                                                 xa_air_h2l_op_is_kind_p(al_nth(0, OrigArgs), Kmap, "string");
                                                             false -> nil
                                                         end of
-                                                            AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                            AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
                                                             _ ->
                                                                 case al_truthy(HasA0) of
                                                                     true ->
@@ -18503,14 +19117,14 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                                             al_truthy(xa_air_h2l_op_is_kind_p(al_nth(0, OrigArgs), Kmap, "map"))) orelse
                                                         (al_truthy(HasA0) andalso al_truthy(xa_air_h2l_op_is_kind_p(al_nth(0, Args), Kmap, "map"))))) of
                                                     true -> Ksym = case (Ak1 =:= "symbol") of
-                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                        AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
                                                         _ ->
                                                             case case (is_list(OrigArgs) andalso OrigArgs =/= []) of
                                                                 true ->
                                                                     case al_pairp(al_cdr(OrigArgs)) of
                                                                         true ->
                                                                             case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "symbol") of
-                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
                                                                                 _ ->
                                                                                     xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "sym")
                                                                             end;
@@ -18518,12 +19132,12 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                                                     end;
                                                                 false -> nil
                                                             end of
-                                                                AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
                                                                 _ ->
                                                                     case al_truthy(HasA1) of
                                                                         true ->
                                                                             case xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "symbol") of
-                                                                                AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
                                                                                 _ ->
                                                                                     xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "sym")
                                                                             end;
@@ -18549,14 +19163,14 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                                             (xa_air_v_op_type(al_nth(0, Args), Valtbl) =:= "val") andalso
                                                             (D0ty =:= "f64")) of
                                                             true -> Kf = case (Ak0 =:= "f64") of
-                                                                AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
                                                                 _ ->
                                                                     case case (is_list(OrigArgs) andalso OrigArgs =/= []) of
                                                                         true ->
                                                                             xa_air_h2l_op_is_kind_p(al_nth(0, OrigArgs), Kmap, "f64");
                                                                         false -> nil
                                                                     end of
-                                                                        AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                                                                        AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
                                                                         _ ->
                                                                             case al_truthy(HasA0) of
                                                                                 true ->
@@ -18576,261 +19190,326 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                                                 true -> Cname = al_str(xa_air_v_op_arg1(al_nth(0, Args))),
                                                                 Blop = xa_air_h2l_f64_bin_lop(Cname),
                                                                 Cpred = xa_air_h2l_f64_cmp_pred(Cname),
+                                                                Tvk0 = xa_air_h2l_tvec_ref_kind(Cname, Args, OrigArgs, Dsts, Attrs, Kmap, Valtbl),
+                                                                Tvk = case ((Tvk0 =:= nil orelse Tvk0 =:= []) andalso
+                                                                    (not (Dst =:= nil orelse Dst =:= [])) andalso
+                                                                    (xa_list_len(Args) =:= 3) andalso
+                                                                    ((Cname =:= "rt_b_at") orelse (Cname =:= "rt_b_f64_vec_ref")) andalso
+                                                                    al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St0)))) of
+                                                                    true -> f64;
+                                                                    false -> Tvk0
+                                                                end,
                                                                 case ((Cname =:= "rt_b_numberp") andalso
                                                                     (xa_list_len(Args) =:= 2) andalso
                                                                     (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
                                                                     true -> xa_air_h2l_emit_numberp(al_nth(1, Args), Dst, St0);
-                                                                    false -> case ((Cname =:= "rt_b_len") andalso
+                                                                    false -> case (((Cname =:= "rt_b_i64_vec_len") orelse (Cname =:= "rt_b_f64_vec_len")) andalso
                                                                         (xa_list_len(Args) =:= 2) andalso
-                                                                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-                                                                        true -> A0 = al_nth(1, Args),
-                                                                        Oa0 = case ((is_list(OrigArgs) andalso OrigArgs =/= []) andalso al_pairp(al_cdr(OrigArgs))) of
-                                                                            true -> al_nth(1, OrigArgs);
-                                                                            false -> A0
+                                                                        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                                                                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                                                        (not (Dst =:= nil orelse Dst =:= []))) of
+                                                                        true -> Kd = case (Cname =:= "rt_b_i64_vec_len") of
+                                                                            true -> "i64-vec";
+                                                                            false -> "f64-vec"
                                                                         end,
-                                                                        Ks_2 = case (Ak1 =:= "string") of
-                                                                            AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
-                                                                            _ ->
-                                                                                case xa_air_h2l_op_is_kind_p(Oa0, Kmap, "string") of
-                                                                                    AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
-                                                                                    _ ->
-                                                                                        case xa_air_h2l_op_is_kind_p(Oa0, Kmap, "str") of
-                                                                                            AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
-                                                                                            _ ->
-                                                                                                case xa_air_h2l_op_is_kind_p(A0, Kmap, "string") of
-                                                                                                    AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
-                                                                                                    _ ->
-                                                                                                        xa_air_h2l_op_is_kind_p(A0, Kmap, "str")
-                                                                                                end
+                                                                        xa_air_h2l_emit_tvec_len(
+                                                                            al_nth(1, Args),
+                                                                            xa_air_h2l_tlen_subtag(Kd),
+                                                                            xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, Kd),
+                                                                            Cname,
+                                                                            Dst,
+                                                                            St0
+                                                                        );
+                                                                        false -> case (not (Tvk =:= nil orelse Tvk =:= [])) of
+                                                                            true -> A1 = al_nth(2, Args),
+                                                                            C2 = xa_air_h2l_const_fixnum(A1, Valtbl, Blocks),
+                                                                            Kf2 = case (Ak2 =:= "fix") of
+                                                                                AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
+                                                                                _ ->
+                                                                                    case (not (C2 =:= nil orelse C2 =:= [])) of
+                                                                                        AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
+                                                                                        _ ->
+                                                                                            case xa_air_h2l_op_is_kind_p(A1, Kmap, "fix") of
+                                                                                                AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
+                                                                                                _ ->
+                                                                                                    xa_air_h2l_op_known_fix_p(A1, Valtbl, Blocks)
+                                                                                            end
+                                                                                    end
+                                                                            end,
+                                                                            Ck_2 = xa_air_h2l_const_nonneg_idx(A1, nil, C2, 268435454),
+                                                                            Known = case (Cname =:= "rt_b_at") of
+                                                                                true -> (not (Tvk0 =:= nil orelse Tvk0 =:= []));
+                                                                                false ->
+                                                                                    xa_air_h2l_arg_kind_p(
+                                                                                        1,
+                                                                                        Ak1,
+                                                                                        OrigArgs,
+                                                                                        Args,
+                                                                                        Kmap,
+                                                                                        case (Tvk =:= f64) of
+                                                                                            true -> "f64-vec";
+                                                                                            false -> "i64-vec"
                                                                                         end
-                                                                                end
-                                                                        end,
-                                                                        Kvn_2 = xa_air_h2l_known_vec_new_p(A0, Valtbl),
-                                                                        Kv_2 = case Kvn_2 of
-                                                                            AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
-                                                                            _ ->
-                                                                                case (Ak1 =:= "vec") of
-                                                                                    AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
-                                                                                    _ ->
-                                                                                        case xa_air_h2l_op_is_kind_p(Oa0, Kmap, "vec") of
-                                                                                            AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
-                                                                                            _ ->
-                                                                                                case xa_air_h2l_op_is_kind_p(A0, Kmap, "vec") of
-                                                                                                    AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
-                                                                                                    _ ->
-                                                                                                        (not al_null(xa_air_h2l_vs_hdr_get(A0, St0)))
-                                                                                                end
-                                                                                        end
-                                                                                end
-                                                                        end,
-                                                                        case al_truthy(Ks_2) of
-                                                                            true -> xa_air_h2l_emit_str_len(A0, Dst, true, St0);
-                                                                            false -> case al_truthy(Kv_2) of
-                                                                                true -> xa_air_h2l_emit_vec_len(A0, Dst, Kvn_2, true, St0);
-                                                                                false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
-                                                                            end
-                                                                        end;
-                                                                        false -> case ((Cname =:= "rt_b_nth") andalso
-                                                                            (xa_list_len(Args) =:= 3) andalso
-                                                                            (xa_air_v_op_tag(al_nth(2, Args)) =:= var) andalso
-                                                                            (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
-                                                                            al_truthy(begin
-                                                                                C = xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks),
-                                                                                ((is_list(C) andalso C =/= []) andalso (al_cdr(C) >= 0) andalso (al_cdr(C) =< 3))
-                                                                            end)) of
-                                                                            true -> xa_air_h2l_emit_nth(
-                                                                                al_cdr(xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks)),
-                                                                                al_nth(2, Args),
-                                                                                Dst,
-                                                                                St0
-                                                                            );
-                                                                            false -> case ((Cname =:= "rt_b_at") andalso
-                                                                                (xa_list_len(Args) =:= 3) andalso
-                                                                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                                                                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
-                                                                                true -> A0_1 = al_nth(1, Args),
-                                                                                A1 = al_nth(2, Args),
-                                                                                Oa0_1 = case ((is_list(OrigArgs) andalso OrigArgs =/= []) andalso al_pairp(al_cdr(OrigArgs))) of
+                                                                                    )
+                                                                            end,
+                                                                            xa_air_h2l_emit_tvec_ref(Tvk, Cname, al_nth(1, Args), A1, Known, Ck_2, Kf2, Dst, Facts, Attrs, St0);
+                                                                            false -> case ((Cname =:= "rt_b_len") andalso
+                                                                                (xa_list_len(Args) =:= 2) andalso
+                                                                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
+                                                                                true -> A0 = al_nth(1, Args),
+                                                                                Oa0 = case ((is_list(OrigArgs) andalso OrigArgs =/= []) andalso al_pairp(al_cdr(OrigArgs))) of
                                                                                     true -> al_nth(1, OrigArgs);
-                                                                                    false -> A0_1
+                                                                                    false -> A0
                                                                                 end,
-                                                                                Ks_3 = case (Ak1 =:= "string") of
-                                                                                    AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
+                                                                                Ks_2 = case (Ak1 =:= "string") of
+                                                                                    AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
                                                                                     _ ->
-                                                                                        case xa_air_h2l_op_is_kind_p(Oa0_1, Kmap, "string") of
-                                                                                            AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
+                                                                                        case xa_air_h2l_op_is_kind_p(Oa0, Kmap, "string") of
+                                                                                            AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
                                                                                             _ ->
-                                                                                                case xa_air_h2l_op_is_kind_p(Oa0_1, Kmap, "str") of
-                                                                                                    AlOr_37 when AlOr_37 =/= nil, AlOr_37 =/= false -> AlOr_37;
+                                                                                                case xa_air_h2l_op_is_kind_p(Oa0, Kmap, "str") of
+                                                                                                    AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
                                                                                                     _ ->
-                                                                                                        case xa_air_h2l_op_is_kind_p(A0_1, Kmap, "string") of
-                                                                                                            AlOr_38 when AlOr_38 =/= nil, AlOr_38 =/= false -> AlOr_38;
+                                                                                                        case xa_air_h2l_op_is_kind_p(A0, Kmap, "string") of
+                                                                                                            AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
                                                                                                             _ ->
-                                                                                                                xa_air_h2l_op_is_kind_p(A0_1, Kmap, "str")
+                                                                                                                xa_air_h2l_op_is_kind_p(A0, Kmap, "str")
                                                                                                         end
                                                                                                 end
                                                                                         end
                                                                                 end,
-                                                                                Kvn_3 = xa_air_h2l_known_vec_new_p(A0_1, Valtbl),
-                                                                                Kv_3 = case Kvn_3 of
-                                                                                    AlOr_39 when AlOr_39 =/= nil, AlOr_39 =/= false -> AlOr_39;
+                                                                                Kvn_2 = xa_air_h2l_known_vec_new_p(A0, Valtbl),
+                                                                                Kv_2 = case Kvn_2 of
+                                                                                    AlOr_37 when AlOr_37 =/= nil, AlOr_37 =/= false -> AlOr_37;
                                                                                     _ ->
                                                                                         case (Ak1 =:= "vec") of
-                                                                                            AlOr_40 when AlOr_40 =/= nil, AlOr_40 =/= false -> AlOr_40;
+                                                                                            AlOr_38 when AlOr_38 =/= nil, AlOr_38 =/= false -> AlOr_38;
                                                                                             _ ->
-                                                                                                case xa_air_h2l_op_is_kind_p(Oa0_1, Kmap, "vec") of
-                                                                                                    AlOr_41 when AlOr_41 =/= nil, AlOr_41 =/= false -> AlOr_41;
+                                                                                                case xa_air_h2l_op_is_kind_p(Oa0, Kmap, "vec") of
+                                                                                                    AlOr_39 when AlOr_39 =/= nil, AlOr_39 =/= false -> AlOr_39;
                                                                                                     _ ->
-                                                                                                        case xa_air_h2l_op_is_kind_p(A0_1, Kmap, "vec") of
-                                                                                                            AlOr_42 when AlOr_42 =/= nil, AlOr_42 =/= false -> AlOr_42;
+                                                                                                        case xa_air_h2l_op_is_kind_p(A0, Kmap, "vec") of
+                                                                                                            AlOr_40 when AlOr_40 =/= nil, AlOr_40 =/= false -> AlOr_40;
                                                                                                             _ ->
-                                                                                                                (not al_null(xa_air_h2l_vs_hdr_get(A0_1, St0)))
+                                                                                                                (not al_null(xa_air_h2l_vs_hdr_get(A0, St0)))
                                                                                                         end
                                                                                                 end
                                                                                         end
                                                                                 end,
-                                                                                C2 = xa_air_h2l_const_fixnum(A1, Valtbl, Blocks),
-                                                                                Kf2 = case (Ak2 =:= "fix") of
-                                                                                    AlOr_43 when AlOr_43 =/= nil, AlOr_43 =/= false -> AlOr_43;
-                                                                                    _ ->
-                                                                                        case (not (C2 =:= nil orelse C2 =:= [])) of
-                                                                                            AlOr_44 when AlOr_44 =/= nil, AlOr_44 =/= false -> AlOr_44;
-                                                                                            _ ->
-                                                                                                case xa_air_h2l_op_is_kind_p(A1, Kmap, "fix") of
-                                                                                                    AlOr_45 when AlOr_45 =/= nil, AlOr_45 =/= false -> AlOr_45;
-                                                                                                    _ ->
-                                                                                                        xa_air_h2l_op_known_fix_p(A1, Valtbl, Blocks)
-                                                                                                end
-                                                                                        end
-                                                                                end,
-                                                                                Ck_2 = xa_air_h2l_const_nonneg_idx(A1, nil, C2, 268435454),
-                                                                                case al_truthy(Ks_3) of
-                                                                                    true -> xa_air_h2l_emit_str_byte(A0_1, A1, nil, true, Kf2, Ck_2, Dst, St0);
-                                                                                    false -> case al_truthy(Kv_3) of
-                                                                                        true -> xa_air_h2l_emit_vec_ref(A0_1, A1, nil, Kf2, Kvn_3, true, Ck_2, Dst, St0);
-                                                                                        false -> case ((xa_air_v_op_tag(A0_1) =:= var) andalso
-                                                                                            (xa_air_v_op_tag(A1) =:= var) andalso
-                                                                                            (not (Dst =:= nil orelse Dst =:= []))) of
-                                                                                            true -> xa_air_h2l_emit_at_fast(A0_1, A1, Ck_2, Kf2, Dst, St0);
+                                                                                Tl = xa_air_h2l_arg_tlen_kind(1, Ak1, OrigArgs, Args, Kmap),
+                                                                                case al_truthy(Ks_2) of
+                                                                                    true -> xa_air_h2l_emit_str_len(A0, Dst, true, St0);
+                                                                                    false -> case al_truthy(Kv_2) of
+                                                                                        true -> xa_air_h2l_emit_vec_len(A0, Dst, Kvn_2, true, St0);
+                                                                                        false -> case ((not (Tl =:= nil orelse Tl =:= [])) andalso (not (Dst =:= nil orelse Dst =:= []))) of
+                                                                                            true -> xa_air_h2l_emit_tvec_len(A0, xa_air_h2l_tlen_subtag(Tl), true, Cname, Dst, St0);
                                                                                             false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
                                                                                         end
                                                                                     end
                                                                                 end;
-                                                                                false -> case ((Cname =:= "rt_b_bytes_skip_ws") andalso
+                                                                                false -> case ((Cname =:= "rt_b_nth") andalso
                                                                                     (xa_list_len(Args) =:= 3) andalso
-                                                                                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
                                                                                     (xa_air_v_op_tag(al_nth(2, Args)) =:= var) andalso
-                                                                                    (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                                                                    (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
-                                                                                    true -> A0_2 = al_nth(1, Args),
-                                                                                    A1_1 = al_nth(2, Args),
-                                                                                    Oa0_2 = case ((is_list(OrigArgs) andalso OrigArgs =/= []) andalso al_pairp(al_cdr(OrigArgs))) of
-                                                                                        true -> al_nth(1, OrigArgs);
-                                                                                        false -> A0_2
-                                                                                    end,
-                                                                                    Oa1 = case ((is_list(OrigArgs) andalso OrigArgs =/= []) andalso
-                                                                                        al_pairp(al_cdr(OrigArgs)) andalso
-                                                                                        al_pairp(al_cdr(al_cdr(OrigArgs)))) of
-                                                                                        true -> al_nth(2, OrigArgs);
-                                                                                        false -> A1_1
-                                                                                    end,
-                                                                                    Ks_4 = case (Ak1 =:= "string") of
-                                                                                        AlOr_46 when AlOr_46 =/= nil, AlOr_46 =/= false -> AlOr_46;
-                                                                                        _ ->
-                                                                                            case xa_air_h2l_op_is_kind_p(Oa0_2, Kmap, "string") of
-                                                                                                AlOr_47 when AlOr_47 =/= nil, AlOr_47 =/= false -> AlOr_47;
-                                                                                                _ ->
-                                                                                                    case xa_air_h2l_op_is_kind_p(Oa0_2, Kmap, "str") of
-                                                                                                        AlOr_48 when AlOr_48 =/= nil, AlOr_48 =/= false -> AlOr_48;
-                                                                                                        _ ->
-                                                                                                            case xa_air_h2l_op_is_kind_p(A0_2, Kmap, "string") of
-                                                                                                                AlOr_49 when AlOr_49 =/= nil, AlOr_49 =/= false -> AlOr_49;
-                                                                                                                _ ->
-                                                                                                                    xa_air_h2l_op_is_kind_p(A0_2, Kmap, "str")
-                                                                                                            end
-                                                                                                    end
-                                                                                            end
-                                                                                    end,
-                                                                                    Kf_1 = case (Ak2 =:= "fix") of
-                                                                                        AlOr_50 when AlOr_50 =/= nil, AlOr_50 =/= false -> AlOr_50;
-                                                                                        _ ->
-                                                                                            case xa_air_h2l_op_is_kind_p(Oa1, Kmap, "fix") of
-                                                                                                AlOr_51 when AlOr_51 =/= nil, AlOr_51 =/= false -> AlOr_51;
-                                                                                                _ ->
-                                                                                                    case xa_air_h2l_op_is_kind_p(A1_1, Kmap, "fix") of
-                                                                                                        AlOr_52 when AlOr_52 =/= nil, AlOr_52 =/= false -> AlOr_52;
-                                                                                                        _ ->
-                                                                                                            xa_air_h2l_op_known_fix_p(A1_1, Valtbl, Blocks)
-                                                                                                    end
-                                                                                            end
-                                                                                    end,
-                                                                                    xa_air_h2l_emit_skip_ws(A0_2, A1_1, Ks_4, Kf_1, Dst, St0);
-                                                                                    false -> case ((Cname =:= "rt_b_f64") andalso
-                                                                                        (xa_list_len(Args) =:= 2) andalso
-                                                                                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-                                                                                        true -> case al_truthy(Kfix1) of
-                                                                                            true -> xa_air_h2l_emit_f64_from_fix(al_nth(1, Args), BConst, Dst, Facts, Attrs, St0);
-                                                                                            false -> case ((not (Dst =:= nil orelse Dst =:= [])) andalso
-                                                                                                al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St0)))) of
-                                                                                                true -> xa_air_h2l_emit_f64_dyn_unboxed(al_nth(1, Args), Dst, St0);
-                                                                                                false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                                                                                    (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
+                                                                                    al_truthy(begin
+                                                                                        C = xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks),
+                                                                                        ((is_list(C) andalso C =/= []) andalso (al_cdr(C) >= 0) andalso (al_cdr(C) =< 3))
+                                                                                    end)) of
+                                                                                    true -> xa_air_h2l_emit_nth(
+                                                                                        al_cdr(xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks)),
+                                                                                        al_nth(2, Args),
+                                                                                        Dst,
+                                                                                        St0
+                                                                                    );
+                                                                                    false -> case ((Cname =:= "rt_b_at") andalso
+                                                                                        (xa_list_len(Args) =:= 3) andalso
+                                                                                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                                                                        (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
+                                                                                        true -> A0_1 = al_nth(1, Args),
+                                                                                        A1_1 = al_nth(2, Args),
+                                                                                        Oa0_1 = case ((is_list(OrigArgs) andalso OrigArgs =/= []) andalso al_pairp(al_cdr(OrigArgs))) of
+                                                                                            true -> al_nth(1, OrigArgs);
+                                                                                            false -> A0_1
+                                                                                        end,
+                                                                                        Ks_3 = case (Ak1 =:= "string") of
+                                                                                            AlOr_41 when AlOr_41 =/= nil, AlOr_41 =/= false -> AlOr_41;
+                                                                                            _ ->
+                                                                                                case xa_air_h2l_op_is_kind_p(Oa0_1, Kmap, "string") of
+                                                                                                    AlOr_42 when AlOr_42 =/= nil, AlOr_42 =/= false -> AlOr_42;
+                                                                                                    _ ->
+                                                                                                        case xa_air_h2l_op_is_kind_p(Oa0_1, Kmap, "str") of
+                                                                                                            AlOr_43 when AlOr_43 =/= nil, AlOr_43 =/= false -> AlOr_43;
+                                                                                                            _ ->
+                                                                                                                case xa_air_h2l_op_is_kind_p(A0_1, Kmap, "string") of
+                                                                                                                    AlOr_44 when AlOr_44 =/= nil, AlOr_44 =/= false -> AlOr_44;
+                                                                                                                    _ ->
+                                                                                                                        xa_air_h2l_op_is_kind_p(A0_1, Kmap, "str")
+                                                                                                                end
+                                                                                                        end
+                                                                                                end
+                                                                                        end,
+                                                                                        Kvn_3 = xa_air_h2l_known_vec_new_p(A0_1, Valtbl),
+                                                                                        Kv_3 = case Kvn_3 of
+                                                                                            AlOr_45 when AlOr_45 =/= nil, AlOr_45 =/= false -> AlOr_45;
+                                                                                            _ ->
+                                                                                                case (Ak1 =:= "vec") of
+                                                                                                    AlOr_46 when AlOr_46 =/= nil, AlOr_46 =/= false -> AlOr_46;
+                                                                                                    _ ->
+                                                                                                        case xa_air_h2l_op_is_kind_p(Oa0_1, Kmap, "vec") of
+                                                                                                            AlOr_47 when AlOr_47 =/= nil, AlOr_47 =/= false -> AlOr_47;
+                                                                                                            _ ->
+                                                                                                                case xa_air_h2l_op_is_kind_p(A0_1, Kmap, "vec") of
+                                                                                                                    AlOr_48 when AlOr_48 =/= nil, AlOr_48 =/= false -> AlOr_48;
+                                                                                                                    _ ->
+                                                                                                                        (not al_null(xa_air_h2l_vs_hdr_get(A0_1, St0)))
+                                                                                                                end
+                                                                                                        end
+                                                                                                end
+                                                                                        end,
+                                                                                        C2_1 = xa_air_h2l_const_fixnum(A1_1, Valtbl, Blocks),
+                                                                                        Kf2_1 = case (Ak2 =:= "fix") of
+                                                                                            AlOr_49 when AlOr_49 =/= nil, AlOr_49 =/= false -> AlOr_49;
+                                                                                            _ ->
+                                                                                                case (not (C2_1 =:= nil orelse C2_1 =:= [])) of
+                                                                                                    AlOr_50 when AlOr_50 =/= nil, AlOr_50 =/= false -> AlOr_50;
+                                                                                                    _ ->
+                                                                                                        case xa_air_h2l_op_is_kind_p(A1_1, Kmap, "fix") of
+                                                                                                            AlOr_51 when AlOr_51 =/= nil, AlOr_51 =/= false -> AlOr_51;
+                                                                                                            _ ->
+                                                                                                                xa_air_h2l_op_known_fix_p(A1_1, Valtbl, Blocks)
+                                                                                                        end
+                                                                                                end
+                                                                                        end,
+                                                                                        Ck_3 = xa_air_h2l_const_nonneg_idx(A1_1, nil, C2_1, 268435454),
+                                                                                        case al_truthy(Ks_3) of
+                                                                                            true -> xa_air_h2l_emit_str_byte(A0_1, A1_1, nil, true, Kf2_1, Ck_3, Dst, St0);
+                                                                                            false -> case al_truthy(Kv_3) of
+                                                                                                true -> xa_air_h2l_emit_vec_ref(A0_1, A1_1, nil, Kf2_1, Kvn_3, true, Ck_3, Dst, St0);
+                                                                                                false -> case ((xa_air_v_op_tag(A0_1) =:= var) andalso
+                                                                                                    (xa_air_v_op_tag(A1_1) =:= var) andalso
+                                                                                                    (not (Dst =:= nil orelse Dst =:= []))) of
+                                                                                                    true -> xa_air_h2l_emit_at_fast(A0_1, A1_1, Ck_3, Kf2_1, Dst, St0);
+                                                                                                    false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                                                                                                end
                                                                                             end
                                                                                         end;
-                                                                                        false -> case ((Cname =:= "rt_b_f64_to_str") andalso
-                                                                                            (xa_list_len(Args) =:= 2) andalso
-                                                                                            (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-                                                                                            true -> xa_air_h2l_emit_f64_to_str(Ins, Args, OrigArgs, Dsts, Facts, Attrs, Kmap, Kfix1, BConst, Src, St0);
-                                                                                            false -> case ((not (Blop =:= nil orelse Blop =:= [])) andalso
-                                                                                                (xa_list_len(Args) =:= 3) andalso
-                                                                                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                                                                                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
-                                                                                                true -> Ka = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                                                                                                    AlOr_53 when AlOr_53 =/= nil, AlOr_53 =/= false -> AlOr_53;
-                                                                                                    _ ->
-                                                                                                        xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
-                                                                                                end,
-                                                                                                Kb = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
-                                                                                                    AlOr_54 when AlOr_54 =/= nil, AlOr_54 =/= false -> AlOr_54;
-                                                                                                    _ ->
-                                                                                                        xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
-                                                                                                end,
-                                                                                                xa_air_h2l_emit_f64_bin(
-                                                                                                    Blop,
-                                                                                                    Cname,
-                                                                                                    al_nth(1, Args),
-                                                                                                    al_nth(2, Args),
-                                                                                                    Ka,
-                                                                                                    Kb,
-                                                                                                    Dst,
-                                                                                                    Facts,
-                                                                                                    Attrs,
-                                                                                                    St0
-                                                                                                );
-                                                                                                false -> case ((Cname =:= "rt_b_f64_sqrt") andalso
+                                                                                        false -> case ((Cname =:= "rt_b_bytes_skip_ws") andalso
+                                                                                            (xa_list_len(Args) =:= 3) andalso
+                                                                                            (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                                                                                            (xa_air_v_op_tag(al_nth(2, Args)) =:= var) andalso
+                                                                                            (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                                                                            (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
+                                                                                            true -> A0_2 = al_nth(1, Args),
+                                                                                            A1_2 = al_nth(2, Args),
+                                                                                            Oa0_2 = case ((is_list(OrigArgs) andalso OrigArgs =/= []) andalso al_pairp(al_cdr(OrigArgs))) of
+                                                                                                true -> al_nth(1, OrigArgs);
+                                                                                                false -> A0_2
+                                                                                            end,
+                                                                                            Oa1 = case ((is_list(OrigArgs) andalso OrigArgs =/= []) andalso
+                                                                                                al_pairp(al_cdr(OrigArgs)) andalso
+                                                                                                al_pairp(al_cdr(al_cdr(OrigArgs)))) of
+                                                                                                true -> al_nth(2, OrigArgs);
+                                                                                                false -> A1_2
+                                                                                            end,
+                                                                                            Ks_4 = case (Ak1 =:= "string") of
+                                                                                                AlOr_52 when AlOr_52 =/= nil, AlOr_52 =/= false -> AlOr_52;
+                                                                                                _ ->
+                                                                                                    case xa_air_h2l_op_is_kind_p(Oa0_2, Kmap, "string") of
+                                                                                                        AlOr_53 when AlOr_53 =/= nil, AlOr_53 =/= false -> AlOr_53;
+                                                                                                        _ ->
+                                                                                                            case xa_air_h2l_op_is_kind_p(Oa0_2, Kmap, "str") of
+                                                                                                                AlOr_54 when AlOr_54 =/= nil, AlOr_54 =/= false -> AlOr_54;
+                                                                                                                _ ->
+                                                                                                                    case xa_air_h2l_op_is_kind_p(A0_2, Kmap, "string") of
+                                                                                                                        AlOr_55 when AlOr_55 =/= nil, AlOr_55 =/= false -> AlOr_55;
+                                                                                                                        _ ->
+                                                                                                                            xa_air_h2l_op_is_kind_p(A0_2, Kmap, "str")
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end,
+                                                                                            Kf_1 = case (Ak2 =:= "fix") of
+                                                                                                AlOr_56 when AlOr_56 =/= nil, AlOr_56 =/= false -> AlOr_56;
+                                                                                                _ ->
+                                                                                                    case xa_air_h2l_op_is_kind_p(Oa1, Kmap, "fix") of
+                                                                                                        AlOr_57 when AlOr_57 =/= nil, AlOr_57 =/= false -> AlOr_57;
+                                                                                                        _ ->
+                                                                                                            case xa_air_h2l_op_is_kind_p(A1_2, Kmap, "fix") of
+                                                                                                                AlOr_58 when AlOr_58 =/= nil, AlOr_58 =/= false -> AlOr_58;
+                                                                                                                _ ->
+                                                                                                                    xa_air_h2l_op_known_fix_p(A1_2, Valtbl, Blocks)
+                                                                                                            end
+                                                                                                    end
+                                                                                            end,
+                                                                                            xa_air_h2l_emit_skip_ws(A0_2, A1_2, Ks_4, Kf_1, Dst, St0);
+                                                                                            false -> case ((Cname =:= "rt_b_f64") andalso
+                                                                                                (xa_list_len(Args) =:= 2) andalso
+                                                                                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
+                                                                                                true -> case al_truthy(Kfix1) of
+                                                                                                    true -> xa_air_h2l_emit_f64_from_fix(al_nth(1, Args), BConst, Dst, Facts, Attrs, St0);
+                                                                                                    false -> case ((not (Dst =:= nil orelse Dst =:= [])) andalso
+                                                                                                        al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St0)))) of
+                                                                                                        true -> xa_air_h2l_emit_f64_dyn_unboxed(al_nth(1, Args), Dst, St0);
+                                                                                                        false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                                                                                                    end
+                                                                                                end;
+                                                                                                false -> case ((Cname =:= "rt_b_f64_to_str") andalso
                                                                                                     (xa_list_len(Args) =:= 2) andalso
                                                                                                     (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-                                                                                                    true -> Ka_1 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                                                                                                        AlOr_55 when AlOr_55 =/= nil, AlOr_55 =/= false -> AlOr_55;
-                                                                                                        _ ->
-                                                                                                            xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
-                                                                                                    end,
-                                                                                                    xa_air_h2l_emit_f64_sqrt(al_nth(1, Args), Ka_1, Dst, Facts, Attrs, St0);
-                                                                                                    false -> case ((not (Cpred =:= nil orelse Cpred =:= [])) andalso
+                                                                                                    true -> xa_air_h2l_emit_f64_to_str(Ins, Args, OrigArgs, Dsts, Facts, Attrs, Kmap, Kfix1, BConst, Src, St0);
+                                                                                                    false -> case ((not (Blop =:= nil orelse Blop =:= [])) andalso
                                                                                                         (xa_list_len(Args) =:= 3) andalso
                                                                                                         (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
                                                                                                         (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
-                                                                                                        true -> Ka_2 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                                                                                                            AlOr_56 when AlOr_56 =/= nil, AlOr_56 =/= false -> AlOr_56;
+                                                                                                        true -> Ka = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
+                                                                                                            AlOr_59 when AlOr_59 =/= nil, AlOr_59 =/= false -> AlOr_59;
                                                                                                             _ ->
                                                                                                                 xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
                                                                                                         end,
-                                                                                                        Kb_1 = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
-                                                                                                            AlOr_57 when AlOr_57 =/= nil, AlOr_57 =/= false -> AlOr_57;
+                                                                                                        Kb = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
+                                                                                                            AlOr_60 when AlOr_60 =/= nil, AlOr_60 =/= false -> AlOr_60;
                                                                                                             _ ->
                                                                                                                 xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
                                                                                                         end,
-                                                                                                        xa_air_h2l_emit_f64_cmp(Cpred, Cname, al_nth(1, Args), al_nth(2, Args), Ka_2, Kb_1, Dst, St0);
-                                                                                                        false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                                                                                                        xa_air_h2l_emit_f64_bin(
+                                                                                                            Blop,
+                                                                                                            Cname,
+                                                                                                            al_nth(1, Args),
+                                                                                                            al_nth(2, Args),
+                                                                                                            Ka,
+                                                                                                            Kb,
+                                                                                                            Dst,
+                                                                                                            Facts,
+                                                                                                            Attrs,
+                                                                                                            St0
+                                                                                                        );
+                                                                                                        false -> case ((Cname =:= "rt_b_f64_sqrt") andalso
+                                                                                                            (xa_list_len(Args) =:= 2) andalso
+                                                                                                            (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
+                                                                                                            true -> Ka_1 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
+                                                                                                                AlOr_61 when AlOr_61 =/= nil, AlOr_61 =/= false -> AlOr_61;
+                                                                                                                _ ->
+                                                                                                                    xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
+                                                                                                            end,
+                                                                                                            xa_air_h2l_emit_f64_sqrt(al_nth(1, Args), Ka_1, Dst, Facts, Attrs, St0);
+                                                                                                            false -> case ((not (Cpred =:= nil orelse Cpred =:= [])) andalso
+                                                                                                                (xa_list_len(Args) =:= 3) andalso
+                                                                                                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                                                                                                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
+                                                                                                                true -> Ka_2 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
+                                                                                                                    AlOr_62 when AlOr_62 =/= nil, AlOr_62 =/= false -> AlOr_62;
+                                                                                                                    _ ->
+                                                                                                                        xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
+                                                                                                                end,
+                                                                                                                Kb_1 = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
+                                                                                                                    AlOr_63 when AlOr_63 =/= nil, AlOr_63 =/= false -> AlOr_63;
+                                                                                                                    _ ->
+                                                                                                                        xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
+                                                                                                                end,
+                                                                                                                xa_air_h2l_emit_f64_cmp(Cpred, Cname, al_nth(1, Args), al_nth(2, Args), Ka_2, Kb_1, Dst, St0);
+                                                                                                                false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                                                                                                            end
+                                                                                                        end
                                                                                                     end
                                                                                                 end
                                                                                             end
@@ -18908,8 +19587,8 @@ xa_air_h2l_is_f64_consumer_op_p(Op, Args, Dsts, Attrs, Valtbl) ->
         end
     end.
 
-%% Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, or
-%% `rt_b_f64`) eligible for box elision.
+%% Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, or a
+%% typed `f64-vec` element read) eligible for box elision.
 xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, Attrs, Valtbl, Blocks, Kmap) ->
     case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)))) of
         true -> nil;
@@ -18953,7 +19632,10 @@ xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, Attrs, Valtbl, Blocks, Km
                                 (xa_list_len(Args) =:= 2) andalso
                                 (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
                                 true -> true;
-                                false -> nil
+                                false -> case (xa_air_h2l_tvec_ref_kind(Cname, Args, OrigArgs, Dsts, Attrs, Kmap, Valtbl) =:= f64) of
+                                    true -> true;
+                                    false -> nil
+                                end
                             end
                         end
                     end;
@@ -20147,33 +20829,63 @@ xa_air_h2l_blks_loop(Blocks, B, Nb, Valtbl, Fp, Seed, St) ->
                 xa_air_h2l_open_blk(Bname, Bparams, Battrs, xa_air_h2l_vs_enter(B, St)),
                 Seed
             ),
-            St2 = xa_air_h2l_vs_leave(B, xa_air_h2l_insts_loop(Insts, 0, al_len(Insts), Valtbl, Blocks, St1)),
-            Nterm = case (Term =:= nil orelse Term =:= []) of
+            Vs1 = xa_air_h2l_st_vs(St1),
+            Fz = case (Vs1 =:= nil orelse Vs1 =:= []) of
                 true -> nil;
-                false ->
-                    xa_air_mk_term(
-                        xa_air_term_op(Term),
-                        xa_air_h2l_subst_ops(xa_air_term_args(Term), xa_air_h2l_st_subst(St2), nil),
-                        xa_air_term_src(Term),
-                        xa_air_term_attrs(Term)
-                    )
+                false -> xa_sb_get_val(B, al_at(Vs1, 7))
             end,
-            xa_air_h2l_blks_loop(
-                Blocks,
-                al_wrap((B + 1)),
-                Nb,
-                Valtbl,
-                Fp,
-                Seed,
-                xa_air_h2l_st_set_subst(
-                    case ((Fp =:= nil orelse Fp =:= []) orelse (Nterm =:= nil orelse Nterm =:= [])) of
-                        true -> xa_air_h2l_close_blk(Nterm, St2);
-                        false -> xa_air_h2l_fp_close(Nterm, al_nth(0, Fp), al_nth(2, Fp), St2)
-                    end,
-                    xa_air_h2l_st_subst(St)
-                )
-            )
+            case (not (Fz =:= nil orelse Fz =:= [])) of
+                true ->
+                    xa_air_h2l_blks_loop(
+                        Blocks,
+                        al_wrap((B + 1)),
+                        Nb,
+                        Valtbl,
+                        Fp,
+                        Seed,
+                        xa_air_h2l_st_set_subst(
+                            xa_air_h2l_emit_is_br(
+                                Fz,
+                                xa_air_h2l_vs_leave(
+                                    B,
+                                    xa_air_h2l_insts_loop(Insts, 0, al_wrap((al_len(Insts) - 1)), Valtbl, Blocks, St1)
+                                )
+                            ),
+                            xa_air_h2l_st_subst(St)
+                        )
+                    );
+                false -> xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Fp, Seed, Insts, Term, St1, St)
+            end
     end.
+
+%% Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue.
+xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Fp, Seed, Insts, Term, St1, St) ->
+    St2 = xa_air_h2l_vs_leave(B, xa_air_h2l_insts_loop(Insts, 0, al_len(Insts), Valtbl, Blocks, St1)),
+    Nterm = case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false ->
+            xa_air_mk_term(
+                xa_air_term_op(Term),
+                xa_air_h2l_subst_ops(xa_air_term_args(Term), xa_air_h2l_st_subst(St2), nil),
+                xa_air_term_src(Term),
+                xa_air_term_attrs(Term)
+            )
+    end,
+    xa_air_h2l_blks_loop(
+        Blocks,
+        al_wrap((B + 1)),
+        Nb,
+        Valtbl,
+        Fp,
+        Seed,
+        xa_air_h2l_st_set_subst(
+            case ((Fp =:= nil orelse Fp =:= []) orelse (Nterm =:= nil orelse Nterm =:= [])) of
+                true -> xa_air_h2l_close_blk(Nterm, St2);
+                false -> xa_air_h2l_fp_close(Nterm, al_nth(0, Fp), al_nth(2, Fp), St2)
+            end,
+            xa_air_h2l_st_subst(St)
+        )
+    ).
 
 %% Check whether a block contains any arena or catch region enter/exit instruction.
 % -spec xa_air_h2l_insts_has_region_p(list(), integer(), integer()) -> boolean().
@@ -20526,9 +21238,78 @@ xa_air_h2l_vs_edge_fact(P, B, Blocks, Valtbl, Lenof, Ml) ->
             end
     end.
 
+%% Truth of comparison `ins` (a length read against a fixnum constant, either operand order) implied by the proven
+%% minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
+%% `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
+xa_air_h2l_vs_cmp_truth(Ins, Valtbl, Blocks, Lenof, Ml) ->
+    Rel = xa_air_h2l_vs_rel(al_str(xa_air_inst_op(Ins))),
+    Args = xa_air_inst_args(Ins),
+    Dsts = xa_air_inst_dsts(Ins),
+    case ((Rel =:= nil orelse Rel =:= []) orelse
+        (not (xa_list_len(Args) =:= 2)) orelse
+        (not (is_list(Dsts) andalso Dsts =/= [])) orelse
+        al_pairp(al_cdr(Dsts)) orelse
+        (not (xa_air_v_dst_type(al_car(Dsts)) =:= "b1"))) of
+        true -> nil;
+        false ->
+            A = al_nth(0, Args),
+            B = al_nth(1, Args),
+            Ra = case (xa_air_v_op_tag(A) =:= var) of
+                true -> xa_sb_get_val(xa_air_v_op_arg1(A), Lenof);
+                false -> nil
+            end,
+            Rb = case ((Ra =:= nil orelse Ra =:= []) andalso (xa_air_v_op_tag(B) =:= var)) of
+                true -> xa_sb_get_val(xa_air_v_op_arg1(B), Lenof);
+                false -> nil
+            end,
+            Kc = case (not (Ra =:= nil orelse Ra =:= [])) of
+                true -> xa_air_h2l_const_fixnum(B, Valtbl, Blocks);
+                false -> case (not (Rb =:= nil orelse Rb =:= [])) of
+                    true -> xa_air_h2l_const_fixnum(A, Valtbl, Blocks);
+                    false -> nil
+                end
+            end,
+            case (Kc =:= nil orelse Kc =:= []) of
+                true -> nil;
+                false ->
+                    R = case (Ra =:= nil orelse Ra =:= []) of
+                        true -> xa_air_h2l_vs_flip(Rel);
+                        false -> Rel
+                    end,
+                    M0 = xa_sb_get_val(
+                        case (Ra =:= nil orelse Ra =:= []) of
+                            true -> Rb;
+                            false -> Ra
+                        end,
+                        Ml
+                    ),
+                    M = case (M0 =:= nil orelse M0 =:= []) of
+                        true -> 0;
+                        false -> M0
+                    end,
+                    K = al_cdr(Kc),
+                    case ((R =:= ge) andalso (M >= K)) of
+                        true -> true;
+                        false -> case ((R =:= gt) andalso (M > K)) of
+                            true -> true;
+                            false -> case ((R =:= lt) andalso (M >= K)) of
+                                true -> f;
+                                false -> case ((R =:= le) andalso (M > K)) of
+                                    true -> f;
+                                    false -> case ((R =:= eq) andalso (M > K)) of
+                                        true -> f;
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
 %% Walk one block's instructions with the reads available (`avail`: key -> result) and length bounds (`ml`) of its
-%% dominators. `acc` is `(vec cse inb lenof)`: reused result per skipped read, in-bounds element reads, length-read roots.
-%% Returns `((avail . ml) . acc)`.
+%% dominators. `acc` is `(vec cse inb lenof cmpk)`: reused result per skipped read, in-bounds element reads, length-read
+%% roots, decided length comparisons (result -> 't/'f). Returns `((avail . ml) . acc)`.
 xa_air_h2l_vs_insts(Insts, I, Subst, Valtbl, Blocks, CseOk, Avail, Ml, Acc) ->
     case (I >= al_len(Insts)) of
         true -> al_cons(al_cons(Avail, Ml), Acc);
@@ -20536,7 +21317,28 @@ xa_air_h2l_vs_insts(Insts, I, Subst, Valtbl, Blocks, CseOk, Avail, Ml, Acc) ->
             Ins = al_at(Insts, I),
             D = xa_air_h2l_vs_desc(Ins, Subst, Valtbl, Blocks),
             case (D =:= nil orelse D =:= []) of
-                true -> xa_air_h2l_vs_insts(Insts, al_wrap((I + 1)), Subst, Valtbl, Blocks, CseOk, Avail, Ml, Acc);
+                true ->
+                    Ct = xa_air_h2l_vs_cmp_truth(Ins, Valtbl, Blocks, al_at(Acc, 2), Ml),
+                    xa_air_h2l_vs_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        Subst,
+                        Valtbl,
+                        Blocks,
+                        CseOk,
+                        Avail,
+                        Ml,
+                        case (Ct =:= nil orelse Ct =:= []) of
+                            true -> Acc;
+                            false ->
+                                al_vec([
+                                    al_at(Acc, 0),
+                                    al_at(Acc, 1),
+                                    al_at(Acc, 2),
+                                    xa_sb_put(al_car(al_car(xa_air_inst_dsts(Ins))), Ct, al_at(Acc, 3))
+                                ])
+                        end
+                    );
                 false ->
                     Tag = al_nth(0, D),
                     Root = al_nth(1, D),
@@ -20573,7 +21375,7 @@ xa_air_h2l_vs_insts(Insts, I, Subst, Valtbl, Blocks, CseOk, Avail, Ml, Acc) ->
                                 CseOk,
                                 Avail,
                                 Ml,
-                                al_vec([xa_sb_put(Dst, Prev, al_at(Acc, 0)), al_at(Acc, 1), Lenof])
+                                al_vec([xa_sb_put(Dst, Prev, al_at(Acc, 0)), al_at(Acc, 1), Lenof, al_at(Acc, 3)])
                             );
                             false -> case ((Tag =:= "L") orelse (Tag =:= "N")) of
                                 true -> xa_air_h2l_vs_insts(
@@ -20588,9 +21390,21 @@ xa_air_h2l_vs_insts(Insts, I, Subst, Valtbl, Blocks, CseOk, Avail, Ml, Acc) ->
                                         false -> Avail
                                     end,
                                     Ml,
-                                    al_vec([al_at(Acc, 0), al_at(Acc, 1), Lenof])
+                                    al_vec([al_at(Acc, 0), al_at(Acc, 1), Lenof, al_at(Acc, 3)])
                                 );
-                                false -> Have = xa_sb_get_val(Root, Ml),
+                                false -> Akey = ("A|" ++ Root),
+                                H0 = xa_sb_get_val(Root, Ml),
+                                H1 = xa_sb_get_val(Akey, Ml),
+                                Have = case (H1 =:= nil orelse H1 =:= []) of
+                                    true -> H0;
+                                    false -> case (H0 =:= nil orelse H0 =:= []) of
+                                        true -> H1;
+                                        false -> case (H1 > H0) of
+                                            true -> H1;
+                                            false -> H0
+                                        end
+                                    end
+                                end,
                                 Inb = case ((not (Have =:= nil orelse Have =:= [])) andalso (Have > K)) of
                                     true -> xa_sb_put(Dst, true, al_at(Acc, 1));
                                     false -> al_at(Acc, 1)
@@ -20606,8 +21420,15 @@ xa_air_h2l_vs_insts(Insts, I, Subst, Valtbl, Blocks, CseOk, Avail, Ml, Acc) ->
                                         true -> xa_sb_put(Key, Dst, Avail);
                                         false -> Avail
                                     end,
-                                    xa_air_h2l_vs_raise(Root, al_wrap((K + 1)), Ml),
-                                    al_vec([al_at(Acc, 0), Inb, Lenof])
+                                    xa_air_h2l_vs_raise(
+                                        case (Tag =:= "A") of
+                                            true -> Akey;
+                                            false -> Root
+                                        end,
+                                        al_wrap((K + 1)),
+                                        Ml
+                                    ),
+                                    al_vec([al_at(Acc, 0), Inb, Lenof, al_at(Acc, 3)])
                                 )
                             end
                         end
@@ -20671,8 +21492,9 @@ xa_air_h2l_vs_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, CseOk, Ends, Acc) -
     end.
 
 %% Vector shape facts of a region-free AIR-H function: `(cse . vs)` where `cse` maps each skipped read's result to the
-%% reused one (merged into the substitution map) and `vs` is the H->L state slot `(vec skip inb hdr-cur hdr-ends idom)`;
-%% nil when the function has no vector reads.
+%% reused one (merged into the substitution map) and `vs` is the H->L state slot
+%% `(vec skip inb hdr-cur hdr-ends idom cmpk edge-hdrs fuse)` (`edge-hdrs`: block index -> `(root . subtag)` published by
+%% a fused vector test, `fuse`: `xa-air-h2l-fuse-blocks`); nil when the function has no vector reads.
 xa_air_h2l_vs_analyze(Fn, Subst, Valtbl) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -20695,10 +21517,10 @@ xa_air_h2l_vs_analyze(Fn, Subst, Valtbl) ->
                 Valtbl,
                 (Cls =:= ok),
                 #{},
-                al_vec([#{}, #{}, #{}])
+                al_vec([#{}, #{}, #{}, #{}])
             ),
             Cse = al_at(Acc, 0),
-            al_cons(Cse, al_vec([Cse, al_at(Acc, 1), #{}, #{}, Idom]))
+            al_cons(Cse, al_vec([Cse, al_at(Acc, 1), #{}, #{}, Idom, al_at(Acc, 3), #{}, #{}]))
     end.
 
 %% Published header subtag of vector root `v-op` visible in the current block, or nil.
@@ -20725,13 +21547,7 @@ xa_air_h2l_vs_hdr(VOp, St) ->
     false ->
         xa_air_h2l_st_set_vs(
             al_cdr(Subr),
-            al_vec([
-                al_at(Vs, 0),
-                al_at(Vs, 1),
-                xa_sb_put(xa_air_v_op_arg1(VOp), al_car(Subr), al_at(Vs, 2)),
-                al_at(Vs, 3),
-                al_at(Vs, 4)
-            ])
+            xa_air_h2l_vs_with(Vs, 2, xa_sb_put(xa_air_v_op_arg1(VOp), al_car(Subr), al_at(Vs, 2)))
         )
 end)
     end.
@@ -20746,6 +21562,17 @@ xa_air_h2l_vs_inb_p(Dst, St) ->
                     xa_sb_has_p(Dst, al_at(Vs, 1));
                 false -> nil
             end;
+        false -> nil
+    end.
+
+%% Truth ('t or 'f) of the length comparison producing the single destination `dsts`, decided by the dominating length
+%% facts (`xa-air-h2l-vs-cmp-truth`), else nil.
+xa_air_h2l_vs_cmp_known(Dsts, St) ->
+    Vs = xa_air_h2l_st_vs(St),
+    case ((not (Vs =:= nil orelse Vs =:= [])) andalso
+        (is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts))) of
+        true -> xa_sb_get_val(al_car(al_car(Dsts)), al_at(Vs, 5));
         false -> nil
     end.
 
@@ -20767,7 +21594,8 @@ xa_air_h2l_vs_skip_p(Dsts, St) ->
     end.
 
 %% Start lowering block `b`: the published headers are those at the end of its immediate dominator when that block
-%% was already lowered (blocks lower in index order), else none.
+%% was already lowered (blocks lower in index order), else none; plus the subtag a fused vector test published for its
+%% true edge into `b` (`xa-air-h2l-emit-is-br`).
 xa_air_h2l_vs_enter(B, St) ->
     Vs = xa_air_h2l_st_vs(St),
     case (Vs =:= nil orelse Vs =:= []) of
@@ -20777,24 +21605,304 @@ xa_air_h2l_vs_enter(B, St) ->
                 true -> nil;
                 false -> xa_sb_get_val(B, al_at(Vs, 4))
             end,
-            Cur = case (D =:= nil orelse D =:= []) of
+            Cur0 = case (D =:= nil orelse D =:= []) of
                 true -> nil;
                 false -> xa_sb_get_val(D, al_at(Vs, 3))
             end,
+            Cur1 = case (Cur0 =:= nil orelse Cur0 =:= []) of
+                true -> #{};
+                false -> Cur0
+            end,
+            Eh = xa_sb_get_val(B, al_at(Vs, 6)),
             xa_air_h2l_st_set_vs(
                 St,
-                al_vec([
-                    al_at(Vs, 0),
-                    al_at(Vs, 1),
-                    case (Cur =:= nil orelse Cur =:= []) of
-                        true -> #{};
-                        false -> Cur
-                    end,
-                    al_at(Vs, 3),
-                    al_at(Vs, 4)
-                ])
+                xa_air_h2l_vs_with(
+                    Vs,
+                    2,
+                    case (Eh =:= nil orelse Eh =:= []) of
+                        true -> Cur1;
+                        false -> xa_sb_put(al_car(Eh), al_cdr(Eh), Cur1)
+                    end
+                )
             )
     end.
+
+%% Blocks whose `br` terminator only tests the vector-family `h.is` the block computes last: block index ->
+%% `(cvar x-op subtags t-name f-name t-idx src)`. The test result has no other use, neither target takes arguments, and the
+%% true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
+%% dominates that target (`xa-air-h2l-emit-is-br`).
+xa_air_h2l_fuse_blocks(Blocks, Nb, Blkidx, Pcnts, Irefs) ->
+    Cands = xa_air_h2l_fuse_cands(Blocks, 0, Nb, Blkidx, Pcnts, Irefs, #{}),
+    case (al_len(Cands) =:= 0) of
+        true -> Cands;
+        false ->
+            Ks = maps:keys(Cands),
+            Uses = xa_air_h2l_fuse_uses(Blocks, 0, Nb, xa_air_h2l_fuse_cvars(Ks, Cands, #{}), #{}),
+            xa_air_h2l_fuse_keep(Ks, Cands, Uses, #{})
+    end.
+
+%% Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`.
+xa_air_h2l_fuse_cands(Blocks, B, Nb, Blkidx, Pcnts, Irefs, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            C = xa_air_h2l_fuse_cand(al_at(Blocks, B), Blkidx, Pcnts, Irefs),
+            xa_air_h2l_fuse_cands(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Blkidx,
+                Pcnts,
+                Irefs,
+                case (C =:= nil orelse C =:= []) of
+                    true -> Acc;
+                    false -> xa_sb_put(B, C, Acc)
+                end
+            )
+    end.
+
+%% Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil.
+xa_air_h2l_fuse_cand(Blk, Blkidx, Pcnts, Irefs) ->
+    Term = xa_air_blk_term(Blk),
+    Insts = xa_air_blk_insts(Blk),
+    N = al_len(Insts),
+    Targs = case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Term)
+    end,
+    case ((Term =:= nil orelse Term =:= []) orelse
+        (N =:= 0) orelse
+        (not (al_str(xa_air_term_op(Term)) =:= "br")) orelse
+        (not (xa_list_len(Targs) =:= 3))) of
+        true -> nil;
+        false ->
+            Cop = al_nth(0, Targs),
+            Tref = al_nth(1, Targs),
+            Fref = al_nth(2, Targs),
+            Ins = al_at(Insts, al_wrap((N - 1))),
+            Dsts = xa_air_inst_dsts(Ins),
+            Iargs = xa_air_inst_args(Ins),
+            Kd = case ((xa_list_len(Iargs) =:= 2) andalso (xa_air_v_op_tag(al_nth(0, Iargs)) =:= 'imm-kind')) of
+                true -> al_str(xa_air_v_op_arg1(al_nth(0, Iargs)));
+                false -> nil
+            end,
+            case ((xa_air_v_op_tag(Cop) =:= var) andalso
+                (xa_air_v_op_tag(Tref) =:= 'blk-ref') andalso
+                (xa_air_v_op_tag(Fref) =:= 'blk-ref') andalso
+                al_null(al_nth(2, Tref)) andalso
+                al_null(al_nth(2, Fref)) andalso
+                (not (al_nth(1, Tref) =:= al_nth(1, Fref))) andalso
+                (is_list(Dsts) andalso Dsts =/= []) andalso
+                al_null(al_cdr(Dsts)) andalso
+                (al_car(al_car(Dsts)) =:= xa_air_v_op_arg1(Cop)) andalso
+                (al_str(xa_air_inst_op(Ins)) =:= "h.is") andalso
+                (not (Kd =:= nil orelse Kd =:= [])) andalso
+                al_truthy(xa_air_h2l_mp_vec_fam_p(Kd)) andalso
+                (xa_air_v_op_tag(al_nth(1, Iargs)) =:= var) andalso
+                (xa_sb_get_val(al_nth(1, Tref), Pcnts) =:= 1) andalso
+                al_null(xa_sb_get_val(al_nth(1, Tref), Irefs)) andalso
+                al_truthy(xa_sb_has_p(al_nth(1, Tref), Blkidx))) of
+                true ->
+                    [
+                        xa_air_v_op_arg1(Cop),
+                        al_nth(1, Iargs),
+                        al_cdr(xa_air_h2l_kind_spec(Kd)),
+                        al_nth(1, Tref),
+                        al_nth(1, Fref),
+                        xa_sb_get_val(al_nth(1, Tref), Blkidx),
+                        xa_air_inst_src(Ins)
+                    ];
+                false -> nil
+            end
+    end.
+
+%% Set of the candidates' test result names.
+xa_air_h2l_fuse_cvars(Ks, Cands, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_h2l_fuse_cvars(
+                al_cdr(Ks),
+                Cands,
+                xa_sb_put(al_car(xa_sb_get_val(al_car(Ks), Cands)), true, Acc)
+            )
+    end.
+
+%% Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`.
+xa_air_h2l_fuse_uses(Blocks, B, Nb, Cset, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            A1 = xa_air_h2l_fuse_uses_insts(Insts, 0, al_len(Insts), Cset, Acc),
+            xa_air_h2l_fuse_uses(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Cset,
+                case (Term =:= nil orelse Term =:= []) of
+                    true -> A1;
+                    false -> xa_air_h2l_fuse_count_ops(xa_air_term_args(Term), Cset, A1)
+                end
+            )
+    end.
+
+%% Count candidate uses in the operands of instructions `i..n-1`.
+xa_air_h2l_fuse_uses_insts(Insts, I, N, Cset, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_air_h2l_fuse_uses_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Cset,
+                xa_air_h2l_fuse_count_ops(xa_air_inst_args(al_at(Insts, I)), Cset, Acc)
+            )
+    end.
+
+%% Count candidate `var` operands, including those inside `blk-ref` argument lists and `sw-arm` groups.
+xa_air_h2l_fuse_count_ops(Ops, Cset, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            O = al_car(Ops),
+            case (not (is_list(O) andalso O =/= [])) of
+                true -> xa_air_h2l_fuse_count_ops(al_cdr(Ops), Cset, Acc);
+                false -> case (al_car(O) =:= var) of
+                    true -> Nm = al_nth(1, O),
+                    xa_air_h2l_fuse_count_ops(
+                        al_cdr(Ops),
+                        Cset,
+                        case al_truthy(xa_sb_has_p(Nm, Cset)) of
+                            true ->
+                                xa_sb_put(
+                                    Nm,
+                                    al_wrap((1 + case al_truthy(xa_sb_has_p(Nm, Acc)) of
+                                        true -> xa_sb_get_val(Nm, Acc);
+                                        false -> 0
+                                    end)),
+                                    Acc
+                                );
+                            false -> Acc
+                        end
+                    );
+                    false -> case (al_car(O) =:= 'blk-ref') of
+                        true -> xa_air_h2l_fuse_count_ops(xa_append_fast(al_nth(2, O), al_cdr(Ops)), Cset, Acc);
+                        false -> case (al_car(O) =:= 'sw-arm') of
+                            true -> xa_air_h2l_fuse_count_ops(al_cons(al_nth(2, O), al_cdr(Ops)), Cset, Acc);
+                            false -> xa_air_h2l_fuse_count_ops(al_cdr(Ops), Cset, Acc)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Keep the candidates whose test result is used exactly once (by their own `br`).
+xa_air_h2l_fuse_keep(Ks, Cands, Uses, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            C = xa_sb_get_val(al_car(Ks), Cands),
+            xa_air_h2l_fuse_keep(
+                al_cdr(Ks),
+                Cands,
+                Uses,
+                case (xa_sb_get_val(al_car(C), Uses) =:= 1) of
+                    true -> xa_sb_put(al_car(Ks), C, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Lower a fused vector-family test and `br` (`xa-air-h2l-fuse-blocks` entry `fz`) into tag-5 and header-subtag
+%% branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
+%% test is: its first vector read reuses the subtag instead of reloading the header.
+xa_air_h2l_emit_is_br(Fz, St) ->
+    XOp = al_car(xa_air_h2l_subst_ops([al_nth(1, Fz)], xa_air_h2l_st_subst(St), nil)),
+    Subtags = al_nth(2, Fz),
+    Tblk = al_nth(3, Fz),
+    Fblk = al_nth(4, Fz),
+    Src = al_nth(6, Fz),
+    St0 = xa_air_h2l_st_set_src(St, Src),
+    Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [XOp], St0),
+    Tr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wr)], ['imm-i', 7]], al_cdr(Wr)),
+    T5r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tr)], ['imm-i', 5]], al_cdr(Tr)),
+    Brh = xa_air_h2l_fresh_blk(al_cdr(T5r)),
+    Hblk = al_car(Brh),
+    St1 = begin
+        _Th1 = al_cdr(Brh),
+        _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(T5r), Hblk, nil, Fblk, nil, Src), _Th1),
+        xa_air_h2l_open_blk(Hblk, nil, nil, _Th2)
+    end,
+    Hr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', -5]], St1),
+    Sr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Hr)], ['imm-i', 248]], al_cdr(Hr)),
+    St2 = xa_air_h2l_emit_subtag_br(al_car(Sr), Subtags, Tblk, Fblk, Src, al_cdr(Sr)),
+    Vs = xa_air_h2l_st_vs(St2),
+    case ((Vs =:= nil orelse Vs =:= []) orelse (not (xa_air_v_op_tag(XOp) =:= var))) of
+        true -> St2;
+        false ->
+            xa_air_h2l_st_set_vs(
+                St2,
+                xa_air_h2l_vs_with(
+                    Vs,
+                    6,
+                    xa_sb_put(al_nth(5, Fz), al_cons(xa_air_v_op_arg1(XOp), al_car(Sr)), al_at(Vs, 6))
+                )
+            )
+    end.
+
+%% Branch on masked subtag `subv`: each listed subtag jumps to `tblk`, and a mismatch of the last one to `fblk`.
+xa_air_h2l_emit_subtag_br(Subv, Subtags, Tblk, Fblk, Src, St) ->
+    Cr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, Subv], ['imm-i', al_car(Subtags)]], St),
+    case al_null(al_cdr(Subtags)) of
+        true -> xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Cr), Tblk, nil, Fblk, nil, Src), al_cdr(Cr));
+        false ->
+            Brn = xa_air_h2l_fresh_blk(al_cdr(Cr)),
+            _Th1 = al_cdr(Brn),
+            _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Cr), Tblk, nil, al_car(Brn), nil, Src), _Th1),
+            _Th3 = xa_air_h2l_open_blk(al_car(Brn), nil, nil, _Th2),
+            xa_air_h2l_emit_subtag_br(Subv, al_cdr(Subtags), Tblk, Fblk, Src, _Th3)
+    end.
+
+%% Copy of the vector shape slot `vs` with slot `i` replaced by `v`.
+xa_air_h2l_vs_with(Vs, I, V) ->
+    al_vec([
+        case (I =:= 0) of
+            true -> V;
+            false -> al_at(Vs, 0)
+        end,
+        case (I =:= 1) of
+            true -> V;
+            false -> al_at(Vs, 1)
+        end,
+        case (I =:= 2) of
+            true -> V;
+            false -> al_at(Vs, 2)
+        end,
+        case (I =:= 3) of
+            true -> V;
+            false -> al_at(Vs, 3)
+        end,
+        case (I =:= 4) of
+            true -> V;
+            false -> al_at(Vs, 4)
+        end,
+        case (I =:= 5) of
+            true -> V;
+            false -> al_at(Vs, 5)
+        end,
+        case (I =:= 6) of
+            true -> V;
+            false -> al_at(Vs, 6)
+        end,
+        case (I =:= 7) of
+            true -> V;
+            false -> al_at(Vs, 7)
+        end
+    ]).
 
 %% Add each skipped read's `result -> reused result` pair to the refine/check substitution map.
 xa_air_h2l_vs_merge_subst(Ks, Cse, Subst) ->
@@ -20813,17 +21921,7 @@ xa_air_h2l_vs_leave(B, St) ->
     Vs = xa_air_h2l_st_vs(St),
     case (Vs =:= nil orelse Vs =:= []) of
         true -> St;
-        false ->
-            xa_air_h2l_st_set_vs(
-                St,
-                al_vec([
-                    al_at(Vs, 0),
-                    al_at(Vs, 1),
-                    al_at(Vs, 2),
-                    xa_sb_put(B, al_at(Vs, 2), al_at(Vs, 3)),
-                    al_at(Vs, 4)
-                ])
-            )
+        false -> xa_air_h2l_st_set_vs(St, xa_air_h2l_vs_with(Vs, 3, xa_sb_put(B, al_at(Vs, 2), al_at(Vs, 3))))
     end.
 
 %% Legalize one AIR-H function into AIR-L using module data kinds: seed kinds/substs, compute f64 box
@@ -20875,7 +21973,15 @@ xa_air_h2l_fn_with_data(Fn, DataMap) ->
     St0l = xa_air_h2l_st_set_localf(St0a, xa_air_h2l_localf_set(Blocks, Nb)),
     St0v = case (Vsr =:= nil orelse Vsr =:= []) of
         true -> St0l;
-        false -> xa_air_h2l_st_set_vs(St0l, al_cdr(Vsr))
+        false ->
+            xa_air_h2l_st_set_vs(
+                St0l,
+                xa_air_h2l_vs_with(
+                    al_cdr(Vsr),
+                    7,
+                    xa_air_h2l_fuse_blocks(Blocks, Nb, xa_air_fn_blkidx(Fn), al_car(Preds), al_cdr(Escan))
+                )
+            )
     end,
     St0b = case al_truthy(HasReg) of
         true -> xa_air_h2l_st_set_traptype(St0v, 'no-share');
