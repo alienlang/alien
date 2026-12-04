@@ -587,14 +587,14 @@
                             (let ((ce (coerce-idx-i64 (car (cdr re)) (cdr (cdr re)) "par-for end")))
                               (if (not (ok-p ce))
                                 ce
-                                (let* ((f-end (fresh-sym tenv "pf_end" nid))
+                                (let* ((tenv1 (put tenv (str iv) (cons 'pf-var 'i64)))
+                                       (f-end (fresh-sym tenv1 "pf_end" nid))
                                        (end-sym (car f-end))
-                                       (f-str (fresh-sym tenv "pf_stride" (cdr f-end)))
+                                       (f-str (fresh-sym tenv1 "pf_stride" (cdr f-end)))
                                        (stride-sym (car f-str))
-                                       (f-st (fresh-sym tenv "pf_start" (cdr f-str)))
+                                       (f-st (fresh-sym tenv1 "pf_start" (cdr f-str)))
                                        (start-sym (car f-st))
                                        (nid1 (cdr f-st))
-                                       (tenv1 (put tenv (str iv) (cons 'pf-var 'i64)))
                                        (rb (lower-stmt-list tenv1 pf-body t nid1 nil nil)))
                                   (if (not (ok-p rb))
                                     rb
@@ -765,7 +765,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Lowers a Typed Alien-S / AIR-L (routine name (params...) body...) into a verified GirKernel.
-  ;; Parallel (par-for ...) routines lower to coalesced grid-stride SIMT loops; sequential
+  ;; Parallel (par-for ...) routines use the x grid on the y=z=0 plane. Sequential
   ;; routines lower to lane-0 single-thread GPU kernels.
   (def air-routine->gir ((form any) (block-size i64)) -> (pair sym any)
     (cond
@@ -792,11 +792,11 @@
                (let* ((binfo (cdr br))
                       (lowered-body (nth 0 binfo))
                       (has-pf (nth 1 binfo))
-                      (final-body (if has-pf
-                                    lowered-body
-                                    (list (list 'if
-                                                '(and (= (bid-x) 0) (= (bid-y) 0) (= (bid-z) 0) (= (tid-x) 0))
-                                                (cons 'progn lowered-body)))))
+                      (final-body (list (list 'if
+                                              (if has-pf
+                                                '(and (= (bid-y) 0) (= (bid-z) 0))
+                                                '(and (= (bid-x) 0) (= (bid-y) 0) (= (bid-z) 0) (= (tid-x) 0)))
+                                              (cons 'progn lowered-body))))
                       (opts (list ':block (list block-size 1 1)))
                       (kernel-ast (cons 'def-kernel
                                         (cons (nth 1 form)
