@@ -37,7 +37,7 @@
     (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
 
 ;; ---------------------------------------------------------------------------
-;; 1. exp.sse — WHATWG SSE parsing tests
+;; 1. exp.sse: WHATWG SSE parsing tests
 ;; ---------------------------------------------------------------------------
 
 ;; Tests single-line SSE classifier across blanks, comments, fields, spacing, and CRLF stripping.
@@ -113,7 +113,7 @@
     (assert-equal "empty data val" "" (get (at evs 0) "data"))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. exp.sse — OpenAI streaming accumulator & parity tests
+;; 2. exp.sse: OpenAI streaming accumulator & parity tests
 ;; ---------------------------------------------------------------------------
 
 ;; Tests UTF-8 emoji/CJK content deltas, usage-only empty choices, and finish_reason handling.
@@ -363,7 +363,7 @@
     (assert-equal "stream post-done non-json state unchanged" s2 (car (cdr r-garbage)))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. exp.jsonrpc — JSON-RPC 2.0 tests
+;; 3. exp.jsonrpc: JSON-RPC 2.0 tests
 ;; ---------------------------------------------------------------------------
 
 ;; Tests standard JSON-RPC 2.0 error code constants.
