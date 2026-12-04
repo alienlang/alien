@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 13 fns, 1 structs | 7 effectful]
+// [Alien pure view (go) | 15 fns, 1 structs | 9 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 package alien
 
@@ -307,10 +307,11 @@ func srvLoop() any {
 	}
 }
 
-// Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
-// !caps: (!actors !net !jit !try)
-func runServer(port Port) any {
+// Starts the authenticated server, then publishes readiness before entering the sandboxed JIT loop.
+// !caps: (!actors !net !jit !try !fs)
+func runServer(port Port, ready string) any {
 	nodeListen(1, port)
+	writeFile(ready, "ready")
 	return srvLoop()
 }
 
@@ -363,16 +364,54 @@ func runClient(srvPort Port, cliPort Port) []any {
 	return ans
 }
 
-// Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
+// Launches the separate JIT server process and reports its exit tuple to the parent.
 // !caps: (!actors !exec)
-func spawnSrv(parent AlPid, comp string, srvLp string, port Port) any {
+func spawnSrv(parent AlPid, comp string, srvLp string, port Port, ready string) any {
 	return send(
 		parent,
 		sysExec(
-			[]any{comp, "--jit-aln", srvLp, "--call", "run-server", "--args", alCat("(", alStr(port), ")")},
+			[]any{
+				comp,
+				"--jit-aln",
+				srvLp,
+				"--call",
+				"run-server",
+				"--args",
+				formatSexp([]any{port, ready}),
+			},
 			"",
 		),
 	)
+}
+
+// Waits for the server's readiness marker, or reports early server exit or a bounded startup timeout.
+// local
+// !caps: (!actors !io !fs-ro !try)
+func waitSrvReady(ready string, deadline int64) any {
+	if (!(sysLstat(ready) == nil)) {
+		return true
+	} else if (sysTimeNs() >= deadline) {
+		panic("remote JIT server did not become ready within 10 seconds")
+	} else {
+		__xar_msg := alRecvTimeout(20) // recv-match
+		if __xar_msg == nil {
+			return waitSrvReady(ready, deadline)
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				rc := alHead(__xar_m)
+				_ = rc
+				_out := alHead(alTail(__xar_m))
+				_ = _out
+				err := alHead(alTail(alTail(__xar_m)))
+				_ = err
+				panic(alCat("remote JIT server exited before readiness (", alStr(rc), "): ", err))
+			}
+			return nil
+		}
+	}
 }
 
 // Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
@@ -416,18 +455,16 @@ func randomPort() Port {
 	}
 }
 
-// Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
-// !caps: (!actors !net !fs !exec)
-func demo(compilerBin string) any {
-	p1 := randomPort()
-	p2 := parsePortPair(p1, randomPort())
-	td := mkPrivDir()
+// Runs the client only after the staged server has bound the listener.
+// local
+// !caps: (!actors !io !net !fs !exec !try)
+func runDemo(compilerBin string, td string, p1 Port, p2 Port) any {
 	srvLp := alCat(td, "/srv.aln")
+	ready := alCat(td, "/ready")
 	_w := writeFile(srvLp, readFile("examples/remote_jit_tcp.aln"))
 	_l := nodeListen(2, p2)
-	me := self()
-	_bg := spawn(spawnSrv, []any{me, compilerBin, srvLp, p1})
-	_wait := recvTimeout(400)
+	_bg := spawn(spawnSrv, []any{self(), compilerBin, srvLp, p1, ready})
+	_wait := waitSrvReady(ready, (sysTimeNs() + 10000000000))
 	res := runClient(p1, p2)
 	_srvDone := func() any {
 		__xar_msg := alRecvTimeout(2000) // recv-match
@@ -449,7 +486,25 @@ func demo(compilerBin string) any {
 			return nil
 		}
 	}()
-	_rm := sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
 	return res
+}
+
+// Orchestrates the two-process demo and removes its private staging directory on success or error.
+// !caps: (!actors !io !net !fs !exec !try)
+func demo(compilerBin string) any {
+	p1 := randomPort()
+	p2 := parsePortPair(p1, randomPort())
+	td := mkPrivDir()
+	res := xaTry(
+		func() any {
+			return runDemo(compilerBin, td, p1, p2)
+		},
+	)
+	_rm := sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
+	if alEq(alAt(res, 0), alSym("ok")) {
+		return alAt(res, 1)
+	} else {
+		panic(alAt(res, 1))
+	}
 }
 

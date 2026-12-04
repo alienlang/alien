@@ -6797,7 +6797,8 @@
                         (pairp (cdr form)) (symbolp (nth 1 form)))
                  (xal-prelude-macro-names-loop (cdr items) (put acc (string-downcase (str (nth 1 form))) t))
                  (xal-prelude-macro-names-loop (cdr items) acc))))
-            ((equal tag "xao-pre-alias")
+            ((or (equal tag "xao-pre-alias")
+                 (and (equal tag "xao-pre-types") (pairp (cdr it)) (null (cdr (cdr it)))))
              (xal-prelude-macro-names-loop (cdr items) acc))
             (t nil)))
         nil))))
@@ -10098,8 +10099,114 @@
          (e4 (if e3 e3 (xal-st-a64-fwd-veneer-and-guards))))
     (if e4 e4 (xal-st-btbl-and-xao7))))
 
+;; Write fixture units and return a manifest in source order.
+(def xal-st-xif-write-units ((td str) (sources xal-StrList) (i i64) (paths xal-StrList)) -> xal-StrList (!io !fs)
+  (if (null sources)
+    (reverse paths)
+    (let* ((path (xal-path-join td (cat "unit-" (str i) ".aln")))
+           (_w (bytes-write-file (car sources) path 384)))
+      (xal-st-xif-write-units td (cdr sources) (fx+ i 1) (cons (cat path "\n") paths)))))
+
+;; Run one manifest through both native backends and check the value or specific build error.
+(def xal-st-xif-backends ((td str) (comp str) (man str) (targets xal-StrList) (want str) (bad bool)) (!io !fs !exec !actors !try)
+  (if (null targets)
+    nil
+    (let* ((target (car targets))
+           (out (xal-path-join td (cat target ".elf")))
+           (cache (xal-path-join td (cat "cache-" target))))
+      (bind (_stats err) (xal-build-manifest-target man out comp cache (cons 0 180224) target)
+        (let ((problem (cond
+                         (bad (if (and err (fx>= (string-find err want 0) 0)) nil (cat "expected " want ", got " (or err "success"))))
+                         (err err)
+                         (t (let ((r (sys-exec (list out "--call" "main") "")))
+                              (if (and (fx= (car r) 0) (equal (cadr r) (cat want "\n"))) nil
+                                (cat "expected " want ", got " (cadr r) (nth 2 r))))))))
+          (if problem
+            (cat target ": " problem)
+            (xal-st-xif-backends td comp man (cdr targets) want bad)))))))
+
+;; Exercise the real XIF1/XAO7 stages in an isolated manifest and cache.
+(def xal-st-xif-build ((comp str) (label str) (sources xal-StrList) (want str) (bad bool)) (!io !fs !exec !actors !try)
+  (bind (td temp-err) (xal-mktemp-dir "xa_xif_test")
+    (if temp-err
+      temp-err
+      (let* ((man (xal-path-join td "test.manifest"))
+             (paths (xal-st-xif-write-units td sources 0 nil))
+             (_w (bytes-write-file (bytes-concat paths) man 384))
+             (problem (xal-st-xif-backends td comp man '("x86_64-linux" "x86_64-linux-air") want bad)))
+        (xal-rm-temp-dir td)
+        (if problem (cat label ": " problem) nil)))))
+
+;; Cover provisional fields, late Wave-2 activation, reserved twin defs/structs/ADTs/macros, and module flattening.
+(def xal-st-xif-resolution ((comp str)) (!io !fs !exec !actors !try)
+  (or
+    (xal-st-xif-build comp "cross-unit fields"
+      (list "(type (Id a) a) (struct (Box a) (val a)) (data (Opt a) None (Some (val a)))"
+        "(struct Pt (x (Id f64))) (struct Hold (b (Box i64))) (data Wrap (W (x (Opt i64))) Empty)
+         (def mk () (list (pt-x (make-pt 1.5)) (box-val (hold-b (make-hold (make-box 42))))))
+         (def wrap () -> Wrap (W (Some 24)))"
+        "(def main () (list (mk) (match (wrap) ((W (Some n)) n) (_ 0))))")
+      "((1.5 42) 24)" nil)
+    (xal-st-xif-build comp "undefined generic field"
+      (list "(struct Hold (b (Missing i64)))" "(def main () 42)")
+      "unknown parameterized type missing" t)
+    (xal-st-xif-build comp "wrong sibling type arity"
+      (list "(struct (Box a) (val a))" "(struct Hold (b (Box i64 str))) (def main () 42)")
+      "Type box expects 1 type argument, got 2" t)
+    (xal-st-xif-build comp "caller-owned Wave-2 alias"
+      (list "(def get-k ((m MyMap)) -> i64 (map-get-or m \"k\" 0))"
+        "(type MyMap (map str i64)) (def dyn-list () -> any (list 42))
+         (def take-str ((s str)) -> i64 (string-length s))
+         (def main () -> i64
+           (let ((xs (dyn-list)) (n (get-k (map \"k\" 7))))
+             (+ n (if (and (pairp xs) (stringp (car xs))) (take-str (car xs)) 0))))")
+      "7" nil)
+    (xal-st-xif-build comp "reserved parser twin"
+      (list "(def xa-std-parse-lisp-try (s) nil)" "(def main () 42)")
+      "Reserved internal name: xa-std-parse-lisp-try" t)
+    (xal-st-xif-build comp "reserved parser twin via data"
+      (list "(data Fake (xa-std-parse-lisp-try (x any)))"
+        "(def main () !try (xa-std-parse-lisp-try \"(+ 1 2)\"))")
+      "Reserved internal name: xa-std-parse-lisp-try" t)
+    (xal-st-xif-build comp "reserved pvec len via data"
+      (list "(data Fake (xa-pvec-len (x any)))"
+        "(def main () (xa-pvec-len (pvec-empty)))")
+      "Reserved internal name: xa-pvec-len" t)
+    (xal-st-xif-build comp "reserved pvec pred via struct"
+      (list "(struct xa-pvec-ok (v i64))"
+        "(def main () (xa-pvec-ok-p (pvec-empty)))")
+      "Reserved internal name: xa-pvec-ok-p" t)
+    (xal-st-xif-build comp "reserved pvec acc via struct"
+      (list "(struct xa-pvec (len i64) (ref i64))"
+        "(def main () (xa-pvec-len (pvec-empty)))")
+      "Reserved internal name: xa-pvec-len" t)
+    (xal-st-xif-build comp "reserved parser acc via struct"
+      (list "(struct xa-std-parse-lisp (try i64))"
+        "(def main () (xa-std-parse-lisp-try \"(+ 1 2)\"))")
+      "Reserved internal name: xa-std-parse-lisp-try" t)
+    (xal-st-xif-build comp "reserved pvec len via defmacro"
+      (list "(defmacro xa-pvec-len (x) 999)"
+        "(def main () (xa-pvec-len (pvec-empty)))")
+      "reserved name" t)
+    (xal-st-xif-build comp "module field and macro prelude"
+      (list "(type Real f64)"
+        "(module gm (export Wrap make-wrap wrap-x) (struct Wrap (x Real)))"
+        "(defmacro real-value () 3.5) (def main () (gm/wrap-x (gm/make-wrap (real-value))))")
+      "3.5" nil)
+    (xal-st-xif-build comp "module field with outer type and sibling import"
+      (list "(type Real f64)"
+        "(module a (export wrap-real) (def wrap-real () 99))
+         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x Real)) (def call-a () (wrap-real)))"
+        "(def main () (list (b/wrap-x (b/make-wrap 2.5)) (b/call-a)))")
+      "(2.5 99)" nil)
+    (xal-st-xif-build comp "genuine 2-field module import collision still rejected"
+      (list "(module a (export wrap-real) (def wrap-real () 99))
+         (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))"
+        "(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))")
+      "conflicts with local definition in b" t)))
+
 ;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
-(def xal-run-self-test-all () (!io !fs !exec !actors !try)
+(def xal-run-self-test-all ((comp str)) (!io !fs !exec !actors !try)
   (let ((rerr
           (let* ((e0 (xal-st-reader-parity))
                  (e1 (if (null e0) (xal-st-name-escape) e0))
@@ -10111,9 +10218,16 @@
         nil)
       (print (cat (if (null rerr) "[PASS] " "[FAIL] ") "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers"
                   (if (null rerr) "" (cat ": " rerr))))
-      (if rerr
-        (values nil rerr)
-        (xal-run-self-test)))))
+      (let ((ierr (cond
+                    (rerr rerr)
+                    ((and (not (equal comp "")) (null (sys-stat comp))) (cat "Compiler not found: " comp))
+                    ((or (not (equal comp "")) (sys-stat "build/alien-compiler"))
+                     (let ((err (xal-st-xif-resolution (if (equal comp "") "build/alien-compiler" comp))))
+                       (if err err (progn (print "[PASS] XIF field resolution, Wave-2 aliases, and reserved names (elf + air-m4b)") nil))))
+                    (t (progn (print "[SKIP] XIF integration: build/alien-compiler not found; pass --compiler") nil)))))
+        (if ierr
+          (values nil ierr)
+          (xal-run-self-test))))))
 
 ;; Return the single-line CLI usage string for alien-link.
 (def xal-usage-line () -> str
@@ -10135,7 +10249,7 @@
           (perr (progn (print (cat "ERROR: " perr)) 1))
           ((eq opts 'help) (progn (print (xal-usage-line)) 0))
           ((at opts 7)
-           (bind (stats serr) (xal-run-self-test-all)
+           (bind (stats serr) (xal-run-self-test-all (at opts 2))
              (if serr
                (progn (print (cat "FAIL: " serr)) 1)
                (progn

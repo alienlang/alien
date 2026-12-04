@@ -30,7 +30,7 @@ Hardened, pure RFC 8259 JSON parser and serializer:
   - `get-int` / `json-get-int`: `(get-int m key fallback) -> i64` (strictly guards 61-bit fixnum range `[-1152921504606846976, 1152921504606846975]` so arbitrary-precision bignums never trigger `-> i64` runtime overflow).
   - `get-bool` / `json-get-bool`: `(get-bool m key fallback) -> bool`
 - **Safe Serializer**:
-  - `stringify` / `json-stringify`: serializes maps, vectors, strings, numbers, booleans, and nulls. Safely converts non-finite floats to `null` per standard JSON practice. Bytes that are not valid UTF-8 are written as `\u00XX` escapes (lossy) so the output is always valid JSON text. Non-string map keys are coerced with `str`; a coerced key that collides with a string key (or an earlier coerced key) is dropped, so no member name is ever emitted twice. Nesting deeper than 128 levels raises `exp.json/stringify: nesting depth exceeds 128`.
+  - `stringify` / `json-stringify`: serializes maps, vectors, strings, numbers, booleans, and nulls. Converts non-finite floats to `null`. Bytes that are not valid UTF-8 are escaped as `\u00XX` (lossy). Non-string keys are coerced with `str`, and colliding decoded member names are emitted only once. The serializer enforces the parser's limits of 128 nesting levels and 4300 integer digits.
 - **Value Helpers**:
   - `json-null`, `json-true`, `json-false`
   - `json-null-p`, `json-true-p`, `json-false-p`, `json-bool-p`
@@ -52,7 +52,7 @@ Pure JSON Lines (JSONL) parser and formatter:
 - **Capabilities**: Pure, `--caps none` compatible.
 - **Features**:
   - `parse-lines`: parses multi-line JSONL string into a list of parsed JSON values with 1-based line numbers in error messages.
-  - `parse-lines-recover`: lenient parser for streaming or append-only logs. When the last physical line has no final `\n` and fails to parse, it returns preceding valid records and the raw tail as `(values (cons t records) tail-str)`. The parser cannot distinguish truncation from other corruption on that line. Invalid LF-terminated records return 1-based line errors.
+  - `parse-lines-recover`: lenient parser for streaming or append-only logs. When the last physical line has no final `\n` and fails to parse, it returns preceding valid records and the raw tail as `(values (cons t records) tail-str)`. The parser cannot distinguish truncation from other corruption on that line. Invalid LF-terminated records (including CRLF) return 1-based line errors.
   - `encode-line`: serializes value to JSON and appends `\n`.
   - `encode-lines`: serializes list of values into multi-line JSONL string.
 

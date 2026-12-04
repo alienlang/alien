@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 831 fns, 0 structs | 58 effectful]
+# [Alien pure view (python) | 857 fns, 0 structs | 60 effectful]
 # effects: sys-exec=6, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -510,130 +510,182 @@ def xal_impure_op_p(sym_2):
             else raw
         )
         return (
-            True
-            if al_equal(s, "defvar")
-            else (
-                True
-                if al_equal(s, "setq")
-                else (
-                    True
-                    if al_equal(s, "while")
-                    else (
-                        True
-                        if al_equal(s, "print")
-                        else (
-                            True
-                            if al_equal(s, "print-err")
-                            else (
-                                True
-                                if al_equal(s, "write-stdout")
-                                else (
-                                    True
-                                    if al_equal(s, "read-file")
-                                    else (
-                                        True
-                                        if al_equal(s, "write-file")
-                                        else (
-                                            True
-                                            if al_equal(s, "append-file")
-                                            else (
-                                                True
-                                                if al_equal(s, "bytes-write-file")
-                                                else (
-                                                    True
-                                                    if al_equal(s, "bytes-patch-u32")
-                                                    else (
-                                                        True
-                                                        if al_equal(s, "read-line")
-                                                        else (
-                                                            True
-                                                            if al_equal(s, "mmap-file")
-                                                            else (
-                                                                True
-                                                                if al_equal(s, "cli-args")
-                                                                else (
-                                                                    True
-                                                                    if al_equal(s, "spawn")
-                                                                    else (
-                                                                        True
-                                                                        if al_equal(s, "pmap")
-                                                                        else (
-                                                                            True
-                                                                            if al_equal(s, "pmap-vec")
-                                                                            else (
-                                                                                True
-                                                                                if al_equal(s, "pfold")
-                                                                                else (
-                                                                                    True
-                                                                                    if al_equal(s, "future")
-                                                                                    else (
-                                                                                        True
-                                                                                        if al_equal(s, "force")
-                                                                                        else (
-                                                                                            True
-                                                                                            if al_equal(s, "futurep")
-                                                                                            else (
-                                                                                                True
-                                                                                                if al_equal(s, "self")
-                                                                                                else (
-                                                                                                    True
-                                                                                                    if al_equal(s, "send")
-                                                                                                    else (
-                                                                                                        True
-                                                                                                        if al_equal(s, "recv")
-                                                                                                        else (
-                                                                                                            True
-                                                                                                            if al_equal(s, "recv-timeout")
-                                                                                                            else (
-                                                                                                                True
-                                                                                                                if al_equal(s, "monitor")
-                                                                                                                else (
-                                                                                                                    True
-                                                                                                                    if al_equal(s, "make-pid")
-                                                                                                                    else (
-                                                                                                                        True
-                                                                                                                        if al_equal(s, "xa-write-elf-raw")
-                                                                                                                        else (
-                                                                                                                            True
-                                                                                                                            if al_equal(s, "xa-try")
-                                                                                                                            else (
-                                                                                                                                True
-                                                                                                                                if al_equal(s, "error")
-                                                                                                                                else (
-                                                                                                                                    True
-                                                                                                                                    if al_equal(s, "return-val")
-                                                                                                                                    else (
-                                                                                                                                        True
-                                                                                                                                        if al_equal(s, "catch-return")
-                                                                                                                                        else (
-                                                                                                                                            True
-                                                                                                                                            if al_equal(s, "apply")
-                                                                                                                                            else (
-                                                                                                                                                True
-                                                                                                                                                if al_equal(s, "funcall")
-                                                                                                                                                else al_or(
-                                                                                                                                                    xal_str_starts_with_p(s, "sys-"),
-                                                                                                                                                    lambda: (
-                                                                                                                                                        True
-                                                                                                                                                        if al_equal(s, "proc-spawn")
-                                                                                                                                                        else (
-                                                                                                                                                            True
-                                                                                                                                                            if al_equal(s, "proc-write")
-                                                                                                                                                            else (
-                                                                                                                                                                True
-                                                                                                                                                                if al_equal(s, "proc-read-line")
-                                                                                                                                                                else (
-                                                                                                                                                                    True
-                                                                                                                                                                    if al_equal(s, "proc-wait")
-                                                                                                                                                                    else al_or(
-                                                                                                                                                                        xal_str_starts_with_p(s, "unix-"),
-                                                                                                                                                                        lambda: al_or(
-                                                                                                                                                                            xal_str_starts_with_p(s, "node-"),
-                                                                                                                                                                            lambda: al_or(
-                                                                                                                                                                                xal_str_starts_with_p(s, "xa-jit-"),
-                                                                                                                                                                                lambda: al_or(
-                                                                                                                                                                                    xal_str_starts_with_p(s, "f64-vec-"),
-                                                                                                                                                                                    lambda: (al_equal(s, "f32-vec-dot") or al_equal(s, "f32-vec-sum"))
+            al_equal(s, "defvar") or
+            (
+                al_equal(s, "setq") or
+                (
+                    al_equal(s, "while") or
+                    (
+                        al_equal(s, "print") or
+                        (
+                            al_equal(s, "print-err") or
+                            (
+                                al_equal(s, "write-stdout") or
+                                (
+                                    al_equal(s, "read-file") or
+                                    (
+                                        al_equal(s, "write-file") or
+                                        (
+                                            al_equal(s, "append-file") or
+                                            (
+                                                al_equal(s, "bytes-write-file") or
+                                                (
+                                                    al_equal(s, "bytes-patch-u32") or
+                                                    (
+                                                        al_equal(s, "read-line") or
+                                                        (
+                                                            al_equal(s, "mmap-file") or
+                                                            (
+                                                                al_equal(s, "cli-args") or
+                                                                (
+                                                                    al_equal(s, "spawn") or
+                                                                    (
+                                                                        al_equal(s, "pmap") or
+                                                                        (
+                                                                            al_equal(s, "pmap-vec") or
+                                                                            (
+                                                                                al_equal(s, "pfold") or
+                                                                                (
+                                                                                    al_equal(s, "future") or
+                                                                                    (
+                                                                                        al_equal(s, "force") or
+                                                                                        (
+                                                                                            al_equal(s, "futurep") or
+                                                                                            (
+                                                                                                al_equal(s, "self") or
+                                                                                                (
+                                                                                                    al_equal(s, "send") or
+                                                                                                    (
+                                                                                                        al_equal(s, "recv") or
+                                                                                                        (
+                                                                                                            al_equal(s, "recv-timeout") or
+                                                                                                            (
+                                                                                                                al_equal(s, "monitor") or
+                                                                                                                (
+                                                                                                                    al_equal(s, "make-pid") or
+                                                                                                                    (
+                                                                                                                        al_equal(s, "xa-write-elf-raw") or
+                                                                                                                        (
+                                                                                                                            al_equal(s, "xa-try") or
+                                                                                                                            (
+                                                                                                                                al_equal(s, "error") or
+                                                                                                                                (
+                                                                                                                                    al_equal(s, "return-val") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(s, "catch-return") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(s, "apply") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(s, "funcall") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(s, "sys-argv") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(s, "sys-stat") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(s, "sys-lstat") or
+                                                                                                                                                            (
+                                                                                                                                                                al_equal(s, "sys-readlink") or
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(s, "sys-getcwd") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(s, "sys-mkdir") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(s, "sys-rename") or
+                                                                                                                                                                            (
+                                                                                                                                                                                al_equal(s, "sys-unlink") or
+                                                                                                                                                                                (
+                                                                                                                                                                                    al_equal(s, "sys-time-ns") or
+                                                                                                                                                                                    (
+                                                                                                                                                                                        al_equal(s, "sys-readdir") or
+                                                                                                                                                                                        (
+                                                                                                                                                                                            al_equal(s, "sys-exec") or
+                                                                                                                                                                                            (
+                                                                                                                                                                                                al_equal(s, "proc-spawn") or
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    al_equal(s, "proc-write") or
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        al_equal(s, "proc-read-line") or
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            al_equal(s, "proc-wait") or
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                al_equal(s, "unix-listen") or
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    al_equal(s, "unix-accept") or
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        al_equal(s, "unix-connect") or
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            al_equal(s, "unix-read-line") or
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                al_equal(s, "unix-read-line-bounded") or
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    al_equal(s, "unix-write") or
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        al_equal(s, "unix-write-bounded") or
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            al_equal(s, "unix-close") or
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                al_equal(s, "node-listen") or
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    al_equal(s, "node-connect") or
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        al_equal(s, "xa-jit-call") or
+                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                            al_equal(s, "xa-jit-sandbox") or
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                al_equal(s, "xa-jit-sandbox-stats") or
+                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                    al_equal(s, "xa-jit-sandbox-isolated") or
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        al_equal(s, "f64-vec-make") or
+                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                            al_equal(s, "f64-vec-from-list") or
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                al_equal(s, "f64-vec-len") or
+                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                    al_equal(s, "f64-vec-ref") or
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        al_equal(s, "f64-vec-set") or
+                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                            al_equal(s, "f64-vec-add") or
+                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                al_equal(s, "f64-vec-mul") or
+                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                    al_equal(s, "f64-vec-scale") or
+                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                        al_equal(s, "f64-vec-axpy") or
+                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                            al_equal(s, "f64-vec-dot") or
+                                                                                                                                                                                                                                                                                                            (al_equal(s, "f64-vec-sum") or (al_equal(s, "f32-vec-dot") or al_equal(s, "f32-vec-sum")))
+                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                )
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
                                                                                                                                                                                 )
                                                                                                                                                                             )
                                                                                                                                                                         )
@@ -5331,6 +5383,63 @@ def xal_emit_or_guard_alts(alts, guard, body, nf, int_vars, tenv, bvars):
         else:
             return ("(if (" + xal_join(conds, " && ") + ") then " + arm + " else " + xal_emit_or_guard_alts(tail(alts), guard, body, nf, int_vars, tenv, bvars) + ")")
 
+# Distributes nested `(or ...)` patterns inside constructor arguments into flat alternatives (bounded by `cap`).
+def xal_dist_pat_or(pat, cap):
+    if (cap <= 0):
+        return [pat]
+    elif (pairp(pat) and al_truthy(xal_proper_list_p(pat)) and al_eq(head(pat), sym("or"))):
+        return xal_dist_pat_or_alts(tail(pat), cap, None)
+    elif (pairp(pat) and
+        al_truthy(xal_proper_list_p(pat)) and
+        symbolp(head(pat)) and
+        (not al_eq(head(pat), sym("quote"))) and
+        (not al_eq(head(pat), sym("__xa_vec_lit")))):
+        arg_lists = xal_dist_pat_args(tail(pat), cap)
+        return xal_wrap_ctor_arg_lists(head(pat), arg_lists, None)
+    else:
+        return [pat]
+
+# Flattens alternatives of an `(or ...)` pattern during nested-`or` distribution.
+def xal_dist_pat_or_alts(alts, cap, acc):
+    if ((alts is None) or (cap <= 0)):
+        return reverse(acc)
+    else:
+        xs = xal_dist_pat_or(head(alts), cap)
+        n = xal_proper_list_len(xs)
+        return xal_dist_pat_or_alts(tail(alts), al_wrap((cap - n)), xal_rev_append(xs, acc))
+
+# Cartesian-expands constructor argument lists containing nested `(or ...)` patterns up to `cap`.
+def xal_dist_pat_args(args, cap):
+    if (args is None):
+        return [None]
+    else:
+        heads = xal_dist_pat_or(head(args), cap)
+        tails = xal_dist_pat_args(tail(args), cap)
+        return xal_cart_cons_pats(heads, tails, cap, None)
+
+# Prepends each head pattern onto every tail pattern list up to `cap` total rows.
+def xal_cart_cons_pats(heads, tails, cap, acc):
+    if ((heads is None) or (cap <= 0)):
+        return reverse(acc)
+    else:
+        row = xal_cons_each_tail(head(heads), tails, cap, None)
+        n = xal_proper_list_len(row)
+        return xal_cart_cons_pats(tail(heads), tails, al_wrap((cap - n)), xal_rev_append(row, acc))
+
+# Prepends one head pattern onto each tail list up to `cap` entries.
+def xal_cons_each_tail(h, tails, cap, acc):
+    if ((tails is None) or (cap <= 0)):
+        return reverse(acc)
+    else:
+        return xal_cons_each_tail(h, tail(tails), al_wrap((cap - 1)), cons(cons(h, head(tails)), acc))
+
+# Wraps each distributed constructor argument list back with its constructor head symbol.
+def xal_wrap_ctor_arg_lists(hd, arg_lists, acc):
+    if (arg_lists is None):
+        return reverse(acc)
+    else:
+        return xal_wrap_ctor_arg_lists(hd, tail(arg_lists), cons(cons(hd, head(arg_lists)), acc))
+
 # Compiles `match` clauses (including `:when` guards and `or` patterns) into Lean conditionals with fallthrough thunks.
 def xal_emit_match_clauses(clauses, nf, int_vars, tenv, bvars, is_adt):
     if (clauses is None):
@@ -5348,13 +5457,20 @@ def xal_emit_match_clauses(clauses, nf, int_vars, tenv, bvars, is_adt):
             guard = al_at(sr, 3)
             body0 = al_at(sr, 4)
             body = ([None] if (body0 is None) else body0)
-            if (pairp(pat) and al_truthy(xal_proper_list_p(pat)) and al_truthy(xaln_tag_p(pat, sym("or")))):
-                if (tail(pat) is None):
+            top_or = (
+                (xaln_tag_p(pat, sym("or")) if al_truthy(xal_proper_list_p(pat)) else None)
+                if pairp(pat)
+                else None
+            )
+            nested_or = (xal_pat_has_or_p(pat) if (not al_truthy(top_or)) else None)
+            if (al_truthy(top_or) or al_truthy(nested_or)):
+                alts = (tail(pat) if al_truthy(top_or) else xal_dist_pat_or(pat, 64))
+                if (alts is None):
                     return xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt)
                 elif al_truthy(hasg):
-                    return ("(let __xal_ofall := fun (_ : Unit) => " + xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt) + "; " + xal_emit_or_guard_alts(xal_or_pat_flat_alts(tail(pat), None), guard, body, nf, int_vars, tenv, bvars) + ")")
+                    return ("(let __xal_ofall := fun (_ : Unit) => " + xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt) + "; " + xal_emit_or_guard_alts(xal_or_pat_flat_alts(alts, None), guard, body, nf, int_vars, tenv, bvars) + ")")
                 else:
-                    return xal_emit_match_clauses(xal_match_expand_or_tagged_rev(reverse(tail(pat)), tail(cl), tail(clauses)), nf, int_vars, tenv, bvars, is_adt)
+                    return xal_emit_match_clauses(xal_match_expand_or_tagged_rev(reverse(alts), tail(cl), tail(clauses)), nf, int_vars, tenv, bvars, is_adt)
             else:
                 vmap = xal_tenv_vmap(tenv)
                 smap = xal_tenv_smap(tenv)
@@ -8542,7 +8658,12 @@ def xal_typed_cond_default_p(test, vt, tenv):
 # Translates typed `cond` into Lean dependent `if _h : ...` chains while propagating branch refinements.
 def xal_typed_cond(clauses, vt, tsigs, tenv, expected_k):
     if (clauses is None):
-        return None
+        if ((not (expected_k is None)) and al_truthy(xal_list_kind_p(expected_k))):
+            return cons(expected_k, ("([] : " + xal_kind_lean_type(expected_k) + ")"))
+        elif al_eq(expected_k, sym("bool")):
+            return cons(sym("bool"), "false")
+        else:
+            return None
     else:
         cl = head(clauses)
         if (not (pairp(cl) and al_truthy(xal_proper_list_p(cl)))):
@@ -8584,6 +8705,107 @@ def xal_typed_cond(clauses, vt, tsigs, tenv, expected_k):
                     )
                 else:
                     return None
+
+# Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`).
+def xal_typed_case_one_key(k, svar, sk):
+    if (al_eq(sk, sym("int")) and numberp(k) and al_truthy(xal_safe_const_for_cmp(k, None))):
+        return ("(" + svar + " = " + (("(" + str(k) + " : Int)") if (k < 0) else ("(" + str(k) + " : Int)")) + ")")
+    elif (al_eq(sk, sym("str")) and stringp(k)):
+        return ("(" + svar + " = " + xal_lean_str(k) + ")")
+    elif (al_eq(sk, sym("bool")) and ((k is None) or al_eq(k, True))):
+        return ("(" + svar + " = " + ("false" if (k is None) else "true") + ")")
+    else:
+        return None
+
+# Builds a Lean `∨`-disjunction matching `svar` against every datum in `ks` (or nil on type mismatch).
+def xal_typed_case_keys_cond(ks, svar, sk, acc):
+    if (ks is None):
+        xs = reverse(acc)
+        if (xs is None):
+            return None
+        else:
+            return xal_fold_infix("∨", tail(xs), head(xs))
+    else:
+        c = xal_typed_case_one_key(head(ks), svar, sk)
+        if (c is None):
+            return None
+        else:
+            return xal_typed_case_keys_cond(tail(ks), svar, sk, cons(c, acc))
+
+# Translates typed `case` clauses sequentially into Lean dependent `if _h : ...` chains with int refinements.
+def xal_typed_case_clauses(clauses, svar, sref, sk, vt, tsigs, tenv, expected_k):
+    if (clauses is None):
+        if ((not (expected_k is None)) and al_truthy(xal_list_kind_p(expected_k))):
+            return cons(expected_k, ("([] : " + xal_kind_lean_type(expected_k) + ")"))
+        elif al_eq(expected_k, sym("bool")):
+            return cons(sym("bool"), "false")
+        else:
+            return None
+    else:
+        cl = head(clauses)
+        keys = head(cl)
+        body = tail(cl)
+        if (al_eq(keys, sym("else")) or al_eq(keys, True)):
+            return xal_typed_progn(body, vt, tsigs, tenv, expected_k)
+        elif (keys is None):
+            return xal_typed_case_clauses(tail(clauses), svar, sref, sk, vt, tsigs, tenv, expected_k)
+        else:
+            klist = (keys if (pairp(keys) and al_truthy(xal_proper_list_p(keys))) else [keys])
+            cstr = xal_typed_case_keys_cond(klist, svar, sk, None)
+            if (cstr is None):
+                return None
+            else:
+                single_int = (
+                    al_eq(sk, sym("int")) and
+                    (symbolp(sref) and (al_bool((tail(klist) is None)) and numberp(head(klist))))
+                )
+                vt_then = (xal_vt_add_nz_from_pred([sym("="), sref, head(klist)], vt) if al_truthy(single_int) else vt)
+                vt_else = (
+                    xal_vt_add_nz_from_pred([sym("not"), [sym("="), sref, head(klist)]], vt)
+                    if al_truthy(single_int)
+                    else vt
+                )
+                rb0 = xal_typed_progn(body, vt_then, tsigs, tenv, expected_k)
+                exp_rest = (expected_k if (not (expected_k is None)) else (None if (rb0 is None) else head(rb0)))
+                rr = xal_typed_case_clauses(tail(clauses), svar, sref, sk, vt_else, tsigs, tenv, exp_rest)
+                rb = (
+                    xal_typed_progn(body, vt_then, tsigs, tenv, head(rr))
+                    if ((rb0 is None) and (not (rr is None)) and (expected_k is None))
+                    else rb0
+                )
+                if ((not (rb is None)) and
+                    (not (rr is None)) and
+                    (not (xal_kind_join(head(rb), head(rr)) is None))):
+                    return cons(
+                        xal_kind_join(head(rb), head(rr)),
+                        ("(if _h : " + cstr + " then " + tail(rb) + " else " + tail(rr) + ")")
+                    )
+                else:
+                    return None
+
+# Translates a typed `case` expression over a validated scalar scrutinee (`int`, `str`, or `bool`) into Lean.
+def xal_typed_case(scrut, clauses, vt, tsigs, tenv, expected_k):
+    if ((clauses is None) or (not al_truthy(xal_valid_case_clauses_p(clauses, None)))):
+        return None
+    else:
+        rs = xal_typed_expr(scrut, vt, tsigs, tenv, None, None)
+        if (rs is None):
+            return None
+        else:
+            sk = head(rs)
+            if (not (al_eq(sk, sym("int")) or al_eq(sk, sym("str")) or al_eq(sk, sym("bool")))):
+                return None
+            else:
+                use_let = al_bool((not (symbolp(scrut) and (scrut in vt))))
+                svar = ("__xal_tc" if al_truthy(use_let) else tail(rs))
+                sref = (None if al_truthy(use_let) else scrut)
+                res = xal_typed_case_clauses(clauses, svar, sref, sk, vt, tsigs, tenv, expected_k)
+                if (res is None):
+                    return None
+                elif al_truthy(use_let):
+                    return cons(head(res), ("(let __xal_tc := " + tail(rs) + "; " + tail(res) + ")"))
+                else:
+                    return res
 
 # Checks whether every sub-pattern in a struct/constructor argument list is irrefutable.
 def xal_pat_list_irrefutable_p(pats, tenv):
@@ -8925,82 +9147,77 @@ def xal_pats_any_ctor_refut_p(ps, tenv):
     else:
         return xal_pats_any_ctor_refut_p(tail(ps), tenv)
 
-# Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern.
-def xal_pat_mark_nested_ctors(pat, tenv, marks):
+# Pre-scan nested constructor sub-patterns inside `pat`, threading `marks` left-to-right across `(or ...)` alternatives.
+def xal_prescan_nested_pat(pat, tenv, marks):
     vmap = xal_tenv_vmap(tenv)
     smap = xal_tenv_smap(tenv)
-    if (pairp(pat) and al_truthy(xal_proper_list_p(pat)) and al_truthy(xaln_tag_p(pat, sym("or")))):
-        return xal_pat_mark_nested_or(tail(pat), tenv, marks)
-    elif (pairp(pat) and
+    if (pairp(pat) and
         al_truthy(xal_proper_list_p(pat)) and
         symbolp(head(pat)) and
         (((not (vmap is None)) and (head(pat) in vmap)) or
             ((not (smap is None)) and (head(pat) in smap)))):
-        return xal_pat_mark_nested_args(str(head(pat)), tail(pat), 0, tenv, marks)
+        return xal_prescan_ctor_args(str(head(pat)), tail(pat), 0, tenv, marks)
     else:
-        return marks
+        return cons(True, marks)
 
-# Fold `xal-pat-mark-nested-ctors` over `(or ...)` pattern alternatives.
-def xal_pat_mark_nested_or(ps, tenv, marks):
-    if (not pairp(ps)):
-        return marks
+# Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially.
+def xal_prescan_ctor_arg(k, a, tenv, marks):
+    if (pairp(a) and al_truthy(xal_proper_list_p(a)) and al_truthy(xaln_tag_p(a, sym("or")))):
+        return xal_prescan_arg_or(k, tail(a), tenv, marks)
+    elif ((k in marks) and al_truthy(xal_pat_wild_or_p(a, tenv))):
+        return cons(None, True)
     else:
-        return xal_pat_mark_nested_or(tail(ps), tenv, xal_pat_mark_nested_ctors(head(ps), tenv, marks))
-
-# Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct.
-def xal_pat_mark_nested_args(cname, args, idx, tenv, marks):
-    if (not pairp(args)):
-        return marks
-    else:
-        a = head(args)
-        __th_1 = (
-            map_put(marks, (cname + (":" + str(idx))), True)
-            if al_truthy(xal_pat_ctor_refut_p(a, tenv))
-            else marks
-        )
-        __th_2 = xal_pat_mark_nested_ctors(a, tenv, __th_1)
-        return xal_pat_mark_nested_args(cname, tail(args), al_wrap((idx + 1)), tenv, __th_2)
-
-# Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position.
-def xal_pat_hits_marked_wild_p(pat, tenv, marks):
-    vmap = xal_tenv_vmap(tenv)
-    smap = xal_tenv_smap(tenv)
-    if (pairp(pat) and al_truthy(xal_proper_list_p(pat)) and al_truthy(xaln_tag_p(pat, sym("or")))):
-        return xal_pats_any_marked_wild_p(tail(pat), tenv, marks)
-    elif (pairp(pat) and
-        al_truthy(xal_proper_list_p(pat)) and
-        symbolp(head(pat)) and
-        (((not (vmap is None)) and (head(pat) in vmap)) or
-            ((not (smap is None)) and (head(pat) in smap)))):
-        return xal_pat_args_marked_wild_p(str(head(pat)), tail(pat), 0, tenv, marks)
-    else:
-        return None
-
-# True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position.
-def xal_pats_any_marked_wild_p(ps, tenv, marks):
-    if (not pairp(ps)):
-        return None
-    elif al_truthy(xal_pat_hits_marked_wild_p(head(ps), tenv, marks)):
-        return True
-    else:
-        return xal_pats_any_marked_wild_p(tail(ps), tenv, marks)
-
-# Walk constructor sub-patterns `args`, returning t if position `idx` is marked and wild-like (or recursively inside).
-def xal_pat_args_marked_wild_p(cname, args, idx, tenv, marks):
-    if (not pairp(args)):
-        return None
-    else:
-        a = head(args)
-        k = (cname + (":" + str(idx)))
-        if ((k in marks) and al_truthy(xal_pat_wild_or_p(a, tenv))):
-            return True
-        elif al_truthy(xal_pat_hits_marked_wild_p(a, tenv, marks)):
-            return True
+        r = xal_prescan_nested_pat(a, tenv, marks)
+        if (head(r) is None):
+            return r
         else:
-            return xal_pat_args_marked_wild_p(cname, tail(args), al_wrap((idx + 1)), tenv, marks)
+            return cons(True, (map_put(tail(r), k, True) if al_truthy(xal_pat_ctor_refut_p(a, tenv)) else tail(r)))
 
-# Return t iff a match clause list has a catch-all arm (outer or nested) after a refutable nested ADT/struct pattern
-# over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean's inductive model.
+# Walk alternatives of a nested `(or ...)` inside a constructor argument, updating `marks` after each alternative.
+def xal_prescan_arg_or(k, alts, tenv, marks):
+    if (not pairp(alts)):
+        return cons(True, marks)
+    else:
+        r = xal_prescan_ctor_arg(k, head(alts), tenv, marks)
+        if (head(r) is None):
+            return r
+        else:
+            return xal_prescan_arg_or(k, tail(alts), tenv, tail(r))
+
+# Walk constructor sub-patterns `args` left-to-right, rejecting marked catch-alls and updating `marks`.
+def xal_prescan_ctor_args(cname, args, idx, tenv, marks):
+    if (not pairp(args)):
+        return cons(True, marks)
+    else:
+        k = (cname + (":" + str(idx)))
+        r = xal_prescan_ctor_arg(k, head(args), tenv, marks)
+        if (head(r) is None):
+            return r
+        else:
+            return xal_prescan_ctor_args(cname, tail(args), al_wrap((idx + 1)), tenv, tail(r))
+
+# Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives.
+def xal_prescan_top_pat(pat, tenv, marks):
+    if (pairp(pat) and al_truthy(xal_proper_list_p(pat)) and al_truthy(xaln_tag_p(pat, sym("or")))):
+        return xal_prescan_top_or(tail(pat), tenv, marks)
+    elif ((al_len(marks) > 0) and al_truthy(xal_pat_wild_or_p(pat, tenv))):
+        return cons(None, True)
+    else:
+        return xal_prescan_nested_pat(pat, tenv, marks)
+
+# Walk top-level `(or ...)` alternatives sequentially so later catch-alls after refutable patterns fail closed.
+def xal_prescan_top_or(alts, tenv, marks):
+    if (not pairp(alts)):
+        return cons(True, marks)
+    else:
+        r = xal_prescan_top_pat(head(alts), tenv, marks)
+        if (head(r) is None):
+            return r
+        else:
+            return xal_prescan_top_or(tail(alts), tenv, tail(r))
+
+# Return t iff a match clause list has a catch-all arm (outer, nested, or later inside an `(or ...)`) after a refutable
+# nested ADT/struct pattern over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean.
 def xal_match_has_unsafe_nested_catchall_p(clauses, tenv, marks):
     if (clauses is None):
         return None
@@ -9011,14 +9228,11 @@ def xal_match_has_unsafe_nested_catchall_p(clauses, tenv, marks):
         if ((al_at(sr, 0) is None) or (al_at(sr, 4) is None)):
             return None
         else:
-            pat = al_at(sr, 1)
-            wild_p = xal_pat_wild_or_p(pat, tenv)
-            if ((al_len(marks) > 0) and al_truthy(wild_p)):
-                return True
-            elif ((al_len(marks) > 0) and al_truthy(xal_pat_hits_marked_wild_p(pat, tenv, marks))):
+            r = xal_prescan_top_pat(al_at(sr, 1), tenv, marks)
+            if (head(r) is None):
                 return True
             else:
-                return xal_match_has_unsafe_nested_catchall_p(tail(clauses), tenv, xal_pat_mark_nested_ctors(pat, tenv, marks))
+                return xal_match_has_unsafe_nested_catchall_p(tail(clauses), tenv, tail(r))
 
 # Resolve each constructor field type list under `tp-env` for eta-retyping compatibility checks.
 def xal_eta_field_kinds(ftypes, tp_env, tenv, acc):
@@ -9153,6 +9367,123 @@ def xal_match_clauses_bind_sym_p(clauses, sym_2, vmap):
         else:
             return xal_match_clauses_bind_sym_p(tail(clauses), sym_2, vmap)
 
+# Repeats pattern `x` `n` times for Maranget wildcard specialization rows.
+def xal_repeat_pat(n, x, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xal_repeat_pat(al_wrap((n - 1)), x, cons(x, acc))
+
+# Extracts the first pattern of every matrix row.
+def xal_map_car_pats(rows, acc):
+    if (rows is None):
+        return reverse(acc)
+    else:
+        return xal_map_car_pats(tail(rows), cons(head(head(rows)), acc))
+
+# Finds the first ADT type referenced in a column of patterns.
+def xal_first_adt_in_pats(pats, vmap):
+    if (pats is None):
+        return None
+    else:
+        a = xal_pat_adt_type(head(pats), vmap)
+        if (not (a is None)):
+            return a
+        else:
+            return xal_first_adt_in_pats(tail(pats), vmap)
+
+# Checks whether any row in a pattern matrix has exclusively irrefutable field patterns.
+def xal_any_all_irref_row_p(rows, tenv):
+    if (rows is None):
+        return None
+    elif al_truthy(xal_pat_list_irrefutable_p(head(rows), tenv)):
+        return True
+    else:
+        return xal_any_all_irref_row_p(tail(rows), tenv)
+
+# Specializes a pattern matrix on column-0 ADT constructor `vn` of arity `nf`.
+def xal_spec_rows_ctor(vn, nf, rows, tenv, acc):
+    if (rows is None):
+        return reverse(acc)
+    else:
+        row = head(rows)
+        p0 = head(row)
+        rest = tail(row)
+        if (al_num_eq(nf, 0) and al_eq(p0, vn)):
+            return xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(rest, acc))
+        elif (pairp(p0) and al_eq(head(p0), vn) and al_num_eq(xal_proper_list_len(tail(p0)), nf)):
+            return xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(xal_append_fast(tail(p0), rest), acc))
+        elif al_truthy(xal_pat_irrefutable_p(p0, tenv)):
+            return xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(xal_append_fast(xal_repeat_pat(nf, sym("_"), None), rest), acc))
+        else:
+            return xal_spec_rows_ctor(vn, nf, tail(rows), tenv, acc)
+
+# Filters matrix rows to those with an irrefutable column-0 pattern, dropping column 0.
+def xal_filter_irref_col0(rows, tenv, acc):
+    if (rows is None):
+        return reverse(acc)
+    else:
+        row = head(rows)
+        if al_truthy(xal_pat_irrefutable_p(head(row), tenv)):
+            return xal_filter_irref_col0(tail(rows), tenv, cons(tail(row), acc))
+        else:
+            return xal_filter_irref_col0(tail(rows), tenv, acc)
+
+# Verifies that every variant of an ADT has an exhaustive specialized pattern matrix.
+def xal_all_variants_rows_cov_p(vlist, rows, tenv, depth):
+    if (vlist is None):
+        return True
+    else:
+        v = head(vlist)
+        vn = al_at(v, 0)
+        nf = xal_proper_list_len(al_at(v, 1))
+        srows = xal_spec_rows_ctor(vn, nf, rows, tenv, None)
+        if al_truthy(xal_subpat_rows_exhaustive_p(srows, tenv, al_wrap((depth + 1)))):
+            return xal_all_variants_rows_cov_p(tail(vlist), rows, tenv, depth)
+        else:
+            return None
+
+# Recursively checks whether a multi-column pattern matrix is exhaustive over nested ADTs (depth capped at 12).
+def xal_subpat_rows_exhaustive_p(rows, tenv, depth):
+    if ((depth > 12) or (rows is None)):
+        return None
+    elif (head(rows) is None):
+        return True
+    elif al_truthy(xal_any_all_irref_row_p(rows, tenv)):
+        return True
+    else:
+        col0 = xal_map_car_pats(rows, None)
+        dname = xal_first_adt_in_pats(col0, xal_tenv_vmap(tenv))
+        dmap = xal_tenv_dmap(tenv)
+        if ((not (dname is None)) and (not (dmap is None)) and (dname in dmap)):
+            return xal_all_variants_rows_cov_p(al_at(dmap.get(dname), 1), rows, tenv, depth)
+        else:
+            return xal_subpat_rows_exhaustive_p(xal_filter_irref_col0(rows, tenv, None), tenv, al_wrap((depth + 1)))
+
+# Wraps a list of single-column patterns into 1-column matrix rows for `xal-subpat-rows-exhaustive-p`.
+def xal_pats_to_rows(pats, acc):
+    if (pats is None):
+        return reverse(acc)
+    else:
+        return xal_pats_to_rows(tail(pats), cons([head(pats)], acc))
+
+# Returns t iff a list of unguarded patterns exhausts ADT `dname` via nested constructor specialization.
+def xal_adt_pats_exhaustive_p(dname, pats, tenv):
+    dmap = xal_tenv_dmap(tenv)
+    return (
+        (
+            (
+                xal_all_variants_rows_cov_p(al_at(dmap.get(dname), 1), xal_pats_to_rows(pats, None), tenv, 0)
+                if (dname in dmap)
+                else None
+            )
+            if (not (dmap is None))
+            else None
+        )
+        if (not (dname is None))
+        else None
+    )
+
 # Wraps any preceding unguarded arms `acc` around a guarded tail expression `gexpr`, omitting `| _ =>` when `acc`
 # already covers every value of `bk`.
 def xal_typed_match_wrap_acc(acc, scrut_str, bk, syn_ctors, syn_wild, tenv, gexpr):
@@ -9251,14 +9582,26 @@ def xal_typed_match_rem_expr(rem0, bk, seen_ung, scrut_str, orig_scrut, sk, vt, 
             (not al_truthy(xal_clauses_have_fallback_p(rem0, tenv))))
         else rem0
     )
-    return xal_typed_match_clauses_with(rem_cls, scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, None, {}, None, None, {}, None)
+    return xal_typed_match_clauses_with(rem_cls, scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, None, {}, None, None, {}, None, None)
 
 # Lowers typed `match` clauses (including `:when` guards and `or` patterns) into an exhaustive Lean expression,
 # hoisting guarded-arm continuations outside pattern binders so failed guards never read shadowed variables.
-def xal_typed_match_clauses_with(clauses, scrut_str, orig_scrut, sk, vt, tsigs, tenv, ret_k, acc, seen_ctors, seen_ung, cov_wild, syn_ctors, syn_wild):
+def xal_typed_match_clauses_with(clauses, scrut_str, orig_scrut, sk, vt, tsigs, tenv, ret_k, acc, seen_ctors, seen_ung, cov_wild, syn_ctors, syn_wild, ung_pats):
     bk = xal_strip_utd(sk)
     if (clauses is None):
-        if ((ret_k is None) or (not al_truthy(xal_match_cov_complete_p(bk, seen_ctors, cov_wild, tenv)))):
+        cov_ok = al_or(
+            xal_match_cov_complete_p(bk, seen_ctors, cov_wild, tenv),
+            lambda: (
+                (
+                    xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
+                    if al_truthy(xaln_tag_p(bk, sym("data")))
+                    else None
+                )
+                if pairp(bk)
+                else None
+            )
+        )
+        if ((ret_k is None) or (not al_truthy(cov_ok))):
             return cons(None, None)
         else:
             return cons(ret_k, ("(match " + scrut_str + " with " + xal_join(reverse(acc), " ") + ")"))
@@ -9275,18 +9618,21 @@ def xal_typed_match_clauses_with(clauses, scrut_str, orig_scrut, sk, vt, tsigs, 
             hasg = al_at(sr, 2)
             guard = al_at(sr, 3)
             body = al_at(sr, 4)
-            is_or_pat = (
+            top_or = (
                 (xaln_tag_p(pat, sym("or")) if al_truthy(xal_proper_list_p(pat)) else None)
                 if pairp(pat)
                 else None
             )
+            nested_or = (xal_pat_has_or_p(pat) if (not al_truthy(top_or)) else None)
+            is_or_pat = (top_or if al_truthy(top_or) else nested_or)
             if (al_truthy(is_or_pat) and (hasg is None)):
-                if (tail(pat) is None):
+                alts = (tail(pat) if al_truthy(top_or) else xal_dist_pat_or(pat, 64))
+                if (alts is None):
                     return cons(None, None)
                 else:
-                    return xal_typed_match_clauses_with(xal_match_expand_or_tagged_rev(reverse(tail(pat)), tail(cl), tail(clauses)), scrut_str, orig_scrut, sk, vt, tsigs, tenv, ret_k, acc, seen_ctors, seen_ung, cov_wild, syn_ctors, syn_wild)
+                    return xal_typed_match_clauses_with(xal_match_expand_or_tagged_rev(reverse(alts), tail(cl), tail(clauses)), scrut_str, orig_scrut, sk, vt, tsigs, tenv, ret_k, acc, seen_ctors, seen_ung, cov_wild, syn_ctors, syn_wild, ung_pats)
             elif (al_truthy(is_or_pat) and (not (hasg is None))):
-                alts = xal_or_pat_flat_alts(tail(pat), None)
+                alts = (xal_or_pat_flat_alts(tail(pat), None) if al_truthy(top_or) else xal_dist_pat_or(pat, 64))
                 rem0 = tail(clauses)
                 if ((alts is None) or (rem0 is None)):
                     return cons(None, None)
@@ -9455,7 +9801,7 @@ def xal_typed_match_clauses_with(clauses, scrut_str, orig_scrut, sk, vt, tsigs, 
                                                                                                                             lambda syc2:
                                                                                                                                 (
                                                                                                                                     lambda su2:
-                                                                                                                                        xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (cov_wild if al_truthy(cov_wild) else is_wild_cov), syc2, (syn_wild if al_truthy(syn_wild) else is_wild_cov))
+                                                                                                                                        xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (cov_wild if al_truthy(cov_wild) else is_wild_cov), syc2, (syn_wild if al_truthy(syn_wild) else is_wild_cov), cons(pat, ung_pats))
                                                                                                                                 )((seen_ung if (cv is None) else cons(cons(cv, item), seen_ung)))
                                                                                                                         )((syn_ctors if (cv is None) else map_put(syn_ctors, cv, True)))
                                                                                                                 )((seen_ctors if (cv is None) else map_put(seen_ctors, cv, True)))
@@ -9503,7 +9849,7 @@ def xal_typed_match(scrut, clauses, vt, tsigs, tenv, expected_k):
             cr = (
                 cons(None, None)
                 if al_truthy(xal_match_has_unsafe_nested_catchall_p(tcls, tenv, {}))
-                else xal_typed_match_clauses_with(tcls, sc_id, scrut, head(rs), vt, tsigs, tenv, expected_k, None, {}, None, None, {}, None)
+                else xal_typed_match_clauses_with(tcls, sc_id, scrut, head(rs), vt, tsigs, tenv, expected_k, None, {}, None, None, {}, None, None)
             )
             if (head(cr) is None):
                 return None
@@ -10117,6 +10463,8 @@ def xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, expected_k):
             return xal_typed_progn(args, vt, tsigs, tenv, expected_k)
         elif al_eq(hd, sym("cond")):
             return xal_typed_cond(args, vt, tsigs, tenv, expected_k)
+        elif (al_eq(hd, sym("case")) and (len_2 >= 2)):
+            return xal_typed_case(head(args), tail(args), vt, tsigs, tenv, expected_k)
         elif (al_eq(hd, sym("match")) and (len_2 >= 2)):
             return xal_typed_match(head(args), tail(args), vt, tsigs, tenv, expected_k)
         elif ((al_eq(hd, sym("let")) or al_eq(hd, sym("par-let")) or al_eq(hd, sym("let*"))) and
@@ -10532,6 +10880,40 @@ def xal_contract_let_binds_in(binds, vt, tsigs, tenv, seq_p, bound_set, pnames, 
                     return xal_contract_let_binds_in(tail(binds), vt, tsigs, tenv, seq_p, bound_set, cons(xal_lean_var(vsym), pnames), cons(tail(r), vstrs), vt2)
         else:
             return cons(None, None)
+
+# Evaluates a non-empty sequence of pure contract body expressions, returning the final term and discarding prefixes.
+def xal_contract_progn_term(exprs, vt, tsigs, tenv, expected_k):
+    if (exprs is None):
+        return None
+    elif (tail(exprs) is None):
+        return xal_contract_term(head(exprs), vt, tsigs, tenv, expected_k)
+    else:
+        r0 = xal_contract_term(head(exprs), vt, tsigs, tenv, None)
+        if (r0 is None):
+            return None
+        else:
+            rr = xal_contract_progn_term(tail(exprs), vt, tsigs, tenv, expected_k)
+            if (rr is None):
+                return None
+            else:
+                return cons(head(rr), ("(let _ := " + tail(r0) + "; " + tail(rr) + ")"))
+
+# Evaluates a non-empty sequence of pure contract body expressions, returning the final Prop and discarding prefixes.
+def xal_contract_progn_prop(exprs, vt, tsigs, tenv):
+    if (exprs is None):
+        return None
+    elif (tail(exprs) is None):
+        return xal_contract_prop(head(exprs), vt, tsigs, tenv)
+    else:
+        r0 = xal_contract_term(head(exprs), vt, tsigs, tenv, None)
+        if (r0 is None):
+            return None
+        else:
+            pr = xal_contract_progn_prop(tail(exprs), vt, tsigs, tenv)
+            if (pr is None):
+                return None
+            else:
+                return ("(let _ := " + tail(r0) + "; " + pr + ")")
 
 # Wrapper around `xal-contract-let-binds-in` collecting the bound-variable set for parallel `let` blocks.
 def xal_contract_let_binds(binds, vt, tsigs, tenv, seq_p, pnames, vstrs, vt_cur):
@@ -10981,7 +11363,7 @@ def xal_contract_term_core(expr, vt, tsigs, tenv, expected_k):
             else:
                 return None
         elif ((al_eq(hd, sym("let")) or al_eq(hd, sym("par-let")) or al_eq(hd, sym("let*"))) and
-            al_num_eq(len_2, 2) and
+            (len_2 >= 2) and
             al_truthy(xal_proper_list_p(head(args)))):
             seq_p = al_eq(hd, sym("let*"))
             return xal_let_ok_nil((info(xal_contract_let_binds(head(args), vt, tsigs, tenv, seq_p, None, None, vt)))(), (
@@ -10993,7 +11375,7 @@ def xal_contract_term_core(expr, vt, tsigs, tenv, expected_k):
                                     (
                                         lambda rbody:
                                             (None if (rbody is None) else (cons(head(rbody), xal_typed_let_star_emit(pnames, vstrs, tail(rbody))) if (al_truthy(seq_p) or (pnames is None) or (tail(pnames) is None)) else cons(head(rbody), xal_emit_par_let_temps(pnames, vstrs, tail(rbody), 0, None))))
-                                    )(xal_contract_term(head(tail(args)), vt2, tsigs, tenv, expected_k))
+                                    )(xal_contract_progn_term(tail(args), vt2, tsigs, tenv, expected_k))
                             )(al_at(info, 2))
                     )(al_at(info, 1))
             )(al_at(info, 0)))
@@ -11240,7 +11622,7 @@ def xal_contract_prop(expr, vt, tsigs, tenv):
                 else:
                     return None
         elif ((al_eq(hd, sym("let")) or al_eq(hd, sym("par-let")) or al_eq(hd, sym("let*"))) and
-            al_num_eq(len_2, 2) and
+            (len_2 >= 2) and
             al_truthy(xal_proper_list_p(head(args)))):
             seq_p = al_eq(hd, sym("let*"))
             return xal_let_ok_nil((info(xal_contract_let_binds(head(args), vt, tsigs, tenv, seq_p, None, None, vt)))(), (
@@ -11252,7 +11634,7 @@ def xal_contract_prop(expr, vt, tsigs, tenv):
                                     (
                                         lambda pbody:
                                             (None if (pbody is None) else (xal_typed_let_star_emit(pnames, vstrs, pbody) if (al_truthy(seq_p) or (pnames is None) or (tail(pnames) is None)) else xal_emit_par_let_temps(pnames, vstrs, pbody, 0, None)))
-                                    )(xal_contract_prop(head(tail(args)), vt2, tsigs, tenv))
+                                    )(xal_contract_progn_prop(tail(args), vt2, tsigs, tenv))
                             )(al_at(info, 2))
                     )(al_at(info, 1))
             )(al_at(info, 0)))
@@ -11901,11 +12283,18 @@ def xal_expand_match_clauses_chk_work(work, acc):
         else:
             pat = al_at(sr, 1)
             hasg = al_at(sr, 2)
-            if (pairp(pat) and al_truthy(xal_proper_list_p(pat)) and al_truthy(xaln_tag_p(pat, sym("or")))):
-                if (tail(pat) is None):
+            top_or = (
+                (xaln_tag_p(pat, sym("or")) if al_truthy(xal_proper_list_p(pat)) else None)
+                if pairp(pat)
+                else None
+            )
+            nested_or = (xal_pat_has_or_p(pat) if (not al_truthy(top_or)) else None)
+            if (al_truthy(top_or) or al_truthy(nested_or)):
+                alts = (tail(pat) if al_truthy(top_or) else xal_dist_pat_or(pat, 64))
+                if (alts is None):
                     return cons(None, None)
                 else:
-                    return xal_expand_match_clauses_chk_work(xal_match_expand_or_tagged_rev(reverse(tail(pat)), tail(cl), tail(work)), acc)
+                    return xal_expand_match_clauses_chk_work(xal_match_expand_or_tagged_rev(reverse(alts), tail(cl), tail(work)), acc)
             else:
                 return xal_expand_match_clauses_chk_work(tail(work), cons([pat, hasg, from_or], acc))
 
@@ -11953,8 +12342,8 @@ def xal_pat_adt_type(pat, vmap):
     else:
         return None
 
-# Walks expanded `match` arms to enforce exhaustiveness for ADTs, booleans, and `:when`-guarded matches.
-def xal_match_exhaust_step(cls, has_adt, cov_wild, ung_bt, ung_bf, saw_guard, prev_cov, adt_type, mixed_adt, ung_adts, only_bool, tenv):
+# Walks expanded `match` arms to enforce exhaustiveness for ADTs (including nested multi-field ADTs), booleans, and `:when`-guarded matches.
+def xal_match_exhaust_step(cls, has_adt, cov_wild, ung_bt, ung_bf, saw_guard, prev_cov, adt_type, mixed_adt, ung_adts, ung_pats, only_bool, tenv):
     if (cls is None):
         vmap = xal_tenv_vmap(tenv)
         dmap = xal_tenv_dmap(tenv)
@@ -11962,7 +12351,10 @@ def xal_match_exhaust_step(cls, has_adt, cov_wild, ung_bt, ung_bf, saw_guard, pr
             (
                 (
                     (
-                        xal_all_variants_covered_p(al_at(dmap.get(adt_type), 1), ung_adts)
+                        al_or(
+                            xal_all_variants_covered_p(al_at(dmap.get(adt_type), 1), ung_adts),
+                            lambda: xal_adt_pats_exhaustive_p(adt_type, reverse(ung_pats), tenv)
+                        )
                         if (adt_type in dmap)
                         else None
                     )
@@ -12016,7 +12408,14 @@ def xal_match_exhaust_step(cls, has_adt, cov_wild, ung_bt, ung_bf, saw_guard, pr
             adt_done = (
                 (
                     (
-                        (xal_all_variants_covered_p(al_at(dmap.get(nadt), 1), ung_adts) if (nadt in dmap) else None)
+                        (
+                            al_or(
+                                xal_all_variants_covered_p(al_at(dmap.get(nadt), 1), ung_adts),
+                                lambda: xal_adt_pats_exhaustive_p(nadt, reverse(ung_pats), tenv)
+                            )
+                            if (nadt in dmap)
+                            else None
+                        )
                         if (not (dmap is None))
                         else None
                     )
@@ -12044,7 +12443,7 @@ def xal_match_exhaust_step(cls, has_adt, cov_wild, ung_bt, ung_bf, saw_guard, pr
                     return cons(None, "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)")
                 else:
                     nb = ((irref if al_truthy(irref) else xal_pat_bool_lit_p(pat)) if al_truthy(only_bool) else None)
-                    return xal_match_exhaust_step(tail(cls), has_adt, cov_wild, ung_bt, ung_bf, True, now_prev, nadt, nmixed, ung_adts, nb, tenv)
+                    return xal_match_exhaust_step(tail(cls), has_adt, cov_wild, ung_bt, ung_bf, True, now_prev, nadt, nmixed, ung_adts, ung_pats, nb, tenv)
             else:
                 is_wc = (
                     irref
@@ -12057,7 +12456,7 @@ def xal_match_exhaust_step(cls, has_adt, cov_wild, ung_bt, ung_bf, saw_guard, pr
                 cv = xal_pat_top_ctor_covered(pat, tenv)
                 nuadts = (ung_adts if (cv is None) else map_put(ung_adts, cv, True))
                 nb = ((is_wc if al_truthy(is_wc) else al_bool((not (bl is None)))) if al_truthy(only_bool) else None)
-                return xal_match_exhaust_step(tail(cls), has_adt, (cov_wild if al_truthy(cov_wild) else is_wc), nbt, nbf, saw_guard, now_prev, nadt, nmixed, nuadts, nb, tenv)
+                return xal_match_exhaust_step(tail(cls), has_adt, (cov_wild if al_truthy(cov_wild) else is_wc), nbt, nbf, saw_guard, now_prev, nadt, nmixed, nuadts, cons(pat, ung_pats), nb, tenv)
 
 # Proves two patterns can never match the same value (different constructors, literals or vector arities at some
 # common position); nil means they may overlap.
@@ -12230,7 +12629,7 @@ def xal_check_match_dups_loop(stk, tenv):
                 if (head(er) is None):
                     return cons(None, "Lean verify error: malformed match clause")
                 else:
-                    return xal_let_ok((exr(xal_match_exhaust_step(tail(er), xal_match_has_adt_p(cls, vmap), None, None, None, None, None, None, None, {}, True, tenv)))(), (
+                    return xal_let_ok((exr(xal_match_exhaust_step(tail(er), xal_match_has_adt_p(cls, vmap), None, None, None, None, None, None, None, {}, None, True, tenv)))(), (
                         lambda stk1:
                             xal_let_ok((cr(xal_check_match_dups_clauses(cls, vmap, smap, stk1, tenv)))(), xal_check_match_dups_loop(cr, tenv))
                     )(cons(head(tail(expr)), rem)))
@@ -17915,6 +18314,97 @@ def xal_st_finish_types_audit(lean_bin, tmp_dir, prep, res_map, use_pre):
             else ("rc=" + str(rc) + " has_specs=" + ("t" if al_truthy(has_specs) else "nil") + " extract_rejected=" + ("t" if al_truthy(ex_rej) else "nil") + " kernel_refuted=" + ("t" if al_truthy(kern_ok) else "nil") + " err=" + err + " out=" + out)
         ))
 
+# Positive Alien source for the Round-6 Lean 4 regression suite: typed `case` (int/str/multi-key/empty-key/default),
+# multi-expression `let*` in `ensures`, `cond` bool fallthrough, `Node` ADT variant name, and nested multi-field `(or ...)`.
+def xal_st_r6_pos_src():
+    return ("(data (TreeR6 a) (LeafR6 (v a)) (Node (l (TreeR6 a)) (r (TreeR6 a))))\n" + "(def tree-leaf-r6 ((t0 (TreeR6 i64))) -> i64\n" + "  (ensures (or (= result 0) (= result 1)))\n" + "  (match t0 ((LeafR6 _) 1) ((Node _ _) 0)))\n" + "(def case-int-r6 ((n i64)) -> i64\n" + "  (ensures (and (>= result 0) (<= result 3)))\n" + "  (case n (0 0) ((1 2) 1) (() 99) (3 2) (else 3)))\n" + "(def case-str-r6 ((s str)) -> i64\n" + "  (ensures (and (>= result 0) (<= result 2)))\n" + "  (case s (\"a\" 0) ((\"b\" \"c\") 1) (else 2)))\n" + "(def cond-bool-r6 ((x i64)) -> bool\n" + "  (ensures (or (equal result t) (equal result nil)))\n" + "  (cond ((> x 0) t)))\n" + "(def letstar-multi-r6 ((x i64)) -> i64\n" + "  (requires (and (>= x 0) (<= x 100)))\n" + "  (ensures (let* ((a (+ x 1))) a (= result a)))\n" + "  (+ x 1))\n" + "(data ColR6 (RedR6) (GreenR6) (BlueR6))\n" + "(data WrapR6 (WrR6 (c ColR6) (n i64)))\n" + "(def wrap-or-r6 ((w WrapR6)) -> i64\n" + "  (ensures (and (>= result 0) (<= result 2)))\n" + "  (match w\n" + "    ((WrR6 (or RedR6 GreenR6) n) :when (> n 0) 2)\n" + "    ((WrR6 (or RedR6 GreenR6) _) 1)\n" + "    ((WrR6 BlueR6 _) 0)))\n")
+
+# Extraction-time negative cases for Round-6 soundness & exhaustiveness checks.
+def xal_st_r6_extract_negs():
+    return [
+        "(data ColE (RedE) (BlueE)) (data (QuadE a) (MkQE (c a) (d ColE) (u i64) (v i64))) (def evil ((q (QuadE ColE))) -> i64 (ensures (= result 1)) (match q ((MkQE c _ _ _) (match (MkQE c (RedE) 1 0) ((or (MkQE RedE RedE x _) (MkQE BlueE RedE x _) (MkQE _ _ _ x)) x)))))",
+        "(data ColE (RedE) (BlueE)) (data (TrioE a) (MkTE (c a) (u i64) (v i64))) (def evil2 ((tr (TrioE ColE))) -> i64 (ensures (= result 1)) (match tr ((MkTE c _ _) (match (MkTE c 1 0) ((or (MkTE RedE x _) (MkTE BlueE x _) (MkTE _ _ x)) x)))))",
+        "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil3 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((or (MkBE RedE) (MkBE BlueE) _) 1)))",
+        "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil4 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((MkBE (or RedE BlueE _)) 1)))",
+        "(data ColR6 (RedR6) (GreenR6) (BlueR6)) (data WrapR6 (WrR6 (c ColR6) (n i64))) (def bad-wrap ((w WrapR6)) -> i64 (match w ((WrR6 (or RedR6 GreenR6) _) 1)))"
+    ]
+
+# Prepares the Round-6 Lean 4 soundness & regression suite (positive Lean file + extraction-time negatives).
+# !caps: !fs
+def xal_st_prep_r6(lean_bin, tmp_dir, use_pre):
+    if (lean_bin is None):
+        return [sym("skip")]
+    else:
+        ex_rej = xal_st_all_rejected_p(xal_st_r6_extract_negs())
+        pres = xal_parse_lisp(xal_st_r6_pos_src())
+        if (head(pres) is None):
+            return [sym("done"), None, tail(pres)]
+        else:
+            ok, lean_code, dcnt, _lcnt = xal_translate_program_opts(tail(pres), "R6AuditTest", use_pre)
+            if (ok is None):
+                return [sym("done"), None, ("R6 positive suite failed to extract: " + lean_code)]
+            else:
+                ppath = (tmp_dir + "/r6_audit.lean")
+                has_specs = (
+                    (
+                        (
+                            (
+                                (
+                                    xal_str_contains_p(lean_code, "theorem wrap_or_r6_spec")
+                                    if al_truthy(xal_str_contains_p(lean_code, "theorem letstar_multi_r6_spec"))
+                                    else None
+                                )
+                                if al_truthy(xal_str_contains_p(lean_code, "theorem cond_bool_r6_spec"))
+                                else None
+                            )
+                            if al_truthy(xal_str_contains_p(lean_code, "theorem case_str_r6_spec"))
+                            else None
+                        )
+                        if al_truthy(xal_str_contains_p(lean_code, "theorem case_int_r6_spec"))
+                        else None
+                    )
+                    if al_truthy(xal_str_contains_p(lean_code, "theorem tree_leaf_r6_spec"))
+                    else None
+                )
+                no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(lean_code, "sorry"))))
+                write_file(ppath, lean_code)
+                return [sym("run"), [["r6_audit", ppath]], [ppath, dcnt, no_sorry_src, has_specs, ex_rej]]
+
+# Checks the Round-6 Lean 4 suite: all positive theorems proved with 0 sorry and every extraction negative refused.
+# !caps: (!io !exec)
+def xal_st_finish_r6(lean_bin, tmp_dir, prep, res_map, use_pre):
+    tag = al_at(prep, 0)
+    if al_eq(tag, sym("skip")):
+        return xal_st_skip("r6-soundness-and-regressions-lean4")
+    elif al_eq(tag, sym("done")):
+        return xal_st_report("r6-soundness-and-regressions-lean4", al_at(prep, 1), al_at(prep, 2))
+    else:
+        st = al_at(prep, 2)
+        ppath = al_at(st, 0)
+        dcnt = al_at(st, 1)
+        no_sorry_src = al_at(st, 2)
+        has_specs = al_at(st, 3)
+        ex_rej = al_at(st, 4)
+        rx = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, "r6_audit", ppath, use_pre)
+        rc = nth(0, rx)
+        out = nth(1, rx)
+        err = nth(2, rx)
+        no_sorry_ax = xal_st_no_sorry_ax_p(out, err)
+        pass_ = (
+            (
+                ((ex_rej if al_truthy(has_specs) else None) if al_truthy(no_sorry_ax) else None)
+                if al_truthy(no_sorry_src)
+                else None
+            )
+            if al_num_eq(rc, 0)
+            else None
+        )
+        return xal_st_report("r6-soundness-and-regressions-lean4", pass_, (
+            ("exit=0 sorry=0 defuns=" + str(dcnt) + " extract_rejected=" + str(xal_proper_list_len(xal_st_r6_extract_negs())))
+            if al_truthy(pass_)
+            else ("rc=" + str(rc) + " has_specs=" + ("t" if al_truthy(has_specs) else "nil") + " extract_rejected=" + ("t" if al_truthy(ex_rej) else "nil") + " err=" + err + " out=" + out)
+        ))
+
 # Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 # !caps: (!io !fs !exec)
 def xal_run_self_test_serial(lean_bin, tmp_dir):
@@ -17939,6 +18429,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         k14 = xal_st_r5_soundness()
         k15 = xal_st_finish_wave2(lean_bin, tmp_dir, xal_st_prep_wave2(lean_bin, tmp_dir, use_pre), None, use_pre)
         k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, xal_st_prep_types_audit(lean_bin, tmp_dir, use_pre), None, use_pre)
+        k17 = xal_st_finish_r6(lean_bin, tmp_dir, xal_st_prep_r6(lean_bin, tmp_dir, use_pre), None, use_pre)
         return (
             (
                 (
@@ -17952,7 +18443,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                 (
                                                     (
                                                         (
-                                                            (((k16 if al_truthy(k15) else None) if al_truthy(k14) else None) if al_truthy(k13) else None)
+                                                            (
+                                                                (((k17 if al_truthy(k16) else None) if al_truthy(k15) else None) if al_truthy(k14) else None)
+                                                                if al_truthy(k13)
+                                                                else None
+                                                            )
                                                             if al_truthy(k12)
                                                             else None
                                                         )
@@ -18014,7 +18509,8 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs):
         p13 = xal_st_prep_thread(lean_bin, tmp_dir, True)
         p15 = xal_st_prep_wave2(lean_bin, tmp_dir, True)
         p16 = xal_st_prep_types_audit(lean_bin, tmp_dir, True)
-        all_jobs = xal_st_collect_jobs([p8, p15, p9, p12, p3, p4, p7, p16, p6, p2, p5, p13], None)
+        p17 = xal_st_prep_r6(lean_bin, tmp_dir, True)
+        all_jobs = xal_st_collect_jobs([p8, p15, p9, p12, p3, p4, p7, p16, p6, p2, p5, p13, p17], None)
         res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, wthreads, True)
         k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, True)
         k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, True)
@@ -18031,6 +18527,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs):
         k14 = xal_st_r5_soundness()
         k15 = xal_st_finish_wave2(lean_bin, tmp_dir, p15, res_map, True)
         k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, p16, res_map, True)
+        k17 = xal_st_finish_r6(lean_bin, tmp_dir, p17, res_map, True)
         return (
             (
                 (
@@ -18044,7 +18541,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs):
                                                 (
                                                     (
                                                         (
-                                                            (((k16 if al_truthy(k15) else None) if al_truthy(k14) else None) if al_truthy(k13) else None)
+                                                            (
+                                                                (((k17 if al_truthy(k16) else None) if al_truthy(k15) else None) if al_truthy(k14) else None)
+                                                                if al_truthy(k13)
+                                                                else None
+                                                            )
                                                             if al_truthy(k12)
                                                             else None
                                                         )
@@ -18099,11 +18600,11 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     ms = xal_format_ms((sys_time_ns() - t0))
     print(
         ("SELF-TEST " + (
-            ("PASSED WITH 12 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
+            ("PASSED WITH 13 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
             if al_truthy(all_ok)
             else "FAILED"
         ) + " in " + ms + " ms" + (
-            " (12 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+            " (13 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
             if (lean_bin is None)
             else ""
         ))

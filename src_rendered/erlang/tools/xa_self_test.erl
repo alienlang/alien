@@ -12042,7 +12042,7 @@ xat_sec_toolchain_a12(CliBin, Td) ->
 xat_sec_toolchain_a13(CliBin, Td) ->
     D = xat_path_join(Td, "a13"),
     _M = sys_mkdir(D),
-    Script = ("cli=$(readlink -f \"$1\") && cd \"$2\" && " ++ "printf '(def h () 42)\\n' | \"$cli\" --jit-aln /dev/stdin --file /dev/stdin --call h 2>&1 | tail -n 1; " ++ "PATH=\"$HOME/.local/lean4/bin:$HOME/.local/bin:$HOME/.elan/bin:$PATH\"; " ++ "if command -v lean >/dev/null 2>&1; then " ++ "printf '(def h () 1)\\n' | \"$cli\" --verify --json --file /dev/stdin 2>&1 | grep -o '\"file\":\"[^\"]*\"'; " ++ "else echo '\"file\":\"/dev/stdin\"'; fi"),
+    Script = ("cli=$(readlink -f \"$1\") && cd \"$2\" && " ++ "printf '%s\\n' '(def marker () 7)' " ++ "'(def h (forms) (if (and (pairp forms) (equal (car forms) (quote (def marker () 7)))) 42 0))' " ++ "| \"$cli\" --jit-aln /dev/stdin --aln-file-arg /dev/stdin --call h 2>&1 | tail -n 1; " ++ "PATH=\"$HOME/.local/lean4/bin:$HOME/.local/bin:$HOME/.elan/bin:$PATH\"; " ++ "if command -v lean >/dev/null 2>&1; then " ++ "printf '(def h () 1)\\n' | \"$cli\" --verify --json --file /dev/stdin 2>&1 | grep -o '\"file\":\"[^\"]*\"'; " ++ "else echo '\"file\":\"/dev/stdin\"'; fi"),
     R = sys_exec(["/bin/sh", "-c", Script, "_", CliBin, D], ""),
     Out = al_car(al_cdr(R)),
     case (al_truthy(xat_contains(Out, "42")) andalso
@@ -16928,15 +16928,111 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 true,
                 "Reserved internal name: xa-pvec-len"
             ),
+            xat_p17ovr_case(
+                LinkerBin,
+                Comp,
+                Xd,
+                "r3-reserved-data-parse",
+                [
+                    al_cons("u1.aln", "(data Fake (xa-std-parse-lisp-try (x any)))\n"),
+                    al_cons("u2.aln", "(def main () !try (xa-std-parse-lisp-try \"(+ 1 2)\"))\n")
+                ],
+                true,
+                "Reserved internal name: xa-std-parse-lisp-try"
+            ),
+            xat_p17ovr_case(
+                LinkerBin,
+                Comp,
+                Xd,
+                "r3-reserved-struct-pred",
+                [
+                    al_cons("u1.aln", "(struct xa-pvec-ok (v i64))\n"),
+                    al_cons("u2.aln", "(def main () (xa-pvec-ok-p (pvec-empty)))\n")
+                ],
+                true,
+                "Reserved internal name: xa-pvec-ok-p"
+            ),
+            xat_p17ovr_case(
+                LinkerBin,
+                Comp,
+                Xd,
+                "r3-reserved-struct-acc",
+                [
+                    al_cons("u1.aln", "(struct xa-pvec (len i64) (ref i64))\n"),
+                    al_cons("u2.aln", "(def main () (xa-pvec-len (pvec-empty)))\n")
+                ],
+                true,
+                "Reserved internal name: xa-pvec-len"
+            ),
             begin
                 Src = xat_path_join(Xd, "br06_src.aln"),
                 Trail = xat_path_join(Xd, "br06_items.aln"),
+                PtUnit = xat_path_join(Xd, "r3_pt_unit.aln"),
+                PtBadArity = xat_path_join(Xd, "r3_pt_bad_arity.aln"),
+                PtBadLen1 = xat_path_join(Xd, "r3_pt_bad_len1.aln"),
+                PtBadLen3 = xat_path_join(Xd, "r3_pt_bad_len3.aln"),
                 _W1 = write_file(Src, "(type Real f64)\n(struct Pt (x Real))\n"),
                 _W2 = write_file(Trail, "((xif-meta (__xa_type_meta \"real\" 0 nil f64)))\n(trailing-junk 1 2 3)\n"),
-                xat_expect_fail_tokens(
-                    [Comp, "--call", "xa-xao-iface-with", "--aln-file-arg", Src, "--aln-file-arg", Trail, "--raw"],
-                    ["Malformed XAO extforms"],
-                    "Phase17A-xao-br06-trailing-extforms"
+                _W3 = write_file(PtUnit, "(def main () 42)\n"),
+                _W4 = write_file(PtBadArity, "(xao-pre-types ((\"real\" \"not-a-num\")))\n"),
+                _W5 = write_file(PtBadLen1, "(xao-pre-types)\n"),
+                _W6 = write_file(PtBadLen3, "(xao-pre-types ((\"real\" 0)) extra)\n"),
+                xat_first_err(
+                    [
+                        xat_expect_fail_tokens(
+                            [Comp, "--call", "xa-xao-iface-with", "--aln-file-arg", Src, "--aln-file-arg", Trail, "--raw"],
+                            ["Malformed XAO extforms"],
+                            "Phase17A-xao-br06-trailing-extforms"
+                        ),
+                        xat_expect_fail_tokens(
+                            [
+                                Comp,
+                                "--call",
+                                "xa-xao-expand-unit",
+                                "--aln-file-arg",
+                                PtUnit,
+                                "--aln-file-arg",
+                                PtBadArity,
+                                "--arg",
+                                "0",
+                                "--raw"
+                            ],
+                            ["Malformed XAO macro prelude type header"],
+                            "Phase17A-xao-r3-pre-types-nonnum-arity"
+                        ),
+                        xat_expect_fail_tokens(
+                            [
+                                Comp,
+                                "--call",
+                                "xa-xao-expand-unit",
+                                "--aln-file-arg",
+                                PtUnit,
+                                "--aln-file-arg",
+                                PtBadLen1,
+                                "--arg",
+                                "0",
+                                "--raw"
+                            ],
+                            ["Malformed XAO macro prelude type headers"],
+                            "Phase17A-xao-r3-pre-types-len1"
+                        ),
+                        xat_expect_fail_tokens(
+                            [
+                                Comp,
+                                "--call",
+                                "xa-xao-expand-unit",
+                                "--aln-file-arg",
+                                PtUnit,
+                                "--aln-file-arg",
+                                PtBadLen3,
+                                "--arg",
+                                "0",
+                                "--raw"
+                            ],
+                            ["Malformed XAO macro prelude type headers"],
+                            "Phase17A-xao-r3-pre-types-len3"
+                        )
+                    ]
                 )
             end
         ]
@@ -20574,7 +20670,7 @@ xat_p21_xao_and_lib_macros_run(Cfg, Td) ->
     ),
     _Wl = write_file(
         LibLp,
-        ("(import macros)\n" ++ "(def test-lib ()\n" ++ "  (let* ((a (when t 1 10))\n" ++ "         (b (unless nil 20))\n" ++ "         (c (if-let (v (+ 2 3)) (* v 2) 0))\n" ++ "         (d (when-let (v 4) (+ v 1)))\n" ++ "         (e (-> 3 (+ 4) (* 2)))\n" ++ "         (f (doto (list 1 2) (car)))\n" ++ "         (g (let-ok ((x (cons 'ok 7)) (y (cons 'ok (+ x 3)))) (cons 'ok (* y 2))))\n" ++ "         (g2 (let ((t nil)) (let-ok ((x (cons 'err \"boom\"))) x)))\n" ++ "         (h (cond-let (v nil 99) (v 8 (+ v 1)) (else 0)))\n" ++ "         (i (list (some-> 5 (+ 3) (* 2)) (some-> nil (+ 3))))\n" ++ "         (j (as-> 2 v (+ v 3) (* v v)))\n" ++ "         (k (cond-> 10 t (+ 5) nil (* 99) t (* 2)))\n" ++ "         (l (list (and-let* ((x 3) (y (+ x 4))) (* x y)) (and-let* ((x nil) (y (error \"no\"))) y))))\n" ++ "    (list a b c d e f g g2 h i j k l)))\n")
+        ("(import macros)\n" ++ "(def test-lib ()\n" ++ "  (let* ((a (when t 1 10))\n" ++ "         (b (unless nil 20))\n" ++ "         (c (if-let (v (+ 2 3)) (* v 2) 0))\n" ++ "         (c2 (if-let (bind 10) bind 0))\n" ++ "         (d (when-let (v 4) (+ v 1)))\n" ++ "         (e (-> 3 (+ 4) (* 2)))\n" ++ "         (f (doto (list 1 2) (car)))\n" ++ "         (g (let-ok ((x (cons 'ok 7)) (y (cons 'ok (+ x 3)))) (cons 'ok (* y 2))))\n" ++ "         (g2 (let ((t nil)) (let-ok ((x (cons 'err \"boom\"))) x)))\n" ++ "         (h (cond-let (v nil 99) (v 8 (+ v 1)) (else 0)))\n" ++ "         (i (list (some-> 5 (+ 3) (* 2)) (some-> nil (+ 3))))\n" ++ "         (j (as-> 2 v (+ v 3) (* v v)))\n" ++ "         (k (cond-> 10 t (+ 5) nil (* 99) t (* 2)))\n" ++ "         (l (list (and-let* ((x 3) (y (+ x 4))) (* x y)) (and-let* ((x nil) (y (error \"no\"))) y))))\n" ++ "    (list a b c c2 d e f g g2 h i j k l)))\n")
     ),
     _Wvn = write_file(
         LibVn,
@@ -20620,12 +20716,12 @@ xat_p21_xao_and_lib_macros_run(Cfg, Td) ->
                         [
                             xat_expect_ok_tokens(
                                 [Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibLp, "--run", "test-lib"],
-                                ["(10 20 10 5 14 (1 2) (ok . 20) (err . \"boom\") 9 (16 nil) 25 30 (21 nil))"],
+                                ["(10 20 10 10 5 14 (1 2) (ok . 20) (err . \"boom\") 9 (16 nil) 25 30 (21 nil))"],
                                 "Phase21 lib/macros.aln -O1"
                             ),
                             xat_expect_ok_tokens(
                                 [Cli, "--compiler", Comp, "-O2", "--lib-dir", Libd, "--file", LibLp, "--run", "test-lib"],
-                                ["(10 20 10 5 14 (1 2) (ok . 20) (err . \"boom\") 9 (16 nil) 25 30 (21 nil))"],
+                                ["(10 20 10 10 5 14 (1 2) (ok . 20) (err . \"boom\") 9 (16 nil) 25 30 (21 nil))"],
                                 "Phase21 lib/macros.aln -O2"
                             ),
                             begin

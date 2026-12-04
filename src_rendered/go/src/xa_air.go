@@ -1849,11 +1849,13 @@ func xaAirParseSimpleOperand(form any) any {
 		} else if (alEqual(hd, "f") && alEqual(n, 2)) {
 			return xaAirParseOperandF(nth(1, form))
 		} else if (alEqual(hd, "sym") && alEqual(n, 2)) {
-			s := xaAirIdentStr(nth(1, form))
-			if (s == nil) {
-				return xaAirErr("air-parse: invalid (sym ...) operand")
+			v := nth(1, form)
+			if symbolp(v) {
+				return xaAirOk([]any{alSym("imm-sym"), symbolToString(v)})
+			} else if stringp(v) {
+				return xaAirOk([]any{alSym("imm-sym"), stringDowncase(v)})
 			} else {
-				return xaAirOk([]any{alSym("imm-sym"), s})
+				return xaAirErr("air-parse: invalid (sym ...) operand")
 			}
 		} else if (alEqual(hd, "str") && alEqual(n, 2) && stringp(nth(1, form))) {
 			return xaAirOk([]any{alSym("imm-str"), nth(1, form)})
@@ -2186,11 +2188,12 @@ func xaAirParseSymArg0(a0 any) any {
 	}
 }
 
-// Checks whether a string is a valid runtime guard kind (any header kind plus fix, number, or list).
+// Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
 func xaAirGuardKindP(k any) any {
 	return (stringp(k) &&
 		(!(alEqual(k, "t"))) &&
 		(alEqual(k, "fix") ||
+			alEqual(k, "nil") ||
 			alEqual(k, "number") ||
 			alEqual(k, "list") ||
 			(!(xaAirKindInfo(k) == nil))))

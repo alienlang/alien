@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 742 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 743 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9094,6 +9094,13 @@ def xa_air_l_cw_push_scoped_rev(rpairs, ks, last_p):
             else cons([sym("ev"), head(head(rpairs)), tail(head(rpairs))], cons([sym("pop")], ks))
         ), None)
 
+# Prepend frames for reversed `or` operands, projecting each non-final result to slot 0 as lowering does.
+def xa_air_l_cw_push_or_rev(rargs, env, ks, last_p):
+    if (rargs is None):
+        return ks
+    else:
+        return xa_air_l_cw_push_or_rev(tail(rargs), env, cons([sym("ev"), head(rargs), env], (ks if al_truthy(last_p) else cons([sym("one")], ks))), None)
+
 # True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
 def xa_air_l_cw_cond_has_def(cls, env, fn_sigs):
     if (cls is None):
@@ -9127,7 +9134,7 @@ def xa_air_l_cw_push_cond_rev(rcls, env, ctx, ks):
                         lambda body:
                             (
                                 lambda dflt:
-                                    (cons([sym("push"), "symbol"], ks) if (al_truthy(dflt) and (body is None)) else (xa_air_l_cw_push_seq(body, env, ks) if al_truthy(dflt) else (cons([sym("ev"), tst, env], ks) if (body is None) else cons(
+                                    (cons([sym("push"), "symbol"], ks) if (al_truthy(dflt) and (body is None)) else (xa_air_l_cw_push_seq(body, env, ks) if al_truthy(dflt) else (cons([sym("ev"), tst, env], cons([sym("one")], ks)) if (body is None) else cons(
                                         [sym("ev"), tst, env],
                                         cons([sym("pop")], xa_air_l_cw_push_seq(body, head(xa_air_l_cw_refine(tst, env, ctx)), ks))
                                     ))))
@@ -9365,7 +9372,7 @@ def xa_air_l_cw_ev_list(e, env, ks, vs, ctx):
             if (args is None):
                 return xa_air_l_cw_run(ks, cons("nil", vs), ctx)
             else:
-                return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("join"), argc], ks)), vs, ctx)
+                return xa_air_l_cw_run(xa_air_l_cw_push_or_rev(reverse(args), env, cons([sym("join"), argc], ks), True), vs, ctx)
         elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
             if ((argc < 2) or (not al_truthy(xa_air_proper_list_p(head(args))))):
                 return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
@@ -9446,6 +9453,8 @@ def xa_air_l_cw_run(ks, vs, ctx):
             return xa_air_l_cw_run(rem, tail(vs), ctx)
         elif al_eq(tag, sym("push")):
             return xa_air_l_cw_run(rem, cons(nth(1, fr), vs), ctx)
+        elif al_eq(tag, sym("one")):
+            return xa_air_l_cw_run(rem, cons(xa_air_l_cw_k1(head(vs)), tail(vs)), ctx)
         elif al_eq(tag, sym("popn")):
             return xa_air_l_cw_run(rem, cons(nth(2, fr), xa_air_l_cw_drop(vs, nth(1, fr))), ctx)
         elif al_eq(tag, sym("join")):

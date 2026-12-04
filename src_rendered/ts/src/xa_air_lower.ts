@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 742 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 743 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -10192,6 +10192,15 @@ export function xaAirLCwPushScopedRev(rpairs: unknown, ks: unknown, lastP: unkno
   }
 }
 
+/** Prepend frames for reversed `or` operands, projecting each non-final result to slot 0 as lowering does. */
+export function xaAirLCwPushOrRev(rargs: unknown, env: unknown, ks: unknown, lastP: unknown): unknown {
+  if ((rargs === null)) {
+    return ks;
+  } else {
+    return xaAirLCwPushOrRev(tail(rargs), env, cons([sym("ev"), head(rargs), env], (al_truthy(lastP) ? ks : cons([sym("one")], ks))), null);
+  }
+}
+
 /** True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body). */
 export function xaAirLCwCondHasDef(cls: unknown, env: unknown, fnSigs: unknown): unknown {
   if ((cls === null)) {
@@ -10235,7 +10244,7 @@ export function xaAirLCwPushCondRev(rcls: unknown, env: unknown, ctx: unknown, k
           } else if (al_truthy(dflt)) {
             return xaAirLCwPushSeq(body, env, ks);
           } else if ((body === null)) {
-            return cons([sym("ev"), tst, env], ks);
+            return cons([sym("ev"), tst, env], cons([sym("one")], ks));
           } else {
             return cons(
               [sym("ev"), tst, env],
@@ -10510,7 +10519,7 @@ export function xaAirLCwEvList(e: unknown, env: unknown, ks: unknown, vs: unknow
       if ((args === null)) {
         return xaAirLCwRun(ks, cons("nil", vs), ctx);
       } else {
-        return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("join"), argc], ks)), vs, ctx);
+        return xaAirLCwRun(xaAirLCwPushOrRev(reverse(args), env, cons([sym("join"), argc], ks), true), vs, ctx);
       }
     } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
       if (((argc < 2n) || (!al_truthy(xaAirProperListP(head(args)))))) {
@@ -10606,6 +10615,8 @@ export function xaAirLCwRun(ks: unknown, vs: unknown, ctx: unknown): unknown {
       return xaAirLCwRun(rem, tail(vs), ctx);
     } else if (al_eq(tag, sym("push"))) {
       return xaAirLCwRun(rem, cons(nth(1n, fr), vs), ctx);
+    } else if (al_eq(tag, sym("one"))) {
+      return xaAirLCwRun(rem, cons(xaAirLCwK1(head(vs)), tail(vs)), ctx);
     } else if (al_eq(tag, sym("popn"))) {
       return xaAirLCwRun(rem, cons(nth(2n, fr), xaAirLCwDrop(vs, nth(1n, fr))), ctx);
     } else if (al_eq(tag, sym("join"))) {

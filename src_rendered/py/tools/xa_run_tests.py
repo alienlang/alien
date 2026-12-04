@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 75 effectful]
+# [Alien pure view (python) | 134 fns, 0 structs | 76 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1327,8 +1327,25 @@ def xrt_temp_cmd(repo_root, need_cd, pfx, argv_prefix, env_pairs):
         sh.rm_rf(td)
         return res
 
-# Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
-# !caps: (!fs-ro !exec)
+# Run the ELF showcase after delaying the compiler beyond the old fixed startup wait.
+# !caps: (!fs !exec !try)
+def xrt_run_remote_jit_elf(repo_root, need_cd, script_path, bin, work):
+    ck = sh.rand_hex(24)
+    env = [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)]
+    sleep_bin = sh.sys_which("sleep")
+    if (sleep_bin is None):
+        r = xrt_exec_in_repo(repo_root, need_cd, env, [bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"])
+        return [al_at(r, 0), ("[SKIP] delayed remote JIT startup: sleep not found\n" + al_at(r, 1)), al_at(r, 2)]
+    else:
+        comp = sh.path_join(work, "remote_jit_delayed_compiler")
+        wrapper = ("#!/bin/sh\n" + sleep_bin + " 1 || exit $?\nexec build/alien-compiler \"$@\"\n")
+        if al_truthy(sh.write_atomic(comp, wrapper, 448)):
+            return xrt_exec_in_repo(repo_root, need_cd, env, [bin, "--call", "demo", "--args", format_sexp([comp])])
+        else:
+            return [1, "", "remote_jit_tcp: failed to stage delayed compiler\n"]
+
+# Compile and run the default ELF showcase in the runner's private work directory.
+# !caps: (!fs !exec !try)
 def xrt_ex_remote_jit(repo_root, need_cd, script_path, work):
     bin = sh.path_join(work, "ex_remote_jit")
     env0 = [cons("PATH", script_path)]
@@ -1336,8 +1353,7 @@ def xrt_ex_remote_jit(repo_root, need_cd, script_path, work):
     if (not al_num_eq(al_at(r1, 0), 0)):
         return r1
     else:
-        ck = sh.rand_hex(24)
-        r2 = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)], [bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"])
+        r2 = xrt_run_remote_jit_elf(repo_root, need_cd, script_path, bin, work)
         return [
             al_at(r2, 0),
             xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
@@ -1425,8 +1441,8 @@ def xrt_mk_job(kind, label, log_save, payload):
 def xrt_cmd_job(label, log_save, argv, env_pairs, cwd, timeout_secs):
     return xrt_mk_job(sym("cmd"), label, log_save, [argv, env_pairs, cwd, timeout_secs])
 
-# Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker).
-# !caps: (!io !fs !exec)
+# Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
+# !caps: (!io !fs !exec !try)
 def xrt_exec_job(job):
     kind = al_at(job, 0)
     pay = al_at(job, 3)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 742 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 743 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -10215,6 +10215,18 @@ pub fn xa_air_l_cw_push_scoped_rev(rpairs: Val, ks: Val, last_p: Val) -> Val {
     }
 }
 
+/// Prepend frames for reversed `or` operands, projecting each non-final result to slot 0 as lowering does.
+pub fn xa_air_l_cw_push_or_rev(rargs: Val, env: Val, ks: Val, last_p: Val) -> Val {
+    if rargs.is_none() {
+        ks
+    } else {
+        xa_air_l_cw_push_or_rev(tail(rargs), env, cons(
+            vec![sym("ev"), head(rargs), env],
+            (if al_truthy(last_p) { ks } else { cons(vec![sym("one")], ks) })
+        ), None)
+    }
+}
+
 /// True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
 pub fn xa_air_l_cw_cond_has_def(cls: Val, env: Val, fn_sigs: Val) -> Val {
     if cls.is_none() {
@@ -10256,7 +10268,7 @@ pub fn xa_air_l_cw_push_cond_rev(rcls: Val, env: Val, ctx: Val, ks: Val) -> Val 
                 } else if al_truthy(dflt) {
                     xa_air_l_cw_push_seq(body, env, ks)
                 } else if body.is_none() {
-                    cons(vec![sym("ev"), tst, env], ks)
+                    cons(vec![sym("ev"), tst, env], cons(vec![sym("one")], ks))
                 } else {
                     cons(
                         vec![sym("ev"), tst, env],
@@ -10525,7 +10537,7 @@ pub fn xa_air_l_cw_ev_list(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val 
             if args.is_none() {
                 xa_air_l_cw_run(ks, cons("nil", vs), ctx)
             } else {
-                xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("join"), argc], ks)), vs, ctx)
+                xa_air_l_cw_run(xa_air_l_cw_push_or_rev(reverse(args), env, cons(vec![sym("join"), argc], ks), true), vs, ctx)
             }
         } else if ((hn == "mv-let") || (hn == "bind")) {
             if ((argc < 2) || (!al_truthy(xa_air_proper_list_p(head(args))))) {
@@ -10619,6 +10631,8 @@ pub fn xa_air_l_cw_run(ks: Val, vs: Val, ctx: Val) -> Val {
             xa_air_l_cw_run(rem, tail(vs), ctx)
         } else if al_eq(tag, sym("push")) {
             xa_air_l_cw_run(rem, cons(nth(1, fr), vs), ctx)
+        } else if al_eq(tag, sym("one")) {
+            xa_air_l_cw_run(rem, cons(xa_air_l_cw_k1(head(vs)), tail(vs)), ctx)
         } else if al_eq(tag, sym("popn")) {
             xa_air_l_cw_run(rem, cons(nth(2, fr), xa_air_l_cw_drop(vs, nth(1, fr))), ctx)
         } else if al_eq(tag, sym("join")) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1870 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1888 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -2261,10 +2261,23 @@ func xaIsTypeExprP(expr any) any {
 	return xaIsTypeExprLoop([]any{alCons(expr, nil)}, nil, nil, nil, nil, true)
 }
 
-// Explicit-stack validator enforcing generic arities, `!T` bases, and `struct` specifiers before type normalization.
+// Validates a type expression, leaving a field provisional only in isolated XIF discovery.
 func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp any) any {
+	return xaNormTypeValidateCore(
+		stk,
+		stbl,
+		isstypes,
+		tpset,
+		allow_alltp,
+		((isstypes == nil) && (!(xaAvlGet("__xif_partial_fields", stbl) == nil))),
+		nil,
+	)
+}
+
+// Explicit-stack validation; returns nil if a Phase-1 field refers to any unresolved external type argument.
+func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_alltp any, partial any, pending any) any {
 	if (stk == nil) {
-		return true
+		return (pending == nil)
 	} else {
 		expr := alHead(alHead(stk))
 		intarg := alTail(alHead(stk))
@@ -2273,13 +2286,13 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 			if alTruthy(intarg) {
 				panic(alCat("Type error: invalid type argument ", alStr(expr)))
 			} else {
-				return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp)
+				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 			}
 		} else if stringp(expr) {
 			if alTruthy(intarg) {
 				panic(alCat("Type error: invalid type argument ", expr))
 			} else {
-				return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp)
+				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 			}
 		} else if symbolp(expr) {
 			s := stringDowncase(alStr(expr))
@@ -2288,7 +2301,7 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 					panic("Type error: uniqueness annotation ! is only allowed at top level")
 				} else {
 					_ub := xaTypeUniqueBase(s)
-					return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp)
+					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				}
 			} else if alTruthy(xaBuiltinTypeNameP(s)) {
 				if (alTruthy(intarg) &&
@@ -2303,19 +2316,23 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 						alEqual(s, "_"))) {
 					panic(alCat("Type error: invalid type argument ", s))
 				} else {
-					return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp)
+					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				}
 			} else if (((!(tpset == nil)) && (!(xaSbHasP(s, tpset) == nil))) ||
 				(alTruthy(allow_alltp) && alTruthy(xaAllTparamsHasP(s, stbl, isstypes)))) {
-				return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp)
+				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 			} else {
 				td := xaLookupTdeclInfo(s, stbl, isstypes)
 				if ((!(td == nil)) && (nth(1, td) > 0)) {
 					panic(alCat("Type error: Type ", alCat(s, alCat(" expects ", alCat(alStr(nth(1, td)), alCat(func() any { if alEqual(nth(1, td), 1) { return " type argument" }; return " type arguments" }(), ", got 0"))))))
 				} else if ((td == nil) && alTruthy(intarg)) {
-					panic(alCat("Type error: unknown type argument ", s))
+					if alTruthy(partial) {
+						return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, true)
+					} else {
+						panic(alCat("Type error: unknown type argument ", s))
+					}
 				} else {
-					return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp)
+					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				}
 			}
 		} else if (pairp(expr) && alTruthy(xaProperListP(expr)) && symbolp(alHead(expr))) {
@@ -2328,12 +2345,14 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 					panic("Type error: uniqueness annotation ! is only allowed at top level")
 				} else {
 					_ub := xaTypeUniqueBase(expr)
-					return xaNormTypeValidateLoop(
+					return xaNormTypeValidateCore(
 						xaPushTargsTag(reverse(args), true, rem),
 						stbl,
 						isstypes,
 						tpset,
 						allow_alltp,
+						partial,
+						pending,
 					)
 				}
 			} else if ((!(td == nil)) && (nth(1, td) > 0)) {
@@ -2341,12 +2360,14 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 				if (!(alEqual(want, got))) {
 					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
 				} else {
-					return xaNormTypeValidateLoop(
+					return xaNormTypeValidateCore(
 						xaPushTargsTag(reverse(args), true, rem),
 						stbl,
 						isstypes,
 						tpset,
 						allow_alltp,
+						partial,
+						pending,
 					)
 				}
 			} else if alTruthy(xaBuiltinTypeCtorP(hs)) {
@@ -2354,54 +2375,62 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 					if ((!(alEqual(got, 1))) || (symbolp(alHead(args)) == nil)) {
 						panic("Type error: invalid struct type specifier")
 					} else {
-						return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp)
+						return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 					}
 				} else if (alEqual(hs, "vec") || alEqual(hs, "list") || alEqual(hs, "pvec")) {
 					if (!(alEqual(got, 1))) {
 						panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 1 type argument, got ", alStr(got)))))
 					} else {
-						return xaNormTypeValidateLoop(
+						return xaNormTypeValidateCore(
 							xaPushTargsTag(reverse(args), true, rem),
 							stbl,
 							isstypes,
 							tpset,
 							allow_alltp,
+							partial,
+							pending,
 						)
 					}
 				} else if (alEqual(hs, "map") || alEqual(hs, "pair")) {
 					if (!(alEqual(got, 2))) {
 						panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 2 type arguments, got ", alStr(got)))))
 					} else {
-						return xaNormTypeValidateLoop(
+						return xaNormTypeValidateCore(
 							xaPushTargsTag(reverse(args), true, rem),
 							stbl,
 							isstypes,
 							tpset,
 							allow_alltp,
+							partial,
+							pending,
 						)
 					}
 				} else if alEqual(hs, "values") {
 					if (got < 1) {
 						panic("Type error: Type values expects at least 1 type argument, got 0")
 					} else {
-						return xaNormTypeValidateLoop(
+						return xaNormTypeValidateCore(
 							xaPushTargsTag(reverse(args), true, rem),
 							stbl,
 							isstypes,
 							tpset,
 							allow_alltp,
+							partial,
+							pending,
 						)
 					}
 				} else if alEqual(hs, "fn") {
 					if ((!(alEqual(got, 2))) || (xaProperListP(alHead(args)) == nil)) {
 						panic("Type error: invalid fn type specifier")
 					} else {
-						return xaNormTypeValidateLoop(
+						return xaNormTypeValidateCore(
 							xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), true), rem)),
 							stbl,
 							isstypes,
 							tpset,
 							allow_alltp,
+							partial,
+							pending,
 						)
 					}
 				} else {
@@ -2410,6 +2439,16 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 			} else if (td == nil) {
 				if alTruthy(xaBuiltinTypeNameP(hs)) {
 					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 0 type arguments, got ", alStr(got)))))
+				} else if alTruthy(partial) {
+					return xaNormTypeValidateCore(
+						xaPushTargsTag(reverse(args), true, rem),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+						partial,
+						true,
+					)
 				} else {
 					panic(alCat("Type error: unknown parameterized type ", hs))
 				}
@@ -2418,12 +2457,14 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 				if (!(alEqual(want, got))) {
 					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
 				} else {
-					return xaNormTypeValidateLoop(
+					return xaNormTypeValidateCore(
 						xaPushTargsTag(reverse(args), true, rem),
 						stbl,
 						isstypes,
 						tpset,
 						allow_alltp,
+						partial,
+						pending,
 					)
 				}
 			}
@@ -2441,8 +2482,13 @@ func xaNormTypeValIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any
 
 // Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) any {
-	_v := func() any { if (!(stbl == nil)) { return xaNormTypeValidateLoop([]any{alCons(typ, nil)}, stbl, isstypes, tpset, allow_alltp) }; return true }()
-	if (typ == nil) {
+	resolved := alOr(
+		(stbl == nil),
+		func() any {
+			return xaNormTypeValidateLoop([]any{alCons(typ, nil)}, stbl, isstypes, tpset, allow_alltp)
+		},
+	)
+	if ((resolved == nil) || (typ == nil)) {
 		return 0
 	} else if (alEqual(typ, 0) || alEqual(typ, 1)) {
 		return typ
@@ -9311,10 +9357,11 @@ func xaCheckNoInternalSymsOnly(forms any) any {
 	return xaCheckNoInternalSymsOnlyOpts(forms, nil)
 }
 
-// Recognizes reserved `xa-std-*` stdlib and `__xa_*` internal names that sandboxed code may not redefine.
+// Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine.
 func xaSbStdOrIntNameP(s any) any {
 	low := stringDowncase(s)
 	return (((alLen(low) >= 7) && alEqual(alSub(low, 0, 7), "xa-std-")) ||
+		((alLen(low) >= 8) && alEqual(alSub(low, 0, 8), "xa-pvec-")) ||
 		((alLen(low) >= 5) && alEqual(alSub(low, 0, 5), "__xa_")))
 }
 
@@ -10455,9 +10502,206 @@ func xaModChkTypeName(tname any, mname any) any {
 	}
 }
 
+// Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+func xaModSymListLen(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else if (pairp(xs) && symbolp(alHead(xs)) && (!(alHead(xs) == nil)) && (!(alEq(alHead(xs), true)))) {
+		return xaModSymListLen(alTail(xs), (acc + 1))
+	} else {
+		return -1
+	}
+}
+
+// Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+func xaModTryTypeHdr(hdr any) any {
+	if (symbolp(hdr) && (!(hdr == nil)) && (!(alEq(hdr, true)))) {
+		return alCons(stringDowncase(alStr(hdr)), 0)
+	} else if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil)) && (!(alEq(alHead(hdr), true)))) {
+		n := xaModSymListLen(alTail(hdr), 0)
+		if (n >= 0) {
+			return alCons(stringDowncase(alStr(alHead(hdr))), n)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+func xaModPrescanTypesSafe(body any, acc any) any {
+	if (body == nil) {
+		return acc
+	} else {
+		f := alHead(body)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alEqual(hn, "struct") ||
+				alEqual(hn, "defstruct") ||
+				alEqual(hn, "data") ||
+				alEqual(hn, "type")) {
+				hi := xaModTryTypeHdr(nth(1, f))
+				if (hi == nil) {
+					return xaModPrescanTypesSafe(alTail(body), acc)
+				} else {
+					return xaModPrescanTypesSafe(alTail(body), xaAvlPut(alHead(hi), alTail(hi), acc))
+				}
+			} else {
+				return xaModPrescanTypesSafe(alTail(body), acc)
+			}
+		} else {
+			return xaModPrescanTypesSafe(alTail(body), acc)
+		}
+	}
+}
+
+// Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+func xaModPrescanExpSyms(syms any, acc any) any {
+	if (syms == nil) {
+		return acc
+	} else if (pairp(syms) && symbolp(alHead(syms))) {
+		return xaModPrescanExpSyms(alTail(syms), xaAvlPut(stringDowncase(alStr(alHead(syms))), true, acc))
+	} else if pairp(syms) {
+		return xaModPrescanExpSyms(alTail(syms), acc)
+	} else {
+		return acc
+	}
+}
+
+// Walks a module body collecting all declared export names into an AVL set.
+func xaModPrescanModExports(body any, acc any) any {
+	if (body == nil) {
+		return acc
+	} else {
+		f := alHead(body)
+		if (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "export")) {
+			return xaModPrescanModExports(alTail(body), xaModPrescanExpSyms(alTail(f), acc))
+		} else {
+			return xaModPrescanModExports(alTail(body), acc)
+		}
+	}
+}
+
+// Restricts a module's prescanned type arity map to the type names listed in its `(export ...)` clauses.
+func xaModFilterExpTypes(ks any, typmap any, expset any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		if (!(xaSbHasP(k, expset) == nil)) {
+			return xaModFilterExpTypes(alTail(ks), typmap, expset, xaAvlPut(k, alTail(xaAvlGet(k, typmap)), acc))
+		} else {
+			return xaModFilterExpTypes(alTail(ks), typmap, expset, acc)
+		}
+	}
+}
+
+// Pre-indexes every module's exported type names/arities so sibling `(import ...)` forms disambiguate 1-field structs.
+func xaModPrescanModExptyps(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "module") &&
+			pairp(alTail(f)) &&
+			symbolp(nth(1, f)) &&
+			alTruthy(xaProperListP(f))) {
+			mname := stringDowncase(alStr(nth(1, f)))
+			if (alTruthy(xaModValidNameP(mname)) && (xaAvlGet(mname, acc) == nil)) {
+				body := alTail(alTail(f))
+				typs := xaModPrescanTypesSafe(body, nil)
+				exps := xaModPrescanModExports(body, nil)
+				exptyps := xaModFilterExpTypes(xaAvlKeysStk([]any{typs}, nil), typs, exps, nil)
+				return xaModPrescanModExptyps(alTail(forms), xaAvlPut(mname, exptyps, acc))
+			} else {
+				return xaModPrescanModExptyps(alTail(forms), acc)
+			}
+		} else {
+			return xaModPrescanModExptyps(alTail(forms), acc)
+		}
+	}
+}
+
+// Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
+func xaModScanImpOpts(opts any, hasas any, hasonly any, onlyset any) any {
+	if (pairp(opts) == nil) {
+		return []any{hasas, hasonly, onlyset}
+	} else {
+		kw := alHead(opts)
+		if (!symbolp(kw)) {
+			return []any{true, nil, nil}
+		} else {
+			ks := stringDowncase(alStr(kw))
+			if alEqual(ks, ":as") {
+				if pairp(alTail(opts)) {
+					return xaModScanImpOpts(alTail(alTail(opts)), true, hasonly, onlyset)
+				} else {
+					return []any{true, nil, nil}
+				}
+			} else if alEqual(ks, ":only") {
+				if (pairp(alTail(opts)) && alTruthy(xaProperListP(nth(1, opts)))) {
+					return xaModScanImpOpts(alTail(alTail(opts)), hasas, true, xaModPrescanExpSyms(nth(1, opts), onlyset))
+				} else {
+					return []any{true, nil, nil}
+				}
+			} else {
+				return []any{true, nil, nil}
+			}
+		}
+	}
+}
+
+// Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
+func xaModPutImpTdecls(ks any, typmap any, hasonly any, onlyset any, stbl any) any {
+	if (ks == nil) {
+		return stbl
+	} else {
+		k := alHead(ks)
+		if (alTruthy(hasonly) && (xaSbHasP(k, onlyset) == nil)) {
+			return xaModPutImpTdecls(alTail(ks), typmap, hasonly, onlyset, stbl)
+		} else {
+			ar := alTail(xaAvlGet(k, typmap))
+			return xaModPutImpTdecls(
+				alTail(ks),
+				typmap,
+				hasonly,
+				onlyset,
+				xaAvlPut(alCat("__typ_decl:", k), []any{true, ar, nil}, stbl),
+			)
+		}
+	}
+}
+
+// Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
+func xaModScanImpDecls(impform any, modExptyps any, decls any) any {
+	if (alTruthy(xaProperListP(impform)) && pairp(alTail(impform)) && symbolp(nth(1, impform))) {
+		tname := stringDowncase(alStr(nth(1, impform)))
+		mhit := xaAvlGet(tname, modExptyps)
+		if (mhit == nil) {
+			return decls
+		} else {
+			opts := xaModScanImpOpts(alTail(alTail(impform)), nil, nil, nil)
+			hasas := nth(0, opts)
+			hasonly := nth(1, opts)
+			onlyset := nth(2, opts)
+			exptyps := alTail(mhit)
+			if alTruthy(hasas) {
+				return decls
+			} else {
+				return xaModPutImpTdecls(xaAvlKeysStk([]any{exptyps}, nil), exptyps, hasonly, onlyset, decls)
+			}
+		}
+	} else {
+		return decls
+	}
+}
+
 // Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
 // nested modules.
-func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset any) any {
+func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset any, fieldDecls any, modExptyps any) any {
 	if (body == nil) {
 		return []any{reverse(exps), defmap, typmap, adtset}
 	} else {
@@ -10466,6 +10710,17 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 			hn := stringDowncase(alStr(alHead(f)))
 			if alEqual(hn, "module") {
 				panic("Module error: nested modules are not allowed")
+			} else if alEqual(hn, "import") {
+				return xaModScanBody(
+					alTail(body),
+					mname,
+					exps,
+					defmap,
+					typmap,
+					adtset,
+					xaModScanImpDecls(f, modExptyps, fieldDecls),
+					modExptyps,
+				)
 			} else if alEqual(hn, "export") {
 				if (xaProperListP(f) == nil) {
 					panic(alCat("Module error: invalid export form in module ", mname))
@@ -10477,6 +10732,8 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 						defmap,
 						typmap,
 						adtset,
+						fieldDecls,
+						modExptyps,
 					)
 				}
 			} else if (alEqual(hn, "def") ||
@@ -10492,10 +10749,28 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 						return xaModCheckNoSlashSym(hdr, alCat(hn, " in module ", mname))
 					}
 				}()
-				return xaModScanBody(alTail(body), mname, exps, xaAvlPut(nm, true, defmap), typmap, adtset)
+				return xaModScanBody(
+					alTail(body),
+					mname,
+					exps,
+					xaAvlPut(nm, true, defmap),
+					typmap,
+					adtset,
+					fieldDecls,
+					modExptyps,
+				)
 			} else if alEqual(hn, "defmacro") {
 				nm := xaModCheckNoSlashSym(nth(1, f), alCat(hn, " in module ", mname))
-				return xaModScanBody(alTail(body), mname, exps, xaAvlPut(nm, true, defmap), typmap, adtset)
+				return xaModScanBody(
+					alTail(body),
+					mname,
+					exps,
+					xaAvlPut(nm, true, defmap),
+					typmap,
+					adtset,
+					fieldDecls,
+					modExptyps,
+				)
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				if (pairp(alTail(f)) == nil) {
 					panic(alCat("Module error: invalid struct in module ", mname))
@@ -10506,7 +10781,7 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 					_bchk := xaModChkTypeName(sname, mname)
 					mp := xaSplitModPrefix(sname)
 					tpset := xaStrListToAvl(nth(2, hinfo), nil)
-					stbl := xaModPutTdecls(xaAvlKeysStk([]any{typmap}, nil), typmap, nil)
+					stbl := xaModPutTdecls(xaAvlKeysStk([]any{typmap}, nil), typmap, fieldDecls)
 					fields := xaMacStructFieldsInWith(f, stbl, tpset)
 					d0 := xaAvlPut(
 						sname,
@@ -10514,7 +10789,16 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 						xaAvlPut(alCat("make-", sname), true, xaAvlPut(alCat(sname, "-p"), true, defmap)),
 					)
 					d1 := xaModAddStructDefs(sname, fields, d0)
-					return xaModScanBody(alTail(body), mname, exps, d1, xaAvlPut(sname, nth(1, hinfo), typmap), adtset)
+					return xaModScanBody(
+						alTail(body),
+						mname,
+						exps,
+						d1,
+						xaAvlPut(sname, nth(1, hinfo), typmap),
+						adtset,
+						fieldDecls,
+						modExptyps,
+					)
 				}
 			} else if alEqual(hn, "data") {
 				if (pairp(alTail(f)) == nil) {
@@ -10533,6 +10817,8 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 						alHead(res),
 						xaAvlPut(tname, nth(1, hinfo), typmap),
 						alTail(res),
+						fieldDecls,
+						modExptyps,
 					)
 				}
 			} else if alEqual(hn, "type") {
@@ -10550,13 +10836,15 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 						xaAvlPut(tname, true, defmap),
 						xaAvlPut(tname, nth(1, hinfo), typmap),
 						adtset,
+						fieldDecls,
+						modExptyps,
 					)
 				}
 			} else {
-				return xaModScanBody(alTail(body), mname, exps, defmap, typmap, adtset)
+				return xaModScanBody(alTail(body), mname, exps, defmap, typmap, adtset, fieldDecls, modExptyps)
 			}
 		} else {
-			return xaModScanBody(alTail(body), mname, exps, defmap, typmap, adtset)
+			return xaModScanBody(alTail(body), mname, exps, defmap, typmap, adtset, fieldDecls, modExptyps)
 		}
 	}
 }
@@ -10594,7 +10882,7 @@ func xaModMacroNames(body any, acc any) any {
 }
 
 // Pass 1 of module expansion: registers all module interfaces (exports/defs/types/ADTs/macros) and top-level symbols.
-func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt any) any {
+func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt any, globalDecls any, modExptyps any) any {
 	if (forms == nil) {
 		return []any{modmap, topdefs, toptypes, topadt}
 	} else {
@@ -10612,14 +10900,22 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 						panic(alCat("Module error: duplicate module ", mname))
 					} else {
 						pretyps := xaModPrescanTypes(alTail(alTail(f)), nil)
-						sc := xaModScanBody(alTail(alTail(f)), mname, nil, nil, pretyps, nil)
+						sc := xaModScanBody(alTail(alTail(f)), mname, nil, nil, pretyps, nil, globalDecls, modExptyps)
 						exps := nth(0, sc)
 						defmap := nth(1, sc)
 						typmap := nth(2, sc)
 						adtset := nth(3, sc)
 						expmap := xaModVerifyExports(exps, defmap, mname, nil)
 						mrec := []any{expmap, defmap, typmap, adtset, xaModMacroNames(alTail(alTail(f)), nil)}
-						return xaModCollectLoop(alTail(forms), xaAvlPut(mname, mrec, modmap), topdefs, toptypes, topadt)
+						return xaModCollectLoop(
+							alTail(forms),
+							xaAvlPut(mname, mrec, modmap),
+							topdefs,
+							toptypes,
+							topadt,
+							globalDecls,
+							modExptyps,
+						)
 					}
 				}
 			} else if (alEqual(hn, "def") ||
@@ -10635,10 +10931,26 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 						return xaModCheckNoSlashSym(hdr, hn)
 					}
 				}()
-				return xaModCollectLoop(alTail(forms), modmap, xaAvlPut(nm, true, topdefs), toptypes, topadt)
+				return xaModCollectLoop(
+					alTail(forms),
+					modmap,
+					xaAvlPut(nm, true, topdefs),
+					toptypes,
+					topadt,
+					globalDecls,
+					modExptyps,
+				)
 			} else if alEqual(hn, "defmacro") {
 				nm := xaModCheckNoSlashSym(nth(1, f), hn)
-				return xaModCollectLoop(alTail(forms), modmap, xaAvlPut(nm, true, topdefs), toptypes, topadt)
+				return xaModCollectLoop(
+					alTail(forms),
+					modmap,
+					xaAvlPut(nm, true, topdefs),
+					toptypes,
+					topadt,
+					globalDecls,
+					modExptyps,
+				)
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 				sname := nth(0, hinfo)
@@ -10649,6 +10961,8 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 					topdefs,
 					xaAvlPut(sname, nth(1, hinfo), toptypes),
 					topadt,
+					globalDecls,
+					modExptyps,
 				)
 			} else if alEqual(hn, "data") {
 				hinfo := xaParseTypeHdr(nth(1, f), "Data error")
@@ -10661,6 +10975,8 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 					alHead(res),
 					xaAvlPut(tname, nth(1, hinfo), toptypes),
 					alTail(res),
+					globalDecls,
+					modExptyps,
 				)
 			} else if alEqual(hn, "type") {
 				if ((xaProperListP(f) == nil) || (!(alEqual(xaListLen(f), 3)))) {
@@ -10675,13 +10991,15 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 						topdefs,
 						xaAvlPut(tname, nth(1, hinfo), toptypes),
 						topadt,
+						globalDecls,
+						modExptyps,
 					)
 				}
 			} else {
-				return xaModCollectLoop(alTail(forms), modmap, topdefs, toptypes, topadt)
+				return xaModCollectLoop(alTail(forms), modmap, topdefs, toptypes, topadt, globalDecls, modExptyps)
 			}
 		} else {
-			return xaModCollectLoop(alTail(forms), modmap, topdefs, toptypes, topadt)
+			return xaModCollectLoop(alTail(forms), modmap, topdefs, toptypes, topadt, globalDecls, modExptyps)
 		}
 	}
 }
@@ -10738,19 +11056,19 @@ func xaModParseImpOpts(opts any, tname any, expmap any, alias any, onlyset any, 
 	}
 }
 
-// Binds unqualified imported names, rejecting conflicts with module-local definitions, top-level definitions (the
-// import would otherwise silently replace every reference to the user's own definition), imported macros, or
+// Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
+// isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 // other imports.
-func xaModBindUnqualKeys(keys any, tname any, curmod any, localdefs any, unqual any, macset any) any {
+func xaModBindUnqualKeys(keys any, tname any, curmod any, localdefs any, unqual any, macset any, partial any) any {
 	if (keys == nil) {
 		return unqual
 	} else {
 		k := alHead(keys)
-		if ((!(curmod == nil)) && (!(xaSbHasP(k, localdefs) == nil))) {
+		if ((partial == nil) && (!(curmod == nil)) && (!(xaSbHasP(k, localdefs) == nil))) {
 			panic(alCat("Module error: ambiguous import of ", alCat(k, alCat(" conflicts with local definition in ", curmod))))
 		} else {
 			_mclash := func() any {
-				if ((!(curmod == nil)) || (xaSbHasP(k, localdefs) == nil)) {
+				if ((!(partial == nil)) || (!(curmod == nil)) || (xaSbHasP(k, localdefs) == nil)) {
 					return true
 				} else if (!(xaSbHasP(k, macset) == nil)) {
 					panic(alCat("Module error: local definition of ", alCat(k, alCat(" conflicts with imported macro ", alCat(tname, alCat("/", k))))))
@@ -10770,6 +11088,7 @@ func xaModBindUnqualKeys(keys any, tname any, curmod any, localdefs any, unqual 
 					localdefs,
 					xaAvlPut(k, alCons(tname, nq), unqual),
 					macset,
+					partial,
 				)
 			}
 		}
@@ -10778,7 +11097,7 @@ func xaModBindUnqualKeys(keys any, tname any, curmod any, localdefs any, unqual 
 
 // Processes one `(import mod [:as alias] [:only ...])` form, validating module existence and updating
 // alias/unqualified maps.
-func xaModProcessImport(impform any, curmod any, localdefs any, unqual any, aliases any, modmap any) any {
+func xaModProcessImport(impform any, curmod any, localdefs any, unqual any, aliases any, modmap any, partial any) any {
 	if ((xaProperListP(impform) == nil) ||
 		(pairp(alTail(impform)) == nil) ||
 		(symbolp(nth(1, impform)) == nil)) {
@@ -10810,7 +11129,7 @@ func xaModProcessImport(impform any, curmod any, localdefs any, unqual any, alia
 					naliases := xaAvlPut(apfx, []any{tname, qallowed, expmap}, aliases)
 					if (alias == nil) {
 						keys := xaAvlKeysStk([]any{allowed}, nil)
-						nunqual := xaModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, nth(4, mrec))
+						nunqual := xaModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, nth(4, mrec), partial)
 						return alCons(nunqual, naliases)
 					} else {
 						return alCons(unqual, naliases)
@@ -13471,13 +13790,13 @@ func xaModRwDefmacroForm(f any, env any) any {
 
 // Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
 // copies, and qualifies forms.
-func xaModRwTopList(forms any, env any, stk any, acc any) any {
+func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, acc any) any {
 	if (forms == nil) {
 		if (stk == nil) {
 			return reverse(acc)
 		} else {
 			top := alHead(stk)
-			return xaModRwTopList(alTail(top), alHead(top), alTail(stk), acc)
+			return xaModRwTopList(globalDecls, partial, alTail(top), alHead(top), alTail(stk), acc)
 		}
 	} else {
 		f := alHead(forms)
@@ -13501,9 +13820,16 @@ func xaModRwTopList(forms any, env any, stk any, acc any) any {
 					alHead(mfl),
 					func() any { if (alHead(mfl) == nil) { return nil }; return xaMflCopyset(alTail(alTail(f)), alHead(mfl), nil) }(),
 				}
-				return xaModRwTopList(alTail(alTail(f)), menv, alCons(alCons(env, alTail(forms)), stk), acc)
+				return xaModRwTopList(
+					globalDecls,
+					partial,
+					alTail(alTail(f)),
+					menv,
+					alCons(alCons(env, alTail(forms)), stk),
+					acc,
+				)
 			} else if alEqual(hn, "import") {
-				res := xaModProcessImport(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env))
+				res := xaModProcessImport(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env), partial)
 				nenv := []any{
 					curmod,
 					nth(1, env),
@@ -13517,12 +13843,12 @@ func xaModRwTopList(forms any, env any, stk any, acc any) any {
 					nth(9, env),
 					nth(10, env),
 				}
-				return xaModRwTopList(alTail(forms), nenv, stk, acc)
+				return xaModRwTopList(globalDecls, partial, alTail(forms), nenv, stk, acc)
 			} else if alEqual(hn, "export") {
 				if (curmod == nil) {
-					return xaModRwTopList(alTail(forms), env, stk, alCons(f, acc))
+					return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, alCons(f, acc))
 				} else {
-					return xaModRwTopList(alTail(forms), env, stk, acc)
+					return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, acc)
 				}
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
@@ -13530,13 +13856,22 @@ func xaModRwTopList(forms any, env any, stk any, acc any) any {
 				alEqual(hn, "defun-local")) {
 				cp := xaModRwDefCopy(f, env)
 				return xaModRwTopList(
+					globalDecls,
+					partial,
 					alTail(forms),
 					env,
 					stk,
 					func() any { if (cp == nil) { return alCons(xaModRwDefForm(f, env), acc) }; return alCons(cp, alCons(xaModRwDefForm(f, env), acc)) }(),
 				)
 			} else if alEqual(hn, "defmacro") {
-				return xaModRwTopList(alTail(forms), env, stk, alCons(xaModRwDefmacroForm(f, env), acc))
+				return xaModRwTopList(
+					globalDecls,
+					partial,
+					alTail(forms),
+					env,
+					stk,
+					alCons(xaModRwDefmacroForm(f, env), acc),
+				)
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 				tpset := xaStrListToAvl(nth(2, hinfo), nil)
@@ -13544,18 +13879,32 @@ func xaModRwTopList(forms any, env any, stk any, acc any) any {
 				alltyps := xaModPutTdecls(
 					xaAvlKeysStk([]any{alltypmap}, nil),
 					alltypmap,
-					xaAvlPut("__all_tparams", tpset, nil),
+					xaAvlPut("__all_tparams", tpset, globalDecls),
 				)
 				fields := xaMacStructFieldsInWith(f, alltyps, tpset)
 				nhdr := xaModRwTopHdr(nth(1, f), curmod)
 				nfs := xaModRwStructFields(fields, tpset, env, nil)
-				return xaModRwTopList(alTail(forms), env, stk, alCons(alCons(alHead(f), alCons(nhdr, nfs)), acc))
+				return xaModRwTopList(
+					globalDecls,
+					partial,
+					alTail(forms),
+					env,
+					stk,
+					alCons(alCons(alHead(f), alCons(nhdr, nfs)), acc),
+				)
 			} else if alEqual(hn, "data") {
 				hinfo := xaParseTypeHdr(nth(1, f), "Data error")
 				tpset := xaStrListToAvl(nth(2, hinfo), nil)
 				nhdr := xaModRwTopHdr(nth(1, f), curmod)
 				nvs := xaModRwDataVars(alTail(alTail(f)), curmod, tpset, env, nil)
-				return xaModRwTopList(alTail(forms), env, stk, alCons(alCons(alSym("data"), alCons(nhdr, nvs)), acc))
+				return xaModRwTopList(
+					globalDecls,
+					partial,
+					alTail(forms),
+					env,
+					stk,
+					alCons(alCons(alSym("data"), alCons(nhdr, nvs)), acc),
+				)
 			} else if alEqual(hn, "type") {
 				if ((xaProperListP(f) == nil) || (!(alEqual(xaListLen(f), 3)))) {
 					panic("Type error: expected (type Name Target)")
@@ -13564,17 +13913,24 @@ func xaModRwTopList(forms any, env any, stk any, acc any) any {
 					tpset := xaStrListToAvl(nth(2, hinfo), nil)
 					nhdr := xaModRwTopHdr(nth(1, f), curmod)
 					ntgt := xaModRwType(nth(2, f), tpset, env)
-					return xaModRwTopList(alTail(forms), env, stk, alCons([]any{alSym("type"), nhdr, ntgt}, acc))
+					return xaModRwTopList(
+						globalDecls,
+						partial,
+						alTail(forms),
+						env,
+						stk,
+						alCons([]any{alSym("type"), nhdr, ntgt}, acc),
+					)
 				}
 			} else {
 				nf := xaModRwExpr(f, nil, env)
 				outf := func() any { if (curmod == nil) { return nf }; return []any{alSym("__xa_mod_top"), curmod, nf} }()
-				return xaModRwTopList(alTail(forms), env, stk, alCons(outf, acc))
+				return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, alCons(outf, acc))
 			}
 		} else {
 			nf := xaModRwExpr(f, nil, env)
 			outf := func() any { if (curmod == nil) { return nf }; return []any{alSym("__xa_mod_top"), curmod, nf} }()
-			return xaModRwTopList(alTail(forms), env, stk, alCons(outf, acc))
+			return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, alCons(outf, acc))
 		}
 	}
 }
@@ -13693,7 +14049,7 @@ func xaModPutExpKeys(tname any, gkeys any, acc any) any {
 
 // Tallies every legitimate module-qualified function, macro, struct, and ADT emitted by `xa-expand-modules`
 // to block forged `/` defs.
-func xaModBuildAuthcounts(forms any, acc any) any {
+func xaModBuildAuthcounts(stbl any, forms any, acc any) any {
 	if (forms == nil) {
 		return acc
 	} else {
@@ -13707,30 +14063,30 @@ func xaModBuildAuthcounts(forms any, acc any) any {
 				(!(xaDefHdrName(nth(1, f)) == nil))) {
 				low := stringDowncase(alStr(xaDefHdrName(nth(1, f))))
 				if (stringFind(low, "/", 0) >= 0) {
-					return xaModBuildAuthcounts(alTail(forms), xaModAcInc(alCat("fn:", low), acc))
+					return xaModBuildAuthcounts(stbl, alTail(forms), xaModAcInc(alCat("fn:", low), acc))
 				} else {
-					return xaModBuildAuthcounts(alTail(forms), acc)
+					return xaModBuildAuthcounts(stbl, alTail(forms), acc)
 				}
 			} else if (alEqual(hn, "defmacro") && symbolp(nth(1, f))) {
 				low := stringDowncase(alStr(nth(1, f)))
 				if (stringFind(low, "/", 0) >= 0) {
-					return xaModBuildAuthcounts(alTail(forms), xaModAcInc(alCat("mac:", low), acc))
+					return xaModBuildAuthcounts(stbl, alTail(forms), xaModAcInc(alCat("mac:", low), acc))
 				} else {
-					return xaModBuildAuthcounts(alTail(forms), acc)
+					return xaModBuildAuthcounts(stbl, alTail(forms), acc)
 				}
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 				sname := nth(0, hinfo)
 				if (stringFind(sname, "/", 0) >= 0) {
 					tpset := xaStrListToAvl(nth(2, hinfo), nil)
-					fields := xaMacStructFieldsInWith(f, nil, tpset)
+					fields := xaMacStructFieldsInWith(f, stbl, tpset)
 					gkeys := xaModStructGenKeys(sname, fields)
 					__th_1 := acc
 					__th_2 := xaModAcInc(alCat("typ:", sname), __th_1)
 					__th_3 := xaModPutExpKeys(sname, gkeys, __th_2)
-					return xaModBuildAuthcounts(alTail(forms), __th_3)
+					return xaModBuildAuthcounts(stbl, alTail(forms), __th_3)
 				} else {
-					return xaModBuildAuthcounts(alTail(forms), acc)
+					return xaModBuildAuthcounts(stbl, alTail(forms), acc)
 				}
 			} else if alEqual(hn, "data") {
 				hinfo := xaParseTypeHdr(nth(1, f), "Data error")
@@ -13740,23 +14096,23 @@ func xaModBuildAuthcounts(forms any, acc any) any {
 					__th_1 := acc
 					__th_2 := xaModAcInc(alCat("typ:", tname), __th_1)
 					__th_3 := xaModPutExpKeys(tname, gkeys, __th_2)
-					return xaModBuildAuthcounts(alTail(forms), __th_3)
+					return xaModBuildAuthcounts(stbl, alTail(forms), __th_3)
 				} else {
-					return xaModBuildAuthcounts(alTail(forms), acc)
+					return xaModBuildAuthcounts(stbl, alTail(forms), acc)
 				}
 			} else if alEqual(hn, "type") {
 				hinfo := xaParseTypeHdr(nth(1, f), "Type error")
 				tname := nth(0, hinfo)
 				if (stringFind(tname, "/", 0) >= 0) {
-					return xaModBuildAuthcounts(alTail(forms), xaModAcInc(alCat("typ:", tname), acc))
+					return xaModBuildAuthcounts(stbl, alTail(forms), xaModAcInc(alCat("typ:", tname), acc))
 				} else {
-					return xaModBuildAuthcounts(alTail(forms), acc)
+					return xaModBuildAuthcounts(stbl, alTail(forms), acc)
 				}
 			} else {
-				return xaModBuildAuthcounts(alTail(forms), acc)
+				return xaModBuildAuthcounts(stbl, alTail(forms), acc)
 			}
 		} else {
-			return xaModBuildAuthcounts(alTail(forms), acc)
+			return xaModBuildAuthcounts(stbl, alTail(forms), acc)
 		}
 	}
 }
@@ -13905,27 +14261,67 @@ func xaModTopDeclDefs(forms any, modmap any, stbl any, defs any) any {
 	}
 }
 
-// Main module-system expander: collects interfaces, qualifies module/import forms, and prepends `__xa_mod_priv_meta`.
-func xaExpandModules(forms any) any {
-	col := xaModCollectLoop(forms, nil, nil, nil, nil)
+// Collects XIF type names for field parsing without treating them as local module members.
+func xaModIfmTypes(ifm any, acc any) any {
+	if (ifm == nil) {
+		return acc
+	} else {
+		m := alHead(ifm)
+		hn := alHead(m)
+		nm := stringDowncase(nth(1, m))
+		arity := func() any {
+			if alEqual(hn, alSym("__xa_type_meta")) {
+				return nth(2, m)
+			} else if (pairp(alTail(alTail(alTail(alTail(m))))) && numberp(nth(4, m))) {
+				return nth(4, m)
+			} else {
+				return 0
+			}
+		}()
+		return xaModIfmTypes(alTail(ifm), xaAvlPut(nm, arity, acc))
+	}
+}
+
+// Module-system expander with optional sibling type metadata and Phase-1 XIF partial-discovery flag.
+func xaExpandModulesIfOpt(forms any, ifm any, partial any) any {
+	return xaExpandModulesWithTypesOpt(forms, xaModIfmTypes(ifm, nil), partial)
+}
+
+// Module-system expander with optional sibling type metadata for XAO builds.
+func xaExpandModulesIf(forms any, ifm any) any {
+	return xaExpandModulesIfOpt(forms, ifm, nil)
+}
+
+// Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
+// collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
+func xaExpandModulesWithTypesOpt(forms any, outerTypes any, partial any) any {
+	globalTypes := xaModPrescanTypes(forms, outerTypes)
+	globalDecls := xaModPutTdecls(xaAvlKeysStk([]any{globalTypes}, nil), globalTypes, nil)
+	modExptyps := xaModPrescanModExptyps(forms, nil)
+	col := xaModCollectLoop(forms, nil, nil, nil, nil, globalDecls, modExptyps)
 	modmap := nth(0, col)
 	toptypes := nth(2, col)
 	topadt := nth(3, col)
-	topdefs := xaModTopDeclDefs(
-		forms,
-		modmap,
-		xaModPutTdecls(xaAvlKeysStk([]any{toptypes}, nil), toptypes, nil),
-		nth(1, col),
-	)
+	topdefs := xaModTopDeclDefs(forms, modmap, globalDecls, nth(1, col))
 	env0 := []any{nil, topdefs, toptypes, topadt, nil, nil, modmap}
-	rws := xaModRwTopList(forms, env0, nil, nil)
+	rws := xaModRwTopList(globalDecls, partial, forms, env0, nil, nil)
 	if (modmap == nil) {
 		return rws
 	} else {
 		privmap := xaModBuildPrivmapLoop(xaAvlKeysStk([]any{modmap}, nil), modmap, nil)
-		authcounts := xaModBuildAuthcounts(rws, nil)
+		authcounts := xaModBuildAuthcounts(globalDecls, rws, nil)
 		return alCons([]any{alSym("__xa_mod_priv_meta"), privmap, authcounts}, rws)
 	}
+}
+
+// Flatten modules with the outer type namespace available for field syntax, not member qualification.
+func xaExpandModulesWithTypes(forms any, outerTypes any) any {
+	return xaExpandModulesWithTypesOpt(forms, outerTypes, nil)
+}
+
+// Standalone module expansion has no sibling XIF metadata.
+func xaExpandModules(forms any) any {
+	return xaExpandModulesIf(forms, nil)
 }
 
 // Pushes parameter refinement predicates onto a worklist for nested-module or privacy validation.
@@ -15857,6 +16253,58 @@ func xaPrepStdForms(expanded any) any {
 	return alCons([]any{alSym("__xa_std_begin")}, xaAppendFast(std0, []any{[]any{alSym("__xa_std_end")}}))
 }
 
+// Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
+func xaPrepHasXaDefP(forms any) any {
+	if (forms == nil) {
+		return nil
+	} else {
+		f0 := alHead(forms)
+		f := func() any { if (pairp(f0) && alEqual(alHead(f0), alSym("__xa_mod_top")) && pairp(alTail(alTail(f0)))) { return nth(2, f0) }; return f0 }()
+		nm := func() any {
+			if (pairp(f) &&
+				symbolp(alHead(f)) &&
+				pairp(alTail(f)) &&
+				alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f)))))) {
+				return xaDefHdrName(nth(1, f))
+			} else {
+				return nil
+			}
+		}()
+		ns := func() any { if (nm == nil) { return "" }; return stringDowncase(alStr(nm)) }()
+		if ((alLen(ns) >= 3) && alEqual(alSub(ns, 0, 3), "xa-")) {
+			return true
+		} else {
+			return xaPrepHasXaDefP(alTail(forms))
+		}
+	}
+}
+
+// Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
+// `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
+func xaPrepCheckReservedStd(expanded any) any {
+	if (xaPrepHasXaDefP(expanded) == nil) {
+		return expanded
+	} else {
+		defs := xaPrepUserStdDefs(expanded, nil)
+		std := xaStdEmbeddedForms()
+		if (defs == nil) {
+			pdef := xaPrepFirstPrivateDef(expanded, xaPrepStdPrivateNames(std, nil))
+			if (pdef == nil) {
+				return expanded
+			} else {
+				panic(alCat("Reserved internal name: ", alCat(pdef, " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")))
+			}
+		} else {
+			miss := xaPrepStdMissing(std, defs)
+			if (miss == nil) {
+				return expanded
+			} else {
+				panic(alCat("Reserved internal name: ", alCat(xaPrepFirstStdDef(expanded), alCat(" (xa-std-* names belong to the embedded stdlib; a program may only define them when it defines the complete stdlib, missing ", alCat(miss, ")")))))
+			}
+		}
+	}
+}
+
 // Prepends the embedded stdlib to expanded user forms (rejecting user redefinitions of its private helpers), or
 // validates a complete self-hosted stdlib when user defines `xa-std-*`.
 func xaPrepEmbedStd(expanded any) any {
@@ -16732,7 +17180,7 @@ func xaPrepFormsOpts(forms0 any, embed any, allowStash any) any {
 	if alTruthy(embed) {
 		return xaPrepEmbedStd(expanded)
 	} else {
-		return expanded
+		return xaPrepCheckReservedStd(expanded)
 	}
 }
 
@@ -17166,7 +17614,7 @@ func xaScanPreMetas(forms any, mod any) any {
 func xaScanTopLoopIf(forms any, mod any, ifm any) any {
 	_pchk := xaCheckPureSyntax(forms)
 	_nchk := xaModChkNestedModimp(forms)
-	mforms := func() any { if alTruthy(xaModHasFormsP(forms)) { return xaExpandModules(forms) }; return forms }()
+	mforms := func() any { if alTruthy(xaModHasFormsP(forms)) { return xaExpandModulesIf(forms, ifm) }; return forms }()
 	xforms := xaExpandMacrosSeeded(mforms, ifm)
 	return xaScanTopRaw(xforms, xaScanPreMetas(xforms, mod))
 }

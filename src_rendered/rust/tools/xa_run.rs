@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 182 fns, 0 structs | 81 effectful]
+// [Alien pure view (rust) | 183 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -76,6 +76,11 @@ pub type XarTagResult = (Symbol, Val);
 /// Tagged tuple vector returned by compilation or self-test helpers.
 pub type XarVecRes = Vec<Val>;
 
+/// Build an internal shell command without inherited Bash options.
+pub fn xar_shell_argv(args: XarStrList) -> XarStrList {
+    append(vec!["env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c"], args)
+}
+
 /// Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
 // !caps: (!io !try)
 pub fn xar_write_stdout(s: String) -> Val {
@@ -98,20 +103,10 @@ pub fn xar_print_err_raw(s: String, n: i64) -> Val {
         print_err((&s[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {
         let cat_bin = (if al_truthy(xar_executable_p("/usr/bin/cat")) { "/usr/bin/cat" } else { "/bin/cat" });
+        let cmd = xar_shell_argv(vec![concat("exec ", cat_bin, " >&2")]);
         let sp = xa_try(
             (|| {
-                proc_spawn(
-                    vec![
-                        "/usr/bin/env",
-                        "-u",
-                        "SHELLOPTS",
-                        "-u",
-                        "BASHOPTS",
-                        "/bin/sh",
-                        "-c",
-                        concat("exec ", cat_bin, " >&2")
-                    ]
-                )
+                proc_spawn(cmd)
             })
         );
         if (!(al_eq(al_at(sp, 0), sym("ok")))) {
@@ -570,7 +565,7 @@ pub fn xar_getenv(proc_env: Val, name: Val) -> Val {
         }
     } else {
         let sh_cmd = "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"";
-        let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", name], "");
+        let ex = sys_exec(xar_shell_argv(vec![sh_cmd, "_", name]), "");
         if (nth(0, ex) == 0) {
             nth(1, ex)
         } else {
@@ -1073,7 +1068,7 @@ pub fn xar_executable_p(path: String) -> bool {
 /// Verify via shell test -x that the current user actually has execute permission on path.
 // !caps: !exec
 pub fn xar_exec_ok_slow_p(path: String) -> bool {
-    (nth(0, sys_exec(vec!["/bin/sh", "-c", "[ -x \"$1\" ]", "_", path], "")) == 0)
+    (nth(0, sys_exec(xar_shell_argv(vec!["[ -x \"$1\" ]", "_", path]), "")) == 0)
 }
 
 /// Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
@@ -1525,13 +1520,11 @@ pub fn xar_resolve_lib_dir(explicit: Val, repo_root: Val) -> XarResult {
 // !caps: !exec
 pub fn xar_mktemp_dir(pfx: String) -> XarResult {
     let ex = sys_exec(
-        vec![
-            "/bin/sh",
-            "-c",
+        xar_shell_argv(vec![
             "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
             "_",
             pfx
-        ],
+        ]),
         ""
     );
     let rc = nth(0, ex);
@@ -1547,14 +1540,12 @@ pub fn xar_mktemp_dir(pfx: String) -> XarResult {
 // !caps: !exec
 pub fn xar_mktemp_dir_in(parent: String, pfx: String) -> XarResult {
     let ex = sys_exec(
-        vec![
-            "/bin/sh",
-            "-c",
+        xar_shell_argv(vec![
             "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
             "_",
             parent,
             pfx
-        ],
+        ]),
         ""
     );
     let rc = nth(0, ex);
@@ -2296,7 +2287,7 @@ pub fn xar_compute_cache_key(opts: XarOpts, tool_fp: String, src: String, mods: 
 // !caps: !exec
 pub fn xar_ensure_cache_dir_slow(dir: String) -> XarResult {
     let sh_cmd = concat("PATH=/usr/bin:/bin; d=\"$1\"; ", "chk_pfx() { ", "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do ", "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; ", "done; return 0; }; ", "chk_pfx \"$d\" || exit 2; ", "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; ", "need_purge=0; me=$(id -u) || exit 1; ", "if [ -e \"$d\" ]; then ", "[ -d \"$d\" ] || exit 3; ", "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; ", "[ \"$ow\" = \"$me\" ] || exit 4; ", "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "else ", "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "need_purge=1; ", "fi; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; ", "sent=\"$d/.alien-run-v2-owner\"; ", "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; ", "if [ \"$need_purge\" = 1 ]; then ", "for f in \"$d\"/script-* \"$d\"/.hint-*; do ", "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; ", "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; ", "done; ", "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; ", "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; ", "fi; ", "readlink -f -- \"$d\"");
-    let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", dir], "");
+    let ex = sys_exec(xar_shell_argv(vec![sh_cmd, "_", dir]), "");
     let rc = nth(0, ex);
     let out = xar_strip_one_nl(nth(1, ex));
     if ((rc == 0) && al_truthy(xar_abs_path_p(out))) {
@@ -2387,11 +2378,7 @@ pub fn xar_default_tmp_cache(proc_env: Val, proc_st: XarVecRes) -> XarResult {
         cons(true, concat(td, "/alien-script-cache-", al_vec_get_or(proc_st, 1, "")))
     } else {
         let ex = sys_exec(
-            vec![
-                "/bin/sh",
-                "-c",
-                "PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\""
-            ],
+            xar_shell_argv(vec!["PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\""]),
             ""
         );
         let out = nth(1, ex);
@@ -2432,7 +2419,7 @@ pub fn xar_resolve_cache_dir(explicit: Val, repo_root: Val, proc_env: Val, proc_
 // !caps: !exec
 pub fn xar_cache_check_owners_slow(cache_dir: String, entry: String, sidecar: String) -> bool {
     let sh_cmd = concat("PATH=/usr/bin:/bin; me=$(id -u) || exit 1; ", "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; ", "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; ", "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0");
-    let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", cache_dir, entry, sidecar], "");
+    let ex = sys_exec(xar_shell_argv(vec![sh_cmd, "_", cache_dir, entry, sidecar]), "");
     (nth(0, ex) == 0)
 }
 
@@ -2531,7 +2518,8 @@ pub fn xar_build_alien_cmd(cli: String, compiler: String, lib_dir: Val, opts: Xa
 // !caps: !exec
 pub fn xar_compile_to_bin(cli: String, compiler: String, lib_dir: Val, opts: XarOpts, script_path: String, out_bin: String) -> XarVecRes {
     let cmd = xar_build_alien_cmd(cli, compiler, lib_dir, opts, script_path, out_bin);
-    let ex = sys_exec(cmd, "");
+    let argv = xar_shell_argv(append(vec!["exec \"$@\"", "_"], cmd));
+    let ex = sys_exec(argv, "");
     let rc = nth(0, ex);
     let out = nth(1, ex);
     let err = nth(2, ex);
@@ -2682,64 +2670,26 @@ pub fn xar_cache_compile_store(cache_dir: String, key: String, hint_key: Val, cl
     })
 }
 
-/// Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails.
+/// Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 // !caps: (!fs-ro !try)
 pub fn xar_build_exec_argv(bin_path: String, script_path: String, script_args: XarStrList) -> XarStrList {
     let abs_script = xar_realpath(script_path);
     let have_script = ((!abs_script.is_none()) && (!al_truthy(xar_has_bad_ctrl_p(abs_script))));
-    let env_bin = (if al_truthy(xar_regular_file_p("/usr/bin/env")) { "/usr/bin/env" } else { (if al_truthy(xar_regular_file_p("/bin/env")) { "/bin/env" } else { None }) });
-    let has_eq = xar_str_contains_p(bin_path, "=");
-    if (al_truthy(have_script) && (!env_bin.is_none())) {
-        let env_assign = concat("ALIEN_SCRIPT_PATH=", abs_script);
-        if al_truthy(has_eq) {
-            cons(
-                env_bin,
-                cons(
-                    "--",
-                    cons(
-                        env_assign,
-                        cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(bin_path, script_args)))))
-                    )
-                )
-            )
-        } else {
-            cons(env_bin, cons("--", cons(env_assign, cons(bin_path, script_args))))
-        }
-    } else if al_truthy(have_script) {
-        cons(
-            "/bin/sh",
-            cons(
-                "-c",
-                cons(
-                    "ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"",
-                    cons("_", cons(abs_script, cons(bin_path, script_args)))
-                )
-            )
-        )
-    } else if (!env_bin.is_none()) {
-        if al_truthy(has_eq) {
-            cons(
-                env_bin,
-                cons(
-                    "-u",
-                    cons(
-                        "ALIEN_SCRIPT_PATH",
-                        cons(
-                            "--",
-                            cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(bin_path, script_args)))))
-                        )
-                    )
-                )
-            )
-        } else {
-            cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons(bin_path, script_args)))))
-        }
+    let cmd = cons(
+        (if al_truthy(xar_abs_path_p(bin_path)) { bin_path } else { concat("./", bin_path) }),
+        script_args
+    );
+    let exec_cmd = if al_truthy(xar_str_contains_p(bin_path, "=")) {
+        append(vec!["/usr/bin/nice", "-n", "0", "--"], cmd)
     } else {
-        cons(
-            "/bin/sh",
-            cons("-c", cons("unset ALIEN_SCRIPT_PATH; exec -- \"$@\"", cons("_", cons(bin_path, script_args))))
-        )
-    }
+        cmd
+    };
+    let env_opts = if al_truthy(have_script) {
+        vec!["env", "--", concat("ALIEN_SCRIPT_PATH=", abs_script)]
+    } else {
+        vec!["env", "-u", "ALIEN_SCRIPT_PATH", "--"]
+    };
+    append(env_opts, exec_cmd)
 }
 
 /// Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 75 effectful]
+// [Alien pure view (js) | 134 fns, 0 structs | 76 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1516,8 +1516,32 @@ function xrtTempCmd(repoRoot, needCd, pfx, argvPrefix, envPairs) {
   }
 }
 
-/** Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie. */
-/** @caps (!fs-ro !exec) */
+/** Run the ELF showcase after delaying the compiler beyond the old fixed startup wait. */
+/** @caps (!fs !exec !try) */
+function xrtRunRemoteJitElf(repoRoot, needCd, scriptPath, bin, work) {
+  const ck = sh.randHex(24n);
+  const env = [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", ck)];
+  const sleepBin = sh.sysWhich("sleep");
+  if ((sleepBin === null)) {
+    const r = xrtExecInRepo(repoRoot, needCd, env, [bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+    return [
+      al_at(r, 0n),
+      ("[SKIP] delayed remote JIT startup: sleep not found\n" + al_at(r, 1n)),
+      al_at(r, 2n)
+    ];
+  } else {
+    const comp = sh.pathJoin(work, "remote_jit_delayed_compiler");
+    const wrapper = ("#!/bin/sh\n" + sleepBin + " 1 || exit $?\nexec build/alien-compiler \"$@\"\n");
+    if (al_truthy(sh.writeAtomic(comp, wrapper, 448n))) {
+      return xrtExecInRepo(repoRoot, needCd, env, [bin, "--call", "demo", "--args", formatSexp([comp])]);
+    } else {
+      return [1n, "", "remote_jit_tcp: failed to stage delayed compiler\n"];
+    }
+  }
+}
+
+/** Compile and run the default ELF showcase in the runner's private work directory. */
+/** @caps (!fs !exec !try) */
 function xrtExRemoteJit(repoRoot, needCd, scriptPath, work) {
   const bin = sh.pathJoin(work, "ex_remote_jit");
   const env0 = [cons("PATH", scriptPath)];
@@ -1525,8 +1549,7 @@ function xrtExRemoteJit(repoRoot, needCd, scriptPath, work) {
   if ((!(al_at(r1, 0n) === 0n))) {
     return r1;
   } else {
-    const ck = sh.randHex(24n);
-    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", ck)], [bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+    const r2 = xrtRunRemoteJitElf(repoRoot, needCd, scriptPath, bin, work);
     return [
       al_at(r2, 0n),
       xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)),
@@ -1623,8 +1646,8 @@ function xrtCmdJob(label, logSave, argv, envPairs, cwd, timeoutSecs) {
   return xrtMkJob(sym("cmd"), label, logSave, [argv, envPairs, cwd, timeoutSecs]);
 }
 
-/** Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker). */
-/** @caps (!io !fs !exec) */
+/** Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures. */
+/** @caps (!io !fs !exec !try) */
 function xrtExecJob(job) {
   const kind = al_at(job, 0n);
   const pay = al_at(job, 3n);
