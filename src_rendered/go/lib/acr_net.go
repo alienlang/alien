@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 0 structs | 31 effectful]
+// [Alien pure view (go) | 70 fns, 0 structs | 31 effectful]
 package acr_net
 
 // Alien semantics helpers used below
@@ -1005,8 +1005,97 @@ func dnsParseResponse(pkt string, expectedTxid int64, wantQtype int64) any {
 	}
 }
 
+// Parse one hexadecimal value in s[pos..end) into an i64.
+// local
+func dnsParseHexVal(s string, pos int64, end int64, acc int64) int64 {
+	if (pos >= end) {
+		return acc
+	} else {
+		c := alAt(s, pos)
+		d := func() any {
+			if ((c >= 48) && (c <= 57)) {
+				return alWrap((c - 48))
+			} else if ((c >= 97) && (c <= 102)) {
+				return alWrap((c - 87))
+			} else {
+				return alWrap((c - 55))
+			}
+		}()
+		return dnsParseHexVal(s, alWrap((pos + 1)), end, (alWrap(alShl(acc, 4)) | d))
+	}
+}
+
+// Prepend n zero 16-bit words onto acc.
+// local
+func dnsPrependZeros(n int64, acc []int64) []int64 {
+	if (n <= 0) {
+		return acc
+	} else {
+		return dnsPrependZeros(alWrap((n - 1)), alCons(0, acc))
+	}
+}
+
+// Parse a dotted-decimal IPv4 tail starting at pos into two 16-bit big-endian words.
+// local
+func dnsParseIpv4Words(s string, pos int64, n int64) []int64 {
+	r0 := ipv4ParseOct(s, pos, n, 0, 0)
+	r1 := ipv4ParseOct(s, alWrap((alHead(r0) + 1)), n, 0, 0)
+	r2 := ipv4ParseOct(s, alWrap((alHead(r1) + 1)), n, 0, 0)
+	r3 := ipv4ParseOct(s, alWrap((alHead(r2) + 1)), n, 0, 0)
+	return []any{(alWrap(alShl(alTail(r0), 8)) | alTail(r1)), (alWrap(alShl(alTail(r2), 8)) | alTail(r3))}
+}
+
+// Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
+// local
+func dnsParseIpv6Groups(s string, pos int64, n int64, inTail bool, head []int64, tail []int64) any {
+	if (pos >= n) {
+		return alCons(head, tail)
+	} else {
+		r := ipv6ScanHex(s, pos, n, 0)
+		npos := alHead(r)
+		if ((npos < n) && (alAt(s, npos) == 46)) {
+			ws := dnsParseIpv4Words(s, pos, n)
+			w0 := nth(0, ws)
+			w1 := nth(1, ws)
+			if alTruthy(inTail) {
+				return alCons(head, alCons(w1, alCons(w0, tail)))
+			} else {
+				return alCons(alCons(w1, alCons(w0, head)), tail)
+			}
+		} else {
+			w := dnsParseHexVal(s, pos, npos, 0)
+			head1 := func() any { if alTruthy(inTail) { return head }; return alCons(w, head) }()
+			tail1 := func() any { if alTruthy(inTail) { return alCons(w, tail) }; return tail }()
+			if (npos >= n) {
+				return alCons(head1, tail1)
+			} else if ((alWrap((npos + 1)) < n) && (alAt(s, alWrap((npos + 1))) == 58)) {
+				return dnsParseIpv6Groups(s, alWrap((npos + 2)), n, true, head1, tail1)
+			} else {
+				return dnsParseIpv6Groups(s, alWrap((npos + 1)), n, inTail, head1, tail1)
+			}
+		}
+	}
+}
+
+// Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+// local
+func dnsCanonicalIp(ip string) string {
+	if (!alTruthy(ipv6LiteralP(ip))) {
+		return ip
+	} else {
+		n := alLen(ip)
+		startsDc := ((n >= 2) && (alAt(ip, 0) == 58) && (alAt(ip, 1) == 58))
+		parsed := func() any { if alTruthy(startsDc) { return dnsParseIpv6Groups(ip, 2, n, true, nil, nil) }; return dnsParseIpv6Groups(ip, 0, n, nil, nil, nil) }()
+		head := reverse(alHead(parsed))
+		tail := reverse(alTail(parsed))
+		zcnt := alWrap((8 - alWrap((alLen(head) + alLen(tail)))))
+		ws := append(head, dnsPrependZeros(zcnt, tail))
+		br := dnsIpv6BestRun(ws, 0, -1, 0, -1, 0)
+		return dnsFmtIpv6Loop(ws, 0, alHead(br), alTail(br), nil)
+	}
+}
+
 // Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-// Wait for a matching DNS response from server-ip:server-port until deadline-ns.
 // local
 // !caps: !io
 func dnsRecvLoop(fd int64, txid int64, qtype int64, serverIp string, serverPort int64, deadlineNs int64) []string {
@@ -1049,6 +1138,7 @@ func acrDnsQueryServer(host string, serverIp string, serverPort int64, qtype int
 	if (pkt == nil) {
 		return nil
 	} else {
+		canonSrv := dnsCanonicalIp(serverIp)
 		bindHost := func() any { if alTruthy(ipv6LiteralP(serverIp)) { return "::" }; return "0.0.0.0" }()
 		bp := acrUdpBind(bindHost, 0)
 		if (bp == nil) {
@@ -1064,7 +1154,7 @@ func acrDnsQueryServer(host string, serverIp string, serverPort int64, qtype int
 					fd,
 					txid,
 					qtype,
-					serverIp,
+					canonSrv,
 					serverPort,
 					alWrap((sysTimeNs() + alWrap((tmo * 1000000)))),
 				)

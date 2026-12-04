@@ -4096,9 +4096,8 @@ export function xaParFlushIr(mod: unknown, sst: unknown, sdefs: unknown): unknow
     return [mod, sst, sdefs];
   } else {
     const opt = xaPeepholeForMod(reverse(raw), mod);
-    const nsst = xaStreamAddIr(opt, 0n, sst);
-    const nsdefs = xaParCollectStrDefs(opt, nth(1n, nsst), sdefs);
-    return [xaParResetCode(mod), nsst, nsdefs];
+    const out = xaParStreamFn(opt, sst, sdefs);
+    return [xaParResetCode(mod), head(out), tail(out)];
   }
 }
 
@@ -4376,6 +4375,8 @@ export function xaParPreinternNode(cur: unknown, rem: unknown, mod: unknown): un
     } else if ((al_equal(name, "case") && pairp(tl))) {
       const pr = xaParPreinternCaseCls(tail(tl), mod, cons(head(tl), rem));
       return xaParPreinternLoop(tail(pr), head(pr));
+    } else if (symbolp(hd)) {
+      return xaParPreinternNode(tl, rem, mod);
     } else {
       return xaParPreinternNode(hd, cons(tl, rem), mod);
     }
