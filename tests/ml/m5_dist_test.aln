@@ -318,6 +318,7 @@
          (ag-vals (nth 4 r0)))
     (assert-allclose "global_valid_tokens==0 -> zeros" '(0.0 0.0 0.0 0.0) zvals 1e-6)
     (assert-allclose "unused param zero contribution" '(1.0 2.0) ub-vals 1e-5)
+    (assert-allclose "collective uses only contiguous subview" '(8.0) (nth 6 r0) 1e-6)
     (assert-allclose "non-divisible all-gather len=10"
                      '(10.0 11.0 11.25 12.0 12.25 12.5 13.0 13.25 13.5 13.75) ag-vals 1e-5)
     (verify-ring-list (nth 3 (nth 0 results)) 0 4)

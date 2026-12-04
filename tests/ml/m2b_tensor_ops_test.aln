@@ -187,6 +187,13 @@
     (check-both! sess "bmm_3d" (ops/t-bmm a3 bb3) (json-f64-list (get-or b3 "out" nil)) 1.0e-5)
     (check-both! sess "bmm_bcast" (ops/t-matmul abc bbbc) (json-f64-list (get-or bbc "out" nil)) 1.0e-5)
     (check-both! sess "matmul_f64" (ops/t-matmul a64 b64) (json-f64-list (get-or m64 "out" nil)) 1.0e-12)
+    ;; In this dot, changing accumulation order can round the result to 1.0 rather than 0.0.
+    (let* ((a (ten/tensor-from-f64-list '(1 3) '(1e16 1.0 -1e16)))
+           (b (ten/tensor-ones '(3 1) 'f64)))
+      (assert-eq "packed matmul preserves accumulation order" '(0.0) (ten/tensor-to-list (ops/t-matmul a b))))
+    (let* ((a (ten/tensor-zeros '(2 0) 'f64))
+           (b (ten/tensor-zeros '(0 1) 'f64)))
+      (assert-eq "packed matmul with empty inner dim" '(0.0 0.0) (ten/tensor-to-list (ops/t-matmul a b))))
     (print "  [PASS] matmul (2d/bmm_3d/bmm_bcast/f64)")))
 
 ;; Tests sum, mean, and reduce-max (full, axis, and keepdim).
