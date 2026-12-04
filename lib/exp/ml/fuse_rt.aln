@@ -1130,9 +1130,14 @@
                            (rr (sh/shape-reduce first-sh ax nil)))
                       (if (not (eq (car rr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: concat shape error: " (cdr rr)) st))
-                        (let* ((inner (car (cdr (cdr (cdr (cdr (cdr rr)))))))
-                               (out-st (sh/shape-contiguous-strides shape)))
-                          (cons 'ok (lower-concat-loop ins in-refs ax 0 inner numel out-st nil st))))))
+                        (let ((inner (at rr 5)))
+                          (if (and (pairp (cdr ins)) (null (cddr ins)))
+                            ;; Match the eager CPU lowering: no padded outputs or selection mask.
+                            (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str (at rr 3)) " "
+                                                      (str (* (at rr 4) inner)) " "
+                                                      (str (* (list-nth-i64 (gr/mlnode-shape (cadr ins)) ax) inner)))))
+                            (let ((out-st (sh/shape-contiguous-strides shape)))
+                              (cons 'ok (lower-concat-loop ins in-refs ax 0 inner numel out-st nil st))))))))
                    ((eq op 'tril-mask)
                     (let* ((rf-ninf (format-wire-scalar dt (num/f64-ninf)))
                            (rf-zero (format-wire-scalar dt 0.0)))

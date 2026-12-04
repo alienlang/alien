@@ -229,10 +229,9 @@
     (let ((v (f64/ (f64 (fx- (fxmod (fx* i seed) 37) 18)) 16.0)))
       (half-tile-values (fx- i 1) seed (cons v acc)))))
 
-;; Exercises full and partial output tiles and a K-panel boundary in both half dtypes.
-(def- check-half-tiled! ((sess rt/RtSession) (dt sym) (ta bool) (tb bool)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((m 9)
-         (n 35)
+;; Exercises full and partial output tiles, decode-sized rows, and a K-panel boundary.
+(def- check-half-tiled! ((sess rt/RtSession) (dt sym) (m i64) (ta bool) (tb bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 35)
          (k 65)
          (xs (half-tile-values (fx* m k) 13 nil))
          (ys (half-tile-values (fx* n k) 11 nil))
@@ -305,8 +304,10 @@
     ;; 1c. All 4 (ta, tb) GEMM and BMM suites for bf16 and f16 on CPU
     (check-half-gemm-bmm-suite! sess "cpu" 'bf16)
     (check-half-gemm-bmm-suite! sess "cpu" 'f16)
-    (check-half-tiled! sess 'bf16 nil nil)
-    (check-half-tiled! sess 'f16 t t)
+    (check-half-tiled! sess 'bf16 9 nil nil)
+    (check-half-tiled! sess 'f16 9 t t)
+    (check-half-tiled! sess 'bf16 1 nil t)
+    (check-half-tiled! sess 'f16 1 nil t)
     (check-empty-half-bmm! sess 'bf16)
     (check-empty-half-bmm! sess 'f16)
     ;; 1d. Lazy ml-run! matmul in bf16 and f16

@@ -788,6 +788,18 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_op_copy_strided(st, s, (int)rank, in_off, shape, in_st,
                                   out_numel, out_off, out_st, out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "CONCAT2") == 0) {
+        if (ntoks != 6) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CONCAT2 expects 5 args"); return false; }
+        uint64_t ha = 0, hb = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz) ||
+            !resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        int64_t rows, acols, bcols;
+        if (!rt_parse_i64(toks[3], &rows) || !rt_parse_i64(toks[4], &acols) || !rt_parse_i64(toks[5], &bcols)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CONCAT2 dims"); return false;
+        }
+        return rt_op_concat2(st, rt_lookup_handle(st, ha), rt_lookup_handle(st, hb),
+                             rows, acols, bcols, out_h, errcode, errbuf, errsz);
+    }
     if (strcmp(verb, "GEMM") == 0) {
         if (ntoks != 8) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "GEMM expects 7 args"); return false; }
         uint64_t ha = 0, hb = 0;
@@ -950,8 +962,8 @@ static bool is_compute_verb(const char *v) {
     return strcmp(v, "FILL") == 0 || strcmp(v, "ARANGE") == 0 ||
            strcmp(v, "EW_UNARY") == 0 || strcmp(v, "EW_BINARY") == 0 ||
            strcmp(v, "EW_TERNARY") == 0 || strcmp(v, "CAST") == 0 ||
-           strcmp(v, "COPY_STRIDED") == 0 || strcmp(v, "GEMM") == 0 ||
-           strcmp(v, "BMM") == 0 || strcmp(v, "REDUCE_AXIS") == 0 ||
+           strcmp(v, "COPY_STRIDED") == 0 || strcmp(v, "CONCAT2") == 0 ||
+           strcmp(v, "GEMM") == 0 || strcmp(v, "BMM") == 0 || strcmp(v, "REDUCE_AXIS") == 0 ||
            strcmp(v, "GATHER") == 0 || strcmp(v, "SCATTER_ADD") == 0;
 }
 

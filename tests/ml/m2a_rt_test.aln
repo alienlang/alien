@@ -1249,6 +1249,25 @@
     (assert-eq (cat name " active_handles == 0") 0 ah)
     (assert-eq (cat name " active_blobs == 0") 0 ab)))
 
+;; Checks packed row concatenation, rejected shapes, and unchanged inputs under sanitizers.
+(def- test-asan-concat2 ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ha (assert-ok "concat2 upload a" (upload-f32 sess '(1.0 -0.0 3.0 4.0))))
+         (hb (assert-ok "concat2 upload b" (upload-f32 sess '(5.0 6.0))))
+         (prefix (cat "CONCAT2 h:" (str ha) " h:" (str hb) " "))
+         (_bad (assert-err-substr "concat2 mismatched rows"
+                 (rt/rt-batch-run sess nil '(0) (list (cat prefix "3 2 1"))) "SHAPE_MISMATCH"))
+         (_overflow (assert-err-substr "concat2 checked shape multiplication"
+                      (rt/rt-batch-run sess nil '(0) (list (cat prefix "1152921504606846975 9 1")))
+                      "SHAPE_MISMATCH"))
+         (hc (car (assert-ok "concat2 batch" (rt/rt-batch-run sess nil '(0) (list (cat prefix "2 2 1"))))))
+         (out (assert-ok "concat2 download" (rt/rt-download-f32 sess hc))))
+    (assert-allclose "concat2 row order" '(1.0 -0.0 5.0 3.0 4.0 6.0) out 0.0 0.0)
+    (assert-true "concat2 preserves negative zero" (num/f64-neg-zero-p (at out 1)))
+    (assert-ok "concat2 free a" (rt/rt-free sess ha))
+    (assert-ok "concat2 free b" (rt/rt-free sess hb))
+    (assert-ok "concat2 free output" (rt/rt-free sess hc))
+    t))
+
 ;; Run a full functional + 1,000-epoch stress pass against alien-ml-rt-asan and assert clean exit (rc == 0).
 (def test-asan-ubsan-gate (rt-asan-bin) (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((sess (assert-ok "start asan daemon" (rt/rt-start rt-asan-bin "cpu")))
@@ -1273,6 +1292,7 @@
       (lambda (_r) nil))
     ;; Compute primitives + transactional BATCH_RUN + donate under ASan/UBSan
     (test-compute-primitives sess)
+    (test-asan-concat2 sess)
     (let* ((hx (assert-ok "asan batch x" (upload-f32 sess (list -1.0 2.0 3.0))))
            (hy (assert-ok "asan batch y" (upload-f32 sess (list 4.0 5.0 6.0))))
            (ops (list (cat "EW_BINARY add h:" (str hx) " h:" (str hy)) "EW_UNARY relu r:0"))

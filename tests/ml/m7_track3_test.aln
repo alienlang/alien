@@ -524,6 +524,16 @@
     (assert-eq "UTF-8 bytes round trip" raw (bpe/bpe-decode tok (bpe/bpe-encode tok raw)))
     (assert-eq "zero-merge tokenizer returns raw byte IDs" '(98 97 97 97 0 195 169) (bpe/bpe-encode plain raw))
     (assert-eq "vocabulary includes specials" 261 (bpe/bpe-vocab-size tok))
+    ;; The fifth rule lands in the edge cache. It must resolve xxx as (xx)x, not x(xx).
+    (let* ((long-tok (bpe/bpe-make-byte-tokenizer
+                       '((97 . 98) (99 . 100) (101 . 102) (103 . 104) (120 . 120)
+                         (256 . 257) (258 . 259) (261 . 262) (260 . 120) (263 . 264))))
+           (text (strx/repeat "abcdefghxxx|" 16))
+           (ids (bpe/bpe-encode long-tok text)))
+      (assert-eq "long BPE refreshes cached edges and preserves overlap order"
+                 '(265 124 265 124 265 124 265 124 265 124 265 124 265 124 265 124
+                   265 124 265 124 265 124 265 124 265 124 265 124 265 124 265 124) ids)
+      (assert-eq "long BPE reconstruction" text (bpe/bpe-decode long-tok ids)))
     (let* ((eos-only (bpe/bpe-train "<|endoftext|><|endoftext|><|endoftext|>" 20))
            (docs (bpe/bpe-train "ab<|endoftext|>ab<|endoftext|>ab" 10)))
       (assert-eq "repeated EOS corpus reserves EOS without collision" 257 (bpe/bpe-vocab-size eos-only))
