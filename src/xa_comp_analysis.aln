@@ -856,13 +856,19 @@
     ((equal name "slice-eq") (list 2 "rt_b_slice_eq" "rt_clo_slice_eq"))
     (t nil)))
 
-;; Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `sub`, `spawn`, `self`, `send`).
+;; Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `shm-ring-*`, `sub`, `spawn`, `self`, `send`).
 (def xa-builtin-info-s (name)
   (if (fx< (len name) 2)
     nil
     (case (at name 1)
       (116 (xa-builtin-info-st name))
-      (104 (if (equal name "sha256") (list 1 "rt_b_sha256" "rt_clo_sha256") nil))
+      (104
+        (cond
+          ((equal name "sha256") (list 1 "rt_b_sha256" "rt_clo_sha256"))
+          ((equal name "shm-ring-attach") (list 1 "rt_b_shm_ring_attach" "rt_clo_shm_ring_attach"))
+          ((equal name "shm-ring-call") (list 3 "rt_b_shm_ring_call" "rt_clo_shm_ring_call"))
+          ((equal name "shm-ring-close") (list 1 "rt_b_shm_ring_close" "rt_clo_shm_ring_close"))
+          (t nil)))
       (121 (xa-builtin-info-sy name))
       (108 (xa-builtin-info-sl name))
       (117 (if (or (equal name "substring") (equal name "sub")) (list 3 "rt_b_substring" "rt_clo_substring") nil))
@@ -1975,7 +1981,7 @@
     ((equal argc 1)
      (if (xa-str-in hname "null" "not" "pairp" "numberp" "stringp" "symbolp"
            "vecp" "pvecp" "mapp" "pidp" "slicep" "f64p" "i64-vecp" "f64-vecp" "f32-vecp"
-           "i32-vecp" "u8-vecp" "functionp" "futurep" "unix-close" "ffi-ptr-null?")
+           "i32-vecp" "u8-vecp" "functionp" "futurep" "unix-close" "ffi-ptr-null?" "shm-ring-close")
        "bool" 0))
     ((equal argc 2)
      (if (xa-str-in hname "eq" "equal" "map-has" "has" "slice-eq" "unix-write"
@@ -13828,6 +13834,7 @@
            ((or (equal nm "sys-mkdir") (equal nm "sys-rename") (equal nm "sys-unlink")) "fs-rw")
            ((equal nm "sys-exec") "exec")
            ((or (equal nm "spawn") (equal nm "self") (equal nm "send")) "actors")
+           ((or (equal nm "shm-ring-attach") (equal nm "shm-ring-call") (equal nm "shm-ring-close")) "net")
            (t nil)))
         (117
          (if (or (equal nm "unix-listen") (equal nm "unix-accept") (equal nm "unix-connect")

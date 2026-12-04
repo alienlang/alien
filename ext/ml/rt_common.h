@@ -9,7 +9,9 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -19,11 +21,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -403,6 +407,20 @@ typedef struct {
     RtKernel kernels[RT_MAX_KERNELS];
     RtCudaGraph cgraphs[RT_MAX_CGRAPHS];
     RtCompiledPlan *plans[RT_MAX_PLANS];
+    /* POSIX shared-memory SPSC RPC ring state */
+    void *shm_base;
+    size_t shm_size;
+    uint32_t shm_req_off;
+    uint32_t shm_req_cap;
+    uint32_t shm_resp_off;
+    uint32_t shm_resp_cap;
+    uint32_t shm_last_req_seq;
+    bool shm_active;
+    bool shm_detach_requested;
+    bool shm_resp_capture;
+    bool shm_resp_overflow;
+    size_t shm_resp_pos;
+    char shm_path[PATH_MAX];
 } RtState;
 
 static inline size_t rt_dtype_size(RtDtype dt) {
