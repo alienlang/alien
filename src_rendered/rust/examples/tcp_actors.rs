@@ -18,11 +18,22 @@ pub type PayloadVec = Vec<i64>;
 pub type TcpReplyTuple = (Symbol, Val, i64);
 
 /// Message protocol ADT exchanged between the TCP server and client actor nodes.
+/// The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+/// i64 guard, and therefore any closed union over i64, would reject.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TcpMsg {
     TcpReq(Val, PayloadVec),
     TcpOk(Symbol, Val, i64),
 }
+
+/// Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.
+pub type TcpPid = Pid<TcpMsg>;
+
+/// sys-exec reply list: the child exit code followed by its captured stdout and stderr.
+pub type ExecResult = Vec<AlienVal<(i64, String)>>;
+
+/// Handle to the actor collecting the launched server's ExecResult.
+pub type ExecPid = Pid<ExecResult>;
 
 /// Pure 0-tag helpers
 /// Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
@@ -58,7 +69,8 @@ pub fn run_server(server_port: Port, client_port: Port) -> Val {
             match __xar_m {
                 TcpMsg::TcpReq(n, vals) if al_truthy(valid_tcp_req_p(n, vals)) => {
                     node_connect(2, "127.0.0.1", client_port);
-                    send(make_pid(2, 1), build_tcp_reply(n, vals))
+                    let peer: TcpPid = make_pid(2, 1);
+                    send(peer, build_tcp_reply(n, vals))
                 }
                 _ => {
                     panic!("{}", "Invalid actor request");
@@ -72,10 +84,10 @@ pub fn run_server(server_port: Port, client_port: Port) -> Val {
 // !caps: (!actors !net)
 pub fn run_client(server_port: Port) -> TcpReplyTuple {
     node_connect(1, "127.0.0.1", server_port);
-    send(
-        make_pid(1, 1),
-        TcpMsg::TcpReq(bigint("1000000000000000000000000000000"), vec![10, 20, 30, 40])
-    );
+    {
+        let server: TcpPid = make_pid(1, 1);
+        send(server, TcpMsg::TcpReq(bigint("1000000000000000000000000000000"), vec![10, 20, 30, 40]));
+    }
     let __xar_msg = recv_timeout(2000); // recv-match
     match __xar_msg {
         None => {
@@ -123,7 +135,7 @@ fn call_client(f: impl Fn(Port) -> TcpReplyTuple, server_port: Port) -> TcpReply
 
 /// Background actor that launches a server command and forwards its exit tuple.
 // !caps: (!actors !exec)
-pub fn spawn_server(parent: Pid, argv: Vec<String>, server_port: Port, client_port: Port) -> Val {
+pub fn spawn_server(parent: ExecPid, argv: Vec<String>, server_port: Port, client_port: Port) -> Val {
     send(
         parent,
         sys_exec(
@@ -146,7 +158,7 @@ pub fn spawn_server(parent: Pid, argv: Vec<String>, server_port: Port, client_po
 pub fn demo_with_server(argv: Vec<String>) -> Vec<Val> {
     let (server_port, client_port): (Port, Port) = choose_ports(sys_time_ns());
     let _ = node_listen(2, client_port);
-    let parent = self_();
+    let parent: ExecPid = self_();
     let _worker = spawn(spawn_server, vec![parent, argv, server_port, client_port]);
     let early_rc = await_server_exit(200);
     if (!early_rc.is_none()) {

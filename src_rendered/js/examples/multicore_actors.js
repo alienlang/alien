@@ -33,9 +33,6 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 /** Integer identifier assigned to each spawned Fibonacci worker actor. */
 /** @typedef {bigint} WorkerId */
 
-/** Ordered list of spawned worker actor PIDs. */
-/** @typedef {readonly Pid[]} WorkerPids */
-
 /** Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors. */
 /** @typedef {[bigint, bigint, string, Float32Array, Uint8Array]} EchoTuple */
 
@@ -56,6 +53,18 @@ function WorkResult(id, val) { return { tag: "WorkResult", id, val }; }
 function BinBatch(buf, f32s, u8s) { return { tag: "BinBatch", buf, f32s, u8s }; }
 /** @param {bigint} nbytes @param {bigint} b0 @param {string} buf @param {Float32Array} f32s @param {Uint8Array} u8s @returns {ActorMsg} */
 function EchoReply(nbytes, b0, buf, f32s, u8s) { return { tag: "EchoReply", nbytes, b0, buf, f32s, u8s }; }
+
+/** Parent mailbox protocol: ActorMsg replies plus the raw binary the demo self-sends to promote SHARED_BIN. */
+/** @typedef {(ActorMsg | string)} ParentMsg */
+
+/** Handle to the demo parent actor, which accepts ParentMsg. */
+/** @typedef {Pid<ParentMsg>} ParentPid */
+
+/** Handle to a spawned worker or echo actor, which accepts the ActorMsg protocol. */
+/** @typedef {Pid<ActorMsg>} WorkerPid */
+
+/** Ordered list of spawned worker actor PIDs. */
+/** @typedef {readonly WorkerPid[]} WorkerPids */
 
 /**
  * Pure 0-tag compute helpers
@@ -105,7 +114,7 @@ function awaitOptFuture(f) {
 
 /** Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent. */
 // local
-/** @param {Pid} parent @param {WorkerId} id @param {bigint} n @caps !actors @returns {string} */
+/** @param {ParentPid} parent @param {WorkerId} id @param {bigint} n @caps !actors @returns {string} */
 function worker(parent, id, n) {
   send(parent, WorkResult(id, fib(n, 0n, 1n)));
   return sym("sent");
@@ -113,7 +122,7 @@ function worker(parent, id, n) {
 
 /** Spawns one Fibonacci worker actor per worker id and returns their collected pids. */
 // local
-/** @param {Pid} parent @param {readonly WorkerId[]} ids @param {bigint} n @param {WorkerPids} acc @caps !actors @returns {WorkerPids} */
+/** @param {ParentPid} parent @param {readonly WorkerId[]} ids @param {bigint} n @param {WorkerPids} acc @caps !actors @returns {WorkerPids} */
 function spawnFibWorkers(parent, ids, n, acc) {
   if ((ids === null)) {
     return reverse(acc);
@@ -148,7 +157,7 @@ function collectResults(k, acc) {
 
 /** Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers. */
 // local
-/** @param {Pid} parent @caps !actors @returns {string} */
+/** @param {ParentPid} parent @caps !actors @returns {string} */
 function echoBin(parent) {
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {

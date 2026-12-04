@@ -54,11 +54,24 @@ export type AstWorkStack = readonly AstWorkItem[];
 /** Symbol-keyed map holding untrusted remote request arguments. */
 export type PayloadMap = ReadonlyMap<string, unknown>;
 
-/** Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes. */
-export type JitMsg = { _tag: "JitReq"; replyPid: Pid; replyPort: Port; code: readonly unknown[]; fnName: string; payload: PayloadMap } | { _tag: "JitResp"; tag: string; worker: Pid; ans: unknown } | { _tag: "JitBye" };
-export function JitReq(replyPid: Pid, replyPort: Port, code: readonly unknown[], fnName: string, payload: PayloadMap): JitMsg { return { _tag: "JitReq", replyPid, replyPort, code, fnName, payload }; }
-export function JitResp(tag: string, worker: Pid, ans: unknown): JitMsg { return { _tag: "JitResp", tag, worker, ans }; }
+/**
+ * Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
+ * The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
+ * integers, and sandbox results that no closed union over the typed scalars could describe.
+ */
+export type JitMsg = { _tag: "JitReq"; replyPid: JitPid; replyPort: Port; code: readonly unknown[]; fnName: string; payload: PayloadMap } | { _tag: "JitResp"; tag: string; worker: JitPid; ans: unknown } | { _tag: "JitBye" };
+export function JitReq(replyPid: JitPid, replyPort: Port, code: readonly unknown[], fnName: string, payload: PayloadMap): JitMsg { return { _tag: "JitReq", replyPid, replyPort, code, fnName, payload }; }
+export function JitResp(tag: string, worker: JitPid, ans: unknown): JitMsg { return { _tag: "JitResp", tag, worker, ans }; }
 export function JitBye(): JitMsg { return { _tag: "JitBye" }; }
+
+/** Handle to a node speaking the JitMsg protocol, making every request and reply send statically checked. */
+export type JitPid = Pid<JitMsg>;
+
+/** sys-exec reply list: the server exit code followed by its captured stdout and stderr. */
+export type ExecResult = readonly (bigint | string)[];
+
+/** Handle to the actor collecting the launched server's ExecResult. */
+export type ExecPid = Pid<ExecResult>;
 
 /**
  * Pure 0-tag helpers
@@ -221,7 +234,7 @@ export function runServer(port: Port, ready: string): unknown {
 /** @caps (!actors !net) */
 export function runClient(srvPort: Port, cliPort: Port): readonly unknown[] {
   nodeConnect(1n, "127.0.0.1", srvPort);
-  const remoteMain = makePid(1n, 1n);
+  const remoteMain: JitPid = makePid(1n, 1n);
   const code = [
     [
       sym("def"),
@@ -262,7 +275,7 @@ export function runClient(srvPort: Port, cliPort: Port): readonly unknown[] {
 
 /** Launches the separate JIT server process and reports its exit tuple to the parent. */
 /** @caps (!actors !exec) */
-export function spawnSrv(parent: Pid, comp: string, srvLp: string, port: Port, ready: string): unknown {
+export function spawnSrv(parent: ExecPid, comp: string, srvLp: string, port: Port, ready: string): unknown {
   return send(
     parent,
     sysExec([comp, "--jit-aln", srvLp, "--call", "run-server", "--args", formatSexp([port, ready])], "")

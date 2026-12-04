@@ -165,9 +165,6 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 // Integer identifier assigned to each spawned Fibonacci worker actor.
 type WorkerId = int64
 
-// Ordered list of spawned worker actor PIDs.
-type WorkerPids = []AlPid[any]
-
 // Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 type EchoTuple = []any
 
@@ -209,6 +206,18 @@ type EchoReply struct {
 }
 
 func (EchoReply) isActorMsg() {}
+
+// Parent mailbox protocol: ActorMsg replies plus the raw binary the demo self-sends to promote SHARED_BIN.
+type ParentMsg = any /* ActorMsg | string */
+
+// Handle to the demo parent actor, which accepts ParentMsg.
+type ParentPid = AlPid[ParentMsg]
+
+// Handle to a spawned worker or echo actor, which accepts the ActorMsg protocol.
+type WorkerPid = AlPid[ActorMsg]
+
+// Ordered list of spawned worker actor PIDs.
+type WorkerPids = []WorkerPid
 
 // Pure 0-tag compute helpers
 // Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
@@ -255,7 +264,7 @@ func awaitOptFuture(f any) int64 {
 // Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 // local
 // !caps: !actors
-func worker(parent AlPid[any], id WorkerId, n int64) AlSym {
+func worker(parent ParentPid, id WorkerId, n int64) AlSym {
 	send(parent, WorkResult{Id: id, Val: fib(n, 0, 1)})
 	return alSym("sent")
 }
@@ -263,7 +272,7 @@ func worker(parent AlPid[any], id WorkerId, n int64) AlSym {
 // Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 // local
 // !caps: !actors
-func spawnFibWorkers(parent AlPid[any], ids []WorkerId, n int64, acc WorkerPids) WorkerPids {
+func spawnFibWorkers(parent ParentPid, ids []WorkerId, n int64, acc WorkerPids) WorkerPids {
 	if (ids == nil) {
 		return reverse(acc)
 	} else {
@@ -305,7 +314,7 @@ func collectResults(k int64, acc int64) int64 {
 // Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 // local
 // !caps: !actors
-func echoBin(parent AlPid[any]) AlSym {
+func echoBin(parent ParentPid) AlSym {
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		panic("Timed out waiting for BinBatch")
@@ -356,7 +365,7 @@ func recvEcho() EchoTuple {
 // Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check.
 // !caps: !actors
 func demo() ActorDemoResult {
-	me := self()
+	var me ParentPid = self()
 	var futFib any = spawnFibFuture(30)
 	_workers := spawnFibWorkers(me, []any{1, 2, 3, 4}, 30, nil)
 	total := collectResults(4, 0)
@@ -370,8 +379,8 @@ func demo() ActorDemoResult {
 	sb := recv()
 	fv := alVecFromList([]any{f64(1), f64(2), f64(3), f64(4)})
 	uv := alVecFromList([]any{65, 76, 73, 69, 78})
-	w1 := spawn(echoBin, []any{me})
-	w2 := spawn(echoBin, []any{me})
+	var w1 WorkerPid = spawn(echoBin, []any{me})
+	var w2 WorkerPid = spawn(echoBin, []any{me})
 	send(w1, BinBatch{Buf: sb, F32s: fv, U8s: uv})
 	send(w2, BinBatch{Buf: sb, F32s: fv, U8s: uv})
 	r1 := recvEcho()
