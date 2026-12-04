@@ -3022,9 +3022,8 @@
     (if (null raw)
       (list mod sst sdefs)
       (let* ((opt (xa-peephole-for-mod (reverse raw) mod))
-             (nsst (xa-stream-add-ir opt 0 sst))
-             (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
-        (list (xa-par-reset-code mod) nsst nsdefs)))))
+             (out (xa-par-stream-fn opt sst sdefs)))
+        (list (xa-par-reset-code mod) (car out) (cdr out))))))
 
 ;; Compile and flush a batch of lifted lambdas inside a parallel chunk worker.
 (def xa-par-lam-batch (lams mod sst sdefs)
@@ -3214,6 +3213,7 @@
          ((and (equal name "case") (pairp tl))
           (let ((pr (xa-par-preintern-case-cls (cdr tl) mod (cons (car tl) rem))))
             (xa-par-preintern-loop (cdr pr) (car pr))))
+         ((symbolp hd) (xa-par-preintern-node tl rem mod)) ;; A plain symbol needs no interning.
          (t (xa-par-preintern-node hd (cons tl rem) mod)))))
     ((vecp cur)
      (xa-par-preintern-loop (xa-par-push-vec cur (- (len cur) 1) rem) mod))

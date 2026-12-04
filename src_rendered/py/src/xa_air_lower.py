@@ -3308,8 +3308,9 @@ def xa_air_l_res_to_vars(vres, want_n, st):
     else:
         return cons(xa_air_l_take_n(vs, want_n, None), st)
 
-# Check whether indirect closure calls may be marked `pure` (verified pure closures and caller lacks the
-# `dyn` cap bit 256).
+# Check whether indirect closure calls may be marked `pure`: the per-function declared caps lack `!dyn`
+# (bit 256) AND either the module-wide pure-clo flag is set or the capability checker already verified
+# this module (pureclop = `'caps-verified`), so per-function declared caps are authoritative.
 def xa_air_l_pure_clo_ok_p(st):
     return (
         al_bool((not (xa_air_l_st_pureclop(st) is None))) and
@@ -10840,15 +10841,12 @@ def xa_air_l_scan_cmod(cmod, top_fn, ext_sigs):
         else:
             return xa_air_ok(xa_air_l_cw_apply(tail(sr), cmod, tfn))
 
-# Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
-# recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+# Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
+# checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the
+# per-function declared-caps test in `xa-air-l-pure-clo-ok-p` is authoritative even when the
+# module has escaping effectful closures (`" ?xe " = 1`).
 def xa_air_l_cmod_pure_clo_p(cmod, pure_clo_verified):
-    if (pure_clo_verified is None):
-        return None
-    else:
-        globs = xa_cmod_xcmglobs(cmod)
-        hit = (None if (globs is None) else xa_sb_get(" ?xe ", globs))
-        return (al_bool((not (hit is None))) and al_equal(tail(hit), 0))
+    return al_bool((not (pure_clo_verified is None)))
 
 # Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
 # interprocedural effects.

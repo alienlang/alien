@@ -3755,8 +3755,9 @@ function xaAirLResToVars(vres, wantN, st) {
 }
 
 /**
- * Check whether indirect closure calls may be marked `pure` (verified pure closures and caller lacks the
- * `dyn` cap bit 256).
+ * Check whether indirect closure calls may be marked `pure`: the per-function declared caps lack `!dyn`
+ * (bit 256) AND either the module-wide pure-clo flag is set or the capability checker already verified
+ * this module (pureclop = `'caps-verified`), so per-function declared caps are authoritative.
  */
 function xaAirLPureCloOkP(st) {
   return (al_bool((!(xaAirLStPureclop(st) === null))) && al_bool(((xaAirLStFncaps(st) & 256n) === 0n)));
@@ -12249,17 +12250,13 @@ function xaAirLScanCmod(cmod, topFn, extSigs) {
 }
 
 /**
- * Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
- * recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+ * Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
+ * checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the
+ * per-function declared-caps test in `xa-air-l-pure-clo-ok-p` is authoritative even when the
+ * module has escaping effectful closures (`" ?xe " = 1`).
  */
 function xaAirLCmodPureCloP(cmod, pureCloVerified) {
-  if ((pureCloVerified === null)) {
-    return null;
-  } else {
-    const globs = xaCmodXcmglobs(cmod);
-    const hit = ((globs === null) ? null : xaSbGet(" ?xe ", globs));
-    return (al_bool((!(hit === null))) && al_equal(tail(hit), 0n));
-  }
+  return al_bool((!(pureCloVerified === null)));
 }
 
 /**

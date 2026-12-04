@@ -597,10 +597,10 @@ Terminators: `jump B args`, `br c B1 B2`,
   (`and; cmp`; `fs-rw` does not include `fs-ro`). That is
   stricter than the static lattice, not a hole, so the
   two checks are not interchangeable.
-- [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is `call.rt` [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11657) with a thunk. It
+- [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is `call.rt` [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11757) with a thunk. It
   saves and restores its TC slots, the JIT state and the
   FBIP floor clamp, and catches runtime traps. On A64,
-  `rt_b_xa_try` and [`rt_sb_unwind_common`](../src/xa_rt_gc_io.aln#L10853) must save and
+  `rt_b_xa_try` and [`rt_sb_unwind_common`](../src/xa_rt_gc_io.aln#L10953) must save and
   restore `rawsave` (`x23–x25`) and `fpsave` (`d8–d15`)
   in the frame's raw area alongside the 4 root registers
   in GC slots. Effects: `hp`, `move`, `try` cap.
@@ -624,7 +624,7 @@ Terminators: `jump B args`, `br c B1 B2`,
 - **A safepoint is any op that may move or free objects
   or write hp/hl**: `l.alloc` slow paths, calls to
   routines that may GC, arena exit ([`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1194)
-  evacuates and resets `r12` without calling [`rt_gc`](../src/xa_rt_gc_io.aln#L916)),
+  evacuates and resets `r12` without calling [`rt_gc`](../src/xa_rt_gc_io.aln#L944)),
   [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and sandbox entry/exit.
 - **Arena exit** takes **all** result values
   `(v0..vk -> v0'..vk')`: it evacuates every result (or
@@ -664,7 +664,7 @@ maps** and the GC walker is tiny:
   word `N` at `[fp-8]`, then `N` GC slots
   (`[fp-8(k+1)]`), then an unscanned raw area. Slots
   start as `nil`.
-- The GC walks the frame-pointer chain from [`rt_gc`](../src/xa_rt_gc_io.aln#L916)'s
+- The GC walks the frame-pointer chain from [`rt_gc`](../src/xa_rt_gc_io.aln#L944)'s
   caller to `fp = 0` and scans each frame's `N` slots.
 - **R1:** at a safepoint, every live `val` is in a GC
   slot or a **root register**, never in scratch.
@@ -678,7 +678,7 @@ maps** and the GC walker is tiny:
   epilogue, so a GC updates it. x86 does this today
   (slots 1–3 = `rbx/r14/r15`). A64 needs 4 slots and must
   **not** use AAPCS `stp` into the raw area. Routines
-  that call [`rt_gc`](../src/xa_rt_gc_io.aln#L916) save every root register this way.
+  that call [`rt_gc`](../src/xa_rt_gc_io.aln#L944) save every root register this way.
   Frameless functions never write root registers.
 - Raw values live across a safepoint go to the raw area
   or to `rawsave`/`fpsave` registers, never GC slots.
@@ -899,7 +899,7 @@ hand-written x86 runtime whose routines have bespoke
 conventions. Each `call.rt` target therefore has a
 **per-routine descriptor**, not just a class:
 
-- input and output registers (e.g. [`rt_fbip_*`](../src/xa_rt_prims.aln#L11585) take
+- input and output registers (e.g. [`rt_fbip_*`](../src/xa_rt_prims.aln#L11591) take
   `rdi/rsi/rdx`; [`rt_call_clo`](../src/xa_rt_prims.aln#L5297) takes `rdx = rsp`);
 - clobber set (small for fast-path helpers like
   [`rt_cons_slow`](../src/xa_air_rt.aln#L3995), [`rt_f64_box`](../src/xa_air_rt.aln#L5532); xmm preserved);
@@ -1013,22 +1013,22 @@ relaxed, but with no tearing of aligned words).
   6. refcount decrement → acq_rel before free
   7. `lock` ops used as full fences near futex
      wait/wake → RMW + `fence.sc`
-  8. symbol interning: [`rt_int_new`](../src/xa_rt_gc_io.aln#L2061) inserts under
-     [`rt_sym_lock`](../src/xa_be_a64.aln#L3137) while [`rt_int_fast_walk`](../src/xa_rt_gc_io.aln#L2350) reads
+  8. symbol interning: [`rt_int_new`](../src/xa_rt_gc_io.aln#L2090) inserts under
+     [`rt_sym_lock`](../src/xa_be_a64.aln#L3137) while [`rt_int_fast_walk`](../src/xa_rt_gc_io.aln#L2398) reads
      lock-free → `store.rel` publish and `load.acq`
      (`ldar`) reads (never `load.vol`, which does not
      guarantee optimizer dependency preservation)
-  9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L260),
-     [`rt_freeze_val`](../src/xa_rt_gc_io.aln#L1762) for [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) published to other
+  9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L295),
+     [`rt_freeze_val`](../src/xa_rt_gc_io.aln#L1792) for [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) published to other
      threads → release/acquire
   10. JIT code handed to another thread: the consumer
       runs `isb` (or `membarrier` SYNC_CORE) before
       executing it
   11. error/sandbox lock release
-      ([`xa-rt-emit-sb-unlock-locks-onto`](../src/xa_rt_gc_io.aln#L10469)) unlocks
+      ([`xa-rt-emit-sb-unlock-locks-onto`](../src/xa_rt_gc_io.aln#L10569)) unlocks
       [`rt_perm_lock`](../src/xa_be_a64.aln#L3139), [`rt_sym_lock`](../src/xa_be_a64.aln#L3137) and both pool locks
       (`+40`, `+2176`) with plain stores → `store.rel`;
-      also audit [`rt_pool_enter_steal`](../src/xa_rt_actors.aln#L6355) scratch-heap
+      also audit [`rt_pool_enter_steal`](../src/xa_rt_actors.aln#L6476) scratch-heap
       publication (`[pool+56]`) during M4
 - JIT on A64: after writing code, `dc cvau` / `dsb ish` /
   `ic ivau` / `dsb ish` / `isb` over the range (line
@@ -1054,7 +1054,7 @@ AIR-L:
 - `(syscall)` becomes `(sys NAME args...)` (§9.1).
 - `raw` x86 ops are allowed only inside
   `(impl x86-64 ...)`.
-- The collector itself ([`rt_gc`](../src/xa_rt_gc_io.aln#L916), copy/scan loops) runs
+- The collector itself ([`rt_gc`](../src/xa_rt_gc_io.aln#L944), copy/scan loops) runs
   with no `val` locals (raw `ptr`/`i64` only) in an
   N=0 frame, as today.
 - **Pre-lowered artifacts (`make lowered` & `make air-m4b-templates`).**
@@ -1430,10 +1430,10 @@ CRITICAL/HIGH/MEDIUM finding is resolved above:
 - A64 TC offsets, thread stub, d8–d15, `bl` reach →
   §6.5, §7.3, §7.5
 
-Rejected: "tag 0 is not GC-safe in [`rt_gc_copy`](../src/xa_rt_gc_io.aln#L857)". The
+Rejected: "tag 0 is not GC-safe in [`rt_gc_copy`](../src/xa_rt_gc_io.aln#L885)". The
 routine starts with `test rdi,7; je rt_gcc_ret`, so
 fixnums are skipped ([`src/xa_rt_gc_io.aln`](../src/xa_rt_gc_io.aln),
-[`xa-rt-emit-gc-copy-onto`](../src/xa_rt_gc_io.aln#L855)).
+[`xa-rt-emit-gc-copy-onto`](../src/xa_rt_gc_io.aln#L883)).
 
 Round 3 (re-review of v0.2), all resolved in v0.3:
 
