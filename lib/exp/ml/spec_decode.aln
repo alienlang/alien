@@ -5,6 +5,7 @@
 
 (module exp.ml.spec_decode
   (import exp.ml.num :as num)
+  (import exp.ml.philox :as philox)
   (import exp.ml.sampling :as samp)
   (export ModelStepper make-modelstepper modelstepper-p
           modelstepper-vocab-size modelstepper-state
@@ -66,23 +67,12 @@
       (car xs)
       (f64-list-nth (cdr xs) (fx- idx 1))))
 
-  ;; Return t iff haystack contains needle starting at some byte offset >= start.
-  (def- str-contains-at ((hay str) (needle str) (i i64) (limit i64)) -> bool
-    (cond
-      ((fx> i limit) nil)
-      ((string-eq-at hay i needle) t)
-      (t (str-contains-at hay needle (fx+ i 1) limit))))
-
-  ;; Return t iff any non-empty stop string in stops occurs within generated text gen-text.
+  ;; Return t iff any non-empty stop string occurs in generated text.
   (def- stop-strings-hit-p ((gen-text str) (stops (list str))) -> bool
     (if (null stops)
       nil
-      (let* ((st (car stops))
-             (nlen (len st))
-             (hlen (len gen-text)))
-        (if (and (fx> nlen 0)
-                 (fx<= nlen hlen)
-                 (str-contains-at gen-text st 0 (fx- hlen nlen)))
+      (let ((st (car stops)))
+        (if (and (fx> (len st) 0) (fx>= (string-find gen-text st 0) 0))
           t
           (stop-strings-hit-p gen-text (cdr stops))))))
 
@@ -96,40 +86,51 @@
           (cat gen-text (at vocab tok))
           gen-text))))
 
-  ;; Compute unnormalized residual max(0.0, p[v] - q[v]) and total mass Z = sum(res), validating finite non-negative probs.
-  (def- residual-diff-loop ((ps (list f64)) (qs (list f64))
-                            (z f64) (acc (list f64))) -> (pair sym any)
-    (if (or (null ps) (null qs))
-      (cons 'ok (cons z (reverse acc)))
-      (let ((pv (car ps))
-            (qv (car qs)))
-        (if (or (not (num/f64-finite-p pv)) (f64< pv 0.0)
-                (not (num/f64-finite-p qv)) (f64< qv 0.0))
-          (cons 'err "spec-decode: invalid probability in residual distribution")
-          (let* ((d (f64- pv qv))
-                 (r (if (f64> d 0.0) d 0.0)))
-            (residual-diff-loop (cdr ps) (cdr qs) (f64+ z r) (cons r acc)))))))
+  ;; Recompute and sample positive residuals in token-ID order without materializing a normalized list.
+  (def- draw-residual-loop ((ps (list f64)) (qs (list f64)) (z f64) (u f64)
+                           (i i64) (cum f64) (last-pos i64)) -> i64
+    (if (null ps)
+      last-pos
+      (let* ((d (f64- (car ps) (car qs)))
+             (r (if (f64> d 0.0) (f64/ d z) 0.0)))
+        (if (f64> r 0.0)
+          (let ((next (f64+ cum r)))
+            (if (f64> next u)
+              i
+              (draw-residual-loop (cdr ps) (cdr qs) z u (fx+ i 1) next i)))
+          (draw-residual-loop (cdr ps) (cdr qs) z u (fx+ i 1) cum last-pos)))))
 
-  ;; Normalize every entry of xs by positive finite scalar z.
-  (def- div-list-loop ((xs (list f64)) (z f64) (acc (list f64))) -> (list f64)
-    (if (null xs)
-      (reverse acc)
-      (div-list-loop (cdr xs) z (cons (f64/ (car xs) z) acc))))
-
-  ;; Sample from norm(max(0, p - q)) when Z > 1e-12 and finite, else fall back cleanly to sampling from p.
-  (def spec-sample-residual ((p (list f64)) (q (list f64)) (u f64)) -> (pair sym any)
+  ;; Validate both rows and sum the positive differences, retaining even subnormal residual mass.
+  (def- residual-mass ((ps (list f64)) (qs (list f64)) (z f64)) -> (pair sym any)
     (cond
-      ((or (null p) (null q) (not (fx= (len p) (len q))))
+      ((and (null ps) (null qs))
+       (if (num/f64-finite-p z)
+         (cons 'ok z)
+         (cons 'err "spec-decode: non-finite residual mass")))
+      ((or (null ps) (null qs))
        (cons 'err "spec-decode: residual distribution length mismatch"))
       (t
-       (let ((rr (residual-diff-loop p q 0.0 nil)))
-         (if (not (eq (car rr) 'ok))
-           rr
-           (let* ((rz (cdr rr))
-                  (z (car rz))
-                  (res (cdr rz)))
-             (if (and (num/f64-finite-p z) (f64> z 1e-12))
-               (samp/sample-from-probs (div-list-loop res z nil) u)
+       (let ((p (car ps)) (q (car qs)))
+         (if (or (not (num/f64-finite-p p)) (not (num/f64-finite-p q))
+                 (f64< p 0.0) (f64< q 0.0))
+           (cons 'err "spec-decode: invalid probability in residual distribution")
+           (let ((d (f64- p q)))
+             (residual-mass (cdr ps) (cdr qs) (if (f64> d 0.0) (f64+ z d) z))))))))
+
+  ;; Sample from norm(max(0, p - q)); only exactly zero residual mass falls back to p.
+  (def spec-sample-residual ((p (list f64)) (q (list f64)) (u f64)) -> (pair sym any)
+    (cond
+      ((or (null p) (null q))
+       (cons 'err "spec-decode: residual distribution length mismatch"))
+      ((or (not (num/f64-finite-p u)) (f64< u 0.0) (num/f64-ge u 1.0))
+       (cons 'err "sampling: uniform variate u must be in [0.0, 1.0)"))
+      (t
+       (let ((mass (residual-mass p q 0.0)))
+         (if (not (eq (car mass) 'ok))
+           mass
+           (let ((z (cdr mass)))
+             (if (f64> z 0.0)
+               (cons 'ok (draw-residual-loop p q z u 0 0.0 -1))
                (samp/sample-from-probs p u))))))))
 
   ;; Verify every logit row in rows is a list of exact length vocab-size.
@@ -187,7 +188,7 @@
 
   ;; Propose up to d-max draft tokens, returning ('ok . (tuple draft-st draft-toks draft-probs)).
   (def- draft-propose-loop ((draft ModelStepper) (d-st any) (cfg samp/SamplingConfig)
-                            (round i64) (kv-n i64) (j i64) (d-max i64)
+                            (rng (pair i64 i64)) (kv-n i64) (j i64) (d-max i64)
                             (emitted-count i64) (max-new i64)
                             (x-prev i64) (t-seen (map i64 i64))
                             (t-gram (? samp/GrammarState)) (t-text str)
@@ -212,7 +213,7 @@
                            (cons 'ok (samp/probs-argmax q))
                            (samp/sample-from-probs
                              q
-                             (samp/philox-uniform-4 (samp/samplingconfig-seed cfg) round 1 j)))))
+                             (samp/philox-uniform-key rng 1 j)))))
                 (if (not (eq (car tr) 'ok))
                   tr
                   (let* ((x-next (cdr tr))
@@ -232,7 +233,7 @@
                                              (fx>= (fx+ j 1) d-max))))
                         (if stop-draft
                           (cons 'ok (vec d-st1 (reverse toks-rev2) (reverse probs-rev2)))
-                          (draft-propose-loop draft d-st1 cfg round kv-n (fx+ j 1) d-max
+                          (draft-propose-loop draft d-st1 cfg rng kv-n (fx+ j 1) d-max
                                               emitted-count max-new x-next t-seen2
                                               t-gram2 t-text2 toks-rev2 probs-rev2)))))))))))))
 
@@ -254,13 +255,12 @@
   ;; Verify drafted tokens x_1..x_d against target logits L_1..L_d, handling mid-draft stop, reject, and all-accept.
   (def- verify-draft-loop ((draft ModelStepper) (d-st any)
                            (target ModelStepper) (t-st any)
-                           (cfg samp/SamplingConfig) (round i64) (kv-n i64)
+                           (cfg samp/SamplingConfig) (rng (pair i64 i64)) (round i64) (kv-n i64)
                            (i i64) (d-toks (list i64)) (d-probs (list (list f64)))
                            (t-logits (list (list f64)))
                            (emitted-rev (list i64)) (emitted-count i64) (max-new i64)
                            (accepted-count i64) (drafted-count i64)
-                           (seen (map i64 i64)) (gram (? samp/GrammarState)) (gen-text str))
-    -> (pair sym any)
+                           (seen (map i64 i64)) (gram (? samp/GrammarState)) (gen-text str)) -> (pair sym any)
     (if (null d-toks)
       ;; All d drafted tokens accepted without terminating; proceed to Step 4 bonus token using L_{d+1}.
       (let* ((l-bonus (car t-logits))
@@ -276,7 +276,7 @@
                        (cons 'ok (samp/probs-argmax p-bonus))
                        (samp/sample-from-probs
                          p-bonus
-                         (samp/philox-uniform-4 (samp/samplingconfig-seed cfg) round 4 0)))))
+                         (samp/philox-uniform-key rng 4 0)))))
             (if (not (eq (car br) 'ok))
               br
               (let* ((x-bonus (cdr br))
@@ -293,28 +293,26 @@
                                        (and (not (null gram2)) (samp/grammar-accept-p gram2))
                                        (stop-strings-hit-p gen-text2 stops)))
                          (hit-len (fx>= emitted-count2 max-new))
-                         (d-cnt (fx- i 1)))
-                    (if (or hit-stop hit-len)
-                      (let ((tr (call-stepper-trunc target t-st (fx+ kv-n d-cnt))))
-                        (if (not (eq (car tr) 'ok))
-                          tr
-                          (cons 'ok (vec 'done
-                                         (make-specdecoderesult
-                                           (reverse emitted-rev2)
-                                           accepted-count drafted-count (fx+ round 1)
-                                           (if hit-stop 'stop 'length)
-                                           d-st (cdr tr))))))
-                      ;; Sync draft KV on x_d at pos N + d so draft_kv_len == target_kv_len == N + d + 1.
-                      (let* ((x-d (car emitted-rev))
-                             (sync-pos (fx+ kv-n d-cnt))
-                             (sr (call-stepper-step draft d-st (list x-d) (list sync-pos))))
-                        (if (not (eq (car sr) 'ok))
-                          sr
-                          (cons 'ok (vec 'cont
-                                         (car (cdr sr)) t-st
-                                         (fx+ sync-pos 1) x-bonus
-                                         emitted-rev2 emitted-count2
-                                         accepted-count seen2 gram2 gen-text2))))))))))))
+                         (d-cnt (fx- i 1))
+                         ;; Both returned caches exclude only the final pending token, including on bonus-token stop.
+                         (x-d (car emitted-rev))
+                         (sync-pos (fx+ kv-n d-cnt))
+                         (sr (call-stepper-step draft d-st (list x-d) (list sync-pos))))
+                    (cond
+                      ((not (eq (car sr) 'ok)) sr)
+                      ((or hit-stop hit-len)
+                       (cons 'ok (vec 'done
+                                      (make-specdecoderesult
+                                        (reverse emitted-rev2)
+                                        accepted-count drafted-count (fx+ round 1)
+                                        (if hit-stop 'stop 'length)
+                                        (car (cdr sr)) t-st))))
+                      (t
+                       (cons 'ok (vec 'cont
+                                      (car (cdr sr)) t-st
+                                      (fx+ sync-pos 1) x-bonus
+                                      emitted-rev2 emitted-count2
+                                      accepted-count seen2 gram2 gen-text2)))))))))))
       ;; Verify single drafted token x_i against target logits L_i.
       (let* ((x-i (car d-toks))
              (q-i (car d-probs))
@@ -330,13 +328,11 @@
                  (temp (samp/samplingconfig-temperature cfg))
                  (accept-p (if (f64= temp 0.0)
                              (fx= x-i (samp/probs-argmax p-i))
-                             (let* ((u-i (samp/philox-uniform-4 (samp/samplingconfig-seed cfg) round 2 i))
-                                    (px (f64-list-nth p-i x-i))
-                                    (qx (f64-list-nth q-i x-i))
-                                    (denom (if (f64> qx 1e-30) qx 1e-30))
-                                    (ratio (f64/ px denom))
-                                    (alpha (if (f64< ratio 1.0) ratio 1.0)))
-                               (and (f64> px 0.0) (f64< u-i alpha))))))
+                             (let ((px (f64-list-nth p-i x-i))
+                                   (qx (f64-list-nth q-i x-i)))
+                               (and (f64> px 0.0) (f64> qx 0.0)
+                                    (or (num/f64-ge px qx)
+                                        (f64< (samp/philox-uniform-key rng 2 i) (f64/ px qx))))))))
             (if accept-p
               (let ((gr (advance-grammar-opt gram1 x-i)))
                 (if (not (eq (car gr) 'ok))
@@ -362,7 +358,7 @@
                                            accepted-count2 drafted-count (fx+ round 1)
                                            (if hit-stop 'stop 'length)
                                            (car (cdr tb)) (cdr (cdr tb)))))))
-                      (verify-draft-loop draft d-st target t-st cfg round kv-n
+                      (verify-draft-loop draft d-st target t-st cfg rng round kv-n
                                          (fx+ i 1) (cdr d-toks) (cdr d-probs) (cdr t-logits)
                                          emitted-rev2 emitted-count2 max-new
                                          accepted-count2 drafted-count
@@ -372,7 +368,7 @@
                            (cons 'ok (samp/probs-argmax p-i))
                            (spec-sample-residual
                              p-i q-i
-                             (samp/philox-uniform-4 (samp/samplingconfig-seed cfg) round 3 i)))))
+                             (samp/philox-uniform-key rng 3 i)))))
                 (if (not (eq (car rr) 'ok))
                   rr
                   (let* ((x-rep (cdr rr))
@@ -426,7 +422,11 @@
                                        'length d-st t-st))
       (let* ((rem (fx- max-new emitted-count))
              (d-max (if (fx< k-draft rem) k-draft rem))
-             (dr (draft-propose-loop draft d-st cfg round kv-n 0 d-max
+             ;; Philox counters remain domain-separated. Derive the shared round key only once.
+             (rng (if (f64= (samp/samplingconfig-temperature cfg) 0.0)
+                    (cons 0 0)
+                    (philox/rng-split (philox/rng-key-from-int (samp/samplingconfig-seed cfg)) round)))
+             (dr (draft-propose-loop draft d-st cfg rng kv-n 0 d-max
                                      emitted-count max-new cur-tok
                                      seen gram gen-text nil nil)))
         (if (not (eq (car dr) 'ok))
@@ -444,7 +444,7 @@
               tr
               (let* ((t-st1 (car (cdr tr)))
                      (t-logits (cdr (cdr tr)))
-                     (vr (verify-draft-loop draft d-st1 target t-st1 cfg round kv-n
+                     (vr (verify-draft-loop draft d-st1 target t-st1 cfg rng round kv-n
                                             1 d-toks d-probs t-logits
                                             emitted-rev emitted-count max-new
                                             accepted-count drafted-count2
@@ -460,6 +460,13 @@
                                        (at vp 5) (at vp 6)
                                        (at vp 7) drafted-count2
                                        (at vp 8) (at vp 9) (at vp 10))))))))))))
+
+  ;; Reject out-of-range prompt IDs before either model receives them.
+  (def- prompt-in-vocab-p ((ids (list i64)) (vocab-size i64)) -> bool
+    (if (null ids)
+      t
+      (let ((id (car ids)))
+        (and (fx>= id 0) (fx< id vocab-size) (prompt-in-vocab-p (cdr ids) vocab-size)))))
 
   ;; Run lossless speculative decoding over decoupled draft/target steppers maintaining exact KV parity.
   (def spec-decode-generate ((draft ModelStepper) (target ModelStepper)
@@ -477,6 +484,8 @@
          (cons 'err "spec-decode: k_draft must be >= 1"))
         ((null prompt-ids)
          (cons 'err "spec-decode: prompt_ids must be non-empty"))
+        ((not (prompt-in-vocab-p prompt-ids dv))
+         (cons 'err "spec-decode: prompt token id out of range"))
         ((fx< max-new 0)
          (cons 'err "spec-decode: max_new must be >= 0"))
         ((and (not (null gram)) (not (fx= (samp/grammarstate-vocab-size gram) dv)))
