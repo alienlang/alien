@@ -1,0 +1,42 @@
+;;; tests/exp_r18_result_io_strict_test.aln -- Round-18 stdlib audit: lib/result_io macros under --strict-types
+;;; Run with build/alien --strict-types --lib-dir lib --caps fs,exec,try --file this-file --run main.
+;;; Every expansion calls result/from-try, which used to break any --strict-types build importing result, and
+;;; try-sys-exec annotated its binding and thunk with a bare `list`, which --strict-types rejects.
+
+(import result)
+(import result_io)
+
+;; Raises with label unless ok holds, so a strict build reports the first failing check.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "exp_r18_result_io_strict FAIL: " label))))
+
+;; Pure thunk returning a fixed payload.
+(def- seven () -> i64
+  7)
+
+;; Thunk that always raises.
+(def- boom () -> i64
+  (error "boom"))
+
+;; Returns the exit status and stdout of a successful try-sys-exec payload, typed for strict callers.
+(def- exec-parts ((r (Result (pair i64 (list str)) str))) -> (pair i64 str)
+  (match r
+    ((Ok v) (cons (car v) (car (cdr v))))
+    ((Err _) (cons -1 ""))))
+
+;; Entry point: all five result_io wrappers expand and type-check under strict typing.
+(def main () -> str (!fs !exec !try)
+  (let* ((missing "/nonexistent/alien-r18-result-io")
+         (r1 (try-result seven))
+         (r2 (try-result boom))
+         (r3 (try-read-file missing))
+         (r4 (try-mmap-file missing))
+         (r5 (try-write-file missing "data"))
+         (r6 (exec-parts (try-sys-exec (list "/bin/sh" "-c" "printf hi; exit 3") ""))))
+    (check "try-result ok" (equal (result-unwrap-or r1 0) 7))
+    (check "try-result err" (err-p r2))
+    (check "try-read-file missing path" (err-p r3))
+    (check "try-mmap-file missing path" (err-p r4))
+    (check "try-write-file missing directory" (err-p r5))
+    (check "try-sys-exec status and stdout" (and (fx= (car r6) 3) (equal (cdr r6) "hi")))
+    "ALL_TESTS_PASSED"))

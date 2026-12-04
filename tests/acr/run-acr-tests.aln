@@ -544,6 +544,7 @@
                                     "t30_acr_dist_v2"
                                     "t_huntlib_supervisor"
                                     "t_huntlib_net_dns"
+                                    "t31_acr_r18_net_dns_audit"
                                     "t_huntlib_tls"
                                     "t_hunt2b_http_te_token"
                                     "t_hunt2b_tls_empty_ca"

@@ -38,10 +38,11 @@
        (let (((rio-res# (Result bool str)) (from-try (xa-try (lambda () -> bool (write-file rio-path# rio-data#))))))
          rio-res#)))
 
-  ;; Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
-  ;; (caller needs !exec !try).
+  ;; Executes an external command, returning Ok (exit-code stdout stderr), typed (pair i64 (list str)) so strict
+  ;; callers need no bare list, or Err on spawn/arg failure (caller needs !exec !try).
   (defmacro try-sys-exec (argv stdin-str)
     `(let (((rio-argv# (list str)) ,argv)
            ((rio-stdin# str) ,stdin-str))
-       (let (((rio-res# (Result list str)) (from-try (xa-try (lambda () -> list (sys-exec rio-argv# rio-stdin#))))))
+       (let (((rio-res# (Result (pair i64 (list str)) str))
+              (from-try (xa-try (lambda () -> (pair i64 (list str)) (sys-exec rio-argv# rio-stdin#))))))
          rio-res#))))

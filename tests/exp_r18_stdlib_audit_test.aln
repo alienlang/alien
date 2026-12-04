@@ -1,0 +1,59 @@
+;;; tests/exp_r18_stdlib_audit_test.aln -- Round-18 stdlib audit: the strict-compatible libraries under --strict-types
+;;; Run with build/alien --strict-types --lib-dir lib --caps none --file this-file --run main (all four modes).
+;;; (import result) used to fail outright under --strict-types (result/from-try had an untyped parameter and an
+;;; explicit any), which also left let-result / let-some unusable with their default result/* constructors.
+
+(import result)
+(import macros :as m)
+(import exp.path :as path)
+(import exp.json_scan :as scan)
+
+;; Raises with label unless ok holds, so a strict build reports the first failing check.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "exp_r18_stdlib_audit FAIL: " label))))
+
+;; Halves an even number, failing with Err for odd input.
+(def- half ((n i64)) -> (Result i64 str)
+  (if (fx= (fxand n 1) 0) (Ok (fxshr n 1)) (Err (cat "odd: " (str n)))))
+
+;; Chains two halvings through let-result's default result/Ok and result/Err constructors.
+(def- quarter ((n i64)) -> (Result i64 str)
+  (m/let-result ((a (half n)) (b (half a)))
+    (Ok b)))
+
+;; Looks up both keys through let-some's default result/Some and result/None constructors.
+(def- sum-keys ((tbl (map str i64)) (k1 str) (k2 str)) -> (Option i64)
+  (m/let-some ((a (map-get-opt tbl k1)) (b (map-get-opt tbl k2)))
+    (Some (fx+ a b))))
+
+;; Unwraps an Ok payload of a strictly typed Result, or returns fallback.
+(def- ok-or ((r (Result i64 str)) (fallback i64)) -> i64
+  (result-unwrap-or r fallback))
+
+;; Returns the Err message of a Result over parsed forms, or "" for Ok.
+(def- err-msg ((r (Result (list i64) str))) -> str
+  (match r
+    ((Ok _) "")
+    ((Err e) e)))
+
+;; Entry point: every check runs in a strict, capability-free build.
+(def main () -> str
+  (let* ((tbl (map "a" 1 "b" 2))
+         (good (vec 'ok 42))
+         (bad (vec 'err (list 1 2)))
+         (forms (parse-lisp-result "(1 2 3)"))
+         (broken (parse-lisp-result "(1 2")))
+    (check "let-result success" (fx= (ok-or (quarter 12) -1) 3))
+    (check "let-result short-circuit" (fx= (ok-or (quarter 6) -1) -1))
+    (check "let-some success" (fx= (option-unwrap-or (sum-keys tbl "a" "b") 0) 3))
+    (check "let-some short-circuit" (none-p (sum-keys tbl "a" "z")))
+    (check "from-try ok" (fx= (ok-or (from-try good) -1) 42))
+    (check "from-try err payload formatted" (equal (err-err (from-try bad)) "(1 2)"))
+    (check "from-try malformed vector" (equal (err-err (from-try (vec 'ok))) "from-try: invalid try result"))
+    (check "from-try non-vector" (equal (err-err (from-try "x")) "from-try: invalid try result"))
+    (check "parse-lisp-result ok" (and (ok-p forms) (equal (ok-val forms) (list (list 1 2 3)))))
+    (check "parse-lisp-result err" (fx> (len (err-msg broken)) 0))
+    (check "vec-get-opt negative index" (fx= (option-unwrap-or (vec-get-opt (vec 5 6 7) -1) 0) 7))
+    (check "path resolve" (equal (path/resolve-lexical "/ws" "a/../b") (cons t "/ws/b")))
+    (check "json scan stops at quote" (fx= (scan/scan-plain "ab\"c" 0 4) 2))
+    "ALL_TESTS_PASSED"))

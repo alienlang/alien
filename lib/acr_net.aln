@@ -498,21 +498,18 @@
         nil
         (dns-encode-labels host 0 n nil))))
 
-  ;; Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1).
-  (def- dns-build-query ((txid i64) (host str) (qtype i64)) -> (? str)
-    (let ((qname (dns-encode-qname host)))
-      (if (null qname)
-        nil
-        (bytes-concat
-          (list (dns-u16-bytes txid)
-                (dns-u16-bytes 256)
-                (dns-u16-bytes 1)
-                (dns-u16-bytes 0)
-                (dns-u16-bytes 0)
-                (dns-u16-bytes 0)
-                qname
-                (dns-u16-bytes qtype)
-                (dns-u16-bytes 1))))))
+  ;; Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1) for an encoded wire QNAME.
+  (def- dns-build-query ((txid i64) (qname str) (qtype i64)) -> str
+    (bytes-concat
+      (list (dns-u16-bytes txid)
+            (dns-u16-bytes 256)
+            (dns-u16-bytes 1)
+            (dns-u16-bytes 0)
+            (dns-u16-bytes 0)
+            (dns-u16-bytes 0)
+            qname
+            (dns-u16-bytes qtype)
+            (dns-u16-bytes 1))))
 
   ;; Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
   (def- dns-validate-name ((pkt str) (off i64) (plen i64) (jumps i64)) -> bool
@@ -556,14 +553,30 @@
                 (dns-skip-name pkt next plen jumps))))
            (t -1))))))
 
-  ;; Skip rem DNS question entries starting at off, returning next offset or -1 on error.
-  (def- dns-skip-questions ((pkt str) (off i64) (plen i64) (rem i64)) -> i64
-    (if (fx<= rem 0)
-      off
-      (let ((off1 (dns-skip-name pkt off plen 0)))
-        (if (or (fx< off1 0) (fx> (fx+ off1 4) plen))
-          -1
-          (dns-skip-questions pkt (fx+ off1 4) plen (fx- rem 1))))))
+  ;; Compare wire name bytes pkt[off+i..off+n) with qname[i..n), folding ASCII letters so a 0x20-randomized echo
+  ;; matches; label-length bytes (at most 63) never fall in the letter range, so label boundaries compare exactly.
+  (def- dns-name-eq-ci-p ((pkt str) (off i64) (qname str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((a (char-code-at pkt (fx+ off i)))
+            (b (char-code-at qname i)))
+        (and (fx= (if (and (fx>= a 65) (fx<= a 90)) (fx+ a 32) a)
+                  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+             (dns-name-eq-ci-p pkt off qname (fx+ i 1) n)))))
+
+  ;; RFC 5452 section 9.1: a reply answers this query only when it carries exactly one question echoing the sent
+  ;; QNAME (letter case ignored), QTYPE (as encoded: low 16 bits) and QCLASS IN; returns the answer-section offset,
+  ;; or -1 otherwise.
+  (def- dns-question-end ((pkt str) (plen i64) (qname str) (want-qtype i64)) -> i64
+    (let* ((qlen (len qname))
+           (qend (fx+ 12 qlen)))
+      (if (and (fx= (dns-read-u16 pkt 4) 1)
+               (fx<= (fx+ qend 4) plen)
+               (dns-name-eq-ci-p pkt 12 qname 0 qlen)
+               (fx= (dns-read-u16 pkt qend) (fxand want-qtype 65535))
+               (fx= (dns-read-u16 pkt (fx+ qend 2)) 1))
+        (fx+ qend 4)
+        -1)))
 
   ;; Format 4 bytes of A-record RDATA at pkt[off..off+4) as dotted-decimal IPv4 string.
   (def- dns-fmt-ipv4-rdata ((pkt str) (off i64)) -> str
@@ -647,28 +660,23 @@
                             (t acc))))
                 (dns-parse-answers pkt next plen (fx- rem 1) want-qtype acc1))))))))
 
-  ;; Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
-  ;; Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
-  (def- dns-parse-response ((pkt str) (expected-txid i64) (want-qtype i64)) -> (? DnsParsedResp)
+  ;; Parse a DNS response to the query with wire QNAME qname: nil when the packet is not a reply to it (TXID, QR
+  ;; or question mismatch, so the caller keeps waiting), (cons 'ok nil) for a matching TC=1/RCODE!=0 or malformed
+  ;; reply, else (cons 'ok ips).
+  (def- dns-parse-response ((pkt str) (expected-txid i64) (qname str) (want-qtype i64)) -> (? DnsParsedResp)
     (let ((plen (len pkt)))
-      (if (fx< plen 12)
+      (if (or (fx< plen 12)
+              (not (fx= (dns-read-u16 pkt 0) expected-txid))
+              (fx= (fxand (dns-read-u16 pkt 2) 32768) 0))
         nil
-        (let ((txid (dns-read-u16 pkt 0))
-              (flags (dns-read-u16 pkt 2)))
+        (let ((flags (dns-read-u16 pkt 2))
+              (aoff (dns-question-end pkt plen qname want-qtype)))
           (cond
-            ((or (not (fx= txid expected-txid))
-                 (fx= (fxand flags 32768) 0))
-             nil)
+            ((fx< aoff 0) nil)
             ((or (not (fx= (fxand flags 15) 0))
                  (not (fx= (fxand flags 512) 0)))
              (cons 'ok nil))
-            (t
-             (let* ((qdcount (dns-read-u16 pkt 4))
-                    (ancount (dns-read-u16 pkt 6))
-                    (aoff (dns-skip-questions pkt 12 plen qdcount)))
-               (if (fx< aoff 0)
-                 (cons 'ok nil)
-                 (cons 'ok (dns-parse-answers pkt aoff plen ancount want-qtype nil))))))))))
+            (t (cons 'ok (dns-parse-answers pkt aoff plen (dns-read-u16 pkt 6) want-qtype nil))))))))
 
   ;; ============================================================================
   ;; 6. Public Non-Blocking DNS Query & Resolver Functions
@@ -758,9 +766,17 @@
               (br (dns-ipv6-best-run ws 0 -1 0 -1 0)))
          (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil)))))
 
+  ;; Normalizes a caller timeout: a non-positive value selects dflt and values above one year are capped, so the
+  ;; nanosecond deadline (now + ms * 10^6) can never wrap the 61-bit fixnum range into an already-expired one.
+  (def- dns-timeout-ms ((timeout-ms i64) (dflt i64)) -> i64
+    (cond
+      ((fx<= timeout-ms 0) dflt)
+      ((fx> timeout-ms 31536000000) 31536000000)
+      (t timeout-ms)))
+
   ;; Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-  ;; Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
-  (def- dns-recv-loop ((fd i64) (txid i64) (qtype i64) (server-ip str) (server-port i64) (deadline-ns i64)) -> (list str) !io
+  ;; Accepts only datagrams from server-ip (already canonicalized):server-port that answer this TXID and question.
+  (def- dns-recv-loop ((fd i64) (txid i64) (qname str) (qtype i64) (server-ip str) (server-port i64) (deadline-ns i64)) -> (list str) !io
     (let* ((now (sys-time-ns))
            (rem-ns (fx- deadline-ns now)))
       (if (fx<= rem-ns 0)
@@ -773,23 +789,24 @@
             (let ((peer-ip (nth 1 rec))
                   (peer-port (nth 2 rec)))
               (if (or (not (equal peer-ip server-ip)) (not (fx= peer-port server-port)))
-                (dns-recv-loop fd txid qtype server-ip server-port deadline-ns)
-                (let ((parsed (dns-parse-response (car rec) txid qtype)))
+                (dns-recv-loop fd txid qname qtype server-ip server-port deadline-ns)
+                (let ((parsed (dns-parse-response (car rec) txid qname qtype)))
                   (if (pairp parsed)
                     (cdr parsed)
-                    (dns-recv-loop fd txid qtype server-ip server-port deadline-ns))))))))))
+                    (dns-recv-loop fd txid qname qtype server-ip server-port deadline-ns))))))))))
 
-  ;; Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP.
-  ;; Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/error.
+  ;; Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP, ignoring
+  ;; replies that do not echo its question; returns resolved IP strings, or nil on timeout/NXDOMAIN/error.
   (def acr-dns-query-server ((host str) (server-ip str) (server-port i64) (qtype i64) (timeout-ms i64)) -> (list str) !io
-    (let* ((tmo (if (fx<= timeout-ms 0) 2000 timeout-ms))
+    (let* ((tmo (dns-timeout-ms timeout-ms 2000))
            (now (sys-time-ns))
            (txid0 (fxand (fxshr now 4) 65535))
            (txid (if (fx= txid0 0) 1 txid0))
-           (pkt (dns-build-query txid host qtype)))
-      (if (null pkt)
+           (qname (dns-encode-qname host)))
+      (if (null qname)
         nil
-        (let* ((canon-srv (dns-canonical-ip server-ip))
+        (let* ((pkt (dns-build-query txid qname qtype))
+               (canon-srv (dns-canonical-ip server-ip))
                (bind-host (if (ipv6-literal-p server-ip) "::" "0.0.0.0"))
                (bp (acr-udp-bind-opt bind-host 0)))
           (if (null bp)
@@ -798,7 +815,7 @@
                    (sent (acr-udp-send-to-opt fd server-ip server-port pkt tmo)))
               (if (null sent)
                 (progn (acr-udp-close fd) nil)
-                (let ((res (dns-recv-loop fd txid qtype canon-srv server-port (fx+ (sys-time-ns) (fx* tmo 1000000)))))
+                (let ((res (dns-recv-loop fd txid qname qtype canon-srv server-port (fx+ (sys-time-ns) (fx* tmo 1000000)))))
                   (acr-udp-close fd)
                   res))))))))
 
@@ -848,5 +865,5 @@
            (let ((servers (dns-parse-resolv-conf)))
              (if (null servers)
                nil
-               (let ((tmo (if (fx<= timeout-ms 0) 3000 timeout-ms)))
+               (let ((tmo (dns-timeout-ms timeout-ms 3000)))
                  (dns-try-servers host servers (fx+ (sys-time-ns) (fx* tmo 1000000))))))))))))
