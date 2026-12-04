@@ -1,0 +1,1 @@
+("Runtime type error\n" "Runtime type error\n" "Runtime type error\n" "Runtime type error\n" "Runtime type error\n" "Runtime type error\n" "Runtime type error\n" "Runtime type error\n" ok "Arity mismatch: g expects at least 1 argument, got 0" "Arity mismatch: sum2 expects at least 2 arguments, got 1" "Arity mismatch: function expects at least 1 argument, got 0")

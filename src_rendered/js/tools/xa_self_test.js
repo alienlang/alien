@@ -1788,14 +1788,18 @@ function xatFindDupNamesLoop(names, seen, bad) {
   }
 }
 
-/** Validate bare or typed parameter specs and bind their runtime variable names in the lexical scope map. */
+/**
+ * Validate bare or typed parameter specs and bind their runtime variable names in the lexical scope map. A `&rest`
+ * marker is a `:rest_param` violation (its binder is still bound): bootstrap/stage0_vm.c binds a rest parameter
+ * positionally with no variadic calling convention, so a variadic `src/` def would not cold-bootstrap.
+ */
 function xatAuditParams(params, bmap, fn, issues) {
   if ((params === null)) {
     return [bmap, issues];
   } else if ((pairp(params) === null)) {
     return [bmap, cons((fn + ":bad_params"), issues)];
   } else if (al_truthy(xatRestMarkerP(head(params)))) {
-    return xatAuditParams(tail(params), bmap, fn, issues);
+    return xatAuditParams(tail(params), bmap, fn, cons((fn + ":rest_param"), issues));
   } else {
     const ps = xatParamSym(head(params));
     if ((ps === null)) {
@@ -1883,7 +1887,7 @@ function xatAuditCasePush(cls, bmap, stk) {
 
 /**
  * Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope,
- * passing over the `&rest` marker so only its trailing binder enters the lambda's lexical scope.
+ * reporting a `&rest` marker as `:rest_param` (Stage-0 has no variadic lambdas) while its trailing binder enters scope.
  */
 function xatAuditLamParams(params, bmap, seen, fn, issues) {
   if ((params === null)) {
@@ -1891,7 +1895,7 @@ function xatAuditLamParams(params, bmap, seen, fn, issues) {
   } else if ((pairp(params) === null)) {
     return [bmap, cons((fn + ":bad_lambda"), issues)];
   } else if (al_truthy(xatRestMarkerP(head(params)))) {
-    return xatAuditLamParams(tail(params), bmap, seen, fn, issues);
+    return xatAuditLamParams(tail(params), bmap, seen, fn, cons((fn + ":rest_param"), issues));
   } else {
     const ps = xatLamBindSym(head(params));
     if ((ps === null)) {
@@ -2866,23 +2870,27 @@ function xatPhase0T7Selfcheck() {
 }
 
 /**
- * Verify the Phase 0 auditor reads Wave-T9A forms (typed &rest binders, typed actors (pid M), closed unions)
- * cleanly: no false static issues, arity counts only the fixed leading parameters, a variadic call with
- * any number of rest arguments passes, and under-application plus bad rest/lambda shapes are still caught.
+ * Verify the Phase 0 auditor reads Wave-T9A forms cleanly: typed actors (pid M) and closed unions raise no false
+ * static issues, while every `&rest` def or lambda parameter is a `:rest_param` Stage-0 violation (bootstrap/stage0_vm.c
+ * binds the rest binder positionally, so `(f a b c)` against `(def f (a &rest xs) ...)` would not cold-bootstrap). The
+ * arity table still counts only fixed leading parameters, so a variadic call adds no false arity issue on top.
  */
 function xatPhase0T9aSelfcheck() {
-  const okSrc = ("(type xa-t9a-u (or i64 str))\n" + "(type xa-t9a-ou (? (or i64 str)))\n" + "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n" + "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n" + "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n" + "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n" + "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n" + "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n" + "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n" + "    (fx+ (xa-t9a-rest n)\n" + "         (fx+ (xa-t9a-rest n n n)\n" + "              (fx+ (xa-t9a-rest-bare n n)\n" + "                   (fx+ (funcall f n n n)\n" + "                        (len (list (xa-t9a-pick n)\n" + "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n");
+  const okSrc = ("(type xa-t9a-u (or i64 str))\n" + "(type xa-t9a-ou (? (or i64 str)))\n" + "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n" + "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n" + "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n" + "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n" + "  (let ((f (lambda ((a i64) (b (or i64 str))) -> i64 a)))\n" + "    (fx+ (funcall f n n)\n" + "         (len (list (xa-t9a-pick n)\n" + "                    (make-xa-s-t9a n (xa-t9a-pid p)))))))\n");
   const okForms = xaStdParseLisp(okSrc);
   const okTnames = xatCollectTypeNamesLoop(okForms, null);
   const okTdecls = xatMapPutList(new Map(), okTnames);
+  const restForms = xaStdParseLisp(("(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n" + "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n" + "(def xa-t9a-rest-lam ((n i64)) -> i64\n" + "  (funcall (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs))) n n n))\n" + "(def xa-t9a-rest-use ((n i64)) -> i64\n" + "  (fx+ (xa-t9a-rest n) (fx+ (xa-t9a-rest n n n) (xa-t9a-rest-bare n n))))\n"));
   const badForms = xaStdParseLisp(("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n" + "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n"));
   const badArityForms = xaStdParseLisp(("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n" + "(def xa-t9a-f1 ((a i64)) -> i64 a)\n" + "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n" + "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n" + "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n" + "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n"));
   const [okAr, okNames] = xatCollectAritiesLoop(okForms, new Map(), null, okTdecls);
+  const [rsAr, _rn] = xatCollectAritiesLoop(restForms, new Map(), null, new Map());
   const [badAr, _bn] = xatCollectAritiesLoop(badForms, new Map(), null, new Map());
   const [baAr, _ban] = xatCollectAritiesLoop(badArityForms, new Map(), null, new Map());
   const okIss = xatStaticAudit(okForms, okAr);
   const okTr = xatAuditTailRec(okForms);
   const okNs = xatAppendList(xatCheckNsLoop(okNames, null), xatCheckTypeNsLoop(okTnames, null));
+  const rsIss = xatStaticAudit(restForms, rsAr);
   const badIss = xatStaticAudit(badForms, badAr);
   const baIss = xatStaticAudit(badArityForms, baAr);
   if ((!(okIss === null))) {
@@ -2891,13 +2899,21 @@ function xatPhase0T9aSelfcheck() {
     return ("t9a positive false non-tail: " + head(okTr));
   } else if ((!(okNs === null))) {
     return ("t9a positive false ns: " + head(okNs));
-  } else if ((!(al_map_get_or(okAr, "xa-t9a-rest", -1n) === 1n))) {
+  } else if ((member("xa-t9a-rest:rest_param", rsIss) === null)) {
+    return "t9a missed a typed &rest def parameter (not Stage-0 cold-bootstrappable)";
+  } else if ((member("xa-t9a-rest-bare:rest_param", rsIss) === null)) {
+    return "t9a missed a bare &rest def parameter (not Stage-0 cold-bootstrappable)";
+  } else if ((member("xa-t9a-rest-lam:rest_param", rsIss) === null)) {
+    return "t9a missed a typed &rest lambda parameter (not Stage-0 cold-bootstrappable)";
+  } else if ((!(xatListLen(rsIss) === 3n))) {
+    return ("t9a &rest forms raised issues beyond the three :rest_param ones: " + stringJoin(rsIss, ", "));
+  } else if ((!(al_map_get_or(rsAr, "xa-t9a-rest", -1n) === 1n))) {
     return "t9a &rest arity must count only the fixed leading parameters";
-  } else if ((!(al_map_get_or(okAr, "xa-t9a-rest-bare", -1n) === 1n))) {
+  } else if ((!(al_map_get_or(rsAr, "xa-t9a-rest-bare", -1n) === 1n))) {
     return "t9a bare &rest arity must count only the fixed leading parameters";
-  } else if ((!okAr.has(xatVarfnKey("xa-t9a-rest")))) {
+  } else if ((!rsAr.has(xatVarfnKey("xa-t9a-rest")))) {
     return "t9a arity table lost the variadic marker for a typed &rest def";
-  } else if ((!okAr.has(xatVarfnKey("xa-t9a-rest-bare")))) {
+  } else if ((!rsAr.has(xatVarfnKey("xa-t9a-rest-bare")))) {
     return "t9a arity table lost the variadic marker for a bare &rest def";
   } else if (okAr.has(xatVarfnKey("xa-t9a-pick"))) {
     return "t9a marked a fixed-arity def as variadic";

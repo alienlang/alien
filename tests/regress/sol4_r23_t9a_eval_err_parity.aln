@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T9A runtime error-string parity between AOT (`-O1`, `-O2`, `GC64K`, AArch64) and `alien-eval`,
+;; pinned through `xa-try` so the exact strings (trailing newline included) must agree. A failed closed-union
+;; guard (def parameter and return, nullable union, forged struct, out-of-range i64 member, typed-lambda
+;; return, struct and ADT constructor fields) raises the runtime's "Runtime type error\n", and a `&rest`
+;; callee whose `apply` list is too short raises the newline-free user-level arity error.
+(struct RawPt (x i64) (y i64))
+
+(struct Cell (v (or i64 str)))
+
+(data UBox (UVal (v (or i64 str))) (UNone))
+
+;; A gradual hop that launders any value past static typing.
+(def id ((x any)) -> any x)
+
+(def fp ((x (or i64 str))) -> (or i64 str) x)
+
+(def fr ((x any)) -> (or i64 str) (id x))
+
+(def fo ((x (? (or i64 str)))) -> (? (or i64 str)) x)
+
+(def ft ((x (or RawPt (tuple i64 str)))) -> bool t)
+
+(def lam-ret ((v any)) -> any
+  (funcall (lambda (x) -> (or i64 str) x) v))
+
+(def g (a &rest xs) a)
+
+(def sum2 ((a i64) (b i64) &rest (xs (list i64))) -> i64 a)
+
+;; The error string of a trapped call, or `ok` when it returns.
+(def msg ((r vec)) -> any
+  (if (eq (at r 0) 'err) (at r 1) 'ok))
+
+(def main () -> (list any) !try
+  (list (msg (xa-try (lambda () (fp (id 'sym)))))
+        (msg (xa-try (lambda () (fr 1.5))))
+        (msg (xa-try (lambda () (fo (id 1.5)))))
+        (msg (xa-try (lambda () (ft (id (vec '__struct_rawpt 1 2))))))
+        (msg (xa-try (lambda () (fp (id 1152921504606846976)))))
+        (msg (xa-try (lambda () (lam-ret 'q))))
+        (msg (xa-try (lambda () (make-Cell (id 'q)))))
+        (msg (xa-try (lambda () (UVal (id 'q)))))
+        (msg (xa-try (lambda () (fp (id 7)))))
+        (msg (xa-try (lambda () (apply g (id nil)))))
+        (msg (xa-try (lambda () (apply sum2 1 (id nil)))))
+        (msg (xa-try (lambda () (apply (lambda ((a i64) &rest (ys (list i64))) a) (id nil)))))))

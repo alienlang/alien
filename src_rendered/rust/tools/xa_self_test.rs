@@ -1729,14 +1729,16 @@ pub fn xat_find_dup_names_loop(names: Val, seen: Val, bad: Val) -> Val {
     }
 }
 
-/// Validate bare or typed parameter specs and bind their runtime variable names in the lexical scope map.
+/// Validate bare or typed parameter specs and bind their runtime variable names in the lexical scope map. A `&rest`
+/// marker is a `:rest_param` violation (its binder is still bound): bootstrap/stage0_vm.c binds a rest parameter
+/// positionally with no variadic calling convention, so a variadic `src/` def would not cold-bootstrap.
 pub fn xat_audit_params(params: Val, bmap: Val, fn_: Val, issues: Val) -> Val {
     if params.is_none() {
         (bmap, issues)
     } else if pairp(params).is_none() {
         (bmap, cons(concat(fn_, ":bad_params"), issues))
     } else if al_truthy(xat_rest_marker_p(head(params))) {
-        xat_audit_params(tail(params), bmap, fn_, issues)
+        xat_audit_params(tail(params), bmap, fn_, cons(concat(fn_, ":rest_param"), issues))
     } else {
         let ps = xat_param_sym(head(params));
         if ps.is_none() {
@@ -1831,14 +1833,14 @@ pub fn xat_audit_case_push(cls: Val, bmap: Val, stk: Val) -> Val {
 }
 
 /// Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope,
-/// passing over the `&rest` marker so only its trailing binder enters the lambda's lexical scope.
+/// reporting a `&rest` marker as `:rest_param` (Stage-0 has no variadic lambdas) while its trailing binder enters scope.
 pub fn xat_audit_lam_params(params: Val, bmap: Val, seen: Val, fn_: Val, issues: Val) -> Val {
     if params.is_none() {
         (bmap, issues)
     } else if pairp(params).is_none() {
         (bmap, cons(concat(fn_, ":bad_lambda"), issues))
     } else if al_truthy(xat_rest_marker_p(head(params))) {
-        xat_audit_lam_params(tail(params), bmap, seen, fn_, issues)
+        xat_audit_lam_params(tail(params), bmap, seen, fn_, cons(concat(fn_, ":rest_param"), issues))
     } else {
         let ps = xat_lam_bind_sym(head(params));
         if ps.is_none() {
@@ -2816,22 +2818,26 @@ pub fn xat_phase0_t7_selfcheck() -> Val {
     }
 }
 
-/// Verify the Phase 0 auditor reads Wave-T9A forms (typed &rest binders, typed actors (pid M), closed unions)
-/// cleanly: no false static issues, arity counts only the fixed leading parameters, a variadic call with
-/// any number of rest arguments passes, and under-application plus bad rest/lambda shapes are still caught.
+/// Verify the Phase 0 auditor reads Wave-T9A forms cleanly: typed actors (pid M) and closed unions raise no false
+/// static issues, while every `&rest` def or lambda parameter is a `:rest_param` Stage-0 violation (bootstrap/stage0_vm.c
+/// binds the rest binder positionally, so `(f a b c)` against `(def f (a &rest xs) ...)` would not cold-bootstrap). The
+/// arity table still counts only fixed leading parameters, so a variadic call adds no false arity issue on top.
 pub fn xat_phase0_t9a_selfcheck() -> Val {
-    let ok_src = concat("(type xa-t9a-u (or i64 str))\n", "(type xa-t9a-ou (? (or i64 str)))\n", "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n", "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n", "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n", "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n", "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n", "    (fx+ (xa-t9a-rest n)\n", "         (fx+ (xa-t9a-rest n n n)\n", "              (fx+ (xa-t9a-rest-bare n n)\n", "                   (fx+ (funcall f n n n)\n", "                        (len (list (xa-t9a-pick n)\n", "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n");
+    let ok_src = concat("(type xa-t9a-u (or i64 str))\n", "(type xa-t9a-ou (? (or i64 str)))\n", "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n", "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n", "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n", "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n", "  (let ((f (lambda ((a i64) (b (or i64 str))) -> i64 a)))\n", "    (fx+ (funcall f n n)\n", "         (len (list (xa-t9a-pick n)\n", "                    (make-xa-s-t9a n (xa-t9a-pid p)))))))\n");
     let ok_forms = xa_std_parse_lisp(ok_src);
     let ok_tnames = xat_collect_type_names_loop(ok_forms, None);
     let ok_tdecls = xat_map_put_list(HashMap::new(), ok_tnames);
+    let rest_forms = xa_std_parse_lisp(concat("(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-rest-lam ((n i64)) -> i64\n", "  (funcall (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs))) n n n))\n", "(def xa-t9a-rest-use ((n i64)) -> i64\n", "  (fx+ (xa-t9a-rest n) (fx+ (xa-t9a-rest n n n) (xa-t9a-rest-bare n n))))\n"));
     let bad_forms = xa_std_parse_lisp(concat("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n", "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n"));
     let bad_arity_forms = xa_std_parse_lisp(concat("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n", "(def xa-t9a-f1 ((a i64)) -> i64 a)\n", "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n", "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n", "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n", "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n"));
     let (ok_ar, ok_names) = xat_collect_arities_loop(ok_forms, HashMap::new(), None, ok_tdecls);
+    let (rs_ar, _rn) = xat_collect_arities_loop(rest_forms, HashMap::new(), None, HashMap::new());
     let (bad_ar, _bn) = xat_collect_arities_loop(bad_forms, HashMap::new(), None, HashMap::new());
     let (ba_ar, _ban) = xat_collect_arities_loop(bad_arity_forms, HashMap::new(), None, HashMap::new());
     let ok_iss = xat_static_audit(ok_forms, ok_ar);
     let ok_tr = xat_audit_tail_rec(ok_forms);
     let ok_ns = xat_append_list(xat_check_ns_loop(ok_names, None), xat_check_type_ns_loop(ok_tnames, None));
+    let rs_iss = xat_static_audit(rest_forms, rs_ar);
     let bad_iss = xat_static_audit(bad_forms, bad_ar);
     let ba_iss = xat_static_audit(bad_arity_forms, ba_ar);
     if (!ok_iss.is_none()) {
@@ -2840,13 +2846,21 @@ pub fn xat_phase0_t9a_selfcheck() -> Val {
         concat("t9a positive false non-tail: ", head(ok_tr))
     } else if (!ok_ns.is_none()) {
         concat("t9a positive false ns: ", head(ok_ns))
-    } else if (!(al_map_get_or(ok_ar, "xa-t9a-rest", -1) == 1)) {
+    } else if (member("xa-t9a-rest:rest_param", rs_iss)).is_none() {
+        "t9a missed a typed &rest def parameter (not Stage-0 cold-bootstrappable)"
+    } else if (member("xa-t9a-rest-bare:rest_param", rs_iss)).is_none() {
+        "t9a missed a bare &rest def parameter (not Stage-0 cold-bootstrappable)"
+    } else if (member("xa-t9a-rest-lam:rest_param", rs_iss)).is_none() {
+        "t9a missed a typed &rest lambda parameter (not Stage-0 cold-bootstrappable)"
+    } else if (!(xat_list_len(rs_iss) == 3)) {
+        concat("t9a &rest forms raised issues beyond the three :rest_param ones: ", string_join(rs_iss, ", "))
+    } else if (!(al_map_get_or(rs_ar, "xa-t9a-rest", -1) == 1)) {
         "t9a &rest arity must count only the fixed leading parameters"
-    } else if (!(al_map_get_or(ok_ar, "xa-t9a-rest-bare", -1) == 1)) {
+    } else if (!(al_map_get_or(rs_ar, "xa-t9a-rest-bare", -1) == 1)) {
         "t9a bare &rest arity must count only the fixed leading parameters"
-    } else if (!ok_ar.contains_key(xat_varfn_key("xa-t9a-rest"))) {
+    } else if (!rs_ar.contains_key(xat_varfn_key("xa-t9a-rest"))) {
         "t9a arity table lost the variadic marker for a typed &rest def"
-    } else if (!ok_ar.contains_key(xat_varfn_key("xa-t9a-rest-bare"))) {
+    } else if (!rs_ar.contains_key(xat_varfn_key("xa-t9a-rest-bare"))) {
         "t9a arity table lost the variadic marker for a bare &rest def"
     } else if ok_ar.contains_key(xat_varfn_key("xa-t9a-pick")) {
         "t9a marked a fixed-arity def as variadic"

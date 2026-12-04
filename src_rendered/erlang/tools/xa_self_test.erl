@@ -1589,14 +1589,16 @@ xat_find_dup_names_loop(Names, Seen, Bad) ->
             end
     end.
 
-%% Validate bare or typed parameter specs and bind their runtime variable names in the lexical scope map.
+%% Validate bare or typed parameter specs and bind their runtime variable names in the lexical scope map. A `&rest`
+%% marker is a `:rest_param` violation (its binder is still bound): bootstrap/stage0_vm.c binds a rest parameter
+%% positionally with no variadic calling convention, so a variadic `src/` def would not cold-bootstrap.
 xat_audit_params(Params, Bmap, Fn, Issues) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> {values, Bmap, Issues};
         false -> case al_null((is_list(Params) andalso Params =/= [])) of
             true -> {values, Bmap, al_cons((Fn ++ ":bad_params"), Issues)};
             false -> case al_truthy(xat_rest_marker_p(al_car(Params))) of
-                true -> xat_audit_params(al_cdr(Params), Bmap, Fn, Issues);
+                true -> xat_audit_params(al_cdr(Params), Bmap, Fn, al_cons((Fn ++ ":rest_param"), Issues));
                 false -> Ps = xat_param_sym(al_car(Params)),
                 case (Ps =:= nil orelse Ps =:= []) of
                     true -> xat_audit_params(al_cdr(Params), Bmap, Fn, al_cons((Fn ++ ":bad_param"), Issues));
@@ -1693,14 +1695,14 @@ xat_audit_case_push(Cls, Bmap, Stk) ->
     end.
 
 %% Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope,
-%% passing over the `&rest` marker so only its trailing binder enters the lambda's lexical scope.
+%% reporting a `&rest` marker as `:rest_param` (Stage-0 has no variadic lambdas) while its trailing binder enters scope.
 xat_audit_lam_params(Params, Bmap, Seen, Fn, Issues) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> {values, Bmap, Issues};
         false -> case al_null((is_list(Params) andalso Params =/= [])) of
             true -> {values, Bmap, al_cons((Fn ++ ":bad_lambda"), Issues)};
             false -> case al_truthy(xat_rest_marker_p(al_car(Params))) of
-                true -> xat_audit_lam_params(al_cdr(Params), Bmap, Seen, Fn, Issues);
+                true -> xat_audit_lam_params(al_cdr(Params), Bmap, Seen, Fn, al_cons((Fn ++ ":rest_param"), Issues));
                 false -> Ps = xat_lam_bind_sym(al_car(Params)),
                 case (Ps =:= nil orelse Ps =:= []) of
                     true -> xat_audit_lam_params(al_cdr(Params), Bmap, Seen, Fn, al_cons((Fn ++ ":bad_lambda"), Issues));
@@ -2799,22 +2801,26 @@ xat_phase0_t7_selfcheck() ->
         end
     end.
 
-%% Verify the Phase 0 auditor reads Wave-T9A forms (typed &rest binders, typed actors (pid M), closed unions)
-%% cleanly: no false static issues, arity counts only the fixed leading parameters, a variadic call with
-%% any number of rest arguments passes, and under-application plus bad rest/lambda shapes are still caught.
+%% Verify the Phase 0 auditor reads Wave-T9A forms cleanly: typed actors (pid M) and closed unions raise no false
+%% static issues, while every `&rest` def or lambda parameter is a `:rest_param` Stage-0 violation (bootstrap/stage0_vm.c
+%% binds the rest binder positionally, so `(f a b c)` against `(def f (a &rest xs) ...)` would not cold-bootstrap). The
+%% arity table still counts only fixed leading parameters, so a variadic call adds no false arity issue on top.
 xat_phase0_t9a_selfcheck() ->
-    OkSrc = ("(type xa-t9a-u (or i64 str))\n" ++ "(type xa-t9a-ou (? (or i64 str)))\n" ++ "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n" ++ "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n" ++ "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n" ++ "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n" ++ "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n" ++ "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n" ++ "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n" ++ "    (fx+ (xa-t9a-rest n)\n" ++ "         (fx+ (xa-t9a-rest n n n)\n" ++ "              (fx+ (xa-t9a-rest-bare n n)\n" ++ "                   (fx+ (funcall f n n n)\n" ++ "                        (len (list (xa-t9a-pick n)\n" ++ "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n"),
+    OkSrc = ("(type xa-t9a-u (or i64 str))\n" ++ "(type xa-t9a-ou (? (or i64 str)))\n" ++ "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n" ++ "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n" ++ "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n" ++ "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n" ++ "  (let ((f (lambda ((a i64) (b (or i64 str))) -> i64 a)))\n" ++ "    (fx+ (funcall f n n)\n" ++ "         (len (list (xa-t9a-pick n)\n" ++ "                    (make-xa-s-t9a n (xa-t9a-pid p)))))))\n"),
     OkForms = xa_std_parse_lisp(OkSrc),
     OkTnames = xat_collect_type_names_loop(OkForms, nil),
     OkTdecls = xat_map_put_list(#{}, OkTnames),
+    RestForms = xa_std_parse_lisp(("(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n" ++ "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n" ++ "(def xa-t9a-rest-lam ((n i64)) -> i64\n" ++ "  (funcall (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs))) n n n))\n" ++ "(def xa-t9a-rest-use ((n i64)) -> i64\n" ++ "  (fx+ (xa-t9a-rest n) (fx+ (xa-t9a-rest n n n) (xa-t9a-rest-bare n n))))\n")),
     BadForms = xa_std_parse_lisp(("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n" ++ "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n")),
     BadArityForms = xa_std_parse_lisp(("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n" ++ "(def xa-t9a-f1 ((a i64)) -> i64 a)\n" ++ "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n" ++ "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n" ++ "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n" ++ "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n")),
     {values, OkAr, OkNames} = xat_collect_arities_loop(OkForms, #{}, nil, OkTdecls),
+    {values, RsAr, _Rn} = xat_collect_arities_loop(RestForms, #{}, nil, #{}),
     {values, BadAr, _Bn} = xat_collect_arities_loop(BadForms, #{}, nil, #{}),
     {values, BaAr, _Ban} = xat_collect_arities_loop(BadArityForms, #{}, nil, #{}),
     OkIss = xat_static_audit(OkForms, OkAr),
     OkTr = xat_audit_tail_rec(OkForms),
     OkNs = xat_append_list(xat_check_ns_loop(OkNames, nil), xat_check_type_ns_loop(OkTnames, nil)),
+    RsIss = xat_static_audit(RestForms, RsAr),
     BadIss = xat_static_audit(BadForms, BadAr),
     BaIss = xat_static_audit(BadArityForms, BaAr),
     case (not (OkIss =:= nil orelse OkIss =:= [])) of
@@ -2823,29 +2829,41 @@ xat_phase0_t9a_selfcheck() ->
             true -> ("t9a positive false non-tail: " ++ al_car(OkTr));
             false -> case (not (OkNs =:= nil orelse OkNs =:= [])) of
                 true -> ("t9a positive false ns: " ++ al_car(OkNs));
-                false -> case (not (al_map_get_or(OkAr, "xa-t9a-rest", -1) =:= 1)) of
-                    true -> "t9a &rest arity must count only the fixed leading parameters";
-                    false -> case (not (al_map_get_or(OkAr, "xa-t9a-rest-bare", -1) =:= 1)) of
-                        true -> "t9a bare &rest arity must count only the fixed leading parameters";
-                        false -> case (not maps:is_key(xat_varfn_key("xa-t9a-rest"), OkAr)) of
-                            true -> "t9a arity table lost the variadic marker for a typed &rest def";
-                            false -> case (not maps:is_key(xat_varfn_key("xa-t9a-rest-bare"), OkAr)) of
-                                true -> "t9a arity table lost the variadic marker for a bare &rest def";
-                                false -> case maps:is_key(xat_varfn_key("xa-t9a-pick"), OkAr) of
-                                    true -> "t9a marked a fixed-arity def as variadic";
-                                    false -> case al_null(member("xa-t9a-bad-lu:bad_lambda", BadIss)) of
-                                        true -> "t9a missed a !unique typed &rest lambda binder";
-                                        false -> case al_null(member("xa-t9a-bad-ub:unbound:qq", BadIss)) of
-                                            true -> "t9a missed an unbound variable in a typed &rest def body";
-                                            false -> case (not al_null(member("xa-t9a-call3:arity:xa-t9a-r2", BaIss))) of
-                                                true -> "t9a flagged a valid variadic call with two rest arguments as over-application";
-                                                false -> case (not al_null(member("xa-t9a-call1:arity:xa-t9a-r2", BaIss))) of
-                                                    true -> "t9a flagged a valid variadic call with zero rest arguments as an arity error";
-                                                    false -> case al_null(member("xa-t9a-call0:arity:xa-t9a-r2", BaIss)) of
-                                                        true -> "t9a missed an under-applied call to a typed &rest def";
-                                                        false -> case al_null(member("xa-t9a-call2:arity:xa-t9a-f1", BaIss)) of
-                                                            true -> "t9a missed an over-applied call to a fixed-arity def";
-                                                            false -> nil
+                false -> case al_null(member("xa-t9a-rest:rest_param", RsIss)) of
+                    true -> "t9a missed a typed &rest def parameter (not Stage-0 cold-bootstrappable)";
+                    false -> case al_null(member("xa-t9a-rest-bare:rest_param", RsIss)) of
+                        true -> "t9a missed a bare &rest def parameter (not Stage-0 cold-bootstrappable)";
+                        false -> case al_null(member("xa-t9a-rest-lam:rest_param", RsIss)) of
+                            true -> "t9a missed a typed &rest lambda parameter (not Stage-0 cold-bootstrappable)";
+                            false -> case (not (xat_list_len(RsIss) =:= 3)) of
+                                true -> ("t9a &rest forms raised issues beyond the three :rest_param ones: " ++ string_join(RsIss, ", "));
+                                false -> case (not (al_map_get_or(RsAr, "xa-t9a-rest", -1) =:= 1)) of
+                                    true -> "t9a &rest arity must count only the fixed leading parameters";
+                                    false -> case (not (al_map_get_or(RsAr, "xa-t9a-rest-bare", -1) =:= 1)) of
+                                        true -> "t9a bare &rest arity must count only the fixed leading parameters";
+                                        false -> case (not maps:is_key(xat_varfn_key("xa-t9a-rest"), RsAr)) of
+                                            true -> "t9a arity table lost the variadic marker for a typed &rest def";
+                                            false -> case (not maps:is_key(xat_varfn_key("xa-t9a-rest-bare"), RsAr)) of
+                                                true -> "t9a arity table lost the variadic marker for a bare &rest def";
+                                                false -> case maps:is_key(xat_varfn_key("xa-t9a-pick"), OkAr) of
+                                                    true -> "t9a marked a fixed-arity def as variadic";
+                                                    false -> case al_null(member("xa-t9a-bad-lu:bad_lambda", BadIss)) of
+                                                        true -> "t9a missed a !unique typed &rest lambda binder";
+                                                        false -> case al_null(member("xa-t9a-bad-ub:unbound:qq", BadIss)) of
+                                                            true -> "t9a missed an unbound variable in a typed &rest def body";
+                                                            false -> case (not al_null(member("xa-t9a-call3:arity:xa-t9a-r2", BaIss))) of
+                                                                true -> "t9a flagged a valid variadic call with two rest arguments as over-application";
+                                                                false -> case (not al_null(member("xa-t9a-call1:arity:xa-t9a-r2", BaIss))) of
+                                                                    true -> "t9a flagged a valid variadic call with zero rest arguments as an arity error";
+                                                                    false -> case al_null(member("xa-t9a-call0:arity:xa-t9a-r2", BaIss)) of
+                                                                        true -> "t9a missed an under-applied call to a typed &rest def";
+                                                                        false -> case al_null(member("xa-t9a-call2:arity:xa-t9a-f1", BaIss)) of
+                                                                            true -> "t9a missed an over-applied call to a fixed-arity def";
+                                                                            false -> nil
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
