@@ -17,41 +17,32 @@
   ;; Tagged JSONL parse result: `(t . values)` on success, `(nil . err-msg)` on failure.
   (type ParseResult (pair bool any))
 
-  ;; Finds the trimmed end of a nonblank line without scanning back past its first content byte.
-  (def- trim-end ((s str) (lo i64) (end i64)) -> i64
-    (if (fx<= end lo)
-      lo
-      (let ((b (byte s (fx- end 1))))
-        (if (or (fx= b 32) (fx= b 9) (fx= b 13))
-          (trim-end s lo (fx- end 1))
-          end))))
-
-  ;; Finds the first content byte without crossing the current line's LF delimiter.
-  (def- trim-start ((s str) (pos i64) (end i64)) -> i64
+  ;; Detects blank physical lines without trimming the slices passed to the JSON parser.
+  (def- blank-line-p ((s str) (pos i64) (end i64)) -> bool
     (if (fx>= pos end)
-      end
+      t
       (let ((b (byte s pos)))
         (if (or (fx= b 32) (fx= b 9) (fx= b 13))
-          (trim-start s (fx+ pos 1) end)
-          pos))))
+          (blank-line-p s (fx+ pos 1) end)
+          nil))))
 
-  ;; Parses and discards each line slice in turn instead of materializing the whole split stream.
+  ;; Parses and discards each raw line slice in turn, preserving original byte offsets without splitting the whole stream.
   (def- parse-lines-loop ((s str) (pos i64) (n i64) (line-no i64) (recover bool) (acc ValueList))
     (if (fx>= pos n)
       (values (cons t (reverse acc)) nil)
       (let* ((nl (bytes-find-byte s pos 10))
              (end (if (fx< nl 0) n nl))
-             (start (trim-start s pos end))
              (next (if (fx< nl 0) n (fx+ nl 1))))
-        (if (fx>= start end)
+        (if (blank-line-p s pos end)
           (parse-lines-loop s next n (fx+ line-no 1) recover acc)
-          (let ((pr (json/parse (sub s start (trim-end s start end)))))
+          (let* ((raw (sub s pos end))
+                 (pr (json/parse raw)))
             (cond
               ((car pr) (parse-lines-loop s next n (fx+ line-no 1) recover (cons (cdr pr) acc)))
-              ((and recover (fx< nl 0)) (values (cons t (reverse acc)) (sub s pos end)))
+              ((and recover (fx< nl 0)) (values (cons t (reverse acc)) raw))
               (t (values (cons nil (cat "JSONL parse error at line " (str line-no) ": " (cdr pr))) nil))))))))
 
-  ;; Parses newline-delimited JSON text into a list, reporting the line number on error.
+  ;; Parses JSONL, reporting errors by 1-based physical line and zero-based byte offset in that line when available.
   (def parse-lines ((text str)) -> ParseResult
     (bind (result tail) (parse-lines-loop text 0 (len text) 1 nil nil)
       result))

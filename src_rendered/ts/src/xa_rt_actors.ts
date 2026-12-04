@@ -3956,6 +3956,21 @@ export function xaRtActEmitSpawnOnto(acc: unknown): unknown {
     andRi(0n, 7n),
     cmpRi(0n, 4n),
     jcc("ne", "rt_act_err_not_fn"),
+    movRr(0n, 6n),
+    label("rt_spw_lchk"),
+    movRr(1n, 0n),
+    andRi(1n, 7n),
+    cmpRi(1n, 1n),
+    jcc("ne", "rt_spw_ltail"),
+    movRm(0n, 0n, 15n),
+    jmp("rt_spw_lchk"),
+    label("rt_spw_ltail"),
+    cmpRi(0n, 7n),
+    jcc("e", "rt_spw_lok"),
+    movRr(6n, 0n),
+    leaRip(7n, "rt_efs_spawnl"),
+    jmp("rt_err_expects"),
+    label("rt_spw_lok"),
     xaRtProWith(5n, 80n),
     movMr(5n, -40n, 7n),
     movMr(5n, -48n, 6n),
@@ -4489,7 +4504,10 @@ export function xaRtActEmitSendRecvOnto(acc: unknown): unknown {
   );
 }
 
-/** Pop and return the head of the actor's selective-receive stash list (TLS[65480]) if non-empty. */
+/**
+ * Pop the head envelope `(msg . nil)` of the actor's selective-receive stash list (TLS[65480]) and return its message
+ * if non-empty; `rt_b_recv_stash_put` guarantees every stash element is such a pair (recv-match identity token).
+ */
 export function xaRtActEmitStashHitOnto(nostash_lbl: unknown, acc: unknown): unknown {
   return xaAsm(
     acc,
@@ -4500,6 +4518,7 @@ export function xaRtActEmitStashHitOnto(nostash_lbl: unknown, acc: unknown): unk
     jcc("ne", nostash_lbl),
     movRm(1n, 0n, 15n),
     movGsr(65480n, 1n),
+    movRm(0n, 0n, 7n),
     movRm(0n, 0n, 7n)
   );
 }
@@ -4624,7 +4643,10 @@ export function xaRtActEmitRecvTimeoutMonOnto(acc: unknown): unknown {
   );
 }
 
-/** Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (marking arena escape if needed). */
+/**
+ * Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (a proper list of pair envelopes,
+ * else a type error; marking arena escape if needed).
+ */
 export function xaRtActEmitRecvMatchOnto(acc: unknown): unknown {
   return xaAsm(
     acc,
@@ -4644,6 +4666,10 @@ export function xaRtActEmitRecvMatchOnto(acc: unknown): unknown {
     movRi(9n, 0n),
     label("rt_rsp_walk"),
     movRr(0n, 8n),
+    andRi(0n, 7n),
+    cmpRi(0n, 1n),
+    jcc("ne", "rt_err_type"),
+    movRm(0n, 8n, 7n),
     andRi(0n, 7n),
     cmpRi(0n, 1n),
     jcc("ne", "rt_err_type"),

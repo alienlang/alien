@@ -14626,7 +14626,7 @@ xa_cg_inline_bytes_at_over(Width, Kind, Args, Intail, Ctx, Mod) ->
         end
     end.
 
-%% Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`.
+%% Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_err_not_slice` unless statically typed `slice`.
 xa_cg_sliceref_tag_chk(Isslice, Mod) ->
     case al_truthy(Isslice) of
         true -> Mod;
@@ -14636,11 +14636,11 @@ xa_cg_sliceref_tag_chk(Isslice, Mod) ->
                 mov_rr(0, 7),
                 and_ri(0, 7),
                 cmp_ri(0, 5),
-                jcc("ne", "rt_prim_oob"),
+                jcc("ne", "rt_err_not_slice"),
                 mov_rm(0, 7, -5),
                 and_ri(0, 248),
                 cmp_ri(0, 200),
-                jcc("ne", "rt_prim_oob")
+                jcc("ne", "rt_err_not_slice")
             )
     end.
 

@@ -233,6 +233,9 @@
          (_wk (sh/write-atomic keep-file "must-survive" 420))
          (sym-dir (sh/path-join td "sym_tgt_dir"))
          (_lnd (sh/exec-cmd (list "ln" "-s" "--" real-dir sym-dir) ""))
+         (missing (sh/path-join sym-dir "missing-leaf"))
+         (missing-rp (sh/realpath missing))
+         (missing-existing (sh/realpath-existing missing))
          (sym-dir-bare-p (sh/symlink-p sym-dir))
          (sym-dir-slash-p (sh/symlink-p (cat sym-dir "/")))
          (dangling (sh/path-join td "dangling_sym"))
@@ -285,7 +288,12 @@
                            a10e))
          (a11 (check-eq "symlink-p regular -> nil" (sh/symlink-p f1) nil a10f))
          (a12 (check-eq "realpath resolves symlink" (sh/realpath lnk) (sh/realpath f1) a11))
-         (a13 (check-eq "write-atomic refuses symlink" w-sym nil a12))
+         (a12a (check-eq "realpath canonicalizes parents of a missing leaf"
+                 missing-rp (sh/path-join (sh/realpath-existing real-dir) "missing-leaf") a12))
+         (a12b (check-eq "realpath-existing rejects a missing leaf" missing-existing nil a12a))
+         (a12c (check-eq "realpath-existing rejects a dangling link" (sh/realpath-existing dangling) nil a12b))
+         (a12d (check-eq "realpath-existing follows a live symlink" (sh/realpath-existing lnk) (sh/realpath f1) a12c))
+         (a13 (check-eq "write-atomic refuses symlink" w-sym nil a12d))
          (a14 (check-eq "write-atomic refuses dir" w-dir nil a13))
          (a15 (check-eq "files-equal-p equal" (sh/files-equal-p f1 f2) t a14))
          (a16 (check-eq "files-equal-p different" (sh/files-equal-p f1 f3) nil a15))
@@ -1134,7 +1142,12 @@
                           (list "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found")
                           a25b))
          (a26 (check-eq "skip-tools empty" (tk/skip-tools nil) "" a25c))
-         (a27 (check-eq "expect-eq pass" (at (tk/expect-eq "eq-p" 1 1) 0) t a26))
+         (a26b (check-eq "skip-tools ignores embedded not-found word prefixes"
+                         (tk/skip-tools (list "[SKIP] phase: lean not found; item not foundry"
+                                              "[SKIP] phase: qemu-aarch64 not foundry"
+                                              "[SKIP] phase: as not found (optional)"))
+                         "as, lean" a26))
+         (a27 (check-eq "expect-eq pass" (at (tk/expect-eq "eq-p" 1 1) 0) t a26b))
          (a28 (check-eq "expect-eq fail" (at (tk/expect-eq "eq-f" 1 2) 0) nil a27))
          (a29 (check-eq "expect-contains pass" (at (tk/expect-contains "has-p" "abcdef" "cde") 0) t a28))
          (a30 (check-eq "expect-contains fail" (at (tk/expect-contains "has-f" "abcdef" "xyz") 0) nil a29))
@@ -1391,6 +1404,42 @@
                    (check-eq "exec-timeout preserves raw shell options" (nth 3 r) t a3))))
         (check-eq "plain executable retains exact env values" (nth 4 r) t a4)))))
 
+;; Subprocess helper invoked under poisoned BASH_FUNC_* and SHELLOPTS to verify mktemp-dir, mktemp-file, and with-temp-dir hardening.
+(def helper-mktemp-hardening (decoy) (!io !fs-ro !exec !try !dyn)
+  (let* ((d (sh/mktemp-dir "mkh"))
+         (f (sh/mktemp-file nil "mkf"))
+         (w (sh/with-temp-dir "mkw" (lambda (td) (and (not (equal td decoy)) (sh/dir-p td)))))
+         (ok (and (stringp d) (sh/dir-p d) (not (equal d decoy))
+                  (stringp f) (sh/file-p f) (not (equal f decoy))
+                  w)))
+    (if (and (stringp d) (not (equal d decoy))) (sh/rm-rf d) nil)
+    (if (and (stringp f) (not (equal f decoy))) (sh/rm-rf f) nil)
+    ok))
+
+;; Verifies BASH_FUNC_* and SHELLOPTS=noexec/xtrace/nounset cannot hijack mktemp-dir, mktemp-file, or with-temp-dir.
+(def test-sh-mktemp-hardening (acc) (!io !fs !exec !try)
+  (let* ((td (sh/mktemp-dir "exp-mktemp-harden"))
+         (decoy (sh/path-join td "decoy"))
+         (marker (sh/path-join decoy "keep.txt"))
+         (_mk (sh/mkdir-p decoy))
+         (_wr (write-file marker "KEEP"))
+         (self-bin (car (sys-argv)))
+         (out (sh/exec-cmd
+                (list "/usr/bin/env"
+                      (cat "BASH_FUNC_mktemp%%=() { printf '%s' '" decoy "'; }")
+                      "BASH_FUNC_chmod%%=() { return 0; }"
+                      "BASH_FUNC_[%%=() { return 1; }"
+                      "BASH_FUNC_printf%%=() { return 1; }"
+                      "SHELLOPTS=noexec:xtrace:nounset"
+                      "BASHOPTS=extdebug"
+                      self-bin "--call" "helper-mktemp-hardening" "--args" (format-sexp (list decoy)))
+                ""))
+         (ok-run (and (fx= (at out 0) 0)
+                      (equal (car (parse-lisp (at out 1))) t)
+                      (equal (sh/read-file-or marker "") "KEEP")))
+         (_rm (sh/rm-rf td)))
+    (check-eq "BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp-dir/file/with-temp-dir" ok-run t acc)))
+
 ;; Run every exp.sh, exp.bench, and exp.testkit test group and raise an error on any failure.
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((a0 (cons 0 0))
@@ -1405,8 +1454,9 @@
          (a9 (test-wave1-os a8))
          (a10 (test-exp-audit-os a9))
          (a11 (test-sh-equals-env a10))
-         (passed (car a11))
-         (failed (cdr a11)))
+         (a12 (test-sh-mktemp-hardening a11))
+         (passed (car a12))
+         (failed (cdr a12)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "exp_script_os_test failed with " (str failed) " failures"))

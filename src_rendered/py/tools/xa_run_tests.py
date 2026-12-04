@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 134 fns, 0 structs | 76 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 77 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1344,6 +1344,32 @@ def xrt_run_remote_jit_elf(repo_root, need_cd, script_path, bin, work):
         else:
             return [1, "", "remote_jit_tcp: failed to stage delayed compiler\n"]
 
+# Check that a server launch failure reports the child exit and leaves no staged files on either backend.
+# !caps: (!fs-ro !exec)
+def xrt_ex_remote_jit_cleanup(repo_root, need_cd, script_path, bin):
+    td = sh.mktemp_dir("rjitfail")
+    if (td is None):
+        return [1, "", "remote_jit_tcp cleanup: failed to create temp dir"]
+    else:
+        env = [
+            cons("PATH", script_path),
+            cons("TMPDIR", td),
+            cons("ALIEN_NODE_BIND", "127.0.0.1"),
+            cons("ALIEN_NODE_COOKIE", sh.rand_hex(24))
+        ]
+        r = xrt_exec_in_repo(repo_root, need_cd, env, [bin, "--call", "demo", "--args", format_sexp([sh.path_join(td, "missing-compiler")])])
+        left = sys_readdir(td)
+        cleaned = sh.rm_rf(td)
+        if (not (al_num_eq(al_at(r, 0), 1) and
+            al_truthy(s.contains(al_at(r, 2), "Remote JIT server exited (rc=127):")))):
+            return [1, al_at(r, 1), ("remote_jit_tcp cleanup: expected the server's launch failure: " + al_at(r, 2))]
+        elif al_truthy(left):
+            return [1, "", ("remote_jit_tcp cleanup: staging directory leaked: " + format_sexp(left))]
+        elif (cleaned is None):
+            return [1, "", "remote_jit_tcp cleanup: failed to remove test temp dir"]
+        else:
+            return [0, "", ""]
+
 # Compile and run the default ELF showcase in the runner's private work directory.
 # !caps: (!fs !exec !try)
 def xrt_ex_remote_jit(repo_root, need_cd, script_path, work):
@@ -1354,10 +1380,15 @@ def xrt_ex_remote_jit(repo_root, need_cd, script_path, work):
         return r1
     else:
         r2 = xrt_run_remote_jit_elf(repo_root, need_cd, script_path, bin, work)
+        r3 = (
+            xrt_ex_remote_jit_cleanup(repo_root, need_cd, script_path, bin)
+            if al_num_eq(al_at(r2, 0), 0)
+            else [0, "", ""]
+        )
         return [
-            al_at(r2, 0),
-            xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
-            xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
+            (al_at(r3, 0) if al_num_eq(al_at(r2, 0), 0) else al_at(r2, 0)),
+            xrt_combine_output(al_at(r1, 1), xrt_combine_output(al_at(r2, 1), al_at(r3, 1))),
+            xrt_combine_output(al_at(r1, 2), xrt_combine_output(al_at(r2, 2), al_at(r3, 2)))
         ]
 
 # Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
@@ -1374,10 +1405,21 @@ def xrt_ex_remote_jit_m4b(repo_root, need_cd, script_path, work):
         out2 = s.rstrip_nl(al_at(r2, 1))
         base_out = xrt_combine_output(al_at(r1, 1), (out2 + "\n"))
         base_err = xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
+        cleanup = (
+            xrt_ex_remote_jit_cleanup(repo_root, need_cd, script_path, bin)
+            if (al_num_eq(al_at(r2, 0), 0) and al_equal(out2, want))
+            else [0, "", ""]
+        )
         if (not al_num_eq(al_at(r2, 0), 0)):
             return [al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), base_err]
         elif (not al_equal(out2, want)):
             return [1, (base_out + "FAIL: remote_jit_tcp air-m4b unexpected output: " + out2 + "\n"), base_err]
+        elif (not al_num_eq(al_at(cleanup, 0), 0)):
+            return [
+                al_at(cleanup, 0),
+                xrt_combine_output(base_out, al_at(cleanup, 1)),
+                xrt_combine_output(base_err, al_at(cleanup, 2))
+            ]
         else:
             cm_path = sh.path_join(repo_root, "src/xa_comp_mod.aln")
             has_jit = (

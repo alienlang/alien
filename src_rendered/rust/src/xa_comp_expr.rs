@@ -14436,7 +14436,7 @@ pub fn xa_cg_inline_bytes_at_over(width: Val, kind: Val, args: Val, intail: Val,
     }
 }
 
-/// Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`.
+/// Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_err_not_slice` unless statically typed `slice`.
 pub fn xa_cg_sliceref_tag_chk(isslice: Val, mod_: Val) -> Val {
     if al_truthy(isslice) {
         mod_
@@ -14446,11 +14446,11 @@ pub fn xa_cg_sliceref_tag_chk(isslice: Val, mod_: Val) -> Val {
             mov_rr(0, 7),
             and_ri(0, 7),
             cmp_ri(0, 5),
-            jcc("ne", "rt_prim_oob"),
+            jcc("ne", "rt_err_not_slice"),
             mov_rm(0, 7, -5),
             and_ri(0, 248),
             cmp_ri(0, 200),
-            jcc("ne", "rt_prim_oob")
+            jcc("ne", "rt_err_not_slice")
         )
     }
 }

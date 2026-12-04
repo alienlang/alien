@@ -42,7 +42,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 9. [Staged Hygienic Macros (`defmacro`)](#staged-hygienic-macros-defmacro)
    - [Macro Syntax & Native Sandbox Execution](#macro-syntax--native-sandbox-execution)
    - [Hygiene & `var#` Auto-Gensym Rules](#hygiene--var-auto-gensym-rules)
-   - [Free Names & Module Template-Time Qualification](#free-names--module-template-time-qualification)
+   - [Free Names & Template-Time Qualification](#free-names--template-time-qualification)
    - [Runtime Splicing, Name Clashes & Expansion Budgets](#runtime-splicing-name-clashes--expansion-budgets)
    - [Post-Expansion Pruning & Cross-Unit `.xao` Macros](#post-expansion-pruning--cross-unit-xao-macros)
 10. [Pure Concurrency & Actors](#pure-concurrency--actors)
@@ -738,11 +738,11 @@ A macro expansion is permitted to emit a `__mg_<id>_<name>` symbol **only** if i
 
 Emitting any other `__mg_*` symbol (such as synthesizing a sibling binding name from a received gensym) is a **compile error**.
 
-### Free Names & Module Template-Time Qualification
+### Free Names & Template-Time Qualification
 
-- **Non-module free names**: Free names in a template other than module-level bindings (builtins, special forms, and other call-site names) resolve at the **expansion site**. A call-site local variable such as `car` will shadow the template's `car`, so templates must not rely on names that call sites may locally rebind.
-- **Module template-time qualification**: Templates of macros defined inside a `(module ...)` additionally resolve that module's own functions and macros (along with its `:as` and unqualified imports) to the defining module's bindings.
-  - **Flow analysis**: A quasiquote in a module macro body is walked as code with per-scope binders and qualified **unless** it is provably consumed only as data (comparisons, predicates, arithmetic, string builders, conditions, or lookup tables probed with quoted keys).
+- **Other free names**: Free names in a template that do not resolve to a definition-site module binding or import (including builtins and special forms) resolve at the **expansion site**. A call-site local variable such as `car` will shadow the template's `car`, so templates must not rely on names that call sites may locally rebind.
+- **Definition-site qualification**: Top-level macro templates resolve names from top-level `:as` and unqualified imports at the definition site. Macros defined inside `(module ...)` resolve the defining module's own functions and macros as well as its imports.
+  - **Flow analysis**: A quasiquote in a macro body is walked as code with per-scope binders and qualified **unless** it is provably consumed only as data (comparisons, predicates, arithmetic, string builders, conditions, or lookup tables probed with quoted keys).
   - **What gets qualified**: Quasiquotes returned directly or flowing through `let`/`let*`/`car`/`nth`/`list`/helper arguments are qualified, as are quoted symbol literals in such code positions (`(list 'f1 a)`, `,(quote f1)`).
   - **What stays data**: A hole directly under a quote in a template (`',x`) is data and never qualified. A lookup table computed by a call and probed with a quoted key (`(assoc 'f1 (tbl))`) is data, so neither the table's keys nor its helper are rewritten.
   - **Macro-time helper copies**: Module helper functions whose return value reaches a macro result are qualified only in a dedicated **macro-time copy** (`<module>/__xa_mh_<name>`), called exclusively by the macro program at flowing call sites (of macro bodies and other macro-time copies) and stripped from the expanded output. The helper's runtime definition is never altered, so ordinary runtime callers see the exact unqualified values.
@@ -854,6 +854,8 @@ Functions tagged `!actors` spawn and communicate with isolated, share-nothing ac
   ```
 
   See full rendered Erlang views of the runnable actor demos in [`src_rendered/erlang/examples/multicore_actors.erl`](../src_rendered/erlang/examples/multicore_actors.erl) and [`src_rendered/erlang/examples/tcp_actors.erl`](../src_rendered/erlang/examples/tcp_actors.erl).
+
+  A `:when` guard may receive too (`recv`, `recv-timeout`, a nested `recv-match`, inside `xa-try` or not). It sees the whole mailbox in arrival order, including the message under test. Messages are tracked by identity rather than value, so duplicates such as two `'a` messages are never confused. If the guard consumes the message under test, a truthy guard still runs its arm, while a falsy one skips that message's remaining arms. Messages already tested are not tested again; the rest, including any the guard moved into the stash, are tested next.
 - **Monitoring**: [`(monitor pid)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) delivers a unidirectional `(down pid normal)` or `(down pid error)` notification to the calling actor when `pid` exits.
 - **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across threads with zero copies (`eq` preserves pointer identity across fan-out).
 - **Stock OS-thread actors & distributed TCP nodes (`!net`)**: On stock Alien (default), each actor runs on its own Linux `clone` OS thread with a `256 KB` private `gs:` TLS nursery (zero global STW GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` rather than `SIGSEGV`; the main thread limit comes from `RLIMIT_STACK`, capped at `1 GiB`). Stock builds also support distributed [`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes) / [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes) routing to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure (see [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect)).
@@ -1029,6 +1031,7 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
+- **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
 - **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1329) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L5103)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

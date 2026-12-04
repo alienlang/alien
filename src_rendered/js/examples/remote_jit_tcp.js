@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 15 fns, 1 structs | 9 effectful]
+// [Alien pure view (js) | 16 fns, 1 structs | 9 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -304,7 +304,7 @@ function waitSrvReady(ready, deadline) {
         const rc = head(__xar_m);
         const _out = head(tail(__xar_m));
         const err = head(tail(tail(__xar_m)));
-        throw new Error(("remote JIT server exited before readiness (" + String(rc) + "): " + err));
+        return serverExitError(rc, err);
       }
       return null;
     }
@@ -352,33 +352,51 @@ function randomPort() {
   }
 }
 
-/** Runs the client only after the staged server has bound the listener. */
+/** Report the launched server's exit status and stderr instead of a backend-specific client error. */
+// local
+/** @param {bigint} rc @param {string} err */
+function serverExitError(rc, err) {
+  throw new Error(("Remote JIT server exited (rc=" + String(rc) + "): " + err));
+}
+
+/** Runs the client only after the staged server has bound the listener, reporting early server exits cleanly. */
 // local
 /** @param {string} compilerBin @param {string} td @param {Port} p1 @param {Port} p2 @caps (!actors !io !net !fs !exec !try) */
 function runDemo(compilerBin, td, p1, p2) {
   const srvLp = (td + "/srv.aln");
   const ready = (td + "/ready");
-  const _w = writeFile(srvLp, readFile("examples/remote_jit_tcp.aln"));
+  const _w = bytesWriteFile(readFile("examples/remote_jit_tcp.aln"), srvLp, 384n);
   const _l = nodeListen(2n, p2);
   const _bg = spawn(spawnSrv, [self(), compilerBin, srvLp, p1, ready]);
   const _wait = waitSrvReady(ready, (sysTimeNs() + 10000000000n));
-  const res = runClient(p1, p2);
-  const _srvDone = (() => {
+  const attempt = xaTry(
+    (() => {
+      return runClient(p1, p2);
+    })
+  );
+  {
     const __xar_msg = recvTimeout(2000n); // recv-match
     if (__xar_msg === null) {
-      return null;
+      null;
     } else {
       const __xar_m = __xar_msg[1];
       if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-        const _rc = head(__xar_m);
+        const rc = head(__xar_m);
         const _out = head(tail(__xar_m));
-        const _err = head(tail(tail(__xar_m)));
-        return true;
+        const err = head(tail(tail(__xar_m)));
+        if ((rc === 0n)) {
+          null;
+        } else {
+          serverExitError(rc, err);
+        }
       }
-      return null;
     }
-  })();
-  return res;
+  }
+  if (al_eq(al_at(attempt, 0n), sym("ok"))) {
+    return al_at(attempt, 1n);
+  } else {
+    throw new Error(al_at(attempt, 1n));
+  }
 }
 
 /** Orchestrates the two-process demo and removes its private staging directory on success or error. */
@@ -392,11 +410,13 @@ function demo(compilerBin) {
       return runDemo(compilerBin, td, p1, p2);
     })
   );
-  const _rm = sysExec(["/bin/rm", "-rf", "--", td], "");
-  if (al_eq(al_at(res, 0n), sym("ok"))) {
-    return al_at(res, 1n);
-  } else {
+  const cleanup = sysExec(["/bin/rm", "-rf", "--", td], "");
+  if ((!(al_eq(al_at(res, 0n), sym("ok"))))) {
     throw new Error(al_at(res, 1n));
+  } else if ((!(head(cleanup) === 0n))) {
+    throw new Error(("Could not remove remote JIT scratch directory: " + td));
+  } else {
+    return al_at(res, 1n);
   }
 }
 
