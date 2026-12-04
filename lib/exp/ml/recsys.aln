@@ -102,6 +102,51 @@
     (let ((dt (ten/tensor-dtype p)))
       (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt)))
 
+  ;; Returns the internal compute dtype of losses and norms: f32 for f16/bf16 (PyTorch opmath), else dt itself.
+  (def- opmath-dtype ((dt sym)) -> sym
+    (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt))
+
+  ;; Returns a list of k ones prepended onto acc (singleton broadcast dimensions).
+  (def- ones-list ((k i64) (acc (list i64))) -> (list i64)
+    (if (fx<= k 0)
+      acc
+      (ones-list (fx- k 1) (cons 1 acc))))
+
+  ;; Returns the RowWiseAdagrad accumulator shape of a parameter: (V, 1) for rank >= 2 tables, else its own shape.
+  (def- rowwise-acc-shape ((p ten/Tensor)) -> (list i64)
+    (let ((psh (ten/tensor-shape p)))
+      (if (fx>= (ten/tensor-rank p) 2)
+        (list (car psh) 1)
+        psh)))
+
+  ;; Averages squared gradients over every non-leading axis of a rank >= 2 table into (V, 1); elementwise below rank 2.
+  (def- rowwise-mean-sq ((g ten/Tensor)) -> ten/Tensor
+    (let* ((gsh (ten/tensor-shape g))
+           (r (ten/tensor-rank g))
+           (g-sq (ops/t-mul g g)))
+      (if (fx< r 2)
+        g-sq
+        (let ((cols (sh/shape-numel (cdr gsh))))
+          (cond
+            ;; Zero-width rows have no squared gradient to average (a mean over no elements would be NaN).
+            ((fx= cols 0) (ten/tensor-zeros (list (car gsh) 1) (ten/tensor-dtype g)))
+            ((fx= r 2) (ops/t-mean g-sq -1 t))
+            (t (ops/t-mean (ten/t-reshape (ten/t-contiguous g-sq) (list (car gsh) cols)) -1 t)))))))
+
+  ;; Reshapes a (V, 1) row accumulator to (V, 1, ..., 1) so it broadcasts per row against a rank >= 3 gradient.
+  (def- rowwise-broadcast ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+    (if (fx<= (ten/tensor-rank g) 2)
+      s
+      (ten/t-reshape (ten/t-contiguous s)
+                     (cons (car (ten/tensor-shape g)) (ones-list (fx- (ten/tensor-rank g) 1) '())))))
+
+  ;; Returns t iff every string in xs is distinct and absent from seen.
+  (def- distinct-strs-p ((xs (list str)) (seen (map str bool))) -> bool
+    (cond
+      ((null xs) t)
+      ((map-get-or seen (car xs) nil) nil)
+      (t (distinct-strs-p (cdr xs) (put seen (car xs) t)))))
+
   ;; Validates parameter and gradient shapes/dtypes and casts gradient to target accumulation dtype.
   (def- align-grad ((p ten/Tensor) (g ten/Tensor) (target-dt sym)) -> ten/Tensor
     (cond
@@ -206,6 +251,7 @@
     (jagged-bag-from-offsets (lengths-to-offsets-loop lengths 0 '(0)) values weights-opt))
 
   ;; Evaluates EmbeddingBag pooling (SUM or MEAN, with optional per-entry weights) with full reverse-mode AD.
+  ;; f16/bf16 tables pool and divide in f32 and round once, so a representable mean never overflows or drifts.
   (def embedding-bag-fwd ((table ten/Tensor) (bag JaggedBag) (mode sym)) -> ten/Tensor
     (let* ((tsh (ten/tensor-shape table))
            (dt (ten/tensor-dtype table))
@@ -241,17 +287,19 @@
         ((and (not (null w-opt)) (not (equal (ten/tensor-shape w-opt) (list n-vals 1))))
          (error "embedding-bag-fwd: bag weights must have shape (L, 1)"))
         (t
-         (let ((d (nth-i64 tsh 1)))
+         (let ((d (nth-i64 tsh 1))
+               (cdt (opmath-dtype dt)))
            (if (fx= n-vals 0)
              (ten/tensor-zeros (list b d) dt)
-             (let* ((gathered0 (ops/t-embedding table vals))
+             (let* ((gathered0 (cast-if-needed (ops/t-embedding table vals) cdt))
                     (gathered (if (null w-opt)
                                 gathered0
-                                (ops/t-mul gathered0 (cast-if-needed w-opt dt))))
-                    (summed (ops/t-scatter-add b bids gathered)))
-               (if (eq mode 'sum)
-                 summed
-                 (ops/t-div summed (cast-if-needed cnts dt))))))))))
+                                (ops/t-mul gathered0 (cast-if-needed w-opt cdt))))
+                    (summed (ops/t-scatter-add b bids gathered))
+                    (pooled (if (eq mode 'sum)
+                              summed
+                              (ops/t-div summed (cast-if-needed cnts cdt)))))
+               (cast-if-needed pooled dt))))))))
 
   ;; Evaluates a list of (feature-name . table-name) EmbeddingBag lookups into a feature-keyed map.
   (def- ebc-loop ((tables (map str ten/Tensor)) (pairs (list (pair str str)))
@@ -290,6 +338,7 @@
         (ops/t-min (ops/t-max x lo-t) hi-t))))
 
   ;; Numerically stable binary cross-entropy with logits supporting optional weights and 'mean/'sum/'none reduction.
+  ;; f16/bf16 inputs are computed and reduced in f32 (PyTorch opmath) and rounded once, so sums never overflow.
   (def bce-with-logits ((logits ten/Tensor) (targets ten/Tensor)
                         (weights-opt (? ten/Tensor)) (reduction sym)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype logits)))
@@ -304,26 +353,29 @@
         ((not (or (eq reduction 'mean) (eq reduction 'sum) (eq reduction 'none)))
          (error "bce-with-logits: reduction must be 'mean, 'sum, or 'none"))
         (t
-         (let* ((tgt (cast-if-needed targets dt))
-                (zero (ten/tensor-full '() dt 0.0))
-                (one (ten/tensor-full '() dt 1.0))
-                (half (ten/tensor-full '() dt 0.5))
-                (thresh (ten/tensor-full '() dt 1e-4))
-                (pos-part (ops/t-max logits zero))
-                (neg-abs (ops/t-neg (ops/t-abs logits)))
+         (let* ((cdt (opmath-dtype dt))
+                (x (cast-if-needed logits cdt))
+                (tgt (cast-if-needed targets cdt))
+                (zero (ten/tensor-full '() cdt 0.0))
+                (one (ten/tensor-full '() cdt 1.0))
+                (half (ten/tensor-full '() cdt 0.5))
+                (thresh (ten/tensor-full '() cdt 1e-4))
+                (pos-part (ops/t-max x zero))
+                (neg-abs (ops/t-neg (ops/t-abs x)))
                 (u (ops/t-exp neg-abs))
                 ;; Preserve small-tail log1p(u) accuracy (e.g. logit=20 -> exp(-20) != 0 in f32).
                 (log1p-small (ops/t-sub u (ops/t-mul half (ops/t-mul u u))))
                 (log1p-big (ops/t-log (ops/t-add one u)))
                 (log1p-term (ops/t-where (ops/t-lt u thresh) log1p-small log1p-big))
-                (raw (ops/t-add (ops/t-sub pos-part (ops/t-mul logits tgt)) log1p-term))
+                (raw (ops/t-add (ops/t-sub pos-part (ops/t-mul x tgt)) log1p-term))
                 (weighted (if (null weights-opt)
                             raw
-                            (ops/t-mul raw (cast-if-needed weights-opt dt)))))
-           (cond
-             ((eq reduction 'none) weighted)
-             ((eq reduction 'sum) (ops/t-sum weighted nil nil))
-             (t (ops/t-mean weighted nil nil))))))))
+                            (ops/t-mul raw (cast-if-needed weights-opt cdt))))
+                (reduced (cond
+                           ((eq reduction 'none) weighted)
+                           ((eq reduction 'sum) (ops/t-sum weighted nil nil))
+                           (t (ops/t-mean weighted nil nil)))))
+           (cast-if-needed reduced dt))))))
 
   ;; Computes RecSys Normalized Entropy (NE = weighted_bce / background_entropy).
   (def normalized-entropy ((logits ten/Tensor) (targets ten/Tensor)
@@ -331,32 +383,39 @@
     (cond
       ((or (not (f64> eps 0.0)) (not (f64< eps 0.5)))
        (error "normalized-entropy: eps must be in (0.0, 0.5)"))
+      ((not (float-dtype-p (ten/tensor-dtype logits)))
+       (error "normalized-entropy: logits must have floating-point dtype"))
       ((not (equal (ten/tensor-shape logits) (ten/tensor-shape targets)))
        (error "normalized-entropy: logits and targets shapes must match"))
       ((and (not (null weights-opt))
             (not (equal (ten/tensor-shape weights-opt) (ten/tensor-shape logits))))
        (error "normalized-entropy: weights shape must match logits shape"))
       (t
-       ;; Compute scalar entropy aggregates in f64 so small eps (e.g. 1e-12) never rounds 1-eps to 1.0 in f32.
+       ;; Compute every term and aggregate in f64 (like torchrec), so small eps (e.g. 1e-12) stays representable
+       ;; and f16/bf16 inputs never overflow or round the weight, label, and loss sums.
        (let* ((dt (ten/tensor-dtype logits))
-              (tgt (cast-if-needed targets dt))
+              (x64 (cast-if-needed logits 'f64))
+              (tgt (cast-if-needed targets 'f64))
               (w (if (null weights-opt)
-                   (ten/tensor-ones (ten/tensor-shape logits) dt)
-                   (cast-if-needed weights-opt dt)))
+                   (ten/tensor-ones (ten/tensor-shape logits) 'f64)
+                   (cast-if-needed weights-opt 'f64)))
               (eps64 (ten/tensor-scalar-f64 eps))
               (one64 (ten/tensor-scalar-f64 1.0))
-              (w-sum (ops/t-max (cast-if-needed (ops/t-sum w nil nil) 'f64) eps64))
-              (bce-sum (cast-if-needed (bce-with-logits logits tgt w 'sum) 'f64))
+              (w-sum (ops/t-max (ops/t-sum w nil nil) eps64))
+              (bce-sum (bce-with-logits x64 tgt w 'sum))
               (avg-bce (ops/t-div bce-sum w-sum))
-              (pos-sum (cast-if-needed (ops/t-sum (ops/t-mul w tgt) nil nil) 'f64))
-              (pos-rate (t-clamp (ops/t-div pos-sum w-sum) eps (f64- 1.0 eps)))
-              (one-m-p (ops/t-sub one64 pos-rate))
+              (pos-sum (ops/t-sum (ops/t-mul w tgt) nil nil))
+              (rate (ops/t-div pos-sum w-sum))
+              (pos-rate (t-clamp rate eps (f64- 1.0 eps)))
+              ;; Clamp 1 - rate itself: 1 - (1 - eps) is 0 when eps < 2^-53, which made all-positive labels NaN.
+              (one-m-p (t-clamp (ops/t-sub one64 rate) eps (f64- 1.0 eps)))
               (bg-ent (ops/t-neg (ops/t-add (ops/t-mul pos-rate (ops/t-log pos-rate))
                                             (ops/t-mul one-m-p (ops/t-log one-m-p)))))
               (ne64 (ops/t-div avg-bce (ops/t-max bg-ent eps64))))
          (cast-if-needed ne64 dt)))))
 
   ;; L2-normalizes x along its last dimension with safe finite gradients on zero vectors.
+  ;; f16/bf16 inputs are normalized in f32, so tiny, huge, or zero rows never underflow, overflow, or divide by 0.
   (def l2-normalize ((x ten/Tensor) (eps f64)) -> ten/Tensor
     (cond
       ((not (float-dtype-p (ten/tensor-dtype x)))
@@ -365,14 +424,16 @@
        (error "l2-normalize: eps must be positive"))
       (t
        (let* ((dt (ten/tensor-dtype x))
-              (zero (ten/tensor-full '() dt 0.0))
-              (one (ten/tensor-full '() dt 1.0))
-              (sq-sum (ops/t-sum (ops/t-mul x x) -1 t))
+              (cdt (opmath-dtype dt))
+              (xc (cast-if-needed x cdt))
+              (zero (ten/tensor-full '() cdt 0.0))
+              (one (ten/tensor-full '() cdt 1.0))
+              (sq-sum (ops/t-sum (ops/t-mul xc xc) -1 t))
               (pos-mask (ops/t-gt sq-sum zero))
               (sq-safe (ops/t-where pos-mask sq-sum one))
               (raw-norm (ops/t-where pos-mask (ops/t-sqrt sq-safe) zero))
-              (norm (ops/t-max raw-norm (ten/tensor-full '() dt eps))))
-         (ops/t-div x norm)))))
+              (norm (ops/t-max raw-norm (ten/tensor-full '() cdt eps))))
+         (cast-if-needed (ops/t-div xc norm) dt)))))
 
   ;; Applies a named scalar activation to tensor x.
   (def- apply-activation ((act sym) (x ten/Tensor)) -> ten/Tensor
@@ -441,22 +502,18 @@
   ;; RecSys optimizers: RowWiseAdagrad, Adagrad, and coupled-L2 Adam
   ;; ---------------------------------------------------------------------------
 
-  ;; Initializes RowWiseAdagrad state with a (V, 1) scalar accumulator per 2D embedding row.
+  ;; Initializes RowWiseAdagrad state: one (V, 1) accumulator per row of each rank >= 2 table, elementwise below rank 2.
   (def rowwise-adagrad-init ((params any) (init-acc f64)) -> AdagradState
-    (if (f64< init-acc 0.0)
+    (if (not (num/f64-ge init-acc 0.0))
       (error "rowwise-adagrad-init: init-acc must be non-negative")
       (let ((sums (ag/tree-map
                     (lambda ((p ten/Tensor)) -> ten/Tensor
-                      (let* ((psh (ten/tensor-shape p))
-                             (dt (accum-dtype p))
-                             (acc-sh (if (fx>= (ten/tensor-rank p) 2)
-                                       (list (car psh) 1)
-                                       psh)))
-                        (ten/tensor-full acc-sh dt init-acc)))
+                      (ten/tensor-full (rowwise-acc-shape p) (accum-dtype p) init-acc))
                     params)))
         (make-adagradstate 0 sums))))
 
-  ;; Performs one RowWiseAdagrad step (per-row mean squared gradient accumulator).
+  ;; Performs one RowWiseAdagrad step: each row's accumulator adds its mean squared gradient over all non-leading axes.
+  ;; Weight decay is coupled and dense (torch.optim.Adagrad style), so it also decays rows absent from the batch.
   (def rowwise-adagrad-step ((params any) (grads any) (state AdagradState)
                              (lr f64) (lr-decay f64) (weight-decay f64)
                              (eps f64)) -> (pair any AdagradState)
@@ -481,18 +538,16 @@
                              params grads))
                 (new-sums (ag/tree-map2
                             (lambda ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                              (let* ((dt (ten/tensor-dtype g))
-                                     (s0 (cast-if-needed s dt))
-                                     (g-sq (ops/t-mul g g))
-                                     (row-sq (if (fx>= (ten/tensor-rank g) 2)
-                                               (ops/t-mean g-sq -1 t)
-                                               g-sq)))
-                                (ops/t-add s0 row-sq)))
+                              (if (not (equal (ten/tensor-shape s) (rowwise-acc-shape g)))
+                                (error "rowwise-adagrad-step: accumulator shape must be (V, 1) for rank >= 2 parameters, else the parameter shape")
+                                (let* ((dt (ten/tensor-dtype g))
+                                       (s0 (cast-if-needed s dt)))
+                                  (ops/t-add s0 (rowwise-mean-sq g)))))
                             (adagradstate-sums state) eff-grads))
                 (step-delta (ag/tree-map2
                               (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor
                                 (let* ((dt (ten/tensor-dtype g))
-                                       (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps))))
+                                       (std (ops/t-add (ops/t-sqrt (rowwise-broadcast s1 g)) (ten/tensor-full '() dt eps))))
                                   (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g std))))
                               eff-grads new-sums))
                 (new-params (ag/tree-map2
@@ -505,7 +560,7 @@
 
   ;; Initializes elementwise Adagrad state with accumulators matching each parameter shape.
   (def adagrad-init ((params any) (init-acc f64)) -> AdagradState
-    (if (f64< init-acc 0.0)
+    (if (not (num/f64-ge init-acc 0.0))
       (error "adagrad-init: init-acc must be non-negative")
       (let ((sums (ag/tree-map
                     (lambda ((p ten/Tensor)) -> ten/Tensor
@@ -538,9 +593,11 @@
                              params grads))
                 (new-sums (ag/tree-map2
                             (lambda ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                              (let* ((dt (ten/tensor-dtype g))
-                                     (s0 (cast-if-needed s dt)))
-                                (ops/t-add s0 (ops/t-mul g g))))
+                              (if (not (equal (ten/tensor-shape s) (ten/tensor-shape g)))
+                                (error "adagrad-step: accumulator shape must match the parameter shape")
+                                (let* ((dt (ten/tensor-dtype g))
+                                       (s0 (cast-if-needed s dt)))
+                                  (ops/t-add s0 (ops/t-mul g g)))))
                             (adagradstate-sums state) eff-grads))
                 (step-delta (ag/tree-map2
                               (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor
@@ -616,6 +673,8 @@
         ((null tnames) (error "dlrm: at least one sparse table is required"))
         ((not (fx= (len tnames) (len tsizes)))
          (error "dlrm: table-names and table-sizes must have equal length"))
+        ((not (distinct-strs-p tnames (map)))
+         (error "dlrm: table-names must be unique"))
         ((null dlayers) (error "dlrm: dense-arch-layers must be non-empty"))
         ((not (fx= (last-i64 dlayers) d))
          (error "dlrm: final dense-arch layer size must equal embedding-dim"))
@@ -722,9 +781,35 @@
   ;; Two-Tower Early-Stage Ranker (ESR)
   ;; ---------------------------------------------------------------------------
 
+  ;; Validates EsrCfg dims, table specs (names unique across both towers), tower layers, logit scale, and pooling mode.
+  (def- validate-esr-cfg ((cfg EsrCfg)) -> bool
+    (let* ((u-names (esrcfg-user-table-names cfg))
+           (i-names (esrcfg-item-table-names cfg))
+           (scale (esrcfg-logit-scale-init cfg))
+           (pmode (esrcfg-pooling-mode cfg)))
+      (cond
+        ((fx<= (esrcfg-embedding-dim cfg) 0) (error "esr: embedding-dim must be positive"))
+        ((fx<= (esrcfg-tower-out-dim cfg) 0) (error "esr: tower-out-dim must be positive"))
+        ((or (fx< (esrcfg-user-dense-dim cfg) 0) (fx< (esrcfg-item-dense-dim cfg) 0))
+         (error "esr: user-dense-dim and item-dense-dim must be non-negative"))
+        ((not (fx= (len u-names) (len (esrcfg-user-table-sizes cfg))))
+         (error "esr: user-table-names and user-table-sizes must have equal length"))
+        ((not (fx= (len i-names) (len (esrcfg-item-table-sizes cfg))))
+         (error "esr: item-table-names and item-table-sizes must have equal length"))
+        ((not (distinct-strs-p (append u-names i-names) (map)))
+         (error "esr: table names must be unique across the user and item towers"))
+        ((or (null (esrcfg-user-mlp-layers cfg)) (null (esrcfg-item-mlp-layers cfg)))
+         (error "esr: user-mlp-layers and item-mlp-layers must be non-empty"))
+        ((not (and (num/f64-finite-p scale) (f64> scale 0.0)))
+         (error "esr: logit-scale-init must be finite and positive"))
+        ((not (or (eq pmode 'sum) (eq pmode 'mean)))
+         (error "esr: pooling-mode must be 'sum or 'mean"))
+        (t t))))
+
   ;; Initializes a Two-Tower ESR parameter PyTree split into "sparse" and "dense".
   (def init-esr ((cfg EsrCfg) (key (pair i64 i64))) -> (map str (map str ten/Tensor))
-    (let* ((d (esrcfg-embedding-dim cfg))
+    (let* ((_ (validate-esr-cfg cfg))
+           (d (esrcfg-embedding-dim cfg))
            (out-d (esrcfg-tower-out-dim cfg))
            (u-names (esrcfg-user-table-names cfg))
            (i-names (esrcfg-item-table-names cfg))

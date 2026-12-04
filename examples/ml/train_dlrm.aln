@@ -1,6 +1,7 @@
 ;;; examples/ml/train_dlrm.aln -- Train a DLRM RecSys model with RowWiseAdagrad + Adam + safetensors
 ;;; Run from repo root:
-;;;   ./build/alien -O1 --lib-dir lib --file examples/ml/train_dlrm.aln --run main
+;;;   ./build/alien-run ./examples/ml/train_dlrm.aln
+;;;   ./build/alien -O1 --lib-dir lib --file examples/ml/train_dlrm.aln --run xa-cli-main
 ;;; Render as Python:
 ;;;   ./build/alien-render --lang py examples/ml/train_dlrm.aln
 
@@ -54,14 +55,15 @@
            (host-t (ten/tensor-from-f32-list (ten/tensor-shape rt-t) vals)))
       (put (download-map! sess m (cdr ks)) k host-t))))
 
-;; Uploads a JaggedBag's index and count tensors to sess.
+;; Uploads a JaggedBag's index, count, and (when present) per-entry weight tensors to sess.
 (def upload-bag! (sess bag) (!io !fs !fs-ro !net !try)
-  (rec/make-jaggedbag
-    (rec/jaggedbag-batch-size bag)
-    (unwrap "up-v" (xrt/ml-upload-tensor! sess (rec/jaggedbag-values bag)))
-    (unwrap "up-b" (xrt/ml-upload-tensor! sess (rec/jaggedbag-bag-ids bag)))
-    (unwrap "up-c" (xrt/ml-upload-tensor! sess (rec/jaggedbag-counts bag)))
-    nil))
+  (let ((w (rec/jaggedbag-weights bag)))
+    (rec/make-jaggedbag
+      (rec/jaggedbag-batch-size bag)
+      (unwrap "up-v" (xrt/ml-upload-tensor! sess (rec/jaggedbag-values bag)))
+      (unwrap "up-b" (xrt/ml-upload-tensor! sess (rec/jaggedbag-bag-ids bag)))
+      (unwrap "up-c" (xrt/ml-upload-tensor! sess (rec/jaggedbag-counts bag)))
+      (if (null w) nil (unwrap "up-w" (xrt/ml-upload-tensor! sess w))))))
 
 ;; Executes one DLRM step using RowWiseAdagrad for sparse tables and Adam for dense MLPs.
 (def train-step! (sess cfg sp-ks dn-ks params sp-opt dn-opt dense-x bags labels triu-idx) (!io !fs !fs-ro !net !try)
@@ -177,3 +179,7 @@
     (if (and (eq (at run-res 0) 'ok) (at run-res 1))
       (progn (print "TRAIN_DLRM_OK") 0)
       (error (cat "TRAIN_DLRM_FAILED: " (format-sexp run-res))))))
+
+;; alien-run entrypoint, so `./build/alien-run ./examples/ml/train_dlrm.aln` really trains the model.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

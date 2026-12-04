@@ -1,11 +1,13 @@
 ;;; tests/ml/m9_recsys_dlrm_test.aln -- M9 RecSys & DLRM/ESR PyTorch parity, GPU PTX, and runtime test suite
 ;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_recsys_dlrm_test.aln --run main
+;;;   build/alien-run tests/ml/m9_recsys_dlrm_test.aln
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_recsys_dlrm_test.aln --run xa-cli-main
 
 (import exp.sjson :as sjson)
 (import exp.str :as strx)
 (import exp.sh :as sh)
 (import exp.ml.num :as num)
+(import exp.ml.philox :as ph)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.tensor :as ten)
 (import exp.ml.ops :as ops)
@@ -588,6 +590,7 @@
          (ptx-out (sim/buf-f32-to-list (get (cadr ptx-res) "out")))
          (tmpdir (sh/mktemp-dir "m9-ptxas"))
          (env-ptxas (sh/getenv "ALIEN_ML_PTXAS"))
+         (env-set (and (stringp env-ptxas) (fx> (len env-ptxas) 0)))
          (path-ptxas (sh/which "ptxas"))
          (usr-ptxas "/usr/local/cuda/bin/ptxas")
          (c12 "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas")
@@ -600,6 +603,9 @@
             (xa-try
               (lambda ()
                 (cond
+                  ;; An explicit override must never silently fall back to another ptxas (or to SKIP).
+                  ((and env-set (not (exe-exists-p env-ptxas)))
+                   (error (cat "ALIEN_ML_PTXAS is set but is not an executable file: " (str env-ptxas))))
                   ((exe-exists-p env-ptxas)
                    (progn
                      (check-ptxas-one env-ptxas "env" "sm_80" tmpdir ptx-80)
@@ -716,6 +722,151 @@
     (assert-true "ptx-rev-errflag" (not (fx= (car ptx-rev) 0)))
     (print "  [OK] T6 Adversarial regressions (zero-L2 grad, NE f64/eps, BCE tail, shape guards, EBC, Adagrad, GPU OOB)")))
 
+;; ---------------------------------------------------------------------------
+;; T7: Round-17 regressions (half-precision accumulation, rank-3 RowWiseAdagrad, optimizer state and config guards)
+;; ---------------------------------------------------------------------------
+
+;; Returns n copies of x prepended onto acc.
+(def repeat-list (x n acc)
+  (if (fx<= n 0) acc (repeat-list x (fx- n 1) (cons x acc))))
+
+;; Returns n values alternating a, b, a, ... (starting with a).
+(def alt-list (n a b acc)
+  (if (fx<= n 0) (reverse acc) (alt-list (fx- n 1) b a (cons a acc))))
+
+;; Evaluates a pure Tensor to a flat host list.
+(def ev-list (x)
+  (ten/tensor-to-list (ten/ml-eval-pure x)))
+
+;; Asserts that an xa-try result is an error whose message contains needle.
+(def assert-err-msg (name res needle)
+  (if (and (eq (at res 0) 'err) (strx/contains (str (at res 1)) needle))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected an error containing \"" needle "\", got " (format-sexp res)))))
+
+;; Builds a small EsrCfg with the given embedding dim, tower tables, logit scale, and pooling mode.
+(def r17-esr-cfg (d u-names i-names u-sizes i-sizes scale mode)
+  (rec/make-esrcfg d 3 2 2 u-names i-names u-sizes i-sizes '(4) '(4) scale mode))
+
+;; Verifies f32 accumulation for f16/bf16 EmbeddingBag/BCE/NE/L2, rank-3 RowWiseAdagrad, and state/config guards.
+(def test-r17-regressions () (!io !try)
+  (let* (;; 1. f16/bf16 EmbeddingBag over 3000 duplicate ids (pure scatter-add used to stick at 2048 / 256)
+         (n 3000)
+         (dup-bag (rec/jagged-bag-from-offsets (list 0 n) (repeat-list 0 n nil) nil))
+         (tbl32 (ten/tensor-from-f32-list '(2 2) '(1.0 0.0009765625 3.0 0.25)))
+         (t16 (ops/t-cast tbl32 'f16))
+         (tb16 (ops/t-cast tbl32 'bf16))
+         (_ (assert-allclose "r17-eb-f16-sum" (ev-list (rec/embedding-bag-fwd t16 dup-bag 'sum)) '(3000.0 2.9296875) 0.0 0.0))
+         (_ (assert-allclose "r17-eb-f16-mean" (ev-list (rec/embedding-bag-fwd t16 dup-bag 'mean)) '(1.0 0.0009765625) 0.0 0.0))
+         (_ (assert-allclose "r17-eb-bf16-sum" (ev-list (rec/embedding-bag-fwd tb16 dup-bag 'sum)) '(3008.0 2.9375) 0.0 0.0))
+         (_ (assert-allclose "r17-eb-bf16-mean" (ev-list (rec/embedding-bag-fwd tb16 dup-bag 'mean)) '(1.0 0.0009765625) 0.0 0.0))
+         ;; f16 MEAN pools and divides in f32: 3000 x 30.0 used to overflow to inf, 2049 x 30.0 gave 30.015625
+         (t30 (ops/t-cast (ten/tensor-from-f32-list '(1 2) '(30.0 0.5)) 'f16))
+         (_ (assert-allclose "r17-eb-f16-mean-no-overflow" (ev-list (rec/embedding-bag-fwd t30 dup-bag 'mean)) '(30.0 0.5) 0.0 0.0))
+         (bag2049 (rec/jagged-bag-from-offsets (list 0 2049) (repeat-list 0 2049 nil) nil))
+         (_ (assert-allclose "r17-eb-f16-mean-count" (ev-list (rec/embedding-bag-fwd t30 bag2049 'mean)) '(30.0 0.5) 0.0 0.0))
+         ;; Pure f16/bf16 scatter-add itself accumulates in f32 and rounds once (runtime SCATTER_ADD semantics)
+         (ones16 (ops/t-cast (ten/tensor-ones (list n 2) 'f32) 'f16))
+         (_ (assert-allclose "r17-scatter-add-f16" (ev-list (ops/t-scatter-add 1 (ten/tensor-from-i64-list (list n) (repeat-list 0 n nil)) ones16))
+                             '(3000.0 3000.0) 0.0 0.0))
+         ;; 2. f16 embedding backward with duplicate ids (gather VJP scatter-add) also accumulates in f32
+         (g16 (cdr (ag/value-and-grad
+                     (lambda (tb) (ops/t-sum (ops/t-cast (rec/embedding-bag-fwd tb dup-bag 'sum) 'f32) nil nil))
+                     t16)))
+         (_ (assert-allclose "r17-eb-f16-grad" (ev-list g16) '(3000.0 3000.0 0.0 0.0) 0.0 0.0))
+         ;; 3. RowWiseAdagrad on rank-3 tables keeps the (V, 1) state and averages each whole row
+         (p3 (put (make-map) "t" (ten/tensor-ones '(2 2 3) 'f32)))
+         (g3 (put (make-map) "t" (ten/tensor-from-f32-list '(2 2 3) '(1.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+         (u3 (rec/rowwise-adagrad-step p3 g3 (rec/rowwise-adagrad-init p3 0.0) 0.1 0.0 0.0 1e-10))
+         (s3 (get (rec/adagradstate-sums (cdr u3)) "t"))
+         (_ (assert-true "r17-rw3-state-shape" (equal (ten/tensor-shape s3) '(2 1))))
+         (_ (assert-allclose "r17-rw3-state" (ev-list s3) '(0.5 0.0) 1e-6 1e-7))
+         (_ (assert-allclose "r17-rw3-param" (ev-list (get (car u3) "t"))
+                             '(0.8585786 0.8585786 0.8585786 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0) 1e-6 1e-6))
+         (p4 (put (make-map) "t" (ten/tensor-ones '(4 2 3) 'f32)))
+         (u4 (rec/rowwise-adagrad-step p4 p4 (rec/rowwise-adagrad-init p4 0.0) 0.1 0.0 0.0 1e-10))
+         (_ (assert-true "r17-rw3-v-ne-a-shape" (equal (ten/tensor-shape (get (rec/adagradstate-sums (cdr u4)) "t")) '(4 1))))
+         (_ (assert-allclose "r17-rw3-v-ne-a-param" (ev-list (get (car u4) "t")) (repeat-list 0.9 24 nil) 1e-6 1e-6))
+         ;; Zero-width (V, 0) tables used to poison the accumulator with NaN (mean over no elements)
+         (p0w (put (make-map) "t" (ten/tensor-zeros '(3 0) 'f32)))
+         (u0w (rec/rowwise-adagrad-step p0w p0w (rec/rowwise-adagrad-init p0w 0.0) 0.1 0.0 0.0 1e-10))
+         (_ (assert-allclose "r17-rw-zero-width-state" (ev-list (get (rec/adagradstate-sums (cdr u0w)) "t")) '(0.0 0.0 0.0) 0.0 0.0))
+         ;; 4. Mismatched optimizer states and NaN init-acc are rejected instead of silently broadcasting
+         (p2 (put (make-map) "t" (ten/tensor-ones '(3 2) 'f32)))
+         (nan (f64/ 0.0 0.0))
+         (_ (assert-err-msg "r17-adagrad-with-rowwise-state"
+                            (xa-try (lambda () (rec/adagrad-step p2 p2 (rec/rowwise-adagrad-init p2 0.0) 0.1 0.0 0.0 1e-10)))
+                            "accumulator shape"))
+         (_ (assert-err-msg "r17-rowwise-with-adagrad-state"
+                            (xa-try (lambda () (rec/rowwise-adagrad-step p2 p2 (rec/adagrad-init p2 0.0) 0.1 0.0 0.0 1e-10)))
+                            "accumulator shape"))
+         (_ (assert-err-msg "r17-rowwise-init-nan" (xa-try (lambda () (rec/rowwise-adagrad-init p2 nan))) "init-acc"))
+         (_ (assert-err-msg "r17-adagrad-init-nan" (xa-try (lambda () (rec/adagrad-init p2 nan))) "init-acc"))
+         ;; 5. f16 BCE mean, weighted NE, and L2 normalize (sums used to overflow to inf / 0, eps rounded to 0)
+         (bad-x (ten/tensor-from-f32-list '(100) (alt-list 100 1000.0 -1000.0 nil)))
+         (bad-y (ten/tensor-from-f32-list '(100) (alt-list 100 0.0 1.0 nil)))
+         (_ (assert-allclose "r17-bce-f16-mean"
+                             (ev-list (rec/bce-with-logits (ops/t-cast bad-x 'f16) (ops/t-cast bad-y 'f16) nil 'mean))
+                             '(1000.0) 0.0 0.0))
+         (x70 (ten/tensor-zeros '(70) 'f32))
+         (y70 (ten/tensor-from-f32-list '(70) (alt-list 70 1.0 0.0 nil)))
+         (w70 (ten/tensor-full '(70) 'f32 1000.0))
+         (_ (assert-allclose "r17-ne-f16-weighted"
+                             (ev-list (rec/normalized-entropy (ops/t-cast x70 'f16) (ops/t-cast y70 'f16) (ops/t-cast w70 'f16) 1e-7))
+                             (ev-list (rec/normalized-entropy x70 y70 w70 1e-7)) 1e-3 0.0))
+         ;; NE with eps < 2^-53: all-positive labels used to give NaN (1 - (1 - eps) == 0) while all-negative was finite
+         (ne-pos17 (ev-list (rec/normalized-entropy (ten/tensor-zeros '(2) 'f32) (ten/tensor-ones '(2) 'f32) nil 1e-17)))
+         (ne-neg17 (ev-list (rec/normalized-entropy (ten/tensor-zeros '(2) 'f32) (ten/tensor-zeros '(2) 'f32) nil 1e-17)))
+         (_ (assert-true "r17-ne-tiny-eps-finite" (num/f64-finite-p (car ne-pos17))))
+         (_ (assert-allclose "r17-ne-tiny-eps-symmetric" ne-pos17 ne-neg17 0.0 0.0))
+         (_ (assert-allclose "r17-l2-f16"
+                             (ev-list (rec/l2-normalize (ops/t-cast (ten/tensor-from-f32-list '(3 2) '(0.0 0.0 0.0001 0.0001 300.0 400.0)) 'f16) 1e-12))
+                             '(0.0 0.0 0.70703125 0.70703125 0.60009765625 0.7998046875) 0.0 0.0))
+         ;; 6. ESR / DLRM configs that silently produced NaN / -inf scales or overwrote tables are rejected
+         (key (ph/rng-key 1 1))
+         (_ (assert-err-msg "r17-esr-scale-0" (xa-try (lambda () (rec/init-esr (r17-esr-cfg 4 '("u0") '("i0") '(3) '(3) 0.0 'sum) key))) "logit-scale-init"))
+         (_ (assert-err-msg "r17-esr-scale-neg" (xa-try (lambda () (rec/init-esr (r17-esr-cfg 4 '("u0") '("i0") '(3) '(3) -1.0 'sum) key))) "logit-scale-init"))
+         (_ (assert-err-msg "r17-esr-scale-nan" (xa-try (lambda () (rec/init-esr (r17-esr-cfg 4 '("u0") '("i0") '(3) '(3) nan 'sum) key))) "logit-scale-init"))
+         (_ (assert-err-msg "r17-esr-shared-name" (xa-try (lambda () (rec/init-esr (r17-esr-cfg 4 '("x") '("x") '(3) '(9) 1.0 'sum) key))) "unique"))
+         (_ (assert-err-msg "r17-esr-size-len" (xa-try (lambda () (rec/init-esr (r17-esr-cfg 4 '("u0" "u1") '("i0") '(3) '(3) 1.0 'sum) key))) "equal length"))
+         (_ (assert-err-msg "r17-esr-pool-max" (xa-try (lambda () (rec/init-esr (r17-esr-cfg 4 '("u0") '("i0") '(3) '(3) 1.0 'max) key))) "pooling-mode"))
+         (_ (assert-err-msg "r17-esr-dim-0" (xa-try (lambda () (rec/init-esr (r17-esr-cfg 0 '("u0") '("i0") '(3) '(3) 1.0 'sum) key))) "embedding-dim"))
+         (_ (assert-err-msg "r17-dlrm-dup-name"
+                            (xa-try (lambda () (rec/init-dlrm (rec/make-dlrmcfg 2 2 '("a" "a") '(3 5) '(2) '(1) 'sum) key)))
+                            "unique"))
+         (esr-ok (rec/init-esr (r17-esr-cfg 4 '("u0") '("i0") '(3) '(3) 10.0 'sum) key)))
+    (assert-true "r17-esr-valid-init" (equal (ten/tensor-shape (get (get esr-ok "sparse") "u0")) '(3 4)))
+    (print "  [OK] T7 R17 regressions (f16/bf16 EB/BCE/NE/L2 f32 accumulation, NE tiny eps, rank-3 RowWiseAdagrad, state & config guards)")))
+
+;; Verifies runtime f16 EmbeddingBag and raw scatter-add over 3000 duplicate ids equal the pure evaluator bit-for-bit.
+(def test-r17-rt-half-parity! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((n 3000)
+         (bag (rec/jagged-bag-from-offsets (list 0 n) (repeat-list 0 n nil) nil))
+         (tbl (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(30.0 0.0009765625 3.0 0.25)) 'f16))
+         (idx (ten/tensor-from-i64-list (list n) (repeat-list 0 n nil)))
+         (src (ops/t-cast (ten/tensor-ones (list n 2) 'f32) 'f16))
+         (rt-tbl (assert-ok "r17-up-tbl" (xrt/ml-upload-tensor! sess tbl)))
+         (rt-idx (assert-ok "r17-up-idx" (xrt/ml-upload-tensor! sess idx)))
+         (rt-src (assert-ok "r17-up-src" (xrt/ml-upload-tensor! sess src)))
+         (rt-bag (upload-bag! sess bag))
+         (outs (assert-ok "r17-rt-run" (xrt/ml-run! sess (list (rec/embedding-bag-fwd rt-tbl rt-bag 'sum)
+                                                                (rec/embedding-bag-fwd rt-tbl rt-bag 'mean)
+                                                                (ops/t-scatter-add 1 rt-idx rt-src))
+                                                      nil)))
+         (rt-sum (assert-ok "r17-dl-sum" (xrt/ml-to-host-list! sess (car outs))))
+         (rt-mean (assert-ok "r17-dl-mean" (xrt/ml-to-host-list! sess (cadr outs))))
+         (rt-sa (assert-ok "r17-dl-sa" (xrt/ml-to-host-list! sess (car (cddr outs)))))
+         (_f1 (assert-ok "r17-free-sum" (rt/rt-free sess (ten/tensor-rt-handle (car outs)))))
+         (_f2 (assert-ok "r17-free-mean" (rt/rt-free sess (ten/tensor-rt-handle (cadr outs)))))
+         (_f3 (assert-ok "r17-free-sa" (rt/rt-free sess (ten/tensor-rt-handle (car (cddr outs)))))))
+    (f32-bits-equal-loop "r17-rt-f16-sum" rt-sum (ev-list (rec/embedding-bag-fwd tbl bag 'sum)) 0)
+    (f32-bits-equal-loop "r17-rt-f16-mean" rt-mean (ev-list (rec/embedding-bag-fwd tbl bag 'mean)) 0)
+    (f32-bits-equal-loop "r17-rt-f16-scatter-add" rt-sa (ev-list (ops/t-scatter-add 1 idx src)) 0)
+    (f32-bits-equal-loop "r17-rt-f16-sum-overflows" rt-sum (list (num/f64-inf) 2.9296875) 0)
+    (assert-allclose "r17-rt-f16-mean-exact" rt-mean '(30.0 0.0009765625) 0.0 0.0)
+    (assert-allclose "r17-rt-f16-scatter-add-exact" rt-sa '(3000.0 3000.0) 0.0 0.0)
+    (print "  [OK] T7 R17 runtime f16 EmbeddingBag + scatter-add (3000 duplicate ids) == pure evaluator")))
+
 ;; Runs all M9 RecSys / DLRM / ESR parity and GPU PTX verification tests.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((raw (read-file "tests/ml/fixtures/m9_recsys_golden.json"))
@@ -728,10 +879,16 @@
                    (lambda ()
                      (test-dlrm-parity! sess golden)
                      (test-esr-parity! sess golden)
+                     (test-r17-rt-half-parity! sess)
                      t)))
          (_stop (rt/rt-stop sess))
          (_chk (if (eq (at rt-res 0) 'ok) t (error (cat "rt-tests failed: " (str (at rt-res 1))))))
          (_t5 (test-gpu-embedding-bag-ptx golden))
-         (_t6 (test-adversarial-regressions)))
+         (_t6 (test-adversarial-regressions))
+         (_t7 (test-r17-regressions)))
     (print "M9_RECSYS_DLRM_OK")
     0))
+
+;; alien-run entrypoint, so `build/alien-run tests/ml/m9_recsys_dlrm_test.aln` really runs the whole suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

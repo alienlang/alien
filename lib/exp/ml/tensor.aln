@@ -786,16 +786,27 @@
           (scatter-add-loop idx-pv src-pv rows cols dt (fx+ i 1) n
                             (scatter-add-row src-pv (fx* i cols) (fx* r cols) dt 0 cols dst))))))
 
+  ;; Rounds each of the first n accumulator elements of pv to dtype dt, narrowing f32 scatter-add sums to f16/bf16.
+  (def- round-pvec-loop ((dt sym) (pv any) (i i64) (n i64) (dst any)) -> any
+    (if (fx>= i n)
+      dst
+      (round-pvec-loop dt pv (fx+ i 1) n (pvec-push dst (round-float-dtype dt (to-f64 (pvec-ref pv i)))))))
+
   ;; Evaluates scatter-add(idx, src) into an output of shape (rows, cols).
+  ;; f16/bf16 sources accumulate in f32 and round once per element, exactly like the runtime SCATTER_ADD.
   (def- eval-scatter-add ((idx Tensor) (src Tensor) (rows i64)) -> any
     (let* ((idx-pv (ensure-pure-contiguous-vec idx))
            (src-pv (ensure-pure-contiguous-vec src))
            (dt (tensor-dtype src))
+           (half-p (or (eq dt 'f16) (eq dt 'bf16)))
            (n (tensor-numel idx))
            (cols (sh/shape-numel (list-drop-i64 (tensor-shape src) (tensor-rank idx))))
            (zero (if (float-dtype-p dt) 0.0 0))
-           (init (fill-pvec-loop (fx* rows cols) zero (pvec-empty))))
-      (scatter-add-loop idx-pv src-pv rows cols dt 0 n init)))
+           (init (fill-pvec-loop (fx* rows cols) zero (pvec-empty)))
+           (acc (scatter-add-loop idx-pv src-pv rows cols (if half-p 'f32 dt) 0 n init)))
+      (if half-p
+        (round-pvec-loop dt acc 0 (fx* rows cols) (pvec-empty))
+        acc)))
 
   ;; Copies count contiguous elements from src-pv starting at off into dst.
   (def- copy-chunk-loop ((src-pv any) (off i64) (i i64) (count i64) (dst any)) -> any

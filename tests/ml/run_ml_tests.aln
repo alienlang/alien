@@ -130,13 +130,21 @@
 (def ml-modes ()
   (list 'o1 'o2 'o1gc))
 
-;; Run file's main in every mode of modes with optional extra flags, requiring marker.
-(def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)
+;; Return the function to --run for an ML suite or example: xa-cli-main when the file defines one (the CLI refuses
+;; --run main for such files, since xa-cli-main owns argv and ignores --call), else main.
+(def suite-entry-fn (repo-dir file) !fs-ro
+  (let ((path (sh/path-join repo-dir file)))
+    (if (and (sh/file-p path) (s/contains (read-file path) "\n(def xa-cli-main "))
+      "xa-cli-main"
+      "main")))
+
+;; Run file's entry function (see suite-entry-fn) in every mode of modes with optional extra flags, requiring marker.
+(def run-modes (repo-dir alien label file extra marker modes tally) (!io !fs-ro !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
            (argv (append (cons alien (mode-flags m))
-                         (append extra (list "--lib-dir" "lib" "--file" file "--run" "main")))))
+                         (append extra (list "--lib-dir" "lib" "--file" file "--run" (suite-entry-fn repo-dir file))))))
       (run-modes repo-dir alien label file extra marker (cdr modes)
                  (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
 
@@ -674,7 +682,8 @@
         (ml-modes))
       (run-marker-check repo-dir
         "m9 example (examples/ml/train_dlrm.aln)"
-        (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/train_dlrm.aln" "--run" "main")
+        (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/train_dlrm.aln"
+              "--run" (suite-entry-fn repo-dir "examples/ml/train_dlrm.aln"))
         nil
         "TRAIN_DLRM_OK"))))
 
@@ -846,7 +855,7 @@
                      "marker" marker)
                 (tally-fail tally))))
       (let* ((start (sys-time-ns))
-             (argv (list alien "-O1" "--lib-dir" "lib" "--file" rel-file "--run" "main"))
+             (argv (list alien "-O1" "--lib-dir" "lib" "--file" rel-file "--run" (suite-entry-fn repo-dir rel-file)))
              (res (sh/exec-in-dir repo-dir env-pairs argv ""))
              (ms (fx/ (fx- (sys-time-ns) start) 1000000))
              (rc (at res 0))
