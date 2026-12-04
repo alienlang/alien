@@ -30,7 +30,9 @@
           rt-kernel-load rt-kernel-load-arch rt-kernel-launch rt-batch-run
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
-          rt-reduce-axis rt-gather rt-scatter-add)
+          rt-reduce-axis rt-gather rt-scatter-add
+          rt-epoch-keep! rt-quant-pack-w! rt-quant-pack-s! rt-qgemm!
+          rt-kv-pool-alloc! rt-kv-pool-apply! rt-paged-attn!)
 
   ;; ---------------------------------------------------------------------------
   ;; Session struct and pure formatting/parsing helpers
@@ -1316,4 +1318,108 @@
   (def rt-dist-destroy ((sess RtSession)
                         (pg-id i64)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess (cat "DIST_DESTROY " (str pg-id)))))
-      (if (eq (car r) 'err) r (cons 'ok t)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; M9 inference verbs: root-epoch pinning, quantization, QGEMM, paged KV pool
+  ;; ---------------------------------------------------------------------------
+
+  ;; Promotes valid live handle h to root epoch 0 so EPOCH_POP never frees it.
+  (def rt-epoch-keep! ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (rt-rpc sess (cat "EPOCH_KEEP " (str h)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Quantizes f32 weight matrix src-h [n, k] into packed u8 weights for scheme (q8_0 or q4_g*).
+  (def rt-quant-pack-w! ((sess RtSession)
+                         (scheme sym)
+                         (src-h i64)
+                         (n i64)
+                         (k i64)
+                         (group-size i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt-rpc-i64 sess
+                (cat "QUANT_PACK_W " (symbol-to-string scheme) " "
+                     (str src-h) " " (str n) " " (str k) " " (str group-size))
+                "rt-quant-pack-w!"))
+
+  ;; Extracts deterministic f32 quantization scales for f32 weight matrix src-h [n, k].
+  (def rt-quant-pack-s! ((sess RtSession)
+                         (scheme sym)
+                         (src-h i64)
+                         (n i64)
+                         (k i64)
+                         (group-size i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt-rpc-i64 sess
+                (cat "QUANT_PACK_S " (symbol-to-string scheme) " "
+                     (str src-h) " " (str n) " " (str k) " " (str group-size))
+                "rt-quant-pack-s!"))
+
+  ;; Computes quantized matrix multiply C = A @ dequant(QW, S)^T for mode (q8_0, q8_vnni, q4_g*).
+  (def rt-qgemm! ((sess RtSession)
+                  (mode sym)
+                  (a-h i64)
+                  (qw-h i64)
+                  (s-h i64)
+                  (m i64)
+                  (n i64)
+                  (k i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt-rpc-i64 sess
+                (cat "QGEMM " (symbol-to-string mode) " "
+                     (str a-h) " " (str qw-h) " " (str s-h) " "
+                     (str m) " " (str n) " " (str k))
+                "rt-qgemm!"))
+
+  ;; Allocates a zeroed root-epoch KV pool slot [num-blocks, n-kv-heads, block-size, head-dim].
+  (def rt-kv-pool-alloc! ((sess RtSession)
+                          (dtype sym)
+                          (num-blocks i64)
+                          (n-kv-heads i64)
+                          (block-size i64)
+                          (head-dim i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt-rpc-i64 sess
+                (cat "KV_POOL_ALLOC " (symbol-to-string dtype) " "
+                     (str num-blocks) " " (str n-kv-heads) " "
+                     (str block-size) " " (str head-dim))
+                "rt-kv-pool-alloc!"))
+
+  ;; Atomically applies CoW block copies and ragged token scatter writes to k-pool-h and v-pool-h.
+  (def rt-kv-pool-apply! ((sess RtSession)
+                          (k-pool-h i64)
+                          (v-pool-h i64)
+                          (copy-ops-h i64)
+                          (num-copies i64)
+                          (k-new-h i64)
+                          (v-new-h i64)
+                          (slot-map-h i64)
+                          (num-tokens i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (rt-rpc sess
+                     (cat "KV_POOL_APPLY "
+                          (str k-pool-h) " " (str v-pool-h) " "
+                          (str copy-ops-h) " " (str num-copies) " "
+                          (str k-new-h) " " (str v-new-h) " "
+                          (str slot-map-h) " " (str num-tokens)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Runs unified ragged GQA FlashAttention-2 online softmax over paged K/V pools.
+  (def rt-paged-attn! ((sess RtSession)
+                       (q-h i64)
+                       (k-pool-h i64)
+                       (v-pool-h i64)
+                       (bt-h i64)
+                       (qlens-h i64)
+                       (seqlens-h i64)
+                       (batch i64)
+                       (n-heads i64)
+                       (n-kv-heads i64)
+                       (max-blocks i64)
+                       (causal-p bool)
+                       (scale f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rs (format-scalar-val "f32" scale)))
+      (if (eq (car rs) 'err)
+        rs
+        (rt-rpc-i64 sess
+                    (cat "PAGED_ATTN "
+                         (str q-h) " " (str k-pool-h) " " (str v-pool-h) " "
+                         (str bt-h) " " (str qlens-h) " " (str seqlens-h) " "
+                         (str batch) " " (str n-heads) " " (str n-kv-heads) " "
+                         (str max-blocks) " " (bool-flag causal-p) " " (cdr rs))
+                    "rt-paged-attn!")))))

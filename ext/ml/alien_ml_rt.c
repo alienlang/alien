@@ -185,6 +185,8 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->nbytes = nbytes;
     s->alloc_bytes = alloc_bytes;
     s->is_cuda = st->is_cuda;
+    s->is_kv_pool = false;
+    memset(&s->kv_meta, 0, sizeof(s->kv_meta));
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
     st->active_handles++;
@@ -214,6 +216,8 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         s->dev_ptr = 0;
     }
     s->in_use = false;
+    s->is_kv_pool = false;
+    memset(&s->kv_meta, 0, sizeof(s->kv_meta));
     s->gen = rt_advance_gen(s->gen);
     s->next_free = st->free_slot_head;
     st->free_slot_head = slot;
@@ -1083,6 +1087,78 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_op_scatter_add(st, rows, cols, sidx, ssrc,
                                  out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "QUANT_PACK_W") == 0 || strcmp(verb, "QUANT_PACK_S") == 0) {
+        if (ntoks != 6) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "%s expects 5 args", verb);
+            return false;
+        }
+        uint64_t hs = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hs, errcode, errbuf, errsz)) return false;
+        int64_t n = 0, k = 0, gsz = 0;
+        if (!rt_parse_i64(toks[3], &n) || !rt_parse_i64(toks[4], &k) || !rt_parse_i64(toks[5], &gsz)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad %s dims", verb);
+            return false;
+        }
+        return rt_op_quant_pack(st, strcmp(verb, "QUANT_PACK_W") == 0, toks[1],
+                                rt_lookup_handle(st, hs), n, k, gsz,
+                                out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "QGEMM") == 0) {
+        if (ntoks != 8) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "QGEMM expects 7 args");
+            return false;
+        }
+        uint64_t ha = 0, hqw = 0, hsc = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hqw, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hsc, errcode, errbuf, errsz)) return false;
+        int64_t m = 0, n = 0, k = 0;
+        if (!rt_parse_i64(toks[5], &m) || !rt_parse_i64(toks[6], &n) || !rt_parse_i64(toks[7], &k)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad QGEMM dims");
+            return false;
+        }
+        return rt_op_qgemm(st, toks[1],
+                           rt_lookup_handle(st, ha),
+                           rt_lookup_handle(st, hqw),
+                           rt_lookup_handle(st, hsc),
+                           m, n, k, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "PAGED_ATTN") == 0) {
+        if (ntoks != 13) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "PAGED_ATTN expects 12 args");
+            return false;
+        }
+        uint64_t hq = 0, hkp = 0, hvp = 0, hbt = 0, hql = 0, hsl = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hq, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hkp, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hvp, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hbt, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &hql, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[6], in_batch, reg_h, cur_op, &hsl, errcode, errbuf, errsz)) return false;
+        int64_t batch = 0, n_heads = 0, n_kv_heads = 0, max_blk = 0, causal = 0;
+        AlienArg scale_arg;
+        if (!rt_parse_i64(toks[7], &batch) || !rt_parse_i64(toks[8], &n_heads) ||
+            !rt_parse_i64(toks[9], &n_kv_heads) || !rt_parse_i64(toks[10], &max_blk) ||
+            !rt_parse_i64(toks[11], &causal) || !rt_parse_scalar_val(DT_F32, toks[12], &scale_arg)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad PAGED_ATTN args");
+            return false;
+        }
+        return rt_op_paged_attn(st,
+                                rt_lookup_handle(st, hq),
+                                rt_lookup_handle(st, hkp),
+                                rt_lookup_handle(st, hvp),
+                                rt_lookup_handle(st, hbt),
+                                rt_lookup_handle(st, hql),
+                                rt_lookup_handle(st, hsl),
+                                batch, n_heads, n_kv_heads, max_blk, causal, scale_arg.val.f32,
+                                out_h, errcode, errbuf, errsz);
+    }
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;
@@ -1094,7 +1170,15 @@ static bool is_compute_verb(const char *v) {
            strcmp(v, "EW_TERNARY") == 0 || strcmp(v, "CAST") == 0 ||
            strcmp(v, "COPY_STRIDED") == 0 || strcmp(v, "CONCAT2") == 0 ||
            strcmp(v, "GEMM") == 0 || strcmp(v, "BMM") == 0 || strcmp(v, "REDUCE_AXIS") == 0 ||
-           strcmp(v, "GATHER") == 0 || strcmp(v, "SCATTER_ADD") == 0;
+           strcmp(v, "GATHER") == 0 || strcmp(v, "SCATTER_ADD") == 0 ||
+           strcmp(v, "QUANT_PACK_W") == 0 || strcmp(v, "QUANT_PACK_S") == 0 ||
+           strcmp(v, "QGEMM") == 0 || strcmp(v, "PAGED_ATTN") == 0;
+}
+
+static bool parse_opt_handle(const char *tok, uint64_t *out_h) {
+    if (!tok) return false;
+    if (strncmp(tok, "h:", 2) == 0) tok += 2;
+    return rt_parse_u64(tok, out_h);
 }
 
 /* -------------------------------------------------------------------------
@@ -1213,6 +1297,12 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
             return;
         }
         const char *v = op_toks[i][0];
+        if (strcmp(v, "EPOCH_KEEP") == 0 || strcmp(v, "KV_POOL_ALLOC") == 0 ||
+            strcmp(v, "KV_POOL_APPLY") == 0) {
+            if (free_raw) free(raw);
+            send_err(fd, req_id, (int)i, "BATCH_FORBIDDEN", "top-level verb forbidden inside BATCH_RUN");
+            return;
+        }
         if (!is_compute_verb(v) && strcmp(v, "KERNEL_LAUNCH") != 0 && strcmp(v, "FAIL_TEST") != 0) {
             if (free_raw) free(raw);
             send_err(fd, req_id, (int)i, "ERR_PARSE", "unknown batch op verb");
@@ -1633,6 +1723,70 @@ static bool handle_line(RtState *st, int fd, char *line) {
         char payload[32];
         snprintf(payload, sizeof(payload), "%d", freed);
         send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "EPOCH_KEEP") == 0) {
+        uint64_t h = 0;
+        if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) {
+            send_err(fd, req_id, 0, "BAD_ARGS", "EPOCH_KEEP expects 1 handle");
+            return true;
+        }
+        RtSlot *s = rt_lookup_handle(st, h);
+        if (!s) {
+            send_err(fd, req_id, 0, "BAD_HANDLE", "invalid or stale handle");
+            return true;
+        }
+        s->epoch = 0;
+        send_ok(fd, req_id, NULL);
+        return true;
+    }
+    if (strcmp(verb, "KV_POOL_ALLOC") == 0) {
+        if (ntoks != 8) {
+            send_err(fd, req_id, 0, "BAD_ARGS", "KV_POOL_ALLOC expects 5 args");
+            return true;
+        }
+        RtDtype dt;
+        int64_t num_blocks = 0, n_kv_heads = 0, block_size = 0, head_dim = 0;
+        if (!rt_parse_dtype(toks[3], &dt) ||
+            !rt_parse_i64(toks[4], &num_blocks) || !rt_parse_i64(toks[5], &n_kv_heads) ||
+            !rt_parse_i64(toks[6], &block_size) || !rt_parse_i64(toks[7], &head_dim)) {
+            send_err(fd, req_id, 0, "BAD_ARGS", "bad KV_POOL_ALLOC args");
+            return true;
+        }
+        uint64_t out_h = 0;
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_op_kv_pool_alloc(st, dt, num_blocks, n_kv_heads, block_size, head_dim,
+                                 &out_h, errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, out_h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "KV_POOL_APPLY") == 0) {
+        if (ntoks != 11) {
+            send_err(fd, req_id, 0, "BAD_ARGS", "KV_POOL_APPLY expects 8 args");
+            return true;
+        }
+        uint64_t k_pool_h = 0, v_pool_h = 0, copy_ops_h = 0, k_new_h = 0, v_new_h = 0, slot_map_h = 0;
+        int64_t num_copies = 0, num_tokens = 0;
+        if (!parse_opt_handle(toks[3], &k_pool_h) || !parse_opt_handle(toks[4], &v_pool_h) ||
+            !parse_opt_handle(toks[5], &copy_ops_h) || !rt_parse_i64(toks[6], &num_copies) ||
+            !parse_opt_handle(toks[7], &k_new_h) || !parse_opt_handle(toks[8], &v_new_h) ||
+            !parse_opt_handle(toks[9], &slot_map_h) || !rt_parse_i64(toks[10], &num_tokens)) {
+            send_err(fd, req_id, 0, "BAD_ARGS", "bad KV_POOL_APPLY args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_op_kv_pool_apply(st, k_pool_h, v_pool_h, copy_ops_h, num_copies,
+                                 k_new_h, v_new_h, slot_map_h, num_tokens,
+                                 errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        send_ok(fd, req_id, NULL);
         return true;
     }
     if (strcmp(verb, "FREE") == 0) {
