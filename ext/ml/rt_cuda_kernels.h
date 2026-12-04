@@ -120,6 +120,8 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuDeviceGetName", &cu.cuDeviceGetName);
     rt_cuda_load_opt_sym(h, "cuDeviceGetAttribute", &cu.cuDeviceGetAttribute);
     rt_cuda_load_opt_sym(h, "cuEventElapsedTime", &cu.cuEventElapsedTime);
+    rt_cuda_load_opt_sym(h, "cuMemsetD16Async", &cu.cuMemsetD16Async);
+    rt_cuda_load_opt_sym(h, "cuMemsetD16_v2", &cu.cuMemsetD16_v2);
     rt_cuda_load_opt_sym(h, "cuMemcpyDtoD_v2", &cu.cuMemcpyDtoD_v2);
     rt_cuda_load_opt_sym(h, "cuMemcpyHtoDAsync_v2", &cu.cuMemcpyHtoDAsync_v2);
     rt_cuda_load_opt_sym(h, "cuMemcpyDtoHAsync_v2", &cu.cuMemcpyDtoHAsync_v2);
@@ -681,24 +683,29 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
 typedef struct {
     AlienKernelFn fn;
     uint32_t gx, gy, gz;
-    uint64_t start_block;
-    uint64_t end_block;
+    uint64_t gxy;
+    uint64_t total;
     const AlienArg *args;
     int32_t nargs;
     _Atomic uint32_t *err_flag;
-} RtCpuLaunchTask;
+} RtCpuLaunchPoolCtx;
 
-static void *rt_cpu_launch_worker(void *arg) {
-    RtCpuLaunchTask *t = (RtCpuLaunchTask *)arg;
-    uint64_t gxy = (uint64_t)t->gx * (uint64_t)t->gy;
-    for (uint64_t idx = t->start_block; idx < t->end_block; ++idx) {
+static void rt_cpu_launch_pool_task(void *ctx, int tid, int nthreads) {
+    RtCpuLaunchPoolCtx *c = (RtCpuLaunchPoolCtx *)ctx;
+    uint64_t base = c->total / (uint64_t)nthreads;
+    uint64_t rem = c->total % (uint64_t)nthreads;
+    uint64_t start = (uint64_t)tid * base + ((uint64_t)tid < rem ? (uint64_t)tid : rem);
+    uint64_t count = base + ((uint64_t)tid < rem ? 1u : 0u);
+    uint64_t end = start + count;
+    uint64_t gxy = c->gxy;
+    uint32_t gx = c->gx, gy = c->gy, gz = c->gz;
+    for (uint64_t idx = start; idx < end; ++idx) {
         uint32_t bz_i = (uint32_t)(idx / gxy);
-        uint64_t rem = idx % gxy;
-        uint32_t by_i = (uint32_t)(rem / (uint64_t)t->gx);
-        uint32_t bx_i = (uint32_t)(rem % (uint64_t)t->gx);
-        t->fn(bx_i, by_i, bz_i, t->gx, t->gy, t->gz, t->args, t->nargs, t->err_flag);
+        uint64_t r = idx % gxy;
+        uint32_t by_i = (uint32_t)(r / (uint64_t)gx);
+        uint32_t bx_i = (uint32_t)(r % (uint64_t)gx);
+        c->fn(bx_i, by_i, bz_i, gx, gy, gz, c->args, c->nargs, c->err_flag);
     }
-    return NULL;
 }
 
 static bool rt_kernel_launch(RtState *st, int kid,
@@ -857,41 +864,18 @@ static bool rt_kernel_launch(RtState *st, int kid,
     if (total == 1) {
         k->cpu_fn(0, 0, 0, gx, gy, gz, args, (int32_t)nargs, &err_flag);
     } else {
-        int nthreads = total < 4 ? (int)total : 4;
-        pthread_t threads[4];
-        bool created[4] = {false, false, false, false};
-        RtCpuLaunchTask tasks[4];
-        uint64_t base = total / (uint64_t)nthreads;
-        uint64_t rem = total % (uint64_t)nthreads;
-        uint64_t cur = 0;
-
-        for (int t = 0; t < nthreads; ++t) {
-            uint64_t count = base + ((uint64_t)t < rem ? 1u : 0u);
-            tasks[t].fn = k->cpu_fn;
-            tasks[t].gx = gx;
-            tasks[t].gy = gy;
-            tasks[t].gz = gz;
-            tasks[t].start_block = cur;
-            tasks[t].end_block = cur + count;
-            tasks[t].args = args;
-            tasks[t].nargs = (int32_t)nargs;
-            tasks[t].err_flag = &err_flag;
-            cur += count;
-        }
-
-        for (int t = 1; t < nthreads; ++t) {
-            if (pthread_create(&threads[t], NULL, rt_cpu_launch_worker, &tasks[t]) == 0) {
-                created[t] = true;
-            } else {
-                rt_cpu_launch_worker(&tasks[t]);
-            }
-        }
-        rt_cpu_launch_worker(&tasks[0]);
-        for (int t = 1; t < nthreads; ++t) {
-            if (created[t]) {
-                pthread_join(threads[t], NULL);
-            }
-        }
+        RtCpuLaunchPoolCtx lctx;
+        lctx.fn = k->cpu_fn;
+        lctx.gx = gx;
+        lctx.gy = gy;
+        lctx.gz = gz;
+        lctx.gxy = gxy;
+        lctx.total = total;
+        lctx.args = args;
+        lctx.nargs = (int32_t)nargs;
+        lctx.err_flag = &err_flag;
+        int max_t = total < (uint64_t)RT_POOL_MAX_THREADS ? (int)total : RT_POOL_MAX_THREADS;
+        rt_pool_run(&st->pool, max_t, rt_cpu_launch_pool_task, &lctx);
     }
 
     if (submitted) *submitted = true;

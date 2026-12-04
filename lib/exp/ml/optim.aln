@@ -34,7 +34,9 @@
 
   ;; Returns a PyTree of zero tensors matching the shape and dtype of each leaf in params.
   (def- zeros-like-tree ((params any)) -> any
-    (ag/tree-map (lambda (p) (ten/tensor-zeros (ten/tensor-shape p) (ten/tensor-dtype p))) params))
+    (ag/tree-map (lambda ((p ten/Tensor)) -> ten/Tensor
+                   (ten/tensor-zeros (ten/tensor-shape p) (ten/tensor-dtype p)))
+                 params))
 
   ;; Returns t iff dt is a floating-point tensor dtype.
   (def- float-dtype-p ((dt sym)) -> bool
@@ -86,7 +88,7 @@
                 (eff-grads (if (f64= weight-decay 0.0)
                              aligned-grads
                              (ag/tree-map2
-                               (lambda (p g)
+                               (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
                                  (let* ((dt (ten/tensor-dtype p)))
                                    (ops/t-add g (ops/t-mul (ten/tensor-full '() dt weight-decay) p))))
                                params aligned-grads)))
@@ -96,14 +98,14 @@
                     ((fx= step 0) eff-grads)
                     (t
                      (ag/tree-map2
-                       (lambda (b g)
+                       (lambda ((b ten/Tensor) (g ten/Tensor)) -> ten/Tensor
                          (let* ((dt (ten/tensor-dtype g))
                                 (b1 (cast-if-needed b dt)))
                            (ops/t-add (ops/t-mul (ten/tensor-full '() dt momentum) b1) g)))
                        bufs eff-grads))))
                 (upd-tree (if (f64= momentum 0.0) eff-grads new-bufs))
                 (new-params (ag/tree-map2
-                              (lambda (p u)
+                              (lambda ((p ten/Tensor) (u ten/Tensor)) -> ten/Tensor
                                 (let* ((dt (ten/tensor-dtype p))
                                        (u1 (cast-if-needed u dt)))
                                   (ops/t-sub p (ops/t-mul (ten/tensor-full '() dt lr) u1))))
@@ -138,21 +140,21 @@
                 (decay (f64- 1.0 (f64* lr weight-decay)))
                 (aligned-grads (ag/tree-map2 cast-grad-to-param params grads))
                 (new-m (ag/tree-map2
-                         (lambda (m g)
+                         (lambda ((m ten/Tensor) (g ten/Tensor)) -> ten/Tensor
                            (let* ((dt (ten/tensor-dtype g))
                                   (m0 (cast-if-needed m dt)))
                              (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta1) m0)
                                         (ops/t-mul (ten/tensor-full '() dt one-m-b1) g))))
                          (adamstate-m state) aligned-grads))
                 (new-v (ag/tree-map2
-                         (lambda (v g)
+                         (lambda ((v ten/Tensor) (g ten/Tensor)) -> ten/Tensor
                            (let* ((dt (ten/tensor-dtype g))
                                   (v0 (cast-if-needed v dt)))
                              (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta2) v0)
                                         (ops/t-mul (ten/tensor-full '() dt one-m-b2) (ops/t-mul g g)))))
                          (adamstate-v state) aligned-grads))
                 (step-delta (ag/tree-map2
-                              (lambda (m1 v1)
+                              (lambda ((m1 ten/Tensor) (v1 ten/Tensor)) -> ten/Tensor
                                 (let* ((dt (ten/tensor-dtype m1))
                                        (acc-dt (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt))
                                        (m-acc (cast-if-needed m1 acc-dt))
@@ -164,7 +166,7 @@
                                   (cast-if-needed delta dt)))
                               new-m new-v))
                 (new-params (ag/tree-map2
-                              (lambda (p delta)
+                              (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
                                 (let* ((dt (ten/tensor-dtype p))
                                        (d1 (cast-if-needed delta dt)))
                                   (ops/t-sub (ops/t-mul p (ten/tensor-full '() dt decay)) d1)))
@@ -219,7 +221,7 @@
              (one-t (ten/tensor-full '() dt 1.0))
              (clip-coef (ops/t-min one-t (ops/t-div max-t (ops/t-add total-norm eps-t))))
              (clipped (ag/tree-map
-                        (lambda (g)
+                        (lambda ((g ten/Tensor)) -> ten/Tensor
                           (let* ((gdt (ten/tensor-dtype g))
                                  (c (if (eq gdt dt) clip-coef (ops/t-cast clip-coef gdt))))
                             (ops/t-mul g c)))
