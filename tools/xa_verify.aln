@@ -5408,6 +5408,24 @@
               (cons nil nil))))
          (t (cons nil nil)))))))
 
+;; Index the immutable hypothesis list directly for the sparse, no-derivation proof path.
+(def- xan-k-hyp-at ((hyps (list any)) (idx i64)) -> any
+  (cond
+    ((null hyps) nil)
+    ((fx= idx 0) (car hyps))
+    (t (xan-k-hyp-at (cdr hyps) (fx- idx 1)))))
+
+;; Replay a single combination using the same positive integral weights and exact linear arithmetic as the bank.
+(def- xan-k-comb-hyps ((weights (list any)) (hyps (list any)) (n i64) acc) -> (pair bool any)
+  (if (null weights)
+    (cons t acc)
+    (let ((p (car weights)))
+      (if (not (and (pairp p) (numberp (car p)) (numberp (cdr p))
+                    (>= (car p) 0) (< (car p) n) (> (cdr p) 0)))
+        (cons nil nil)
+        (let ((scaled (xan-lin-scale (xan-k-hyp-at hyps (car p)) (cdr p))))
+          (xan-k-comb-hyps (cdr weights) hyps n (xan-lin-add acc scaled)))))))
+
 ;; Main Zero-Trust Proof Kernel Entrypoint
 (def xan-k-check-refutation (hyps-le hyps-teq hyps-tne terms cert depth)
   (if (or (fx> depth 64) (not (pairp cert)) (not (xan-proper-list-p cert)))
@@ -5417,16 +5435,23 @@
         ((and (eq tag 'cg) (fx= (xan-proper-list-len cert) 3))
          (let* ((steps (nth 1 cert))
                 (cidx (nth 2 cert)))
-           (if (not (xan-proper-list-p steps))
-             nil
-             (let* ((loaded (xan-k-load-bank hyps-le 0 (map)))
-                    (rr (xan-k-replay-cg steps (cdr loaded) (car loaded) hyps-le hyps-teq terms depth)))
-               (if (null (car rr))
-                 nil
-                 (let ((bn (car (cdr rr)))
-                       (bk (cdr (cdr rr))))
-                   (and (numberp cidx) (>= cidx 0) (< cidx bn)
-                        (xan-lin-is-contra-p (get bk cidx)))))))))
+           (cond
+             ((not (and (numberp cidx) (>= cidx 0) (xan-proper-list-p steps))) nil)
+             ((null steps)
+              (and (< cidx (xan-proper-list-len hyps-le))
+                   (xan-lin-is-contra-p (xan-k-hyp-at hyps-le cidx))))
+             ((and (null (cdr steps)) (pairp (car steps))
+                   (eq (caar steps) 'comb) (fx= (xan-proper-list-len (car steps)) 2)
+                   (= cidx (xan-proper-list-len hyps-le)))
+              (let ((weights (cadr (car steps))))
+                (and (pairp weights) (xan-proper-list-p weights)
+                     (let ((r (xan-k-comb-hyps weights hyps-le cidx (xan-lin-const 0))))
+                       (and (car r) (xan-lin-is-contra-p (cdr r)))))))
+             (t
+              (let* ((loaded (xan-k-load-bank hyps-le 0 (map)))
+                     (rr (xan-k-replay-cg steps (cdr loaded) (car loaded) hyps-le hyps-teq terms depth)))
+                (and (car rr) (< cidx (car (cdr rr)))
+                     (xan-lin-is-contra-p (get (cdr (cdr rr)) cidx))))))))
         ((and (eq tag 'split) (fx= (xan-proper-list-len cert) 5))
          (let ((lexpr (nth 1 cert))
                (k (nth 2 cert))
@@ -6586,11 +6611,12 @@
   (xan-s-refute-lia-ex hyps-le hyps-teq all-tids terms cc-eqs (xan-s-classify-nl all-tids terms) bb-depth))
 
 ;; Full VC Refuter: CC + Vector Read-Over-Write + LIA + Mandatory Kernel Gate
-;; Build the ordered list of term IDs 0..n-1 for congruence closure and nonlinear enrichment passes.
-(def xan-s-collect-tids-loop (i n acc)
-  (if (fx>= i n)
-    (reverse acc)
-    (xan-s-collect-tids-loop (fx+ i 1) n (cons i acc))))
+;; Build the ordered term ID list without allocating a second copy to reverse it.
+(def- xan-s-collect-tids-loop ((n i64) (acc xan-IntList)) -> xan-IntList
+  (if (fx<= n 0)
+    acc
+    (let ((i (fx- n 1)))
+      (xan-s-collect-tids-loop i (cons i acc)))))
 
 ;; Find an exact opposing coefficient vector in a short hypothesis prefix. A miss still goes to full search.
 (def- xan-s-quick-opposite ((hyps (list any)) (idx i64) (cs (list any)) (threshold any)) -> (? i64)
@@ -6761,7 +6787,7 @@
 ;; MANDATORY KERNEL-GATED REFUTATION ENTRYPOINT
 ;; Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 (def xan-prove-refutation-core (hyps-le hyps-teq hyps-tne next-id terms)
-  (let* ((all-tids (xan-s-collect-tids-loop 0 next-id nil))
+  (let* ((all-tids (xan-s-collect-tids-loop next-id nil))
          (nl-info (xan-s-classify-nl all-tids terms))
          (buckets (xan-s-cc-build-buckets all-tids terms))
          (adj0 (xan-s-cc-init-hyps hyps-teq (map)))
@@ -11422,9 +11448,22 @@
          (xan-mnorm-cont (cons t (reverse done)) (cdr kstk))
          (xan-mnorm-eval (car todo) (cons (vec done (cdr todo)) (cdr kstk))))))))
 
+;; Most files have no match syntax; skip the rebuilding traversal unless a match head may be present.
+(def- xan-mnorm-needed-p (e (pending (list any))) -> bool
+  (cond
+    ((pairp e)
+     (let ((hd (car e)))
+       (or (eq hd 'match) (eq hd 'recv-match)
+           (xan-mnorm-needed-p hd (cons (cdr e) pending)))))
+    ((null pending) nil)
+    (t (xan-mnorm-needed-p (car pending) (cdr pending)))))
+
 ;; Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 (def xan-prepare-forms (raw-forms)
-  (xan-let-ok ((nforms (xan-mnorm-eval (xan-norm-struct-forms raw-forms nil) nil))
+  (let ((struct-forms (xan-norm-struct-forms raw-forms nil)))
+    (xan-let-ok ((nforms (if (xan-mnorm-needed-p struct-forms nil)
+                          (xan-mnorm-eval struct-forms nil)
+                          (cons t struct-forms)))
                (flat (xan-flatten-modules nforms))
                (forms (xan-expand-thread-forms flat))
                (tav (xan-collect-type-arities forms (map) (map) nil (map)))
@@ -11440,7 +11479,7 @@
                (recursion (xan-cg-scan-typed defuns cg (map))))
           (xan-let-ok ((tsigs (xan-build-tsigs defuns smap dmap recursion (map))))
             (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg
-                      (xan-build-sopmap snames smap (map)) recursion tmap norm-amap allowed effects))))))))
+                      (xan-build-sopmap snames smap (map)) recursion tmap norm-amap allowed effects)))))))))
 
 ;; Master Verification Entrypoint for parsed AST forms
 ;; Returns (cons t (vec defun-cnt spec-cnt law-cnt vc-cnt cert-cnt)) | (cons nil err-msg)

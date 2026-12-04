@@ -20,7 +20,7 @@
           girkernel-with-bx girkernel-with-by girkernel-with-bz
           girkernel-with-smem girkernel-with-aliases
           girkernel-with-checked girkernel-with-body
-          gir-block-size gir-smem-bytes gir-find-param gir-find-smem
+          gir-block-size gir-smem-bytes smem-align8 gir-find-param gir-find-smem
           gir-with-body gir-with-checked
           e-lit e-var e-coord e-slice-len
           e-unop e-binop e-fma e-cast e-select
@@ -119,15 +119,21 @@
   (def gir-block-size ((k GirKernel)) -> i64
     (fx* (fx* (girkernel-bx k) (girkernel-by k)) (girkernel-bz k)))
 
-  ;; Accumulates total shared memory bytes across a list of GirSmem declarations.
+  ;; Rounds a shared memory byte offset up to the 8-byte boundary every emitted
+  ;; `.shared .align 8` array starts at, matching the ptxas layout.
+  (def smem-align8 ((off i64)) -> i64
+    (fxand (fx+ off 7) -8))
+
+  ;; Accumulates the padded shared memory end offset across GirSmem declarations.
   (def- smem-bytes-loop ((xs (list GirSmem)) (acc i64)) -> i64
     (if (null xs)
       acc
       (let* ((s (car xs))
              (sz (fx* (girsmem-count s) (ty-bytes (girsmem-elem-ty s)))))
-        (smem-bytes-loop (cdr xs) (fx+ acc sz)))))
+        (smem-bytes-loop (cdr xs) (fx+ (smem-align8 acc) sz)))))
 
-  ;; Returns the total shared memory size in bytes declared by kernel k.
+  ;; Returns the shared memory bytes kernel k occupies, including the padding that
+  ;; aligns each array to 8 bytes (what ptxas reports and the launch must reserve).
   (def gir-smem-bytes ((k GirKernel)) -> i64
     (smem-bytes-loop (girkernel-smem k) 0))
 

@@ -3922,9 +3922,12 @@
       "  match x with\n"
       "  | AVal.nil => v\n"
       "  | _ => aUnmodelled tag (AVal.pair x v)\n"
-      "opaque aIsPid (v : AVal) : Bool\n"
+      "-- Keep unknown runtime predicates kernel-stuck through the same unmodelled primitive as unknown values.\n"
+      "-- Distinct fixed tags keep predicate results independent of other unmodelled operations.\n"
+      "def aIsPid (v : AVal) : Bool := aTruth (aUnmodelled \"__xal_pid_test\" v)\n"
       "@[simp] theorem aTruth_if_true_nil (b : Bool) : (match (if b = true then aTrue else AVal.nil) with | AVal.nil => false | _ => true) = b := by cases b <;> rfl\n"
-      "opaque aIsUnmodelledTag (tag : String) (v : AVal) : Bool\n"
+      "def aIsUnmodelledTag (tag : String) (v : AVal) : Bool :=\n"
+      "  aTruth (aUnmodelled \"__xal_tag_test\" (AVal.pair (AVal.str tag) v))\n"
       "@[simp] def aIsBoolMember : AVal -> Bool\n"
       "  | AVal.nil => true\n"
       "  | AVal.sym \"t\" => true\n"
@@ -13588,6 +13591,17 @@
                         "' calls or references '" (str hit)
                         "' which has requires; add type annotations to the caller so the precondition is checked")))))))
 
+;; Reject precondition-bearing references in laws: their AVal backend has no call-site proof arguments.
+(def- xal-check-law-req-calls ((laws (list any)) (reqs (map sym bool))) -> (pair bool any)
+  (if (null laws)
+    (cons t nil)
+    (let* ((law (car laws))
+           (hit (xal-find-req-mention (list (nth 3 law) (nth 4 law)) reqs)))
+      (if (null hit)
+        (xal-check-law-req-calls (cdr laws) reqs)
+        (cons nil (cat "Lean verify error: law '" (str (nth 1 law)) "' calls or references '"
+                      (str hit) "' which has requires; use a typed ensures instead"))))))
+
 ;; Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 (def xal-translate-emit-opts (mod-name defuns tdecls-ord laws def-map tenv use-pre)
   (let* ((cg (xal-build-callgraph-loop defuns def-map (map)))
@@ -13621,7 +13635,8 @@
                  (let* ((reqs (xal-collect-req-names defuns (map)))
                         (rq (if (fx= (len reqs) 0)
                               (cons t nil)
-                              (xal-check-untyped-req-calls defuns (at wrap-t-res 2) reqs))))
+                              (xal-let-ok ((_r (xal-check-law-req-calls laws reqs)))
+                                (xal-check-untyped-req-calls defuns (at wrap-t-res 2) reqs)))))
                   (if (null (car rq))
                   (vec nil (cdr rq) 0 0)
                   (let* ((s-rec-t (cat (at mut-t-res 1) (at wrap-t-res 1)))
@@ -13753,6 +13768,7 @@
 (def xal-st-purity-reject () !io
   (let* ((bad-srcs
            (list
+             "(def r12-bound ((x i64)) -> i64 (requires (> x 0)) 7) (verify-theorem out-of-domain () (r12-bound 0) 7)"
              "(def bad-map (make-map) (map))"
              "(def map-put (m k v) !io (print k)) (def bad-map () (map 'a 1))"
              "(def bad-key (m k) (get m k))"
@@ -15198,18 +15214,17 @@
 
 ;; Parses every `<file>:<line>:<col>: error` diagnostic in Lean output into a list of 1-based error line numbers.
 (def xal-st-err-lines-loop (out i n acc)
-  (cond
-    ((fx> (fx+ i 7) n) (reverse acc))
-    ((equal (sub out i (fx+ i 7)) ": error")
-     (let* ((cend (fx- i 1))
+  (let ((j (string-find out ": error" i)))
+    (if (fx< j 0)
+      (reverse acc)
+      (let* ((cend (fx- j 1))
             (cstart (xal-st-digits-back out cend))
             (lend (fx- cstart 1))
             (lstart (xal-st-digits-back out lend))
             (ok (and (fx< cstart cend) (fx>= cstart 0) (fx= (at out cstart) 58)
                      (fx< lstart lend) (fx>= lstart 0) (fx= (at out lstart) 58))))
-       (xal-st-err-lines-loop out (fx+ i 7) n
-         (cons (if ok (int (sub out (fx+ lstart 1) (fx+ lend 1))) -1) acc))))
-    (t (xal-st-err-lines-loop out (fx+ i 1) n acc))))
+        (xal-st-err-lines-loop out (fx+ j 7) n
+          (cons (if ok (int (sub out (fx+ lstart 1) (fx+ lend 1))) -1) acc))))))
 
 ;; Extracts all 1-based line numbers carrying `: error` diagnostics from Lean kernel output.
 (def xal-st-err-lines (out)
@@ -15233,10 +15248,8 @@
 ;; constructor, parse error, failed instance, ill-typed statement) -- those would "refute" the old value vacuously.
 ;; Finds the byte offset of the next `: error` marker in Lean output to slice per-diagnostic chunks.
 (def xal-st-next-err (out i n)
-  (cond
-    ((fx> (fx+ i 7) n) n)
-    ((equal (sub out i (fx+ i 7)) ": error") i)
-    (t (xal-st-next-err out (fx+ i 1) n))))
+  (let ((j (string-find out ": error" i)))
+    (if (fx< j 0) n j)))
 
 ;; Reports whether a diagnostic chunk contains any substring from a list of error-pattern markers.
 (def xal-st-any-contains-p (hay needles)
@@ -16146,40 +16159,71 @@
     "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))"
     "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"))
 
-;; Writes one Lean file per kernel negative -> (cons jobs keys); a key is nil when the source failed to extract
-;; (the finish step requires every kernel negative to reach, and be refuted by, the kernel).
-(def xal-st-ta-prep-negs (srcs tmp-dir idx use-pre jobs keys) !fs
-  (if (null srcs)
-    (cons (reverse jobs) (reverse keys))
+;; Emit a few independently extracted negatives under distinct namespaces with a single prelude import.
+;; Record half-open source line spans; a missing extraction invalidates the batch, not a kernel result.
+(def- xal-st-neg-chunk ((srcs (list str)) (prefix str) (idx i64) (remaining i64) (line i64) (texts (list str)) (spans (list (pair i64 i64)))) -> (? vec)
+  (if (or (null srcs) (fx= remaining 0))
+    (vec srcs idx (bytes-concat (reverse texts)) (reverse spans))
     (let ((pr (xal-parse-lisp (car srcs))))
       (if (null (car pr))
-        (xal-st-ta-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
-        (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pr) (cat "TaNeg" (str idx)) use-pre)
-          (if (null ok)
-            (xal-st-ta-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
-            (let* ((key (cat "types_audit_neg" (str idx)))
-                   (path (cat tmp-dir "/" key ".lean")))
-              (progn
-                (write-file path code)
-                (xal-st-ta-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre
-                  (cons (list key path) jobs) (cons (cons key path) keys))))))))))
+        nil
+        (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pr) (cat prefix (str idx)) t)
+          (let ((start (if ok (string-find code "namespace " 0) -1)))
+            (if (fx< start 0)
+              nil
+              (let* ((text (cat (sub code start (len code)) "\n"))
+                     (next (xal-st-count-nl text 0 (len text) line)))
+                (xal-st-neg-chunk (cdr srcs) prefix (fx+ idx 1) (fx- remaining 1) next
+                  (cons text texts) (cons (cons line next) spans))))))))))
 
-;; Did the kernel refute every kernel negative with a genuine proof failure (not a parse or elaboration error)?
+;; Write bounded batches so Lean starts and imports fewer times without serializing all kernel negatives.
+(def- xal-st-prep-neg-batches ((srcs (list str)) (tmp-dir str) (prefix str) (idx i64) (jobs (list (list str))) (keys (list any))) -> (pair list list) !fs
+  (if (null srcs)
+    (cons (reverse jobs) (reverse keys))
+    (let ((chunk (xal-st-neg-chunk srcs prefix idx 6 3 nil nil)))
+      (if (null chunk)
+        (cons nil (list nil))
+        (let* ((key (cat prefix (str idx)))
+               (path (cat tmp-dir "/" key ".lean")))
+          (write-file path (cat "import AlienPrelude\n\n" (at chunk 2)))
+          (xal-st-prep-neg-batches (at chunk 0) tmp-dir prefix (at chunk 1)
+            (cons (list key path) jobs) (cons (vec key path (at chunk 3)) keys)))))))
+
+;; Find the negative to which a diagnostic belongs; return nil for spurious or unlocated errors.
+(def- xal-st-error-span ((line i64) (spans (list (pair i64 i64)))) -> (? i64)
+  (cond
+    ((null spans) nil)
+    ((fx< line (caar spans)) nil)
+    ((fx< line (cdar spans)) (caar spans))
+    (t (xal-st-error-span line (cdr spans)))))
+
+;; Require at least one error in every snippet and reject errors outside the generated negative programs.
+(def- xal-st-error-spans-exact-p ((lines (list i64)) (spans (list (pair i64 i64))) (seen (map i64 bool))) -> bool
+  (if (null lines)
+    (fx= (len seen) (xal-proper-list-len spans))
+    (let ((span (xal-st-error-span (car lines) spans)))
+      (and (not (null span)) (xal-st-error-spans-exact-p (cdr lines) spans (put seen span t))))))
+
+;; A batch passes only when Lean actually refutes each program with proof errors, not parse or type errors.
+(def- xal-st-neg-batch-ok-p (rx (spans (list (pair i64 i64)))) -> bool
+  (let ((out (cat (nth 1 rx) "\n" (nth 2 rx))))
+    (and (fx= (car rx) 1)
+         (xal-st-error-spans-exact-p (xal-st-err-lines out) spans (map))
+         (xal-st-err-kinds-ok out))))
+
+;; Use the same refutation gate for parallel worker results and direct serial execution.
 (def xal-st-ta-negs-refuted-p (lean-bin tmp-dir res-map keys use-pre) !exec
   (cond
     ((null keys) t)
     ((null (car keys)) nil)
     (t
      (let* ((kp (car keys))
-            (rx (xal-st-get-lean-res lean-bin tmp-dir res-map (car kp) (cdr kp) use-pre))
-            (all (cat (nth 1 rx) "\n" (nth 2 rx))))
-       (and (not (fx= (nth 0 rx) 0))
-            (xal-str-contains-p all "error")
-            (xal-st-err-kinds-ok all)
+            (rx (xal-st-get-lean-res lean-bin tmp-dir res-map (at kp 0) (at kp 1) use-pre)))
+       (and (xal-st-neg-batch-ok-p rx (at kp 2))
             (xal-st-ta-negs-refuted-p lean-bin tmp-dir res-map (cdr keys) use-pre))))))
 
-;; Prepares the types-audit soundness suite: the positive Lean file, one file per kernel negative, and the
-;; extraction-time rejection check.
+;; Prepares the types-audit soundness suite: the positive Lean file, span-checked kernel-negative batches,
+;; and the extraction-time rejection check.
 (def xal-st-prep-types-audit (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
@@ -16222,7 +16266,7 @@
                                    (xal-str-contains-p lean-code "theorem guard_cd_spec")))
                    (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
                    (nr (progn (write-file ppath lean-code)
-                              (xal-st-ta-prep-negs (xal-st-ta-kernel-negs) tmp-dir 0 use-pre nil nil))))
+                              (xal-st-prep-neg-batches (xal-st-ta-kernel-negs) tmp-dir "TaNeg" 0 nil nil))))
               (vec 'run (cons (list "types_audit" ppath) (car nr))
                    (vec ppath dcnt no-sorry-src has-specs ex-rej (cdr nr))))))))))
 
@@ -16252,7 +16296,7 @@
            (if pass
              (cat "exit=0 sorry=0 defuns=" (str dcnt) " extract_rejected="
                   (str (xal-proper-list-len (xal-st-ta-extract-negs)))
-                  " kernel_refuted=" (str (xal-proper-list-len nkeys)))
+                  " kernel_refuted=" (str (xal-proper-list-len (xal-st-ta-kernel-negs))))
              (cat "rc=" (str rc) " has_specs=" (if has-specs "t" "nil") " extract_rejected=" (if ex-rej "t" "nil")
                   " kernel_refuted=" (if kern-ok "t" "nil") " err=" err " out=" out))))))))
 
@@ -16467,23 +16511,6 @@
     "(struct RPt (x i64) (y i64)) (law bogus-r12-raw-pred () (rpt-p (vec '__struct_rpt 1 2)) t)"
     "(struct RPt (x i64) (y i64)) (law bogus-r12-raw-match () (equal (match (vec '__struct_rpt 1 2) ((RPt x y) (+ x y)) (_ -1)) 3) t)"))
 
-;; Writes one Lean file per T7 kernel-refutation negative -> `(cons jobs keys)` for parallel kernel checking.
-(def xal-st-t7-prep-negs (srcs tmp-dir idx use-pre jobs keys) !fs
-  (if (null srcs)
-    (cons (reverse jobs) (reverse keys))
-    (let ((pr (xal-parse-lisp (car srcs))))
-      (if (null (car pr))
-        (xal-st-t7-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
-        (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pr) (cat "T7Neg" (str idx)) use-pre)
-          (if (null ok)
-            (xal-st-t7-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
-            (let* ((key (cat "t7_neg_" (str idx)))
-                   (path (cat tmp-dir "/" key ".lean")))
-              (progn
-                (write-file path code)
-                (xal-st-t7-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre
-                  (cons (list key path) jobs) (cons (cons key path) keys))))))))))
-
 ;; Prepares the T7 typing & effect parity self-test: checks extraction rejections, positive Lean file, and kernel negatives.
 (def xal-st-prep-t7-types (lean-bin tmp-dir use-pre) !fs
   (let* ((negs (xal-st-t7-neg-srcs))
@@ -16547,7 +16574,7 @@
                   (no-spawn (not (xal-str-contains-p lean-code "def spawn_job")))
                   (nr (progn
                         (write-file p full)
-                        (xal-st-t7-prep-negs (xal-st-t7-kernel-negs) tmp-dir 0 use-pre nil nil))))
+                        (xal-st-prep-neg-batches (xal-st-t7-kernel-negs) tmp-dir "T7Neg" 0 nil nil))))
              (vec 'run (cons (list "t7_parity" p) (car nr))
                   (vec p dcnt rej-cnt no-sorry-src no-eff-io no-spawn (cdr nr))))))))))
 
@@ -16578,7 +16605,7 @@
          (xal-st-report "t7-types-parity-lean4" pass
            (if pass
              (cat "exit=0 sorry=0 warnings=0 defuns=" (str dcnt) " rejected=" (str rej-cnt)
-                  " kernel_refuted=" (str (xal-proper-list-len nkeys)))
+                  " kernel_refuted=" (str (xal-proper-list-len (xal-st-t7-kernel-negs))))
              (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil")
                   " no_eff_io=" (if no-eff-io "t" "nil") " no_spawn=" (if no-spawn "t" "nil")
                   " kernel_refuted=" (if kern-ok "t" "nil")
@@ -16774,23 +16801,6 @@
     "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((or (MyNone) (MySome 1)) :when (> y 0) 1) (_ y))) (law bogus-w8-6e (y1 y2) (f (vec 0) y1) (f (vec 0) y2))"
     "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))"))
 
-;; Writes one Lean file per Wave-8 kernel-refutation negative into `tmp-dir` for parallel verification.
-(def xal-st-w8-prep-negs (srcs tmp-dir idx use-pre jobs keys) !fs
-  (if (null srcs)
-    (cons (reverse jobs) (reverse keys))
-    (let ((pr (xal-parse-lisp (car srcs))))
-      (if (null (car pr))
-        (xal-st-w8-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
-        (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pr) (cat "W8Neg" (str idx)) use-pre)
-          (if (null ok)
-            (xal-st-w8-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
-            (let* ((key (cat "w8_neg_" (str idx)))
-                   (path (cat tmp-dir "/" key ".lean")))
-              (progn
-                (write-file path code)
-                (xal-st-w8-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre
-                  (cons (list key path) jobs) (cons (cons key path) keys))))))))))
-
 ;; Prepares the Wave-8 Lean 4 soundness and codegen suite (positive file, extraction rejections, and kernel negatives).
 (def xal-st-prep-w8 (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
@@ -16815,7 +16825,7 @@
                    (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
                    (nr (progn
                          (write-file ppath lean-code)
-                         (xal-st-w8-prep-negs (xal-st-w8-kernel-negs) tmp-dir 0 use-pre nil nil))))
+                         (xal-st-prep-neg-batches (xal-st-w8-kernel-negs) tmp-dir "W8Neg" 0 nil nil))))
               (vec 'run (cons (list "w8_audit" ppath) (car nr))
                    (vec ppath dcnt no-sorry-src has-specs ex-rej (cdr nr))))))))))
 
@@ -16845,7 +16855,7 @@
            (if pass
              (cat "exit=0 sorry=0 warnings=0 defuns=" (str dcnt)
                   " extract_rejected=" (str (xal-proper-list-len (xal-st-w8-extract-negs)))
-                  " kernel_refuted=" (str (xal-proper-list-len nkeys)))
+                  " kernel_refuted=" (str (xal-proper-list-len (xal-st-w8-kernel-negs))))
              (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil")
                   " has_specs=" (if has-specs "t" "nil") " extract_rejected=" (if ex-rej "t" "nil")
                   " kernel_refuted=" (if kern-ok "t" "nil")
@@ -17117,23 +17127,6 @@
     "(def f ((x (or (pid i64) i64))) -> i64 (if (pidp x) 1 0)) (law bogus-pidp-branch (x) (f x) 0)"
     "(law bogus-pidp-no-struct-leak (p) (if (pidp p) (if (numberp p) 1 0) 0) 0)"))
 
-;; Writes one Lean file per Wave-T9A kernel-refutation negative into `tmp-dir` for parallel verification.
-(def xal-st-t9a-prep-negs (srcs tmp-dir idx use-pre jobs keys) !fs
-  (if (null srcs)
-    (cons (reverse jobs) (reverse keys))
-    (let ((pr (xal-parse-lisp (car srcs))))
-      (if (null (car pr))
-        (xal-st-t9a-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
-        (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pr) (cat "T9ANeg" (str idx)) use-pre)
-          (if (null ok)
-            (xal-st-t9a-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre jobs (cons nil keys))
-            (let* ((key (cat "t9a_neg_" (str idx)))
-                   (path (cat tmp-dir "/" key ".lean")))
-              (progn
-                (write-file path code)
-                (xal-st-t9a-prep-negs (cdr srcs) tmp-dir (fx+ idx 1) use-pre
-                  (cons (list key path) jobs) (cons (cons key path) keys))))))))))
-
 ;; Prepares the Wave-T9A `(pid M)`, `(or ...)`, and `&rest` parity self-test (positive file, rejections, and kernel negatives).
 (def xal-st-prep-t9a-types (lean-bin tmp-dir use-pre) !fs
   (let* ((negs (xal-st-t9a-extract-negs))
@@ -17169,7 +17162,7 @@
                   (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
                   (nr (progn
                         (write-file p lean-code)
-                        (xal-st-t9a-prep-negs (xal-st-t9a-kernel-negs) tmp-dir 0 use-pre nil nil))))
+                        (xal-st-prep-neg-batches (xal-st-t9a-kernel-negs) tmp-dir "T9ANeg" 0 nil nil))))
              (vec 'run (cons (list "t9a_parity" p) (car nr))
                   (vec p dcnt rej-cnt no-sorry-src has-model no-eff-rest (cdr nr))))))))))
 
@@ -17199,7 +17192,7 @@
          (xal-st-report "t9a-types-parity-lean4" pass
            (if pass
              (cat "exit=0 sorry=0 warnings=0 defuns=" (str dcnt) " rejected=" (str rej-cnt)
-                  " kernel_refuted=" (str (xal-proper-list-len nkeys)))
+                  " kernel_refuted=" (str (xal-proper-list-len (xal-st-t9a-kernel-negs))))
              (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil")
                   " has_model=" (if has-model "t" "nil") " no_eff_rest=" (if no-eff-rest "t" "nil")
                   " kernel_refuted=" (if kern-ok "t" "nil")

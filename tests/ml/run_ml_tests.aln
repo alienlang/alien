@@ -132,13 +132,18 @@
 
 ;; Run file's main in every mode of modes with optional extra flags, requiring marker.
 (def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)
+  (run-modes-entry repo-dir alien label file extra "main" marker modes tally))
+
+;; Like run-modes with an explicit entry: a test that exports xa-cli-main owns argv, so the CLI
+;; refuses `--run main` and the runner must name `--run xa-cli-main` instead.
+(def run-modes-entry (repo-dir alien label file extra entry marker modes tally) (!io !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
            (argv (append (cons alien (mode-flags m))
-                         (append extra (list "--lib-dir" "lib" "--file" file "--run" "main")))))
-      (run-modes repo-dir alien label file extra marker (cdr modes)
-                 (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
+                         (append extra (list "--lib-dir" "lib" "--file" file "--run" entry)))))
+      (run-modes-entry repo-dir alien label file extra entry marker (cdr modes)
+                       (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
 
 ;; Build a temporary pure probe source verifying all 4 M0 modules compile and run under --caps none.
 (def m0-pure-probe-src ()
@@ -611,11 +616,12 @@
         nil
         "M8_RT_HARDENING_ALL_PASSED"
         (ml-modes))
-      (run-modes repo-dir
+      (run-modes-entry repo-dir
         alien
         "m8_llama_test"
         "tests/ml/m8_llama_test.aln"
         nil
+        "xa-cli-main"
         "M8_LLAMA_ALL_PASSED"
         (ml-modes))
       (run-modes repo-dir
@@ -645,6 +651,13 @@
         "tests/ml/m8_bug_swarm_r3_test.aln"
         nil
         "M8_BUG_SWARM_R3_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m8_core_fixperf_test"
+        "tests/ml/m8_core_fixperf_test.aln"
+        nil
+        "M8_CORE_FIXPERF_ALL_PASSED"
         (ml-modes)))))
 
 ;; Return Alien source probing pure --caps none compilation and evaluation of exp.ml.recsys.
