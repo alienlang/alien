@@ -20,7 +20,7 @@
           t-jagged-to-padded t-padded-to-jagged
           t-argsort t-bucketize
           t-softmax t-log-softmax t-rmsnorm t-layernorm
-          t-cross-entropy t-rope t-rope-offset t-causal-sdpa)
+          t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-mask-causal-scores t-causal-sdpa)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal validation and shape helpers
@@ -105,11 +105,15 @@
            (dtb (ten/tensor-dtype b)))
       (if (not (eq dta dtb))
         (error (cat fn-name ": dtype mismatch"))
-        (let* ((out-shape (unwrap-shape fn-name (sh/shape-broadcast (ten/tensor-shape a) (ten/tensor-shape b))))
-               (ae (maybe-expand a out-shape))
-               (be (maybe-expand b out-shape))
+        (let* ((sa (ten/tensor-shape a))
+               (sb (ten/tensor-shape b))
                (out-dt (if (null out-dt-override) dta out-dt-override)))
-          (ten/make-op-tensor op out-dt out-shape (list ae be) '())))))
+          (if (list-i64-eq sa sb)
+            (ten/make-op-tensor op out-dt sa (list a b) '())
+            (let* ((out-shape (unwrap-shape fn-name (sh/shape-broadcast sa sb)))
+                   (ae (maybe-expand a out-shape))
+                   (be (maybe-expand b out-shape)))
+              (ten/make-op-tensor op out-dt out-shape (list ae be) '())))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unary ops
@@ -303,15 +307,16 @@
   (def- singleton-shape ((shape (list i64)) (acc (list i64))) -> (list i64)
     (if (null shape) acc (singleton-shape (cdr shape) (cons 1 acc))))
 
+  ;; Builds a reduction from validated single-axis shape information.
+  (def- reduce-axis ((op sym) (x ten/Tensor) (info any) (keepdim bool)) -> ten/Tensor
+    (ten/make-op-tensor op (ten/tensor-dtype x) (car info) (list x) (list (cadr info) keepdim)))
+
   ;; Builds a sum or reduce-max reduction Tensor along axis (or all axes when axis is nil).
   (def- make-reduce ((fn-name str) (op sym) (x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
     (if (null axis)
       (let ((shape (if keepdim (singleton-shape (ten/tensor-shape x) nil) nil)))
         (ten/make-op-tensor op (ten/tensor-dtype x) shape (list x) (list nil keepdim)))
-      (let* ((info (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis keepdim)))
-             (out-shape (car info))
-             (norm-axis (car (cdr info))))
-        (ten/make-op-tensor op (ten/tensor-dtype x) out-shape (list x) (list norm-axis keepdim)))))
+      (reduce-axis op x (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis keepdim)) keepdim)))
 
   ;; Sums along one axis, or all axes when axis is nil.
   ;; keepdim retains each reduced axis at size 1; without it a full reduction is rank 0.
@@ -324,12 +329,9 @@
     (let* ((dt (ten/tensor-dtype x)))
       (if (not (float-dtype-p dt))
         (error "t-mean: requires floating-point tensor")
-        (let* ((s (t-sum x axis keepdim))
-               (count
-                 (if (null axis)
-                   (ten/tensor-numel x)
-                   (let* ((info (unwrap-shape "t-mean" (sh/shape-reduce (ten/tensor-shape x) axis keepdim))))
-                     (car (cdr (cdr (cdr info)))))))
+        (let* ((info (if (null axis) nil (unwrap-shape "t-sum" (sh/shape-reduce (ten/tensor-shape x) axis keepdim))))
+               (s (if (null info) (t-sum x nil keepdim) (reduce-axis 'sum x info keepdim)))
+               (count (if (null info) (ten/tensor-numel x) (nth 3 info)))
                (denom (ten/tensor-full '() dt (f64 count))))
           (t-div s denom)))))
 
@@ -440,25 +442,23 @@
 
   ;; Numerically stable softmax along axis, preserving an empty input's shape.
   (def t-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
-    (progn
-      (check-softmax "t-softmax" x axis)
+    (let ((info (check-softmax "t-softmax" x axis)))
       (if (fx= (ten/tensor-numel x) 0)
         x
-        (let* ((m (t-reduce-max x axis t))
+        (let* ((m (reduce-axis 'reduce-max x info t))
                (e (t-exp (t-sub x m))))
-          (t-div e (t-sum e axis t))))))
+          (t-div e (reduce-axis 'sum e info t))))))
 
   ;; Widens half-precision normalization and casts back once, preserving an empty input's shape.
   (def t-log-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
-    (progn
-      (check-softmax "t-log-softmax" x axis)
+    (let ((info (check-softmax "t-log-softmax" x axis)))
       (if (fx= (ten/tensor-numel x) 0)
         x
         (let* ((dt (ten/tensor-dtype x))
                (a (if (or (eq dt 'f16) (eq dt 'bf16)) (t-cast x 'f32) x))
-               (m (t-reduce-max a axis t))
+               (m (reduce-axis 'reduce-max a info t))
                (xm (t-sub a m)))
-          (t-cast (t-sub xm (t-log (t-sum (t-exp xm) axis t))) dt)))))
+          (t-cast (t-sub xm (t-log (reduce-axis 'sum (t-exp xm) info t))) dt)))))
 
   ;; Computes half-precision normalization statistics in f64 to retain epsilon and avoid squaring overflow.
   (def- norm-accum-dtype ((dt sym)) -> sym
@@ -538,51 +538,97 @@
                 (denom (t-max valid-count (ten/tensor-full '() acc-dt 1.0))))
            (t-cast (t-div total-loss denom) dt))))))
 
-  ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D starting at pos-offset.
-  (def t-rope-offset ((x ten/Tensor) (base f64) (pos-offset i64)) -> ten/Tensor
-    (let* ((sh (ten/tensor-shape x))
-           (dt (ten/tensor-dtype x)))
+  ;; Checks the shared shape contract before constructing a RoPE table.
+  (def- rope-shape ((x ten/Tensor)) -> (list i64)
+    (let ((shape (ten/tensor-shape x)))
       (cond
         ((not (fx= (ten/tensor-rank x) 4))
          (error "t-rope: input must have rank 4 (B, H, S, D)"))
-        ((not (float-dtype-p dt))
+        ((not (float-dtype-p (ten/tensor-dtype x)))
          (error "t-rope: requires floating-point tensor"))
-        ((or (not (num/f64-finite-p base)) (not (f64> base 0.0)))
-         (error "t-rope: base must be finite and positive"))
-        ((fx< pos-offset 0)
-         (error "t-rope-offset: pos-offset must be non-negative"))
-        (t
-         (let* ((s (nth-i64 sh 2))
-                (d (nth-i64 sh 3)))
-           (if (or (fx<= d 0) (not (fx= (fxmod d 2) 0)))
-             (error "t-rope: head dimension D must be positive and even")
-             (let* ((half (fx/ d 2))
-                    ;; Half storage loses adjacent positions and can turn Llama's base into infinity.
-                    ;; Use f64 only when f32 cannot represent positions or the base reliably.
-                    (work (if (or (eq dt 'f64) (fx> pos-offset (fx- 16777217 s))
-                                  (f64< base 1.17549435e-38) (f64> base 3.40282346e38))
-                            'f64 'f32))
-                    (x1 (t-cast (ten/t-slice x -1 0 half) work))
-                    (x2 (t-cast (ten/t-slice x -1 half d) work))
-                    (idx (ten/tensor-arange half work))
-                    (exp-arg (t-div (t-mul idx (ten/tensor-full '() work -2.0))
-                                    (ten/tensor-full '() work (f64 d))))
-                    (inv-freq (t-pow (ten/tensor-full '() work base) exp-arg))
-                    (raw-pos (ten/tensor-arange s work))
-                    (pos-1d (if (fx= pos-offset 0)
-                              raw-pos
-                              (t-add raw-pos (ten/tensor-full '() work (f64 pos-offset)))))
-                    (pos (ten/t-unsqueeze pos-1d -1))
-                    (angles (t-mul pos (ten/t-unsqueeze inv-freq 0)))
-                    (cos-t (t-cos angles))
-                    (sin-t (t-sin angles))
-                    (out1 (t-sub (t-mul x1 cos-t) (t-mul x2 sin-t)))
-                    (out2 (t-add (t-mul x1 sin-t) (t-mul x2 cos-t))))
-               (t-cast (t-concat (list out1 out2) -1) dt))))))))
+        ((or (fx<= (nth-i64 shape 3) 0) (not (fx= (fxmod (nth-i64 shape 3) 2) 0)))
+         (error "t-rope: head dimension D must be positive and even"))
+        (t shape))))
+
+  ;; Computes each trig table once, widening phases when the input dtype would lose positions or theta.
+  (def- rope-tables ((s i64) (d i64) (dt sym) (base f64) (pos-offset i64)) -> (pair ten/Tensor ten/Tensor)
+    (cond
+      ((or (not (num/f64-finite-p base)) (not (f64> base 0.0)))
+       (error "t-rope: base must be positive and finite"))
+      ((fx< pos-offset 0)
+       (error "t-rope-offset: pos-offset must be non-negative"))
+      ((or (fx> pos-offset 9007199254740991) (fx> s (fx- 9007199254740992 pos-offset)))
+       (error "t-rope-offset: positions must be exactly representable in f64"))
+      (t
+       (let* ((phase-dt (if (and (not (eq dt 'f64)) (fx<= (fx+ pos-offset s) 16777217)
+                                 (num/f64-ge base 1.1754943508222875e-38) (num/f64-le base 3.4028234663852886e38))
+                          'f32
+                          'f64))
+              (idx (ten/tensor-arange (fx/ d 2) phase-dt))
+              ;; A power-of-two width makes both scalings exact in the phase dtype.
+              (exp-arg (if (fx= (fxand d (fx- d 1)) 0)
+                         (t-mul idx (ten/tensor-full '() phase-dt (f64/ -2.0 (f64 d))))
+                         (t-div (t-mul idx (ten/tensor-full '() phase-dt -2.0))
+                                (ten/tensor-full '() phase-dt (f64 d)))))
+              (inv-freq (t-pow (ten/tensor-full '() phase-dt base) exp-arg))
+              (pos (if (fx= s 1)
+                     (ten/tensor-full '(1 1) phase-dt (f64 pos-offset))
+                     (let ((raw (ten/tensor-arange s phase-dt)))
+                       (ten/t-unsqueeze (if (fx= pos-offset 0) raw
+                                          (t-add raw (ten/tensor-full '() phase-dt (f64 pos-offset)))) -1))))
+              (angles (t-mul pos (ten/t-unsqueeze inv-freq 0))))
+         (cons (t-cos angles) (t-sin angles))))))
+
+  ;; Applies shared trig tables in their work dtype and rounds the rotation only once.
+  (def- rope-rotate ((x ten/Tensor) (d i64) (tables (pair ten/Tensor ten/Tensor))) -> ten/Tensor
+    (let* ((half (fx/ d 2))
+           (cos-t (car tables))
+           (sin-t (cdr tables))
+           (work (ten/tensor-dtype cos-t))
+           (x1 (t-cast (ten/t-slice x -1 0 half) work))
+           (x2 (t-cast (ten/t-slice x -1 half d) work))
+           (out1 (t-sub (t-mul x1 cos-t) (t-mul x2 sin-t)))
+           (out2 (t-add (t-mul x1 sin-t) (t-mul x2 cos-t))))
+      (t-cast (t-concat (list out1 out2) -1) (ten/tensor-dtype x))))
+
+  ;; Applies NeoX half-split rotary embedding to (B, H, S, D), starting at pos-offset.
+  (def t-rope-offset ((x ten/Tensor) (base f64) (pos-offset i64)) -> ten/Tensor
+    (let* ((shape (rope-shape x))
+           (d (nth-i64 shape 3)))
+      (rope-rotate x d (rope-tables (nth-i64 shape 2) d (ten/tensor-dtype x) base pos-offset))))
+
+  ;; Rotates query and key tensors with one table, even when their head counts differ.
+  (def t-rope-pair-offset ((q ten/Tensor) (k ten/Tensor) (base f64) (pos-offset i64)) -> (pair ten/Tensor ten/Tensor)
+    (let* ((qs (rope-shape q))
+           (ks (rope-shape k))
+           (s (nth-i64 qs 2))
+           (d (nth-i64 qs 3))
+           (dt (ten/tensor-dtype q)))
+      (if (and (fx= s (nth-i64 ks 2)) (fx= d (nth-i64 ks 3)) (eq dt (ten/tensor-dtype k)))
+        (let ((tables (rope-tables s d dt base pos-offset)))
+          (cons (rope-rotate q d tables) (rope-rotate k d tables)))
+        (error "t-rope-pair-offset: query and key must match in length, width, and dtype"))))
 
   ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
   (def t-rope ((x ten/Tensor) (base f64)) -> ten/Tensor
     (t-rope-offset x base 0))
+
+  ;; Replaces future scores rather than adding -Inf, so masked +Inf cannot poison the softmax.
+  (def t-mask-causal-scores ((scores ten/Tensor) (s i64)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype scores))
+           (rank (ten/tensor-rank scores))
+           (shape (ten/tensor-shape scores)))
+      (cond
+        ((not (float-dtype-p dt)) (error "t-mask-causal-scores: requires floating-point scores"))
+        ((fx< rank 2) (error "t-mask-causal-scores: requires rank >= 2"))
+        ((fx< s 0) (error "t-mask-causal-scores: size must be non-negative"))
+        ((or (not (fx= (nth-i64 shape (fx- rank 2)) s))
+             (not (fx= (nth-i64 shape (fx- rank 1)) s)))
+         (error "t-mask-causal-scores: last two dimensions must both match size"))
+        (t
+         (let* ((pos (ten/tensor-arange s 'i64))
+                (future (t-lt (ten/t-unsqueeze pos 1) (ten/t-unsqueeze pos 0))))
+           (t-where future (ten/tensor-full '() dt (num/f64-ninf)) scores))))))
 
   ;; Causal Scaled Dot-Product Attention for q, k, v of shape (B, H, S, D).
   (def t-causal-sdpa ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)) -> ten/Tensor
@@ -616,8 +662,7 @@
              (let* ((kt (ten/t-transpose k -2 -1))
                     (scale (ten/tensor-full '() dt (f64/ 1.0 (f64sqrt (f64 d)))))
                     (scores (t-mul (t-matmul q kt) scale))
-                    (mask (t-tril-mask s dt))
-                    (weights (t-softmax (t-add scores mask) -1)))
+                    (weights (t-softmax (t-mask-causal-scores scores s) -1)))
                (t-matmul weights v))))))))
 
   ;; ---------------------------------------------------------------------------

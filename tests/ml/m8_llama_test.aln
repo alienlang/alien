@@ -186,6 +186,51 @@
     (print "  [PASS] RoPE pos_offset parity (single token & chunked) + negative offset rejection")
     t))
 
+;; Verifies mixed precision RoPE retains the large Llama theta and separates adjacent positions.
+(def test-rope-narrow-positions () -> bool !io
+  (let* ((base 500000.0)
+         (pos 4096)
+         (input (ten/tensor-from-f64-list '(1 1 2 4) '(1.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0)))
+         (exact (ops/t-rope-offset input base pos))
+         (bf (ops/t-rope-offset (ops/t-cast input 'bf16) base pos))
+         (half (ops/t-rope-offset (ops/t-cast input 'f16) base pos))
+         (ref-bf (ops/t-cast exact 'bf16))
+         (ref-half (ops/t-cast exact 'f16)))
+    (assert-tensor-close "bf16 RoPE with distinct long positions" ref-bf bf 0.0)
+    (assert-tensor-close "f16 RoPE with large theta" ref-half half 0.0)
+    (assert-true "bf16 phase reports different adjacent values"
+      (not (equal (ten/tensor-to-list (ten/t-slice bf 2 0 1))
+                  (ten/tensor-to-list (ten/t-slice bf 2 1 2)))))
+    (print "  [PASS] RoPE preserves long-context positions and large theta in f16/bf16")
+    t))
+
+;; Finite logits for an earlier query must not depend on an overflowing future dot product.
+(def test-attention-mask-overflow () -> bool !io
+  (let* ((q (ten/tensor-from-f32-list '(1 1 2 1) '(1.0e20 0.0)))
+         (k (ten/tensor-from-f32-list '(1 1 2 1) '(0.0 1.0e20)))
+         (v (ten/tensor-from-f32-list '(1 1 2 1) '(3.0 7.0)))
+         (expected (ten/tensor-from-f32-list '(1 1 2 1) '(3.0 5.0))))
+    (assert-tensor-close "causal mask replaces overflowing future score" expected (ops/t-causal-sdpa q k v) 0.0)
+    (print "  [PASS] Causal mask prevents future-score overflow from poisoning earlier attention")
+    t))
+
+;; Rejects invalid contracts before the triangular mask can broadcast or allocate.
+(def test-attention-mask-validation () -> bool !try
+  (let* ((square (ten/tensor-zeros '(1 1 4 4) 'f32))
+         (missing (xa-try (lambda () (ops/t-mask-causal-scores square 1))))
+         (rank-one (xa-try (lambda () (ops/t-mask-causal-scores (ten/tensor-zeros '(4) 'f32) 4))))
+         (rect (xa-try (lambda () (ops/t-mask-causal-scores (ten/tensor-zeros '(1 1 4 1) 'f32) 4))))
+         (int (xa-try (lambda () (ops/t-mask-causal-scores (ten/tensor-zeros '(4 4) 'i64) 4))))
+         (neg (xa-try (lambda () (ops/t-mask-causal-scores square -1)))))
+    (assert-true "causal mask rejects size-one broadcast to a larger square" (not (eq (at missing 0) 'ok)))
+    (assert-true "causal mask rejects rank one" (not (eq (at rank-one 0) 'ok)))
+    (assert-true "causal mask rejects mismatched trailing dimensions" (not (eq (at rect 0) 'ok)))
+    (assert-true "causal mask rejects integer scores" (not (eq (at int 0) 'ok)))
+    (assert-true "causal mask rejects a negative size" (not (eq (at neg 0) 'ok)))
+    (assert-eq "causal mask preserves an empty square" '(2 0 0)
+      (ten/tensor-shape (ops/t-mask-causal-scores (ten/tensor-zeros '(2 0 0) 'f32) 0)))
+    t))
+
 ;; Verifies GQA llama-repeat-kv forward layout and autograd gradient accumulation across grouped heads.
 (def test-gqa-repeat-kv () -> bool (!io)
   (let* ((kv (ten/tensor-from-f32-list
@@ -704,6 +749,9 @@
                   (lambda ()
                     (print "[M8 Llama] Running Llama-3 / Qwen architecture & LoRA verification suite...")
                     (test-rope-offset)
+                    (test-rope-narrow-positions)
+                    (test-attention-mask-overflow)
+                    (test-attention-mask-validation)
                     (test-rope-precision 'f32 1e-5)
                     (test-rope-precision 'f16 0.0005)
                     (test-rope-precision 'bf16 0.004)
