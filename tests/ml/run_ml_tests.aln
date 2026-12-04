@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2|m3|m4|m5] (default: all)
-;;;   m0   exp.ml.{num,bin_codec,math_pure,philox} pure --caps none gate + m0_num_test across -O1, -O2, GC64K, air-m4b
-;;;   m1a..m5  Future milestone suites (printed as [SKIP] until their test files land)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|cuda] (default: all)
+;;;   m0..m6  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K, air-m4b)
+;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -381,30 +381,94 @@
                  tally))))
     (run-modes repo-dir alien "m4_model_train_test" "tests/ml/m4_model_train_test.aln" nil "M4_ALL_TESTS_PASSED" (ml-modes) t1)))
 
-;; Run a future milestone suite if its test file exists, or print [SKIP] cleanly otherwise.
-(def run-optional-suite (repo-dir alien name rel-file marker tally) (!io !fs-ro !exec)
-  (let ((full (sh/path-join repo-dir rel-file)))
-    (if (sh/file-p full)
-      (run-modes repo-dir alien name rel-file nil marker (ml-modes) tally)
+;; Build a pure --caps none probe source importing exp.ml.cuda_ops and verifying PTX emission.
+(def m6-pure-probe-src () -> str
+  (cat "(import exp.ml.gpu_verify :as gv)\n"
+       "(import exp.ml.ptx_emit :as pe)\n"
+       "(import exp.ml.ptx_parse :as pp)\n"
+       "(import exp.ml.cuda_ops :as cops)\n\n"
+       ";; Smoke-test pure --caps none compilation of exp.ml.cuda_ops.\n"
+       "(def main () -> str\n"
+       "  (let* ((k1 (cops/cuda-op-unary-kernel 'gelu 'f32))\n"
+       "         (k2 (cops/cuda-op-gemm-kernel 'f32 nil t))\n"
+       "         (v1 (gv/verify-kernel k1))\n"
+       "         (v2 (gv/verify-kernel k2))\n"
+       "         (e1 (if (eq (car v1) 'ok) (pe/emit-ptx (cdr v1) 'sm_80) v1))\n"
+       "         (e2 (if (eq (car v2) 'ok) (pe/emit-ptx (cdr v2) 'sm_90) v2))\n"
+       "         (p1 (if (eq (car e1) 'ok) (pp/ptx-parse (cdr e1)) e1))\n"
+       "         (p2 (if (eq (car e2) 'ok) (pp/ptx-parse (cdr e2)) e2)))\n"
+       "    (if (and (eq (car p1) 'ok) (eq (car p2) 'ok))\n"
+       "      \"M6_PURE_CAPS_NONE_OK\"\n"
+       "      (error \"m6 pure probe failed\"))))\n"))
+
+;; Run the M6 suite: --caps none purity check on cuda_ops plus m6_cuda_cert_test across all modes.
+(def run-m6 (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
+  (let* ((probe-path (sh/path-join tmp-dir "m6_pure_probe.aln"))
+         (wr (sh/write-atomic probe-path (m6-pure-probe-src) 384))
+         (t1 (if (not wr)
+               (progn
+                 (print (cat "[FAIL] m6 pure probe write failed: " probe-path))
+                 (tally-fail tally))
+               (run-marker-check repo-dir
+                 "m6 pure --caps none (cuda_ops)"
+                 (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+                 nil
+                 "M6_PURE_CAPS_NONE_OK"
+                 tally))))
+    (run-modes repo-dir alien "m6_cuda_cert_test" "tests/ml/m6_cuda_cert_test.aln" nil "M6_ALL_TESTS_PASSED" (ml-modes) t1)))
+
+;; Compile and run m6_cuda_cert_test with --require-gpu for live NVIDIA GPU silicon certification.
+(def run-cuda (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
+  (let* ((bin-path (sh/path-join tmp-dir "m6_cuda_cert_bin"))
+         (comp (sh/exec-in-dir repo-dir nil
+                 (list alien "-O1" "--lib-dir" "lib"
+                       "--file" "tests/ml/m6_cuda_cert_test.aln"
+                       "--out-elf" bin-path)
+                 ""))
+         (crc (at comp 0)))
+    (if (not (fx= crc 0))
       (progn
-        (print (cat "[SKIP] " name ": " rel-file " not yet implemented"))
-        (tally-skip tally)))))
+        (print (cat "[FAIL] cuda build m6_cuda_cert_test: exited non-zero (" (str crc) ")"))
+        (let ((cout (cat (at comp 1) (at comp 2))))
+          (if (fx> (len cout) 0) (print (s/rstrip-nl cout)) nil))
+        (tally-fail tally))
+      (let* ((res (sh/exec-in-dir repo-dir nil (list bin-path "--call" "main" "--" "--require-gpu") ""))
+             (rc (at res 0))
+             (out (cat (at res 1) (at res 2))))
+        (cond
+          ((not (fx= rc 0))
+           (print (cat "[FAIL] cuda live silicon certification (--require-gpu): exited non-zero (" (str rc) ")"))
+           (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+           (tally-fail tally))
+          ((or (not (s/contains out "LIVE_GPU_SILICON_CERTIFIED"))
+               (not (s/contains out "M6_ALL_TESTS_PASSED")))
+           (print "[FAIL] cuda live silicon certification (--require-gpu): missing required certification markers")
+           (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+           (tally-fail tally))
+          (t
+           (print "[PASS] cuda live silicon certification (--require-gpu)")
+           (tally-pass tally)))))))
 
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
-  (let* ((all-p (equal section "all"))
-         (t0 (tally-init))
-         (t1 (if (or all-p (equal section "m0")) (run-m0 repo-dir alien tmp-dir t0) t0))
-         (t2 (if (or all-p (equal section "m1a")) (run-m1a repo-dir alien tmp-dir t1) t1))
-         (t3 (if (or all-p (equal section "m1b")) (run-m1b repo-dir alien tmp-dir t2) t2))
-         (t4 (if (or all-p (equal section "m2a")) (run-m2a repo-dir alien tmp-dir t3) t3))
-         (t5 (if (or all-p (equal section "m2b")) (run-m2b repo-dir alien tmp-dir t4) t4))
-         (t6 (if (or all-p (equal section "m3a")) (run-m3a repo-dir alien tmp-dir t5) t5))
-         (t7 (if (or all-p (equal section "m3b")) (run-m3b repo-dir alien tmp-dir t6) t6))
-         (t8 (if (or all-p (equal section "m4")) (run-m4 repo-dir alien tmp-dir t7) t7)))
-    (if (or all-p (equal section "m5"))
-      (run-modes repo-dir alien "m5_dist_test" "tests/ml/m5_dist_test.aln" nil "M5_ALL_TESTS_PASSED" (ml-modes) t8)
-      t8)))
+  (if (equal section "cuda")
+    (run-cuda repo-dir alien tmp-dir (tally-init))
+    (let* ((all-p (equal section "all"))
+           (t0 (tally-init))
+           (t1 (if (or all-p (equal section "m0")) (run-m0 repo-dir alien tmp-dir t0) t0))
+           (t2 (if (or all-p (equal section "m1a")) (run-m1a repo-dir alien tmp-dir t1) t1))
+           (t3 (if (or all-p (equal section "m1b")) (run-m1b repo-dir alien tmp-dir t2) t2))
+           (t4 (if (or all-p (equal section "m2a")) (run-m2a repo-dir alien tmp-dir t3) t3))
+           (t5 (if (or all-p (equal section "m2b")) (run-m2b repo-dir alien tmp-dir t4) t4))
+           (t6 (if (or all-p (equal section "m3a")) (run-m3a repo-dir alien tmp-dir t5) t5))
+           (t7 (if (or all-p (equal section "m3b")) (run-m3b repo-dir alien tmp-dir t6) t6))
+           (t8 (if (or all-p (equal section "m4")) (run-m4 repo-dir alien tmp-dir t7) t7))
+           (t9 (if (or all-p (equal section "m5"))
+                 (run-modes repo-dir alien "m5_dist_test" "tests/ml/m5_dist_test.aln" nil "M5_ALL_TESTS_PASSED" (ml-modes) t8)
+                 t8)))
+      (if (or all-p (equal section "m6"))
+        (run-m6 repo-dir alien tmp-dir t9)
+        t9))))
 
 ;; Entry point parsing CLI arguments, running selected ML suites, and returning exit status 0 iff zero failures.
 (def xa-cli-main () (!io !fs !fs-ro !exec !try)
@@ -413,12 +477,12 @@
     (cond
       ((or (equal section "-h") (equal section "--help"))
        (progn
-         (print "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5]")
+         (print "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|cuda]")
          0))
       ((or (and (pairp args) (not (null (cdr args))))
-           (not (member section (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5"))))
+           (not (member section (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "cuda"))))
        (progn
-         (print-err "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5]")
+         (print-err "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|cuda]")
          2))
       (t
        (let ((repo-dir (resolve-repo-dir)))
