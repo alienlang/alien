@@ -7,6 +7,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 ## Table of Contents
 
 1. [Overview & Core Principles](#overview--core-principles)
+   - [Execution & Checking Tradeoff Continuum](#execution--checking-tradeoff-continuum)
 2. [Syntax & Reader Rules](#syntax--reader-rules)
    - [Lists & Dotted Pairs](#lists--dotted-pairs)
    - [Vector Literals (`#(...)`)](#vector-literals)
@@ -79,6 +80,20 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 - **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way [`pvec`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib) vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable [`bytes-*`](api-reference.md#5-sse2-byte-scanners--immutable-binary-operations-12)) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
 - **Pure by default**: Every `def` and `def-` with no capability annotations is statically pure. Side effects must be declared explicitly and transitively (`!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`).
 - **Boolean truthiness**: Only `nil` is false; every other value (`t`, `0`, `""`, empty vectors, maps, etc.) is truthy.
+
+### Execution & Checking Tradeoff Continuum
+
+Alien spans the full latency-vs-assurance spectrum in **one language and runtime**, from `--eval-fast` / `--no-typecheck` through default gradual typing and `--strict-types` to `--check-contracts`, `--verify-native`, and Lean 4 proofs, without rewriting code (see [CLI & Tooling](cli-and-tooling.md#execution--checking-tradeoff-continuum) for full `--no-typecheck` and `--strict-types` flag rules):
+
+| Tier | Mode / Flags | Typical Latency | Checking & Safety |
+|---|---|---|---|
+| **1. Fast scripting / dev loop** | [`alien-run`](../tools/xa_run.aln) · [`--eval-fast`](cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) · [`--jit-aln`](cli-and-tooling.md#execution-flags---run----call----jit-aln) *(optional [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility))* | Warm RPC, in-process JIT, or cached script binary | Optional `--no-typecheck` defers offline static typing; syntax, arity, runtime type/memory guards, `!T` uniqueness & `--caps` stay active |
+| **2. Warm daemon AOT** | [`--fast`](cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) *(`-O1`/`-O2`, optional [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility) or [`--strict-types`](cli-and-tooling.md#--strict-types-reference--compatibility))* | Warm daemon, no compiler start-up | Full static typing by default (or per-request `--no-typecheck` / `--strict-types`), emitting zero-fork static ELF64 |
+| **3. Default `-O1` AOT** | `alien --file app.aln` | Sub-second cold compile | Full gradual unification typing (`(? T)`, `(tuple ...)`, `(future T)`, `(values ...)`, typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, parameterized containers, generic fns/ADTs) + the full AIR optimizer |
+| **4. Release `-O2` & `--strict-types`** | `alien --file app.aln -O2 --strict-types` | Sub-second cold compile | [`--strict-types`](cli-and-tooling.md#--strict-types-reference--compatibility) requires explicit annotations on all user defs (forbidding implicit/explicit `any` and bare containers); `-O2` adds AST rewrites (CSE, SRA, BCE, inlining), FBIP in-place reuse & known-closure specialization |
+| **5. Proof-carrying & verified** | [`--opt`](verification-and-security.md#4-proof-carrying-parallel-e-graph-optimizer---opt--alien-opt) + `--check-contracts` / [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) / [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) *(composable with `--strict-types`)* | `~4–6 ms` extract + prover | Always statically checked (rejects `--no-typecheck`); E-graph laws + `0 sorry` Lean 4 proofs |
+
+Measured compile and run times live in the auto-updated [benchmark tables](benchmarks.md).
 
 ---
 
