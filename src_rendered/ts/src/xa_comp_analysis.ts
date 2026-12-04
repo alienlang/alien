@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1902 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1910 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7413,19 +7413,99 @@ export function xaMacRecvHasGuardP(pcls: unknown): unknown {
   }
 }
 
+/** Returns list of pattern variable symbols for a `recv-match` pattern. */
+export function xaMacRecvPvars(pat: unknown, allowAdt: unknown, stbl: unknown): unknown {
+  return xaMacStrsToSyms(reverse(xaMacAvlValsStk([xaMacPatFlatVarsLoop([pat], allowAdt, stbl, null)], null)), null);
+}
+
+/** Generates gensym capture temporaries for each pattern variable. */
+export function xaMacRecvGenCaps(pvars: unknown, gid: unknown, acc: unknown): unknown {
+  if ((pvars === null)) {
+    return cons(reverse(acc), gid);
+  } else {
+    const g = xaMacGensym(gid);
+    return xaMacRecvGenCaps(tail(pvars), tail(g), cons(head(g), acc));
+  }
+}
+
+/** Builds `__xa_setq` capture chain copying pattern variables into their capture temps. */
+export function xaMacRecvCapSetqs(pvars: unknown, caps: unknown, acc: unknown): unknown {
+  if ((pvars === null)) {
+    return reverse(acc);
+  } else {
+    return xaMacRecvCapSetqs(tail(pvars), tail(caps), cons([sym("__xa_setq"), head(caps), head(pvars)], acc));
+  }
+}
+
+/** Accumulates `(cap nil)` let-bindings for capture temporaries. */
+export function xaMacRecvAccCapbnds(caps: unknown, acc: unknown): unknown {
+  if ((caps === null)) {
+    return acc;
+  } else {
+    return xaMacRecvAccCapbnds(tail(caps), cons([head(caps), null], acc));
+  }
+}
+
+/** Zips pattern variable symbols and capture temps into `((v1 cap1) ...)` let-bindings. */
+export function xaMacRecvZipBnds(pvars: unknown, caps: unknown, acc: unknown): unknown {
+  if ((pvars === null)) {
+    return reverse(acc);
+  } else {
+    return xaMacRecvZipBnds(tail(pvars), tail(caps), cons([head(pvars), head(caps)], acc));
+  }
+}
+
+/** Wraps a clause body in a `let` rebinding pattern variables from their capture temporaries. */
+export function xaMacRecvRebindBody(pvars: unknown, caps: unknown, bexpr: unknown): unknown {
+  if ((pvars === null)) {
+    return bexpr;
+  } else {
+    return [sym("let"), xaMacRecvZipBnds(pvars, caps, null), bexpr];
+  }
+}
+
+/** Tail-recursively folds reversed dispatch entries into an `if`-chain dispatching on `armsym`. */
+export function xaMacRecvBuildDispatchLoop(rdinfo: unknown, armsym: unknown, acc: unknown): unknown {
+  if ((rdinfo === null)) {
+    return acc;
+  } else {
+    const entry = head(rdinfo);
+    const aidx = head(entry);
+    const pvars = nth(1n, entry);
+    const caps = nth(2n, entry);
+    const bexpr = nth(3n, entry);
+    const rbody = xaMacRecvRebindBody(pvars, caps, bexpr);
+    return xaMacRecvBuildDispatchLoop(tail(rdinfo), armsym, [sym("if"), [sym("__xa_b_eq"), armsym, aidx], rbody, acc]);
+  }
+}
+
 /**
- * Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
- * incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
+ * Builds an `if`-chain dispatching on `armsym` to evaluate each clause body in tail position.
+ * When `has-fb` is nil, the last arm becomes the unconditional else branch (no dead-nil residual).
  */
-export function xaMacRecvClausesLoop(rcls: unknown, rsyms: unknown, anyG: unknown, allowAdt: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
-  if ((rcls === null)) {
-    if ((acc === null)) {
-      return cons(null, gid);
-    } else if ((tail(acc) === null)) {
-      return cons(head(acc), gid);
+export function xaMacRecvBuildDispatch(dinfo: unknown, armsym: unknown, hasFb: unknown, fallback: unknown): unknown {
+  if ((dinfo === null)) {
+    return fallback;
+  } else {
+    const rd = reverse(dinfo);
+    if (al_truthy(hasFb)) {
+      return xaMacRecvBuildDispatchLoop(rd, armsym, fallback);
     } else {
-      return cons(cons(sym("or"), acc), gid);
+      const lastE = head(rd);
+      const lastBody = xaMacRecvRebindBody(nth(1n, lastE), nth(2n, lastE), nth(3n, lastE));
+      return xaMacRecvBuildDispatchLoop(tail(rd), armsym, lastBody);
     }
+  }
+}
+
+/**
+ * Compiles `recv-match` arms with TCO: pattern tests capture variables and set an arm index inside the loop,
+ * then clause bodies execute in tail position after the loop via dispatch on the arm index.
+ */
+export function xaMacRecvClausesLoop(rcls: unknown, rsyms: unknown, anyG: unknown, allowAdt: unknown, stbl: unknown, gid: unknown, acc: unknown, aidx: unknown, dacc: unknown, capbnds: unknown): unknown {
+  if ((rcls === null)) {
+    const mexpr = ((acc === null) ? null : ((tail(acc) === null) ? head(acc) : cons(sym("or"), acc)));
+    return [mexpr, gid, reverse(dacc), reverse(capbnds)];
   } else {
     const mgsym = nth(0n, rsyms);
     const qsym = nth(1n, rsyms);
@@ -7445,28 +7525,35 @@ export function xaMacRecvClausesLoop(rcls: unknown, rsyms: unknown, anyG: unknow
     const _dup = xaMacPatDupLoop([pat], null, null, allowAdt, stbl, 1n, 0n, 0n);
     const _orok = xaMacCheckOrVarsPat(pat, allowAdt, stbl);
     const bexpr0 = xaMacMkProgn(rbody);
-    const act = [
+    const pvars = xaMacRecvPvars(pat, allowAdt, stbl);
+    const gc = xaMacRecvGenCaps(pvars, gid, null);
+    const caps = head(gc);
+    const gid1 = tail(gc);
+    const capSetqs = xaMacRecvCapSetqs(pvars, caps, null);
+    const act = cons(
       sym("progn"),
-      [
-        sym("if"),
-        [sym("and"), [sym("__xa_b_not"), fromqsym], q0oksym],
-        [sym("__xa_recv_stash_put"), q0sym],
-        xaMacRecvStashExpr(qsym, sksym)
-      ],
-      [sym("__xa_setq"), rssym, bexpr0],
-      [sym("__xa_setq"), dnsym, true],
-      true
-    ];
-    const gw = (al_truthy(hasg) ? xaMacRecvGuardWrap(rguard0, rsyms, gid) : cons(rguard0, gid));
+      cons(
+        [
+          sym("if"),
+          [sym("and"), [sym("__xa_b_not"), fromqsym], q0oksym],
+          [sym("__xa_recv_stash_put"), q0sym],
+          xaMacRecvStashExpr(qsym, sksym)
+        ],
+        xaAppendFast(capSetqs, [[sym("__xa_setq"), rssym, aidx], [sym("__xa_setq"), dnsym, true], true])
+      )
+    );
+    const gw = (al_truthy(hasg) ? xaMacRecvGuardWrap(rguard0, rsyms, gid1) : cons(rguard0, gid1));
     const mr = xaMacMatchClauseOne(pat, hasg, head(gw), act, mgsym, allowAdt, stbl, tail(gw), null);
     const clExpr = (al_truthy(anyG) ? [sym("if"), stlsym, null, head(mr)] : head(mr));
-    return xaMacRecvClausesLoop(tail(rcls), rsyms, anyG, allowAdt, stbl, tail(mr), cons(clExpr, acc));
+    const dentry = [aidx, pvars, caps, bexpr0];
+    const newCapbnds = xaMacRecvAccCapbnds(caps, capbnds);
+    return xaMacRecvClausesLoop(tail(rcls), rsyms, anyG, allowAdt, stbl, tail(mr), cons(clExpr, acc), (aidx + 1n), cons(dentry, dacc), newCapbnds);
   }
 }
 
 /**
- * Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
- * envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
+ * Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
+ * position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
  */
 export function xaMacExpandRecvMatch(rws: unknown, stbl: unknown, gid: unknown): unknown {
   const sp = xaMacRecvSplitAfter(rws, null);
@@ -7502,11 +7589,15 @@ export function xaMacExpandRecvMatch(rws: unknown, stbl: unknown, gid: unknown):
   const g12 = xaMacGensym(tail(g11));
   const mesym = head(g12);
   const rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym];
-  const cr = xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, tail(g12), null);
+  const cr = xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, tail(g12), null, 1n, null, null);
   const matchExpr = head(cr);
-  const gidF = tail(cr);
+  const gidF = nth(1n, cr);
+  const dispatchInfo = nth(2n, cr);
+  const captureBnds = nth(3n, cr);
   const ams = (al_truthy(hasafter) ? head(aspec) : null);
   const abody = (al_truthy(hasafter) ? xaMacMkProgn(tail(aspec)) : null);
+  const afterFallback = (al_truthy(hasafter) ? abody : null);
+  const dispatch = xaMacRecvBuildDispatch(dispatchInfo, rssym, hasafter, afterFallback);
   const toAct = [
     sym("progn"),
     [
@@ -7518,7 +7609,7 @@ export function xaMacExpandRecvMatch(rws: unknown, stbl: unknown, gid: unknown):
         [sym("if"), [sym("__xa_b_null"), sksym], null, [sym("__xa_b_reverse"), sksym]]
       ]
     ],
-    [sym("__xa_setq"), rssym, abody],
+    [sym("__xa_setq"), rssym, 0n],
     [sym("__xa_setq"), hvsym, null],
     [sym("__xa_setq"), dnsym, true]
   ];
@@ -7576,20 +7667,23 @@ export function xaMacExpandRecvMatch(rws: unknown, stbl: unknown, gid: unknown):
     [[dlsym, [sym("__xa_recv_deadline"), ams]], [q0sym, [sym("__xa_recv_stash_take")]]],
     [
       sym("let"),
-      [
-        [qsym, q0sym],
-        [q0oksym, true],
-        [fromqsym, null],
-        [sksym, null],
-        [dnsym, null],
-        [rssym, null],
-        [hvsym, null],
-        [mgsym, null],
-        [mesym, null],
-        [stlsym, null]
-      ],
+      xaAppendFast(
+        [
+          [qsym, q0sym],
+          [q0oksym, true],
+          [fromqsym, null],
+          [sksym, null],
+          [dnsym, null],
+          [rssym, null],
+          [hvsym, null],
+          [mgsym, null],
+          [mesym, null],
+          [stlsym, null]
+        ],
+        captureBnds
+      ),
       wloop,
-      rssym
+      dispatch
     ]
   ];
   const _chk = xaMacSbxChk(form, stbl);

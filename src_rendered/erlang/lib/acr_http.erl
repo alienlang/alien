@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 29 effectful]
+% [Alien pure view (erlang) | 88 fns, 0 structs | 30 effectful]
 % effects: spawn=3
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_http_request/7, acr_http_get/3, acr_http_post/5]).
@@ -752,6 +752,35 @@ parse_status_line(Line) ->
             end
     end.
 
+%% Scans comma-separated HTTP header tokens in val[pos..n) for an exact case-insensitive match to target-lower.
+% local
+% -spec header_has_token_ci_loop(string(), integer(), integer(), string()) -> boolean().
+header_has_token_ci_loop(Val, Pos, N, TargetLower) ->
+    case (Pos >= N) of
+        true -> nil;
+        false ->
+            Comma = bytes_find_byte(Val, Pos, 44),
+            SegEnd = case (Comma >= 0) of
+                true -> Comma;
+                false -> N
+            end,
+            Lo = trim_left_idx(Val, Pos, SegEnd),
+            Hi = trim_right_idx(Val, Lo, SegEnd),
+            case al_truthy(eq_ci_slice_p(Val, Lo, Hi, TargetLower)) of
+                true -> true;
+                false -> case (Comma < 0) of
+                    true -> nil;
+                    false -> header_has_token_ci_loop(Val, al_wrap((Comma + 1)), N, TargetLower)
+                end
+            end
+    end.
+
+%% Returns t if comma-separated HTTP header value val contains exact token target-lower (case-insensitive).
+% local
+% -spec header_has_token_ci_p(string(), string()) -> boolean().
+header_has_token_ci_p(Val, TargetLower) ->
+    header_has_token_ci_loop(Val, 0, al_len(Val), TargetLower).
+
 %% Determines whether an HTTP connection should be kept alive given version and lowercased headers.
 % local
 % -spec should_keep_alive_p(string(), #{string() => string()}) -> boolean().
@@ -766,10 +795,10 @@ should_keep_alive_p(Version, Headers) ->
             true -> true;
             false -> case ((Conn =:= "close") orelse (Conn =:= "Close")) of
                 true -> nil;
-                false -> case al_truthy(str_contains_ci(Conn, "close")) of
+                false -> case al_truthy(header_has_token_ci_p(Conn, "close")) of
                     true -> nil;
                     false -> case (Version =:= "HTTP/1.0") of
-                        true -> str_contains_ci(Conn, "keep-alive");
+                        true -> header_has_token_ci_p(Conn, "keep-alive");
                         false -> true
                     end
                 end
@@ -941,8 +970,8 @@ consume_trailers(Fd, Buf, TimeoutMs, MaxLines) ->
             end
     end.
 
-%% Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf) or #('err detail "").
-%% The size bound is checked as sz > max-body - total so a 2^60-1 chunk size cannot wrap the sum.
+%% Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+%% #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
 % local
 % !caps: !io
 % -spec read_chunked_loop(integer(), string(), integer(), integer(), integer(), list(string())) -> rdres().
@@ -962,29 +991,32 @@ read_chunked_loop(Fd, Buf, MaxBody, TimeoutMs, Total, Parts) ->
                         true -> Tr;
                         false -> al_vec([ok, bytes_concat(lists:reverse(Parts)), al_at(Tr, 2)])
                     end;
-                    false -> case (Sz > al_wrap((MaxBody - Total))) of
-                        true -> al_vec([err, "chunked body too large", ""]);
-                        false -> Br = read_exact_body(Fd, Buf1, Sz, TimeoutMs),
-                        case (not (al_at(Br, 0) =:= ok)) of
-                            true -> Br;
-                            false ->
-                                ChunkData = al_at(Br, 1),
-                                Buf2 = al_at(Br, 2),
-                                Cr = read_exact_body(Fd, Buf2, 2, TimeoutMs),
-                                case (not (al_at(Cr, 0) =:= ok)) of
-                                    true -> Cr;
-                                    false -> case (not (al_at(Cr, 1) =:= "\r\n")) of
-                                        true -> al_vec([err, "missing chunk CRLF", ""]);
-                                        false -> read_chunked_loop(
-                                            Fd,
-                                            al_at(Cr, 2),
-                                            MaxBody,
-                                            TimeoutMs,
-                                            al_wrap((Total + Sz)),
-                                            al_cons(ChunkData, Parts)
-                                        )
+                    false -> case (Sz > al_wrap((1152921504606846975 - Total))) of
+                        true -> al_vec([err, "chunk size overflow", ""]);
+                        false -> case (Sz > al_wrap((MaxBody - Total))) of
+                            true -> al_vec(['body-too-large', "chunked body too large", ""]);
+                            false -> Br = read_exact_body(Fd, Buf1, Sz, TimeoutMs),
+                            case (not (al_at(Br, 0) =:= ok)) of
+                                true -> Br;
+                                false ->
+                                    ChunkData = al_at(Br, 1),
+                                    Buf2 = al_at(Br, 2),
+                                    Cr = read_exact_body(Fd, Buf2, 2, TimeoutMs),
+                                    case (not (al_at(Cr, 0) =:= ok)) of
+                                        true -> Cr;
+                                        false -> case (not (al_at(Cr, 1) =:= "\r\n")) of
+                                            true -> al_vec([err, "missing chunk CRLF", ""]);
+                                            false -> read_chunked_loop(
+                                                Fd,
+                                                al_at(Cr, 2),
+                                                MaxBody,
+                                                TimeoutMs,
+                                                al_wrap((Total + Sz)),
+                                                al_cons(ChunkData, Parts)
+                                            )
+                                        end
                                     end
-                                end
+                            end
                         end
                     end
                 end
@@ -1124,6 +1156,42 @@ status_no_body_p(Status) ->
         (not is_float(S)) andalso
         (((S >= 100) andalso (S < 200)) orelse (S =:= 204) orelse (S =:= 304))).
 
+%% Returns t if any header entry in hdrs specifies Connection containing exact token "close".
+% local
+% -spec headers_close_loop(#{K => U}, list(K)) -> boolean().
+headers_close_loop(Hdrs, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> nil;
+        false ->
+            K0 = al_car(Keys),
+            Ks = sanitize_hdr_str(al_str(K0)),
+            case ((al_len(Ks) =:= 10) andalso
+                al_truthy(eq_ci_slice_p(Ks, 0, 10, "connection")) andalso
+                al_truthy(header_has_token_ci_p(sanitize_hdr_str(al_str(maps:get(K0, Hdrs, nil))), "close"))) of
+                true -> true;
+                false -> headers_close_loop(Hdrs, al_cdr(Keys))
+            end
+    end.
+
+%% Returns t if headers map hdrs explicitly sets a Connection header with exact token "close".
+% local
+% -spec headers_closes_conn_p(#{K => U}) -> boolean().
+headers_closes_conn_p(Hdrs) ->
+    headers_close_loop(Hdrs, maps:keys(Hdrs)).
+
+%% Returns t if response map resp explicitly sets a Connection header with exact token "close".
+% local
+% -spec resp_closes_conn_p(#{atom() => V}) -> boolean().
+resp_closes_conn_p(Resp0) ->
+    Resp = case (0 =:= 1) of
+        true -> resp;
+        false -> Resp0
+    end,
+    case (maps:is_key(':headers', Resp) andalso is_map(maps:get(':headers', Resp, nil))) of
+        true -> headers_closes_conn_p(maps:get(':headers', Resp, nil));
+        false -> nil
+    end.
+
 %% Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
 %% requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
 %% carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
@@ -1171,7 +1239,8 @@ write_http_response(Fd, Resp0, KeepAlive, TimeoutMs, HeadP) ->
             H1 = al_at(Ft, 0),
             HasCl = al_at(Ft, 1),
             HasConn = al_at(Ft, 2),
-            H2 = case (al_truthy(NoBody) orelse al_truthy(HasCl)) of
+            HasTe = al_at(Ft, 3),
+            H2 = case (al_truthy(NoBody) orelse al_truthy(HasCl) orelse al_truthy(HasTe)) of
                 true -> H1;
                 false -> al_cons(ClLine, H1)
             end,
@@ -1219,6 +1288,7 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
         true -> Headers;
         false -> #{}
     end,
+    KaEff = case al_truthy(Ka) of true -> (not al_truthy(headers_closes_conn_p(Hdrs))); false -> nil end,
     StatusLine = format_status_line(Status),
     Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [StatusLine], nil, nil, nil, nil),
     H1 = al_at(Ft, 0),
@@ -1231,7 +1301,7 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
     H3 = case al_truthy(HasConn) of
         true -> H2;
         false ->
-            al_cons(case al_truthy(Ka) of
+            al_cons(case al_truthy(KaEff) of
     true -> "connection: keep-alive\r\n";
     false -> "connection: close\r\n"
 end, H2)
@@ -1239,7 +1309,7 @@ end, H2)
     Wire = bytes_concat(lists:reverse(al_cons("\r\n", H3))),
     Nw = acr_net:acr_tcp_write_opt(Fd, Wire, Tmo),
     Ok = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))),
-    hrec(#{':fd' => Fd, ':keep-alive' => Ka, ':timeout-ms' => Tmo, ':ok' => Ok}).
+    hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok}).
 
 %% Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error.
 % !caps: !io
@@ -1398,15 +1468,17 @@ read_http_request(Fd, Buf, Cfg) ->
                                 true -> al_vec(['bad-request', "unsupported transfer-encoding", nil, ""]);
                                 false ->
                                     Br = read_chunked_loop(Fd, Rest0, MaxBody, RdTmo, 0, nil),
-                                    case (not (al_at(Br, 0) =:= ok)) of
-                                        true -> al_vec(['bad-request', al_at(Br, 1), nil, ""]);
-                                        false ->
-                                            al_vec([
+                                    case (al_at(Br, 0) =:= 'body-too-large') of
+                                        true -> al_vec(['body-too-large', al_at(Br, 1), nil, ""]);
+                                        false -> case (not (al_at(Br, 0) =:= ok)) of
+                                            true -> al_vec(['bad-request', al_at(Br, 1), nil, ""]);
+                                            false -> al_vec([
                                                 ok,
                                                 "",
                                                 hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1), ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
                                                 al_at(Br, 2)
                                             ])
+                                        end
                                     end
                             end;
                             false -> case al_truthy(HasCl) of
@@ -1414,7 +1486,7 @@ read_http_request(Fd, Buf, Cfg) ->
                                 case (Cl < 0) of
                                     true -> al_vec(['bad-request', "invalid content-length", nil, ""]);
                                     false -> case (Cl > MaxBody) of
-                                        true -> al_vec(['too-large', "body too large", nil, ""]);
+                                        true -> al_vec(['body-too-large', "body too large", nil, ""]);
                                         false -> Br_1 = read_exact_body(Fd, Rest0, Cl, RdTmo),
                                         case (not (al_at(Br_1, 0) =:= ok)) of
                                             true -> al_vec(['bad-request', al_at(Br_1, 1), nil, ""]);
@@ -1456,20 +1528,27 @@ conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
                     Tag = al_at(Rr, 0),
                     WrTmo = maps:get(':write-timeout-ms', Cfg, nil),
                     case (Tag =:= 'too-large') of
-                        true -> write_http_response(Fd, acr_http_text(431, "Request Too Large"), nil, WrTmo, nil);
-                        false -> case (Tag =:= 'bad-request') of
-                            true -> write_http_response(Fd, acr_http_text(400, "Bad Request"), nil, WrTmo, nil);
-                            false -> nil
+                        true -> write_http_response(Fd, acr_http_text(431, "Request Header Fields Too Large"), nil, WrTmo, nil);
+                        false -> case (Tag =:= 'body-too-large') of
+                            true -> write_http_response(Fd, acr_http_text(413, "Content Too Large"), nil, WrTmo, nil);
+                            false -> case (Tag =:= 'bad-request') of
+                                true -> write_http_response(Fd, acr_http_text(400, "Bad Request"), nil, WrTmo, nil);
+                                false -> nil
+                            end
                         end
                     end,
                     Tag;
                 false ->
-                    Req = case (0 =:= 1) of
+                    Req1 = case (0 =:= 1) of
                         true -> req;
                         false -> Req0
                     end,
                     NextBuf = al_at(Rr, 3),
-                    Ka = case al_truthy(maps:get(':keep-alive', Req, nil)) of true -> (RemReqs > 1); false -> nil end,
+                    Ka = case al_truthy(maps:get(':keep-alive', Req1, nil)) of true -> (RemReqs > 1); false -> nil end,
+                    Req = case (maps:get(':keep-alive', Req1, nil) =:= Ka) of
+                        true -> Req1;
+                        false -> al_put(Req1, ':keep-alive', Ka)
+                    end,
                     WrTmo_1 = maps:get(':write-timeout-ms', Cfg, nil),
                     HeadP = (maps:get(':method', Req, nil) =:= "HEAD"),
                     Resp = case (0 =:= 1) of
@@ -1482,8 +1561,9 @@ conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
                             false -> 'stream-done'
                         end;
                         false -> case is_map(Resp) of
-                            true -> Wok = write_http_response(Fd, Resp, Ka, WrTmo_1, HeadP),
-                            case (al_truthy(Wok) andalso al_truthy(Ka)) of
+                            true -> Ka2 = case al_truthy(Ka) of true -> (not al_truthy(resp_closes_conn_p(Resp))); false -> nil end,
+                            Wok = write_http_response(Fd, Resp, Ka2, WrTmo_1, HeadP),
+                            case (al_truthy(Wok) andalso al_truthy(Ka2)) of
                                 true -> conn_serve_loop(Fd, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)));
                                 false -> done
                             end;
@@ -1630,7 +1710,7 @@ acr_http_stop(Handle0) ->
     Lfd = maps:get(':lfd', Handle, nil),
     Reaper = maps:get(':reaper', Handle, nil),
     Me = self(),
-    (SupPid ! stop),
+    (SupPid ! [stop, Me]),
     acr_net:acr_tcp_close(Lfd),
     receive
         ['sup-stopped', P] when (P =:= SupPid) -> ok
@@ -1645,12 +1725,13 @@ acr_http_stop(Handle0) ->
     end,
     true.
 
-%% Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+%% Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+%% responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
 % local
 % !caps: !io
-% -spec read_http_response(integer(), string(), integer()) -> #{atom() => V} | nil.
-read_http_response(Fd, Method, TimeoutMs) ->
-    Hr = read_header_block(Fd, "", 65536, TimeoutMs, 0),
+% -spec read_http_response_loop(integer(), string(), string(), integer(), integer()) -> #{atom() => V} | nil.
+read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
+    Hr = read_header_block(Fd, Buf, 65536, TimeoutMs, 0),
     case (not (al_at(Hr, 0) =:= ok)) of
         true -> nil;
         false ->
@@ -1683,39 +1764,53 @@ read_http_response(Fd, Method, TimeoutMs) ->
                         false -> ""
                     end,
                     HasCl = maps:is_key("content-length", Headers),
-                    NoBody = ((Method =:= "HEAD") orelse (Status =:= 204) orelse (Status =:= 304)),
-                    case al_truthy(NoBody) of
-                        true -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""});
-                        false -> case ((al_len(Te) > 0) andalso al_truthy(str_contains_ci(Te, "chunked"))) of
-                            true -> Br = read_chunked_loop(Fd, Rest0, 16777216, TimeoutMs, 0, nil),
-                            case (not (al_at(Br, 0) =:= ok)) of
-                                true -> nil;
-                                false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1)})
-                            end;
-                            false -> case al_truthy(HasCl) of
-                                true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
-                                case ((Cl < 0) orelse (Cl > 16777216)) of
+                    IsInterim = ((Status >= 100) andalso (Status < 200) andalso (not (Status =:= 101))),
+                    NoBody = ((Method =:= "HEAD") orelse (Status =:= 101) orelse (Status =:= 204) orelse (Status =:= 304)),
+                    case al_truthy(IsInterim) of
+                        true -> case (Rem1xx =< 0) of
+                            true -> nil;
+                            false -> read_http_response_loop(Fd, Rest0, Method, TimeoutMs, al_wrap((Rem1xx - 1)))
+                        end;
+                        false -> case al_truthy(NoBody) of
+                            true -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""});
+                            false -> case ((al_len(Te) > 0) andalso al_truthy(str_contains_ci(Te, "chunked"))) of
+                                true -> Br = read_chunked_loop(Fd, Rest0, 16777216, TimeoutMs, 0, nil),
+                                case (not (al_at(Br, 0) =:= ok)) of
                                     true -> nil;
-                                    false ->
-                                        Br_1 = read_exact_body(Fd, Rest0, Cl, TimeoutMs),
-                                        case (not (al_at(Br_1, 0) =:= ok)) of
-                                            true -> nil;
-                                            false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_1, 1)})
-                                        end
+                                    false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1)})
                                 end;
-                                false -> Br_2 = case (al_len(Rest0) > 0) of
-                                    true -> read_until_eof_loop(Fd, 16777216, TimeoutMs, al_len(Rest0), [Rest0]);
-                                    false -> read_until_eof_loop(Fd, 16777216, TimeoutMs, 0, nil)
-                                end,
-                                case (not (al_at(Br_2, 0) =:= ok)) of
-                                    true -> nil;
-                                    false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_2, 1)})
+                                false -> case al_truthy(HasCl) of
+                                    true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
+                                    case ((Cl < 0) orelse (Cl > 16777216)) of
+                                        true -> nil;
+                                        false ->
+                                            Br_1 = read_exact_body(Fd, Rest0, Cl, TimeoutMs),
+                                            case (not (al_at(Br_1, 0) =:= ok)) of
+                                                true -> nil;
+                                                false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_1, 1)})
+                                            end
+                                    end;
+                                    false -> Br_2 = case (al_len(Rest0) > 0) of
+                                        true -> read_until_eof_loop(Fd, 16777216, TimeoutMs, al_len(Rest0), [Rest0]);
+                                        false -> read_until_eof_loop(Fd, 16777216, TimeoutMs, 0, nil)
+                                    end,
+                                    case (not (al_at(Br_2, 0) =:= ok)) of
+                                        true -> nil;
+                                        false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_2, 1)})
+                                    end
                                 end
                             end
                         end
                     end
             end
     end.
+
+%% Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+% local
+% !caps: !io
+% -spec read_http_response(integer(), string(), integer()) -> #{atom() => V} | nil.
+read_http_response(Fd, Method, TimeoutMs) ->
+    read_http_response_loop(Fd, "", Method, TimeoutMs, 16).
 
 %% Validates the request target and performs the request for acr-http-request, returning the response or nil.
 % local
@@ -1770,6 +1865,7 @@ acr_http_send_request(Host, Port, Method, ReqPath, Headers, Body, TimeoutMs) ->
             H1 = al_at(Ft, 0),
             HasCl = al_at(Ft, 1),
             HasConn = al_at(Ft, 2),
+            HasTe = al_at(Ft, 3),
             HasHost = al_at(Ft, 4),
             H2 = case al_truthy(HasHost) of
                 true -> H1;
@@ -1780,6 +1876,7 @@ acr_http_send_request(Host, Port, Method, ReqPath, Headers, Body, TimeoutMs) ->
                 false -> al_cons("Connection: close\r\n", H2)
             end,
             H4 = case (al_truthy(HasCl) orelse
+                al_truthy(HasTe) orelse
                 ((al_len(ReqBody) =:= 0) andalso ((Method =:= "GET") orelse (Method =:= "HEAD")))) of
                 true -> H3;
                 false -> al_cons(("Content-Length: " ++ al_str(al_len(ReqBody)) ++ "\r\n"), H3)

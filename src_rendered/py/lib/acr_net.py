@@ -656,7 +656,8 @@ def acr_net__dns_encode_labels(s: str, pos: int, n: int, acc: list[str]) -> str 
     if (pos >= n):
         return bytes_concat(reverse(cons(bytes_byte(0), acc)))
     else:
-        dot = bytes_find_byte(s, pos, 46)
+        dot0 = bytes_find_byte(s, pos, 46)
+        dot = (dot0 if ((dot0 >= 0) and (dot0 < n)) else -1)
         end = (n if (dot < 0) else dot)
         llen = al_wrap((end - pos))
         if ((llen <= 0) or (llen > 63)):
@@ -668,12 +669,12 @@ def acr_net__dns_encode_labels(s: str, pos: int, n: int, acc: list[str]) -> str 
             else:
                 return acr_net__dns_encode_labels(s, al_wrap((dot + 1)), n, acc1)
 
-# Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
+# Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels.
 # local
 def acr_net__dns_encode_qname(host: str) -> str | None:
     n0 = al_len(host)
     n = (al_wrap((n0 - 1)) if ((n0 > 0) and al_num_eq(al_at(host, al_wrap((n0 - 1))), 46)) else n0)
-    if ((n <= 0) or (n > 253)):
+    if ((n <= 0) or (n > 253) or al_num_eq(al_at(host, al_wrap((n - 1))), 46)):
         return None
     else:
         return acr_net__dns_encode_labels(host, 0, n, None)
@@ -699,10 +700,10 @@ def acr_net__dns_build_query(txid: int, host: str, qtype: int) -> str | None:
             ]
         )
 
-# Validate a DNS name chain at off with bounded compression pointer jumps (max 16) to prevent loops.
+# Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
 # local
 def acr_net__dns_validate_name(pkt: str, off: int, plen: int, jumps: int) -> bool:
-    if ((off < 0) or (off >= plen) or (jumps > 16)):
+    if ((off < 12) or (off >= plen) or (jumps > 16)):
         return None
     else:
         b = al_at(pkt, off)
@@ -726,7 +727,7 @@ def acr_net__dns_validate_name(pkt: str, off: int, plen: int, jumps: int) -> boo
 # Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1.
 # local
 def acr_net__dns_skip_name(pkt: str, off: int, plen: int, jumps: int) -> int:
-    if ((off < 0) or (off >= plen) or (jumps > 16)):
+    if ((off < 12) or (off >= plen) or (jumps > 16)):
         return -1
     else:
         b = al_at(pkt, off)
@@ -822,6 +823,7 @@ def acr_net__dns_fmt_ipv6_rdata(pkt: str, off: int) -> str:
     return acr_net__dns_fmt_ipv6_loop(ws, 0, head(br), tail(br), None)
 
 # Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
+# Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
 # local
 def acr_net__dns_parse_answers(pkt: str, off: int, plen: int, rem: int, want_qtype: int, acc: list[str]) -> list[str]:
     if (rem <= 0):
@@ -829,7 +831,7 @@ def acr_net__dns_parse_answers(pkt: str, off: int, plen: int, rem: int, want_qty
     else:
         off1 = acr_net__dns_skip_name(pkt, off, plen, 0)
         if ((off1 < 0) or (al_wrap((off1 + 10)) > plen)):
-            return reverse(acc)
+            return None
         else:
             rtype = acr_net__dns_read_u16(pkt, off1)
             rclass = acr_net__dns_read_u16(pkt, al_wrap((off1 + 2)))
@@ -837,7 +839,7 @@ def acr_net__dns_parse_answers(pkt: str, off: int, plen: int, rem: int, want_qty
             rdata = al_wrap((off1 + 10))
             next = al_wrap((rdata + rdlen))
             if (next > plen):
-                return reverse(acc)
+                return None
             else:
                 acc1 = ((
                     lambda ip:
@@ -855,6 +857,7 @@ def acr_net__dns_parse_answers(pkt: str, off: int, plen: int, rem: int, want_qty
                 return acr_net__dns_parse_answers(pkt, next, plen, al_wrap((rem - 1)), want_qtype, acc1)
 
 # Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
+# Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
 # local
 def acr_net__dns_parse_response(pkt: str, expected_txid: int, want_qtype: int) -> AcrNet__DnsParsedResp | None:
     plen = al_len(pkt)
@@ -865,7 +868,7 @@ def acr_net__dns_parse_response(pkt: str, expected_txid: int, want_qtype: int) -
         flags = acr_net__dns_read_u16(pkt, 2)
         if ((not al_num_eq(txid, expected_txid)) or al_num_eq((flags & 32768), 0)):
             return None
-        elif (not al_num_eq((flags & 15), 0)):
+        elif ((not al_num_eq((flags & 15), 0)) or (not al_num_eq((flags & 512), 0))):
             return cons(sym("ok"), None)
         else:
             qdcount = acr_net__dns_read_u16(pkt, 4)
@@ -1040,7 +1043,8 @@ def acr_net__dns_merge_ips(xs: list[str], ys: list[str]) -> list[str]:
     else:
         return acr_net__dns_merge_ips(append(xs, [head(ys)]), tail(ys))
 
-# Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds.
+# Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds,
+# splitting the remaining timeout budget across all remaining servers so failover can proceed.
 # local
 # !caps: !io
 def acr_net__dns_try_servers(host: str, servers: list[str], deadline_ns: int) -> list[str]:
@@ -1051,16 +1055,19 @@ def acr_net__dns_try_servers(host: str, servers: list[str], deadline_ns: int) ->
         if (rem_ns <= 0):
             return None
         else:
-            per_ms0 = al_wrap((al_wrap((rem_ns + 1999999)) // 2000000))
+            nsrv = al_len(servers)
+            slots4 = al_wrap((nsrv * 2))
+            per_ms0 = al_wrap((al_wrap((rem_ns + al_wrap((al_wrap((slots4 * 1000000)) - 1)))) // al_wrap((slots4 * 1000000))))
             per_ms = (1 if (per_ms0 < 1) else per_ms0)
             srv = head(servers)
             ips4 = acr_net__acr_dns_query_server(host, srv, 53, 1, per_ms)
             rem2_ns = al_wrap((deadline_ns - sys_time_ns()))
+            slots6 = al_wrap((slots4 - 1))
             ips6 = (
                 (
                     lambda m2:
                         (lambda t2: acr_net__acr_dns_query_server(host, srv, 53, 28, t2))((1 if (m2 < 1) else m2))
-                )(al_wrap((al_wrap((rem2_ns + 999999)) // 1000000)))
+                )(al_wrap((al_wrap((rem2_ns + al_wrap((al_wrap((slots6 * 1000000)) - 1)))) // al_wrap((slots6 * 1000000)))))
                 if (rem2_ns > 0)
                 else None
             )

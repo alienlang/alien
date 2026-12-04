@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 82 fns, 0 structs | 29 effectful]
+// [Alien pure view (js) | 88 fns, 0 structs | 30 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -978,6 +978,34 @@ function acr_http__parseStatusLine(line) {
   }
 }
 
+/** Scans comma-separated HTTP header tokens in val[pos..n) for an exact case-insensitive match to target-lower. */
+// local
+/** @param {string} val @param {bigint} pos @param {bigint} n @param {string} targetLower @returns {boolean} */
+function acr_http__headerHasTokenCiLoop(val, pos, n, targetLower) {
+  if ((pos >= n)) {
+    return null;
+  } else {
+    const comma = bytesFindByte(val, pos, 44n);
+    const segEnd = ((comma >= 0n) ? comma : n);
+    const lo = acr_http__trimLeftIdx(val, pos, segEnd);
+    const hi = acr_http__trimRightIdx(val, lo, segEnd);
+    if (al_truthy(acr_http__eqCiSliceP(val, lo, hi, targetLower))) {
+      return true;
+    } else if ((comma < 0n)) {
+      return null;
+    } else {
+      return acr_http__headerHasTokenCiLoop(val, al_wrap((comma + 1n)), n, targetLower);
+    }
+  }
+}
+
+/** Returns t if comma-separated HTTP header value val contains exact token target-lower (case-insensitive). */
+// local
+/** @param {string} val @param {string} targetLower @returns {boolean} */
+function acr_http__headerHasTokenCiP(val, targetLower) {
+  return acr_http__headerHasTokenCiLoop(val, 0n, al_len(val), targetLower);
+}
+
 /** Determines whether an HTTP connection should be kept alive given version and lowercased headers. */
 // local
 /** @param {string} version @param {ReadonlyMap<string, string>} headers @returns {boolean} */
@@ -989,10 +1017,10 @@ function acr_http__shouldKeepAliveP(version, headers) {
     return true;
   } else if ((al_equal(conn, "close") || al_equal(conn, "Close"))) {
     return null;
-  } else if (al_truthy(acr_http__strContainsCi(conn, "close"))) {
+  } else if (al_truthy(acr_http__headerHasTokenCiP(conn, "close"))) {
     return null;
   } else if (al_equal(version, "HTTP/1.0")) {
-    return acr_http__strContainsCi(conn, "keep-alive");
+    return acr_http__headerHasTokenCiP(conn, "keep-alive");
   } else {
     return true;
   }
@@ -1138,8 +1166,8 @@ function acr_http__consumeTrailers(fd, buf, timeoutMs, maxLines) {
 }
 
 /**
- * Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf) or #('err detail "").
- * The size bound is checked as sz > max-body - total so a 2^60-1 chunk size cannot wrap the sum.
+ * Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+ * #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
  */
 // local
 /** @param {bigint} fd @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly string[]} parts @caps !io @returns {AcrHttp__RdRes} */
@@ -1160,8 +1188,10 @@ function acr_http__readChunkedLoop(fd, buf, maxBody, timeoutMs, total, parts) {
       } else {
         return [sym("ok"), bytesConcat(reverse(parts)), al_at(tr, 2n)];
       }
+    } else if ((sz > al_wrap((1152921504606846975n - total)))) {
+      return [sym("err"), "chunk size overflow", ""];
     } else if ((sz > al_wrap((maxBody - total)))) {
-      return [sym("err"), "chunked body too large", ""];
+      return [sym("body-too-large"), "chunked body too large", ""];
     } else {
       const br = acr_http__readExactBody(fd, buf1, sz, timeoutMs);
       if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
@@ -1311,6 +1341,44 @@ function acr_http__statusNoBodyP(status) {
   );
 }
 
+/** Returns t if any header entry in hdrs specifies Connection containing exact token "close". */
+// local
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @param {readonly K[]} keys @returns {boolean} */
+function acr_http__headersCloseLoop(hdrs, keys) {
+  if ((keys === null)) {
+    return null;
+  } else {
+    const k0 = head(keys);
+    const ks = acr_http__sanitizeHdrStr(String(k0));
+    if (((al_len(ks) === 10n) &&
+      al_truthy(acr_http__eqCiSliceP(ks, 0n, 10n, "connection")) &&
+      al_truthy(acr_http__headerHasTokenCiP(acr_http__sanitizeHdrStr(String(hdrs.get(k0))), "close")))) {
+      return true;
+    } else {
+      return acr_http__headersCloseLoop(hdrs, tail(keys));
+    }
+  }
+}
+
+/** Returns t if headers map hdrs explicitly sets a Connection header with exact token "close". */
+// local
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @returns {boolean} */
+function acr_http__headersClosesConnP(hdrs) {
+  return acr_http__headersCloseLoop(hdrs, mapKeys(hdrs));
+}
+
+/** Returns t if response map resp explicitly sets a Connection header with exact token "close". */
+// local
+/** @template V @param {ReadonlyMap<string, V>} resp0 @returns {boolean} */
+function acr_http__respClosesConnP(resp0) {
+  const resp = ((0n === 1n) ? sym("resp") : resp0);
+  if ((resp.has(sym(":headers")) && mapp(resp.get(sym(":headers"))))) {
+    return acr_http__headersClosesConnP(resp.get(sym(":headers")));
+  } else {
+    return null;
+  }
+}
+
 /**
  * Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
  * requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
@@ -1339,7 +1407,8 @@ function acr_http__writeHttpResponse(fd, resp0, keepAlive, timeoutMs, headP) {
     const h1 = al_at(ft, 0n);
     const hasCl = al_at(ft, 1n);
     const hasConn = al_at(ft, 2n);
-    const h2 = ((al_truthy(noBody) || al_truthy(hasCl)) ? h1 : cons(clLine, h1));
+    const hasTe = al_at(ft, 3n);
+    const h2 = ((al_truthy(noBody) || al_truthy(hasCl) || al_truthy(hasTe)) ? h1 : cons(clLine, h1));
     const h3 = (
       al_truthy(hasConn)
         ? h2
@@ -1368,6 +1437,7 @@ function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
       : 15000n
   );
   const hdrs = (mapp(headers) ? headers : new Map());
+  const kaEff = (al_truthy(ka) ? al_bool((!al_truthy(acr_http__headersClosesConnP(hdrs)))) : null);
   const statusLine = acr_http__formatStatusLine(status);
   const ft = acr_http__formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null);
   const h1 = al_at(ft, 0n);
@@ -1377,14 +1447,14 @@ function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
   const h3 = (
     al_truthy(hasConn)
       ? h2
-      : cons((al_truthy(ka) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
+      : cons((al_truthy(kaEff) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
   );
   const wire = bytesConcat(reverse(cons("\r\n", h3)));
   const nw = net.acrTcpWriteOpt(fd, wire, tmo);
   const ok = (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
   return acr_http__hrec(new Map([
     [sym(":fd"), fd],
-    [sym(":keep-alive"), ka],
+    [sym(":keep-alive"), kaEff],
     [sym(":timeout-ms"), tmo],
     [sym(":ok"), ok]
   ]));
@@ -1537,7 +1607,9 @@ function acr_http__readHttpRequest(fd, buf, cfg) {
           return [sym("bad-request"), "unsupported transfer-encoding", null, ""];
         } else {
           const br = acr_http__readChunkedLoop(fd, rest0, maxBody, rdTmo, 0n, null);
-          if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
+          if (al_eq(al_at(br, 0n), sym("body-too-large"))) {
+            return [sym("body-too-large"), al_at(br, 1n), null, ""];
+          } else if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
             return [sym("bad-request"), al_at(br, 1n), null, ""];
           } else {
             return [
@@ -1563,7 +1635,7 @@ function acr_http__readHttpRequest(fd, buf, cfg) {
         if ((cl < 0n)) {
           return [sym("bad-request"), "invalid content-length", null, ""];
         } else if ((cl > maxBody)) {
-          return [sym("too-large"), "body too large", null, ""];
+          return [sym("body-too-large"), "body too large", null, ""];
         } else {
           const br = acr_http__readExactBody(fd, rest0, cl, rdTmo);
           if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
@@ -1622,7 +1694,9 @@ function acr_http__connServeLoop(fd, buf, handler, cfg, remReqs) {
       const tag = al_at(rr, 0n);
       const wrTmo = cfg.get(sym(":write-timeout-ms"));
       if (al_eq(tag, sym("too-large"))) {
-        acr_http__writeHttpResponse(fd, acr_http__acrHttpText(431n, "Request Too Large"), null, wrTmo, null);
+        acr_http__writeHttpResponse(fd, acr_http__acrHttpText(431n, "Request Header Fields Too Large"), null, wrTmo, null);
+      } else if (al_eq(tag, sym("body-too-large"))) {
+        acr_http__writeHttpResponse(fd, acr_http__acrHttpText(413n, "Content Too Large"), null, wrTmo, null);
       } else if (al_eq(tag, sym("bad-request"))) {
         acr_http__writeHttpResponse(fd, acr_http__acrHttpText(400n, "Bad Request"), null, wrTmo, null);
       } else {
@@ -1630,9 +1704,10 @@ function acr_http__connServeLoop(fd, buf, handler, cfg, remReqs) {
       }
       return tag;
     } else {
-      const req = ((0n === 1n) ? sym("req") : req0);
+      const req1 = ((0n === 1n) ? sym("req") : req0);
       const nextBuf = al_at(rr, 3n);
-      const ka = (al_truthy(req.get(sym(":keep-alive"))) ? al_bool((remReqs > 1n)) : null);
+      const ka = (al_truthy(req1.get(sym(":keep-alive"))) ? al_bool((remReqs > 1n)) : null);
+      const req = (al_eq(req1.get(sym(":keep-alive")), ka) ? req1 : mapPut(req1, sym(":keep-alive"), ka));
       const wrTmo = cfg.get(sym(":write-timeout-ms"));
       const headP = al_equal(req.get(sym(":method")), "HEAD");
       const resp = ((0n === 1n) ? sym("resp") : handler(req));
@@ -1643,8 +1718,9 @@ function acr_http__connServeLoop(fd, buf, handler, cfg, remReqs) {
           return sym("stream-done");
         }
       } else if (mapp(resp)) {
-        const wok = acr_http__writeHttpResponse(fd, resp, ka, wrTmo, headP);
-        if ((al_truthy(wok) && al_truthy(ka))) {
+        const ka2 = (al_truthy(ka) ? al_bool((!al_truthy(acr_http__respClosesConnP(resp)))) : null);
+        const wok = acr_http__writeHttpResponse(fd, resp, ka2, wrTmo, headP);
+        if ((al_truthy(wok) && al_truthy(ka2))) {
           return acr_http__connServeLoop(fd, nextBuf, handler, cfg, al_wrap((remReqs - 1n)));
         } else {
           return sym("done");
@@ -1816,7 +1892,7 @@ function acr_http__acrHttpStop(handle0) {
   const lfd = handle.get(sym(":lfd"));
   const reaper = handle.get(sym(":reaper"));
   const me = self();
-  send(supPid, sym("stop"));
+  send(supPid, [sym("stop"), me]);
   net.acrTcpClose(lfd);
   {
     const __xar_msg = recvTimeout(5000n); // recv-match
@@ -1848,11 +1924,14 @@ function acr_http__acrHttpStop(handle0) {
   return true;
 }
 
-/** Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil. */
+/**
+ * Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+ * responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+ */
 // local
-/** @template V @param {bigint} fd @param {string} method @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
-function acr_http__readHttpResponse(fd, method, timeoutMs) {
-  const hr = acr_http__readHeaderBlock(fd, "", 65536n, timeoutMs, 0n);
+/** @template V @param {bigint} fd @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @caps !io @returns {(ReadonlyMap<string, V> | null)} */
+function acr_http__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1xx) {
+  const hr = acr_http__readHeaderBlock(fd, buf, 65536n, timeoutMs, 0n);
   if ((!(al_eq(al_at(hr, 0n), sym("ok"))))) {
     return null;
   } else {
@@ -1873,8 +1952,18 @@ function acr_http__readHttpResponse(fd, method, timeoutMs) {
       const headers = ((headers0 === null) ? new Map() : headers0);
       const te = (headers.has("transfer-encoding") ? headers.get("transfer-encoding") : "");
       const hasCl = al_bool(headers.has("content-length"));
-      const noBody = (al_equal(method, "HEAD") || (al_bool((status === 204n)) || al_bool((status === 304n))));
-      if (al_truthy(noBody)) {
+      const isInterim = (al_bool((status >= 100n)) && (al_bool((status < 200n)) && al_bool((!(status === 101n)))));
+      const noBody = (
+        al_equal(method, "HEAD") ||
+        (al_bool((status === 101n)) || (al_bool((status === 204n)) || al_bool((status === 304n))))
+      );
+      if (al_truthy(isInterim)) {
+        if ((rem1xx <= 0n)) {
+          return null;
+        } else {
+          return acr_http__readHttpResponseLoop(fd, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)));
+        }
+      } else if (al_truthy(noBody)) {
         return acr_http__hrec(new Map([
           [sym(":status"), status],
           [sym(":reason"), reason],
@@ -1935,6 +2024,13 @@ function acr_http__readHttpResponse(fd, method, timeoutMs) {
   }
 }
 
+/** Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil. */
+// local
+/** @template V @param {bigint} fd @param {string} method @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
+function acr_http__readHttpResponse(fd, method, timeoutMs) {
+  return acr_http__readHttpResponseLoop(fd, "", method, timeoutMs, 16n);
+}
+
 /** Validates the request target and performs the request for acr-http-request, returning the response or nil. */
 // local
 /** @template K, U, V @param {string} host @param {bigint} port @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
@@ -1982,11 +2078,13 @@ function acr_http__acrHttpSendRequest(host, port, method, reqPath, headers, body
     const h1 = al_at(ft, 0n);
     const hasCl = al_at(ft, 1n);
     const hasConn = al_at(ft, 2n);
+    const hasTe = al_at(ft, 3n);
     const hasHost = al_at(ft, 4n);
     const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + String(port) + "\r\n"), h1));
     const h3 = (al_truthy(hasConn) ? h2 : cons("Connection: close\r\n", h2));
     const h4 = (
       (al_truthy(hasCl) ||
+        al_truthy(hasTe) ||
         ((al_len(reqBody) === 0n) && (al_equal(method, "GET") || al_equal(method, "HEAD"))))
         ? h3
         : cons(("Content-Length: " + String(al_len(reqBody)) + "\r\n"), h3)
