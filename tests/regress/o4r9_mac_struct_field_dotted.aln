@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; With a defmacro, a dotted struct field list reports the struct error instead of an Expected pair crash.
+(defmacro twice (x) `(* 2 ,x))
+(struct s (f . i64))
+(def main () (twice 1))

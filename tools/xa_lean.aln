@@ -4362,11 +4362,9 @@
                  (k (xal-proper-list-len (at sr 1))))
             (if (not (fx= (xal-proper-list-len args) k))
               (cons "false" acc)
-              (let* ((tag (cat "__struct_" (str hd)))
-                     (c0 (cat "aTruth (aVecP " sv ")"))
-                     (c1 (cat "decide (aVecLen " sv " = AVal.int " (str (fx+ k 1)) ")"))
-                     (c2 (cat "decide (aVecRef " sv " (AVal.int 0) = AVal.sym " (xal-lean-str tag) ")")))
-                (xal-aval-pat-vec-conds args sv 1 vmap smap (cons c2 (cons c1 (cons c0 acc))))))))
+              (let* ((gpred (xal-struct-guard-pred hd sr))
+                     (c0 (cat "(" gpred " " sv ")")))
+                (xal-aval-pat-vec-conds args sv 1 vmap smap (cons c0 acc))))))
          (t (cons "false" acc)))))
     (t (cons "false" acc))))
 
@@ -5741,10 +5739,19 @@
                    (cat "@[simp] def " mk-lname " " mk-pstr " : AVal := " mk-body "\n")))
          (wilds (xal-struct-wilds nf nil))
          (pat-elems (cons (cat "AVal.sym " (xal-lean-str tag)) wilds))
-         (p-def (cat "@[simp] def " p-lname " : AVal -> AVal\n"
-                               "  | AVal.vec [" (xal-join pat-elems ", ") "] => aTrue\n"
-                               "  | AVal.rawStruct _ " (xal-lean-str tag) " [" (xal-join wilds ", ") "] => aTrue\n"
-                               "  | _ => AVal.nil\n"))
+         (p-def (cond
+                  (is-raw-i64
+                   (cat "@[simp] def " p-lname " : AVal -> AVal\n"
+                        "  | AVal.rawStruct 0 " (xal-lean-str tag) " [" (xal-join wilds ", ") "] => aTrue\n"
+                        "  | _ => AVal.nil\n"))
+                  (is-raw-f64
+                   (cat "@[simp] def " p-lname " : AVal -> AVal\n"
+                        "  | AVal.rawStruct 1 " (xal-lean-str tag) " [" (xal-join wilds ", ") "] => aTrue\n"
+                        "  | _ => AVal.nil\n"))
+                  (t
+                   (cat "@[simp] def " p-lname " : AVal -> AVal\n"
+                        "  | AVal.vec [" (xal-join pat-elems ", ") "] => aTrue\n"
+                        "  | _ => AVal.nil\n"))))
          (gpred (xal-struct-guard-pred sn srec))
          (fdefs (xal-struct-acc-fns sn gpred fields ftypes allow-big tenv-s 1 nil)))
     (cat sdef mk-def p-def fdefs "\n")))
@@ -15869,7 +15876,10 @@
     "(struct RPt (x i64) (y i64)) (law bogus-fm2-lam-opt-raw-tup () (equal ((lambda ((p (? (tuple sym i64 i64)))) 0) (make-rpt 1 2)) 0) t)"
     "(struct RPt (x i64) (y i64)) (law bogus-fm2-lam-ret-raw-tup () (equal ((lambda (x) -> (tuple sym i64 i64) x) (make-rpt 1 2)) (make-rpt 1 2)) t)"
     "(struct RPt (x i64) (y i64)) (law bogus-fm2-lam-raw-param () (equal ((lambda ((p RPt)) 0) (vec '__struct_rpt 1 2)) 0) t)"
-    "(struct RPt (x i64) (y i64)) (law bogus-fm2-lam-raw-ret () (equal ((lambda (x) -> RPt x) (vec '__struct_rpt 1 2)) (vec '__struct_rpt 1 2)) t)"))
+    "(struct RPt (x i64) (y i64)) (law bogus-fm2-lam-raw-ret () (equal ((lambda (x) -> RPt x) (vec '__struct_rpt 1 2)) (vec '__struct_rpt 1 2)) t)"
+    ;; R12: raw-struct predicates & match reject forged boxed vectors
+    "(struct RPt (x i64) (y i64)) (law bogus-r12-raw-pred () (rpt-p (vec '__struct_rpt 1 2)) t)"
+    "(struct RPt (x i64) (y i64)) (law bogus-r12-raw-match () (equal (match (vec '__struct_rpt 1 2) ((RPt x y) (+ x y)) (_ -1)) 3) t)"))
 
 ;; Writes one Lean file per T7 kernel-refutation negative -> `(cons jobs keys)` for parallel kernel checking.
 (def xal-st-t7-prep-negs (srcs tmp-dir idx use-pre jobs keys) !fs
@@ -15930,7 +15940,8 @@
                              "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n"
                              "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n"
                              "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n"
-                             "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n"
+                             "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n"
+                             "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .nil ∧\n"
                              "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n"
                              "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n"
                              "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n"

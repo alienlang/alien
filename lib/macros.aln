@@ -228,7 +228,7 @@
         (list 'let (list (list rsym expr))
           (list 'match rsym
             (list (list err-ctor '_) rsym)
-            (list (list ok-ctor var) rest))))))
+            (adt-let-success-arm ok-ctor var rsym rest))))))
 
   ;; Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
   (def- expand-let-some (bnds body ogs idx some-ctor none-ctor)
@@ -242,7 +242,7 @@
         (list 'let (list (list osym expr))
           (list 'match osym
             (list (list none-ctor) osym)
-            (list (list some-ctor var) rest))))))
+            (adt-let-success-arm some-ctor var osym rest))))))
 
   ;; Expands only the required short-circuit checks. A user binding can be the test itself because nil is
   ;; returned unconditionally on failure. A final body-less initializer is already the result.
@@ -466,4 +466,11 @@
             (expand-do-with bind-fn bindings body `d# 0))
            (t (let ((bfsym `bf#))
                 (list 'let (list (list bfsym bind-fn))
-                  (expand-do-with bfsym bindings body `d# 0))))))))))
+                  (expand-do-with bfsym bindings body `d# 0)))))))))
+
+  ;; Emits the success arm, binding '_' lexically instead of treating it as a match wildcard.
+  (def- adt-let-success-arm (ctor var scrutinee rest)
+    (if (eq var '_)
+      (let ((payload (sym (cat (str scrutinee) "_value"))))
+        (list (list ctor payload) (list 'let (list (list var payload)) rest)))
+      (list (list ctor var) rest))))

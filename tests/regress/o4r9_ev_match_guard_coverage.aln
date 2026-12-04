@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A guarded arm does not cover its variant, so Red stays uncovered.
+(data Color (Red) (Green) (Blue))
+(data (Opt q) (Some (v q)) (Non))
+(def f (c ok) (match c (Red :when ok 1) (Green 2) (Blue 3)))
+(def main () (f (Red) t))

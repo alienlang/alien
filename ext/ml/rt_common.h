@@ -364,7 +364,9 @@ static inline bool rt_parse_u64(const char *s, uint64_t *out) {
 }
 
 static inline bool rt_parse_i64(const char *s, int64_t *out) {
-    if (!s || !s[0]) return false;
+    if (!s) return false;
+    const char *d = (s[0] == '-') ? s + 1 : s;
+    if (d[0] < '0' || d[0] > '9') return false;
     errno = 0;
     char *end = NULL;
     long long v = strtoll(s, &end, 10);
