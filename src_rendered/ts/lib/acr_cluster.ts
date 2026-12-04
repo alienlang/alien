@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 35 fns, 2 structs | 28 effectful]
+// [Alien pure view (ts) | 36 fns, 2 structs | 29 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -570,22 +570,52 @@ export namespace acr_cluster {
     return (al_wrap((al_at(s, 0n) << 24n)) | (al_wrap((al_at(s, 1n) << 16n)) | (al_wrap((al_at(s, 2n) << 8n)) | al_at(s, 3n))));
   }
 
-  /** Read decrypted TLS 1.3 records until at least want bytes are buffered in acc. */
+  /**
+   * Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
+   * as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+   */
+  // local
+  /** @caps !io */
+  function tlsReadChunks(conn: tls.Tlsconnection, want: bigint, timeoutMs: bigint, parts: readonly string[], emptyLeft: bigint): TlsReadChunk | null {
+    const rd = tls.acrTlsRead(conn, timeoutMs);
+    if ((rd === null)) {
+      return null;
+    } else if (al_eq(tail(rd), sym("eof"))) {
+      return null;
+    } else {
+      const chunk: string = tail(rd);
+      const n = al_len(chunk);
+      const next = head(rd);
+      if ((n === 0n)) {
+        if ((emptyLeft === 0n)) {
+          return null;
+        } else {
+          return tlsReadChunks(next, want, timeoutMs, parts, al_wrap((emptyLeft - 1n)));
+        }
+      } else if ((n < want)) {
+        return tlsReadChunks(next, al_wrap((want - n)), timeoutMs, cons(chunk, parts), 16n);
+      } else {
+        const piece = ((want === n) ? chunk : al_sub(chunk, 0n, want));
+        const rest = ((want === n) ? "" : al_sub(chunk, want, n));
+        const payload = ((parts === null) ? piece : bytesConcat(reverse(cons(piece, parts))));
+        return cons(next, cons(payload, rest));
+      }
+    }
+  }
+
+  /** Consume an already-buffered frame without joining or copying bytes beyond its end. */
   // local
   /** @caps !io */
   function tlsReadExact(conn: tls.Tlsconnection, want: bigint, timeoutMs: bigint, acc: string): TlsReadChunk | null {
-    if ((al_len(acc) >= want)) {
-      return cons(conn, cons(al_sub(acc, 0n, want), al_sub(acc, want, al_len(acc))));
+    const n = al_len(acc);
+    if ((want === n)) {
+      return cons(conn, cons(acc, ""));
+    } else if ((want === 0n)) {
+      return cons(conn, cons("", acc));
+    } else if ((want < n)) {
+      return cons(conn, cons(al_sub(acc, 0n, want), al_sub(acc, want, n)));
     } else {
-      const rd = tls.acrTlsRead(conn, timeoutMs);
-      if ((rd === null)) {
-        return null;
-      } else if (al_eq(tail(rd), sym("eof"))) {
-        return null;
-      } else {
-        const chunk: string = tail(rd);
-        return tlsReadExact(head(rd), want, timeoutMs, (acc + chunk));
-      }
+      return tlsReadChunks(conn, al_wrap((want - n)), timeoutMs, ((n === 0n) ? null : [acc]), 16n);
     }
   }
 

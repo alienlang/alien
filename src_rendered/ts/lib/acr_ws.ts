@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 94 fns, 14 structs | 37 effectful]
+// [Alien pure view (ts) | 96 fns, 14 structs | 37 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6,6 +6,7 @@
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -471,13 +472,10 @@ export namespace acr_ws {
     }
   }
 
-  /** Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF). */
+  /** Return t if byte b is HTTP optional whitespace (SP or HTAB). */
   // local
   function owsByteP(b: bigint): boolean {
-    return (
-      al_bool((b === 32n)) ||
-      (al_bool((b === 9n)) || (al_bool((b === 13n)) || al_bool((b === 10n))))
-    );
+    return (al_bool((b === 32n)) || al_bool((b === 9n)));
   }
 
   /** Advance index past leading HTTP optional whitespace. */
@@ -636,9 +634,58 @@ export namespace acr_ws {
     );
   }
 
+  /** Validate the field-name token directly in the source. No whitespace is allowed before the colon. */
+  // local
+  function headerNameLoop(s: string, i: bigint, end: bigint): boolean {
+    if ((i === end)) {
+      return true;
+    } else {
+      const b = al_at(s, i);
+      return (
+        al_truthy((
+          ((b >= 48n) && (b <= 57n))
+            ? true
+            : al_or(
+              asciiUpperP(b),
+              () => (
+                (al_bool((b >= 97n)) && al_bool((b <= 122n))) ||
+                (
+                  al_bool((b === 33n)) ||
+                  (
+                    (al_bool((b >= 35n)) && al_bool((b <= 39n))) ||
+                    (
+                      al_bool((b === 42n)) ||
+                      (
+                        al_bool((b === 43n)) ||
+                        (
+                          al_bool((b === 45n)) ||
+                          (
+                            al_bool((b === 46n)) ||
+                            (
+                              al_bool((b === 94n)) ||
+                              (
+                                al_bool((b === 95n)) ||
+                                (al_bool((b === 96n)) || (al_bool((b === 124n)) || al_bool((b === 126n))))
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+        ))
+          ? headerNameLoop(s, al_wrap((i + 1n)), end)
+          : null
+      );
+    }
+  }
+
   /**
    * Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-   * Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+   * Reject obs-fold, invalid field names, and control bytes in values.
    */
   // local
   function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> | null {
@@ -648,27 +695,17 @@ export namespace acr_ws {
       const crlf = stringFind(raw, "\r\n", pos);
       const eol = ((crlf >= 0n) ? crlf : n);
       const nextPos = ((crlf >= 0n) ? al_wrap((crlf + 2n)) : n);
-      if ((eol === pos)) {
-        return parseHeadersLoop(raw, nextPos, n, acc);
+      const colon = bytesFindByte(raw, pos, 58n);
+      if (((colon <= pos) ||
+        (colon >= eol) ||
+        (!(al_truthy(headerNameLoop(raw, pos, colon)))) ||
+        (!(al_truthy(noCtlLoop(raw, al_wrap((colon + 1n)), eol)))))) {
+        return null;
       } else {
-        const colon = bytesFindByte(raw, pos, 58n);
-        const b0 = al_at(raw, pos);
-        if (((b0 === 32n) ||
-          (b0 === 9n) ||
-          (colon <= pos) ||
-          (colon >= eol) ||
-          (!(al_truthy(noCtlLoop(raw, pos, eol)))))) {
-          return null;
-        } else {
-          const k = asciiLower(trimOws(al_sub(raw, pos, colon)));
-          const v = trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
-          const acc1 = ((al_len(k) === 0n) ? null : (acc.has(k) ? mapPut(acc, k, (acc.get(k) + ", " + v)) : mapPut(acc, k, v)));
-          if ((acc1 === null)) {
-            return null;
-          } else {
-            return parseHeadersLoop(raw, nextPos, n, acc1);
-          }
-        }
+        const k = asciiLower(al_sub(raw, pos, colon));
+        const v = trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
+        const v1 = (acc.has(k) ? (acc.get(k) + ", " + v) : v);
+        return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v1));
       }
     }
   }
@@ -749,8 +786,10 @@ export namespace acr_ws {
     const blen = al_len(buf);
     if ((want <= 0n)) {
       return WsExactOk("", buf);
-    } else if ((blen >= want)) {
-      return WsExactOk(al_sub(buf, 0n, want), ((blen === want) ? "" : al_sub(buf, want, blen)));
+    } else if ((blen === want)) {
+      return WsExactOk(buf, "");
+    } else if ((blen > want)) {
+      return WsExactOk(al_sub(buf, 0n, want), al_sub(buf, want, blen));
     } else if ((blen === 0n)) {
       return readExactMore(fd, want, 0n, timeoutMs, null);
     } else {
@@ -766,26 +805,39 @@ export namespace acr_ws {
     return (al_bool((!(nw === null))) && al_bool((nw === al_len(data))));
   }
 
-  /** XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at. */
+  /** Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order. */
   // local
-  function xorMaskLoop(data: string, i: bigint, n: bigint, mask4: string, maskU32: bigint, acc: readonly string[]): string {
-    if ((i >= n)) {
-      return bytesConcat(reverse(acc));
-    } else if ((al_wrap((i + 4n)) <= n)) {
-      return xorMaskLoop(data, al_wrap((i + 4n)), n, mask4, maskU32, cons(bytesU32((bytesU32At(data, i) ^ maskU32)), acc));
+  function xorMaskTail(data: string, end: bigint, stop: bigint, mask4: string, acc: readonly string[]): readonly string[] {
+    if ((end === stop)) {
+      return acc;
     } else {
-      return xorMaskLoop(data, al_wrap((i + 1n)), n, mask4, maskU32, cons(bytesByte((al_at(data, i) ^ al_at(mask4, (i & 3n)))), acc));
+      const i = al_wrap((end - 1n));
+      return xorMaskTail(data, i, stop, mask4, cons(bytesByte((al_at(data, i) ^ al_at(mask4, (i & 3n)))), acc));
     }
   }
 
-  /** Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4. */
+  /** XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal. */
+  // local
+  function xorMaskWords(data: string, end: bigint, maskU32: bigint, acc: readonly string[]): string {
+    if ((end === 0n)) {
+      return bytesConcat(acc);
+    } else {
+      const i = al_wrap((end - 8n));
+      const lo = bytesU32((bytesU32At(data, i) ^ maskU32));
+      const hi = bytesU32((bytesU32At(data, al_wrap((i + 4n))) ^ maskU32));
+      return xorMaskWords(data, i, maskU32, cons(lo, cons(hi, acc)));
+    }
+  }
+
+  /** Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values. */
   // local
   function wsXorMask(data: string, mask4: string): string {
     const n = al_len(data);
+    const aligned = (n & -8n);
     if ((n === 0n)) {
       return "";
     } else {
-      return xorMaskLoop(data, 0n, n, mask4, bytesU32At(mask4, 0n), null);
+      return xorMaskWords(data, aligned, bytesU32At(mask4, 0n), xorMaskTail(data, n, aligned, mask4, null));
     }
   }
 
@@ -1265,29 +1317,26 @@ export namespace acr_ws {
         if ((fragOp === 0n)) {
           writerSendClose(writer, 1002n, "unexpected continuation frame", null);
           return makeWsreadstep(makeWsmessage(sym("error"), "unexpected continuation frame", 1002n), buf1, true);
+        } else if ((al_len(payload) > al_wrap((maxFrameBytes - fragLen)))) {
+          writerSendClose(writer, 1009n, "fragmented message exceeds max-frame-bytes", null);
+          return makeWsreadstep(
+            makeWsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009n),
+            buf1,
+            true
+          );
         } else {
-          const nextLen = al_wrap((fragLen + al_len(payload)));
-          if ((nextLen > maxFrameBytes)) {
-            writerSendClose(writer, 1009n, "fragmented message exceeds max-frame-bytes", null);
-            return makeWsreadstep(
-              makeWsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009n),
-              buf1,
-              true
-            );
-          } else {
-            const parts1 = cons(payload, fragParts);
-            if (al_truthy(fin)) {
-              const full = bytesConcat(reverse(parts1));
-              if (((fragOp === 1n) && (!al_truthy(wsValidUtf8P(full))))) {
-                writerSendClose(writer, 1007n, "invalid UTF-8 in text message", null);
-                return makeWsreadstep(makeWsmessage(sym("error"), "invalid UTF-8 in text message", 1007n), buf1, true);
-              } else {
-                const kind = ((fragOp === 1n) ? sym("text") : sym("binary"));
-                return makeWsreadstep(makeWsmessage(kind, full, 0n), buf1, null);
-              }
+          const parts1 = ((al_len(payload) === 0n) ? fragParts : cons(payload, fragParts));
+          if (al_truthy(fin)) {
+            const full = bytesConcat(reverse(parts1));
+            if (((fragOp === 1n) && (!al_truthy(wsValidUtf8P(full))))) {
+              writerSendClose(writer, 1007n, "invalid UTF-8 in text message", null);
+              return makeWsreadstep(makeWsmessage(sym("error"), "invalid UTF-8 in text message", 1007n), buf1, true);
             } else {
-              return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, nextLen, parts1);
+              const kind = ((fragOp === 1n) ? sym("text") : sym("binary"));
+              return makeWsreadstep(makeWsmessage(kind, full, 0n), buf1, null);
             }
+          } else {
+            return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, al_wrap((fragLen + al_len(payload))), parts1);
           }
         }
       } else {
@@ -1307,7 +1356,7 @@ export namespace acr_ws {
             return makeWsreadstep(makeWsmessage(kind, payload, 0n), buf1, null);
           }
         } else {
-          return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, opcode, al_len(payload), [payload]);
+          return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, opcode, al_len(payload), ((al_len(payload) === 0n) ? null : [payload]));
         }
       }
     }
@@ -1539,10 +1588,16 @@ export namespace acr_ws {
             const firstCrlf = stringFind(block, "\r\n", 0n);
             const sline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
             const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
-            const hdrs = (al_truthy(wsStatus101P(sline)) ? parseHeadersLoop(block, hdrStart, blen, new Map()) : null);
+            const hdrs = (
+              (al_truthy(headFramingOkP(block)) && al_truthy(wsStatus101P(sline)))
+                ? parseHeadersLoop(block, hdrStart, blen, new Map())
+                : null
+            );
             if (((!(hdrs === null)) &&
               al_truthy(headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
               al_truthy(headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
+              (!hdrs.has("sec-websocket-protocol")) &&
+              (!hdrs.has("sec-websocket-extensions")) &&
               al_truthy(bytesCtEq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expectedAccept)))) {
               return wsMakeConn(fd, true, opts, rest, reqPath, hdrs, null);
             } else {

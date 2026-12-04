@@ -931,20 +931,26 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dup
 	}
 }
 
-// Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
-// field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+// Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
+// parser; the exact Connection line proves there are no body-framing fields or close tokens.
 // local
 func parseCommonRequestHeaders(raw string, pos int64, n int64) *map[string]string {
-	hostEol := stringFind(raw, "\r\n", pos)
-	if ((hostEol < alWrap((pos + 6))) || (!(alTruthy(stringEqAt(raw, pos, "Host: "))))) {
+	if (!(alTruthy(stringEqAt(raw, pos, "Host: ")))) {
 		return nil
 	} else {
+		valueStart := alWrap((pos + 6))
+		hostEol := stringFind(raw, "\r\n", valueStart)
 		connPos := alWrap((hostEol + 2))
-		connLen := 22
-		if ((n == alWrap((connPos + connLen))) &&
+		if ((hostEol >= valueStart) &&
+			(n == alWrap((connPos + 22))) &&
 			alTruthy(stringEqAt(raw, connPos, "Connection: keep-alive")) &&
-			alTruthy(noCtlLoop(raw, alWrap((pos + 6)), hostEol))) {
-			return map[any]any{"host": alSub(raw, alWrap((pos + 6)), hostEol), "connection": "keep-alive"}
+			alTruthy(noCtlLoop(raw, valueStart, hostEol))) {
+			lo := trimLeftIdx(raw, valueStart, hostEol)
+			hi := trimRightIdx(raw, lo, hostEol)
+			return map[any]any{
+				"host": func() any { if (lo == hi) { return "" }; return alSub(raw, lo, hi) }(),
+				"connection": "keep-alive",
+			}
 		} else {
 			panic("non-exhaustive")
 		}
@@ -1686,51 +1692,41 @@ func formatCookiesLoop[C any](ks string, cookies0 C, acc []string) []string {
 	}
 }
 
-// Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
-// and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
-// Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+// Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+// Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
 // local
 func formatHeadersTracked[K any, U any](hdrs map[K]U, keys []K, acc []string, hasCl bool, hasConn bool, hasTe bool, hasHost bool, dropCl bool, dropTe bool) HdrState {
 	if (keys == nil) {
 		return []any{acc, hasCl, hasConn, hasTe, hasHost}
 	} else {
 		k0 := alHead(keys)
-		ks := sanitizeHdrStr(alStr(k0))
-		v := func() any { if (0 == 1) { return alSym("v") }; return alGet(hdrs, k0) }()
-		klen := alLen(ks)
-		kt := trimOws(ks)
-		ktlen := alLen(kt)
-		if ((alTruthy(dropCl) && (ktlen == 14) && alTruthy(eqCiSliceP(kt, 0, 14, "content-length"))) ||
-			(alTruthy(dropTe) && (ktlen == 17) && alTruthy(eqCiSliceP(kt, 0, 17, "transfer-encoding")))) {
+		name := trimOws(alStr(k0))
+		n := alLen(name)
+		cl := alAnd((n == 14), func() any { return eqCiSliceP(name, 0, 14, "content-length") })
+		te := alAnd((n == 17), func() any { return eqCiSliceP(name, 0, 17, "transfer-encoding") })
+		if ((alTruthy(cl) && (alTruthy(dropCl) || alTruthy(hasCl))) ||
+			(alTruthy(te) && alTruthy(dropTe)) ||
+			(!(alTruthy(tokenRangeP(name, 0, n))))) {
 			return formatHeadersTracked(hdrs, alTail(keys), acc, hasCl, hasConn, hasTe, hasHost, dropCl, dropTe)
 		} else {
-			lines := func() any { if ((klen == 10) && alTruthy(eqCiSliceP(ks, 0, 10, "set-cookie")) && ((v == nil) || pairp(v))) { return formatCookiesLoop(ks, v, acc) }; return alCons(alCat(ks, ": ", sanitizeHdrStr(alStr(v)), "\r\n"), acc) }()
+			v := func() any { if (0 == 1) { return alSym("v") }; return alGet(hdrs, k0) }()
+			lines := func() any { if ((n == 10) && alTruthy(eqCiSliceP(name, 0, 10, "set-cookie")) && ((v == nil) || pairp(v))) { return formatCookiesLoop(name, v, acc) }; return alCons(alCat(name, ": ", sanitizeHdrStr(alStr(v)), "\r\n"), acc) }()
 			return formatHeadersTracked(
 				hdrs,
 				alTail(keys),
 				lines,
-				alOr(
-					hasCl,
-					func() any {
-						return alAnd((klen == 14), func() any { return eqCiSliceP(ks, 0, 14, "content-length") })
-					},
-				),
+				alOr(hasCl, func() any { return cl }),
 				alOr(
 					hasConn,
 					func() any {
-						return alAnd((klen == 10), func() any { return eqCiSliceP(ks, 0, 10, "connection") })
+						return alAnd((n == 10), func() any { return eqCiSliceP(name, 0, 10, "connection") })
 					},
 				),
-				alOr(
-					hasTe,
-					func() any {
-						return alAnd((klen == 17), func() any { return eqCiSliceP(ks, 0, 17, "transfer-encoding") })
-					},
-				),
+				alOr(hasTe, func() any { return te }),
 				alOr(
 					hasHost,
 					func() any {
-						return alAnd((klen == 4), func() any { return eqCiSliceP(ks, 0, 4, "host") })
+						return alAnd((n == 4), func() any { return eqCiSliceP(name, 0, 4, "host") })
 					},
 				),
 				dropCl,
@@ -1761,9 +1757,9 @@ func headersCloseLoop[K any, U any](hdrs map[K]U, keys []K) bool {
 		return nil
 	} else {
 		k0 := alHead(keys)
-		ks := sanitizeHdrStr(alStr(k0))
-		if ((alLen(ks) == 10) &&
-			alTruthy(eqCiSliceP(ks, 0, 10, "connection")) &&
+		name := trimOws(alStr(k0))
+		if ((alLen(name) == 10) &&
+			alTruthy(eqCiSliceP(name, 0, 10, "connection")) &&
 			alTruthy(headerHasTokenCiP(sanitizeHdrStr(alStr(alGet(hdrs, k0))), "close"))) {
 			return true
 		} else {
@@ -1820,7 +1816,12 @@ func formatHttpResponseWire[V any](resp0 map[AlSym]V, keepAlive bool, headP bool
 			return alCat(statusLine, "content-type: ", sanitizeHdrStr(ct), "\r\n", clLine, connHdr, body)
 		}
 	} else {
-		keepCl := alOr(headP, func() any { return (numberp(status) && (!f64p(status)) && (status == 304)) })
+		keepCl := alOr(
+			alAnd(headP, func() any { return (!alTruthy(noBody)) }),
+			func() any {
+				return (numberp(status) && (!f64p(status)) && (status == 304))
+			},
+		)
 		ft := formatHeadersTracked(
 			hdrs,
 			mapKeys(hdrs),
@@ -1918,55 +1919,62 @@ func tlsStreamWriterLoop(conn *tls.Tlsconnection, owner AlPid, reaperOwned bool)
 		_ = replyTo
 		wire := __xar_v.Wire
 		_ = wire
-		if ((conn == nil) || (alLen(wire) == 0)) {
-			tlsCloseRawFd(conn)
+		c2 := func() any {
+			if (conn == nil) {
+				return nil
+			} else if (alLen(wire) == 0) {
+				return conn
+			} else {
+				return tls.acrTlsWrite(conn, wire)
+			}
+		}()
+		if (c2 == nil) {
 			send(replyTo, TlsStreamFinishRes{From: wself, Ok: nil, Conn: nil})
 			return alSym("done")
 		} else {
-			c2 := tls.acrTlsWrite(conn, wire)
-			if (c2 == nil) {
-				send(replyTo, TlsStreamFinishRes{From: wself, Ok: nil, Conn: nil})
+			send(replyTo, TlsStreamFinishRes{From: wself, Ok: true, Conn: c2})
+			__xar_msg_2 := alRecv() // recv-match
+			if _, ok := __xar_msg_2.(TlsStreamFinishAck); ok {
 				return alSym("done")
-			} else {
-				send(replyTo, TlsStreamFinishRes{From: wself, Ok: true, Conn: c2})
-				__xar_msg_2 := alRecv() // recv-match
-				if _, ok := __xar_msg_2.(TlsStreamFinishAck); ok {
-					return alSym("done")
-				}
-				if _, ok := __xar_msg_2.(TlsStreamCancel); ok {
-					tlsCloseRawFd(c2)
-					return alSym("cancelled")
-				}
-				if (alIsPair(__xar_msg_2) &&
-					(alHead(__xar_msg_2) == alSym("down")) &&
-					(alIsPair(alTail(__xar_msg_2)) &&
-						(alIsPair(alTail(alTail(__xar_msg_2))) && (alTail(alTail(alTail(__xar_msg_2))) == nil)))) {
-					p := alHead(alTail(__xar_msg_2))
-					_ = p
-					reason := alHead(alTail(alTail(__xar_msg_2)))
-					_ = reason
-					if alEqual(p, owner) {
-						if ((!alTruthy(reaperOwned)) || alEq(reason, alSym("normal"))) {
-							tlsCloseRawFd(c2)
-						}
-						return alSym("owner-down")
-					}
-				}
-				panic("non-exhaustive")
 			}
+			if _, ok := __xar_msg_2.(TlsStreamCancel); ok {
+				tlsCloseRawFd(c2)
+				return alSym("cancelled")
+			}
+			if (alIsPair(__xar_msg_2) &&
+				(alHead(__xar_msg_2) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg_2)) &&
+					(alIsPair(alTail(alTail(__xar_msg_2))) && (alTail(alTail(alTail(__xar_msg_2))) == nil)))) {
+				p := alHead(alTail(__xar_msg_2))
+				_ = p
+				reason := alHead(alTail(alTail(__xar_msg_2)))
+				_ = reason
+				if alEqual(p, owner) {
+					if ((!alTruthy(reaperOwned)) || alEq(reason, alSym("normal"))) {
+						tlsCloseRawFd(c2)
+					}
+					return alSym("owner-down")
+				}
+			}
+			panic("non-exhaustive")
 		}
 	}
 	return tlsStreamWriterLoop(conn, owner, reaperOwned)
 }
 
-// Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
-// Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
-// the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+// Handler framing fields are replaced; an informational status never keeps the connection alive.
 // !caps: (!io !actors)
 func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, headers *map[K]U) map[AlSym]V {
 	rq := func() any { if (0 == 1) { return alSym("req") }; return reqOrFd }()
 	isReq := mapp(rq)
 	fd := func() any { if alTruthy(isReq) { return alGet(rq, alSym(":fd")) }; return rq }()
+	noBody := alOr(
+		statusNoBodyP(status),
+		func() any {
+			return alAnd(isReq, func() any { return alEqual(alGet(rq, alSym(":method")), "HEAD") })
+		},
+	)
 	ka := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":keep-alive")) && (!alTruthy(statusInterimP(status)))) { return alGet(rq, alSym(":keep-alive")) }; return nil }()
 	tmo := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":write-timeout-ms"))) { return alGet(rq, alSym(":write-timeout-ms")) }; return 15000 }()
 	hdrs := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
@@ -1975,7 +1983,7 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 	ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{statusLine}, nil, nil, nil, nil, true, true)
 	h1 := alAt(ft, 0)
 	hasConn := alAt(ft, 2)
-	h2 := alCons("transfer-encoding: chunked\r\n", h1)
+	h2 := func() any { if alTruthy(noBody) { return h1 }; return alCons("transfer-encoding: chunked\r\n", h1) }()
 	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
 	wire := bytesConcat(reverse(alCons("\r\n", h3)))
 	if (alTruthy(isReq) && alHas(rq, alSym(":tls-conn"))) {
@@ -2034,6 +2042,7 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 				alSym(":keep-alive"): kaEff,
 				alSym(":timeout-ms"): tmo,
 				alSym(":ok"): ok,
+				alSym(":no-body"): noBody,
 				alSym(":tls-writer"): wpid,
 			},
 		)
@@ -2046,6 +2055,7 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 				alSym(":keep-alive"): kaEff,
 				alSym(":timeout-ms"): tmo,
 				alSym(":ok"): ok,
+				alSym(":no-body"): noBody,
 			},
 		)
 	}
@@ -2059,7 +2069,7 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 		return nil
 	} else {
 		n := alLen(data)
-		if (n == 0) {
+		if (alTruthy(alGet(st, alSym(":no-body"))) || (n == 0)) {
 			return true
 		} else {
 			tmo := alGet(st, alSym(":timeout-ms"))
@@ -2111,7 +2121,7 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 	}
 }
 
-// Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
+// Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
 // Returns a streamed completion marker map so handlers can return it directly.
 // !caps: (!io !actors)
 func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
@@ -2133,7 +2143,10 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 		} else {
 			waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
 			monitor(wpid)
-			send(wpid, TlsStreamFinish{ReplyTo: me, Wire: "0\r\n\r\n"})
+			send(
+				wpid,
+				TlsStreamFinish{ReplyTo: me, Wire: func() any { if alTruthy(alGet(st, alSym(":no-body"))) { return "" }; return "0\r\n\r\n" }()},
+			)
 			__xar_msg := alRecvTimeout(waitMs) // recv-match
 			if __xar_msg == nil {
 				send(wpid, TlsStreamCancel{})
@@ -2207,6 +2220,14 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 		}
 	} else if (!(alTruthy(alGet(st, alSym(":ok"))))) {
 		return hrec(map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil})
+	} else if alTruthy(alGet(st, alSym(":no-body"))) {
+		return hrec(
+			map[any]any{
+				alSym(":streamed"): true,
+				alSym(":keep-alive"): alGet(st, alSym(":keep-alive")),
+				alSym(":ok"): true,
+			},
+		)
 	} else {
 		fd := alGet(st, alSym(":fd"))
 		tmo := alGet(st, alSym(":timeout-ms"))
@@ -2312,10 +2333,10 @@ func readHttpRequest[V any](fd int64, buf string, cfg map[AlSym]int64) []any {
 			path := alAt(rl, 2)
 			query := alAt(rl, 3)
 			version := alAt(rl, 4)
-			ka := shouldKeepAliveP(version, headers)
-			hasTe := alHas(headers, "transfer-encoding")
+			ka := alOr((!(commonHeaders == nil)), func() any { return shouldKeepAliveP(version, headers) })
+			hasTe := ((commonHeaders == nil) && alHas(headers, "transfer-encoding"))
 			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
-			hasCl := alHas(headers, "content-length")
+			hasCl := ((commonHeaders == nil) && alHas(headers, "content-length"))
 			if (alTruthy(hasTe) && alTruthy(hasCl)) {
 				return []any{alSym("bad-request"), "conflicting transfer-encoding and content-length", nil, ""}
 			} else if alTruthy(hasTe) {
@@ -2928,7 +2949,13 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 					return c2
 				}
 			} else if mapp(resp) {
-				ka2 := alAnd(ka, func() any { return (!alTruthy(respClosesConnP(resp))) })
+				ka2 := alAnd(
+					ka,
+					func() any {
+						return ((!(alTruthy(statusInterimP(alGet(resp, alSym(":status")))))) &&
+							(!alTruthy(respClosesConnP(resp))))
+					},
+				)
 				c2 := tlsWriteHttpResponse(c1, resp, ka2, headP)
 				if (c2 == nil) {
 					return nil

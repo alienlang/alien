@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 94 fns, 14 structs | 37 effectful]
+// [Alien pure view (go) | 96 fns, 14 structs | 37 effectful]
 // effects: spawn=4
 package acr_ws
 
@@ -763,10 +763,10 @@ func acrWsRandBytes(n int64) string {
 	}
 }
 
-// Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+// Return t if byte b is HTTP optional whitespace (SP or HTAB).
 // local
 func owsByteP(b int64) bool {
-	return ((b == 32) || (b == 9) || (b == 13) || (b == 10))
+	return ((b == 32) || (b == 9))
 }
 
 // Advance index past leading HTTP optional whitespace.
@@ -931,8 +931,45 @@ func headFramingOkP(blk string) bool {
 	)
 }
 
+// Validate the field-name token directly in the source. No whitespace is allowed before the colon.
+// local
+func headerNameLoop(s string, i int64, end int64) bool {
+	if (i == end) {
+		return true
+	} else {
+		b := alAt(s, i)
+		return alAnd(
+			alOr(
+				((b >= 48) && (b <= 57)),
+				func() any {
+					return alOr(
+						asciiUpperP(b),
+						func() any {
+							return (((b >= 97) && (b <= 122)) ||
+								(b == 33) ||
+								((b >= 35) && (b <= 39)) ||
+								(b == 42) ||
+								(b == 43) ||
+								(b == 45) ||
+								(b == 46) ||
+								(b == 94) ||
+								(b == 95) ||
+								(b == 96) ||
+								(b == 124) ||
+								(b == 126))
+						},
+					)
+				},
+			),
+			func() any {
+				return headerNameLoop(s, alWrap((i + 1)), end)
+			},
+		)
+	}
+}
+
 // Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-// Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+// Reject obs-fold, invalid field names, and control bytes in values.
 // local
 func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string) *map[string]string {
 	if (pos >= n) {
@@ -941,35 +978,17 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string) *ma
 		crlf := stringFind(raw, "\r\n", pos)
 		eol := func() any { if (crlf >= 0) { return crlf }; return n }()
 		nextPos := func() any { if (crlf >= 0) { return alWrap((crlf + 2)) }; return n }()
-		if (eol == pos) {
-			return parseHeadersLoop(raw, nextPos, n, acc)
+		colon := bytesFindByte(raw, pos, 58)
+		if ((colon <= pos) ||
+			(colon >= eol) ||
+			(!(alTruthy(headerNameLoop(raw, pos, colon)))) ||
+			(!(alTruthy(noCtlLoop(raw, alWrap((colon + 1)), eol))))) {
+			return nil
 		} else {
-			colon := bytesFindByte(raw, pos, 58)
-			b0 := alAt(raw, pos)
-			if ((b0 == 32) ||
-				(b0 == 9) ||
-				(colon <= pos) ||
-				(colon >= eol) ||
-				(!(alTruthy(noCtlLoop(raw, pos, eol))))) {
-				return nil
-			} else {
-				k := asciiLower(trimOws(alSub(raw, pos, colon)))
-				v := trimOws(alSub(raw, alWrap((colon + 1)), eol))
-				acc1 := func() any {
-					if (alLen(k) == 0) {
-						return nil
-					} else if alHas(acc, k) {
-						return alPut(acc, k, alCat(alGet(acc, k), ", ", v))
-					} else {
-						return alPut(acc, k, v)
-					}
-				}()
-				if (acc1 == nil) {
-					return nil
-				} else {
-					return parseHeadersLoop(raw, nextPos, n, acc1)
-				}
-			}
+			k := asciiLower(alSub(raw, pos, colon))
+			v := trimOws(alSub(raw, alWrap((colon + 1)), eol))
+			v1 := func() any { if alHas(acc, k) { return alCat(alGet(acc, k), ", ", v) }; return v }()
+			return parseHeadersLoop(raw, nextPos, n, alPut(acc, k, v1))
 		}
 	}
 }
@@ -1058,8 +1077,10 @@ func readExactBuf(fd int64, buf string, want int64, timeoutMs int64) WsExactRes 
 	blen := alLen(buf)
 	if (want <= 0) {
 		return WsExactOk{Data: "", Rest: buf}
-	} else if (blen >= want) {
-		return WsExactOk{Data: alSub(buf, 0, want), Rest: func() any { if (blen == want) { return "" }; return alSub(buf, want, blen) }()}
+	} else if (blen == want) {
+		return WsExactOk{Data: buf, Rest: ""}
+	} else if (blen > want) {
+		return WsExactOk{Data: alSub(buf, 0, want), Rest: alSub(buf, want, blen)}
 	} else if (blen == 0) {
 		return readExactMore(fd, want, 0, timeoutMs, nil)
 	} else {
@@ -1075,40 +1096,45 @@ func tcpWriteAll(fd int64, data string, timeoutMs int64) bool {
 	return ((!(nw == nil)) && (nw == alLen(data)))
 }
 
-// XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at.
+// Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
 // local
-func xorMaskLoop(data string, i int64, n int64, mask4 string, maskU32 int64, acc []string) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
-	} else if (alWrap((i + 4)) <= n) {
-		return xorMaskLoop(
-			data,
-			alWrap((i + 4)),
-			n,
-			mask4,
-			maskU32,
-			alCons(bytesU32((bytesU32At(data, i) ^ maskU32)), acc),
-		)
+func xorMaskTail(data string, end int64, stop int64, mask4 string, acc []string) []string {
+	if (end == stop) {
+		return acc
 	} else {
-		return xorMaskLoop(
+		i := alWrap((end - 1))
+		return xorMaskTail(
 			data,
-			alWrap((i + 1)),
-			n,
+			i,
+			stop,
 			mask4,
-			maskU32,
 			alCons(bytesByte((alAt(data, i) ^ alAt(mask4, (i & 3)))), acc),
 		)
 	}
 }
 
-// Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4.
+// XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+// local
+func xorMaskWords(data string, end int64, maskU32 int64, acc []string) string {
+	if (end == 0) {
+		return bytesConcat(acc)
+	} else {
+		i := alWrap((end - 8))
+		lo := bytesU32((bytesU32At(data, i) ^ maskU32))
+		hi := bytesU32((bytesU32At(data, alWrap((i + 4))) ^ maskU32))
+		return xorMaskWords(data, i, maskU32, alCons(lo, alCons(hi, acc)))
+	}
+}
+
+// Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
 // local
 func wsXorMask(data string, mask4 string) string {
 	n := alLen(data)
+	aligned := (n & -8)
 	if (n == 0) {
 		return ""
 	} else {
-		return xorMaskLoop(data, 0, n, mask4, bytesU32At(mask4, 0), nil)
+		return xorMaskWords(data, aligned, bytesU32At(mask4, 0), xorMaskTail(data, n, aligned, mask4, nil))
 	}
 }
 
@@ -1638,29 +1664,36 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 			if (fragOp == 0) {
 				writerSendClose(writer, 1002, "unexpected continuation frame", nil)
 				return makeWsreadstep(makeWsmessage(alSym("error"), "unexpected continuation frame", 1002), buf1, true)
+			} else if (alLen(payload) > alWrap((maxFrameBytes - fragLen))) {
+				writerSendClose(writer, 1009, "fragmented message exceeds max-frame-bytes", nil)
+				return makeWsreadstep(
+					makeWsmessage(alSym("error"), "fragmented message exceeds max-frame-bytes", 1009),
+					buf1,
+					true,
+				)
 			} else {
-				nextLen := alWrap((fragLen + alLen(payload)))
-				if (nextLen > maxFrameBytes) {
-					writerSendClose(writer, 1009, "fragmented message exceeds max-frame-bytes", nil)
-					return makeWsreadstep(
-						makeWsmessage(alSym("error"), "fragmented message exceeds max-frame-bytes", 1009),
-						buf1,
-						true,
-					)
-				} else {
-					parts1 := alCons(payload, fragParts)
-					if alTruthy(fin) {
-						full := bytesConcat(reverse(parts1))
-						if ((fragOp == 1) && (!alTruthy(wsValidUtf8P(full)))) {
-							writerSendClose(writer, 1007, "invalid UTF-8 in text message", nil)
-							return makeWsreadstep(makeWsmessage(alSym("error"), "invalid UTF-8 in text message", 1007), buf1, true)
-						} else {
-							kind := func() any { if (fragOp == 1) { return alSym("text") }; return alSym("binary") }()
-							return makeWsreadstep(makeWsmessage(kind, full, 0), buf1, nil)
-						}
+				parts1 := func() any { if (alLen(payload) == 0) { return fragParts }; return alCons(payload, fragParts) }()
+				if alTruthy(fin) {
+					full := bytesConcat(reverse(parts1))
+					if ((fragOp == 1) && (!alTruthy(wsValidUtf8P(full)))) {
+						writerSendClose(writer, 1007, "invalid UTF-8 in text message", nil)
+						return makeWsreadstep(makeWsmessage(alSym("error"), "invalid UTF-8 in text message", 1007), buf1, true)
 					} else {
-						return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, nextLen, parts1)
+						kind := func() any { if (fragOp == 1) { return alSym("text") }; return alSym("binary") }()
+						return makeWsreadstep(makeWsmessage(kind, full, 0), buf1, nil)
 					}
+				} else {
+					return wsReadMessageLoop(
+						fd,
+						buf1,
+						isClient,
+						maxFrameBytes,
+						timeoutMs,
+						writer,
+						fragOp,
+						alWrap((fragLen + alLen(payload))),
+						parts1,
+					)
 				}
 			}
 		} else {
@@ -1689,7 +1722,7 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 					writer,
 					opcode,
 					alLen(payload),
-					[]any{payload},
+					func() any { if (alLen(payload) == 0) { return nil }; return []any{payload} }(),
 				)
 			}
 		}
@@ -1950,10 +1983,12 @@ func acrWsConnectOpts(host string, port int64, path string, opts WsOpts) *WsConn
 					firstCrlf := stringFind(block, "\r\n", 0)
 					sline := func() any { if (firstCrlf >= 0) { return alSub(block, 0, firstCrlf) }; return block }()
 					hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return blen }()
-					hdrs := func() any { if alTruthy(wsStatus101P(sline)) { return parseHeadersLoop(block, hdrStart, blen, map[any]any{}) }; return nil }()
+					hdrs := func() any { if (alTruthy(headFramingOkP(block)) && alTruthy(wsStatus101P(sline))) { return parseHeadersLoop(block, hdrStart, blen, map[any]any{}) }; return nil }()
 					if ((!(hdrs == nil)) &&
 						alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "upgrade", ""), "websocket")) &&
 						alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "connection", ""), "upgrade")) &&
+						(!(alHas(hdrs, "sec-websocket-protocol"))) &&
+						(!(alHas(hdrs, "sec-websocket-extensions"))) &&
 						alTruthy(bytesCtEq(alMapGetOr(hdrs, "sec-websocket-accept", ""), expectedAccept))) {
 						return wsMakeConn(fd, true, opts, rest, reqPath, hdrs, nil)
 					} else {

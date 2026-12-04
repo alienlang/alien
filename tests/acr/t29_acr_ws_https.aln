@@ -421,6 +421,19 @@
     (assert-ok "proto-hs-accept" (fx>= (string-find hdr "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" 0) 0))
     (cons fd rest)))
 
+;; Check a normal masked binary frame with a scalar reference encoder and compare its unmasked reply.
+(def- check-mask-boundaries ((fd i64) (buf str) (n i64)) -> bool !io
+  (if (fx> n 17)
+    t
+    (let* ((data (sub (make-byte-block-256 0 nil) 239 (fx+ 239 n)))
+           (wire (raw-masked-frame 130 data))
+           (nw (net/acr-tcp-write-opt fd wire 5000))
+           (_sent (assert-ok "mask-vector-sent" (and (not (null nw)) (fx= nw (len wire)))))
+           (next (raw-read-at-least fd buf (fx+ n 2)))
+           (expected (cat (bytes-byte 130) (bytes-byte n) data)))
+      (assert-ok "mask-vector-echo" (string-eq-at next 0 expected))
+      (check-mask-boundaries fd (sub next (len expected) (len next)) (fx+ n 1)))))
+
 ;; Send raw malformed frame bytes to port and verify server replies with unmasked Close frame carrying expected-code.
 (def- expect-proto-close ((label str) (port i64) (bad-frame str) (expected-code i64)) -> bool !io
   (let* ((hs (raw-ws-handshake port))
@@ -460,12 +473,20 @@
                 (ws/acr-ws-serve-opts 0
                   (lambda ((conn ws/WsConn))
                     (let ((m (ws/acr-ws-recv conn)))
-                      (if (and (not (null m)) (eq (ws/wsmessage-kind m) 'close))
-                        (send me (list 'proto-close (ws/wsmessage-code m) (ws/wsmessage-data m)))
-                        nil)
+                      (cond
+                        ((null m) nil)
+                        ((eq (ws/wsmessage-kind m) 'binary)
+                         (ws/acr-ws-send-binary conn (ws/wsmessage-data m))
+                         (ws-echo-loop conn me))
+                        ((eq (ws/wsmessage-kind m) 'close)
+                         (send me (list 'proto-close (ws/wsmessage-code m) (ws/wsmessage-data m))))
+                        (t nil))
                       t))
                   opts)))
          (port (ws/acr-ws-port srv)))
+    (let ((hs (raw-ws-handshake port)))
+      (check-mask-boundaries (car hs) (cdr hs) 0)
+      (net/acr-tcp-close (car hs)))
     ;; 1. Unmasked client text frame (FIN=1 op=1, MASK=0 len=5, "hello") -> 1002
     (expect-proto-close "unmasked-client" port
       (cat (bytes-byte 129) (bytes-byte 5) "hello")
@@ -617,7 +638,8 @@
                    (list "GET" "/ping" https-ping-handler)
                    (list "POST" "/echo" https-echo-handler)
                    (list 'prefix "GET" "/v1/" https-prefix-handler)
-                   (list "GET" "/sse" https-sse-handler)))
+                   (list "GET" "/sse" https-sse-handler)
+                   (list "HEAD" "/sse" https-sse-handler)))
          (srv (http/acr-https-serve-routes 0 routes cert-der priv-seed))
          (_csrv (assert-ok "https-srv-started" (mapp srv)))
          (port (http/acr-http-port srv)))
@@ -660,10 +682,16 @@
            (_c3 (assert-ok "https-ka-3-404" (and (pairp ex3) (resp-ok-p (cdr ex3) 404 "Not Found"))))
            (ex4 (http/acr-https-session-request (car ex3) "GET" "/sse" (map) "" 10000))
            (_c4 (assert-ok "https-ka-4-sse"
-                  (and (pairp ex4) (resp-ok-p (cdr ex4) 200 "data: tls-event-1\n\ndata: tls-event-2\n\n")))))
-      (assert-ok "https-ka-close" (http/acr-https-session-close (car ex4))))
+                  (and (pairp ex4) (resp-ok-p (cdr ex4) 200 "data: tls-event-1\n\ndata: tls-event-2\n\n"))))
+           (ex5 (http/acr-https-session-request (car ex4) "HEAD" "/sse" (map) "" 10000))
+           (_c5 (assert-ok "https-ka-5-head"
+                  (and (pairp ex5) (resp-ok-p (cdr ex5) 200 "")
+                       (equal (resp-hdr (cdr ex5) "transfer-encoding") ""))))
+           (ex6 (http/acr-https-session-request (car ex5) "GET" "/ping" (map) "" 10000)))
+      (assert-ok "https-ka-6-after-head" (and (pairp ex6) (resp-ok-p (cdr ex6) 200 "https-pong")))
+      (assert-ok "https-ka-close" (http/acr-https-session-close (car ex6))))
     (assert-ok "https-srv-stop" (http/acr-http-stop srv))
-    10))
+    12))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 6: Lifecycle Cleanup (WS & HTTPS Stop), Stream Timeout/Orphan & Crash Safety
@@ -676,6 +704,19 @@
     (let ((rd (require-val "tls-read-until-nonnil" (tls/acr-tls-read conn 5000))))
       (assert-ok "tls-read-until-str" (stringp (cdr rd)))
       (tls-read-until (car rd) (cat buf (cdr rd)) needle))))
+
+;; Read decrypted TLS bytes until clean EOF (0-byte chunk or nil) and close the connection, failing if budget exhausts.
+(def- tls-read-all-eof ((conn tls/TLSConnection) (buf str) (rem i64)) -> str !io
+  (if (fx<= rem 0)
+    (progn (tls/acr-tls-close conn) (error "t29 FAIL: tls-read-all-eof did not reach EOF"))
+    (let ((rd (tls/acr-tls-read conn 5000)))
+      (cond
+        ((null rd) (progn (tls/acr-tls-close conn) buf))
+        ((and (stringp (cdr rd)) (fx= (len (cdr rd)) 0))
+         (progn (tls/acr-tls-close (car rd)) buf))
+        ((stringp (cdr rd))
+         (tls-read-all-eof (car rd) (cat buf (cdr rd)) (fx- rem 1)))
+        (t (progn (tls/acr-tls-close (car rd)) buf))))))
 
 ;; Drain raw TCP bytes from fd until EOF (0-byte read) or timeout, returning t on clean EOF.
 (def- raw-drain-until-eof ((fd i64) (max-iters i64)) -> bool !io
@@ -734,6 +775,10 @@
                           (let* ((req (if (fx= 0 1) 'req req0))
                                  (path (get req ':path)))
                             (cond
+                              ((equal path "/hint-103")
+                               (http/acr-http-response 103 (map "link" "</app.css>; rel=preload") ""))
+                              ((equal path "/ping-200")
+                               (http/acr-http-text 200 "pong"))
                               ((equal path "/crash")
                                (error "t29-intentional-https-crash"))
                               ((equal path "/orphan-stream")
@@ -817,6 +862,17 @@
         (net/acr-tcp-close traw-fd)
         (assert-ok "https-stream-timeout-triggered" tmo-hit)
         (assert-ok "https-stream-timeout-closed-fd" drain-eof))
+      ;; 2d2. Non-streaming HTTPS 1xx response forces Connection: close & EOF (no pipelined response desync).
+      (let* ((ch0 (require-val "hint103-tls-connect" (tls/acr-tls-connect-pinned "127.0.0.1" hport pub 10000)))
+             (hreq (cat "GET /hint-103 HTTP/1.1\r\nHost: 127.0.0.1:" (str hport)
+                        "\r\nConnection: keep-alive\r\n\r\n"
+                        "GET /ping-200 HTTP/1.1\r\nHost: 127.0.0.1:" (str hport)
+                        "\r\nConnection: keep-alive\r\n\r\n"))
+             (ch1 (require-val "hint103-write" (tls/acr-tls-write ch0 hreq)))
+             (hraw (tls-read-all-eof ch1 "" 32)))
+        (assert-ok "https-nonstream-103-status" (fx>= (string-find hraw "HTTP/1.1 103" 0) 0))
+        (assert-ok "https-nonstream-103-close" (fx>= (string-find hraw "connection: close" 0) 0))
+        (assert-ok "https-nonstream-103-no-pipelined-pong" (fx< (string-find hraw "pong" 0) 0)))
       ;; 2e. Finding #2: Stopping HTTPS server kills active keep-alive connection actor & closes TCP fd!
       (let* ((s0 (require-val "https-stop-sess" (http/acr-https-connect-pinned "127.0.0.1" hport pub 10000)))
              (ex1 (http/acr-https-session-request s0 "GET" "/ok" (map) "" 10000))

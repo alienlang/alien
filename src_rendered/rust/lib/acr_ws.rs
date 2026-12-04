@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 94 fns, 14 structs | 37 effectful]
+// [Alien pure view (rust) | 96 fns, 14 structs | 37 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -432,10 +432,10 @@ pub mod acr_ws {
         }
     }
 
-    /// Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+    /// Return t if byte b is HTTP optional whitespace (SP or HTAB).
     // local
     fn ows_byte_p(b: i64) -> bool {
-        ((b == 32) || ((b == 9) || ((b == 13) || (b == 10))))
+        ((b == 32) || (b == 9))
     }
 
     /// Advance index past leading HTTP optional whitespace.
@@ -594,8 +594,48 @@ pub mod acr_ws {
         }
     }
 
+    /// Validate the field-name token directly in the source. No whitespace is allowed before the colon.
+    // local
+    fn header_name_loop(s: String, i: i64, end: i64) -> bool {
+        if (i == end) {
+            true
+        } else {
+            let b = al_at(s, i);
+            if al_truthy(if ((b >= 48) && (b <= 57)) {
+                    true
+                } else {
+                    al_or(
+                        ascii_upper_p(b),
+                        || (
+                            ((b >= 97) && (b <= 122)) ||
+                            (
+                                (b == 33) ||
+                                (
+                                    ((b >= 35) && (b <= 39)) ||
+                                    (
+                                        (b == 42) ||
+                                        (
+                                            (b == 43) ||
+                                            (
+                                                (b == 45) ||
+                                                ((b == 46) || ((b == 94) || ((b == 95) || ((b == 96) || ((b == 124) || (b == 126))))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                }) {
+                header_name_loop(s, al_wrap((i + 1)), end)
+            } else {
+                None
+            }
+        }
+    }
+
     /// Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-    /// Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+    /// Reject obs-fold, invalid field names, and control bytes in values.
     // local
     fn parse_headers_loop(raw: String, pos: i64, n: i64, acc: HashMap<String, String>) -> Option<HashMap<String, String>> {
         if (pos >= n) {
@@ -604,27 +644,17 @@ pub mod acr_ws {
             let crlf = string_find(raw, "\r\n", pos);
             let eol = (if (crlf >= 0) { crlf } else { n });
             let next_pos = (if (crlf >= 0) { al_wrap((crlf + 2)) } else { n });
-            if (eol == pos) {
-                parse_headers_loop(raw, next_pos, n, acc)
+            let colon = bytes_find_byte(raw, pos, 58);
+            if ((colon <= pos) ||
+                (colon >= eol) ||
+                (!(al_truthy(header_name_loop(raw, pos, colon)))) ||
+                (!(al_truthy(no_ctl_loop(raw, al_wrap((colon + 1)), eol))))) {
+                None
             } else {
-                let colon = bytes_find_byte(raw, pos, 58);
-                let b0 = al_at(raw, pos);
-                if ((b0 == 32) ||
-                    (b0 == 9) ||
-                    (colon <= pos) ||
-                    (colon >= eol) ||
-                    (!(al_truthy(no_ctl_loop(raw, pos, eol))))) {
-                    None
-                } else {
-                    let k = ascii_lower(trim_ows((&raw[pos..colon] /* approximate: byte-string sub, panics off a UTF-8 boundary */)));
-                    let v = trim_ows((&raw[al_wrap((colon + 1))..eol] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                    let acc1 = (if (k.len() == 0) { None } else { (if acc.contains_key(k) { map_put(acc, k, concat(acc.get(k), ", ", v)) } else { map_put(acc, k, v) }) });
-                    if acc1.is_none() {
-                        None
-                    } else {
-                        parse_headers_loop(raw, next_pos, n, acc1)
-                    }
-                }
+                let k = ascii_lower((&raw[pos..colon] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                let v = trim_ows((&raw[al_wrap((colon + 1))..eol] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                let v1 = (if acc.contains_key(k) { concat(acc.get(k), ", ", v) } else { v });
+                parse_headers_loop(raw, next_pos, n, map_put(acc, k, v1))
             }
         }
     }
@@ -719,14 +749,12 @@ pub mod acr_ws {
         let blen = buf.len();
         if (want <= 0) {
             acr_ws::WsExactRes::WsExactOk("", buf)
-        } else if (blen >= want) {
+        } else if (blen == want) {
+            acr_ws::WsExactRes::WsExactOk(buf, "")
+        } else if (blen > want) {
             acr_ws::WsExactRes::WsExactOk(
                 (&buf[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                if (blen == want) {
-                    ""
-                } else {
-                    (&buf[want..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                }
+                (&buf[want..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             )
         } else if (blen == 0) {
             read_exact_more(fd, want, 0, timeout_ms, None)
@@ -743,26 +771,39 @@ pub mod acr_ws {
         ((!nw.is_none()) && (nw == data.len()))
     }
 
-    /// XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at.
+    /// Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
     // local
-    fn xor_mask_loop(data: String, i: i64, n: i64, mask4: String, mask_u32: i64, acc: Vec<String>) -> String {
-        if (i >= n) {
-            bytes_concat(reverse(acc))
-        } else if (al_wrap((i + 4)) <= n) {
-            xor_mask_loop(data, al_wrap((i + 4)), n, mask4, mask_u32, cons(bytes_u32((bytes_u32_at(data, i) ^ mask_u32)), acc))
+    fn xor_mask_tail(data: String, end: i64, stop: i64, mask4: String, acc: Vec<String>) -> Vec<String> {
+        if (end == stop) {
+            acc
         } else {
-            xor_mask_loop(data, al_wrap((i + 1)), n, mask4, mask_u32, cons(bytes_byte((al_at(data, i) ^ al_at(mask4, (i & 3)))), acc))
+            let i = al_wrap((end - 1));
+            xor_mask_tail(data, i, stop, mask4, cons(bytes_byte((al_at(data, i) ^ al_at(mask4, (i & 3)))), acc))
         }
     }
 
-    /// Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4.
+    /// XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+    // local
+    fn xor_mask_words(data: String, end: i64, mask_u32: i64, acc: Vec<String>) -> String {
+        if (end == 0) {
+            bytes_concat(acc)
+        } else {
+            let i = al_wrap((end - 8));
+            let lo = bytes_u32((bytes_u32_at(data, i) ^ mask_u32));
+            let hi = bytes_u32((bytes_u32_at(data, al_wrap((i + 4))) ^ mask_u32));
+            xor_mask_words(data, i, mask_u32, cons(lo, cons(hi, acc)))
+        }
+    }
+
+    /// Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
     // local
     fn ws_xor_mask(data: String, mask4: String) -> String {
         let n = data.len();
+        let aligned = (n & -8);
         if (n == 0) {
             ""
         } else {
-            xor_mask_loop(data, 0, n, mask4, bytes_u32_at(mask4, 0), None)
+            xor_mask_words(data, aligned, bytes_u32_at(mask4, 0), xor_mask_tail(data, n, aligned, mask4, None))
         }
     }
 
@@ -1226,29 +1267,26 @@ pub mod acr_ws {
                     if (frag_op == 0) {
                         writer_send_close(writer, 1002, "unexpected continuation frame", None);
                         make_wsreadstep(make_wsmessage(sym("error"), "unexpected continuation frame", 1002), buf1, true)
+                    } else if (payload.len() > al_wrap((max_frame_bytes - frag_len))) {
+                        writer_send_close(writer, 1009, "fragmented message exceeds max-frame-bytes", None);
+                        make_wsreadstep(
+                            make_wsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009),
+                            buf1,
+                            true
+                        )
                     } else {
-                        let next_len = al_wrap((frag_len + payload.len()));
-                        if (next_len > max_frame_bytes) {
-                            writer_send_close(writer, 1009, "fragmented message exceeds max-frame-bytes", None);
-                            make_wsreadstep(
-                                make_wsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009),
-                                buf1,
-                                true
-                            )
-                        } else {
-                            let parts1 = cons(payload, frag_parts);
-                            if al_truthy(fin) {
-                                let full = bytes_concat(reverse(parts1));
-                                if ((frag_op == 1) && (!al_truthy(ws_valid_utf8_p(full)))) {
-                                    writer_send_close(writer, 1007, "invalid UTF-8 in text message", None);
-                                    make_wsreadstep(make_wsmessage(sym("error"), "invalid UTF-8 in text message", 1007), buf1, true)
-                                } else {
-                                    let kind = (if (frag_op == 1) { sym("text") } else { sym("binary") });
-                                    make_wsreadstep(make_wsmessage(kind, full, 0), buf1, None)
-                                }
+                        let parts1 = (if (payload.len() == 0) { frag_parts } else { cons(payload, frag_parts) });
+                        if al_truthy(fin) {
+                            let full = bytes_concat(reverse(parts1));
+                            if ((frag_op == 1) && (!al_truthy(ws_valid_utf8_p(full)))) {
+                                writer_send_close(writer, 1007, "invalid UTF-8 in text message", None);
+                                make_wsreadstep(make_wsmessage(sym("error"), "invalid UTF-8 in text message", 1007), buf1, true)
                             } else {
-                                ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, next_len, parts1)
+                                let kind = (if (frag_op == 1) { sym("text") } else { sym("binary") });
+                                make_wsreadstep(make_wsmessage(kind, full, 0), buf1, None)
                             }
+                        } else {
+                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, al_wrap((frag_len + payload.len())), parts1)
                         }
                     }
                 } else {
@@ -1268,7 +1306,7 @@ pub mod acr_ws {
                             make_wsreadstep(make_wsmessage(kind, payload, 0), buf1, None)
                         }
                     } else {
-                        ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, opcode, payload.len(), vec![payload])
+                        ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, opcode, payload.len(), (if (payload.len() == 0) { None } else { vec![payload] }))
                     }
                 }
             }
@@ -1501,7 +1539,7 @@ pub mod acr_ws {
                                 block
                             };
                             let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { blen });
-                            let hdrs = if al_truthy(ws_status_101_p(sline)) {
+                            let hdrs = if (al_truthy(head_framing_ok_p(block)) && al_truthy(ws_status_101_p(sline))) {
                                 parse_headers_loop(block, hdr_start, blen, HashMap::new())
                             } else {
                                 None
@@ -1509,6 +1547,8 @@ pub mod acr_ws {
                             if ((!hdrs.is_none()) &&
                                 al_truthy(header_has_token_ci(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
                                 al_truthy(header_has_token_ci(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
+                                (!hdrs.contains_key("sec-websocket-protocol")) &&
+                                (!hdrs.contains_key("sec-websocket-extensions")) &&
                                 al_truthy(bytes_ct_eq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expected_accept))) {
                                 ws_make_conn(fd, true, opts, rest, req_path, hdrs, None)
                             } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 94 fns, 14 structs | 37 effectful]
+// [Alien pure view (js) | 96 fns, 14 structs | 37 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6,6 +6,7 @@
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -540,14 +541,11 @@ function acr_ws__acrWsRandBytes(n) {
   }
 }
 
-/** Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF). */
+/** Return t if byte b is HTTP optional whitespace (SP or HTAB). */
 // local
 /** @param {bigint} b @returns {boolean} */
 function acr_ws__owsByteP(b) {
-  return (
-    al_bool((b === 32n)) ||
-    (al_bool((b === 9n)) || (al_bool((b === 13n)) || al_bool((b === 10n))))
-  );
+  return (al_bool((b === 32n)) || al_bool((b === 9n)));
 }
 
 /** Advance index past leading HTTP optional whitespace. */
@@ -721,9 +719,59 @@ function acr_ws__headFramingOkP(blk) {
   );
 }
 
+/** Validate the field-name token directly in the source. No whitespace is allowed before the colon. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {boolean} */
+function acr_ws__headerNameLoop(s, i, end) {
+  if ((i === end)) {
+    return true;
+  } else {
+    const b = al_at(s, i);
+    return (
+      al_truthy((
+        ((b >= 48n) && (b <= 57n))
+          ? true
+          : al_or(
+            acr_ws__asciiUpperP(b),
+            () => (
+              (al_bool((b >= 97n)) && al_bool((b <= 122n))) ||
+              (
+                al_bool((b === 33n)) ||
+                (
+                  (al_bool((b >= 35n)) && al_bool((b <= 39n))) ||
+                  (
+                    al_bool((b === 42n)) ||
+                    (
+                      al_bool((b === 43n)) ||
+                      (
+                        al_bool((b === 45n)) ||
+                        (
+                          al_bool((b === 46n)) ||
+                          (
+                            al_bool((b === 94n)) ||
+                            (
+                              al_bool((b === 95n)) ||
+                              (al_bool((b === 96n)) || (al_bool((b === 124n)) || al_bool((b === 126n))))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+      ))
+        ? acr_ws__headerNameLoop(s, al_wrap((i + 1n)), end)
+        : null
+    );
+  }
+}
+
 /**
  * Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
- * Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+ * Reject obs-fold, invalid field names, and control bytes in values.
  */
 // local
 /** @param {string} raw @param {bigint} pos @param {bigint} n @param {ReadonlyMap<string, string>} acc @returns {(ReadonlyMap<string, string> | null)} */
@@ -734,27 +782,17 @@ function acr_ws__parseHeadersLoop(raw, pos, n, acc) {
     const crlf = stringFind(raw, "\r\n", pos);
     const eol = ((crlf >= 0n) ? crlf : n);
     const nextPos = ((crlf >= 0n) ? al_wrap((crlf + 2n)) : n);
-    if ((eol === pos)) {
-      return acr_ws__parseHeadersLoop(raw, nextPos, n, acc);
+    const colon = bytesFindByte(raw, pos, 58n);
+    if (((colon <= pos) ||
+      (colon >= eol) ||
+      (!(al_truthy(acr_ws__headerNameLoop(raw, pos, colon)))) ||
+      (!(al_truthy(acr_ws__noCtlLoop(raw, al_wrap((colon + 1n)), eol)))))) {
+      return null;
     } else {
-      const colon = bytesFindByte(raw, pos, 58n);
-      const b0 = al_at(raw, pos);
-      if (((b0 === 32n) ||
-        (b0 === 9n) ||
-        (colon <= pos) ||
-        (colon >= eol) ||
-        (!(al_truthy(acr_ws__noCtlLoop(raw, pos, eol)))))) {
-        return null;
-      } else {
-        const k = acr_ws__asciiLower(acr_ws__trimOws(al_sub(raw, pos, colon)));
-        const v = acr_ws__trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
-        const acc1 = ((al_len(k) === 0n) ? null : (acc.has(k) ? mapPut(acc, k, (acc.get(k) + ", " + v)) : mapPut(acc, k, v)));
-        if ((acc1 === null)) {
-          return null;
-        } else {
-          return acr_ws__parseHeadersLoop(raw, nextPos, n, acc1);
-        }
-      }
+      const k = acr_ws__asciiLower(al_sub(raw, pos, colon));
+      const v = acr_ws__trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
+      const v1 = (acc.has(k) ? (acc.get(k) + ", " + v) : v);
+      return acr_ws__parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v1));
     }
   }
 }
@@ -835,8 +873,10 @@ function acr_ws__readExactBuf(fd, buf, want, timeoutMs) {
   const blen = al_len(buf);
   if ((want <= 0n)) {
     return AcrWs__WsExactOk("", buf);
-  } else if ((blen >= want)) {
-    return AcrWs__WsExactOk(al_sub(buf, 0n, want), ((blen === want) ? "" : al_sub(buf, want, blen)));
+  } else if ((blen === want)) {
+    return AcrWs__WsExactOk(buf, "");
+  } else if ((blen > want)) {
+    return AcrWs__WsExactOk(al_sub(buf, 0n, want), al_sub(buf, want, blen));
   } else if ((blen === 0n)) {
     return acr_ws__readExactMore(fd, want, 0n, timeoutMs, null);
   } else {
@@ -852,28 +892,42 @@ function acr_ws__tcpWriteAll(fd, data, timeoutMs) {
   return (al_bool((!(nw === null))) && al_bool((nw === al_len(data))));
 }
 
-/** XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at. */
+/** Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order. */
 // local
-/** @param {string} data @param {bigint} i @param {bigint} n @param {string} mask4 @param {bigint} maskU32 @param {readonly string[]} acc @returns {string} */
-function acr_ws__xorMaskLoop(data, i, n, mask4, maskU32, acc) {
-  if ((i >= n)) {
-    return bytesConcat(reverse(acc));
-  } else if ((al_wrap((i + 4n)) <= n)) {
-    return acr_ws__xorMaskLoop(data, al_wrap((i + 4n)), n, mask4, maskU32, cons(bytesU32((bytesU32At(data, i) ^ maskU32)), acc));
+/** @param {string} data @param {bigint} end @param {bigint} stop @param {string} mask4 @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_ws__xorMaskTail(data, end, stop, mask4, acc) {
+  if ((end === stop)) {
+    return acc;
   } else {
-    return acr_ws__xorMaskLoop(data, al_wrap((i + 1n)), n, mask4, maskU32, cons(bytesByte((al_at(data, i) ^ al_at(mask4, (i & 3n)))), acc));
+    const i = al_wrap((end - 1n));
+    return acr_ws__xorMaskTail(data, i, stop, mask4, cons(bytesByte((al_at(data, i) ^ al_at(mask4, (i & 3n)))), acc));
   }
 }
 
-/** Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4. */
+/** XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal. */
+// local
+/** @param {string} data @param {bigint} end @param {bigint} maskU32 @param {readonly string[]} acc @returns {string} */
+function acr_ws__xorMaskWords(data, end, maskU32, acc) {
+  if ((end === 0n)) {
+    return bytesConcat(acc);
+  } else {
+    const i = al_wrap((end - 8n));
+    const lo = bytesU32((bytesU32At(data, i) ^ maskU32));
+    const hi = bytesU32((bytesU32At(data, al_wrap((i + 4n))) ^ maskU32));
+    return acr_ws__xorMaskWords(data, i, maskU32, cons(lo, cons(hi, acc)));
+  }
+}
+
+/** Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values. */
 // local
 /** @param {string} data @param {string} mask4 @returns {string} */
 function acr_ws__wsXorMask(data, mask4) {
   const n = al_len(data);
+  const aligned = (n & -8n);
   if ((n === 0n)) {
     return "";
   } else {
-    return acr_ws__xorMaskLoop(data, 0n, n, mask4, bytesU32At(mask4, 0n), null);
+    return acr_ws__xorMaskWords(data, aligned, bytesU32At(mask4, 0n), acr_ws__xorMaskTail(data, n, aligned, mask4, null));
   }
 }
 
@@ -1378,33 +1432,30 @@ function acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, 
           buf1,
           true
         );
+      } else if ((al_len(payload) > al_wrap((maxFrameBytes - fragLen)))) {
+        acr_ws__writerSendClose(writer, 1009n, "fragmented message exceeds max-frame-bytes", null);
+        return acr_ws__makeWsreadstep(
+          acr_ws__makeWsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009n),
+          buf1,
+          true
+        );
       } else {
-        const nextLen = al_wrap((fragLen + al_len(payload)));
-        if ((nextLen > maxFrameBytes)) {
-          acr_ws__writerSendClose(writer, 1009n, "fragmented message exceeds max-frame-bytes", null);
-          return acr_ws__makeWsreadstep(
-            acr_ws__makeWsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009n),
-            buf1,
-            true
-          );
-        } else {
-          const parts1 = cons(payload, fragParts);
-          if (al_truthy(fin)) {
-            const full = bytesConcat(reverse(parts1));
-            if (((fragOp === 1n) && (!al_truthy(acr_ws__wsValidUtf8P(full))))) {
-              acr_ws__writerSendClose(writer, 1007n, "invalid UTF-8 in text message", null);
-              return acr_ws__makeWsreadstep(
-                acr_ws__makeWsmessage(sym("error"), "invalid UTF-8 in text message", 1007n),
-                buf1,
-                true
-              );
-            } else {
-              const kind = ((fragOp === 1n) ? sym("text") : sym("binary"));
-              return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(kind, full, 0n), buf1, null);
-            }
+        const parts1 = ((al_len(payload) === 0n) ? fragParts : cons(payload, fragParts));
+        if (al_truthy(fin)) {
+          const full = bytesConcat(reverse(parts1));
+          if (((fragOp === 1n) && (!al_truthy(acr_ws__wsValidUtf8P(full))))) {
+            acr_ws__writerSendClose(writer, 1007n, "invalid UTF-8 in text message", null);
+            return acr_ws__makeWsreadstep(
+              acr_ws__makeWsmessage(sym("error"), "invalid UTF-8 in text message", 1007n),
+              buf1,
+              true
+            );
           } else {
-            return acr_ws__wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, nextLen, parts1);
+            const kind = ((fragOp === 1n) ? sym("text") : sym("binary"));
+            return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(kind, full, 0n), buf1, null);
           }
+        } else {
+          return acr_ws__wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, al_wrap((fragLen + al_len(payload))), parts1);
         }
       }
     } else {
@@ -1428,7 +1479,7 @@ function acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, 
           return acr_ws__makeWsreadstep(acr_ws__makeWsmessage(kind, payload, 0n), buf1, null);
         }
       } else {
-        return acr_ws__wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, opcode, al_len(payload), [payload]);
+        return acr_ws__wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, opcode, al_len(payload), ((al_len(payload) === 0n) ? null : [payload]));
       }
     }
   }
@@ -1665,13 +1716,15 @@ function acr_ws__acrWsConnectOpts(host, port, path, opts) {
           const sline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
           const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
           const hdrs = (
-            al_truthy(acr_ws__wsStatus101P(sline))
+            (al_truthy(acr_ws__headFramingOkP(block)) && al_truthy(acr_ws__wsStatus101P(sline)))
               ? acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map())
               : null
           );
           if (((!(hdrs === null)) &&
             al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
             al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
+            (!hdrs.has("sec-websocket-protocol")) &&
+            (!hdrs.has("sec-websocket-extensions")) &&
             al_truthy(acr_ws__bytesCtEq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expectedAccept)))) {
             return acr_ws__wsMakeConn(fd, true, opts, rest, reqPath, hdrs, null);
           } else {

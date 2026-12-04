@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 35 fns, 2 structs | 28 effectful]
+// [Alien pure view (rust) | 36 fns, 2 structs | 29 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -567,28 +567,64 @@ pub mod acr_cluster {
         (al_wrap((al_at(s, 0) << 24)) | (al_wrap((al_at(s, 1) << 16)) | (al_wrap((al_at(s, 2) << 8)) | al_at(s, 3))))
     }
 
-    /// Read decrypted TLS 1.3 records until at least want bytes are buffered in acc.
+    /// Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
+    /// as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+    // local
+    // !caps: !io
+    fn tls_read_chunks(conn: tls::Tlsconnection, want: i64, timeout_ms: i64, parts: Vec<String>, empty_left: i64) -> Option<TlsReadChunk> {
+        let rd = tls::acr_tls_read(conn, timeout_ms);
+        if rd.is_none() {
+            None
+        } else if al_eq(tail(rd), sym("eof")) {
+            None
+        } else {
+            let chunk: String = tail(rd);
+            let n = chunk.len();
+            let next = head(rd);
+            if (n == 0) {
+                if (empty_left == 0) {
+                    None
+                } else {
+                    tls_read_chunks(next, want, timeout_ms, parts, al_wrap((empty_left - 1)))
+                }
+            } else if (n < want) {
+                tls_read_chunks(next, al_wrap((want - n)), timeout_ms, cons(chunk, parts), 16)
+            } else {
+                let piece = if (want == n) {
+                    chunk
+                } else {
+                    (&chunk[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                };
+                let rest = if (want == n) {
+                    ""
+                } else {
+                    (&chunk[want..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                };
+                let payload = (if parts.is_none() { piece } else { bytes_concat(reverse(cons(piece, parts))) });
+                cons(next, cons(payload, rest))
+            }
+        }
+    }
+
+    /// Consume an already-buffered frame without joining or copying bytes beyond its end.
     // local
     // !caps: !io
     fn tls_read_exact(conn: tls::Tlsconnection, want: i64, timeout_ms: i64, acc: String) -> Option<TlsReadChunk> {
-        if (acc.len() >= want) {
+        let n = acc.len();
+        if (want == n) {
+            cons(conn, cons(acc, ""))
+        } else if (want == 0) {
+            cons(conn, cons("", acc))
+        } else if (want < n) {
             cons(
                 conn,
                 cons(
                     (&acc[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    (&acc[want..acc.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    (&acc[want..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 )
             )
         } else {
-            let rd = tls::acr_tls_read(conn, timeout_ms);
-            if rd.is_none() {
-                None
-            } else if al_eq(tail(rd), sym("eof")) {
-                None
-            } else {
-                let chunk: String = tail(rd);
-                tls_read_exact(head(rd), want, timeout_ms, concat(acc, chunk))
-            }
+            tls_read_chunks(conn, al_wrap((want - n)), timeout_ms, (if (n == 0) { None } else { vec![acc] }), 16)
         }
     }
 

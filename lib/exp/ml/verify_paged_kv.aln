@@ -1,7 +1,9 @@
 ;;; lib/exp/ml/verify_paged_kv.aln -- Formally verified PagedKV slot, offset, GQA, CoW, and block conservation contracts
-;;; Standalone pure formal proof module (--caps none, 0 !dyn):
-;;;   Verify native: build/alien --verify-native --file lib/exp/ml/verify_paged_kv.aln --json
-;;;   Verify Lean 4: build/alien --verify --file lib/exp/ml/verify_paged_kv.aln --json
+;;; Arithmetic models of PagedKV substeps, not a proof of the pager state machine.
+;;; Constant power-of-two branches keep division in the verifier's supported fragment;
+;;; the runtime also supports other positive block sizes and checks the full ownership state.
+;;; Verify native: build/alien --verify-native --file lib/exp/ml/verify_paged_kv.aln --json
+;;; Verify Lean 4: build/alien --verify --file lib/exp/ml/verify_paged_kv.aln --json
 
 ;; ---------------------------------------------------------------------------
 ;; Logical token slot decomposition and reconstruction
@@ -148,29 +150,23 @@
     ((= bsz 32) (* (- (/ (+ seq-len 31) 32) 1) 32))
     (t (* (- (/ (+ seq-len 63) 64) 1) 64))))
 
-;; Prove Radix prefix matching capped at (prompt-len - 1) / bsz blocks leaves at least 1 prompt token uncached.
+;; Model the pager's match cap with exact arithmetic, leaving at least one prompt token.
 (def kv-prefix-match-leaves-one ((prompt-len i64) (bsz i64) (k i64)) -> i64
-  (requires (and (>= prompt-len 1) (<= prompt-len 1073741824)
-                 (>= k 0)
+  (requires (and (>= prompt-len 1) (<= prompt-len 1152921504606846975)
+                 (>= k 0) (<= k 1152921504606846975)
                  (or (= bsz 1) (= bsz 2) (= bsz 4) (= bsz 8)
                      (= bsz 16) (= bsz 32) (= bsz 64))))
   (ensures (and (>= result 0) (<= result (- prompt-len 1)) (>= (- prompt-len result) 1)))
-  (cond
-    ((= bsz 1)
-     (if (<= (* k 1) (- prompt-len 1)) (* k 1) (* (/ (- prompt-len 1) 1) 1)))
-    ((= bsz 2)
-     (if (<= (* k 2) (- prompt-len 1)) (* k 2) (* (/ (- prompt-len 1) 2) 2)))
-    ((= bsz 4)
-     (if (<= (* k 4) (- prompt-len 1)) (* k 4) (* (/ (- prompt-len 1) 4) 4)))
-    ((= bsz 8)
-     (if (<= (* k 8) (- prompt-len 1)) (* k 8) (* (/ (- prompt-len 1) 8) 8)))
-    ((= bsz 16)
-     (if (<= (* k 16) (- prompt-len 1)) (* k 16) (* (/ (- prompt-len 1) 16) 16)))
-    ((= bsz 32)
-     (if (<= (* k 32) (- prompt-len 1)) (* k 32) (* (/ (- prompt-len 1) 32) 32)))
-    ((= bsz 64)
-     (if (<= (* k 64) (- prompt-len 1)) (* k 64) (* (/ (- prompt-len 1) 64) 64)))
-    (t 0)))
+  (let ((limit (- prompt-len 1)))
+    ;; Generic * is exact even if the proposed count exceeds the fixnum range.
+    (cond
+      ((= bsz 1) (if (<= k limit) k limit))
+      ((= bsz 2) (if (<= (* k 2) limit) (* k 2) (* (/ limit 2) 2)))
+      ((= bsz 4) (if (<= (* k 4) limit) (* k 4) (* (/ limit 4) 4)))
+      ((= bsz 8) (if (<= (* k 8) limit) (* k 8) (* (/ limit 8) 8)))
+      ((= bsz 16) (if (<= (* k 16) limit) (* k 16) (* (/ limit 16) 16)))
+      ((= bsz 32) (if (<= (* k 32) limit) (* k 32) (* (/ limit 32) 32)))
+      (t (if (<= (* k 64) limit) (* k 64) (* (/ limit 64) 64))))))
 
 ;; Compute causal key window length for ragged query token q-off and prove it is always >= 1.
 (def kv-causal-window-nonempty ((seq-len i64) (q-len i64) (q-off i64)) -> i64
@@ -188,13 +184,14 @@
 ;; Copy-on-Write exclusivity, block conservation, truncation, and fork refcounts
 ;; ---------------------------------------------------------------------------
 
-;; Compute post-CoW refcount of the original shared block and prove non-negativity and ref conservation.
+;; CoW drops one sequence reference but leaves the original shared or Radix-owned.
 (def kv-cow-exclusivity ((old-seq-refs i64) (radix-ref i64)) -> i64
-  (requires (and (>= old-seq-refs 1)
+  (requires (and (>= old-seq-refs 1) (<= old-seq-refs 1152921504606846975)
                  (or (= radix-ref 0) (= radix-ref 1))
                  (or (> old-seq-refs 1) (= radix-ref 1))))
   (ensures (and (= result (- old-seq-refs 1))
                 (>= result 0)
+                (or (> result 0) (= radix-ref 1))
                 (= (+ result 1) old-seq-refs)))
   (- old-seq-refs 1))
 
@@ -210,17 +207,25 @@
   (ensures (and (= result total) (>= (- owned 1) 0) (<= (+ free 1) total)))
   (+ (+ free 1) (- owned 1)))
 
-;; Prove evicting a zero-ref radix leaf conserves total blocks and safely decrements parent child count.
+;; In the eviction step, only an unpinned, Radix-owned leaf with no sequence refs releases a block.
 (def kv-evict-leaf-conserves-blocks ((free i64) (owned i64) (total i64)
                                      (child-count i64) (seq-refs i64)
-                                     (radix-ref i64) (parent-children i64)) -> i64
+                                     (radix-ref i64) (pinned i64) (parent-children i64)) -> i64
   (requires (and (>= free 0) (> owned 0) (= (+ free owned) total)
-                 (= child-count 0) (= seq-refs 0) (= radix-ref 1)
+                 (>= child-count 0) (>= seq-refs 0)
+                 (or (= radix-ref 0) (= radix-ref 1))
+                 (or (= pinned 0) (= pinned 1))
                  (>= parent-children 1)))
-  (ensures (and (= result (- parent-children 1))
-                (>= result 0)
-                (= (+ (+ free 1) (- owned 1)) total)))
-  (- parent-children 1))
+  (ensures (and (>= result 0)
+                (or (= result parent-children)
+                    (and (= result (- parent-children 1)) (= child-count 0)
+                         (= seq-refs 0) (= radix-ref 1) (= pinned 0)))
+                (or (> child-count 0) (> seq-refs 0) (= radix-ref 0) (= pinned 1)
+                    (= result (- parent-children 1)))
+                (= (+ (+ free (- parent-children result)) (- owned (- parent-children result))) total)))
+  (if (and (= child-count 0) (= seq-refs 0) (= radix-ref 1) (= pinned 0))
+    (- parent-children 1)
+    parent-children))
 
 ;; Compute freed block delta on truncation 0 <= new-len <= old-len and prove monotonicity (delta >= 0).
 (def kv-truncate-blocks-monotone ((new-len i64) (old-len i64) (bsz i64)) -> i64

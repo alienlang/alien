@@ -229,13 +229,24 @@
             (lambda (req)
               (http/acr-http-response 200 (map "Content-Length " "0" "X-A" "1")
                 "HTTP/1.1 200 OK\r\nX-Smuggled: 2\r\n\r\n")))
-      (list "HEAD" "/len" (lambda (req) (http/acr-http-response 200 (map "Content-Length" "1234") "")))
+      (list "HEAD" "/len" (lambda (req) (http/acr-http-response 200 (map " Content-Length " "1234") "")))
+      (list "HEAD" "/empty" (lambda (req) (http/acr-http-response 204 (map "Content-Length" "1234") "")))
+      (list "HEAD" "/hint" (lambda (req) (http/acr-http-response 103 (map "Content-Length" "1234") "")))
+      (list "HEAD" "/stream-head" (lambda (req) (stream-representation req 200)))
+      (list "GET" "/stream-empty" (lambda (req) (stream-representation req 204)))
+      (list "GET" "/stream-cached" (lambda (req) (stream-representation req 304)))
       (list "GET" "/stream"
             (lambda (req)
               (let ((st (http/acr-http-stream-start req 200
                           (map "content-length" "3" "Transfer-Encoding" "identity" "x-a" "1"))))
                 (http/acr-http-stream-chunk st "abc")
                 (http/acr-http-stream-end st)))))))
+
+;; Reuse the streaming API for a representation whose method or status can suppress its body.
+(def- stream-representation ((req map) (status i64)) -> map (!io !actors)
+  (let ((st (http/acr-http-stream-start req status (map "content-type" "text/plain"))))
+    (http/acr-http-stream-chunk st "representation")
+    (http/acr-http-stream-end st)))
 
 ;; Phase 3: Set-Cookie fields round-trip separately in both directions.
 (def- phase-cookies ((port i64)) (!io !actors !dyn)
@@ -287,8 +298,24 @@
       (and (has-sub r "HTTP/1.1 103 ") (has-sub (head-of r) "connection: close") (not (has-sub r "pong")))))
   t)
 
+;; Header-only responses must report their status without wire framing headers or a body.
+(def- check-header-only ((port i64) (method str) (path str) (status i64)) -> bool !io
+  (let* ((r (raw-exchange port (cat method " " path " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")))
+         (h (head-of r)))
+    (assert-ok (cat "header-only response " method " " path)
+      (and (string-eq-at h 0 (cat "HTTP/1.1 " (str status) " "))
+           (not (has-sub h "ontent-Length"))
+           (not (has-sub h "ontent-length"))
+           (not (has-sub h "ransfer-"))
+           (equal (body-of r) "")))))
+
 ;; Phase 5: the wire framing always matches the bytes actually sent.
 (def- phase-framing ((port i64)) (!io !actors !dyn)
+  (check-header-only port "HEAD" "/empty" 204)
+  (check-header-only port "HEAD" "/hint" 103)
+  (check-header-only port "HEAD" "/stream-head" 200)
+  (check-header-only port "GET" "/stream-empty" 204)
+  (check-header-only port "GET" "/stream-cached" 304)
   (let* ((r (raw-exchange port "GET /te HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
          (h (head-of r)))
     (assert-ok "framing: handler TE dropped" (not (has-sub h "ransfer-")))

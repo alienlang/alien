@@ -47,7 +47,7 @@
 ;; Streaming handler setting Connection: close for test #9.
 (def- sse-close-handler ((req map)) -> map (!io !actors)
   (let ((st (http/acr-http-stream-start req 200
-              (map "content-type" "text/event-stream" "Connection" "close"))))
+              (map "content-type" "text/event-stream" " Connection " "close"))))
     (http/acr-http-stream-chunk st "data: bye\n\n")
     (http/acr-http-stream-end st)))
 
@@ -140,7 +140,7 @@
                   fails))
          ;; 5. acr-http-request with Transfer-Encoding: chunked MUST NOT inject Content-Length
          (r-te (http/acr-http-request "127.0.0.1" port "POST" "/echo"
-                 (map "Transfer-Encoding" "chunked") "5\r\nhello\r\n0\r\n\r\n" 2000))
+                 (map "Transfer-Encoding " "chunked") "5\r\nhello\r\n0\r\n\r\n" 2000))
          (fails (check-ok (cat "client-te-chunked-no-cl-conflict-got:" (if (mapp r-te) (str (get r-te ':status)) "nil"))
                   (and (mapp r-te) (fx= (get r-te ':status) 200) (equal (get r-te ':body) "hello"))
                   fails))
