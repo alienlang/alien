@@ -1,4 +1,5 @@
 #include "rt_common.h"
+#include "rt_cublas.h"
 #include "rt_cuda_kernels.h"
 #include "rt_ops.h"
 #include "rt_dist.h"
@@ -561,6 +562,137 @@ static bool parse_kernel_arg(RtState *st, const char *spec, bool in_batch,
 }
 
 /* -------------------------------------------------------------------------
+ * CUDA-Native Fill Helper
+ * ------------------------------------------------------------------------- */
+
+static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg *val,
+                         uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!st || !st->is_cuda || !st->cu.loaded) {
+        strcpy(errcode, "ERR_NO_CUDA");
+        snprintf(errbuf, errsz, "CUDA not initialized");
+        return false;
+    }
+    if (!val || numel < 0 || (!rt_is_std_dtype(dt) && dt != DT_U8)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "invalid CUDA fill args");
+        return false;
+    }
+    int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
+    if (slot < 0) {
+        strcpy(errcode, "ERR_OOM");
+        return false;
+    }
+    if (numel == 0) {
+        return true;
+    }
+    RtSlot *out = &st->slots[slot];
+    size_t es = rt_dtype_size(dt);
+    uint8_t elem[8];
+    memset(elem, 0, sizeof(elem));
+
+    switch (dt) {
+        case DT_BOOL:
+            elem[0] = (uint8_t)(val->val.b ? 1 : 0);
+            break;
+        case DT_U8:
+            elem[0] = val->val.b;
+            break;
+        case DT_F32:
+            memcpy(elem, &val->val.f32, 4);
+            break;
+        case DT_I32:
+            memcpy(elem, &val->val.i32, 4);
+            break;
+        case DT_U32:
+            memcpy(elem, &val->val.u32, 4);
+            break;
+        case DT_F64:
+            memcpy(elem, &val->val.f64, 8);
+            break;
+        case DT_I64:
+            memcpy(elem, &val->val.i64, 8);
+            break;
+        case DT_U64:
+            memcpy(elem, &val->val.u64, 8);
+            break;
+        default:
+            rt_free_slot_idx(st, slot);
+            *out_h = 0;
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "unsupported CUDA fill dtype");
+            return false;
+    }
+
+    if (es == 1 && st->cu.cuMemsetD8_v2) {
+        CUresult r = st->cu.cuMemsetD8_v2(out->dev_ptr, elem[0], out->nbytes);
+        if (r != CUDA_SUCCESS) {
+            rt_free_slot_idx(st, slot);
+            *out_h = 0;
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "cuMemsetD8_v2 failed: %d", r);
+            return false;
+        }
+        return true;
+    }
+
+    bool all_zero = true;
+    for (size_t i = 0; i < es; ++i) {
+        if (elem[i] != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero && st->cu.cuMemsetD8_v2) {
+        CUresult r = st->cu.cuMemsetD8_v2(out->dev_ptr, 0, out->nbytes);
+        if (r != CUDA_SUCCESS) {
+            rt_free_slot_idx(st, slot);
+            *out_h = 0;
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "cuMemsetD8_v2 zero fill failed: %d", r);
+            return false;
+        }
+        return true;
+    }
+
+    if (es == 4 && st->cu.cuMemsetD32_v2) {
+        uint32_t u32 = 0;
+        memcpy(&u32, elem, 4);
+        CUresult r = st->cu.cuMemsetD32_v2(out->dev_ptr, u32, (size_t)numel);
+        if (r != CUDA_SUCCESS) {
+            rt_free_slot_idx(st, slot);
+            *out_h = 0;
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "cuMemsetD32_v2 failed: %d", r);
+            return false;
+        }
+        return true;
+    }
+
+    uint8_t chunk[8192];
+    size_t chunk_elems = sizeof(chunk) / es;
+    size_t fill_elems = ((size_t)numel < chunk_elems) ? (size_t)numel : chunk_elems;
+    for (size_t i = 0; i < fill_elems; ++i) {
+        memcpy(chunk + i * es, elem, es);
+    }
+    size_t off = 0;
+    while (off < out->nbytes) {
+        size_t take = out->nbytes - off;
+        size_t max_take = fill_elems * es;
+        if (take > max_take) take = max_take;
+        CUresult r = st->cu.cuMemcpyHtoD_v2(out->dev_ptr + (CUdeviceptr)off, chunk, take);
+        if (r != CUDA_SUCCESS) {
+            rt_free_slot_idx(st, slot);
+            *out_h = 0;
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "cuMemcpyHtoD_v2 fill failed: %d", r);
+            return false;
+        }
+        off += take;
+    }
+    return true;
+}
+
+/* -------------------------------------------------------------------------
  * Unified Compute Op Executor (Standalone + BATCH_RUN)
  * ------------------------------------------------------------------------- */
 
@@ -576,10 +708,14 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (!rt_parse_dtype(toks[1], &dt) || !rt_parse_i64(toks[2], &numel) || !rt_parse_scalar_val(dt, toks[3], &val)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad FILL args"); return false;
         }
+        if (st->is_cuda) {
+            return rt_cuda_fill(st, dt, numel, &val, out_h, errcode, errbuf, errsz);
+        }
         return rt_op_fill(st, dt, numel, &val, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "ARANGE") == 0) {
         if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ARANGE expects 2 args"); return false; }
+        if (st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "ARANGE is CPU-only"); return false; }
         RtDtype dt;
         int64_t n = 0;
         if (!rt_parse_dtype(toks[1], &dt) || !rt_parse_i64(toks[2], &n)) {
@@ -591,14 +727,21 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "EW_UNARY expects 2 args"); return false; }
         uint64_t h = 0;
         if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
-        return rt_op_ew_unary(st, toks[1], rt_lookup_handle(st, h), out_h, errcode, errbuf, errsz);
+        RtSlot *s = rt_lookup_handle(st, h);
+        if (st->is_cuda || (s && s->is_cuda)) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "EW_UNARY is CPU-only"); return false; }
+        return rt_op_ew_unary(st, toks[1], s, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "EW_BINARY") == 0) {
         if (ntoks != 4) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "EW_BINARY expects 3 args"); return false; }
         uint64_t ha = 0, hb = 0;
         if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
         if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
-        return rt_op_ew_binary(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hb), out_h, errcode, errbuf, errsz);
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sb = rt_lookup_handle(st, hb);
+        if (st->is_cuda || (sa && sa->is_cuda) || (sb && sb->is_cuda)) {
+            strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "EW_BINARY is CPU-only"); return false;
+        }
+        return rt_op_ew_binary(st, toks[1], sa, sb, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "EW_TERNARY") == 0) {
         if (ntoks != 5 || strcmp(toks[1], "where") != 0) {
@@ -608,8 +751,13 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hc, errcode, errbuf, errsz)) return false;
         if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
         if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
-        return rt_op_ew_ternary_where(st, rt_lookup_handle(st, hc), rt_lookup_handle(st, ha),
-                                      rt_lookup_handle(st, hb), out_h, errcode, errbuf, errsz);
+        RtSlot *sc = rt_lookup_handle(st, hc);
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sb = rt_lookup_handle(st, hb);
+        if (st->is_cuda || (sc && sc->is_cuda) || (sa && sa->is_cuda) || (sb && sb->is_cuda)) {
+            strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "EW_TERNARY is CPU-only"); return false;
+        }
+        return rt_op_ew_ternary_where(st, sc, sa, sb, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "CAST") == 0) {
         if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CAST expects 2 args"); return false; }
@@ -617,12 +765,16 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (!rt_parse_dtype(toks[1], &dt)) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad CAST dtype"); return false; }
         uint64_t h = 0;
         if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
-        return rt_op_cast(st, dt, rt_lookup_handle(st, h), out_h, errcode, errbuf, errsz);
+        RtSlot *s = rt_lookup_handle(st, h);
+        if (st->is_cuda || (s && s->is_cuda)) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CAST is CPU-only"); return false; }
+        return rt_op_cast(st, dt, s, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "COPY_STRIDED") == 0) {
         if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "COPY_STRIDED expects 8 args"); return false; }
         uint64_t h = 0;
         if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
+        RtSlot *s = rt_lookup_handle(st, h);
+        if (st->is_cuda || (s && s->is_cuda)) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "COPY_STRIDED is CPU-only"); return false; }
         int64_t rank = 0, in_off = 0, out_numel = 0, out_off = 0;
         if (!rt_parse_i64(toks[2], &rank) || rank < 1 || rank > 8 ||
             !rt_parse_i64(toks[3], &in_off) || !rt_parse_i64(toks[6], &out_numel) || !rt_parse_i64(toks[7], &out_off)) {
@@ -634,7 +786,7 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !parse_i64_csv(toks[8], (int)rank, out_st)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad COPY_STRIDED shape/strides"); return false;
         }
-        return rt_op_copy_strided(st, rt_lookup_handle(st, h), (int)rank, in_off, shape, in_st,
+        return rt_op_copy_strided(st, s, (int)rank, in_off, shape, in_st,
                                   out_numel, out_off, out_st, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "GEMM") == 0) {
@@ -647,7 +799,45 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !rt_parse_i64(toks[6], &ta) || !rt_parse_i64(toks[7], &tb)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad GEMM args"); return false;
         }
-        return rt_op_gemm(st, rt_lookup_handle(st, ha), rt_lookup_handle(st, hb), M, N, K, ta != 0, tb != 0,
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sb = rt_lookup_handle(st, hb);
+        if (st->is_cuda || (sa && sa->is_cuda) || (sb && sb->is_cuda)) {
+            if (!st->is_cuda || !st->cublas.loaded) {
+                strcpy(errcode, "ERR_NO_CUDA");
+                snprintf(errbuf, errsz, "cuBLAS not initialized for CUDA GEMM");
+                return false;
+            }
+            if (!sa || !sb || !sa->is_cuda || !sb->is_cuda ||
+                sa->dtype != sb->dtype || (sa->dtype != DT_F32 && sa->dtype != DT_F64)) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "CUDA GEMM requires matching f32/f64 CUDA slots");
+                return false;
+            }
+            int64_t mk = 0, kn = 0, mn = 0;
+            if (M < 0 || N < 0 || K < 0 ||
+                M > INT_MAX || N > INT_MAX || K > INT_MAX ||
+                __builtin_mul_overflow(M, K, &mk) ||
+                __builtin_mul_overflow(K, N, &kn) ||
+                __builtin_mul_overflow(M, N, &mn) ||
+                sa->numel < mk || sb->numel < kn) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "CUDA GEMM shape mismatch");
+                return false;
+            }
+            int out_slot = rt_alloc_slot(st, sa->dtype, mn, out_h, errbuf, errsz);
+            if (out_slot < 0) {
+                strcpy(errcode, "ERR_OOM");
+                return false;
+            }
+            if (!rt_cublas_gemm(st, sa, sb, &st->slots[out_slot], M, N, K, ta != 0, tb != 0, errbuf, errsz)) {
+                rt_free_slot_idx(st, out_slot);
+                *out_h = 0;
+                strcpy(errcode, "ERR_CUDA");
+                return false;
+            }
+            return true;
+        }
+        return rt_op_gemm(st, sa, sb, M, N, K, ta != 0, tb != 0,
                           out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "BMM") == 0) {
@@ -660,18 +850,58 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !rt_parse_i64(toks[6], &K) || !rt_parse_i64(toks[7], &ta) || !rt_parse_i64(toks[8], &tb)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad BMM args"); return false;
         }
-        return rt_op_bmm(st, rt_lookup_handle(st, ha), rt_lookup_handle(st, hb), B, M, N, K, ta != 0, tb != 0,
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sb = rt_lookup_handle(st, hb);
+        if (st->is_cuda || (sa && sa->is_cuda) || (sb && sb->is_cuda)) {
+            if (!st->is_cuda || !st->cublas.loaded) {
+                strcpy(errcode, "ERR_NO_CUDA");
+                snprintf(errbuf, errsz, "cuBLAS not initialized for CUDA BMM");
+                return false;
+            }
+            if (!sa || !sb || !sa->is_cuda || !sb->is_cuda ||
+                sa->dtype != sb->dtype || (sa->dtype != DT_F32 && sa->dtype != DT_F64)) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "CUDA BMM requires matching f32/f64 CUDA slots");
+                return false;
+            }
+            int64_t mk = 0, bmk = 0, kn = 0, bkn = 0, mn = 0, bmn = 0;
+            if (B < 0 || M < 0 || N < 0 || K < 0 ||
+                B > INT_MAX || M > INT_MAX || N > INT_MAX || K > INT_MAX ||
+                __builtin_mul_overflow(M, K, &mk) || __builtin_mul_overflow(B, mk, &bmk) ||
+                __builtin_mul_overflow(K, N, &kn) || __builtin_mul_overflow(B, kn, &bkn) ||
+                __builtin_mul_overflow(M, N, &mn) || __builtin_mul_overflow(B, mn, &bmn) ||
+                sa->numel < bmk || sb->numel < bkn) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "CUDA BMM shape mismatch");
+                return false;
+            }
+            int out_slot = rt_alloc_slot(st, sa->dtype, bmn, out_h, errbuf, errsz);
+            if (out_slot < 0) {
+                strcpy(errcode, "ERR_OOM");
+                return false;
+            }
+            if (!rt_cublas_bmm(st, sa, sb, &st->slots[out_slot], B, M, N, K, ta != 0, tb != 0, errbuf, errsz)) {
+                rt_free_slot_idx(st, out_slot);
+                *out_h = 0;
+                strcpy(errcode, "ERR_CUDA");
+                return false;
+            }
+            return true;
+        }
+        return rt_op_bmm(st, sa, sb, B, M, N, K, ta != 0, tb != 0,
                          out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "REDUCE_AXIS") == 0) {
         if (ntoks != 6) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "REDUCE_AXIS expects 5 args"); return false; }
         uint64_t h = 0;
         if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
+        RtSlot *s = rt_lookup_handle(st, h);
+        if (st->is_cuda || (s && s->is_cuda)) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "REDUCE_AXIS is CPU-only"); return false; }
         int64_t outer = 0, axis_len = 0, inner = 0;
         if (!rt_parse_i64(toks[3], &outer) || !rt_parse_i64(toks[4], &axis_len) || !rt_parse_i64(toks[5], &inner)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad REDUCE_AXIS dims"); return false;
         }
-        return rt_op_reduce_axis(st, toks[1], rt_lookup_handle(st, h), outer, axis_len, inner,
+        return rt_op_reduce_axis(st, toks[1], s, outer, axis_len, inner,
                                  out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "GATHER") == 0) {
@@ -679,11 +909,16 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         uint64_t ht = 0, hi = 0;
         if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &ht, errcode, errbuf, errsz)) return false;
         if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        RtSlot *stbl = rt_lookup_handle(st, ht);
+        RtSlot *sidx = rt_lookup_handle(st, hi);
+        if (st->is_cuda || (stbl && stbl->is_cuda) || (sidx && sidx->is_cuda)) {
+            strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "GATHER is CPU-only"); return false;
+        }
         int64_t rows = 0, cols = 0;
         if (!rt_parse_i64(toks[3], &rows) || !rt_parse_i64(toks[4], &cols)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad GATHER dims"); return false;
         }
-        return rt_op_gather(st, rt_lookup_handle(st, ht), rt_lookup_handle(st, hi), rows, cols,
+        return rt_op_gather(st, stbl, sidx, rows, cols,
                             out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "SCATTER_ADD") == 0) {
@@ -695,7 +930,12 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         uint64_t hi = 0, hs = 0;
         if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
         if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hs, errcode, errbuf, errsz)) return false;
-        return rt_op_scatter_add(st, rows, cols, rt_lookup_handle(st, hi), rt_lookup_handle(st, hs),
+        RtSlot *sidx = rt_lookup_handle(st, hi);
+        RtSlot *ssrc = rt_lookup_handle(st, hs);
+        if (st->is_cuda || (sidx && sidx->is_cuda) || (ssrc && ssrc->is_cuda)) {
+            strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "SCATTER_ADD is CPU-only"); return false;
+        }
+        return rt_op_scatter_add(st, rows, cols, sidx, ssrc,
                                  out_h, errcode, errbuf, errsz);
     }
     strcpy(errcode, "ERR_PARSE");
@@ -879,14 +1119,39 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     char errbuf[256];
     bool mutated_external = false;
 
+    CUevent ev_start = NULL;
+    CUevent ev_stop = NULL;
+    bool use_cuda_events = false;
+    if (st->is_cuda && st->cu.loaded &&
+        st->cu.cuEventCreate && st->cu.cuEventRecord && st->cu.cuEventDestroy_v2) {
+        if (st->cu.cuEventCreate(&ev_start, 0) == CUDA_SUCCESS &&
+            st->cu.cuEventCreate(&ev_stop, 0) == CUDA_SUCCESS &&
+            st->cu.cuEventRecord(ev_start, st->cu.stream) == CUDA_SUCCESS) {
+            use_cuda_events = true;
+        } else {
+            if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
+            if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
+        }
+    }
+
     for (uint64_t i = 0; i < k; ++i) {
         const char *v = op_toks[i][0];
         if (strcmp(v, "FAIL_TEST") == 0) {
             int64_t after = 0;
             if (op_ntoks[i] != 2 || !rt_parse_i64(op_toks[i][1], &after)) {
+                if (st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+                    CUresult sr = st->cu.cuStreamSynchronize(st->cu.stream);
+                    if (sr == CUDA_SUCCESS) {
+                        st->cuda_syncs++;
+                    } else {
+                        st->poisoned = true;
+                    }
+                }
+                if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
+                if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
                 for (uint64_t j = 0; j < i; ++j) if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
                 free(raw);
-                if (mutated_external) {
+                if (mutated_external || st->poisoned) {
                     st->poisoned = true;
                     send_err(fd, req_id, (int)i, "ERR_SESSION_POISONED", "post-mutation batch failure");
                 } else {
@@ -894,9 +1159,19 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
                 }
                 return;
             }
+            if (st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+                CUresult sr = st->cu.cuStreamSynchronize(st->cu.stream);
+                if (sr == CUDA_SUCCESS) {
+                    st->cuda_syncs++;
+                } else {
+                    st->poisoned = true;
+                }
+            }
+            if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
+            if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
             for (uint64_t j = 0; j < i; ++j) if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
             free(raw);
-            if (after != 0 || mutated_external) {
+            if (after != 0 || mutated_external || st->poisoned) {
                 st->poisoned = true;
                 send_err(fd, req_id, (int)i, "ERR_SESSION_POISONED", "post-overwrite batch failure");
             } else {
@@ -950,7 +1225,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
                         uint32_t eflag = 0;
                         step_ok = rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
                                                    (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
-                                                   (int)nargs, kargs, kslots, &eflag,
+                                                   false, (int)nargs, kargs, kslots, &eflag,
                                                    errcode, errbuf, sizeof(errbuf));
                         if (step_ok) {
                             if (writes_ext) mutated_external = true;
@@ -959,11 +1234,14 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
                                 strcpy(errcode, "ERR_OOM");
                                 step_ok = false;
                             } else if (st->is_cuda) {
-                                if (st->cu.cuMemcpyHtoD_v2(st->slots[eslot].dev_ptr, &eflag, sizeof(uint32_t)) != CUDA_SUCCESS) {
+                                CUresult cpr = st->cu.cuMemsetD32_v2
+                                    ? st->cu.cuMemsetD32_v2(st->slots[eslot].dev_ptr, eflag, 1)
+                                    : st->cu.cuMemcpyHtoD_v2(st->slots[eslot].dev_ptr, &eflag, sizeof(uint32_t));
+                                if (cpr != CUDA_SUCCESS) {
                                     rt_free_slot_idx(st, eslot);
                                     out_h = 0;
                                     strcpy(errcode, "ERR_CUDA");
-                                    snprintf(errbuf, sizeof(errbuf), "cuMemcpyHtoD_v2 eflag failed");
+                                    snprintf(errbuf, sizeof(errbuf), "storing CUDA eflag failed");
                                     step_ok = false;
                                 }
                             } else {
@@ -979,9 +1257,19 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         }
 
         if (!step_ok) {
+            if (st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+                CUresult sr = st->cu.cuStreamSynchronize(st->cu.stream);
+                if (sr == CUDA_SUCCESS) {
+                    st->cuda_syncs++;
+                } else {
+                    st->poisoned = true;
+                }
+            }
+            if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
+            if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
             for (uint64_t j = 0; j < i; ++j) if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
             free(raw);
-            if (mutated_external) {
+            if (mutated_external || st->poisoned) {
                 st->poisoned = true;
                 send_err(fd, req_id, (int)i, "ERR_SESSION_POISONED",
                          errbuf[0] ? errbuf : "post-mutation batch failure");
@@ -1007,6 +1295,42 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
             rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
             reg_h[j] = 0;
         }
+    }
+
+    /* Synchronize CUDA stream ONCE at batch commit and record batch elapsed ms */
+    if (st->is_cuda && st->cu.loaded) {
+        CUresult er = CUDA_SUCCESS;
+        if (use_cuda_events) {
+            er = st->cu.cuEventRecord(ev_stop, st->cu.stream);
+        }
+        CUresult sr = st->cu.cuStreamSynchronize(st->cu.stream);
+        if (sr == CUDA_SUCCESS) {
+            st->cuda_syncs++;
+            if (use_cuda_events && er == CUDA_SUCCESS && st->cu.cuEventElapsedTime) {
+                float ms = 0.0f;
+                if (st->cu.cuEventElapsedTime(&ms, ev_start, ev_stop) == CUDA_SUCCESS) {
+                    st->last_batch_ms = (double)ms;
+                }
+            }
+        }
+        if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
+        if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
+        if (sr != CUDA_SUCCESS) {
+            for (uint64_t j = 0; j < k; ++j) {
+                if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
+            }
+            free(raw);
+            if (mutated_external) {
+                st->poisoned = true;
+                send_err(fd, req_id, (int)k, "ERR_SESSION_POISONED", "CUDA batch commit sync failed");
+            } else {
+                send_err(fd, req_id, (int)k, "ERR_CUDA", "CUDA batch commit sync failed");
+            }
+            return;
+        }
+    } else {
+        if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
+        if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
     }
 
     /* Invalidate all donated handles (bumps gen++) */
@@ -1059,16 +1383,25 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     if (strcmp(verb, "INFO") == 0) {
-        char payload[PATH_MAX * 2 + 512];
+        char payload[PATH_MAX * 2 + 1024];
         snprintf(payload, sizeof(payload),
-                 "backend=%s active_handles=%d active_blobs=%d epoch_depth=%d "
+                 "backend=%s device_id=%d device_name=%s sm_arch=%s cublas=%d "
+                 "active_handles=%d active_blobs=%d epoch_depth=%d "
                  "active_bytes=%zu peak_bytes=%zu "
-                 "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64
-                 " session_dir=%s cache_dir=%s",
+                 "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
+                 "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
+                 "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
+                 "session_dir=%s cache_dir=%s",
                  st->is_cuda ? "cuda" : "cpu",
+                 st->is_cuda ? st->device_id : 0,
+                 (st->is_cuda && st->device_name[0]) ? st->device_name : "cpu",
+                 (st->is_cuda && st->sm_arch[0]) ? st->sm_arch : "none",
+                 (st->is_cuda && st->cublas.loaded) ? 1 : 0,
                  st->active_handles, st->active_blobs, st->epoch_depth,
                  st->active_bytes, st->peak_bytes,
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,
+                 st->cuda_launches, st->cuda_syncs,
+                 st->cublas_calls, st->last_batch_ms,
                  st->session_dir, st->cache_dir);
         send_ok(fd, req_id, payload);
         return true;
@@ -1141,6 +1474,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 send_err(fd, req_id, 0, "ERR_CUDA", "cuStreamSynchronize failed");
                 return true;
             }
+            st->cuda_syncs++;
         }
         send_ok(fd, req_id, NULL);
         return true;
@@ -1232,6 +1566,13 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (!s) {
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale handle");
             return true;
+        }
+        if (s->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+            if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
+                send_err(fd, req_id, 0, "ERR_CUDA", "cuStreamSynchronize before download failed");
+                return true;
+            }
+            st->cuda_syncs++;
         }
         char errbuf[256];
         RtBlob *b = rt_blob_alloc(st, s->nbytes, errbuf, sizeof(errbuf));
@@ -1391,7 +1732,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         uint32_t eflag = 0;
         if (!rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
                               (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
-                              (int)nargs, kargs, kslots, &eflag, errcode, errbuf, sizeof(errbuf))) {
+                              true, (int)nargs, kargs, kslots, &eflag, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -1595,9 +1936,38 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     const char *backend = "auto";
+    int device_id = 0;
+    bool device_cli_set = false;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--backend") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[alien-ml-rt] --backend requires a value\n");
+                return 1;
+            }
             backend = argv[++i];
+        } else if (strcmp(argv[i], "--device") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[alien-ml-rt] --device requires a value\n");
+                return 1;
+            }
+            int64_t dev_v = 0;
+            if (!rt_parse_i64(argv[++i], &dev_v) || dev_v < 0 || dev_v > INT_MAX) {
+                fprintf(stderr, "[alien-ml-rt] invalid --device value: %s\n", argv[i]);
+                return 1;
+            }
+            device_id = (int)dev_v;
+            device_cli_set = true;
+        }
+    }
+    if (!device_cli_set) {
+        const char *env_dev = getenv("ALIEN_ML_DEVICE_ID");
+        if (env_dev && env_dev[0] != '\0') {
+            int64_t dev_v = 0;
+            if (!rt_parse_i64(env_dev, &dev_v) || dev_v < 0 || dev_v > INT_MAX) {
+                fprintf(stderr, "[alien-ml-rt] invalid ALIEN_ML_DEVICE_ID: %s\n", env_dev);
+                return 1;
+            }
+            device_id = (int)dev_v;
         }
     }
 
@@ -1608,13 +1978,13 @@ int main(int argc, char **argv) {
 
     char errbuf[256] = {0};
     if (strcmp(backend, "cuda") == 0) {
-        if (!rt_cuda_init(st, true, errbuf, sizeof(errbuf))) {
+        if (!rt_cuda_init(st, true, device_id, errbuf, sizeof(errbuf))) {
             fprintf(stderr, "[alien-ml-rt] cuda init failed: %s\n", errbuf);
             free(st);
             return 1;
         }
     } else if (strcmp(backend, "auto") == 0) {
-        (void)rt_cuda_init(st, false, errbuf, sizeof(errbuf));
+        (void)rt_cuda_init(st, false, device_id, errbuf, sizeof(errbuf));
     }
 
     if (!rt_setup_cache_dir(st, errbuf, sizeof(errbuf))) {
