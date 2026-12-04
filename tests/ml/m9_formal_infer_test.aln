@@ -1,0 +1,712 @@
+;;; tests/ml/m9_formal_infer_test.aln -- M9 PagedKV, Radix cache, and 34+ Lean 4 0-sorry theorem verification suite
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_formal_infer_test.aln --run main
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.sjson :as sjson)
+(import exp.ml.kv_pager :as kp)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and test harness utilities
+;; ---------------------------------------------------------------------------
+
+;; Assert cond-val is truthy, raising a formatted error otherwise.
+(def assert-true ((name str) (cond-val any)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Assert structural equality of expected and actual, raising a formatted error otherwise.
+(def assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Assert result pair res is ('ok . val) and return val.
+(def assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Assert result pair res is ('err . msg) and return msg.
+(def assert-err ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'err))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Assert pager-check-invariants passes on st and return st unchanged.
+(def check-inv! ((tag str) (st kp/KvPagerState)) -> kp/KvPagerState
+  (let ((r (kp/pager-check-invariants st)))
+    (if (eq (car r) 'ok)
+      st
+      (error (cat "INVARIANT VIOLATION after " tag ": " (format-sexp (cdr r)))))))
+
+;; Collect CopyBlockOp source block IDs into a set map.
+(def- collect-copy-srcs ((ops (list kp/CopyBlockOp)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null ops)
+    acc
+    (collect-copy-srcs (cdr ops) (put acc (kp/copyblockop-src-blk (car ops)) t))))
+
+;; Verify all CopyBlockOp descriptors satisfy distinct dst_blk, src != dst, valid_tokens in [0, bsz], and dst_set cap src_set == empty.
+(def- check-copy-ops-loop ((ops (list kp/CopyBlockOp)) (bsz i64) (num-blocks i64)
+                           (srcs (map i64 bool)) (seen-dsts (map i64 bool)) (tag str)) -> bool
+  (if (null ops)
+    t
+    (let* ((op (car ops))
+           (s (kp/copyblockop-src-blk op))
+           (d (kp/copyblockop-dst-blk op))
+           (vt (kp/copyblockop-valid-tokens op)))
+      (assert-true (cat tag " copy src in bounds") (and (fx>= s 0) (fx< s num-blocks)))
+      (assert-true (cat tag " copy dst in bounds") (and (fx>= d 0) (fx< d num-blocks)))
+      (assert-true (cat tag " copy src != dst") (not (fx= s d)))
+      (assert-true (cat tag " copy valid_tokens in [0, bsz]") (and (fx>= vt 0) (fx<= vt bsz)))
+      (assert-true (cat tag " copy dst distinct") (not (has seen-dsts d)))
+      (assert-true (cat tag " copy dst not in src_set") (not (has srcs d)))
+      (check-copy-ops-loop (cdr ops) bsz num-blocks srcs (put seen-dsts d t) tag))))
+
+;; Verify all WriteSlotOp descriptors are in bounds and have strictly unique flat keys phys*bsz + off.
+(def- check-write-slots-loop ((slots (list kp/WriteSlotOp)) (bsz i64) (num-blocks i64)
+                              (seen (map i64 bool)) (tag str)) -> bool
+  (if (null slots)
+    t
+    (let* ((sl (car slots))
+           (p (kp/writeslotop-phys-blk sl))
+           (off (kp/writeslotop-slot-off sl))
+           (flat (fx+ (fx* p bsz) off)))
+      (assert-true (cat tag " write phys in bounds") (and (fx>= p 0) (fx< p num-blocks)))
+      (assert-true (cat tag " write slot_off in [0, bsz)") (and (fx>= off 0) (fx< off bsz)))
+      (assert-true (cat tag " write flat slot unique") (not (has seen flat)))
+      (check-write-slots-loop (cdr slots) bsz num-blocks (put seen flat t) tag))))
+
+;; Validate a KvApplyPlan against all KV_POOL_APPLY Phase-1 safety rules.
+(def check-apply-plan! ((tag str) (st kp/KvPagerState) (plan kp/KvApplyPlan)) -> bool
+  (let* ((cfg (kp/kvpagerstate-cfg st))
+         (num-blocks (kp/pagedkvconfig-num-blocks cfg))
+         (bsz (kp/pagedkvconfig-block-size cfg))
+         (cops (kp/kvapplyplan-copy-ops plan))
+         (wslots (kp/kvapplyplan-write-slots plan))
+         (srcs (collect-copy-srcs cops (map))))
+    (check-copy-ops-loop cops bsz num-blocks srcs (map) tag)
+    (check-write-slots-loop wslots bsz num-blocks (map) tag)))
+
+;; Helper to prepare and commit a single sequence write while checking invariants and apply plan.
+(def write-and-commit-one! ((tag str) (st kp/KvPagerState) (seq-id i64) (toks (list i64))) -> kp/KvPagerState
+  (let* ((pr (assert-ok (cat tag " prepare")
+                        (kp/pager-prepare-writes st (list (cons seq-id (length toks))))))
+         (st-prep (car pr))
+         (plan (cdr pr))
+         (_inv1 (check-inv! (cat tag " prepared") st-prep))
+         (_chk (check-apply-plan! tag st-prep plan))
+         (st-done (assert-ok (cat tag " commit")
+                             (kp/pager-commit-writes st-prep (list (cons seq-id toks))))))
+    (check-inv! (cat tag " committed") st-done)))
+
+;; Helper to drop n elements from a list of integers.
+(def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs))
+    xs
+    (drop-n (cdr xs) (fx- n 1))))
+
+;; Build env pairs adding $HOME/.local/bin and ./build to PATH for Lean 4 verification.
+(def lean-env-pairs () -> (list (pair str str)) !exec
+  (let* ((home (sh/getenv-or "HOME" "/home/yariv"))
+         (local-bin (sh/path-join home ".local/bin"))
+         (cur-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
+         (new-path (cat local-bin ":build:" cur-path)))
+    (list (cons "PATH" new-path))))
+
+;; Parse the last non-empty JSON object line from tool stdout.
+(def- find-last-json-line ((lines (list str))) -> str
+  (if (null lines)
+    ""
+    (let ((ln (strx/trim (car lines))))
+      (if (and (fx> (len ln) 0) (strx/starts-with ln "{"))
+        ln
+        (find-last-json-line (cdr lines))))))
+
+;; Decode the JSON status payload from build/alien --verify-native or --verify output.
+(def decode-last-json ((name str) (stdout str)) -> any
+  (let ((line (find-last-json-line (reverse (strx/split-lines stdout)))))
+    (assert-ok (cat name " json decode: " line) (sjson/decode line))))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Live --verify-native and Lean 4 --verify (0 sorry) on 34+ theorems
+;; ---------------------------------------------------------------------------
+
+;; Run both --verify-native and real Lean 4 --verify on one standalone proof file and check theorem count.
+(def verify-proof-module! ((path str) (min-theorems i64) (env-pairs (list (pair str str)))) -> i64 (!io !exec)
+  (let* ((r-nat (sh/exec-in-dir "." env-pairs
+                  (list "build/alien" "--verify-native" "--file" path "--json") ""))
+         (_rc-nat (assert-eq (cat path " --verify-native rc") 0 (at r-nat 0)))
+         (j-nat (decode-last-json (cat path " --verify-native") (at r-nat 1)))
+         (_ok-nat (assert-true (cat path " --verify-native ok") (sjson/json-true-p (get j-nat "ok"))))
+         (_pure-nat (assert-true (cat path " --verify-native pure") (sjson/json-true-p (get j-nat "pure"))))
+         (_caps-nat (assert-eq (cat path " --verify-native caps") "none" (get j-nat "caps")))
+         (c-nat (get j-nat "contracts"))
+         (vcs (get j-nat "vcs"))
+         (certs (get j-nat "kernel_certs"))
+         (r-lean (sh/exec-in-dir "." env-pairs
+                   (list "build/alien" "--verify" "--file" path "--json") ""))
+         (_rc-lean (assert-eq (cat path " --verify (Lean 4) rc") 0 (at r-lean 0)))
+         (j-lean (decode-last-json (cat path " --verify (Lean 4)") (at r-lean 1)))
+         (_ok-lean (assert-true (cat path " --verify (Lean 4) ok") (sjson/json-true-p (get j-lean "ok"))))
+         (_pure-lean (assert-true (cat path " --verify (Lean 4) pure") (sjson/json-true-p (get j-lean "pure"))))
+         (_caps-lean (assert-eq (cat path " --verify (Lean 4) caps") "none" (get j-lean "caps")))
+         (_lexit (assert-eq (cat path " --verify (Lean 4) lean_exit") 0 (get j-lean "lean_exit")))
+         (_sorry (assert-eq (cat path " --verify (Lean 4) sorry == 0") 0 (get j-lean "sorry")))
+         (thms (get j-lean "theorems")))
+    (assert-true (cat path " theorems >= min") (fx>= thms min-theorems))
+    (print (cat "  [PASS] " path ": native(" (str c-nat) " contracts, " (str vcs) " VCs, "
+                (str certs) " certs) + Lean 4(" (str thms) " theorems, 0 sorry)"))
+    thms))
+
+;; Verify both M9 formal proof modules (verify_paged_kv >= 18, verify_infer >= 16, total >= 34, 0 sorry).
+(def test-formal-proofs! () -> any (!io !exec)
+  (let* ((env-pairs (lean-env-pairs))
+         (t-kv (verify-proof-module! "lib/exp/ml/verify_paged_kv.aln" 18 env-pairs))
+         (t-inf (verify-proof-module! "lib/exp/ml/verify_infer.aln" 16 env-pairs))
+         (tot (fx+ t-kv t-inf)))
+    (assert-true "total M9 Lean 4 0-sorry theorems >= 34" (fx>= tot 34))
+    (print (cat "  [PASS] M9 formal proofs verified: " (str tot)
+                " Lean 4 0-sorry theorems (" (str t-kv) " paged_kv + " (str t-inf) " infer)"))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Exact-multiple prompts, deduplication, and basic lifecycle
+;; ---------------------------------------------------------------------------
+
+;; Verify empty prompt rejection, exact-multiple >= 1 uncached token rule, block-table padding, and dedup.
+(def test-basic-and-exact-multiple! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (st0 (check-inv! "init" (kp/pager-init 16 4 8)))
+         ;; Empty prompt must fail closed.
+         (_e0 (assert-eq "empty prompt err" "empty prompt"
+                         (assert-err "empty prompt" (kp/pager-alloc-seq st0 1 ns '()))))
+         ;; 1-token prompt matches 0 tokens.
+         (st1 (check-inv! "alloc 1-tok" (assert-ok "alloc 1-tok" (kp/pager-alloc-seq st0 1 ns (list 42)))))
+         (_l1 (assert-eq "1-tok initial len" 0 (kp/pager-seq-len st1 1)))
+         (st2 (write-and-commit-one! "commit 1-tok" st1 1 (list 42)))
+         (_l2 (assert-eq "1-tok committed len" 1 (kp/pager-seq-len st2 1)))
+         (bt1 (kp/pager-seq-block-table st2 1 4))
+         (_bt1 (assert-eq "bt1 len" 4 (length bt1)))
+         (_bt1p (assert-eq "bt1 pad" (list -1 -1 -1) (cdr bt1)))
+         (st3 (check-inv! "free 1" (kp/pager-free-seq st2 1)))
+         (_l3 (assert-eq "freed seq len == -1" -1 (kp/pager-seq-len st3 1)))
+         (_bt-gone (assert-eq "freed seq bt all -1" (list -1 -1 -1) (kp/pager-seq-block-table st3 1 3)))
+         ;; Populate 2 full blocks in Radix: [10 20 30 40 50 60 70 80 90] (len 9).
+         (p9 (list 10 20 30 40 50 60 70 80 90))
+         (st4 (check-inv! "alloc p9" (assert-ok "alloc p9" (kp/pager-alloc-seq st3 10 ns p9))))
+         (st5 (write-and-commit-one! "commit p9" st4 10 p9))
+         ;; Exact multiple prompt len == 4 (1*bsz): MUST leave >= 1 uncached => matched == 0!
+         (st6 (check-inv! "alloc exact-4" (assert-ok "alloc exact-4"
+                                                     (kp/pager-alloc-seq st5 11 ns (list 10 20 30 40)))))
+         (_m4 (assert-eq "exact-4 matched == 0" 0 (kp/pager-seq-len st6 11)))
+         ;; Prompt len == 5 (1*bsz + 1): matches 4 tokens, leaving 1 uncached!
+         (st7 (check-inv! "alloc len-5" (assert-ok "alloc len-5"
+                                                   (kp/pager-alloc-seq st6 12 ns (list 10 20 30 40 99)))))
+         (_m5 (assert-eq "len-5 matched == 4" 4 (kp/pager-seq-len st7 12)))
+         ;; Exact multiple prompt len == 8 (2*bsz): MUST leave >= 1 uncached => matched == 4 (NOT 8)!
+         (st8 (check-inv! "alloc exact-8" (assert-ok "alloc exact-8"
+                                                     (kp/pager-alloc-seq st7 13 ns (list 10 20 30 40 50 60 70 80)))))
+         (_m8 (assert-eq "exact-8 matched == 4" 4 (kp/pager-seq-len st8 13)))
+         ;; Prompt len == 9 (2*bsz + 1): matches 8 tokens, leaving 1 uncached!
+         (st9 (check-inv! "alloc len-9" (assert-ok "alloc len-9"
+                                                   (kp/pager-alloc-seq st8 14 ns (list 10 20 30 40 50 60 70 80 999)))))
+         (_m9 (assert-eq "len-9 matched == 8" 8 (kp/pager-seq-len st9 14)))
+         ;; Deduplication check: seq 11 commits [10 20 30 40] independently -> dedups to seq 10's block 0 and frees dup!
+         (free-before (length (kp/kvpagerstate-free-list st9)))
+         (st10 (write-and-commit-one! "commit exact-4 dedup" st9 11 (list 10 20 30 40)))
+         (b10-0 (car (kp/pager-seq-block-table st10 10 2)))
+         (b11-0 (car (kp/pager-seq-block-table st10 11 2)))
+         (_dedup (assert-eq "dedup shares identical phys block" b10-0 b11-0))
+         (_free-same (assert-eq "dedup returns duplicate block to free_list"
+                                free-before (length (kp/kvpagerstate-free-list st10)))))
+    (print "  [PASS] basic lifecycle, exact-multiple >= 1 uncached rule, padding, and block dedup")))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: Forced hash-bucket collisions (parent_id, ns, exact_tokens)
+;; ---------------------------------------------------------------------------
+
+;; Verify colliding parent paths + identical next block tokens and colliding namespaces never alias.
+(def test-forced-hash-collisions! () -> any !io
+  (let* ((ns1 (kp/make-cachenamespace 1 "base" 0 'q8_0))
+         (ns2 (kp/make-cachenamespace 2 "base" 0 'q8_0))
+         (ns3 (kp/make-cachenamespace 1 "lora-a" 0 'q8_0))
+         (ns4 (kp/make-cachenamespace 1 "base" 1 'q8_0))
+         (ns5 (kp/make-cachenamespace 1 "base" 0 'q4_g32))
+         (st0 (check-inv! "col init"
+                          (kp/pager-test-force-bucket-collision (kp/pager-init 24 4 8) "FORCED_COLLIDE")))
+         ;; Path A: [1 2 3 4] -> [9 10 11 12] -> [99]
+         (pa (list 1 2 3 4 9 10 11 12 99))
+         (st1 (check-inv! "col alloc A" (assert-ok "alloc A" (kp/pager-alloc-seq st0 1 ns1 pa))))
+         (st2 (write-and-commit-one! "col commit A" st1 1 pa))
+         ;; Path B: [5 6 7 8] -> [9 10 11 12] -> [88] (SAME second block tokens, SAME hash bucket, DIFFERENT parent!)
+         (pb (list 5 6 7 8 9 10 11 12 88))
+         (st3 (check-inv! "col alloc B" (assert-ok "alloc B" (kp/pager-alloc-seq st2 2 ns1 pb))))
+         (_bm (assert-eq "col B matched == 0" 0 (kp/pager-seq-len st3 2)))
+         (st4 (write-and-commit-one! "col commit B" st3 2 pb))
+         (bt-a (kp/pager-seq-block-table st4 1 3))
+         (bt-b (kp/pager-seq-block-table st4 2 3))
+         ;; Block 0 and Block 1 of Path A and Path B MUST be completely distinct physical blocks!
+         (_diff0 (assert-true "col A[0] != B[0]" (not (fx= (nth 0 bt-a) (nth 0 bt-b)))))
+         (_diff1 (assert-true "col A[1] != B[1] despite identical tokens" (not (fx= (nth 1 bt-a) (nth 1 bt-b)))))
+         ;; Verify single collision bucket actually contains all 4 Radix entries.
+         (bkt (get-or (kp/kvpagerstate-radix-nodes st4) "FORCED_COLLIDE" '()))
+         (_bkt-len (assert-eq "all 4 entries share single bucket" 4 (length bkt)))
+         ;; Seq 3 matches Path A (both blocks!) and gets Path A's exact physical blocks.
+         (st5 (check-inv! "col alloc A2" (assert-ok "alloc A2"
+                                                    (kp/pager-alloc-seq st4 3 ns1 (list 1 2 3 4 9 10 11 12 77)))))
+         (_m3 (assert-eq "col A2 matched == 8" 8 (kp/pager-seq-len st5 3)))
+         (bt-a2 (kp/pager-seq-block-table st5 3 2))
+         (_eq-a (assert-eq "col A2 gets Path A blocks" (list (nth 0 bt-a) (nth 1 bt-a)) bt-a2))
+         ;; Seq 4 matches Path B (both blocks!) and gets Path B's exact physical blocks.
+         (st6 (check-inv! "col alloc B2" (assert-ok "alloc B2"
+                                                    (kp/pager-alloc-seq st5 4 ns1 (list 5 6 7 8 9 10 11 12 77)))))
+         (_m4 (assert-eq "col B2 matched == 8" 8 (kp/pager-seq-len st6 4)))
+         (bt-b2 (kp/pager-seq-block-table st6 4 2))
+         (_eq-b (assert-eq "col B2 gets Path B blocks" (list (nth 0 bt-b) (nth 1 bt-b)) bt-b2))
+         ;; Colliding bucket with any different CacheNamespace field MUST NOT match!
+         (st7 (check-inv! "col ns2" (assert-ok "alloc ns2" (kp/pager-alloc-seq st6 5 ns2 pa))))
+         (_m5 (assert-eq "different weight-ver matches 0" 0 (kp/pager-seq-len st7 5)))
+         (st8 (check-inv! "col ns3" (assert-ok "alloc ns3" (kp/pager-alloc-seq st7 6 ns3 pa))))
+         (_m6 (assert-eq "different adapter-id matches 0" 0 (kp/pager-seq-len st8 6)))
+         (st9 (check-inv! "col ns4" (assert-ok "alloc ns4" (kp/pager-alloc-seq st8 7 ns4 pa))))
+         (_m7 (assert-eq "different adapter-ver matches 0" 0 (kp/pager-seq-len st9 7)))
+         (st10 (check-inv! "col ns5" (assert-ok "alloc ns5" (kp/pager-alloc-seq st9 8 ns5 pa))))
+         (_m8 (assert-eq "different quant-mode matches 0" 0 (kp/pager-seq-len st10 8)))
+         ;; Restore normal hash120 and confirm Path A still hits cleanly.
+         (st11 (check-inv! "restore hash120" (kp/pager-test-force-bucket-collision st10 nil)))
+         (st12 (check-inv! "alloc A3 hash120"
+                           (assert-ok "alloc A3" (kp/pager-alloc-seq st11 9 ns1 (list 1 2 3 4 9 10 11 12 66)))))
+         (_m9 (assert-eq "hash120 restored match == 8" 8 (kp/pager-seq-len st12 9))))
+    (print "  [PASS] forced hash-bucket collisions: parent_id, ns (all 4 fields), and exact_tokens verified")))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Cascading leaf-only LRU eviction
+;; ---------------------------------------------------------------------------
+
+;; Verify leaf-only LRU eviction cascades upward as parent child_count hits 0 and respects LRU touch order.
+(def test-cascading-leaf-lru-eviction! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         ;; Pool of 4 blocks (bsz=4): build 3-deep chain E1 -> E2 -> E3, free seq 1.
+         (st0 (check-inv! "ev init" (kp/pager-init 4 4 4)))
+         (p12 (list 1 2 3 4 5 6 7 8 9 10 11 12))
+         (st1 (check-inv! "ev alloc 1" (assert-ok "alloc 1" (kp/pager-alloc-seq st0 1 ns p12))))
+         (st2 (write-and-commit-one! "ev commit 1" st1 1 p12))
+         (st3 (check-inv! "ev free 1" (kp/pager-free-seq st2 1)))
+         (_r3 (assert-eq "3 radix entries cached" 3 (len (kp/kvpagerstate-radix-by-id st3))))
+         (_f3 (assert-eq "1 free block before cascade" 1 (length (kp/kvpagerstate-free-list st3))))
+         ;; Disjoint 12-token prompt needs 3 blocks -> must cascade-evict E3 then E2, keeping E1!
+         (q12 (list 101 102 103 104 105 106 107 108 109 110 111 112))
+         (st4 (check-inv! "ev alloc cascade" (assert-ok "alloc cascade" (kp/pager-alloc-seq st3 2 ns q12))))
+         (_r4 (assert-eq "1 radix root survives cascade" 1 (len (kp/kvpagerstate-radix-by-id st4))))
+         (_f4 (assert-eq "3 free blocks after cascade" 3 (length (kp/kvpagerstate-free-list st4))))
+         ;; Verify surviving root E1 still matches [1 2 3 4 99]!
+         (mr (kp/pager-match-prefix st4 ns (list 1 2 3 4 99)))
+         (_m-root (assert-eq "surviving root E1 matches 4 tokens" 4 (at (cdr mr) 2)))
+         ;; LRU ordering test between two sibling leaves under root R:
+         ;; Pool of 3 blocks (bsz=2): R=[1 2], L1=[3 4] (older), L2=[5 6] (newer).
+         (s0 (check-inv! "lru init" (kp/pager-init 3 2 3)))
+         (s1 (check-inv! "lru alloc a" (assert-ok "a" (kp/pager-alloc-seq s0 1 ns (list 1 2 3 4)))))
+         (s2 (write-and-commit-one! "lru commit a" s1 1 (list 1 2 3 4)))
+         (s3 (check-inv! "lru free a" (kp/pager-free-seq s2 1)))
+         (s4 (check-inv! "lru alloc b" (assert-ok "b" (kp/pager-alloc-seq s3 2 ns (list 1 2 5 6)))))
+         (s5 (write-and-commit-one! "lru commit b" s4 2 (list 5 6)))
+         (s6 (check-inv! "lru free b" (kp/pager-free-seq s5 2)))
+         (_f0 (assert-eq "lru pool full (0 free)" 0 (length (kp/kvpagerstate-free-list s6))))
+         ;; Touch L1 via prefix match so L1 becomes MRU and L2 becomes LRU!
+         (mr-touch (kp/pager-match-prefix s6 ns (list 1 2 3 4 99)))
+         (s7 (check-inv! "lru touched" (car mr-touch)))
+         (_mt (assert-eq "touch matched 4" 4 (at (cdr mr-touch) 2)))
+         ;; Now allocate a 1-block disjoint seq -> must evict L2 ([5 6]), NOT L1 ([3 4]) and NOT root R ([1 2])!
+         (s8 (check-inv! "lru evict L2" (assert-ok "c" (kp/pager-alloc-seq s7 3 ns (list 9 10)))))
+         (mr-l1 (kp/pager-match-prefix s8 ns (list 1 2 3 4 99)))
+         (mr-l2 (kp/pager-match-prefix s8 ns (list 1 2 5 6 99)))
+         (_keep-l1 (assert-eq "MRU leaf L1 survived" 4 (at (cdr mr-l1) 2)))
+         (_evict-l2 (assert-eq "LRU leaf L2 evicted (only root matched)" 2 (at (cdr mr-l2) 2))))
+    (print "  [PASS] cascading leaf-only LRU eviction and MRU/LRU ordering verified")))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: pager-fork-seq + simultaneous batched partial-tail CoW
+;; ---------------------------------------------------------------------------
+
+;; Verify sequence forking clones partial tail blocks and batched CoW maintains dst_set cap src_set == empty.
+(def test-fork-and-batched-cow! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (st0 (check-inv! "fk init" (kp/pager-init 16 4 6)))
+         (p6 (list 10 20 30 40 50 60))
+         (st1 (check-inv! "fk alloc 1" (assert-ok "alloc 1" (kp/pager-alloc-seq st0 1 ns p6))))
+         (st2 (write-and-commit-one! "fk commit 1" st1 1 p6))
+         ;; Fork seq 1 into seqs 2, 3, 4 (all share block 0 AND partial tail block 1 with 2 valid tokens!).
+         (st3 (check-inv! "fk 1->2" (assert-ok "fk 2" (kp/pager-fork-seq st2 1 2))))
+         (st4 (check-inv! "fk 1->3" (assert-ok "fk 3" (kp/pager-fork-seq st3 1 3))))
+         (st5 (check-inv! "fk 1->4" (assert-ok "fk 4" (kp/pager-fork-seq st4 1 4))))
+         ;; Duplicate fork dst fails closed.
+         (_df (assert-err "dup fork dst" (kp/pager-fork-seq st5 1 2)))
+         (tail-blk (nth 1 (kp/pager-seq-block-table st5 1 2)))
+         (_rc4 (assert-eq "shared partial tail seq_refs == 4" 4 (get-or (kp/kvpagerstate-seq-refs st5) tail-blk 0)))
+         ;; Simultaneous batched prepare across all 4 forks: (1 . 1), (2 . 2), (3 . 3), (4 . 1).
+         (pr (assert-ok "batch fork prepare"
+                        (kp/pager-prepare-writes st5 (list (cons 1 1) (cons 2 2) (cons 3 3) (cons 4 1)))))
+         (st-prep (check-inv! "batch fork prepared" (car pr)))
+         (plan (cdr pr))
+         (_chk (check-apply-plan! "batch fork CoW" st-prep plan))
+         ;; Exactly 3 CoW copies should occur (the 4th fork inherits tail-blk exclusively in-place!).
+         (cops (kp/kvapplyplan-copy-ops plan))
+         (_ncops (assert-eq "3 CoW copies for 4-way fork" 3 (length cops)))
+         (_vt0 (assert-eq "CoW valid_tokens == 2" 2 (kp/copyblockop-valid-tokens (nth 0 cops))))
+         (_nslots (assert-eq "7 total write slots" 7 (length (kp/kvapplyplan-write-slots plan))))
+         (st6 (check-inv! "batch fork commit"
+                          (assert-ok "batch fork commit"
+                                     (kp/pager-commit-writes st-prep
+                                                             (list (cons 1 (list 71))
+                                                                   (cons 2 (list 72 82))
+                                                                   (cons 3 (list 73 83 93))
+                                                                   (cons 4 (list 74)))))))
+         (_l1 (assert-eq "seq 1 len == 7" 7 (kp/pager-seq-len st6 1)))
+         (_l2 (assert-eq "seq 2 len == 8" 8 (kp/pager-seq-len st6 2)))
+         (_l3 (assert-eq "seq 3 len == 9" 9 (kp/pager-seq-len st6 3)))
+         (_l4 (assert-eq "seq 4 len == 7" 7 (kp/pager-seq-len st6 4)))
+         ;; All 4 forks now have pairwise distinct block 1 physical blocks!
+         (b1 (nth 1 (kp/pager-seq-block-table st6 1 3)))
+         (b2 (nth 1 (kp/pager-seq-block-table st6 2 3)))
+         (b3 (nth 1 (kp/pager-seq-block-table st6 3 3)))
+         (b4 (nth 1 (kp/pager-seq-block-table st6 4 3)))
+         (_u12 (assert-true "b1 != b2" (not (fx= b1 b2))))
+         (_u13 (assert-true "b1 != b3" (not (fx= b1 b3))))
+         (_u14 (assert-true "b1 != b4" (not (fx= b1 b4))))
+         (_u23 (assert-true "b2 != b3" (not (fx= b2 b3))))
+         (_u24 (assert-true "b2 != b4" (not (fx= b2 b4))))
+         (_u34 (assert-true "b3 != b4" (not (fx= b3 b4))))
+         ;; Verify seq 2 and seq 3 registered distinct child Radix blocks [50 60 72 82] and [50 60 73 83]!
+         (mr2 (kp/pager-match-prefix st6 ns (list 10 20 30 40 50 60 72 82 999)))
+         (mr3 (kp/pager-match-prefix st6 ns (list 10 20 30 40 50 60 73 83 999)))
+         (_r2 (assert-eq "fork 2 radix match == 8" 8 (at (cdr mr2) 2)))
+         (_r3 (assert-eq "fork 3 radix match == 8" 8 (at (cdr mr3) 2)))
+         ;; Tricky src_set pinning test: pool of 2 blocks (bsz=4), seq A holds radix leaf P0 truncated to len=2,
+         ;; 1 free block P1, seq B active with len=0. Batch [(A . 1), (B . 1)]:
+         ;; A CoWs P0->P1 (P0 now has seq_refs=0, radix_ref=t!). B MUST NOT evict P0 because P0 is in src_set!
+         (t0 (check-inv! "pin init" (kp/pager-init 2 4 2)))
+         (t1 (check-inv! "pin alloc A" (assert-ok "pin A" (kp/pager-alloc-seq t0 1 ns (list 1 2 3 4)))))
+         (t2 (write-and-commit-one! "pin commit A" t1 1 (list 1 2 3 4)))
+         (t3 (check-inv! "pin trunc A" (assert-ok "trunc A" (kp/pager-truncate-seq t2 1 2))))
+         (t4 (check-inv! "pin alloc B" (assert-ok "pin B" (kp/pager-alloc-seq t3 2 ns (list 9)))))
+         (pin-oom (kp/pager-prepare-writes t4 (list (cons 1 1) (cons 2 1))))
+         (_pin-err (assert-eq "pinned CoW src cannot be evicted in same batch" "OOM"
+                              (assert-err "pin OOM" pin-oom)))
+         (_pin-inv (check-inv! "pin OOM left t4 valid" t4)))
+    (print "  [PASS] pager-fork-seq, batched partial-tail CoW, and src_set eviction pinning verified")))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: Rollback truncation into Radix blocks + subsequent CoW
+;; ---------------------------------------------------------------------------
+
+;; Verify truncation into a Radix-owned block triggers CoW on next write and preserves original Radix entry.
+(def test-truncate-into-radix-cow! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (st0 (check-inv! "tr init" (kp/pager-init 12 4 6)))
+         (p10 (list 1 2 3 4 5 6 7 8 9 10))
+         (st1 (check-inv! "tr alloc" (assert-ok "alloc" (kp/pager-alloc-seq st0 1 ns p10))))
+         (st2 (write-and-commit-one! "tr commit 10" st1 1 p10))
+         (orig-b1 (nth 1 (kp/pager-seq-block-table st2 1 3)))
+         ;; Invalid truncates fail closed.
+         (_e-neg (assert-err "neg trunc" (kp/pager-truncate-seq st2 1 -1)))
+         (_e-big (assert-err "big trunc" (kp/pager-truncate-seq st2 1 11)))
+         ;; Truncate 10 -> 8 drops non-radix partial block 2 back to free_list immediately.
+         (fl-before (length (kp/kvpagerstate-free-list st2)))
+         (st3 (check-inv! "tr 10->8" (assert-ok "tr 8" (kp/pager-truncate-seq st2 1 8))))
+         (_fl-inc (assert-eq "trunc 10->8 freed 1 block" (fx+ fl-before 1)
+                             (length (kp/kvpagerstate-free-list st3))))
+         ;; Truncate 8 -> 6 lands mid-block inside Radix-owned block 1!
+         (st4 (check-inv! "tr 8->6" (assert-ok "tr 6" (kp/pager-truncate-seq st3 1 6))))
+         (_l6 (assert-eq "len == 6" 6 (kp/pager-seq-len st4 1)))
+         ;; Writing 2 new tokens [777 888] MUST CoW orig-b1 with valid_tokens == 2!
+         (pr (assert-ok "tr CoW prepare" (kp/pager-prepare-writes st4 (list (cons 1 2)))))
+         (st-prep (check-inv! "tr CoW prepared" (car pr)))
+         (plan (cdr pr))
+         (_chk (check-apply-plan! "tr CoW plan" st-prep plan))
+         (cops (kp/kvapplyplan-copy-ops plan))
+         (_nc (assert-eq "tr CoW emitted 1 copy" 1 (length cops)))
+         (_cs (assert-eq "tr CoW src == orig-b1" orig-b1 (kp/copyblockop-src-blk (car cops))))
+         (_cv (assert-eq "tr CoW valid_tokens == 2" 2 (kp/copyblockop-valid-tokens (car cops))))
+         (st5 (check-inv! "tr CoW commit"
+                          (assert-ok "tr CoW commit"
+                                     (kp/pager-commit-writes st-prep (list (cons 1 (list 777 888)))))))
+         ;; Both old branch [1..8] AND new branch [1..6, 777, 888] must now hit in Radix!
+         (mr-old (kp/pager-match-prefix st5 ns (list 1 2 3 4 5 6 7 8 99)))
+         (mr-new (kp/pager-match-prefix st5 ns (list 1 2 3 4 5 6 777 888 99)))
+         (_m-old (assert-eq "old radix branch preserved" 8 (at (cdr mr-old) 2)))
+         (_m-new (assert-eq "new CoW radix branch cached" 8 (at (cdr mr-new) 2)))
+         ;; Truncate all the way to 0.
+         (st6 (check-inv! "tr 8->0" (assert-ok "tr 0" (kp/pager-truncate-seq st5 1 0))))
+         (_l0 (assert-eq "len == 0" 0 (kp/pager-seq-len st6 1))))
+    (print "  [PASS] rollback truncation into radix blocks and subsequent CoW verified")))
+
+;; ---------------------------------------------------------------------------
+;; Section 7: Namespace invalidation with live sequences (radix_eligible = nil)
+;; ---------------------------------------------------------------------------
+
+;; Verify namespace invalidation frees idle matching blocks, protects live sequences, and disables their Radix inserts.
+(def test-namespace-invalidation-live! () -> any !io
+  (let* ((ns-a (kp/make-cachenamespace 1 "tenant-a" 1 'q8_0))
+         (ns-b (kp/make-cachenamespace 1 "tenant-b" 1 'q8_0))
+         (st0 (check-inv! "inv init" (kp/pager-init 16 4 8)))
+         ;; Seq 1 (live in ns-a): writes 6 tokens (block 0 in Radix, block 1 partial).
+         (st1 (check-inv! "inv alloc 1" (assert-ok "a1" (kp/pager-alloc-seq st0 1 ns-a (list 1 2 3 4 5 6)))))
+         (st2 (write-and-commit-one! "inv commit 1" st1 1 (list 1 2 3 4 5 6)))
+         ;; Seq 2 (idle in ns-a): writes 8 tokens (2 blocks in Radix), then freed.
+         (st3 (check-inv! "inv alloc 2" (assert-ok "a2" (kp/pager-alloc-seq st2 2 ns-a (list 11 12 13 14 15 16 17 18)))))
+         (st4 (write-and-commit-one! "inv commit 2" st3 2 (list 11 12 13 14 15 16 17 18)))
+         (st5 (check-inv! "inv free 2" (kp/pager-free-seq st4 2)))
+         ;; Seq 3 (idle in ns-b): writes 4 tokens (1 block in Radix), then freed.
+         (st6 (check-inv! "inv alloc 3" (assert-ok "a3" (kp/pager-alloc-seq st5 3 ns-b (list 21 22 23 24)))))
+         (st7 (write-and-commit-one! "inv commit 3" st6 3 (list 21 22 23 24)))
+         (st8 (check-inv! "inv free 3" (kp/pager-free-seq st7 3)))
+         (fl-before (length (kp/kvpagerstate-free-list st8)))
+         ;; Invalidate ns-a while Seq 1 is STILL ACTIVE!
+         (st9 (check-inv! "invalidate ns-a"
+                          (kp/pager-invalidate-namespace
+                            st8
+                            (lambda ((ns kp/CacheNamespace)) -> bool
+                              (equal (kp/cachenamespace-adapter-id ns) "tenant-a")))))
+         ;; Idle ns-a's 2 blocks MUST be freed immediately; live Seq 1's 2 blocks MUST stay allocated!
+         (_fl-after (assert-eq "idle ns-a 2 blocks freed" (fx+ fl-before 2)
+                               (length (kp/kvpagerstate-free-list st9))))
+         ;; Only ns-b's 1 Radix entry remains!
+         (_rad-rem (assert-eq "only ns-b radix entry survives" 1 (len (kp/kvpagerstate-radix-by-id st9))))
+         ;; Live Seq 1 MUST be marked radix_eligible == nil and block_entry_ids == [-1]!
+         (s1-ent (get (kp/kvpagerstate-seq-tables st9) 1))
+         (_disarm (assert-eq "live seq radix_eligible == nil" nil (kp/seqkventry-radix-eligible s1-ent)))
+         (_cleared (assert-eq "live seq block_entry_ids cleared" (list -1)
+                              (kp/seqkventry-block-entry-ids s1-ent)))
+         ;; Continue writing 6 more tokens onto live Seq 1 (completing blocks 1 and 2!):
+         ;; MUST succeed cleanly without adding any Radix entries (still only ns-b's 1 entry!).
+         (st10 (write-and-commit-one! "live seq post-inv write" st9 1 (list 7 8 9 10 11 12)))
+         (_still-1 (assert-eq "no radix entries added by disarmed live seq" 1
+                              (len (kp/kvpagerstate-radix-by-id st10))))
+         (s1-after (get (kp/kvpagerstate-seq-tables st10) 1))
+         (_eids-3 (assert-eq "disarmed seq block_entry_ids all -1" (list -1 -1 -1)
+                             (kp/seqkventry-block-entry-ids s1-after)))
+         ;; Free live Seq 1 -> all 3 of its blocks return cleanly to free_list (15 free + 1 ns-b radix == 16)!
+         (st11 (check-inv! "free live seq 1" (kp/pager-free-seq st10 1)))
+         (_fl-final (assert-eq "all 15 non-ns-b blocks free" 15 (length (kp/kvpagerstate-free-list st11))))
+         ;; Verify ns-b still hits cleanly in Radix!
+         (mr-b (kp/pager-match-prefix st11 ns-b (list 21 22 23 24 99)))
+         (_mb (assert-eq "ns-b radix hit intact" 4 (at (cdr mr-b) 2))))
+    (print "  [PASS] namespace invalidation with live sequences and radix_eligible=nil safety verified")))
+
+;; ---------------------------------------------------------------------------
+;; Section 8: OOM rollback atomicity and malformed transaction fail-closed checks
+;; ---------------------------------------------------------------------------
+
+;; Verify OOM failures in alloc and multi-seq prepare leave state completely untouched and valid.
+(def test-oom-atomicity! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         ;; Pool of 3 blocks (bsz=4): fill 2 blocks with active seq 1 (8 tokens), 1 free block left.
+         (st0 (check-inv! "oom init" (kp/pager-init 3 4 4)))
+         (st1 (check-inv! "oom alloc 1" (assert-ok "a1" (kp/pager-alloc-seq st0 1 ns (list 1 2 3 4 5 6 7 8)))))
+         (st2 (write-and-commit-one! "oom commit 1" st1 1 (list 1 2 3 4 5 6 7 8)))
+         ;; Allocate seq 2 with 8-token prompt (needs 2 blocks, only 1 free, 0 evictable) -> OOM!
+         (_oom1 (assert-eq "alloc OOM" "OOM"
+                           (assert-err "alloc OOM"
+                                       (kp/pager-alloc-seq st2 2 ns (list 21 22 23 24 25 26 27 28)))))
+         (_inv2 (check-inv! "after alloc OOM" st2))
+         ;; Allocate seq 2 with 4-token prompt (needs 1 block -> ok), then multi-seq prepare needs 2 blocks -> atomic OOM!
+         (st3 (check-inv! "oom alloc 2" (assert-ok "a2" (kp/pager-alloc-seq st2 2 ns (list 21 22 23 24)))))
+         (st4 (check-inv! "oom commit 2" (write-and-commit-one! "c2" st3 2 (list 21 22 23 24))))
+         ;; 0 free blocks, both seqs active -> batch prepare [(1 . 1), (2 . 1)] fails OOM atomically!
+         (_oom2 (assert-eq "batch prepare OOM" "OOM"
+                           (assert-err "batch prepare OOM"
+                                       (kp/pager-prepare-writes st4 (list (cons 1 1) (cons 2 1))))))
+         ;; Also test commit mismatch fails closed.
+         (st5 (check-inv! "oom free 2" (kp/pager-free-seq st4 2)))
+         (pr (assert-ok "prep 1" (kp/pager-prepare-writes st5 (list (cons 1 2)))))
+         (st-prep (car pr))
+         (_bad-c1 (assert-err "commit wrong count" (kp/pager-commit-writes st-prep (list (cons 1 (list 99))))))
+         (_bad-c2 (assert-err "commit missing seq" (kp/pager-commit-writes st-prep '())))
+         (_bad-double (assert-err "double prepare" (kp/pager-prepare-writes st-prep (list (cons 1 1)))))
+         (_bad-fork (assert-err "fork while pending" (kp/pager-fork-seq st-prep 1 9)))
+         (_bad-trunc (assert-err "trunc while pending" (kp/pager-truncate-seq st-prep 1 4)))
+         ;; Discarding st-prep keeps st5 completely clean and valid!
+         (_inv5 (check-inv! "discard st-prep leaves st5 intact" st5)))
+    (print "  [PASS] OOM rollback atomicity and pending-transaction guards verified")))
+
+;; ---------------------------------------------------------------------------
+;; Section 9: Exhaustive deterministic fuzz test (320 steps, invariant check EVERY step)
+;; ---------------------------------------------------------------------------
+
+;; Advance a deterministic 31-bit LCG pseudo-random generator state.
+(def- lcg-next ((seed i64)) -> i64
+  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; Generate a deterministic prompt of length n from a small overlapping vocabulary to stress prefix sharing.
+(def- gen-tokens-loop ((seed i64) (n i64) (acc (list i64))) -> (pair i64 (list i64))
+  (if (fx<= n 0)
+    (cons seed acc)
+    (let* ((s1 (lcg-next seed))
+           ;; Use 2-token alphabet for first tokens so Radix prefixes hit heavily and branch richly.
+           (tok (fx+ 1 (fxmod s1 3))))
+      (gen-tokens-loop s1 (fx- n 1) (cons tok acc)))))
+
+;; Select one of 3 namespaces deterministically from rng seed.
+(def- pick-ns ((r i64)) -> kp/CacheNamespace
+  (let ((k (fxmod r 3)))
+    (cond
+      ((fx= k 0) (kp/make-cachenamespace 1 "a" 1 'f32))
+      ((fx= k 1) (kp/make-cachenamespace 1 "b" 1 'q8_0))
+      (t (kp/make-cachenamespace 2 "a" 2 'q4_g32)))))
+
+;; Return the ith element of a non-empty integer list.
+(def- list-nth ((xs (list i64)) (i i64)) -> i64
+  (if (fx<= i 0) (car xs) (list-nth (cdr xs) (fx- i 1))))
+
+;; Run step-count deterministic fuzz operations, checking pager-check-invariants after every single operation.
+(def- fuzz-loop ((step i64) (max-steps i64) (seed i64) (next-sid i64)
+                 (st kp/KvPagerState) (ops-ok i64) (oom-ok i64)) -> (tuple kp/KvPagerState i64 i64)
+  (if (fx>= step max-steps)
+    (vec st ops-ok oom-ok)
+    (let* ((s1 (lcg-next seed))
+           (op (fxmod s1 10))
+           (s2 (lcg-next s1))
+           (active (map-keys (kp/kvpagerstate-seq-tables st)))
+           (n-act (length active)))
+      (cond
+        ;; Op 0, 1: alloc-seq + optional immediate prompt prefill write.
+        ((or (fx< op 2) (fx= n-act 0))
+         (let* ((plen (fx+ 1 (fxmod s2 13)))
+                (tg (gen-tokens-loop s2 plen '()))
+                (s3 (car tg))
+                (ptoks (cdr tg))
+                (ns (pick-ns s3))
+                (ar (kp/pager-alloc-seq st next-sid ns ptoks)))
+           (if (eq (car ar) 'err)
+             (let ((_inv (check-inv! (cat "fuzz alloc err @" (str step)) st)))
+               (fuzz-loop (fx+ step 1) max-steps s3 next-sid st ops-ok (fx+ oom-ok 1)))
+             (let* ((st1 (check-inv! (cat "fuzz alloc @" (str step)) (cdr ar)))
+                    (matched (kp/pager-seq-len st1 next-sid))
+                    (_m-ok (assert-true "fuzz prefix leaves >= 1" (fx< matched plen)))
+                    (rem-toks (drop-n ptoks matched))
+                    (pr (kp/pager-prepare-writes st1 (list (cons next-sid (length rem-toks))))))
+               (if (eq (car pr) 'err)
+                 (let ((_inv (check-inv! (cat "fuzz prefill err @" (str step)) st1)))
+                   (fuzz-loop (fx+ step 1) max-steps s3 (fx+ next-sid 1) st1 (fx+ ops-ok 1) (fx+ oom-ok 1)))
+                 (let* ((st-p (check-inv! (cat "fuzz prefill prep @" (str step)) (car (cdr pr))))
+                        (_pl (check-apply-plan! (cat "fuzz prefill @" (str step)) st-p (cdr (cdr pr))))
+                        (st2 (check-inv! (cat "fuzz prefill commit @" (str step))
+                                         (assert-ok "fuzz prefill commit"
+                                                    (kp/pager-commit-writes st-p (list (cons next-sid rem-toks)))))))
+                   (fuzz-loop (fx+ step 1) max-steps s3 (fx+ next-sid 1) st2 (fx+ ops-ok 1) oom-ok)))))))
+
+        ;; Op 2, 3, 4: single or 2-seq batched decode write (triggers CoW on forked/radix tails!).
+        ((fx< op 5)
+         (let* ((sid1 (list-nth active (fxmod s2 n-act)))
+                (s3 (lcg-next s2))
+                (n1 (fx+ 1 (fxmod s3 4)))
+                (tg1 (gen-tokens-loop s3 n1 '()))
+                (s4 (car tg1))
+                (t1 (cdr tg1))
+                (use-two (and (fx>= n-act 2) (fx= (fxmod s4 2) 0)))
+                (sid2 (if use-two (list-nth active (fxmod (fx+ (fxmod s2 n-act) 1) n-act)) -1))
+                (n2 (fx+ 1 (fxmod (lcg-next s4) 3)))
+                (tg2 (if use-two (gen-tokens-loop (lcg-next s4) n2 '()) (cons s4 '())))
+                (s5 (car tg2))
+                (t2 (cdr tg2))
+                (reqs (if (and use-two (not (fx= sid1 sid2)))
+                        (list (cons sid1 n1) (cons sid2 n2))
+                        (list (cons sid1 n1))))
+                (commits (if (and use-two (not (fx= sid1 sid2)))
+                           (list (cons sid1 t1) (cons sid2 t2))
+                           (list (cons sid1 t1))))
+                (pr (kp/pager-prepare-writes st reqs)))
+           (if (eq (car pr) 'err)
+             (let ((_inv (check-inv! (cat "fuzz write err @" (str step)) st)))
+               (fuzz-loop (fx+ step 1) max-steps s5 next-sid st ops-ok (fx+ oom-ok 1)))
+             (let* ((st-p (check-inv! (cat "fuzz write prep @" (str step)) (car (cdr pr))))
+                    (_pl (check-apply-plan! (cat "fuzz write @" (str step)) st-p (cdr (cdr pr))))
+                    (st2 (check-inv! (cat "fuzz write commit @" (str step))
+                                     (assert-ok "fuzz write commit"
+                                                (kp/pager-commit-writes st-p commits)))))
+               (fuzz-loop (fx+ step 1) max-steps s5 next-sid st2 (fx+ ops-ok 1) oom-ok)))))
+
+        ;; Op 5: fork an active sequence.
+        ((fx= op 5)
+         (let* ((src (list-nth active (fxmod s2 n-act)))
+                (fr (kp/pager-fork-seq st src next-sid))
+                (st1 (check-inv! (cat "fuzz fork @" (str step)) (assert-ok "fuzz fork" fr))))
+           (fuzz-loop (fx+ step 1) max-steps s2 (fx+ next-sid 1) st1 (fx+ ops-ok 1) oom-ok)))
+
+        ;; Op 6: truncate an active sequence to random 0 <= new_len <= written_len.
+        ((fx= op 6)
+         (let* ((sid (list-nth active (fxmod s2 n-act)))
+                (cur-len (kp/pager-seq-len st sid))
+                (s3 (lcg-next s2))
+                (new-len (if (fx<= cur-len 0) 0 (fxmod s3 (fx+ cur-len 1))))
+                (tr (kp/pager-truncate-seq st sid new-len))
+                (st1 (check-inv! (cat "fuzz trunc @" (str step)) (assert-ok "fuzz trunc" tr))))
+           (fuzz-loop (fx+ step 1) max-steps s3 next-sid st1 (fx+ ops-ok 1) oom-ok)))
+
+        ;; Op 7, 8: free an active sequence.
+        ((fx< op 9)
+         (let* ((sid (list-nth active (fxmod s2 n-act)))
+                (st1 (check-inv! (cat "fuzz free @" (str step)) (kp/pager-free-seq st sid))))
+           (fuzz-loop (fx+ step 1) max-steps s2 next-sid st1 (fx+ ops-ok 1) oom-ok)))
+
+        ;; Op 9: invalidate one namespace while live sequences may exist!
+        (t
+         (let* ((target-ver (if (fx= (fxmod s2 2) 0) 1 2))
+                (st1 (check-inv! (cat "fuzz inv-ns @" (str step))
+                                 (kp/pager-invalidate-namespace
+                                   st
+                                   (lambda ((ns kp/CacheNamespace)) -> bool
+                                     (fx= (kp/cachenamespace-weight-ver ns) target-ver))))))
+           (fuzz-loop (fx+ step 1) max-steps s2 next-sid st1 (fx+ ops-ok 1) oom-ok)))))))
+
+;; Release all remaining active sequences and verify every non-radix block returns to free_list.
+(def- free-all-seqs-loop ((sids (list i64)) (st kp/KvPagerState)) -> kp/KvPagerState
+  (if (null sids)
+    st
+    (free-all-seqs-loop (cdr sids) (check-inv! "fuzz drain" (kp/pager-free-seq st (car sids))))))
+
+;; Run 320 randomized PagedKV/Radix operations under tight block capacity (14 blocks, bsz=4) plus collision mode.
+(def test-exhaustive-fuzz! () -> any !io
+  (let* ((st0 (check-inv! "fuzz init" (kp/pager-init 14 4 6)))
+         (res1 (fuzz-loop 0 240 20261204 1 st0 0 0))
+         (st1 (at res1 0))
+         (ok1 (at res1 1))
+         (oom1 (at res1 2))
+         ;; Continue 80 more steps under forced single-bucket hash collision!
+         (st1-col (check-inv! "fuzz enable collide"
+                              (kp/pager-test-force-bucket-collision st1 "FUZZ_COLLIDE")))
+         (res2 (fuzz-loop 240 320 987654321 500 st1-col ok1 oom1))
+         (st2 (at res2 0))
+         (ok2 (at res2 1))
+         (oom2 (at res2 2))
+         ;; Drain all sequences and invalidate all namespaces -> 100% of blocks must return to free_list!
+         (st3 (free-all-seqs-loop (map-keys (kp/kvpagerstate-seq-tables st2)) st2))
+         (st4 (check-inv! "fuzz invalidate all"
+                          (kp/pager-invalidate-namespace st3 (lambda ((_ns kp/CacheNamespace)) -> bool t)))))
+    (assert-eq "all 14 blocks reclaimed after full drain + invalidate" 14
+               (length (kp/kvpagerstate-free-list st4)))
+    (assert-eq "0 radix entries remain" 0 (len (kp/kvpagerstate-radix-by-id st4)))
+    (assert-eq "0 seq_refs remain" 0 (len (kp/kvpagerstate-seq-refs st4)))
+    (assert-true "fuzz executed >= 220 successful ops" (fx>= ok2 220))
+    (assert-true "fuzz exercised OOM/cap-rejection paths >= 5 times" (fx>= oom2 5))
+    (print (cat "  [PASS] 320-step PagedKV+Radix fuzz suite (" (str ok2)
+                " mutating ops, " (str oom2)
+                " OOM/cap rollbacks, incl. 80 forced-collision steps, 100% invariants & full block reclamation)"))))
+
+;; Entrypoint executing all M9 formal proof and PagedKV verification suites.
+(def main () -> i64 (!io !exec)
+  (print "=== M9-B Formal Proofs & PagedKV Radix Verification Suite ===")
+  (test-formal-proofs!)
+  (test-basic-and-exact-multiple!)
+  (test-forced-hash-collisions!)
+  (test-cascading-leaf-lru-eviction!)
+  (test-fork-and-batched-cow!)
+  (test-truncate-into-radix-cow!)
+  (test-namespace-invalidation-live!)
+  (test-oom-atomicity!)
+  (test-exhaustive-fuzz!)
+  (print "M9_FORMAL_INFER_ALL_PASSED")
+  0)
