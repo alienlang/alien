@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 693 fns, 0 structs | 193 effectful]
+// [Alien pure view (rust) | 696 fns, 0 structs | 195 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -7419,6 +7419,7 @@ pub fn xal_compile_one_xao_nt(cmd: XalStrList, out_xao2: String, label: String, 
         } else {
             let raw = read_file(tmp_xao1);
             if ((raw.len() >= 92) && al_truthy(string_eq_at(raw, 0, "XAO7"))) {
+                xal_decode_xao2(raw);
                 if (al_truthy(sys_rename(tmp_xao1, out_xao2)) &&
                     al_truthy(xal_atomic_write_ts(hmac_sha256(key, xal_mac_msg(out_xao2, raw)), xal_mac_path(out_xao2), 384, concat(tag, "m"), ts))) {
                     None
@@ -7519,7 +7520,10 @@ pub fn xal_exec_iface_job_nt(job: Vec<Val>, ts: String) -> Val {
             } else {
                 let txt = read_file(out_tmp);
                 sys_unlink(out_tmp);
-                if al_truthy(xal_atomic_write_auth_ts(al_at(job, 7), txt, out, 420, concat("xif", idx.to_string()), ts)) {
+                let (_rec, perr) = xal_xif_parse(txt);
+                if al_truthy(perr) {
+                    concat("Compiler produced malformed interface for ", orig_path, ": ", perr)
+                } else if al_truthy(xal_atomic_write_auth_ts(al_at(job, 7), txt, out, 420, concat("xif", idx.to_string()), ts)) {
                     None
                 } else {
                     concat("Failed writing interface for ", orig_path)
@@ -7599,7 +7603,9 @@ pub fn xal_exec_mexp_job_nt(job: Vec<Val>, ts: String) -> Val {
             } else {
                 let txt = (if (head(st) == 0) { "" } else { read_file(out_tmp) });
                 sys_unlink(out_tmp);
-                if al_truthy(xal_atomic_write_auth_ts(secret, txt, out, 420, concat("xme", idx.to_string()), ts)) {
+                if (!(al_eq(al_at(try_parse_lisp(txt), 0), sym("ok")))) {
+                    concat("Compiler produced malformed macro expansion for ", src_path)
+                } else if al_truthy(xal_atomic_write_auth_ts(secret, txt, out, 420, concat("xme", idx.to_string()), ts)) {
                     None
                 } else {
                     concat("Failed writing macro expansion for ", src_path)
@@ -10762,6 +10768,8 @@ pub fn xal_extract_macro_prelude(srcs: XalStrList, compiler_bin: String, cache_d
                 sys_unlink(pre_tmp);
                 if (!(al_eq(al_at(rd, 0), sym("ok")))) {
                     (None, concat("Failed reading macro prelude output: ", al_at(rd, 1)))
+                } else if (!(al_eq(al_at(try_parse_lisp(al_at(rd, 1)), 0), sym("ok")))) {
+                    (None, "Compiler produced malformed manifest macro prelude")
                 } else {
                     (al_at(rd, 1), None)
                 }
@@ -14847,6 +14855,105 @@ pub fn xal_st_moved_plan_check(td: String) -> Val {
     }
 }
 
+/// Return a fake compiler script that exits 0 after writing malformed XAO7, XIF1, macro-expansion, or prelude output to --out.
+pub fn xal_st_bad_comp_script() -> String {
+    concat("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n", "case \" $* \" in\n", "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n", "  *\" xa-xao-expand-unit \"*) printf '(def main () (* 2' > \"$out\";;\n", "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n", "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n", "esac\nexit 0\n")
+}
+
+/// Test that path p and its HMAC sidecar are both absent (nothing was signed into the cache).
+// !caps: !fs-ro
+pub fn xal_st_unsigned_p(p: String) -> bool {
+    (sys_stat(p).is_none() && sys_stat(xal_mac_path(p)).is_none())
+}
+
+/// A compiler that exits 0 but emits malformed XAO7, XIF1, macro-expansion, or prelude output must fail the job
+/// without HMAC-signing it into the cache, where every later build would load it as a hit and fail.
+// !caps: (!io !fs !exec !try)
+pub fn xal_st_compiler_output_check(td: String) -> Val {
+    let comp = xal_path_join(td, "bad_out_comp.sh");
+    let wc = xa_try(
+        (|| {
+            bytes_write_file(xal_st_bad_comp_script(), comp, 448)
+        })
+    );
+    let key = "st-key";
+    let src = xal_path_join(td, "bad_out_u.aln");
+    let src_txt = "(def main () 0)\n";
+    let ws = xa_try(
+        (|| {
+            bytes_write_file(src_txt, src, 384)
+        })
+    );
+    let obj = xal_path_join(td, concat("u_", xal_hash16("bad-xao7"), ".xao2"));
+    let rx = xa_try(
+        (|| {
+            xal_compile_one_xao_nt(vec![comp, "--call", "xa-compile-xao-air-x64"], obj, "bad (bad.aln)", td, "u0", key, "1")
+        })
+    );
+    let xif = xal_path_join(td, "xif_bad.xif");
+    let ri = xa_try(
+        (|| {
+            xal_exec_iface_job_nt(vec![sym("iface"), comp, src, None, vec![td, 0, xal_hash16(src_txt), src], xif, 0, key], "2")
+        })
+    );
+    let pre = xal_path_join(td, "xmp_bad.xmp");
+    let pre_txt = "(defmacro twice (x) (list (quote *) 2 x))\n";
+    let wp = xal_atomic_write_auth(key, pre_txt, pre, 384, "xmp");
+    let ck = "st-comp-key";
+    let xme = xal_path_join(td, "xme_bad.xme");
+    let rm = xa_try(
+        (|| {
+            xal_exec_mexp_job_nt(vec![
+                sym("mexp"),
+                comp,
+                src,
+                pre,
+                vec![
+                    td,
+                    0,
+                    xal_hash16(src_txt),
+                    xal_sha256_hex(src_txt),
+                    xal_sha256_multi_hex(vec![ck, "xmac2", pre_txt]),
+                    ck
+                ],
+                xme,
+                0,
+                key
+            ], "3")
+        })
+    );
+    let rp = {
+        let (ptxt, perr) = xal_extract_macro_prelude(vec![src_txt], comp, td, "4");
+        vec![ptxt, perr]
+    };
+    if (!(al_eq(al_at(wc, 0), sym("ok")) && al_eq(al_at(ws, 0), sym("ok")) && al_truthy(wp))) {
+        "compiler-output self-test: cannot create fixtures"
+    } else if (al_eq(al_at(rx, 0), sym("ok")) && (al_at(rx, 1)).is_none()) {
+        "compiler-output self-test: malformed compiler XAO7 was accepted into the cache"
+    } else if (al_eq(al_at(rx, 0), sym("err")) &&
+        (string_find((al_at(rx, 1)).to_string(), "Malformed XAO7", 0) < 0)) {
+        concat("compiler-output self-test: unexpected XAO7 error: ", (al_at(rx, 1)).to_string())
+    } else if (!(al_eq(al_at(ri, 0), sym("ok")) &&
+        stringp(al_at(ri, 1)) &&
+        (string_find(al_at(ri, 1), "malformed interface", 0) >= 0))) {
+        concat("compiler-output self-test: malformed XIF1 interface was not rejected: ", (al_at(ri, 1)).to_string())
+    } else if (!(al_eq(al_at(rm, 0), sym("ok")) &&
+        stringp(al_at(rm, 1)) &&
+        (string_find(al_at(rm, 1), "malformed macro expansion", 0) >= 0))) {
+        concat("compiler-output self-test: truncated macro expansion was not rejected: ", (al_at(rm, 1)).to_string())
+    } else if (!((al_at(rp, 0)).is_none() &&
+        stringp(al_at(rp, 1)) &&
+        (string_find(al_at(rp, 1), "malformed manifest macro prelude", 0) >= 0))) {
+        "compiler-output self-test: truncated macro prelude was not rejected"
+    } else if (!(al_truthy(xal_st_unsigned_p(obj)) &&
+        al_truthy(xal_st_unsigned_p(xif)) &&
+        al_truthy(xal_st_unsigned_p(xme)))) {
+        "compiler-output self-test: malformed compiler output left a signed cache artifact"
+    } else {
+        None
+    }
+}
+
 /// Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_st_cache_checks() -> Val {
@@ -14861,7 +14968,8 @@ pub fn xal_st_cache_checks() -> Val {
             let e2a = xal_st_cache_dir_checks(td);
             let e2c = (if al_truthy(e2a) { e2a } else { xal_st_cache_entry_checks(td) });
             let e2m = (if al_truthy(e2c) { e2c } else { xal_st_moved_plan_check(td) });
-            let e2b = (if al_truthy(e2m) { e2m } else { xal_st_refused_dir_check(td) });
+            let e2v = (if al_truthy(e2m) { e2m } else { xal_st_compiler_output_check(td) });
+            let e2b = (if al_truthy(e2v) { e2v } else { xal_st_refused_dir_check(td) });
             let e2 = (if al_truthy(e2b) { e2b } else { xal_st_cache_alias_checks(td) });
             xal_rm_temp_dir(td);
             e2

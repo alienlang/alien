@@ -1905,6 +1905,14 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
         snprintf(errbuf, errsz, "invalid all_to_all_v world/splits");
         return false;
     }
+    /* The split arrays hold exactly n_splits entries: fewer than the world size
+     * would read past them, and more would silently drop splits for ranks that
+     * do not exist. */
+    if (n_splits != W) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "all_to_all_v got %d splits for world size %d", n_splits, W);
+        return false;
+    }
     int64_t send_off[RT_DIST_MAX_WORLD];
     int64_t recv_off[RT_DIST_MAX_WORLD];
     int64_t send_tot = 0, recv_tot = 0;

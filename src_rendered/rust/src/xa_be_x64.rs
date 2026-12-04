@@ -518,7 +518,13 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                                         (rt_name == "rt_b_string_eq_at") ||
                                         (
                                             (rt_name == "rt_b_string_find") ||
-                                            ((rt_name == "rt_b_slice_ref") || (rt_name == "rt_b_slice_eq"))
+                                            (
+                                                (rt_name == "rt_b_slice_ref") ||
+                                                (
+                                                    (rt_name == "rt_b_slice_eq") ||
+                                                    ((rt_name == "rt_b_shm_ring_attach") || (rt_name == "rt_b_shm_ring_close"))
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -857,7 +863,9 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
                 (rt_name == "rt_b_sys_unlink") ||
                 (rt_name == "rt_b_sys_readdir") ||
                 (rt_name == "rt_b_slice_to_string") ||
-                (rt_name == "rt_b_slice_to_symbol")) {
+                (rt_name == "rt_b_slice_to_symbol") ||
+                (rt_name == "rt_b_shm_ring_attach") ||
+                (rt_name == "rt_b_shm_ring_close")) {
                 1
             } else if ((rt_name == "rt_b_string_ref") ||
                 (rt_name == "rt_b_string_join") ||
@@ -871,7 +879,8 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
             } else if ((rt_name == "rt_b_substring") ||
                 (rt_name == "rt_b_string_eq_at") ||
                 (rt_name == "rt_b_string_find") ||
-                (rt_name == "rt_b_slice")) {
+                (rt_name == "rt_b_slice") ||
+                (rt_name == "rt_b_shm_ring_call")) {
                 3
             } else if ((rt_name == "rt_b_sys_argv") ||
                 (rt_name == "rt_b_sys_time_ns") ||

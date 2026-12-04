@@ -424,6 +424,10 @@ typedef struct {
     bool shm_resp_overflow;
     size_t shm_resp_pos;
     char shm_path[PATH_MAX];
+
+    /* Generation counter tagging plan ids, so a stale or double-freed id never
+     * names a plan created later in the same table slot. */
+    uint32_t plan_seq;
 } RtState;
 
 static inline size_t rt_dtype_size(RtDtype dt) {

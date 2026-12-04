@@ -66,21 +66,31 @@
       (assert-true (cat tag " copy dst not in src_set") (not (has srcs d)))
       (check-copy-ops-loop (cdr ops) bsz num-blocks srcs (put seen-dsts d t) tag))))
 
-;; Verify all WriteSlotOp descriptors are in bounds and have strictly unique flat keys phys*bsz + off.
+;; Verify all WriteSlotOp descriptors are in bounds and have strictly unique (phys, off) slot keys.
 (def- check-write-slots-loop ((slots (list kp/WriteSlotOp)) (bsz i64) (num-blocks i64)
-                              (seen (map i64 bool)) (tag str)) -> bool
+                              (seen (map str bool)) (tag str)) -> bool
   (if (null slots)
     t
     (let* ((sl (car slots))
            (p (kp/writeslotop-phys-blk sl))
            (off (kp/writeslotop-slot-off sl))
-           (flat (fx+ (fx* p bsz) off)))
+           (flat (cat (str p) ":" (str off))))
       (assert-true (cat tag " write phys in bounds") (and (fx>= p 0) (fx< p num-blocks)))
       (assert-true (cat tag " write slot_off in [0, bsz)") (and (fx>= off 0) (fx< off bsz)))
       (assert-true (cat tag " write flat slot unique") (not (has seen flat)))
       (check-write-slots-loop (cdr slots) bsz num-blocks (put seen flat t) tag))))
 
-;; Validate a KvApplyPlan against all KV_POOL_APPLY Phase-1 safety rules.
+;; Verify every write slot targets an exclusive block (seq_refs == 1, no radix_ref) in the prepared state,
+;; the CoW rule that keeps shared and Radix-cached KV blocks immutable (copies run before writes in Phase 2).
+(def- check-exclusive-writes-loop ((slots (list kp/WriteSlotOp)) (st kp/KvPagerState) (tag str)) -> bool
+  (if (null slots)
+    t
+    (let ((p (kp/writeslotop-phys-blk (car slots))))
+      (assert-eq (cat tag " write target seq_refs == 1") 1 (get-or (kp/kvpagerstate-seq-refs st) p 0))
+      (assert-true (cat tag " write target not radix-owned") (not (get-or (kp/kvpagerstate-radix-ref st) p nil)))
+      (check-exclusive-writes-loop (cdr slots) st tag))))
+
+;; Validate a KvApplyPlan against all KV_POOL_APPLY Phase-1 safety rules, including exclusive-writer CoW safety.
 (def check-apply-plan! ((tag str) (st kp/KvPagerState) (plan kp/KvApplyPlan)) -> bool
   (let* ((cfg (kp/kvpagerstate-cfg st))
          (num-blocks (kp/pagedkvconfig-num-blocks cfg))
@@ -89,7 +99,8 @@
          (wslots (kp/kvapplyplan-write-slots plan))
          (srcs (collect-copy-srcs cops (map))))
     (check-copy-ops-loop cops bsz num-blocks srcs (map) tag)
-    (check-write-slots-loop wslots bsz num-blocks (map) tag)))
+    (check-write-slots-loop wslots bsz num-blocks (map) tag)
+    (check-exclusive-writes-loop wslots st tag)))
 
 ;; Helper to prepare and commit a single sequence write while checking invariants and apply plan.
 (def write-and-commit-one! ((tag str) (st kp/KvPagerState) (seq-id i64) (toks (list i64))) -> kp/KvPagerState
@@ -99,6 +110,8 @@
          (plan (cdr pr))
          (_inv1 (check-inv! (cat tag " prepared") st-prep))
          (_chk (check-apply-plan! tag st-prep plan))
+         (_nsl (assert-eq (cat tag " one write slot per token") (length toks)
+                          (length (kp/kvapplyplan-write-slots plan))))
          (st-done (assert-ok (cat tag " commit")
                              (kp/pager-commit-writes st-prep (list (cons seq-id toks))))))
     (check-inv! (cat tag " committed") st-done)))
@@ -132,7 +145,7 @@
     (assert-ok (cat name " json decode: " line) (sjson/decode line))))
 
 ;; ---------------------------------------------------------------------------
-;; Section 1: Live --verify-native and Lean 4 --verify (0 sorry) on 34+ theorems
+;; Section 1: Live --verify-native and Lean 4 --verify (0 sorry) on 35 theorems
 ;; ---------------------------------------------------------------------------
 
 ;; Require every expected spec and law to reach both the native verifier and the Lean kernel.
@@ -775,6 +788,363 @@
     (assert-err "pending write on missing sequence" (kp/pager-check-invariants bad-pending))
     (print "  [PASS] malformed snapshots: aliased table, cycle, duplicate bucket ID and orphan pending write")))
 
+;; Verify write caps and ceil-div never wrap the 61-bit fixnum for num_new or block_size near 2^60.
+(def test-overflow-guards! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (imax 1152921504606846975)
+         (cap-msg "write exceeds max_blocks_per_seq")
+         (len-msg "write exceeds fixnum length")
+         (st0 (check-inv! "ovf init" (kp/pager-init 8 4 4)))
+         (st1 (check-inv! "ovf alloc" (assert-ok "ovf alloc" (kp/pager-alloc-seq st0 1 ns (list 1 2 3)))))
+         ;; wlen == 0: num_new near 2^60 must fail immediately on max_blocks_per_seq without scanning the pool.
+         (_c0 (assert-eq "ovf cap wlen=0" cap-msg
+                         (assert-err "ovf cap wlen=0" (kp/pager-prepare-writes st1 (list (cons 1 imax))))))
+         (st2 (write-and-commit-one! "ovf commit 3" st1 1 (list 1 2 3)))
+         ;; wlen == 3: overflowing wlen + num_new rejects before allocation with fixnum length error; non-wrapping cap rejects on max_blocks.
+         (_c1 (assert-eq "ovf cap wlen=3" len-msg
+                         (assert-err "ovf cap wlen=3" (kp/pager-prepare-writes st2 (list (cons 1 imax))))))
+         (_c2 (assert-eq "ovf cap wlen=3 imax-3" cap-msg
+                         (assert-err "ovf cap imax-3"
+                                     (kp/pager-prepare-writes st2 (list (cons 1 (fx- imax 3)))))))
+         ;; Exact cap boundary: 3 + 13 == 4 * 4 tokens fits, 3 + 14 does not.
+         (fit (assert-ok "ovf cap exact fit" (kp/pager-prepare-writes st2 (list (cons 1 13)))))
+         (_fit (check-inv! "ovf cap exact fit prepared" (car fit)))
+         (_c3 (assert-eq "ovf cap exact+1" cap-msg
+                         (assert-err "ovf cap exact+1" (kp/pager-prepare-writes st2 (list (cons 1 14))))))
+         ;; block_size == 2^60 - 1: ceil-div(3, bsz) must be 1 and check-write-slots-loop keys must not wrap.
+         (h0 (check-inv! "huge bsz init" (kp/pager-init 4 imax 2)))
+         (h1 (check-inv! "huge bsz alloc" (assert-ok "huge bsz alloc" (kp/pager-alloc-seq h0 1 ns (list 1 2 3)))))
+         (h2 (write-and-commit-one! "huge bsz commit" h1 1 (list 1 2 3)))
+         (_hb (assert-eq "huge bsz seq holds 1 block" 1
+                         (length (kp/seqkventry-blocks (get (kp/kvpagerstate-seq-tables h2) 1))))))
+    (print "  [PASS] overflow-safe write caps and ceil-div (num_new and block_size near 2^60)")))
+
+;; Verify a truncated fork may write in place below another fork's CoW copy prefix of the same block
+;; (safe because KV_POOL_APPLY Phase 2 runs every copy before any write) while all writes stay exclusive.
+(def test-truncated-fork-cow-plan! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (s0 (check-inv! "tfk init" (kp/pager-init 8 4 4)))
+         (s1 (check-inv! "tfk alloc" (assert-ok "tfk alloc" (kp/pager-alloc-seq s0 1 ns (list 1 2 3 4 5 6)))))
+         (s2 (write-and-commit-one! "tfk commit 6" s1 1 (list 1 2 3 4 5 6)))
+         (tail (nth 1 (kp/pager-seq-block-table s2 1 4)))
+         (s3 (check-inv! "tfk fork" (assert-ok "tfk fork" (kp/pager-fork-seq s2 1 2))))
+         (s4 (check-inv! "tfk trunc fork" (assert-ok "tfk trunc" (kp/pager-truncate-seq s3 2 5))))
+         (pr (assert-ok "tfk prepare" (kp/pager-prepare-writes s4 (list (cons 1 1) (cons 2 1)))))
+         (sp (check-inv! "tfk prepared" (car pr)))
+         (plan (cdr pr))
+         (_chk (check-apply-plan! "tfk plan" sp plan))
+         (cops (kp/kvapplyplan-copy-ops plan))
+         (slots (kp/kvapplyplan-write-slots plan))
+         (_nc (assert-eq "tfk 1 CoW copy" 1 (length cops)))
+         (_cs (assert-eq "tfk copy src == shared tail" tail (kp/copyblockop-src-blk (car cops))))
+         (_cv (assert-eq "tfk copy valid_tokens == 2" 2 (kp/copyblockop-valid-tokens (car cops))))
+         (_w2 (assert-eq "tfk truncated fork writes tail slot 1 in place" (list tail 1)
+                         (list (kp/writeslotop-phys-blk (nth 1 slots)) (kp/writeslotop-slot-off (nth 1 slots)))))
+         (s5 (check-inv! "tfk commit"
+                         (assert-ok "tfk commit" (kp/pager-commit-writes sp (list (cons 1 (list 7)) (cons 2 (list 70))))))))
+    (assert-eq "tfk seq 1 len" 7 (kp/pager-seq-len s5 1))
+    (assert-eq "tfk seq 2 len" 6 (kp/pager-seq-len s5 2))
+    (print "  [PASS] truncated-fork in-place write beside a CoW copy of the same block stays exclusive")))
+
+;; Rebuild st with seq 1's committed token history (reversed), block-entry IDs, and next-entry-id replaced.
+(def- forge-seq1 ((st kp/KvPagerState) (rev-toks (list i64)) (eids (list i64)) (next-id i64)) -> kp/KvPagerState
+  (let* ((seq (get (kp/kvpagerstate-seq-tables st) 1))
+         (seq1 (kp/make-seqkventry (kp/seqkventry-ns seq) (kp/seqkventry-blocks seq)
+                                   (kp/seqkventry-written-len seq) eids (kp/seqkventry-radix-eligible seq))))
+    (kp/make-kvpagerstate (kp/kvpagerstate-cfg st) (kp/kvpagerstate-free-list st) (kp/kvpagerstate-seq-refs st)
+                          (kp/kvpagerstate-radix-ref st) (put (kp/kvpagerstate-seq-tables st) 1 seq1)
+                          (kp/kvpagerstate-radix-nodes st) (kp/kvpagerstate-radix-by-id st) next-id
+                          (kp/kvpagerstate-tick st) (map 1 rev-toks) (map) nil)))
+
+;; Verify pager-check-invariants rejects radix poisoning, broken ancestry, stale entry IDs, and non-positive entry IDs.
+(def test-ancestry-invariant-forgery! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (p9 (list 1 2 3 4 5 6 7 8 9))
+         (s0 (check-inv! "anc init" (kp/pager-init 8 4 4)))
+         (s1 (check-inv! "anc alloc" (assert-ok "anc alloc" (kp/pager-alloc-seq s0 1 ns p9))))
+         (s2 (write-and-commit-one! "anc commit" s1 1 p9))
+         (eids (kp/seqkventry-block-entry-ids (get (kp/kvpagerstate-seq-tables s2) 1)))
+         (nid (kp/kvpagerstate-next-entry-id s2))
+         (_n2 (assert-eq "anc 2 registered blocks" 2 (length eids)))
+         ;; A faithful re-forge of the true history still passes.
+         (_ok (check-inv! "anc faithful forge" (forge-seq1 s2 (reverse p9) eids nid)))
+         ;; Committed tokens disagree with the cached block tokens (radix poisoning).
+         (_e1 (assert-true "anc poisoned tokens rejected"
+                           (strx/starts-with
+                             (assert-err "anc poisoned" (kp/pager-check-invariants
+                                                          (forge-seq1 s2 (reverse (list 1 2 3 4 5 6 7 99 9)) eids nid)))
+                             "inv(g)")))
+         ;; Token history shorter than written_len.
+         (_e2 (assert-err "anc short history" (kp/pager-check-invariants
+                                                (forge-seq1 s2 (reverse (list 1 2 3 4 5 6 7 8)) eids nid))))
+         ;; A live entry after a -1 sentinel (child of an unregistered block) breaks ancestry.
+         (_e3 (assert-err "anc entry after sentinel" (kp/pager-check-invariants
+                                                       (forge-seq1 s2 (reverse p9) (list -1 (nth 1 eids)) nid))))
+         ;; A next_entry_id at or below a live entry ID would let the next insert overwrite that entry.
+         (_e4 (assert-err "anc stale next-entry-id" (kp/pager-check-invariants
+                                                      (forge-seq1 s2 (reverse p9) eids (car eids)))))
+         ;; Non-positive radix entry IDs (eid <= 0) must be rejected.
+         (e0 (kp/make-radixentry 0 -1 0 ns (list 1 2 3 4) 0 1))
+         (st-e0 (kp/make-kvpagerstate (kp/make-pagedkvconfig 2 4 2) (list 1) (map) (map 0 t)
+                                      (map) (map "k" (list 0)) (map 0 e0) 2 1 (map) (map) "k"))
+         (_e5 (assert-err "anc non-positive eid" (kp/pager-check-invariants st-e0))))
+    (print "  [PASS] radix ancestry and entry-id invariants reject poisoned tokens, broken chains, and bad entry IDs")))
+
+;; ---------------------------------------------------------------------------
+;; Section 10: Simulated KV-pool content oracle (CoW, dedup, eviction, fork, truncation, invalidation)
+;; ---------------------------------------------------------------------------
+
+;; Draw a value in [0, n) from LCG state x, returning (value . next-state).
+(def- kvo-rand ((x i64) (n i64)) -> (pair i64 i64)
+  (let ((y (lcg-next x)))
+    (cons (fxmod (fxshr y 8) n) y)))
+
+;; Build k tokens from alphabet [0, alpha) in generation order, returning (tokens . next-state).
+(def- kvo-rand-toks ((x i64) (k i64) (alpha i64) (acc (list i64))) -> (pair (list i64) i64)
+  (if (fx<= k 0)
+    (cons (reverse acc) x)
+    (let ((r (kvo-rand x alpha)))
+      (kvo-rand-toks (cdr r) (fx- k 1) alpha (cons (car r) acc)))))
+
+;; Return the first n elements of xs in order.
+(def- kvo-take ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (kvo-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Remove the first occurrence of v from xs.
+(def- kvo-remove ((xs (list i64)) (v i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (car xs) v) (append (reverse acc) (cdr xs)))
+    (t (kvo-remove (cdr xs) v (cons (car xs) acc)))))
+
+;; Pick k distinct elements of cands, returning (picked . next-state).
+(def- kvo-pick ((x i64) (cands (list i64)) (k i64) (acc (list i64))) -> (pair (list i64) i64)
+  (if (or (fx<= k 0) (null cands))
+    (cons acc x)
+    (let* ((r (kvo-rand x (length cands)))
+           (v (list-nth cands (car r))))
+      (kvo-pick (cdr r) (kvo-remove cands v nil) (fx- k 1) (cons v acc)))))
+
+;; Copy KV slots [k, vt) of physical block s into block d of the flat pool keyed by phys * bsz + off.
+(def- kvo-copy-slots ((pool (map i64 i64)) (s i64) (d i64) (k i64) (vt i64) (bsz i64)) -> (map i64 i64)
+  (if (fx>= k vt)
+    pool
+    (kvo-copy-slots (put pool (fx+ (fx* d bsz) k) (get-or pool (fx+ (fx* s bsz) k) -1)) s d (fx+ k 1) vt bsz)))
+
+;; Apply every CopyBlockOp before any write slot, as the KV_POOL_APPLY contract requires.
+(def- kvo-apply-copies ((ops (list kp/CopyBlockOp)) (bsz i64) (pool (map i64 i64))) -> (map i64 i64)
+  (if (null ops)
+    pool
+    (let ((op (car ops)))
+      (kvo-apply-copies (cdr ops) bsz
+        (kvo-copy-slots pool (kp/copyblockop-src-blk op) (kp/copyblockop-dst-blk op) 0
+                        (kp/copyblockop-valid-tokens op) bsz)))))
+
+;; Store the request-order token stream into the plan's WriteSlotOps.
+(def- kvo-apply-writes ((slots (list kp/WriteSlotOp)) (toks (list i64)) (bsz i64) (pool (map i64 i64))) -> (map i64 i64)
+  (if (or (null slots) (null toks))
+    pool
+    (let ((sl (car slots)))
+      (kvo-apply-writes (cdr slots) (cdr toks) bsz
+        (put pool (fx+ (fx* (kp/writeslotop-phys-blk sl) bsz) (kp/writeslotop-slot-off sl)) (car toks))))))
+
+;; Return t iff every position of toks reads back its token through block table blks.
+(def- kvo-content-ok-p ((blks (list i64)) (toks (list i64)) (pos i64) (bsz i64) (pool (map i64 i64))) -> bool
+  (cond
+    ((null toks) t)
+    ((not (fx= (get-or pool (fx+ (fx* (list-nth blks (fx/ pos bsz)) bsz) (fxmod pos bsz)) -1) (car toks))) nil)
+    (t (kvo-content-ok-p blks (cdr toks) (fx+ pos 1) bsz pool))))
+
+;; Assert every live sequence keeps its model length and reads its committed tokens back from the simulated pool.
+(def- kvo-check-seqs! ((tag str) (sids (list i64)) (model (map i64 (list i64))) (st kp/KvPagerState)
+                       (bsz i64) (pool (map i64 i64))) -> bool
+  (if (null sids)
+    t
+    (let* ((sid (car sids))
+           (toks (get model sid))
+           (blks (kp/pager-seq-block-table st sid (fx+ (fx/ (length toks) bsz) 1))))
+      (assert-eq (cat tag " seq " (str sid) " len") (length toks) (kp/pager-seq-len st sid))
+      (if (kvo-content-ok-p blks toks 0 bsz pool)
+        (kvo-check-seqs! tag (cdr sids) model st bsz pool)
+        (error (cat "KV CONTENT MISMATCH after " tag ": seq " (str sid) " expected " (format-sexp toks)
+                    " via blocks " (format-sexp blks)))))))
+
+;; Map write items to (seq-id . token-count) prepare requests.
+(def- kvo-reqs ((items (list (pair i64 (list i64)))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null items)
+    (reverse acc)
+    (kvo-reqs (cdr items) (cons (cons (car (car items)) (length (cdr (car items)))) acc))))
+
+;; Flatten write items into the request-order token stream that the plan's write slots follow.
+(def- kvo-flat-toks ((items (list (pair i64 (list i64)))) (acc (list i64))) -> (list i64)
+  (if (null items)
+    acc
+    (kvo-flat-toks (cdr items) (append acc (cdr (car items))))))
+
+;; Append each item's committed tokens to its model history.
+(def- kvo-model-append ((model (map i64 (list i64))) (items (list (pair i64 (list i64))))) -> (map i64 (list i64))
+  (if (null items)
+    model
+    (let ((sid (car (car items))))
+      (kvo-model-append (put model sid (append (get model sid) (cdr (car items)))) (cdr items)))))
+
+;; Prepare, simulate KV_POOL_APPLY, and commit one batch; returns (list st pool model ncopies),
+;; or nil when the pager rejects the batch (OOM or per-sequence cap) without changing state.
+(def- kvo-write! ((tag str) (st kp/KvPagerState) (pool (map i64 i64)) (model (map i64 (list i64)))
+                  (items (list (pair i64 (list i64)))) (bsz i64)) -> (? (list any))
+  (let ((pr (kp/pager-prepare-writes st (kvo-reqs items nil))))
+    (if (eq (car pr) 'err)
+      nil
+      (let* ((st1 (check-inv! (cat tag " prepared") (car (cdr pr))))
+             (plan (cdr (cdr pr)))
+             (toks (kvo-flat-toks items nil))
+             (wslots (kp/kvapplyplan-write-slots plan))
+             (cops (kp/kvapplyplan-copy-ops plan)))
+        (check-apply-plan! tag st1 plan)
+        (assert-eq (cat tag " one write slot per token") (length toks) (length wslots))
+        (list (check-inv! (cat tag " committed") (assert-ok (cat tag " commit") (kp/pager-commit-writes st1 items)))
+              (kvo-apply-writes wslots toks bsz (kvo-apply-copies cops bsz pool))
+              (kvo-model-append model items)
+              (length cops))))))
+
+;; Build a prompt from one of three shared prefix families plus a random tail, returning (tokens . next-state).
+(def- kvo-prompt ((x i64) (bsz i64) (alpha i64)) -> (pair (list i64) i64)
+  (let* ((r1 (kvo-rand x 4))
+         (base (cond
+                 ((fx= (car r1) 0) (list 1 2 3 4 5 6 7 8))
+                 ((fx= (car r1) 1) (list 1 2 3 4 9 9 9 9))
+                 ((fx= (car r1) 2) (list 5 5 5 5 5 5))
+                 (t '())))
+         (r2 (kvo-rand (cdr r1) (fx+ (length base) 1)))
+         (r3 (kvo-rand (cdr r2) (fx+ bsz 2)))
+         (tl (kvo-rand-toks (cdr r3) (car r3) alpha nil)))
+    (cons (append (kvo-take base (car r2) nil) (car tl)) (cdr tl))))
+
+;; Admit a prompt, check the matched prefix blocks hold the prompt's tokens, then prefill its uncached tail.
+;; Returns (list st pool model live next-sid rng copies rejects matched).
+(def- kvo-step-alloc ((tag str) (st kp/KvPagerState) (pool (map i64 i64)) (model (map i64 (list i64)))
+                      (live (list i64)) (nsid i64) (x i64) (bsz i64) (alpha i64)) -> (list any)
+  (let* ((rn (kvo-rand x 3))
+         (ns (pick-ns (car rn)))
+         (pp (kvo-prompt (cdr rn) bsz alpha))
+         (prompt (car pp))
+         (x2 (cdr pp)))
+    (if (null prompt)
+      (list st pool model live nsid x2 0 0 0)
+      (let* ((mres (cdr (kp/pager-match-prefix st ns prompt)))
+             (_m (assert-true (cat tag " matched prefix content")
+                              (kvo-content-ok-p (at mres 0) (kvo-take prompt (at mres 2) nil) 0 bsz pool)))
+             (ar (kp/pager-alloc-seq st nsid ns prompt)))
+        (if (eq (car ar) 'err)
+          (list st pool model live nsid x2 0 1 0)
+          (let* ((st1 (check-inv! (cat tag " alloc") (cdr ar)))
+                 (mt (kp/pager-seq-len st1 nsid))
+                 (model1 (put model nsid (kvo-take prompt mt nil)))
+                 (_c (kvo-check-seqs! (cat tag " alloc") (cons nsid live) model1 st1 bsz pool))
+                 (wr (kvo-write! (cat tag " prefill") st1 pool model1 (list (cons nsid (drop-n prompt mt))) bsz)))
+            (if (null wr)
+              (list (check-inv! (cat tag " prefill rollback") (kp/pager-free-seq st1 nsid))
+                    pool model live (fx+ nsid 1) x2 0 1 mt)
+              (list (at wr 0) (at wr 1) (at wr 2) (cons nsid live) (fx+ nsid 1) x2 (at wr 3) 0 mt))))))))
+
+;; Build random-length token runs (clamped to each sequence's remaining capacity cap) for the picked
+;; sequences, returning (items . next-state).
+(def- kvo-items ((x i64) (sids (list i64)) (bsz i64) (alpha i64) (cap i64) (model (map i64 (list i64)))
+                 (acc (list (pair i64 (list i64))))) -> (pair (list (pair i64 (list i64))) i64)
+  (if (null sids)
+    (cons (reverse acc) x)
+    (let* ((r (kvo-rand x (fx+ bsz 2)))
+           (room (fx- cap (length (get model (car sids)))))
+           (tk (kvo-rand-toks (cdr r) (if (fx< (car r) room) (car r) room) alpha nil)))
+      (kvo-items (cdr tk) (cdr sids) bsz alpha cap model (cons (cons (car sids) (car tk)) acc)))))
+
+;; Apply one seeded operation (admit + prefill, batched append, fork, truncate, free, or namespace
+;; invalidation / bucket-collision toggle). Returns (list st pool model live next-sid rng copies rejects matched).
+(def- kvo-step ((tag str) (st kp/KvPagerState) (pool (map i64 i64)) (model (map i64 (list i64)))
+                (live (list i64)) (nsid i64) (x i64) (bsz i64) (alpha i64)) -> (list any)
+  (let* ((r (kvo-rand x 10))
+         (op (car r))
+         (x1 (cdr r)))
+    (cond
+      ((or (fx<= op 1) (null live))
+       (kvo-step-alloc tag st pool model live nsid x1 bsz alpha))
+      ((fx<= op 4)
+       (let* ((rk (kvo-rand x1 (length live)))
+              (pk (kvo-pick (cdr rk) live (fx+ (car rk) 1) nil))
+              (cap (fx* bsz (kp/pagedkvconfig-max-blocks-per-seq (kp/kvpagerstate-cfg st))))
+              (mi (kvo-items (cdr pk) (car pk) bsz alpha cap model nil))
+              (wr (kvo-write! (cat tag " append") st pool model (car mi) bsz)))
+         (if (null wr)
+           (list st pool model live nsid (cdr mi) 0 1 0)
+           (list (at wr 0) (at wr 1) (at wr 2) live nsid (cdr mi) (at wr 3) 0 0))))
+      ((fx= op 5)
+       (let* ((rs (kvo-rand x1 (length live)))
+              (src (list-nth live (car rs)))
+              (st1 (assert-ok (cat tag " fork") (kp/pager-fork-seq st src nsid))))
+         (list st1 pool (put model nsid (get model src)) (cons nsid live) (fx+ nsid 1) (cdr rs) 0 0 0)))
+      ((fx= op 6)
+       (let* ((rs (kvo-rand x1 (length live)))
+              (sid (list-nth live (car rs)))
+              (rl (kvo-rand (cdr rs) (fx+ (length (get model sid)) 1)))
+              (st1 (assert-ok (cat tag " truncate") (kp/pager-truncate-seq st sid (car rl)))))
+         (list st1 pool (put model sid (kvo-take (get model sid) (car rl) nil)) live nsid (cdr rl) 0 0 0)))
+      ((fx<= op 8)
+       (let* ((rs (kvo-rand x1 (length live)))
+              (sid (list-nth live (car rs))))
+         (list (kp/pager-free-seq st sid) pool (del model sid) (kvo-remove live sid nil) nsid (cdr rs) 0 0 0)))
+      (t
+       (let* ((rw (kvo-rand x1 3))
+              (w (car rw))
+              (st1 (if (fx= w 0)
+                     (kp/pager-test-force-bucket-collision st (if (fx= (fxand (cdr rw) 4) 0) "KVO" nil))
+                     (kp/pager-invalidate-namespace st
+                       (lambda ((ns kp/CacheNamespace)) -> bool (fx= (kp/cachenamespace-weight-ver ns) w))))))
+         (list st1 pool model live nsid (cdr rw) 0 0 0))))))
+
+;; Run n seeded steps, asserting invariants and every live sequence's KV content after each one.
+;; Returns (list copies rejects matched).
+(def- kvo-run ((tag str) (st kp/KvPagerState) (pool (map i64 i64)) (model (map i64 (list i64))) (live (list i64))
+               (nsid i64) (x i64) (bsz i64) (alpha i64) (k i64) (n i64) (copies i64) (rejects i64) (matched i64))
+    -> (list i64)
+  (if (fx>= k n)
+    (list copies rejects matched)
+    (let* ((stag (cat tag " step " (str k)))
+           (res (kvo-step stag st pool model live nsid x bsz alpha))
+           (st1 (check-inv! stag (at res 0))))
+      (kvo-check-seqs! stag (at res 3) (at res 2) st1 bsz (at res 1))
+      (kvo-run tag st1 (at res 1) (at res 2) (at res 3) (at res 4) (at res 5) bsz alpha (fx+ k 1) n
+        (fx+ copies (at res 6)) (fx+ rejects (at res 7)) (fx+ matched (at res 8))))))
+
+;; Run seeds [s, e) with seeded geometry (block size 1..4, 8..31 blocks, 3..10 blocks per sequence,
+;; alphabet 2..4), odd seeds in forced bucket-collision mode; returns summed (list copies rejects matched).
+(def- kvo-seeds ((s i64) (e i64) (steps i64) (acc (list i64))) -> (list i64)
+  (if (fx>= s e)
+    acc
+    (let* ((r1 (kvo-rand (fx+ (fx* s 7919) 17) 4))
+           (bsz (fx+ (car r1) 1))
+           (r2 (kvo-rand (cdr r1) 24))
+           (r3 (kvo-rand (cdr r2) 8))
+           (r4 (kvo-rand (cdr r3) 3))
+           (st0 (kp/pager-init (fx+ (car r2) 8) bsz (fx+ (car r3) 3)))
+           (st1 (if (fx= (fxand s 1) 1) (kp/pager-test-force-bucket-collision st0 "KVO") st0))
+           (r (kvo-run (cat "oracle seed " (str s)) st1 (map) (map) '() 1 (cdr r4) bsz (fx+ (car r4) 2)
+                0 steps 0 0 0)))
+      (kvo-seeds (fx+ s 1) e steps
+        (list (fx+ (at acc 0) (at r 0)) (fx+ (at acc 1) (at r 1)) (fx+ (at acc 2) (at r 2)))))))
+
+;; Replay seeded pager histories against a simulated KV pool: CoW copies, block dedup, leaf eviction, fork,
+;; truncation, namespace invalidation and forced bucket collisions must preserve every live sequence's tokens.
+(def test-kv-content-oracle! () -> any !io
+  (let ((tot (kvo-seeds 0 48 150 (list 0 0 0))))
+    (assert-true "content oracle exercised CoW copies" (fx>= (at tot 0) 40))
+    (assert-true "content oracle exercised OOM/cap rejections" (fx>= (at tot 1) 40))
+    (assert-true "content oracle reused matched prefix tokens" (fx>= (at tot 2) 100))
+    (print (cat "  [PASS] KV-content oracle: 48 seeded histories x 150 steps (" (str (at tot 0)) " CoW copies, "
+                (str (at tot 1)) " OOM/cap rejections, " (str (at tot 2))
+                " reused prefix tokens), every live sequence reads back its exact tokens"))))
+
 ;; Entrypoint executing all runtime pager checks without invoking host-side Lean tools.
 (def test-runtime! () -> i64 (!io !try)
   (test-basic-and-exact-multiple!)
@@ -787,7 +1157,11 @@
   (test-pool-boundaries!)
   (test-multi-block-dedup!)
   (test-invariant-rejections!)
+  (test-overflow-guards!)
+  (test-truncated-fork-cow-plan!)
+  (test-ancestry-invariant-forgery!)
   (test-exhaustive-fuzz!)
+  (test-kv-content-oracle!)
   0)
 
 ;; Run both the kernel audit and the pager verification suite.
