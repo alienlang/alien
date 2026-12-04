@@ -1207,7 +1207,9 @@ xa_acr_rt_sched_routines() ->
                     [pooled, i64, 0]
                 ],
                 [store, i64, ['i64->ptr', act], 24, 0],
+                ['call-void', "rt_spin_lock", ['+', act, 64]],
                 [store, i64, ['i64->ptr', act], 32, 0],
+                ['call-void', "rt_spin_unlock", ['+', act, 64]],
                 [store, i64, ['i64->ptr', act], 40, 0],
                 [store, i64, ['i64->ptr', act], 48, 0],
                 [

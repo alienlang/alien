@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 982 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 988 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -13414,7 +13414,8 @@ func xaBeA64PickFprTemp(forbid XaBeA64I64List) int64 {
 	return xaBeA64PickTempLoop([]any{29, 28, 27, 26, 25, 24, 23, 22, 0, 1, 2, 3, 4, 5}, forbid)
 }
 
-// Load a resolved GPR, `x29`-relative stack slot, or FPR operand into GPR `reg`.
+// Load a resolved GPR, any `x29`-relative slot (8 bytes, the low lane of a 16-byte `mem-simd`/`mem-16tmp` slot such as
+// a parcopy FP cycle temp), or FPR operand into GPR `reg`; a dead (nil) location is a no-op, anything else fails closed.
 func xaBeA64LoadGpr(xloc any, reg any, st any) any {
 	tag := alHead(xloc)
 	val := alTail(xloc)
@@ -13424,7 +13425,7 @@ func xaBeA64LoadGpr(xloc any, reg any, st any) any {
 		} else {
 			return xaBeA64Emit([]any{alSym("mov-rr"), reg, val}, st)
 		}
-	} else if alEq(tag, alSym("mem")) {
+	} else if (alEq(tag, alSym("mem")) || alEq(tag, alSym("mem-simd")) || alEq(tag, alSym("mem-16tmp"))) {
 		return xaBeA64EmitLoadOff(
 			alSym("x"),
 			reg,
@@ -13435,13 +13436,15 @@ func xaBeA64LoadGpr(xloc any, reg any, st any) any {
 		)
 	} else if alEq(tag, alSym("fpr")) {
 		return xaBeA64Emit([]any{alSym("fmov-xd"), reg, val}, st)
-	} else {
+	} else if (tag == nil) {
 		return st
+	} else {
+		panic(alCat("a64: GPR load from unsupported location ", formatSexp(xloc)))
 	}
 }
 
-// Store GPR `reg` into a resolved GPR, `x29`-relative stack slot, or FPR, preserving `x16`
-// via a temporary stack push if storing `x17` to a deep frame offset.
+// Store GPR `reg` into a resolved GPR, any `x29`-relative slot (8 bytes, including `mem-simd`/`mem-16tmp`), or FPR,
+// preserving `x16` via a temporary stack push if storing `x17` to a deep frame offset; nil is a no-op, else fail closed.
 func xaBeA64StoreGpr(xloc any, reg any, st any) any {
 	tag := alHead(xloc)
 	val := alTail(xloc)
@@ -13451,7 +13454,7 @@ func xaBeA64StoreGpr(xloc any, reg any, st any) any {
 		} else {
 			return xaBeA64Emit([]any{alSym("mov-rr"), val, reg}, st)
 		}
-	} else if alEq(tag, alSym("mem")) {
+	} else if (alEq(tag, alSym("mem")) || alEq(tag, alSym("mem-simd")) || alEq(tag, alSym("mem-16tmp"))) {
 		if ((reg == 17) && (!(alTruthy(xaBeA64OffDirectP(val, 8))))) {
 			__th_1 := st
 			__th_2 := xaBeA64Emit([]any{alSym("sub-i"), 31, 31, 16}, __th_1)
@@ -13472,12 +13475,15 @@ func xaBeA64StoreGpr(xloc any, reg any, st any) any {
 		}
 	} else if alEq(tag, alSym("fpr")) {
 		return xaBeA64Emit([]any{alSym("fmov-dx"), val, reg}, st)
-	} else {
+	} else if (tag == nil) {
 		return st
+	} else {
+		panic(alCat("a64: GPR store to unsupported location ", formatSexp(xloc)))
 	}
 }
 
-// Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active.
+// Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active. A dead
+// (nil) location is a no-op and any unknown location fails closed.
 func xaBeA64LoadFpr(xloc any, freg any, fr any, st any) any {
 	tag := alHead(xloc)
 	val := alTail(xloc)
@@ -13495,8 +13501,10 @@ func xaBeA64LoadFpr(xloc any, freg any, fr any, st any) any {
 		return xaBeA64EmitLoadOff(alSym("q"), freg, 29, val, 17, st)
 	} else if alEq(tag, alSym("gpr")) {
 		return xaBeA64Emit([]any{alSym("fmov-dx"), freg, val}, st)
-	} else {
+	} else if (tag == nil) {
 		return st
+	} else {
+		panic(alCat("a64: FPR load from unsupported location ", formatSexp(xloc)))
 	}
 }
 
@@ -13524,7 +13532,8 @@ func xaBeA64FprRestSt(fr any, freg any, base any, off any, st any) any {
 	)
 }
 
-// Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active.
+// Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active. A dead (nil)
+// location is a no-op and any unknown location fails closed.
 func xaBeA64StoreFpr(xloc any, freg any, fr any, st any) any {
 	tag := alHead(xloc)
 	val := alTail(xloc)
@@ -13542,8 +13551,10 @@ func xaBeA64StoreFpr(xloc any, freg any, fr any, st any) any {
 		return xaBeA64EmitStoreOff(alSym("q"), freg, 29, val, 17, st)
 	} else if alEq(tag, alSym("gpr")) {
 		return xaBeA64Emit([]any{alSym("fmov-xd"), val, freg}, st)
-	} else {
+	} else if (tag == nil) {
 		return st
+	} else {
+		panic(alCat("a64: FPR store to unsupported location ", formatSexp(xloc)))
 	}
 }
 
@@ -35092,15 +35103,16 @@ func xaBeA64CompileJit(forms any, symalist any, jitvbase any) any {
 // !caps: !io
 func xaBeA64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
 	forms := xaNormVecLits(forms0)
-	_dchk := xaSbxCheckDepth(forms)
+	mscratch := xaMacroScratchCapsP(caps)
+	_dchk := func() any { if alTruthy(mscratch) { return true }; return xaSbxCheckDepth(forms) }()
 	_chk := xaCheckNoInternalOps(forms)
 	_pchk := xaCheckPureSyntax(forms)
-	_sbok := xaSbValidateAst(forms)
+	_sbok := func() any { if alTruthy(mscratch) { return true }; return xaSbValidateAst(forms) }()
 	_nchk := xaModChkNestedModimp(forms)
 	mforms := func() any { if alTruthy(xaModHasFormsP(forms)) { return xaExpandModules(forms) }; return forms }()
 	_nomac := func() any { if alTruthy(xaUmacHasDefmacroP(mforms)) { return func() any { panic("defmacro is not supported inside xa-jit-sandbox; pre-expand macros first") }() }; return true }()
-	expanded := xaExpandMacrosLim(mforms, 20000)
-	_dchk2 := xaSbxCheckDepth(expanded)
+	expanded := xaExpandMacrosLim(mforms, func() any { if alTruthy(mscratch) { return 0 }; return 20000 }())
+	_dchk2 := func() any { if alTruthy(mscratch) { return true }; return xaSbxCheckDepth(expanded) }()
 	_nstd := xaSbCheckNoStdRedef(expanded)
 	pforms := xaAppendFast(xaPrepStdForms(expanded), expanded)
 	cspec := xaSandboxCapsSpec(caps)
@@ -37596,6 +37608,211 @@ func xaBeA64R5LocalPeepSelftest() any {
 		}))
 }
 
+// Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
+// initially holds the location itself as a unique token.
+func xaBeA64PcmixSeed(loc any, regs any, mem any, fr any) any {
+	if stringp(loc) {
+		return alCons(alPut(regs, loc, loc), mem)
+	} else {
+		return alCons(regs, alPut(mem, alGet(xaBeA64FrRawMap(fr), nth(1, loc)), loc))
+	}
+}
+
+// Seed every destination and source location of a parallel copy `copies` (`(dst . src)` pairs) with its own token.
+func xaBeA64PcmixInit(copies any, regs any, mem any, fr any) any {
+	if (copies == nil) {
+		return alCons(regs, mem)
+	} else {
+		s1 := xaBeA64PcmixSeed(alHead(alHead(copies)), regs, mem, fr)
+		s2 := xaBeA64PcmixSeed(alTail(alHead(copies)), alHead(s1), alTail(s1), fr)
+		return xaBeA64PcmixInit(alTail(copies), alHead(s2), alTail(s2), fr)
+	}
+}
+
+// Execute the `x29`-relative move subset a lowered parallel copy may contain over register map `regs` and 8-byte slot
+// map `mem` (a 16-byte `q` store also writes `hi` into the upper lane); returns `(cons regs mem)`, or nil on other ops.
+func xaBeA64PcmixSim(xs any, regs any, mem any) any {
+	if (xs == nil) {
+		return alCons(regs, mem)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		a := nth(1, ins)
+		b := nth(2, ins)
+		off := func() any { if pairp(alTail(alTail(alTail(ins)))) { return nth(3, ins) }; return 0 }()
+		memP := alEqual(b, 29)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("mov-rr"):
+			return xaBeA64PcmixSim(
+				alTail(xs),
+				alPut(regs, alCat("x", alStr(a)), alGet(regs, alCat("x", alStr(b)))),
+				mem,
+			)
+		case alSym("fmov-dd"), alSym("v-mov"):
+			return xaBeA64PcmixSim(
+				alTail(xs),
+				alPut(regs, alCat("d", alStr(a)), alGet(regs, alCat("d", alStr(b)))),
+				mem,
+			)
+		case alSym("fmov-xd"):
+			return xaBeA64PcmixSim(
+				alTail(xs),
+				alPut(regs, alCat("x", alStr(a)), alGet(regs, alCat("d", alStr(b)))),
+				mem,
+			)
+		case alSym("fmov-dx"):
+			return xaBeA64PcmixSim(
+				alTail(xs),
+				alPut(regs, alCat("d", alStr(a)), alGet(regs, alCat("x", alStr(b)))),
+				mem,
+			)
+		case alSym("ldur-x"), alSym("ldr-x"):
+			if alTruthy(memP) {
+				return xaBeA64PcmixSim(alTail(xs), alPut(regs, alCat("x", alStr(a)), alGet(mem, off)), mem)
+			} else {
+				return nil
+			}
+		case alSym("stur-x"), alSym("str-x"):
+			if alTruthy(memP) {
+				return xaBeA64PcmixSim(alTail(xs), regs, alPut(mem, off, alGet(regs, alCat("x", alStr(a)))))
+			} else {
+				return nil
+			}
+		case alSym("ldur-d"), alSym("ldr-d"), alSym("ldur-q"), alSym("ldr-q"):
+			if alTruthy(memP) {
+				return xaBeA64PcmixSim(alTail(xs), alPut(regs, alCat("d", alStr(a)), alGet(mem, off)), mem)
+			} else {
+				return nil
+			}
+		case alSym("stur-d"), alSym("str-d"):
+			if alTruthy(memP) {
+				return xaBeA64PcmixSim(alTail(xs), regs, alPut(mem, off, alGet(regs, alCat("d", alStr(a)))))
+			} else {
+				return nil
+			}
+		case alSym("stur-q"), alSym("str-q"):
+			if alTruthy(memP) {
+				return xaBeA64PcmixSim(
+					alTail(xs),
+					regs,
+					alPut(alPut(mem, off, alGet(regs, alCat("d", alStr(a)))), alWrap((off + 8)), alSym("hi")),
+				)
+			} else {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+}
+
+// True when every `(dst . src)` copy in `rem` finds `src`'s initial token at `dst` in the final simulator state.
+func xaBeA64PcmixCheck(rem any, regs any, mem any, fr any) any {
+	if (rem == nil) {
+		return true
+	} else if alTruthy(func() any {
+		d := alHead(alHead(rem))
+		return alEqual(func() any { if stringp(d) { return alGet(regs, d) }; return alGet(mem, alGet(xaBeA64FrRawMap(fr), nth(1, d))) }(), alTail(alHead(rem)))
+	}()) {
+		return xaBeA64PcmixCheck(alTail(rem), regs, mem, fr)
+	} else {
+		return nil
+	}
+}
+
+// Resolve, lower and simulate one AArch64 parallel copy, returning true when it delivers every source to its destination.
+func xaBeA64PcmixRun(copies any, fr any) any {
+	movs := xaAirRaResolveParcopy(copies, "x16")
+	ins := reverse(alHead(xaBeA64EmitParcopyMovs(movs, fr, []any{nil, nil, nil})))
+	init := xaBeA64PcmixInit(copies, map[any]any{}, map[any]any{}, fr)
+	fin := xaBeA64PcmixSim(ins, alHead(init), alTail(init))
+	return alAnd(
+		(!(fin == nil)),
+		func() any {
+			return xaBeA64PcmixCheck(copies, alHead(fin), alTail(fin), fr)
+		},
+	)
+}
+
+// Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
+// instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
+func xaBeA64ParcopyMixedSelftest() any {
+	fr := []any{
+		alSym("a64-frame"),
+		nil,
+		nil,
+		0,
+		0,
+		0,
+		0,
+		nil,
+		nil,
+		nil,
+		nil,
+		alPut(alPut(map[any]any{}, 0, -96), 1, -104),
+		-32,
+		-48,
+		-64,
+		-80,
+		112,
+		map[any]any{},
+		nil,
+		map[any]any{},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		map[any]any{},
+	}
+	s0 := []any{nil, nil, nil}
+	c1 := []any{
+		alCons("d3", []any{alSym("raw-slot"), 0}),
+		alCons([]any{alSym("raw-slot"), 0}, "x5"),
+		alCons("x5", "d3"),
+	}
+	c2 := []any{
+		alCons("x5", []any{alSym("raw-slot"), 0}),
+		alCons([]any{alSym("raw-slot"), 0}, "d3"),
+		alCons("d3", "x5"),
+	}
+	c3 := []any{
+		alCons("x5", []any{alSym("raw-slot"), 1}),
+		alCons([]any{alSym("raw-slot"), 1}, "d2"),
+		alCons("d2", []any{alSym("raw-slot"), 0}),
+		alCons([]any{alSym("raw-slot"), 0}, "x5"),
+		alCons("x6", "x7"),
+		alCons("x7", "x6"),
+	}
+	return alAnd(
+		alEqual(alHead(xaBeA64MovXloc(alCons(alSym("gpr"), 5), alCons(alSym("mem-16tmp"), -32), fr, s0)), []any{[]any{alSym("ldur-x"), 5, 29, -32}}),
+		func() any {
+			return alAnd(
+				alEqual(alHead(xaBeA64MovXloc(alCons(alSym("mem-16tmp"), -48), alCons(alSym("gpr"), 6), fr, s0)), []any{[]any{alSym("stur-x"), 6, 29, -48}}),
+				func() any {
+					return alAnd(
+						alEqual(alHead(xaBeA64MovXloc(alCons(alSym("gpr"), 7), alCons(alSym("mem-simd"), -64), fr, s0)), []any{[]any{alSym("ldur-x"), 7, 29, -64}}),
+						func() any {
+							return alAnd(
+								alEqual(alHead(xaBeA64MovXloc(alCons(alSym("mem-simd"), -80), alCons(alSym("gpr"), 8), fr, s0)), []any{[]any{alSym("stur-x"), 8, 29, -80}}),
+								func() any {
+									return alAnd(
+										xaBeA64PcmixRun(c1, fr),
+										func() any {
+											return alAnd(xaBeA64PcmixRun(c2, fr), func() any { return xaBeA64PcmixRun(c3, fr) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
 func xaBeA64Cmp0TstCase(tail any) any {
 	return xaBeA64Peephole(
@@ -38523,6 +38740,7 @@ func xaBeA64PadReloadsRootsP(ir any, lbl any) any {
 func xaBeA64Selftest() any {
 	_tailFrameCheck := xaBeX64TailFrameSelftest(true)
 	_localPeepCheck := func() any { if alTruthy(xaBeA64R5LocalPeepSelftest()) { return true }; return func() any { panic("a64 R5 local peephole selftest failed") }() }()
+	_pcMixedCheck := func() any { if alTruthy(xaBeA64ParcopyMixedSelftest()) { return true }; return func() any { panic("a64 mixed GPR/FP parcopy selftest failed") }() }()
 	_cmp0TstCheck := xaBeA64Cmp0TstSelftest()
 	_r11PeepFail := xaBeA64R11PeepEdgeSelftest()
 	_r11PeepCheck := func() any { if (_r11PeepFail == nil) { return true }; return func() any { panic(alCat("a64 R11 peephole edge selftest failed: ", _r11PeepFail)) }() }()

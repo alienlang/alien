@@ -299,6 +299,71 @@
             (print (cat "FAIL: raw-struct map keys 3-way mismatch: nat=" nat " air-h=" ev-h " air-l=" ev-l))
             nil))))))
 
+;; Verify 3-way (native, AIR-H --check-facts, AIR-L --check-facts) parity for R17 fixes:
+;; same-address raw-f64-struct NaN equal, vec-set/put on raw structs, post-arena h.check lifetime,
+;; and h2l disjoint-kind lowering (map-get/equal/at/nth/car/cdr).
+(def check-emit-air-r17-regress (w comp alien eval-bin) (!io !fs !exec)
+  (let* ((src-path (sh/path-join w "emit_r17_regress.aln"))
+         (h-path (sh/path-join w "emit_r17_regress.h.air"))
+         (l-path (sh/path-join w "emit_r17_regress.l.air"))
+         (nat-bin (sh/path-join w "emit_r17_regress_nat"))
+         (src (string-join
+                (list "(struct Pt (x i64) (y i64))"
+                      "(struct Fp (x f64) (y f64))"
+                      "(def id (x) x)"
+                      "(def eq-pair-str ((p (pair i64 i64))) (equal p \"0123456789ab\"))"
+                      "(def at-pair-0 ((x any)) (at (if nil x (cons 1 2)) 0))"
+                      "(def nth-f64-0 ((x any)) (nth 0 (if nil x (f64 \"inf\"))))"
+                      "(def arena-chk-after ((x any))"
+                      "  (let* ((a (with-arena (make-fp x 3.0)))"
+                      "         (b (make-fp x 1.0)))"
+                      "    (list (fp-y a) (fp-y b))))"
+                      "(def run ()"
+                      "  (let* ((nan (/ 0.0 0.0))"
+                      "         (pnan (id (make-fp nan 1.0)))"
+                      "         (a (with-arena (make-fp nan 3.0)))"
+                      "         (b (make-fp nan 1.0))"
+                      "         (pt (id (make-pt 10 20)))"
+                      "         (pt1 (vec-set pt 1 99))"
+                      "         (pt2 (put pt 2 88))"
+                      "         (pt3 (vec-set pt 1 \"s\"))"
+                      "         (fp (id (make-fp 1.5 2.5)))"
+                      "         (fp1 (vec-set fp 1 9.5))"
+                      "         (fp2 (put fp 2 99)))"
+                      "    (list (equal pnan pnan)"
+                      "          (equal (put (map) 'a pnan) (put (map) 'a pnan))"
+                      "          (fp-y a) (fp-y b)"
+                      "          (arena-chk-after (id 2.0))"
+                      "          (pt-p pt1) (pt-x (id pt1)) (pt-p pt2) (pt-y (id pt2)) (pt-p pt3) (at pt3 1)"
+                      "          (fp-p fp1) (fp-x (id fp1)) (fp-p fp2) (at fp2 2)"
+                      "          (get (map) (f64 \"inf\"))"
+                      "          (equal (f64 \"inf\") \"abc\")"
+                      "          (eq-pair-str (cons 1 2))"
+                      "          (at-pair-0 nil)"
+                      "          (nth-f64-0 nil))))")
+                "\n"))
+         (_w (write-file src-path (cat src "\n")))
+         (eh (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--file" src-path "--out" h-path) ""))
+         (el (sh/exec-cmd (list alien "--compiler" comp "--emit-air-l" "--file" src-path "--out" l-path) ""))
+         (cn (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil src-path nat-bin) "")))
+    (if (or (not (fx= (at eh 0) 0)) (not (fx= (at el 0) 0)) (not (fx= (at cn 0) 0)))
+      (progn
+        (print (cat "FAIL: emit_r17_regress emit/compile failed: " (s/rstrip-nl (cat (at eh 2) (at el 2) (at cn 2)))))
+        nil)
+      (let* ((rn (sh/exec-cmd (list nat-bin "--call" "run") ""))
+             (rh (sh/exec-cmd (list eval-bin "--check-facts" "--file" h-path "--call" "run") ""))
+             (rl (sh/exec-cmd (list eval-bin "--check-facts" "--file" l-path "--call" "run") ""))
+             (nat (s/rstrip-nl (at rn 1)))
+             (ev-h (s/rstrip-nl (at rh 1)))
+             (ev-l (s/rstrip-nl (at rl 1)))
+             (want "(nil nil 3.0 1.0 (3.0 1.0) t 99 t 88 nil \"s\" t 9.5 nil 99 nil nil nil 1 nil)"))
+        (if (and (fx= (at rn 0) 0) (fx= (at rh 0) 0) (fx= (at rl 0) 0)
+                 (equal nat want) (equal ev-h want) (equal ev-l want))
+          t
+          (progn
+            (print (cat "FAIL: emit_r17_regress 3-way mismatch: nat=" nat " air-h=" ev-h " air-l=" ev-l))
+            nil))))))
+
 ;; Return the first 16 differential programs (Tests 1-15 including catch_return_indirect_values).
 (def m2-diff-specs-main ()
   (list
@@ -710,21 +775,18 @@
            nil)
           (t t))))))
 
-;; Verify one optimization-level cell of the trace_mv multiple-value preservation matrix under GC64K. `tuple-over` and
-;; `tuple-under` deliberately return more/fewer values than their `(values ...)` annotation, which Wave-T7 rejects
-;; statically, so both builds pass `--no-typecheck` to keep exercising the runtime guard and trace-wrapper paths.
-(def check-trace-mv-one (w comp alien src-path opt) (!io !fs !exec)
-  (let* ((tr-bin (sh/path-join w (cat "trace_mv" opt)))
-         (un-bin (sh/path-join w (cat "untraced_mv" opt)))
-         (c-tr (sh/exec-cmd (alien-compile-argv alien comp opt (list "--no-typecheck" "--trace" "*") src-path tr-bin) ""))
-         (c-un (sh/exec-cmd (alien-compile-argv alien comp opt (list "--no-typecheck") src-path un-bin) "")))
+;; Verify one optimization-level cell of the trace_mv multiple-value preservation matrix under GC64K.
+(def check-trace-mv-one (w comp alien src-path opt extra-flags exp-out tag) (!io !fs !exec)
+  (let* ((tr-bin (sh/path-join w (cat "trace_mv_" tag opt)))
+         (un-bin (sh/path-join w (cat "untraced_mv_" tag opt)))
+         (c-tr (sh/exec-cmd (alien-compile-argv alien comp opt (append extra-flags (list "--trace" "*")) src-path tr-bin) ""))
+         (c-un (sh/exec-cmd (alien-compile-argv alien comp opt extra-flags src-path un-bin) "")))
     (if (or (not (fx= (at c-tr 0) 0)) (not (fx= (at c-un 0) 0)))
       (progn
-        (print (cat "FAIL: " opt " trace_mv compile failed"))
+        (print (cat "FAIL: " opt " trace_mv (" tag ") compile failed"))
         nil)
       (let* ((r-tr (sh/exec-cmd (list tr-bin "--call" "run" "--gc-size" "65536") ""))
              (r-un (sh/exec-cmd (list un-bin "--call" "run" "--gc-size" "65536") ""))
-             (exp-out "((1 2 3 4 5 6 7 8) (9 nil) (10 nil) (nil nil) (3 nil) (4 nil) (5 nil) (6 nil) (4 7 8) (10 11 nil) (6 7 8))")
              (needle "TRACE {\"fn\":\"eight\",\"args\":\"(1)\",\"ret\":\"1\""))
         (if (or (not (fx= (at r-tr 0) 0))
                 (not (fx= (at r-un 0) 0))
@@ -732,43 +794,74 @@
                 (not (equal (s/rstrip-nl (at r-tr 1)) exp-out))
                 (not (s/contains (at r-tr 2) needle)))
           (progn
-            (print (cat "FAIL: " opt " trace changed multiple-value returns"))
+            (print (cat "FAIL: " opt " trace (" tag ") changed multiple-value returns"))
             nil)
           t)))))
 
-;; Run both (-O1/-O2) trace_mv checks, returning updated pass-cnt or -1 on failure.
+;; Run (-O1/-O2) trace_mv checks for both typechecked exact-arity (values ...) and --no-typecheck runtime over/under forwarding.
 (def run-trace-mv-matrix (w comp alien pass-cnt) (!io !fs !exec)
-  (let* ((src-path (sh/path-join w "trace_mv.aln"))
-         (src (string-join
-                (list "(def eight (x) (values x 2 3 4 5 6 7 8))"
-                      "(def one (x) x)"
-                      "(def empty () (values))"
-                      "(def dispatch (f x) !dyn (if f (f x) x))"
-                      "(def typed-dispatch ((f any) (x i64)) -> i64 !dyn (funcall f x))"
-                      "(def typed-values () -> i64 (values 4 5))"
-                      "(def any-dispatch (f x) -> any !dyn (f x))"
-                      "(def any-values () -> any (values 6 7))"
-                      "(def tuple-over (x) -> (values any any any) (values x 7 8))"
-                      "(def tuple-under (x) -> (values any any any) (values x 11 nil))"
-                      "(def tuple-forward (x) (tuple-over x))"
-                      "(def run () !dyn"
-                      "  (list (bind (a b c d e f g h) (dispatch eight 1) (list a b c d e f g h))"
-                      "        (bind (a b) (dispatch one 9) (list a b))"
-                      "        (bind (a b) (dispatch nil 10) (list a b))"
-                      "        (bind (a b) (empty) (list a b))"
-                      "        (bind (a b) (typed-dispatch eight 3) (list a b))"
-                      "        (bind (a b) (typed-values) (list a b))"
-                      "        (bind (a b) (funcall any-dispatch eight 5) (list a b))"
-                      "        (bind (a b) (any-values) (list a b))"
-                      "        (bind (a b c) (tuple-over 4) (list a b c))"
-                      "        (bind (a b c) (tuple-under 10) (list a b c))"
-                      "        (bind (a b c) (tuple-forward 6) (list a b c))))")
-                "\n"))
-         (_w (write-file src-path (cat src "\n"))))
+  (let* ((typed-path (sh/path-join w "trace_mv_typed.aln"))
+         (typed-src (string-join
+                      (list "(def eight (x) (values x 2 3 4 5 6 7 8))"
+                            "(def one (x) x)"
+                            "(def empty () (values))"
+                            "(def dispatch (f x) !dyn (if f (f x) x))"
+                            "(def typed-dispatch ((f any) (x i64)) -> i64 !dyn (funcall f x))"
+                            "(def typed-values () -> i64 (values 4 5))"
+                            "(def any-dispatch (f x) -> any !dyn (f x))"
+                            "(def any-values () -> any (values 6 7))"
+                            "(def tuple-three (x) -> (values any any any) (values x 7 8))"
+                            "(def tuple-two (x) -> (values any any) (values x 11))"
+                            "(def tuple-forward (x) (tuple-three x))"
+                            "(def run () !dyn"
+                            "  (list (bind (a b c d e f g h) (dispatch eight 1) (list a b c d e f g h))"
+                            "        (bind (a b) (dispatch one 9) (list a b))"
+                            "        (bind (a b) (dispatch nil 10) (list a b))"
+                            "        (bind (a b) (empty) (list a b))"
+                            "        (bind (a b) (typed-dispatch eight 3) (list a b))"
+                            "        (bind (a b) (typed-values) (list a b))"
+                            "        (bind (a b) (funcall any-dispatch eight 5) (list a b))"
+                            "        (bind (a b) (any-values) (list a b))"
+                            "        (bind (a b c) (tuple-three 4) (list a b c))"
+                            "        (bind (a b) (tuple-two 10) (list a b))"
+                            "        (bind (a b c) (tuple-forward 6) (list a b c))))")
+                      "\n"))
+         (typed-exp "((1 2 3 4 5 6 7 8) (9 nil) (10 nil) (nil nil) (3 nil) (4 nil) (5 nil) (6 nil) (4 7 8) (10 11) (6 7 8))")
+         (ntc-path (sh/path-join w "trace_mv.aln"))
+         (ntc-src (string-join
+                    (list "(def eight (x) (values x 2 3 4 5 6 7 8))"
+                          "(def one (x) x)"
+                          "(def empty () (values))"
+                          "(def dispatch (f x) !dyn (if f (f x) x))"
+                          "(def typed-dispatch ((f any) (x i64)) -> i64 !dyn (funcall f x))"
+                          "(def typed-values () -> i64 (values 4 5))"
+                          "(def any-dispatch (f x) -> any !dyn (f x))"
+                          "(def any-values () -> any (values 6 7))"
+                          "(def tuple-over (x) -> (values any any) (values x 7 8))"
+                          "(def tuple-under (x) -> (values any any any) (values x 11))"
+                          "(def tuple-forward (x) (tuple-over x))"
+                          "(def run () !dyn"
+                          "  (list (bind (a b c d e f g h) (dispatch eight 1) (list a b c d e f g h))"
+                          "        (bind (a b) (dispatch one 9) (list a b))"
+                          "        (bind (a b) (dispatch nil 10) (list a b))"
+                          "        (bind (a b) (empty) (list a b))"
+                          "        (bind (a b) (typed-dispatch eight 3) (list a b))"
+                          "        (bind (a b) (typed-values) (list a b))"
+                          "        (bind (a b) (funcall any-dispatch eight 5) (list a b))"
+                          "        (bind (a b) (any-values) (list a b))"
+                          "        (bind (a b c) (tuple-over 4) (list a b c))"
+                          "        (bind (a b c) (tuple-under 10) (list a b c))"
+                          "        (bind (a b c) (tuple-forward 6) (list a b c))))")
+                    "\n"))
+         (ntc-exp "((1 2 3 4 5 6 7 8) (9 nil) (10 nil) (nil nil) (3 nil) (4 nil) (5 nil) (6 nil) (4 7 8) (10 11 nil) (6 7 8))")
+         (_w1 (write-file typed-path (cat typed-src "\n")))
+         (_w2 (write-file ntc-path (cat ntc-src "\n"))))
     (cond
-      ((not (check-trace-mv-one w comp alien src-path "-O1")) -1)
-      ((not (check-trace-mv-one w comp alien src-path "-O2")) -1)
-      (t (fx+ pass-cnt 2)))))
+      ((not (check-trace-mv-one w comp alien typed-path "-O1" nil typed-exp "typed")) -1)
+      ((not (check-trace-mv-one w comp alien typed-path "-O2" nil typed-exp "typed")) -1)
+      ((not (check-trace-mv-one w comp alien ntc-path "-O1" (list "--no-typecheck") ntc-exp "ntc")) -1)
+      ((not (check-trace-mv-one w comp alien ntc-path "-O2" (list "--no-typecheck") ntc-exp "ntc")) -1)
+      (t (fx+ pass-cnt 4)))))
 
 ;; Verify Test 20 (negative CLI flag conflicts) and Test 21 (AIR-L eval edge predicates), returning final count or -1.
 (def check-neg-flags-and-eval-edge (w comp alien eval-bin pass-cnt) (!io !fs !exec)
@@ -820,6 +913,7 @@
            1))
         ((not (check-emit-air w comp alien eval-bin)) 1)
         ((not (check-emit-air-map-keys w comp alien eval-bin)) 1)
+        ((not (check-emit-air-r17-regress w comp alien eval-bin)) 1)
         (t
          (let ((p1 (run-diff-specs w comp alien (m2-diff-specs-main) 0)))
            (cond

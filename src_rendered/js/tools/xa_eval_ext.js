@@ -4005,7 +4005,7 @@ function xaeValidateMatchClauses(cls, genv, isAdt) {
 function xaeEvalMatchClausesD(scrut, cls, lenv, genv, isAdt, d) {
   if ((cls === null)) {
     if (al_truthy(isAdt)) {
-      return xaeRaise("Match failure");
+      return xaeRaiseNonl("Match failure");
     } else {
       return [null, genv];
     }
@@ -7225,7 +7225,7 @@ function xaeDataFieldsLoop(vlow, fields, idx, nf, vtag, genv, pts, tpt) {
       sym("if"),
       chk,
       [sym("__xae_b_vec-ref"), sym("v"), idx],
-      [sym("__xa_b_error"), (vlow + "-" + fstr + ": wrong variant")]
+      [sym("__xa_b_error"), ("ADT accessor tag mismatch: " + vlow + "-" + fstr)]
     ];
     const g1 = xaeEnvDefineGlobal(accsym, xaeMakeCloT([sym("v")], [body], null, genv, String(accsym), null, null, null, [tpt], head(pts)), genv);
     return xaeDataFieldsLoop(vlow, tail(fields), al_wrap((idx + 1n)), nf, vtag, g1, tail(pts), tpt);
@@ -9946,8 +9946,8 @@ xaeDefBRef(xaeBCharCodeAt, "char-code-at", str, idx, len, at);
 function xaeBStringEqAt(args, genv) {
   xaeArity3(args, "string-eq-at");
   const s = xaeExpectStr(head(args), "string-eq-at");
-  const off = xaeExpectInt(head(tail(args)), "string-eq-at");
   const pat = xaeExpectStr(nth(2n, args), "string-eq-at");
+  const off = xaeExpectInt(head(tail(args)), "string-eq-at");
   if (((off < 0n) || (!al_truthy(xaeFix61p(off))))) {
     return null;
   } else {

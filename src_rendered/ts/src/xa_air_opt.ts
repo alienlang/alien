@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 536 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 547 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2469,7 +2469,10 @@ export function xaAirOptHFactsInsts(insts: unknown, i: unknown, n: unknown, fm: 
           ? xaAirOptFmapAddList(fm1p, d0, xaAirOptFmapGet(fm1p, xaAirVOpArg1(head(args))))
           : fm1p
       );
-      const ncarcdr = ((al_truthy(singleDst) &&
+      const isAexit = al_equal(opstr, "h.arena.exit");
+      const nchk = (al_truthy(isAexit) ? xaAirOptFmapEmpty() : chkM);
+      const npreChk2 = ((al_truthy(isAexit) && al_truthy(nhasCe)) ? xaAirOptFmapEmpty() : npreChk);
+      const ncarcdr = (al_truthy(isAexit) ? new Map() : ((al_truthy(singleDst) &&
         stringp(d0) &&
         (al_equal(opstr, "h.car") || al_equal(opstr, "h.cdr")) &&
         pairp(args) &&
@@ -2484,7 +2487,7 @@ export function xaAirOptHFactsInsts(insts: unknown, i: unknown, n: unknown, fm: 
         } else {
           return mapPut(carcdrM, d0, p);
         }
-      })() : carcdrM));
+      })() : carcdrM)));
       const ncint = (
         (stringp(d0) && al_equal(opstr, "h.const") && pairp(args))
           ? (() => {
@@ -2508,7 +2511,7 @@ export function xaAirOptHFactsInsts(insts: unknown, i: unknown, n: unknown, fm: 
         stringp(d0) &&
         pairp(args) &&
         al_truthy(xaAirOptHOpShr1P(head(args), shr1M))) ? xaAirOptPmapPut(shr1M, d0, true) : shr1M));
-      return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, nfm, chkM, xaAirOptHNoteCondSrc(condM, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npreFm, npreChk, nhasCe, cons(nins, acc), (al_truthy(chg) ? chg : (al_truthy(subChg) ? subChg : fchg)));
+      return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, nfm, nchk, xaAirOptHNoteCondSrc(condM, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npreFm, npreChk2, nhasCe, cons(nins, acc), (al_truthy(chg) ? chg : (al_truthy(subChg) ? subChg : fchg)));
     }
   }
 }
@@ -11091,11 +11094,247 @@ export function xaAirOptLFuseDiamondsCore(blocks: unknown, blkidx: unknown, hasH
 }
 
 /**
- * Public AIR-L Entry Points
- * Main AIR-L pipeline: strength reduction, jump threading, CFG/param simplification, availability GVN,
- * consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE, and alloc coalescing.
+ * Kind-Contradicted Guard Folding
+ * Defining instruction of SSA value `vname` from its valtbl block/index, or nil for params and unknown names.
  */
-export function xaAirOptLFn(fn: unknown): unknown {
+export function xaAirOptLKgfDef(vname: unknown, valtbl: unknown, blocks: unknown): unknown {
+  const ve = xaAirVValEntry(vname, valtbl);
+  if ((ve === null)) {
+    return null;
+  } else {
+    const db = nth(3n, ve);
+    const di = nth(4n, ve);
+    if ((numberp(db) && numberp(di) && (db >= 0n) && (di >= 0n) && (db < al_len(blocks)))) {
+      const insts = xaAirBlkInsts(al_vec_ref(blocks, db));
+      if ((di < xaAirVNinsts(insts))) {
+        return xaAirVInstAt(insts, di);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Mnemonic string of an instruction whose op may be a string or a symbol ("" for nil). */
+export function xaAirOptLKgfOp(ins: unknown): unknown {
+  if ((ins === null)) {
+    return "";
+  } else {
+    const op = xaAirInstOp(ins);
+    if (stringp(op)) {
+      return op;
+    } else {
+      return String(op);
+    }
+  }
+}
+
+/** `(var-name . imm)` for a two-operand list holding one SSA var and one `imm-i` in either order, else nil. */
+export function xaAirOptLKgfVarImm(args: unknown): unknown {
+  if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
+    const a = head(args);
+    const b = nth(1n, args);
+    if ((al_eq(xaAirVOpTag(a), sym("var")) && al_eq(xaAirVOpTag(b), sym("imm-i")))) {
+      return cons(xaAirVOpArg1(a), xaAirVOpArg1(b));
+    } else if ((al_eq(xaAirVOpTag(b), sym("var")) && al_eq(xaAirVOpTag(a), sym("imm-i")))) {
+      return cons(xaAirVOpArg1(b), xaAirVOpArg1(a));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Base SSA name of a raw tag-5 header read `(l.load (type i64) x (i -5))`, or nil for any other load. */
+export function xaAirOptLKgfHdrBase(args: unknown): unknown {
+  if ((pairp(args) &&
+    pairp(tail(args)) &&
+    pairp(tail(tail(args))) &&
+    (tail(tail(tail(args))) === null) &&
+    al_eq(xaAirVOpTag(head(args)), sym("imm-type")) &&
+    al_equal(String(xaAirVOpArg1(head(args))), "i64") &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+    al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")) &&
+    al_equal(xaAirVOpArg1(nth(2n, args)), -5n))) {
+    return xaAirVOpArg1(nth(1n, args));
+  } else {
+    return null;
+  }
+}
+
+/** True when integer `x` is one of the subtag codes in `xs`. */
+export function xaAirOptLKgfMemq(x: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(x, head(xs))) {
+    return true;
+  } else {
+    return xaAirOptLKgfMemq(x, tail(xs));
+  }
+}
+
+/**
+ * True when every value admitted by kind spec `spec` (xa-air-h2l-kind-spec, the representation test `h.is`/`h.check`
+ * lower to) fails a guard comparing the masked low tag (`mask` 7) or header subtag (`mask` 248) with `want`. A family
+ * kind admits each of its members: "vec" and "struct" cover subtags 104, 120 and 152 (raw structs pass `vec` checks
+ * and keep their raw subtag through `vec-set`), so a raw-struct predicate on a `vec` value never folds.
+ */
+export function xaAirOptLKgfContraP(spec: unknown, mask: unknown, want: unknown): unknown {
+  if ((!pairp(spec))) {
+    return null;
+  } else if (al_equal(mask, 7n)) {
+    if (al_eq(head(spec), sym("tag"))) {
+      return al_bool((!(al_equal(tail(spec), want))));
+    } else if (al_eq(head(spec), sym("subtags"))) {
+      return al_bool((!(al_equal(want, 5n))));
+    } else if (al_eq(head(spec), sym("word"))) {
+      return al_bool((!(al_equal((tail(spec) & 7n), want))));
+    } else {
+      return null;
+    }
+  } else {
+    return (
+      al_eq(head(spec), sym("subtags")) &&
+      al_bool((!(al_truthy(xaAirOptLKgfMemq(want, tail(spec))))))
+    );
+  }
+}
+
+/**
+ * Static value of branch condition `cname` when it is an H-to-L fast-path guard that the tested value's `kind`
+ * fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
+ * `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
+ */
+export function xaAirOptLKgfCond(cname: unknown, valtbl: unknown, blocks: unknown): unknown {
+  const ci = xaAirOptLKgfDef(cname, valtbl, blocks);
+  const cop = xaAirOptLKgfOp(ci);
+  const isEq = al_equal(cop, "l.eq");
+  if ((!(al_truthy(isEq) || al_equal(cop, "l.ne")))) {
+    return null;
+  } else {
+    const vk = xaAirOptLKgfVarImm(xaAirInstArgs(ci));
+    if ((vk === null)) {
+      return null;
+    } else {
+      const mi = xaAirOptLKgfDef(head(vk), valtbl, blocks);
+      const mk = (al_equal(xaAirOptLKgfOp(mi), "l.and") ? xaAirOptLKgfVarImm(xaAirInstArgs(mi)) : null);
+      const mask = ((mk === null) ? null : tail(mk));
+      const si = (
+        (al_equal(mask, 7n) || al_equal(mask, 248n))
+          ? xaAirOptLKgfDef(head(mk), valtbl, blocks)
+          : null
+      );
+      const sop = xaAirOptLKgfOp(si);
+      const sargs = ((si === null) ? null : xaAirInstArgs(si));
+      const x = ((al_equal(mask, 7n) &&
+        al_equal(sop, "l.val.bits") &&
+        pairp(sargs) &&
+        (tail(sargs) === null) &&
+        al_eq(xaAirVOpTag(head(sargs)), sym("var"))) ? xaAirVOpArg1(head(sargs)) : ((al_equal(mask, 248n) && al_equal(sop, "l.load")) ? xaAirOptLKgfHdrBase(sargs) : null));
+      const kf = ((x === null) ? null : xaAirVChainGetFactLoop(x, "kind", valtbl, blocks, new Map(), 0n));
+      const spec = (((kf === null) || (!stringp(tail(kf)))) ? null : xaAirH2lKindSpec(tail(kf)));
+      const contra = xaAirOptLKgfContraP(spec, mask, tail(vk));
+      if ((!al_truthy(contra))) {
+        return null;
+      } else if (al_truthy(isEq)) {
+        return sym("false");
+      } else {
+        return sym("true");
+      }
+    }
+  }
+}
+
+/** Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds). */
+export function xaAirOptLKgfScan(blocks: unknown, b: unknown, nb: unknown, valtbl: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const term = xaAirBlkTerm(al_vec_ref(blocks, b));
+    const args = (((!(term === null)) && al_equal(String(xaAirTermOp(term)), "br")) ? xaAirTermArgs(term) : null);
+    const cOp = (pairp(args) ? head(args) : null);
+    const cv = (
+      al_eq(xaAirVOpTag(cOp), sym("var"))
+        ? xaAirOptLKgfCond(xaAirVOpArg1(cOp), valtbl, blocks)
+        : null
+    );
+    return xaAirOptLKgfScan(blocks, al_wrap((b + 1n)), nb, valtbl, (
+      (cv === null)
+        ? acc
+        : cons(cons(b, xaAirOptCfoldTerm(term, mapPut(new Map(), xaAirVOpArg1(cOp), cv))), acc)
+    ));
+  }
+}
+
+/** Copies the block vector, replacing the terminator of each block listed in `fm` (a block-index -> term map). */
+export function xaAirOptLKgfRebuild(blocks: unknown, b: unknown, nb: unknown, fm: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const nt = fm.get(b);
+    return xaAirOptLKgfRebuild(blocks, al_wrap((b + 1n)), nb, fm, cons(
+      (
+        (nt === null)
+          ? blk
+          : xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirBlkParams(blk),
+            xaAirBlkInsts(blk),
+            nt,
+            xaAirBlkAttrs(blk)
+          )
+      ),
+      acc
+    ));
+  }
+}
+
+/** Converts a `(block-index . term)` list into a block-index -> term map. */
+export function xaAirOptLKgfPairsMap(fl: unknown, m: unknown): unknown {
+  if ((fl === null)) {
+    return m;
+  } else {
+    return xaAirOptLKgfPairsMap(tail(fl), mapPut(m, head(head(fl)), tail(head(fl))));
+  }
+}
+
+/**
+ * Folds fast-path guards whose tested tag or header subtag contradicts the operand's kind fact into jumps to the
+ * generic path, so statically dead inline fast paths (fixed-offset loads past the known kind's bounds, e.g. `at`
+ * on a map or a symbol-key `get` with an f64 key) are pruned before the AIR verifier sees them. Only contradicted
+ * guards fold, never a passing one, so every surviving path keeps its dynamic checks. A folding function is cleaned
+ * (xa-air-opt-l-cfg-dce) at once, so a guard block left with only its dead test empties into a pass-through the main
+ * pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
+ * threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
+ */
+export function xaAirOptLKindGuardFold(fn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  if ((nb <= 1n)) {
+    return fn;
+  } else {
+    const fl = xaAirOptLKgfScan(blocks, 0n, nb, xaAirFnValtbl(fn), null);
+    if ((fl === null)) {
+      return fn;
+    } else {
+      return xaAirOptLCfgDce(xaAirOptRebuildFn(fn, xaAirOptLKgfRebuild(blocks, 0n, nb, xaAirOptLKgfPairsMap(fl, new Map()), null)));
+    }
+  }
+}
+
+/**
+ * Public AIR-L Entry Points
+ * Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
+ * availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
+ * and alloc coalescing.
+ */
+export function xaAirOptLFn(fn0: unknown): unknown {
+  const fn = xaAirOptLKindGuardFold(fn0);
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);
   const blkidx0 = xaAirFnBlkidx(fn);

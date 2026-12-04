@@ -544,13 +544,13 @@ build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
 | [`newtype`](../lib/macros.aln#L433) | `(newtype Name BaseType [field])` or `(newtype (Name tp...) BaseType [field])` | Top-level macro expanding to a single-field nominal `(struct ... ((field BaseType)))` (default field `val`; unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` for `i64`/`f64`). Rejects field name `p` (collision with `<name>-p`), `_`, and invalid/duplicate type params. Inside `(module ...)`, write `(struct ...)` directly. |
 | [`do-with`](../lib/macros.aln#L454) | `(do-with bind-fn ((v1 e1) ...) body...)` | Haskell-style generic `do`-notation over any binary `bind-fn` (`option-and-then`, `result-and-then`, custom monads). Right-folds bindings into `(bind-fn e (lambda (v) ...))`, maps `_` discards to fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including on empty bindings). Requires a non-empty `body`. |
 
-`let-result` and `let-some` treat `_` as an ordinary lexical binding, just like `let`. In `do-with`, `_` instead discards the payload.
+`let-result` and `let-some` treat `_` as an ordinary lexical binding, just like `let`. In `do-with`, `_` instead discards the payload. For macros with a binding name (such as `if-let`), avoid names already imported unqualified: module resolution runs before macro expansion and can qualify those names. Use `(import result :as r)` or a different local name.
 
 ---
 
 ## 12. Standard Option & Result Libraries ([`lib/result.aln`](../lib/result.aln), [`lib/result_io.aln`](../lib/result_io.aln))
 
-Standard typed error-handling modules imported with `--lib-dir lib`. Effectful wrappers are split into [`lib/result_io.aln`](../lib/result_io.aln). Pure [`result`](../lib/result.aln) imports work under `--caps none`; for `--sandbox` and `--safe-jit`, amalgamate the module source with the program first.
+Standard typed error-handling modules imported with `--lib-dir lib`. Effectful wrappers are split into [`lib/result_io.aln`](../lib/result_io.aln). Pure [`result`](../lib/result.aln) imports work under `--caps none`; for `--sandbox` and `--safe-jit`, amalgamate the module source with the program first. `result` still has gradual parsing helpers, so neither it nor `result_io`, which imports it, passes `--strict-types`.
 
 ```lisp
 (import result)             ; pure: Option, None, Some, Result, Ok, Err, combinators, *-get-opt, from-try, parse-lisp-result
@@ -564,9 +564,9 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 - [`(data (Option a) (None) (Some (val a)))`](../lib/result.aln#L19): exports `Option`, `None`, `Some`, `option-p`, `none-p`, `some-p`, `some-val`.
 - [`(data (Result ok err) (Ok (val ok)) (Err (err err)))`](../lib/result.aln#L22): exports `Result`, `Ok`, `Err`, `result-p`, `ok-p`, `err-p`, `ok-val`, `err-err`.
 
-**Combinators, Safe Container Lookups & Pure Wrappers (`16` exports)**:
+**Combinators, Safe Container Lookups & Pure Wrappers (`17` exports)**:
 
-All 14 generic combinators and container lookups declare explicit function-level type parameters, and the 5 higher-order combinators (`option-map`, `option-and-then`, `result-map`, `result-map-err`, `result-and-then`) are **effect-polymorphic** over `!e`: passing a pure callback instantiates `!e` to `()` (passing `--caps none`), while passing an effectful callback (e.g., `!io`) propagates its capabilities statically to the caller without needing `!dyn`.
+All 15 generic combinators and container lookups declare explicit function-level type parameters. The 6 higher-order combinators (`option-map`, `option-and-then`, `result-map`, `result-map-err`, `result-and-then`, `result-or-else`) are **effect-polymorphic** over `!e`: passing a pure callback instantiates `!e` to `()` (passing `--caps none`), while passing an effectful callback (e.g., `!io`) propagates its capabilities statically to the caller without needing `!dyn`.
 
 | Function | Signature | Cap | Description |
 |---|---|---|---|
@@ -578,14 +578,15 @@ All 14 generic combinators and container lookups declare explicit function-level
 | [`result-map`](../lib/result.aln#L59) | `(def (result-map ok ok2 err !e) ((r (Result ok err)) (f (fn (ok) ok2 !e))) -> (Result ok2 err) !e)` | `!e` *(pure when `f` is pure)* | Apply unary `f` to an `Ok` payload; re-wrap `Err` unchanged. |
 | [`result-map-err`](../lib/result.aln#L65) | `(def (result-map-err ok err err2 !e) ((r (Result ok err)) (f (fn (err) err2 !e))) -> (Result ok err2) !e)` | `!e` *(pure when `f` is pure)* | Apply unary `f` to an `Err` payload; re-wrap `Ok` unchanged. |
 | [`result-and-then`](../lib/result.aln#L71) | `(def (result-and-then ok ok2 err !e) ((r (Result ok err)) (f (fn (ok) (Result ok2 err) !e))) -> (Result ok2 err) !e)` | `!e` *(pure when `f` is pure)* | Chain a `Result`-returning step over `Ok`; short-circuit and re-wrap `Err`. |
-| [`result-to-option`](../lib/result.aln#L77) | `(def (result-to-option ok err) ((r (Result ok err))) -> (Option ok))` | `pure` | Convert `(Ok v)` to `(Some v)` and `(Err _)` to `(None)`. |
-| [`option-to-result`](../lib/result.aln#L83) | `(def (option-to-result a err) ((o (Option a)) (e err)) -> (Result a err))` | `pure` | Convert `(Some v)` to `(Ok v)` and `(None)` to `(Err e)`. |
-| [`map-get-opt`](../lib/result.aln#L91) | `(def (map-get-opt k v) ((m (map k v)) (key k)) -> (Option v))` | `pure` | Safe map lookup returning `(Some val)` when `(map-has m key)` (even if `val` is `nil`), else `(None)`. |
-| [`vec-get-opt`](../lib/result.aln#L97) | `(def (vec-get-opt a) ((v (vec a)) i) -> (Option a))` | `pure` | Safe flat-vector lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-integer index. |
-| [`pvec-get-opt`](../lib/result.aln#L109) | `(def (pvec-get-opt a) ((pv (pvec a)) i) -> (Option a))` | `pure` | Safe `pvec` lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-`pvec` or non-integer index. |
-| [`list-head-opt`](../lib/result.aln#L120) | `(def (list-head-opt a) ((xs (list a))) -> (Option a))` | `pure` | Returns `(Some (car xs))` on pairs (preserving `nil` car), `(None)` on `nil`, errors on non-lists. |
-| [`from-try`](../lib/result.aln#L128) | `(from-try r) -> (Result any str)` | `pure` | Adapt a runtime `#(ok v)` / `#(err msg)` try-vector into `Result` (formats non-string error payloads via `format-sexp`; returns `(Err "from-try: invalid try result")` on malformed input). |
-| [`parse-lisp-result`](../lib/result.aln#L141) | `(parse-lisp-result (src str)) -> (Result any str)` | `pure` | Pure S-expression parser returning `(Ok forms)` or `(Err msg)` via `(from-try (try-parse-lisp src))` without requiring `!try`. |
+| [`result-or-else`](../lib/result.aln#L77) | `(def (result-or-else ok err err2 !e) ((r (Result ok err)) (f (fn (err) (Result ok err2) !e))) -> (Result ok err2) !e)` | `!e` *(pure when `f` is pure)* | Call `f` on `Err` and return its `Result` directly. Preserve the payload of any `Ok`, including `nil`, without calling `f`. |
+| [`result-to-option`](../lib/result.aln#L83) | `(def (result-to-option ok err) ((r (Result ok err))) -> (Option ok))` | `pure` | Convert `(Ok v)` to `(Some v)` and `(Err _)` to `(None)`. |
+| [`option-to-result`](../lib/result.aln#L89) | `(def (option-to-result a err) ((o (Option a)) (e err)) -> (Result a err))` | `pure` | Convert `(Some v)` to `(Ok v)` and `(None)` to `(Err e)`. |
+| [`map-get-opt`](../lib/result.aln#L97) | `(def (map-get-opt k v) ((m (map k v)) (key k)) -> (Option v))` | `pure` | Safe map lookup returning `(Some val)` when `(map-has m key)` (even if `val` is `nil`), else `(None)`. |
+| [`vec-get-opt`](../lib/result.aln#L103) | `(def (vec-get-opt a index) ((v (vec a)) (i index)) -> (Option a))` | `pure` | Safe flat-vector lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-integer index. |
+| [`pvec-get-opt`](../lib/result.aln#L115) | `(def (pvec-get-opt a index) ((pv (pvec a)) (i index)) -> (Option a))` | `pure` | Safe `pvec` lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-`pvec` or non-integer index. |
+| [`list-head-opt`](../lib/result.aln#L126) | `(def (list-head-opt a) ((xs (list a))) -> (Option a))` | `pure` | Returns `(Some (car xs))` on pairs (preserving `nil` car), `(None)` on `nil`, errors on non-lists. |
+| [`from-try`](../lib/result.aln#L134) | `(from-try r) -> (Result any str)` | `pure` | Adapt a runtime `#(ok v)` / `#(err msg)` try-vector into `Result` (formats non-string error payloads via `format-sexp`; returns `(Err "from-try: invalid try result")` on malformed input). |
+| [`parse-lisp-result`](../lib/result.aln#L147) | `(parse-lisp-result (src str)) -> (Result any str)` | `pure` | Pure S-expression parser returning `(Ok forms)` or `(Err msg)` via `(from-try (try-parse-lisp src))` without requiring `!try`. |
 
 ### `result_io` ([`lib/result_io.aln`](../lib/result_io.aln): Effectful `!try` / `!fs` / `!exec` Macros)
 
@@ -597,13 +598,13 @@ All 14 generic combinators and container lookups declare explicit function-level
 | [`try-read-file`](../lib/result_io.aln#L23) *(macro)* | `(try-read-file path)` (`str -> (Result str str)`) | `!fs-ro !try` | Read file contents into `(Ok text)` or `(Err msg)` on I/O failure. |
 | [`try-mmap-file`](../lib/result_io.aln#L29) *(macro)* | `(try-mmap-file path)` (`str -> (Result str str)`) | `!fs-ro !try` | Memory-map a file read-only into `(Ok text)` or `(Err msg)` on failure. |
 | [`try-write-file`](../lib/result_io.aln#L35) *(macro)* | `(try-write-file path data)` (`str str -> (Result bool str)`) | `!fs-rw !try` | Write string `data` to `path`, returning `(Ok t)` or `(Err msg)` on I/O failure. |
-| [`try-sys-exec`](../lib/result_io.aln#L43) *(macro)* | `(try-sys-exec argv stdin-str)` (`(list str) str -> (Result list str)`) | `!exec !try` | Run external command, returning `(Ok (exit-code stdout stderr))` or `(Err msg)` on spawn/argument failure. |
+| [`try-sys-exec`](../lib/result_io.aln#L43) *(macro)* | `(try-sys-exec argv stdin-str)` (`(list str) str -> (Result list str)`) | `!exec !try` | Return `(Ok (exit-code stdout stderr))`, including nonzero exits and failed `execve` (127). Return `(Err msg)` only if `sys-exec` raises. |
 
 ---
 
 ## 13. Opt-in Experimental Package Tier ([`lib/exp/`](../lib/exp/README.md))
 
-The [`lib/exp/`](../lib/exp/README.md) directory provides **12 opt-in experimental modules**: 6 data/protocol/confinement modules (`exp.json`, `exp.path`, `exp.jsonl`, `exp.fs_safe`, `exp.sse`, `exp.jsonrpc`) and 6 scripting modules (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`; full scripting guide and `build/alien-run` reference in [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)).
+The [`lib/exp/`](../lib/exp/README.md) directory provides **12 top-level opt-in experimental modules**: 6 data/protocol/confinement modules (`exp.json`, `exp.path`, `exp.jsonl`, `exp.fs_safe`, `exp.sse`, `exp.jsonrpc`) and 6 scripting modules (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`; full scripting guide and `build/alien-run` reference in [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)).
 
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.

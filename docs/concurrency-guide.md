@@ -58,7 +58,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 
 - **M:N workers**: ACR maps arbitrarily many green actors onto `ALIEN_ACR_WORKERS` OS worker threads (default `max(1, min(online CPUs, 4))`, range `1..64`) using power-of-two-choices spawn placement.
 - **Work-stealing with Dekker idle wakeup**: Idle workers steal runnable actors via non-blocking `cmpxchg` trylocks (`ALIEN_ACR_WORK_STEAL=1`) and wake when a producer enqueues work using Dekker-style synchronization.
-- **Zero-syscall actor resource pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default `16`) recycles actor stacks, Thread Contexts, nurseries, and remembered sets. Workers clear reaped TCs off-stack before reuse.
+- **Zero-syscall actor resource pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default `256`) recycles actor stacks, Thread Contexts, nurseries, and remembered sets. Workers clear reaped TCs off-stack before reuse.
 - **Zero-syscall context switches**:
   - **x86-64**: Runtime-probes `/proc/self/auxv` (`AT_HWCAP2`) for `FSGSBASE`; when supported (`ALIEN_ACR_FSGSBASE=1`, default), switches `GS` with a single `wrgsbase rdx` instruction, falling back automatically to `arch_prctl` on older kernels/CPUs.
   - **AArch64**: Switches the pinned TC register `x28` and mirrors it in `TPIDR_EL0` without syscalls, while preserving AAPCS64 integer and floating-point (`d8..d15`) callee-saves.
@@ -234,7 +234,7 @@ Under `--acr`, the standard library module **`lib/acr_supervisor.aln`** (`(impor
 
 ### Choosing a Supervision Strategy & Sliding Restart Intensity
 
-Pass a strategy symbol, a list of child specs `(list id fn args)`, and restart limits to `start-supervisor-opts`: `(sup/start-supervisor-opts strategy child-specs max-restarts max-seconds)`. The shorter `(sup/start-supervisor strategy child-specs max-restarts)` uses a 60-second window. Both require `!io`, `!actors`, and `!dyn` in the caller.
+Pass a strategy symbol, a list of child specs `(list id fn args)`, and restart limits to `start-supervisor-opts`: `(sup/start-supervisor-opts strategy child-specs max-restarts max-seconds)`. The shorter `(sup/start-supervisor strategy child-specs max-restarts)` uses a 60-second window. A child spec must have exactly three fields, with a callable `fn` and a proper argument list `args`. Invalid specs raise in the caller before any child starts. Both require `!io`, `!actors`, and `!dyn` in the caller.
 
 | Strategy | What Restarts on Child Crash | When to Use |
 |---|---|---|
@@ -614,7 +614,7 @@ Compiled ACR binaries read these settings when the relevant subsystem starts:
 | `ALIEN_ACR_MAX_LIVE` | `1..1000000` | `100000` | Maximum simultaneous live green actors |
 | `ALIEN_ACR_MAX_MBOX` | `1..100000000` | `1000000` | Maximum queued messages per actor mailbox (back-pressure cap) |
 | `ALIEN_ACR_FSGSBASE` | `0..1` | `1` (auto) | Use x86-64 `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present (`0` forces `arch_prctl`) |
-| `ALIEN_ACR_POOL_CAP` | `0..256` | `64` | Per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`0` disables pooling) |
+| `ALIEN_ACR_POOL_CAP` | `0..256` | `256` | Per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`0` disables pooling) |
 | `ALIEN_ACR_WORK_STEAL` | `0..1` | `1` | Enable non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeup |
 | `ALIEN_ACR_DIRTY_WORKERS` | `1..16` | `2` | Bounded dirty I/O OS thread pool size for blocking filesystem builtins |
 

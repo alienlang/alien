@@ -928,6 +928,27 @@
       (assert-true "EXP-2 try-encode-result depth 129 does not throw" (and (eq (at tr3 0) 'ok) (null (car (at tr3 1)))))
       (assert-true "EXP-2 try-encode-error-data depth 129 does not throw" (and (eq (at tr4 0) 'ok) (null (car (at tr4 1)))))))
 
+  ;; R17: duplicate JSON object keys must be rejected with -32700 Parse error to prevent version/method/id smuggling
+  (let* ((dup-ver (rpc/parse-frame "{\"jsonrpc\":\"1.0\",\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+         (dup-meth (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"safe\",\"method\":\"evil\"}"))
+         (dup-id (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"ping\"}"))
+         (dup-esc (rpc/parse-single-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"\\u0069d\":2,\"method\":\"ping\"}"))
+         (dup-nested (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"a\":1,\"a\":2}}"))
+         (dup-disp (rpc/dispatch-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"safe\",\"method\":\"ping\"}" demo-handler))
+         (dup-disp-dec (rpc/parse-single-frame dup-disp)))
+    (assert-false "R17 dup jsonrpc rejected" (car dup-ver))
+    (assert-equal "R17 dup jsonrpc code -32700" -32700 (get (cdr dup-ver) "code"))
+    (assert-false "R17 dup method rejected" (car dup-meth))
+    (assert-equal "R17 dup method code -32700" -32700 (get (cdr dup-meth) "code"))
+    (assert-false "R17 dup id rejected" (car dup-id))
+    (assert-equal "R17 dup id code -32700" -32700 (get (cdr dup-id) "code"))
+    (assert-false "R17 dup escaped id rejected" (car dup-esc))
+    (assert-equal "R17 dup escaped id code -32700" -32700 (get (cdr dup-esc) "code"))
+    (assert-false "R17 dup nested params rejected" (car dup-nested))
+    (assert-equal "R17 dup nested params code -32700" -32700 (get (cdr dup-nested) "code"))
+    (assert-true "R17 dup dispatch returns error frame" (car dup-disp-dec))
+    (assert-equal "R17 dup dispatch code -32700" -32700 (get (get (cdr dup-disp-dec) "error") "code")))
+
   ;; Sanity check valid calls succeed inside xa-try
   (let ((ok-r (xa-try (lambda () (rpc/encode-result 1.5 "ok"))))
         (ok-e (xa-try (lambda () (rpc/encode-error 1 (int "1152921504606846976") "big")))))
