@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 12 Opus-1 (rev-4 R14 MED-1): a nullable `and` result wraps only the primary type of `(values ...)`, so a
+;; let-bound single value narrowed by `if` cannot be destructured as two typed values.
+
+;; Narrows a let-bound `(and c (values ...))` result and binds it as two typed values.
+(def bad ((c bool)) -> i64
+  (let ((r (and c (values 1 "x"))))
+    (if r
+      (bind ((p i64) (q str)) r
+        (fx+ p (len q)))
+      0)))
+
+;; Entrypoint calling bad.
+(def main () -> i64
+  (bad t))

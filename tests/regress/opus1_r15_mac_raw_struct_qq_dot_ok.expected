@@ -1,0 +1,1 @@
+(t nil t (a . #(__struct_pt 1.0 2.0)) nil t (b . #(__struct_ip 3 4)) nil nil (c . #(#(__struct_pt 5.0 6.0) #(__struct_ip 7 8))) nil (f . #((g . #(__struct_pt 2.5 3.5)))) t (d . 1.5) t "ok")

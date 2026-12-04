@@ -1,0 +1,44 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R15 macro parity: an expansion is read as source, so a raw (all-f64/all-i64) struct instance in macro output, in code
+;; or under quote, is the plain vector of its fields in every pipeline (alien-eval used to keep the raw struct, so <S>-p
+;; passed there but failed in compiled code); a boxed struct stays a matching plain vector, and a raw struct passed
+;; between nested macro calls is still genuine during expansion.
+(struct pt (x f64) (y f64))
+(struct ip (a i64) (b i64))
+(struct bx (a i64) (s str))
+
+;; Opaque identity erasing static types so the checks below run on the runtime values.
+(def dyn (x) x)
+
+;; Expands to 1 when its argument is a genuine raw pt at expansion time.
+(defmacro inner (p) (if (pt-p p) 1 0))
+
+;; Hands a genuine raw pt to another macro during expansion.
+(defmacro outer () (list 'inner (make-pt 1.0 2.0)))
+
+;; Emits a raw-f64 struct instance in code position.
+(defmacro mkpt () (make-pt 1.5 2.5))
+
+;; Emits a raw-i64 struct instance in code position.
+(defmacro mkip () (make-ip 3 4))
+
+;; Emits raw struct instances under quote, one nested inside a vector.
+(defmacro qip () (list 'quote (list (make-ip 5 6) (vec (make-pt 7.0 8.0)))))
+
+;; Emits a boxed struct instance, which is a plain tagged vector already.
+(defmacro mkbx () (make-bx 5 "five"))
+
+;; Reads pt-x only from a genuine pt.
+(def safe-x ((v any)) -> f64 (if (pt-p v) (pt-x v) -1.0))
+
+;; Reads ip-b only from a genuine ip.
+(def safe-b ((v any)) -> i64 (if (ip-p v) (ip-b v) -1))
+
+;; Entrypoint collecting predicate results and the emitted values.
+(def main ()
+  (let ((p (dyn (mkpt)))
+        (q (dyn (mkip)))
+        (d (dyn (qip)))
+        (r (dyn (mkbx))))
+    (list (outer) (pt-p p) (ip-p q) (vecp q) (equal q (vec '__struct_ip 3 4)) (ip-p (car d)) (pt-p (vec-ref (cadr d) 0))
+      (bx-p r) (bx-s r) (safe-x p) (safe-b q) (safe-x (make-pt 1.5 2.5)) p q d)))

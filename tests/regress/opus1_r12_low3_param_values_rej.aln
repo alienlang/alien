@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Round 12 Opus-1 (rev-4 R14 LOW-3): a parameter slot holds one value, so a top-level `(values ...)` parameter type is
+;; rejected up front (compiler and `alien-eval`) instead of failing later on a type mismatch.
+
+;; Declares an illegal multi-value parameter type.
+(def bad ((x (values i64 str))) -> i64
+  0)
+
+;; Entrypoint calling bad.
+(def main () -> i64
+  (bad 1))

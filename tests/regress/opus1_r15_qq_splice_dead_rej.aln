@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R15 parity: a depth-0 ,@ outside a list (here the dotted tail of a template) is a static error in every pipeline, even
+;; in a function that never runs (alien-eval used to reject it only when the template was evaluated).
+
+;; Never called; its template splices into a dotted tail.
+(def unused () `(a . ,@(list 1 2)))
+
+;; Entrypoint that would print 1 if the program compiled.
+(def main () 1)

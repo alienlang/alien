@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Round 12 Opus-1 (rev-4 R14 MED-1): generic code over single values, `(values ...)` returns with type parameters in
+;; their slots, multi-value `fn` parameters, and primary truncation of `future`/`and` keep compiling and agree.
+
+;; Returns quotient and remainder as two values.
+(def divmod ((a i64) (b i64)) -> (values i64 i64)
+  (values (/ a b) (mod a b)))
+
+;; Returns its two generic arguments as two values in swapped order.
+(def (swap-vals a b) ((x a) (y b)) -> (values b a)
+  (values y x))
+
+;; Generic thunk caller whose `a` result holds exactly one runtime value.
+(def (app a) ((f (fn () a))) -> a
+  (funcall f))
+
+;; Composes two single-value generic functions into a thunk.
+(def (compose a b) ((f (fn () a)) (g (fn (a) b))) -> (fn () b)
+  (lambda () (funcall g (funcall f))))
+
+;; Generic future constructor over a thunk returning one `a` value.
+(def (mk a) ((f (fn () a))) -> (future a)
+  (future (funcall f)))
+
+;; Destructures a multi-value function parameter's two results.
+(def call-mv ((fnv (fn (i64) (values i64 str)))) -> i64
+  (bind ((a i64) (b str)) (funcall fnv 10)
+    (fx+ a (len b))))
+
+;; Entrypoint exercising each accepted generic and multi-value form.
+(def main ()
+  (let ((g app)
+        (h (compose (lambda () 4) (lambda ((x i64)) -> i64 (fx* x 10))))
+        (fut (future (values 42 "ignored")))
+        (prim (let ((r (and t (values 7 "x")))) (if r (fx+ r 1) 0))))
+    (list
+      (bind ((q i64) (r i64)) (divmod 23 5) (list q r))
+      (bind ((s str) (n i64)) (swap-vals 9 "ok") (list s n))
+      (app (lambda () 5))
+      (funcall g (lambda () "six"))
+      (funcall h)
+      (force (mk (lambda () 8)))
+      (force fut)
+      (call-mv (lambda ((n i64)) -> (values i64 str) (values n "hi")))
+      prim)))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Round 12 Opus-1 (rev-4 R14 LOW-3): a struct field holds one value, so a top-level `(values ...)` field type is rejected
+;; by the compiler and `alien-eval` alike.
+(struct r12-mvfield (f (values i64 str)))
+
+;; Entrypoint returning 0.
+(def main () -> i64
+  0)

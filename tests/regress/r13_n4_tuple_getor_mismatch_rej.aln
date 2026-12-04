@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 13 Neon-4: vec-get-or on a tuple with a constant in-bounds index rejects mismatched default types instead of widening to any.
+
+;; Calls vec-get-or at constant slot 0 (i64) with a string default, claiming str return.
+(def bad ((tup (tuple i64 str))) -> str
+  (vec-get-or tup 0 "oops"))
+
+;; Entrypoint calling bad on a valid tuple.
+(def main () -> str
+  (bad (vec 42 "ok")))

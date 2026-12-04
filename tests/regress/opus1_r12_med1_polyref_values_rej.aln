@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 12 Opus-1 (rev-4 R14 MED-1): a let-bound generic function reference instantiates fresh type variables that
+;; still stand for one value each, so `funcall` cannot bind its `a` to a `(values ...)` shape either.
+
+;; Generic thunk caller whose `a` result holds exactly one runtime value.
+(def (app a) ((f (fn () a))) -> a
+  (funcall f))
+
+;; Calls the generic through a local reference with a multi-value thunk.
+(def bad ()
+  (let ((g app))
+    (bind ((p i64) (q str)) (funcall g (lambda () -> (values i64 str) (values 1 "xy")))
+      (list p q (len q)))))
+
+;; Entrypoint calling bad.
+(def main ()
+  (bad))

@@ -1,0 +1,88 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Round 13 Neon-4: parity check for raw/boxed struct <S>-p subtag disjointness, 1-elem cond + else/otherwise,
+;; (future (values ...)) primary truncation, tuple vec-get-or, (pvec any) updates, and (? (fn/tuple)) checking.
+(struct r13-rawf (x f64) (y f64))
+(struct r13-rawi (x i64) (y i64))
+(struct r13-box (a i64) (b str))
+
+;; Opaque identity to defeat constant folding when probing dynamic predicate checks.
+(def dyn-id (x)
+  x)
+
+;; Safely narrows an opaque value with r13-rawf-p before reading raw f64 fields.
+(def use-rawf (v) -> f64
+  (if (r13-rawf-p v) (f64+ (r13-rawf-x v) (r13-rawf-y v)) -1.0))
+
+;; Safely narrows an opaque value with r13-rawi-p before reading raw i64 fields.
+(def use-rawi (v) -> i64
+  (if (r13-rawi-p v) (fx+ (r13-rawi-x v) (r13-rawi-y v)) -1))
+
+;; Uses generated raw-struct predicates inside nullable flow-sensitive narrowing.
+(def use-opt-rawf ((v (? r13-rawf))) -> f64
+  (if (r13-rawf-p v) (r13-rawf-x v) -2.0))
+
+;; Uses generated boxed-struct predicate inside nullable flow-sensitive narrowing.
+(def use-opt-box ((v (? r13-box))) -> i64
+  (if (r13-box-p v) (r13-box-a v) -3))
+
+;; Exercises 1-element cond clauses and shadowed t with else/otherwise catch-all arms.
+(def cond-cases ((x (? i64)) (t (? i64))) -> (list any)
+  (list
+    (cond (x) (t 0) (else -1))
+    (cond (nil) (x) (otherwise 99))
+    (cond ((null t) 0) (else (fx+ t 1)))
+    (cond ((null t) 0) (otherwise (fx+ t 2)))
+    (cond (nil nil) (else))))
+
+;; Exercises (future (values ...)) primary truncation alongside fn returning (values ...).
+(def future-and-mv ((fnv (fn (i64) (values i64 str)))) -> (list i64)
+  (let ((fut (future (values 42 "ignored"))))
+    (bind ((a i64) (b str)) (funcall fnv 10)
+      (list (fx+ (force fut) 1) (fx+ a (len b))))))
+
+;; Exercises constant in-bounds, negative, and OOB vec-get-or on a tuple.
+(def tuple-getors ((tup (tuple i64 str))) -> (list any)
+  (list
+    (vec-get-or tup 0 99)
+    (vec-get-or tup 0 nil)
+    (vec-get-or tup -1 "fallback")
+    (vec-get-or tup 9 77)))
+
+;; Exercises heterogeneous pvec-push and pvec-set on an explicit (pvec any).
+(def pvec-any-mix () -> (list any)
+  (let* (((pv0 (pvec any)) (pvec-empty))
+         (pv1 (pvec-push pv0 nil))
+         (pv2 (pvec-push pv1 42))
+         (pv3 (pvec-set pv2 0 "hi")))
+    (list (pvec-ref pv3 0) (pvec-ref pv3 1))))
+
+;; Exercises bidirectional checking under (? (fn ...)) and (? (tuple ...)).
+(def opt-bidir ((c bool)) -> i64
+  (let* (((f1 (? (fn (i64) i64))) (if c (lambda (x) (fx+ x 1)) nil))
+         ((f2 (fn (i64) i64)) (or (if nil (lambda (x) (fx+ x 1)) nil) (lambda (x) (fx* x 2))))
+         ((tp (? (tuple (fn (i64) i64) str))) (if c (vec (lambda (x) (fx+ x 10)) "ten") nil)))
+    (fx+ (if f1 (funcall f1 5) -1)
+      (fx+ (funcall f2 5)
+        (if tp (funcall (at tp 0) 5) -1)))))
+
+;; Entrypoint running all Wave-T7 soundness parity checks.
+(def main ()
+  (let ((rf (make-r13-rawf 1.5 2.5))
+        (ri (make-r13-rawi 10 20))
+        (bx (make-r13-box 7 "ok"))
+        (frf (dyn-id (vec '__struct_r13-rawf "bad" "vec")))
+        (fri (dyn-id (vec '__struct_r13-rawi "bad" "vec"))))
+    (list
+      (r13-rawf-p rf) (r13-rawf-p frf) (r13-rawf-p ri)
+      (r13-rawi-p ri) (r13-rawi-p fri) (r13-rawi-p rf)
+      (r13-box-p bx) (r13-box-p rf) (r13-box-p ri)
+      (use-rawf rf) (use-rawf frf)
+      (use-rawi ri) (use-rawi fri)
+      (use-opt-rawf rf) (use-opt-rawf nil)
+      (use-opt-box bx) (use-opt-box nil)
+      (cond-cases 5 10)
+      (cond-cases nil nil)
+      (future-and-mv (lambda ((n i64)) -> (values i64 str) (values n "hi")))
+      (tuple-getors (vec 42 "ok"))
+      (pvec-any-mix)
+      (opt-bidir t))))

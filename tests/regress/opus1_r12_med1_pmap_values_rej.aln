@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 12 Opus-1 (rev-4 R14 MED-1): builtin polymorphic element variables stand for one value, so `pmap-vec` with a
+;; multi-value mapper cannot produce a `(vec (values i64 str))` whose elements look like two values.
+
+;; Binds two typed values from one element of a parallel-mapped vector.
+(def bad ()
+  (let ((r (pmap-vec (lambda ((x i64)) -> (values i64 str) (values x "s")) (vec 1 2))))
+    (bind ((p i64) (q str)) (vec-ref r 0)
+      (list p q (len q)))))
+
+;; Entrypoint calling bad.
+(def main ()
+  (bad))

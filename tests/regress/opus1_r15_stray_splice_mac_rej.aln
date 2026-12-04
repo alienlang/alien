@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R15 parity: a macro that emits unquote-splicing outside quasiquote, even in a dead branch, is rejected with the
+;; compiler's wording in every pipeline.
+
+;; Emits (if nil (unquote-splicing (list 1)) 2).
+(defmacro m () (list 'if nil (list 'unquote-splicing '(list 1)) 2))
+
+;; Entrypoint expanding the macro.
+(def main () (m))

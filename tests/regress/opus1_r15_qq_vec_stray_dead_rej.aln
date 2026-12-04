@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R15 rev-1 R29 MED-1: a stray unquote inside an unquote hole of a quasiquoted vector `#(...)` is a static error in
+;; every pipeline, even in dead code.
+
+;; Never called; its quasiquoted vector hole holds a stray unquote in a dead branch.
+(def unused () `#(,(if nil ,boom 0)))
+
+;; Entrypoint that would print 1 if the program compiled.
+(def main () 1)

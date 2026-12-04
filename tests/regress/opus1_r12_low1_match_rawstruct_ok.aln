@@ -1,0 +1,71 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Round 12 Opus-1 (rev-4 R14 LOW-1): `match` struct patterns are as subtag-exact as the generated `<S>-p` predicates,
+;; so a forged plain vector never matches a raw-f64/raw-i64 struct pattern while genuine structs still match exhaustively.
+(struct r12-rawf (x f64) (y f64))
+(struct r12-rawi (x i64) (y i64))
+(struct r12-box (a i64) (b str))
+(struct (r12-gbox t0) (v t0))
+
+;; Opaque identity that hides forged vectors from constant folding.
+(def dyn-id (x)
+  x)
+
+;; Classifies an opaque value with raw, boxed, and catch-all struct patterns.
+(def classify (v)
+  (match v
+    ((r12-rawf x y) (list 'rawf x y))
+    ((r12-rawi x y) (list 'rawi x y))
+    ((r12-box a b) (list 'box a b))
+    (_ 'none)))
+
+;; Matches a nullable raw-f64 struct, narrowing the scrutinee in the struct arm.
+(def opt-rawf ((v (? r12-rawf))) -> f64
+  (match v
+    ((r12-rawf x y) (f64+ x y))
+    (_ -1.0)))
+
+;; Matches a nullable boxed struct, narrowing the scrutinee in the struct arm.
+(def opt-box ((v (? r12-box))) -> i64
+  (match v
+    ((r12-box a b) (fx+ a (len b)))
+    (_ -2)))
+
+;; Exhaustive raw-f64 struct match without a default arm on a typed parameter.
+(def sum-rawf ((p r12-rawf)) -> f64
+  (match p
+    ((r12-rawf x y) (f64+ x y))))
+
+;; Exhaustive raw-i64 struct match without a default arm on a typed parameter.
+(def sum-rawi ((p r12-rawi)) -> i64
+  (match p
+    ((r12-rawi x y) (fx+ x y))))
+
+;; Exhaustive boxed struct match without a default arm on a typed parameter.
+(def box-len ((p r12-box)) -> i64
+  (match p
+    ((r12-box a b) (fx+ a (len b)))))
+
+;; Exhaustive generic struct match without a default arm on a typed parameter.
+(def (gbox-get t0) ((g (r12-gbox t0))) -> t0
+  (match g
+    ((r12-gbox v) v)))
+
+;; Entrypoint comparing genuine structs against forged look-alike vectors.
+(def main ()
+  (list
+    (classify (make-r12-rawf 1.5 2.5))
+    (classify (make-r12-rawi 1 2))
+    (classify (make-r12-box 3 "s"))
+    (classify (dyn-id (vec '__struct_r12-rawf "bad" "vec")))
+    (classify (dyn-id (vec '__struct_r12-rawi "bad" "vec")))
+    (classify (dyn-id (vec '__struct_r12-rawf 1.5 2.5)))
+    (classify (dyn-id (vec '__struct_r12-box 4 "x")))
+    (classify 5)
+    (opt-rawf (make-r12-rawf 1.0 2.0))
+    (opt-rawf nil)
+    (opt-box (make-r12-box 7 "ab"))
+    (opt-box nil)
+    (sum-rawf (make-r12-rawf 0.5 0.25))
+    (sum-rawi (make-r12-rawi 40 2))
+    (box-len (make-r12-box 1 "xyz"))
+    (gbox-get (make-r12-gbox "gen"))))

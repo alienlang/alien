@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 12 Opus-1 (rev-4 R14 MED-1): `(future a)` over a type parameter holds one value, so `mk` cannot type a
+;; forced multi-value thunk result as `(values i64 str)`.
+
+;; Generic future constructor over a thunk returning one `a` value.
+(def (mk a) ((f (fn () a))) -> (future a)
+  (future (funcall f)))
+
+;; Binds two typed values from a forced single-value future (the second slot would be nil at runtime).
+(def bad ()
+  (bind ((p i64) (q str)) (force (mk (lambda () -> (values i64 str) (values 1 "xy"))))
+    (list p q (len q))))
+
+;; Entrypoint calling bad.
+(def main ()
+  (bad))

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 13 Neon-4: 1-element default cond clause (else) returns bool t, not nil.
+
+;; Attempts to return (else) where i64 is expected.
+(def bad () -> i64
+  (cond
+    (else)))
+
+;; Entrypoint calling bad.
+(def main () -> i64
+  (bad))

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 13 Neon-4: numberp is integer-only and must not narrow (? f64) else-branch to nil.
+
+;; Attempts to return (? f64) as (list i64) in the else branch of numberp.
+(def bad ((x (? f64))) -> (list i64)
+  (if (numberp x) nil x))
+
+;; Entrypoint calling bad with an f64 value.
+(def main () -> (list i64)
+  (bad 1.5))

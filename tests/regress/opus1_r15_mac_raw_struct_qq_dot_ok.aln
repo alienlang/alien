@@ -1,0 +1,38 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R15 rev-1 R29 MED-2: macro-emitted improper dotted tails under quasiquote normalize raw structs and vectors holding
+;; raw structs into plain vectors with bare f64 fields in every pipeline, while preserving bare f64 and boxed-struct tails.
+(struct pt (x f64) (y f64))
+(struct ip (a i64) (b i64))
+(struct bx (a i64) (s str))
+
+;; Opaque identity erasing static types so predicates inspect runtime values.
+(def dyn (x) x)
+
+;; Emits a quasiquoted dotted pair whose tail is a raw-f64 struct.
+(defmacro m-pt () (list 'quasiquote (cons 'a (make-pt 1.0 2.0))))
+
+;; Emits a quasiquoted dotted pair whose tail is a raw-i64 struct.
+(defmacro m-ip () (list 'quasiquote (cons 'b (make-ip 3 4))))
+
+;; Emits a quasiquoted dotted pair whose tail is a vector holding raw structs.
+(defmacro m-vec () (list 'quasiquote (cons 'c (vec (make-pt 5.0 6.0) (make-ip 7 8)))))
+
+;; Emits a quasiquoted dotted pair whose tail is a vector holding a dotted pair with a raw struct.
+(defmacro m-nest () (list 'quasiquote (cons 'f (vec (cons 'g (make-pt 2.5 3.5))))))
+
+;; Emits a quasiquoted dotted pair whose tail is a bare f64 literal.
+(defmacro m-f64 () (list 'quasiquote (cons 'd 1.5)))
+
+;; Emits a quasiquoted dotted pair whose tail is a boxed struct.
+(defmacro m-bx () (list 'quasiquote (cons 'e (make-bx 9 "ok"))))
+
+;; Entrypoint checking predicate and structural parity across all dotted-tail shapes.
+(def main ()
+  (let ((r1 (dyn (m-pt)))
+        (r2 (dyn (m-ip)))
+        (r3 (dyn (m-vec)))
+        (r4 (dyn (m-nest)))
+        (r5 (dyn (m-f64)))
+        (r6 (dyn (m-bx))))
+    (list (pairp r1) (pt-p (cdr r1)) (vecp (cdr r1)) r1 (ip-p (cdr r2)) (vecp (cdr r2)) r2 (pt-p (at (cdr r3) 0))
+      (ip-p (at (cdr r3) 1)) r3 (pt-p (cdr (at (cdr r4) 0))) r4 (f64p (cdr r5)) r5 (bx-p (cdr r6)) (bx-s (cdr r6)))))

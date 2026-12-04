@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Round 12 Opus-1 (rev-4 R14 LOW-3): `(values ...)` stays legal in every return position (a `def` return type, directly
+;; or via an alias, a `lambda` return type, and the return slot of a `fn` parameter type) after the slot rejection.
+(type r12-mv (values i64 str))
+
+;; Returns two values through an alias of a `(values ...)` return type.
+(def two ((x i64)) -> r12-mv
+  (values x "ab"))
+
+;; Destructures the two results of a multi-value function parameter.
+(def use-fn ((f (fn (i64) (values i64 str))) (x i64)) -> i64
+  (bind ((a i64) (b str)) (funcall f x)
+    (fx+ a (len b))))
+
+;; Entrypoint exercising every accepted multi-value return position.
+(def main ()
+  (list
+    (bind ((a i64) (b str)) (two 5) (list a b))
+    (use-fn two 1)
+    (use-fn (lambda ((y i64)) -> (values i64 str) (values (fx* y 10) "c")) 2)))

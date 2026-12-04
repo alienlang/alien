@@ -1,0 +1,1 @@
+COMPILE-ERROR: bind/mv-let expected 2 values, got single value i64

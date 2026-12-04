@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 12 Opus-1 (rev-4 R14 MED-1): a declared type parameter never stands for a `(values ...)` shape, so `app`
+;; cannot smuggle a nil second value typed `str` out of its single-valued generic result.
+
+;; Generic thunk caller whose `a` result holds exactly one runtime value.
+(def (app a) ((f (fn () a))) -> a
+  (funcall f))
+
+;; Binds two typed values from a single-valued generic call (the second slot would be nil at runtime).
+(def bad ()
+  (bind ((p i64) (q str)) (app (lambda () -> (values i64 str) (values 1 "xy")))
+    (list p q (len q))))
+
+;; Entrypoint calling bad.
+(def main ()
+  (bad))

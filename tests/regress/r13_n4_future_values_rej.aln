@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Round 13 Neon-4: (future (values ...)) truncates to the primary value, so bind on (force f) must reject multi-arity.
+
+;; Forces a future over a multi-value expression into a 2-variable bind.
+(def bad () -> i64
+  (let ((fut (future (values 1 2))))
+    (bind ((a i64) (b i64)) (force fut)
+      (fx+ a b))))
+
+;; Entrypoint calling bad.
+(def main () -> i64
+  (bad))

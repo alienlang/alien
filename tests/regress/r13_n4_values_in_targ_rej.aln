@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Round 13 Neon-4: (values ...) is rejected inside non-return type arguments such as (future (values ...)).
+
+;; Declares an illegal values type inside a future parameter annotation.
+(def bad ((x (future (values i64 str)))) -> i64
+  0)
+
+;; Entrypoint returning 0.
+(def main () -> i64
+  0)

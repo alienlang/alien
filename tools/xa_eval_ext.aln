@@ -2536,17 +2536,17 @@
 (def xae-validate-type-expr-bangs-in (texpr allow-bang)
   (cond
     ((null texpr)
-     (if allow-bang t (xae-raise "Type error: invalid type argument nil")))
+     (if (eq allow-bang t) t (xae-raise "Type error: invalid type argument nil")))
     ((symbolp texpr)
      (let ((s (string-downcase (str texpr))))
        (cond
          ((xae-sym-bang-p texpr)
-          (if allow-bang
+          (if (eq allow-bang t)
             (progn (xae-check-bang-type texpr) t)
             (xae-raise "Type error: uniqueness annotation ! is only allowed at top level")))
          ((or (equal s "?") (equal s "tuple"))
           (xae-raise (cat "Type error: invalid type expression " s)))
-         ((not allow-bang)
+         ((not (eq allow-bang t))
           (if (or (equal s "values") (equal s "struct") (equal s "data") (equal s "type")
                   (equal s "module") (equal s "import") (equal s "_") (equal s "nil") (equal s "t"))
             (xae-raise (cat "Type error: invalid type argument " s))
@@ -2560,7 +2560,7 @@
               (s (if isb (xae-check-bang-type hd) (string-downcase (str hd))))
               (n (xae-proper-list-len-loop args 0)))
          (cond
-           ((and isb (not allow-bang))
+           ((and isb (not (eq allow-bang t)))
             (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
            ((and isb (equal s "vec"))
             (if (not (fx= n 1))
@@ -2580,9 +2580,16 @@
             (if (not (fx= n 2))
               (xae-raise (cat "Type error: " s " expects 2 type arguments"))
               (xae-validate-type-expr-list args nil)))
-           ((or (equal s "values") (equal s "tuple"))
+           ((equal s "values")
+            (cond
+              ((null allow-bang)
+               (xae-raise (cat "Type error: (values ...) is only allowed as a return type, got " (xae-format-sexp texpr))))
+              ((fx< n 1)
+               (xae-raise "Type error: values expects at least 1 type argument"))
+              (t (xae-validate-type-expr-list args nil))))
+           ((equal s "tuple")
             (if (fx< n 1)
-              (xae-raise (cat "Type error: " s " expects at least 1 type argument"))
+              (xae-raise "Type error: tuple expects at least 1 type argument")
               (xae-validate-type-expr-list args nil)))
            ((equal s "struct")
             (if (or (not (fx= n 1)) (not (symbolp (car args))) (null (car args)))
@@ -2594,7 +2601,7 @@
               (xae-raise (cat "Type error: invalid " s " type specifier"))
               (progn
                 (xae-validate-type-expr-list (car args) nil)
-                (xae-validate-type-expr-bangs-in (cadr args) nil)
+                (xae-validate-type-expr-bangs-in (cadr args) 'fnret)
                 (if (fx= n 3)
                   (xae-validate-fn-eff-shape (nth 2 args))
                   t))))
@@ -2602,7 +2609,7 @@
             (xae-validate-type-expr-list args nil))))
        (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr)))))
     (t
-     (if allow-bang
+     (if (eq allow-bang t)
        (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr)))
        (xae-raise (cat "Type error: invalid type argument " (xae-format-sexp texpr)))))))
 
@@ -2883,9 +2890,16 @@
             (if (not (fx= n 2))
               (xae-raise (cat "Type error: " s " expects 2 type arguments"))
               (xae-validate-type-list args smap tpset effset t)))
-           ((or (equal s "values") (equal s "tuple"))
+           ((equal s "values")
+            (cond
+              ((eq intarg t)
+               (xae-raise (cat "Type error: (values ...) is only allowed as a return type, got " (xae-format-sexp texpr))))
+              ((fx< n 1)
+               (xae-raise "Type error: values expects at least 1 type argument"))
+              (t (xae-validate-type-list args smap tpset effset t))))
+           ((equal s "tuple")
             (if (fx< n 1)
-              (xae-raise (cat "Type error: " s " expects at least 1 type argument"))
+              (xae-raise "Type error: tuple expects at least 1 type argument")
               (xae-validate-type-list args smap tpset effset t)))
            ((equal s "struct")
             (if (or (not (fx= n 1)) (not (symbolp (car args))) (null (car args)))
@@ -2897,7 +2911,7 @@
               (xae-raise (cat "Type error: invalid " s " type specifier"))
               (progn
                 (xae-validate-type-list (car args) smap tpset effset t)
-                (xae-validate-type-expr (cadr args) smap tpset effset t)
+                (xae-validate-type-expr (cadr args) smap tpset effset 'fnret)
                 (if (fx= n 3)
                   (xae-validate-fn-eff (nth 2 args) effset)
                   t))))
@@ -3024,6 +3038,13 @@
       (xae-validate-type-expr et smap tpset effset nil)
       et)))
 
+;; Rejects an alias-expanded top-level `(values ...)` type in a parameter, binding, binder, or field annotation (a slot
+;; holds exactly one value) with the compiler's `xa-chk-not-values-type` message; returns `et` otherwise.
+(def xae-chk-not-values-type (et)
+  (if (and (pairp et) (symbolp (car et)) (equal (string-downcase (str (car et))) "values"))
+    (xae-raise (cat "Type error: (values ...) is only allowed as a return type, got " (xae-format-sexp et)))
+    et))
+
 ;; Validates and expands a lambda/bind type annotation while rejecting top-level ! uniqueness annotations (directly or via alias).
 (def xae-validate-type-nobang (texpr smap tpset effset)
   (if (xae-type-has-top-bang-p texpr)
@@ -3083,7 +3104,7 @@
       (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
         (let ((lhs (car b)))
           (if (and (pairp lhs) (symbolp (car lhs)) (pairp (cdr lhs)) (null (cddr lhs)))
-            (xae-validate-and-expand-type (cadr lhs) smap tpset effset)
+            (xae-chk-not-values-type (xae-validate-and-expand-type (cadr lhs) smap tpset effset))
             t)
           (xae-validate-expr-types (cadr b) smap tpset effset))
         t)
@@ -3432,7 +3453,7 @@
          ((symbolp p) (xae-strip-param-types-loop (cdr xs) who smap tpset (cons p acc)))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (null (cddr p)))
           (progn
-            (xae-validate-and-expand-type (cadr p) smap tpset (map))
+            (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset (map)))
             (xae-strip-param-types-loop (cdr xs) who smap tpset (cons (car p) acc))))
          (t
           (xae-raise (cat who " expects symbol or (name type), got " (xae-format-sexp p)))))))
@@ -3453,10 +3474,10 @@
          ((symbolp p)
           (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons p pacc) racc))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (null (cddr p)))
-          (xae-validate-and-expand-type (cadr p) smap tpset effset)
+          (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset effset))
           (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons (car p) pacc) racc))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (pairp (cddr p)) (null (cdr (cddr p))))
-          (xae-validate-and-expand-type (cadr p) smap tpset effset)
+          (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset effset))
           (xae-parse-params-with-reqs-loop (cdr xs) who smap tpset effset (cons (car p) pacc) (cons (nth 2 p) racc)))
          ((and (pairp p) (not (xae-proper-list-p p)))
           (xae-raise "Malformed expression: improper argument list"))
@@ -3481,7 +3502,7 @@
             (if (has seen key)
               (xae-raise (cat "Duplicate " (if (equal who "lambda") "parameter " "variable ") (str nm) " in " who))
               (progn
-                (xae-validate-type-nobang (cadr p) smap tpset effset)
+                (xae-chk-not-values-type (xae-validate-type-nobang (cadr p) smap tpset effset))
                 (xae-parse-lambda-bind-params-loop (cdr xs) who smap tpset effset (put seen key t) (cons nm acc))))))
          (t
           (xae-raise (cat who " expects symbol or (name type), got " (xae-format-sexp p)))))))
@@ -4678,9 +4699,9 @@
            (values v (xae-unsync-depth genv g-sync ng1))))
        (xae-raise "quasiquote expects 1 arg")))
     (unquote
-     (xae-raise "unquote (,) outside quasiquote"))
+     (xae-raise "Syntax error: unquote outside quasiquote"))
     (unquote-splicing
-     (xae-raise "unquote-splicing (,@) outside quasiquote"))
+     (xae-raise "Syntax error: unquote-splicing outside quasiquote"))
     (->>
      (cond
        ((or (not (pairp args)) (not (xae-proper-list-p args)))
@@ -10218,13 +10239,14 @@
 
 ;; Normalize f64 literals in code position -> (quote <f64>) before macro expansion
 ;; (matching the compiler's xa-norm-vec-lits AST view while keeping vecp as vecp).
-;; Iteratively scans an AST to check whether any f64 literal is present before running normalization.
+;; Iteratively scans an AST for an f64 literal or a raw-struct instance (both need the normalization pass).
 (def xae-nfl-has-f64 (stk)
   (if (null stk)
     nil
     (let ((x (car stk)))
       (cond
         ((pairp x) (xae-nfl-has-f64 (cons (car x) (cons (cdr x) (cdr stk)))))
+        ((xae-raw-struct-p x) t)
         ((vecp x) (xae-nfl-has-f64 (xae-push-vec-work x (fx- (len x) 1) (cdr stk))))
         ((f64p x) t)
         (t (xae-nfl-has-f64 (cdr stk)))))))
@@ -10296,25 +10318,30 @@
     ((equal hn "__xa_vec_lit") (list 4 4 4))
     (t (list 1 1 1))))
 
-;; Expands a pair node into child work items and a reconstruction frame on the iterative f64-literal normalizer stack.
+;; Expands a pair node into child work items and a reconstruction frame on the iterative f64-literal normalizer stack,
+;; also normalizing improper dotted tails that are raw structs or vectors containing raw structs/f64s in mode 4.
 (def xae-nfl-visit-pair (kind x stk vals)
   (let* ((n (xae-nfl-list-len x 0))
          (tl (xae-nfl-list-tail x))
          (hn (if (symbolp (car x)) (string-downcase (str (car x))) ""))
          (md (xae-nfl-modes kind hn))
+         (vtl (or (xae-raw-struct-p tl) (and (vecp tl) (xae-nfl-has-f64 (list tl)))))
          (stk1 (if (and (not (null tl))
                         (or (fx= kind 4)
+                            vtl
                             (and (fx= kind 6) (f64p tl))))
-                 (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
+                 (cons (cons (if vtl 4 (nth 2 md)) tl) (cons (cons 7 n) stk))
                  (cons (cons 2 (cons n tl)) stk))))
     (xae-nfl-loop
       (xae-nfl-pk3 (xae-nfl-rev-kids x nil) (fx- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
       vals)))
 
-;; Dispatches a single node (pair, vector, f64, or other atom) during iterative f64-literal normalization.
+;; Dispatches a single node (pair, vector, f64, or other atom) during iterative f64-literal normalization. A raw-struct
+;; instance in code becomes the plain vector of its fields, as the compiler's xa-norm-vec-lits reads any vector value.
 (def xae-nfl-visit (kind x stk vals)
   (cond
     ((pairp x) (xae-nfl-visit-pair kind x stk vals))
+    ((xae-raw-struct-p x) (xae-nfl-visit kind (xae-raw-struct-inner x) stk vals))
     ((vecp x)
      (let ((n (len x)))
        (xae-nfl-loop (xae-nfl-push-vec-elems x (fx- n 1) (xae-nfl-vec-mode kind) (cons (cons 3 n) stk)) vals)))
@@ -10340,7 +10367,7 @@
            (xae-nfl-loop (cdr stk) (cons (car pr) (cdr pr)))))
         (t (xae-nfl-visit kind x (cdr stk) vals))))))
 
-;; Fast-path entry normalizing code-position f64 literals only when the program actually contains an f64 value.
+;; Fast-path entry normalizing code-position f64 literals (and raw structs) only when the program contains one.
 (def xae-norm-f64-lits (forms)
   (if (xae-nfl-has-f64 (list forms))
     (xae-nfl-loop (list (cons 1 forms)) nil)
@@ -11264,7 +11291,8 @@
     t))
 
 ;; Walks one expression in the compiler macro pass's order: every match/recv-match is validated after its scrutinee,
-;; guards and bodies, typed let binders before their initializers; quoted data and quasiquote templates are skipped.
+;; guards and bodies, typed let binders before their initializers, and a stray unquote is rejected as in
+;; xa-mac-rw-eval; quoted data and quasiquote templates are skipped.
 (def xae-smv-walk (e ctx)
   (if (not (pairp e))
     t
@@ -11284,6 +11312,8 @@
                  (xae-smv-walk-list (cdr args) ctx))
                t))
             ((equal hn "quasiquote") (if (pairp args) (xae-smv-walk-qq (car args) 0 ctx) t))
+            ((equal hn "unquote") (xae-raise "Syntax error: unquote outside quasiquote"))
+            ((equal hn "unquote-splicing") (xae-raise "Syntax error: unquote-splicing outside quasiquote"))
             ((equal hn "cond") (xae-smv-walk-cond args ctx))
             ((equal hn "lambda") (xae-smv-walk-list (xae-smv-lambda-body args) ctx))
             ((or (equal hn "mv-let") (equal hn "bind") (equal hn "__xa_setq"))
@@ -11365,19 +11395,58 @@
       (xae-smv-walk-bnd-inits (cdr bnds) ctx))
     t))
 
-;; Walks the depth-0 unquote holes of a quasiquote template (the template itself is data).
+;; Walks each element of a quasiquoted vector `#(...)` at nesting `depth`, handling depth-0 `,@` splices as in
+;; `xae-eval-qq-vec-loop` and `xa-qq-eval`.
+(def xae-smv-walk-qq-vec (v (i i64) (n i64) (depth i64) ctx)
+  (if (fx>= i n)
+    t
+    (let ((el (at v i)))
+      (progn
+        (if (and (fx= depth 0) (pairp el) (symbolp (car el))
+                 (equal (string-downcase (str (car el))) "unquote-splicing"))
+          (if (and (pairp (cdr el)) (null (cddr el)))
+            (xae-smv-walk (cadr el) ctx)
+            (xae-raise "Malformed unquote-splicing: expects 1 argument"))
+          (xae-smv-walk-qq el depth ctx))
+        (xae-smv-walk-qq-vec v (fx+ i 1) n depth ctx)))))
+
+;; Walks a quasiquote template as the compiler's xa-qq-eval does (the template itself is data): depth-0 unquote holes
+;; are walked as expressions, `#(...)` vectors recurse through `xae-smv-walk-qq-vec`, and a malformed
+;; unquote/unquote-splicing/quasiquote or a depth-0 ,@ outside a list is rejected statically with xa-qq-eval's message.
 (def xae-smv-walk-qq (e (depth i64) ctx)
   (cond
+    ((vecp e) (xae-smv-walk-qq-vec e 0 (len e) depth ctx))
     ((not (pairp e)) t)
-    ((and (symbolp (car e)) (pairp (cdr e)) (null (cddr e))
-          (or (equal (string-downcase (str (car e))) "unquote") (equal (string-downcase (str (car e))) "unquote-splicing")))
-     (if (fx= depth 0) (xae-smv-walk (cadr e) ctx) (xae-smv-walk-qq (cadr e) (fx- depth 1) ctx)))
-    ((and (symbolp (car e)) (pairp (cdr e)) (null (cddr e)) (equal (string-downcase (str (car e))) "quasiquote"))
-     (xae-smv-walk-qq (cadr e) (fx+ depth 1) ctx))
     (t
-     (progn
-       (xae-smv-walk-qq (car e) depth ctx)
-       (xae-smv-walk-qq (cdr e) depth ctx)))))
+     (let* ((hn (if (symbolp (car e)) (string-downcase (str (car e))) ""))
+            (one (and (pairp (cdr e)) (null (cddr e)))))
+       (cond
+         ((and (fx= depth 0) (equal hn "__xa_vec_lit")) (xae-smv-walk-qq (cdr e) depth ctx))
+         ((equal hn "unquote")
+          (cond
+            ((not one) (xae-raise "Malformed unquote: expects 1 argument"))
+            ((fx= depth 0) (xae-smv-walk (cadr e) ctx))
+            (t (xae-smv-walk-qq (cadr e) (fx- depth 1) ctx))))
+         ((equal hn "unquote-splicing")
+          (cond
+            ((not one) (xae-raise "Malformed unquote-splicing: expects 1 argument"))
+            ((fx= depth 0) (xae-raise "unquote-splicing (,@) only valid inside list quasiquote"))
+            (t (xae-smv-walk-qq (cadr e) (fx- depth 1) ctx))))
+         ((equal hn "quasiquote")
+          (if one
+            (xae-smv-walk-qq (cadr e) (fx+ depth 1) ctx)
+            (xae-raise "Malformed quasiquote: expects 1 argument")))
+         ((and (fx= depth 0) (pairp (car e)) (symbolp (caar e))
+               (equal (string-downcase (str (caar e))) "unquote-splicing"))
+          (if (and (pairp (cdar e)) (null (cdr (cdar e))))
+            (progn
+              (xae-smv-walk (cadr (car e)) ctx)
+              (xae-smv-walk-qq (cdr e) depth ctx))
+            (xae-raise "Malformed unquote-splicing: expects 1 argument")))
+         (t
+          (progn
+            (xae-smv-walk-qq (car e) depth ctx)
+            (xae-smv-walk-qq (cdr e) depth ctx))))))))
 
 ;; The body of a `lambda` after its parameter list and optional `-> T` (xa-parse-lambda-hdr).
 (def xae-smv-lambda-body (args)
@@ -11545,7 +11614,7 @@
          (privmap (cdr mpr))
          (_pchk0 (if hasm (xae-mod-chk-all-privs-pre expanded0 privmap) t))
          (expanded1 (if (xae-has-defmacro-p expanded0)
-                      (xae-mac-run-waves expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0)
+                      (xae-norm-f64-lits (xae-mac-run-waves expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0))
                       expanded0))
          (expanded (if hasm (xae-mod-enforce-privs-loop (xae-mh-strip-loop expanded1 nil) privmap nil) expanded1))
          (_pv1 (if hasmac (xae-prevalidate expanded) t))

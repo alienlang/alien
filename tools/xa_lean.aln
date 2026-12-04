@@ -15902,7 +15902,8 @@
     "(struct RawPt (x i64) (y i64))\n"
     "(def raw-pt-get ((p RawPt)) -> i64 (rawpt-x p))\n"
     "(def raw-pt-vec ((v vec)) -> i64 (vec-len v))\n"
-    "(def raw-tup3 ((p (tuple sym i64 i64))) -> i64 0)\n"))
+    "(def raw-tup3 ((p (tuple sym i64 i64))) -> i64 0)\n"
+    "(def raw-pt-match (v) (match v ((rawpt a b) (+ a b)) (_ -1)))\n"))
 
 ;; Negative T7 syntax, uniqueness, effect-scope, impurity, and fail-closed contract checks.
 (def xal-st-t7-neg-srcs ()
@@ -16116,8 +16117,9 @@
                              "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n"
                              "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n"
                              "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n"
-                             "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n"
                              "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .nil ∧\n"
+                             "    T7ParityTest.raw_pt_match (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n"
+                             "    T7ParityTest.raw_pt_match (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int (-1) ∧\n"
                              "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n"
                              "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n"
                              "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n"

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Round 13 Neon-4: O(1)-stack indirect tail call returning -> (future i64) via rt_tail_guard code 19 across all backends.
+
+;; Tail-calls itself indirectly n times while preserving the -> (future i64) return guard in O(1) stack space.
+(def step ((n i64) (f (future i64)) (g any)) -> (future i64)
+  (if (fx<= n 0)
+    f
+    (funcall g (fx- n 1) f g)))
+
+;; Entrypoint executing 200000 indirect tail calls returning a future.
+(def main () -> i64
+  (force (step 200000 (future 99) step)))
