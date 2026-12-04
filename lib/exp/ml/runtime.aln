@@ -37,7 +37,8 @@
           rt-kv-pool-alloc! rt-kv-pool-apply! rt-paged-attn!
           rt-embedding-bag rt-embedding-bag-bwd
           rt-jagged-to-padded rt-padded-to-jagged
-          rt-argsort rt-bucketize rt-unique-consecutive)
+          rt-argsort rt-bucketize rt-unique-consecutive
+          rt-hstu-attn-fwd rt-hstu-attn-bwd)
 
   ;; ---------------------------------------------------------------------------
   ;; Session struct and pure formatting/parsing helpers
@@ -1380,6 +1381,61 @@
   ;; Deduplicates adjacent equal elements of a 1D tensor.
   (def rt-unique-consecutive ((sess RtSession) (in-h i64)) -> (pair sym any) (!io !net !try)
     (rt-rpc-i64 sess (cat "UNIQUE_CONSECUTIVE " (str in-h)) "rt-unique-consecutive"))
+
+  ;; Evaluates fused tiled jagged Flash-HSTU forward attention on the daemon.
+  (def rt-hstu-attn-fwd ((sess RtSession)
+                         (q-h i64)
+                         (k-h i64)
+                         (v-h i64)
+                         (offs-h i64)
+                         (bias-opt (? i64))
+                         (batch i64)
+                         (total-l i64)
+                         (heads i64)
+                         (head-dim i64)
+                         (max-s i64)
+                         (bias-h i64)
+                         (scale f64)
+                         (norm-mode i64)
+                         (causal-p bool)) -> (pair sym any) (!io !net !try)
+    (let ((rs (format-scalar-val "f64" scale)))
+      (if (eq (car rs) 'err)
+        rs
+        (rt-rpc-i64 sess
+                    (cat "HSTU_ATTN_FWD " (str q-h) " " (str k-h) " " (str v-h) " " (str offs-h) " "
+                         (if (null bias-opt) "none" (str bias-opt)) " "
+                         (str batch) " " (str total-l) " " (str heads) " " (str head-dim) " "
+                         (str max-s) " " (str bias-h) " " (cdr rs) " "
+                         (str norm-mode) " " (if causal-p "1" "0"))
+                    "rt-hstu-attn-fwd"))))
+
+  ;; Evaluates fused tiled jagged Flash-HSTU backward returning packed [dQ|dK|dV|d_rel_bias].
+  (def rt-hstu-attn-bwd ((sess RtSession)
+                         (dout-h i64)
+                         (q-h i64)
+                         (k-h i64)
+                         (v-h i64)
+                         (offs-h i64)
+                         (bias-opt (? i64))
+                         (batch i64)
+                         (total-l i64)
+                         (heads i64)
+                         (head-dim i64)
+                         (max-s i64)
+                         (bias-h i64)
+                         (scale f64)
+                         (norm-mode i64)
+                         (causal-p bool)) -> (pair sym any) (!io !net !try)
+    (let ((rs (format-scalar-val "f64" scale)))
+      (if (eq (car rs) 'err)
+        rs
+        (rt-rpc-i64 sess
+                    (cat "HSTU_ATTN_BWD " (str dout-h) " " (str q-h) " " (str k-h) " " (str v-h) " "
+                         (str offs-h) " " (if (null bias-opt) "none" (str bias-opt)) " "
+                         (str batch) " " (str total-l) " " (str heads) " " (str head-dim) " "
+                         (str max-s) " " (str bias-h) " " (cdr rs) " "
+                         (str norm-mode) " " (if causal-p "1" "0"))
+                    "rt-hstu-attn-bwd"))))
 
   ;; ---------------------------------------------------------------------------
   ;; Daemon-side compiled plans (PLAN_CREATE / PLAN_RUN / PLAN_FREE)

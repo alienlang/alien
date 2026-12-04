@@ -1093,6 +1093,232 @@
                     (eval-bsearch v bpv 0 nb dt right-p))))
         (eval-bucketize-loop pv bpv (fx+ i 1) n nb dt right-p (pvec-push dst idx)))))
 
+  ;; Computes numerically stable SiLU(s) = s / (1 + exp(-s)) in f64.
+  (def- eval-hstu-silu ((s f64)) -> f64
+    (cond
+      ((num/f64-nan-p s) s)
+      ((f64> s 87.0) s)
+      ((f64< s -87.0) 0.0)
+      ((not (f64< s 0.0)) (f64/ s (f64+ 1.0 (mp/exp (f64- 0.0 s)))))
+      (t
+       (let ((e (mp/exp s)))
+         (f64* s (f64/ e (f64+ 1.0 e)))))))
+
+  ;; Computes numerically stable SiLU'(s) = sig * (1 + s * (1 - sig)) in f64.
+  (def- eval-hstu-silu-grad ((s f64)) -> f64
+    (cond
+      ((num/f64-nan-p s) s)
+      ((f64> s 87.0) 1.0)
+      ((f64< s -87.0) 0.0)
+      ((not (f64< s 0.0))
+       (let* ((e (mp/exp (f64- 0.0 s)))
+              (inv (f64/ 1.0 (f64+ 1.0 e)))
+              (oms (f64* e inv)))
+         (f64* inv (f64+ 1.0 (f64* s oms)))))
+      (t
+       (let* ((e (mp/exp s))
+              (inv (f64/ 1.0 (f64+ 1.0 e)))
+              (sig (f64* e inv)))
+         (f64* sig (f64+ 1.0 (f64* s inv)))))))
+
+  ;; Returns the normalization multiplier 1/max_S, 1/L_b, or 1.0 for HSTU norm-mode.
+  (def- eval-hstu-norm-scale ((lb i64) (max-s i64) (norm-mode i64)) -> f64
+    (cond
+      ((fx= norm-mode 0) (if (fx> max-s 0) (f64/ 1.0 (f64 max-s)) 0.0))
+      ((fx= norm-mode 1) (if (fx> lb 0) (f64/ 1.0 (f64 lb)) 0.0))
+      (t 1.0)))
+
+  ;; Computes the f64 dot product of length d starting at a-off and b-off in pvecs apv and bpv.
+  (def- eval-hstu-dot ((apv any) (a-off i64) (bpv any) (b-off i64) (k i64) (d i64) (acc f64)) -> f64
+    (if (fx>= k d)
+      acc
+      (eval-hstu-dot apv a-off bpv b-off (fx+ k 1) d
+                     (f64+ acc (f64* (to-f64 (pvec-ref apv (fx+ a-off k)))
+                                     (to-f64 (pvec-ref bpv (fx+ b-off k))))))))
+
+  ;; Accumulates alpha * src[src-off..src-off+d] into dst[dst-off..dst-off+d].
+  (def- eval-hstu-axpy ((src any) (src-off i64) (alpha f64) (dst-off i64) (k i64) (d i64) (dst any)) -> any
+    (if (fx>= k d)
+      dst
+      (let* ((idx (fx+ dst-off k))
+             (cur (to-f64 (pvec-ref dst idx)))
+             (nv (f64+ cur (f64* alpha (to-f64 (pvec-ref src (fx+ src-off k)))))))
+        (eval-hstu-axpy src src-off alpha dst-off (fx+ k 1) d (pvec-set dst idx nv)))))
+
+  ;; Inner key loop j in [0, j-end) for pure HSTU forward at query position i.
+  (def- eval-hstu-fwd-j ((qpv any) (kpv any) (vpv any) (bpv any)
+                         (q-off i64) (s0 i64) (h i64) (nh i64) (d i64)
+                         (i i64) (j i64) (j-end i64) (max-s i64) (b-row-off i64)
+                         (scale f64) (nscale f64) (dst any)) -> any
+    (if (fx>= j j-end)
+      dst
+      (let* ((k-off (fx* (fx+ (fx* (fx+ s0 j) nh) h) d))
+             (dot (eval-hstu-dot qpv q-off kpv k-off 0 d 0.0))
+             (s0v (f64* dot scale))
+             (s1v (if (null bpv)
+                    s0v
+                    (f64+ s0v (to-f64 (pvec-ref bpv (fx+ b-row-off (fx+ (fx- i j) (fx- max-s 1))))))))
+             (w (f64* (eval-hstu-silu s1v) nscale))
+             (dst1 (eval-hstu-axpy vpv k-off w q-off 0 d dst)))
+        (eval-hstu-fwd-j qpv kpv vpv bpv q-off s0 h nh d i (fx+ j 1) j-end max-s b-row-off scale nscale dst1))))
+
+  ;; Query loop i in [0, lb) for one (b, h) slice in pure HSTU forward.
+  (def- eval-hstu-fwd-i ((qpv any) (kpv any) (vpv any) (bpv any)
+                         (s0 i64) (lb i64) (h i64) (nh i64) (d i64)
+                         (i i64) (max-s i64) (b-row-off i64)
+                         (scale f64) (nscale f64) (causal-p bool) (dst any)) -> any
+    (if (fx>= i lb)
+      dst
+      (let* ((q-off (fx* (fx+ (fx* (fx+ s0 i) nh) h) d))
+             (j-end (if causal-p (fx+ i 1) lb))
+             (dst1 (eval-hstu-fwd-j qpv kpv vpv bpv q-off s0 h nh d i 0 j-end max-s b-row-off scale nscale dst)))
+        (eval-hstu-fwd-i qpv kpv vpv bpv s0 lb h nh d (fx+ i 1) max-s b-row-off scale nscale causal-p dst1))))
+
+  ;; Loops over (b, h) pairs for pure HSTU forward evaluation.
+  (def- eval-hstu-fwd-bh ((qpv any) (kpv any) (vpv any) (opv any) (bpv any)
+                          (b i64) (bsz i64) (h i64) (nh i64) (d i64) (total-l i64)
+                          (max-s i64) (bias-h i64) (scale f64) (norm-mode i64)
+                          (causal-p bool) (dst any)) -> any
+    (cond
+      ((fx>= b bsz) dst)
+      ((fx>= h nh)
+       (eval-hstu-fwd-bh qpv kpv vpv opv bpv (fx+ b 1) bsz 0 nh d total-l max-s bias-h scale norm-mode causal-p dst))
+      (t
+       (let* ((s0 (pvec-ref opv b))
+              (s1 (pvec-ref opv (fx+ b 1)))
+              (lb (fx- s1 s0)))
+         (cond
+           ((or (fx< s0 0) (fx< lb 0) (fx> s1 total-l))
+            (error "ml-eval-pure: hstu-attn-fwd seq_offsets out of bounds"))
+           ((and (not (null bpv)) (fx> lb max-s))
+            (error "ml-eval-pure: hstu-attn-fwd sequence length exceeds max_S"))
+           (t
+            (let* ((nscale (eval-hstu-norm-scale lb max-s norm-mode))
+                   (blen (fx- (fx* 2 max-s) 1))
+                   (b-row-off (if (null bpv) 0 (fx* (if (fx= bias-h 1) 0 h) blen)))
+                   (dst1 (eval-hstu-fwd-i qpv kpv vpv bpv s0 lb h nh d 0 max-s b-row-off scale nscale causal-p dst)))
+              (eval-hstu-fwd-bh qpv kpv vpv opv bpv b bsz (fx+ h 1) nh d total-l max-s bias-h scale norm-mode causal-p dst1))))))))
+
+  ;; Rounds every float entry in pvec pv to IEEE-754 f32 precision.
+  (def- eval-hstu-round-f32 ((pv any) (i i64) (n i64) (dst any)) -> any
+    (if (fx>= i n)
+      dst
+      (eval-hstu-round-f32 pv (fx+ i 1) n (pvec-push dst (eval-cast-flt 'f32 (to-f64 (pvec-ref pv i)))))))
+
+  ;; Evaluates jagged Flash-HSTU forward purely, returning a flat f32 pvec of shape [total_L, H, D].
+  (def- eval-hstu-attn-fwd-pv ((q Tensor) (k Tensor) (v Tensor) (offs Tensor) (b-opt any)
+                               (scale f64) (norm-mode i64) (causal-p bool) (max-s i64) (bias-h i64)) -> any
+    (let* ((qsh (tensor-shape q))
+           (total-l (car qsh))
+           (nh (car (cdr qsh)))
+           (d (car (cdr (cdr qsh))))
+           (bsz (fx- (tensor-numel offs) 1))
+           (opv (ensure-pure-contiguous-vec offs)))
+      (cond
+        ((not (fx= (pvec-ref opv 0) 0))
+         (error "ml-eval-pure: hstu-attn-fwd seq_offsets must start at 0"))
+        ((not (fx= (pvec-ref opv bsz) total-l))
+         (error "ml-eval-pure: hstu-attn-fwd seq_offsets must end at total_L"))
+        (t
+         (let* ((qpv (ensure-pure-contiguous-vec q))
+                (kpv (ensure-pure-contiguous-vec k))
+                (vpv (ensure-pure-contiguous-vec v))
+                (bpv (if (null b-opt) nil (ensure-pure-contiguous-vec b-opt)))
+                (n-qkv (fx* (fx* total-l nh) d))
+                (init (fill-pvec-loop n-qkv 0.0 (pvec-empty)))
+                (raw (eval-hstu-fwd-bh qpv kpv vpv opv bpv 0 bsz 0 nh d total-l max-s bias-h scale norm-mode causal-p init)))
+           (eval-hstu-round-f32 raw 0 n-qkv (pvec-empty)))))))
+
+  ;; Inner key loop j in [0, j-end) for pure HSTU backward accumulating into packed [dQ|dK|dV|d_bias].
+  (def- eval-hstu-bwd-j ((dopv any) (qpv any) (kpv any) (vpv any) (bpv any)
+                         (q-off i64) (s0 i64) (h i64) (nh i64) (d i64) (n-qkv i64)
+                         (i i64) (j i64) (j-end i64) (max-s i64) (b-row-off i64)
+                         (scale f64) (nscale f64) (dst any)) -> any
+    (if (fx>= j j-end)
+      dst
+      (let* ((k-off (fx* (fx+ (fx* (fx+ s0 j) nh) h) d))
+             (dot (eval-hstu-dot qpv q-off kpv k-off 0 d 0.0))
+             (s0v (f64* dot scale))
+             (b-idx (fx+ b-row-off (fx+ (fx- i j) (fx- max-s 1))))
+             (s1v (if (null bpv) s0v (f64+ s0v (to-f64 (pvec-ref bpv b-idx)))))
+             (w (f64* (eval-hstu-silu s1v) nscale))
+             (dw (eval-hstu-dot dopv q-off vpv k-off 0 d 0.0))
+             (ds-raw (f64* (f64* dw nscale) (eval-hstu-silu-grad s1v)))
+             (ds-sc (f64* ds-raw scale))
+             (dst1 (eval-hstu-axpy kpv k-off ds-sc q-off 0 d dst))
+             (dst2 (eval-hstu-axpy qpv q-off ds-sc (fx+ n-qkv k-off) 0 d dst1))
+             (dst3 (eval-hstu-axpy dopv q-off w (fx+ (fx* 2 n-qkv) k-off) 0 d dst2))
+             (dst4 (if (null bpv)
+                     dst3
+                     (let* ((bi (fx+ (fx* 3 n-qkv) b-idx))
+                            (cur (to-f64 (pvec-ref dst3 bi))))
+                       (pvec-set dst3 bi (f64+ cur ds-raw))))))
+        (eval-hstu-bwd-j dopv qpv kpv vpv bpv q-off s0 h nh d n-qkv i (fx+ j 1) j-end max-s b-row-off scale nscale dst4))))
+
+  ;; Query loop i in [0, lb) for one (b, h) slice in pure HSTU backward.
+  (def- eval-hstu-bwd-i ((dopv any) (qpv any) (kpv any) (vpv any) (bpv any)
+                         (s0 i64) (lb i64) (h i64) (nh i64) (d i64) (n-qkv i64)
+                         (i i64) (max-s i64) (b-row-off i64)
+                         (scale f64) (nscale f64) (causal-p bool) (dst any)) -> any
+    (if (fx>= i lb)
+      dst
+      (let* ((q-off (fx* (fx+ (fx* (fx+ s0 i) nh) h) d))
+             (j-end (if causal-p (fx+ i 1) lb))
+             (dst1 (eval-hstu-bwd-j dopv qpv kpv vpv bpv q-off s0 h nh d n-qkv i 0 j-end max-s b-row-off scale nscale dst)))
+        (eval-hstu-bwd-i dopv qpv kpv vpv bpv s0 lb h nh d n-qkv (fx+ i 1) max-s b-row-off scale nscale causal-p dst1))))
+
+  ;; Loops over (b, h) pairs for pure HSTU backward evaluation.
+  (def- eval-hstu-bwd-bh ((dopv any) (qpv any) (kpv any) (vpv any) (opv any) (bpv any)
+                          (b i64) (bsz i64) (h i64) (nh i64) (d i64) (total-l i64) (n-qkv i64)
+                          (max-s i64) (bias-h i64) (scale f64) (norm-mode i64)
+                          (causal-p bool) (dst any)) -> any
+    (cond
+      ((fx>= b bsz) dst)
+      ((fx>= h nh)
+       (eval-hstu-bwd-bh dopv qpv kpv vpv opv bpv (fx+ b 1) bsz 0 nh d total-l n-qkv max-s bias-h scale norm-mode causal-p dst))
+      (t
+       (let* ((s0 (pvec-ref opv b))
+              (s1 (pvec-ref opv (fx+ b 1)))
+              (lb (fx- s1 s0)))
+         (cond
+           ((or (fx< s0 0) (fx< lb 0) (fx> s1 total-l))
+            (error "ml-eval-pure: hstu-attn-bwd seq_offsets out of bounds"))
+           ((and (not (null bpv)) (fx> lb max-s))
+            (error "ml-eval-pure: hstu-attn-bwd sequence length exceeds max_S"))
+           (t
+            (let* ((nscale (eval-hstu-norm-scale lb max-s norm-mode))
+                   (blen (fx- (fx* 2 max-s) 1))
+                   (b-row-off (if (null bpv) 0 (fx* (if (fx= bias-h 1) 0 h) blen)))
+                   (dst1 (eval-hstu-bwd-i dopv qpv kpv vpv bpv s0 lb h nh d n-qkv 0 max-s b-row-off scale nscale causal-p dst)))
+              (eval-hstu-bwd-bh dopv qpv kpv vpv opv bpv b bsz (fx+ h 1) nh d total-l n-qkv max-s bias-h scale norm-mode causal-p dst1))))))))
+
+  ;; Evaluates jagged Flash-HSTU backward purely, returning packed f32 pvec [dQ|dK|dV|d_rel_bias].
+  (def- eval-hstu-attn-bwd-pv ((dout Tensor) (q Tensor) (k Tensor) (v Tensor) (offs Tensor) (b-opt any)
+                               (scale f64) (norm-mode i64) (causal-p bool) (max-s i64) (bias-h i64)) -> any
+    (let* ((qsh (tensor-shape q))
+           (total-l (car qsh))
+           (nh (car (cdr qsh)))
+           (d (car (cdr (cdr qsh))))
+           (bsz (fx- (tensor-numel offs) 1))
+           (opv (ensure-pure-contiguous-vec offs)))
+      (cond
+        ((not (fx= (pvec-ref opv 0) 0))
+         (error "ml-eval-pure: hstu-attn-bwd seq_offsets must start at 0"))
+        ((not (fx= (pvec-ref opv bsz) total-l))
+         (error "ml-eval-pure: hstu-attn-bwd seq_offsets must end at total_L"))
+        (t
+         (let* ((dopv (ensure-pure-contiguous-vec dout))
+                (qpv (ensure-pure-contiguous-vec q))
+                (kpv (ensure-pure-contiguous-vec k))
+                (vpv (ensure-pure-contiguous-vec v))
+                (bpv (if (null b-opt) nil (ensure-pure-contiguous-vec b-opt)))
+                (n-qkv (fx* (fx* total-l nh) d))
+                (bias-num (if (null bpv) 0 (fx* bias-h (fx- (fx* 2 max-s) 1))))
+                (total-out (fx+ (fx* 3 n-qkv) bias-num))
+                (init (fill-pvec-loop total-out 0.0 (pvec-empty)))
+                (raw (eval-hstu-bwd-bh dopv qpv kpv vpv opv bpv 0 bsz 0 nh d total-l n-qkv max-s bias-h scale norm-mode causal-p init)))
+           (eval-hstu-round-f32 raw 0 total-out (pvec-empty)))))))
+
   ;; ---------------------------------------------------------------------------
   ;; Pure DAG evaluator with 120-bit ID memoization
   ;; ---------------------------------------------------------------------------
@@ -1251,6 +1477,31 @@
                                                      (ensure-pure-contiguous-vec b)
                                                      0 (tensor-numel a) (tensor-numel b)
                                                      (tensor-dtype a) right-p (pvec-empty)))))
+        ((eq op 'hstu-attn-fwd)
+         (let* ((q (car ins))
+                (k (car (cdr ins)))
+                (v (car (cdr (cdr ins))))
+                (offs (car (cdr (cdr (cdr ins)))))
+                (b-opt (if (pairp (cdr (cdr (cdr (cdr ins))))) (car (cdr (cdr (cdr (cdr ins))))) nil))
+                (scale (to-f64 (car attrs)))
+                (norm-mode (car (cdr attrs)))
+                (causal-p (car (cdr (cdr attrs))))
+                (max-s (car (cdr (cdr (cdr attrs)))))
+                (bias-h (car (cdr (cdr (cdr (cdr attrs)))))))
+           (realize-with-pvec x (eval-hstu-attn-fwd-pv q k v offs b-opt scale norm-mode causal-p max-s bias-h))))
+        ((eq op 'hstu-attn-bwd)
+         (let* ((dout (car ins))
+                (q (car (cdr ins)))
+                (k (car (cdr (cdr ins))))
+                (v (car (cdr (cdr (cdr ins)))))
+                (offs (car (cdr (cdr (cdr (cdr ins))))))
+                (b-opt (if (pairp (cdr (cdr (cdr (cdr (cdr ins)))))) (car (cdr (cdr (cdr (cdr (cdr ins)))))) nil))
+                (scale (to-f64 (car attrs)))
+                (norm-mode (car (cdr attrs)))
+                (causal-p (car (cdr (cdr attrs))))
+                (max-s (car (cdr (cdr (cdr attrs)))))
+                (bias-h (car (cdr (cdr (cdr (cdr attrs)))))))
+           (realize-with-pvec x (eval-hstu-attn-bwd-pv dout q k v offs b-opt scale norm-mode causal-p max-s bias-h))))
         (t (error "ml-eval-pure: unsupported op")))))
 
   ;; Evaluates a single Tensor node with O(V+E) 120-bit ID memoization.

@@ -37,6 +37,8 @@ typedef enum {
     POP_ARGSORT,
     POP_BUCKETIZE,
     POP_UNIQUE_CONSECUTIVE,
+    POP_HSTU_ATTN_FWD,
+    POP_HSTU_ATTN_BWD,
     POP_KERNEL_LAUNCH
 } RtPlanOpKind;
 
@@ -73,7 +75,7 @@ typedef struct {
     RtPlanOpKind kind;
     RtDtype dtype;
     char sub_op[24];
-    RtPlanRef refs[5];
+    RtPlanRef refs[6];
     AlienArg scalar;
     int64_t dims[8];
     int64_t shape[8];
@@ -454,6 +456,43 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
             return false;
         }
         op->kind = POP_UNIQUE_CONSECUTIVE;
+        return true;
+    }
+    if (strcmp(v, "HSTU_ATTN_FWD") == 0) {
+        if (ntoks != 15 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[3], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[4], errbuf, errsz) ||
+            !rt_parse_i64(toks[6], &op->dims[0]) || !rt_parse_i64(toks[7], &op->dims[1]) ||
+            !rt_parse_i64(toks[8], &op->dims[2]) || !rt_parse_i64(toks[9], &op->dims[3]) ||
+            !rt_parse_i64(toks[10], &op->dims[4]) || !rt_parse_i64(toks[11], &op->dims[5]) ||
+            !rt_plan_parse_f64_tok(toks[12], &op->fparams[0]) ||
+            !rt_parse_i64(toks[13], &op->dims[6]) || !rt_parse_i64(toks[14], &op->dims[7])) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan HSTU_ATTN_FWD");
+            return false;
+        }
+        op->kind = POP_HSTU_ATTN_FWD;
+        return true;
+    }
+    if (strcmp(v, "HSTU_ATTN_BWD") == 0) {
+        if (ntoks != 16 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[3], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[4], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[6], n_inputs, cur_op, last_use, &op->refs[5], errbuf, errsz) ||
+            !rt_parse_i64(toks[7], &op->dims[0]) || !rt_parse_i64(toks[8], &op->dims[1]) ||
+            !rt_parse_i64(toks[9], &op->dims[2]) || !rt_parse_i64(toks[10], &op->dims[3]) ||
+            !rt_parse_i64(toks[11], &op->dims[4]) || !rt_parse_i64(toks[12], &op->dims[5]) ||
+            !rt_plan_parse_f64_tok(toks[13], &op->fparams[0]) ||
+            !rt_parse_i64(toks[14], &op->dims[6]) || !rt_parse_i64(toks[15], &op->dims[7])) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan HSTU_ATTN_BWD");
+            return false;
+        }
+        op->kind = POP_HSTU_ATTN_BWD;
         return true;
     }
     if (strcmp(v, "KERNEL_LAUNCH") == 0) {
@@ -840,6 +879,37 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             RtSlot *si = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
             if (!si) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_unique_consecutive(st, si, out_h, errcode, errbuf, errsz);
+        }
+        case POP_HSTU_ATTN_FWD: {
+            RtSlot *sq = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
+            RtSlot *sk = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sv = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
+            RtSlot *so = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_h, NULL);
+            RtSlot *sb = (op->refs[4].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_h, NULL);
+            if (!sq || !sk || !sv || !so || (op->refs[4].kind != REF_NONE && !sb)) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_hstu_attn_fwd(st, sq, sk, sv, so, sb,
+                                       op->dims[0], op->dims[1], op->dims[2], op->dims[3],
+                                       op->dims[4], op->dims[5], op->fparams[0],
+                                       op->dims[6], op->dims[7],
+                                       out_h, errcode, errbuf, errsz);
+        }
+        case POP_HSTU_ATTN_BWD: {
+            RtSlot *sdo = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
+            RtSlot *sq  = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sk  = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
+            RtSlot *sv  = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_h, NULL);
+            RtSlot *so  = rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_h, NULL);
+            RtSlot *sb  = (op->refs[5].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[5], reg_h, in_h, NULL);
+            if (!sdo || !sq || !sk || !sv || !so || (op->refs[5].kind != REF_NONE && !sb)) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_hstu_attn_bwd(st, sdo, sq, sk, sv, so, sb,
+                                       op->dims[0], op->dims[1], op->dims[2], op->dims[3],
+                                       op->dims[4], op->dims[5], op->fparams[0],
+                                       op->dims[6], op->dims[7],
+                                       out_h, errcode, errbuf, errsz);
         }
         case POP_KERNEL_LAUNCH: {
             const RtPlanKernelLaunch *kl = op->klaunch;
