@@ -4132,7 +4132,7 @@ function xaMacDataBuildVmetaIn(tname, vars, base, idx, acc, racc, stbl, tpset) {
       if ((al_equal(vname, "nil") || al_equal(vname, "t") || al_equal(vname, "_"))) {
         throw new Error(("Data error: reserved variant name " + vname));
       } else {
-        const fspecs = (symbolp(v) ? null : tail(v));
+        const fspecs = (pairp(v) ? tail(v) : null);
         const _fchk = xaMacValidateFields(fspecs, "Data error", (tname + ("/" + vname)), null);
         const fnames = xaMacStructFnames(fspecs, null);
         const ftypes = xaMacStructFtypesIn(fspecs, stbl, tpset, null);
@@ -10368,9 +10368,12 @@ function xaModCheckNoSlashSym(sym_2, what) {
   }
 }
 
-/** Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table. */
+/**
+ * Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
+ * at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
+ */
 function xaModAddStructDefs(nstr, fields, defmap) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return defmap;
   } else {
     const fnm = stringDowncase(String(xaMacFieldName(head(fields))));
@@ -10381,9 +10384,12 @@ function xaModAddStructDefs(nstr, fields, defmap) {
   }
 }
 
-/** Registers generated `<variant>-<field>` accessor names in a module's definition table. */
+/**
+ * Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
+ * tail so the post-expansion variant validator reports the malformed spec.
+ */
 function xaModAddDataVarDefs(vname, fspecs, defmap) {
-  if ((fspecs === null)) {
+  if ((!pairp(fspecs))) {
     return defmap;
   } else {
     const fnm = stringDowncase(String(xaMacFieldName(head(fspecs))));
@@ -10391,9 +10397,12 @@ function xaModAddDataVarDefs(vname, fspecs, defmap) {
   }
 }
 
-/** Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module. */
+/**
+ * Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
+ * (an improper variant list is left to the post-expansion `data` validator).
+ */
 function xaModAddDataVars(tname, vars, defmap, adtset, mname) {
-  if ((vars === null)) {
+  if ((!pairp(vars))) {
     return cons(defmap, adtset);
   } else {
     const v = head(vars);
@@ -10696,6 +10705,11 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset, fieldDecls, mo
               : true
           );
           const _bchk = xaModChkTypeName(sname, mname);
+          const _pchk = (
+            al_truthy(xaProperListP(f))
+              ? true
+              : (() => { throw new Error("Struct error: malformed struct form"); })()
+          );
           const mp = xaSplitModPrefix(sname);
           const tpset = xaStrListToAvl(nth(2n, hinfo), null);
           const stbl = xaModPutTdecls(xaAvlKeysStk([typmap], null), typmap, fieldDecls);
@@ -13320,35 +13334,47 @@ function xaModRwRetSig(rawret, lex, env) {
   }
 }
 
-/** Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters. */
+/**
+ * Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
+ * Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
+ */
 function xaModRwStructFields(fields, tpset, env, acc) {
   if ((fields === null)) {
     return reverse(acc);
+  } else if ((!pairp(fields))) {
+    return xaRevPrepend(acc, fields);
   } else {
     const sp = head(fields);
     if ((pairp(sp) && pairp(tail(sp)))) {
-      return xaModRwStructFields(tail(fields), tpset, env, cons([head(sp), xaModRwType(nth(1n, sp), tpset, env)], acc));
+      return xaModRwStructFields(tail(fields), tpset, env, cons(cons(head(sp), cons(xaModRwType(nth(1n, sp), tpset, env), tail(tail(sp)))), acc));
     } else {
       return xaModRwStructFields(tail(fields), tpset, env, cons(sp, acc));
     }
   }
 }
 
-/** Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types. */
+/**
+ * Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+ * keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
+ */
 function xaModRwDataVars(vars, curmod, tpset, env, acc) {
   if ((vars === null)) {
     return reverse(acc);
+  } else if ((!pairp(vars))) {
+    return xaRevPrepend(acc, vars);
   } else {
     const v = head(vars);
     if (symbolp(v)) {
       const vn = stringDowncase(String(v));
       const nv = ((curmod === null) ? v : stringToSymbol((curmod + ("/" + vn))));
       return xaModRwDataVars(tail(vars), curmod, tpset, env, cons(nv, acc));
-    } else {
+    } else if (pairp(v)) {
       const vn = stringDowncase(String(head(v)));
       const nv = ((curmod === null) ? head(v) : stringToSymbol((curmod + ("/" + vn))));
       const rfs = xaModRwStructFields(tail(v), tpset, env, null);
       return xaModRwDataVars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc));
+    } else {
+      return xaModRwDataVars(tail(vars), curmod, tpset, env, cons(v, acc));
     }
   }
 }
@@ -13599,10 +13625,17 @@ function xaModRwTopList(globalDecls, partial, forms, env, stk, acc) {
         return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(xaModRwDefmacroForm(f, env), acc));
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
+        const _pchk = (
+          al_truthy(xaProperListP(f))
+            ? true
+            : (() => { throw new Error("Struct error: malformed struct form"); })()
+        );
         const tpset = xaStrListToAvl(nth(2n, hinfo), null);
         const alltypmap = xaModAllTypesEnv(env);
         const alltyps = xaModPutTdecls(xaAvlKeysStk([alltypmap], null), alltypmap, xaAvlPut("__all_tparams", tpset, globalDecls));
         const fields = xaMacStructFieldsInWith(f, alltyps, tpset);
+        const qname = ((curmod === null) ? nth(0n, hinfo) : (curmod + ("/" + nth(0n, hinfo))));
+        const _fchk = xaMacValidateFields(fields, "Struct error", qname, null);
         const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
         const nfs = xaModRwStructFields(fields, tpset, env, null);
         return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
@@ -13688,9 +13721,12 @@ function xaModAcConsume(key, acc) {
   }
 }
 
-/** Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions. */
+/**
+ * Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions
+ * (an improper tail is skipped: the expanded declaration is rejected later by the field validator).
+ */
 function xaModStructFieldKeys(sname, fields, acc) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return acc;
   } else {
     const fnm = stringDowncase(String(xaMacFieldName(head(fields))));
@@ -13706,9 +13742,12 @@ function xaModStructGenKeys(sname, fields) {
   return xaModStructFieldKeys(sname, fields, [mk, pr]);
 }
 
-/** Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors. */
+/**
+ * Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors, skipping an improper tail that the
+ * expanded `data` validator rejects.
+ */
 function xaModDataFieldKeys(vname, fspecs, acc) {
-  if ((fspecs === null)) {
+  if ((!pairp(fspecs))) {
     return acc;
   } else {
     const fnm = stringDowncase(String(xaMacFieldName(head(fspecs))));
@@ -13716,13 +13755,16 @@ function xaModDataFieldKeys(vname, fspecs, acc) {
   }
 }
 
-/** Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors. */
+/**
+ * Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors, tolerating
+ * malformed variants (rejected later by the expanded `data` validator).
+ */
 function xaModDataVarKeys(vars, acc) {
-  if ((vars === null)) {
+  if ((!pairp(vars))) {
     return acc;
   } else {
     const v = head(vars);
-    const vname = stringDowncase(String((symbolp(v) ? v : head(v))));
+    const vname = stringDowncase(String((pairp(v) ? head(v) : v)));
     const fspecs = (symbolp(v) ? null : tail(v));
     const a1 = cons(("fn:" + vname), cons(("fn:" + (vname + "-p")), acc));
     return xaModDataVarKeys(tail(vars), xaModDataFieldKeys(vname, fspecs, a1));

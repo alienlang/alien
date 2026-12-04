@@ -2663,7 +2663,7 @@
          (let ((vname (if (symbolp v) (string-downcase (str v)) (string-downcase (str (car v))))))
            (if (or (equal vname "nil") (equal vname "t") (equal vname "_"))
              (error (cat "Data error: reserved variant name " vname))
-             (let* ((fspecs (if (symbolp v) nil (cdr v)))
+             (let* ((fspecs (if (pairp v) (cdr v) nil))
                     (_fchk (xa-mac-validate-fields fspecs "Data error" (cat tname (cat "/" vname)) nil))
                     (fnames (xa-mac-struct-fnames fspecs nil))
                     (ftypes (xa-mac-struct-ftypes-in fspecs stbl tpset nil))
@@ -7053,9 +7053,10 @@
         (error (cat "Module error: identifier cannot contain '/': " s))
         (string-downcase s)))))
 
-;; Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table.
+;; Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
+;; at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 (def xa-mod-add-struct-defs (nstr fields defmap)
-  (if (null fields)
+  (if (not (pairp fields))
     defmap
     (let ((fnm (string-downcase (str (xa-mac-field-name (car fields))))))
       (->> defmap
@@ -7063,16 +7064,18 @@
         (xa-avl-put (cat nstr (cat "-with-" fnm)) t)
         (xa-mod-add-struct-defs nstr (cdr fields))))))
 
-;; Registers generated `<variant>-<field>` accessor names in a module's definition table.
+;; Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
+;; tail so the post-expansion variant validator reports the malformed spec.
 (def xa-mod-add-data-var-defs (vname fspecs defmap)
-  (if (null fspecs)
+  (if (not (pairp fspecs))
     defmap
     (let ((fnm (string-downcase (str (xa-mac-field-name (car fspecs))))))
       (xa-mod-add-data-var-defs vname (cdr fspecs) (xa-avl-put (cat vname (cat "-" fnm)) t defmap)))))
 
-;; Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module.
+;; Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
+;; (an improper variant list is left to the post-expansion `data` validator).
 (def xa-mod-add-data-vars (tname vars defmap adtset mname)
-  (if (null vars)
+  (if (not (pairp vars))
     (cons defmap adtset)
     (let* ((v (car vars))
            (vsym
@@ -7277,6 +7280,7 @@
                       (sname (nth 0 hinfo))
                       (_chk (if (>= (string-find sname "/" 0) 0) (error (cat "Module error: struct name cannot contain '/': " sname)) t))
                       (_bchk (xa-mod-chk-type-name sname mname))
+                      (_pchk (if (xa-proper-list-p f) t (error "Struct error: malformed struct form")))
                       (mp (xa-split-mod-prefix sname))
                       (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                       (stbl (xa-mod-put-tdecls (xa-avl-keys-stk (list typmap) nil) typmap field-decls))
@@ -9016,27 +9020,37 @@
            (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))
       (xa-mod-rw-type rawret fntps env))))
 ;; Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
+;; Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
 (def xa-mod-rw-struct-fields (fields tpset env acc)
-  (if (null fields)
-    (reverse acc)
-    (let ((sp (car fields)))
-      (if (and (pairp sp) (pairp (cdr sp)))
-        (xa-mod-rw-struct-fields (cdr fields) tpset env (cons (list (car sp) (xa-mod-rw-type (nth 1 sp) tpset env)) acc))
-        (xa-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc))))))
+  (cond
+    ((null fields) (reverse acc))
+    ((not (pairp fields)) (xa-rev-prepend acc fields))
+    (t
+     (let ((sp (car fields)))
+       (if (and (pairp sp) (pairp (cdr sp)))
+         (xa-mod-rw-struct-fields (cdr fields) tpset env
+           (cons (cons (car sp) (cons (xa-mod-rw-type (nth 1 sp) tpset env) (cdr (cdr sp)))) acc))
+         (xa-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc)))))))
 
-;; Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types.
+;; Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+;; keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
 (def xa-mod-rw-data-vars (vars curmod tpset env acc)
-  (if (null vars)
-    (reverse acc)
-    (let ((v (car vars)))
-      (if (symbolp v)
-        (let* ((vn (string-downcase (str v)))
-               (nv (if (null curmod) v (sym (cat curmod (cat "/" vn))))))
-          (xa-mod-rw-data-vars (cdr vars) curmod tpset env (cons nv acc)))
-        (let* ((vn (string-downcase (str (car v))))
-               (nv (if (null curmod) (car v) (sym (cat curmod (cat "/" vn)))))
-               (rfs (xa-mod-rw-struct-fields (cdr v) tpset env nil)))
-          (xa-mod-rw-data-vars (cdr vars) curmod tpset env (cons (cons nv rfs) acc)))))))
+  (cond
+    ((null vars) (reverse acc))
+    ((not (pairp vars)) (xa-rev-prepend acc vars))
+    (t
+     (let ((v (car vars)))
+       (cond
+         ((symbolp v)
+          (let* ((vn (string-downcase (str v)))
+                 (nv (if (null curmod) v (sym (cat curmod (cat "/" vn))))))
+            (xa-mod-rw-data-vars (cdr vars) curmod tpset env (cons nv acc))))
+         ((pairp v)
+          (let* ((vn (string-downcase (str (car v))))
+                 (nv (if (null curmod) (car v) (sym (cat curmod (cat "/" vn)))))
+                 (rfs (xa-mod-rw-struct-fields (cdr v) tpset env nil)))
+            (xa-mod-rw-data-vars (cdr vars) curmod tpset env (cons (cons nv rfs) acc))))
+         (t (xa-mod-rw-data-vars (cdr vars) curmod tpset env (cons v acc))))))))
 
 ;; Qualifies a top-level `struct`/`data` header symbol (or generic `(Name T...)` head) with the current module prefix.
 (def xa-mod-rw-top-hdr (hdr curmod)
@@ -9191,10 +9205,15 @@
              (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (xa-mod-rw-defmacro-form f env) acc)))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
+                    (_pchk (if (xa-proper-list-p f) t (error "Struct error: malformed struct form")))
                     (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                     (alltypmap (xa-mod-all-types-env env))
                     (alltyps (xa-mod-put-tdecls (xa-avl-keys-stk (list alltypmap) nil) alltypmap (xa-avl-put "__all_tparams" tpset global-decls)))
                     (fields (xa-mac-struct-fields-in-with f alltyps tpset))
+                    ;; Validate before flattening (old-syntax lists are spliced) under the expanded name the
+                    ;; top-level check would report, so module expansion never changes accept/reject.
+                    (qname (if (null curmod) (nth 0 hinfo) (cat curmod (cat "/" (nth 0 hinfo)))))
+                    (_fchk (xa-mac-validate-fields fields "Struct error" qname nil))
                     (nhdr (xa-mod-rw-top-hdr (nth 1 f) curmod))
                     (nfs (xa-mod-rw-struct-fields fields tpset env nil)))
                (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
@@ -9258,9 +9277,10 @@
       (cons nil acc)
       (cons t (xa-avl-put key (- (cdr hit) 1) acc)))))
 
-;; Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions.
+;; Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions
+;; (an improper tail is skipped: the expanded declaration is rejected later by the field validator).
 (def xa-mod-struct-field-keys (sname fields acc)
-  (if (null fields)
+  (if (not (pairp fields))
     acc
     (let ((fnm (string-downcase (str (xa-mac-field-name (car fields))))))
       (xa-mod-struct-field-keys sname (cdr fields)
@@ -9274,20 +9294,22 @@
          (pr (cat "fn:" (cat sname "-p"))))
     (xa-mod-struct-field-keys sname fields (list mk pr))))
 
-;; Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors.
+;; Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors, skipping an improper tail that the
+;; expanded `data` validator rejects.
 (def xa-mod-data-field-keys (vname fspecs acc)
-  (if (null fspecs)
+  (if (not (pairp fspecs))
     acc
     (let ((fnm (string-downcase (str (xa-mac-field-name (car fspecs))))))
       (xa-mod-data-field-keys vname (cdr fspecs)
         (cons (cat "fn:" (cat vname (cat "-" fnm))) acc)))))
 
-;; Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors.
+;; Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors, tolerating
+;; malformed variants (rejected later by the expanded `data` validator).
 (def xa-mod-data-var-keys (vars acc)
-  (if (null vars)
+  (if (not (pairp vars))
     acc
     (let* ((v (car vars))
-           (vname (string-downcase (str (if (symbolp v) v (car v)))))
+           (vname (string-downcase (str (if (pairp v) (car v) v))))
            (fspecs (if (symbolp v) nil (cdr v)))
            (a1 (cons (cat "fn:" vname) (cons (cat "fn:" (cat vname "-p")) acc))))
       (xa-mod-data-var-keys (cdr vars) (xa-mod-data-field-keys vname fspecs a1)))))

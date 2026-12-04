@@ -1406,7 +1406,7 @@ export function xacPrintHelp(): bigint {
   print("Usage: alien [options]");
   print("");
   print("Modes:");
-  print("  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln");
+  print(("  --assemble [dir]          Assemble " + String(al_len(xacCompilerModules())) + " compiler .aln modules -> <dir>/xa_compiler_all.aln"));
   print("  --file <path>             Input .aln source file to compile or extract");
   print("  --aln-manifest <path>     Manifest file listing .aln sources to compile");
   print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler");
@@ -2043,7 +2043,7 @@ export function xacAppendRunFlags(baseCmd: XacStrList, opts: XacOpts): XacStrLis
   return reverse(r9);
 }
 
-/** Return the ordered list of modular compiler .aln source files concatenated by --assemble. */
+/** Return the compiler module names in Makefile COMPILER_MODULES order for --assemble. */
 export function xacCompilerModules(): XacStrList {
   return [
     "xa_ir_asm.aln",
@@ -2076,6 +2076,7 @@ export function xacCompilerModules(): XacStrList {
     "xa_acr_runtime.aln",
     "xa_acr_dirty_io.aln",
     "xa_acr_reactor.aln",
+    "xa_acr_par.aln",
     "xa_acr_pass.aln",
     "xa_acr_compile.aln",
     "xa_acr_compile_a64.aln"
@@ -9665,6 +9666,24 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
     (!(opts.get("setup-git-diff") === null)) ||
     al_truthy(opts.get("reader-self-test")))) {
     return cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
+  } else if (((!(opts.get("caps") === null)) && (!(al_equal(opts.get("caps"), "all"))))) {
+    return cons(
+      "compile",
+      ("--acr does not support --caps " + opts.get("caps") + " (ACR builds are not capability-restricted; omit --caps or use --caps all)")
+    );
+  } else if (al_truthy(opts.get("check-contracts"))) {
+    return cons("compile", "--acr does not support --check-contracts");
+  } else if ((!(opts.get("trace") === null))) {
+    return cons("compile", "--acr does not support --trace");
+  } else if (al_truthy(opts.get("profile"))) {
+    return cons(
+      "compile",
+      (
+        al_truthy(opts.get("profile-json"))
+          ? "--acr does not support --profile-json"
+          : "--acr does not support --profile"
+      )
+    );
   } else {
     return null;
   }

@@ -3912,6 +3912,12 @@ pub fn xa_air_rt_core_data() -> Val {
         vec![sym("data"), "rt_d_msg_not_vec", "string", "Expected vector\n"],
         vec![sym("data"), "rt_d_msg_div_zero", "string", "Division by zero\n"],
         vec![sym("data"), "rt_d_msg_oob", "string", "Index out of bounds\n"],
+        vec![
+            sym("data"),
+            "rt_d_msg_str_big",
+            "string",
+            "String length limit exceeded (limit 67108864 bytes)\n"
+        ],
         vec![sym("data"), "rt_d_msg_arity", "string", "Arity mismatch\n"],
         vec![sym("data"), "rt_d_msg_notfn", "string", "Not callable\n"],
         vec![
@@ -4594,6 +4600,25 @@ pub fn xa_air_rt_core_io_err_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard"), sym("noreturn")],
             vec![sym("call-void"), "rt_prim_oob"],
+            vec![sym("ret"), vec![None]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_err_str_big",
+            None,
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("tailcall"), "rt_fatal_str", vec![sym("data"), "rt_d_msg_str_big"]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_err_str_big_val",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_err_str_big"],
             vec![sym("ret"), vec![None]]
         ],
         vec![
@@ -7330,7 +7355,16 @@ pub fn xa_air_rt_core_list_routines() -> Val {
             vec![sym("val")],
             vec![
                 sym("let"),
-                vec![vec![sym("cur"), sym("val"), sym("lst")], vec![sym("out"), sym("val"), sym("acc")]],
+                vec![
+                    vec![sym("cur"), sym("val"), sym("lst")],
+                    vec![sym("out"), sym("val"), sym("acc")],
+                    vec![
+                        sym("sb"),
+                        sym("i64"),
+                        vec![sym("if"), vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2], 1, 0]
+                    ]
+                ],
+                vec![sym("if"), vec![sym("!="), sym("sb"), 0], vec![sym("call-void"), "rt_sb_charge", 1]],
                 vec![
                     sym("while"),
                     vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("cur")], 7], 1],
@@ -7360,7 +7394,8 @@ pub fn xa_air_rt_core_list_routines() -> Val {
                         ],
                         vec![sym("set!"), sym("out"), vec![sym("call"), "rt_b_cons", sym("hd"), sym("out")]],
                         vec![sym("set!"), sym("cur"), sym("tl")]
-                    ]
+                    ],
+                    vec![sym("if"), vec![sym("!="), sym("sb"), 0], vec![sym("call-void"), "rt_sb_charge", 1]]
                 ],
                 vec![sym("ret"), sym("out")]
             ]
@@ -9101,7 +9136,12 @@ pub fn xa_air_rt_core_str_routines() -> Val {
                     sym("if"),
                     vec![sym("=="), sym("nbytes"), 0],
                     vec![sym("ret"), vec![sym("data"), "rt_d_empty"]],
-                    vec![sym("tailcall"), "rt_prim_oob_val"]
+                    vec![
+                        sym("if"),
+                        vec![sym("<"), sym("nbytes"), 0],
+                        vec![sym("tailcall"), "rt_prim_oob_val"],
+                        vec![sym("tailcall"), "rt_err_str_big_val"]
+                    ]
                 ]
             ],
             vec![
@@ -9125,6 +9165,26 @@ pub fn xa_air_rt_core_str_routines() -> Val {
                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("nxt")], -8, 0],
                     vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("cur"), 2]]]
                 ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_str_alloc_any",
+            vec![vec![sym("nbytes"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("u<="), sym("nbytes"), 67108864],
+                vec![sym("tailcall"), "rt_str_alloc", sym("nbytes")]
+            ],
+            vec![sym("if"), vec![sym("u>"), sym("nbytes"), 536870888], vec![sym("tailcall"), "rt_prim_oob_val"]],
+            vec![
+                sym("tailcall"),
+                "rt_str_alloc_slow",
+                sym("nbytes"),
+                vec![sym("and"), vec![sym("+"), sym("nbytes"), 24], -8]
             ]
         ],
         vec![
@@ -11339,7 +11399,7 @@ pub fn xa_air_rt_core_str_routines() -> Val {
                         vec![
                             sym("let*"),
                             vec![
-                                vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("sub_len")]],
+                                vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc_any", sym("sub_len")]],
                                 vec![sym("oo"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2]],
                                 vec![sym("os"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2]]
                             ],
@@ -11484,7 +11544,7 @@ pub fn xa_air_rt_core_str_routines() -> Val {
                     vec![
                         sym("let*"),
                         vec![
-                            vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("slen")]],
+                            vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc_any", sym("slen")]],
                             vec![
                                 sym("oo"),
                                 sym("i64"),
