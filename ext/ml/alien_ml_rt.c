@@ -81,14 +81,9 @@ static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h
         snprintf(errbuf, errsz, "buffer byte size overflow");
         return -1;
     }
-    int slot = -1;
-    for (int i = 1; i < RT_MAX_SLOTS; ++i) {
-        if (!st->slots[i].in_use) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
+    /* Pick a recycled slot first; otherwise claim the next untouched one. */
+    int slot = st->free_slot_head ? st->free_slot_head : st->last_new_slot + 1;
+    if (slot >= RT_MAX_SLOTS) {
         snprintf(errbuf, errsz, "slot table full");
         return -1;
     }
@@ -110,6 +105,9 @@ static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h
         }
     }
 
+    /* Do not consume the slot if the allocation above failed. */
+    if (st->free_slot_head) st->free_slot_head = s->next_free;
+    else st->last_new_slot = slot;
     s->gen = rt_advance_gen(s->gen == 0 ? st->handle_seed : s->gen);
     s->in_use = true;
     s->epoch = st->epoch_depth;
@@ -143,6 +141,8 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     }
     s->in_use = false;
     s->gen = rt_advance_gen(s->gen);
+    s->next_free = st->free_slot_head;
+    st->free_slot_head = slot;
     if (st->active_handles > 0) st->active_handles--;
 }
 

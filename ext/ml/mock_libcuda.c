@@ -7,46 +7,37 @@
 #include <time.h>
 #include <unistd.h>
 
-typedef int CUresult;
-typedef int CUdevice;
-typedef uint64_t CUdeviceptr;
-typedef struct MockCtx *CUcontext;
-typedef struct MockMod *CUmodule;
-typedef struct MockFunc *CUfunction;
-typedef struct MockStream *CUstream;
-typedef struct MockEvent *CUevent;
-typedef int CUjit_option;
+#include "rt_device_abi.h"
 
-#define CUDA_SUCCESS 0
 #define CUDA_ERROR_INVALID_VALUE 1
 #define CUDA_ERROR_OUT_OF_MEMORY 2
 
-struct MockCtx {
+struct CUctx_st {
     int dev;
     int refcount;
 };
 
-struct MockFunc {
+struct CUfunc_st {
     char name[128];
-    struct MockFunc *next;
+    struct CUfunc_st *next;
 };
 
-struct MockMod {
+struct CUmod_st {
     size_t image_len;
-    struct MockFunc *funcs;
+    struct CUfunc_st *funcs;
 };
 
-struct MockStream {
+struct CUstream_st {
     unsigned int flags;
 };
 
-struct MockEvent {
+struct CUevent_st {
     unsigned int flags;
     int recorded;
     struct timespec ts;
 };
 
-static struct MockCtx g_primary_ctx = {0, 0};
+static struct CUctx_st g_primary_ctx = {0, 0};
 static CUstream g_stream;
 
 static int mock_fault(const char *name) {
@@ -324,7 +315,7 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int nu
     if (!module || !image) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    struct MockMod *m = (struct MockMod *)calloc(1, sizeof(*m));
+    struct CUmod_st *m = (struct CUmod_st *)calloc(1, sizeof(*m));
     if (!m) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -338,7 +329,7 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
     if (!hfunc || !hmod || !name) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    struct MockFunc *f = (struct MockFunc *)calloc(1, sizeof(*f));
+    struct CUfunc_st *f = (struct CUfunc_st *)calloc(1, sizeof(*f));
     if (!f) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -359,9 +350,9 @@ CUresult cuModuleUnload(CUmodule hmod) {
     if (!hmod) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    struct MockFunc *cur = hmod->funcs;
+    struct CUfunc_st *cur = hmod->funcs;
     while (cur) {
-        struct MockFunc *next = cur->next;
+        struct CUfunc_st *next = cur->next;
         free(cur);
         cur = next;
     }
@@ -396,7 +387,7 @@ CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_STREAM_CREATE")) return CUDA_ERROR_OUT_OF_MEMORY;
-    struct MockStream *s = (struct MockStream *)calloc(1, sizeof(*s));
+    struct CUstream_st *s = (struct CUstream_st *)calloc(1, sizeof(*s));
     if (!s) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -429,7 +420,7 @@ CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
     if (!phEvent) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    struct MockEvent *e = (struct MockEvent *)calloc(1, sizeof(*e));
+    struct CUevent_st *e = (struct CUevent_st *)calloc(1, sizeof(*e));
     if (!e) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }

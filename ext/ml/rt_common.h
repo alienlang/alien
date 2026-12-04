@@ -106,20 +106,7 @@ typedef void (*AlienKernelFn)(uint32_t bid_x, uint32_t bid_y, uint32_t bid_z,
                               const AlienArg *args, int32_t nargs,
                               _Atomic uint32_t *err_flag);
 
-/* Minimal CUDA Driver API typedefs (zero CUDA SDK header dependency) */
-typedef int CUresult;
-typedef int CUdevice;
-typedef uint64_t CUdeviceptr;
-typedef void *CUcontext;
-typedef void *CUmodule;
-typedef void *CUfunction;
-typedef void *CUstream;
-typedef void *CUevent;
-typedef int CUjit_option;
-
-#define CUDA_SUCCESS 0
-#define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR 75
-#define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR 76
+#include "rt_device_abi.h"
 
 typedef struct {
     void *dl_handle;
@@ -162,40 +149,6 @@ typedef struct {
     CUresult (*cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void *, size_t, CUstream);
     CUresult (*cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);
 } CudaApi;
-
-/* Minimal cuBLAS ABI typedefs (zero CUDA SDK header dependency) */
-typedef int cublasStatus_t;
-typedef void *cublasHandle_t;
-typedef enum {
-    CUBLAS_OP_N = 0,
-    CUBLAS_OP_T = 1,
-    CUBLAS_OP_C = 2
-} cublasOperation_t;
-
-typedef enum {
-    CUBLAS_DEFAULT_MATH = 0,
-    CUBLAS_PEDANTIC_MATH = 2
-} cublasMath_t;
-
-typedef enum {
-    CUDA_R_32F = 0,
-    CUDA_R_64F = 1,
-    CUDA_R_16F = 2,
-    CUDA_R_16BF = 14
-} cudaDataType_t;
-
-typedef enum {
-    CUBLAS_COMPUTE_32F = 68,
-    CUBLAS_COMPUTE_32F_PEDANTIC = 69,
-    CUBLAS_COMPUTE_64F = 70
-} cublasComputeType_t;
-
-typedef enum {
-    CUBLAS_GEMM_DEFAULT = -1,
-    CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
-} cublasGemmAlgo_t;
-
-#define CUBLAS_STATUS_SUCCESS 0
 
 typedef struct {
     void *dl_handle;
@@ -256,6 +209,7 @@ typedef struct {
 
 typedef struct {
     bool in_use;
+    int next_free;    /* recycled slot link, valid only when !in_use */
     uint64_t gen;
     int epoch;
     RtDtype dtype;
@@ -306,6 +260,8 @@ typedef struct {
     bool poisoned;
     int epoch_depth;
     int active_handles;
+    int free_slot_head;  /* 0 when the recycled slot list is empty */
+    int last_new_slot;   /* slot 0 is reserved and the table starts zeroed */
     int active_blobs;
     size_t active_bytes;
     size_t peak_bytes;
