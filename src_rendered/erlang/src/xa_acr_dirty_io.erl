@@ -2892,43 +2892,15 @@ xa_acr_dio_abi_routines() ->
                 [
                     'if',
                     ['==', err, 5],
-                    [
-                        progn,
-                        ['call-void', "rt_acr_dio_free_buf", buf, cap],
-                        ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
-                        [ret, [nil]]
-                    ]
+                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
                 ],
                 [
                     'if',
                     ['==', err, 3],
-                    [
-                        progn,
-                        ['call-void', "rt_acr_dio_free_buf", buf, cap],
-                        ['call-void', "rt_fatal_str", [data, "acr_d_dio_rl_toolarge"]],
-                        [ret, [nil]]
-                    ]
+                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_rl_toolarge"]], [ret, [nil]]]
                 ],
-                [
-                    'if',
-                    ['==', err, 2],
-                    [
-                        progn,
-                        ['call-void', "rt_acr_dio_free_buf", buf, cap],
-                        ['call-void', "rt_sandbox_mem_err"],
-                        [ret, [nil]]
-                    ]
-                ],
-                [
-                    'if',
-                    ['!=', err, 0],
-                    [
-                        progn,
-                        ['call-void', "rt_acr_dio_free_buf", buf, cap],
-                        ['call-void', "rt_w1s_io_err"],
-                        [ret, [nil]]
-                    ]
-                ],
+                ['if', ['==', err, 2], [progn, ['call-void', "rt_sandbox_mem_err"], [ret, [nil]]]],
+                ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                 ['if', ['==', got, 0], [progn, ['call-void', "rt_acr_dio_free_buf", buf, cap], [ret, [nil]]]],
                 [
                     'if',
@@ -2984,6 +2956,10 @@ xa_acr_dio_abi_routines() ->
                 [store, i64, ['i64->ptr', job], 32, 0],
                 [store, i64, ['i64->ptr', job], 40, 0],
                 [store, i64, ['i64->ptr', job], 48, 0],
+                [store, i64, ['i64->ptr', job], 56, 0],
+                [store, i64, ['i64->ptr', job], 64, 0],
+                [store, i64, ['i64->ptr', job], 72, 0],
+                [store, i64, ['i64->ptr', job], 80, 0],
                 ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                 [ret, [call, "rt_acr_dio_finish_read_line", job]]
             ]
@@ -3294,6 +3270,10 @@ xa_acr_dio_abi_routines() ->
                         [store, i64, ['i64->ptr', job], 32, sb_rem],
                         [store, i64, ['i64->ptr', job], 40, 0],
                         [store, i64, ['i64->ptr', job], 48, 0],
+                        [store, i64, ['i64->ptr', job], 56, 0],
+                        [store, i64, ['i64->ptr', job], 64, 0],
+                        [store, i64, ['i64->ptr', job], 72, 0],
+                        [store, i64, ['i64->ptr', job], 80, 0],
                         ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                         [ret, [call, "rt_acr_dio_finish_read_line", job]]
                     ]

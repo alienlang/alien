@@ -91,6 +91,8 @@ def xa_acr_reactor_data_ir():
                 quad_data(0),
                 label("acr_reactor_next_wake_ns"),
                 quad_data(0),
+                label("acr_reactor_fdst"),
+                quad_data(0),
                 label("acr_tcp_fd_lock"),
                 quad_data(0),
                 label("acr_tcp_fd_tbl"),
@@ -108,6 +110,7 @@ def xa_acr_reactor_data_labels():
         "acr_reactor_evfd",
         "acr_reactor_waiters",
         "acr_reactor_next_wake_ns",
+        "acr_reactor_fdst",
         "acr_tcp_fd_lock",
         "acr_tcp_fd_tbl",
         "rt_acr_clo_unix_listen",
@@ -340,6 +343,57 @@ def xa_acr_reactor_core_routines():
         ],
         [
             sym("routine"),
+            "rt_acr_reactor_fdst_ptr",
+            [[sym("fd"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("or"), [sym("<"), sym("fd"), 0], [sym(">="), sym("fd"), 65536]], [sym("ret"), 0]],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("tbl"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0]
+                    ]
+                ],
+                [sym("if"), [sym("=="), sym("tbl"), 0], [sym("ret"), 0]],
+                [sym("ret"), [sym("+"), sym("tbl"), [sym("shl"), sym("fd"), 2]]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_reactor_fd_et_locked",
+            [[sym("fd"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdst_ptr", sym("fd")]]],
+                [sym("if"), [sym("=="), sym("sp"), 0], [sym("ret"), 0]],
+                [
+                    sym("ret"),
+                    [
+                        sym("if"),
+                        [
+                            sym("!="),
+                            [
+                                sym("and"),
+                                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("sp")], 0]],
+                                128
+                            ],
+                            0
+                        ],
+                        1,
+                        0
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_acr_reactor_wake_list",
             [[sym("wake_head"), sym("i64")]],
             sym("->"),
@@ -401,6 +455,29 @@ def xa_acr_reactor_core_routines():
                     ],
                     [sym("call-void"), "rt_spin_lock", sym("rlk")],
                     [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 2, sym("fd"), 0],
+                    [
+                        sym("let"),
+                        [[sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdst_ptr", sym("fd")]]],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("sp"), 0],
+                            [
+                                sym("store"),
+                                sym("i32"),
+                                [sym("i64->ptr"), sym("sp")],
+                                0,
+                                [
+                                    sym("trunc"),
+                                    sym("i32"),
+                                    [
+                                        sym("and"),
+                                        [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("sp")], 0]],
+                                        -256
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
                     [
                         sym("let"),
                         [[sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0]]],
@@ -488,7 +565,11 @@ def xa_acr_reactor_core_routines():
                                         sym("let"),
                                         [[sym("wfd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16]]],
                                         [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("cur")],
-                                        [sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), [sym("call"), "rt_acr_reactor_fd_et_locked", sym("wfd")], 0],
+                                            [sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")]
+                                        ],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48, -9],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("wake_head")],
                                         [sym("set!"), sym("wake_head"), sym("cur")]
@@ -580,7 +661,11 @@ def xa_acr_reactor_core_routines():
                                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48, 0],
                                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("wake_head")],
                                                 [sym("set!"), sym("wake_head"), sym("cur")],
-                                                [sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")]
+                                                [
+                                                    sym("if"),
+                                                    [sym("=="), [sym("call"), "rt_acr_reactor_fd_et_locked", sym("wfd")], 0],
+                                                    [sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")]
+                                                ]
                                             ],
                                             [
                                                 sym("let*"),
@@ -673,48 +758,94 @@ def xa_acr_reactor_core_routines():
                                                     sym("if"),
                                                     [sym(">"), sym("dat"), 0],
                                                     [
-                                                        sym("let"),
+                                                        sym("let*"),
                                                         [
-                                                            [sym("wfd"), sym("i64"), [sym("-"), sym("dat"), 1]],
-                                                            [sym("c2"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0]]
-                                                        ],
-                                                        [
-                                                            sym("while"),
-                                                            [sym("!="), sym("c2"), 0],
+                                                            [sym("wfd"), sym("i64"), [sym("-"), [sym("and"), sym("dat"), 4294967295], 1]],
+                                                            [sym("egen"), sym("i64"), [sym("shr"), sym("dat"), 32]],
+                                                            [sym("c2"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0]],
+                                                            [sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdst_ptr", sym("wfd")]],
                                                             [
-                                                                sym("let"),
-                                                                [[sym("n2"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("c2")], 0]]],
+                                                                sym("st"),
+                                                                sym("i64"),
                                                                 [
                                                                     sym("if"),
-                                                                    [
-                                                                        sym("and"),
-                                                                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("c2")], 16], sym("wfd")],
-                                                                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("c2")], 56], 0]
-                                                                    ],
+                                                                    [sym("=="), sym("sp"), 0],
+                                                                    0,
+                                                                    [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("sp")], 0]]
+                                                                ]
+                                                            ],
+                                                            [sym("et"), sym("i64"), [sym("and"), sym("st"), 128]],
+                                                            [sym("taken"), sym("i64"), 0]
+                                                        ],
+                                                        [
+                                                            sym("if"),
+                                                            [
+                                                                sym("if"),
+                                                                [sym("!="), sym("et"), 0],
+                                                                [sym("=="), sym("egen"), [sym("shr"), sym("st"), 8]],
+                                                                [sym("=="), sym("egen"), 0]
+                                                            ],
+                                                            [
+                                                                sym("progn"),
+                                                                [
+                                                                    sym("while"),
+                                                                    [sym("!="), sym("c2"), 0],
                                                                     [
                                                                         sym("let"),
-                                                                        [[sym("em"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("c2")], 24]]],
+                                                                        [[sym("n2"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("c2")], 0]]],
                                                                         [
                                                                             sym("if"),
                                                                             [
-                                                                                sym("or"),
-                                                                                [sym("!="), [sym("and"), sym("em"), sym("rev")], 0],
-                                                                                [sym("!="), [sym("and"), sym("rev"), 8216], 0]
+                                                                                sym("and"),
+                                                                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("c2")], 16], sym("wfd")],
+                                                                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("c2")], 56], 0]
                                                                             ],
                                                                             [
-                                                                                sym("progn"),
-                                                                                [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("c2")],
-                                                                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("c2")], 48, sym("rev")],
-                                                                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("c2")], 0, sym("w_ready")],
-                                                                                [sym("set!"), sym("w_ready"), sym("c2")]
+                                                                                sym("let"),
+                                                                                [[sym("em"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("c2")], 24]]],
+                                                                                [
+                                                                                    sym("if"),
+                                                                                    [
+                                                                                        sym("or"),
+                                                                                        [sym("!="), [sym("and"), sym("em"), sym("rev")], 0],
+                                                                                        [sym("!="), [sym("and"), sym("rev"), 8216], 0]
+                                                                                    ],
+                                                                                    [
+                                                                                        sym("progn"),
+                                                                                        [sym("set!"), sym("taken"), [sym("or"), sym("taken"), sym("em")]],
+                                                                                        [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("c2")],
+                                                                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("c2")], 48, sym("rev")],
+                                                                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("c2")], 0, sym("w_ready")],
+                                                                                        [sym("set!"), sym("w_ready"), sym("c2")]
+                                                                                    ]
+                                                                                ]
                                                                             ]
-                                                                        ]
+                                                                        ],
+                                                                        [sym("set!"), sym("c2"), sym("n2")]
                                                                     ]
                                                                 ],
-                                                                [sym("set!"), sym("c2"), sym("n2")]
+                                                                [
+                                                                    sym("if"),
+                                                                    [sym("!="), sym("et"), 0],
+                                                                    [
+                                                                        sym("store"),
+                                                                        sym("i32"),
+                                                                        [sym("i64->ptr"), sym("sp")],
+                                                                        0,
+                                                                        [
+                                                                            sym("trunc"),
+                                                                            sym("i32"),
+                                                                            [
+                                                                                sym("or"),
+                                                                                [sym("or"), sym("st"), [sym("if"), [sym("=="), sym("taken"), 0], [sym("and"), sym("rev"), 24], 0]],
+                                                                                [sym("and"), [sym("and"), sym("rev"), 5], [sym("xor"), sym("taken"), -1]]
+                                                                            ]
+                                                                        ]
+                                                                    ],
+                                                                    [sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")]
+                                                                ]
                                                             ]
-                                                        ],
-                                                        [sym("call-void"), "rt_acr_reactor_rearm_or_del_locked", sym("epfd"), sym("wfd")]
+                                                        ]
                                                     ]
                                                 ]
                                             ]
@@ -821,6 +952,29 @@ def xa_acr_reactor_core_routines():
                             [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_evfd"]],
                             0,
                             sym("evfd")
+                        ],
+                        [
+                            sym("let"),
+                            [[sym("fst"), sym("i64"), [sym("sys"), sym("mmap"), 0, 262144, 3, 34, -1, 0]]],
+                            [
+                                sym("if"),
+                                [sym("or"), [sym("<="), sym("fst"), 0], [sym("u>"), sym("fst"), -4096]],
+                                [
+                                    sym("progn"),
+                                    [sym("sys-void"), sym("close"), sym("evfd")],
+                                    [sym("sys-void"), sym("close"), sym("epfd")],
+                                    [sym("call-void"), "rt_spin_unlock", sym("lk")],
+                                    [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_reactor_init_err"]],
+                                    [sym("ret")]
+                                ]
+                            ],
+                            [
+                                sym("store-rel"),
+                                sym("i64"),
+                                [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]],
+                                0,
+                                sym("fst")
+                            ]
                         ],
                         [
                             sym("let"),
@@ -956,10 +1110,9 @@ def xa_acr_reactor_core_routines():
                     ]
                 ]
             ],
-            [sym("call-void"), "rt_acr_reactor_ensure"],
             [
                 sym("let"),
-                [[sym("act"), sym("i64"), [sym("call"), "rt_acr_current_actor"]], [sym("dl"), sym("i64"), 0]],
+                [[sym("dl"), sym("i64"), 0]],
                 [
                     sym("if"),
                     [sym(">"), sym("timeout_ms"), 0],
@@ -976,9 +1129,66 @@ def xa_acr_reactor_core_routines():
                                     [sym("if"), [sym(">"), sym("timeout_ms"), 86400000], 86400000, sym("timeout_ms")]
                                 ]
                             ],
-                            [sym("set!"), sym("dl"), [sym("+"), sym("now"), [sym("*"), sym("tc"), 1000000]]],
-                            [sym("if"), [sym("=="), sym("dl"), 0], [sym("set!"), sym("dl"), 1]]
+                            [sym("set!"), sym("dl"), [sym("+"), sym("now"), [sym("*"), sym("tc"), 1000000]]]
                         ]
+                    ]
+                ],
+                [
+                    sym("tailcall"),
+                    "rt_acr_reactor_wait_impl",
+                    sym("fd"),
+                    sym("events_mask"),
+                    sym("dl"),
+                    sym("close_key"),
+                    0
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_reactor_wait_fd_dl",
+            [
+                [sym("fd"), sym("i64")],
+                [sym("events_mask"), sym("i64")],
+                [sym("dl_ns"), sym("i64")],
+                [sym("close_key"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("<"), sym("fd"), 0], [sym("ret"), -9]],
+            [
+                sym("tailcall"),
+                "rt_acr_reactor_wait_impl",
+                sym("fd"),
+                sym("events_mask"),
+                [sym("if"), [sym("<"), sym("dl_ns"), 0], 0, sym("dl_ns")],
+                sym("close_key"),
+                1
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_reactor_wait_impl",
+            [
+                [sym("fd"), sym("i64")],
+                [sym("events_mask"), sym("i64")],
+                [sym("dl0"), sym("i64")],
+                [sym("close_key"), sym("i64")],
+                [sym("persist"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_acr_reactor_ensure"],
+            [
+                sym("let"),
+                [
+                    [sym("act"), sym("i64"), [sym("call"), "rt_acr_current_actor"]],
+                    [
+                        sym("dl"),
+                        sym("i64"),
+                        [sym("if"), [sym("=="), sym("dl0"), 0], 0, [sym("if"), [sym("<"), sym("dl0"), 1], 1, sym("dl0")]]
                     ]
                 ],
                 [
@@ -1011,7 +1221,7 @@ def xa_acr_reactor_core_routines():
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 216, 0],
                     [
                         sym("let"),
-                        [[sym("need_evfd"), sym("i64"), 0]],
+                        [[sym("need_evfd"), sym("i64"), 0], [sym("pers"), sym("i64"), sym("persist")]],
                         [sym("call-void"), "rt_spin_lock", sym("rlk")],
                         [
                             sym("if"),
@@ -1023,33 +1233,14 @@ def xa_acr_reactor_core_routines():
                                     sym("if"),
                                     [sym("=="), [sym("and"), sym("close_key"), sym("ux_bit")], 0],
                                     [
-                                        sym("let"),
+                                        sym("if"),
                                         [
-                                            [sym("h"), sym("i64"), [sym("-"), sym("close_key"), 1]],
-                                            [
-                                                sym("tbl"),
-                                                sym("i64"),
-                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
-                                            ]
+                                            sym("or"),
+                                            [sym("<"), sym("close_key"), 4097],
+                                            [sym(">"), sym("close_key"), 2147483648],
+                                            [sym("=="), [sym("call"), "rt_acr_tcp_fd_live_p", [sym("-"), sym("close_key"), 1]], 0]
                                         ],
-                                        [
-                                            sym("if"),
-                                            [sym("or"), [sym("<"), sym("h"), 4096], [sym("=="), sym("tbl"), 0]],
-                                            [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("rlk")], [sym("ret"), -9]]
-                                        ],
-                                        [
-                                            sym("let*"),
-                                            [
-                                                [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095], 4]]],
-                                                [sym("fd1"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0]],
-                                                [sym("cur_h"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8]]
-                                            ],
-                                            [
-                                                sym("if"),
-                                                [sym("or"), [sym("<="), sym("fd1"), 0], [sym("!="), sym("cur_h"), sym("h")]],
-                                                [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("rlk")], [sym("ret"), -9]]
-                                            ]
-                                        ]
+                                        [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("rlk")], [sym("ret"), -9]]
                                     ],
                                     [
                                         sym("let"),
@@ -1080,71 +1271,188 @@ def xa_acr_reactor_core_routines():
                             ]
                         ],
                         [
-                            sym("let"),
+                            sym("if"),
+                            [sym("=="), sym("pers"), 0],
+                            [sym("set!"), sym("pers"), [sym("call"), "rt_acr_reactor_fd_et_locked", sym("fd")]]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 72, sym("pers")],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("pers"), 0],
                             [
-                                [sym("comb"), sym("i64"), sym("events_mask")],
-                                [sym("scan"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0]]
-                            ],
-                            [
-                                sym("while"),
-                                [sym("!="), sym("scan"), 0],
+                                sym("let*"),
                                 [
-                                    sym("if"),
-                                    [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("scan")], 16], sym("fd")],
+                                    [sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdst_ptr", sym("fd")]],
                                     [
-                                        sym("set!"),
-                                        sym("comb"),
-                                        [sym("or"), sym("comb"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("scan")], 24]]
-                                    ]
-                                ],
-                                [sym("set!"), sym("scan"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("scan")], 0]]
-                            ],
-                            [
-                                sym("let"),
-                                [[sym("old_hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0]]],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, sym("old_hd")],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 8, 0],
-                                [
-                                    sym("if"),
-                                    [sym("!="), sym("old_hd"), 0],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("old_hd")], 8, sym("w")]
-                                ],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0, sym("w")]
-                            ],
-                            [
-                                sym("call-void"),
-                                "rt_acr_reactor_pack_ev",
-                                sym("ev_i"),
-                                [sym("or"), sym("comb"), 1073741824],
-                                [sym("+"), sym("fd"), 1]
-                            ],
-                            [
-                                sym("let"),
-                                [
-                                    [
-                                        sym("rc"),
+                                        sym("st"),
                                         sym("i64"),
-                                        [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 1, sym("fd"), sym("ev_i")]
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("sp"), 0],
+                                            0,
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("sp")], 0]]
+                                        ]
                                     ]
                                 ],
                                 [
                                     sym("if"),
-                                    [sym("=="), sym("rc"), -17],
-                                    [
-                                        sym("set!"),
-                                        sym("rc"),
-                                        [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 3, sym("fd"), sym("ev_i")]
-                                    ]
+                                    [sym("=="), sym("sp"), 0],
+                                    [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("rlk")], [sym("ret"), -9]]
                                 ],
                                 [
                                     sym("if"),
-                                    [sym("<"), sym("rc"), 0],
+                                    [sym("=="), [sym("and"), sym("st"), 128], 0],
                                     [
-                                        sym("progn"),
-                                        [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("w")],
-                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("w")], 56, 1],
-                                        [sym("call-void"), "rt_spin_unlock", sym("rlk")],
-                                        [sym("ret"), sym("rc")]
+                                        sym("let*"),
+                                        [
+                                            [sym("g1"), sym("i64"), [sym("and"), [sym("+"), [sym("shr"), sym("st"), 8], 1], 16777215]],
+                                            [sym("gen"), sym("i64"), [sym("if"), [sym("=="), sym("g1"), 0], 1, sym("g1")]]
+                                        ],
+                                        [
+                                            sym("call-void"),
+                                            "rt_acr_reactor_pack_ev",
+                                            sym("ev_i"),
+                                            2147483653,
+                                            [sym("or"), [sym("shl"), sym("gen"), 32], [sym("+"), sym("fd"), 1]]
+                                        ],
+                                        [
+                                            sym("let"),
+                                            [
+                                                [
+                                                    sym("rc"),
+                                                    sym("i64"),
+                                                    [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 1, sym("fd"), sym("ev_i")]
+                                                ]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("=="), sym("rc"), -17],
+                                                [
+                                                    sym("set!"),
+                                                    sym("rc"),
+                                                    [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 3, sym("fd"), sym("ev_i")]
+                                                ]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("<"), sym("rc"), 0],
+                                                [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("rlk")], [sym("ret"), sym("rc")]]
+                                            ]
+                                        ],
+                                        [sym("set!"), sym("st"), [sym("or"), [sym("shl"), sym("gen"), 8], 128]],
+                                        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("sp")], 0, [sym("trunc"), sym("i32"), sym("st")]]
+                                    ]
+                                ],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("ready"),
+                                            sym("i64"),
+                                            [sym("and"), sym("st"), [sym("or"), [sym("and"), sym("events_mask"), 5], 24]]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("ready"), 0],
+                                        [
+                                            sym("progn"),
+                                            [
+                                                sym("store"),
+                                                sym("i32"),
+                                                [sym("i64->ptr"), sym("sp")],
+                                                0,
+                                                [
+                                                    sym("trunc"),
+                                                    sym("i32"),
+                                                    [sym("and"), sym("st"), [sym("xor"), [sym("or"), [sym("and"), sym("events_mask"), 5], 24], -1]]
+                                                ]
+                                            ],
+                                            [sym("call-void"), "rt_spin_unlock", sym("rlk")],
+                                            [sym("ret"), sym("ready")]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[sym("old_hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0]]],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, sym("old_hd")],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 8, 0],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("old_hd"), 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("old_hd")], 8, sym("w")]
+                                    ],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0, sym("w")]
+                                ]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [sym("comb"), sym("i64"), sym("events_mask")],
+                                    [sym("scan"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0]]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("!="), sym("scan"), 0],
+                                    [
+                                        sym("if"),
+                                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("scan")], 16], sym("fd")],
+                                        [
+                                            sym("set!"),
+                                            sym("comb"),
+                                            [sym("or"), sym("comb"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("scan")], 24]]
+                                        ]
+                                    ],
+                                    [sym("set!"), sym("scan"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("scan")], 0]]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[sym("old_hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0]]],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, sym("old_hd")],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 8, 0],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("old_hd"), 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("old_hd")], 8, sym("w")]
+                                    ],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("whd")], 0, sym("w")]
+                                ],
+                                [
+                                    sym("call-void"),
+                                    "rt_acr_reactor_pack_ev",
+                                    sym("ev_i"),
+                                    [sym("or"), sym("comb"), 1073741824],
+                                    [sym("+"), sym("fd"), 1]
+                                ],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("rc"),
+                                            sym("i64"),
+                                            [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 1, sym("fd"), sym("ev_i")]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("=="), sym("rc"), -17],
+                                        [
+                                            sym("set!"),
+                                            sym("rc"),
+                                            [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 3, sym("fd"), sym("ev_i")]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("<"), sym("rc"), 0],
+                                        [
+                                            sym("progn"),
+                                            [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("w")],
+                                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("w")], 56, 1],
+                                            [sym("call-void"), "rt_spin_unlock", sym("rlk")],
+                                            [sym("ret"), sym("rc")]
+                                        ]
                                     ]
                                 ]
                             ]
@@ -1181,6 +1489,7 @@ def xa_acr_reactor_core_routines():
                             ]
                         ]
                     ],
+                    [sym("call-void"), "rt_acr_park_wait_io", sym("act")],
                     [
                         sym("while"),
                         [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 56], 0],
@@ -2340,16 +2649,22 @@ def xa_acr_reactor_tcp_routines():
                                     sym("if"),
                                     [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0], 0],
                                     [
-                                        sym("let*"),
+                                        sym("let"),
                                         [
-                                            [sym("prev_h"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8]],
-                                            [sym("gen0"), sym("i64"), [sym("+"), [sym("shr"), sym("prev_h"), 12], 1]],
-                                            [sym("gen"), sym("i64"), [sym("if"), [sym("u>="), sym("gen0"), 281474976710655], 1, sym("gen0")]],
-                                            [sym("nh"), sym("i64"), [sym("or"), [sym("shl"), sym("gen"), 12], sym("i")]]
+                                            [
+                                                sym("gen"),
+                                                sym("i64"),
+                                                [
+                                                    sym("and"),
+                                                    [sym("+"), [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 40], 1],
+                                                    524287
+                                                ]
+                                            ]
                                         ],
-                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8, sym("nh")],
-                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0, [sym("+"), sym("fd"), 1]],
-                                        [sym("set!"), sym("h"), sym("nh")],
+                                        [sym("if"), [sym("=="), sym("gen"), 0], [sym("set!"), sym("gen"), 1]],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8, [sym("shl"), sym("gen"), 40]],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0, [sym("+"), sym("fd"), 1]],
+                                        [sym("set!"), sym("h"), [sym("or"), sym("i"), [sym("shl"), sym("gen"), 12]]],
                                         [sym("break")]
                                     ]
                                 ]
@@ -2369,46 +2684,96 @@ def xa_acr_reactor_tcp_routines():
         ],
         [
             sym("routine"),
+            "rt_acr_tcp_fd_slot_locked",
+            [[sym("h"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("or"), [sym("<"), sym("h"), 4096], [sym("u>="), sym("h"), 2147483648]],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("tbl"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
+                    ]
+                ],
+                [sym("if"), [sym("=="), sym("tbl"), 0], [sym("ret"), 0]],
+                [
+                    sym("let*"),
+                    [
+                        [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095], 4]]],
+                        [sym("meta"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym("<="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0], 0],
+                            [sym("!="), [sym("and"), sym("meta"), 4294967296], 0],
+                            [sym("!="), [sym("shr"), sym("meta"), 40], [sym("shr"), sym("h"), 12]]
+                        ],
+                        [sym("ret"), 0]
+                    ],
+                    [sym("ret"), sym("ep")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_tcp_fd_live_p",
+            [[sym("h"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("lk"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_lock"]]],
+                [sym("call-void"), "rt_spin_lock", sym("lk")],
+                [
+                    sym("let"),
+                    [[sym("ep"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")]]],
+                    [sym("call-void"), "rt_spin_unlock", sym("lk")],
+                    [sym("ret"), [sym("if"), [sym("=="), sym("ep"), 0], 0, 1]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_acr_tcp_fd_get",
             [[sym("h"), sym("i64")]],
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
-            [sym("if"), [sym("<"), sym("h"), 4096], [sym("ret"), -1]],
             [
                 sym("let"),
-                [
-                    [sym("lk"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_lock"]],
-                    [sym("tp"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_tbl"]],
-                    [sym("slot"), sym("i64"), [sym("and"), sym("h"), 4095]]
-                ],
+                [[sym("lk"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_lock"]]],
                 [sym("call-void"), "rt_spin_lock", sym("lk")],
                 [
                     sym("let"),
-                    [[sym("tbl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0]]],
+                    [[sym("ep"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")]]],
                     [
                         sym("if"),
-                        [sym("=="), sym("tbl"), 0],
+                        [sym("=="), sym("ep"), 0],
                         [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret"), -1]]
                     ],
                     [
-                        sym("let*"),
-                        [
-                            [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), sym("slot"), 4]]],
-                            [sym("ent"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0]],
-                            [sym("cur_h"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8]]
-                        ],
-                        [
-                            sym("if"),
-                            [sym("or"), [sym("<="), sym("ent"), 0], [sym("!="), sym("cur_h"), sym("h")]],
-                            [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret"), -1]]
-                        ],
-                        [
-                            sym("let"),
-                            [[sym("dfd"), sym("i64"), [sym("sys"), sym("fcntl"), [sym("-"), sym("ent"), 1], 1030, 0]]],
-                            [sym("call-void"), "rt_spin_unlock", sym("lk")],
-                            [sym("ret"), [sym("if"), [sym("<"), sym("dfd"), 0], -1, sym("dfd")]]
-                        ]
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("ep")],
+                        8,
+                        [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 1]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("fd"), sym("i64"), [sym("-"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0], 1]]],
+                        [sym("call-void"), "rt_spin_unlock", sym("lk")],
+                        [sym("ret"), sym("fd")]
                     ]
                 ]
             ]
@@ -2420,76 +2785,241 @@ def xa_acr_reactor_tcp_routines():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
-            [sym("if"), [sym("<"), sym("h"), 4096], [sym("ret"), -1]],
             [
                 sym("let"),
-                [
-                    [sym("lk"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_lock"]],
-                    [sym("tp"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_tbl"]],
-                    [sym("slot"), sym("i64"), [sym("and"), sym("h"), 4095]]
-                ],
+                [[sym("lk"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_lock"]]],
                 [sym("call-void"), "rt_spin_lock", sym("lk")],
                 [
                     sym("let"),
-                    [[sym("tbl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0]]],
+                    [[sym("ep"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")]]],
                     [
                         sym("if"),
-                        [sym("=="), sym("tbl"), 0],
+                        [sym("=="), sym("ep"), 0],
                         [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret"), -1]]
                     ],
                     [
-                        sym("let*"),
-                        [
-                            [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), sym("slot"), 4]]],
-                            [sym("ent"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0]],
-                            [sym("cur_h"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8]]
-                        ],
-                        [
-                            sym("if"),
-                            [sym("or"), [sym("<="), sym("ent"), 0], [sym("!="), sym("cur_h"), sym("h")]],
-                            [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret"), -1]]
-                        ],
-                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0, -1],
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("ep")],
+                        8,
+                        [sym("+"), [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 4294967296], 1]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("fd"), sym("i64"), [sym("-"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0], 1]]],
                         [sym("call-void"), "rt_spin_unlock", sym("lk")],
-                        [sym("ret"), [sym("-"), sym("ent"), 1]]
+                        [sym("ret"), sym("fd")]
                     ]
                 ]
             ]
         ],
         [
             sym("routine"),
-            "rt_acr_tcp_fd_release",
+            "rt_acr_tcp_fd_put",
             [[sym("h"), sym("i64")]],
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
-            [sym("if"), [sym("<"), sym("h"), 4096], [sym("ret")]],
+            [
+                sym("if"),
+                [sym("or"), [sym("<"), sym("h"), 4096], [sym("u>="), sym("h"), 2147483648]],
+                [sym("ret")]
+            ],
             [
                 sym("let"),
-                [
-                    [sym("lk"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_lock"]],
-                    [sym("tp"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_tbl"]],
-                    [sym("slot"), sym("i64"), [sym("and"), sym("h"), 4095]]
-                ],
+                [[sym("lk"), sym("i64"), [sym("sym-addr"), "acr_tcp_fd_lock"]], [sym("cfd"), sym("i64"), -1]],
                 [sym("call-void"), "rt_spin_lock", sym("lk")],
                 [
                     sym("let"),
-                    [[sym("tbl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0]]],
+                    [
+                        [
+                            sym("tbl"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
+                        ]
+                    ],
                     [
                         sym("if"),
                         [sym("!="), sym("tbl"), 0],
                         [
-                            sym("let"),
-                            [[sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), sym("slot"), 4]]]],
+                            sym("let*"),
+                            [
+                                [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095], 4]]],
+                                [sym("fdw"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0]],
+                                [sym("meta"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8]]
+                            ],
                             [
                                 sym("if"),
-                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], sym("h")],
-                                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0, 0]
+                                [
+                                    sym("and"),
+                                    [sym(">"), sym("fdw"), 0],
+                                    [sym("=="), [sym("shr"), sym("meta"), 40], [sym("shr"), sym("h"), 12]],
+                                    [sym("!="), [sym("and"), sym("meta"), 4294967295], 0]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[sym("m2"), sym("i64"), [sym("-"), sym("meta"), 1]]],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("and"),
+                                            [sym("!="), [sym("and"), sym("m2"), 4294967296], 0],
+                                            [sym("=="), [sym("and"), sym("m2"), 4294967295], 0]
+                                        ],
+                                        [
+                                            sym("progn"),
+                                            [sym("set!"), sym("cfd"), [sym("-"), sym("fdw"), 1]],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0, 0],
+                                            [
+                                                sym("store"),
+                                                sym("i64"),
+                                                [sym("i64->ptr"), sym("ep")],
+                                                8,
+                                                [sym("shl"), [sym("shr"), sym("m2"), 40], 40]
+                                            ]
+                                        ],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8, sym("m2")]
+                                    ]
+                                ]
                             ]
                         ]
                     ]
                 ],
-                [sym("call-void"), "rt_spin_unlock", sym("lk")]
+                [sym("call-void"), "rt_spin_unlock", sym("lk")],
+                [
+                    sym("if"),
+                    [sym(">="), sym("cfd"), 0],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_acr_reactor_del_fd", sym("cfd")],
+                        [sym("sys-void"), sym("close"), sym("cfd")]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_net_wait_dl",
+            [[sym("deadline"), sym("i64")], [sym("tmo_ms"), sym("i64")]],
+            sym("->"),
+            [sym("i64"), sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                [sym("if"), [sym("<"), sym("now"), 0], [sym("ret"), -1, -1]],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("dl0"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("<"), sym("deadline"), 0],
+                                [
+                                    sym("+"),
+                                    sym("now"),
+                                    [sym("*"), [sym("if"), [sym(">"), sym("tmo_ms"), 86400000], 86400000, sym("tmo_ms")], 1000000]
+                                ],
+                                sym("deadline")
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("left"), sym("i64"), [sym("-"), sym("dl0"), sym("now")]]],
+                        [sym("if"), [sym("<="), sym("left"), 0], [sym("ret"), -1, -1]],
+                        [
+                            sym("let"),
+                            [[sym("wms"), sym("i64"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]]],
+                            [
+                                sym("ret"),
+                                sym("dl0"),
+                                [sym("+"), sym("now"), [sym("*"), [sym("if"), [sym("<"), sym("wms"), 1], 1, sym("wms")], 1000000]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_connect_wait",
+            [[sym("fd"), sym("i64")], [sym("tmo_ms"), sym("i64")], [sym("deadline"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("so_err"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
+                    [sym("optlen"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
+                    [sym("pfd"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
+                    [sym("ts"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]]
+                ],
+                [
+                    sym("while"),
+                    [sym("=="), 1, 1],
+                    [
+                        sym("let"),
+                        [[sym("wms"), sym("i64"), -1]],
+                        [sym("if"), [sym("=="), sym("tmo_ms"), 0], [sym("ret"), 0]],
+                        [
+                            sym("if"),
+                            [sym(">"), sym("tmo_ms"), 0],
+                            [
+                                sym("let"),
+                                [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                [sym("if"), [sym("<="), sym("left"), 0], [sym("ret"), 0]],
+                                [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
+                                [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("<="), [sym("call"), "rt_acr_reactor_wait_fd", sym("fd"), 4, sym("wms")], 0],
+                            [sym("ret"), 0]
+                        ],
+                        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("so_err")], 0, [sym("trunc"), sym("i32"), 0]],
+                        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("optlen")], 0, [sym("trunc"), sym("i32"), 4]],
+                        [
+                            sym("if"),
+                            [
+                                sym("or"),
+                                [sym("<"), [sym("sys"), sym("getsockopt"), sym("fd"), 1, 4, sym("so_err"), sym("optlen")], 0],
+                                [
+                                    sym("!="),
+                                    [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("so_err")], 0]],
+                                    0
+                                ]
+                            ],
+                            [sym("ret"), 0]
+                        ],
+                        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("pfd")], 0, [sym("trunc"), sym("i32"), sym("fd")]],
+                        [sym("store"), sym("i16"), [sym("i64->ptr"), sym("pfd")], 4, [sym("trunc"), sym("i16"), 4]],
+                        [sym("store"), sym("i16"), [sym("i64->ptr"), sym("pfd")], 6, [sym("trunc"), sym("i16"), 0]],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 0, 0],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 8, 0],
+                        [
+                            sym("if"),
+                            [sym(">"), [sym("sys"), sym("ppoll"), sym("pfd"), 1, sym("ts"), 0, 8], 0],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("rev"),
+                                        sym("i64"),
+                                        [sym("zext"), sym("i64"), [sym("load"), sym("i16"), [sym("i64->ptr"), sym("pfd")], 6]]
+                                    ]
+                                ],
+                                [sym("if"), [sym("!="), [sym("and"), sym("rev"), 24], 0], [sym("ret"), 0]],
+                                [sym("if"), [sym("!="), [sym("and"), sym("rev"), 4], 0], [sym("ret"), 1]]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("ret"), 0]
             ]
         ],
         [
@@ -2620,107 +3150,57 @@ def xa_acr_reactor_tcp_routines():
                     [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
                 ],
                 [
-                    sym("let"),
+                    sym("let*"),
                     [
-                        [sym("lfd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", [sym("sar"), sym("lw"), 3]]],
-                        [sym("tmo_ms"), sym("i64"), [sym("sar"), sym("tw"), 3]]
+                        [sym("lh"), sym("i64"), [sym("sar"), sym("lw"), 3]],
+                        [sym("lfd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", sym("lh")]],
+                        [sym("tmo_ms"), sym("i64"), [sym("sar"), sym("tw"), 3]],
+                        [sym("deadline"), sym("i64"), -1],
+                        [sym("cfd"), sym("i64"), -1]
                     ],
                     [sym("if"), [sym("<"), sym("lfd"), 0], [sym("ret"), [None]]],
                     [
-                        sym("let"),
-                        [[sym("deadline"), sym("i64"), -1]],
-                        [
-                            sym("if"),
-                            [sym(">"), sym("tmo_ms"), 0],
-                            [
-                                sym("let"),
-                                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
-                                [
-                                    sym("if"),
-                                    [sym("<"), sym("now"), 0],
-                                    [sym("progn"), [sym("sys-void"), sym("close"), sym("lfd")], [sym("ret"), [None]]]
-                                ],
-                                [
-                                    sym("let"),
-                                    [[sym("tc"), sym("i64"), [sym("if"), [sym(">"), sym("tmo_ms"), 86400000], 86400000, sym("tmo_ms")]]],
-                                    [sym("set!"), sym("deadline"), [sym("+"), sym("now"), [sym("*"), sym("tc"), 1000000]]]
-                                ]
-                            ]
-                        ],
+                        sym("while"),
+                        [sym("=="), 1, 1],
+                        [sym("set!"), sym("cfd"), [sym("sys"), sym("accept4"), sym("lfd"), 0, 0, 526336]],
+                        [sym("if"), [sym("=="), sym("cfd"), -4], [sym("continue")]],
+                        [sym("if"), [sym(">="), sym("cfd"), 0], [sym("break")]],
+                        [sym("if"), [sym("!="), sym("cfd"), -11], [sym("break")]],
+                        [sym("if"), [sym("=="), sym("tmo_ms"), 0], [sym("break")]],
                         [
                             sym("let"),
-                            [[sym("one_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]]],
-                            [sym("store"), sym("i32"), [sym("i64->ptr"), sym("one_i")], 0, [sym("trunc"), sym("i32"), 1]],
+                            [[sym("wdl"), sym("i64"), -1]],
                             [
-                                sym("while"),
-                                [sym("=="), 1, 1],
+                                sym("if"),
+                                [sym(">"), sym("tmo_ms"), 0],
                                 [
-                                    sym("let"),
-                                    [[sym("cfd"), sym("i64"), [sym("sys"), sym("accept4"), sym("lfd"), 0, 0, 526336]]],
-                                    [sym("if"), [sym("=="), sym("cfd"), -4], [sym("continue")]],
-                                    [
-                                        sym("if"),
-                                        [sym(">="), sym("cfd"), 0],
-                                        [
-                                            sym("progn"),
-                                            [sym("sys-void"), sym("close"), sym("lfd")],
-                                            [sym("sys-void"), sym("setsockopt"), sym("cfd"), 6, 1, sym("one_i"), 4],
-                                            [sym("tailcall"), "rt_acr_tcp_fd_publish", sym("cfd")]
-                                        ]
-                                    ],
-                                    [
-                                        sym("if"),
-                                        [sym("=="), sym("cfd"), -11],
-                                        [
-                                            sym("let"),
-                                            [[sym("wms"), sym("i64"), -1]],
-                                            [
-                                                sym("if"),
-                                                [sym("=="), sym("tmo_ms"), 0],
-                                                [sym("progn"), [sym("sys-void"), sym("close"), sym("lfd")], [sym("ret"), [None]]]
-                                            ],
-                                            [
-                                                sym("if"),
-                                                [sym(">"), sym("tmo_ms"), 0],
-                                                [
-                                                    sym("let"),
-                                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
-                                                    [
-                                                        sym("if"),
-                                                        [sym("<="), sym("left"), 0],
-                                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("lfd")], [sym("ret"), [None]]]
-                                                    ],
-                                                    [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
-                                                    [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
-                                                ]
-                                            ],
-                                            [
-                                                sym("let"),
-                                                [
-                                                    [
-                                                        sym("ev"),
-                                                        sym("i64"),
-                                                        [
-                                                            sym("call"),
-                                                            "rt_acr_reactor_wait_fd_key",
-                                                            sym("lfd"),
-                                                            1,
-                                                            sym("wms"),
-                                                            [sym("+"), [sym("sar"), sym("lw"), 3], 1]
-                                                        ]
-                                                    ]
-                                                ],
-                                                [sym("if"), [sym(">"), sym("ev"), 0], [sym("continue")]],
-                                                [sym("sys-void"), sym("close"), sym("lfd")],
-                                                [sym("ret"), [None]]
-                                            ]
-                                        ]
-                                    ],
-                                    [sym("sys-void"), sym("close"), sym("lfd")],
-                                    [sym("ret"), [None]]
+                                    sym("let-mv"),
+                                    [[sym("d2"), sym("i64")], [sym("w2"), sym("i64")]],
+                                    [sym("call"), "rt_acr_net_wait_dl", sym("deadline"), sym("tmo_ms")],
+                                    [sym("set!"), sym("deadline"), sym("d2")],
+                                    [sym("set!"), sym("wdl"), sym("w2")]
                                 ]
+                            ],
+                            [sym("if"), [sym("and"), [sym(">"), sym("tmo_ms"), 0], [sym("<"), sym("wdl"), 0]], [sym("break")]],
+                            [
+                                sym("if"),
+                                [
+                                    sym("<="),
+                                    [sym("call"), "rt_acr_reactor_wait_fd_dl", sym("lfd"), 1, sym("wdl"), [sym("+"), sym("lh"), 1]],
+                                    0
+                                ],
+                                [sym("break")]
                             ]
                         ]
+                    ],
+                    [sym("call-void"), "rt_acr_tcp_fd_put", sym("lh")],
+                    [sym("if"), [sym("<"), sym("cfd"), 0], [sym("ret"), [None]]],
+                    [
+                        sym("let"),
+                        [[sym("one_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]]],
+                        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("one_i")], 0, [sym("trunc"), sym("i32"), 1]],
+                        [sym("sys-void"), sym("setsockopt"), sym("cfd"), 6, 1, sym("one_i"), 4],
+                        [sym("tailcall"), "rt_acr_tcp_fd_publish", sym("cfd")]
                     ]
                 ]
             ]
@@ -2822,65 +3302,13 @@ def xa_acr_reactor_tcp_routines():
                                         sym("if"),
                                         [sym("or"), [sym("=="), sym("rc"), -115], [sym("=="), sym("rc"), -114], [sym("=="), sym("rc"), -4]],
                                         [
-                                            sym("let"),
-                                            [[sym("wms"), sym("i64"), -1]],
+                                            sym("progn"),
                                             [
                                                 sym("if"),
-                                                [sym("=="), sym("tmo_ms"), 0],
+                                                [sym("=="), [sym("call"), "rt_acr_connect_wait", sym("fd"), sym("tmo_ms"), sym("deadline")], 0],
                                                 [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
                                             ],
-                                            [
-                                                sym("if"),
-                                                [sym(">"), sym("tmo_ms"), 0],
-                                                [
-                                                    sym("let"),
-                                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
-                                                    [
-                                                        sym("if"),
-                                                        [sym("<="), sym("left"), 0],
-                                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                    ],
-                                                    [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
-                                                    [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
-                                                ]
-                                            ],
-                                            [
-                                                sym("let"),
-                                                [[sym("ev"), sym("i64"), [sym("call"), "rt_acr_reactor_wait_fd", sym("fd"), 4, sym("wms")]]],
-                                                [
-                                                    sym("if"),
-                                                    [sym("<="), sym("ev"), 0],
-                                                    [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                ],
-                                                [
-                                                    sym("let"),
-                                                    [[sym("so_err"), sym("ptr"), [sym("alloca"), 8]], [sym("optlen"), sym("ptr"), [sym("alloca"), 8]]],
-                                                    [sym("store"), sym("i32"), sym("so_err"), 0, [sym("trunc"), sym("i32"), 0]],
-                                                    [sym("store"), sym("i32"), sym("optlen"), 0, [sym("trunc"), sym("i32"), 4]],
-                                                    [
-                                                        sym("if"),
-                                                        [
-                                                            sym("or"),
-                                                            [
-                                                                sym("<"),
-                                                                [
-                                                                    sym("sys"),
-                                                                    sym("getsockopt"),
-                                                                    sym("fd"),
-                                                                    1,
-                                                                    4,
-                                                                    [sym("ptr->i64"), sym("so_err")],
-                                                                    [sym("ptr->i64"), sym("optlen")]
-                                                                ],
-                                                                0
-                                                            ],
-                                                            [sym("!="), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("so_err"), 0]], 0]
-                                                        ],
-                                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                    ],
-                                                    [sym("tailcall"), "rt_acr_tcp_fd_publish", sym("fd")]
-                                                ]
-                                            ]
+                                            [sym("tailcall"), "rt_acr_tcp_fd_publish", sym("fd")]
                                         ]
                                     ],
                                     [sym("sys-void"), sym("close"), sym("fd")],
@@ -2924,7 +3352,8 @@ def xa_acr_reactor_tcp_routines():
                     sym("let"),
                     [
                         [sym("max_b"), sym("i64"), [sym("sar"), sym("mw"), 3]],
-                        [sym("tmo_ms"), sym("i64"), [sym("sar"), sym("tw"), 3]]
+                        [sym("tmo_ms"), sym("i64"), [sym("sar"), sym("tw"), 3]],
+                        [sym("th"), sym("i64"), [sym("sar"), sym("fw"), 3]]
                     ],
                     [
                         sym("if"),
@@ -2933,165 +3362,97 @@ def xa_acr_reactor_tcp_routines():
                     ],
                     [
                         sym("let"),
-                        [[sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", [sym("sar"), sym("fw"), 3]]]],
+                        [[sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", sym("th")]]],
                         [sym("if"), [sym("<"), sym("fd"), 0], [sym("ret"), [None]]],
                         [
                             sym("if"),
                             [sym("=="), sym("max_b"), 0],
                             [
                                 sym("progn"),
-                                [sym("sys-void"), sym("close"), sym("fd")],
+                                [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
                                 [sym("ret"), [sym("data"), "acr_d_reactor_empty"]]
                             ]
                         ],
                         [
                             sym("let"),
-                            [[sym("deadline"), sym("i64"), -1]],
+                            [
+                                [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096]]],
+                                [sym("buf"), sym("i64"), 0],
+                                [sym("mcap"), sym("i64"), 0],
+                                [sym("deadline"), sym("i64"), -1],
+                                [sym("rc"), sym("i64"), -1]
+                            ],
                             [
                                 sym("if"),
-                                [sym(">"), sym("tmo_ms"), 0],
+                                [sym("<="), sym("max_b"), 4096],
+                                [sym("set!"), sym("buf"), sym("sbuf")],
                                 [
-                                    sym("let"),
-                                    [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                                    sym("let*"),
                                     [
-                                        sym("if"),
-                                        [sym("<"), sym("now"), 0],
-                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
+                                        [sym("cap"), sym("i64"), [sym("and"), [sym("+"), sym("max_b"), 4095], -4096]],
+                                        [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("cap"), 3, 34, -1, 0]]
                                     ],
                                     [
-                                        sym("let"),
-                                        [[sym("tc"), sym("i64"), [sym("if"), [sym(">"), sym("tmo_ms"), 86400000], 86400000, sym("tmo_ms")]]],
-                                        [sym("set!"), sym("deadline"), [sym("+"), sym("now"), [sym("*"), sym("tc"), 1000000]]]
+                                        sym("if"),
+                                        [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
+                                        [sym("progn"), [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")], [sym("ret"), [None]]]
+                                    ],
+                                    [sym("set!"), sym("buf"), sym("m")],
+                                    [sym("set!"), sym("mcap"), sym("cap")]
+                                ]
+                            ],
+                            [
+                                sym("while"),
+                                [sym("=="), 1, 1],
+                                [
+                                    sym("set!"),
+                                    sym("rc"),
+                                    [sym("sys"), sym("recvfrom"), sym("fd"), sym("buf"), sym("max_b"), 64, 0, 0]
+                                ],
+                                [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
+                                [sym("if"), [sym("!="), sym("rc"), -11], [sym("break")]],
+                                [sym("if"), [sym("=="), sym("tmo_ms"), 0], [sym("break")]],
+                                [
+                                    sym("let"),
+                                    [[sym("wdl"), sym("i64"), -1]],
+                                    [
+                                        sym("if"),
+                                        [sym(">"), sym("tmo_ms"), 0],
+                                        [
+                                            sym("let-mv"),
+                                            [[sym("d2"), sym("i64")], [sym("w2"), sym("i64")]],
+                                            [sym("call"), "rt_acr_net_wait_dl", sym("deadline"), sym("tmo_ms")],
+                                            [sym("set!"), sym("deadline"), sym("d2")],
+                                            [sym("set!"), sym("wdl"), sym("w2")]
+                                        ]
+                                    ],
+                                    [sym("if"), [sym("and"), [sym(">"), sym("tmo_ms"), 0], [sym("<"), sym("wdl"), 0]], [sym("break")]],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("<="),
+                                            [sym("call"), "rt_acr_reactor_wait_fd_dl", sym("fd"), 1, sym("wdl"), [sym("+"), sym("th"), 1]],
+                                            0
+                                        ],
+                                        [sym("break")]
                                     ]
+                                ]
+                            ],
+                            [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+                            [
+                                sym("if"),
+                                [sym("<="), sym("rc"), 0],
+                                [
+                                    sym("progn"),
+                                    [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
+                                    [sym("ret"), [sym("if"), [sym("=="), sym("rc"), 0], [sym("data"), "acr_d_reactor_empty"], [None]]]
                                 ]
                             ],
                             [
                                 sym("let"),
-                                [
-                                    [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096]]],
-                                    [sym("buf"), sym("i64"), 0],
-                                    [sym("mcap"), sym("i64"), 0]
-                                ],
-                                [
-                                    sym("if"),
-                                    [sym("<="), sym("max_b"), 4096],
-                                    [sym("set!"), sym("buf"), sym("sbuf")],
-                                    [
-                                        sym("let*"),
-                                        [
-                                            [sym("cap"), sym("i64"), [sym("and"), [sym("+"), sym("max_b"), 4095], -4096]],
-                                            [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("cap"), 3, 34, -1, 0]]
-                                        ],
-                                        [
-                                            sym("if"),
-                                            [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
-                                            [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                        ],
-                                        [sym("set!"), sym("buf"), sym("m")],
-                                        [sym("set!"), sym("mcap"), sym("cap")]
-                                    ]
-                                ],
-                                [
-                                    sym("while"),
-                                    [sym("=="), 1, 1],
-                                    [
-                                        sym("let"),
-                                        [
-                                            [
-                                                sym("rc"),
-                                                sym("i64"),
-                                                [sym("sys"), sym("recvfrom"), sym("fd"), sym("buf"), sym("max_b"), 64, 0, 0]
-                                            ]
-                                        ],
-                                        [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
-                                        [
-                                            sym("if"),
-                                            [sym("=="), sym("rc"), -11],
-                                            [
-                                                sym("let"),
-                                                [[sym("wms"), sym("i64"), -1]],
-                                                [
-                                                    sym("if"),
-                                                    [sym("=="), sym("tmo_ms"), 0],
-                                                    [
-                                                        sym("progn"),
-                                                        [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                        [sym("sys-void"), sym("close"), sym("fd")],
-                                                        [sym("ret"), [None]]
-                                                    ]
-                                                ],
-                                                [
-                                                    sym("if"),
-                                                    [sym(">"), sym("tmo_ms"), 0],
-                                                    [
-                                                        sym("let"),
-                                                        [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
-                                                        [
-                                                            sym("if"),
-                                                            [sym("<="), sym("left"), 0],
-                                                            [
-                                                                sym("progn"),
-                                                                [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                                [sym("sys-void"), sym("close"), sym("fd")],
-                                                                [sym("ret"), [None]]
-                                                            ]
-                                                        ],
-                                                        [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
-                                                        [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
-                                                    ]
-                                                ],
-                                                [
-                                                    sym("let"),
-                                                    [
-                                                        [
-                                                            sym("ev"),
-                                                            sym("i64"),
-                                                            [
-                                                                sym("call"),
-                                                                "rt_acr_reactor_wait_fd_key",
-                                                                sym("fd"),
-                                                                1,
-                                                                sym("wms"),
-                                                                [sym("+"), [sym("sar"), sym("fw"), 3], 1]
-                                                            ]
-                                                        ]
-                                                    ],
-                                                    [sym("if"), [sym(">"), sym("ev"), 0], [sym("continue")]],
-                                                    [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                    [sym("sys-void"), sym("close"), sym("fd")],
-                                                    [sym("ret"), [None]]
-                                                ]
-                                            ]
-                                        ],
-                                        [
-                                            sym("if"),
-                                            [sym("<"), sym("rc"), 0],
-                                            [
-                                                sym("progn"),
-                                                [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                [sym("sys-void"), sym("close"), sym("fd")],
-                                                [sym("ret"), [None]]
-                                            ]
-                                        ],
-                                        [
-                                            sym("if"),
-                                            [sym("=="), sym("rc"), 0],
-                                            [
-                                                sym("progn"),
-                                                [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                [sym("sys-void"), sym("close"), sym("fd")],
-                                                [sym("ret"), [sym("data"), "acr_d_reactor_empty"]]
-                                            ]
-                                        ],
-                                        [sym("sys-void"), sym("close"), sym("fd")],
-                                        [
-                                            sym("let"),
-                                            [[sym("out"), sym("val"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("rc")]]],
-                                            [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                            [sym("ret"), sym("out")]
-                                        ]
-                                    ]
-                                ]
+                                [[sym("out"), sym("val"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("rc")]]],
+                                [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
+                                [sym("ret"), sym("out")]
                             ]
                         ]
                     ]
@@ -3123,119 +3484,82 @@ def xa_acr_reactor_tcp_routines():
                     [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [None]]]
                 ],
                 [
-                    sym("let"),
+                    sym("let*"),
                     [
-                        [sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", [sym("sar"), sym("fw"), 3]]],
+                        [sym("th"), sym("i64"), [sym("sar"), sym("fw"), 3]],
+                        [sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", sym("th")]],
                         [sym("tmo_ms"), sym("i64"), [sym("sar"), sym("tw"), 3]],
-                        [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("dw"), 2]], 8]]
+                        [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("dw"), 2]], 8]],
+                        [sym("deadline"), sym("i64"), -1],
+                        [sym("off"), sym("i64"), 0],
+                        [sym("ok"), sym("i64"), 1]
                     ],
                     [sym("if"), [sym("<"), sym("fd"), 0], [sym("ret"), [None]]],
                     [
-                        sym("if"),
-                        [sym("=="), sym("slen"), 0],
-                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [sym("fix-word"), 0]]]
-                    ],
-                    [
-                        sym("let"),
-                        [[sym("deadline"), sym("i64"), -1]],
+                        sym("while"),
+                        [sym("<"), sym("off"), sym("slen")],
                         [
-                            sym("if"),
-                            [sym(">"), sym("tmo_ms"), 0],
+                            sym("let*"),
                             [
-                                sym("let"),
-                                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
                                 [
-                                    sym("if"),
-                                    [sym("<"), sym("now"), 0],
-                                    [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
+                                    sym("p"),
+                                    sym("i64"),
+                                    [sym("+"), [sym("+"), [sym("-"), [sym("val->i64"), sym("data_str")], 2], 16], sym("off")]
                                 ],
                                 [
-                                    sym("let"),
-                                    [[sym("tc"), sym("i64"), [sym("if"), [sym(">"), sym("tmo_ms"), 86400000], 86400000, sym("tmo_ms")]]],
-                                    [sym("set!"), sym("deadline"), [sym("+"), sym("now"), [sym("*"), sym("tc"), 1000000]]]
-                                ]
-                            ]
-                        ],
-                        [
-                            sym("let"),
-                            [[sym("off"), sym("i64"), 0]],
-                            [
-                                sym("while"),
-                                [sym("<"), sym("off"), sym("slen")],
-                                [
-                                    sym("let*"),
-                                    [
-                                        [
-                                            sym("p"),
-                                            sym("i64"),
-                                            [sym("+"), [sym("+"), [sym("-"), [sym("val->i64"), sym("data_str")], 2], 16], sym("off")]
-                                        ],
-                                        [
-                                            sym("rc"),
-                                            sym("i64"),
-                                            [sym("sys"), sym("sendto"), sym("fd"), sym("p"), [sym("-"), sym("slen"), sym("off")], 16448, 0, 0]
-                                        ]
-                                    ],
-                                    [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
-                                    [
-                                        sym("if"),
-                                        [sym("=="), sym("rc"), -11],
-                                        [
-                                            sym("let"),
-                                            [[sym("wms"), sym("i64"), -1]],
-                                            [
-                                                sym("if"),
-                                                [sym("=="), sym("tmo_ms"), 0],
-                                                [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                            ],
-                                            [
-                                                sym("if"),
-                                                [sym(">"), sym("tmo_ms"), 0],
-                                                [
-                                                    sym("let"),
-                                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
-                                                    [
-                                                        sym("if"),
-                                                        [sym("<="), sym("left"), 0],
-                                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                    ],
-                                                    [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
-                                                    [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
-                                                ]
-                                            ],
-                                            [
-                                                sym("let"),
-                                                [
-                                                    [
-                                                        sym("ev"),
-                                                        sym("i64"),
-                                                        [
-                                                            sym("call"),
-                                                            "rt_acr_reactor_wait_fd_key",
-                                                            sym("fd"),
-                                                            4,
-                                                            sym("wms"),
-                                                            [sym("+"), [sym("sar"), sym("fw"), 3], 1]
-                                                        ]
-                                                    ]
-                                                ],
-                                                [sym("if"), [sym(">"), sym("ev"), 0], [sym("continue")]],
-                                                [sym("sys-void"), sym("close"), sym("fd")],
-                                                [sym("ret"), [None]]
-                                            ]
-                                        ]
-                                    ],
-                                    [
-                                        sym("if"),
-                                        [sym("<="), sym("rc"), 0],
-                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                    ],
-                                    [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("rc")]]
+                                    sym("rc"),
+                                    sym("i64"),
+                                    [sym("sys"), sym("sendto"), sym("fd"), sym("p"), [sym("-"), sym("slen"), sym("off")], 16448, 0, 0]
                                 ]
                             ],
-                            [sym("sys-void"), sym("close"), sym("fd")],
-                            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("off"), 3]]]
+                            [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("rc"), -11],
+                                [
+                                    sym("let"),
+                                    [[sym("wdl"), sym("i64"), -1]],
+                                    [
+                                        sym("if"),
+                                        [sym("=="), sym("tmo_ms"), 0],
+                                        [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym(">"), sym("tmo_ms"), 0],
+                                        [
+                                            sym("let-mv"),
+                                            [[sym("d2"), sym("i64")], [sym("w2"), sym("i64")]],
+                                            [sym("call"), "rt_acr_net_wait_dl", sym("deadline"), sym("tmo_ms")],
+                                            [sym("set!"), sym("deadline"), sym("d2")],
+                                            [sym("set!"), sym("wdl"), sym("w2")]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("and"), [sym(">"), sym("tmo_ms"), 0], [sym("<"), sym("wdl"), 0]],
+                                        [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("<="),
+                                            [sym("call"), "rt_acr_reactor_wait_fd_dl", sym("fd"), 4, sym("wdl"), [sym("+"), sym("th"), 1]],
+                                            0
+                                        ],
+                                        [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]]
+                                    ],
+                                    [sym("continue")]
+                                ]
+                            ],
+                            [sym("if"), [sym("<="), sym("rc"), 0], [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]]],
+                            [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("rc")]]
                         ]
+                    ],
+                    [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+                    [
+                        sym("ret"),
+                        [sym("if"), [sym("!="), sym("ok"), 0], [sym("fix-word"), [sym("shl"), sym("off"), 3]], [None]]
                     ]
                 ]
             ]
@@ -3263,10 +3587,8 @@ def xa_acr_reactor_tcp_routines():
                     ],
                     [sym("if"), [sym("<"), sym("fd"), 0], [sym("ret"), [None]]],
                     [sym("call-void"), "rt_acr_reactor_cancel_key", [sym("+"), sym("th"), 1]],
-                    [sym("call-void"), "rt_acr_reactor_del_fd", sym("fd")],
                     [sym("sys-void"), sym("shutdown"), sym("fd"), 2],
-                    [sym("sys-void"), sym("close"), sym("fd")],
-                    [sym("call-void"), "rt_acr_tcp_fd_release", sym("th")],
+                    [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
                     [sym("ret"), [sym("true")]]
                 ]
             ]
@@ -4066,65 +4388,13 @@ def xa_acr_reactor_v6_udp_routines():
                                         sym("if"),
                                         [sym("or"), [sym("=="), sym("rc"), -115], [sym("=="), sym("rc"), -114], [sym("=="), sym("rc"), -4]],
                                         [
-                                            sym("let"),
-                                            [[sym("wms"), sym("i64"), -1]],
+                                            sym("progn"),
                                             [
                                                 sym("if"),
-                                                [sym("=="), sym("tmo_ms"), 0],
+                                                [sym("=="), [sym("call"), "rt_acr_connect_wait", sym("fd"), sym("tmo_ms"), sym("deadline")], 0],
                                                 [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
                                             ],
-                                            [
-                                                sym("if"),
-                                                [sym(">"), sym("tmo_ms"), 0],
-                                                [
-                                                    sym("let"),
-                                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
-                                                    [
-                                                        sym("if"),
-                                                        [sym("<="), sym("left"), 0],
-                                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                    ],
-                                                    [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
-                                                    [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
-                                                ]
-                                            ],
-                                            [
-                                                sym("let"),
-                                                [[sym("ev"), sym("i64"), [sym("call"), "rt_acr_reactor_wait_fd", sym("fd"), 4, sym("wms")]]],
-                                                [
-                                                    sym("if"),
-                                                    [sym("<="), sym("ev"), 0],
-                                                    [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                ],
-                                                [
-                                                    sym("let"),
-                                                    [[sym("so_err"), sym("ptr"), [sym("alloca"), 8]], [sym("optlen"), sym("ptr"), [sym("alloca"), 8]]],
-                                                    [sym("store"), sym("i32"), sym("so_err"), 0, [sym("trunc"), sym("i32"), 0]],
-                                                    [sym("store"), sym("i32"), sym("optlen"), 0, [sym("trunc"), sym("i32"), 4]],
-                                                    [
-                                                        sym("if"),
-                                                        [
-                                                            sym("or"),
-                                                            [
-                                                                sym("<"),
-                                                                [
-                                                                    sym("sys"),
-                                                                    sym("getsockopt"),
-                                                                    sym("fd"),
-                                                                    1,
-                                                                    4,
-                                                                    [sym("ptr->i64"), sym("so_err")],
-                                                                    [sym("ptr->i64"), sym("optlen")]
-                                                                ],
-                                                                0
-                                                            ],
-                                                            [sym("!="), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("so_err"), 0]], 0]
-                                                        ],
-                                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                    ],
-                                                    [sym("tailcall"), "rt_acr_tcp_fd_publish", sym("fd")]
-                                                ]
-                                            ]
+                                            [sym("tailcall"), "rt_acr_tcp_fd_publish", sym("fd")]
                                         ]
                                     ],
                                     [sym("sys-void"), sym("close"), sym("fd")],
@@ -4177,7 +4447,6 @@ def xa_acr_reactor_v6_udp_routines():
                             [sym("sa_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32]]],
                             [sym("sa_out_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32]]],
                             [sym("alen_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
-                            [sym("one_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
                             [sym("af"), sym("i64"), 0],
                             [sym("salen"), sym("i64"), 0]
                         ],
@@ -4281,8 +4550,6 @@ def xa_acr_reactor_v6_udp_routines():
                             sym("let"),
                             [[sym("fd"), sym("i64"), [sym("sys"), sym("socket"), sym("af"), 526338, 0]]],
                             [sym("if"), [sym("<"), sym("fd"), 0], [sym("ret"), [None]]],
-                            [sym("store"), sym("i32"), [sym("i64->ptr"), sym("one_i")], 0, [sym("trunc"), sym("i32"), 1]],
-                            [sym("sys-void"), sym("setsockopt"), sym("fd"), 1, 2, sym("one_i"), 4],
                             [
                                 sym("if"),
                                 [sym("<"), [sym("sys"), sym("bind"), sym("fd"), sym("sa_i"), sym("salen")], 0],
@@ -4442,111 +4709,71 @@ def xa_acr_reactor_v6_udp_routines():
                             ]
                         ],
                         [
-                            sym("let"),
-                            [[sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", [sym("sar"), sym("fw"), 3]]]],
+                            sym("let*"),
+                            [
+                                [sym("th"), sym("i64"), [sym("sar"), sym("fw"), 3]],
+                                [sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", sym("th")]],
+                                [sym("deadline"), sym("i64"), -1],
+                                [sym("rc"), sym("i64"), -1]
+                            ],
                             [sym("if"), [sym("<"), sym("fd"), 0], [sym("ret"), [None]]],
                             [
-                                sym("let"),
-                                [[sym("deadline"), sym("i64"), -1]],
+                                sym("while"),
+                                [sym("=="), 1, 1],
                                 [
-                                    sym("if"),
-                                    [sym(">"), sym("tmo_ms"), 0],
+                                    sym("let*"),
                                     [
-                                        sym("let"),
-                                        [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                                        [sym("doff"), sym("i64"), [sym("-"), [sym("val->i64"), sym("data_str")], 2]],
+                                        [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("doff")], 8]]
+                                    ],
+                                    [
+                                        sym("set!"),
+                                        sym("rc"),
                                         [
-                                            sym("if"),
-                                            [sym("<"), sym("now"), 0],
-                                            [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                        ],
-                                        [
-                                            sym("let"),
-                                            [[sym("tc"), sym("i64"), [sym("if"), [sym(">"), sym("tmo_ms"), 86400000], 86400000, sym("tmo_ms")]]],
-                                            [sym("set!"), sym("deadline"), [sym("+"), sym("now"), [sym("*"), sym("tc"), 1000000]]]
+                                            sym("sys"),
+                                            sym("sendto"),
+                                            sym("fd"),
+                                            [sym("+"), sym("doff"), 16],
+                                            sym("slen"),
+                                            16448,
+                                            sym("sa_i"),
+                                            sym("salen")
                                         ]
                                     ]
                                 ],
+                                [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
+                                [sym("if"), [sym("!="), sym("rc"), -11], [sym("break")]],
+                                [sym("if"), [sym("=="), sym("tmo_ms"), 0], [sym("break")]],
                                 [
-                                    sym("while"),
-                                    [sym("=="), 1, 1],
+                                    sym("let"),
+                                    [[sym("wdl"), sym("i64"), -1]],
                                     [
-                                        sym("let*"),
+                                        sym("if"),
+                                        [sym(">"), sym("tmo_ms"), 0],
                                         [
-                                            [sym("doff"), sym("i64"), [sym("-"), [sym("val->i64"), sym("data_str")], 2]],
-                                            [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("doff")], 8]],
-                                            [
-                                                sym("rc"),
-                                                sym("i64"),
-                                                [
-                                                    sym("sys"),
-                                                    sym("sendto"),
-                                                    sym("fd"),
-                                                    [sym("+"), sym("doff"), 16],
-                                                    sym("slen"),
-                                                    16448,
-                                                    sym("sa_i"),
-                                                    sym("salen")
-                                                ]
-                                            ]
-                                        ],
-                                        [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
+                                            sym("let-mv"),
+                                            [[sym("d2"), sym("i64")], [sym("w2"), sym("i64")]],
+                                            [sym("call"), "rt_acr_net_wait_dl", sym("deadline"), sym("tmo_ms")],
+                                            [sym("set!"), sym("deadline"), sym("d2")],
+                                            [sym("set!"), sym("wdl"), sym("w2")]
+                                        ]
+                                    ],
+                                    [sym("if"), [sym("and"), [sym(">"), sym("tmo_ms"), 0], [sym("<"), sym("wdl"), 0]], [sym("break")]],
+                                    [
+                                        sym("if"),
                                         [
-                                            sym("if"),
-                                            [sym("=="), sym("rc"), -11],
-                                            [
-                                                sym("let"),
-                                                [[sym("wms"), sym("i64"), -1]],
-                                                [
-                                                    sym("if"),
-                                                    [sym("=="), sym("tmo_ms"), 0],
-                                                    [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                ],
-                                                [
-                                                    sym("if"),
-                                                    [sym(">"), sym("tmo_ms"), 0],
-                                                    [
-                                                        sym("let"),
-                                                        [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
-                                                        [
-                                                            sym("if"),
-                                                            [sym("<="), sym("left"), 0],
-                                                            [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                                        ],
-                                                        [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
-                                                        [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
-                                                    ]
-                                                ],
-                                                [
-                                                    sym("let"),
-                                                    [
-                                                        [
-                                                            sym("ev"),
-                                                            sym("i64"),
-                                                            [
-                                                                sym("call"),
-                                                                "rt_acr_reactor_wait_fd_key",
-                                                                sym("fd"),
-                                                                4,
-                                                                sym("wms"),
-                                                                [sym("+"), [sym("sar"), sym("fw"), 3], 1]
-                                                            ]
-                                                        ]
-                                                    ],
-                                                    [sym("if"), [sym(">"), sym("ev"), 0], [sym("continue")]],
-                                                    [sym("sys-void"), sym("close"), sym("fd")],
-                                                    [sym("ret"), [None]]
-                                                ]
-                                            ]
+                                            sym("<="),
+                                            [sym("call"), "rt_acr_reactor_wait_fd_dl", sym("fd"), 4, sym("wdl"), [sym("+"), sym("th"), 1]],
+                                            0
                                         ],
-                                        [
-                                            sym("if"),
-                                            [sym("<"), sym("rc"), 0],
-                                            [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                        ],
-                                        [sym("sys-void"), sym("close"), sym("fd")],
-                                        [sym("ret"), [sym("fix-word"), [sym("shl"), sym("rc"), 3]]]
+                                        [sym("break")]
                                     ]
                                 ]
+                            ],
+                            [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+                            [
+                                sym("ret"),
+                                [sym("if"), [sym("<"), sym("rc"), 0], [None], [sym("fix-word"), [sym("shl"), sym("rc"), 3]]]
                             ]
                         ]
                     ]
@@ -4593,207 +4820,152 @@ def xa_acr_reactor_v6_udp_routines():
                         [sym("ret"), [None]]
                     ],
                     [
-                        sym("let"),
-                        [[sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", [sym("sar"), sym("fw"), 3]]]],
+                        sym("let*"),
+                        [
+                            [sym("th"), sym("i64"), [sym("sar"), sym("fw"), 3]],
+                            [sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", sym("th")]]
+                        ],
                         [sym("if"), [sym("<"), sym("fd"), 0], [sym("ret"), [None]]],
                         [
                             sym("let"),
-                            [[sym("deadline"), sym("i64"), -1]],
+                            [
+                                [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096]]],
+                                [sym("sa_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128]]],
+                                [sym("alen_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
+                                [sym("buf"), sym("i64"), 0],
+                                [sym("mcap"), sym("i64"), 0],
+                                [sym("deadline"), sym("i64"), -1],
+                                [sym("rc"), sym("i64"), -1]
+                            ],
                             [
                                 sym("if"),
-                                [sym(">"), sym("tmo_ms"), 0],
+                                [sym("<="), sym("max_b"), 4096],
+                                [sym("set!"), sym("buf"), sym("sbuf")],
                                 [
-                                    sym("let"),
-                                    [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                                    sym("let*"),
                                     [
-                                        sym("if"),
-                                        [sym("<"), sym("now"), 0],
-                                        [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
+                                        [sym("cap"), sym("i64"), [sym("and"), [sym("+"), sym("max_b"), 4095], -4096]],
+                                        [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("cap"), 3, 34, -1, 0]]
                                     ],
                                     [
-                                        sym("let"),
-                                        [[sym("tc"), sym("i64"), [sym("if"), [sym(">"), sym("tmo_ms"), 86400000], 86400000, sym("tmo_ms")]]],
-                                        [sym("set!"), sym("deadline"), [sym("+"), sym("now"), [sym("*"), sym("tc"), 1000000]]]
+                                        sym("if"),
+                                        [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
+                                        [sym("progn"), [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")], [sym("ret"), [None]]]
+                                    ],
+                                    [sym("set!"), sym("buf"), sym("m")],
+                                    [sym("set!"), sym("mcap"), sym("cap")]
+                                ]
+                            ],
+                            [
+                                sym("while"),
+                                [sym("=="), 1, 1],
+                                [sym("memset"), [sym("i64->ptr"), sym("sa_i")], 0, 128],
+                                [sym("store"), sym("i32"), [sym("i64->ptr"), sym("alen_i")], 0, [sym("trunc"), sym("i32"), 128]],
+                                [
+                                    sym("set!"),
+                                    sym("rc"),
+                                    [sym("sys"), sym("recvfrom"), sym("fd"), sym("buf"), sym("max_b"), 64, sym("sa_i"), sym("alen_i")]
+                                ],
+                                [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
+                                [sym("if"), [sym("!="), sym("rc"), -11], [sym("break")]],
+                                [sym("if"), [sym("=="), sym("tmo_ms"), 0], [sym("break")]],
+                                [
+                                    sym("let"),
+                                    [[sym("wdl"), sym("i64"), -1]],
+                                    [
+                                        sym("if"),
+                                        [sym(">"), sym("tmo_ms"), 0],
+                                        [
+                                            sym("let-mv"),
+                                            [[sym("d2"), sym("i64")], [sym("w2"), sym("i64")]],
+                                            [sym("call"), "rt_acr_net_wait_dl", sym("deadline"), sym("tmo_ms")],
+                                            [sym("set!"), sym("deadline"), sym("d2")],
+                                            [sym("set!"), sym("wdl"), sym("w2")]
+                                        ]
+                                    ],
+                                    [sym("if"), [sym("and"), [sym(">"), sym("tmo_ms"), 0], [sym("<"), sym("wdl"), 0]], [sym("break")]],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("<="),
+                                            [sym("call"), "rt_acr_reactor_wait_fd_dl", sym("fd"), 1, sym("wdl"), [sym("+"), sym("th"), 1]],
+                                            0
+                                        ],
+                                        [sym("break")]
                                     ]
+                                ]
+                            ],
+                            [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+                            [
+                                sym("if"),
+                                [sym("<"), sym("rc"), 0],
+                                [
+                                    sym("progn"),
+                                    [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
+                                    [sym("ret"), [None]]
                                 ]
                             ],
                             [
                                 sym("let"),
                                 [
-                                    [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096]]],
-                                    [sym("sa_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128]]],
-                                    [sym("alen_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
-                                    [sym("buf"), sym("i64"), 0],
-                                    [sym("mcap"), sym("i64"), 0]
-                                ],
-                                [
-                                    sym("if"),
-                                    [sym("<="), sym("max_b"), 4096],
-                                    [sym("set!"), sym("buf"), sym("sbuf")],
                                     [
-                                        sym("let*"),
-                                        [
-                                            [sym("cap"), sym("i64"), [sym("and"), [sym("+"), sym("max_b"), 4095], -4096]],
-                                            [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("cap"), 3, 34, -1, 0]]
-                                        ],
+                                        sym("payload"),
+                                        sym("val"),
                                         [
                                             sym("if"),
-                                            [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
-                                            [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret"), [None]]]
-                                        ],
-                                        [sym("set!"), sym("buf"), sym("m")],
-                                        [sym("set!"), sym("mcap"), sym("cap")]
-                                    ]
-                                ],
-                                [
-                                    sym("while"),
-                                    [sym("=="), 1, 1],
-                                    [sym("memset"), [sym("i64->ptr"), sym("sa_i")], 0, 128],
-                                    [sym("store"), sym("i32"), [sym("i64->ptr"), sym("alen_i")], 0, [sym("trunc"), sym("i32"), 128]],
-                                    [
-                                        sym("let"),
-                                        [
-                                            [
-                                                sym("rc"),
-                                                sym("i64"),
-                                                [sym("sys"), sym("recvfrom"), sym("fd"), sym("buf"), sym("max_b"), 64, sym("sa_i"), sym("alen_i")]
-                                            ]
-                                        ],
-                                        [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
-                                        [
-                                            sym("if"),
-                                            [sym("=="), sym("rc"), -11],
-                                            [
-                                                sym("let"),
-                                                [[sym("wms"), sym("i64"), -1]],
-                                                [
-                                                    sym("if"),
-                                                    [sym("=="), sym("tmo_ms"), 0],
-                                                    [
-                                                        sym("progn"),
-                                                        [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                        [sym("sys-void"), sym("close"), sym("fd")],
-                                                        [sym("ret"), [None]]
-                                                    ]
-                                                ],
-                                                [
-                                                    sym("if"),
-                                                    [sym(">"), sym("tmo_ms"), 0],
-                                                    [
-                                                        sym("let"),
-                                                        [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
-                                                        [
-                                                            sym("if"),
-                                                            [sym("<="), sym("left"), 0],
-                                                            [
-                                                                sym("progn"),
-                                                                [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                                [sym("sys-void"), sym("close"), sym("fd")],
-                                                                [sym("ret"), [None]]
-                                                            ]
-                                                        ],
-                                                        [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
-                                                        [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
-                                                    ]
-                                                ],
-                                                [
-                                                    sym("let"),
-                                                    [
-                                                        [
-                                                            sym("ev"),
-                                                            sym("i64"),
-                                                            [
-                                                                sym("call"),
-                                                                "rt_acr_reactor_wait_fd_key",
-                                                                sym("fd"),
-                                                                1,
-                                                                sym("wms"),
-                                                                [sym("+"), [sym("sar"), sym("fw"), 3], 1]
-                                                            ]
-                                                        ]
-                                                    ],
-                                                    [sym("if"), [sym(">"), sym("ev"), 0], [sym("continue")]],
-                                                    [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                    [sym("sys-void"), sym("close"), sym("fd")],
-                                                    [sym("ret"), [None]]
-                                                ]
-                                            ]
-                                        ],
-                                        [
-                                            sym("if"),
-                                            [sym("<"), sym("rc"), 0],
-                                            [
-                                                sym("progn"),
-                                                [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                                [sym("sys-void"), sym("close"), sym("fd")],
-                                                [sym("ret"), [None]]
-                                            ]
-                                        ],
-                                        [sym("sys-void"), sym("close"), sym("fd")],
-                                        [
-                                            sym("let"),
-                                            [
-                                                [
-                                                    sym("payload"),
-                                                    sym("val"),
-                                                    [
-                                                        sym("if"),
-                                                        [sym("=="), sym("rc"), 0],
-                                                        [sym("data"), "acr_d_reactor_empty"],
-                                                        [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("rc")]
-                                                    ]
-                                                ]
-                                            ],
-                                            [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
-                                            [
-                                                sym("let*"),
-                                                [
-                                                    [
-                                                        sym("fam"),
-                                                        sym("i64"),
-                                                        [
-                                                            sym("and"),
-                                                            [sym("zext"), sym("i64"), [sym("load"), sym("i16"), [sym("i64->ptr"), sym("sa_i")], 0]],
-                                                            65535
-                                                        ]
-                                                    ],
-                                                    [
-                                                        sym("phi"),
-                                                        sym("i64"),
-                                                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sa_i")], 2]]
-                                                    ],
-                                                    [
-                                                        sym("plo"),
-                                                        sym("i64"),
-                                                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sa_i")], 3]]
-                                                    ],
-                                                    [sym("pport"), sym("i64"), [sym("or"), [sym("shl"), sym("phi"), 8], sym("plo")]],
-                                                    [
-                                                        sym("peer_ip"),
-                                                        sym("val"),
-                                                        [
-                                                            sym("if"),
-                                                            [sym("=="), sym("fam"), 2],
-                                                            [sym("call"), "rt_acr_fmt_ipv4", [sym("+"), sym("sa_i"), 4]],
-                                                            [
-                                                                sym("if"),
-                                                                [sym("=="), sym("fam"), 10],
-                                                                [sym("call"), "rt_acr_fmt_ipv6", [sym("+"), sym("sa_i"), 8]],
-                                                                [sym("data"), "acr_d_reactor_empty"]
-                                                            ]
-                                                        ]
-                                                    ],
-                                                    [
-                                                        sym("l2"),
-                                                        sym("val"),
-                                                        [sym("call"), "rt_b_cons", [sym("fix-word"), [sym("shl"), sym("pport"), 3]], [None]]
-                                                    ],
-                                                    [sym("l1"), sym("val"), [sym("call"), "rt_b_cons", sym("peer_ip"), sym("l2")]]
-                                                ],
-                                                [sym("tailcall"), "rt_b_cons", sym("payload"), sym("l1")]
-                                            ]
+                                            [sym("=="), sym("rc"), 0],
+                                            [sym("data"), "acr_d_reactor_empty"],
+                                            [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("rc")]
                                         ]
                                     ]
+                                ],
+                                [sym("if"), [sym(">"), sym("mcap"), 0], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
+                                [
+                                    sym("let*"),
+                                    [
+                                        [
+                                            sym("fam"),
+                                            sym("i64"),
+                                            [
+                                                sym("and"),
+                                                [sym("zext"), sym("i64"), [sym("load"), sym("i16"), [sym("i64->ptr"), sym("sa_i")], 0]],
+                                                65535
+                                            ]
+                                        ],
+                                        [
+                                            sym("phi"),
+                                            sym("i64"),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sa_i")], 2]]
+                                        ],
+                                        [
+                                            sym("plo"),
+                                            sym("i64"),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sa_i")], 3]]
+                                        ],
+                                        [sym("pport"), sym("i64"), [sym("or"), [sym("shl"), sym("phi"), 8], sym("plo")]],
+                                        [
+                                            sym("peer_ip"),
+                                            sym("val"),
+                                            [
+                                                sym("if"),
+                                                [sym("=="), sym("fam"), 2],
+                                                [sym("call"), "rt_acr_fmt_ipv4", [sym("+"), sym("sa_i"), 4]],
+                                                [
+                                                    sym("if"),
+                                                    [sym("=="), sym("fam"), 10],
+                                                    [sym("call"), "rt_acr_fmt_ipv6", [sym("+"), sym("sa_i"), 8]],
+                                                    [sym("data"), "acr_d_reactor_empty"]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            sym("l2"),
+                                            sym("val"),
+                                            [sym("call"), "rt_b_cons", [sym("fix-word"), [sym("shl"), sym("pport"), 3]], [None]]
+                                        ],
+                                        [sym("l1"), sym("val"), [sym("call"), "rt_b_cons", sym("peer_ip"), sym("l2")]]
+                                    ],
+                                    [sym("tailcall"), "rt_b_cons", sym("payload"), sym("l1")]
                                 ]
                             ]
                         ]
@@ -4827,12 +4999,16 @@ def xa_acr_reactor_expected_sigs():
         ["rt_acr_reactor_pack_ev", ["i64", "i64", "i64"], None],
         ["rt_acr_reactor_unlink_locked", ["i64"], None],
         ["rt_acr_reactor_rearm_or_del_locked", ["i64", "i64"], None],
+        ["rt_acr_reactor_fdst_ptr", ["i64"], ["i64"]],
+        ["rt_acr_reactor_fd_et_locked", ["i64"], ["i64"]],
         ["rt_acr_reactor_wake_list", ["i64"], None],
         ["rt_acr_reactor_del_fd", ["i64"], None],
         ["rt_acr_reactor_cancel_key", ["i64"], None],
         ["rt_acr_reactor_entry", ["i64"], None],
         ["rt_acr_reactor_ensure", None, None],
         ["rt_acr_reactor_wait_fd_key", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_reactor_wait_fd_dl", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_reactor_wait_impl", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_reactor_wait_fd", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_ux_lstat", ["i64", "i64"], ["i64"]],
@@ -4847,9 +5023,13 @@ def xa_acr_reactor_expected_sigs():
         ["rt_acr_unix_write_bounded", ["val", "val", "val"], ["val"]],
         ["rt_acr_unix_close", ["val"], ["val"]],
         ["rt_acr_tcp_fd_publish", ["i64"], ["val"]],
+        ["rt_acr_tcp_fd_slot_locked", ["i64"], ["i64"]],
+        ["rt_acr_tcp_fd_live_p", ["i64"], ["i64"]],
         ["rt_acr_tcp_fd_get", ["i64"], ["i64"]],
         ["rt_acr_tcp_fd_take", ["i64"], ["i64"]],
-        ["rt_acr_tcp_fd_release", ["i64"], None],
+        ["rt_acr_tcp_fd_put", ["i64"], None],
+        ["rt_acr_net_wait_dl", ["i64", "i64"], ["i64", "i64"]],
+        ["rt_acr_connect_wait", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_tcp_listen", ["val"], ["val"]],
         ["rt_acr_tcp_accept", ["val", "val"], ["val"]],
         ["rt_acr_tcp_connect", ["val", "val", "val"], ["val"]],
