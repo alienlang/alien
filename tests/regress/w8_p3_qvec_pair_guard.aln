@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; W8-Rev-Perf3 CRITICAL: a quoted vector literal reaches the closed-world kind walk as the reader's
+;; `(__xa_vec_lit ...)` marker list, never as a `vecp`, so classifying it by `pairp` reported "pair" and
+;; elided the declared `pair` return guard. A boxed vector then escaped as a pair (SIGSEGV on the raw
+;; `#(536870913 10)` payload, or silent corruption through `car`). The guard must fire on the vector
+;; branch while the real-pair and pair-of-vector branches stay guard-clean.
+(def- make-it (flag) (if flag '#(536870913 10) '(1 2)))
+(def- make-nested (flag) (if flag '(#(1 2) 3) '(4 5)))
+(def bad-ret () -> pair (make-it t))
+(def good-ret () -> pair (make-it nil))
+(def nested-ret () -> pair (make-nested t))
+(def vec-ret () -> (tuple i64 i64) (make-it t))
+;; True when a thunk aborted with a `LispError`. The trap is a type trap in every backend, but the native
+;; runtime renders it "Runtime type error" while `alien-air-eval` renders the AIR trap kind, so the regression
+;; asserts the trap itself and keeps the value shape exact across o1/o2/gc64k/eval/air/air-o2/m4b/a64.
+(def trapped (th) (!try) (let ((r (xa-try th))) (and (vecp r) (eq (at r 0) 'err))))
+(def main () (!try)
+  (list (good-ret)
+        (nested-ret)
+        (vec-ret)
+        (trapped (lambda () (bad-ret)))
+        (trapped (lambda () (car (bad-ret))))))
