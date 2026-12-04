@@ -36,12 +36,42 @@ fi
 
 set -euo pipefail
 
-LOCAL_BIN="${HOME}/.local/bin"
-LOCAL_OPT="${HOME}/.local/opt"
-LOCAL_SHARE="${HOME}/.local/share"
-LEAN4_BIN="${HOME}/.local/lean4/bin"
-ELAN_BIN="${HOME}/.elan/bin"
-CARGO_BIN="${HOME}/.cargo/bin"
+resolve_abs_dir() {
+  local p="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    local rp
+    if rp="$(realpath -m -- "$p" 2>/dev/null)" && [ -n "$rp" ]; then
+      if [ "$rp" = "/" ]; then printf '/\n'; else printf '%s\n' "${rp%/}"; fi
+      return 0
+    fi
+  fi
+  case "$p" in
+    /*) ;;
+    *) p="${PWD%/}/${p}" ;;
+  esac
+  if [ "$p" = "/" ]; then printf '/\n'; else printf '%s\n' "${p%/}"; fi
+}
+
+HOME_DIR="$(resolve_abs_dir "${HOME}")"
+HOME_PREFIX="${HOME_DIR%/}"
+LOCAL_BIN="${HOME_PREFIX}/.local/bin"
+LOCAL_OPT="${HOME_PREFIX}/.local/opt"
+LOCAL_SHARE="${HOME_PREFIX}/.local/share"
+LEAN4_BIN="${HOME_PREFIX}/.local/lean4/bin"
+ELAN_HOME_DIR="$(resolve_abs_dir "${ELAN_HOME:-${HOME_PREFIX}/.elan}")"
+CARGO_HOME_DIR="$(resolve_abs_dir "${CARGO_HOME:-${HOME_PREFIX}/.cargo}")"
+if [ -n "${ELAN_HOME:-}" ]; then export ELAN_HOME="${ELAN_HOME_DIR}"; fi
+if [ -n "${CARGO_HOME:-}" ]; then export CARGO_HOME="${CARGO_HOME_DIR}"; fi
+ELAN_BIN="${ELAN_HOME_DIR%/}/bin"
+CARGO_BIN="${CARGO_HOME_DIR%/}/bin"
+
+# Keep lowercase and uppercase proxy variables in sync so both apt-get (lowercase) and curl/elan/rustup see them.
+if [ -z "${http_proxy:-}" ] && [ -n "${HTTP_PROXY:-}" ]; then export http_proxy="$HTTP_PROXY"; fi
+if [ -z "${HTTP_PROXY:-}" ] && [ -n "${http_proxy:-}" ]; then export HTTP_PROXY="$http_proxy"; fi
+if [ -z "${https_proxy:-}" ] && [ -n "${HTTPS_PROXY:-}" ]; then export https_proxy="$HTTPS_PROXY"; fi
+if [ -z "${HTTPS_PROXY:-}" ] && [ -n "${https_proxy:-}" ]; then export HTTPS_PROXY="$https_proxy"; fi
+if [ -z "${no_proxy:-}" ] && [ -n "${NO_PROXY:-}" ]; then export no_proxy="$NO_PROXY"; fi
+if [ -z "${NO_PROXY:-}" ] && [ -n "${no_proxy:-}" ]; then export NO_PROXY="$no_proxy"; fi
 
 # --- Pinned downloads (version + SHA-256).  TODO-PIN = digest not yet filled in by the repo owner:
 # that install step then needs --allow-unpinned.  Fill from the upstream release page / SHA256SUMS
@@ -108,6 +138,10 @@ require_cmd() {
   fi
 }
 
+first_line() {
+  printf '%s\n' "${1%%$'\n'*}"
+}
+
 have_sudo_apt() {
   have_cmd apt-get && { [ "$(id -u)" -eq 0 ] || sudo -n true >/dev/null 2>&1; }
 }
@@ -115,10 +149,16 @@ have_sudo_apt() {
 run_apt_install() {
   if [ "$(id -u)" -eq 0 ]; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -- "$@"
   else
-    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+    local sudo_cmd=(sudo -n)
+    local proxy_vars="http_proxy,https_proxy,no_proxy,HTTP_PROXY,HTTPS_PROXY,NO_PROXY"
+    if [ -n "${http_proxy:-}${https_proxy:-}${no_proxy:-}" ] \
+       && sudo -n --preserve-env="${proxy_vars}" true >/dev/null 2>&1; then
+      sudo_cmd=(sudo -n --preserve-env="${proxy_vars}")
+    fi
+    "${sudo_cmd[@]}" DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    "${sudo_cmd[@]}" DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -- "$@"
   fi
 }
 
@@ -195,7 +235,8 @@ STAMP="$(date +%Y%m%d%H%M%S 2>/dev/null || echo now).$$"
 
 # backup_path PATH: move an existing file/symlink/dir out of the way to PATH.bak.<stamp> (never delete user files).
 backup_path() {
-  local p="$1"
+  local p="${1%/}"
+  [ -n "$p" ] || return 0
   if [ -e "$p" ] || [ -L "$p" ]; then
     mv -- "$p" "${p}.bak.${STAMP}"
     echo "[BACKUP] ${p} -> ${p}.bak.${STAMP}" >&2
@@ -215,7 +256,7 @@ link_into_bin() {
 # write_wrapper PATH: install an executable script from stdin (backs up a different pre-existing file).
 write_wrapper() {
   local dest="$1" tmpf
-  tmpf="$(mktemp "${dest}.new.XXXXXX")"
+  tmpf="$(mktemp -- "${dest}.new.XXXXXX")"
   cat > "$tmpf"
   chmod 755 -- "$tmpf"
   if [ -f "$dest" ] && [ ! -L "$dest" ] && cmp -s -- "$tmpf" "$dest"; then
@@ -273,7 +314,7 @@ verify_pin() {
 # fetch URL DEST: HTTPS-only download.
 fetch() {
   require_cmd curl "downloading $1"
-  curl --proto '=https' --tlsv1.2 -fsSL -- "$1" -o "$2"
+  curl --proto '=https' --tlsv1.2 -fsSL -o "$2" -- "$1"
 }
 
 host_arch() {
@@ -296,7 +337,7 @@ apt_extract_pkgs() {
   (
     cd "$dl_dir"
     for pkg in "$@"; do
-      if ! apt-get download "$pkg" >/dev/null 2>&1; then
+      if ! apt-get download -- "$pkg" >/dev/null 2>&1; then
         echo "[WARN] apt-get download skipped unavailable package: $pkg" >&2
       fi
     done
@@ -307,7 +348,7 @@ apt_extract_pkgs() {
       exit 1
     fi
     for deb in "${debs[@]}"; do
-      dpkg-deb -x "$deb" "$target_dir"
+      dpkg-deb -x -- "$deb" "$target_dir"
     done
   )
 }
@@ -315,17 +356,18 @@ apt_extract_pkgs() {
 # Collect recursive missing (not system-installed) apt dependency packages
 collect_missing_apt_deps() {
   local root_pkg="$1"
-  local pkg
+  local pkg status
   while IFS= read -r pkg; do
     [ -n "$pkg" ] || continue
     case "$pkg" in
       libc6|libc-bin|base-files|dpkg|gcc-*-base|libgcc-s1|libstdc++6|zlib1g|libzstd1) continue ;;
     esac
-    if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+    status="$(dpkg-query -W -f='${Status}\n' -- "$pkg" 2>/dev/null || true)"
+    if [ "$status" != "install ok installed" ]; then
       printf '%s\n' "$pkg"
     fi
   done < <(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts \
-    --no-breaks --no-replaces --no-enhances "$root_pkg" 2>/dev/null \
+    --no-breaks --no-replaces --no-enhances -- "$root_pkg" 2>/dev/null \
     | grep -E '^[a-z0-9][a-z0-9.+-]+$' | sort -u)
 }
 
@@ -341,11 +383,15 @@ install_make_rootless() {
 
 install_binutils_rootless() {
   echo "[SETUP] Installing GNU binutils (as/ld/objdump) rootlessly into ${LOCAL_OPT}/binutils..."
+  local arch multiarch bu_arch_pkg
+  arch="$(host_arch)"
+  multiarch="${arch}-linux-gnu"
+  if [ "$arch" = "x86_64" ]; then bu_arch_pkg="binutils-x86-64-linux-gnu"; else bu_arch_pkg="binutils-aarch64-linux-gnu"; fi
   local root="${LOCAL_OPT}/binutils"
   local pkgs=()
   mapfile -t pkgs < <(collect_missing_apt_deps binutils)
   if [ "${#pkgs[@]}" -eq 0 ]; then
-    pkgs=(binutils binutils-common binutils-x86-64-linux-gnu libbinutils libctf0 libctf-nobfd0 libgprofng0 libjansson4 libsframe1)
+    pkgs=(binutils binutils-common "$bu_arch_pkg" libbinutils libctf0 libctf-nobfd0 libgprofng0 libjansson4 libsframe1)
   fi
   apt_extract_pkgs "$root" "${pkgs[@]}"
   mkdir -p -- "${LOCAL_BIN}"
@@ -355,7 +401,7 @@ install_binutils_rootless() {
 #!/bin/sh
 ${WRAPPER_PROLOGUE}
 _ll="\$(_clean "\${LD_LIBRARY_PATH-}")"
-export LD_LIBRARY_PATH="\$HOME/.local/opt/binutils/usr/lib/x86_64-linux-gnu\${_ll:+:\$_ll}"
+export LD_LIBRARY_PATH="\$HOME/.local/opt/binutils/usr/lib/${multiarch}\${_ll:+:\$_ll}"
 exec "\$HOME/.local/opt/binutils/usr/bin/${tool}" "\$@"
 EOF
     fi
@@ -367,14 +413,28 @@ EOF
     [ -x "${LOCAL_BIN}/${t}" ] || { echo "[ERR] binutils install incomplete: ${LOCAL_BIN}/${t} missing" >&2; exit 1; }
   done
   ensure_tmp
-  printf '.globl _start\n_start:\n  mov $42, %%edi\n  mov $60, %%eax\n  syscall\n' > "${TMP}/bu_smoke.s"
-  "${LOCAL_BIN}/as" --64 "${TMP}/bu_smoke.s" -o "${TMP}/bu_smoke.o"
+  local smoke_insn="syscall"
+  if [ "$arch" = "x86_64" ]; then
+    printf '.globl _start\n_start:\n  mov $42, %%edi\n  mov $60, %%eax\n  syscall\n' > "${TMP}/bu_smoke.s"
+    "${LOCAL_BIN}/as" --64 "${TMP}/bu_smoke.s" -o "${TMP}/bu_smoke.o"
+  else
+    smoke_insn="svc"
+    printf '.globl _start\n_start:\n  mov w0, #42\n  mov w8, #93\n  svc #0\n' > "${TMP}/bu_smoke.s"
+    "${LOCAL_BIN}/as" "${TMP}/bu_smoke.s" -o "${TMP}/bu_smoke.o"
+  fi
   "${LOCAL_BIN}/ld" "${TMP}/bu_smoke.o" -o "${TMP}/bu_smoke"
   local rc=0
   "${TMP}/bu_smoke" || rc=$?
   [ "$rc" -eq 42 ] || { echo "[ERR] binutils smoke binary returned ${rc}, expected 42" >&2; exit 1; }
-  "${LOCAL_BIN}/objdump" -d "${TMP}/bu_smoke" | grep -q 'syscall' || { echo "[ERR] objdump smoke test failed" >&2; exit 1; }
-  echo "[OK] Rootless binutils verified: $("${LOCAL_BIN}/as" --version | head -n1)"
+  local dis
+  dis="$("${LOCAL_BIN}/objdump" -d -- "${TMP}/bu_smoke")"
+  case "$dis" in
+    *"${smoke_insn}"*) ;;
+    *) echo "[ERR] objdump smoke test failed" >&2; exit 1 ;;
+  esac
+  local as_ver
+  as_ver="$("${LOCAL_BIN}/as" --version)"
+  echo "[OK] Rootless binutils verified: $(first_line "$as_ver")"
 }
 
 # Relocate extracted libc6-dev GNU ld scripts (e.g., libc.so, libm.so) and dangling
@@ -382,22 +442,29 @@ EOF
 # system libc6-dev.
 relocate_rootless_libc_dev() {
   local root="$1"
-  local libdir="${root}/usr/lib/x86_64-linux-gnu"
+  local multiarch="${2:-$(host_arch)-linux-gnu}"
+  local libdir="${root}/usr/lib/${multiarch}"
   [ -d "$libdir" ] || return 0
   require_cmd python3 "relocating rootless libc6-dev linker scripts"
-  python3 - "$root" "$libdir" <<'PYEOF'
+  python3 - "$root" "$libdir" "$multiarch" <<'PYEOF'
 import os, re, sys
-root, libdir = sys.argv[1], sys.argv[2]
+root, libdir, multiarch = sys.argv[1], sys.argv[2], sys.argv[3]
+sys_dirs = (f"/lib/{multiarch}", f"/usr/lib/{multiarch}")
 for entry in os.listdir(libdir):
     p = os.path.join(libdir, entry)
     if os.path.islink(p) and not os.path.exists(p):
         tgt = os.readlink(p)
         if not os.path.isabs(tgt):
-            for sysd in ("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"):
-                cand = os.path.join(sysd, tgt)
-                if os.path.exists(cand):
-                    os.unlink(p)
-                    os.symlink(cand, p)
+            found = False
+            for sysd in sys_dirs:
+                for rel in (tgt, os.path.basename(tgt)):
+                    cand = os.path.normpath(os.path.join(sysd, rel))
+                    if os.path.exists(cand):
+                        os.unlink(p)
+                        os.symlink(cand, p)
+                        found = True
+                        break
+                if found:
                     break
     elif os.path.isfile(p) and not os.path.islink(p) and entry.endswith(".so"):
         if os.path.getsize(p) <= 4096:
@@ -420,9 +487,11 @@ PYEOF
 
 install_gcc_rootless() {
   echo "[SETUP] Installing GCC rootlessly into ${LOCAL_OPT}/gcc..."
+  local multiarch
+  multiarch="$(host_arch)-linux-gnu"
   local root="${LOCAL_OPT}/gcc"
   local gcc_pkg
-  gcc_pkg="$(apt-cache depends gcc 2>/dev/null | awk '/Depends: gcc-[0-9]+/{print $2; exit}')"
+  gcc_pkg="$(apt-cache depends gcc 2>/dev/null | awk '/Depends: gcc-[0-9]+/{if (!found) { print $2; found=1 }}' || true)"
   if [ -z "$gcc_pkg" ]; then
     gcc_pkg="gcc-13"
   fi
@@ -430,7 +499,7 @@ install_gcc_rootless() {
   local pkgs=()
   mapfile -t pkgs < <(collect_missing_apt_deps "$gcc_pkg")
   local extracted_libc_dev=0
-  if [ ! -f /usr/include/stdio.h ] || [ ! -f /usr/lib/x86_64-linux-gnu/crt1.o ]; then
+  if [ ! -f /usr/include/stdio.h ] || [ ! -f "/usr/lib/${multiarch}/crt1.o" ]; then
     pkgs+=(libc6-dev libc-dev-bin linux-libc-dev rpcsvc-proto)
     extracted_libc_dev=1
   fi
@@ -440,11 +509,11 @@ install_gcc_rootless() {
   apt_extract_pkgs "$root" "${uniq_pkgs[@]}"
 
   if [ "$extracted_libc_dev" -eq 1 ]; then
-    relocate_rootless_libc_dev "$root"
+    relocate_rootless_libc_dev "$root" "$multiarch"
   fi
 
   local gcc_real=""
-  for cand in "${root}/usr/bin/x86_64-linux-gnu-gcc-${gcc_ver}" "${root}/usr/bin/gcc-${gcc_ver}" "${root}/usr/bin/gcc"; do
+  for cand in "${root}/usr/bin/${multiarch}-gcc-${gcc_ver}" "${root}/usr/bin/gcc-${gcc_ver}" "${root}/usr/bin/gcc"; do
     if [ -x "$cand" ]; then
       gcc_real="$cand"
       break
@@ -454,7 +523,7 @@ install_gcc_rootless() {
     echo "[ERR] Rootless GCC binary not found under ${root}/usr/bin" >&2
     exit 1
   fi
-  local gcc_rel="${gcc_real#"${HOME}/"}"
+  local gcc_rel="${gcc_real#"${HOME_DIR}/"}"
 
   mkdir -p -- "${LOCAL_BIN}"
   write_wrapper "${LOCAL_BIN}/gcc" <<EOF
@@ -464,13 +533,13 @@ GCC_ROOT="\$HOME/.local/opt/gcc"
 BINUTILS_ROOT="\$HOME/.local/opt/binutils"
 GCC_VER="${gcc_ver}"
 export GCC_EXEC_PREFIX="\$GCC_ROOT/usr/lib/gcc/"
-export COMPILER_PATH="\$GCC_ROOT/usr/libexec/gcc/x86_64-linux-gnu/\$GCC_VER:\$GCC_ROOT/usr/lib/gcc/x86_64-linux-gnu/\$GCC_VER:\$HOME/.local/bin"
+export COMPILER_PATH="\$GCC_ROOT/usr/libexec/gcc/${multiarch}/\$GCC_VER:\$GCC_ROOT/usr/lib/gcc/${multiarch}/\$GCC_VER:\$HOME/.local/bin"
 _lp="\$(_clean "\${LIBRARY_PATH-}")"
-export LIBRARY_PATH="\$GCC_ROOT/usr/lib/gcc/x86_64-linux-gnu/\$GCC_VER:\$GCC_ROOT/usr/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu\${_lp:+:\$_lp}"
+export LIBRARY_PATH="\$GCC_ROOT/usr/lib/gcc/${multiarch}/\$GCC_VER:\$GCC_ROOT/usr/lib/${multiarch}:/usr/lib/${multiarch}\${_lp:+:\$_lp}"
 _ll="\$(_clean "\${LD_LIBRARY_PATH-}")"
-export LD_LIBRARY_PATH="\$GCC_ROOT/usr/lib/x86_64-linux-gnu:\$BINUTILS_ROOT/usr/lib/x86_64-linux-gnu\${_ll:+:\$_ll}"
+export LD_LIBRARY_PATH="\$GCC_ROOT/usr/lib/${multiarch}:\$BINUTILS_ROOT/usr/lib/${multiarch}\${_ll:+:\$_ll}"
 _cp="\$(_clean "\${CPATH-}")"
-export CPATH="\$GCC_ROOT/usr/lib/gcc/x86_64-linux-gnu/\$GCC_VER/include:\$GCC_ROOT/usr/include:\$GCC_ROOT/usr/include/x86_64-linux-gnu:/usr/include:/usr/include/x86_64-linux-gnu\${_cp:+:\$_cp}"
+export CPATH="\$GCC_ROOT/usr/lib/gcc/${multiarch}/\$GCC_VER/include:\$GCC_ROOT/usr/include:\$GCC_ROOT/usr/include/${multiarch}:/usr/include:/usr/include/${multiarch}\${_cp:+:\$_cp}"
 exec "\$HOME/${gcc_rel}" "\$@"
 EOF
   link_into_bin "${LOCAL_BIN}/gcc" "${LOCAL_BIN}/cc"
@@ -480,7 +549,9 @@ EOF
   printf '#include <stdio.h>\nint main(void) { return printf("") != 0; }\n' > "${TMP}/gcc_smoke.c"
   "${LOCAL_BIN}/gcc" -O2 "${TMP}/gcc_smoke.c" -o "${TMP}/gcc_smoke"
   "${TMP}/gcc_smoke"
-  echo "[OK] Rootless GCC verified: $("${LOCAL_BIN}/gcc" --version | head -n1)"
+  local gcc_vout
+  gcc_vout="$("${LOCAL_BIN}/gcc" --version)"
+  echo "[OK] Rootless GCC verified: $(first_line "$gcc_vout")"
 }
 
 install_node_rootless() {
@@ -497,7 +568,7 @@ install_node_rootless() {
   verify_pin "Node.js ${NODE_VERSION} tarball" "${TMP}/${fname}" "$digest"
   # extract to staging first so a failed extraction never destroys an existing installation
   mkdir -p -- "${TMP}/node_stage" "${LOCAL_SHARE}" "${LOCAL_BIN}"
-  tar -xJf "${TMP}/${fname}" -C "${TMP}/node_stage" --strip-components=1
+  tar --no-same-owner -xJf "${TMP}/${fname}" -C "${TMP}/node_stage" --strip-components=1
   [ -x "${TMP}/node_stage/bin/node" ] || { echo "[ERR] Node.js tarball did not contain bin/node" >&2; exit 1; }
   backup_path "${LOCAL_SHARE}/nodejs"
   mv -- "${TMP}/node_stage" "${LOCAL_SHARE}/nodejs"
@@ -509,14 +580,17 @@ install_node_rootless() {
 
 install_lean_rootless() {
   mkdir -p -- "${LOCAL_BIN}"
+  local lv
   if [ -x "${LEAN4_BIN}/lean" ]; then
     link_into_bin "${LEAN4_BIN}/lean" "${LOCAL_BIN}/lean"
-    echo "[OK] Linked existing Lean 4: $("${LOCAL_BIN}/lean" --version | head -n1)"
+    lv="$("${LOCAL_BIN}/lean" --version)"
+    echo "[OK] Linked existing Lean 4: $(first_line "$lv")"
     return 0
   fi
   if [ -x "${ELAN_BIN}/lean" ]; then
     link_into_bin "${ELAN_BIN}/lean" "${LOCAL_BIN}/lean"
-    echo "[OK] Linked existing elan Lean 4: $("${LOCAL_BIN}/lean" --version | head -n1)"
+    lv="$("${LOCAL_BIN}/lean" --version)"
+    echo "[OK] Linked existing elan Lean 4: $(first_line "$lv")"
     return 0
   fi
   require_cmd tar "extracting the elan release tarball"
@@ -526,17 +600,19 @@ install_lean_rootless() {
   local fname="elan-${earch}-unknown-linux-gnu.tar.gz"
   local url="https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/${fname}"
   require_pin "elan ${ELAN_VERSION}" "$url" "$digest"
-  echo "[SETUP] Installing Lean 4 (${LEAN_TOOLCHAIN}) via elan ${ELAN_VERSION} into ${HOME}/.elan..."
+  echo "[SETUP] Installing Lean 4 (${LEAN_TOOLCHAIN}) via elan ${ELAN_VERSION} into ${ELAN_BIN%/bin}..."
   ensure_tmp
   fetch "$url" "${TMP}/${fname}"
   verify_pin "elan ${ELAN_VERSION} release tarball" "${TMP}/${fname}" "$digest"
   mkdir -p -- "${TMP}/elan_stage"
-  tar -xzf "${TMP}/${fname}" -C "${TMP}/elan_stage"
+  tar --no-same-owner -xzf "${TMP}/${fname}" -C "${TMP}/elan_stage"
   [ -x "${TMP}/elan_stage/elan-init" ] || { echo "[ERR] elan tarball did not contain elan-init" >&2; exit 1; }
   echo "[EXEC] ${TMP}/elan_stage/elan-init -y --default-toolchain ${LEAN_TOOLCHAIN} --no-modify-path" >&2
   "${TMP}/elan_stage/elan-init" -y --default-toolchain "${LEAN_TOOLCHAIN}" --no-modify-path
+  [ -x "${ELAN_BIN}/lean" ] || { echo "[ERR] elan-init completed but ${ELAN_BIN}/lean was not found" >&2; exit 1; }
   link_into_bin "${ELAN_BIN}/lean" "${LOCAL_BIN}/lean"
-  echo "[OK] Lean 4 verified: $("${LOCAL_BIN}/lean" --version | head -n1)"
+  lv="$("${LOCAL_BIN}/lean" --version)"
+  echo "[OK] Lean 4 verified: $(first_line "$lv")"
 }
 
 install_rustc_rootless() {
@@ -555,8 +631,11 @@ install_rustc_rootless() {
     echo "[EXEC] ${TMP}/rustup-init -y --profile minimal --no-modify-path" >&2
     "${TMP}/rustup-init" -y --profile minimal --no-modify-path
   fi
+  [ -x "${CARGO_BIN}/rustc" ] || { echo "[ERR] rustup-init completed but ${CARGO_BIN}/rustc was not found" >&2; exit 1; }
   link_into_bin "${CARGO_BIN}/rustc" "${LOCAL_BIN}/rustc"
-  link_into_bin "${CARGO_BIN}/cargo" "${LOCAL_BIN}/cargo"
+  if [ -x "${CARGO_BIN}/cargo" ]; then
+    link_into_bin "${CARGO_BIN}/cargo" "${LOCAL_BIN}/cargo"
+  fi
   echo "[OK] Rust verified: $("${LOCAL_BIN}/rustc" --version)"
 }
 
@@ -634,6 +713,10 @@ install_system_packages() {
     echo "[SETUP] Installing system packages via apt-get: ${apt_pkgs[*]}"
     run_apt_install "${apt_pkgs[@]}"
   fi
+  if ! have_cmd cc && have_cmd gcc; then
+    mkdir -p -- "$LOCAL_BIN"
+    link_into_bin "$(command -v gcc)" "$LOCAL_BIN/cc"
+  fi
 }
 
 install_gcc_or_link_cc() {
@@ -657,9 +740,13 @@ install_lean_or_link() {
 install_rust_or_link() {
   if ! have_cmd rustc; then
     install_rustc_rootless
-  elif [ -x "${CARGO_BIN}/rustc" ] && [ ! -e "${LOCAL_BIN}/rustc" ]; then
-    link_into_bin "${CARGO_BIN}/rustc" "${LOCAL_BIN}/rustc"
-    link_into_bin "${CARGO_BIN}/cargo" "${LOCAL_BIN}/cargo"
+  else
+    if [ -x "${CARGO_BIN}/rustc" ] && [ ! -e "${LOCAL_BIN}/rustc" ]; then
+      link_into_bin "${CARGO_BIN}/rustc" "${LOCAL_BIN}/rustc"
+    fi
+    if [ -x "${CARGO_BIN}/cargo" ] && [ ! -e "${LOCAL_BIN}/cargo" ]; then
+      link_into_bin "${CARGO_BIN}/cargo" "${LOCAL_BIN}/cargo"
+    fi
   fi
 }
 

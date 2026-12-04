@@ -415,9 +415,9 @@
            (llen (fx- end pos))
            (nxt (if (fx< nl 0) n (fx+ nl 1))))
       (cond
-        ((and (null uid-line) (fx>= llen 4) (xar-match-at-loop buf pos "Uid:" 0 4))
+        ((and (null uid-line) (fx>= llen 4) (string-eq-at buf pos "Uid:"))
          (xar-parse-proc-status-loop buf nxt n (sub buf (fx+ pos 4) end) cap-line))
-        ((and (null cap-line) (fx>= llen 7) (xar-match-at-loop buf pos "CapEff:" 0 7))
+        ((and (null cap-line) (fx>= llen 7) (string-eq-at buf pos "CapEff:"))
          (xar-parse-proc-status-loop buf nxt n uid-line (sub buf (fx+ pos 7) end)))
         (t (xar-parse-proc-status-loop buf nxt n uid-line cap-line))))))
 
@@ -1399,11 +1399,311 @@
     stack
     (xar-push-visit-frames (cdr imps) depth (cons (list 'visit (car imps) depth) stack))))
 
-;; Parse an Alien source file purely and extract its inline module names and import list.
+;; Test whether the 6 bytes at index i spell 'module' case-insensitively.
+(def- xar-module-at-p ((s str) (i i64) (n i64)) -> bool
+  (and (fx<= (fx+ i 6) n)
+       (fx= (xar-ascii-tolower (byte s i)) 109)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 1))) 111)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 2))) 100)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 3))) 117)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 4))) 108)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 5))) 101)))
+
+;; Advance past optional line-0 `#!` shebang matching `try-parse-lisp`.
+(def- xar-raw-skip-shebang ((s str) (n i64)) -> i64
+  (if (and (fx>= n 2) (fx= (byte s 0) 35) (fx= (byte s 1) 33))
+    (let ((nl (bytes-find-byte s 2 10)))
+      (if (fx< nl 0) n (fx+ nl 1)))
+    0))
+
+;; Skip ASCII whitespace and `;`-to-newline comments natively.
+(def- xar-raw-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (let ((p (bytes-skip-ws s i)))
+    (cond
+      ((fx>= p n) n)
+      ((fx= (byte s p) 59)
+       (let ((nl (bytes-find-byte s (fx+ p 1) 10)))
+         (if (fx< nl 0) n (xar-raw-skip-ws s (fx+ nl 1) n))))
+      (t p))))
+
+;; Advance through a `"..."` or `|...|` literal in O(N) total bytes by retaining the next terminator offset `q` across non-terminator escapes.
+(def- xar-raw-skip-lit-loop ((s str) (n i64) (term i64) (q i64) (bs i64)) -> i64
+  (cond
+    ((or (fx< bs 0) (fx> bs q)) (fx+ q 1))
+    ((fx= (fx+ bs 1) q)
+     (let ((next (fx+ bs 2)))
+       (if (fx>= next n)
+         -1
+         (let ((nq (bytes-find-byte s next term)))
+           (if (fx< nq 0)
+             -1
+             (xar-raw-skip-lit-loop s n term nq (bytes-find-byte s next 92)))))))
+    (t
+     (let ((next (fx+ bs 2)))
+       (if (fx>= next n)
+         -1
+         (xar-raw-skip-lit-loop s n term q (bytes-find-byte s next 92)))))))
+
+;; Skip a `"..."` string or `|...|` bar-symbol literal in linear O(N) time using native `bytes-find-byte`, returning -1 if unterminated.
+(def- xar-raw-skip-lit ((s str) (i i64) (n i64) (term i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((q (bytes-find-byte s i term)))
+      (if (fx< q 0)
+        -1
+        (xar-raw-skip-lit-loop s n term q (bytes-find-byte s i 92))))))
+
+;; Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, inlining whitespace, comments, and post-atom delimiters.
+(def- xar-raw-skip-balanced ((s str) (i i64) (n i64) (depth i64) (dq bool)) -> i64
+  (let ((p (if (and (fx< i n) (fx> (byte s i) 32)) i (bytes-skip-ws s i))))
+    (if (fx>= p n)
+      -1
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 41)
+           (cond
+             (dq -1)
+             ((fx<= depth 1) (fx+ p 1))
+             (t (xar-raw-skip-balanced s (fx+ p 1) n (fx- depth 1) nil))))
+          ((fx= c 40)
+           (xar-raw-skip-balanced s (fx+ p 1) n (fx+ depth 1) nil))
+          ((fx= c 59)
+           (let ((nl (bytes-find-byte s (fx+ p 1) 10)))
+             (if (fx< nl 0) -1 (xar-raw-skip-balanced s (fx+ nl 1) n depth dq))))
+          ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 40))
+           (xar-raw-skip-balanced s (fx+ p 2) n (fx+ depth 1) nil))
+          ((or (fx= c 34) (fx= c 124))
+           (let ((end (xar-raw-skip-lit s (fx+ p 1) n c)))
+             (if (fx< end 0) -1 (xar-raw-skip-balanced s end n depth nil))))
+          ((or (fx= c 39) (fx= c 96))
+           (xar-raw-skip-balanced s (fx+ p 1) n depth t))
+          ((fx= c 44)
+           (let ((step (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 64)) 2 1)))
+             (xar-raw-skip-balanced s (fx+ p step) n depth t)))
+          (t
+           (let ((end (bytes-scan-atom s (fx+ p 1))))
+             (if (fx>= end n)
+               -1
+               (let ((c1 (byte s end)))
+                 (cond
+                   ((fx= c1 32) (xar-raw-skip-balanced s (fx+ end 1) n depth nil))
+                   ((fx= c1 41)
+                    (if (fx<= depth 1)
+                      (fx+ end 1)
+                      (xar-raw-skip-balanced s (fx+ end 1) n (fx- depth 1) nil)))
+                   (t (xar-raw-skip-balanced s end n depth nil))))))))))))
+
+;; Skip one raw S-expression datum (including leading quote prefixes), returning end offset or -1 on error.
+(def- xar-raw-skip-datum ((s str) (i i64) (n i64)) -> i64
+  (let ((p (xar-raw-skip-ws s i n)))
+    (if (fx>= p n)
+      -1
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 41) -1)
+          ((fx= c 40) (xar-raw-skip-balanced s (fx+ p 1) n 1 nil))
+          ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 40))
+           (xar-raw-skip-balanced s (fx+ p 2) n 1 nil))
+          ((or (fx= c 34) (fx= c 124)) (xar-raw-skip-lit s (fx+ p 1) n c))
+          ((or (fx= c 39) (fx= c 96)) (xar-raw-skip-datum s (fx+ p 1) n))
+          ((fx= c 44)
+           (let ((step (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 64)) 2 1)))
+             (xar-raw-skip-datum s (fx+ p step) n)))
+          (t
+           (let ((end (bytes-scan-atom s p)))
+             (if (fx<= end p) (fx+ p 1) end))))))))
+
+;; Parse a tiny single-form slice `(import ...)` via `try-parse-lisp` and validate it via `xar-check-import-form`.
+(def- xar-check-raw-import ((txt str) (start i64) (end i64) (cur-mod any) (seen-imps xar-StrSet) (imps-rev xar-StrList))
+  (let ((r (try-parse-lisp (sub txt start end))))
+    (if (not (eq (vec-get-or r 0 'err) 'ok))
+      (values 'fallback nil nil)
+      (let ((fs (vec-get-or r 1 nil)))
+        (if (and (pairp fs) (null (cdr fs)) (pairp (car fs)))
+          (let ((ir (xar-check-import-form (car fs) cur-mod seen-imps imps-rev)))
+            (if (car ir)
+              (values 'ok (car (cdr ir)) (cdr (cdr ir)))
+              (values 'err (cdr ir) nil)))
+          (values 'fallback nil nil))))))
+
+;; Parse one tiny token slice via `try-parse-lisp` to decode bar-escaped `|...|` symbols with 100% One-Reader fidelity.
+(def- xar-parse-one-sym ((s str) (start i64) (end i64)) -> any
+  (let ((r (try-parse-lisp (sub s start end))))
+    (if (eq (vec-get-or r 0 'err) 'ok)
+      (let ((fs (vec-get-or r 1 nil)))
+        (if (and (pairp fs) (null (cdr fs)) (symbolp (car fs))) (car fs) nil))
+      nil)))
+
+;; Scan direct child forms inside a top-level `(module ...)` body, parsing only `(import ...)` forms and skipping all other forms.
+(def- xar-fast-scan-mod-children ((txt str) (i i64) (n i64) (cur-mod any) (seen-imps xar-StrSet) (imps-rev xar-StrList))
+  (let ((p (xar-raw-skip-ws txt i n)))
+    (if (fx>= p n)
+      (values 'fallback n seen-imps imps-rev)
+      (let ((c (byte txt p)))
+        (cond
+          ((fx= c 41) (values 'ok (fx+ p 1) seen-imps imps-rev))
+          ((fx= c 40)
+           (let ((hp (xar-raw-skip-ws txt (fx+ p 1) n)))
+             (if (fx>= hp n)
+               (values 'fallback n seen-imps imps-rev)
+               (let ((hc (byte txt hp)))
+                 (cond
+                   ((fx= hc 41) (xar-fast-scan-mod-children txt (fx+ hp 1) n cur-mod seen-imps imps-rev))
+                   ((fx= hc 124)
+                    (let ((hend (xar-raw-skip-lit txt (fx+ hp 1) n 124)))
+                      (if (fx< hend 0)
+                        (values 'fallback n seen-imps imps-rev)
+                        (let ((end (xar-raw-skip-balanced txt hend n 1 nil)))
+                          (cond
+                            ((fx< end 0)
+                             (values 'fallback n seen-imps imps-rev))
+                            ((eq (xar-parse-one-sym txt hp hend) 'import)
+                             (bind (st a b) (xar-check-raw-import txt p end cur-mod seen-imps imps-rev)
+                               (if (eq st 'ok)
+                                 (xar-fast-scan-mod-children txt end n cur-mod a b)
+                                 (values st a b nil))))
+                            (t
+                             (xar-fast-scan-mod-children txt end n cur-mod seen-imps imps-rev)))))))
+                   ((or (fx= hc 40) (fx= hc 34) (fx= hc 39) (fx= hc 96) (fx= hc 44)
+                        (and (fx= hc 35) (fx< (fx+ hp 1) n) (fx= (byte txt (fx+ hp 1)) 40)))
+                    (let ((end (xar-raw-skip-balanced txt hp n 1 nil)))
+                      (if (fx< end 0)
+                        (values 'fallback n seen-imps imps-rev)
+                        (xar-fast-scan-mod-children txt end n cur-mod seen-imps imps-rev))))
+                   (t
+                    (let* ((hend (bytes-scan-atom txt hp))
+                           (is-imp (and (fx= (fx- hend hp) 6) (xar-import-at-p txt hp n)))
+                           (end (xar-raw-skip-balanced txt hend n 1 nil)))
+                      (cond
+                        ((fx< end 0) (values 'fallback n seen-imps imps-rev))
+                        (is-imp
+                         (bind (st a b) (xar-check-raw-import txt p end cur-mod seen-imps imps-rev)
+                           (if (eq st 'ok)
+                             (xar-fast-scan-mod-children txt end n cur-mod a b)
+                             (values st a b nil))))
+                        (t (xar-fast-scan-mod-children txt end n cur-mod seen-imps imps-rev))))))))))
+          (t
+           (let ((end (xar-raw-skip-datum txt p n)))
+             (cond
+               ((fx< end 0) (values 'fallback n seen-imps imps-rev))
+               ((and (fx= (fx- end p) 1) (fx= c 46)) (values 'fallback n seen-imps imps-rev))
+               (t (xar-fast-scan-mod-children txt end n cur-mod seen-imps imps-rev))))))))))
+
+;; Scan top-level forms in raw source bytes without building a full AST, parsing only `(import ...)` and `(module <name> ...)` headers.
+(def- xar-fast-scan-top ((txt str) (i i64) (n i64) (inlines xar-StrSet) (seen-imps xar-StrSet) (imps-rev xar-StrList))
+  (let ((p (xar-raw-skip-ws txt i n)))
+    (if (fx>= p n)
+      (values 'ok inlines (reverse imps-rev))
+      (let ((c (byte txt p)))
+        (cond
+          ((fx= c 41) (values 'fallback nil nil))
+          ((fx= c 40)
+           (let ((hp (xar-raw-skip-ws txt (fx+ p 1) n)))
+             (if (fx>= hp n)
+               (values 'fallback nil nil)
+               (let ((hc (byte txt hp)))
+                 (cond
+                   ((fx= hc 41) (xar-fast-scan-top txt (fx+ hp 1) n inlines seen-imps imps-rev))
+                   ((fx= hc 124)
+                    (let ((hend (xar-raw-skip-lit txt (fx+ hp 1) n 124)))
+                      (if (fx< hend 0)
+                        (values 'fallback nil nil)
+                        (let ((hsym (xar-parse-one-sym txt hp hend)))
+                          (cond
+                            ((eq hsym 'import)
+                             (let ((end (xar-raw-skip-balanced txt hend n 1 nil)))
+                               (if (fx< end 0)
+                                 (values 'fallback nil nil)
+                                 (bind (st a b) (xar-check-raw-import txt p end nil seen-imps imps-rev)
+                                   (if (eq st 'ok)
+                                     (xar-fast-scan-top txt end n inlines a b)
+                                     (values st a nil))))))
+                            ((eq hsym 'module)
+                             (let ((np (xar-raw-skip-ws txt hend n)))
+                               (cond
+                                 ((fx>= np n) (values 'fallback nil nil))
+                                 ((fx= (byte txt np) 41)
+                                  (xar-fast-scan-top txt (fx+ np 1) n inlines seen-imps imps-rev))
+                                 (t
+                                  (let* ((nend (xar-raw-skip-datum txt np n))
+                                         (nc (byte txt np)))
+                                    (if (or (fx< nend 0) (and (fx= (fx- nend np) 1) (fx= nc 46)))
+                                      (values 'fallback nil nil)
+                                      (let* ((msym (if (or (fx= nc 40) (fx= nc 34) (fx= nc 39) (fx= nc 96) (fx= nc 44))
+                                                     nil
+                                                     (xar-parse-one-sym txt np nend)))
+                                             (mname (if (null msym) nil (str msym)))
+                                             (in2 (if (null mname) inlines (put inlines mname t))))
+                                        (bind (st mend s2 ir2) (xar-fast-scan-mod-children txt nend n mname seen-imps imps-rev)
+                                          (if (eq st 'ok)
+                                            (xar-fast-scan-top txt mend n in2 s2 ir2)
+                                            (values st mend nil))))))))))
+                            (t
+                             (let ((end (xar-raw-skip-balanced txt hend n 1 nil)))
+                               (if (fx< end 0)
+                                 (values 'fallback nil nil)
+                                 (xar-fast-scan-top txt end n inlines seen-imps imps-rev)))))))))
+                   ((or (fx= hc 40) (fx= hc 34) (fx= hc 39) (fx= hc 96) (fx= hc 44)
+                        (and (fx= hc 35) (fx< (fx+ hp 1) n) (fx= (byte txt (fx+ hp 1)) 40)))
+                    (let ((end (xar-raw-skip-balanced txt hp n 1 nil)))
+                      (if (fx< end 0)
+                        (values 'fallback nil nil)
+                        (xar-fast-scan-top txt end n inlines seen-imps imps-rev))))
+                   (t
+                    (let* ((hend (bytes-scan-atom txt hp))
+                           (hlen (fx- hend hp)))
+                      (cond
+                        ((and (fx= hlen 6) (xar-import-at-p txt hp n))
+                         (let ((end (xar-raw-skip-balanced txt hend n 1 nil)))
+                           (if (fx< end 0)
+                             (values 'fallback nil nil)
+                             (bind (st a b) (xar-check-raw-import txt p end nil seen-imps imps-rev)
+                               (if (eq st 'ok)
+                                 (xar-fast-scan-top txt end n inlines a b)
+                                 (values st a nil))))))
+                        ((and (fx= hlen 6) (xar-module-at-p txt hp n))
+                         (let ((np (xar-raw-skip-ws txt hend n)))
+                           (cond
+                             ((fx>= np n) (values 'fallback nil nil))
+                             ((fx= (byte txt np) 41)
+                              (xar-fast-scan-top txt (fx+ np 1) n inlines seen-imps imps-rev))
+                             (t
+                              (let* ((nend (xar-raw-skip-datum txt np n))
+                                     (nc (byte txt np)))
+                                (if (or (fx< nend 0) (and (fx= (fx- nend np) 1) (fx= nc 46)))
+                                  (values 'fallback nil nil)
+                                  (let* ((msym (if (or (fx= nc 40) (fx= nc 34) (fx= nc 39) (fx= nc 96) (fx= nc 44))
+                                                 nil
+                                                 (xar-parse-one-sym txt np nend)))
+                                         (mname (if (null msym) nil (str msym)))
+                                         (in2 (if (null mname) inlines (put inlines mname t))))
+                                    (bind (st mend s2 ir2) (xar-fast-scan-mod-children txt nend n mname seen-imps imps-rev)
+                                      (if (eq st 'ok)
+                                        (xar-fast-scan-top txt mend n in2 s2 ir2)
+                                        (values st mend nil))))))))))
+                        (t
+                         (let ((end (xar-raw-skip-balanced txt hend n 1 nil)))
+                           (if (fx< end 0)
+                             (values 'fallback nil nil)
+                             (xar-fast-scan-top txt end n inlines seen-imps imps-rev))))))))))))
+          (t
+           (let ((end (xar-raw-skip-datum txt p n)))
+             (if (or (fx< end 0) (and (fx= (fx- end p) 1) (fx= c 46)))
+               (values 'fallback nil nil)
+               (xar-fast-scan-top txt end n inlines seen-imps imps-rev)))))))))
+
+;; Scan an Alien source file purely to extract its inline module names and import list, falling back to full `xar-parse-lisp` on syntax errors.
 (def xar-scan-file-imports ((path str) (txt str)) -> xar-Result
-  (xar-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
-    ((forms (xar-parse-lisp txt)))
-    (xar-scan-ast-mods-imports forms)))
+  (let* ((n (len txt))
+         (start (xar-raw-skip-shebang txt n)))
+    (bind (st a b) (xar-fast-scan-top txt start n (map) (map) nil)
+      (cond
+        ((eq st 'ok) (cons t (vec a b)))
+        ((eq st 'err) (cons nil a))
+        (t
+         (xar-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
+           ((forms (xar-parse-lisp txt)))
+           (xar-scan-ast-mods-imports forms)))))))
 
 ;; Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
 (def xar-resolve-dfs-loop ((stack (list any)) (visiting xar-StrSet) (active xar-StrList) (visited xar-StrSet) (cnt i64) (ordered-rev (list xar-VecRes)) (entry-dir str) (lib-dir any)) -> xar-Result (!fs-ro !try)
@@ -1476,8 +1776,23 @@
            (entry (bytes-concat (list "mod:" (str (len mname)) ":" mname ":" (str (len mtxt)) ":" mtxt "\n"))))
       (xar-key-append-mods (cdr mods) (cons entry acc)))))
 
-;; Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
-(def xar-compute-hint-key ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (src str) (mods (list xar-VecRes))) -> str
+;; Push length-framed module name and source byte pieces onto a reversed preimage list for a single `bytes-concat`.
+(def- xar-key-push-mods-rev ((mods (list xar-VecRes)) (acc xar-StrList)) -> xar-StrList
+  (if (null mods)
+    acc
+    (let* ((m (car mods))
+           (mname (vec-get-or m 0 ""))
+           (mtxt (vec-get-or m 2 "")))
+      (xar-key-push-mods-rev (cdr mods)
+        (cons "\n" (cons mtxt (cons ":" (cons (str (len mtxt)) (cons ":" (cons mname (cons ":" (cons (str (len mname)) (cons "mod:" acc)))))))))))))
+
+;; Pre-encode the shared `"script:<len>:<src>\n" + mods` SHA-256 preimage suffix in one flat `bytes-concat`.
+(def- xar-build-key-body-blob ((src str) (mods (list xar-VecRes))) -> str
+  (let ((acc0 (list "\n" src ":" (str (len src)) "script:")))
+    (bytes-concat (reverse (xar-key-push-mods-rev mods acc0)))))
+
+;; Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob.
+(def- xar-compute-hint-key-blob ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (body-blob str)) -> str
   (let* ((fast-fp (cat rp1 ":" (str (nth 0 st1)) ":" (str (nth 1 st1)) ":" (str (nth 2 st1)) "\n"
                        rp2 ":" (str (nth 0 st2)) ":" (str (nth 1 st2)) ":" (str (nth 2 st2))))
          (tier (if (get-or opts "o2" nil) "O2" "O1"))
@@ -1489,21 +1804,24 @@
          (cc-k (if (get-or opts "check-contracts" nil) "1" "0"))
          (fast-k (if (get-or opts "fast" nil) "1" "0"))
          (shake-k (if (get-or opts "shake" nil) "1" "0"))
-         (hdr (list
-                "alien-run-hint-v1\n"
-                "tier:" (str (len tier)) ":" tier "\n"
-                "tc:" (str (len tc)) ":" tc "\n"
-                "caps:" (str (len caps-k)) ":" caps-k "\n"
-                "contracts:" (str (len cc-k)) ":" cc-k "\n"
-                "fast:" (str (len fast-k)) ":" fast-k "\n"
-                "shake:" (str (len shake-k)) ":" shake-k "\n"
-                "tools:" (str (len fast-fp)) ":" fast-fp "\n"
-                "script:" (str (len src)) ":" src "\n"))
-         (parts (append hdr (xar-key-append-mods mods nil))))
+         (parts (list
+                  "alien-run-hint-v1\n"
+                  "tier:" (str (len tier)) ":" tier "\n"
+                  "tc:" (str (len tc)) ":" tc "\n"
+                  "caps:" (str (len caps-k)) ":" caps-k "\n"
+                  "contracts:" (str (len cc-k)) ":" cc-k "\n"
+                  "fast:" (str (len fast-k)) ":" fast-k "\n"
+                  "shake:" (str (len shake-k)) ":" shake-k "\n"
+                  "tools:" (str (len fast-fp)) ":" fast-fp "\n"
+                  body-blob)))
     (xar-sha256-hex (bytes-concat parts))))
 
-;; Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
-(def xar-compute-cache-key ((opts xar-Opts) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
+;; Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
+(def xar-compute-hint-key ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (src str) (mods (list xar-VecRes))) -> str
+  (xar-compute-hint-key-blob opts rp1 st1 rp2 st2 (xar-build-key-body-blob src mods)))
+
+;; Compute the alien-run-v2 SHA-256 hex cache key reusing a pre-built script+mods payload blob.
+(def- xar-compute-cache-key-blob ((opts xar-Opts) (tool-fp str) (body-blob str)) -> str
   (let* ((tier (if (get-or opts "o2" nil) "O2" "O1"))
          (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
                    ((get-or opts "strict-types" nil) "strict")
@@ -1513,18 +1831,21 @@
          (cc-k (if (get-or opts "check-contracts" nil) "1" "0"))
          (fast-k (if (get-or opts "fast" nil) "1" "0"))
          (shake-k (if (get-or opts "shake" nil) "1" "0"))
-         (hdr (list
-                "alien-run-v2\n"
-                "tier:" (str (len tier)) ":" tier "\n"
-                "tc:" (str (len tc)) ":" tc "\n"
-                "caps:" (str (len caps-k)) ":" caps-k "\n"
-                "contracts:" (str (len cc-k)) ":" cc-k "\n"
-                "fast:" (str (len fast-k)) ":" fast-k "\n"
-                "shake:" (str (len shake-k)) ":" shake-k "\n"
-                "tools:" (str (len tool-fp)) ":" tool-fp "\n"
-                "script:" (str (len src)) ":" src "\n"))
-         (parts (append hdr (xar-key-append-mods mods nil))))
+         (parts (list
+                  "alien-run-v2\n"
+                  "tier:" (str (len tier)) ":" tier "\n"
+                  "tc:" (str (len tc)) ":" tc "\n"
+                  "caps:" (str (len caps-k)) ":" caps-k "\n"
+                  "contracts:" (str (len cc-k)) ":" cc-k "\n"
+                  "fast:" (str (len fast-k)) ":" fast-k "\n"
+                  "shake:" (str (len shake-k)) ":" shake-k "\n"
+                  "tools:" (str (len tool-fp)) ":" tool-fp "\n"
+                  body-blob)))
     (xar-sha256-hex (bytes-concat parts))))
+
+;; Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+(def xar-compute-cache-key ((opts xar-Opts) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
+  (xar-compute-cache-key-blob opts tool-fp (xar-build-key-body-blob src mods)))
 
 ;; ---------------------------------------------------------------------------
 ;; Mode-0700 Atomic Binary Cache (Single-Stat Warm Hit Path)
@@ -1953,7 +2274,7 @@
             (if (xar-hex64-p cand-key) cand-key nil)))))))
 
 ;; Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
-(def xar-verify-fast-warm-entry ((canon-dir str) (st-dir0 any) (sent str) (st-sent any) (rp-comp str) (st-c1 any) (rp-cli str) (st-c2 any) (cand-key str) (opts xar-Opts) (src str) (mods (list xar-VecRes)) (uid-str str)) -> xar-TagResult (!fs-ro !exec !try)
+(def xar-verify-fast-warm-entry ((canon-dir str) (st-dir0 any) (sent str) (st-sent any) (rp-comp str) (st-c1 any) (rp-cli str) (st-c2 any) (cand-key str) (opts xar-Opts) (body-blob str) (uid-str str)) -> xar-TagResult (!fs-ro !exec !try)
   (let* ((entry (xar-path-join canon-dir (cat "script-" cand-key)))
          (sidecar (cat entry ".sha256"))
          (st-bin (sys-lstat entry))
@@ -1981,7 +2302,7 @@
                           (xar-stat-rec-reg-p r-sha uid-str 384)))
               (cons 'miss nil)
               (let* ((tool-fp (cat rp-comp ":" (at r-comp 3) "\n" rp-cli ":" (at r-cli 3)))
-                     (real-key (xar-compute-cache-key opts tool-fp src mods)))
+                     (real-key (xar-compute-cache-key-blob opts tool-fp body-blob)))
                 (if (not (equal real-key cand-key))
                   (cons 'miss nil)
                   (let ((sent-r (xar-try-mmap-file sent))
@@ -2033,13 +2354,14 @@
                            (st-c2 (sys-lstat rp-cli)))
                        (if (or (not (xar-reg-stat-p st-c1)) (not (xar-reg-stat-p st-c2)))
                          (cons 'miss nil)
-                         (let* ((hkey (xar-compute-hint-key opts rp-comp st-c1 rp-cli st-c2 src mods))
+                         (let* ((body-blob (xar-build-key-body-blob src mods))
+                                (hkey (xar-compute-hint-key-blob opts rp-comp st-c1 rp-cli st-c2 body-blob))
                                 (cand-key (xar-read-valid-hint-key canon-dir hkey)))
                            (if (null cand-key)
                              (cons 'miss nil)
                              (xar-verify-fast-warm-entry
                                canon-dir st-dir0 sent st-sent rp-comp st-c1 rp-cli st-c2
-                               cand-key opts src mods uid-str))))))))))))))))
+                               cand-key opts body-blob uid-str))))))))))))))))
 
 ;; Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 (def xar-run-cached ((opts xar-Opts) (cli str) (compiler str) (lib-dir any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> i64 (!io !fs !exec !try)

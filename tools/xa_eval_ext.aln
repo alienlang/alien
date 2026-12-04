@@ -170,7 +170,7 @@
 ;; Interpreted closures and builtins are represented as native 0-arg pure closures
 ;; returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 ;; all behave with 100% exact parity without tag collisions or escaping effects.
-;; Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic.
+;; Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
 (def xae-clo-flags (reqs ens decs ptypes rt (rest-idx i64)) -> i64
   (let* ((f0 (if (or (not (null reqs)) (not (null ens)) (not (null decs))) 1 0))
          (f1 (if (not (null ptypes)) (fxor f0 2) f0))
@@ -179,11 +179,29 @@
          (f2 (if has-rt (fxor f1 4) f1)))
     (if (fx>= rest-idx 0) (fxor f2 16) f2)))
 
+;; Checks whether any symbol in a parameter or variable list shadows a hot builtin eligible for direct dispatch.
+(def- xae-any-hot-bi-p (xs) -> bool
+  (cond
+    ((pairp xs) (if (and (symbolp (car xs)) (xae-hot-bi-p (car xs))) t (xae-any-hot-bi-p (cdr xs))))
+    ((symbolp xs) (xae-hot-bi-p xs))
+    (t nil)))
+
+;; Checks whether any lexical binding prefix between `nlenv` and `stop` shadows a hot builtin.
+(def- xae-lenv-has-hot-bi-p (nlenv stop) -> bool
+  (cond
+    ((or (null nlenv) (eq nlenv stop)) nil)
+    ((and (symbolp (car (car nlenv))) (xae-hot-bi-p (car (car nlenv)))) t)
+    (t (xae-lenv-has-hot-bi-p (cdr nlenv) stop))))
+
+;; Marks `genv` slot 16 (`hot-redef`) when `sym` shadows a hot builtin so fast dispatch falls back cleanly.
+(def- xae-genv-mark-hot-if ((sym sym) (genv vec)) -> vec
+  (if (and (fx= (xae-genv-hot-redef genv) 0) (xae-hot-bi-p sym)) (put genv 16 1) genv))
+
 ;; Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
 (def xae-make-clo-tr (params body (lenv xae-lenv) (genv vec) name reqs ens decs ptypes rt (rest-idx i64)) -> xae-callable
-  (let ((desc (vec 'xae-clo params body lenv genv name reqs ens decs ptypes rt
-                   (xae-clo-flags reqs ens decs ptypes rt rest-idx)
-                   rest-idx)))
+  (let* ((f0 (xae-clo-flags reqs ens decs ptypes rt rest-idx))
+         (f1 (if (or (xae-any-hot-bi-p params) (xae-lenv-has-hot-bi-p lenv nil)) (fxor f0 32) f0))
+         (desc (vec 'xae-clo params body lenv genv name reqs ens decs ptypes rt f1 rest-idx)))
     (lambda () desc)))
 
 ;; Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
@@ -194,9 +212,9 @@
 ;; code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
 (def xae-make-lam-clo (params body (lenv xae-lenv) (genv vec) ptypes rt (rest-idx i64)) -> xae-callable
   (let* ((f0 (xae-clo-flags nil nil nil ptypes rt rest-idx))
-         (desc (vec 'xae-clo params body lenv genv "<lambda>" nil nil nil ptypes rt
-                    (if (null ptypes) f0 (fxor f0 8))
-                    rest-idx)))
+         (f1 (if (null ptypes) f0 (fxor f0 8)))
+         (f2 (if (or (xae-any-hot-bi-p params) (xae-lenv-has-hot-bi-p lenv nil)) (fxor f1 32) f1))
+         (desc (vec 'xae-clo params body lenv genv "<lambda>" nil nil nil ptypes rt f2 rest-idx)))
     (lambda () desc)))
 
 ;; Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
@@ -341,7 +359,9 @@
 ;; Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d.
 (def xae-hot-bi-p ((sym sym)) -> bool
   (case sym
-    ((= - + * < > <= >= cons car cdr list apply funcall null not eq fx+ fx- fx= fx< fx> fx<= fx>= f64+ f64- byte) t)
+    ((= - + * mod < > <= >= cons car cdr cadr cddr nth list apply funcall null not eq equal
+      numberp symbolp pairp stringp map-get get map-put
+      fx+ fx- fx* fx= fx< fx> fx<= fx>= f64+ f64- byte) t)
     (else nil)))
 
 ;; Inserts or overwrites a top-level symbol binding in the threaded global environment, invalidating hot-builtin fast paths if needed.
@@ -1032,12 +1052,79 @@
       (if (fx< nl n) (fx+ nl 1) n))
     0))
 
-;; Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list.
+;; Interns string and BigInt literals inside a parsed vector literal, sharing unchanged vectors.
+(def- xae-intern-vec-loop ((v vec) (i i64) (n i64) (m map) (acc (list any)) (chg bool))
+  (if (fx>= i n)
+    (values (if chg (apply vec (reverse acc)) v) m)
+    (let ((el (at v i)))
+      (bind (nel m1) (xae-intern-ast el m)
+        (xae-intern-vec-loop v (fx+ i 1) n m1 (cons nel acc) (or chg (not (eq nel el))))))))
+
+;; Copies the unchanged `n`-element prefix of `xs` into reversed accumulator `acc` only after an interned literal changes.
+(def- xae-intern-copy-pfx (xs (n i64) acc)
+  (if (fx<= n 0) acc (xae-intern-copy-pfx (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Finishes interning a list once an element has changed pointer identity, preserving dotted tails.
+(def- xae-intern-list-chg (xs (m map) acc)
+  (cond
+    ((pairp xs)
+     (let ((a (car xs)))
+       (if (or (symbolp a) (null a) (eq a t) (f64p a) (and (numberp a) (xae-fix61p a)))
+         (xae-intern-list-chg (cdr xs) m (cons a acc))
+         (bind (na m1) (xae-intern-ast a m)
+           (xae-intern-list-chg (cdr xs) m1 (cons na acc))))))
+    ((null xs) (values (reverse acc) m))
+    (t
+     (bind (nt m1) (xae-intern-ast xs m)
+       (values (xae-intern-rev-append acc nt) m1)))))
+
+;; Scans a parsed list without allocating cons cells while elements keep pointer identity; switches to `xae-intern-list-chg` on first change.
+(def- xae-intern-list-scan (xs (m map) orig (n i64))
+  (cond
+    ((pairp xs)
+     (let ((a (car xs)))
+       (if (or (symbolp a) (null a) (eq a t) (f64p a) (and (numberp a) (xae-fix61p a)))
+         (xae-intern-list-scan (cdr xs) m orig (fx+ n 1))
+         (bind (na m1) (xae-intern-ast a m)
+           (if (eq na a)
+             (xae-intern-list-scan (cdr xs) m1 orig (fx+ n 1))
+             (xae-intern-list-chg (cdr xs) m1 (cons na (xae-intern-copy-pfx orig n nil))))))))
+    ((null xs) (values orig m))
+    (t
+     (bind (nt m1) (xae-intern-ast xs m)
+       (if (eq nt xs)
+         (values orig m1)
+         (values (xae-intern-rev-append (xae-intern-copy-pfx orig n nil) nt) m1))))))
+
+;; Prepends reversed list `rxs` onto tail `tl` to rebuild modified dotted lists.
+(def- xae-intern-rev-append (rxs tl)
+  (if (null rxs) tl (xae-intern-rev-append (cdr rxs) (cons (car rxs) tl))))
+
+;; Interns string and BigInt literals across a parsed AST in source order for eq parity.
+(def- xae-intern-ast (x (m map))
+  (cond
+    ((stringp x)
+     (let ((hit (get-or m x nil)))
+       (if (null hit) (values x (put m x x)) (values hit m))))
+    ((pairp x)
+     (xae-intern-list-scan x m x 0))
+    ((and (numberp x) (not (xae-fix61p x)))
+     (let ((hit (get-or m x nil)))
+       (if (null hit) (values x (put m x x)) (values hit m))))
+    ((vecp x)
+     (xae-intern-vec-loop x 0 (len x) m nil nil))
+    (t (values x m))))
+
+;; Parses Alien source via the native builtin `try-parse-lisp` and interns string/BigInt literals for eq parity.
 (def xae-parse-lisp ((src str)) -> (list any)
-  (let* ((n (len src))
-         (start (xae-skip-shebang src n))
-         (toks (xae-intern-toks (xae-tok-loop src start n nil) (map) nil)))
-    (xae-parse-loop toks (list nil) (list 0) (list nil))))
+  (let ((r (try-parse-lisp src)))
+    (if (not (eq (at r 0) 'ok))
+      (xae-raise (at r 1))
+      (let ((forms (at r 1)))
+        (if (and (fx< (len src) 19) (fx< (bytes-find-byte src 0 34) 0))
+          forms
+          (bind (res _m) (xae-intern-ast forms (map))
+            res))))))
 
 ;;; ============================================================================
 ;;; 6. Pure Immutability Enforcement, Pid Helpers & Multicore Actor Bridge
@@ -1708,14 +1795,15 @@
     ((pairp bnds)
      (let* ((b (car bnds))
             (vsym (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
-                    (xae-extract-bind-lhs (car b))
+                    (if (symbolp (car b)) (car b) (xae-extract-bind-lhs (car b)))
                     nil)))
        (if (not (null vsym))
          (let ((key (string-downcase (str vsym))))
            (if (and seen (has seen key))
              (xae-raise (cat "Duplicate binding " (str vsym) " in " who))
-             (bind (v ng) (xae-eval-nt-d (cadr b) lenv genv d)
+             (bind (v ng0) (xae-eval-nt-d (cadr b) lenv genv d)
                (let ((rest (cdr bnds))
+                     (ng (xae-genv-mark-hot-if vsym ng0))
                      (next-env (cons (cons vsym v) body-env)))
                  (if (null rest)
                    (values next-env ng)
@@ -1728,13 +1816,14 @@
   (cond
     ((null bnds) (values lenv genv))
     ((pairp bnds)
-     (let* ((b (car bnds))
-            (vsym (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
-                    (xae-extract-bind-lhs (car b))
-                    nil)))
-       (if (not (null vsym))
-         (bind (v ng) (xae-eval-nt-d (cadr b) lenv genv d)
-           (xae-eval-letstar-bnds-d (cdr bnds) (cons (cons vsym v) lenv) ng d))
+     (let ((b (car bnds)))
+       (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
+         (let* ((lhs (car b))
+                (vsym (if (symbolp lhs) lhs (xae-extract-bind-lhs lhs))))
+           (if (not (null vsym))
+             (bind (v ng0) (xae-eval-nt-d (cadr b) lenv genv d)
+               (xae-eval-letstar-bnds-d (cdr bnds) (cons (cons vsym v) lenv) (xae-genv-mark-hot-if vsym ng0) d))
+             (xae-raise (cat "Invalid let* binding: " (xae-format-sexp b)))))
          (xae-raise (cat "Invalid let* binding: " (xae-format-sexp b))))))
     (t (xae-raise "Malformed let* bindings list"))))
 
@@ -2012,104 +2101,189 @@
        (bind (v ng) (xae-dispatch-builtin bname arg-vals g-sync)
          (values v (xae-unsync-depth genv g-sync ng)))))))
 
+;; Tail-applies a decoded callable descriptor `desc` with explicit unboxed depth `d`.
+(def- xae-apply-desc-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let ((kind (at desc 0)))
+    (cond
+      ((eq kind 'xae-clo)
+       (let* ((params (at desc 1))
+              (body (at desc 2))
+              (clenv (at desc 3))
+              (cgenv (at desc 4))
+              (cname (at desc 5))
+              (flags (at desc 11))
+              (same-env (eq (xae-genv-id cgenv) (xae-genv-id genv))))
+         (if (and (fx= flags 0) same-env)
+           (let ((call-lenv (xae-bind-params-fast params arg-vals clenv cname)))
+             (if (and (pairp body) (null (cdr body)))
+               (xae-eval-raw-d (car body) call-lenv genv d)
+               (xae-eval-seq-d body call-lenv genv d)))
+           (let* ((reqs (at desc 6))
+                  (ens (at desc 7))
+                  (decs (at desc 8))
+                  (ptypes (at desc 9))
+                  (rt (at desc 10))
+                  (use-genv0 (if same-env genv
+                               (xae-genv-with-arena-depth
+                                 (xae-genv-with-nest-try
+                                   (xae-genv-with-try-depth
+                                     (xae-genv-with-barrier
+                                       (xae-genv-with-depth cgenv d)
+                                       (xae-genv-barrier genv))
+                                     (xae-genv-try-depth genv))
+                                   (xae-genv-nest-try genv))
+                                 (xae-genv-arena-depth genv))))
+                  (use-genv (if (and (not (fx= (fxand flags 32) 0)) (fx= (xae-genv-hot-redef use-genv0) 0))
+                              (put use-genv0 16 1)
+                              use-genv0))
+                  (chk-ctr (xae-genv-ctr use-genv))
+                  (has-rt (not (fx= (fxand flags 4) 0)))
+                  (eff-args (if (fx= (fxand flags 16) 0)
+                              arg-vals
+                              (xae-pack-rest-args arg-vals (at desc 12) cname)))
+                  (call-lenv (xae-bind-params-fast params eff-args clenv cname)))
+             (if (not (fx= (fxand flags 2) 0))
+               (if (fx= (fxand flags 8) 0)
+                 (xae-check-ptypes ptypes eff-args (xae-genv-structs use-genv) cname)
+                 (xae-check-lam-ptypes params ptypes eff-args (xae-genv-structs use-genv)))
+               nil)
+             (if (and (or (null chk-ctr) (fx= (fxand flags 1) 0)) same-env)
+               (if has-rt
+                 (xae-eval-seq-rt-d body call-lenv use-genv rt cname d)
+                 (xae-eval-seq-d body call-lenv use-genv d))
+               (let ((g-sync (xae-sync-depth use-genv d)))
+                 (bind (_rq ng1) (if (or (null reqs) (null chk-ctr))
+                                   (values t g-sync)
+                                   (xae-check-contract-list reqs call-lenv g-sync "requires" cname))
+                   (bind (_dc ng2) (if (or (null decs) (null chk-ctr))
+                                     (values t ng1)
+                                     (xae-check-decreases-list decs call-lenv ng1 cname))
+                     (if (or (null ens) (null chk-ctr))
+                       (if same-env
+                         (let ((ng2u (xae-unsync-depth use-genv g-sync ng2)))
+                           (if has-rt
+                             (xae-eval-seq-rt-d body call-lenv ng2u rt cname d)
+                             (xae-eval-seq-d body call-lenv ng2u d)))
+                         (bind (res _ng3) (if has-rt
+                                            (xae-eval-seq-rt-d body call-lenv ng2 rt cname d)
+                                            (xae-eval-seq-d body call-lenv ng2 d))
+                           (values res genv)))
+                       (bind (res ng3) (if has-rt
+                                         (xae-eval-seq-rt-d body call-lenv ng2 rt cname d)
+                                         (xae-eval-seq-d body call-lenv ng2 d))
+                         (let* ((sres (xae-single res))
+                                (ens-lenv (cons (cons 'result sres) call-lenv)))
+                           (bind (_en ng4) (xae-check-contract-list ens ens-lenv ng3 "ensures" cname)
+                             (values res (if same-env (xae-unsync-depth use-genv g-sync ng4) genv))))))))))))))
+      ((eq kind 'xae-builtin)
+       (let ((bname (at desc 1)))
+         (cond
+           ((eq bname 'funcall)
+            (if (null arg-vals)
+              (xae-raise-arity-min "funcall" 1 0)
+              (xae-apply-tail-d (car arg-vals) (cdr arg-vals) genv d)))
+           ((eq bname 'apply)
+            (if (or (null arg-vals) (null (cdr arg-vals)))
+              (xae-raise-arity-min "apply" 2 (xae-proper-list-len-loop arg-vals 0))
+              (xae-apply-tail-d (car arg-vals) (xae-flatten-apply-args (car arg-vals) (cdr arg-vals) nil 0) genv d)))
+           (t (xae-dispatch-builtin-d bname arg-vals genv d)))))
+      ((eq kind 'xae-raw-ctor)
+       (let* ((params (at desc 1))
+              (tag (at desc 2))
+              (rkind (at desc 3))
+              (ptypes (at desc 4))
+              (cgenv (at desc 5))
+              (cname (at desc 6))
+              (same-env (eq (xae-genv-id cgenv) (xae-genv-id genv)))
+              (smap (xae-genv-structs (if same-env genv cgenv))))
+         (xae-bind-params-fast params arg-vals nil cname)
+         (if (not (null ptypes))
+           (xae-check-ptypes ptypes arg-vals smap cname)
+           nil)
+         (values (xae-make-raw-struct rkind (apply vec (cons tag arg-vals))) genv)))
+      (t (xae-raise "Not callable")))))
+
 ;; Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
 (def- xae-apply-tail-d (fn arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (not (functionp fn))
     (xae-raise "Not callable")
-    (let* ((desc (funcall fn))
-           (kind (at desc 0)))
-      (cond
-        ((eq kind 'xae-clo)
-         (let* ((params (at desc 1))
-                (body (at desc 2))
-                (clenv (at desc 3))
-                (cgenv (at desc 4))
-                (cname (at desc 5))
-                (flags (at desc 11))
-                (same-env (eq (xae-genv-id cgenv) (xae-genv-id genv))))
-           (if (and (fx= flags 0) same-env)
-             (xae-eval-seq-d body (xae-bind-params-fast params arg-vals clenv cname) genv d)
-             (let* ((reqs (at desc 6))
-                    (ens (at desc 7))
-                    (decs (at desc 8))
-                    (ptypes (at desc 9))
-                    (rt (at desc 10))
-                    (use-genv (if same-env genv
-                                (xae-genv-with-arena-depth
-                                  (xae-genv-with-nest-try
-                                    (xae-genv-with-try-depth
-                                      (xae-genv-with-barrier
-                                        (xae-genv-with-depth cgenv d)
-                                        (xae-genv-barrier genv))
-                                      (xae-genv-try-depth genv))
-                                    (xae-genv-nest-try genv))
-                                  (xae-genv-arena-depth genv))))
-                    (chk-ctr (xae-genv-ctr use-genv))
-                    (has-rt (not (fx= (fxand flags 4) 0)))
-                    (eff-args (if (fx= (fxand flags 16) 0)
-                                arg-vals
-                                (xae-pack-rest-args arg-vals (at desc 12) cname)))
-                    (call-lenv (xae-bind-params-fast params eff-args clenv cname)))
-               (if (not (fx= (fxand flags 2) 0))
-                 (if (fx= (fxand flags 8) 0)
-                   (xae-check-ptypes ptypes eff-args (xae-genv-structs use-genv) cname)
-                   (xae-check-lam-ptypes params ptypes eff-args (xae-genv-structs use-genv)))
-                 nil)
-               (if (and (or (null chk-ctr) (fx= (fxand flags 1) 0)) same-env)
-                 (if has-rt
-                   (xae-eval-seq-rt-d body call-lenv use-genv rt cname d)
-                   (xae-eval-seq-d body call-lenv use-genv d))
-                 (let ((g-sync (xae-sync-depth use-genv d)))
-                   (bind (_rq ng1) (if (or (null reqs) (null chk-ctr))
-                                     (values t g-sync)
-                                     (xae-check-contract-list reqs call-lenv g-sync "requires" cname))
-                     (bind (_dc ng2) (if (or (null decs) (null chk-ctr))
-                                       (values t ng1)
-                                       (xae-check-decreases-list decs call-lenv ng1 cname))
-                       (if (or (null ens) (null chk-ctr))
-                         (if same-env
-                           (let ((ng2u (xae-unsync-depth genv g-sync ng2)))
-                             (if has-rt
-                               (xae-eval-seq-rt-d body call-lenv ng2u rt cname d)
-                               (xae-eval-seq-d body call-lenv ng2u d)))
-                           (bind (res _ng3) (if has-rt
-                                              (xae-eval-seq-rt-d body call-lenv ng2 rt cname d)
-                                              (xae-eval-seq-d body call-lenv ng2 d))
-                             (values res genv)))
-                         (bind (res ng3) (if has-rt
-                                           (xae-eval-seq-rt-d body call-lenv ng2 rt cname d)
-                                           (xae-eval-seq-d body call-lenv ng2 d))
-                           (let* ((sres (xae-single res))
-                                  (ens-lenv (cons (cons 'result sres) call-lenv)))
-                             (bind (_en ng4) (xae-check-contract-list ens ens-lenv ng3 "ensures" cname)
-                               (values res (if same-env (xae-unsync-depth genv g-sync ng4) genv))))))))))))))
-        ((eq kind 'xae-builtin)
-         (let ((bname (at desc 1)))
-           (cond
-             ((eq bname 'funcall)
-              (if (null arg-vals)
-                (xae-raise-arity-min "funcall" 1 0)
-                (xae-apply-tail-d (car arg-vals) (cdr arg-vals) genv d)))
-             ((eq bname 'apply)
-              (if (or (null arg-vals) (null (cdr arg-vals)))
-                (xae-raise-arity-min "apply" 2 (xae-proper-list-len-loop arg-vals 0))
-                (xae-apply-tail-d (car arg-vals) (xae-flatten-apply-args (car arg-vals) (cdr arg-vals) nil 0) genv d)))
-             (t (xae-dispatch-builtin-d bname arg-vals genv d)))))
-        ((eq kind 'xae-raw-ctor)
-         (let* ((params (at desc 1))
-                (tag (at desc 2))
-                (rkind (at desc 3))
-                (ptypes (at desc 4))
-                (cgenv (at desc 5))
-                (cname (at desc 6))
-                (same-env (eq (xae-genv-id cgenv) (xae-genv-id genv)))
-                (smap (xae-genv-structs (if same-env genv cgenv))))
-           (xae-bind-params-fast params arg-vals nil cname)
-           (if (not (null ptypes))
-             (xae-check-ptypes ptypes arg-vals smap cname)
-             nil)
-           (values (xae-make-raw-struct rkind (apply vec (cons tag arg-vals))) genv)))
-        (t (xae-raise "Not callable"))))))
+    (xae-apply-desc-d (funcall fn) arg-vals genv d)))
+
+;; Directly evaluates 0..4 arguments into a plain closure's lexical frame without allocating an intermediate `arg-vals` list.
+(def- xae-call-fn-direct-d (fn args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (not (functionp fn))
+    (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+      (xae-raise "Not callable"))
+    (let ((desc (funcall fn)))
+      (if (and (eq (at desc 0) 'xae-clo)
+               (fx= (at desc 11) 0)
+               (eq (xae-genv-id (at desc 4)) (xae-genv-id genv)))
+        (let ((params (at desc 1))
+              (body (at desc 2))
+              (clenv (at desc 3)))
+          (cond
+            ((and (null params) (null args))
+             (if (and (pairp body) (null (cdr body)))
+               (xae-eval-raw-d (car body) clenv genv d)
+               (xae-eval-seq-d body clenv genv d)))
+            ((and (pairp params) (pairp args))
+             (let ((p1 (cdr params)) (a1 (cdr args)))
+               (cond
+                 ((and (null p1) (null a1))
+                  (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
+                    (let ((nlenv (cons (cons (car params) v0) clenv)))
+                      (if (and (pairp body) (null (cdr body)))
+                        (xae-eval-raw-d (car body) nlenv ng1 d)
+                        (xae-eval-seq-d body nlenv ng1 d)))))
+                 ((and (pairp p1) (pairp a1))
+                  (let ((p2 (cdr p1)) (a2 (cdr a1)))
+                    (cond
+                      ((and (null p2) (null a2))
+                       (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
+                         (bind (v1 ng2) (xae-eval-nt-d (car a1) lenv ng1 d)
+                           (let ((nlenv (cons (cons (car p1) v1) (cons (cons (car params) v0) clenv))))
+                             (if (and (pairp body) (null (cdr body)))
+                               (xae-eval-raw-d (car body) nlenv ng2 d)
+                               (xae-eval-seq-d body nlenv ng2 d))))))
+                      ((and (pairp p2) (pairp a2))
+                       (let ((p3 (cdr p2)) (a3 (cdr a2)))
+                         (cond
+                           ((and (null p3) (null a3))
+                            (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
+                              (bind (v1 ng2) (xae-eval-nt-d (car a1) lenv ng1 d)
+                                (bind (v2 ng3) (xae-eval-nt-d (car a2) lenv ng2 d)
+                                  (let ((nlenv (cons (cons (car p2) v2)
+                                                     (cons (cons (car p1) v1)
+                                                           (cons (cons (car params) v0) clenv)))))
+                                    (if (and (pairp body) (null (cdr body)))
+                                      (xae-eval-raw-d (car body) nlenv ng3 d)
+                                      (xae-eval-seq-d body nlenv ng3 d)))))))
+                           ((and (pairp p3) (null (cdr p3)) (pairp a3) (null (cdr a3)))
+                            (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
+                              (bind (v1 ng2) (xae-eval-nt-d (car a1) lenv ng1 d)
+                                (bind (v2 ng3) (xae-eval-nt-d (car a2) lenv ng2 d)
+                                  (bind (v3 ng4) (xae-eval-nt-d (car a3) lenv ng3 d)
+                                    (let ((nlenv (cons (cons (car p3) v3)
+                                                       (cons (cons (car p2) v2)
+                                                             (cons (cons (car p1) v1)
+                                                                   (cons (cons (car params) v0) clenv))))))
+                                      (if (and (pairp body) (null (cdr body)))
+                                        (xae-eval-raw-d (car body) nlenv ng4 d)
+                                        (xae-eval-seq-d body nlenv ng4 d))))))))
+                           (t
+                            (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+                              (xae-apply-desc-d desc arg-vals ng1 d))))))
+                      (t
+                       (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+                         (xae-apply-desc-d desc arg-vals ng1 d))))))
+                 (t
+                  (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+                    (xae-apply-desc-d desc arg-vals ng1 d))))))
+            (t
+             (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+               (xae-apply-desc-d desc arg-vals ng1 d)))))
+        (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+          (xae-apply-desc-d desc arg-vals ng1 d))))))
 
 ;; Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO.
 (def xae-apply-tail (fn arg-vals genv) (!io !fs !net !exec !actors !jit !try)
@@ -2430,13 +2604,16 @@
        (cond
          ((null res)
           (xae-eval-match-clauses-d scrut (cdr cls) lenv genv is-adt d))
-         ((not hasg)
-          (if (null body) (values nil genv) (xae-eval-seq-d body (cdr res) genv d)))
          (t
-          (bind (gv ng) (xae-eval-nt-d guard (cdr res) genv d)
-            (if gv
-              (if (null body) (values nil ng) (xae-eval-seq-d body (cdr res) ng d))
-              (xae-eval-match-clauses-d scrut (cdr cls) lenv ng is-adt d)))))))))
+          (let ((mg (if (and (fx= (xae-genv-hot-redef genv) 0) (xae-lenv-has-hot-bi-p (cdr res) lenv))
+                      (put genv 16 1)
+                      genv)))
+            (if (not hasg)
+              (if (null body) (values nil mg) (xae-eval-seq-d body (cdr res) mg d))
+              (bind (gv ng) (xae-eval-nt-d guard (cdr res) mg d)
+                (if gv
+                  (if (null body) (values nil ng) (xae-eval-seq-d body (cdr res) ng d))
+                  (xae-eval-match-clauses-d scrut (cdr cls) lenv ng is-adt d)))))))))))
 
 ;; Evaluates match arms in order with optional :when guards, raising Match failure on unmatched ADT scrutinees.
 (def xae-eval-match-clauses (scrut cls lenv genv is-adt) (!io !fs !net !exec !actors !jit !try)
@@ -4583,18 +4760,22 @@
       (cond
         ((null res)
          (xae-recv-match-first-arm-d (cdr pcls) msg menv lenv genv is-adt sk-rev q q0ok d))
-        ((not hasg) (values (cons (cdr res) body) genv sk-rev q nil q0ok))
         (t
-         (let ((saved (xae-rev-append sk-rev (cons menv q))))
-           (__xa_recv_stash_put saved)
-           (bind (gv ng) (xae-eval-nt-d guard (cdr res) genv d)
-             (let* ((post (__xa_recv_stash_take))
-                    (nq0ok (if (eq post saved) q0ok nil)))
-               (bind (nsk nq stolen) (xae-recv-reconcile post saved menv sk-rev q)
-                 (cond
-                   (gv (values (cons (cdr res) body) ng nsk nq stolen nq0ok))
-                   (stolen (values nil ng nsk nq t nq0ok))
-                   (t (xae-recv-match-first-arm-d (cdr pcls) msg menv lenv ng is-adt nsk nq nq0ok d))))))))))))
+         (let ((mg (if (and (fx= (xae-genv-hot-redef genv) 0) (xae-lenv-has-hot-bi-p (cdr res) lenv))
+                     (put genv 16 1)
+                     genv)))
+           (if (not hasg)
+             (values (cons (cdr res) body) mg sk-rev q nil q0ok)
+             (let ((saved (xae-rev-append sk-rev (cons menv q))))
+               (__xa_recv_stash_put saved)
+               (bind (gv ng) (xae-eval-nt-d guard (cdr res) mg d)
+                 (let* ((post (__xa_recv_stash_take))
+                        (nq0ok (if (eq post saved) q0ok nil)))
+                   (bind (nsk nq stolen) (xae-recv-reconcile post saved menv sk-rev q)
+                     (cond
+                       (gv (values (cons (cdr res) body) ng nsk nq stolen nq0ok))
+                       (stolen (values nil ng nsk nq t nq0ok))
+                       (t (xae-recv-match-first-arm-d (cdr pcls) msg menv lenv ng is-adt nsk nq nq0ok d))))))))))))))
 
 ;; Scans host TLS[65480] stashed envelopes, then newly arriving mailbox messages (enveloped on arrival), with depth
 ;; `d`, reusing the untouched incoming stash list on MPSC matches and keeping FIFO order across guard unwinds.
@@ -4680,19 +4861,20 @@
 
 ;; Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
 (def- xae-eval-call-slow (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (let ((bn (xae-shielded-bi-alias-name (str hd))))
+  (let* ((s (str hd))
+         (bn (if (and (fx> (len s) 7) (fx= (byte s 0) 95) (fx= (byte s 1) 95))
+               (xae-shielded-bi-alias-name s)
+               nil)))
     (if bn
       (if (and (not (equal bn "error")) (xae-genv-pure-p genv))
-        (xae-raise (cat "Undefined variable: " (str hd)))
+        (xae-raise (cat "Undefined variable: " s))
         (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
           (xae-dispatch-builtin-d (sym bn) arg-vals ng1 d)))
-      (let ((fn (xae-env-lookup hd lenv genv)))
-        (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
-          (xae-apply-tail-d fn arg-vals ng1 d))))))
+      (xae-call-fn-direct-d (xae-env-lookup hd lenv genv) args lenv genv d))))
 
-;; Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
-(def- xae-hot-unshadowed-p ((hd sym) (lenv xae-lenv) (genv vec)) -> bool
-  (and (fx= (xae-genv-hot-redef genv) 0) (null (xae-lenv-find hd lenv))))
+;; Returns t iff no hot builtin has been globally redefined or lexically shadowed (O(1) single-slot check).
+(def- xae-hot-unshadowed-p ((_hd sym) (_lenv xae-lenv) (genv vec)) -> bool
+  (fx= (xae-genv-hot-redef genv) 0))
 
 ;; Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths.
 (def- xae-eval-special-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -4732,12 +4914,31 @@
              (values (xae-b-sub (list a b) ng2) ng2))))
        (xae-eval-call-slow hd args lenv genv d)))
     (+
-     (if (and (pairp args) (pairp (cdr args)) (null (cddr args)) (xae-hot-unshadowed-p '+ lenv genv))
+     (if (and (pairp args) (pairp (cdr args)) (xae-hot-unshadowed-p '+ lenv genv))
+       (let ((r2 (cddr args)))
+         (cond
+           ((null r2)
+            (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+              (bind (b ng2) (xae-eval-nt-d (cadr args) lenv ng1 d)
+                (if (and (numberp a) (numberp b))
+                  (values (+ a b) ng2)
+                  (values (xae-b-add (list a b) ng2) ng2)))))
+           ((and (pairp r2) (null (cdr r2)))
+            (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+              (bind (b ng2) (xae-eval-nt-d (cadr args) lenv ng1 d)
+                (bind (c ng3) (xae-eval-nt-d (car r2) lenv ng2 d)
+                  (if (and (numberp a) (numberp b) (numberp c))
+                    (values (+ (+ a b) c) ng3)
+                    (values (xae-b-add (list a b c) ng3) ng3))))))
+           (t (xae-eval-call-slow hd args lenv genv d))))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (mod
+     (if (and (pairp args) (pairp (cdr args)) (null (cddr args)) (xae-hot-unshadowed-p 'mod lenv genv))
        (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
          (bind (b ng2) (xae-eval-nt-d (cadr args) lenv ng1 d)
-           (if (and (numberp a) (numberp b))
-             (values (+ a b) ng2)
-             (values (xae-b-add (list a b) ng2) ng2))))
+           (if (and (numberp a) (numberp b) (not (= b 0)))
+             (values (mod a b) ng2)
+             (values (xae-b-mod (list a b) ng2) ng2))))
        (xae-eval-call-slow hd args lenv genv d)))
     (*
      (if (and (pairp args) (pairp (cdr args)) (null (cddr args)) (xae-hot-unshadowed-p '* lenv genv))
@@ -4795,6 +4996,81 @@
        (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
          (values (xae-safe-cdr a "cdr") ng1))
        (xae-eval-call-slow hd args lenv genv d)))
+    (cadr
+     (if (and (pairp args) (null (cdr args)) (xae-hot-unshadowed-p 'cadr lenv genv))
+       (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (values (xae-safe-car (xae-safe-cdr a "cadr") "cadr") ng1))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (cddr
+     (if (and (pairp args) (null (cdr args)) (xae-hot-unshadowed-p 'cddr lenv genv))
+       (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (values (xae-safe-cdr (xae-safe-cdr a "cddr") "cddr") ng1))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (nth
+     (if (and (pairp args) (pairp (cdr args)) (null (cddr args)) (xae-hot-unshadowed-p 'nth lenv genv))
+       (bind (idx ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (bind (lst ng2) (xae-eval-nt-d (cadr args) lenv ng1 d)
+           (if (and (numberp idx) (xae-fix61p idx))
+             (values (if (fx< idx 0) nil (xae-nth-walk idx lst)) ng2)
+             (values (xae-b-nth (list idx lst) ng2) ng2))))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (numberp
+     (if (and (pairp args) (null (cdr args)) (xae-hot-unshadowed-p 'numberp lenv genv))
+       (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (values (numberp a) ng1))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (symbolp
+     (if (and (pairp args) (null (cdr args)) (xae-hot-unshadowed-p 'symbolp lenv genv))
+       (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (values (symbolp a) ng1))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (pairp
+     (if (and (pairp args) (null (cdr args)) (xae-hot-unshadowed-p 'pairp lenv genv))
+       (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (values (pairp a) ng1))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (stringp
+     (if (and (pairp args) (null (cdr args)) (xae-hot-unshadowed-p 'stringp lenv genv))
+       (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (values (stringp a) ng1))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (equal
+     (if (and (pairp args) (pairp (cdr args)) (null (cddr args)) (xae-hot-unshadowed-p 'equal lenv genv))
+       (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (bind (b ng2) (xae-eval-nt-d (cadr args) lenv ng1 d)
+           (cond
+             ((and (numberp a) (numberp b)) (values (= a b) ng2))
+             ((and (eq a b) (or (null a) (symbolp a) (stringp a))) (values t ng2))
+             (t (values (xae-equal-mode a b (xae-genv-plain-maps-p ng2)) ng2)))))
+       (xae-eval-call-slow hd args lenv genv d)))
+    ((map-get get)
+     (if (and (pairp args) (pairp (cdr args)) (null (cddr args)) (xae-hot-unshadowed-p hd lenv genv))
+       (bind (m ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (bind (k ng2) (xae-eval-nt-d (cadr args) lenv ng1 d)
+           (if (and (mapp m) (not (xae-nan-map-p m)) (xae-genv-plain-maps-p ng2))
+             (values (get-or m k nil) ng2)
+             (values (xae-b-map-get (list m k) ng2) ng2))))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (map-put
+     (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args)))
+              (xae-hot-unshadowed-p 'map-put lenv genv))
+       (bind (m ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (bind (k ng2) (xae-eval-nt-d (cadr args) lenv ng1 d)
+           (bind (v ng3) (xae-eval-nt-d (car (cddr args)) lenv ng2 d)
+             (if (and (mapp m) (not (xae-nan-map-p m)) (xae-genv-plain-maps-p ng3)
+                      (or (stringp k) (symbolp k) (numberp k))
+                      (or (numberp v) (stringp v) (symbolp v) (null v)))
+               (values (put m k v) ng3)
+               (values (xae-b-map-put (list m k v) ng3) ng3)))))
+       (xae-eval-call-slow hd args lenv genv d)))
+    (fx*
+     (if (and (pairp args) (pairp (cdr args)) (null (cddr args)) (xae-hot-unshadowed-p 'fx* lenv genv))
+       (bind (a ng1) (xae-eval-nt-d (car args) lenv genv d)
+         (bind (b ng2) (xae-eval-nt-d (cadr args) lenv ng1 d)
+           (if (and (numberp a) (xae-fix61p a) (numberp b) (xae-fix61p b))
+             (values (fx* a b) ng2)
+             (values (xae-b-fx-mul (list a b) ng2) ng2))))
+       (xae-eval-call-slow hd args lenv genv d)))
     (list
      (if (xae-hot-unshadowed-p 'list lenv genv)
        (xae-eval-args-d args lenv genv d)
@@ -4813,8 +5089,7 @@
     (funcall
      (if (and (pairp args) (xae-hot-unshadowed-p 'funcall lenv genv))
        (bind (fn ng1) (xae-eval-nt-d (car args) lenv genv d)
-         (bind (avals ng2) (xae-eval-args-d (cdr args) lenv ng1 d)
-           (xae-apply-tail-d fn avals ng2 d)))
+         (xae-call-fn-direct-d fn (cdr args) lenv ng1 d))
        (xae-eval-call-slow hd args lenv genv d)))
     (apply
      (if (and (pairp args) (pairp (cdr args)) (xae-hot-unshadowed-p 'apply lenv genv))
@@ -4907,14 +5182,30 @@
      (if (or (not (pairp args)) (not (pairp (cdr args))))
        (xae-raise "Malformed let")
        (let ((bnds (car args)))
-         (if (and (pairp bnds) (null (cdr bnds))
-                  (pairp (car bnds)) (symbolp (car (car bnds)))
-                  (pairp (cdr (car bnds))) (null (cddr (car bnds))))
-           (let ((b (car bnds)))
-             (bind (v ng1) (xae-eval-nt-d (cadr b) lenv genv d)
-               (xae-eval-seq-d (cdr args) (cons (cons (car b) v) lenv) ng1 d)))
-           (bind (body-env ng1) (xae-eval-let-bnds-d bnds lenv genv d lenv nil "let")
-             (xae-eval-seq-d (cdr args) body-env ng1 d))))))
+         (cond
+           ((and (pairp bnds) (null (cdr bnds))
+                 (pairp (car bnds)) (symbolp (car (car bnds)))
+                 (pairp (cdr (car bnds))) (null (cddr (car bnds))))
+            (let* ((b (car bnds))
+                   (v1 (car b)))
+              (bind (val1 ng1) (xae-eval-nt-d (cadr b) lenv genv d)
+                (xae-eval-seq-d (cdr args) (cons (cons v1 val1) lenv) (xae-genv-mark-hot-if v1 ng1) d))))
+           ((and (pairp bnds) (pairp (cdr bnds)) (null (cddr bnds))
+                 (pairp (car bnds)) (symbolp (car (car bnds)))
+                 (pairp (cdr (car bnds))) (null (cddr (car bnds)))
+                 (pairp (cadr bnds)) (symbolp (car (cadr bnds)))
+                 (pairp (cdr (cadr bnds))) (null (cddr (cadr bnds)))
+                 (not (eq (car (car bnds)) (car (cadr bnds))))
+                 (not (equal (string-downcase (str (car (car bnds)))) (string-downcase (str (car (cadr bnds)))))))
+            (let* ((b1 (car bnds)) (v1 (car b1))
+                   (b2 (cadr bnds)) (v2 (car b2)))
+              (bind (val1 ng1) (xae-eval-nt-d (cadr b1) lenv genv d)
+                (bind (val2 ng2) (xae-eval-nt-d (cadr b2) lenv ng1 d)
+                  (let ((ng3 (xae-genv-mark-hot-if v2 (xae-genv-mark-hot-if v1 ng2))))
+                    (xae-eval-seq-d (cdr args) (cons (cons v2 val2) (cons (cons v1 val1) lenv)) ng3 d))))))
+           (t
+            (bind (body-env ng1) (xae-eval-let-bnds-d bnds lenv genv d lenv nil "let")
+              (xae-eval-seq-d (cdr args) body-env ng1 d)))))))
     (par-let
      (if (or (not (pairp args)) (not (pairp (cdr args))))
        (xae-raise "Malformed par-let")
@@ -4938,8 +5229,9 @@
               (body (cddr args)))
          (bind (prod ng1) (xae-eval-nt-raw-d prod-e lenv genv d)
            (let* ((mvals (if (xae-mvp prod) (cdr prod) (list prod)))
-                  (nlenv (xae-bind-mv-vars vars mvals lenv)))
-             (xae-eval-seq-d body nlenv ng1 d))))))
+                  (nlenv (xae-bind-mv-vars vars mvals lenv))
+                  (ng2 (if (and (fx= (xae-genv-hot-redef ng1) 0) (xae-any-hot-bi-p vars)) (put ng1 16 1) ng1)))
+             (xae-eval-seq-d body nlenv ng2 d))))))
     (progn
      (xae-eval-seq-d args lenv genv d))
     (with-arena
@@ -5155,7 +5447,7 @@
          (xae-raise "Empty cond clause")
          (let ((tst (car cl))
                (body (cdr cl)))
-           (if (xae-cond-default-p tst lenv genv)
+           (if (and (symbolp tst) (xae-cond-default-p tst lenv genv))
              (if (null body) (values t genv) (xae-eval-seq-d body lenv genv d))
              (bind (cv ng) (xae-eval-nt-d tst lenv genv d)
                (if cv

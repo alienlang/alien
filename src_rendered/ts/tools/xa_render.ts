@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1462 fns, 0 structs | 105 effectful]
+// [Alien pure view (ts) | 1468 fns, 0 structs | 105 effectful]
 // effects: sys-exec=53, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1015,6 +1015,47 @@ export function xarAtomEnd(s: unknown, i: unknown, n: unknown, from: unknown): u
   }
 }
 
+/** Skip a balanced S-expression body (starting with `depth >= 1` inside `(`) using native scanners. */
+// local
+function xarFastSkipSexpr(src: string, idx: bigint, n: bigint, depth: bigint): bigint {
+  const p = bytesSkipWs(src, idx);
+  if ((p >= n)) {
+    return n;
+  } else {
+    const cc = al_at(src, p);
+    if ((cc === 41n)) {
+      if ((depth <= 1n)) {
+        return al_wrap((p + 1n));
+      } else {
+        return xarFastSkipSexpr(src, al_wrap((p + 1n)), n, al_wrap((depth - 1n)));
+      }
+    } else if ((cc === 40n)) {
+      return xarFastSkipSexpr(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)));
+    } else if ((cc === 59n)) {
+      const nl = bytesFindByte(src, al_wrap((p + 1n)), 10n);
+      if ((nl < 0n)) {
+        return n;
+      } else {
+        return xarFastSkipSexpr(src, al_wrap((nl + 1n)), n, depth);
+      }
+    } else if ((cc === 34n)) {
+      return xarFastSkipSexpr(src, xarCsSkipStr(src, al_wrap((p + 1n)), n), n, depth);
+    } else if ((cc === 124n)) {
+      return xarFastSkipSexpr(src, xarBarEnd(src, al_wrap((p + 1n)), n), n, depth);
+    } else if (((cc === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
+      return xarFastSkipSexpr(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)));
+    } else if (((cc === 39n) || (cc === 96n))) {
+      return xarFastSkipSexpr(src, al_wrap((p + 1n)), n, depth);
+    } else if ((cc === 44n)) {
+      const step = (((al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+      return xarFastSkipSexpr(src, al_wrap((p + step)), n, depth);
+    } else {
+      const end = bytesScanAtom(src, al_wrap((p + 1n)));
+      return xarFastSkipSexpr(src, ((end <= p) ? al_wrap((p + 1n)) : end), n, depth);
+    }
+  }
+}
+
 /**
  * Reader: the compiler's own builtin parse-lisp (authoritative). The only adaptation is the renderer's AST convention for
  * vector literals: #(a b) is carried as (__xa_vec_lit a b).
@@ -1062,19 +1103,18 @@ export function xarLcFirst(msg: unknown): unknown {
 }
 
 /** Zero-allocation check: does parsed AST contain any vector literal #( ... )? */
-export function xarHasVecLoop(stk: unknown): unknown {
-  if ((stk === null)) {
-    return null;
-  } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    if (vecp(x)) {
+export function xarHasVecLoop(x: unknown): unknown {
+  if (pairp(x)) {
+    const a = head(x);
+    if ((vecp(a) || (pairp(a) && al_truthy(xarHasVecLoop(a))))) {
       return true;
-    } else if (pairp(x)) {
-      return xarHasVecLoop(cons(head(x), cons(tail(x), rem)));
     } else {
-      return xarHasVecLoop(rem);
+      return xarHasVecLoop(tail(x));
     }
+  } else if (vecp(x)) {
+    return true;
+  } else {
+    return null;
   }
 }
 
@@ -1088,7 +1128,7 @@ export function xarParseLisp(src: string): XarParseRes {
     const ast = al_at(r, 1n);
     return cons(
       true,
-      (((stringFind(src, "#(", 0n) < 0n) || (!al_truthy(xarHasVecLoop([ast])))) ? ast : xarVl(ast))
+      (((stringFind(src, "#(", 0n) < 0n) || (!al_truthy(xarHasVecLoop(ast)))) ? ast : xarVl(ast))
     );
   } else {
     return cons(null, xarLcFirst(al_at(r, 1n)));
@@ -4075,11 +4115,19 @@ function xarScanDeclCasesLoop(src: string, idx: bigint, n: bigint, depth: bigint
       const nkind = (((depth === dTop) && ((kind === 1n) || (kind === 2n) || (kind === 3n))) ? 0n : kind);
       return xarScanDeclCasesLoop(src, end, n, depth, nkind, inmod, null, cases);
     } else if (((cc === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
-      const nkind = ((depth === 0n) ? 0n : (((depth === dTop) && (kind === 4n)) ? 6n : (((depth === dTop) && ((kind === 1n) || (kind === 2n) || (kind === 3n))) ? 0n : kind)));
-      return xarScanDeclCasesLoop(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)), nkind, inmod, null, cases);
+      if ((depth === 0n)) {
+        return xarScanDeclCasesLoop(src, xarFastSkipSexpr(src, al_wrap((p + 2n)), n, 1n), n, 0n, 0n, null, null, cases);
+      } else {
+        const nkind = (((depth === dTop) && (kind === 4n)) ? 6n : (((depth === dTop) && ((kind === 1n) || (kind === 2n) || (kind === 3n))) ? 0n : kind));
+        return xarScanDeclCasesLoop(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)), nkind, inmod, null, cases);
+      }
     } else if ((cc === 40n)) {
-      const nkind = ((depth === 0n) ? (al_truthy(quoted) ? 0n : 1n) : (((depth === 1n) && (kind === 11n)) ? 1n : (((depth === dTop) && (kind === 2n)) ? 7n : (((depth === dTop) && (kind === 3n)) ? 8n : (((depth === dTop) && (kind === 4n)) ? 5n : (((depth === dTop) && ((kind === 1n) || (kind === 2n) || (kind === 3n))) ? 0n : (((depth === dHdr) && (kind === 5n)) ? 6n : kind)))))));
-      return xarScanDeclCasesLoop(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)), nkind, inmod, null, cases);
+      if (((depth === 0n) && al_truthy(quoted))) {
+        return xarScanDeclCasesLoop(src, xarFastSkipSexpr(src, al_wrap((p + 1n)), n, 1n), n, 0n, 0n, null, null, cases);
+      } else {
+        const nkind = ((depth === 0n) ? 1n : (((depth === 1n) && (kind === 11n)) ? 1n : (((depth === dTop) && (kind === 2n)) ? 7n : (((depth === dTop) && (kind === 3n)) ? 8n : (((depth === dTop) && (kind === 4n)) ? 5n : (((depth === dTop) && ((kind === 1n) || (kind === 2n) || (kind === 3n))) ? 0n : (((depth === dHdr) && (kind === 5n)) ? 6n : kind)))))));
+        return xarScanDeclCasesLoop(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)), nkind, inmod, null, cases);
+      }
     } else if ((cc === 41n)) {
       if ((depth <= 0n)) {
         return xarScanDeclCasesLoop(src, al_wrap((p + 1n)), n, 0n, 0n, null, null, cases);
@@ -4096,17 +4144,21 @@ function xarScanDeclCasesLoop(src: string, idx: bigint, n: bigint, depth: bigint
       if (((depth === dTop) && (kind === 1n))) {
         const low = stringDowncase(al_sub(src, p, end));
         const nk = (al_equal(low, "data") ? 2n : ((al_equal(low, "struct") || al_equal(low, "defstruct") || al_equal(low, "type")) ? 3n : (((depth === 1n) && al_equal(low, "module")) ? 10n : 0n)));
-        return xarScanDeclCasesLoop(src, end, n, depth, nk, inmod, null, cases);
+        if ((nk === 0n)) {
+          return xarScanDeclCasesLoop(src, xarFastSkipSexpr(src, end, n, 1n), n, (al_truthy(inmod) ? 1n : 0n), (al_truthy(inmod) ? 11n : 0n), inmod, null, cases);
+        } else {
+          return xarScanDeclCasesLoop(src, end, n, depth, nk, inmod, null, cases);
+        }
       } else if (((depth === 1n) && (kind === 10n))) {
         return xarScanDeclCasesLoop(src, end, n, depth, 11n, true, null, cases);
       } else if (((depth === dTop) && (kind === 2n))) {
         return xarScanDeclCasesLoop(src, end, n, depth, 4n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dTop) && (kind === 3n))) {
-        return xarScanDeclCasesLoop(src, end, n, depth, 0n, inmod, null, xarDeclCasePut(src, p, end, cases));
+        return xarScanDeclCasesLoop(src, xarFastSkipSexpr(src, end, n, 1n), n, (al_truthy(inmod) ? 1n : 0n), (al_truthy(inmod) ? 11n : 0n), inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dHdr) && (kind === 7n))) {
         return xarScanDeclCasesLoop(src, end, n, depth, 9n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dHdr) && (kind === 8n))) {
-        return xarScanDeclCasesLoop(src, end, n, depth, 0n, inmod, null, xarDeclCasePut(src, p, end, cases));
+        return xarScanDeclCasesLoop(src, xarFastSkipSexpr(src, end, n, 2n), n, (al_truthy(inmod) ? 1n : 0n), (al_truthy(inmod) ? 11n : 0n), inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dTop) && (kind === 4n))) {
         return xarScanDeclCasesLoop(src, end, n, depth, 4n, inmod, null, xarDeclCasePut(src, p, end, cases));
       } else if (((depth === dHdr) && (kind === 5n))) {
@@ -4280,20 +4332,29 @@ export function xarScanDocblocksLoop(src: unknown, idx: unknown, n: unknown, dep
       const nsub = (((depth === 1n) && (modSt === 3n)) ? al_wrap((subIdx + 1n)) : subIdx);
       return xarScanDocblocksLoop(src, nxt, n, depth, nmod, ntop, nsub, null, null, null, docmap);
     } else if (((cc === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
-      const nmod = ((depth === 0n) ? 0n : (((depth === 1n) && ((modSt === 1n) || (modSt === 2n))) ? 0n : modSt));
-      return xarScanDocblocksLoop(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)), nmod, topIdx, subIdx, null, null, null, docmap);
+      if ((depth === 0n)) {
+        return xarScanDocblocksLoop(src, xarFastSkipSexpr(src, al_wrap((p + 2n)), n, 1n), n, 0n, 0n, al_wrap((topIdx + 1n)), 0n, null, null, null, docmap);
+      } else if (((depth === 1n) && (modSt === 3n))) {
+        return xarScanDocblocksLoop(src, xarFastSkipSexpr(src, al_wrap((p + 2n)), n, 1n), n, 1n, 3n, topIdx, al_wrap((subIdx + 1n)), null, null, null, docmap);
+      } else {
+        const nmod = (((depth === 1n) && ((modSt === 1n) || (modSt === 2n))) ? 0n : modSt);
+        return xarScanDocblocksLoop(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)), nmod, topIdx, subIdx, null, null, null, docmap);
+      }
     } else if ((cc === 40n)) {
       if ((depth === 0n)) {
-        const dm2 = (al_truthy(quoted) ? docmap : xarDocPut(docmap, ("t:" + String(topIdx)), pend));
-        const nmod = (al_truthy(quoted) ? 0n : 1n);
-        return xarScanDocblocksLoop(src, al_wrap((p + 1n)), n, 1n, nmod, topIdx, 0n, null, null, null, dm2);
+        if (al_truthy(quoted)) {
+          return xarScanDocblocksLoop(src, xarFastSkipSexpr(src, al_wrap((p + 1n)), n, 1n), n, 0n, 0n, al_wrap((topIdx + 1n)), 0n, null, null, null, docmap);
+        } else {
+          const dm2 = xarDocPut(docmap, ("t:" + String(topIdx)), pend);
+          return xarScanDocblocksLoop(src, al_wrap((p + 1n)), n, 1n, 1n, topIdx, 0n, null, null, null, dm2);
+        }
       } else if (((depth === 1n) && (modSt === 3n))) {
         const dm2 = (
           al_truthy(quoted)
             ? docmap
             : xarDocPut(docmap, ("m:" + String(topIdx) + ":" + String(subIdx)), pend)
         );
-        return xarScanDocblocksLoop(src, al_wrap((p + 1n)), n, 2n, 3n, topIdx, subIdx, null, null, null, dm2);
+        return xarScanDocblocksLoop(src, xarFastSkipSexpr(src, al_wrap((p + 1n)), n, 1n), n, 1n, 3n, topIdx, al_wrap((subIdx + 1n)), null, null, null, dm2);
       } else {
         const nmod = (((depth === 1n) && ((modSt === 1n) || (modSt === 2n))) ? 0n : modSt);
         return xarScanDocblocksLoop(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)), nmod, topIdx, subIdx, null, null, null, docmap);
@@ -4316,8 +4377,11 @@ export function xarScanDocblocksLoop(src: unknown, idx: unknown, n: unknown, dep
       } else if (((depth === 1n) && (modSt === 1n))) {
         const tok = al_sub(src, p, end);
         const low = stringDowncase(tok);
-        const nmod = ((al_equal(low, "module") || al_equal(tok, "|module|")) ? 2n : 0n);
-        return xarScanDocblocksLoop(src, end, n, 1n, nmod, topIdx, 0n, null, null, null, docmap);
+        if ((al_equal(low, "module") || al_equal(tok, "|module|"))) {
+          return xarScanDocblocksLoop(src, end, n, 1n, 2n, topIdx, 0n, null, null, null, docmap);
+        } else {
+          return xarScanDocblocksLoop(src, xarFastSkipSexpr(src, end, n, 1n), n, 0n, 0n, al_wrap((topIdx + 1n)), 0n, null, null, null, docmap);
+        }
       } else if (((depth === 1n) && (modSt === 2n))) {
         return xarScanDocblocksLoop(src, end, n, 1n, 3n, topIdx, 0n, null, null, null, docmap);
       } else if (((depth === 1n) && (modSt === 3n))) {
@@ -13819,19 +13883,25 @@ export function xarCsApplyPending(pending: unknown, fq: unknown, qq: unknown): u
 
 /**
  * Increment a parser-stack frame's element index and clear transient `ret-ty` state after consuming
- * one form.
+ * one form, reusing the frame untouched once `expr` argument index >= 1 or in `raw` mode.
  */
 export function xarCsBump(fr: unknown): unknown {
+  const fk = al_at(fr, 0n);
+  const fidx = al_at(fr, 1n);
   const ctx = al_at(fr, 5n);
-  return [
-    al_at(fr, 0n),
-    al_wrap((al_at(fr, 1n) + 1n)),
-    al_at(fr, 2n),
-    al_at(fr, 3n),
-    al_at(fr, 4n),
-    (al_eq(ctx, sym("ret-ty")) ? null : ctx),
-    al_at(fr, 6n)
-  ];
+  if (((ctx === null) && (al_eq(fk, sym("raw")) || (al_eq(fk, sym("expr")) && (fidx >= 1n))))) {
+    return fr;
+  } else {
+    return [
+      fk,
+      al_wrap((fidx + 1n)),
+      al_at(fr, 2n),
+      al_at(fr, 3n),
+      al_at(fr, 4n),
+      (al_eq(ctx, sym("ret-ty")) ? null : ctx),
+      al_at(fr, 6n)
+    ];
+  }
 }
 
 /**
@@ -13848,29 +13918,41 @@ export function xarCsCloseFrame(stk: unknown): unknown {
       return null;
     } else {
       const fk = al_at(fr, 0n);
-      const fextra = al_at(fr, 4n);
       const par = head(rem);
       const pk = al_at(par, 0n);
-      const pidx = al_wrap((al_at(par, 1n) + 1n));
-      const pq = al_at(par, 2n);
-      const pbound = al_at(par, 3n);
-      const pextra = al_at(par, 4n);
-      const pctx = (al_eq(al_at(par, 5n), sym("ret-ty")) ? null : al_at(par, 5n));
-      const pqq = al_at(par, 6n);
-      const npar = (al_eq(fk, sym("params")) ? (
-        al_eq(pk, sym("bind"))
-          ? [pk, pidx, pq, pbound, fextra, pctx, pqq]
-          : [pk, pidx, pq, fextra, pextra, pctx, pqq]
-      ) : (al_eq(fk, sym("param-pair")) ? (
-        (al_eq(pk, sym("params")) || al_eq(pk, sym("bnd")))
-          ? [pk, pidx, pq, pbound, fextra, pctx, pqq]
-          : [pk, pidx, pq, pbound, pextra, pctx, pqq]
-      ) : (al_eq(fk, sym("bnd")) ? (al_eq(pk, sym("bnds")) ? [pk, pidx, pq, pbound, fextra, pctx, pqq] : (al_eq(pk, sym("bnds-star")) ? [pk, pidx, pq, fextra, fextra, pctx, pqq] : [pk, pidx, pq, pbound, pextra, pctx, pqq])) : ((al_eq(fk, sym("bnds")) || al_eq(fk, sym("bnds-star"))) ? (
-        (al_eq(pk, sym("let")) || al_eq(pk, sym("par-let")) || al_eq(pk, sym("let*")))
-          ? [pk, pidx, pq, fextra, pextra, pctx, pqq]
-          : [pk, pidx, pq, pbound, pextra, pctx, pqq]
-      ) : (al_eq(fk, sym("pat")) ? (al_eq(pk, sym("match-cl")) ? [pk, pidx, pq, fextra, pextra, pctx, pqq] : (al_eq(pk, sym("pat")) ? [pk, pidx, pq, pbound, fextra, pctx, pqq] : [pk, pidx, pq, pbound, pextra, pctx, pqq])) : [pk, pidx, pq, pbound, pextra, pctx, pqq])))));
-      return cons(npar, tail(rem));
+      if ((al_eq(pk, sym("expr")) &&
+        (al_at(par, 1n) >= 1n) &&
+        (al_at(par, 5n) === null) &&
+        (!(al_eq(fk, sym("params")) ||
+          al_eq(fk, sym("param-pair")) ||
+          al_eq(fk, sym("bnd")) ||
+          al_eq(fk, sym("bnds")) ||
+          al_eq(fk, sym("bnds-star")) ||
+          al_eq(fk, sym("pat")))))) {
+        return rem;
+      } else {
+        const fextra = al_at(fr, 4n);
+        const pidx = al_wrap((al_at(par, 1n) + 1n));
+        const pq = al_at(par, 2n);
+        const pbound = al_at(par, 3n);
+        const pextra = al_at(par, 4n);
+        const pctx = (al_eq(al_at(par, 5n), sym("ret-ty")) ? null : al_at(par, 5n));
+        const pqq = al_at(par, 6n);
+        const npar = (al_eq(fk, sym("params")) ? (
+          al_eq(pk, sym("bind"))
+            ? [pk, pidx, pq, pbound, fextra, pctx, pqq]
+            : [pk, pidx, pq, fextra, pextra, pctx, pqq]
+        ) : (al_eq(fk, sym("param-pair")) ? (
+          (al_eq(pk, sym("params")) || al_eq(pk, sym("bnd")))
+            ? [pk, pidx, pq, pbound, fextra, pctx, pqq]
+            : [pk, pidx, pq, pbound, pextra, pctx, pqq]
+        ) : (al_eq(fk, sym("bnd")) ? (al_eq(pk, sym("bnds")) ? [pk, pidx, pq, pbound, fextra, pctx, pqq] : (al_eq(pk, sym("bnds-star")) ? [pk, pidx, pq, fextra, fextra, pctx, pqq] : [pk, pidx, pq, pbound, pextra, pctx, pqq])) : ((al_eq(fk, sym("bnds")) || al_eq(fk, sym("bnds-star"))) ? (
+          (al_eq(pk, sym("let")) || al_eq(pk, sym("par-let")) || al_eq(pk, sym("let*")))
+            ? [pk, pidx, pq, fextra, pextra, pctx, pqq]
+            : [pk, pidx, pq, pbound, pextra, pctx, pqq]
+        ) : (al_eq(fk, sym("pat")) ? (al_eq(pk, sym("match-cl")) ? [pk, pidx, pq, fextra, pextra, pctx, pqq] : (al_eq(pk, sym("pat")) ? [pk, pidx, pq, pbound, fextra, pctx, pqq] : [pk, pidx, pq, pbound, pextra, pctx, pqq])) : [pk, pidx, pq, pbound, pextra, pctx, pqq])))));
+        return cons(npar, tail(rem));
+      }
     }
   }
 }
@@ -13921,179 +14003,183 @@ export function xarCsHandleAtom(src: unknown, i: unknown, end: unknown, n: unkno
     return [null, spanStart, out];
   } else {
     const fr = head(stk);
-    const rem = tail(stk);
     const fk = al_at(fr, 0n);
     const fidx = al_at(fr, 1n);
     const fq = al_at(fr, 2n);
-    const fbound = al_at(fr, 3n);
-    const fextra = al_at(fr, 4n);
-    const fctx = al_at(fr, 5n);
     const fqq = al_at(fr, 6n);
-    const [afq, aqq] = xarCsApplyPending(pending, fq, fqq);
-    if ((!(pending === null))) {
-      return [cons(xarCsBump(fr), rem), spanStart, out];
-    } else if ((afq > 0n)) {
-      if ((al_eq(fk, sym("params")) || (al_eq(fk, sym("param-pair")) && (fidx === 0n)))) {
-        const nm = xarCsBindableSym(src, i, end);
-        if ((nm === null)) {
-          return [cons(xarCsBump(fr), rem), spanStart, out];
-        } else {
-          return [cons([fk, al_wrap((fidx + 1n)), fq, fbound, mapPut(fextra, nm, true), fctx, fqq], rem), spanStart, out];
-        }
-      } else if ((al_eq(fk, sym("bnds")) || al_eq(fk, sym("bnds-star")))) {
-        const nm = xarCsBindableSym(src, i, end);
-        if ((nm === null)) {
-          return [cons(xarCsBump(fr), rem), spanStart, out];
-        } else {
-          const nextra = mapPut(fextra, nm, true);
-          const nbound = (al_eq(fk, sym("bnds-star")) ? nextra : fbound);
-          return [cons([fk, al_wrap((fidx + 1n)), fq, nbound, nextra, fctx, fqq], rem), spanStart, out];
-        }
-      } else if (al_eq(fk, sym("pat"))) {
-        if ((fidx === 0n)) {
-          const hn = xarCsDecodeSym(src, i, end);
-          const nctx = (
-            (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, ":after"))
-              ? sym("no-bind")
-              : fctx
-          );
-          return [cons([fk, 1n, fq, fbound, fextra, nctx, fqq], rem), spanStart, out];
-        } else if ((!(al_eq(fctx, sym("no-bind"))))) {
+    if (((pending === null) && al_eq(fk, sym("expr")) && (fidx >= 1n) && (fq === 0n) && (fqq === 0n))) {
+      return [stk, spanStart, out];
+    } else {
+      const rem = tail(stk);
+      const fbound = al_at(fr, 3n);
+      const fextra = al_at(fr, 4n);
+      const fctx = al_at(fr, 5n);
+      const [afq, aqq] = xarCsApplyPending(pending, fq, fqq);
+      if ((!(pending === null))) {
+        return [cons(xarCsBump(fr), rem), spanStart, out];
+      } else if ((afq > 0n)) {
+        if ((al_eq(fk, sym("params")) || (al_eq(fk, sym("param-pair")) && (fidx === 0n)))) {
           const nm = xarCsBindableSym(src, i, end);
           if ((nm === null)) {
             return [cons(xarCsBump(fr), rem), spanStart, out];
           } else {
             return [cons([fk, al_wrap((fidx + 1n)), fq, fbound, mapPut(fextra, nm, true), fctx, fqq], rem), spanStart, out];
           }
+        } else if ((al_eq(fk, sym("bnds")) || al_eq(fk, sym("bnds-star")))) {
+          const nm = xarCsBindableSym(src, i, end);
+          if ((nm === null)) {
+            return [cons(xarCsBump(fr), rem), spanStart, out];
+          } else {
+            const nextra = mapPut(fextra, nm, true);
+            const nbound = (al_eq(fk, sym("bnds-star")) ? nextra : fbound);
+            return [cons([fk, al_wrap((fidx + 1n)), fq, nbound, nextra, fctx, fqq], rem), spanStart, out];
+          }
+        } else if (al_eq(fk, sym("pat"))) {
+          if ((fidx === 0n)) {
+            const hn = xarCsDecodeSym(src, i, end);
+            const nctx = (
+              (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, ":after"))
+                ? sym("no-bind")
+                : fctx
+            );
+            return [cons([fk, 1n, fq, fbound, fextra, nctx, fqq], rem), spanStart, out];
+          } else if ((!(al_eq(fctx, sym("no-bind"))))) {
+            const nm = xarCsBindableSym(src, i, end);
+            if ((nm === null)) {
+              return [cons(xarCsBump(fr), rem), spanStart, out];
+            } else {
+              return [cons([fk, al_wrap((fidx + 1n)), fq, fbound, mapPut(fextra, nm, true), fctx, fqq], rem), spanStart, out];
+            }
+          } else {
+            return [cons(xarCsBump(fr), rem), spanStart, out];
+          }
         } else {
           return [cons(xarCsBump(fr), rem), spanStart, out];
         }
-      } else {
+      } else if ((aqq > 0n)) {
+        if ((al_eq(fk, sym("expr")) && (fidx === 0n))) {
+          const hn = xarCsDecodeSym(src, i, end);
+          if (al_equal(hn, "quasiquote")) {
+            return [cons([sym("qq"), 1n, 0n, fbound, fextra, null, al_wrap((fqq + 1n))], rem), spanStart, out];
+          } else if ((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing"))) {
+            return [cons([sym("uq"), 1n, 0n, fbound, fextra, null, al_wrap((fqq - 1n))], rem), spanStart, out];
+          } else {
+            return [cons(xarCsBump(fr), rem), spanStart, out];
+          }
+        } else {
+          return [cons(xarCsBump(fr), rem), spanStart, out];
+        }
+      } else if ((al_eq(fk, sym("bnd")) && (fidx === 0n))) {
+        const nm = xarCsBindableSym(src, i, end);
+        if ((nm === null)) {
+          return [cons(xarCsBump(fr), rem), spanStart, out];
+        } else {
+          return [cons([fk, 1n, 0n, fbound, mapPut(fextra, nm, true), fctx, 0n], rem), spanStart, out];
+        }
+      } else if ((al_eq(fk, sym("match-cl")) && (fidx === 0n))) {
+        const nm = xarCsBindableSym(src, i, end);
+        if ((nm === null)) {
+          return [cons(xarCsBump(fr), rem), spanStart, out];
+        } else {
+          return [cons([fk, 1n, 0n, mapPut(fbound, nm, true), fextra, fctx, 0n], rem), spanStart, out];
+        }
+      } else if ((al_eq(fk, sym("case-cl")) && (fidx === 0n))) {
         return [cons(xarCsBump(fr), rem), spanStart, out];
-      }
-    } else if ((aqq > 0n)) {
-      if ((al_eq(fk, sym("expr")) && (fidx === 0n))) {
+      } else if (((al_eq(fk, sym("defun")) || al_eq(fk, sym("lambda"))) && al_eq(fctx, sym("ret-ty")))) {
+        return [cons([fk, al_wrap((fidx + 1n)), 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+      } else if (((al_eq(fk, sym("defun")) || al_eq(fk, sym("lambda"))) &&
+        (fidx === (al_eq(fk, sym("defun")) ? 3n : 2n)))) {
+        if (al_equal(xarCsDecodeSym(src, i, end), "->")) {
+          return [cons([fk, al_wrap((fidx + 1n)), 0n, fbound, fextra, sym("ret-ty"), 0n], rem), spanStart, out];
+        } else {
+          return [cons(xarCsBump(fr), rem), spanStart, out];
+        }
+      } else if ((al_eq(fk, sym("expr")) && (fidx === 0n))) {
         const hn = xarCsDecodeSym(src, i, end);
-        if (al_equal(hn, "quasiquote")) {
-          return [cons([sym("qq"), 1n, 0n, fbound, fextra, null, al_wrap((fqq + 1n))], rem), spanStart, out];
-        } else if ((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing"))) {
-          return [cons([sym("uq"), 1n, 0n, fbound, fextra, null, al_wrap((fqq - 1n))], rem), spanStart, out];
+        const isBar = xarCsBarTokP(src, i, end);
+        if ((al_equal(hn, "quote") || al_equal(hn, "export") || al_equal(hn, "import"))) {
+          return [cons([fk, 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "quasiquote")) {
+          return [cons([sym("qq"), 1n, 0n, fbound, fextra, null, 1n], rem), spanStart, out];
+        } else if (al_truthy(xarStrEq2(hn, "defun", "def"))) {
+          const nfr = [sym("defun"), 1n, 0n, fbound, fextra, null, 0n];
+          if (((!al_truthy(isBar)) && al_equal(hn, "defun"))) {
+            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def", out)];
+          } else {
+            return [cons(nfr, rem), spanStart, out];
+          }
+        } else if (al_truthy(xarStrEq2(hn, "defun-local", "def-"))) {
+          const nfr = [sym("defun"), 1n, 0n, fbound, fextra, null, 0n];
+          if (((!al_truthy(isBar)) && al_equal(hn, "defun-local"))) {
+            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def-", out)];
+          } else {
+            return [cons(nfr, rem), spanStart, out];
+          }
+        } else if (al_equal(hn, "defmacro")) {
+          return [cons([sym("defun"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "lambda")) {
+          return [cons([sym("lambda"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "let")) {
+          return [cons([sym("let"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "par-let")) {
+          return [cons([sym("par-let"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "let*")) {
+          return [cons([sym("let*"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_truthy(xarStrEq2(hn, "mv-let", "bind"))) {
+          const nfr = [sym("bind"), 1n, 0n, fbound, fbound, null, 0n];
+          if (((!al_truthy(isBar)) && al_equal(hn, "mv-let"))) {
+            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "bind", out)];
+          } else {
+            return [cons(nfr, rem), spanStart, out];
+          }
+        } else if (al_equal(hn, "case")) {
+          return [cons([sym("case"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "match")) {
+          return [cons([sym("match"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "recv-match")) {
+          return [cons([sym("recv-match"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_truthy(xarStrEq2(hn, "defstruct", "struct"))) {
+          const nfr = [sym("struct"), 1n, 1n, fbound, fextra, null, 0n];
+          if (((!al_truthy(isBar)) && al_equal(hn, "defstruct"))) {
+            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "struct", out)];
+          } else {
+            return [cons(nfr, rem), spanStart, out];
+          }
+        } else if (al_equal(hn, "data")) {
+          return [cons([sym("struct"), 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "type")) {
+          return [cons([sym("struct"), 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "make-map")) {
+          const nfr = [sym("expr"), 1n, 0n, fbound, fextra, null, 0n];
+          if (((!al_truthy(isBar)) &&
+            (!fbound.has("make-map")) &&
+            (!topfns.has("make-map")) &&
+            (!fbound.has("map")) &&
+            (!topfns.has("map")) &&
+            al_truthy((() => {
+              const nxt = xarSkipWs(src, end, n);
+              return (al_bool((nxt < n)) && al_bool((al_at(src, nxt) === 41n)));
+            })()))) {
+            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "map", out)];
+          } else {
+            return [cons(nfr, rem), spanStart, out];
+          }
         } else {
-          return [cons(xarCsBump(fr), rem), spanStart, out];
+          const nfr = [sym("expr"), 1n, 0n, fbound, fextra, null, 0n];
+          const rep = (al_truthy(isBar) ? null : xarCsRenameBuiltin(hn));
+          if (((!(rep === null)) &&
+            (!fbound.has(hn)) &&
+            (!topfns.has(hn)) &&
+            (!fbound.has(rep)) &&
+            (!topfns.has(rep)))) {
+            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, rep, out)];
+          } else {
+            return [cons(nfr, rem), spanStart, out];
+          }
         }
       } else {
         return [cons(xarCsBump(fr), rem), spanStart, out];
       }
-    } else if ((al_eq(fk, sym("bnd")) && (fidx === 0n))) {
-      const nm = xarCsBindableSym(src, i, end);
-      if ((nm === null)) {
-        return [cons(xarCsBump(fr), rem), spanStart, out];
-      } else {
-        return [cons([fk, 1n, 0n, fbound, mapPut(fextra, nm, true), fctx, 0n], rem), spanStart, out];
-      }
-    } else if ((al_eq(fk, sym("match-cl")) && (fidx === 0n))) {
-      const nm = xarCsBindableSym(src, i, end);
-      if ((nm === null)) {
-        return [cons(xarCsBump(fr), rem), spanStart, out];
-      } else {
-        return [cons([fk, 1n, 0n, mapPut(fbound, nm, true), fextra, fctx, 0n], rem), spanStart, out];
-      }
-    } else if ((al_eq(fk, sym("case-cl")) && (fidx === 0n))) {
-      return [cons(xarCsBump(fr), rem), spanStart, out];
-    } else if (((al_eq(fk, sym("defun")) || al_eq(fk, sym("lambda"))) && al_eq(fctx, sym("ret-ty")))) {
-      return [cons([fk, al_wrap((fidx + 1n)), 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-    } else if (((al_eq(fk, sym("defun")) || al_eq(fk, sym("lambda"))) &&
-      (fidx === (al_eq(fk, sym("defun")) ? 3n : 2n)))) {
-      if (al_equal(xarCsDecodeSym(src, i, end), "->")) {
-        return [cons([fk, al_wrap((fidx + 1n)), 0n, fbound, fextra, sym("ret-ty"), 0n], rem), spanStart, out];
-      } else {
-        return [cons(xarCsBump(fr), rem), spanStart, out];
-      }
-    } else if ((al_eq(fk, sym("expr")) && (fidx === 0n))) {
-      const hn = xarCsDecodeSym(src, i, end);
-      const isBar = xarCsBarTokP(src, i, end);
-      if ((al_equal(hn, "quote") || al_equal(hn, "export") || al_equal(hn, "import"))) {
-        return [cons([fk, 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "quasiquote")) {
-        return [cons([sym("qq"), 1n, 0n, fbound, fextra, null, 1n], rem), spanStart, out];
-      } else if (al_truthy(xarStrEq2(hn, "defun", "def"))) {
-        const nfr = [sym("defun"), 1n, 0n, fbound, fextra, null, 0n];
-        if (((!al_truthy(isBar)) && al_equal(hn, "defun"))) {
-          return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def", out)];
-        } else {
-          return [cons(nfr, rem), spanStart, out];
-        }
-      } else if (al_truthy(xarStrEq2(hn, "defun-local", "def-"))) {
-        const nfr = [sym("defun"), 1n, 0n, fbound, fextra, null, 0n];
-        if (((!al_truthy(isBar)) && al_equal(hn, "defun-local"))) {
-          return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def-", out)];
-        } else {
-          return [cons(nfr, rem), spanStart, out];
-        }
-      } else if (al_equal(hn, "defmacro")) {
-        return [cons([sym("defun"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "lambda")) {
-        return [cons([sym("lambda"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "let")) {
-        return [cons([sym("let"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "par-let")) {
-        return [cons([sym("par-let"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "let*")) {
-        return [cons([sym("let*"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_truthy(xarStrEq2(hn, "mv-let", "bind"))) {
-        const nfr = [sym("bind"), 1n, 0n, fbound, fbound, null, 0n];
-        if (((!al_truthy(isBar)) && al_equal(hn, "mv-let"))) {
-          return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "bind", out)];
-        } else {
-          return [cons(nfr, rem), spanStart, out];
-        }
-      } else if (al_equal(hn, "case")) {
-        return [cons([sym("case"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "match")) {
-        return [cons([sym("match"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "recv-match")) {
-        return [cons([sym("recv-match"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_truthy(xarStrEq2(hn, "defstruct", "struct"))) {
-        const nfr = [sym("struct"), 1n, 1n, fbound, fextra, null, 0n];
-        if (((!al_truthy(isBar)) && al_equal(hn, "defstruct"))) {
-          return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "struct", out)];
-        } else {
-          return [cons(nfr, rem), spanStart, out];
-        }
-      } else if (al_equal(hn, "data")) {
-        return [cons([sym("struct"), 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "type")) {
-        return [cons([sym("struct"), 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
-      } else if (al_equal(hn, "make-map")) {
-        const nfr = [sym("expr"), 1n, 0n, fbound, fextra, null, 0n];
-        if (((!al_truthy(isBar)) &&
-          (!fbound.has("make-map")) &&
-          (!topfns.has("make-map")) &&
-          (!fbound.has("map")) &&
-          (!topfns.has("map")) &&
-          al_truthy((() => {
-            const nxt = xarSkipWs(src, end, n);
-            return (al_bool((nxt < n)) && al_bool((al_at(src, nxt) === 41n)));
-          })()))) {
-          return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "map", out)];
-        } else {
-          return [cons(nfr, rem), spanStart, out];
-        }
-      } else {
-        const nfr = [sym("expr"), 1n, 0n, fbound, fextra, null, 0n];
-        const rep = (al_truthy(isBar) ? null : xarCsRenameBuiltin(hn));
-        if (((!(rep === null)) &&
-          (!fbound.has(hn)) &&
-          (!topfns.has(hn)) &&
-          (!fbound.has(rep)) &&
-          (!topfns.has(rep)))) {
-          return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, rep, out)];
-        } else {
-          return [cons(nfr, rem), spanStart, out];
-        }
-      }
-    } else {
-      return [cons(xarCsBump(fr), rem), spanStart, out];
     }
   }
 }
@@ -14557,9 +14643,54 @@ function xarMnormPatch(forms: unknown, edits: readonly [unknown, unknown][], acc
   }
 }
 
+/** Zero-allocation check whether an AST subtree contains any unquoted `match` or `recv-match` form. */
+// local
+function xarMnormHasMatchP(x: unknown): boolean {
+  if ((!pairp(x))) {
+    return null;
+  } else {
+    const a = head(x);
+    if ((al_eq(a, sym("quote")) || al_eq(a, sym("__xa_vec_lit")) || al_eq(a, sym("quasiquote")))) {
+      return null;
+    } else if ((al_eq(a, sym("match")) || al_eq(a, sym("recv-match")))) {
+      return true;
+    } else if ((pairp(a) && al_truthy(xarMnormHasMatchP(a)))) {
+      return true;
+    } else {
+      return xarMnormHasMatchP(tail(x));
+    }
+  }
+}
+
+/** Normalize top-level forms, running the continuation-passing rewriter only on forms containing `match`/`recv-match`. */
+// local
+function xarMnormTopLoop(forms: unknown, vars: unknown, lang: unknown, acc: unknown, chg: unknown): unknown {
+  if ((forms === null)) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return null;
+    }
+  } else {
+    const f = head(forms);
+    const nf = (al_truthy(xarMnormHasMatchP(f)) ? xarMnormEval(f, vars, lang, null) : f);
+    return xarMnormTopLoop(tail(forms), vars, lang, cons(nf, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nf, f))))));
+  }
+}
+
 /** Normalizes every match clause pattern of a program before rendering it in `lang`. */
 export function xarMnormForms(forms: unknown, lang: unknown): unknown {
-  return xarMnormEval(forms, xarMnormVariants(forms, new Map()), lang, null);
+  if ((!al_truthy(xarMnormHasMatchP(forms)))) {
+    return forms;
+  } else {
+    const vars = xarMnormVariants(forms, new Map());
+    const res = xarMnormTopLoop(forms, vars, lang, null, null);
+    if ((res === null)) {
+      return forms;
+    } else {
+      return res;
+    }
+  }
 }
 
 /** Return true when every byte in `s[i..end)` is a Python ASCII identifier character (`[A-Za-z0-9_]`). */
@@ -15134,7 +15265,10 @@ export function xarGoSanitizeIdentBase(raw: unknown, kw: unknown): unknown {
   } else {
     const n = al_len(raw);
     const sl = (
-      (al_equal(raw, "/") || al_equal(raw, "fx/") || al_equal(raw, "f64/"))
+      (al_equal(raw, "/") ||
+        al_equal(raw, "fx/") ||
+        al_equal(raw, "f64/") ||
+        (bytesFindByte(raw, 0n, 47n) < 0n))
         ? -1n
         : xarLastSlashLoop(raw, 0n, n, -1n)
     );
@@ -15150,14 +15284,23 @@ export function xarGoSanitizeIdentBase(raw: unknown, kw: unknown): unknown {
   }
 }
 
-/** Look up the injective mangled Go identifier for a symbol, falling back to base sanitization when uncollided. */
+/** Look up the injective mangled Go identifier via `scache` fast path, `mg:` override, or base sanitization. */
 export function xarGoSanitizeIdent(raw: unknown, kw: unknown): unknown {
   if (al_equal(raw, "_")) {
     return "_";
-  } else if ((!(kw.get(("mg: " + raw)) === null))) {
-    return kw.get(("mg: " + raw));
   } else {
-    return xarGoSanitizeIdentBase(raw, kw);
+    const sc = kw.get(sym("scache"));
+    const hit = ((sc === null) ? null : sc.get(raw));
+    if ((!(hit === null))) {
+      return hit;
+    } else {
+      const mg = kw.get(("mg: " + raw));
+      if ((!(mg === null))) {
+        return mg;
+      } else {
+        return xarGoSanitizeIdentBase(raw, kw);
+      }
+    }
   }
 }
 
@@ -15218,45 +15361,48 @@ export function xarGoUserDefsLoop(stk: unknown, acc: unknown): unknown {
   }
 }
 
-/** Precompute the set of base Go identifiers in a program so collision suffixes never clash with existing symbols. */
-export function xarGoMangleBases(names: unknown, kw: unknown, acc: unknown): unknown {
+/** Precompute base Go identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols. */
+export function xarGoMangleBasesAndMap(names: unknown, kw: unknown, bases: unknown, bmap: unknown): unknown {
   if ((names === null)) {
-    return acc;
-  } else {
-    return xarGoMangleBases(tail(names), kw, mapPut(acc, xarGoSanitizeIdentBase(head(names), kw), true));
-  }
-}
-
-/** Assign unique Go identifiers across all symbols, suffixing collisions while allowing unshadowed internal references. */
-export function xarGoMangleAssign(names: unknown, kw: unknown, bases: unknown, taken: unknown, ov: unknown, udefs: unknown): unknown {
-  if ((names === null)) {
-    return [taken, ov];
+    return [bases, bmap];
   } else {
     const raw = head(names);
     const b = xarGoSanitizeIdentBase(raw, kw);
+    return xarGoMangleBasesAndMap(tail(names), kw, mapPut(bases, b, true), mapPut(bmap, raw, b));
+  }
+}
+
+/** Assign unique Go identifiers across all symbols while populating the `scache` memo table for slash-free names. */
+export function xarGoMangleAssign2(names: unknown, kw: unknown, bases: unknown, bmap: unknown, taken: unknown, ov: unknown, scache: unknown, udefs: unknown): unknown {
+  if ((names === null)) {
+    return [taken, ov, scache];
+  } else {
+    const raw = head(names);
+    const b = bmap.get(raw);
     const ownerOk = (al_equal(taken.get(b), sym("internal")) && al_bool((udefs.get(raw) === null)));
+    const cacheable = al_bool((bytesFindByte(raw, 0n, 47n) < 0n));
     if ((al_equal(raw, "_") || (!taken.has(b)) || al_truthy(ownerOk))) {
-      return xarGoMangleAssign(tail(names), kw, bases, mapPut(taken, b, raw), ov, udefs);
+      return xarGoMangleAssign2(tail(names), kw, bases, bmap, mapPut(taken, b, raw), ov, (al_truthy(cacheable) ? mapPut(scache, raw, b) : scache), udefs);
     } else {
       const cand = xarMangleFresh(b, 2n, taken, bases);
-      return xarGoMangleAssign(tail(names), kw, bases, mapPut(taken, cand, raw), mapPut(ov, ("mg: " + raw), cand), udefs);
+      return xarGoMangleAssign2(tail(names), kw, bases, bmap, mapPut(taken, cand, raw), mapPut(ov, ("mg: " + raw), cand), (al_truthy(cacheable) ? mapPut(scache, raw, cand) : scache), udefs);
     }
   }
 }
 
-/** Build the per-program Go keyword and injective mangling map preventing symbol, builtin, and helper collisions. */
+/** Build the per-program Go keyword, `scache`, and injective mangling map preventing symbol, builtin, and helper collisions. */
 export function xarGoBuildMangle(forms: unknown, stbl: unknown): unknown {
   const kw00 = mapPut(xarGoKwMap(), "qm-on", true);
   const kw0 = xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, new Map())));
   const names = xarCollectSyms(forms, null, new Map(), null);
-  const bases = xarGoMangleBases(names, kw0, new Map());
   const udefs = xarGoUserDefsLoop(forms, new Map());
   const inames = xarGoInternalNames();
   const res0 = mapPut(xarListToSet(xarGoHelperNames()), "_", true);
   const taken0 = xarMarkInternal(mapKeys(inames), res0);
   const kw1 = xarMangleMarksPfx(mapKeys(inames), "int: ", kw0);
-  const [taken, ov] = xarGoMangleAssign(names, kw0, bases, taken0, new Map(), udefs);
-  return xarMangleMarks(mapKeys(taken), xarMergeMap(kw1, ov));
+  const [bases, bmap] = xarGoMangleBasesAndMap(names, kw0, new Map(), new Map());
+  const [taken, ov, scache] = xarGoMangleAssign2(names, kw0, bases, bmap, taken0, new Map(), new Map(), udefs);
+  return mapPut(xarMangleMarks(mapKeys(taken), xarMergeMap(kw1, ov)), sym("scache"), scache);
 }
 
 /** Fetch the prebuilt Go mangling/keyword table from the symbol table, falling back to the base keyword set. */
@@ -17858,14 +18004,14 @@ export function xarGoBindParamsLoop(ps: unknown, isMacro: unknown, env: unknown,
 }
 
 /**
- * Bind a parameter list in a fresh local used-set before merging top-level reservations so parameters
- * shadow globals cleanly (honoring `&rest` only when `is-macro` is true).
+ * Bind a parameter list in a fresh local used-set and merge those few param names into `top-used`
+ * (O(|params|) instead of O(|globals|), honoring `&rest` only when `is-macro` is true).
  */
 export function xarGoBindParams(params: unknown, isMacro: unknown, env0: unknown, stbl: unknown): unknown {
   const topUsed = xarEnvUsed(env0);
   const paramEnv0 = xarEnvWithUsed(env0, new Map());
   const [pnames, ptypes, hasRest, preqs, uniqPs, env1Raw] = xarGoBindParamsLoop(params, isMacro, paramEnv0, stbl, null, null, null, null);
-  const env1 = xarEnvWithUsed(env1Raw, xarMergeUsedLoop(mapKeys(topUsed), xarEnvUsed(env1Raw)));
+  const env1 = xarEnvWithUsed(env1Raw, xarMergeUsedLoop(mapKeys(xarEnvUsed(env1Raw)), topUsed));
   return [pnames, ptypes, hasRest, preqs, uniqPs, env1];
 }
 
@@ -19019,29 +19165,31 @@ export function xarErlModAtom(mraw: unknown, kw: unknown): unknown {
   return xarErlModSegsLoop(segs, kw, null);
 }
 
-/** Injective Erlang identifier mangling: never collapses distinct symbols (foo-bar vs foo_bar) */
-export function xarErlMangleBases(names: unknown, kw: unknown, acc: unknown): unknown {
+/** Precompute base Erlang atom identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols. */
+export function xarErlMangleBasesAndMap(names: unknown, kw: unknown, bases: unknown, bmap: unknown): unknown {
   if ((names === null)) {
-    return acc;
-  } else {
-    return xarErlMangleBases(tail(names), kw, mapPut(acc, xarErlSanAtomBase(head(names), kw), true));
-  }
-}
-
-/** Assign unique Erlang atom identifiers across all program symbols, suffixing collisions while leaving unshadowed BIFs intact. */
-export function xarErlMangleAssign(names: unknown, kw: unknown, bases: unknown, taken: unknown, ov: unknown, udefs: unknown): unknown {
-  if ((names === null)) {
-    return [taken, ov];
+    return [bases, bmap];
   } else {
     const raw = head(names);
     const b = xarErlSanAtomBase(raw, kw);
+    return xarErlMangleBasesAndMap(tail(names), kw, mapPut(bases, b, true), mapPut(bmap, raw, b));
+  }
+}
+
+/** Assign unique Erlang atom identifiers across all symbols while populating the `scache` memo table. */
+export function xarErlMangleAssign2(names: unknown, kw: unknown, bases: unknown, bmap: unknown, taken: unknown, ov: unknown, scache: unknown, udefs: unknown): unknown {
+  if ((names === null)) {
+    return [taken, ov, scache];
+  } else {
+    const raw = head(names);
+    const b = bmap.get(raw);
     const hit = taken.get(b);
     const bifOk = (al_equal(hit, sym("bif")) && al_bool((udefs.get(raw) === null)));
     if ((al_equal(raw, "_") || (hit === null) || al_truthy(bifOk))) {
-      return xarErlMangleAssign(tail(names), kw, bases, mapPut(taken, b, raw), ov, udefs);
+      return xarErlMangleAssign2(tail(names), kw, bases, bmap, mapPut(taken, b, raw), ov, mapPut(scache, raw, b), udefs);
     } else {
       const cand = xarMangleFresh(b, 2n, taken, bases);
-      return xarErlMangleAssign(tail(names), kw, bases, mapPut(taken, cand, raw), mapPut(ov, ("mg: " + raw), cand), udefs);
+      return xarErlMangleAssign2(tail(names), kw, bases, bmap, mapPut(taken, cand, raw), mapPut(ov, ("mg: " + raw), cand), mapPut(scache, raw, cand), udefs);
     }
   }
 }
@@ -19084,26 +19232,32 @@ export function xarErlCollectAllUdefs(stk: unknown, acc: unknown): unknown {
   }
 }
 
-/** Build the per-program Erlang keyword and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions. */
+/** Build the per-program Erlang keyword, `scache`, and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions. */
 export function xarErlBuildMangle(forms: unknown, stbl: unknown): unknown {
   const kw00 = mapPut(xarErlKw(), "qm-on", true);
   const kw0 = xarTopSlashMarks(stbl, xarMergeMap(kw00, xarQualModsLoop(forms, new Map())));
   const names = xarCollectSyms(forms, null, new Map(), null);
-  const bases = xarErlMangleBases(names, kw0, new Map());
   const udefs = xarErlCollectAllUdefs(forms, new Map());
   const bifs = xarErlBifs();
   const taken0 = xarErlMarkBifs(mapKeys(bifs), xarListToSet(xarErlHelperNames()));
-  const [taken, ov] = xarErlMangleAssign(names, kw0, bases, taken0, new Map(), udefs);
-  return xarMangleMarks(mapKeys(taken), xarMergeMap(kw0, ov));
+  const [bases, bmap] = xarErlMangleBasesAndMap(names, kw0, new Map(), new Map());
+  const [taken, ov, scache] = xarErlMangleAssign2(names, kw0, bases, bmap, taken0, new Map(), new Map(), udefs);
+  return mapPut(xarMangleMarks(mapKeys(taken), xarMergeMap(kw0, ov)), sym("scache"), scache);
 }
 
-/** Look up the injective mangled Erlang atom for a symbol, falling back to base atom sanitization when uncollided. */
+/** Look up the injective mangled Erlang atom via `scache` fast path, `mg:` override, or base atom sanitization. */
 export function xarErlAtomIdent(raw: unknown, kw: unknown): unknown {
-  const hit = kw.get(("mg: " + raw));
-  if ((!(hit === null))) {
-    return hit;
+  const sc = kw.get(sym("scache"));
+  const shit = ((sc === null) ? null : sc.get(raw));
+  if ((!(shit === null))) {
+    return shit;
   } else {
-    return xarErlSanAtomBase(raw, kw);
+    const hit = kw.get(("mg: " + raw));
+    if ((!(hit === null))) {
+      return hit;
+    } else {
+      return xarErlSanAtomBase(raw, kw);
+    }
   }
 }
 
@@ -19203,9 +19357,13 @@ export function xarErlEnvVars(e: unknown): unknown {
   return al_at(e, 7n);
 }
 
-/** Return a copy of an Erlang environment with an updated set of allocated variable names. */
+/** Return a copy of an Erlang environment with an updated set of allocated variable names, reusing `e` when unchanged. */
 export function xarErlEnvWithUsed(e: unknown, used: unknown): unknown {
-  return xarErlEnvMake(xarErlEnvRmap(e), used, xarErlEnvKw(e), xarErlEnvCurmod(e), xarErlEnvAliases(e), xarErlEnvUnqual(e), xarErlEnvFuns(e), xarErlEnvVars(e));
+  if (al_eq(xarErlEnvUsed(e), used)) {
+    return e;
+  } else {
+    return xarErlEnvMake(xarErlEnvRmap(e), used, xarErlEnvKw(e), xarErlEnvCurmod(e), xarErlEnvAliases(e), xarErlEnvUnqual(e), xarErlEnvFuns(e), xarErlEnvVars(e));
+  }
 }
 
 /** Return a copy of an Erlang environment with updated current module, import aliases, and unqualified imports. */
@@ -20013,45 +20171,104 @@ export function xarErlRenderQq(q: unknown, env: unknown, stbl: unknown): unknown
   return xarErlRenderQqDepth(q, env, stbl, 1n);
 }
 
-/** Return the set of Alien comparison and type-predicate heads guaranteed to evaluate to Erlang `true`/`false`. */
-export function xarErlBoolHeads(): unknown {
-  return xarListToSet([
-    "<",
-    "<=",
-    ">",
-    ">=",
-    "=",
-    "fx<",
-    "fx<=",
-    "fx>",
-    "fx>=",
-    "fx=",
-    "f64<",
-    "f64>",
-    "f64<=",
-    "f64>=",
-    "f64=",
-    "eq",
-    "equal",
-    "null",
-    "not",
-    "pairp",
-    "symbolp",
-    "numberp",
-    "stringp",
-    "vecp",
-    "f64p",
-    "mapp",
-    "pidp",
-    "has",
-    "map-has",
-    "futurep",
-    "i64-vecp",
-    "f64-vecp",
-    "f32-vecp",
-    "i32-vecp",
-    "u8-vecp"
-  ]);
+/** Zero-allocation check whether an Alien head name is guaranteed to evaluate to an Erlang boolean. */
+// local
+function xarErlBoolHeadP(hn: string): boolean {
+  if ((al_len(hn) === 0n)) {
+    return null;
+  } else {
+    switch (al_at(hn, 0n)) {
+      case 60n:
+      {
+        return (al_equal(hn, "<") || al_equal(hn, "<="));
+      }
+      case 62n:
+      {
+        return (al_equal(hn, ">") || al_equal(hn, ">="));
+      }
+      case 61n:
+      {
+        return al_equal(hn, "=");
+      }
+      case 102n:
+      {
+        return (
+          al_equal(hn, "fx<") ||
+          (
+            al_equal(hn, "fx<=") ||
+            (
+              al_equal(hn, "fx>") ||
+              (
+                al_equal(hn, "fx>=") ||
+                (
+                  al_equal(hn, "fx=") ||
+                  (
+                    al_equal(hn, "f64<") ||
+                    (
+                      al_equal(hn, "f64>") ||
+                      (
+                        al_equal(hn, "f64<=") ||
+                        (
+                          al_equal(hn, "f64>=") ||
+                          (
+                            al_equal(hn, "f64=") ||
+                            (
+                              al_equal(hn, "f64p") ||
+                              (al_equal(hn, "futurep") || (al_equal(hn, "f64-vecp") || al_equal(hn, "f32-vecp")))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+      }
+      case 101n:
+      {
+        return (al_equal(hn, "eq") || al_equal(hn, "equal"));
+      }
+      case 110n:
+      {
+        return (al_equal(hn, "null") || (al_equal(hn, "not") || al_equal(hn, "numberp")));
+      }
+      case 112n:
+      {
+        return (al_equal(hn, "pairp") || al_equal(hn, "pidp"));
+      }
+      case 115n:
+      {
+        return (al_equal(hn, "symbolp") || al_equal(hn, "stringp"));
+      }
+      case 118n:
+      {
+        return al_equal(hn, "vecp");
+      }
+      case 109n:
+      {
+        return (al_equal(hn, "mapp") || al_equal(hn, "map-has"));
+      }
+      case 104n:
+      {
+        return al_equal(hn, "has");
+      }
+      case 105n:
+      {
+        return (al_equal(hn, "i64-vecp") || al_equal(hn, "i32-vecp"));
+      }
+      case 117n:
+      {
+        return al_equal(hn, "u8-vecp");
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
 }
 
 /** Determine whether an expression statically produces an Erlang boolean so `al_truthy(...)` wrapping can be omitted. */
@@ -20069,7 +20286,7 @@ export function xarErlStaticBoolP(expr: unknown, env: unknown): unknown {
     } else if (al_truthy(xarStrEq2(hn, "and", "or"))) {
       return (al_truthy(xarProperListP(tail(expr))) ? xarErlAllStaticBoolP(tail(expr), env) : null);
     } else {
-      return al_bool(xarErlBoolHeads().has(hn));
+      return xarErlBoolHeadP(hn);
     }
   }
 }
@@ -20085,42 +20302,96 @@ export function xarErlAllStaticBoolP(xs: unknown, env: unknown): unknown {
   }
 }
 
-/**
- * Return the set of Alien comparison and arithmetic operators that translate to legal Erlang `when`
- * guard expressions in value position (excluding `not`/`and`/`or`, which are only guard-safe at
- * boolean guard top level, and unary BIF predicates checked separately for arity 1).
- */
-export function xarErlGuardOps(): unknown {
-  return xarListToSet([
-    "<",
-    "<=",
-    ">",
-    ">=",
-    "=",
-    "fx<",
-    "fx<=",
-    "fx>",
-    "fx>=",
-    "fx=",
-    "f64<",
-    "f64>",
-    "f64<=",
-    "f64>=",
-    "f64=",
-    "eq",
-    "equal",
-    "+",
-    "-",
-    "*",
-    "f64+",
-    "f64-",
-    "f64*"
-  ]);
+/** Zero-allocation check whether an Alien operator lowers to a legal Erlang `when` guard expression in value position. */
+// local
+function xarErlGuardOpP(hn: string): boolean {
+  if ((al_len(hn) === 0n)) {
+    return null;
+  } else {
+    switch (al_at(hn, 0n)) {
+      case 60n:
+      {
+        return (al_equal(hn, "<") || al_equal(hn, "<="));
+      }
+      case 62n:
+      {
+        return (al_equal(hn, ">") || al_equal(hn, ">="));
+      }
+      case 61n:
+      {
+        return al_equal(hn, "=");
+      }
+      case 43n:
+      {
+        return al_equal(hn, "+");
+      }
+      case 45n:
+      {
+        return al_equal(hn, "-");
+      }
+      case 42n:
+      {
+        return al_equal(hn, "*");
+      }
+      case 101n:
+      {
+        return (al_equal(hn, "eq") || al_equal(hn, "equal"));
+      }
+      case 102n:
+      {
+        return (
+          al_equal(hn, "fx<") ||
+          (
+            al_equal(hn, "fx<=") ||
+            (
+              al_equal(hn, "fx>") ||
+              (
+                al_equal(hn, "fx>=") ||
+                (
+                  al_equal(hn, "fx=") ||
+                  (
+                    al_equal(hn, "f64<") ||
+                    (
+                      al_equal(hn, "f64>") ||
+                      (
+                        al_equal(hn, "f64<=") ||
+                        (
+                          al_equal(hn, "f64>=") ||
+                          (
+                            al_equal(hn, "f64=") ||
+                            (al_equal(hn, "f64+") || (al_equal(hn, "f64-") || al_equal(hn, "f64*")))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
 }
 
-/** Return the set of unary type-predicate heads that map directly to legal 1-arg Erlang guard BIFs. */
-export function xarErlGuardUnaryPreds(): unknown {
-  return xarListToSet(["numberp", "f64p", "symbolp", "mapp", "pidp", "stringp"]);
+/** Zero-allocation check whether a unary predicate head maps directly to a 1-arg Erlang guard BIF. */
+// local
+function xarErlGuardUnaryPredP(hn: string): boolean {
+  return (
+    al_equal(hn, "numberp") ||
+    (
+      al_equal(hn, "f64p") ||
+      (
+        al_equal(hn, "symbolp") ||
+        (al_equal(hn, "mapp") || (al_equal(hn, "pidp") || al_equal(hn, "stringp")))
+      )
+    )
+  );
 }
 
 /**
@@ -20175,9 +20446,9 @@ export function xarErlGuardSafeInP(expr: unknown, env: unknown, boolCtx: unknown
           ? (al_truthy(xarAtomExprP(head(args))) ? xarErlGuardSafeInP(head(args), env, null) : null)
           : null
       );
-    } else if (xarErlGuardUnaryPreds().has(hn)) {
+    } else if (al_truthy(xarErlGuardUnaryPredP(hn))) {
       return ((xarProperListLen(args) === 1n) ? xarErlGuardSafeInP(head(args), env, null) : null);
-    } else if ((xarErlGuardOps().has(hn) && al_truthy(xarProperListP(args)))) {
+    } else if ((al_truthy(xarErlGuardOpP(hn)) && al_truthy(xarProperListP(args)))) {
       return xarErlGuardArgsSafeInP(args, env, null);
     } else {
       return null;
@@ -24951,10 +25222,7 @@ export function xarCppMutatesOuterP(forms: unknown, outerRmap: unknown, localSet
 export function xarCppParamRawSet(ps: unknown, isMacro: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
-  } else if ((al_truthy(isMacro) &&
-    pairp(ps) &&
-    symbolp(head(ps)) &&
-    al_equal(stringDowncase(String(head(ps))), "&rest"))) {
+  } else if ((pairp(ps) && symbolp(head(ps)) && al_equal(stringDowncase(String(head(ps))), "&rest"))) {
     if (pairp(tail(ps))) {
       const [sym_2, _ht, _ty, _hp, _pr] = xarSplitTypedParam(head(tail(ps)));
       if (symbolp(sym_2)) {
@@ -24988,13 +25256,14 @@ export function xarCppRenderLambdaExpr(params: unknown, rest: unknown, env: unkn
   const b1 = ((body === null) ? [null] : body);
   const muts0 = ((stbl === null) ? null : stbl.get("__cpp_muts"));
   const lamMuts = ((muts0 === null) ? xarCppCollectMuts(b1, new Map()) : muts0);
+  const pmSet = ((params === null) ? null : xarCppParamRawSet(params, null, new Map()));
   const needRef = (
     al_truthy(xarCppInFnP(stbl))
       ? (
         (!(lamMuts === null))
           ? (
             (al_len(mapKeys(lamMuts)) > 0n)
-              ? xarCppMutatesOuterP(b1, xarEnvRmap(env), xarCppParamRawSet(params, null, new Map()))
+              ? xarCppMutatesOuterP(b1, xarEnvRmap(env), ((pmSet === null) ? new Map() : pmSet))
               : null
           )
           : null
@@ -25002,7 +25271,7 @@ export function xarCppRenderLambdaExpr(params: unknown, rest: unknown, env: unkn
       : null
   );
   const cap = ((!al_truthy(xarCppInFnP(stbl))) ? "[]" : (al_truthy(needRef) ? "[&]" : "[=]"));
-  const usedSyms = xarCppCollectFormRefs(b1, new Map());
+  const usedSyms = ((pmSet === null) ? new Map() : xarCppCollectFormRefsIn(b1, pmSet, new Map()));
   const pstr = xarCppFmtParamsDef(pnames, ptypes, params, hasRest, usedSyms, null);
   const multiRet = (al_truthy(hasRet) ? xarCppMultiRetTyP(retTyExpr) : null);
   const retAnn = (al_truthy(hasRet) ? xarCppRenderRetTypeTp(retTyExpr, kw, env2, stbl, null) : "AlVal");
@@ -25826,7 +26095,7 @@ export function xarCppRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unkno
     } else if ((tail(vals) === null)) {
       return head(vals);
     } else {
-      return ("std::make_tuple(" + stringJoin(vals, ", ") + ")");
+      return ("al_values(" + stringJoin(vals, ", ") + ")");
     }
   } else if (al_equal(hn, "lambda")) {
     if (pairp(args)) {
@@ -26435,11 +26704,7 @@ export function xarCppRenderMatchClausesLoop(scrut: unknown, clauses: unknown, m
         const mark1 = ((doneVar === null) ? "" : (pad1 + doneVar + " = true;\n"));
         const mark2 = ((doneVar === null) ? "" : (pad2 + doneVar + " = true;\n"));
         const donePfx = ((doneVar === null) ? "" : ("!" + doneVar + " && "));
-        const brefs = (
-          al_truthy(hasG)
-            ? xarCppCollectFormRefs(guard, xarCppCollectFormRefs(body, new Map()))
-            : xarCppCollectFormRefs(body, new Map())
-        );
+        const brefs = (al_truthy(isWild) ? new Map() : (al_truthy(hasG) ? xarCppCollectFormRefs(guard, xarCppCollectFormRefs(body, new Map())) : xarCppCollectFormRefs(body, new Map())));
         const [isSp, spHn, sname, fields, pargs, direct, useStd] = (
   al_truthy(isWild)
     ? [null, null, null, null, null, null, null]
@@ -26553,16 +26818,23 @@ export function xarCppRenderMatchClauses(scrut: unknown, clauses: unknown, mode:
 export function xarCppCollectMuts(forms: unknown, acc: unknown): unknown {
   if ((!pairp(forms))) {
     return acc;
-  } else if ((symbolp(head(forms)) &&
-    (al_eq(head(forms), sym("quote")) || al_eq(head(forms), sym("quasiquote"))))) {
-    return acc;
-  } else if ((symbolp(head(forms)) &&
-    al_eq(head(forms), sym("setq")) &&
-    pairp(tail(forms)) &&
-    symbolp(head(tail(forms))))) {
-    return xarCppCollectMuts(tail(tail(forms)), mapPut(acc, String(head(tail(forms))), true));
   } else {
-    return xarCppCollectMuts(tail(forms), xarCppCollectMuts(head(forms), acc));
+    const a = head(forms);
+    if (symbolp(a)) {
+      if ((al_eq(a, sym("quote")) || al_eq(a, sym("quasiquote")))) {
+        return acc;
+      } else if ((al_eq(a, sym("setq")) && pairp(tail(forms)) && symbolp(head(tail(forms))))) {
+        const s = String(head(tail(forms)));
+        const acc1 = (acc.has(s) ? acc : mapPut(acc, s, true));
+        return xarCppCollectMuts(tail(tail(forms)), acc1);
+      } else {
+        return xarCppCollectMuts(tail(forms), acc);
+      }
+    } else if (pairp(a)) {
+      return xarCppCollectMuts(tail(forms), xarCppCollectMuts(a, acc));
+    } else {
+      return xarCppCollectMuts(tail(forms), acc);
+    }
   }
 }
 
@@ -27619,7 +27891,7 @@ export function xarCppRenderDefunProto(form: unknown, kindTag: unknown, env0: un
     return "";
   } else {
     const [tvars, tpset] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
-    const tdecl = xarCppFmtTparamsDecl(tvars, null);
+    const tdecl = xarCppFmtTparamsDeclOpts(tvars, true, null);
     const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
     const stblTp = xarStblWithTpset(stbl, tpset);
     const [hasRet, rawRet, _hc, _cs, _rq, _en, _dc, body] = xarSplitDefunPartsEv(rest, evset);
@@ -27636,41 +27908,119 @@ export function xarCppRenderDefunProto(form: unknown, kindTag: unknown, env0: un
   }
 }
 
-/** Collect every non-quoted symbol inside a quasiquote template (descending into `unquote`/`unquote-splicing` at depth 1). */
-export function xarCppCollectQqRefs(expr: unknown, depth: unknown, acc: unknown): unknown {
+/** Collect non-quoted symbols inside a quasiquote template matching `want` (or all when `want` is `nil`), skipping leaf atoms inline. */
+export function xarCppCollectQqRefsIn(expr: unknown, depth: unknown, want: unknown, acc: unknown): unknown {
   if ((!pairp(expr))) {
     return acc;
-  } else if ((symbolp(head(expr)) &&
-    (al_eq(head(expr), sym("unquote")) || al_eq(head(expr), sym("unquote-splicing"))) &&
-    pairp(tail(expr)))) {
-    if ((depth === 1n)) {
-      return xarCppCollectFormRefs(head(tail(expr)), acc);
-    } else {
-      return xarCppCollectQqRefs(head(tail(expr)), al_wrap((depth - 1n)), acc);
-    }
-  } else if ((symbolp(head(expr)) && al_eq(head(expr), sym("quasiquote")) && pairp(tail(expr)))) {
-    return xarCppCollectQqRefs(head(tail(expr)), al_wrap((depth + 1n)), acc);
   } else {
-    return xarCppCollectQqRefs(tail(expr), depth, xarCppCollectQqRefs(head(expr), depth, acc));
+    const a = head(expr);
+    if ((symbolp(a) &&
+      (al_eq(a, sym("unquote")) || al_eq(a, sym("unquote-splicing"))) &&
+      pairp(tail(expr)))) {
+      if ((depth === 1n)) {
+        return xarCppCollectFormRefsIn(head(tail(expr)), want, acc);
+      } else {
+        return xarCppCollectQqRefsIn(head(tail(expr)), al_wrap((depth - 1n)), want, acc);
+      }
+    } else if ((symbolp(a) && al_eq(a, sym("quasiquote")) && pairp(tail(expr)))) {
+      return xarCppCollectQqRefsIn(head(tail(expr)), al_wrap((depth + 1n)), want, acc);
+    } else if (pairp(a)) {
+      return xarCppCollectQqRefsIn(tail(expr), depth, want, xarCppCollectQqRefsIn(a, depth, want, acc));
+    } else {
+      return xarCppCollectQqRefsIn(tail(expr), depth, want, acc);
+    }
+  }
+}
+
+/** Single-pass filtered symbol collector inserting referenced symbols matching `want` (or all when `nil`) into `acc`, handling leaf atoms inline. */
+export function xarCppCollectFormRefsIn(expr: unknown, want: unknown, acc: unknown): unknown {
+  if (pairp(expr)) {
+    const a = head(expr);
+    if (symbolp(a)) {
+      if (al_eq(a, sym("quote"))) {
+        return acc;
+      } else if (al_eq(a, sym("quasiquote"))) {
+        if (pairp(tail(expr))) {
+          return xarCppCollectQqRefsIn(head(tail(expr)), 1n, want, acc);
+        } else {
+          return acc;
+        }
+      } else {
+        const s = String(a);
+        const acc1 = ((((want === null) || want.has(s)) && (!acc.has(s))) ? mapPut(acc, s, true) : acc);
+        return xarCppCollectFormRefsIn(tail(expr), want, acc1);
+      }
+    } else if (pairp(a)) {
+      return xarCppCollectFormRefsIn(tail(expr), want, xarCppCollectFormRefsIn(a, want, acc));
+    } else {
+      return xarCppCollectFormRefsIn(tail(expr), want, acc);
+    }
+  } else if (symbolp(expr)) {
+    const s = String(expr);
+    if ((((want === null) || want.has(s)) && (!acc.has(s)))) {
+      return mapPut(acc, s, true);
+    } else {
+      return acc;
+    }
+  } else {
+    return acc;
   }
 }
 
 /** Single-pass symbol collector inserting every referenced symbol name in `expr` into HAMT set `acc` (O(|expr|)). */
 export function xarCppCollectFormRefs(expr: unknown, acc: unknown): unknown {
-  if (symbolp(expr)) {
-    return mapPut(acc, String(expr), true);
-  } else if ((!pairp(expr))) {
-    return acc;
-  } else if ((symbolp(head(expr)) && al_eq(head(expr), sym("quote")))) {
-    return acc;
-  } else if ((symbolp(head(expr)) && al_eq(head(expr), sym("quasiquote")))) {
-    if (pairp(tail(expr))) {
-      return xarCppCollectQqRefs(head(tail(expr)), 1n, acc);
+  return xarCppCollectFormRefsIn(expr, null, acc);
+}
+
+/** Fused single-pass AST walk collecting both `(setq sym ...)` targets and referenced symbols in `want` (when non-nil). */
+export function xarCppCollectMutsAndUsed(expr: unknown, want: unknown, muts: unknown, used: unknown): unknown {
+  if (pairp(expr)) {
+    const a = head(expr);
+    if (symbolp(a)) {
+      if (al_eq(a, sym("quote"))) {
+        return [muts, used];
+      } else if (al_eq(a, sym("quasiquote"))) {
+        if (((!(want === null)) && pairp(tail(expr)))) {
+          return [muts, xarCppCollectQqRefsIn(head(tail(expr)), 1n, want, used)];
+        } else {
+          return [muts, used];
+        }
+      } else if ((al_eq(a, sym("setq")) && pairp(tail(expr)) && symbolp(head(tail(expr))))) {
+        const sv = String(head(tail(expr)));
+        const m1 = (muts.has(sv) ? muts : mapPut(muts, sv, true));
+        const u1 = (((!(want === null)) && want.has(sv) && (!used.has(sv))) ? mapPut(used, sv, true) : used);
+        const u2 = (((!(want === null)) && want.has("setq") && (!u1.has("setq"))) ? mapPut(u1, "setq", true) : u1);
+        return xarCppCollectMutsAndUsed(tail(tail(expr)), want, m1, u2);
+      } else {
+        const u1 = (
+          (!(want === null))
+            ? (() => {
+              const s = String(a);
+              if ((want.has(s) && (!used.has(s)))) {
+                return mapPut(used, s, true);
+              } else {
+                return used;
+              }
+            })()
+            : used
+        );
+        return xarCppCollectMutsAndUsed(tail(expr), want, muts, u1);
+      }
+    } else if (pairp(a)) {
+      const [m1, u1] = xarCppCollectMutsAndUsed(a, want, muts, used);
+      return xarCppCollectMutsAndUsed(tail(expr), want, m1, u1);
     } else {
-      return acc;
+      return xarCppCollectMutsAndUsed(tail(expr), want, muts, used);
+    }
+  } else if (((!(want === null)) && symbolp(expr))) {
+    const s = String(expr);
+    if ((want.has(s) && (!used.has(s)))) {
+      return [muts, mapPut(used, s, true)];
+    } else {
+      return [muts, used];
     }
   } else {
-    return xarCppCollectFormRefs(tail(expr), xarCppCollectFormRefs(head(expr), acc));
+    return [muts, used];
   }
 }
 
@@ -27716,14 +28066,39 @@ export function xarCppFnFormInfo(f: unknown): unknown {
   }
 }
 
-/** Collect forward declarations in O(N) using one incremental `seen-refs` HAMT set, including `defmacro` and skipping shadowed defs. */
-export function xarCppCollectFwdDeclsLoop(forms: unknown, idx: unknown, lastVal: unknown, seenRefs: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
+/** Emit `struct Name;` forward declarations for surviving structs in `forms` right before function prototypes. */
+export function xarCppCollectStructFwdsLoop(forms: unknown, idx: unknown, lastTy: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
   if ((forms === null)) {
-    if ((acc === null)) {
-      return "";
+    return bytesConcat(reverse(acc));
+  } else {
+    const f = head(forms);
+    const rem = tail(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      (al_eq(head(f), sym("struct")) || al_eq(head(f), sym("defstruct"))) &&
+      pairp(tail(f)) &&
+      (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
+      const [_ssym, snameRaw, tparams] = xarSplitTypeHdr(head(tail(f)));
+      const kw = xarEnvKw(env);
+      const cm = xarEnvCurmod(env);
+      const cname = xarCppDeclPascal(snameRaw, cm, stbl, kw);
+      if ((!(al_equal(lastTy.get(cname), idx)))) {
+        return xarCppCollectStructFwdsLoop(rem, al_wrap((idx + 1n)), lastTy, env, stbl, acc);
+      } else {
+        const [tvars, _tpset] = xarCppDisambigTparams(tparams, kw, env, stbl, [cname]);
+        const tdecl = xarCppFmtTparamsDecl(tvars, null);
+        return xarCppCollectStructFwdsLoop(rem, al_wrap((idx + 1n)), lastTy, env, stbl, cons((tdecl + "struct " + cname + ";\n"), acc));
+      }
     } else {
-      return (bytesConcat(reverse(acc)) + "\n");
+      return xarCppCollectStructFwdsLoop(rem, al_wrap((idx + 1n)), lastTy, env, stbl, acc);
     }
+  }
+}
+
+/** Collect forward declarations and the set of forward-declared C++ function names in O(N). */
+export function xarCppCollectFwdDeclsLoop(forms: unknown, idx: unknown, lastVal: unknown, wantFns: unknown, seenRefs: unknown, env: unknown, stbl: unknown, acc: unknown, fwdSet: unknown): unknown {
+  if ((forms === null)) {
+    return [((acc === null) ? "" : (bytesConcat(reverse(acc)) + "\n")), fwdSet];
   } else {
     const f = head(forms);
     const rem = tail(forms);
@@ -27734,19 +28109,19 @@ export function xarCppCollectFwdDeclsLoop(forms: unknown, idx: unknown, lastVal:
     const kw = xarEnvKw(env);
     const cm = xarEnvCurmod(env);
     const [fraw, ktag] = xarCppFnFormInfo(f);
-    const isSurv = (
-      (fraw === null)
-        ? true
-        : (() => {
-          const cn = xarCppFnNameFor(fraw, cm, kw);
-          return al_equal(lastVal.get(cn), idx);
-        })()
-    );
+    const cn = ((fraw === null) ? null : xarCppFnNameFor(fraw, cm, kw));
+    const isSurv = ((fraw === null) ? true : al_equal(lastVal.get(cn), idx));
     const needsFwd = ((!(fraw === null)) ? (al_truthy(isSurv) ? al_bool(seenRefs.has(fraw)) : null) : null);
     const proto = (al_truthy(needsFwd) ? xarCppRenderDefunProto(f, ktag, env, stbl) : "");
-    const acc2 = ((al_len(proto) > 0n) ? cons(proto, acc) : acc);
-    const seen2 = ((al_truthy(skipSeen) || (!al_truthy(isSurv))) ? seenRefs : xarCppCollectFormRefs(f, seenRefs));
-    return xarCppCollectFwdDeclsLoop(rem, al_wrap((idx + 1n)), lastVal, seen2, env, stbl, acc2);
+    const hasP = al_bool((al_len(proto) > 0n));
+    const acc2 = (al_truthy(hasP) ? cons(proto, acc) : acc);
+    const fwd2 = (al_truthy(hasP) ? mapPut(fwdSet, cn, true) : fwdSet);
+    const seen2 = (
+      (al_truthy(skipSeen) || (!al_truthy(isSurv)))
+        ? seenRefs
+        : xarCppCollectFormRefsIn(f, wantFns, seenRefs)
+    );
+    return xarCppCollectFwdDeclsLoop(rem, al_wrap((idx + 1n)), lastVal, wantFns, seen2, env, stbl, acc2, fwd2);
   }
 }
 
@@ -27760,8 +28135,10 @@ export function xarCppRenderDefunEnv(form: unknown, kindTag: unknown, env0: unkn
   const cm = xarEnvCurmod(env0);
   const fnName = xarCppFnNameFor(fnRaw, cm, kw);
   const modCtx = xarEnvToModCtx(env0);
+  const fwdFns = stbl.get("__cpp_fwd_fns");
+  const wasFwd = (al_bool((!(fwdFns === null))) && al_bool(fwdFns.has(fnName)));
   const [tvars, tpset] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
-  const tdecl = xarCppFmtTparamsDecl(tvars, null);
+  const tdecl = xarCppFmtTparamsDeclOpts(tvars, al_bool((!al_truthy(wasFwd))), null);
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
   const stblTp = xarStblWithTpset(stbl, tpset);
   if ((!((params === null) || pairp(params) || symbolp(params)))) {
@@ -27777,7 +28154,8 @@ export function xarCppRenderDefunEnv(form: unknown, kindTag: unknown, env0: unkn
     const isMac = al_equal(kindTag, "macro");
     const reqs = xarAppendFast(paramReqs, reqs0);
     const ens = (al_truthy(hasRpred) ? cons(rpred, ens0) : ens0);
-    const muts0 = xarCppCollectMuts(body, new Map());
+    const wantPs = ((params === null) ? null : xarCppParamRawSet(params, isMac, new Map()));
+    const [muts0, used0] = xarCppCollectMutsAndUsed(body, wantPs, new Map(), new Map());
     const muts = ((al_len(mapKeys(muts0)) === 0n) ? null : muts0);
     const stblIn = mapPut(mapPut(xarCppStblInFn(stblTp), "__cpp_muts", muts), "__cpp_cur_ret_ty", null);
     const stblFn = xarCppRecordParamTypes(pnames, ptypes, stblIn);
@@ -27806,7 +28184,9 @@ export function xarCppRenderDefunEnv(form: unknown, kindTag: unknown, env0: unkn
         ? ""
         : ("// !unique: " + xarCppSanitizeComment(stringJoin(uniqAll, ", "), null) + "\n")
     );
-    const usedSyms = xarCppCollectFormRefs(body, xarCppCollectFormRefs(reqs, xarCppCollectFormRefs(ens, xarCppCollectFormRefs(decs, new Map()))));
+    const used1 = (((wantPs === null) || (reqs === null)) ? used0 : xarCppCollectFormRefsIn(reqs, wantPs, used0));
+    const used2 = (((wantPs === null) || (ens === null)) ? used1 : xarCppCollectFormRefsIn(ens, wantPs, used1));
+    const usedSyms = (((wantPs === null) || (decs === null)) ? used2 : xarCppCollectFormRefsIn(decs, wantPs, used2));
     const decS = xarCppRenderContractComments(decs, "decreases", env1, stblFn, null);
     const reqS = xarCppRenderContractAsserts(reqs, "requires", env1, stblFn, null);
     const pstr = xarCppFmtParamsDef(pnames, ptypes, params, hasRest, usedSyms, isMac);
@@ -28566,13 +28946,13 @@ export function xarCppRenderModuleP2(mstate: unknown, stbl: unknown, annotate: u
   const msplit = al_at(mstate, 5n);
   const msplitSt = al_at(mstate, 6n);
   const cpfx = al_at(mstate, 7n);
-  const mfnFwds = xarCppCollectFwdDeclsLoop(body, 0n, mlastVal, new Map(), menv1, stbl, null);
+  const [mfnFwds, mfwdSet] = xarCppCollectFwdDeclsLoop(body, 0n, mlastVal, null, new Map(), menv1, stbl, null, new Map());
   const msplitFwds = (
     (al_len(mapKeys(msplit)) === 0n)
       ? ""
       : xarCppEmitSplitModFwds(body, 0n, msplit, msplitSt, new Map(), stbl, null)
   );
-  const mp2Str = xarCppRenderPass2(mp2, mlastVal, msplitSt, stbl, annotate, menv1, docmap, cpfx, null);
+  const mp2Str = xarCppRenderPass2(mp2, mlastVal, msplitSt, mapPut(stbl, "__cpp_fwd_fns", mfwdSet), annotate, menv1, docmap, cpfx, null);
   const inner = (mfnFwds + msplitFwds + mp2Str);
   if ((al_len(inner) === 0n)) {
     return "";
@@ -28656,20 +29036,25 @@ export function xarCppRenderPass2(items: unknown, lastVal: unknown, splitStates:
   }
 }
 
-/** Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) fn/macro/split-mod forward decls -> Pass 2 defs/inits. */
+/** Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) struct/fn/macro/split-mod forward decls -> Pass 2 defs/inits. */
 export function xarCppRenderScope(forms: unknown, env: unknown, stbl: unknown, annotate: unknown, docmap: unknown, docPfx: unknown): unknown {
   const [lastVal, lastTy, allTys, rawVals] = xarCppScopeLastDefs(forms, 0n, env, stbl, new Map(), new Map(), new Map(), new Map());
   const [p1, p2, splitMods] = xarCppPartitionScope(forms, 0n, rawVals, null, null, new Map());
   const needFwd = xarCppFindFwdTypes(forms, 0n, lastTy, allTys, new Map(), env, stbl, new Map());
   const typeFwds = xarCppEmitFwdTypesLoop(forms, 0n, lastTy, needFwd, env, stbl, null);
   const [env1, p1Str, splitStates] = xarCppRenderPass1(p1, lastTy, allTys, needFwd, new Map(), splitMods, new Map(), stbl, annotate, env, docmap, docPfx, null);
-  const fnFwds = xarCppCollectFwdDeclsLoop(forms, 0n, lastVal, new Map(), env1, stbl, null);
+  const [fnFwds0, fwdSet] = xarCppCollectFwdDeclsLoop(forms, 0n, lastVal, rawVals, new Map(), env1, stbl, null, new Map());
+  const fnFwds = (
+    (al_len(fnFwds0) === 0n)
+      ? ""
+      : (xarCppCollectStructFwdsLoop(forms, 0n, lastTy, env1, stbl, null) + fnFwds0)
+  );
   const splitFwds = (
     (al_len(mapKeys(splitMods)) === 0n)
       ? ""
       : xarCppEmitSplitModFwds(forms, 0n, splitMods, splitStates, new Map(), stbl, null)
   );
-  const p2Str = xarCppRenderPass2(p2, lastVal, splitStates, stbl, annotate, env1, docmap, docPfx, null);
+  const p2Str = xarCppRenderPass2(p2, lastVal, splitStates, mapPut(stbl, "__cpp_fwd_fns", fwdSet), annotate, env1, docmap, docPfx, null);
   return (typeFwds + p1Str + fnFwds + splitFwds + p2Str);
 }
 
@@ -28694,7 +29079,7 @@ export function xarCppPreludeCode(used: unknown): unknown {
       : ""
   ) + (
     used.has("AlPid")
-      ? ("template <typename M = void>\n" + "struct AlPid {\n" + "  int64_t id{};\n" + "  AlPid() = default;\n" + "  AlPid(int64_t v) : id(v) {}\n" + "  operator int64_t() const { return id; }\n" + "  bool operator==(const AlPid&) const = default;\n" + "};\n\n")
+      ? ("template <typename M = void>\n" + "struct AlPid {\n" + "  int64_t id{};\n" + "  AlPid() = default;\n" + "  AlPid(int64_t v) : id(v) {}\n" + "  template <typename U, std::enable_if_t<!std::is_same_v<U, M> && (std::is_void_v<U> || std::is_void_v<M>), int> = 0>\n" + "  AlPid(const AlPid<U>& o) : id(o.id) {}\n" + "  operator int64_t() const { return id; }\n" + "  bool operator==(const AlPid&) const = default;\n" + "};\n\n")
       : ""
   ) + (
     (used.has("AlBox") || used.has("al_unbox"))
@@ -28988,7 +29373,7 @@ export function xarCppPreludeCode(used: unknown): unknown {
       : ""
   ) + (
     used.has("al_len")
-      ? ("template <typename C> inline int64_t al_len(const C& c) {\n" + "  using D = std::decay_t<C>;\n" + "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n" + "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n" + "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n" + "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n" + "  else { (void)c; return 0; }\n" + "}\n")
+      ? ("template <typename C> inline int64_t al_len(const C& c) {\n" + "  using D = std::decay_t<C>;\n" + "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n" + "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n" + "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n" + "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n" + "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n" + "  else { (void)c; return 0; }\n" + "}\n")
       : ""
   ) + (
     used.has("al_sub")
@@ -29068,7 +29453,7 @@ export function xarCppPreludeCode(used: unknown): unknown {
       : ""
   ) + (used.has("al_quasiquote") ? "inline AlVal al_quasiquote(AlVal x) { return x; }\n" : "") + (used.has("al_unquote") ? "inline AlVal al_unquote(AlVal x) { return x; }\n" : "") + (used.has("al_unquote_splice") ? "inline AlVal al_unquote_splice(AlVal x) { return x; }\n" : "") + (
     used.has("al_values")
-      ? "template <typename... Args> inline AlVal al_values(Args&&...) { return {}; }\n"
+      ? ("inline AlVal al_values() { return {}; }\n" + "template <typename First, typename... Rest> inline std::decay_t<First> al_values(First&& first, Rest&&...) { return std::forward<First>(first); }\n")
       : ""
   ) + (
     used.has("al_reverse")
@@ -29222,9 +29607,9 @@ export function xarCppPreludeCode(used: unknown): unknown {
     used.has("al_sys_sleep_ms")
       ? "inline AlVal al_sys_sleep_ms(int64_t) { return nullptr; }\n"
       : ""
-  ) + (used.has("al_self") ? "inline AlPid al_self() { return 0; }\n" : "") + (used.has("al_make_pid") ? "inline AlPid al_make_pid(int64_t, int64_t) { return 0; }\n" : "") + (
+  ) + (used.has("al_self") ? "inline AlPid<> al_self() { return 0; }\n" : "") + (used.has("al_make_pid") ? "inline AlPid<> al_make_pid(int64_t, int64_t) { return 0; }\n" : "") + (
     used.has("al_spawn")
-      ? "template <typename... Args> inline AlPid al_spawn(Args&&...) { return 0; }\n"
+      ? "template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }\n"
       : ""
   ) + (
     used.has("al_send")
@@ -35372,8 +35757,8 @@ export function xarStCppNestAcc(depth: unknown, inner: unknown): unknown {
 export function xarStCppRegress(td: unknown): unknown {
   const bidiRlo = (bytesByte(226n) + bytesByte(128n) + bytesByte(174n));
   const nulStr = ("a" + bytesByte(0n) + "b");
-  const regSrc = (";; Trailing backslash comment should not splice the next line \\\n" + ";; Trailing backslash with spaces \\   \n" + "(def after-bs-doc ((x i64)) -> i64 (+ x 1))\n\n" + ";; C-C6: Forward references to def, defmacro, struct, data, type, and inferred multi-return.\n" + "(def call-fwd ((p LatePair)) -> i64\n" + "  (bind (a b) (late-mv (latepair-x p))\n" + "    (+ a b (late-mac 3))))\n" + "(type LateInt i64)\n" + "(struct LatePair (x LateInt) (y LateInt))\n" + "(def late-mv (n) (if (> n 0) (values n (+ n 1)) (values 0 0)))\n" + "(defmacro late-mac (v) (+ v 10))\n\n" + ";; C-C3 & C-H6: Generic ADT whose type params match variant names + nested generic ADT match.\n" + "(data (Result ok err) (Ok (val ok)) (Err (err err)))\n" + "(data (Option a) (None) (Some (val a)))\n" + "(def (result-unwrap-or ok err) ((r (Result ok err)) (d ok)) -> ok\n" + "  (match r ((Ok v) v) ((Err _) d)))\n" + "(def nested-gen-match ((o (Option (Result i64 str)))) -> i64\n" + "  (match o (None -1) ((Some r) (match r ((Ok n) n) ((Err _) -2)))))\n\n" + ";; C-C1: Guarded or-pattern with 4 bindings (>120 bytes, must not truncate with ...).\n" + "(struct Quad (alpha-field i64) (beta-field i64) (gamma-field i64) (delta-field i64))\n" + "(def guarded-or-long ((q Quad)) -> i64\n" + "  (match q\n" + "    ((or (Quad alpha-field beta-field gamma-field delta-field)\n" + "         (Quad delta-field gamma-field beta-field alpha-field))\n" + "     :when (> (+ alpha-field beta-field gamma-field delta-field) 10)\n" + "     (+ alpha-field beta-field gamma-field delta-field))\n" + "    (_ 0)))\n\n" + ";; C-C4 & C-C5: Top-level init lambda uses [] and escaping closure captures by value [=].\n" + "(defvar top-val (let ((a 20)) (+ a 22)))\n" + "(def make-adder ((k i64)) -> (fn (i64) i64)\n" + "  (lambda ((x i64)) -> i64 (+ x k)))\n" + "(def use-future ((k i64)) (force (future (+ k 5))))\n" + "(+ 1 2)\n\n" + ";; C-H1 & C-H2 + MEDIUM-3: 64-bit literals, floored div/mod, 61-bit fixnum wrap, masked shifts.\n" + "(def arith-check () -> i64\n" + "  (let* ((big (+ 2000000000 2000000000))\n" + "         (sh (fxshl 1 40))\n" + "         (d1 (/ -7 2))\n" + "         (m1 (mod -7 2))\n" + "         (d2 (/ 7 -2))\n" + "         (m2 (mod 7 -2))\n" + "         (ms1 (fxshl 1 65))\n" + "         (ms2 (fxshr -16 66))\n" + "         (ms3 (fxshl 1 62))\n" + "         (ms4 (fxshl 1 -1))\n" + "         (ms5 (fxshl 1 60))\n" + "         (ms6 (fxshr -16 -62))\n" + "         (wrap-add (fx+ 1152921504606846975 1))\n" + "         (wrap-neg (fx- -1152921504606846976))\n" + "         (wrap-div (fx/ -1152921504606846976 -1))\n" + "         (plain-neg (- -1152921504606846976)))\n" + "    (if (and (= big 4000000000) (= sh 1099511627776)\n" + "             (= d1 -4) (= m1 1) (= d2 -4) (= m2 -1)\n" + "             (= ms1 2) (= ms2 -4) (= ms3 0) (= ms4 0)\n" + "             (= ms5 -1152921504606846976) (= ms6 -4)\n" + "             (= wrap-add -1152921504606846976)\n" + "             (= wrap-neg -1152921504606846976)\n" + "             (= wrap-div -1152921504606846976)\n" + "             (= plain-neg 1152921504606846976))\n" + "      1 0)))\n\n" + ";; C-H3: Integer switch on static i64 and dynamic AlVal (non-int must NOT hit case 0).\n" + "(def case-i64 ((k i64)) -> i64\n" + "  (case k (0 100) (2 200) (else 300)))\n" + "(def case-dyn (k) -> i64\n" + "  (case k (0 100) (2 200) (else 300)))\n\n" + ";; C-H4: Empty string and empty map are truthy; only nil/false are falsy.\n" + "(def truthy-check () -> i64\n" + "  (if (and (not (null \"\")) (not (null (map))) (not (null 0))\n" + "           (null nil) (= (if \"\" 1 0) 1) (= (if (map) 1 0) 1))\n" + "    1 0))\n\n" + ";; C-H5: Recursive struct (AlBox + ->), recursive ADT, and forward sibling struct.\n" + "(struct Chain (id i64) (next Chain))\n" + "(data IList (INil) (ICons (hd i64) (tl IList)))\n" + "(struct Outer (in Inner))\n" + "(struct Inner (v i64))\n" + "(def sum-ilist ((xs IList)) -> i64\n" + "  (match xs (INil 0) ((ICons h tl) (+ h (sum-ilist tl)))))\n" + "(def chain-second ((c Chain)) -> i64 (chain-id (chain-next c)))\n" + "(def outer-val ((o Outer)) -> i64 (inner-v (outer-in o)))\n\n" + ";; C-H7: Keyword symbols in expressions and match arms.\n" + "(def kw-check ((k sym)) -> i64\n" + "  (match k (:code 10) (:ok 20) (_ 0)))\n" + "(def kw-val () -> sym :code)\n\n" + ";; C-H8: Slash defs, C macros, qualified preds, shadowed top-level dedup.\n" + "(module submod\n" + "  (data Leaf (MkLeaf (x i64)))\n" + "  (def val () -> i64 5))\n" + "(def |submod/extra| () -> i64 9)\n" + "(def macro-names ((errno i64) (NULL i64) (EOF i64) (stdin i64) (SIZE_MAX i64)) -> i64\n" + "  (+ errno NULL EOF stdin SIZE_MAX))\n" + "(def check-sub-pred (x) -> bool (submod/mkleaf-p x))\n" + "(def dup-fn () -> i64 1)\n" + "(def dup-fn () -> i64 2)\n\n" + ";; C-H9 & C-M1..C-M4: Empty data, 1-var bind, mutable nil/bind/match, (or) bool, al_eq match, NUL/??/bidi, single-eval cmp.\n" + "(data Empty)\n" + "(def nil-ens () -> (? i64) (ensures (null result)) nil)\n" + "(def noreturn-check ((b bool)) -> i64 !io\n" + "  (if b (return-val 1) (if nil (error \"boom\") 42)))\n" + "(def mut-checks () -> i64\n" + "  (let ((x nil) (calls 0))\n" + "    (setq x 7)\n" + "    (bind (b1) 35\n" + "      (setq b1 (+ b1 1))\n" + "      (let* ((mres (let ((orig 10))\n" + "                     (match orig (v (setq orig 99) (setq v (+ v 1)) v))))\n" + "             (or-res (if (or) 1 2))\n" + "             (eq-res (match \"hi\" (0 1) (\"hi\" 2) (_ 3)))\n" + "             (cmp-ok (< 0 (progn (setq calls (+ calls 1)) 5) 10))\n" + "             (nul-s \"" + nulStr + "\")\n" + "             (tri-s \"??=??/\")\n" + "             (bidi-s \"x" + bidiRlo + "y\"))\n" + "        (if (and (= x 7) (= b1 36) (= mres 11) (= or-res 2) (= eq-res 2)\n" + "                 cmp-ok (= calls 1) (= (len nul-s) 3) (= (byte nul-s 2) 98)\n" + "                 (= (len tri-s) 6) (> (len bidi-s) 2))\n" + "          1 0)))))\n\n" + ";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n" + ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n" + "(def nil-eq-check ((s str)) -> i64\n" + "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n" + "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n" + "    1 0))\n" + ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n" + "(def dyn-id (x) x)\n" + "(def tern-alval ((n i64)) -> i64\n" + "  (let* ((y (dyn-id n))\n" + "         (z (if (= y 0) 7 y)))\n" + "    z))\n" + ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n" + "(module mod-top-fwd\n" + "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n" + "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n" + "(module mod-mid-ty\n" + "  (struct MidInner (v i64))\n" + "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n" + "(struct UsesMid (in mod-mid-ty/MidInner))\n" + "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n" + "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n" + ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n" + "(def two-vals () (values 1 2))\n" + "(def bind-one-mv () -> i64\n" + "  (bind (a) (two-vals)\n" + "    (bind (b) (values 10 20)\n" + "      (+ a b))))\n" + ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n" + "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n" + "(def build2 ((n i64)) -> T2\n" + "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n" + "(def sum2 ((t T2)) -> i64\n" + "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n" + "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n" + "(def build-tree ((n i64)) -> (Tree i64)\n" + "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n" + "(def (sum-tree a) ((t (Tree a))) -> i64\n" + "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n" + "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n" + "(def eval-expr ((e Expr)) -> i64\n" + "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n" + "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n");
-  const driverCpp = ("\n#include <cstdio>\n" + "int main() {\n" + "  int ok = 1;\n" + "  ok &= (after_bs_doc(41) == 42);\n" + "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n" + "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n" + "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n" + "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n" + "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n" + "  ok &= (al_int(top_val) == 42);\n" + "  auto add30 = make_adder(30);\n" + "  ok &= (add30(12) == 42);\n" + "  ok &= (al_int(use_future(37)) == 42);\n" + "  ok &= (arith_check() == 1);\n" + "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n" + "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n" + "  ok &= (truthy_check() == 1);\n" + "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n" + "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n" + "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n" + "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n" + "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n" + "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n" + "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n" + "  ok &= (dup_fn() == 2);\n" + "  Empty e_val{}; (void)e_val;\n" + "  ok &= (!nil_ens().has_value());\n" + "  ok &= (mut_checks() == 1);\n" + "  ok &= (nil_eq_check(\"hi\") == 1);\n" + "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n" + "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n" + "  ok &= (bind_one_mv() == 11);\n" + "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n" + "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n" + "  return ok ? 0 : 1;\n" + "}\n");
+  const regSrc = (";; Trailing backslash comment should not splice the next line \\\n" + ";; Trailing backslash with spaces \\   \n" + "(def after-bs-doc ((x i64)) -> i64 (+ x 1))\n\n" + ";; C-C6: Forward references to def, defmacro, struct, data, type, and inferred multi-return.\n" + "(def call-fwd ((p LatePair)) -> i64\n" + "  (bind (a b) (late-mv (latepair-x p))\n" + "    (+ a b (late-mac 3))))\n" + "(type LateInt i64)\n" + "(struct LatePair (x LateInt) (y LateInt))\n" + "(def late-mv (n) (if (> n 0) (values n (+ n 1)) (values 0 0)))\n" + "(defmacro late-mac (v) (+ v 10))\n\n" + ";; C-C3 & C-H6: Generic ADT whose type params match variant names + nested generic ADT match.\n" + "(data (Result ok err) (Ok (val ok)) (Err (err err)))\n" + "(data (Option a) (None) (Some (val a)))\n" + "(def (result-unwrap-or ok err) ((r (Result ok err)) (d ok)) -> ok\n" + "  (match r ((Ok v) v) ((Err _) d)))\n" + "(def nested-gen-match ((o (Option (Result i64 str)))) -> i64\n" + "  (match o (None -1) ((Some r) (match r ((Ok n) n) ((Err _) -2)))))\n\n" + ";; C-C1: Guarded or-pattern with 4 bindings (>120 bytes, must not truncate with ...).\n" + "(struct Quad (alpha-field i64) (beta-field i64) (gamma-field i64) (delta-field i64))\n" + "(def guarded-or-long ((q Quad)) -> i64\n" + "  (match q\n" + "    ((or (Quad alpha-field beta-field gamma-field delta-field)\n" + "         (Quad delta-field gamma-field beta-field alpha-field))\n" + "     :when (> (+ alpha-field beta-field gamma-field delta-field) 10)\n" + "     (+ alpha-field beta-field gamma-field delta-field))\n" + "    (_ 0)))\n\n" + ";; C-C4 & C-C5: Top-level init lambda uses [] and escaping closure captures by value [=].\n" + "(defvar top-val (let ((a 20)) (+ a 22)))\n" + "(def make-adder ((k i64)) -> (fn (i64) i64)\n" + "  (lambda ((x i64)) -> i64 (+ x k)))\n" + "(def use-future ((k i64)) (force (future (+ k 5))))\n" + "(+ 1 2)\n\n" + ";; C-H1 & C-H2 + MEDIUM-3: 64-bit literals, floored div/mod, 61-bit fixnum wrap, masked shifts.\n" + "(def arith-check () -> i64\n" + "  (let* ((big (+ 2000000000 2000000000))\n" + "         (sh (fxshl 1 40))\n" + "         (d1 (/ -7 2))\n" + "         (m1 (mod -7 2))\n" + "         (d2 (/ 7 -2))\n" + "         (m2 (mod 7 -2))\n" + "         (ms1 (fxshl 1 65))\n" + "         (ms2 (fxshr -16 66))\n" + "         (ms3 (fxshl 1 62))\n" + "         (ms4 (fxshl 1 -1))\n" + "         (ms5 (fxshl 1 60))\n" + "         (ms6 (fxshr -16 -62))\n" + "         (wrap-add (fx+ 1152921504606846975 1))\n" + "         (wrap-neg (fx- -1152921504606846976))\n" + "         (wrap-div (fx/ -1152921504606846976 -1))\n" + "         (plain-neg (- -1152921504606846976)))\n" + "    (if (and (= big 4000000000) (= sh 1099511627776)\n" + "             (= d1 -4) (= m1 1) (= d2 -4) (= m2 -1)\n" + "             (= ms1 2) (= ms2 -4) (= ms3 0) (= ms4 0)\n" + "             (= ms5 -1152921504606846976) (= ms6 -4)\n" + "             (= wrap-add -1152921504606846976)\n" + "             (= wrap-neg -1152921504606846976)\n" + "             (= wrap-div -1152921504606846976)\n" + "             (= plain-neg 1152921504606846976))\n" + "      1 0)))\n\n" + ";; C-H3: Integer switch on static i64 and dynamic AlVal (non-int must NOT hit case 0).\n" + "(def case-i64 ((k i64)) -> i64\n" + "  (case k (0 100) (2 200) (else 300)))\n" + "(def case-dyn (k) -> i64\n" + "  (case k (0 100) (2 200) (else 300)))\n\n" + ";; C-H4: Empty string and empty map are truthy; only nil/false are falsy.\n" + "(def truthy-check () -> i64\n" + "  (if (and (not (null \"\")) (not (null (map))) (not (null 0))\n" + "           (null nil) (= (if \"\" 1 0) 1) (= (if (map) 1 0) 1))\n" + "    1 0))\n\n" + ";; C-H5: Recursive struct (AlBox + ->), recursive ADT, and forward sibling struct.\n" + "(struct Chain (id i64) (next Chain))\n" + "(data IList (INil) (ICons (hd i64) (tl IList)))\n" + "(struct Outer (in Inner))\n" + "(struct Inner (v i64))\n" + "(def sum-ilist ((xs IList)) -> i64\n" + "  (match xs (INil 0) ((ICons h tl) (+ h (sum-ilist tl)))))\n" + "(def chain-second ((c Chain)) -> i64 (chain-id (chain-next c)))\n" + "(def outer-val ((o Outer)) -> i64 (inner-v (outer-in o)))\n\n" + ";; C-H7: Keyword symbols in expressions and match arms.\n" + "(def kw-check ((k sym)) -> i64\n" + "  (match k (:code 10) (:ok 20) (_ 0)))\n" + "(def kw-val () -> sym :code)\n\n" + ";; C-H8: Slash defs, C macros, qualified preds, shadowed top-level dedup.\n" + "(module submod\n" + "  (data Leaf (MkLeaf (x i64)))\n" + "  (def val () -> i64 5))\n" + "(def |submod/extra| () -> i64 9)\n" + "(def macro-names ((errno i64) (NULL i64) (EOF i64) (stdin i64) (SIZE_MAX i64)) -> i64\n" + "  (+ errno NULL EOF stdin SIZE_MAX))\n" + "(def check-sub-pred (x) -> bool (submod/mkleaf-p x))\n" + "(def dup-fn () -> i64 1)\n" + "(def dup-fn () -> i64 2)\n\n" + ";; C-H9 & C-M1..C-M4: Empty data, 1-var bind, mutable nil/bind/match, (or) bool, al_eq match, NUL/??/bidi, single-eval cmp.\n" + "(data Empty)\n" + "(def nil-ens () -> (? i64) (ensures (null result)) nil)\n" + "(def noreturn-check ((b bool)) -> i64 !io\n" + "  (if b (return-val 1) (if nil (error \"boom\") 42)))\n" + "(def mut-checks () -> i64\n" + "  (let ((x nil) (calls 0))\n" + "    (setq x 7)\n" + "    (bind (b1) 35\n" + "      (setq b1 (+ b1 1))\n" + "      (let* ((mres (let ((orig 10))\n" + "                     (match orig (v (setq orig 99) (setq v (+ v 1)) v))))\n" + "             (or-res (if (or) 1 2))\n" + "             (eq-res (match \"hi\" (0 1) (\"hi\" 2) (_ 3)))\n" + "             (cmp-ok (< 0 (progn (setq calls (+ calls 1)) 5) 10))\n" + "             (nul-s \"" + nulStr + "\")\n" + "             (tri-s \"??=??/\")\n" + "             (bidi-s \"x" + bidiRlo + "y\"))\n" + "        (if (and (= x 7) (= b1 36) (= mres 11) (= or-res 2) (= eq-res 2)\n" + "                 cmp-ok (= calls 1) (= (len nul-s) 3) (= (byte nul-s 2) 98)\n" + "                 (= (len tri-s) 6) (> (len bidi-s) 2))\n" + "          1 0)))))\n\n" + ";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n" + ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n" + "(def nil-eq-check ((s str)) -> i64\n" + "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n" + "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n" + "    1 0))\n" + ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n" + "(def dyn-id (x) x)\n" + "(def tern-alval ((n i64)) -> i64\n" + "  (let* ((y (dyn-id n))\n" + "         (z (if (= y 0) 7 y)))\n" + "    z))\n" + ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n" + "(module mod-top-fwd\n" + "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n" + "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n" + "(module mod-mid-ty\n" + "  (struct MidInner (v i64))\n" + "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n" + "(struct UsesMid (in mod-mid-ty/MidInner))\n" + "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n" + "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n" + ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n" + "(def two-vals () (values 1 2))\n" + "(def bind-one-mv () -> i64\n" + "  (bind (a) (two-vals)\n" + "    (bind (b) (values 10 20)\n" + "      (+ a b))))\n" + ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n" + "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n" + "(def build2 ((n i64)) -> T2\n" + "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n" + "(def sum2 ((t T2)) -> i64\n" + "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n" + "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n" + "(def build-tree ((n i64)) -> (Tree i64)\n" + "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n" + "(def (sum-tree a) ((t (Tree a))) -> i64\n" + "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n" + "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n" + "(def eval-expr ((e Expr)) -> i64\n" + "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n" + "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n" + ";; R12 AlVal multi-value mixed if + len on AlVal holding std::string.\n" + "(def mv-mixed-if ((c bool)) -> i64\n" + "  (bind (a) (if c (values 10 20) 30) a))\n" + "(def mv-mixed-if-str ((c bool)) -> i64\n" + "  (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n" + "(def mv-mixed-if-het ((c bool)) -> i64\n" + "  (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n" + "(def len-alval-str ((s str)) -> i64\n" + "  (let ((z (dyn-id s))) (len z)))\n" + "(def ret-mv-single () -> i64 (values 77 88))\n" + "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n" + "(def hide-val (x) x)\n" + "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n");
+  const driverCpp = ("\n#include <cstdio>\n" + "int main() {\n" + "  int ok = 1;\n" + "  ok &= (after_bs_doc(41) == 42);\n" + "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n" + "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n" + "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n" + "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n" + "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n" + "  ok &= (al_int(top_val) == 42);\n" + "  auto add30 = make_adder(30);\n" + "  ok &= (add30(12) == 42);\n" + "  ok &= (al_int(use_future(37)) == 42);\n" + "  ok &= (arith_check() == 1);\n" + "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n" + "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n" + "  ok &= (truthy_check() == 1);\n" + "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n" + "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n" + "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n" + "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n" + "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n" + "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n" + "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n" + "  ok &= (dup_fn() == 2);\n" + "  Empty e_val{}; (void)e_val;\n" + "  ok &= (!nil_ens().has_value());\n" + "  ok &= (mut_checks() == 1);\n" + "  ok &= (nil_eq_check(\"hi\") == 1);\n" + "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n" + "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n" + "  ok &= (bind_one_mv() == 11);\n" + "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n" + "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n" + "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n" + "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n" + "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n" + "  ok &= (ret_mv_single() == 77);\n" + "  ok &= (!check_tup_not_int());\n" + "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n" + "  return ok ? 0 : 1;\n" + "}\n");
   const dosSrc = ("(struct Pt (x Pt))\n(def deep ((p Pt)) " + xarStCppNestAcc(24n, "p") + ")\n");
   const presReg = xarParseLisp(regSrc);
   const presDos = xarParseLisp(dosSrc);

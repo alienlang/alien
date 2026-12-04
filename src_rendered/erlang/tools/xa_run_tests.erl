@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 135 fns, 0 structs | 76 effectful]
+% [Alien pure view (erlang) | 152 fns, 0 structs | 79 effectful]
 % effects: spawn=1
 -module(alien_mod).
--export([xrt_as_cmd_res/1, xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_collect_def_names_lines/2, xrt_collect_def_names_files/3, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/4, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_run_remote_jit_elf/5, xrt_ex_remote_jit_cleanup/4, xrt_ex_remote_jit/4, xrt_ex_tcp_actors/4, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_wave1_jobs/2, xrt_wave2_jobs/4, xrt_do_test_body/5, xrt_run_examples_work/3, xrt_do_examples_body/2, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/1, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
+-export([xrt_as_cmd_res/1, xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_reader_delim_p/1, xrt_byte_at_p/4, xrt_lex_line_state/5, xrt_line_end_state/2, xrt_collect_def_names_lines/3, xrt_drop_shebang/1, xrt_collect_def_names_files/4, xrt_unterminated_msg/1, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/4, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_run_remote_jit_elf/5, xrt_ex_remote_jit_cleanup/4, xrt_ex_remote_jit/4, xrt_ex_tcp_actors/4, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_wave1_jobs/2, xrt_wave2_jobs/6, xrt_do_test_body/5, xrt_run_examples_work/4, xrt_do_examples_body/3, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/2, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
 -export_type([xrt_str_list/0, xrt_cmd_res/0, xrt_job_res/0, xrt_state/0, xrt_job/0, xrt_idx_job/0, xrt_str_set/0, xrt_pid_set/0, xrt_active_map/0, xrt_res_map/0, xrt_cfg/0]).
 
 %% List of string tokens (argv, lines, file paths, tool names).
@@ -300,10 +300,63 @@ xrt_list_matching_files(RepoRoot, RelDir, Pfx, Sfx, Excl) ->
         false -> xrt_filter_dir_files(AbsDir, RelDir, sys_readdir(AbsDir), Pfx, Sfx, Excl, nil)
     end.
 
-%% Load runner environment variables in a single subprocess call and construct the immutable config map.
-% !caps: (!fs-ro !exec)
+%% Parse NUL-delimited /proc/self/environ into a map keeping only keys in want-set (zero forks).
+% local
+% -spec xrt_parse_proc_env_loop(string(), integer(), integer(), xrt_str_set(), #{string() => string()}) -> #{string() => string()}.
+xrt_parse_proc_env_loop(Buf, Pos, N, Want, Acc) ->
+    case (Pos >= N) of
+        true -> Acc;
+        false ->
+            Nul = bytes_find_byte(Buf, Pos, 0),
+            End = case (Nul < 0) of
+                true -> N;
+                false -> Nul
+            end,
+            Eqp = bytes_find_byte(Buf, Pos, 61),
+            case ((Eqp > Pos) andalso (Eqp < End)) of
+                true ->
+                    K = al_sub(Buf, Pos, Eqp),
+                    case maps:is_key(K, Want) of
+                        true ->
+                            xrt_parse_proc_env_loop(
+                                Buf,
+                                al_wrap((End + 1)),
+                                N,
+                                Want,
+                                al_put(Acc, K, al_sub(Buf, al_wrap((Eqp + 1)), End))
+                            );
+                        false -> xrt_parse_proc_env_loop(Buf, al_wrap((End + 1)), N, Want, Acc)
+                    end;
+                false -> xrt_parse_proc_env_loop(Buf, al_wrap((End + 1)), N, Want, Acc)
+            end
+    end.
+
+%% Build a membership map from a list of environment variable names.
+% local
+% -spec xrt_str_list_to_set(xrt_str_list(), xrt_str_set()) -> xrt_str_set().
+xrt_str_list_to_set(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xrt_str_list_to_set(al_cdr(Xs), al_put(Acc, al_car(Xs), true))
+    end.
+
+%% Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xrt_getenv_many(xrt_str_list()) -> #{string() => string()}.
+xrt_getenv_many(Names) ->
+    R = al_try(fun() -> read_file("/proc/self/environ") end),
+    case ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)) of
+        true ->
+            Buf = al_at(R, 1),
+            xrt_parse_proc_env_loop(Buf, 0, al_len(Buf), xrt_str_list_to_set(Names, #{}), #{});
+        false -> exp_sh:getenv_many(Names)
+    end.
+
+%% Load runner environment variables without forking when procfs is available and construct the immutable config map.
+% !caps: (!fs-ro !exec !try)
 xrt_build_config(Argv0) ->
-    Envm = exp_sh:getenv_many(
+    Envm = xrt_getenv_many(
         [
             "HOME",
             "PATH",
@@ -313,7 +366,9 @@ xrt_build_config(Argv0) ->
             "MAKE",
             "FULL_A64_COMPILER",
             "ALIEN_REPO_ROOT",
-            "ALIEN_SCRIPT_PATH"
+            "ALIEN_SCRIPT_PATH",
+            "OMP_NUM_THREADS",
+            "OMP_THREAD_LIMIT"
         ]
     ),
     Cur = sys_getcwd(),
@@ -357,8 +412,12 @@ xrt_build_config(Argv0) ->
         true -> maps:get("ALIEN_TEST_JOBS", Envm, nil);
         false -> nil
     end,
+    HasOmpEnv = ((maps:is_key("OMP_NUM_THREADS", Envm) andalso
+            (al_len(maps:get("OMP_NUM_THREADS", Envm, nil)) > 0)) orelse
+        (maps:is_key("OMP_THREAD_LIMIT", Envm) andalso
+            (al_len(maps:get("OMP_THREAD_LIMIT", Envm, nil)) > 0))),
     NeedCd = (not (Cur =:= Repo)),
-    #{"repo" => Repo, "cwd" => Cur, "need-cd" => NeedCd, "self-exe" => SelfExe, "home" => Home, "aug-path" => AugPath, "script-path" => ScriptPath, "cc" => CcVal, "make" => MakeVal, "full-a64" => FullA64, "deps-done" => DepsDone, "has-env-jobs" => HasEnvJobs, "env-jobs" => EnvJobs}.
+    #{"repo" => Repo, "cwd" => Cur, "need-cd" => NeedCd, "self-exe" => SelfExe, "home" => Home, "aug-path" => AugPath, "script-path" => ScriptPath, "cc" => CcVal, "make" => MakeVal, "full-a64" => FullA64, "deps-done" => DepsDone, "has-env-jobs" => HasEnvJobs, "env-jobs" => EnvJobs, "has-omp-env" => HasOmpEnv}.
 
 %% Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
 xrt_cli_specs() ->
@@ -456,10 +515,170 @@ xrt_check_raw_gc_eq(Args) ->
         end
     end.
 
-%% Auto-detect default parallel job count via exp.sh/nproc clamped to 1..8.
-% !caps: (!fs-ro !exec)
-xrt_detect_jobs() ->
-    N = exp_sh:nproc(),
+%% Parse comma-separated strictly ascending Linux CPU range tokens (e.g. "0,2-3") into inclusive (lo . hi) pairs, or nil on invalid syntax.
+% local
+% -spec xrt_parse_cpu_range_list(xrt_str_list(), integer(), list({integer(), integer()})) -> list({integer(), integer()}) | nil.
+xrt_parse_cpu_range_list(Parts, PrevHi, Acc) ->
+    case (Parts =:= nil orelse Parts =:= []) of
+        true ->
+            case (Acc =:= nil orelse Acc =:= []) of
+                true -> nil;
+                false -> lists:reverse(Acc)
+            end;
+        false ->
+            Seg = exp_str:trim(al_car(Parts)),
+            Dash = exp_str:index_of(Seg, "-"),
+            case (al_len(Seg) =:= 0) of
+                true -> nil;
+                false -> case (Dash < 0) of
+                    true -> case al_truthy(exp_str:digits_p(Seg)) of
+                        true ->
+                            V = string_to_number(Seg),
+                            case ((V >= 0) andalso (V =< 65536) andalso (V > PrevHi)) of
+                                true -> xrt_parse_cpu_range_list(al_cdr(Parts), V, al_cons(al_cons(V, V), Acc));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> LoS = al_sub(Seg, 0, Dash),
+                    HiS = al_sub(Seg, al_wrap((Dash + 1)), al_len(Seg)),
+                    case ((al_len(LoS) > 0) andalso
+                        (al_len(HiS) > 0) andalso
+                        al_truthy(exp_str:digits_p(LoS)) andalso
+                        al_truthy(exp_str:digits_p(HiS))) of
+                        true ->
+                            Lo = string_to_number(LoS),
+                            Hi = string_to_number(HiS),
+                            case ((Lo >= 0) andalso (Hi >= Lo) andalso (Hi =< 65536) andalso (Lo > PrevHi)) of
+                                true -> xrt_parse_cpu_range_list(al_cdr(Parts), Hi, al_cons(al_cons(Lo, Hi), Acc));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Sum the number of CPUs covered by a list of inclusive (lo . hi) ranges.
+% local
+% -spec xrt_sum_cpu_ranges(list({integer(), integer()}), integer()) -> integer().
+xrt_sum_cpu_ranges(Rs, Acc) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> Acc;
+        false ->
+            R = al_car(Rs),
+            xrt_sum_cpu_ranges(al_cdr(Rs), al_wrap((Acc + al_wrap((al_wrap((al_cdr(R) - al_car(R))) + 1)))))
+    end.
+
+%% Count CPUs in the intersection of two sorted disjoint inclusive (lo . hi) range lists in O(|a| + |b|).
+% local
+% -spec xrt_intersect_cpu_ranges(list({integer(), integer()}), list({integer(), integer()}), integer()) -> integer().
+xrt_intersect_cpu_ranges(A, B, Acc) ->
+    case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+        true -> Acc;
+        false ->
+            Ra = al_car(A),
+            Rb = al_car(B),
+            Alo = al_car(Ra),
+            Ahi = al_cdr(Ra),
+            Blo = al_car(Rb),
+            Bhi = al_cdr(Rb),
+            Lo = case (Alo > Blo) of
+                true -> Alo;
+                false -> Blo
+            end,
+            Hi = case (Ahi < Bhi) of
+                true -> Ahi;
+                false -> Bhi
+            end,
+            Add = case (Lo =< Hi) of
+                true -> al_wrap((al_wrap((Hi - Lo)) + 1));
+                false -> 0
+            end,
+            case (Ahi =< Bhi) of
+                true -> xrt_intersect_cpu_ranges(al_cdr(A), B, al_wrap((Acc + Add)));
+                false -> xrt_intersect_cpu_ranges(A, al_cdr(B), al_wrap((Acc + Add)))
+            end
+    end.
+
+%% Extract the trimmed Cpus_allowed_list value from /proc/self/status text, or nil.
+% local
+% -spec xrt_extract_cpus_allowed(string()) -> string() | nil.
+xrt_extract_cpus_allowed(Txt) ->
+    Key = "\nCpus_allowed_list:",
+    Klen = al_len(Key),
+    P0 = case al_truthy(exp_str:starts_with(Txt, "Cpus_allowed_list:")) of
+        true -> 18;
+        false ->
+            Hit = string_find(Txt, Key, 0),
+            case (Hit < 0) of
+                true -> -1;
+                false -> al_wrap((Hit + Klen))
+            end
+    end,
+    case (P0 < 0) of
+        true -> nil;
+        false ->
+            Nl = bytes_find_byte(Txt, P0, 10),
+            End = case (Nl < 0) of
+                true -> al_len(Txt);
+                false -> Nl
+            end,
+            Val = exp_str:trim(al_sub(Txt, P0, End)),
+            case (al_len(Val) > 0) of
+                true -> Val;
+                false -> nil
+            end
+    end.
+
+%% Count effective affinity-allowed online CPUs via /proc/self/status Cpus_allowed_list intersected with sysfs online, or -1 if unavailable.
+% local
+% !caps: (!fs-ro !try)
+% -spec xrt_detect_affinity_cpus() -> integer().
+xrt_detect_affinity_cpus() ->
+    Rs = al_try(fun() -> read_file("/proc/self/status") end),
+    case (not ((is_tuple(Rs) andalso element(1, Rs) =:= al_vec) andalso (al_at(Rs, 0) =:= ok))) of
+        true -> -1;
+        false ->
+            AllowedS = xrt_extract_cpus_allowed(al_at(Rs, 1)),
+            case (AllowedS =:= nil orelse AllowedS =:= []) of
+                true -> -1;
+                false ->
+                    Allowed = xrt_parse_cpu_range_list(exp_str:split_char(AllowedS, ","), -1, nil),
+                    case (Allowed =:= nil orelse Allowed =:= []) of
+                        true -> -1;
+                        false ->
+                            Ro = al_try(fun() -> read_file("/sys/devices/system/cpu/online") end),
+                            Online = case ((is_tuple(Ro) andalso element(1, Ro) =:= al_vec) andalso (al_at(Ro, 0) =:= ok)) of
+                                true ->
+                                    Ot = exp_str:trim(al_at(Ro, 1)),
+                                    case (al_len(Ot) > 0) of
+                                        true -> xrt_parse_cpu_range_list(exp_str:split_char(Ot, ","), -1, nil);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end,
+                            case (not (Online =:= nil orelse Online =:= [])) of
+                                true -> xrt_intersect_cpu_ranges(Allowed, Online, 0);
+                                false -> xrt_sum_cpu_ranges(Allowed, 0)
+                            end
+                    end
+            end
+    end.
+
+%% Auto-detect default parallel job count honoring process CPU affinity (taskset/cpuset) and OMP_* env vars, clamped to 1..8.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xrt_detect_jobs_with(boolean()) -> integer().
+xrt_detect_jobs_with(HasOmpEnv) ->
+    FastN = case al_truthy(HasOmpEnv) of
+        true -> -1;
+        false -> xrt_detect_affinity_cpus()
+    end,
+    N = case (FastN > 0) of
+        true -> FastN;
+        false -> exp_sh:nproc()
+    end,
     case (N < 1) of
         true -> 4;
         false -> case (N > 8) of
@@ -467,6 +686,11 @@ xrt_detect_jobs() ->
             false -> N
         end
     end.
+
+%% Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+% !caps: (!fs-ro !exec !try)
+xrt_detect_jobs() ->
+    xrt_detect_jobs_with(nil).
 
 %% Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags.
 xrt_cap16(N) ->
@@ -911,15 +1135,95 @@ xrt_extract_def_name(Ln) ->
             end
     end.
 
-%% Collect all column-0 top-level definition names from a list of source lines into acc.
-% -spec xrt_collect_def_names_lines(xrt_str_list(), xrt_str_list()) -> xrt_str_list().
-xrt_collect_def_names_lines(Lines, Acc) ->
-    case (Lines =:= nil orelse Lines =:= []) of
-        true -> Acc;
+%% Test whether byte c ends a bare atom for the builtin reader (xa-std-is-delim: tab, LF, CR, space, `"`, `'`, `(`,
+%% `)`, `,`, `;`, backtick), so the duplicate-definition scanner opens literals exactly where parse-lisp does.
+% -spec xrt_reader_delim_p(integer()) -> boolean().
+xrt_reader_delim_p(C) ->
+    ((C =:= 9) orelse
+        (C =:= 10) orelse
+        (C =:= 13) orelse
+        (C =:= 32) orelse
+        (C =:= 34) orelse
+        (C =:= 39) orelse
+        (C =:= 40) orelse
+        (C =:= 41) orelse
+        (C =:= 44) orelse
+        (C =:= 59) orelse
+        (C =:= 96)).
+
+%% Test whether ln[i] exists and is byte b.
+% -spec xrt_byte_at_p(string(), integer(), integer(), integer()) -> boolean().
+xrt_byte_at_p(Ln, I, N, B) ->
+    ((I < N) andalso (al_at(Ln, I) =:= B)).
+
+%% Advance the reader's lexical state over ln[i..n): 0 = code, 34 = inside a "string", 124 = inside a |symbol| (both
+%% span lines; a backslash escapes one byte). `at-tok` marks a token start, the only place `|` opens a symbol.
+% -spec xrt_lex_line_state(string(), integer(), integer(), integer(), boolean()) -> integer().
+xrt_lex_line_state(Ln, I, N, St, AtTok) ->
+    case (I >= N) of
+        true -> St;
         false ->
-            Nm = xrt_extract_def_name(al_car(Lines)),
+            C = al_at(Ln, I),
+            case (not (St =:= 0)) of
+                true -> case (C =:= 92) of
+                    true -> xrt_lex_line_state(Ln, al_wrap((I + 2)), N, St, nil);
+                    false -> case (C =:= St) of
+                        true -> xrt_lex_line_state(Ln, al_wrap((I + 1)), N, 0, true);
+                        false -> xrt_lex_line_state(Ln, al_wrap((I + 1)), N, St, nil)
+                    end
+                end;
+                false -> case (not al_truthy(AtTok)) of
+                    true -> case al_truthy(xrt_reader_delim_p(C)) of
+                        true -> xrt_lex_line_state(Ln, I, N, 0, true);
+                        false -> xrt_lex_line_state(Ln, al_wrap((I + 1)), N, 0, nil)
+                    end;
+                    false -> case (C =:= 59) of
+                        true -> 0;
+                        false -> case ((C =:= 34) orelse (C =:= 124)) of
+                            true -> xrt_lex_line_state(Ln, al_wrap((I + 1)), N, C, nil);
+                            false -> case (((C =:= 44) andalso al_truthy(xrt_byte_at_p(Ln, al_wrap((I + 1)), N, 64))) orelse
+                                ((C =:= 35) andalso al_truthy(xrt_byte_at_p(Ln, al_wrap((I + 1)), N, 40)))) of
+                                true -> xrt_lex_line_state(Ln, al_wrap((I + 2)), N, 0, true);
+                                false -> case al_truthy(xrt_reader_delim_p(C)) of
+                                    true -> xrt_lex_line_state(Ln, al_wrap((I + 1)), N, 0, true);
+                                    false -> xrt_lex_line_state(Ln, al_wrap((I + 1)), N, 0, nil)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Return the lexical state after one whole line, skipping the byte walk when no byte can change it.
+% -spec xrt_line_end_state(string(), integer()) -> integer().
+xrt_line_end_state(Ln, St) ->
+    case (St =:= 0) of
+        true -> case ((bytes_find_byte(Ln, 0, 34) < 0) andalso (bytes_find_byte(Ln, 0, 124) < 0)) of
+            true -> 0;
+            false -> xrt_lex_line_state(Ln, 0, al_len(Ln), 0, true)
+        end;
+        false -> case ((bytes_find_byte(Ln, 0, St) < 0) andalso (bytes_find_byte(Ln, 0, 92) < 0)) of
+            true -> St;
+            false -> xrt_lex_line_state(Ln, 0, al_len(Ln), St, nil)
+        end
+    end.
+
+%% Collect column-0 definition names from lines that start outside every multi-line string or |symbol| literal
+%% (embedded source payloads hold column-0 `(defun ...` text), returning (values names state-at-EOF).
+% -spec xrt_collect_def_names_lines(xrt_str_list(), integer(), xrt_str_list()) -> {xrt_str_list(), integer()}.
+xrt_collect_def_names_lines(Lines, St, Acc) ->
+    case (Lines =:= nil orelse Lines =:= []) of
+        true -> {values, Acc, St};
+        false ->
+            Ln = al_car(Lines),
+            Nm = case (St =:= 0) of
+                true -> xrt_extract_def_name(Ln);
+                false -> nil
+            end,
             xrt_collect_def_names_lines(
                 al_cdr(Lines),
+                xrt_line_end_state(Ln, St),
                 case (Nm =:= nil orelse Nm =:= []) of
                     true -> Acc;
                     false -> al_cons(Nm, Acc)
@@ -927,21 +1231,45 @@ xrt_collect_def_names_lines(Lines, Acc) ->
             )
     end.
 
-%% Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file.
+%% Drop a line-0 `#!` shebang, which the builtin reader skips as a comment.
+% -spec xrt_drop_shebang(xrt_str_list()) -> xrt_str_list().
+xrt_drop_shebang(Lines) ->
+    case ((not (Lines =:= nil orelse Lines =:= [])) andalso
+        al_truthy(exp_str:starts_with(al_car(Lines), "#!"))) of
+        true -> al_cdr(Lines);
+        false -> Lines
+    end.
+
+%% Collect column-0 definition names across repo-relative files via pure read-file, returning (values names bad)
+%% where bad lists the files that end inside a string or |symbol| literal (their line states cannot be trusted).
 % !caps: !fs-ro
-% -spec xrt_collect_def_names_files(string(), xrt_str_list(), xrt_str_list()) -> xrt_str_list().
-xrt_collect_def_names_files(RootDir, RelFiles, Acc) ->
+% -spec xrt_collect_def_names_files(string(), xrt_str_list(), xrt_str_list(), xrt_str_list()) -> {xrt_str_list(), xrt_str_list()}.
+xrt_collect_def_names_files(RootDir, RelFiles, Acc, Bad) ->
     case (RelFiles =:= nil orelse RelFiles =:= []) of
-        true -> Acc;
+        true -> {values, Acc, Bad};
         false ->
-            Full = exp_sh:path_join(RootDir, al_car(RelFiles)),
+            Rel = al_car(RelFiles),
+            Full = exp_sh:path_join(RootDir, Rel),
             Src = case al_truthy(exp_sh:file_p(Full)) of
                 true -> read_file(Full);
                 false -> ""
             end,
-            Acc2 = xrt_collect_def_names_lines(exp_str:split_lines(Src), Acc),
-            xrt_collect_def_names_files(RootDir, al_cdr(RelFiles), Acc2)
+            {values, Acc2, St} = xrt_collect_def_names_lines(xrt_drop_shebang(exp_str:split_lines(Src)), 0, Acc),
+            xrt_collect_def_names_files(
+                RootDir,
+                al_cdr(RelFiles),
+                Acc2,
+                case (St =:= 0) of
+                    true -> Bad;
+                    false -> al_cons(Rel, Bad)
+                end
+            )
     end.
+
+%% Format the failure for files whose source ends inside a string or |symbol| literal.
+% -spec xrt_unterminated_msg(xrt_str_list()) -> string().
+xrt_unterminated_msg(Files) ->
+    ("unterminated string or |symbol| literal (duplicate-definition scan cannot trust its line state) in:\n" ++ string_join(lists:reverse(Files), "\n") ++ "\n").
 
 %% Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist).
 % -spec xrt_find_sorted_dups(xrt_str_list(), string() | nil, boolean(), xrt_str_list(), xrt_str_list()) -> xrt_str_list().
@@ -964,7 +1292,7 @@ xrt_find_sorted_dups(Xs, Prev, PrevDup, Allow, Acc) ->
 xrt_dup_names_only(Names) ->
     xrt_find_sorted_dups(exp_str:sort_strings(Names), nil, nil, xrt_dup_defs_allow(), nil).
 
-%% Check each tools/*.aln file individually for duplicate top-level definitions.
+%% Check each tools/*.aln file individually for duplicate top-level definitions and unterminated literals.
 % !caps: !fs-ro
 % -spec xrt_dup_defs_tools_loop(string(), xrt_str_list(), xrt_str_list(), boolean()) -> {boolean(), xrt_str_list()}.
 xrt_dup_defs_tools_loop(RootDir, Files, OutRev, FailP) ->
@@ -972,14 +1300,26 @@ xrt_dup_defs_tools_loop(RootDir, Files, OutRev, FailP) ->
         true -> {values, FailP, OutRev};
         false ->
             Rel = al_car(Files),
-            Names = xrt_collect_def_names_files(RootDir, [Rel], nil),
+            {values, Names, Bad} = xrt_collect_def_names_files(RootDir, [Rel], nil, nil),
             Dups = xrt_dup_names_only(Names),
-            case (Dups =:= nil orelse Dups =:= []) of
-                true -> xrt_dup_defs_tools_loop(RootDir, al_cdr(Files), OutRev, FailP);
-                false ->
-                    Msg = ("duplicate top-level definition in " ++ Rel ++ ":\n" ++ string_join(Dups, "\n") ++ "\n"),
-                    xrt_dup_defs_tools_loop(RootDir, al_cdr(Files), al_cons(Msg, OutRev), true)
-            end
+            Out1 = case (Bad =:= nil orelse Bad =:= []) of
+                true -> OutRev;
+                false -> al_cons(xrt_unterminated_msg(Bad), OutRev)
+            end,
+            Out2 = case (Dups =:= nil orelse Dups =:= []) of
+                true -> Out1;
+                false -> al_cons(("duplicate top-level definition in " ++ Rel ++ ":\n" ++ string_join(Dups, "\n") ++ "\n"), Out1)
+            end,
+            xrt_dup_defs_tools_loop(
+                RootDir,
+                al_cdr(Files),
+                Out2,
+                case FailP of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        ((not (Bad =:= nil orelse Bad =:= [])) orelse (not (Dups =:= nil orelse Dups =:= [])))
+                end
+            )
     end.
 
 %% Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs.
@@ -989,16 +1329,21 @@ xrt_dup_defs_check(RootDir) ->
     ToolFiles = xrt_list_matching_files(RootDir, "tools", "", ".aln", nil),
     SrcFiles = xrt_list_matching_files(RootDir, "src", "xa_", ".aln", "xa_compiler_all.aln"),
     {values, Fail1, Out1} = xrt_dup_defs_tools_loop(RootDir, ToolFiles, nil, nil),
-    SrcNames = xrt_collect_def_names_files(RootDir, SrcFiles, nil),
+    {values, SrcNames, SrcBad} = xrt_collect_def_names_files(RootDir, SrcFiles, nil, nil),
     SrcDups = xrt_dup_names_only(SrcNames),
+    Out1b = case (SrcBad =:= nil orelse SrcBad =:= []) of
+        true -> Out1;
+        false -> al_cons(xrt_unterminated_msg(SrcBad), Out1)
+    end,
     Fail2 = case Fail1 of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            (not (SrcDups =:= nil orelse SrcDups =:= []))
+            ((not (SrcBad =:= nil orelse SrcBad =:= [])) orelse
+                (not (SrcDups =:= nil orelse SrcDups =:= [])))
     end,
     Out2 = case (SrcDups =:= nil orelse SrcDups =:= []) of
-        true -> Out1;
-        false -> al_cons(("duplicate top-level definition across src/xa_*.aln:\n" ++ string_join(SrcDups, "\n") ++ "\n"), Out1)
+        true -> Out1b;
+        false -> al_cons(("duplicate top-level definition across src/xa_*.aln:\n" ++ string_join(SrcDups, "\n") ++ "\n"), Out1b)
     end,
     al_vec([
         case al_truthy(Fail2) of
@@ -2048,7 +2393,46 @@ xrt_clamp_wave_jobs(N) ->
         end
     end.
 
-%% Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order.
+%% Identify known multi-second Wave 1 and example jobs so LPT scheduling dispatches them first to minimize straggler tails.
+% local
+% -spec xrt_heavy_job_p(string()) -> boolean().
+xrt_heavy_job_p(Label) ->
+    ((Label =:= "air-m6-selfhost") orelse
+        (Label =:= "air-m4b-selftest") orelse
+        (Label =:= "air-m5b-selftest") orelse
+        (Label =:= "alien-fmt --check") orelse
+        (Label =:= "alien-ir-verify --self-test") orelse
+        (Label =:= "cli-flag-handling") orelse
+        (Label =:= "air-m3-selftest") orelse
+        (Label =:= "air-m4b-jit-selftest") orelse
+        (Label =:= "air-m6-features") orelse
+        (Label =:= "alien-s-selftest") orelse
+        (Label =:= "alien-s-num-selftest") orelse
+        (Label =:= "sync-doc-links --check") orelse
+        (Label =:= "stage0_vm --self-test") orelse
+        (Label =:= "alien-opt --self-test") orelse
+        (Label =:= "alien-render --self-test") orelse
+        (Label =:= "alien-verify --self-test") orelse
+        (Label =:= "example: remote_jit_tcp.aln") orelse
+        (Label =:= "example: macros_demo.aln") orelse
+        (Label =:= "example: tcp_actors.aln")).
+
+%% Partition indexed wave items into heavy-first LPT dispatch order while keeping original 0-based indices for deterministic replay.
+% local
+% -spec xrt_prioritize_items(list(xrt_idx_job()), list(xrt_idx_job()), list(xrt_idx_job())) -> list(xrt_idx_job()).
+xrt_prioritize_items(Items, Heavy, Light) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> (lists:reverse(Heavy) ++ lists:reverse(Light));
+        false ->
+            It = al_car(Items),
+            Lbl = al_at(al_at(It, 1), 1),
+            case al_truthy(xrt_heavy_job_p(Lbl)) of
+                true -> xrt_prioritize_items(al_cdr(Items), al_cons(It, Heavy), Light);
+                false -> xrt_prioritize_items(al_cdr(Items), Heavy, al_cons(It, Light))
+            end
+    end.
+
+%% Execute a wave of jobs using the monitored OS-thread actor pool with LPT dispatch and deterministic submission-order replay.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xrt_run_wave_actors(xrt_state(), any(), list(xrt_job())) -> xrt_state().
 xrt_run_wave_actors(St, MaxJobs, Jobs) ->
@@ -2057,13 +2441,14 @@ xrt_run_wave_actors(St, MaxJobs, Jobs) ->
         false ->
             Mj = xrt_clamp_wave_jobs(MaxJobs),
             {values, Total, Items} = xrt_index_jobs(Jobs, 0, nil),
+            DispatchItems = xrt_prioritize_items(Items, nil, nil),
             Nw = case (Mj < Total) of
                 true -> Mj;
                 false -> Total
             end,
             Pids = xrt_spawn_workers(self(), Nw, nil),
             Live0 = xrt_init_live(Pids, #{}),
-            {values, Rem, Pend, Active} = xrt_dispatch_init(Pids, Items, 0, #{}),
+            {values, Rem, Pend, Active} = xrt_dispatch_init(Pids, DispatchItems, 0, #{}),
             {values, ResMap, LiveRem} = xrt_wave_coord_loop(Rem, Pend, #{}, Active, Live0),
             _Drain = xrt_drain_downs(LiveRem),
             xrt_record_actor_results(St, Jobs, 0, ResMap)
@@ -2464,16 +2849,18 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
         )
     ].
 
-%% Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
+%% Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
 % !caps: !fs-ro
-xrt_wave2_jobs(Cfg, TestConfig, SubJobs, LeanLog) ->
+xrt_wave2_jobs(Cfg, TestConfig, TestJobs, LeanJobs, FuzzJobs, LeanLog) ->
     Repo = maps:get("repo", Cfg, nil),
     Wd = case al_truthy(maps:get("need-cd", Cfg, nil)) of
         true -> Repo;
         false -> nil
     end,
     ScriptPath = maps:get("script-path", Cfg, nil),
-    SjStr = al_str(xrt_cap16(SubJobs)),
+    TjStr = al_str(xrt_cap16(TestJobs)),
+    LjStr = al_str(xrt_cap16(LeanJobs)),
+    FjStr = al_str(xrt_cap16(FuzzJobs)),
     EnvS = [al_cons("PATH", ScriptPath)],
     EnvTest = [
         al_cons("PATH", ScriptPath),
@@ -2488,7 +2875,7 @@ xrt_wave2_jobs(Cfg, TestConfig, SubJobs, LeanLog) ->
             [
                 "build/alien-test",
                 "--jobs",
-                SjStr,
+                TjStr,
                 "--dir",
                 "src",
                 "--compiler",
@@ -2507,7 +2894,7 @@ xrt_wave2_jobs(Cfg, TestConfig, SubJobs, LeanLog) ->
         xrt_cmd_job(
             "alien-lean --self-test",
             LeanLog,
-            ["build/alien-lean", "--self-test", "--jobs", SjStr],
+            ["build/alien-lean", "--self-test", "--jobs", LjStr],
             EnvS,
             Wd,
             nil
@@ -2515,14 +2902,14 @@ xrt_wave2_jobs(Cfg, TestConfig, SubJobs, LeanLog) ->
         xrt_cmd_job(
             "alien-fuzz --self-test --ir-verify",
             "",
-            ["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", SjStr],
+            ["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", FjStr],
             EnvS,
             Wd,
             nil
         )
     ].
 
-%% Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state.
+%% Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 % !caps: (!io !fs !exec !actors !try)
 xrt_do_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
     TestConfig = exp_sh:mktemp_dir("alien-tcfg"),
@@ -2534,20 +2921,35 @@ xrt_do_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
                 true -> xrt_run_wave(St, Jobs, W1);
                 false -> xrt_run_serial_list(St, W1)
             end,
-            St2 = case (Jobs >= 4) of
-                true -> xrt_run_wave(St1, 2, xrt_wave2_jobs(Cfg, TestConfig, al_div(Jobs, 2), LeanLog));
-                false -> case (Jobs >= 2) of
-                    true -> xrt_run_wave(St1, 1, xrt_wave2_jobs(Cfg, TestConfig, Jobs, LeanLog));
-                    false -> xrt_run_serial_list(St1, xrt_wave2_jobs(Cfg, TestConfig, 1, LeanLog))
+            St2 = case (Jobs >= 6) of
+                true -> Q = al_div(Jobs, 4),
+                Lj = case (Q < 2) of
+                    true -> 2;
+                    false -> Q
+                end,
+                Fj = Lj,
+                R = (Jobs - (Lj + Fj)),
+                Tj = case (R < 2) of
+                    true -> 2;
+                    false -> R
+                end,
+                xrt_run_wave(St1, 3, xrt_wave2_jobs(Cfg, TestConfig, Tj, Lj, Fj, LeanLog));
+                false -> case (Jobs >= 4) of
+                    true -> Sj = al_div(Jobs, 2),
+                    xrt_run_wave(St1, 2, xrt_wave2_jobs(Cfg, TestConfig, Sj, Sj, Sj, LeanLog));
+                    false -> case (Jobs >= 2) of
+                        true -> xrt_run_wave(St1, 1, xrt_wave2_jobs(Cfg, TestConfig, Jobs, Jobs, Jobs, LeanLog));
+                        false -> xrt_run_serial_list(St1, xrt_wave2_jobs(Cfg, TestConfig, 1, 1, 1, LeanLog))
+                    end
                 end
             end,
             exp_sh:rm_rf(TestConfig),
             St2
     end.
 
-%% Build and execute the six showcase jobs inside a caller-owned private run directory.
-% !caps: (!io !fs !exec !try)
-xrt_run_examples_work(St, Cfg, Work) ->
+%% Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+% !caps: (!io !fs !exec !actors !try)
+xrt_run_examples_work(St, Cfg, Work, Jobs) ->
     Repo = maps:get("repo", Cfg, nil),
     NeedCd = maps:get("need-cd", Cfg, nil),
     Wd = case al_truthy(NeedCd) of
@@ -2556,7 +2958,7 @@ xrt_run_examples_work(St, Cfg, Work) ->
     end,
     ScriptPath = maps:get("script-path", Cfg, nil),
     EnvS = [al_cons("PATH", ScriptPath)],
-    Jobs = [
+    ExJobs = [
         xrt_cmd_job(
             "example: hello_pure.aln",
             "",
@@ -2589,16 +2991,19 @@ xrt_run_examples_work(St, Cfg, Work) ->
         ),
         xrt_mk_job('ex-tcp-actors', "example: tcp_actors.aln", "", al_vec([Repo, NeedCd, ScriptPath, Work]))
     ],
-    xrt_run_serial_list(St, Jobs).
+    case (Jobs > 1) of
+        true -> xrt_run_wave(St, Jobs, ExJobs);
+        false -> xrt_run_serial_list(St, ExJobs)
+    end.
 
 %% Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
-% !caps: (!io !fs !exec !try)
-xrt_do_examples_body(St, Cfg) ->
+% !caps: (!io !fs !exec !actors !try)
+xrt_do_examples_body(St, Cfg, Jobs) ->
     Work = exp_sh:mktemp_dir("alien-examples"),
     case (Work =:= nil orelse Work =:= []) of
         true -> xrt_record_step(St, "examples workspace", "failed to create temp dir", 1, "", "");
         false ->
-            Out = xrt_run_examples_work(St, Cfg, Work),
+            Out = xrt_run_examples_work(St, Cfg, Work, Jobs),
             case al_truthy(exp_sh:rm_rf(Work)) of
                 true -> Out;
                 false -> xrt_record_step(Out, "examples workspace", ("could not clean " ++ Work), 1, "", "")
@@ -2710,14 +3115,14 @@ xrt_cmd_test(Cfg, Jobs) ->
             al_car(xrt_summary(St))
     end.
 
-%% Run the `examples` command: deps preflight, all 6 examples, and summary.
-% !caps: (!io !fs !exec !try)
-xrt_cmd_examples(Cfg) ->
+%% Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
+% !caps: (!io !fs !exec !actors !try)
+xrt_cmd_examples(Cfg, Jobs) ->
     Drc = xrt_ensure_deps(Cfg),
     case (not (Drc =:= 0)) of
         true -> Drc;
         false ->
-            St = xrt_do_examples_body(xrt_new_state(nil), Cfg),
+            St = xrt_do_examples_body(xrt_new_state(nil), Cfg, Jobs),
             al_car(xrt_summary(St))
     end.
 
@@ -2759,7 +3164,7 @@ xrt_cmd_all(Cfg, Jobs) ->
                     LeanLog = exp_sh:path_join(Vdir, "alien_lean_selftest.log"),
                     IrvLog = exp_sh:path_join(Vdir, "alien_ir_verify_selftest.log"),
                     St1 = xrt_do_test_body(xrt_new_state(nil), Cfg, Jobs, LeanLog, IrvLog),
-                    St2 = xrt_do_examples_body(St1, Cfg),
+                    St2 = xrt_do_examples_body(St1, Cfg, Jobs),
                     Vargs1 = case al_truthy(xrt_lean_log_reusable_p(LeanLog)) of
                         true -> ["--lean-selftest-log", LeanLog];
                         false -> nil
@@ -3064,6 +3469,38 @@ xrt_cmd_summary_selftest(Cfg) ->
                 "case3b dup_defs_check missed a generic cross-module repeat in src/",
                 F14a
             ),
+            _W7c = write_file(exp_sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n"),
+            DdEmbed = (";; payload whose column-0 lines are string bytes\n" ++ "(def xa-c-embed () -> str\n" ++ "  \"(def q () 1)\n" ++ "(defun r () \\\"x\\\")\n" ++ "(def s () \\\"(\\\")\")\n" ++ ";; |bar| in a comment: \"quote\n" ++ "(def xa-c-sym () '|a\n" ++ "(def q () 2)|)\n" ++ "(def xa-c-after () 1)\n"),
+            _W7d = write_file(exp_sh:path_join(DdSrc, "xa_c.aln"), DdEmbed),
+            Dd3c = xrt_dup_defs_check(DdRoot),
+            F14c = xrt_st_check(
+                (al_at(Dd3c, 0) =:= 0),
+                "case3c dup_defs_check counted text inside a multi-line literal",
+                F14
+            ),
+            _W7e = write_file(exp_sh:path_join(DdSrc, "xa_c.aln"), (DdEmbed ++ "(def q () 9)\n")),
+            Dd3d = xrt_dup_defs_check(DdRoot),
+            F14d = xrt_st_check(
+                case (not (al_at(Dd3d, 0) =:= 0)) of
+                    true ->
+                        exp_str:contains(al_at(Dd3d, 1), "\nq\n");
+                    false -> nil
+                end,
+                "case3d dup_defs_check missed a repeat after a multi-line literal",
+                F14c
+            ),
+            _W7f = write_file(exp_sh:path_join(DdSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n"),
+            Dd3e = xrt_dup_defs_check(DdRoot),
+            F14e = xrt_st_check(
+                case (not (al_at(Dd3e, 0) =:= 0)) of
+                    true ->
+                        exp_str:contains(al_at(Dd3e, 1), "unterminated string");
+                    false -> nil
+                end,
+                "case3e dup_defs_check accepted a file that ends inside a string literal",
+                F14d
+            ),
+            _W7g = write_file(exp_sh:path_join(DdSrc, "xa_c.aln"), DdEmbed),
             P4Log = exp_sh:path_join(Tdir, "p4.log"),
             S4a = xrt_run_wave(
                 xrt_new_state(true),
@@ -3110,7 +3547,7 @@ xrt_cmd_summary_selftest(Cfg) ->
             I4b = xrt_line_index(L4, ">>> fake-p2", 0),
             I4c = xrt_line_index(L4, ">>> fake-p3", 0),
             I4d = xrt_line_index(L4, ">>> fake-p4", 0),
-            F15 = xrt_st_check(xrt_has_pass_dur_line_p(L4, "fake-p1"), "case4 wave clean PASS", F14),
+            F15 = xrt_st_check(xrt_has_pass_dur_line_p(L4, "fake-p1"), "case4 wave clean PASS", F14e),
             F16 = xrt_st_check(
                 xrt_has_prefix_line_p(L4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"),
                 "case4 wave ir skip",
@@ -3353,7 +3790,7 @@ xa_cli_main() ->
                                                         true -> xrt_validate_jobs(CliJobs);
                                                         false -> case al_truthy(maps:get("has-env-jobs", Cfg, nil)) of
                                                             true -> xrt_validate_jobs(maps:get("env-jobs", Cfg, nil));
-                                                            false -> exp_cli:ok(xrt_detect_jobs())
+                                                            false -> exp_cli:ok(xrt_detect_jobs_with(maps:get("has-omp-env", Cfg, nil)))
                                                         end
                                                     end,
                                                     case (not al_truthy(exp_cli:ok_p(JobsRes))) of
@@ -3369,7 +3806,7 @@ xa_cli_main() ->
                                                                     false -> case (Cmd =:= "test") of
                                                                         true -> xrt_cmd_test(Cfg, Jobs);
                                                                         false -> case (Cmd =:= "examples") of
-                                                                            true -> xrt_cmd_examples(Cfg);
+                                                                            true -> xrt_cmd_examples(Cfg, Jobs);
                                                                             false -> case (Cmd =:= "verify") of
                                                                                 true -> xrt_cmd_verify(Cfg);
                                                                                 false -> case (Cmd =:= "all") of
