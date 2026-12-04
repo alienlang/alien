@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 40 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 44 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -635,6 +635,88 @@ pub fn xa_acr_verify_post_ra_cfg_a64(fn_name: Val, ir_list: Val) -> Val {
     xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, None)
 }
 
+/// Returns t when v is an exact integer (not an f64 float, NaN, or non-number).
+// local
+fn xa_acr_a64_int_p(v: Val) -> Val {
+    (numberp(v) && (!f64p(v)))
+}
+
+/// Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
+/// stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
+/// or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
+// local
+fn xa_acr_a64_frame_bytes(ir_list: Val, acc: Val) -> Val {
+    if ir_list.is_none() {
+        acc
+    } else {
+        let ins = head(ir_list);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        let add = (if (al_eq(op, sym("stp-pre")) && (nth(3, ins) == 31)) { {
+            let imm = nth(4, ins);
+            if ((!al_truthy(xa_acr_a64_int_p(imm))) || (imm < -64) || (imm > 63)) {
+                panic!("{}", "acr-compile-a64: malformed stp-pre sp immediate");
+            } else if (imm < 0) {
+                ((0 - imm) * 8)
+            } else {
+                0
+            }
+        } } else { (if (al_eq(op, sym("sub-i")) && (nth(1, ins) == 31)) { {
+            let imm = nth(3, ins);
+            if ((!(nth(2, ins) == 31)) || (!al_truthy(xa_acr_a64_int_p(imm))) || (imm < 0) || (imm > 4095)) {
+                panic!("{}", "acr-compile-a64: malformed sub-i sp immediate");
+            } else {
+                imm
+            }
+        } } else { (if (al_eq(op, sym("sub-i12")) && (nth(1, ins) == 31)) { {
+            let pg = nth(3, ins);
+            if ((!(nth(2, ins) == 31)) || (!al_truthy(xa_acr_a64_int_p(pg))) || (pg < 0) || (pg > 4095)) {
+                panic!("{}", "acr-compile-a64: malformed sub-i12 sp immediate");
+            } else {
+                (pg * 4096)
+            }
+        } } else { (if ((al_eq(op, sym("sub-ext")) ||
+                al_eq(op, sym("add-ext")) ||
+                al_eq(op, sym("sub-r")) ||
+                al_eq(op, sym("subs-i")) ||
+                al_eq(op, sym("subs-i12"))) &&
+            (nth(1, ins) == 31)) { panic!("{}", concat("acr-compile-a64: unresolvable dynamic sp update: ", op.to_string())) } else { 0 }) }) }) });
+        let next = (acc + add);
+        if (next > 1073741824) {
+            panic!("{}", "acr-compile-a64: frame stack claim exceeds 1 GiB limit");
+        } else {
+            xa_acr_a64_frame_bytes(tail(ir_list), next)
+        }
+    }
+}
+
+/// Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
+// local
+fn xa_acr_a64_max_frame(mf: Val, ir_list: Val) -> Val {
+    let fb = xa_acr_a64_frame_bytes(ir_list, 16);
+    if (fb > mf) {
+        fb
+    } else {
+        mf
+    }
+}
+
+/// Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
+/// when the label or its quad is missing (the runtime would otherwise size the guard for a 0 frame).
+// local
+fn xa_acr_a64_patch_max_frame(xs: Val, mf: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        panic!("{}", "acr-compile-a64: acr_max_frame missing from the ACR runtime .data");
+    } else if (pairp(head(xs)) && (head(head(xs)) == 0) && (nth(1, head(xs)) == "acr_max_frame")) {
+        if (pairp(tail(xs)) && pairp(head(tail(xs))) && (head(head(tail(xs))) == 46)) {
+            xa_append_fast(reverse(acc), cons(head(xs), cons(vec![46, mf], tail(tail(xs)))))
+        } else {
+            panic!("{}", "acr-compile-a64: acr_max_frame is not followed by a quad");
+        }
+    } else {
+        xa_acr_a64_patch_max_frame(tail(xs), mf, cons(head(xs), acc))
+    }
+}
+
 /// Walk newly prepended cmod data entries (from cur down to stop-tail) and map each xjtbl_* label
 /// to its list of target label strings for exact post-RA AArch64 jump-table CFG verification.
 // local
@@ -670,11 +752,11 @@ fn xa_acr_a64_verify_user_ir(fname: Val, ir_list: Val, jtbl_map: Val, preempt_p:
 }
 
 /// Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
-/// verify post-RA CFG when preempt-p is truthy, and stream directly into one packed AArch64 chunk.
+/// verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
 // local
-fn xa_acr_a64_compile_user_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, target: Val, sst: Val) -> Val {
+fn xa_acr_a64_compile_user_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, target: Val, sst: Val, mf: Val) -> Val {
     if funcs.is_none() {
-        cons(xa_be_a64_stream_finish_chunk(sst), cmod)
+        vec![xa_be_a64_stream_finish_chunk(sst), cmod, mf]
     } else {
         let afn = head(funcs);
         let fname = xa_air_fn_name(afn);
@@ -692,19 +774,19 @@ fn xa_acr_a64_compile_user_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 None
             };
             xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p);
-            xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(ir_list, 0, sst))
+            xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(ir_list, 0, sst), xa_acr_a64_max_frame(mf, ir_list))
         }
     }
 }
 
-/// Compile a possibly empty list of user AIR-L functions into a list of 0 or 1 packed AArch64 chunks.
+/// Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes).
 // local
-fn xa_acr_a64_compile_user_chunks(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, target: Val) -> Val {
+fn xa_acr_a64_compile_user_chunks(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, target: Val, mf: Val) -> Val {
     if funcs.is_none() {
-        cons(None, cmod)
+        vec![None, cmod, mf]
     } else {
-        let r = xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, xa_be_a64_stream_new(0, None));
-        cons(vec![head(r)], tail(r))
+        let r = xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, xa_be_a64_stream_new(0, None), mf);
+        vec![vec![nth(0, r)], nth(1, r), nth(2, r)]
     }
 }
 
@@ -758,12 +840,13 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
                 let cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b);
                 let f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None);
                 let ra_tgt = xa_air_ra_target_a64();
-                let u_pr = xa_acr_a64_compile_user_chunks(head(f_sp), fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt);
-                let u_chunks = head(u_pr);
-                let cmod0c1 = tail(u_pr);
-                let t_pr = xa_acr_a64_compile_user_chunks(tail(f_sp), fn_lbl_map, data_map, cmod0c1, preempt_p, ra_tgt);
-                let top_chunks = head(t_pr);
-                let cmod0c = tail(t_pr);
+                let u_pr = xa_acr_a64_compile_user_chunks(head(f_sp), fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt, 0);
+                let u_chunks = nth(0, u_pr);
+                let cmod0c1 = nth(1, u_pr);
+                let t_pr = xa_acr_a64_compile_user_chunks(tail(f_sp), fn_lbl_map, data_map, cmod0c1, preempt_p, ra_tgt, nth(2, u_pr));
+                let top_chunks = nth(0, t_pr);
+                let cmod0c = nth(1, t_pr);
+                let mf = nth(2, t_pr);
                 let bclo_tbl = xa_air_rt_bclo_table();
                 let bclo_refs2 = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c));
                 let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, None);
@@ -806,11 +889,10 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
                     )
                 );
                 let rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, None);
-                let acr_data = if data_norm.is_none() {
-                    None
-                } else {
-                    cons(vec![sym("align8")], xa_be_a64_x86data_to_a64_loop(data_norm, None))
-                };
+                let acr_data = cons(
+                    vec![sym("align8")],
+                    xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(data_norm, mf, None), None)
+                );
                 let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
                 let data_forms = xa_append_fast(rt_data, xa_append_fast(acr_data, udata));
                 xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, 0, None)
@@ -899,7 +981,109 @@ pub fn xa_acr_selftest_a64() -> Val {
             if (!(pairp(p_ok) && al_truthy(head(p_ok)))) {
                 panic!("{}", "acr-a64-selftest: positive CFG check failed");
             } else {
-                concat("acr-a64-selftest ok (", xa_list_len(opt_fns).to_string(), " aarch64 routines, ", xa_list_len(xa_acr_man_asm_roots(man)).to_string(), " asm roots, CFG verified)")
+                let fg_ir = vec![
+                    vec![sym("lbl"), "xfn_fg"],
+                    vec![sym("ldr-x"), 16, 28, 504],
+                    vec![sym("cmp-sp"), 31, 16],
+                    vec![sym("bcond"), "ls", "rt_sb_stack_err"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 4095],
+                    vec![sym("sub-i12"), 31, 31, 2],
+                    vec![sym("bl"), "rt_acr_poll"],
+                    vec![sym("ret")]
+                ];
+                let fb = xa_acr_a64_frame_bytes(fg_ir, 16);
+                let expected_fb = (16 + (16 + (4095 + 8192)));
+                let mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), vec![vec![sym("ret")]]);
+                let dn = xa_norm_insts(xa_acr_rt_data_ir());
+                let pd = xa_acr_a64_patch_max_frame(dn, 54321, None);
+                let miss = xa_try(
+                    (|| {
+                        xa_acr_a64_patch_max_frame(vec![vec![0, "acr_other"], vec![46, 0]], 1, None)
+                    })
+                );
+                let miss_nil = xa_try(
+                    (|| {
+                        xa_acr_a64_patch_max_frame(None, 1, None)
+                    })
+                );
+                let bad_q = xa_try(
+                    (|| {
+                        xa_acr_a64_patch_max_frame(vec![vec![0, "acr_max_frame"], vec![0, "other"]], 1, None)
+                    })
+                );
+                let bad_ext = xa_try(
+                    (|| {
+                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-ext"), 31, 31, 16]], 16)
+                    })
+                );
+                let bad_aext = xa_try(
+                    (|| {
+                        xa_acr_a64_frame_bytes(vec![vec![sym("add-ext"), 31, 31, 16]], 16)
+                    })
+                );
+                let bad_subr = xa_try(
+                    (|| {
+                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-r"), 31, 31, 16]], 16)
+                    })
+                );
+                let bad_subsi = xa_try(
+                    (|| {
+                        xa_acr_a64_frame_bytes(vec![vec![sym("subs-i"), 31, 31, 16]], 16)
+                    })
+                );
+                let bad_subsi12 = xa_try(
+                    (|| {
+                        xa_acr_a64_frame_bytes(vec![vec![sym("subs-i12"), 31, 31, 1]], 16)
+                    })
+                );
+                let bad_flt = xa_try(
+                    (|| {
+                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-i"), 31, 31, 0.5]], 16)
+                    })
+                );
+                let bad_neg = xa_try(
+                    (|| {
+                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-i"), 31, 31, -16]], 16)
+                    })
+                );
+                let bad_ovf = xa_try(
+                    (|| {
+                        xa_acr_a64_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
+                    })
+                );
+                if (!(fb == expected_fb)) {
+                    panic!("{}", concat("acr-a64-selftest: frame bytes ", concat(fb.to_string(), concat(" != ", expected_fb.to_string()))));
+                } else if (!(mf == expected_fb)) {
+                    panic!("{}", concat("acr-a64-selftest: max frame ", concat(mf.to_string(), concat(" != ", expected_fb.to_string()))));
+                } else if (!(al_truthy(xa_acr_c_quad_after_p(pd, "acr_max_frame", 54321)))) {
+                    panic!("{}", "acr-a64-selftest: acr_max_frame was not patched");
+                } else if (vecp(miss) && al_eq(al_at(miss, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: missing acr_max_frame label accepted");
+                } else if (vecp(miss_nil) && al_eq(al_at(miss_nil, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: nil .data accepted");
+                } else if (vecp(bad_q) && al_eq(al_at(bad_q, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: non-quad successor accepted");
+                } else if (vecp(bad_ext) && al_eq(al_at(bad_ext, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: dynamic sub-ext sp update accepted");
+                } else if (vecp(bad_aext) && al_eq(al_at(bad_aext, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: dynamic add-ext sp update accepted");
+                } else if (vecp(bad_subr) && al_eq(al_at(bad_subr, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: dynamic sub-r sp update accepted");
+                } else if (vecp(bad_subsi) && al_eq(al_at(bad_subsi, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: dynamic subs-i sp update accepted");
+                } else if (vecp(bad_subsi12) && al_eq(al_at(bad_subsi12, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: dynamic subs-i12 sp update accepted");
+                } else if (vecp(bad_flt) && al_eq(al_at(bad_flt, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: fractional f64 immediate accepted");
+                } else if (vecp(bad_neg) && al_eq(al_at(bad_neg, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: negative sub-i immediate accepted");
+                } else if (vecp(bad_ovf) && al_eq(al_at(bad_ovf, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: >1GiB frame overflow accepted");
+                } else {
+                    concat("acr-a64-selftest ok (", xa_list_len(opt_fns).to_string(), " aarch64 routines, ", xa_list_len(xa_acr_man_asm_roots(man)).to_string(), " asm roots, CFG + frame-guard verified)")
+                }
             }
         }
     }

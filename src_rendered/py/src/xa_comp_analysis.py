@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1902 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1910 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6274,16 +6274,79 @@ def xa_mac_recv_has_guard_p(pcls):
     else:
         return xa_mac_recv_has_guard_p(tail(pcls))
 
-# Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
-# incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
-def xa_mac_recv_clauses_loop(rcls, rsyms, any_g, allow_adt, stbl, gid, acc):
-    if (rcls is None):
-        if (acc is None):
-            return cons(None, gid)
-        elif (tail(acc) is None):
-            return cons(head(acc), gid)
+# Returns list of pattern variable symbols for a `recv-match` pattern.
+def xa_mac_recv_pvars(pat, allow_adt, stbl):
+    return xa_mac_strs_to_syms(reverse(xa_mac_avl_vals_stk([xa_mac_pat_flat_vars_loop([pat], allow_adt, stbl, None)], None)), None)
+
+# Generates gensym capture temporaries for each pattern variable.
+def xa_mac_recv_gen_caps(pvars, gid, acc):
+    if (pvars is None):
+        return cons(reverse(acc), gid)
+    else:
+        g = xa_mac_gensym(gid)
+        return xa_mac_recv_gen_caps(tail(pvars), tail(g), cons(head(g), acc))
+
+# Builds `__xa_setq` capture chain copying pattern variables into their capture temps.
+def xa_mac_recv_cap_setqs(pvars, caps, acc):
+    if (pvars is None):
+        return reverse(acc)
+    else:
+        return xa_mac_recv_cap_setqs(tail(pvars), tail(caps), cons([sym("__xa_setq"), head(caps), head(pvars)], acc))
+
+# Accumulates `(cap nil)` let-bindings for capture temporaries.
+def xa_mac_recv_acc_capbnds(caps, acc):
+    if (caps is None):
+        return acc
+    else:
+        return xa_mac_recv_acc_capbnds(tail(caps), cons([head(caps), None], acc))
+
+# Zips pattern variable symbols and capture temps into `((v1 cap1) ...)` let-bindings.
+def xa_mac_recv_zip_bnds(pvars, caps, acc):
+    if (pvars is None):
+        return reverse(acc)
+    else:
+        return xa_mac_recv_zip_bnds(tail(pvars), tail(caps), cons([head(pvars), head(caps)], acc))
+
+# Wraps a clause body in a `let` rebinding pattern variables from their capture temporaries.
+def xa_mac_recv_rebind_body(pvars, caps, bexpr):
+    if (pvars is None):
+        return bexpr
+    else:
+        return [sym("let"), xa_mac_recv_zip_bnds(pvars, caps, None), bexpr]
+
+# Tail-recursively folds reversed dispatch entries into an `if`-chain dispatching on `armsym`.
+def xa_mac_recv_build_dispatch_loop(rdinfo, armsym, acc):
+    if (rdinfo is None):
+        return acc
+    else:
+        entry = head(rdinfo)
+        aidx = head(entry)
+        pvars = nth(1, entry)
+        caps = nth(2, entry)
+        bexpr = nth(3, entry)
+        rbody = xa_mac_recv_rebind_body(pvars, caps, bexpr)
+        return xa_mac_recv_build_dispatch_loop(tail(rdinfo), armsym, [sym("if"), [sym("__xa_b_eq"), armsym, aidx], rbody, acc])
+
+# Builds an `if`-chain dispatching on `armsym` to evaluate each clause body in tail position.
+# When `has-fb` is nil, the last arm becomes the unconditional else branch (no dead-nil residual).
+def xa_mac_recv_build_dispatch(dinfo, armsym, has_fb, fallback):
+    if (dinfo is None):
+        return fallback
+    else:
+        rd = reverse(dinfo)
+        if al_truthy(has_fb):
+            return xa_mac_recv_build_dispatch_loop(rd, armsym, fallback)
         else:
-            return cons(cons(sym("or"), acc), gid)
+            last_e = head(rd)
+            last_body = xa_mac_recv_rebind_body(nth(1, last_e), nth(2, last_e), nth(3, last_e))
+            return xa_mac_recv_build_dispatch_loop(tail(rd), armsym, last_body)
+
+# Compiles `recv-match` arms with TCO: pattern tests capture variables and set an arm index inside the loop,
+# then clause bodies execute in tail position after the loop via dispatch on the arm index.
+def xa_mac_recv_clauses_loop(rcls, rsyms, any_g, allow_adt, stbl, gid, acc, aidx, dacc, capbnds):
+    if (rcls is None):
+        mexpr = (None if (acc is None) else (head(acc) if (tail(acc) is None) else cons(sym("or"), acc)))
+        return [mexpr, gid, reverse(dacc), reverse(capbnds)]
     else:
         mgsym = nth(0, rsyms)
         qsym = nth(1, rsyms)
@@ -6303,25 +6366,32 @@ def xa_mac_recv_clauses_loop(rcls, rsyms, any_g, allow_adt, stbl, gid, acc):
         _dup = xa_mac_pat_dup_loop([pat], None, None, allow_adt, stbl, 1, 0, 0)
         _orok = xa_mac_check_or_vars_pat(pat, allow_adt, stbl)
         bexpr0 = xa_mac_mk_progn(rbody)
-        act = [
+        pvars = xa_mac_recv_pvars(pat, allow_adt, stbl)
+        gc = xa_mac_recv_gen_caps(pvars, gid, None)
+        caps = head(gc)
+        gid1 = tail(gc)
+        cap_setqs = xa_mac_recv_cap_setqs(pvars, caps, None)
+        act = cons(
             sym("progn"),
-            [
-                sym("if"),
-                [sym("and"), [sym("__xa_b_not"), fromqsym], q0oksym],
-                [sym("__xa_recv_stash_put"), q0sym],
-                xa_mac_recv_stash_expr(qsym, sksym)
-            ],
-            [sym("__xa_setq"), rssym, bexpr0],
-            [sym("__xa_setq"), dnsym, True],
-            True
-        ]
-        gw = (xa_mac_recv_guard_wrap(rguard0, rsyms, gid) if al_truthy(hasg) else cons(rguard0, gid))
+            cons(
+                [
+                    sym("if"),
+                    [sym("and"), [sym("__xa_b_not"), fromqsym], q0oksym],
+                    [sym("__xa_recv_stash_put"), q0sym],
+                    xa_mac_recv_stash_expr(qsym, sksym)
+                ],
+                xa_append_fast(cap_setqs, [[sym("__xa_setq"), rssym, aidx], [sym("__xa_setq"), dnsym, True], True])
+            )
+        )
+        gw = (xa_mac_recv_guard_wrap(rguard0, rsyms, gid1) if al_truthy(hasg) else cons(rguard0, gid1))
         mr = xa_mac_match_clause_one(pat, hasg, head(gw), act, mgsym, allow_adt, stbl, tail(gw), None)
         cl_expr = ([sym("if"), stlsym, None, head(mr)] if al_truthy(any_g) else head(mr))
-        return xa_mac_recv_clauses_loop(tail(rcls), rsyms, any_g, allow_adt, stbl, tail(mr), cons(cl_expr, acc))
+        dentry = [aidx, pvars, caps, bexpr0]
+        new_capbnds = xa_mac_recv_acc_capbnds(caps, capbnds)
+        return xa_mac_recv_clauses_loop(tail(rcls), rsyms, any_g, allow_adt, stbl, tail(mr), cons(cl_expr, acc), (aidx + 1), cons(dentry, dacc), new_capbnds)
 
-# Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
-# envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
+# Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
+# position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 def xa_mac_expand_recv_match(rws, stbl, gid):
     sp = xa_mac_recv_split_after(rws, None)
     pcls = head(sp)
@@ -6360,11 +6430,15 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
     g12 = xa_mac_gensym(tail(g11))
     mesym = head(g12)
     rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym]
-    cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g12), None)
+    cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g12), None, 1, None, None)
     match_expr = head(cr)
-    gid_f = tail(cr)
+    gid_f = nth(1, cr)
+    dispatch_info = nth(2, cr)
+    capture_bnds = nth(3, cr)
     ams = (head(aspec) if al_truthy(hasafter) else None)
     abody = (xa_mac_mk_progn(tail(aspec)) if al_truthy(hasafter) else None)
+    after_fallback = (abody if al_truthy(hasafter) else None)
+    dispatch = xa_mac_recv_build_dispatch(dispatch_info, rssym, hasafter, after_fallback)
     to_act = [
         sym("progn"),
         [
@@ -6376,7 +6450,7 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
                 [sym("if"), [sym("__xa_b_null"), sksym], None, [sym("__xa_b_reverse"), sksym]]
             ]
         ],
-        [sym("__xa_setq"), rssym, abody],
+        [sym("__xa_setq"), rssym, 0],
         [sym("__xa_setq"), hvsym, None],
         [sym("__xa_setq"), dnsym, True]
     ]
@@ -6439,20 +6513,23 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
         [[dlsym, [sym("__xa_recv_deadline"), ams]], [q0sym, [sym("__xa_recv_stash_take")]]],
         [
             sym("let"),
-            [
-                [qsym, q0sym],
-                [q0oksym, True],
-                [fromqsym, None],
-                [sksym, None],
-                [dnsym, None],
-                [rssym, None],
-                [hvsym, None],
-                [mgsym, None],
-                [mesym, None],
-                [stlsym, None]
-            ],
+            xa_append_fast(
+                [
+                    [qsym, q0sym],
+                    [q0oksym, True],
+                    [fromqsym, None],
+                    [sksym, None],
+                    [dnsym, None],
+                    [rssym, None],
+                    [hvsym, None],
+                    [mgsym, None],
+                    [mesym, None],
+                    [stlsym, None]
+                ],
+                capture_bnds
+            ),
             wloop,
-            rssym
+            dispatch
         ]
     ]
     _chk = xa_mac_sbx_chk(form, stbl)

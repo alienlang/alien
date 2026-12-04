@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 23 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 26 fns, 0 structs | 19 effectful]
 # effects: spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -187,17 +187,61 @@ def acr_supervisor__sup_replace_child[E](children: list[AcrSupervisor__ChildEntr
         else:
             return acr_supervisor__sup_replace_child(tail(children), dead_pid, new_pid, cons(ent, acc))
 
-# Unlink and forcefully terminate all remaining supervised children.
+# Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
 # local
 # !caps: !actors
-def acr_supervisor__sup_kill_all[E](children: list[AcrSupervisor__ChildEntry[E]]) -> bool:
+def acr_supervisor__sup_send_kills[E](children: list[AcrSupervisor__ChildEntry[E]]) -> bool:
     if (children is None):
         return True
     else:
         cpid = al_at(head(children), 0)
+        monitor(cpid)
         acr_supervisor__unlink(cpid)
         acr_supervisor__exit_actor(cpid, sym("kill"))
-        return acr_supervisor__sup_kill_all(tail(children))
+        return acr_supervisor__sup_send_kills(tail(children))
+
+# Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
+# local
+# !caps: !actors
+def acr_supervisor__sup_await_down(cpid: Pid) -> bool:
+    done = (
+        lambda __xar_msg:
+            (
+                None
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda p: True)(head(tail(__xar_m)))
+                            if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, cpid))(head(tail(__xar_m))))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(5000))
+    if al_truthy(done):
+        return True
+    else:
+        acr_supervisor__exit_actor(cpid, sym("kill"))
+        return acr_supervisor__sup_await_down(cpid)
+
+# Wait for every child in children to deliver its 'down notice.
+# local
+# !caps: !actors
+def acr_supervisor__sup_await_all[E](children: list[AcrSupervisor__ChildEntry[E]]) -> bool:
+    if (children is None):
+        return True
+    else:
+        acr_supervisor__sup_await_down(al_at(head(children), 0))
+        return acr_supervisor__sup_await_all(tail(children))
+
+# Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
+# notice so old children are dead before replacements spawn or stop confirmation is sent.
+# local
+# !caps: !actors
+def acr_supervisor__sup_kill_all[E](children: list[AcrSupervisor__ChildEntry[E]]) -> bool:
+    acr_supervisor__sup_send_kills(children)
+    return acr_supervisor__sup_await_all(children)
 
 # Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
 # local
@@ -239,6 +283,14 @@ def acr_supervisor__sup_loop[E](parent: Pid, strategy: str, children: list[AcrSu
     if al_eq(msg, sym("stop")):
         acr_supervisor__sup_kill_all(reverse(children))
         send(parent, [sym("sup-stopped"), self()])
+        return sym("stopped")
+    elif (pairp(msg) and al_eq(head(msg), sym("stop")) and pairp(tail(msg))):
+        acr_supervisor__sup_kill_all(reverse(children))
+        reply_to = nth(1, msg)
+        if al_truthy(pidp(reply_to)):
+            send(reply_to, [sym("sup-stopped"), self()])
+        else:
+            send(parent, [sym("sup-stopped"), self()])
         return sym("stopped")
     elif (pairp(msg) and al_eq(head(msg), sym("which-children")) and pairp(tail(msg))):
         reply_to = nth(1, msg)

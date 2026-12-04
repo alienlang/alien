@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1902 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1910 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -8096,17 +8096,114 @@ func xaMacRecvHasGuardP(pcls any) any {
 	}
 }
 
-// Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
-// incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
-func xaMacRecvClausesLoop(rcls any, rsyms any, anyG any, allowAdt any, stbl any, gid any, acc any) any {
-	if (rcls == nil) {
-		if (acc == nil) {
-			return alCons(nil, gid)
-		} else if (alTail(acc) == nil) {
-			return alCons(alHead(acc), gid)
+// Returns list of pattern variable symbols for a `recv-match` pattern.
+func xaMacRecvPvars(pat any, allowAdt any, stbl any) any {
+	return xaMacStrsToSyms(
+		reverse(xaMacAvlValsStk([]any{xaMacPatFlatVarsLoop([]any{pat}, allowAdt, stbl, nil)}, nil)),
+		nil,
+	)
+}
+
+// Generates gensym capture temporaries for each pattern variable.
+func xaMacRecvGenCaps(pvars any, gid any, acc any) any {
+	if (pvars == nil) {
+		return alCons(reverse(acc), gid)
+	} else {
+		g := xaMacGensym(gid)
+		return xaMacRecvGenCaps(alTail(pvars), alTail(g), alCons(alHead(g), acc))
+	}
+}
+
+// Builds `__xa_setq` capture chain copying pattern variables into their capture temps.
+func xaMacRecvCapSetqs(pvars any, caps any, acc any) any {
+	if (pvars == nil) {
+		return reverse(acc)
+	} else {
+		return xaMacRecvCapSetqs(
+			alTail(pvars),
+			alTail(caps),
+			alCons([]any{alSym("__xa_setq"), alHead(caps), alHead(pvars)}, acc),
+		)
+	}
+}
+
+// Accumulates `(cap nil)` let-bindings for capture temporaries.
+func xaMacRecvAccCapbnds(caps any, acc any) any {
+	if (caps == nil) {
+		return acc
+	} else {
+		return xaMacRecvAccCapbnds(alTail(caps), alCons([]any{alHead(caps), nil}, acc))
+	}
+}
+
+// Zips pattern variable symbols and capture temps into `((v1 cap1) ...)` let-bindings.
+func xaMacRecvZipBnds(pvars any, caps any, acc any) any {
+	if (pvars == nil) {
+		return reverse(acc)
+	} else {
+		return xaMacRecvZipBnds(alTail(pvars), alTail(caps), alCons([]any{alHead(pvars), alHead(caps)}, acc))
+	}
+}
+
+// Wraps a clause body in a `let` rebinding pattern variables from their capture temporaries.
+func xaMacRecvRebindBody(pvars any, caps any, bexpr any) any {
+	if (pvars == nil) {
+		return bexpr
+	} else {
+		return []any{alSym("let"), xaMacRecvZipBnds(pvars, caps, nil), bexpr}
+	}
+}
+
+// Tail-recursively folds reversed dispatch entries into an `if`-chain dispatching on `armsym`.
+func xaMacRecvBuildDispatchLoop(rdinfo any, armsym any, acc any) any {
+	if (rdinfo == nil) {
+		return acc
+	} else {
+		entry := alHead(rdinfo)
+		aidx := alHead(entry)
+		pvars := nth(1, entry)
+		caps := nth(2, entry)
+		bexpr := nth(3, entry)
+		rbody := xaMacRecvRebindBody(pvars, caps, bexpr)
+		return xaMacRecvBuildDispatchLoop(
+			alTail(rdinfo),
+			armsym,
+			[]any{alSym("if"), []any{alSym("__xa_b_eq"), armsym, aidx}, rbody, acc},
+		)
+	}
+}
+
+// Builds an `if`-chain dispatching on `armsym` to evaluate each clause body in tail position.
+// When `has-fb` is nil, the last arm becomes the unconditional else branch (no dead-nil residual).
+func xaMacRecvBuildDispatch(dinfo any, armsym any, hasFb any, fallback any) any {
+	if (dinfo == nil) {
+		return fallback
+	} else {
+		rd := reverse(dinfo)
+		if alTruthy(hasFb) {
+			return xaMacRecvBuildDispatchLoop(rd, armsym, fallback)
 		} else {
-			return alCons(alCons(alSym("or"), acc), gid)
+			lastE := alHead(rd)
+			lastBody := xaMacRecvRebindBody(nth(1, lastE), nth(2, lastE), nth(3, lastE))
+			return xaMacRecvBuildDispatchLoop(alTail(rd), armsym, lastBody)
 		}
+	}
+}
+
+// Compiles `recv-match` arms with TCO: pattern tests capture variables and set an arm index inside the loop,
+// then clause bodies execute in tail position after the loop via dispatch on the arm index.
+func xaMacRecvClausesLoop(rcls any, rsyms any, anyG any, allowAdt any, stbl any, gid any, acc any, aidx any, dacc any, capbnds any) any {
+	if (rcls == nil) {
+		mexpr := func() any {
+			if (acc == nil) {
+				return nil
+			} else if (alTail(acc) == nil) {
+				return alHead(acc)
+			} else {
+				return alCons(alSym("or"), acc)
+			}
+		}()
+		return []any{mexpr, gid, reverse(dacc), reverse(capbnds)}
 	} else {
 		mgsym := nth(0, rsyms)
 		qsym := nth(1, rsyms)
@@ -8126,27 +8223,42 @@ func xaMacRecvClausesLoop(rcls any, rsyms any, anyG any, allowAdt any, stbl any,
 		_dup := xaMacPatDupLoop([]any{pat}, nil, nil, allowAdt, stbl, 1, 0, 0)
 		_orok := xaMacCheckOrVarsPat(pat, allowAdt, stbl)
 		bexpr0 := xaMacMkProgn(rbody)
-		act := []any{
-			alSym("progn"),
-			[]any{
-				alSym("if"),
-				[]any{alSym("and"), []any{alSym("__xa_b_not"), fromqsym}, q0oksym},
-				[]any{alSym("__xa_recv_stash_put"), q0sym},
-				xaMacRecvStashExpr(qsym, sksym),
-			},
-			[]any{alSym("__xa_setq"), rssym, bexpr0},
-			[]any{alSym("__xa_setq"), dnsym, true},
-			true,
-		}
-		gw := func() any { if alTruthy(hasg) { return xaMacRecvGuardWrap(rguard0, rsyms, gid) }; return alCons(rguard0, gid) }()
+		pvars := xaMacRecvPvars(pat, allowAdt, stbl)
+		gc := xaMacRecvGenCaps(pvars, gid, nil)
+		caps := alHead(gc)
+		gid1 := alTail(gc)
+		capSetqs := xaMacRecvCapSetqs(pvars, caps, nil)
+		act := alCons(alSym("progn"), alCons([]any{
+			alSym("if"),
+			[]any{alSym("and"), []any{alSym("__xa_b_not"), fromqsym}, q0oksym},
+			[]any{alSym("__xa_recv_stash_put"), q0sym},
+			xaMacRecvStashExpr(qsym, sksym),
+		}, xaAppendFast(
+			capSetqs,
+			[]any{[]any{alSym("__xa_setq"), rssym, aidx}, []any{alSym("__xa_setq"), dnsym, true}, true},
+		)))
+		gw := func() any { if alTruthy(hasg) { return xaMacRecvGuardWrap(rguard0, rsyms, gid1) }; return alCons(rguard0, gid1) }()
 		mr := xaMacMatchClauseOne(pat, hasg, alHead(gw), act, mgsym, allowAdt, stbl, alTail(gw), nil)
 		clExpr := func() any { if alTruthy(anyG) { return []any{alSym("if"), stlsym, nil, alHead(mr)} }; return alHead(mr) }()
-		return xaMacRecvClausesLoop(alTail(rcls), rsyms, anyG, allowAdt, stbl, alTail(mr), alCons(clExpr, acc))
+		dentry := []any{aidx, pvars, caps, bexpr0}
+		newCapbnds := xaMacRecvAccCapbnds(caps, capbnds)
+		return xaMacRecvClausesLoop(
+			alTail(rcls),
+			rsyms,
+			anyG,
+			allowAdt,
+			stbl,
+			alTail(mr),
+			alCons(clExpr, acc),
+			(aidx + 1),
+			alCons(dentry, dacc),
+			newCapbnds,
+		)
 	}
 }
 
-// Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
-// envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
+// Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
+// position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	sp := xaMacRecvSplitAfter(rws, nil)
 	pcls := alHead(sp)
@@ -8186,11 +8298,15 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	g12 := xaMacGensym(alTail(g11))
 	mesym := alHead(g12)
 	rsyms := []any{mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym}
-	cr := xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, alTail(g12), nil)
+	cr := xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, alTail(g12), nil, 1, nil, nil)
 	matchExpr := alHead(cr)
-	gidF := alTail(cr)
+	gidF := nth(1, cr)
+	dispatchInfo := nth(2, cr)
+	captureBnds := nth(3, cr)
 	ams := func() any { if alTruthy(hasafter) { return alHead(aspec) }; return nil }()
 	abody := func() any { if alTruthy(hasafter) { return xaMacMkProgn(alTail(aspec)) }; return nil }()
+	afterFallback := func() any { if alTruthy(hasafter) { return abody }; return nil }()
+	dispatch := xaMacRecvBuildDispatch(dispatchInfo, rssym, hasafter, afterFallback)
 	toAct := []any{
 		alSym("progn"),
 		[]any{
@@ -8207,7 +8323,7 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 				},
 			},
 		},
-		[]any{alSym("__xa_setq"), rssym, abody},
+		[]any{alSym("__xa_setq"), rssym, 0},
 		[]any{alSym("__xa_setq"), hvsym, nil},
 		[]any{alSym("__xa_setq"), dnsym, true},
 	}
@@ -8279,20 +8395,23 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 		},
 		[]any{
 			alSym("let"),
-			[]any{
-				[]any{qsym, q0sym},
-				[]any{q0oksym, true},
-				[]any{fromqsym, nil},
-				[]any{sksym, nil},
-				[]any{dnsym, nil},
-				[]any{rssym, nil},
-				[]any{hvsym, nil},
-				[]any{mgsym, nil},
-				[]any{mesym, nil},
-				[]any{stlsym, nil},
-			},
+			xaAppendFast(
+				[]any{
+					[]any{qsym, q0sym},
+					[]any{q0oksym, true},
+					[]any{fromqsym, nil},
+					[]any{sksym, nil},
+					[]any{dnsym, nil},
+					[]any{rssym, nil},
+					[]any{hvsym, nil},
+					[]any{mgsym, nil},
+					[]any{mesym, nil},
+					[]any{stlsym, nil},
+				},
+				captureBnds,
+			),
 			wloop,
-			rssym,
+			dispatch,
 		},
 	}
 	_chk := xaMacSbxChk(form, stbl)

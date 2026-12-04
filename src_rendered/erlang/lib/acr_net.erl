@@ -735,7 +735,11 @@ dns_encode_labels(S, Pos, N, Acc) ->
     case (Pos >= N) of
         true -> bytes_concat(lists:reverse(al_cons(bytes_byte(0), Acc)));
         false ->
-            Dot = bytes_find_byte(S, Pos, 46),
+            Dot0 = bytes_find_byte(S, Pos, 46),
+            Dot = case ((Dot0 >= 0) andalso (Dot0 < N)) of
+                true -> Dot0;
+                false -> -1
+            end,
             End = case (Dot < 0) of
                 true -> N;
                 false -> Dot
@@ -752,7 +756,7 @@ dns_encode_labels(S, Pos, N, Acc) ->
             end
     end.
 
-%% Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
+%% Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels.
 % local
 % -spec dns_encode_qname(string()) -> string() | nil.
 dns_encode_qname(Host) ->
@@ -761,7 +765,7 @@ dns_encode_qname(Host) ->
         true -> al_wrap((N0 - 1));
         false -> N0
     end,
-    case ((N =< 0) orelse (N > 253)) of
+    case ((N =< 0) orelse (N > 253) orelse (al_at(Host, al_wrap((N - 1))) =:= 46)) of
         true -> nil;
         false -> dns_encode_labels(Host, 0, N, nil)
     end.
@@ -789,11 +793,11 @@ dns_build_query(Txid, Host, Qtype) ->
             )
     end.
 
-%% Validate a DNS name chain at off with bounded compression pointer jumps (max 16) to prevent loops.
+%% Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
 % local
 % -spec dns_validate_name(string(), integer(), integer(), integer()) -> boolean().
 dns_validate_name(Pkt, Off, Plen, Jumps) ->
-    case ((Off < 0) orelse (Off >= Plen) orelse (Jumps > 16)) of
+    case ((Off < 12) orelse (Off >= Plen) orelse (Jumps > 16)) of
         true -> nil;
         false -> B = al_at(Pkt, Off),
         case (B =:= 0) of
@@ -821,7 +825,7 @@ dns_validate_name(Pkt, Off, Plen, Jumps) ->
 % local
 % -spec dns_skip_name(string(), integer(), integer(), integer()) -> integer().
 dns_skip_name(Pkt, Off, Plen, Jumps) ->
-    case ((Off < 0) orelse (Off >= Plen) orelse (Jumps > 16)) of
+    case ((Off < 12) orelse (Off >= Plen) orelse (Jumps > 16)) of
         true -> -1;
         false -> B = al_at(Pkt, Off),
         case (B =:= 0) of
@@ -963,6 +967,7 @@ dns_fmt_ipv6_rdata(Pkt, Off) ->
     dns_fmt_ipv6_loop(Ws, 0, al_car(Br), al_cdr(Br), nil).
 
 %% Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
+%% Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
 % local
 % -spec dns_parse_answers(string(), integer(), integer(), integer(), integer(), list(string())) -> list(string()).
 dns_parse_answers(Pkt, Off, Plen, Rem, WantQtype, Acc) ->
@@ -971,7 +976,7 @@ dns_parse_answers(Pkt, Off, Plen, Rem, WantQtype, Acc) ->
         false ->
             Off1 = dns_skip_name(Pkt, Off, Plen, 0),
             case ((Off1 < 0) orelse (al_wrap((Off1 + 10)) > Plen)) of
-                true -> lists:reverse(Acc);
+                true -> nil;
                 false ->
                     Rtype = dns_read_u16(Pkt, Off1),
                     Rclass = dns_read_u16(Pkt, al_wrap((Off1 + 2))),
@@ -979,7 +984,7 @@ dns_parse_answers(Pkt, Off, Plen, Rem, WantQtype, Acc) ->
                     Rdata = al_wrap((Off1 + 10)),
                     Next = al_wrap((Rdata + Rdlen)),
                     case (Next > Plen) of
-                        true -> lists:reverse(Acc);
+                        true -> nil;
                         false ->
                             Acc1 = case ((Rclass =:= 1) andalso
                                 (Rtype =:= 1) andalso
@@ -1008,6 +1013,7 @@ dns_parse_answers(Pkt, Off, Plen, Rem, WantQtype, Acc) ->
     end.
 
 %% Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
+%% Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
 % local
 % -spec dns_parse_response(string(), integer(), integer()) -> dnsparsedresp() | nil.
 dns_parse_response(Pkt, ExpectedTxid, WantQtype) ->
@@ -1019,7 +1025,7 @@ dns_parse_response(Pkt, ExpectedTxid, WantQtype) ->
             Flags = dns_read_u16(Pkt, 2),
             case ((not (Txid =:= ExpectedTxid)) orelse ((Flags band 32768) =:= 0)) of
                 true -> nil;
-                false -> case (not ((Flags band 15) =:= 0)) of
+                false -> case ((not ((Flags band 15) =:= 0)) orelse (not ((Flags band 512) =:= 0))) of
                     true -> [ok];
                     false -> Qdcount = dns_read_u16(Pkt, 4),
                     Ancount = dns_read_u16(Pkt, 6),
@@ -1248,7 +1254,8 @@ dns_merge_ips(Xs, Ys) ->
         end
     end.
 
-%% Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds.
+%% Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds,
+%% splitting the remaining timeout budget across all remaining servers so failover can proceed.
 % local
 % !caps: !io
 % -spec dns_try_servers(string(), list(string()), integer()) -> list(string()).
@@ -1260,7 +1267,9 @@ dns_try_servers(Host, Servers, DeadlineNs) ->
             case (RemNs =< 0) of
                 true -> nil;
                 false ->
-                    PerMs0 = al_wrap(al_div(al_wrap((RemNs + 1999999)), 2000000)),
+                    Nsrv = al_len(Servers),
+                    Slots4 = al_wrap((Nsrv * 2)),
+                    PerMs0 = al_wrap(al_div(al_wrap((RemNs + al_wrap((al_wrap((Slots4 * 1000000)) - 1)))), al_wrap((Slots4 * 1000000)))),
                     PerMs = case (PerMs0 < 1) of
                         true -> 1;
                         false -> PerMs0
@@ -1268,9 +1277,10 @@ dns_try_servers(Host, Servers, DeadlineNs) ->
                     Srv = al_car(Servers),
                     Ips4 = acr_dns_query_server(Host, Srv, 53, 1, PerMs),
                     Rem2Ns = al_wrap((DeadlineNs - sys_time_ns())),
+                    Slots6 = al_wrap((Slots4 - 1)),
                     Ips6 = case (Rem2Ns > 0) of
                         true ->
-                            M2 = al_wrap(al_div(al_wrap((Rem2Ns + 999999)), 1000000)),
+                            M2 = al_wrap(al_div(al_wrap((Rem2Ns + al_wrap((al_wrap((Slots6 * 1000000)) - 1)))), al_wrap((Slots6 * 1000000)))),
                             T2 = case (M2 < 1) of
                                 true -> 1;
                                 false -> M2

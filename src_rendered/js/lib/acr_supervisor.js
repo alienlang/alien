@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 23 fns, 0 structs | 16 effectful]
+// [Alien pure view (js) | 26 fns, 0 structs | 19 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -233,18 +233,69 @@ function acr_supervisor__supReplaceChild(children, deadPid, newPid, acc) {
   }
 }
 
-/** Unlink and forcefully terminate all remaining supervised children. */
+/** Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits. */
 // local
 /** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @caps !actors @returns {boolean} */
-function acr_supervisor__supKillAll(children) {
+function acr_supervisor__supSendKills(children) {
   if ((children === null)) {
     return true;
   } else {
     const cpid = al_at(head(children), 0n);
+    monitor(cpid);
     acr_supervisor__unlink(cpid);
     acr_supervisor__exitActor(cpid, sym("kill"));
-    return acr_supervisor__supKillAll(tail(children));
+    return acr_supervisor__supSendKills(tail(children));
   }
+}
+
+/** Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates. */
+// local
+/** @param {Pid} cpid @caps !actors @returns {boolean} */
+function acr_supervisor__supAwaitDown(cpid) {
+  const done = (() => {
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, cpid)) {
+          return true;
+        }
+      }
+      return null;
+    }
+  })();
+  if (al_truthy(done)) {
+    return true;
+  } else {
+    acr_supervisor__exitActor(cpid, sym("kill"));
+    return acr_supervisor__supAwaitDown(cpid);
+  }
+}
+
+/** Wait for every child in children to deliver its 'down notice. */
+// local
+/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @caps !actors @returns {boolean} */
+function acr_supervisor__supAwaitAll(children) {
+  if ((children === null)) {
+    return true;
+  } else {
+    acr_supervisor__supAwaitDown(al_at(head(children), 0n));
+    return acr_supervisor__supAwaitAll(tail(children));
+  }
+}
+
+/**
+ * Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
+ * notice so old children are dead before replacements spawn or stop confirmation is sent.
+ */
+// local
+/** @template E @param {readonly AcrSupervisor__ChildEntry<E>[]} children @caps !actors @returns {boolean} */
+function acr_supervisor__supKillAll(children) {
+  acr_supervisor__supSendKills(children);
+  return acr_supervisor__supAwaitAll(children);
 }
 
 /** Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent. */
@@ -297,6 +348,17 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
   if (al_eq(msg, sym("stop"))) {
     acr_supervisor__supKillAll(reverse(children));
     send(parent, [sym("sup-stopped"), self()]);
+    return sym("stopped");
+  } else if ((pairp(msg) && al_eq(head(msg), sym("stop")) && pairp(tail(msg)))) {
+    acr_supervisor__supKillAll(reverse(children));
+    {
+      const replyTo = nth(1n, msg);
+      if (al_truthy(pidp(replyTo))) {
+        send(replyTo, [sym("sup-stopped"), self()]);
+      } else {
+        send(parent, [sym("sup-stopped"), self()]);
+      }
+    }
     return sym("stopped");
   } else if ((pairp(msg) && al_eq(head(msg), sym("which-children")) && pairp(tail(msg)))) {
     {

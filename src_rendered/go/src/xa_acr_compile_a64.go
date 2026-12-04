@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 40 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 44 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -797,6 +797,96 @@ func xaAcrVerifyPostRaCfgA64(fnName any, irList any) any {
 	return xaAcrVerifyPostRaCfgA64Opts(fnName, irList, nil)
 }
 
+// Returns t when v is an exact integer (not an f64 float, NaN, or non-number).
+// local
+func xaAcrA64IntP(v any) any {
+	return (numberp(v) && (!f64p(v)))
+}
+
+// Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
+// stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
+// or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
+// local
+func xaAcrA64FrameBytes(irList any, acc any) any {
+	if (irList == nil) {
+		return acc
+	} else {
+		ins := alHead(irList)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+		add := func() any {
+			if (alEq(op, alSym("stp-pre")) && alEqual(nth(3, ins), 31)) {
+				imm := nth(4, ins)
+				if ((!alTruthy(xaAcrA64IntP(imm))) || (imm < -64) || (imm > 63)) {
+					panic("acr-compile-a64: malformed stp-pre sp immediate")
+				} else if (imm < 0) {
+					return ((0 - imm) * 8)
+				} else {
+					return 0
+				}
+			} else if (alEq(op, alSym("sub-i")) && alEqual(nth(1, ins), 31)) {
+				imm := nth(3, ins)
+				if ((!(alEqual(nth(2, ins), 31))) || (!alTruthy(xaAcrA64IntP(imm))) || (imm < 0) || (imm > 4095)) {
+					panic("acr-compile-a64: malformed sub-i sp immediate")
+				} else {
+					return imm
+				}
+			} else if (alEq(op, alSym("sub-i12")) && alEqual(nth(1, ins), 31)) {
+				pg := nth(3, ins)
+				if ((!(alEqual(nth(2, ins), 31))) || (!alTruthy(xaAcrA64IntP(pg))) || (pg < 0) || (pg > 4095)) {
+					panic("acr-compile-a64: malformed sub-i12 sp immediate")
+				} else {
+					return (pg * 4096)
+				}
+			} else if ((alEq(op, alSym("sub-ext")) ||
+					alEq(op, alSym("add-ext")) ||
+					alEq(op, alSym("sub-r")) ||
+					alEq(op, alSym("subs-i")) ||
+					alEq(op, alSym("subs-i12"))) &&
+				alEqual(nth(1, ins), 31)) {
+				panic(alCat("acr-compile-a64: unresolvable dynamic sp update: ", alStr(op)))
+			} else {
+				return 0
+			}
+		}()
+		next := (acc + add)
+		if (next > 1073741824) {
+			panic("acr-compile-a64: frame stack claim exceeds 1 GiB limit")
+		} else {
+			return xaAcrA64FrameBytes(alTail(irList), next)
+		}
+	}
+}
+
+// Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
+// local
+func xaAcrA64MaxFrame(mf any, irList any) any {
+	fb := xaAcrA64FrameBytes(irList, 16)
+	if (fb > mf) {
+		return fb
+	} else {
+		return mf
+	}
+}
+
+// Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
+// when the label or its quad is missing (the runtime would otherwise size the guard for a 0 frame).
+// local
+func xaAcrA64PatchMaxFrame(xs any, mf any, acc any) any {
+	if (xs == nil) {
+		panic("acr-compile-a64: acr_max_frame missing from the ACR runtime .data")
+	} else if (pairp(alHead(xs)) &&
+		alEqual(alHead(alHead(xs)), 0) &&
+		alEqual(nth(1, alHead(xs)), "acr_max_frame")) {
+		if (pairp(alTail(xs)) && pairp(alHead(alTail(xs))) && alEqual(alHead(alHead(alTail(xs))), 46)) {
+			return xaAppendFast(reverse(acc), alCons(alHead(xs), alCons([]any{46, mf}, alTail(alTail(xs)))))
+		} else {
+			panic("acr-compile-a64: acr_max_frame is not followed by a quad")
+		}
+	} else {
+		return xaAcrA64PatchMaxFrame(alTail(xs), mf, alCons(alHead(xs), acc))
+	}
+}
+
 // Walk newly prepended cmod data entries (from cur down to stop-tail) and map each xjtbl_* label
 // to its list of target label strings for exact post-RA AArch64 jump-table CFG verification.
 // local
@@ -832,11 +922,11 @@ func xaAcrA64VerifyUserIr(fname any, irList any, jtblMap any, preemptP any) any 
 }
 
 // Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
-// verify post-RA CFG when preempt-p is truthy, and stream directly into one packed AArch64 chunk.
+// verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
 // local
-func xaAcrA64CompileUserLoop(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, target any, sst any) any {
+func xaAcrA64CompileUserLoop(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, target any, sst any, mf any) any {
 	if (funcs == nil) {
-		return alCons(xaBeA64StreamFinishChunk(sst), cmod)
+		return []any{xaBeA64StreamFinishChunk(sst), cmod, mf}
 	} else {
 		afn := alHead(funcs)
 		fname := xaAirFnName(afn)
@@ -858,16 +948,17 @@ func xaAcrA64CompileUserLoop(funcs any, fnLblMap any, dataMap any, cmod any, pre
 				preemptP,
 				target,
 				xaBeA64StreamAddFnIr(irList, 0, sst),
+				xaAcrA64MaxFrame(mf, irList),
 			)
 		}
 	}
 }
 
-// Compile a possibly empty list of user AIR-L functions into a list of 0 or 1 packed AArch64 chunks.
+// Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes).
 // local
-func xaAcrA64CompileUserChunks(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, target any) any {
+func xaAcrA64CompileUserChunks(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, target any, mf any) any {
 	if (funcs == nil) {
-		return alCons(nil, cmod)
+		return []any{nil, cmod, mf}
 	} else {
 		r := xaAcrA64CompileUserLoop(
 			funcs,
@@ -877,8 +968,9 @@ func xaAcrA64CompileUserChunks(funcs any, fnLblMap any, dataMap any, cmod any, p
 			preemptP,
 			target,
 			xaBeA64StreamNew(0, nil),
+			mf,
 		)
-		return alCons([]any{alHead(r)}, alTail(r))
+		return []any{[]any{nth(0, r)}, nth(1, r), nth(2, r)}
 	}
 }
 
@@ -932,12 +1024,13 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 				cmod0p := xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b)
 				fSp := xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
 				raTgt := xaAirRaTargetA64()
-				uPr := xaAcrA64CompileUserChunks(alHead(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt)
-				uChunks := alHead(uPr)
-				cmod0c1 := alTail(uPr)
-				tPr := xaAcrA64CompileUserChunks(alTail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt)
-				topChunks := alHead(tPr)
-				cmod0c := alTail(tPr)
+				uPr := xaAcrA64CompileUserChunks(alHead(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0)
+				uChunks := nth(0, uPr)
+				cmod0c1 := nth(1, uPr)
+				tPr := xaAcrA64CompileUserChunks(alTail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt, nth(2, uPr))
+				topChunks := nth(0, tPr)
+				cmod0c := nth(1, tPr)
+				mf := nth(2, tPr)
 				bcloTbl := xaAirRtBcloTable()
 				bcloRefs2 := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c))
 				bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, nil)
@@ -977,7 +1070,7 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 					xaAppendFast(optChunks, alCons(asmChunk, xaAppendFast(uChunks, alCons(initChunk, topChunks)))),
 				))
 				rtData := xaBeA64RtDataForOpts(bcloRefsF, nil)
-				acrData := func() any { if (dataNorm == nil) { return nil }; return alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(dataNorm, nil)) }()
+				acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, nil), nil))
 				udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
 				dataForms := xaAppendFast(rtData, xaAppendFast(acrData, udata))
 				return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0, nil)
@@ -1074,7 +1167,109 @@ func xaAcrSelftestA64() any {
 			if (!(pairp(pOk) && alTruthy(alHead(pOk)))) {
 				panic("acr-a64-selftest: positive CFG check failed")
 			} else {
-				return alCat("acr-a64-selftest ok (", alStr(xaListLen(optFns)), " aarch64 routines, ", alStr(xaListLen(xaAcrManAsmRoots(man))), " asm roots, CFG verified)")
+				fgIr := []any{
+					[]any{alSym("lbl"), "xfn_fg"},
+					[]any{alSym("ldr-x"), 16, 28, 504},
+					[]any{alSym("cmp-sp"), 31, 16},
+					[]any{alSym("bcond"), "ls", "rt_sb_stack_err"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 4095},
+					[]any{alSym("sub-i12"), 31, 31, 2},
+					[]any{alSym("bl"), "rt_acr_poll"},
+					[]any{alSym("ret")},
+				}
+				fb := xaAcrA64FrameBytes(fgIr, 16)
+				expectedFb := (16 + (16 + (4095 + 8192)))
+				mf := xaAcrA64MaxFrame(xaAcrA64MaxFrame(0, fgIr), []any{[]any{alSym("ret")}})
+				dn := xaNormInsts(xaAcrRtDataIr())
+				pd := xaAcrA64PatchMaxFrame(dn, 54321, nil)
+				miss := xaTry(
+					func() any {
+						return xaAcrA64PatchMaxFrame([]any{[]any{0, "acr_other"}, []any{46, 0}}, 1, nil)
+					},
+				)
+				missNil := xaTry(
+					func() any {
+						return xaAcrA64PatchMaxFrame(nil, 1, nil)
+					},
+				)
+				badQ := xaTry(
+					func() any {
+						return xaAcrA64PatchMaxFrame([]any{[]any{0, "acr_max_frame"}, []any{0, "other"}}, 1, nil)
+					},
+				)
+				badExt := xaTry(
+					func() any {
+						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-ext"), 31, 31, 16}}, 16)
+					},
+				)
+				badAext := xaTry(
+					func() any {
+						return xaAcrA64FrameBytes([]any{[]any{alSym("add-ext"), 31, 31, 16}}, 16)
+					},
+				)
+				badSubr := xaTry(
+					func() any {
+						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-r"), 31, 31, 16}}, 16)
+					},
+				)
+				badSubsi := xaTry(
+					func() any {
+						return xaAcrA64FrameBytes([]any{[]any{alSym("subs-i"), 31, 31, 16}}, 16)
+					},
+				)
+				badSubsi12 := xaTry(
+					func() any {
+						return xaAcrA64FrameBytes([]any{[]any{alSym("subs-i12"), 31, 31, 1}}, 16)
+					},
+				)
+				badFlt := xaTry(
+					func() any {
+						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-i"), 31, 31, 0.5}}, 16)
+					},
+				)
+				badNeg := xaTry(
+					func() any {
+						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-i"), 31, 31, -16}}, 16)
+					},
+				)
+				badOvf := xaTry(
+					func() any {
+						return xaAcrA64FrameBytes([]any{[]any{alSym("sub-i12"), 31, 31, 1}}, 1073741824)
+					},
+				)
+				if (!(alEqual(fb, expectedFb))) {
+					panic(alCat("acr-a64-selftest: frame bytes ", alCat(alStr(fb), alCat(" != ", alStr(expectedFb)))))
+				} else if (!(alEqual(mf, expectedFb))) {
+					panic(alCat("acr-a64-selftest: max frame ", alCat(alStr(mf), alCat(" != ", alStr(expectedFb)))))
+				} else if (!(alTruthy(xaAcrCQuadAfterP(pd, "acr_max_frame", 54321)))) {
+					panic("acr-a64-selftest: acr_max_frame was not patched")
+				} else if (vecp(miss) && alEq(alAt(miss, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: missing acr_max_frame label accepted")
+				} else if (vecp(missNil) && alEq(alAt(missNil, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: nil .data accepted")
+				} else if (vecp(badQ) && alEq(alAt(badQ, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: non-quad successor accepted")
+				} else if (vecp(badExt) && alEq(alAt(badExt, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: dynamic sub-ext sp update accepted")
+				} else if (vecp(badAext) && alEq(alAt(badAext, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: dynamic add-ext sp update accepted")
+				} else if (vecp(badSubr) && alEq(alAt(badSubr, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: dynamic sub-r sp update accepted")
+				} else if (vecp(badSubsi) && alEq(alAt(badSubsi, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: dynamic subs-i sp update accepted")
+				} else if (vecp(badSubsi12) && alEq(alAt(badSubsi12, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: dynamic subs-i12 sp update accepted")
+				} else if (vecp(badFlt) && alEq(alAt(badFlt, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: fractional f64 immediate accepted")
+				} else if (vecp(badNeg) && alEq(alAt(badNeg, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: negative sub-i immediate accepted")
+				} else if (vecp(badOvf) && alEq(alAt(badOvf, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: >1GiB frame overflow accepted")
+				} else {
+					return alCat("acr-a64-selftest ok (", alStr(xaListLen(optFns)), " aarch64 routines, ", alStr(xaListLen(xaAcrManAsmRoots(man))), " asm roots, CFG + frame-guard verified)")
+				}
 			}
 		}
 	}

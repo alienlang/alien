@@ -835,7 +835,8 @@ func dnsEncodeLabels(s string, pos int64, n int64, acc []string) *string {
 	if (pos >= n) {
 		return bytesConcat(reverse(alCons(bytesByte(0), acc)))
 	} else {
-		dot := bytesFindByte(s, pos, 46)
+		dot0 := bytesFindByte(s, pos, 46)
+		dot := func() any { if ((dot0 >= 0) && (dot0 < n)) { return dot0 }; return -1 }()
 		end := func() any { if (dot < 0) { return n }; return dot }()
 		llen := alWrap((end - pos))
 		if ((llen <= 0) || (llen > 63)) {
@@ -851,12 +852,12 @@ func dnsEncodeLabels(s string, pos int64, n int64, acc []string) *string {
 	}
 }
 
-// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
+// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels.
 // local
 func dnsEncodeQname(host string) *string {
 	n0 := alLen(host)
 	n := func() any { if ((n0 > 0) && (alAt(host, alWrap((n0 - 1))) == 46)) { return alWrap((n0 - 1)) }; return n0 }()
-	if ((n <= 0) || (n > 253)) {
+	if ((n <= 0) || (n > 253) || (alAt(host, alWrap((n - 1))) == 46)) {
 		return nil
 	} else {
 		return dnsEncodeLabels(host, 0, n, nil)
@@ -886,10 +887,10 @@ func dnsBuildQuery(txid int64, host string, qtype int64) *string {
 	}
 }
 
-// Validate a DNS name chain at off with bounded compression pointer jumps (max 16) to prevent loops.
+// Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
 // local
 func dnsValidateName(pkt string, off int64, plen int64, jumps int64) bool {
-	if ((off < 0) || (off >= plen) || (jumps > 16)) {
+	if ((off < 12) || (off >= plen) || (jumps > 16)) {
 		return nil
 	} else {
 		b := alAt(pkt, off)
@@ -918,7 +919,7 @@ func dnsValidateName(pkt string, off int64, plen int64, jumps int64) bool {
 // Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1.
 // local
 func dnsSkipName(pkt string, off int64, plen int64, jumps int64) int64 {
-	if ((off < 0) || (off >= plen) || (jumps > 16)) {
+	if ((off < 12) || (off >= plen) || (jumps > 16)) {
 		return -1
 	} else {
 		b := alAt(pkt, off)
@@ -1046,6 +1047,7 @@ func dnsFmtIpv6Rdata(pkt string, off int64) string {
 }
 
 // Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
+// Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
 // local
 func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int64, acc []string) []string {
 	if (rem <= 0) {
@@ -1053,7 +1055,7 @@ func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int
 	} else {
 		off1 := dnsSkipName(pkt, off, plen, 0)
 		if ((off1 < 0) || (alWrap((off1 + 10)) > plen)) {
-			return reverse(acc)
+			return nil
 		} else {
 			rtype := dnsReadU16(pkt, off1)
 			rclass := dnsReadU16(pkt, alWrap((off1 + 2)))
@@ -1061,7 +1063,7 @@ func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int
 			rdata := alWrap((off1 + 10))
 			next := alWrap((rdata + rdlen))
 			if (next > plen) {
-				return reverse(acc)
+				return nil
 			} else {
 				acc1 := func() any {
 					if ((rclass == 1) && (rtype == 1) && (rdlen == 4) && ((wantQtype == 0) || (wantQtype == 1))) {
@@ -1089,6 +1091,7 @@ func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int
 }
 
 // Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
+// Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
 // local
 func dnsParseResponse(pkt string, expectedTxid int64, wantQtype int64) *DnsParsedResp {
 	plen := alLen(pkt)
@@ -1099,7 +1102,7 @@ func dnsParseResponse(pkt string, expectedTxid int64, wantQtype int64) *DnsParse
 		flags := dnsReadU16(pkt, 2)
 		if ((!(txid == expectedTxid)) || ((flags & 32768) == 0)) {
 			return nil
-		} else if (!((flags & 15) == 0)) {
+		} else if ((!((flags & 15) == 0)) || (!((flags & 512) == 0))) {
 			return alCons(alSym("ok"), nil)
 		} else {
 			qdcount := dnsReadU16(pkt, 4)
@@ -1314,7 +1317,8 @@ func dnsMergeIps(xs []string, ys []string) []string {
 	}
 }
 
-// Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds.
+// Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds,
+// splitting the remaining timeout budget across all remaining servers so failover can proceed.
 // local
 // !caps: !io
 func dnsTryServers(host string, servers []string, deadlineNs int64) []string {
@@ -1325,14 +1329,17 @@ func dnsTryServers(host string, servers []string, deadlineNs int64) []string {
 		if (remNs <= 0) {
 			return nil
 		} else {
-			perMs0 := alWrap(alDiv(alWrap((remNs + 1999999)), 2000000))
+			nsrv := alLen(servers)
+			slots4 := alWrap((nsrv * 2))
+			perMs0 := alWrap(alDiv(alWrap((remNs + alWrap((alWrap((slots4 * 1000000)) - 1)))), alWrap((slots4 * 1000000))))
 			perMs := func() any { if (perMs0 < 1) { return 1 }; return perMs0 }()
 			srv := alHead(servers)
 			ips4 := acrDnsQueryServer(host, srv, 53, 1, perMs)
 			rem2Ns := alWrap((deadlineNs - sysTimeNs()))
+			slots6 := alWrap((slots4 - 1))
 			ips6 := func() any {
 				if (rem2Ns > 0) {
-					m2 := alWrap(alDiv(alWrap((rem2Ns + 999999)), 1000000))
+					m2 := alWrap(alDiv(alWrap((rem2Ns + alWrap((alWrap((slots6 * 1000000)) - 1)))), alWrap((slots6 * 1000000))))
 					t2 := func() any { if (m2 < 1) { return 1 }; return m2 }()
 					return acrDnsQueryServer(host, srv, 53, 28, t2)
 				} else {

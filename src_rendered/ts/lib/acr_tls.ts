@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 195 fns, 2 structs | 39 effectful]
+// [Alien pure view (ts) | 270 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6,6 +6,7 @@
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -79,7 +80,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as acr_net from "./acr_net";
 
 export namespace acr_tls {
-  // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-accept, acr-tls-read, acr-tls-write, acr-tls-close, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-request, acr-https-request-pinned
+  // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-accept, acr-tls-read, acr-tls-write, acr-tls-close, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
   /** Tail-recursive constant-time byte-string comparison helper. */
   // local
@@ -107,6 +108,231 @@ export namespace acr_tls {
   // local
   function numberToString(n: bigint): string {
     return String(n);
+  }
+
+  /** Lowercase one ASCII byte while leaving nonletters unchanged. */
+  // local
+  function asciiLowerByte(c: bigint): bigint {
+    if (((c >= 65n) && (c <= 90n))) {
+      return al_wrap((c + 32n));
+    } else {
+      return c;
+    }
+  }
+
+  /** Compare ASCII DNS names case-insensitively without allocating normalized copies. */
+  // local
+  function dnsEqualLoop(a: string, b: string, i: bigint): boolean {
+    return (
+      (i === al_len(a))
+        ? true
+        : (
+          (asciiLowerByte(al_at(a, i)) === asciiLowerByte(al_at(b, i)))
+            ? dnsEqualLoop(a, b, al_wrap((i + 1n)))
+            : null
+        )
+    );
+  }
+
+  /** Compare complete ASCII DNS names case-insensitively and reject embedded NUL bytes. */
+  // local
+  function dnsEqual(a: string, b: string): boolean {
+    return (
+      (al_len(a) === al_len(b))
+        ? (
+          (bytesFindByte(a, 0n, 0n) < 0n)
+            ? ((bytesFindByte(b, 0n, 0n) < 0n) ? dnsEqualLoop(a, b, 0n) : null)
+            : null
+        )
+        : null
+    );
+  }
+
+  /** Check whether a byte string contains a colon, identifying an IPv6 literal conservatively. */
+  // local
+  function hostnameIpLiteral(s: string): boolean {
+    return (
+      (bytesFindByte(s, 0n, 58n) >= 0n)
+        ? true
+        : (() => {
+          const dot = bytesFindByte(s, 0n, 46n);
+          return (al_bool((dot >= 0n)) && (al_bool((al_at(s, 0n) >= 48n)) && al_bool((al_at(s, 0n) <= 57n))));
+        })()
+    );
+  }
+
+  /** Match one RFC 6125 DNS identity, allowing only a complete leftmost-label wildcard. */
+  // local
+  function hostnamePatternMatch(host: string, pattern: string): boolean {
+    if (((al_len(host) === 0n) ||
+      (al_len(pattern) === 0n) ||
+      (bytesFindByte(host, 0n, 0n) >= 0n) ||
+      (bytesFindByte(pattern, 0n, 0n) >= 0n))) {
+      return null;
+    } else if ((!((al_len(pattern) > 2n) && (al_at(pattern, 0n) === 42n) && (al_at(pattern, 1n) === 46n)))) {
+      return dnsEqual(host, pattern);
+    } else if (al_truthy(hostnameIpLiteral(host))) {
+      return null;
+    } else {
+      const suffix = al_sub(pattern, 1n, al_len(pattern));
+      const dot2 = bytesFindByte(suffix, 1n, 46n);
+      const split = bytesFindByte(host, 0n, 46n);
+      return (
+        (dot2 >= 0n)
+          ? (
+            (split > 0n)
+              ? (
+                (al_wrap((al_len(host) - split)) === al_len(suffix))
+                  ? dnsEqual(al_sub(host, split, al_len(host)), suffix)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    }
+  }
+
+  /** Match a host against SAN identities, falling back to CN only when SAN is absent. */
+  export function acrTlsHostnameMatch(host: string, sanNames: readonly string[], commonName: string, sanPresent: boolean): boolean {
+    if (al_truthy(sanPresent)) {
+      return hostnameAnyMatch(host, sanNames);
+    } else {
+      return hostnamePatternMatch(host, commonName);
+    }
+  }
+
+  /** Match a host against any presented SAN identity. */
+  // local
+  function hostnameAnyMatch(host: string, names: readonly string[]): boolean {
+    return (
+      (!(names === null))
+        ? al_or(hostnamePatternMatch(host, head(names)), () => hostnameAnyMatch(host, tail(names)))
+        : null
+    );
+  }
+
+  /** Decode one Base64 character, returning -1 for whitespace and -2 for invalid input. */
+  // local
+  function base64Value(c: bigint): bigint {
+    if (((c >= 65n) && (c <= 90n))) {
+      return al_wrap((c - 65n));
+    } else if (((c >= 97n) && (c <= 122n))) {
+      return al_wrap((c - 71n));
+    } else if (((c >= 48n) && (c <= 57n))) {
+      return al_wrap((al_wrap((c - 48n)) + 52n));
+    } else if ((c === 43n)) {
+      return 62n;
+    } else if ((c === 47n)) {
+      return 63n;
+    } else if (((c === 9n) || (c === 10n) || (c === 13n) || (c === 32n))) {
+      return -1n;
+    } else {
+      return -2n;
+    }
+  }
+
+  /** Decode strict padded Base64 while ignoring ASCII whitespace. */
+  // local
+  function base64DecodeLoop(s: string, i: bigint, bits: bigint, nbits: bigint, padded: boolean, acc: readonly string[]): string | null {
+    if ((i >= al_len(s))) {
+      if (((nbits >= 6n) ||
+        ((nbits > 0n) && (!((bits & al_wrap((al_wrap((1n << (nbits & 63n))) - 1n))) === 0n))))) {
+        return null;
+      } else {
+        return bytesConcat(reverse(acc));
+      }
+    } else {
+      const c = al_at(s, i);
+      if ((c === 61n)) {
+        return base64PaddingOnly(s, al_wrap((i + 1n)), bits, nbits, acc);
+      } else {
+        const v = base64Value(c);
+        if ((v === -1n)) {
+          return base64DecodeLoop(s, al_wrap((i + 1n)), bits, nbits, padded, acc);
+        } else if (((v < 0n) || al_truthy(padded))) {
+          return null;
+        } else {
+          const next = (al_wrap((bits << 6n)) | v);
+          const count = al_wrap((nbits + 6n));
+          if ((count >= 8n)) {
+            return base64DecodeLoop(s, al_wrap((i + 1n)), next, al_wrap((count - 8n)), null, cons(bytesByte(((next >> (al_wrap((count - 8n)) & 63n)) & 255n)), acc));
+          } else {
+            return base64DecodeLoop(s, al_wrap((i + 1n)), next, count, null, acc);
+          }
+        }
+      }
+    }
+  }
+
+  /** Accept only padding and whitespace after the first Base64 equals sign. */
+  // local
+  function base64PaddingOnly(s: string, i: bigint, bits: bigint, nbits: bigint, acc: readonly string[]): string | null {
+    if ((i >= al_len(s))) {
+      if (((nbits === 0n) ||
+        (nbits >= 6n) ||
+        (!((bits & al_wrap((al_wrap((1n << (nbits & 63n))) - 1n))) === 0n)))) {
+        return null;
+      } else {
+        return bytesConcat(reverse(acc));
+      }
+    } else {
+      const c = al_at(s, i);
+      if (((c === 61n) || (base64Value(c) === -1n))) {
+        return base64PaddingOnly(s, al_wrap((i + 1n)), bits, nbits, acc);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Extract every CERTIFICATE block from a PEM bundle and Base64-decode its DER body. */
+  export function acrTlsParsePem(pem: string): readonly string[] {
+    return pemCertLoop(pem, 0n, null);
+  }
+
+  /** Scan a PEM bundle without accepting unterminated or mislabeled blocks. */
+  // local
+  function pemCertLoop(pem: string, off: bigint, acc: readonly string[]): readonly string[] {
+    const begin = "-----BEGIN CERTIFICATE-----";
+    const finish = "-----END CERTIFICATE-----";
+    const start = stringFind(pem, begin, off);
+    if ((start < 0n)) {
+      return reverse(acc);
+    } else {
+      const body = al_wrap((start + al_len(begin)));
+      const end = stringFind(pem, finish, body);
+      if ((end < 0n)) {
+        return reverse(acc);
+      } else {
+        const der = base64DecodeLoop(al_sub(pem, body, end), 0n, 0n, 0n, null, null);
+        return pemCertLoop(pem, al_wrap((end + al_len(finish))), ((der === null) ? acc : cons(der, acc)));
+      }
+    }
+  }
+
+  /** Load the conventional system CA bundle, preferring Debian-style then Red Hat-style paths. */
+  /** @caps (!fs-ro !try) */
+  export function acrTlsLoadSystemCa(): string {
+    const first = xaTry(
+      (() => {
+        return readFile("/etc/ssl/certs/ca-certificates.crt");
+      })
+    );
+    if (al_eq(al_at(first, 0n), sym("ok"))) {
+      return al_at(first, 1n);
+    } else {
+      const second = xaTry(
+        (() => {
+          return readFile("/etc/pki/tls/certs/ca-bundle.crt");
+        })
+      );
+      if (al_eq(al_at(second, 0n), sym("ok"))) {
+        return al_at(second, 1n);
+      } else {
+        return "";
+      }
+    }
   }
 
   /** Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure. */
@@ -1549,6 +1775,430 @@ export namespace acr_tls {
     }
   }
 
+  /** Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits. */
+  // local
+  function decimalMulByteLoop(s: string, i: bigint, carry: bigint, acc: string): string {
+    if ((i < 0n)) {
+      if ((carry === 0n)) {
+        return acc;
+      } else {
+        return (String(carry) + acc);
+      }
+    } else {
+      const v = al_wrap((al_wrap((al_wrap((al_at(s, i) - 48n)) * 256n)) + carry));
+      const digit = al_mod(v, 10n);
+      return decimalMulByteLoop(s, al_wrap((i - 1n)), al_wrap(al_div(v, 10n)), (bytesByte(al_wrap((48n + digit))) + acc));
+    }
+  }
+
+  /** Decode bytes to a decimal string so arbitrary integers never cross a typed boundary. */
+  // local
+  function beToDecimalLoop(s: string, i: bigint, v: string): string {
+    if ((i >= al_len(s))) {
+      return v;
+    } else {
+      return beToDecimalLoop(s, al_wrap((i + 1n)), decimalMulByteLoop(v, al_wrap((al_len(v) - 1n)), al_at(s, i), ""));
+    }
+  }
+
+  /** Decode an unsigned big-endian value inside its caller, preserving BigInt promotion. */
+  // macro
+  export function beToInt(value: unknown): unknown {
+    return [sym("int"), [sym("be-to-decimal-loop"), value, 0n, "0"]];
+  }
+
+  /** Emit fixed-width bytes while carrying the exact value as a decimal string. */
+  // local
+  function intStringToBeLoop(v: string, n: bigint, acc: readonly string[]): string {
+    if ((n === 0n)) {
+      return bytesConcat(acc);
+    } else {
+      const number = al_int(v);
+      return intStringToBeLoop(String(al_div(number, 256n)), al_wrap((n - 1n)), cons(bytesByte(al_int(al_mod(number, 256n))), acc));
+    }
+  }
+
+  /** Encode an unsigned local exact integer without imposing an i64 function guard. */
+  // macro
+  export function intToBe(value: unknown, count: unknown): unknown {
+    return [sym("int-string-to-be-loop"), [sym("str"), value], count, null];
+  }
+
+  /** Count significant bits while carrying the exact value as decimal text. */
+  // local
+  function intBitLength(v: string, n: bigint): bigint {
+    const number = al_int(v);
+    if ((number === 0n)) {
+      return n;
+    } else {
+      return intBitLength(String(al_div(number, 2n)), al_wrap((n + 1n)));
+    }
+  }
+
+  /** NIST P-256 field prime. */
+  // macro
+  export function p256P(): unknown {
+    return 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
+  }
+
+  /** NIST P-256 subgroup order. */
+  // macro
+  export function p256N(): unknown {
+    return 115792089210356248762697446949407573529996955224135760342422259061068512044369n;
+  }
+
+  /** Reduce a local exact integer to its canonical P-256 field representative. */
+  // macro
+  export function p256Mod(value: unknown): unknown {
+    return [sym("mod"), value, [sym("p256-p")]];
+  }
+
+  /** Binary modular exponentiation with exact state serialized across recursive calls. */
+  // local
+  function modPowLoop(baseStr: string, expStr: string, mStr: string, accStr: string): string {
+    const base = al_int(baseStr);
+    const exp = al_int(expStr);
+    const m = al_int(mStr);
+    const acc = al_int(accStr);
+    if ((exp === 0n)) {
+      return accStr;
+    } else {
+      return modPowLoop(String(al_mod((base * base), m)), String(al_div(exp, 2n)), mStr, String(((al_mod(exp, 2n) === 1n) ? al_mod((acc * base), m) : acc)));
+    }
+  }
+
+  /** Raise a value modulo m without applying an i64 guard to exact operands. */
+  // macro
+  export function modPow(base: unknown, exp: unknown, modulus: unknown): unknown {
+    return [sym("int"), [sym("mod-pow-loop"), [sym("str"), [sym("mod"), base, modulus]], [sym("str"), exp], [sym("str"), modulus], "1"]];
+  }
+
+  /** Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields. */
+  export interface P256Point {
+    readonly x: string;
+    readonly y: string;
+    readonly z: string;
+  }
+
+  /** Read a serialized Jacobian x coordinate as a local exact integer. */
+  // macro
+  export function p256X(point: unknown): unknown {
+    return [sym("int"), [sym("p256point-x"), point]];
+  }
+
+  /** Read a serialized Jacobian y coordinate as a local exact integer. */
+  // macro
+  export function p256Y(point: unknown): unknown {
+    return [sym("int"), [sym("p256point-y"), point]];
+  }
+
+  /** Read a serialized Jacobian z coordinate as a local exact integer. */
+  // macro
+  export function p256Z(point: unknown): unknown {
+    return [sym("int"), [sym("p256point-z"), point]];
+  }
+
+  /** Return the P-256 identity point. */
+  // local
+  function p256Infinity(): P256Point {
+    return makeP256point("0", "1", "0");
+  }
+
+  /** Double a Jacobian point using the a=-3 formulas from SEC 1. */
+  // local
+  function p256Double(p: P256Point): P256Point {
+    if (((p256Z(p) === 0n) || (p256Y(p) === 0n))) {
+      return p256Infinity();
+    } else {
+      const x = p256X(p);
+      const y = p256Y(p);
+      const z = p256Z(p);
+      const yy = p256Mod((y * y));
+      const yyyy = p256Mod((yy * yy));
+      const zz = p256Mod((z * z));
+      const s = p256Mod((4n * (x * yy)));
+      const m = p256Mod((3n * (p256Mod((x - zz)) * p256Mod((x + zz)))));
+      const nx = p256Mod(((m * m) - (2n * s)));
+      const ny = p256Mod(((m * p256Mod((s - nx))) - (8n * yyyy)));
+      const nz = p256Mod((2n * (y * z)));
+      return makeP256point(String(nx), String(ny), String(nz));
+    }
+  }
+
+  /** Add two Jacobian points, handling identity, equality and opposite points explicitly. */
+  // local
+  function p256Add(p: P256Point, q: P256Point): P256Point {
+    if ((p256Z(p) === 0n)) {
+      return q;
+    } else if ((p256Z(q) === 0n)) {
+      return p;
+    } else {
+      const z1z1 = p256Mod((p256Z(p) * p256Z(p)));
+      const z2z2 = p256Mod((p256Z(q) * p256Z(q)));
+      const u1 = p256Mod((p256X(p) * z2z2));
+      const u2 = p256Mod((p256X(q) * z1z1));
+      const s1 = p256Mod((p256Y(p) * (p256Z(q) * z2z2)));
+      const s2 = p256Mod((p256Y(q) * (p256Z(p) * z1z1)));
+      if ((u1 === u2)) {
+        if ((s1 === s2)) {
+          return p256Double(p);
+        } else {
+          return p256Infinity();
+        }
+      } else {
+        const h = p256Mod((u2 - u1));
+        const r = p256Mod((s2 - s1));
+        const hh = p256Mod((h * h));
+        const hhh = p256Mod((h * hh));
+        const v = p256Mod((u1 * hh));
+        const nx = p256Mod((((r * r) - hhh) - (2n * v)));
+        const ny = p256Mod(((r * p256Mod((v - nx))) - (s1 * hhh)));
+        const nz = p256Mod((h * (p256Z(p) * p256Z(q))));
+        return makeP256point(String(nx), String(ny), String(nz));
+      }
+    }
+  }
+
+  /** Multiply a public P-256 point with double-and-add using a serialized scalar. */
+  // local
+  function p256MulLoop(kStr: string, p: P256Point, acc: P256Point): P256Point {
+    const k = al_int(kStr);
+    if ((k === 0n)) {
+      return acc;
+    } else {
+      return p256MulLoop(String(al_div(k, 2n)), p256Double(p), ((al_mod(k, 2n) === 1n) ? p256Add(acc, p) : acc));
+    }
+  }
+
+  /** Multiply a P-256 point by a local exact scalar. */
+  // macro
+  export function p256Mul(scalar: unknown, point: unknown): unknown {
+    return [sym("p256-mul-loop"), [sym("str"), scalar], point, [sym("p256-infinity")]];
+  }
+
+  /** Convert a non-infinity Jacobian x coordinate to serialized affine form. */
+  // local
+  function p256AffineX(p: P256Point): string {
+    const zi = modPow(p256Z(p), (p256P() - 2n), p256P());
+    const zi2 = p256Mod((zi * zi));
+    return String(p256Mod((p256X(p) * zi2)));
+  }
+
+  /** Validate and decode an uncompressed SEC1 P-256 public point. */
+  // local
+  function p256DecodePublic(wire: string): P256Point | null {
+    if (((!(al_len(wire) === 65n)) || (!(al_at(wire, 0n) === 4n)))) {
+      return null;
+    } else {
+      const x = beToInt(al_sub(wire, 1n, 33n));
+      const y = beToInt(al_sub(wire, 33n, 65n));
+      if (((x >= p256P()) ||
+        (y >= p256P()) ||
+        (!(p256Mod((y * y)) === p256Mod(((((x * x) * x) - (3n * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291n)))))) {
+        return null;
+      } else {
+        return makeP256point(String(x), String(y), "1");
+      }
+    }
+  }
+
+  /** Parse one canonical positive DER INTEGER and return its value and next offset. */
+  // local
+  function derPositiveInteger(s: string, off: bigint, end: bigint): [string, bigint] | null {
+    if (((al_wrap((off + 2n)) > end) || (!(al_at(s, off) === 2n)))) {
+      return null;
+    } else {
+      const n = al_at(s, al_wrap((off + 1n)));
+      const start = al_wrap((off + 2n));
+      const next = al_wrap((start + n));
+      if (((n === 0n) ||
+        (n >= 128n) ||
+        (next > end) ||
+        (!((al_at(s, start) & 128n) === 0n)) ||
+        ((n > 1n) && (al_at(s, start) === 0n) && ((al_at(s, al_wrap((start + 1n))) & 128n) === 0n)))) {
+        return null;
+      } else {
+        return cons(String(beToInt(al_sub(s, start, next))), next);
+      }
+    }
+  }
+
+  /** Parse a strict ECDSA-Sig-Value SEQUENCE containing exactly canonical r and s. */
+  // local
+  function ecdsaDerRs(sig: string): [string, string] | null {
+    if (((al_len(sig) < 6n) ||
+      (!(al_at(sig, 0n) === 48n)) ||
+      (!(al_at(sig, 1n) === al_wrap((al_len(sig) - 2n)))) ||
+      (al_len(sig) >= 128n))) {
+      return null;
+    } else {
+      const r = derPositiveInteger(sig, 2n, al_len(sig));
+      if ((r === null)) {
+        return null;
+      } else {
+        const s = derPositiveInteger(sig, tail(r), al_len(sig));
+        if (((s === null) || (!(tail(s) === al_len(sig))))) {
+          return null;
+        } else {
+          return cons(head(r), head(s));
+        }
+      }
+    }
+  }
+
+  /** Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation. */
+  export function ecdsaP256Verify(publicKey: string, msg: string, signature: string): boolean {
+    const q = p256DecodePublic(publicKey);
+    const rs = ecdsaDerRs(signature);
+    if (((q === null) || (rs === null))) {
+      return null;
+    } else {
+      const r = al_int(head(rs));
+      const s = al_int(tail(rs));
+      if (((r <= 0n) || (r >= p256N()) || (s <= 0n) || (s >= p256N()))) {
+        return null;
+      } else {
+        const w = modPow(s, (p256N() - 2n), p256N());
+        const z = beToInt(sha256(msg));
+        const u1 = al_mod((z * w), p256N());
+        const u2 = al_mod((r * w), p256N());
+        const g = makeP256point(
+          "48439561293906451759052585252797914202762949526041747995844080717082404635286",
+          "36134250956749795798585127919587881956611106672985015071877198253568414405109",
+          "1"
+        );
+        const rpoint = p256Add(p256Mul(u1, g), p256Mul(u2, q));
+        return (
+          al_bool((!(p256Z(rpoint) === 0n))) &&
+          al_bool((al_mod(al_int(p256AffineX(rpoint)), p256N()) === r))
+        );
+      }
+    }
+  }
+
+  /** Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced. */
+  // local
+  function mgf1Loop(seed: string, maskLen: bigint, counter: bigint, acc: string): string {
+    if ((al_len(acc) >= maskLen)) {
+      return al_sub(acc, 0n, maskLen);
+    } else {
+      return mgf1Loop(seed, maskLen, al_wrap((counter + 1n)), (acc + sha256((seed + bytesU32Be(counter)))));
+    }
+  }
+
+  /** MGF1 with SHA-256. */
+  // local
+  function mgf1Sha256(seed: string, maskLen: bigint): string {
+    return mgf1Loop(seed, maskLen, 0n, "");
+  }
+
+  /** Require a run of zero bytes followed by the PSS 0x01 delimiter. */
+  // local
+  function pssDbPrefixOk(db: string, i: bigint, one: bigint): boolean {
+    if ((i === one)) {
+      return al_bool((al_at(db, i) === 1n));
+    } else if ((!(al_at(db, i) === 0n))) {
+      return null;
+    } else {
+      return pssDbPrefixOk(db, al_wrap((i + 1n)), one);
+    }
+  }
+
+  /** Recover a fixed-width RSA encoded message after checking signature range. */
+  // local
+  function rsaRecover(modulus: string, exponent: bigint, signature: string): string | null {
+    const n = beToInt(modulus);
+    const s = beToInt(signature);
+    const k = al_len(modulus);
+    if (((k < 256n) ||
+      (k > 512n) ||
+      (!(al_len(signature) === k)) ||
+      (exponent <= 1n) ||
+      ((exponent & 1n) === 0n) ||
+      (s >= n) ||
+      (n === 0n) ||
+      (al_mod(n, 2n) === 0n) ||
+      (!((al_at(modulus, 0n) & 128n) === 128n)))) {
+      return null;
+    } else {
+      return intToBe(modPow(s, exponent, n), k);
+    }
+  }
+
+  /** Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt. */
+  export function rsaPssSha256Verify(modulus: string, exponent: bigint, msg: string, signature: string): boolean {
+    const em = rsaRecover(modulus, exponent, signature);
+    if ((em === null)) {
+      return null;
+    } else {
+      const emLen = al_len(em);
+      const emBits = al_wrap((intBitLength(beToDecimalLoop(modulus, 0n, "0"), 0n) - 1n));
+      const unused = al_wrap((al_wrap((emLen * 8n)) - emBits));
+      const dbLen = al_wrap((emLen - 33n));
+      if (((dbLen <= 32n) ||
+        (unused < 1n) ||
+        (unused > 8n) ||
+        (!(al_at(em, al_wrap((emLen - 1n))) === 188n)))) {
+        return null;
+      } else {
+        const masked = al_sub(em, 0n, dbLen);
+        const h = al_sub(em, dbLen, al_wrap((emLen - 1n)));
+        const mask = mgf1Sha256(h, dbLen);
+        const db0 = bytesXor(masked, mask);
+        const topMask = (255n >> (unused & 63n));
+        const db = (bytesByte((al_at(db0, 0n) & topMask)) + al_sub(db0, 1n, dbLen));
+        const one = al_wrap((dbLen - 33n));
+        const salt = al_sub(db, al_wrap((dbLen - 32n)), dbLen);
+        const hp = sha256((zeroBytes(8n) + sha256(msg) + salt));
+        return (
+          ((al_at(masked, 0n) & (topMask ^ 255n)) === 0n)
+            ? (al_truthy(pssDbPrefixOk(db, 0n, one)) ? bytesCtEq(h, hp) : null)
+            : null
+        );
+      }
+    }
+  }
+
+  /** Verify the exact SHA-256 DigestInfo tail of an EMSA-PKCS1-v1_5 block. */
+  export function rsaPkcs1Sha256Verify(modulus: string, exponent: bigint, msg: string, signature: string): boolean {
+    const em = rsaRecover(modulus, exponent, signature);
+    const prefix = (bytesByte(48n) + bytesByte(49n) + bytesByte(48n) + bytesByte(13n) + bytesByte(6n) + bytesByte(9n) + bytesByte(96n) + bytesByte(134n) + bytesByte(72n) + bytesByte(1n) + bytesByte(101n) + bytesByte(3n) + bytesByte(4n) + bytesByte(2n) + bytesByte(1n) + bytesByte(5n) + bytesByte(0n) + bytesByte(4n) + bytesByte(32n));
+    if ((em === null)) {
+      return null;
+    } else {
+      const tail_2 = (prefix + sha256(msg));
+      const sep = al_wrap((al_len(em) - al_len(tail_2)));
+      const psEnd = al_wrap((sep - 1n));
+      return (
+        (psEnd >= 10n)
+          ? (
+            (al_at(em, 0n) === 0n)
+              ? (
+                (al_at(em, 1n) === 1n)
+                  ? (
+                    al_truthy(rsaPkcsPaddingOk(em, 2n, psEnd))
+                      ? ((al_at(em, psEnd) === 0n) ? bytesCtEq(al_sub(em, sep, al_len(em)), tail_2) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    }
+  }
+
+  /** Check every PKCS1 v1.5 padding byte is 0xff. */
+  // local
+  function rsaPkcsPaddingOk(em: string, i: bigint, end: bigint): boolean {
+    return (
+      (i >= end)
+        ? true
+        : ((al_at(em, i) === 255n) ? rsaPkcsPaddingOk(em, al_wrap((i + 1n)), end) : null)
+    );
+  }
+
   /** DER encode length. */
   // local
   function derLength(n: bigint): string {
@@ -1750,14 +2400,18 @@ export namespace acr_tls {
     }
   }
 
-  /** Authenticate and decode one encrypted record, including its exact wire header. */
+  /**
+   * Authenticate and decode one encrypted record, including its exact wire header.
+   * Accepts RFC 8446 §5.2/§5.4 padded TLSInnerPlaintext up to 16624 bytes (16640 - 16-byte tag);
+   * tls-strip-inner enforces that unpadded content length is at most 16384 bytes.
+   */
   // local
   function tlsDecryptRecord(rec: TLSRecord, key: string, iv: string, seq: Word64): [bigint, string] | null {
     if (((!(al_at(rec, 0n) === 23n)) || (!al_truthy(tlsSeqOk(seq))))) {
       return null;
     } else {
       const inner = aeadDecrypt(key, tlsNonce(iv, seq), al_at(rec, 1n), al_at(rec, 2n));
-      if (((inner === null) || (al_len(inner) > 16385n))) {
+      if (((inner === null) || (al_len(inner) > 16624n))) {
         return null;
       } else {
         return tlsStripInner(inner, al_wrap((al_len(inner) - 1n)));
@@ -1771,7 +2425,10 @@ export namespace acr_tls {
     return (al_bool((al_at(rec, 0n) === 20n)) && al_bool((al_at(al_at(rec, 2n), 0n) === 1n)));
   }
 
-  /** Read one handshake fragment under the current traffic keys (empty key means plaintext). */
+  /**
+   * Read one handshake fragment under the current traffic keys (empty key means plaintext).
+   * When allow-ccs is true, consumes at most one RFC 8446 middlebox compatibility CCS record.
+   */
   // local
   /** @caps !io */
   function tlsReadHsFragment(fd: bigint, timeoutMs: bigint, key: string, iv: string, seq: Word64, allowCcs: boolean): [Word64, string] | null {
@@ -1779,7 +2436,7 @@ export namespace acr_tls {
     if ((rec === null)) {
       return null;
     } else if ((al_truthy(allowCcs) && al_truthy(tlsDummyCcs(rec)))) {
-      return tlsReadHsFragment(fd, timeoutMs, key, iv, seq, allowCcs);
+      return tlsReadHsFragment(fd, timeoutMs, key, iv, seq, null);
     } else if (al_equal(key, "")) {
       if ((al_at(rec, 0n) === 22n)) {
         return cons(seq, al_at(rec, 2n));
@@ -1796,11 +2453,14 @@ export namespace acr_tls {
     }
   }
 
-  /** Gather a known-length handshake body, copying all fragments only once at completion. */
+  /**
+   * Gather a known-length handshake body, copying all fragments only once at completion.
+   * Disallows interleaved CCS records mid-message.
+   */
   // local
   /** @caps !io */
-  function tlsGatherHs(fd: bigint, timeoutMs: bigint, key: string, iv: string, seq: Word64, want: bigint, acc: readonly string[], allowCcs: boolean): TLSHandshake | null {
-    const part = tlsReadHsFragment(fd, timeoutMs, key, iv, seq, allowCcs);
+  function tlsGatherHs(fd: bigint, timeoutMs: bigint, key: string, iv: string, seq: Word64, want: bigint, acc: readonly string[]): TLSHandshake | null {
+    const part = tlsReadHsFragment(fd, timeoutMs, key, iv, seq, null);
     if ((part === null)) {
       return null;
     } else {
@@ -1808,14 +2468,17 @@ export namespace acr_tls {
       const body = tail(part);
       const n = al_len(body);
       if ((n < want)) {
-        return tlsGatherHs(fd, timeoutMs, key, iv, seq_2, al_wrap((want - n)), cons(body, acc), allowCcs);
+        return tlsGatherHs(fd, timeoutMs, key, iv, seq_2, al_wrap((want - n)), cons(body, acc));
       } else {
         return [bytesConcat(reverse(cons(al_sub(body, 0n, want), acc))), al_sub(body, want, n), seq_2];
       }
     }
   }
 
-  /** Reassemble one expected message across record boundaries, with a 256 KiB message cap. */
+  /**
+   * Reassemble one expected message across record boundaries, with a 256 KiB message cap.
+   * Only allows a single dummy CCS before the first byte of the expected message.
+   */
   // local
   /** @caps !io */
   function tlsReadHs(fd: bigint, timeoutMs: bigint, key: string, iv: string, seq: Word64, buf: string, expectedType: bigint, allowCcs: boolean): TLSHandshake | null {
@@ -1823,11 +2486,11 @@ export namespace acr_tls {
     if (((n > 0n) && (!(al_at(buf, 0n) === expectedType)))) {
       return null;
     } else if ((n < 4n)) {
-      const part = tlsReadHsFragment(fd, timeoutMs, key, iv, seq, allowCcs);
+      const part = tlsReadHsFragment(fd, timeoutMs, key, iv, seq, (al_truthy(allowCcs) ? al_bool((n === 0n)) : null));
       if ((part === null)) {
         return null;
       } else {
-        return tlsReadHs(fd, timeoutMs, key, iv, head(part), (buf + tail(part)), expectedType, allowCcs);
+        return tlsReadHs(fd, timeoutMs, key, iv, head(part), (buf + tail(part)), expectedType, null);
       }
     } else {
       const end = al_wrap((4n + u24BeAt(buf, 1n)));
@@ -1836,7 +2499,7 @@ export namespace acr_tls {
       } else if ((n >= end)) {
         return [al_sub(buf, 0n, end), al_sub(buf, end, n), seq];
       } else {
-        return tlsGatherHs(fd, timeoutMs, key, iv, seq, al_wrap((end - n)), [buf], allowCcs);
+        return tlsGatherHs(fd, timeoutMs, key, iv, seq, al_wrap((end - n)), [buf]);
       }
     }
   }
@@ -1878,15 +2541,14 @@ export namespace acr_tls {
 
   /** Build ClientHello handshake message. */
   // local
-  function tlsBuildClientHello(random: string, pubKey: string): string {
+  function tlsBuildClientHello(random: string, pubKey: string, sniHost: string): string {
     const ciphers = (bytesU16Be(2n) + bytesByte(19n) + bytesByte(3n));
     const comp = (bytesByte(1n) + bytesByte(0n));
     const extVer = (bytesU16Be(43n) + bytesU16Be(3n) + bytesByte(2n) + bytesByte(3n) + bytesByte(4n));
     const extGrp = (bytesU16Be(10n) + bytesU16Be(4n) + bytesU16Be(2n) + bytesU16Be(29n));
-    const extSig = (bytesU16Be(13n) + bytesU16Be(4n) + bytesU16Be(2n) + bytesByte(8n) + bytesByte(7n));
+    const extSig = (bytesU16Be(13n) + bytesU16Be(8n) + bytesU16Be(6n) + bytesByte(8n) + bytesByte(7n) + bytesByte(4n) + bytesByte(3n) + bytesByte(8n) + bytesByte(4n));
     const ke = (bytesU16Be(29n) + bytesU16Be(32n) + pubKey);
     const extKs = (bytesU16Be(51n) + bytesU16Be(al_wrap((2n + al_len(ke)))) + bytesU16Be(al_len(ke)) + ke);
-    const sniHost = "localhost";
     const sniE = (bytesByte(0n) + bytesU16Be(al_len(sniHost)) + sniHost);
     const extSni = (bytesU16Be(0n) + bytesU16Be(al_wrap((2n + al_len(sniE)))) + bytesU16Be(al_len(sniE)) + sniE);
     const exts = (extSni + extVer + extGrp + extSig + extKs);
@@ -2033,14 +2695,70 @@ export namespace acr_tls {
     }
   }
 
-  /** Require the offered TLS version, cipher and group; this client sent an empty legacy session ID. */
+  /** RFC 8446 §4.1.3 HelloRetryRequest magic random value (SHA-256 of "HelloRetryRequest"). */
+  // local
+  function tlsHrrRandom(): string {
+    return bytesConcat(
+      [
+        bytesByte(207n),
+        bytesByte(33n),
+        bytesByte(173n),
+        bytesByte(116n),
+        bytesByte(229n),
+        bytesByte(154n),
+        bytesByte(97n),
+        bytesByte(17n),
+        bytesByte(190n),
+        bytesByte(29n),
+        bytesByte(140n),
+        bytesByte(2n),
+        bytesByte(30n),
+        bytesByte(101n),
+        bytesByte(184n),
+        bytesByte(145n),
+        bytesByte(194n),
+        bytesByte(162n),
+        bytesByte(17n),
+        bytesByte(22n),
+        bytesByte(122n),
+        bytesByte(187n),
+        bytesByte(140n),
+        bytesByte(94n),
+        bytesByte(7n),
+        bytesByte(158n),
+        bytesByte(9n),
+        bytesByte(226n),
+        bytesByte(200n),
+        bytesByte(168n),
+        bytesByte(51n),
+        bytesByte(156n)
+      ]
+    );
+  }
+
+  /** Reject ServerHello randoms carrying the HelloRetryRequest magic or TLS 1.2/1.1 downgrade sentinels. */
+  // local
+  function tlsShRandomOk(sh: string): boolean {
+    const rand = al_sub(sh, 6n, 38n);
+    const tail8 = al_sub(sh, 30n, 38n);
+    return (
+      al_bool((!(al_equal(rand, tlsHrrRandom())))) &&
+      (
+        al_bool((!(al_equal(tail8, ("DOWNGRD" + bytesByte(1n)))))) &&
+        al_bool((!(al_equal(tail8, ("DOWNGRD" + bytesByte(0n))))))
+      )
+    );
+  }
+
+  /** Require the offered TLS version, cipher, group, and valid random; this client sent an empty legacy session ID. */
   // local
   function tlsParseServerHello(sh: string): string | null {
     if (((al_len(sh) < 44n) ||
       (!(u16BeAt(sh, 4n) === 771n)) ||
       (!(al_at(sh, 38n) === 0n)) ||
       (!(u16BeAt(sh, 39n) === 4867n)) ||
-      (!(al_at(sh, 41n) === 0n)))) {
+      (!(al_at(sh, 41n) === 0n)) ||
+      (!al_truthy(tlsShRandomOk(sh))))) {
       return null;
     } else {
       const ext = tlsExtAt(sh, 42n);
@@ -2163,16 +2881,16 @@ export namespace acr_tls {
   /** Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys. */
   // local
   /** @caps (!io !fs-ro) */
-  function tlsConnectImpl(host: string, port: bigint, pinPub: string, timeoutMs: bigint): TLSConnection | null {
+  function tlsConnectImpl(host: string, port: bigint, sni: string, pinPub: string, caPem: string, timeoutMs: bigint): TLSConnection | null {
     const fd = acrTcpConnect(host, port, timeoutMs);
     if ((fd === null)) {
       return null;
     } else {
       const priv = random32();
       const pub = x25519Base(priv);
-      const ch = tlsBuildClientHello(random32(), pub);
+      const ch = tlsBuildClientHello(random32(), pub, sni);
       const wr = tlsWriteRecord(fd, 22n, ch);
-      const rec = ((wr === null) ? null : tlsReadHs(fd, timeoutMs, "", "", tlsSeqZero(), "", 2n, true));
+      const rec = ((wr === null) ? null : tlsReadHs(fd, timeoutMs, "", "", tlsSeqZero(), "", 2n, null));
       if (((rec === null) || (!(al_equal(al_at(rec, 1n), ""))))) {
         return tlsAbort(fd);
       } else {
@@ -2184,7 +2902,7 @@ export namespace acr_tls {
         } else {
           const tr = (ch + sh);
           const hk = tls13DeriveHsSecrets(shared, sha256(tr));
-          return tlsClientProcessHs(fd, hk, tr, pinPub, timeoutMs);
+          return tlsClientProcessHs(fd, hk, tr, pinPub, caPem, sni, timeoutMs);
         }
       }
     }
@@ -2199,7 +2917,7 @@ export namespace acr_tls {
     if ((!(al_len(expectedPub) === 32n))) {
       return null;
     } else {
-      return tlsConnectImpl(host, port, expectedPub, timeoutMs);
+      return tlsConnectImpl(host, port, host, expectedPub, "", timeoutMs);
     }
   }
 
@@ -2209,7 +2927,14 @@ export namespace acr_tls {
    */
   /** @caps (!io !fs-ro) */
   export function acrTlsConnect(host: string, port: bigint, timeoutMs: bigint): TLSConnection | null {
-    return tlsConnectImpl(host, port, "", timeoutMs);
+    return tlsConnectImpl(host, port, host, "", "", timeoutMs);
+  }
+
+  /** Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation. */
+  /** @caps (!io !fs-ro) */
+  export function acrTlsConnectCa(host: string, port: bigint, sni: string, caPemOrPath: string): TLSConnection | null {
+    const pem = x509LoadCaArgument(caPemOrPath);
+    return tlsConnectImpl(host, port, sni, "", pem, 15000n);
   }
 
   /** Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil. */
@@ -2235,7 +2960,7 @@ export namespace acr_tls {
           const vlen = al_at(buf, al_wrap((off + 2n)));
           const vstart = al_wrap((off + 3n));
           const vend = al_wrap((vstart + vlen));
-          if ((vend > end)) {
+          if (((vlen < 128n) || (vend > end))) {
             return null;
           } else {
             return [tag, vstart, vend, vend];
@@ -2248,7 +2973,7 @@ export namespace acr_tls {
           const vlen = (al_wrap((al_at(buf, al_wrap((off + 2n))) << 8n)) | al_at(buf, al_wrap((off + 3n))));
           const vstart = al_wrap((off + 4n));
           const vend = al_wrap((vstart + vlen));
-          if ((vend > end)) {
+          if (((vlen < 256n) || (vend > end))) {
             return null;
           } else {
             return [tag, vstart, vend, vend];
@@ -2271,6 +2996,575 @@ export namespace acr_tls {
         return -1n;
       } else {
         return derSkipN(buf, nth(3n, tlv), end, al_wrap((n - 1n)));
+      }
+    }
+  }
+
+  /** Public-key material decoded from SubjectPublicKeyInfo. */
+  export interface X509PublicKey {
+    readonly kind: string;
+    readonly key: string;
+    readonly exponent: bigint;
+  }
+
+  /** Parsed extension state accumulated while walking an Extensions sequence. */
+  export interface X509Extensions {
+    readonly sanNames: readonly string[];
+    readonly sanPresent: boolean;
+    readonly isCa: boolean;
+    readonly pathLen: bigint;
+    readonly keyUsagePresent: boolean;
+    readonly keyCertSign: boolean;
+  }
+
+  /** Parsed certificate fields required by path and endpoint validation. */
+  export interface X509Certificate {
+    readonly der: string;
+    readonly tbs: string;
+    readonly sigAlg: string;
+    readonly signature: string;
+    readonly issuer: string;
+    readonly subject: string;
+    readonly notBefore: bigint;
+    readonly notAfter: bigint;
+    readonly commonName: string;
+    readonly sanNames: readonly string[];
+    readonly sanPresent: boolean;
+    readonly isCa: boolean;
+    readonly pathLen: bigint;
+    readonly keyUsagePresent: boolean;
+    readonly keyCertSign: boolean;
+    readonly publicKey: X509PublicKey;
+  }
+
+  /** Compare an OID value against its compact DER value octets. */
+  // local
+  function derOidEqual(buf: string, tlv: readonly bigint[], value: string): boolean {
+    return (al_bool((nth(0n, tlv) === 6n)) && al_equal(al_sub(buf, nth(1n, tlv), nth(2n, tlv)), value));
+  }
+
+  /** Map supported X.509 signature OIDs to internal names. */
+  // local
+  function x509SignatureKind(buf: string, alg: readonly bigint[]): string | null {
+    const oid = derReadTlv(buf, nth(1n, alg), nth(2n, alg));
+    if ((oid === null)) {
+      return null;
+    } else {
+      const v = al_sub(buf, nth(1n, oid), nth(2n, oid));
+      if (al_equal(v, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
+        return sym("ed25519");
+      } else if (al_equal(v, (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(206n) + bytesByte(61n) + bytesByte(4n) + bytesByte(3n) + bytesByte(2n)))) {
+        return sym("ecdsa-sha256");
+      } else if (al_equal(v, (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(134n) + bytesByte(247n) + bytesByte(13n) + bytesByte(1n) + bytesByte(1n) + bytesByte(11n)))) {
+        return sym("rsa-sha256");
+      } else if (al_equal(v, (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(134n) + bytesByte(247n) + bytesByte(13n) + bytesByte(1n) + bytesByte(1n) + bytesByte(10n)))) {
+        return sym("rsa-pss-sha256");
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Read a small nonnegative DER INTEGER, rejecting values outside fixnum range. */
+  // local
+  function derSmallUintLoop(buf: string, off: bigint, end: bigint, v: bigint): bigint | null {
+    if ((off === end)) {
+      return v;
+    } else if ((v > 4503599627370495n)) {
+      return null;
+    } else {
+      return derSmallUintLoop(buf, al_wrap((off + 1n)), end, al_wrap((al_wrap((v * 256n)) + al_at(buf, off))));
+    }
+  }
+
+  /** Decode one canonical DER INTEGER used for exponents and path lengths. */
+  // local
+  function derUnsignedValue(buf: string, tlv: readonly bigint[]): bigint | null {
+    const start = nth(1n, tlv);
+    const end = nth(2n, tlv);
+    const n = al_wrap((end - start));
+    if (((!(nth(0n, tlv) === 2n)) ||
+      (n === 0n) ||
+      (!((al_at(buf, start) & 128n) === 0n)) ||
+      ((n > 1n) && (al_at(buf, start) === 0n) && ((al_at(buf, al_wrap((start + 1n))) & 128n) === 0n)))) {
+      return null;
+    } else {
+      return derSmallUintLoop(buf, start, end, 0n);
+    }
+  }
+
+  /** Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo. */
+  // local
+  function x509ParseSpki(buf: string, spki: readonly bigint[]): X509PublicKey | null {
+    const alg = derReadTlv(buf, nth(1n, spki), nth(2n, spki));
+    const bits = ((alg === null) ? null : derReadTlv(buf, nth(3n, alg), nth(2n, spki)));
+    if (((alg === null) ||
+      (bits === null) ||
+      (!(nth(0n, alg) === 48n)) ||
+      (!(nth(0n, bits) === 3n)) ||
+      (!(al_at(buf, nth(1n, bits)) === 0n)) ||
+      (!(nth(3n, bits) === nth(2n, spki))))) {
+      return null;
+    } else {
+      const oid = derReadTlv(buf, nth(1n, alg), nth(2n, alg));
+      const key = al_sub(buf, al_wrap((nth(1n, bits) + 1n)), nth(2n, bits));
+      if ((oid === null)) {
+        return null;
+      } else {
+        const ov = al_sub(buf, nth(1n, oid), nth(2n, oid));
+        if (al_equal(ov, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
+          if (((al_len(key) === 32n) && (nth(3n, oid) === nth(2n, alg)))) {
+            return makeX509publickey(sym("ed25519"), key, 0n);
+          } else {
+            return null;
+          }
+        } else if (al_equal(ov, (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(206n) + bytesByte(61n) + bytesByte(2n) + bytesByte(1n)))) {
+          const curve = derReadTlv(buf, nth(3n, oid), nth(2n, alg));
+          if (((!(curve === null)) &&
+            al_truthy(derOidEqual(buf, curve, (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(206n) + bytesByte(61n) + bytesByte(3n) + bytesByte(1n) + bytesByte(7n)))) &&
+            (!(p256DecodePublic(key) === null)))) {
+            return makeX509publickey(sym("p256"), key, 0n);
+          } else {
+            return null;
+          }
+        } else if (al_equal(ov, (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(134n) + bytesByte(247n) + bytesByte(13n) + bytesByte(1n) + bytesByte(1n) + bytesByte(1n)))) {
+          return x509ParseRsaKey(key);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+
+  /** Decode the RSAPublicKey SEQUENCE nested in an RSA SPKI bit string. */
+  // local
+  function x509ParseRsaKey(wire: string): X509PublicKey | null {
+    const seq = derReadTlv(wire, 0n, al_len(wire));
+    if (((seq === null) || (!(nth(0n, seq) === 48n)) || (!(nth(3n, seq) === al_len(wire))))) {
+      return null;
+    } else {
+      const nt = derReadTlv(wire, nth(1n, seq), nth(2n, seq));
+      const et = ((nt === null) ? null : derReadTlv(wire, nth(3n, nt), nth(2n, seq)));
+      if (((nt === null) || (et === null) || (!(nth(3n, et) === nth(2n, seq))))) {
+        return null;
+      } else {
+        const e = derUnsignedValue(wire, et);
+        const nStart = nth(1n, nt);
+        const nStart_2 = (((nth(2n, nt) > nStart) && (al_at(wire, nStart) === 0n)) ? al_wrap((nStart + 1n)) : nStart);
+        const nLen = al_wrap((nth(2n, nt) - nStart_2));
+        if (((e === null) ||
+          (!(nth(0n, nt) === 2n)) ||
+          (nth(1n, nt) === nth(2n, nt)) ||
+          (!(al_at(wire, nth(1n, nt)) === 0n)) ||
+          (!((al_at(wire, nStart_2) & 128n) === 128n)) ||
+          (al_wrap((nth(2n, nt) - nth(1n, nt))) === 1n) ||
+          ((al_at(wire, al_wrap((nth(1n, nt) + 1n))) & 128n) === 0n) ||
+          (nLen < 256n) ||
+          (nLen > 512n) ||
+          (e <= 1n) ||
+          ((e & 1n) === 0n))) {
+          return null;
+        } else {
+          return makeX509publickey(sym("rsa"), al_sub(wire, nStart_2, nth(2n, nt)), e);
+        }
+      }
+    }
+  }
+
+  /** Parse two decimal digits at a fixed offset, returning -1 on malformed input. */
+  // local
+  function decimal2(s: string, off: bigint): bigint {
+    if (((al_wrap((off + 2n)) > al_len(s)) ||
+      (al_at(s, off) < 48n) ||
+      (al_at(s, off) > 57n) ||
+      (al_at(s, al_wrap((off + 1n))) < 48n) ||
+      (al_at(s, al_wrap((off + 1n))) > 57n))) {
+      return -1n;
+    } else {
+      return al_wrap((al_wrap((al_wrap((al_at(s, off) - 48n)) * 10n)) + al_wrap((al_at(s, al_wrap((off + 1n))) - 48n))));
+    }
+  }
+
+  /** Gregorian leap-year predicate. */
+  // local
+  function leapYear(year: bigint): boolean {
+    return (
+      al_bool((al_mod(year, 400n) === 0n)) ||
+      (al_bool((!(al_mod(year, 100n) === 0n))) && al_bool((al_mod(year, 4n) === 0n)))
+    );
+  }
+
+  /** Count complete days before a year from the Unix epoch. */
+  // local
+  function daysBeforeYear(year: bigint, cur: bigint, days: bigint): bigint {
+    if ((cur >= year)) {
+      return days;
+    } else {
+      return daysBeforeYear(year, al_wrap((cur + 1n)), al_wrap((days + (al_truthy(leapYear(cur)) ? 366n : 365n))));
+    }
+  }
+
+  /** Days in one Gregorian month. */
+  // local
+  function monthDays(year: bigint, month: bigint): bigint {
+    if (((month === 1n) ||
+      (month === 3n) ||
+      (month === 5n) ||
+      (month === 7n) ||
+      (month === 8n) ||
+      (month === 10n) ||
+      (month === 12n))) {
+      return 31n;
+    } else if ((month === 2n)) {
+      if (al_truthy(leapYear(year))) {
+        return 29n;
+      } else {
+        return 28n;
+      }
+    } else {
+      return 30n;
+    }
+  }
+
+  /** Count complete days before a month. */
+  // local
+  function daysBeforeMonth(year: bigint, month: bigint, cur: bigint, days: bigint): bigint {
+    if ((cur >= month)) {
+      return days;
+    } else {
+      return daysBeforeMonth(year, month, al_wrap((cur + 1n)), al_wrap((days + monthDays(year, cur))));
+    }
+  }
+
+  /** Convert a validated UTC calendar tuple to Unix seconds. */
+  // local
+  function calendarToEpoch(year: bigint, month: bigint, day: bigint, hour: bigint, minute: bigint, second: bigint): bigint {
+    if (((year < 1970n) ||
+      (year > 9999n) ||
+      (month < 1n) ||
+      (month > 12n) ||
+      (day < 1n) ||
+      (day > monthDays(year, month)) ||
+      (hour < 0n) ||
+      (hour > 23n) ||
+      (minute < 0n) ||
+      (minute > 59n) ||
+      (second < 0n) ||
+      (second > 59n))) {
+      return -1n;
+    } else {
+      return al_wrap((al_wrap((al_wrap((daysBeforeYear(year, 1970n, 0n) + al_wrap((daysBeforeMonth(year, month, 1n, 0n) + al_wrap((day - 1n)))))) * 86400n)) + al_wrap((al_wrap((hour * 3600n)) + al_wrap((al_wrap((minute * 60n)) + second))))));
+    }
+  }
+
+  /** Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds. */
+  // local
+  function x509Time(buf: string, tlv: readonly bigint[]): bigint {
+    const s = al_sub(buf, nth(1n, tlv), nth(2n, tlv));
+    const tag = nth(0n, tlv);
+    const general = al_bool((tag === 24n));
+    const want = (al_truthy(general) ? 15n : 13n);
+    if (((!(al_truthy(general) || (tag === 23n))) ||
+      (!(al_len(s) === want)) ||
+      (!(al_at(s, al_wrap((want - 1n))) === 90n)))) {
+      return -1n;
+    } else {
+      const yy = decimal2(s, 0n);
+      const year = (al_truthy(general) ? al_wrap((al_wrap((yy * 100n)) + decimal2(s, 2n))) : ((yy >= 50n) ? al_wrap((1900n + yy)) : al_wrap((2000n + yy))));
+      const off = (al_truthy(general) ? 4n : 2n);
+      return calendarToEpoch(year, decimal2(s, off), decimal2(s, al_wrap((off + 2n))), decimal2(s, al_wrap((off + 4n))), decimal2(s, al_wrap((off + 6n))), decimal2(s, al_wrap((off + 8n))));
+    }
+  }
+
+  /** Extract the first commonName value from a Name. */
+  // local
+  function x509NameCn(buf: string, name: readonly bigint[], off: bigint): string {
+    if ((off >= nth(2n, name))) {
+      return "";
+    } else {
+      const setv = derReadTlv(buf, off, nth(2n, name));
+      if (((setv === null) || (!(nth(0n, setv) === 49n)))) {
+        return "";
+      } else {
+        const seq = derReadTlv(buf, nth(1n, setv), nth(2n, setv));
+        if (((seq === null) || (!(nth(0n, seq) === 48n)))) {
+          return x509NameCn(buf, name, nth(3n, setv));
+        } else {
+          const oid = derReadTlv(buf, nth(1n, seq), nth(2n, seq));
+          const val = ((oid === null) ? null : derReadTlv(buf, nth(3n, oid), nth(2n, seq)));
+          if (((!(oid === null)) &&
+            (!(val === null)) &&
+            al_truthy(derOidEqual(buf, oid, (bytesByte(85n) + bytesByte(4n) + bytesByte(3n)))))) {
+            return al_sub(buf, nth(1n, val), nth(2n, val));
+          } else {
+            return x509NameCn(buf, name, nth(3n, setv));
+          }
+        }
+      }
+    }
+  }
+
+  /** Default extension state: SANs, SAN-presence, CA, pathLen, KU-presence and keyCertSign. */
+  // local
+  function x509ExtensionDefaults(): X509Extensions {
+    return makeX509extensions(null, null, null, -1n, null, null);
+  }
+
+  /** Decode dNSName and iPAddress GeneralNames into comparable strings. */
+  // local
+  function x509SanLoop(buf: string, off: bigint, end: bigint, acc: readonly string[]): readonly string[] | null {
+    if ((off === end)) {
+      return reverse(acc);
+    } else {
+      const name = derReadTlv(buf, off, end);
+      if ((name === null)) {
+        return null;
+      } else if ((nth(0n, name) === 130n)) {
+        return x509SanLoop(buf, nth(3n, name), end, cons(al_sub(buf, nth(1n, name), nth(2n, name)), acc));
+      } else if ((nth(0n, name) === 135n)) {
+        const n = al_wrap((nth(2n, name) - nth(1n, name)));
+        if ((n === 4n)) {
+          return x509SanLoop(buf, nth(3n, name), end, cons(
+            (String(al_at(buf, nth(1n, name))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 1n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 2n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 3n))))),
+            acc
+          ));
+        } else {
+          return x509SanLoop(buf, nth(3n, name), end, acc);
+        }
+      } else {
+        return x509SanLoop(buf, nth(3n, name), end, acc);
+      }
+    }
+  }
+
+  /** Apply one recognized X.509 extension to the path-validation state. */
+  // local
+  function x509ApplyExtension(buf: string, ext: readonly bigint[], state: X509Extensions): X509Extensions | null {
+    const oid = derReadTlv(buf, nth(1n, ext), nth(2n, ext));
+    const next0 = ((oid === null) ? null : derReadTlv(buf, nth(3n, oid), nth(2n, ext)));
+    const critical = (al_bool((!(next0 === null))) && al_bool((nth(0n, next0) === 1n)));
+    const value = (al_truthy(critical) ? derReadTlv(buf, nth(3n, next0), nth(2n, ext)) : next0);
+    if (((oid === null) ||
+      (value === null) ||
+      (!(nth(0n, value) === 4n)) ||
+      (!(nth(3n, value) === nth(2n, ext))))) {
+      return null;
+    } else {
+      const ov = al_sub(buf, nth(1n, oid), nth(2n, oid));
+      const innerStart = nth(1n, value);
+      const innerEnd = nth(2n, value);
+      if (al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(17n)))) {
+        const seq = derReadTlv(buf, innerStart, innerEnd);
+        if (((seq === null) || (!(nth(0n, seq) === 48n)) || (!(nth(3n, seq) === innerEnd)))) {
+          return null;
+        } else {
+          const names = x509SanLoop(buf, nth(1n, seq), nth(2n, seq), null);
+          if ((names === null)) {
+            return makeX509extensions(
+              null,
+              true,
+              x509extensionsIsCa(state),
+              x509extensionsPathLen(state),
+              x509extensionsKeyUsagePresent(state),
+              x509extensionsKeyCertSign(state)
+            );
+          } else {
+            return makeX509extensions(
+              names,
+              true,
+              x509extensionsIsCa(state),
+              x509extensionsPathLen(state),
+              x509extensionsKeyUsagePresent(state),
+              x509extensionsKeyCertSign(state)
+            );
+          }
+        }
+      } else if (al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(19n)))) {
+        return x509ParseBasicConstraints(buf, innerStart, innerEnd, state);
+      } else if (al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(15n)))) {
+        const bits = derReadTlv(buf, innerStart, innerEnd);
+        if (((bits === null) ||
+          (!(nth(0n, bits) === 3n)) ||
+          (al_wrap((nth(2n, bits) - nth(1n, bits))) < 2n))) {
+          return null;
+        } else {
+          return makeX509extensions(
+            x509extensionsSanNames(state),
+            x509extensionsSanPresent(state),
+            x509extensionsIsCa(state),
+            x509extensionsPathLen(state),
+            true,
+            al_bool((!((al_at(buf, al_wrap((nth(1n, bits) + 1n))) & 4n) === 0n)))
+          );
+        }
+      } else if (al_truthy(critical)) {
+        return null;
+      } else {
+        return state;
+      }
+    }
+  }
+
+  /** Decode BasicConstraints cA and optional pathLenConstraint. */
+  // local
+  function x509ParseBasicConstraints(buf: string, start: bigint, end: bigint, state: X509Extensions): X509Extensions | null {
+    const seq = derReadTlv(buf, start, end);
+    if (((seq === null) || (!(nth(0n, seq) === 48n)) || (!(nth(3n, seq) === end)))) {
+      return null;
+    } else {
+      const first = ((nth(1n, seq) === nth(2n, seq)) ? null : derReadTlv(buf, nth(1n, seq), nth(2n, seq)));
+      const ca = (
+        al_bool((!(first === null))) &&
+        (
+          al_bool((nth(0n, first) === 1n)) &&
+          (
+            al_bool((al_wrap((nth(2n, first) - nth(1n, first))) === 1n)) &&
+            al_bool((!(al_at(buf, nth(1n, first)) === 0n)))
+          )
+        )
+      );
+      const poff = (((!(first === null)) && (nth(0n, first) === 1n)) ? nth(3n, first) : nth(1n, seq));
+      const pt = ((poff === nth(2n, seq)) ? null : derReadTlv(buf, poff, nth(2n, seq)));
+      const pv = ((pt === null) ? -1n : derUnsignedValue(buf, pt));
+      if ((((!(pt === null)) && (pv === null)) || ((!(pt === null)) && (!(nth(3n, pt) === nth(2n, seq)))))) {
+        return null;
+      } else {
+        return makeX509extensions(
+          x509extensionsSanNames(state),
+          x509extensionsSanPresent(state),
+          ca,
+          ((pt === null) ? -1n : al_int(pv)),
+          x509extensionsKeyUsagePresent(state),
+          x509extensionsKeyCertSign(state)
+        );
+      }
+    }
+  }
+
+  /** Walk the Extensions SEQUENCE and reject duplicates. */
+  // local
+  function x509ExtensionsLoop(buf: string, off: bigint, end: bigint, seen: ReadonlyMap<string, boolean>, state: X509Extensions): X509Extensions | null {
+    if ((off === end)) {
+      return state;
+    } else {
+      const ext = derReadTlv(buf, off, end);
+      if (((ext === null) || (!(nth(0n, ext) === 48n)))) {
+        return null;
+      } else {
+        const oid = derReadTlv(buf, nth(1n, ext), nth(2n, ext));
+        if ((oid === null)) {
+          return null;
+        } else {
+          const ov = al_sub(buf, nth(1n, oid), nth(2n, oid));
+          if (seen.has(ov)) {
+            return null;
+          } else {
+            const next = x509ApplyExtension(buf, ext, state);
+            if ((next === null)) {
+              return null;
+            } else {
+              return x509ExtensionsLoop(buf, nth(3n, ext), end, mapPut(seen, ov, true), next);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Decode the optional v3 Extensions wrapper. */
+  // local
+  function x509ParseExtensions(buf: string, off: bigint, end: bigint): X509Extensions | null {
+    if ((off === end)) {
+      return x509ExtensionDefaults();
+    } else {
+      const wrap = derReadTlv(buf, off, end);
+      if (((wrap === null) || (!(nth(0n, wrap) === 163n)) || (!(nth(3n, wrap) === end)))) {
+        return null;
+      } else {
+        const seq = derReadTlv(buf, nth(1n, wrap), nth(2n, wrap));
+        if (((seq === null) || (!(nth(0n, seq) === 48n)) || (!(nth(3n, seq) === nth(2n, wrap))))) {
+          return null;
+        } else {
+          return x509ExtensionsLoop(buf, nth(1n, seq), nth(2n, seq), new Map(), x509ExtensionDefaults());
+        }
+      }
+    }
+  }
+
+  /** Parse the X.509 fields needed for TLS authentication and path validation. */
+  // local
+  function x509ParseCertificate(der: string): X509Certificate | null {
+    const cert = derReadTlv(der, 0n, al_len(der));
+    if (((cert === null) || (!(nth(0n, cert) === 48n)) || (!(nth(3n, cert) === al_len(der))))) {
+      return null;
+    } else {
+      const tbs = derReadTlv(der, nth(1n, cert), nth(2n, cert));
+      const outerAlg = ((tbs === null) ? null : derReadTlv(der, nth(3n, tbs), nth(2n, cert)));
+      const sigbits = ((outerAlg === null) ? null : derReadTlv(der, nth(3n, outerAlg), nth(2n, cert)));
+      if (((tbs === null) ||
+        (outerAlg === null) ||
+        (sigbits === null) ||
+        (!(nth(0n, tbs) === 48n)) ||
+        (!(nth(0n, outerAlg) === 48n)) ||
+        (!(nth(0n, sigbits) === 3n)) ||
+        (!(nth(3n, sigbits) === nth(2n, cert))) ||
+        (!(al_at(der, nth(1n, sigbits)) === 0n)))) {
+        return null;
+      } else {
+        const first = derReadTlv(der, nth(1n, tbs), nth(2n, tbs));
+        const base = (((!(first === null)) && (nth(0n, first) === 160n)) ? nth(3n, first) : nth(1n, tbs));
+        const serial = derReadTlv(der, base, nth(2n, tbs));
+        const innerAlg = ((serial === null) ? null : derReadTlv(der, nth(3n, serial), nth(2n, tbs)));
+        const issuer = ((innerAlg === null) ? null : derReadTlv(der, nth(3n, innerAlg), nth(2n, tbs)));
+        const validity = ((issuer === null) ? null : derReadTlv(der, nth(3n, issuer), nth(2n, tbs)));
+        const subject = ((validity === null) ? null : derReadTlv(der, nth(3n, validity), nth(2n, tbs)));
+        const spki = ((subject === null) ? null : derReadTlv(der, nth(3n, subject), nth(2n, tbs)));
+        if (((serial === null) ||
+          (innerAlg === null) ||
+          (issuer === null) ||
+          (validity === null) ||
+          (subject === null) ||
+          (spki === null) ||
+          (!(nth(0n, issuer) === 48n)) ||
+          (!(nth(0n, validity) === 48n)) ||
+          (!(nth(0n, subject) === 48n)) ||
+          (!(nth(0n, spki) === 48n)) ||
+          (!(al_equal(al_sub(der, nth(3n, serial), nth(3n, innerAlg)), al_sub(der, nth(3n, tbs), nth(3n, outerAlg))))))) {
+          return null;
+        } else {
+          const nb = derReadTlv(der, nth(1n, validity), nth(2n, validity));
+          const na = ((nb === null) ? null : derReadTlv(der, nth(3n, nb), nth(2n, validity)));
+          const key = x509ParseSpki(der, spki);
+          const ext = x509ParseExtensions(der, nth(3n, spki), nth(2n, tbs));
+          const kind = x509SignatureKind(der, outerAlg);
+          if (((nb === null) ||
+            (na === null) ||
+            (key === null) ||
+            (ext === null) ||
+            (kind === null) ||
+            (!(nth(3n, na) === nth(2n, validity))))) {
+            return null;
+          } else {
+            return makeX509certificate(
+              der,
+              al_sub(der, nth(1n, cert), nth(3n, tbs)),
+              kind,
+              al_sub(der, al_wrap((nth(1n, sigbits) + 1n)), nth(2n, sigbits)),
+              al_sub(der, nth(3n, innerAlg), nth(3n, issuer)),
+              al_sub(der, nth(3n, validity), nth(3n, subject)),
+              x509Time(der, nb),
+              x509Time(der, na),
+              x509NameCn(der, subject, nth(1n, subject)),
+              x509extensionsSanNames(ext),
+              x509extensionsSanPresent(ext),
+              x509extensionsIsCa(ext),
+              x509extensionsPathLen(ext),
+              x509extensionsKeyUsagePresent(ext),
+              x509extensionsKeyCertSign(ext),
+              key
+            );
+          }
+        }
       }
     }
   }
@@ -2334,6 +3628,178 @@ export namespace acr_tls {
     return tlsExtractCertEd25519Pub(certDer);
   }
 
+  /** Parse a decimal integer beginning at off, stopping at the first nondigit. */
+  // local
+  function decimalAt(s: string, off: bigint, v: bigint): bigint {
+    if ((off >= al_len(s))) {
+      return v;
+    } else {
+      const c = al_at(s, off);
+      if (((c >= 48n) && (c <= 57n))) {
+        return decimalAt(s, al_wrap((off + 1n)), al_wrap((al_wrap((v * 10n)) + al_wrap((c - 48n)))));
+      } else {
+        return v;
+      }
+    }
+  }
+
+  /** Obtain Unix time from Linux boot time plus /proc uptime, including suspended time. */
+  // local
+  /** @caps !fs-ro */
+  function x509NowSeconds(): bigint {
+    const stat = readFile("/proc/stat");
+    const at = stringFind(stat, "btime ", 0n);
+    const uptime = readFile("/proc/uptime");
+    if ((at < 0n)) {
+      return -1n;
+    } else {
+      return al_wrap((decimalAt(stat, al_wrap((at + 6n)), 0n) + decimalAt(uptime, 0n, 0n)));
+    }
+  }
+
+  /** Verify one certificate signature with the issuer public key. */
+  // local
+  function x509VerifySignature(cert: X509Certificate, issuer: X509Certificate): boolean {
+    const key = x509certificatePublicKey(issuer);
+    const kind = x509certificateSigAlg(cert);
+    const msg = x509certificateTbs(cert);
+    const sig = x509certificateSignature(cert);
+    if ((al_eq(kind, sym("ed25519")) && al_eq(x509publickeyKind(key), sym("ed25519")))) {
+      return ed25519Verify(x509publickeyKey(key), msg, sig);
+    } else if ((al_eq(kind, sym("ecdsa-sha256")) && al_eq(x509publickeyKind(key), sym("p256")))) {
+      return ecdsaP256Verify(x509publickeyKey(key), msg, sig);
+    } else if ((al_eq(kind, sym("rsa-sha256")) && al_eq(x509publickeyKind(key), sym("rsa")))) {
+      return rsaPkcs1Sha256Verify(x509publickeyKey(key), x509publickeyExponent(key), msg, sig);
+    } else if ((al_eq(kind, sym("rsa-pss-sha256")) && al_eq(x509publickeyKind(key), sym("rsa")))) {
+      return rsaPssSha256Verify(x509publickeyKey(key), x509publickeyExponent(key), msg, sig);
+    } else {
+      return null;
+    }
+  }
+
+  /** Require current validity and CA/keyCertSign constraints for an issuing certificate. */
+  // local
+  function x509IssuerValid(cert: X509Certificate, now: bigint): boolean {
+    return (
+      (now >= x509certificateNotBefore(cert))
+        ? (
+          (now <= x509certificateNotAfter(cert))
+            ? (
+              al_truthy(x509certificateIsCa(cert))
+                ? ((!al_truthy(x509certificateKeyUsagePresent(cert))) ? true : x509certificateKeyCertSign(cert))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+
+  /** Find a certificate by exact DER Name subject. */
+  // local
+  function x509FindSubject(name: string, certs: readonly X509Certificate[]): X509Certificate | null {
+    if ((certs === null)) {
+      return null;
+    } else if (al_equal(name, x509certificateSubject(head(certs)))) {
+      return head(certs);
+    } else {
+      return x509FindSubject(name, tail(certs));
+    }
+  }
+
+  /** Validate a linear leaf-to-anchor path with CA and pathLen constraints. */
+  // local
+  function x509ValidatePathLoop(cert: X509Certificate, intermediates: readonly X509Certificate[], roots: readonly X509Certificate[], now: bigint, caBelow: bigint, depth: bigint): boolean {
+    if ((depth > 16n)) {
+      return null;
+    } else {
+      const issuerName = x509certificateIssuer(cert);
+      const intermediate = x509FindSubject(issuerName, intermediates);
+      const root = x509FindSubject(issuerName, roots);
+      const issuer = ((root === null) ? intermediate : root);
+      if (((issuer === null) ||
+        (!(al_truthy(x509IssuerValid(issuer, now)))) ||
+        ((x509certificatePathLen(issuer) >= 0n) && (caBelow > x509certificatePathLen(issuer))) ||
+        (!(al_truthy(x509VerifySignature(cert, issuer)))))) {
+        return null;
+      } else if ((!(root === null))) {
+        return true;
+      } else {
+        return x509ValidatePathLoop(issuer, intermediates, roots, now, al_wrap((caBelow + 1n)), al_wrap((depth + 1n)));
+      }
+    }
+  }
+
+  /** Validate endpoint identity, validity and its path to one PEM trust anchor. */
+  // local
+  function x509ValidateChain(chain: readonly X509Certificate[], roots: readonly X509Certificate[], hostname: string, now: bigint): boolean {
+    return (
+      (!(chain === null))
+        ? (
+          (!(roots === null))
+            ? (
+              (now >= 0n)
+                ? (() => {
+                  const leaf = head(chain);
+                  return (
+                    (now >= x509certificateNotBefore(leaf))
+                      ? (
+                        (now <= x509certificateNotAfter(leaf))
+                          ? (
+                            al_truthy(acrTlsHostnameMatch(hostname, x509certificateSanNames(leaf), x509certificateCommonName(leaf), x509certificateSanPresent(leaf)))
+                              ? x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  );
+                })()
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+
+  /** Parse all certificates in a DER list, failing closed if any is malformed. */
+  // local
+  function x509ParseList(ders: readonly string[], acc: readonly X509Certificate[]): readonly X509Certificate[] | null {
+    if ((ders === null)) {
+      return reverse(acc);
+    } else {
+      const cert = x509ParseCertificate(head(ders));
+      if ((cert === null)) {
+        return null;
+      } else {
+        return x509ParseList(tail(ders), cons(cert, acc));
+      }
+    }
+  }
+
+  /** Parse usable anchors from a heterogeneous system bundle, skipping unsupported algorithms. */
+  // local
+  function x509ParseRoots(ders: readonly string[], acc: readonly X509Certificate[]): readonly X509Certificate[] {
+    if ((ders === null)) {
+      return reverse(acc);
+    } else {
+      const cert = x509ParseCertificate(head(ders));
+      return x509ParseRoots(tail(ders), ((cert === null) ? acc : cons(cert, acc)));
+    }
+  }
+
+  /** Read a CA argument as inline PEM when marked, otherwise as a filesystem path. */
+  // local
+  /** @caps !fs-ro */
+  function x509LoadCaArgument(pemOrPath: string): string {
+    if ((stringFind(pemOrPath, "-----BEGIN CERTIFICATE-----", 0n) >= 0n)) {
+      return pemOrPath;
+    } else {
+      return readFile(pemOrPath);
+    }
+  }
+
   /** Check each CertificateEntry length and extension vector without treating the chain as PKI trust. */
   // local
   function tlsCertEntriesOk(msg: string, i: bigint, end: bigint): boolean {
@@ -2382,31 +3848,66 @@ export namespace acr_tls {
     }
   }
 
-  /** Bind the Ed25519 signature to the RFC 8446 server context and handshake hash. */
+  /** Collect every DER certificate from a validated TLS Certificate list. */
+  // local
+  function tlsCertListLoop(msg: string, i: bigint, end: bigint, acc: readonly string[]): readonly string[] {
+    if ((i === end)) {
+      return reverse(acc);
+    } else {
+      const n = u24BeAt(msg, i);
+      const certEnd = al_wrap((al_wrap((i + 3n)) + n));
+      const next = al_wrap((al_wrap((certEnd + 2n)) + u16BeAt(msg, certEnd)));
+      return tlsCertListLoop(msg, next, end, cons(al_sub(msg, al_wrap((i + 3n)), certEnd), acc));
+    }
+  }
+
+  /** Extract a complete, nonempty DER chain from a framed TLS Certificate message. */
+  // local
+  function tlsExtractCertChain(msg: string): readonly string[] | null {
+    const n = al_len(msg);
+    if (((n >= 14n) &&
+      (al_at(msg, 4n) === 0n) &&
+      (u24BeAt(msg, 5n) === al_wrap((n - 8n))) &&
+      al_truthy(tlsCertEntriesOk(msg, 8n, n)))) {
+      const out = tlsCertListLoop(msg, 8n, n, null);
+      if ((out === null)) {
+        return null;
+      } else {
+        return out;
+      }
+    } else {
+      return null;
+    }
+  }
+
+  /** Bind the signature to the RFC 8446 server context and handshake hash. */
   // local
   function tlsCvContext(thHash: string): string {
     return ("                                                                " + "TLS 1.3, server CertificateVerify" + bytesByte(0n) + thHash);
   }
 
-  /** Parse and verify CertificateVerify message; returns t if valid, nil otherwise. */
+  /** Parse and verify a supported TLS 1.3 CertificateVerify signature. */
   // local
-  function tlsVerifyCv(msg: string, certPub: string, transcript: string): boolean {
+  function tlsVerifyCv(msg: string, certPub: X509PublicKey, transcript: string): boolean {
     if ((al_len(msg) < 8n)) {
       return null;
     } else {
-      const schemeHi = al_at(msg, 4n);
-      const schemeLo = al_at(msg, 5n);
+      const scheme = u16BeAt(msg, 4n);
       const sigLen = u16BeAt(msg, 6n);
-      if (((!(schemeHi === 8n)) || (!(schemeLo === 7n)))) {
-        return null;
-      } else if ((!(sigLen === 64n))) {
-        return null;
-      } else if ((!(al_len(msg) === al_wrap((8n + sigLen))))) {
+      if ((!(al_len(msg) === al_wrap((8n + sigLen))))) {
         return null;
       } else {
         const sig = al_sub(msg, 8n, al_wrap((8n + sigLen)));
         const ctx = tlsCvContext(sha256(transcript));
-        return ed25519Verify(certPub, ctx, sig);
+        if (((scheme === 2055n) && al_eq(x509publickeyKind(certPub), sym("ed25519")) && (sigLen === 64n))) {
+          return ed25519Verify(x509publickeyKey(certPub), ctx, sig);
+        } else if (((scheme === 1027n) && al_eq(x509publickeyKind(certPub), sym("p256")))) {
+          return ecdsaP256Verify(x509publickeyKey(certPub), ctx, sig);
+        } else if (((scheme === 2052n) && al_eq(x509publickeyKind(certPub), sym("rsa")))) {
+          return rsaPssSha256Verify(x509publickeyKey(certPub), x509publickeyExponent(certPub), ctx, sig);
+        } else {
+          return null;
+        }
       }
     }
   }
@@ -2414,11 +3915,16 @@ export namespace acr_tls {
   /**
    * Read EncryptedExtensions, Certificate, CertificateVerify and Finished in exactly that order.
    * Each complete message is hashed once, regardless of where records split or coalesce it.
+   * Allows at most one RFC 8446 middlebox compatibility CCS strictly before EncryptedExtensions.
    */
   // local
-  /** @caps !io */
-  function tlsClientFlight(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, pin: string, timeoutMs: bigint, expected: bigint, seq: Word64, buf: string, pub: string): TLSConnection | null {
-    const part = tlsReadHs(fd, timeoutMs, hk.get(sym("s-key")), hk.get(sym("s-iv")), seq, buf, expected, true);
+  /** @caps (!io !fs-ro) */
+  function tlsClientFlight(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, pin: string, caPem: string, sni: string, timeoutMs: bigint, expected: bigint, seq: Word64, buf: string, pub: X509PublicKey): TLSConnection | null {
+    const allowCcs = (
+      al_bool((expected === 8n)) &&
+      (al_bool((word64Hi(seq) === 0n)) && (al_bool((word64Lo(seq) === 0n)) && al_equal(buf, "")))
+    );
+    const part = tlsReadHs(fd, timeoutMs, hk.get(sym("s-key")), hk.get(sym("s-iv")), seq, buf, expected, allowCcs);
     if ((part === null)) {
       return tlsAbort(fd);
     } else {
@@ -2430,19 +3936,42 @@ export namespace acr_tls {
         if (((ext === null) || (!al_truthy(tlsEeValid(ext))))) {
           return tlsAbort(fd);
         } else {
-          return tlsClientFlight(fd, hk, (tr + msg), pin, timeoutMs, 11n, next, rest, "");
+          return tlsClientFlight(fd, hk, (tr + msg), pin, caPem, sni, timeoutMs, 11n, next, rest, pub);
         }
       } else if ((expected === 11n)) {
-        const der = tlsExtractLeafCert(msg);
-        const key = ((der === null) ? null : tlsExtractCertEd25519Pub(der));
-        if (((key === null) || ((!(al_equal(pin, ""))) && (!(al_truthy(bytesCtEq(key, pin))))))) {
+        const ders = tlsExtractCertChain(msg);
+        const edKey = ((ders === null) ? null : tlsExtractCertEd25519Pub(head(ders)));
+        const fastKey = ((edKey === null) ? null : makeX509publickey(sym("ed25519"), edKey, 0n));
+        const chain = (
+          ((!(al_equal(caPem, ""))) || (fastKey === null))
+            ? ((ders === null) ? null : x509ParseList(ders, null))
+            : null
+        );
+        const leaf = ((chain === null) ? null : head(chain));
+        const key = ((fastKey === null) ? ((leaf === null) ? null : x509certificatePublicKey(leaf)) : fastKey);
+        const roots = (al_equal(caPem, "") ? null : x509ParseRoots(acrTlsParsePem(caPem), null));
+        const trusted = (
+          al_equal(caPem, "")
+            ? true
+            : ((!(roots === null)) ? x509ValidateChain(chain, roots, sni, x509NowSeconds()) : null)
+        );
+        const pinned = (
+          al_equal(pin, "")
+            ? true
+            : (
+              (!(key === null))
+                ? (al_eq(x509publickeyKind(key), sym("ed25519")) ? bytesCtEq(x509publickeyKey(key), pin) : null)
+                : null
+            )
+        );
+        if (((key === null) || (!al_truthy(trusted)) || (!al_truthy(pinned)))) {
           return tlsAbort(fd);
         } else {
-          return tlsClientFlight(fd, hk, (tr + msg), pin, timeoutMs, 15n, next, rest, key);
+          return tlsClientFlight(fd, hk, (tr + msg), pin, caPem, sni, timeoutMs, 15n, next, rest, key);
         }
       } else if ((expected === 15n)) {
         if (al_truthy(tlsVerifyCv(msg, pub, tr))) {
-          return tlsClientFlight(fd, hk, (tr + msg), pin, timeoutMs, 20n, next, rest, pub);
+          return tlsClientFlight(fd, hk, (tr + msg), pin, caPem, sni, timeoutMs, 20n, next, rest, pub);
         } else {
           return tlsAbort(fd);
         }
@@ -2493,9 +4022,9 @@ export namespace acr_tls {
 
   /** Start the authenticated server flight with EncryptedExtensions, before accepting any certificate. */
   // local
-  /** @caps !io */
-  function tlsClientProcessHs(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, pin: string, timeoutMs: bigint): TLSConnection | null {
-    return tlsClientFlight(fd, hk, tr, pin, timeoutMs, 8n, tlsSeqZero(), "", "");
+  /** @caps (!io !fs-ro) */
+  function tlsClientProcessHs(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, pin: string, caPem: string, sni: string, timeoutMs: bigint): TLSConnection | null {
+    return tlsClientFlight(fd, hk, tr, pin, caPem, sni, timeoutMs, 8n, tlsSeqZero(), "", makeX509publickey(sym("none"), "", 0n));
   }
 
   /** Install application traffic keys only after the expected Finished is verified. */
@@ -2701,10 +4230,13 @@ export namespace acr_tls {
     }
   }
 
-  /** Consume application records or authenticated close_notify; reject other alerts and key transitions. */
+  /**
+   * Consume application records or authenticated warning close_notify; reject invalid alert levels,
+   * other alerts, key transitions, and unbounded post-handshake ticket floods.
+   */
   // local
   /** @caps !io */
-  function tlsReadLoop<R>(conn: TLSConnection, key: string, iv: string, timeoutMs: bigint, seq: Word64, pending: string): [TLSConnection, R] | null {
+  function tlsReadLoop<R>(conn: TLSConnection, key: string, iv: string, timeoutMs: bigint, seq: Word64, pending: string, remTickets: bigint): [TLSConnection, R] | null {
     if ((!al_truthy(tlsSeqOk(seq)))) {
       return null;
     } else {
@@ -2718,15 +4250,20 @@ export namespace acr_tls {
         const next = tlsSeqNext(seq);
         const client = tlsconnectionClient(conn);
         if (((ct === 22n) && al_truthy(client))) {
-          const rest = tlsConsumeTickets((pending + body), 0n);
-          if ((rest === null)) {
+          if ((remTickets <= 0n)) {
             return null;
           } else {
-            return tlsReadLoop(conn, key, iv, timeoutMs, next, rest);
+            const rest = tlsConsumeTickets((pending + body), 0n);
+            if ((rest === null)) {
+              return null;
+            } else {
+              return tlsReadLoop(conn, key, iv, timeoutMs, next, rest, al_wrap((remTickets - 1n)));
+            }
           }
         } else if ((!(al_equal(pending, "")))) {
           return null;
-        } else if (((ct === 23n) || ((ct === 21n) && (al_len(body) === 2n) && (al_at(body, 1n) === 0n)))) {
+        } else if (((ct === 23n) ||
+          ((ct === 21n) && (al_len(body) === 2n) && (al_at(body, 0n) === 1n) && (al_at(body, 1n) === 0n)))) {
           return cons(tlsUpdateSeq(conn, al_bool((!al_truthy(client))), next), ((ct === 23n) ? body : sym("eof")));
         } else {
           return null;
@@ -2742,7 +4279,7 @@ export namespace acr_tls {
   /** @caps !io */
   export function acrTlsRead<R>(conn: TLSConnection, timeoutMs: bigint): [TLSConnection, R] | null {
     const client = tlsconnectionClient(conn);
-    return tlsReadLoop(conn, (al_truthy(client) ? tlsconnectionSKey(conn) : tlsconnectionCKey(conn)), (al_truthy(client) ? tlsconnectionSIv(conn) : tlsconnectionCIv(conn)), timeoutMs, (al_truthy(client) ? tlsconnectionSSeq(conn) : tlsconnectionCSeq(conn)), "");
+    return tlsReadLoop(conn, (al_truthy(client) ? tlsconnectionSKey(conn) : tlsconnectionCKey(conn)), (al_truthy(client) ? tlsconnectionSIv(conn) : tlsconnectionCIv(conn)), timeoutMs, (al_truthy(client) ? tlsconnectionSSeq(conn) : tlsconnectionCSeq(conn)), "", 16n);
   }
 
   /** Send close_notify when the write sequence is still usable, then release the socket once. */
@@ -2754,11 +4291,11 @@ export namespace acr_tls {
     return acrTcpClose(fd);
   }
 
-  /** Tail-recursive HTTPS accept loop. */
+  /** Tail-recursive HTTPS accept loop; waits indefinitely until acr-https-stop closes lfd. */
   // local
   /** @caps (!io !fs-ro !actors !dyn) */
   function acrHttpsAcceptLoop<R>(lfd: bigint, certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)): boolean {
-    const fd = acrTcpAccept(lfd, 60000n);
+    const fd = acrTcpAccept(lfd, -1n);
     if ((!(fd === null))) {
       spawn(
         (() => {
@@ -2814,10 +4351,13 @@ export namespace acr_tls {
     return true;
   }
 
-  /** Read complete HTTP request (headers + declared Content-Length body) over TLS before dispatch. */
+  /**
+   * Read complete HTTP request (headers + declared Content-Length body) over TLS before dispatch.
+   * Bounds consecutive zero-length Application Data records so an idle/empty-record peer cannot stall forever.
+   */
   // local
   /** @caps !io */
-  function acrHttpsReadReqLoop(conn: TLSConnection, timeoutMs: bigint, acc: string, maxLen: bigint): [TLSConnection, string] | null {
+  function acrHttpsReadReqLoop(conn: TLSConnection, timeoutMs: bigint, acc: string, maxLen: bigint, remEmpty: bigint): [TLSConnection, string] | null {
     if ((al_len(acc) >= maxLen)) {
       return null;
     } else {
@@ -2835,7 +4375,13 @@ export namespace acr_tls {
           if (((rd === null) || al_eq(tail(rd), sym("eof")))) {
             return null;
           } else {
-            return acrHttpsReadReqLoop(head(rd), timeoutMs, (acc + tail(rd)), maxLen);
+            const chunk = tail(rd);
+            const ne = ((al_len(chunk) === 0n) ? al_wrap((remEmpty - 1n)) : 16n);
+            if ((ne < 0n)) {
+              return null;
+            } else {
+              return acrHttpsReadReqLoop(head(rd), timeoutMs, (acc + chunk), maxLen, ne);
+            }
           }
         }
       } else {
@@ -2843,7 +4389,13 @@ export namespace acr_tls {
         if (((rd === null) || al_eq(tail(rd), sym("eof")))) {
           return null;
         } else {
-          return acrHttpsReadReqLoop(head(rd), timeoutMs, (acc + tail(rd)), maxLen);
+          const chunk = tail(rd);
+          const ne = ((al_len(chunk) === 0n) ? al_wrap((remEmpty - 1n)) : 16n);
+          if ((ne < 0n)) {
+            return null;
+          } else {
+            return acrHttpsReadReqLoop(head(rd), timeoutMs, (acc + chunk), maxLen, ne);
+          }
         }
       }
     }
@@ -2857,7 +4409,7 @@ export namespace acr_tls {
     if ((conn === null)) {
       return null;
     } else {
-      const rd = acrHttpsReadReqLoop(conn, 10000n, "", 4194304n);
+      const rd = acrHttpsReadReqLoop(conn, 10000n, "", 4194304n, 16n);
       if ((rd === null)) {
         return acrTcpClose(tlsconnectionFd(conn));
       } else {
@@ -2919,6 +4471,12 @@ export namespace acr_tls {
     } else {
       return acrHttpsRequestImpl(host, port, "GET", path, "", expectedPub, 10000n);
     }
+  }
+
+  /** Make a CA-verified HTTPS GET request using host as both HTTP authority and SNI identity. */
+  /** @caps (!io !fs-ro) */
+  export function acrHttpsGetCa(host: string, port: bigint, path: string, caPemOrPath: string): string | null {
+    return acrHttpsRequestCa(host, port, host, "GET", path, "", caPemOrPath, 10000n);
   }
 
   /** Find the offset after the HTTP header terminator, or -1 when incomplete. */
@@ -3035,10 +4593,34 @@ export namespace acr_tls {
     }
   }
 
-  /** Read HTTPS response records until authenticated close_notify ('eof), rejecting truncated/error reads. */
+  /** Return t if every byte of s[i..n) is printable non-whitespace ASCII (safe for HTTP request line/Host). */
+  // local
+  function httpsWireAtomLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else if (al_truthy((() => {
+      const b = al_at(s, i);
+      return (al_bool((b <= 32n)) || al_bool((b === 127n)));
+    })())) {
+      return null;
+    } else {
+      return httpsWireAtomLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+
+  /** Validate that s is non-empty and free of spaces, CR, LF, NUL, and control bytes. */
+  // local
+  function httpsWireAtomP(s: string): boolean {
+    return ((al_len(s) > 0n) ? httpsWireAtomLoop(s, 0n, al_len(s)) : null);
+  }
+
+  /**
+   * Read HTTPS response records until authenticated close_notify ('eof), rejecting truncated/error reads
+   * and bounding consecutive zero-length Application Data records.
+   */
   // local
   /** @caps !io */
-  function acrHttpsReadLoop(conn: TLSConnection, timeoutMs: bigint, acc: string, maxLen: bigint): [TLSConnection, string] | null {
+  function acrHttpsReadLoop(conn: TLSConnection, timeoutMs: bigint, acc: string, maxLen: bigint, remEmpty: bigint): [TLSConnection, string] | null {
     if ((al_len(acc) >= maxLen)) {
       return null;
     } else {
@@ -3050,42 +4632,73 @@ export namespace acr_tls {
       } else {
         const conn2 = head(rd);
         const data = tail(rd);
-        const acc2 = (acc + data);
-        const bs = findHttpBodyStart(acc2, 0n);
-        if ((bs >= 0n)) {
-          const cl = parseHttpContentLength(acc2, 0n, bs, -2n);
-          if ((cl === -1n)) {
-            return null;
-          } else if (((cl >= 0n) && (al_wrap((al_len(acc2) - bs)) >= cl))) {
-            return cons(conn2, acc2);
-          } else {
-            return acrHttpsReadLoop(conn2, timeoutMs, acc2, maxLen);
-          }
+        const ne = ((al_len(data) === 0n) ? al_wrap((remEmpty - 1n)) : 16n);
+        if ((ne < 0n)) {
+          return null;
         } else {
-          return acrHttpsReadLoop(conn2, timeoutMs, acc2, maxLen);
+          const acc2 = (acc + data);
+          const bs = findHttpBodyStart(acc2, 0n);
+          if ((bs >= 0n)) {
+            const cl = parseHttpContentLength(acc2, 0n, bs, -2n);
+            if ((cl === -1n)) {
+              return null;
+            } else if (((cl >= 0n) && (al_wrap((al_len(acc2) - bs)) >= cl))) {
+              return cons(conn2, acc2);
+            } else {
+              return acrHttpsReadLoop(conn2, timeoutMs, acc2, maxLen, ne);
+            }
+          } else {
+            return acrHttpsReadLoop(conn2, timeoutMs, acc2, maxLen, ne);
+          }
         }
       }
     }
   }
 
-  /** Internal HTTPS request implementation with optional Ed25519 pubkey pinning. */
+  /**
+   * Internal HTTPS request implementation with optional Ed25519 pubkey pinning.
+   * Rejects CR/LF/whitespace/control bytes in method, path, or host before connecting.
+   */
   // local
   /** @caps (!io !fs-ro) */
   function acrHttpsRequestImpl(host: string, port: bigint, method: string, path: string, body: string, pinPub: string, timeoutMs: bigint): string | null {
-    const conn = (
-      (al_len(pinPub) > 0n)
-        ? acrTlsConnectPinned(host, port, pinPub, timeoutMs)
-        : acrTlsConnect(host, port, timeoutMs)
-    );
-    if ((conn === null)) {
+    const reqPath = ((al_len(path) > 0n) ? path : "/");
+    if ((!(al_truthy(httpsWireAtomP(host)) &&
+      al_truthy(httpsWireAtomP(method)) &&
+      al_truthy(httpsWireAtomP(reqPath))))) {
       return null;
     } else {
-      const req = (method + " " + path + " HTTP/1.1\r\n" + "Host: " + host + "\r\n" + "Content-Length: " + numberToString(al_len(body)) + "\r\n" + "Connection: close\r\n\r\n" + body);
+      const conn = (
+        (al_len(pinPub) > 0n)
+          ? acrTlsConnectPinned(host, port, pinPub, timeoutMs)
+          : acrTlsConnect(host, port, timeoutMs)
+      );
+      return acrHttpsRequestConnection(conn, host, method, reqPath, body, timeoutMs);
+    }
+  }
+
+  /** Send one HTTP/1.1 request over an already authenticated TLS connection. */
+  // local
+  /** @caps !io */
+  function acrHttpsRequestConnection(conn: TLSConnection | null, host: string, method: string, path: string, body: string, timeoutMs: bigint): string | null {
+    const reqPath = ((al_len(path) > 0n) ? path : "/");
+    if (((conn === null) ||
+      (!(al_truthy(httpsWireAtomP(host)) &&
+        al_truthy(httpsWireAtomP(method)) &&
+        al_truthy(httpsWireAtomP(reqPath)))))) {
+      if ((conn === null)) {
+        return null;
+      } else {
+        const _ = acrTcpClose(tlsconnectionFd(conn));
+        return null;
+      }
+    } else {
+      const req = (method + " " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + "\r\n" + "Content-Length: " + numberToString(al_len(body)) + "\r\n" + "Connection: close\r\n\r\n" + body);
       const conn2 = acrTlsWrite(conn, req);
       if ((conn2 === null)) {
         return null;
       } else {
-        const rdResult = acrHttpsReadLoop(conn2, timeoutMs, "", 4194304n);
+        const rdResult = acrHttpsReadLoop(conn2, timeoutMs, "", 4194304n, 16n);
         if ((rdResult === null)) {
           const _ = acrTcpClose(tlsconnectionFd(conn2));
           return null;
@@ -3125,6 +4738,20 @@ export namespace acr_tls {
       return null;
     } else {
       return acrHttpsRequestImpl(host, port, method, path, body, expectedPub, timeoutMs);
+    }
+  }
+
+  /** Make a CA-verified HTTPS request with an explicit SNI/hostname identity. */
+  /** @caps (!io !fs-ro) */
+  export function acrHttpsRequestCa(host: string, port: bigint, sni: string, method: string, path: string, body: string, caPemOrPath: string, timeoutMs: bigint): string | null {
+    const reqPath = ((al_len(path) > 0n) ? path : "/");
+    if ((!(al_truthy(httpsWireAtomP(host)) &&
+      al_truthy(httpsWireAtomP(method)) &&
+      al_truthy(httpsWireAtomP(reqPath))))) {
+      return null;
+    } else {
+      const pem = x509LoadCaArgument(caPemOrPath);
+      return acrHttpsRequestConnection(tlsConnectImpl(host, port, sni, "", pem, timeoutMs), host, method, reqPath, body, timeoutMs);
     }
   }
 

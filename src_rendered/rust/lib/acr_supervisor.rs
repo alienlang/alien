@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 23 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 26 fns, 0 structs | 19 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -190,18 +190,69 @@ pub mod acr_supervisor {
         }
     }
 
-    /// Unlink and forcefully terminate all remaining supervised children.
+    /// Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
     // local
     // !caps: !actors
-    fn sup_kill_all<E>(children: Vec<ChildEntry<E>>) -> bool {
+    fn sup_send_kills<E>(children: Vec<ChildEntry<E>>) -> bool {
         if children.is_none() {
             true
         } else {
             let cpid = al_at(head(children), 0);
+            monitor(cpid);
             unlink(cpid);
             exit_actor(cpid, sym("kill"));
-            sup_kill_all(tail(children))
+            sup_send_kills(tail(children))
         }
+    }
+
+    /// Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
+    // local
+    // !caps: !actors
+    fn sup_await_down(cpid: Pid) -> bool {
+        let done = {
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|p| (p == cpid))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        true
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if al_truthy(done) {
+            true
+        } else {
+            exit_actor(cpid, sym("kill"));
+            sup_await_down(cpid)
+        }
+    }
+
+    /// Wait for every child in children to deliver its 'down notice.
+    // local
+    // !caps: !actors
+    fn sup_await_all<E>(children: Vec<ChildEntry<E>>) -> bool {
+        if children.is_none() {
+            true
+        } else {
+            sup_await_down(al_at(head(children), 0));
+            sup_await_all(tail(children))
+        }
+    }
+
+    /// Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
+    /// notice so old children are dead before replacements spawn or stop confirmation is sent.
+    // local
+    // !caps: !actors
+    fn sup_kill_all<E>(children: Vec<ChildEntry<E>>) -> bool {
+        sup_send_kills(children);
+        sup_await_all(children)
     }
 
     /// Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
@@ -251,6 +302,17 @@ pub mod acr_supervisor {
         if al_eq(msg, sym("stop")) {
             sup_kill_all(reverse(children));
             send(parent, vec![sym("sup-stopped"), self_()]);
+            sym("stopped")
+        } else if (pairp(msg) && al_eq(head(msg), sym("stop")) && pairp(tail(msg))) {
+            sup_kill_all(reverse(children));
+            {
+                let reply_to = nth(1, msg);
+                if al_truthy(pidp(reply_to)) {
+                    send(reply_to, vec![sym("sup-stopped"), self_()]);
+                } else {
+                    send(parent, vec![sym("sup-stopped"), self_()]);
+                }
+            }
             sym("stopped")
         } else if (pairp(msg) && al_eq(head(msg), sym("which-children")) && pairp(tail(msg))) {
             {

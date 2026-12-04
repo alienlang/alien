@@ -479,7 +479,8 @@
   (def- dns-encode-labels ((s str) (pos i64) (n i64) (acc (list str))) -> (? str)
     (if (fx>= pos n)
       (bytes-concat (reverse (cons (bytes-byte 0) acc)))
-      (let* ((dot (bytes-find-byte s pos 46))
+      (let* ((dot0 (bytes-find-byte s pos 46))
+             (dot (if (and (fx>= dot0 0) (fx< dot0 n)) dot0 -1))
              (end (if (fx< dot 0) n dot))
              (llen (fx- end pos)))
         (if (or (fx<= llen 0) (fx> llen 63))
@@ -489,11 +490,11 @@
               (bytes-concat (reverse (cons (bytes-byte 0) acc1)))
               (dns-encode-labels s (fx+ dot 1) n acc1)))))))
 
-  ;; Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
+  ;; Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels.
   (def- dns-encode-qname ((host str)) -> (? str)
     (let* ((n0 (len host))
            (n (if (and (fx> n0 0) (fx= (char-code-at host (fx- n0 1)) 46)) (fx- n0 1) n0)))
-      (if (or (fx<= n 0) (fx> n 253))
+      (if (or (fx<= n 0) (fx> n 253) (fx= (char-code-at host (fx- n 1)) 46))
         nil
         (dns-encode-labels host 0 n nil))))
 
@@ -513,10 +514,10 @@
                 (dns-u16-bytes qtype)
                 (dns-u16-bytes 1))))))
 
-  ;; Validate a DNS name chain at off with bounded compression pointer jumps (max 16) to prevent loops.
+  ;; Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
   (def- dns-validate-name ((pkt str) (off i64) (plen i64) (jumps i64)) -> bool
     (cond
-      ((or (fx< off 0) (fx>= off plen) (fx> jumps 16)) nil)
+      ((or (fx< off 12) (fx>= off plen) (fx> jumps 16)) nil)
       (t
        (let ((b (char-code-at pkt off)))
          (cond
@@ -536,7 +537,7 @@
   ;; Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1.
   (def- dns-skip-name ((pkt str) (off i64) (plen i64) (jumps i64)) -> i64
     (cond
-      ((or (fx< off 0) (fx>= off plen) (fx> jumps 16)) -1)
+      ((or (fx< off 12) (fx>= off plen) (fx> jumps 16)) -1)
       (t
        (let ((b (char-code-at pkt off)))
          (cond
@@ -620,19 +621,20 @@
       (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil)))
 
   ;; Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
+  ;; Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
   (def- dns-parse-answers ((pkt str) (off i64) (plen i64) (rem i64) (want-qtype i64) (acc (list str))) -> (list str)
     (if (fx<= rem 0)
       (reverse acc)
       (let ((off1 (dns-skip-name pkt off plen 0)))
         (if (or (fx< off1 0) (fx> (fx+ off1 10) plen))
-          (reverse acc)
+          nil
           (let* ((rtype (dns-read-u16 pkt off1))
                  (rclass (dns-read-u16 pkt (fx+ off1 2)))
                  (rdlen (dns-read-u16 pkt (fx+ off1 8)))
                  (rdata (fx+ off1 10))
                  (next (fx+ rdata rdlen)))
             (if (fx> next plen)
-              (reverse acc)
+              nil
               (let ((acc1 (cond
                             ((and (fx= rclass 1) (fx= rtype 1) (fx= rdlen 4)
                                   (or (fx= want-qtype 0) (fx= want-qtype 1)))
@@ -646,6 +648,7 @@
                 (dns-parse-answers pkt next plen (fx- rem 1) want-qtype acc1))))))))
 
   ;; Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
+  ;; Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
   (def- dns-parse-response ((pkt str) (expected-txid i64) (want-qtype i64)) -> (? DnsParsedResp)
     (let ((plen (len pkt)))
       (if (fx< plen 12)
@@ -656,7 +659,9 @@
             ((or (not (fx= txid expected-txid))
                  (fx= (fxand flags 32768) 0))
              nil)
-            ((not (fx= (fxand flags 15) 0)) (cons 'ok nil))
+            ((or (not (fx= (fxand flags 15) 0))
+                 (not (fx= (fxand flags 512) 0)))
+             (cons 'ok nil))
             (t
              (let* ((qdcount (dns-read-u16 pkt 4))
                     (ancount (dns-read-u16 pkt 6))
@@ -804,20 +809,24 @@
       ((dns-str-mem-p (car ys) xs) (dns-merge-ips xs (cdr ys)))
       (t (dns-merge-ips (append xs (list (car ys))) (cdr ys)))))
 
-  ;; Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds.
+  ;; Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds,
+  ;; splitting the remaining timeout budget across all remaining servers so failover can proceed.
   (def- dns-try-servers ((host str) (servers (list str)) (deadline-ns i64)) -> (list str) !io
     (if (null servers)
       nil
       (let ((rem-ns (fx- deadline-ns (sys-time-ns))))
         (if (fx<= rem-ns 0)
           nil
-          (let* ((per-ms0 (fx/ (fx+ rem-ns 1999999) 2000000))
+          (let* ((nsrv (len servers))
+                 (slots4 (fx* nsrv 2))
+                 (per-ms0 (fx/ (fx+ rem-ns (fx- (fx* slots4 1000000) 1)) (fx* slots4 1000000)))
                  (per-ms (if (fx< per-ms0 1) 1 per-ms0))
                  (srv (car servers))
                  (ips4 (acr-dns-query-server host srv 53 1 per-ms))
                  (rem2-ns (fx- deadline-ns (sys-time-ns)))
+                 (slots6 (fx- slots4 1))
                  (ips6 (if (fx> rem2-ns 0)
-                         (let* ((m2 (fx/ (fx+ rem2-ns 999999) 1000000))
+                         (let* ((m2 (fx/ (fx+ rem2-ns (fx- (fx* slots6 1000000) 1)) (fx* slots6 1000000)))
                                 (t2 (if (fx< m2 1) 1 m2)))
                            (acr-dns-query-server host srv 53 28 t2))
                          nil))

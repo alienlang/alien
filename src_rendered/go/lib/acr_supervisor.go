@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 23 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 26 fns, 0 structs | 19 effectful]
 // effects: spawn=3
 package acr_supervisor
 
@@ -110,7 +110,9 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alApply(fn any, args any) any { _ = args; return fn }
+func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_supervisor
 
@@ -301,18 +303,71 @@ func supReplaceChild[E any](children []ChildEntry[E], deadPid AlPid, newPid AlPi
 	}
 }
 
-// Unlink and forcefully terminate all remaining supervised children.
+// Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
 // local
 // !caps: !actors
-func supKillAll[E any](children []ChildEntry[E]) bool {
+func supSendKills[E any](children []ChildEntry[E]) bool {
 	if (children == nil) {
 		return true
 	} else {
 		cpid := alAt(alHead(children), 0)
+		monitor(cpid)
 		unlink(cpid)
 		exitActor(cpid, alSym("kill"))
-		return supKillAll(alTail(children))
+		return supSendKills(alTail(children))
 	}
+}
+
+// Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
+// local
+// !caps: !actors
+func supAwaitDown(cpid AlPid) bool {
+	done := func() any {
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, cpid) {
+					return true
+				}
+			}
+			return nil
+		}
+	}()
+	if alTruthy(done) {
+		return true
+	} else {
+		exitActor(cpid, alSym("kill"))
+		return supAwaitDown(cpid)
+	}
+}
+
+// Wait for every child in children to deliver its 'down notice.
+// local
+// !caps: !actors
+func supAwaitAll[E any](children []ChildEntry[E]) bool {
+	if (children == nil) {
+		return true
+	} else {
+		supAwaitDown(alAt(alHead(children), 0))
+		return supAwaitAll(alTail(children))
+	}
+}
+
+// Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
+// notice so old children are dead before replacements spawn or stop confirmation is sent.
+// local
+// !caps: !actors
+func supKillAll[E any](children []ChildEntry[E]) bool {
+	supSendKills(children)
+	return supAwaitAll(children)
 }
 
 // Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
@@ -362,6 +417,17 @@ func supLoop[E any](parent AlPid, strategy AlSym, children []ChildEntry[E], rest
 	if alEq(msg, alSym("stop")) {
 		supKillAll(reverse(children))
 		send(parent, []any{alSym("sup-stopped"), self()})
+		return alSym("stopped")
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop")) && pairp(alTail(msg))) {
+		supKillAll(reverse(children))
+		{
+			replyTo := nth(1, msg)
+			if alTruthy(pidp(replyTo)) {
+				send(replyTo, []any{alSym("sup-stopped"), self()})
+			} else {
+				send(parent, []any{alSym("sup-stopped"), self()})
+			}
+		}
 		return alSym("stopped")
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("which-children")) && pairp(alTail(msg))) {
 		{
