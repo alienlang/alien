@@ -2,6 +2,7 @@
 namespace ContractsDemo
 
 set_option linter.unusedVariables false
+set_option linter.unusedSectionVars false
 
 inductive AVal where
   | nil : AVal
@@ -11,6 +12,7 @@ inductive AVal where
   | sym : String -> AVal
   | pair : AVal -> AVal -> AVal
   | vec : List AVal -> AVal
+  | rawStruct : Nat -> String -> List AVal -> AVal
   | i64vec : List Int -> AVal
   | f64vec : List UInt64 -> AVal
   | f32vec : List UInt32 -> AVal
@@ -36,6 +38,14 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
     match decAValList xs ys with
     | isTrue h => isTrue (by subst h; rfl)
     | isFalse h => isFalse (by intro he; cases he; exact h rfl)
+  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys =>
+    if hk : k1 = k2 then
+      if ht : t1 = t2 then
+        match decAValList xs ys with
+        | isTrue h => isTrue (by subst hk; subst ht; subst h; rfl)
+        | isFalse h => isFalse (by intro he; cases he; exact h rfl)
+      else isFalse (by intro he; cases he; exact ht rfl)
+    else isFalse (by intro he; cases he; exact hk rfl)
   | .i64vec xs, .i64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
   | .f64vec xs, .f64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
   | .f32vec xs, .f32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
@@ -52,6 +62,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .nil, .sym _ => isFalse (by intro h; cases h)
   | .nil, .pair _ _ => isFalse (by intro h; cases h)
   | .nil, .vec _ => isFalse (by intro h; cases h)
+  | .nil, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .nil, .i64vec _ => isFalse (by intro h; cases h)
   | .nil, .f64vec _ => isFalse (by intro h; cases h)
   | .nil, .f32vec _ => isFalse (by intro h; cases h)
@@ -65,6 +76,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .int _, .sym _ => isFalse (by intro h; cases h)
   | .int _, .pair _ _ => isFalse (by intro h; cases h)
   | .int _, .vec _ => isFalse (by intro h; cases h)
+  | .int _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .int _, .i64vec _ => isFalse (by intro h; cases h)
   | .int _, .f64vec _ => isFalse (by intro h; cases h)
   | .int _, .f32vec _ => isFalse (by intro h; cases h)
@@ -78,6 +90,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .float _, .sym _ => isFalse (by intro h; cases h)
   | .float _, .pair _ _ => isFalse (by intro h; cases h)
   | .float _, .vec _ => isFalse (by intro h; cases h)
+  | .float _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .float _, .i64vec _ => isFalse (by intro h; cases h)
   | .float _, .f64vec _ => isFalse (by intro h; cases h)
   | .float _, .f32vec _ => isFalse (by intro h; cases h)
@@ -91,6 +104,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .str _, .sym _ => isFalse (by intro h; cases h)
   | .str _, .pair _ _ => isFalse (by intro h; cases h)
   | .str _, .vec _ => isFalse (by intro h; cases h)
+  | .str _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .str _, .i64vec _ => isFalse (by intro h; cases h)
   | .str _, .f64vec _ => isFalse (by intro h; cases h)
   | .str _, .f32vec _ => isFalse (by intro h; cases h)
@@ -104,6 +118,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .sym _, .str _ => isFalse (by intro h; cases h)
   | .sym _, .pair _ _ => isFalse (by intro h; cases h)
   | .sym _, .vec _ => isFalse (by intro h; cases h)
+  | .sym _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .sym _, .i64vec _ => isFalse (by intro h; cases h)
   | .sym _, .f64vec _ => isFalse (by intro h; cases h)
   | .sym _, .f32vec _ => isFalse (by intro h; cases h)
@@ -117,6 +132,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .pair _ _, .str _ => isFalse (by intro h; cases h)
   | .pair _ _, .sym _ => isFalse (by intro h; cases h)
   | .pair _ _, .vec _ => isFalse (by intro h; cases h)
+  | .pair _ _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .pair _ _, .i64vec _ => isFalse (by intro h; cases h)
   | .pair _ _, .f64vec _ => isFalse (by intro h; cases h)
   | .pair _ _, .f32vec _ => isFalse (by intro h; cases h)
@@ -130,6 +146,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .vec _, .str _ => isFalse (by intro h; cases h)
   | .vec _, .sym _ => isFalse (by intro h; cases h)
   | .vec _, .pair _ _ => isFalse (by intro h; cases h)
+  | .vec _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .vec _, .i64vec _ => isFalse (by intro h; cases h)
   | .vec _, .f64vec _ => isFalse (by intro h; cases h)
   | .vec _, .f32vec _ => isFalse (by intro h; cases h)
@@ -137,6 +154,20 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .vec _, .u8vec _ => isFalse (by intro h; cases h)
   | .vec _, .map _ => isFalse (by intro h; cases h)
   | .vec _, .err _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .nil => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .int _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .float _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .str _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .sym _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .pair _ _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .vec _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .i64vec _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .f64vec _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .f32vec _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .i32vec _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .u8vec _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .map _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .err _ => isFalse (by intro h; cases h)
   | .i64vec _, .nil => isFalse (by intro h; cases h)
   | .i64vec _, .int _ => isFalse (by intro h; cases h)
   | .i64vec _, .float _ => isFalse (by intro h; cases h)
@@ -144,6 +175,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .i64vec _, .sym _ => isFalse (by intro h; cases h)
   | .i64vec _, .pair _ _ => isFalse (by intro h; cases h)
   | .i64vec _, .vec _ => isFalse (by intro h; cases h)
+  | .i64vec _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .i64vec _, .f64vec _ => isFalse (by intro h; cases h)
   | .i64vec _, .f32vec _ => isFalse (by intro h; cases h)
   | .i64vec _, .i32vec _ => isFalse (by intro h; cases h)
@@ -157,6 +189,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .f64vec _, .sym _ => isFalse (by intro h; cases h)
   | .f64vec _, .pair _ _ => isFalse (by intro h; cases h)
   | .f64vec _, .vec _ => isFalse (by intro h; cases h)
+  | .f64vec _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .f64vec _, .i64vec _ => isFalse (by intro h; cases h)
   | .f64vec _, .f32vec _ => isFalse (by intro h; cases h)
   | .f64vec _, .i32vec _ => isFalse (by intro h; cases h)
@@ -170,6 +203,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .f32vec _, .sym _ => isFalse (by intro h; cases h)
   | .f32vec _, .pair _ _ => isFalse (by intro h; cases h)
   | .f32vec _, .vec _ => isFalse (by intro h; cases h)
+  | .f32vec _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .f32vec _, .i64vec _ => isFalse (by intro h; cases h)
   | .f32vec _, .f64vec _ => isFalse (by intro h; cases h)
   | .f32vec _, .i32vec _ => isFalse (by intro h; cases h)
@@ -183,6 +217,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .i32vec _, .sym _ => isFalse (by intro h; cases h)
   | .i32vec _, .pair _ _ => isFalse (by intro h; cases h)
   | .i32vec _, .vec _ => isFalse (by intro h; cases h)
+  | .i32vec _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .i32vec _, .i64vec _ => isFalse (by intro h; cases h)
   | .i32vec _, .f64vec _ => isFalse (by intro h; cases h)
   | .i32vec _, .f32vec _ => isFalse (by intro h; cases h)
@@ -196,6 +231,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .u8vec _, .sym _ => isFalse (by intro h; cases h)
   | .u8vec _, .pair _ _ => isFalse (by intro h; cases h)
   | .u8vec _, .vec _ => isFalse (by intro h; cases h)
+  | .u8vec _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .u8vec _, .i64vec _ => isFalse (by intro h; cases h)
   | .u8vec _, .f64vec _ => isFalse (by intro h; cases h)
   | .u8vec _, .f32vec _ => isFalse (by intro h; cases h)
@@ -209,6 +245,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .map _, .sym _ => isFalse (by intro h; cases h)
   | .map _, .pair _ _ => isFalse (by intro h; cases h)
   | .map _, .vec _ => isFalse (by intro h; cases h)
+  | .map _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .map _, .i64vec _ => isFalse (by intro h; cases h)
   | .map _, .f64vec _ => isFalse (by intro h; cases h)
   | .map _, .f32vec _ => isFalse (by intro h; cases h)
@@ -222,6 +259,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .err _, .sym _ => isFalse (by intro h; cases h)
   | .err _, .pair _ _ => isFalse (by intro h; cases h)
   | .err _, .vec _ => isFalse (by intro h; cases h)
+  | .err _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
   | .err _, .i64vec _ => isFalse (by intro h; cases h)
   | .err _, .f64vec _ => isFalse (by intro h; cases h)
   | .err _, .f32vec _ => isFalse (by intro h; cases h)
@@ -250,11 +288,21 @@ end
 instance : DecidableEq AVal := decAVal
 
 instance : Inhabited AVal := ⟨AVal.nil⟩
--- Kernel-opaque marker for results the model cannot represent faithfully (e.g. the runtime returns a
--- byte string that is not valid UTF-8, or prints a float). The kernel cannot unfold it, so no theorem
--- can depend on its value. NOTE: compiled #eval yields the Inhabited default (nil) for it -- never treat
--- an #eval of an expression that reaches aUnmodelled as the program's value.
-opaque aUnmodelled (tag : String) (v : AVal) : AVal
+-- Unspecified operations take an explicit interpretation, with no global instance or default result.
+class AValModel where
+  unmodelled : String -> AVal -> AVal
+  isPid : AVal -> Bool
+  isUnmodelledTag : String -> AVal -> Bool
+
+variable [AValModel]
+
+def aUnmodelled (tag : String) (v : AVal) : AVal := AValModel.unmodelled tag v
+
+-- Arithmetic over two UNVALIDATED ints could operate on floats at runtime; leave its result unspecified.
+def aUtdInt (op : String) (a b : Int) : Int :=
+  match aUnmodelled op (AVal.pair (AVal.int a) (AVal.int b)) with
+  | AVal.int n => n
+  | _ => 0
 
 abbrev aTrue : AVal := AVal.sym "t"
 @[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil
@@ -347,6 +395,9 @@ mutual
   | .sym a, .sym b => decide (a = b)
   | .pair a1 a2, .pair b1 b2 => aValEq a1 b1 && aValEq a2 b2
   | .vec xs, .vec ys => aValListEq xs ys
+  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys => decide (k1 = k2 ∧ t1 = t2) && aValListEq xs ys
+  | .rawStruct _ t xs, .vec (.sym t' :: ys) => decide (t = t') && aValListEq xs ys
+  | .vec (.sym t' :: xs), .rawStruct _ t ys => decide (t' = t) && aValListEq xs ys
   | .i64vec xs, .i64vec ys => decide (xs = ys)
   | .f64vec xs, .f64vec ys => aF64ListEq xs ys
   | .f32vec xs, .f32vec ys => aF32ListEq xs ys
@@ -385,6 +436,7 @@ mutual
   | .f32vec xs => aF32ListHasNaN xs
   | .pair a b => aHasNaN a || aHasNaN b
   | .vec xs => aHasNaNList xs
+  | .rawStruct _ _ xs => aHasNaNList xs
   | .map xs => aHasNaNPairs xs
   | _ => false
 @[simp] def aHasNaNList : List AVal -> Bool
@@ -394,12 +446,61 @@ mutual
   | [] => false
   | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs
 end
+@[simp] def aIsDataTagStr (s : String) : Bool :=
+  match s.toList with
+  | '_' :: '_' :: 'd' :: 'a' :: 't' :: 'a' :: '_' :: _ => true
+  | _ => false
+mutual
+@[simp] def aHasDataTagIntCmp : AVal -> AVal -> Bool
+  | .err s, .int _ => aIsDataTagStr s
+  | .int _, .err s => aIsDataTagStr s
+  | .pair a1 a2, .pair b1 b2 => aHasDataTagIntCmp a1 b1 || aHasDataTagIntCmp a2 b2
+  | .vec xs, .vec ys => decide (xs.length = ys.length) && aHasDataTagIntCmpList xs ys
+  | .rawStruct _ t xs, .vec (.sym t' :: ys) => decide (t = t' ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys
+  | .vec (.sym t' :: xs), .rawStruct _ t ys => decide (t' = t ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys
+  | .rawStruct k1 t1 xs, .rawStruct k2 t2 ys => decide (k1 = k2 ∧ t1 = t2 ∧ xs.length = ys.length) && aHasDataTagIntCmpList xs ys
+  | .map xs, .map ys => aHasDataTagIntCmpMap xs ys
+  | _, _ => false
+@[simp] def aHasDataTagIntCmpList : List AVal -> List AVal -> Bool
+  | [], [] => false
+  | x :: xs, y :: ys => aHasDataTagIntCmp x y || aHasDataTagIntCmpList xs ys
+  | _, _ => false
+@[simp] def aHasDataTagIntCmpMap : List (AVal × AVal) -> List (AVal × AVal) -> Bool
+  | [], _ => false
+  | (k, v) :: rest, ys => aPairListAny (fun q => aHasDataTagIntCmp k q.1 || aHasDataTagIntCmp v q.2) ys || aHasDataTagIntCmpMap rest ys
+end
 @[simp] def aEqual (a b : AVal) : AVal :=
-  if aHasNaN a || aHasNaN b then aUnmodelled "equal-nan" (AVal.pair a b) else aBool (aValEq a b)
-@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))
+  if aHasNaN a || aHasNaN b then aUnmodelled "equal-nan" (AVal.pair a b)
+  else if aHasDataTagIntCmp a b then aUnmodelled "equal-data-tag" (AVal.pair a b)
+  else aBool (aValEq a b)
+@[simp] def aCaseHit (sc : AVal) : List AVal -> AVal
+  | [] => AVal.nil
+  | k :: rest =>
+    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled "case-opaque" (AVal.pair sc k)
+    else if aValEq sc k then aTrue
+    else aCaseHit sc rest
+@[simp] def aPatEq (a b : AVal) : Option Bool :=
+  if aHasNaN a || aHasNaN b || aHasDataTagIntCmp a b then none else some (aValEq a b)
+@[simp] def aPatAnd : Option Bool -> Option Bool -> Option Bool
+  | some false, _ => some false
+  | some true, b => b
+  | none, some false => some false
+  | none, _ => none
+@[simp] def aPatOr : Option Bool -> Option Bool -> Option Bool
+  | some true, _ => some true
+  | some false, b => b
+  | none, _ => none
+-- Selects a `match` arm from its pattern test: a decided test picks the arm or the fallthrough outright, while
+-- an undecidable (none) test yields the model-dependent marker u, so BOTH the arm body and the fallthrough stay
+-- live under `if aTruth ...` and neither side's free variables can be discarded by the model.
+@[simp] def aPatTake : Option Bool -> AVal -> AVal
+  | some true, _ => aTrue
+  | some false, _ => AVal.nil
+  | none, u => u
 
 @[simp] def aCons (h t : AVal) : AVal := AVal.pair h t
 @[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil
+@[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err "list-head-or"
 @[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | _ => AVal.nil
 @[simp] def aCadr (x : AVal) : AVal := aCar (aCdr x)
 @[simp] def aCddr (x : AVal) : AVal := aCdr (aCdr x)
@@ -412,7 +513,7 @@ end
 @[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil
 @[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil
 @[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil
-@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | _ => AVal.nil
+@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | AVal.rawStruct _ _ _ => aTrue | _ => AVal.nil
 @[simp] def aI64VecP : AVal -> AVal | AVal.i64vec _ => aTrue | _ => AVal.nil
 @[simp] def aF64VecP : AVal -> AVal | AVal.f64vec _ => aTrue | _ => AVal.nil
 @[simp] def aF32VecP : AVal -> AVal | AVal.f32vec _ => aTrue | _ => AVal.nil
@@ -427,26 +528,44 @@ end
   | .nil, .nil => true
   | x, y => aValEq x y
 @[simp] def aMapEmpty : AVal := AVal.map []
+@[simp] def aMapAnyDataTagCmp (k : AVal) : List (AVal × AVal) -> Bool
+  | [] => false
+  | (k', _) :: rest => aHasDataTagIntCmp k k' || aMapAnyDataTagCmp k rest
+@[simp] theorem aMapAnyDataTagCmp_sym (s : String) (kvs : List (AVal × AVal)) :
+    aMapAnyDataTagCmp (AVal.sym s) kvs = false := by
+  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]
+@[simp] theorem aMapAnyDataTagCmp_str (s : String) (kvs : List (AVal × AVal)) :
+    aMapAnyDataTagCmp (AVal.str s) kvs = false := by
+  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]
+@[simp] theorem aMapAnyDataTagCmp_nil (kvs : List (AVal × AVal)) :
+    aMapAnyDataTagCmp AVal.nil kvs = false := by
+  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]
 @[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal
   | [] => AVal.nil
   | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest
 @[simp] def aMapGet : AVal -> AVal -> AVal
-  | AVal.map kvs, k => if aHasNaN k then aUnmodelled "map-get-nan" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs
+  | AVal.map kvs, k => if aHasNaN k then aUnmodelled "map-get-nan" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled "map-get-data-tag" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs
   | _, _ => AVal.nil
+@[simp] def aMapGetOrList (k d : AVal) : List (AVal × AVal) -> AVal
+  | [] => d
+  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetOrList k d rest
+@[simp] def aMapGetOr : AVal -> AVal -> AVal -> AVal
+  | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled "map-get-or-nan" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled "map-get-or-data-tag" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs
+  | _, _, _ => AVal.err "map-get-or"
 @[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)
   | [] => []
   | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest
 @[simp] def aMapPut : AVal -> AVal -> AVal -> AVal
-  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled "map-put-nan" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)
+  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled "map-put-nan" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else if aMapAnyDataTagCmp k kvs then aUnmodelled "map-put-data-tag" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)
   | m, k, v => if aHasNaN k then aUnmodelled "map-put-nan" (AVal.pair m (AVal.pair k v)) else AVal.map [(k, v)]
 @[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool
   | [] => false
   | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest
 @[simp] def aMapHas : AVal -> AVal -> AVal
-  | AVal.map kvs, k => if aHasNaN k then aUnmodelled "map-has-nan" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)
+  | AVal.map kvs, k => if aHasNaN k then aUnmodelled "map-has-nan" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled "map-has-data-tag" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)
   | _, _ => AVal.nil
 @[simp] def aMapDel : AVal -> AVal -> AVal
-  | AVal.map kvs, k => if aHasNaN k then aUnmodelled "map-del-nan" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)
+  | AVal.map kvs, k => if aHasNaN k then aUnmodelled "map-del-nan" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled "map-del-data-tag" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)
   | _, _ => AVal.map []
 @[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil
 -- Distinct key classes share no matching stored key.
@@ -461,6 +580,15 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
     cases hk : aKeyEq k1 k with
     | false => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, ih]
     | true => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, h.2 k hk, ih]
+@[simp] theorem aMapGetOrList_remove_ne (k1 k2 d : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :
+    aMapGetOrList k2 d (aMapRemoveList k1 kvs) = aMapGetOrList k2 d kvs := by
+  induction kvs with
+  | nil => rfl
+  | cons hd tl ih =>
+    obtain ⟨k, v⟩ := hd
+    cases hk : aKeyEq k1 k with
+    | false => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, ih]
+    | true => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, h.2 k hk, ih]
 @[simp] theorem aMapHasList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :
     aMapHasList k2 (aMapRemoveList k1 kvs) = aMapHasList k2 kvs := by
   induction kvs with
@@ -472,10 +600,14 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
     | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]
 -- aVecRaw: raw element read (used only by data-constructor tag tests). A data-constructor tag is a runtime-assigned
 -- numeric id (compilation dependent, printed as a number), modelled by the err marker `AVal.err tag`; aVecRef therefore
--- returns the kernel-opaque aUnmodelled for any err element (a data tag, or the product of a trap).
+-- returns the model-dependent aUnmodelled for any err element (a data tag, or the product of a trap).
 @[simp] def aVecRaw : AVal -> AVal -> AVal
   | AVal.err e, _ => AVal.err e
   | AVal.vec xs, AVal.int i =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)
+  | AVal.rawStruct _ tag fs, AVal.int i =>
+    let xs := AVal.sym tag :: fs
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
     if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)
   | _, _ => AVal.nil
@@ -483,15 +615,39 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
   match aVecRaw v i with
   | AVal.err _ => aUnmodelled "vec-ref-err" (AVal.pair v i)
   | x => x
-@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal
-  | AVal.vec xs, AVal.int i, v =>
-    let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)
-  | x, _, _ => x
-@[simp] def aVecLen : AVal -> AVal | AVal.vec xs => AVal.int xs.length | _ => AVal.nil
+@[simp] def aPatDataTag (sv : AVal) (tag : String) : Option Bool :=
+  match aVecRaw sv (AVal.int 0) with
+  | AVal.err t => if aIsDataTagStr t then some (decide (t = tag)) else some false
+  | AVal.int _ => none
+  | _ => some false
+@[simp] def aVecGetOr (v i d : AVal) : AVal :=
+  match v, i with
+  | AVal.err _, _ => aUnmodelled "vec-get-or-err" (AVal.pair v i)
+  | AVal.vec xs, AVal.int idx =>
+    let ridx := if idx < 0 then idx + Int.ofNat xs.length else idx
+    if ridx < 0 then d
+    else match xs[ridx.toNat]? with
+      | none => d
+      | some (AVal.err _) => aUnmodelled "vec-get-or-err" (AVal.pair v i)
+      | some x => x
+  | AVal.vec _, _ => AVal.err "vec-get-or-index"
+  | AVal.rawStruct _ tag fs, AVal.int idx =>
+    let xs := AVal.sym tag :: fs
+    let ridx := if idx < 0 then idx + Int.ofNat xs.length else idx
+    if ridx < 0 then d
+    else match xs[ridx.toNat]? with
+      | none => d
+      | some (AVal.err _) => aUnmodelled "vec-get-or-err" (AVal.pair v i)
+      | some x => x
+  | AVal.rawStruct _ _ _, _ => AVal.err "vec-get-or-index"
+  | _, _ => AVal.err "vec-get-or-vec"
+@[simp] def aVecLen : AVal -> AVal
+  | AVal.vec xs => AVal.int xs.length
+  | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1)
+  | _ => AVal.nil
 -- Typed i64 range guards (runtime: a typed i64 parameter / return / struct or data field outside the 61-bit fixnum range
 -- raises "i64 overflow"; all-i64 (raw) struct fields accept the full signed 64-bit range; a non-integer raises a type
--- error).  A violated guard yields the unspecified-behaviour marker AVal.err.
+-- error).  A violated guard yields the unspecified-behaviour marker AVal.err or model-dependent aUnmodelled.
 @[simp] def aIn61 : AVal -> Bool
   | AVal.int n => decide (-1152921504606846976 <= n ∧ n <= 1152921504606846975)
   | _ => false
@@ -500,6 +656,72 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
   | _ => false
 @[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err "i64-range"
 @[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err "i64-range"
+@[simp] def aGuardTy (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled "type" (AVal.pair x v)
+@[simp] def aGuardUnion (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled "union" (AVal.pair x v)
+@[simp] def aGuardUnmodelled (tag : String) (x v : AVal) : AVal := aUnmodelled tag (AVal.pair x v)
+@[simp] def aGuardOptUnmodelled (tag : String) (x v : AVal) : AVal :=
+  match x with
+  | AVal.nil => v
+  | _ => aUnmodelled tag (AVal.pair x v)
+def aIsPid (v : AVal) : Bool := AValModel.isPid v
+@[simp] theorem aTruth_if_true_nil (b : Bool) : (match (if b = true then aTrue else AVal.nil) with | AVal.nil => false | _ => true) = b := by cases b <;> rfl
+def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledTag tag v
+@[simp] def aIsBoolMember : AVal -> Bool
+  | AVal.nil => true
+  | AVal.sym "t" => true
+  | v => aIsUnmodelledTag "bool" v
+@[simp] def aIsUnion : List (AVal -> Bool) -> AVal -> Bool
+  | [], _ => false
+  | p :: ps, v => p v || aIsUnion ps v
+@[simp] def aIsFloat : AVal -> Bool | AVal.float _ => true | _ => false
+@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal
+  | AVal.vec xs, AVal.int i, v =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)
+  | AVal.rawStruct k tag fs, AVal.int i, v =>
+    let n := fs.length + 1
+    let ridx := if i < 0 then i + Int.ofNat n else i
+    if ridx < 0 || ridx >= Int.ofNat n then AVal.err "oob"
+    else if ridx == 0 then AVal.vec (v :: fs)
+    else
+      let fs' := fs.set (ridx - 1).toNat v
+      if k == 0 && aIn64 v then AVal.rawStruct 0 tag fs'
+      else if k == 1 && aIsFloat v then AVal.rawStruct 1 tag fs'
+      else AVal.vec (AVal.sym tag :: fs')
+  | AVal.rawStruct _ _ _, _, _ => AVal.err "oob"
+  | x, _, _ => x
+@[simp] def aIsStr : AVal -> Bool | AVal.str _ => true | _ => false
+@[simp] def aIsSym : AVal -> Bool | AVal.sym _ => true | _ => false
+@[simp] def aIsPair : AVal -> Bool | AVal.pair _ _ => true | _ => false
+@[simp] def aIsList : AVal -> Bool | AVal.nil => true | AVal.pair _ _ => true | _ => false
+@[simp] def aIsVec : AVal -> Bool | AVal.vec _ => true | AVal.rawStruct _ _ _ => true | _ => false
+@[simp] def aIsPvec : AVal -> Bool
+  | AVal.vec [AVal.sym "__pvec", AVal.int cnt, AVal.int sh, root, AVal.vec tail] =>
+    decide (0 <= cnt ∧ cnt <= 1152921504606846975 ∧ 5 <= sh ∧ sh <= 60 ∧ sh % 5 = 0 ∧ tail.length = 32) &&
+    (match root with | AVal.nil => true | AVal.vec r => decide (r.length = 32) | _ => false)
+  | _ => false
+@[simp] def aIsMap : AVal -> Bool | AVal.map _ => true | _ => false
+@[simp] def aIsI64Vec : AVal -> Bool | AVal.i64vec _ => true | _ => false
+@[simp] def aIsF64Vec : AVal -> Bool | AVal.f64vec _ => true | _ => false
+@[simp] def aIsF32Vec : AVal -> Bool | AVal.f32vec _ => true | _ => false
+@[simp] def aIsI32Vec : AVal -> Bool | AVal.i32vec _ => true | _ => false
+@[simp] def aIsU8Vec : AVal -> Bool | AVal.u8vec _ => true | _ => false
+@[simp] def aIsOpt (p : AVal -> Bool) : AVal -> Bool
+  | AVal.nil => true
+  | v => p v
+@[simp] def aIsTuple (n : Nat) : AVal -> Bool
+  | AVal.vec xs => decide (xs.length = n)
+  | _ => false
+@[simp] def aIsRawStruct (kind : Nat) (tag : String) (nf : Nat) : AVal -> Bool
+  | AVal.rawStruct k t fs => decide (k = kind ∧ t = tag ∧ fs.length = nf)
+  | _ => false
+@[simp] def aIsBoxedStruct (tag : String) (nf : Nat) : AVal -> Bool
+  | AVal.vec (AVal.sym t :: fs) => decide (t = tag ∧ fs.length = nf)
+  | _ => false
+@[simp] def aIsDataTag (tag : String) : AVal -> Bool
+  | AVal.vec (AVal.err t :: _) => if aIsDataTagStr t then decide (t = tag) else false
+  | AVal.vec (AVal.int k :: rest) => aIsUnmodelledTag ("data:" ++ tag) (AVal.vec (AVal.int k :: rest))
+  | _ => false
 @[simp] def aI64VecMake : AVal -> AVal -> AVal
   | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i64vec (List.replicate n.toNat v)
   | _, _ => AVal.err "type"
@@ -555,11 +777,28 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
     if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))
   | x, _, _ => x
-@[simp] def aValToF32Bits (v : AVal) : UInt32 := (aValToFloat v).toFloat32.toBits
+-- Round an integer's magnitude directly to f32, using the significand's low bit for ties.
+@[simp] def aIntToF32Bits (n : Int) : UInt32 :=
+  let mag := n.natAbs
+  let e := mag.log2
+  let sign : Nat := if n < 0 then 2147483648 else 0
+  if mag = 0 then 0
+  else if e > 127 then UInt32.ofNat (sign + 2139095040)
+  else
+    let step := 2 ^ (e - 23)
+    let q := mag / step
+    let r := mag % step
+    let mant := if e < 23 then q * 2 ^ (23 - e)
+                else if 2 * r > step ∨ (2 * r = step ∧ q % 2 = 1) then q + 1 else q
+    UInt32.ofNat (sign + (e + 126) * 8388608 + mant)
+@[simp] def aIntToF32Float (n : Int) : Float := (Float32.ofBits (aIntToF32Bits n)).toFloat
+@[simp] def aValToF32Bits : AVal -> UInt32
+  | AVal.int n => aIntToF32Bits n
+  | v => (aValToFloat v).toFloat32.toBits
 @[simp] def aI32Wrap (n : Int) : Int :=
-  let m := Int.emod n 4294967296
+  let m := n % 4294967296
   if m >= 2147483648 then m - 4294967296 else m
-@[simp] def aU8Wrap (n : Int) : Int := Int.emod n 256
+@[simp] def aU8Wrap (n : Int) : Int := n % 256
 @[simp] def aF32VecMake : AVal -> AVal -> AVal
   | AVal.int n, v => if n < 0 then AVal.nil else AVal.f32vec (List.replicate n.toNat (aValToF32Bits v))
   | _, _ => AVal.err "type"
@@ -721,7 +960,7 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
 @[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil
 @[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n
 -- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)
-@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)
+@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1) | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)
 @[simp] def aNthNat : Nat -> AVal -> AVal
   | 0, AVal.pair h _ => h
   | n + 1, AVal.pair _ t => aNthNat n t
@@ -730,13 +969,17 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
   | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs
   | _, _ => AVal.nil
 @[simp] def aAssocList (k : AVal) : AVal -> AVal
-  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest
+  | AVal.pair (AVal.pair k' v') rest =>
+    if aHasDataTagIntCmp k k' then aUnmodelled "assoc-data-tag" (AVal.pair k (AVal.pair (AVal.pair k' v') rest))
+    else if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest
   | AVal.pair _ rest => aAssocList k rest
   | _ => AVal.nil
 @[simp] def aAssoc (k xs : AVal) : AVal :=
   if aHasNaN k then aUnmodelled "assoc-nan" (AVal.pair k xs) else aAssocList k xs
 @[simp] def aMemberList (x : AVal) : AVal -> AVal
-  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMemberList x t
+  | AVal.pair h t =>
+    if aHasDataTagIntCmp x h then aUnmodelled "member-data-tag" (AVal.pair x (AVal.pair h t))
+    else if aKeyEq x h then AVal.pair h t else aMemberList x t
   | _ => AVal.nil
 @[simp] def aMember (x xs : AVal) : AVal :=
   if aHasNaN x then aUnmodelled "member-nan" (AVal.pair x xs) else aMemberList x xs
@@ -774,6 +1017,7 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
 @[simp] def aLen : AVal -> AVal
   | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)
   | AVal.vec xs => AVal.int xs.length
+  | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1)
   | AVal.i64vec xs => AVal.int xs.length
   | AVal.f64vec xs => AVal.int xs.length
   | AVal.f32vec xs => AVal.int xs.length
@@ -785,6 +1029,7 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
   | _ => AVal.err "type"
 @[simp] def aAt : AVal -> AVal -> AVal
   | AVal.vec xs, AVal.int i => aVecRef (AVal.vec xs) (AVal.int i)
+  | AVal.rawStruct k tag fs, AVal.int i => aVecRef (AVal.rawStruct k tag fs) (AVal.int i)
   | AVal.i64vec xs, AVal.int i => aI64VecRef (AVal.i64vec xs) (AVal.int i)
   | AVal.f64vec xs, AVal.int i => aF64VecRef (AVal.f64vec xs) (AVal.int i)
   | AVal.f32vec xs, AVal.int i => aF32VecRef (AVal.f32vec xs) (AVal.int i)
@@ -793,12 +1038,13 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
   | AVal.str s, AVal.int i => aCharCodeAt (AVal.str s) (AVal.int i)
   | AVal.pair h t, AVal.int i => aNth (AVal.int i) (AVal.pair h t)
   | AVal.nil, AVal.int _ => AVal.nil
--- Map indexing differs across runtimes. Preserve both operands in the opaque result.
+-- Map indexing differs across runtimes. Preserve both operands in the model-dependent result.
   | AVal.map kvs, k => aUnmodelled "at-map" (AVal.pair (AVal.map kvs) k)
   | _, _ => AVal.err "type"
 @[simp] def aPut : AVal -> AVal -> AVal -> AVal
   | AVal.map kvs, k, v => aMapPut (AVal.map kvs) k v
   | AVal.vec xs, AVal.int i, v => aVecSet (AVal.vec xs) (AVal.int i) v
+  | AVal.rawStruct k tag fs, i, v => aVecSet (AVal.rawStruct k tag fs) i v
   | AVal.i64vec xs, AVal.int i, v => aI64VecSet (AVal.i64vec xs) (AVal.int i) v
   | AVal.f64vec xs, AVal.int i, v => aF64VecSet (AVal.f64vec xs) (AVal.int i) v
   | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v
@@ -806,13 +1052,13 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
   | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v
   | _, k, v => AVal.map [(k, v)]
 -- Runtime printer (str of compound values). Escapes only \t \n \r " \ inside strings; (quote x) prints as 'x;
--- vectors nested deeper than 256 print as "..."; typed vectors / maps print as #<kind:N>.
+-- vectors print without a fixed depth cutoff (bounded by runtime stack trap); typed vectors / maps print as #<kind:N>.
 @[simp] def aEscList : List Char -> List Char
   | [] => []
   | c :: t => (if c = '\n' then ['\\', 'n'] else if c = '\t' then ['\\', 't'] else if c = '\r' then ['\\', 'r'] else if c = '"' then ['\\', '"'] else if c = '\\' then ['\\', '\\'] else [c]) ++ aEscList t
 @[simp] def aIsQuoteSym : AVal -> Bool | AVal.sym s => decide (s = "quote") | _ => false
--- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, ".", leading #, or any of whitespace ( ) ; ' " ` , | \): then |name| with | and \ escaped.
-@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '(' || c = ')' || c = ';' || c = '\'' || c = '"' || c = '`' || c = ',' || c = '|' || c = '\\'
+-- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, ".", leading #, ASCII A-Z, or any of whitespace ( ) ; ' " ` , | \): then |name| with | and \ escaped.
+@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '(' || c = ')' || c = ';' || c = '\'' || c = '"' || c = '`' || c = ',' || c = '|' || c = '\\' || (decide ('A' ≤ c) && decide (c ≤ 'Z'))
 @[simp] def aAllDigits : List Char -> Bool
   | [] => true
   | c :: t => decide ('0' ≤ c) && decide (c ≤ '9') && aAllDigits t
@@ -844,45 +1090,47 @@ mutual
   | .err _ => true
   | .pair a b => aHasUnprintable a || aHasUnprintable b
   | .vec xs => aHasUnprintableList xs
+  | .rawStruct k _ xs => k == 1 || aHasUnprintableList xs
   | _ => false
 @[simp] def aHasUnprintableList : List AVal -> Bool
   | [] => false
   | x :: xs => aHasUnprintable x || aHasUnprintableList xs
 end
 mutual
-@[simp] def aPrint : AVal -> Nat -> String
-  | .nil, _ => "nil"
-  | .int n, _ => toString n
-  | .float _, _ => "#<float>"
-  | .str s, _ => "\"" ++ String.ofList (aEscList s.toList) ++ "\""
-  | .sym s, _ => aSymRepr s
-  | .pair (.sym "quote") (.pair x .nil), d => "'" ++ aPrint x d
-  | .pair h t, d => "(" ++ aPrint h d ++ aPrintTail t d ++ ")"
-  | .vec xs, d => if d >= 256 then "..." else "#(" ++ aPrintItems xs (d + 1) ++ ")"
-  | .i64vec xs, _ => "#<i64-vec:" ++ toString xs.length ++ ">"
-  | .f64vec xs, _ => "#<f64-vec:" ++ toString xs.length ++ ">"
-  | .f32vec xs, _ => "#<f32-vec:" ++ toString xs.length ++ ">"
-  | .i32vec xs, _ => "#<i32-vec:" ++ toString xs.length ++ ">"
-  | .u8vec xs, _ => "#<u8-vec:" ++ toString xs.length ++ ">"
-  | .map kvs, _ => "#<map:" ++ toString kvs.length ++ ">"
-  | .err _, _ => "#<err>"
-@[simp] def aPrintTail : AVal -> Nat -> String
-  | .nil, _ => ""
-  | .pair h t, d => " " ++ aPrint h d ++ aPrintTail t d
-  | x, d => " . " ++ aPrint x d
-@[simp] def aPrintItems : List AVal -> Nat -> String
-  | [], _ => ""
-  | x :: xs, d => aPrint x d ++ aPrintItemsTail xs d
-@[simp] def aPrintItemsTail : List AVal -> Nat -> String
-  | [], _ => ""
-  | x :: xs, d => " " ++ aPrint x d ++ aPrintItemsTail xs d
+@[simp] def aPrint : AVal -> String
+  | .nil => "nil"
+  | .int n => toString n
+  | .float _ => "#<float>"
+  | .str s => "\"" ++ String.ofList (aEscList s.toList) ++ "\""
+  | .sym s => aSymRepr s
+  | .pair (.sym "quote") (.pair x .nil) => "'" ++ aPrint x
+  | .pair h t => "(" ++ aPrint h ++ aPrintTail t ++ ")"
+  | .vec xs => "#(" ++ aPrintItems xs ++ ")"
+  | .rawStruct _ tag xs => "#(" ++ aSymRepr tag ++ aPrintItemsTail xs ++ ")"
+  | .i64vec xs => "#<i64-vec:" ++ toString xs.length ++ ">"
+  | .f64vec xs => "#<f64-vec:" ++ toString xs.length ++ ">"
+  | .f32vec xs => "#<f32-vec:" ++ toString xs.length ++ ">"
+  | .i32vec xs => "#<i32-vec:" ++ toString xs.length ++ ">"
+  | .u8vec xs => "#<u8-vec:" ++ toString xs.length ++ ">"
+  | .map kvs => "#<map:" ++ toString kvs.length ++ ">"
+  | .err _ => "#<err>"
+@[simp] def aPrintTail : AVal -> String
+  | .nil => ""
+  | .pair h t => " " ++ aPrint h ++ aPrintTail t
+  | x => " . " ++ aPrint x
+@[simp] def aPrintItems : List AVal -> String
+  | [] => ""
+  | x :: xs => aPrint x ++ aPrintItemsTail xs
+@[simp] def aPrintItemsTail : List AVal -> String
+  | [] => ""
+  | x :: xs => " " ++ aPrint x ++ aPrintItemsTail xs
 end
 @[simp] def aStr : AVal -> AVal
   | AVal.str s => AVal.str s
   | AVal.sym s => AVal.str s
   | AVal.int n => AVal.str (toString n)
   | AVal.nil => AVal.str "nil"
-  | v => if aHasUnprintable v then aUnmodelled "str" v else AVal.str (aPrint v 0)
+  | v => if aHasUnprintable v then aUnmodelled "str" v else AVal.str (aPrint v)
 @[simp] def aSym : AVal -> AVal
   | AVal.sym s => AVal.sym s
   | AVal.str s => AVal.sym (aFoldSym s)
@@ -917,35 +1165,35 @@ inductive Result (ok : Type) (err : Type) where
 
 /-- Alien type: (opt : OptionVal Int) -> (fallback : Int) -> Int -/
 def unwrap_positive (__xal_var_opt : AVal) (__xal_var_fallback : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_fallback) (aRet61 (let __xal_m := __xal_var_opt; if aIsErr __xal_m then __xal_m else (if (aTruth (aVecP __xal_m) && decide (aVecLen __xal_m = AVal.int 1) && decide (aVecRaw __xal_m (AVal.int 0) = AVal.err "__data_6:option:none")) then __xal_var_fallback else (let __xal_fall := fun (_ : Unit) => (if (aTruth (aVecP __xal_m) && decide (aVecLen __xal_m = AVal.int 2) && decide (aVecRaw __xal_m (AVal.int 0) = AVal.err "__data_6:option:some")) then __xal_var_fallback else AVal.nil); if (aTruth (aVecP __xal_m) && decide (aVecLen __xal_m = AVal.int 2) && decide (aVecRaw __xal_m (AVal.int 0) = AVal.err "__data_6:option:some")) then (let __xal_var_v := (aVecRef __xal_m (AVal.int 1)); (if aTruth (aGt __xal_var_v (AVal.int 0)) then __xal_var_v else __xal_fall ())) else __xal_fall ())))))
+  (aGuardTy ((fun __xal_v => aIsDataTag "__data_6:option:none" __xal_v || aIsDataTag "__data_6:option:some" __xal_v) __xal_var_opt) __xal_var_opt (aGuard (aIn61 __xal_var_fallback) (aRet61 (let __xal_m := __xal_var_opt; if aIsErr __xal_m then __xal_m else (if aTruth (aPatTake (aPatAnd (aPatAnd (some (aTruth (aVecP __xal_m))) (some (decide (aVecLen __xal_m = AVal.int 1)))) (aPatDataTag __xal_m "__data_6:option:none")) (aUnmodelled "match:143-18-734-3531269776-1388406958-354960880-2369126176" __xal_m)) then __xal_var_fallback else (let __xal_fall := fun (_ : Unit) => (if aTruth (aPatTake (aPatAnd (aPatAnd (some (aTruth (aVecP __xal_m))) (some (decide (aVecLen __xal_m = AVal.int 2)))) (aPatDataTag __xal_m "__data_6:option:some")) (aUnmodelled "match:143-18-8-1398911107-349156597-1193873461-2862006747" __xal_m)) then __xal_var_fallback else AVal.nil); (if aTruth (aPatTake (aPatAnd (aPatAnd (some (aTruth (aVecP __xal_m))) (some (decide (aVecLen __xal_m = AVal.int 2)))) (aPatDataTag __xal_m "__data_6:option:some")) (aUnmodelled "match:143-131-286-1567354126-3006735972-1280155054-3709499438" __xal_m)) then (let __xal_var_v := (aVecRef __xal_m (AVal.int 1)); (if aTruth (aGt __xal_var_v (AVal.int 0)) then __xal_var_v else __xal_fall ())) else __xal_fall ())))))))
 
 def unwrap_positive_typed (__xal_var_opt : OptionVal Int) (__xal_var_fallback : Int) (_h_req0 : __xal_var_fallback ≥ 0 := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)) : Int :=
-  (match __xal_var_opt with | .none => __xal_var_fallback | .some __xal_var_v => (if _h_wg : __xal_var_v > 0 then __xal_var_v else (match __xal_var_opt with | .none => __xal_var_fallback | .some _ => __xal_var_fallback)))
+  (let __xal_fall : Unit → Int := fun (_ : Unit) => (match __xal_var_opt with | .none => __xal_var_fallback | .some _ => __xal_var_fallback); (match __xal_var_opt with | .none => __xal_var_fallback | .some __xal_var_v => (if _h_wg : __xal_var_v > 0 then __xal_var_v else __xal_fall ())))
 
 set_option linter.unusedSimpArgs false in
 theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback : Int) (_h_req0 : __xal_var_fallback ≥ 0) :
     let __xal_result := unwrap_positive_typed __xal_var_opt __xal_var_fallback _h_req0
     __xal_result ≥ 0 := by
-  dsimp only [unwrap_positive_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [unwrap_positive_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms unwrap_positive_spec
 
 /-- Alien type: (res : Result Int String) -> Int -/
 def score_result (__xal_var_res : AVal) : AVal :=
-  (aRet61 (let __xal_m := __xal_var_res; if aIsErr __xal_m then __xal_m else (let __xal_fall := fun (_ : Unit) => (let __xal_fall := fun (_ : Unit) => (if (aTruth (aVecP __xal_m) && decide (aVecLen __xal_m = AVal.int 2) && decide (aVecRaw __xal_m (AVal.int 0) = AVal.err "__data_6:result:ok")) then (AVal.int 0) else (if (aTruth (aVecP __xal_m) && decide (aVecLen __xal_m = AVal.int 2) && decide (aVecRaw __xal_m (AVal.int 0) = AVal.err "__data_6:result:err")) then (let __xal_var__95_msg := (aVecRef __xal_m (AVal.int 1)); (AVal.int 0)) else AVal.nil)); if (aTruth (aVecP __xal_m) && decide (aVecLen __xal_m = AVal.int 2) && decide (aVecRaw __xal_m (AVal.int 0) = AVal.err "__data_6:result:ok")) then (let __xal_var_n := (aVecRef __xal_m (AVal.int 1)); (if aTruth (aGt __xal_var_n (AVal.int 0)) then __xal_var_n else __xal_fall ())) else __xal_fall ()); if (aTruth (aVecP __xal_m) && decide (aVecLen __xal_m = AVal.int 2) && decide (aVecRaw __xal_m (AVal.int 0) = AVal.err "__data_6:result:ok")) then (let __xal_var_n := (aVecRef __xal_m (AVal.int 1)); (if aTruth (if aTruth (aGt __xal_var_n (AVal.int 10)) then (aLt __xal_var_n (AVal.int 1000000)) else AVal.nil) then (aMul __xal_var_n (AVal.int 2)) else __xal_fall ())) else __xal_fall ())))
+  (aGuardTy ((fun __xal_v => aIsDataTag "__data_6:result:ok" __xal_v || aIsDataTag "__data_6:result:err" __xal_v) __xal_var_res) __xal_var_res (aRet61 (let __xal_m := __xal_var_res; if aIsErr __xal_m then __xal_m else (let __xal_fall := fun (_ : Unit) => (let __xal_fall := fun (_ : Unit) => (if aTruth (aPatTake (aPatAnd (aPatAnd (some (aTruth (aVecP __xal_m))) (some (decide (aVecLen __xal_m = AVal.int 2)))) (aPatDataTag __xal_m "__data_6:result:ok")) (aUnmodelled "match:141-12-339-2265414644-2849751270-2003558200-413390724" __xal_m)) then (AVal.int 0) else (if aTruth (aPatTake (aPatAnd (aPatAnd (some (aTruth (aVecP __xal_m))) (some (decide (aVecLen __xal_m = AVal.int 2)))) (aPatDataTag __xal_m "__data_6:result:err")) (aUnmodelled "match:142-71-8-1701100084-1813935714-1217717596-3299329860" __xal_m)) then (let __xal_var__95_msg := (aVecRef __xal_m (AVal.int 1)); (AVal.int 0)) else AVal.nil)); (if aTruth (aPatTake (aPatAnd (aPatAnd (some (aTruth (aVecP __xal_m))) (some (decide (aVecLen __xal_m = AVal.int 2)))) (aPatDataTag __xal_m "__data_6:result:ok")) (aUnmodelled "match:141-131-611-4247897275-2920730757-3322085817-2181956163" __xal_m)) then (let __xal_var_n := (aVecRef __xal_m (AVal.int 1)); (if aTruth (aGt __xal_var_n (AVal.int 0)) then __xal_var_n else __xal_fall ())) else __xal_fall ())); (if aTruth (aPatTake (aPatAnd (aPatAnd (some (aTruth (aVecP __xal_m))) (some (decide (aVecLen __xal_m = AVal.int 2)))) (aPatDataTag __xal_m "__data_6:result:ok")) (aUnmodelled "match:141-220-1057-3108773930-2796149472-3301786474-3127298874" __xal_m)) then (let __xal_var_n := (aVecRef __xal_m (AVal.int 1)); (if aTruth (if aTruth (aGt __xal_var_n (AVal.int 10)) then (aLt __xal_var_n (AVal.int 1000000)) else AVal.nil) then (aMul __xal_var_n (AVal.int 2)) else __xal_fall ())) else __xal_fall ())))))
 
 def score_result_typed (__xal_var_res : Result Int String) : Int :=
-  (match __xal_var_res with | .ok __xal_var_n => (if _h_wg : ((decide (__xal_var_n > 10)) && (decide (__xal_var_n < 1000000))) then (__xal_var_n * 2) else (match __xal_var_res with | .ok __xal_var_n => (if _h_wg : __xal_var_n > 0 then __xal_var_n else (match __xal_var_res with | .ok _ => 0 | .err __xal_var__95_msg => 0)) | _ => (match __xal_var_res with | .ok _ => 0 | .err __xal_var__95_msg => 0))) | _ => (match __xal_var_res with | .ok __xal_var_n => (if _h_wg : __xal_var_n > 0 then __xal_var_n else (match __xal_var_res with | .ok _ => 0 | .err __xal_var__95_msg => 0)) | _ => (match __xal_var_res with | .ok _ => 0 | .err __xal_var__95_msg => 0)))
+  (let __xal_fall : Unit → Int := fun (_ : Unit) => (let __xal_fall : Unit → Int := fun (_ : Unit) => (match __xal_var_res with | .ok _ => 0 | .err __xal_var__95_msg => 0); (match __xal_var_res with | .ok __xal_var_n => (if _h_wg : __xal_var_n > 0 then __xal_var_n else __xal_fall ()) | _ => __xal_fall ())); (match __xal_var_res with | .ok __xal_var_n => (if _h_wg : ((decide (__xal_var_n > 10)) && (decide (__xal_var_n < 1000000))) then (__xal_var_n * 2) else __xal_fall ()) | _ => __xal_fall ()))
 
 set_option linter.unusedSimpArgs false in
 theorem score_result_spec (__xal_var_res : Result Int String) :
     let __xal_result := score_result_typed __xal_var_res
     __xal_result ≥ 0 := by
-  dsimp only [score_result_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [score_result_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms score_result_spec
 
 /-- Alien type: (x : Int) -> (lo : Int) -> (hi : Int) -> Int -/
 def clamp (__xal_var_x : AVal) (__xal_var_lo : AVal) (__xal_var_hi : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_x && aIn61 __xal_var_lo && aIn61 __xal_var_hi) (aRet61 (if aTruth (aLt __xal_var_x __xal_var_lo) then __xal_var_lo else (if aTruth (aGt __xal_var_x __xal_var_hi) then __xal_var_hi else __xal_var_x))))
+  (aGuard (aIn61 __xal_var_x) (aGuard (aIn61 __xal_var_lo) (aGuard (aIn61 __xal_var_hi) (aRet61 (if aTruth (aLt __xal_var_x __xal_var_lo) then __xal_var_lo else (if aTruth (aGt __xal_var_x __xal_var_hi) then __xal_var_hi else __xal_var_x))))))
 
 def clamp_typed (__xal_var_x : Int) (__xal_var_lo : Int) (__xal_var_hi : Int) (_h_req0 : __xal_var_lo ≤ __xal_var_hi := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)) : Int :=
   (if _h : __xal_var_x < __xal_var_lo then __xal_var_lo else (if _h : __xal_var_x > __xal_var_hi then __xal_var_hi else __xal_var_x))
@@ -954,12 +1202,12 @@ set_option linter.unusedSimpArgs false in
 theorem clamp_spec (__xal_var_x : Int) (__xal_var_lo : Int) (__xal_var_hi : Int) (_h_req0 : __xal_var_lo ≤ __xal_var_hi) :
     let __xal_result := clamp_typed __xal_var_x __xal_var_lo __xal_var_hi _h_req0
     (__xal_result ≥ __xal_var_lo ∧ __xal_result ≤ __xal_var_hi) := by
-  dsimp only [clamp_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [clamp_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms clamp_spec
 
 /-- Alien type: (balance : Int) -> (spend : Int) -> Int -/
 def debit_safe (__xal_var_balance : AVal) (__xal_var_spend : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_balance && aIn61 __xal_var_spend) (aRet61 (if aTruth (aGt __xal_var_spend __xal_var_balance) then (AVal.int 0) else (aSub __xal_var_balance __xal_var_spend))))
+  (aGuard (aIn61 __xal_var_balance) (aGuard (aIn61 __xal_var_spend) (aRet61 (if aTruth (aGt __xal_var_spend __xal_var_balance) then (AVal.int 0) else (aSub __xal_var_balance __xal_var_spend)))))
 
 def debit_safe_int (__xal_var_balance : Int) (__xal_var_spend : Int) : Int :=
   (if __xal_var_spend > __xal_var_balance then 0 else (__xal_var_balance - __xal_var_spend))
@@ -971,7 +1219,7 @@ set_option linter.unusedSimpArgs false in
 theorem debit_safe_spec (__xal_var_balance : Int) (__xal_var_spend : Int) (_h_req0 : __xal_var_balance ≥ 0) (_h_req1 : __xal_var_spend ≥ 0) :
     let __xal_result := debit_safe_typed __xal_var_balance __xal_var_spend _h_req0 _h_req1
     (__xal_result ≥ 0 ∧ __xal_result ≤ __xal_var_balance) := by
-  dsimp only [debit_safe_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [debit_safe_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms debit_safe_spec
 
 /-- Alien type: (x : Int) -> Int -/
@@ -988,12 +1236,12 @@ set_option linter.unusedSimpArgs false in
 theorem abs_val_spec (__xal_var_x : Int) (_h_req0 : __xal_var_x > (-1152921504606846976)) :
     let __xal_result := abs_val_typed __xal_var_x _h_req0
     __xal_result ≥ 0 := by
-  dsimp only [abs_val_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [abs_val_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms abs_val_spec
 
 /-- Alien type: (a : Int) -> (b : Int) -> Int -/
 def max2 (__xal_var_a : AVal) (__xal_var_b : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_a && aIn61 __xal_var_b) (aRet61 (if aTruth (aGe __xal_var_a __xal_var_b) then __xal_var_a else __xal_var_b)))
+  (aGuard (aIn61 __xal_var_a) (aGuard (aIn61 __xal_var_b) (aRet61 (if aTruth (aGe __xal_var_a __xal_var_b) then __xal_var_a else __xal_var_b))))
 
 def max2_int (__xal_var_a : Int) (__xal_var_b : Int) : Int :=
   (if __xal_var_a >= __xal_var_b then __xal_var_a else __xal_var_b)
@@ -1005,7 +1253,7 @@ set_option linter.unusedSimpArgs false in
 theorem max2_spec (__xal_var_a : Int) (__xal_var_b : Int) :
     let __xal_result := max2_typed __xal_var_a __xal_var_b
     (__xal_result ≥ __xal_var_a ∧ __xal_result ≥ __xal_var_b) := by
-  dsimp only [max2_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [max2_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms max2_spec
 
 /-- Alien type: (n : Int) -> Int -/
@@ -1022,12 +1270,12 @@ set_option linter.unusedSimpArgs false in
 theorem half_nonneg_spec (__xal_var_n : Int) (_h_req0 : __xal_var_n ≥ 0) :
     let __xal_result := half_nonneg_typed __xal_var_n _h_req0
     __xal_result ≥ 0 := by
-  dsimp only [half_nonneg_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [half_nonneg_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms half_nonneg_spec
 
 /-- Alien type: (xs : List Int) -> Int -/
 def list_empty_len (__xal_var_xs : AVal) : AVal :=
-  (aRet61 (aLen __xal_var_xs))
+  (aGuardTy (aIsList __xal_var_xs) __xal_var_xs (aRet61 (aLen __xal_var_xs)))
 
 def list_empty_len_typed (__xal_var_xs : List Int) (_h_req0 : (__xal_var_xs).isEmpty = true := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)) : Int :=
   (Int.ofNat (__xal_var_xs).length)
@@ -1036,7 +1284,7 @@ set_option linter.unusedSimpArgs false in
 theorem list_empty_len_spec (__xal_var_xs : List Int) (_h_req0 : (__xal_var_xs).isEmpty = true) :
     let __xal_result := list_empty_len_typed __xal_var_xs _h_req0
     __xal_result = 0 := by
-  dsimp only [list_empty_len_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [list_empty_len_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms list_empty_len_spec
 
 /-- Alien type: (n : Int) -> Int -/
@@ -1050,12 +1298,12 @@ set_option linter.unusedSimpArgs false in
 theorem make_len_spec (__xal_var_n : Int) (_h_req0 : (__xal_var_n ≥ 0 ∧ __xal_var_n ≤ 33554432)) :
     let __xal_result := make_len_typed __xal_var_n _h_req0
     __xal_result = __xal_var_n := by
-  dsimp only [make_len_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [make_len_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms make_len_spec
 
 /-- Alien type: (v : List Int) -> (i : Int) -> (x : Int) -> Int -/
 def set_len (__xal_var_v : AVal) (__xal_var_i : AVal) (__xal_var_x : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_i && aIn61 __xal_var_x) (aRet61 (aI64VecLen (aI64VecSet __xal_var_v __xal_var_i __xal_var_x))))
+  (aGuardTy (aIsI64Vec __xal_var_v) __xal_var_v (aGuard (aIn61 __xal_var_i) (aGuard (aIn61 __xal_var_x) (aRet61 (aI64VecLen (aI64VecSet __xal_var_v __xal_var_i __xal_var_x))))))
 
 def set_len_typed (__xal_var_v : List Int) (__xal_var_i : Int) (__xal_var_x : Int) (_h_req0 : (__xal_var_i ≥ 0 ∧ __xal_var_i < (aI64VecLenTyped __xal_var_v)) := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)) : Int :=
   (aI64VecLenTyped (aI64VecSetTyped __xal_var_v __xal_var_i __xal_var_x))
@@ -1064,12 +1312,12 @@ set_option linter.unusedSimpArgs false in
 theorem set_len_spec (__xal_var_v : List Int) (__xal_var_i : Int) (__xal_var_x : Int) (_h_req0 : (__xal_var_i ≥ 0 ∧ __xal_var_i < (aI64VecLenTyped __xal_var_v))) :
     let __xal_result := set_len_typed __xal_var_v __xal_var_i __xal_var_x _h_req0
     __xal_result = (aI64VecLenTyped __xal_var_v) := by
-  dsimp only [set_len_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [set_len_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms set_len_spec
 
 /-- Alien type: (v : List Int) -> (x : Int) -> Int -/
 def ref_set_same (__xal_var_v : AVal) (__xal_var_x : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_x) (aRet61 (aI64VecRef (aI64VecSet __xal_var_v (AVal.int 0) __xal_var_x) (AVal.int 0))))
+  (aGuardTy (aIsI64Vec __xal_var_v) __xal_var_v (aGuard (aIn61 __xal_var_x) (aRet61 (aI64VecRef (aI64VecSet __xal_var_v (AVal.int 0) __xal_var_x) (AVal.int 0)))))
 
 def ref_set_same_typed (__xal_var_v : List Int) (__xal_var_x : Int) (_h_req0 : (aI64VecLenTyped __xal_var_v) > 0 := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)) : Int :=
   (aI64VecRefTyped (aI64VecSetTyped __xal_var_v 0 __xal_var_x) 0)
@@ -1078,12 +1326,12 @@ set_option linter.unusedSimpArgs false in
 theorem ref_set_same_spec (__xal_var_v : List Int) (__xal_var_x : Int) (_h_req0 : (aI64VecLenTyped __xal_var_v) > 0) :
     let __xal_result := ref_set_same_typed __xal_var_v __xal_var_x _h_req0
     __xal_result = __xal_var_x := by
-  dsimp only [ref_set_same_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [ref_set_same_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms ref_set_same_spec
 
 /-- Alien type: (xs : List Int) -> Int -/
 def list_nonneg (__xal_var_xs : AVal) : AVal :=
-  (aRet61 (aLen __xal_var_xs))
+  (aGuardTy (aIsList __xal_var_xs) __xal_var_xs (aRet61 (aLen __xal_var_xs)))
 
 def list_nonneg_typed (__xal_var_xs : List Int) : Int :=
   (Int.ofNat (__xal_var_xs).length)
@@ -1092,7 +1340,7 @@ set_option linter.unusedSimpArgs false in
 theorem list_nonneg_spec (__xal_var_xs : List Int) :
     let __xal_result := list_nonneg_typed __xal_var_xs
     __xal_result ≥ 0 := by
-  dsimp only [list_nonneg_typed]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+  dsimp only [list_nonneg_typed]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms list_nonneg_spec
 
 /-- Alien type: (n : Int) -> Int -/
@@ -1110,9 +1358,9 @@ decreasing_by all_goals (try simp_wf); first | omega | simp_all | (simp_all; ome
 set_option linter.unusedSimpArgs false in
 theorem countdown_spec (__xal_var_n : Int) (_h_req0 : __xal_var_n ≥ 0) :
     let __xal_result := countdown_typed __xal_var_n _h_req0
-    __xal_result = 0 := by
-  fun_induction countdown_typed __xal_var_n _h_req0 <;> (try simp_all) <;>
-    repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
+    (__xal_result = 0 ∧ __xal_var_n ≥ 0) := by
+  fun_induction countdown_typed __xal_var_n _h_req0 <;> (try simp_all +zetaDelta) <;>
+    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))
 #print axioms countdown_spec
 
 end ContractsDemo
