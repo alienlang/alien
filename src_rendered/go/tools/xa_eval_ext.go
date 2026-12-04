@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1052 fns, 0 structs | 142 effectful]
+// [Alien pure view (go) | 1056 fns, 0 structs | 143 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -4108,7 +4108,7 @@ func xaeValidateTypeExprList(xs any, allowBang any) any {
 // Validates !-uniqueness annotations (disallowing nested !), return-only (values ...), container arities, and non-type/reserved/wildcard args.
 func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 	if (texpr == nil) {
-		if alTruthy(allowBang) {
+		if alEq(allowBang, true) {
 			return true
 		} else {
 			return xaeRaise("Type error: invalid type argument nil")
@@ -4116,7 +4116,7 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 	} else if symbolp(texpr) {
 		s := stringDowncase(alStr(texpr))
 		if alTruthy(xaeSymBangP(texpr)) {
-			if alTruthy(allowBang) {
+			if alEq(allowBang, true) {
 				xaeCheckBangType(texpr)
 				return true
 			} else {
@@ -4124,7 +4124,7 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 			}
 		} else if (alEqual(s, "?") || alEqual(s, "tuple")) {
 			return xaeRaise(alCat("Type error: invalid type expression ", s))
-		} else if (!alTruthy(allowBang)) {
+		} else if (!(alEq(allowBang, true))) {
 			if (alEqual(s, "values") ||
 				alEqual(s, "struct") ||
 				alEqual(s, "data") ||
@@ -4148,7 +4148,7 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 			isb := xaeSymBangP(hd)
 			s := func() any { if alTruthy(isb) { return xaeCheckBangType(hd) }; return stringDowncase(alStr(hd)) }()
 			n := xaeProperListLenLoop(args, 0)
-			if (alTruthy(isb) && (!alTruthy(allowBang))) {
+			if (alTruthy(isb) && (!(alEq(allowBang, true)))) {
 				return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level")
 			} else if (alTruthy(isb) && alEqual(s, "vec")) {
 				if (!(n == 1)) {
@@ -4219,7 +4219,7 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 			return xaeRaise(alCat("Type error: invalid type expression ", xaeFormatSexp(texpr)))
 		}
 	} else {
-		if alTruthy(allowBang) {
+		if alEq(allowBang, true) {
 			return xaeRaise(alCat("Type error: invalid type expression ", xaeFormatSexp(texpr)))
 		} else {
 			return xaeRaise(alCat("Type error: invalid type argument ", xaeFormatSexp(texpr)))
@@ -4844,6 +4844,16 @@ func xaeValidateAndExpandRetType(texpr any, smap any, tpset any, effset any) any
 	return xaeValidateAndExpandTypeOpts(texpr, smap, tpset, effset, true)
 }
 
+// Rejects an alias-expanded top-level `(values ...)` type in a parameter, binding, binder, or field annotation (a slot
+// holds exactly one value) with the compiler's `xa-chk-not-values-type` message; returns `et` otherwise.
+func xaeChkNotValuesType(et any) any {
+	if (pairp(et) && symbolp(alHead(et)) && alEqual(stringDowncase(alStr(alHead(et))), "values")) {
+		return xaeRaise(alCat("Type error: (values ...) is only allowed as a return type, got ", xaeFormatSexp(et)))
+	} else {
+		return et
+	}
+}
+
 // Validates and expands a lambda/bind parameter type annotation while rejecting top-level ! uniqueness and `(values ...)`.
 func xaeValidateTypeNobang(texpr any, smap any, tpset any, effset any) any {
 	if alTruthy(xaeTypeHasTopBangP(texpr)) {
@@ -4939,7 +4949,7 @@ func xaeValidateLetBndsTypes(bnds any, smap any, tpset any, effset any) any {
 		if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) {
 			lhs := alHead(b)
 			if (pairp(lhs) && symbolp(alHead(lhs)) && pairp(alTail(lhs)) && (alTail(alTail(lhs)) == nil)) {
-				xaeValidateAndExpandType(alHead(alTail(lhs)), smap, tpset, effset)
+				xaeChkNotValuesType(xaeValidateAndExpandType(alHead(alTail(lhs)), smap, tpset, effset))
 			} else {
 				_ = true
 			}
@@ -5534,7 +5544,7 @@ func xaeStripParamTypesLoop(xs any, who string, smap XaeSymMap, tpset XaeStrSet,
 		if symbolp(p) {
 			return xaeStripParamTypesLoop(alTail(xs), who, smap, tpset, alCons(p, acc))
 		} else if (pairp(p) && symbolp(alHead(p)) && pairp(alTail(p)) && (alTail(alTail(p)) == nil)) {
-			xaeValidateAndExpandType(alHead(alTail(p)), smap, tpset, map[any]any{})
+			xaeChkNotValuesType(xaeValidateAndExpandType(alHead(alTail(p)), smap, tpset, map[any]any{}))
 			return xaeStripParamTypesLoop(alTail(xs), who, smap, tpset, alCons(alHead(p), acc))
 		} else {
 			return xaeRaise(alCat(who, " expects symbol or (name type), got ", xaeFormatSexp(p)))
@@ -5559,14 +5569,14 @@ func xaeParseParamsWithReqsLoop(xs any, who any, smap any, tpset any, effset any
 		if symbolp(p) {
 			return xaeParseParamsWithReqsLoop(alTail(xs), who, smap, tpset, effset, alCons(p, pacc), racc)
 		} else if (pairp(p) && symbolp(alHead(p)) && pairp(alTail(p)) && (alTail(alTail(p)) == nil)) {
-			xaeValidateAndExpandType(alHead(alTail(p)), smap, tpset, effset)
+			xaeChkNotValuesType(xaeValidateAndExpandType(alHead(alTail(p)), smap, tpset, effset))
 			return xaeParseParamsWithReqsLoop(alTail(xs), who, smap, tpset, effset, alCons(alHead(p), pacc), racc)
 		} else if (pairp(p) &&
 			symbolp(alHead(p)) &&
 			pairp(alTail(p)) &&
 			pairp(alTail(alTail(p))) &&
 			(alTail(alTail(alTail(p))) == nil)) {
-			xaeValidateAndExpandType(alHead(alTail(p)), smap, tpset, effset)
+			xaeChkNotValuesType(xaeValidateAndExpandType(alHead(alTail(p)), smap, tpset, effset))
 			return xaeParseParamsWithReqsLoop(
 				alTail(xs),
 				who,
@@ -5617,7 +5627,7 @@ func xaeParseLambdaBindParamsLoop(xs any, who any, smap any, tpset any, effset a
 			if alHas(seen, key) {
 				return xaeRaise(alCat("Duplicate ", func() any { if alEqual(who, "lambda") { return "parameter " }; return "variable " }(), alStr(nm), " in ", who))
 			} else {
-				xaeValidateTypeNobang(alHead(alTail(p)), smap, tpset, effset)
+				xaeChkNotValuesType(xaeValidateTypeNobang(alHead(alTail(p)), smap, tpset, effset))
 				return xaeParseLambdaBindParamsLoop(
 					alTail(xs),
 					who,
@@ -7907,6 +7917,31 @@ func xaeEvalQqVecLoop(v any, i any, n any, depth any, lenv any, genv any, acc an
 	}
 }
 
+// Evaluates quasiquoted __xa_vec_lit element list at nesting depth, handling ,@ splicing at depth 0.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalQqVeclitLoop(xs any, depth any, lenv any, genv any, acc any) any {
+	if (xs == nil) {
+		return alValues(alApply(vec, reverse(acc)), genv)
+	} else if (!pairp(xs)) {
+		return xaeRaise("Malformed vector literal")
+	} else {
+		el := alHead(xs)
+		rest := alTail(xs)
+		if ((depth == 0) && pairp(el) && alEq(alHead(el), alSym("unquote-splicing"))) {
+			if (!(pairp(alTail(el)) && (alTail(alTail(el)) == nil))) {
+				return xaeRaise("Malformed unquote-splicing: expects 1 argument")
+			} else {
+				sp, ng1 := xaeEvalNt(alHead(alTail(el)), lenv, genv)
+				xaeCheckProperList(sp, "unquote-splicing")
+				return xaeEvalQqVeclitLoop(rest, depth, lenv, ng1, append(reverse(sp), acc))
+			}
+		} else {
+			ev, ng1 := xaeEvalQq(el, depth, lenv, genv)
+			return xaeEvalQqVeclitLoop(rest, depth, lenv, ng1, alCons(ev, acc))
+		}
+	}
+}
+
 // Evaluates quasiquote templates tracking nesting depth for nested `, ,, and ,@ forms and vector literals.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalQq(form any, depth any, lenv any, genv any) any {
@@ -7917,10 +7952,8 @@ func xaeEvalQq(form any, depth any, lenv any, genv any) any {
 	} else {
 		hd := alHead(form)
 		tl := alTail(form)
-		if ((depth == 0) && alEq(hd, alSym("__xa_vec_lit"))) {
-			els, ng := xaeEvalQq(tl, 0, lenv, genv)
-			xaeCheckProperList(els, "quasiquote vector")
-			return alValues(alApply(vec, els), ng)
+		if alEq(hd, alSym("__xa_vec_lit")) {
+			return xaeEvalQqVeclitLoop(tl, depth, lenv, genv, nil)
 		} else if alEq(hd, alSym("unquote")) {
 			if (!(pairp(tl) && (alTail(tl) == nil))) {
 				return xaeRaise("Malformed unquote: expects 1 argument")
@@ -11388,6 +11421,15 @@ func xaeMflListArgs(xs any, fv any, acc any) any {
 	}
 }
 
+// Pushes elements of a quasiquoted vector onto the macro-hygiene flow worklist at the same nesting depth.
+func xaeMflPushVec(v any, i any, depth any, stk any) any {
+	if (i < 0) {
+		return stk
+	} else {
+		return xaeMflPushVec(v, alWrap((i - 1)), depth, alCons(alCons(alAt(v, i), depth), stk))
+	}
+}
+
 // Iterative quasiquote walker that propagates flow into depth-0 unquote holes except under quoted holes ',x.
 func xaeMflQqLoop(stk any, fl any, fv any, acc any) any {
 	if (stk == nil) {
@@ -11397,7 +11439,9 @@ func xaeMflQqLoop(stk any, fl any, fv any, acc any) any {
 		q := alHead(top)
 		depth := alTail(top)
 		rem := alTail(stk)
-		if (pairp(q) == nil) {
+		if vecp(q) {
+			return xaeMflQqLoop(xaeMflPushVec(q, alWrap((alLen(q) - 1)), depth, rem), fl, fv, acc)
+		} else if (pairp(q) == nil) {
 			return xaeMflQqLoop(rem, fl, fv, acc)
 		} else {
 			hd := alHead(q)
@@ -16891,9 +16935,9 @@ func xaeNflPopN(n int64, vals []any, acc any) AlPair {
 	}
 }
 
-// Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data, and rejects it as a case key.
+// Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data and quasiquote templates, and rejects it as a case key.
 func xaeNflF64Atom(kind any, x any) any {
-	if (kind == 4) {
+	if ((kind == 4) || (kind >= 10)) {
 		return x
 	} else if (kind == 6) {
 		return xaeRaise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)")
@@ -16902,16 +16946,18 @@ func xaeNflF64Atom(kind any, x any) any {
 	}
 }
 
-// Keeps case-key rejection mode inside vectors while treating all other vector contents as quoted data.
+// Keeps case-key rejection mode and quasiquote nesting mode inside vectors while treating other vector contents as quoted data.
 func xaeNflVecMode(kind any) any {
 	if (kind == 6) {
+		return kind
+	} else if (kind >= 10) {
 		return kind
 	} else {
 		return 4
 	}
 }
 
-// Selects child traversal modes (code, quoted data, case clause, case key) based on parent mode and head symbol.
+// Selects child traversal modes (code, quoted data, quasiquote template, case clause, case key) based on parent mode and head symbol.
 func xaeNflModes(kind any, hn any) any {
 	if (kind == 4) {
 		return []any{4, 4, 4}
@@ -16921,6 +16967,8 @@ func xaeNflModes(kind any, hn any) any {
 		return []any{6, 1, 1}
 	} else if alEqual(hn, "quote") {
 		return []any{1, 4, 4}
+	} else if alEqual(hn, "quasiquote") {
+		return []any{1, 10, 10}
 	} else if alEqual(hn, "case") {
 		return []any{1, 1, 5}
 	} else if alEqual(hn, "__xa_vec_lit") {
@@ -16930,17 +16978,53 @@ func xaeNflModes(kind any, hn any) any {
 	}
 }
 
+// Schedules child normalization for a pair inside a quasiquote template (kind >= 10), keeping __xa_vec_lit
+// elements at kind, stepping depth on 1-arg unquote/unquote-splicing/quasiquote, and walking ordinary pairs cons-by-cons.
+func xaeNflVisitQqPair(kind any, x any, stk any, vals any) any {
+	hd := alHead(x)
+	tl := alTail(x)
+	hn := func() any { if symbolp(hd) { return stringDowncase(alStr(hd)) }; return "" }()
+	if alEqual(hn, "__xa_vec_lit") {
+		n := xaeNflListLen(x, 0)
+		dtl := xaeNflListTail(x)
+		stk1 := func() any { if (!(dtl == nil)) { return alCons(alCons(kind, dtl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, nil)), stk) }()
+		return xaeNflLoop(xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), kind, kind, kind, stk1), vals)
+	} else if ((alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) &&
+		pairp(tl) &&
+		(alTail(tl) == nil)) {
+		nk := func() any { if (kind == 10) { return 1 }; return alWrap((kind - 1)) }()
+		return xaeNflLoop(
+			alCons(alCons(1, hd), alCons(alCons(nk, alHead(tl)), alCons(alCons(2, alCons(2, nil)), stk))),
+			vals,
+		)
+	} else if (alEqual(hn, "quasiquote") && pairp(tl) && (alTail(tl) == nil)) {
+		return xaeNflLoop(
+			alCons(alCons(1, hd), alCons(alCons(alWrap((kind + 1)), alHead(tl)), alCons(alCons(2, alCons(2, nil)), stk))),
+			vals,
+		)
+	} else {
+		return xaeNflLoop(
+			alCons(alCons(kind, hd), alCons(alCons(kind, tl), alCons(alCons(8, nil), stk))),
+			vals,
+		)
+	}
+}
+
 // Expands a pair node into child work items and a reconstruction frame on the iterative f64-literal normalizer stack.
 func xaeNflVisitPair(kind any, x any, stk any, vals any) any {
-	n := xaeNflListLen(x, 0)
-	tl := xaeNflListTail(x)
-	hn := func() any { if symbolp(alHead(x)) { return stringDowncase(alStr(alHead(x))) }; return "" }()
-	md := xaeNflModes(kind, hn)
-	stk1 := func() any { if ((!(tl == nil)) && ((kind == 4) || ((kind == 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, tl)), stk) }()
-	return xaeNflLoop(
-		xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), alHead(md), nth(1, md), nth(2, md), stk1),
-		vals,
-	)
+	if (kind >= 10) {
+		return xaeNflVisitQqPair(kind, x, stk, vals)
+	} else {
+		n := xaeNflListLen(x, 0)
+		tl := xaeNflListTail(x)
+		hn := func() any { if symbolp(alHead(x)) { return stringDowncase(alStr(alHead(x))) }; return "" }()
+		md := xaeNflModes(kind, hn)
+		stk1 := func() any { if ((!(tl == nil)) && ((kind == 4) || ((kind == 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, tl)), stk) }()
+		return xaeNflLoop(
+			xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), alHead(md), nth(1, md), nth(2, md), stk1),
+			vals,
+		)
+	}
 }
 
 // Dispatches a single node (pair, vector, f64, or other atom) during iterative f64-literal normalization.
@@ -16977,6 +17061,11 @@ func xaeNflLoop(stk any, vals any) any {
 		} else if (kind == 7) {
 			pr := xaeNflPopN(x, alTail(vals), alHead(vals))
 			return xaeNflLoop(alTail(stk), alCons(alHead(pr), alTail(pr)))
+		} else if (kind == 8) {
+			return xaeNflLoop(
+				alTail(stk),
+				alCons(alCons(alHead(alTail(vals)), alHead(vals)), alTail(alTail(vals))),
+			)
 		} else {
 			return xaeNflVisit(kind, x, alTail(stk), vals)
 		}
@@ -19109,7 +19198,7 @@ func xaeEvalProgram(forms0 any, genv any) any {
 	expanded0 := alHead(mpr)
 	privmap := alTail(mpr)
 	_pchk0 := func() any { if alTruthy(hasm) { return xaeModChkAllPrivsPre(expanded0, privmap) }; return true }()
-	expanded1 := func() any { if alTruthy(xaeHasDefmacroP(expanded0)) { return xaeMacRunWaves(expanded0, (xaeMacMaxMg([]any{expanded0}, 0) + 1), 0) }; return expanded0 }()
+	expanded1 := func() any { if alTruthy(xaeHasDefmacroP(expanded0)) { return xaeNormF64Lits(xaeMacRunWaves(expanded0, (xaeMacMaxMg([]any{expanded0}, 0) + 1), 0)) }; return expanded0 }()
 	expanded := func() any { if alTruthy(hasm) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expanded) }; return true }()
 	smap1 := xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv))
@@ -23531,8 +23620,16 @@ func xaeTestParity() any {
 																																																																																																																																																													return alAnd(
 																																																																																																																																																														xaeAssertRun(
 																																																																																																																																																															"par-qq-f64",
-																																																																																																																																																															"(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))",
-																																																																																																																																																															[]any{nil, true, true},
+																																																																																																																																																															"(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)) (f64p `2.0) (f64p (vec-ref (cdr `(a . #(1.5))) 0)) `#(a unquote 1) `#(1 `#(2 ,,(+ 1 2))))",
+																																																																																																																																																															[]any{
+																																																																																																																																																																true,
+																																																																																																																																																																true,
+																																																																																																																																																																true,
+																																																																																																																																																																true,
+																																																																																																																																																																true,
+																																																																																																																																																																[]any{alSym("a"), alSym("unquote"), 1},
+																																																																																																																																																																[]any{1, []any{alSym("quasiquote"), []any{2, []any{alSym("unquote"), 3}}}},
+																																																																																																																																																															},
 																																																																																																																																																															xaeMakeEnv(),
 																																																																																																																																																														),
 																																																																																																																																																														func() any {

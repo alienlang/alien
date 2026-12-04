@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R17 L-5: nested (? (values ...)) is rejected across compiled modes and alien-eval alike.
+
+;; Uses (values ...) nested inside an optional return type.
+(def f () -> (? (values i64 i64)) nil)
+
+;; Entry point invoking f.
+(def main () (f))

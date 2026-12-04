@@ -1,0 +1,1 @@
+COMPILE-ERROR: return expected (tuple (fn (i64) i64) (fn (str) str)), got (vec any)

@@ -353,6 +353,9 @@
   ;; -------------------------------------------------------------------------
   ;; Paths & Filesystem
   ;; -------------------------------------------------------------------------
+  ;; The plain !fs-ro probes (exists-p, file-p, dir-p, exec-p, symlink-p, file-size), mkdir-p and rm-rf call sys-stat or
+  ;; sys-lstat directly, so a symlink loop (ELOOP) or an unsearchable directory (EACCES) on the path raises; the !try
+  ;; helpers (read-file-or, files-equal-p, write-atomic) catch those errors and fail closed instead.
 
   ;; Return the directory component of path following POSIX dirname rules.
   (def dirname (path) -> str
@@ -492,11 +495,17 @@
       nil
       (list-head-or (sys-stat path) nil)))
 
-  ;; Check via sys-stat that path is a regular file with at least one read permission bit set.
-  (def- readable-reg-stat (path) -> (? list) !fs-ro
+  ;; Runs sys-stat under xa-try. sys-stat raises (instead of returning nil) on ELOOP from a symlink loop, EACCES from an
+  ;; unsearchable directory and other errnos, so the !try helpers below use this to fail closed with nil.
+  (def- try-stat ((path str)) -> (? list) (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> (? list) (sys-stat path)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Check via a guarded sys-stat that path is a regular file with at least one read permission bit set.
+  (def- readable-reg-stat (path) -> (? list) (!fs-ro !try)
     (if (not (valid-nonempty-str-p path))
       nil
-      (let ((st (sys-stat path)))
+      (let ((st (try-stat path)))
         (if (and (not (null st))
                  (not (nth 3 st))
                  (fx= (fxand (nth 2 st) 61440) 32768)
@@ -525,11 +534,12 @@
                 nil
                 (equal (cdr r1) (cdr r2)))))))))
 
-  ;; Read regular file path as a string, or return fallback if path is missing, non-regular (e.g. dir/FIFO), or unreadable.
+  ;; Read regular file path as a string, or return fallback if path is missing, non-regular (e.g. dir/FIFO), or unreadable
+  ;; (including a symlink loop or an unsearchable directory on the way).
   (def read-file-or (path fallback) (!fs-ro !try)
     (if (not (valid-nonempty-str-p path))
       fallback
-      (let ((st (sys-stat path)))
+      (let ((st (try-stat path)))
         (if (or (null st)
                 (nth 3 st)
                 (not (fx= (fxand (nth 2 st) 61440) 32768))
@@ -545,25 +555,40 @@
       ((and (numberp mode) (not (f64p mode)) (>= mode 0) (<= mode 511)) mode)
       (t nil)))
 
+  ;; Refuses a symlink or directory destination or a missing parent, then picks an unused sibling temp name, returning
+  ;; it or nil. Its stat probes raise on ELOOP/EACCES, so write-atomic runs it under xa-try.
+  (def- atomic-tmp-path ((path str)) -> (? str) !fs-ro
+    (if (or (symlink-p path) (dir-p path))
+      nil
+      (let* ((parent (dirname path))
+             ;; Keep the sibling name short even when the destination already uses NAME_MAX bytes.
+             (tmp (path-join parent (cat ".tmp." (rand-hex 8)))))
+        (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp))
+          nil
+          tmp))))
+
+  ;; Re-checks right before the rename that path is still not a symlink; an lstat error counts as one (fail closed).
+  (def- symlink-or-unknown-p ((path str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> bool (symlink-p path)))))
+      (if (eq (at r 0) 'ok) (if (at r 1) t nil) t)))
+
   ;; Atomically write content to path via a sibling temp file and sys-rename, refusing invalid modes and symlinks/dirs,
-  ;; catching I/O errors, and removing the partial temp file whenever the write or rename fails.
+  ;; catching I/O errors (a symlink loop or an unsearchable directory returns nil), and removing the partial temp file
+  ;; whenever the write or rename fails.
   (def write-atomic (path content mode) -> bool (!fs !try)
     (let ((m (normalize-write-mode mode)))
       (if (or (null m)
               (not (valid-nonempty-str-p path))
-              (not (stringp content))
-              (symlink-p path)
-              (dir-p path))
+              (not (stringp content)))
         nil
-        (let* ((parent (dirname path))
-               ;; Keep the sibling name short even when the destination already uses NAME_MAX bytes.
-               (tmp (path-join parent (cat ".tmp." (rand-hex 8)))))
-          (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp))
+        (let ((pre (xa-try (lambda () -> (? str) (atomic-tmp-path path)))))
+          (if (or (not (eq (at pre 0) 'ok)) (null (at pre 1)))
             nil
-            (let ((wr (xa-try (lambda () -> bool (bytes-write-file content tmp m)))))
+            (let* ((tmp (at pre 1))
+                   (wr (xa-try (lambda () -> bool (bytes-write-file content tmp m)))))
               (cond
                 ((not (eq (at wr 0) 'ok)) (progn (sys-unlink tmp) nil))
-                ((and (not (symlink-p path)) (sys-rename tmp path)) t)
+                ((and (not (symlink-or-unknown-p path)) (sys-rename tmp path)) t)
                 (t (progn (sys-unlink tmp) nil)))))))))
 
   ;; Recursively create directory prefixes via sys-mkdir so mkdir-p requires zero subprocess forks.
@@ -872,8 +897,8 @@
   (def- resolve-bare-sh () -> str
     "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; p=\"$1\"; mode=\"$2\"; ep=\"$3\"; case \"$p\" in ''|.|..|*/*) exit 127;; esac; for d in /usr/bin /bin /usr/local/bin; do if [ -f \"$d/$p\" ] && [ -x \"$d/$p\" ]; then printf '%s\\n' \"$d/$p\"; exit 0; fi; done; if [ \"$mode\" = u ]; then exit 127; fi; if [ \"$mode\" = s ]; then sp=\"$ep\"; else sp=\"${PATH-}\"; fi; IFS=:; for d in $sp; do case \"$d\" in /*) ;; *) continue;; esac; case \"$d/\" in */./*|*/../*) continue;; esac; while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; if [ \"$d\" = / ]; then cand=\"/$p\"; else cand=\"$d/$p\"; fi; if [ -f \"$cand\" ] && [ -x \"$cand\" ]; then printf '%s\\n' \"$cand\"; exit 0; fi; done; exit 127")
 
-  ;; Scans validated env-pairs for the effective override of target matching build-env-args precedence (last set wins
-  ;; over unsets), returning #("s" val), #("u" ""), or #("i" "") for inherit.
+  ;; Scans validated env-pairs for the effective override of target with build-env-args precedence (pairs apply in
+  ;; order, so the last pair naming target wins), returning #("s" val), #("u" ""), or #("i" "") for inherit.
   (def- find-env-override (pairs (target str) (seen-unset bool) last-set) -> EnvOverride
     (if (null pairs)
       (cond
@@ -885,8 +910,8 @@
              (v (cdr ent)))
         (if (equal k target)
           (if (null v)
-            (find-env-override (cdr pairs) target t last-set)
-            (find-env-override (cdr pairs) target seen-unset (cons t v)))
+            (find-env-override (cdr pairs) target t nil)
+            (find-env-override (cdr pairs) target nil (cons t v)))
           (find-env-override (cdr pairs) target seen-unset last-set)))))
 
   ;; Reads the parent process's exported IFS, SHELLOPTS, and BASHOPTS via /usr/bin/env -0, returning
@@ -952,8 +977,20 @@
          (let ((ex (sys-exec argv in-s)))
            (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex)))))))
 
-  ;; Split env-pairs into validated unset flags (`-u KEY`) and assignments (`KEY=VAL`) for /usr/bin/env.
-  (def- build-env-args (pairs (unsets StrList) (sets StrList)) -> EnvArgsBuilt
+  ;; Maps each environment name to the index of its last entry in env-pairs (malformed entries are skipped here and
+  ;; rejected by build-env-args), so a later pair for the same name supersedes every earlier set or unset.
+  (def- env-last-index (pairs (i i64) (acc (map str i64))) -> (map str i64)
+    (if (not (pairp pairs))
+      acc
+      (let ((ent (car pairs)))
+        (env-last-index (cdr pairs)
+                        (fx+ i 1)
+                        (if (and (pairp ent) (stringp (car ent))) (put acc (car ent) i) acc)))))
+
+  ;; Split env-pairs into validated unset flags (`-u KEY`) and assignments (`KEY=VAL`) for /usr/bin/env. Every pair is
+  ;; validated in order, but only the last pair naming a variable is emitted: /usr/bin/env applies all -u flags before
+  ;; any assignment, so emitting both would let an earlier set override a later unset.
+  (def- build-env-args (pairs (i i64) (last-idx (map str i64)) (unsets StrList) (sets StrList)) -> EnvArgsBuilt
     (cond
       ((null pairs) (vec t (reverse unsets) (reverse sets) ""))
       ((not (pairp pairs)) (vec nil nil nil "exec-env: env-pairs must be a proper list"))
@@ -966,21 +1003,28 @@
              (cond
                ((not (valid-env-name-p k))
                 (vec nil nil nil (cat "exec-env: invalid environment variable name: " (str k))))
-               ((null v)
-                (build-env-args (cdr pairs) (cons k (cons "-u" unsets)) sets))
-               ((not (valid-str-p v))
+               ((and (not (null v)) (not (valid-str-p v)))
                 (vec nil nil nil (cat "exec-env: invalid value for " k)))
+               ((not (fx= (get-or last-idx k -1) i))
+                (build-env-args (cdr pairs) (fx+ i 1) last-idx unsets sets))
+               ((null v)
+                (build-env-args (cdr pairs) (fx+ i 1) last-idx (cons k (cons "-u" unsets)) sets))
                (t
-                (build-env-args (cdr pairs) unsets (cons (cat k "=" v) sets))))))))))
+                (build-env-args (cdr pairs) (fx+ i 1) last-idx unsets (cons (cat k "=" v) sets))))))))))
 
-  ;; Execute argv with modified environment pairs ((k . val) to set, (k . nil) to unset) via /usr/bin/env; a bare
-  ;; argv[0] is resolved first (system dirs, then effective absolute PATH entries; never CWD) so IFS is never clobbered.
+  ;; Validates env-pairs and builds the /usr/bin/env arguments, applying the pairs in order (the last one per name wins).
+  (def- env-args (pairs) -> EnvArgsBuilt
+    (build-env-args pairs 0 (env-last-index pairs 0 (make-map)) nil nil))
+
+  ;; Execute argv with modified environment pairs ((k . val) to set, (k . nil) to unset, applied in order so the last
+  ;; pair for a name wins) via /usr/bin/env; a bare argv[0] is resolved first (system dirs, then effective absolute PATH
+  ;; entries; never CWD) so IFS is never clobbered.
   (def exec-env (env-pairs argv stdin) -> ExecResult !exec
     (cond
       ((not (valid-argv-p argv)) (vec 127 "" "exec-env: invalid argv"))
       ((null env-pairs) (exec-cmd argv stdin))
       (t
-       (let ((built (build-env-args env-pairs nil nil)))
+       (let ((built (env-args env-pairs)))
          (if (not (at built 0))
            (vec 127 "" (at built 3))
            (let ((res (resolve-bare-argv env-pairs argv)))
@@ -1013,7 +1057,7 @@
       ((not (valid-nonempty-str-p dir)) (vec 127 "" "exec-in-dir: invalid working directory"))
       ((not (valid-argv-p argv)) (vec 127 "" "exec-in-dir: invalid argv"))
       (t
-       (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (build-env-args env-pairs nil nil))))
+       (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (env-args env-pairs))))
          (if (not (at built 0))
            (vec 127 "" (at built 3))
            (let ((res (resolve-bare-argv env-pairs argv)))
@@ -1037,7 +1081,7 @@
         ((null sec-s) (vec 127 "" "exec-timeout: secs must be a positive integer"))
         ((not (valid-argv-p argv)) (vec 127 "" "exec-timeout: invalid argv"))
         (t
-         (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (build-env-args env-pairs nil nil))))
+         (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (env-args env-pairs))))
            (if (not (at built 0))
              (vec 127 "" (at built 3))
              (let ((tbin (sys-which "timeout")))
@@ -1082,6 +1126,14 @@
       ((valid-cpu-list-str-p pin-cpu) pin-cpu)
       (t nil)))
 
+  ;; Tests with a guarded stat (so a looping or unsearchable path reads as nil) that path is an executable regular file.
+  (def- exec-file-p ((path str)) -> bool (!fs-ro !try)
+    (let ((st (try-stat path)))
+      (and (not (null st))
+           (not (nth 3 st))
+           (fx= (fxand (nth 2 st) 61440) 32768)
+           (not (fx= (fxand (nth 2 st) 73) 0)))))
+
   ;; Execute argv with optional GNU time Max-RSS capture (`-q`) and CPU pinning (trusted taskset only), returning
   ;; #(rc out err ms max-rss-kb); a bare argv[0] is resolved directly so time/taskset never search unsafe PATH entries
   ;; and IFS is preserved.
@@ -1101,7 +1153,7 @@
                     (cmd1 (if (and (not (null pin-s)) (not (null taskset-bin)))
                             (cons taskset-bin (cons "-c" (cons "--" (cons pin-s rargv))))
                             rargv))
-                    (use-time (and (valid-nonempty-str-p time-bin) (file-p time-bin) (exec-p time-bin)))
+                    (use-time (and (valid-nonempty-str-p time-bin) (exec-file-p time-bin)))
                     (rss-file (if use-time (mktemp-file nil "alien-rss") nil))
                     (cmd2 (if (not (null rss-file))
                             (cons time-bin (cons "-q" (cons "-f" (cons "%M" (cons "-o" (cons rss-file (cons "--" cmd1)))))))
@@ -1155,7 +1207,7 @@
                ((and (not (null dir)) (not (valid-nonempty-str-p dir)))
                 (vec 127 "" "run-parallel: invalid cwd"))
                (t
-                (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (build-env-args env-pairs nil nil))))
+                (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (env-args env-pairs))))
                   (if (not (at built 0))
                     (vec 127 "" (at built 3))
                     (let* ((sec-s (if (null tsecs) nil (norm-pos-str tsecs)))

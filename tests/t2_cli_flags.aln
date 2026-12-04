@@ -1005,9 +1005,40 @@
          (f4 (chk (and (fx= (at r4 0) 0) (has-line-prefix (combined-out r4) "42"))
                   "--jit-aln --safe-jit --strict-types runs a fully typed program" f3))
          (req (cat "(eval " (format-sexp forge-src) " \"main\" \"()\" \"none\" 1048576 1000000 strict)\n"))
-         (r5 (sh/exec-env env-base (list comp "--raw" "--strict-types" "--call" "xa-uxd-eval-worker") req)))
-    (chk (s/contains (combined-out r5) "ERR Strict type error")
-         "eval daemon worker (--eval-fast --strict-types) rejects a forged __xam_expand_batch program" f4)))
+         (r5 (sh/exec-env env-base (list comp "--raw" "--strict-types" "--call" "xa-uxd-eval-worker") req))
+         (f5 (chk (s/contains (combined-out r5) "ERR Strict type error")
+                  "eval daemon worker (--eval-fast --strict-types) rejects a forged __xam_expand_batch program" f4))
+         (caps-sym-aln (sh/path-join tdir "strict_forge_caps_sym.aln"))
+         (caps-stats-aln (sh/path-join tdir "strict_forge_caps_stats.aln"))
+         (caps-fn-aln (sh/path-join tdir "strict_forge_caps_fn.aln"))
+         (notc-val-aln (sh/path-join tdir "notc_values_binder.aln"))
+         (_w3 (write-file caps-sym-aln
+                (cat "(def main () -> i64 (!io !jit)\n"
+                     "  (let ((r (xa-jit-sandbox (quote ((def f (x) (+ x 1)) (def main () (f 41)))) \"main\" nil (vec (quote xa-macro-scratch)) 16777216 500000)))\n"
+                     "    (progn (print r) 0)))\n")))
+         (_w4 (write-file caps-stats-aln
+                (cat "(def main () -> i64 (!io !jit)\n"
+                     "  (let ((r (xa-jit-sandbox-stats (quote ((def f (x) (+ x 1)) (def main () (f 41)))) \"main\" nil (vec (quote xa-macro-scratch)) 16777216 500000)))\n"
+                     "    (progn (print r) 0)))\n")))
+         (_w5 (write-file caps-fn-aln
+                (cat "(def xa-macro-scratch-token () -> bool nil)\n"
+                     "(def main () -> i64 (!io !jit)\n"
+                     "  (let ((r (xa-jit-sandbox (quote ((def f (x) (+ x 1)) (def main () (f 41)))) \"main\" nil (vec xa-macro-scratch-token) 16777216 500000)))\n"
+                     "    (progn (print r) 0)))\n")))
+         (_w6 (write-file notc-val-aln
+                "(def two () -> (values i64 i64) (values 1 2))\n(def main () (bind ((a (values i64 i64)) b) (two) a))\n"))
+         (r6 (sh/exec-env env-base (list alien "--jit-aln" caps-sym-aln "--strict-types" "--run" "main") ""))
+         (f6 (chk (and (fx= (at r6 0) 0) (s/contains (combined-out r6) "Strict type error in f"))
+                  "xa-jit-sandbox under --strict-types rejects forged (vec 'xa-macro-scratch) caps" f5))
+         (r7 (sh/exec-env env-base (list alien "--jit-aln" caps-stats-aln "--strict-types" "--run" "main") ""))
+         (f7 (chk (and (fx= (at r7 0) 0) (s/contains (combined-out r7) "Strict type error in f"))
+                  "xa-jit-sandbox-stats under --strict-types rejects forged (vec 'xa-macro-scratch) caps" f6))
+         (r8 (sh/exec-env env-base (list alien "--jit-aln" caps-fn-aln "--strict-types" "--run" "main") ""))
+         (f8 (chk (and (fx= (at r8 0) 0) (s/contains (combined-out r8) "Strict type error in f"))
+                  "xa-jit-sandbox under --strict-types rejects forged user xa-macro-scratch-token closure" f7))
+         (r9 (sh/exec-env env-base (list alien "--file" notc-val-aln "--no-typecheck" "--run" "main") "")))
+    (chk (and (not (fx= (at r9 0) 0)) (s/contains (combined-out r9) "(values ...) is only allowed as a return type"))
+         "--no-typecheck still rejects (values ...) on bind/lambda binders" f8)))
 
 ;; Run group 26: a private XAO cache under a setgid parent is mode 2700 (setgid inherited); alien-link and
 ;; `alien --auto-xao` must accept it (setgid grants nothing while group bits are 0) and reuse it on the next build.

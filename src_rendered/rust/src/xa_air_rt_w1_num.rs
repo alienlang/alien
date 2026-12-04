@@ -3571,7 +3571,17 @@ pub fn xa_air_rt_w1n_routines() -> Val {
                                     vec![
                                         sym("if"),
                                         vec![sym("=="), vec![sym("val->i64"), sym("b")], 0],
-                                        vec![sym("progn"), vec![sym("call-void"), "rt_div_zero"], vec![sym("ret"), vec![None]]]
+                                        vec![
+                                            sym("let"),
+                                            vec![vec![sym("ta"), sym("i64"), vec![sym("and"), vec![sym("val->i64"), sym("a")], 7]]],
+                                            vec![
+                                                sym("if"),
+                                                vec![sym("and"), vec![sym("!="), sym("ta"), 0], vec![sym("!="), sym("ta"), 6]],
+                                                vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+                                            ],
+                                            vec![sym("call-void"), "rt_div_zero"],
+                                            vec![sym("ret"), vec![None]]
+                                        ]
                                     ],
                                     vec![
                                         sym("let*"),

@@ -150,6 +150,7 @@ class AcrHttp__HttpsSession:
     buf: str
 
 # Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+# The pattern lists every TLSConnection field (fd first, then keys, sequences, traffic secrets, KeyUpdate flag).
 # local
 def acr_http__tls_conn_fd(conn: tls.Tlsconnection) -> int:
     __xar_m = conn

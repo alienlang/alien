@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R19 LOW-1: effect var reached only through (? (fn ... !e2)) propagates !io into lambda effect (cannot masquerade as !dyn alone).
+
+;; Runs either a direct !e callback or an optional !e2 callback.
+(def (run-both !e !e2) ((f (fn (i64) i64 !e)) (mg (? (fn (i64) i64 !e2))) (x i64)) -> i64 (!e !e2 !dyn)
+  (if (null mg) (f x) (mg x)))
+
+;; Pure increment helper.
+(def pinc ((x i64)) -> i64 (+ x 1))
+
+;; Impure !io increment helper.
+(def io-inc ((x i64)) -> i64 !io (progn (print x) (+ x 1)))
+
+;; Attempts to type a lambda passing io-inc to an optional !e2 parameter as !dyn alone.
+(def bad () -> (fn (i64) i64 !dyn) (!io !dyn)
+  (lambda ((x i64)) -> i64 (run-both pinc io-inc x)))
+
+;; Entry point invoking bad.
+(def main () (!io !dyn) ((bad) 41))

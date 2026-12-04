@@ -851,9 +851,11 @@ def xa_air_l_emit_f64(f, st):
 def xa_air_l_vec_lit_head_p(x) -> bool:
     return ((xa_air_l_sym_eq(head(x), "__xa_vec_lit") if symbolp(head(x)) else None) if pairp(x) else None)
 
-# Push every car of list spine x, then a non-nil improper tail, onto the element worklist.
+# Push every car of list spine x, then a non-nil improper tail (or embedded `__xa_vec_lit` tail), onto the element worklist.
 def xa_air_l_ml_spine_push(x, work):
-    if pairp(x):
+    if al_truthy(xa_air_l_vec_lit_head_p(x)):
+        return cons(x, work)
+    elif pairp(x):
         return xa_air_l_ml_spine_push(tail(x), cons(head(x), work))
     elif (x is None):
         return work
@@ -896,9 +898,10 @@ def xa_air_l_ml_pop(n: int, vals, acc):
     else:
         return xa_air_l_ml_pop(al_wrap((n - 1)), tail(vals), cons(head(vals), acc))
 
-# Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail).
+# Walk list spine x collecting its cars reversed and their count (stopping before embedded proper `__xa_vec_lit` tails); returns (rev-cars n tail).
 def xa_air_l_ml_spine(x, rev, n: int):
-    if pairp(x):
+    if (pairp(x) and
+        (not ((n > 0) and al_truthy(xa_air_l_vec_lit_head_p(x)) and al_truthy(xa_air_proper_list_p(x))))):
         return xa_air_l_ml_spine(tail(x), cons(head(x), rev), al_wrap((n + 1)))
     else:
         return [rev, n, x]

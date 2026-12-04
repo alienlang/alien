@@ -758,12 +758,24 @@
          (theorems (j/jget-int l-map "theorems" 0))
          (lean-lines (j/jget-int l-map "lean_lines" 0))
          (pure-p (and (j/jget-bool n-map "pure" nil) (j/jget-bool l-map "pure" nil)))
-         (caps-str (j/jget-str n-map "caps" (j/jget-str l-map "caps" "unknown")))
-         (sha (j/jget-str n-map "source_sha256" (j/jget-str l-map "source_sha256" "")))
-         (both-ok (and n-ok l-ok))
+         (caps-str (j/jget-str n-map "caps" "unknown"))
+         (sha (j/jget-str n-map "source_sha256" ""))
+         (evidence-ok (and pure-p
+                           (equal caps-str "none")
+                           (equal (j/jget-str l-map "caps" "unknown") "none")
+                           (fx= (len sha) 64)
+                           (equal sha (j/jget-str l-map "source_sha256" ""))
+                           (fx> contracts 0)
+                           (fx= contracts (j/jget-int l-map "contracts" -1))
+                           (fx>= laws 0)
+                           (fx= theorems (fx+ contracts laws))
+                           (fx> vcs 0)
+                           (fx> kcerts 0)))
+         (both-ok (and n-ok l-ok evidence-ok))
          (status (if both-ok "PASS" "FAIL"))
          (t-native (if n-ok (tally-pass tally) (tally-fail tally)))
-         (t-both (if l-ok (tally-pass t-native) (tally-fail t-native)))
+         (t-lean (if l-ok (tally-pass t-native) (tally-fail t-native)))
+         (t-both (if (and n-ok l-ok (not evidence-ok)) (tally-fail t-lean) t-lean))
          (mod-rec (map "file" rel-file
                        "status" status
                        "source_sha256" sha
@@ -832,56 +844,53 @@
     ((equal (j/jget-str (car recs) "file" "") target) (car recs))
     (t (find-mod-rec (cdr recs) target))))
 
-;; Run one verification test suite under -O1 (or skip if optional and absent), returning (cons suite-map tally).
-(def run-verify-suite (repo-dir alien env-pairs name rel-file marker optional-p tally) (!io !fs-ro !exec)
-  (let ((exists-p (sh/file-p (sh/path-join repo-dir rel-file))))
-    (if (not exists-p)
-      (if optional-p
+;; Match a standalone stdout marker, never a diagnostic or a longer token.
+(def- has-output-line ((lines (list str)) (marker str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((equal (s/trim (car lines)) marker) t)
+    (t (has-output-line (cdr lines) marker))))
+
+;; Run a required verification suite, preserving optional subcheck skips in its record and tally.
+(def run-verify-suite (repo-dir alien env-pairs name rel-file marker tally) (!io !fs-ro !exec)
+  (if (not (sh/file-p (sh/path-join repo-dir rel-file)))
+    (progn
+      (print (cat "[FAIL] " name " (" rel-file " missing)"))
+      (cons (map "name" name
+                 "file" rel-file
+                 "mode" "-O1"
+                 "present" (j/json-bool nil)
+                 "status" "FAIL"
+                 "exit_code" -1
+                 "skipped_subchecks" 0
+                 "marker" marker)
+            (tally-fail tally)))
+    (let* ((start (sys-time-ns))
+           (argv (list alien "-O1" "--lib-dir" "lib" "--file" rel-file "--run" "main"))
+           (res (sh/exec-in-dir repo-dir env-pairs argv ""))
+           (ms (fx/ (fx- (sys-time-ns) start) 1000000))
+           (rc (at res 0))
+           (out (cat (at res 1) "\n" (at res 2)))
+           (ok (and (fx= rc 0) (has-output-line (s/split-lines (at res 1)) marker)))
+           (status (if ok "PASS" "FAIL"))
+           (t2 (if ok (tally-pass tally) (tally-fail tally)))
+           (t3 (tally-skips (s/split-lines out) t2 ok))
+           (skips (fx- (at t3 2) (at tally 2))))
+      (if ok
+        (print (cat "[PASS] " name " -O1 (" (str ms) " ms)"))
         (progn
-          (print (cat "[SKIP] " name " (" rel-file " not present)"))
-          (cons (map "name" name
-                     "file" rel-file
-                     "mode" "-O1"
-                     "present" (j/json-bool nil)
-                     "status" "SKIP"
-                     "exit_code" 0
-                     "ms" 0
-                     "marker" marker)
-                (tally-skip tally)))
-        (progn
-          (print (cat "[FAIL] " name " (" rel-file " missing)"))
-          (cons (map "name" name
-                     "file" rel-file
-                     "mode" "-O1"
-                     "present" (j/json-bool nil)
-                     "status" "FAIL"
-                     "exit_code" -1
-                     "ms" 0
-                     "marker" marker)
-                (tally-fail tally))))
-      (let* ((start (sys-time-ns))
-             (argv (list alien "-O1" "--lib-dir" "lib" "--file" rel-file "--run" "main"))
-             (res (sh/exec-in-dir repo-dir env-pairs argv ""))
-             (ms (fx/ (fx- (sys-time-ns) start) 1000000))
-             (rc (at res 0))
-             (out (cat (at res 1) "\n" (at res 2)))
-             (ok (and (fx= rc 0) (s/contains out marker)))
-             (status (if ok "PASS" "FAIL"))
-             (t2 (if ok (tally-pass tally) (tally-fail tally))))
-        (if ok
-          (print (cat "[PASS] " name " -O1 (" (str ms) " ms)"))
-          (progn
-            (print (cat "[FAIL] " name " -O1 (" (str ms) " ms): rc=" (str rc)))
-            (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)))
-        (cons (map "name" name
-                   "file" rel-file
-                   "mode" "-O1"
-                   "present" (j/json-bool t)
-                   "status" status
-                   "exit_code" rc
-                   "ms" ms
-                   "marker" marker)
-              t2)))))
+          (print (cat "[FAIL] " name " -O1 (" (str ms) " ms): rc=" (str rc)))
+          (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)))
+      (cons (map "name" name
+                 "file" rel-file
+                 "mode" "-O1"
+                 "present" (j/json-bool t)
+                 "status" status
+                 "exit_code" rc
+                 "ms" ms
+                 "skipped_subchecks" skips
+                 "marker" marker)
+            t3))))
 
 ;; Run turnkey Full-Stack Verification Certificate target, write JSON cert via exp.sjson, and print summary table.
 (def run-verify (repo-dir alien cert-path) (!io !fs !fs-ro !exec !try)
@@ -895,13 +904,13 @@
          (_h2 (print "=== Stage 2: M8 Verification & Hardening Suites (-O1) ==="))
          (s-fp (run-verify-suite repo-dir alien env-pairs
                  "m8_formal_proofs_test" "tests/ml/m8_formal_proofs_test.aln"
-                 "M8_FORMAL_PROOFS_ALL_PASSED" nil t1))
+                 "M8_FORMAL_PROOFS_ALL_PASSED" t1))
          (s-dv (run-verify-suite repo-dir alien env-pairs
                  "m8_diff_verify_test" "tests/ml/m8_diff_verify_test.aln"
-                 "M8_DIFF_VERIFY_ALL_PASSED" nil (cdr s-fp)))
+                 "M8_DIFF_VERIFY_ALL_PASSED" (cdr s-fp)))
          (s-rt (run-verify-suite repo-dir alien env-pairs
                  "m8_rt_hardening_test" "tests/ml/m8_rt_hardening_test.aln"
-                 "M8_RT_HARDENING_ALL_PASSED" nil (cdr s-dv)))
+                 "M8_RT_HARDENING_ALL_PASSED" (cdr s-dv)))
          (tally (cdr s-rt))
          (tot-ms (fx/ (fx- (sys-time-ns) start) 1000000))
          (tot-contracts (sum-map-int mod-recs "contracts" 0))
@@ -922,6 +931,10 @@
          (fp-status (j/jget-str fp-rec "status" "FAIL"))
          (dv-status (j/jget-str dv-rec "status" "FAIL"))
          (dv-present (j/jget-bool dv-rec "present" nil))
+         (gpu-status (if (and (equal dv-status "PASS")
+                              (fx> (j/jget-int dv-rec "skipped_subchecks" 0) 0))
+                       "SKIP"
+                       dv-status))
          (rt-status (j/jget-str rt-rec "status" "FAIL"))
          (fl-rec (find-mod-rec mod-recs "lib/exp/ml/verify_fusion_laws.aln"))
          (fl-status (if (and (equal (j/jget-str fl-rec "status" "FAIL") "PASS")
@@ -932,7 +945,10 @@
          (p-cnt (at tally 0))
          (f-cnt (at tally 1))
          (s-cnt (at tally 2))
-         (overall (if (fx= f-cnt 0) "PASS" "FAIL"))
+         (overall (cond
+                    ((fx> f-cnt 0) "FAIL")
+                    ((fx> s-cnt 0) "PARTIAL")
+                    (t "PASS")))
          (cert-map
            (map "schema_version" 1
                 "certificate" "alien-ml-full-stack-verification-v1"
@@ -969,10 +985,11 @@
                           "suite" "m8_formal_proofs_test"
                           "scope" "32-bank SMEM conflict, OOB bounds, divergent barrier, f16/bf16 C11 parity")
                      "gpu_ptx_c11_diff_4way"
-                     (map "status" dv-status
+                     (map "status" gpu-status
+                          "simulation_and_c11_status" dv-status
                           "present" (j/json-bool dv-present)
                           "suite" "m8_diff_verify_test"
-                          "scope" "4-way GPU/SIMT/PTX/C11 differential equivalence")
+                          "scope" "SIMT/PTX/C11 execution comparison and optional PTX assembly")
                      "fusion_equivalence"
                      (map "status" fl-status
                           "laws" (j/jget-int fl-rec "laws" 0)
@@ -1010,7 +1027,7 @@
                 (str tot-theorems) " thms, " (str tot-sorry) " sorry, "
                 (str tot-vcs) " VCs, " (str tot-kcerts) " certs"))
     (print (cat "| Bank-Conflict & OOB Check      | " fp-status "   | m8_formal_proofs_test (32-bank + OOB + f16/bf16 C11)"))
-    (print (cat "| 4-Way GPU/PTX/C11 Diff         | " dv-status "   | m8_diff_verify_test (present=" (if dv-present "true" "false") ")"))
+    (print (cat "| GPU/PTX/C11 + PTX Assembly     | " gpu-status "   | m8_diff_verify_test (execution comparisons=" dv-status ")"))
     (print (cat "| Fusion Equivalence             | " fl-status "   | " (str (j/jget-int fl-rec "laws" 0)) " laws, "
                 (str (j/jget-int fl-rec "theorems" 0)) " thms, diff=" dv-status))
     (print (cat "| Autograd Gradcheck             | " dv-status "   | m8_diff_verify_test (present=" (if dv-present "true" "false") ")"))

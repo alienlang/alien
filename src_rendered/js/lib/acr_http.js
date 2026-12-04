@@ -132,7 +132,10 @@ class AcrHttp__HttpsSession {
   }
 }
 
-/** Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls. */
+/**
+ * Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+ * The pattern lists every TLSConnection field (fd first, then keys, sequences, traffic secrets, KeyUpdate flag).
+ */
 // local
 /** @param {tls.Tlsconnection} conn @returns {bigint} */
 function acr_http__tlsConnFd(conn) {

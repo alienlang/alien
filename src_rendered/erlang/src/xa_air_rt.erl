@@ -6774,13 +6774,23 @@ xa_air_rt_core_num_routines() ->
                 ['if', ['==', argc, 1], [tailcall, "rt_sub2", ['i64->val', 0], first]],
                 [
                     'let',
-                    [[acc, val, first], [i, i64, 1]],
+                    [[acc, val, first], [f64_fold, i64, 0], [i, i64, 1]],
+                    [
+                        'if',
+                        ['and', ['>=', argc, 3], ['!=', [call, "rt_variadic_f64p", first], 0]],
+                        ['set!', f64_fold, [call, "rt_variadic_f64p", [loadx, val, ['i64->ptr', av], 1, 8, 0]]]
+                    ],
                     [
                         while,
                         ['<', i, argc],
                         [
                             'let',
                             [[elem, val, [loadx, val, ['i64->ptr', av], i, 8, 0]]],
+                            [
+                                'if',
+                                ['and', ['!=', f64_fold, 0], ['==', [call, "rt_variadic_f64p", elem], 0]],
+                                [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', elem]], [ret, [nil]]]
+                            ],
                             ['set!', acc, [call, "rt_sub2", acc, elem]],
                             ['set!', i, ['+', i, 1]]
                         ]
