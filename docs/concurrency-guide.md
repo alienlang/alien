@@ -626,13 +626,19 @@ These measurements were recorded on `7f516d9` (Linux x86-64, `-O2`). They are no
 
 ### 5-Language Concurrency & HTTP/1.1 Head-to-Head (`W=4`, Zero External Deps)
 
-| Workload | Metric | Alien ACR | Go (`1.27.3`) | Erlang (`OTP-26`) | C (`pthreads`/`epoll`) | Rust (`std`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` (100k rounds / 200k hops) | ns/hop (wall ms) | **111.53** (22.30 ms) | 275.43 (55.09 ms) | 384.75 (76.95 ms) | 9451.48 (1890.30 ms) | 10525.66 (2105.13 ms) |
-| `ring` (N=1000, M=100 / 100k hops) | ns/hop (wall ms) | 462.56 (46.25 ms) | **418.17** (41.82 ms) | 538.99 (53.90 ms) | 26693.73 (2669.37 ms) | 30140.33 (3014.03 ms) |
-| `fanout` (live barrier + sum 1..N) | wall ms / VmHWM (KB/actor) | 3913.99 ms / 1366512 KB (27.33 KB/act, N=50k) | **161.36 ms / 135604 KB** (2.71 KB/act, N=50k) | 401.33 ms / 194108 KB (3.88 KB/act, N=50k) | 77.46 ms / 5316 KB (N=1k OS-limit) | 108.43 ms / 5356 KB (N=1k OS-limit) |
-| `churn` (N=10000, batch=64) | us/actor (wall ms) | 4.37 (43.77 ms) | **1.29** (12.85 ms) | 4.89 (48.92 ms) | 36.15 (361.53 ms) | 37.73 (377.31 ms) |
-| `http_ka` (64x200 = 12,800 reqs) | req/s (p50 / p99 us) | 195799.7 (257.9 / 1943.0 us) | 96380.2 (487.0 / 2836.2 us) | 138212.8 (332.9 / 1072.2 us) | **334548.9** (151.1 / 503.2 us) | 260157.7 (**127.8** / **459.7 us**) |
+![Concurrency Comparison: Alien ACR vs. Go, Erlang, C & Rust](assets/bench-concurrency.svg)
+
+<!-- BENCH:CONCURRENCY_TABLE:START -->
+| Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | C (`pthreads`/`epoll`) | Rust (`std`) |
+|---|---|---:|---:|---:|---:|---:|
+| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **111.53** (22.30 ms) | 275.43 (55.09 ms) | 384.75 (76.95 ms) | 9,451.48 (1,890.30 ms) | 10,525.66 (2,105.13 ms) |
+| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | 462.56 (46.25 ms) | **418.17** (41.82 ms) | 538.99 (53.90 ms) | 26,693.73 (2,669.37 ms) | 30,140.33 (3,014.03 ms) |
+| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | 3,913.99 ms / 1,366,512 KB (27.33 KB/act, N=50k) | **161.36 ms / 135,604 KB** (2.71 KB/act, N=50k) | 401.33 ms / 194,108 KB (3.88 KB/act, N=50k) | 77.46 ms / 5,316 KB (5.32 KB/act, N=1k OS-limit) | 108.43 ms / 5,356 KB (5.36 KB/act, N=1k OS-limit) |
+| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | 4.37 (43.77 ms) | **1.29** (12.85 ms) | 4.89 (48.92 ms) | 36.15 (361.53 ms) | 37.73 (377.31 ms) |
+| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | 195,799.7 (257.9 / 1,943.0 us, 7,500 KB) | 96,380.2 (487.0 / 2,836.2 us, 14,272 KB) | 138,212.8 (332.9 / 1,072.2 us, 67,648 KB) | **334,548.9** (151.1 / 503.2 us, 2,220 KB) | 260,157.7 (127.8 / 459.7 us, 3,476 KB) |
+
+Verified bit-for-bit identical checksums across all 5 languages (`W=4` workers, median of 3 runs, stdlib-only with zero external packages, commit `7f516d9`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+<!-- BENCH:CONCURRENCY_TABLE:END -->
 
 ### Core Microbenchmarks & Scale (ACR vs. Stock OS Threads, `-O2`)
 
