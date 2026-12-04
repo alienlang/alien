@@ -3520,10 +3520,47 @@ function xaAirRtW1dMapRoutines() {
                 ],
                 [
                   sym("if"),
-                  [sym("u<"), sym("totb"), 64n],
+                  [sym(">"), sym("totb"), 32n],
                   [
                     sym("let"),
-                    [[sym("end"), sym("i64"), [sym("-"), sym("totb"), 16n]], [sym("off"), sym("i64"), 16n]],
+                    [[sym("end32"), sym("i64"), [sym("-"), sym("nxt"), 32n]]],
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      [sym("i64->ptr"), sym("end32")],
+                      0n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), [sym("-"), sym("totb"), 32n]]
+                    ],
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      [sym("i64->ptr"), sym("end32")],
+                      16n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), [sym("-"), sym("totb"), 16n]]
+                    ],
+                    [
+                      sym("while"),
+                      [sym("u<"), [sym("ptr->i64"), sym("dp")], sym("end32")],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        sym("dp"),
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 0n]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        sym("dp"),
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 16n]
+                      ],
+                      [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 32n]],
+                      [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 32n]]
+                    ]
+                  ],
+                  [
+                    sym("progn"),
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
@@ -3535,25 +3572,12 @@ function xaAirRtW1dMapRoutines() {
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
                       sym("dp"),
-                      sym("end"),
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("end")]
-                    ],
-                    [
-                      sym("while"),
-                      [sym("<"), sym("off"), sym("end")],
-                      [
-                        sym("vstore"),
-                        [sym("vec"), sym("i8"), 16n],
-                        sym("dp"),
-                        sym("off"),
-                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("off")]
-                      ],
-                      [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                      [sym("-"), sym("totb"), 16n],
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), [sym("-"), sym("totb"), 16n]]
                     ]
-                  ],
-                  [sym("memcpy"), sym("dp"), sym("sp"), sym("totb")]
+                  ]
                 ],
-                [sym("storex"), sym("val"), sym("dp"), sym("idx"), 8n, 16n, sym("newel")]
+                [sym("storex"), sym("val"), [sym("i64->ptr"), sym("cur")], sym("idx"), 8n, 16n, sym("newel")]
               ],
               [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]
             ]
@@ -3610,10 +3634,47 @@ function xaAirRtW1dMapRoutines() {
                 [sym("store"), sym("val"), sym("pp"), 16n, sym("v")],
                 [
                   sym("if"),
-                  [sym("u<"), sym("totb"), 64n],
+                  [sym(">"), sym("totb"), 32n],
                   [
                     sym("let"),
-                    [[sym("end"), sym("i64"), [sym("-"), sym("totb"), 16n]], [sym("off"), sym("i64"), 16n]],
+                    [[sym("end32"), sym("i64"), [sym("-"), sym("nxt"), 32n]]],
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      [sym("i64->ptr"), sym("end32")],
+                      0n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), [sym("-"), sym("totb"), 32n]]
+                    ],
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      [sym("i64->ptr"), sym("end32")],
+                      16n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), [sym("-"), sym("totb"), 16n]]
+                    ],
+                    [
+                      sym("while"),
+                      [sym("u<"), [sym("ptr->i64"), sym("dp")], sym("end32")],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        sym("dp"),
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 0n]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        sym("dp"),
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 16n]
+                      ],
+                      [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 32n]],
+                      [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 32n]]
+                    ]
+                  ],
+                  [
+                    sym("progn"),
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
@@ -3625,28 +3686,15 @@ function xaAirRtW1dMapRoutines() {
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
                       sym("dp"),
-                      sym("end"),
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("end")]
-                    ],
-                    [
-                      sym("while"),
-                      [sym("<"), sym("off"), sym("end")],
-                      [
-                        sym("vstore"),
-                        [sym("vec"), sym("i8"), 16n],
-                        sym("dp"),
-                        sym("off"),
-                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("off")]
-                      ],
-                      [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                      [sym("-"), sym("totb"), 16n],
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), [sym("-"), sym("totb"), 16n]]
                     ]
-                  ],
-                  [sym("memcpy"), sym("dp"), sym("sp"), sym("totb")]
+                  ]
                 ],
                 [
                   sym("storex"),
                   sym("val"),
-                  sym("dp"),
+                  [sym("i64->ptr"), [sym("+"), sym("cur"), 24n]],
                   sym("idx"),
                   8n,
                   16n,
@@ -3764,37 +3812,67 @@ function xaAirRtW1dMapRoutines() {
                   [sym(">"), sym("pre_b"), 0n],
                   [
                     sym("if"),
-                    [sym("u>="), sym("pre_b"), 64n],
-                    [sym("memcpy"), [sym("ptr+"), sym("dp"), 16n], [sym("ptr+"), sym("sp"), 16n], sym("pre_b")],
+                    [sym(">"), sym("pre_b"), 32n],
                     [
-                      sym("if"),
-                      [sym(">="), sym("pre_b"), 16n],
+                      sym("let"),
                       [
-                        sym("let"),
+                        [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), 16n]],
+                        [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), 16n]],
+                        [sym("end32"), sym("i64"), [sym("+"), sym("cur"), [sym("-"), sym("pre_b"), 16n]]]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("i64->ptr"), sym("end32")],
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("pre_b"), 32n]]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("i64->ptr"), sym("end32")],
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("pre_b"), 16n]]
+                      ],
+                      [
+                        sym("while"),
+                        [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
                         [
-                          [sym("dpre"), sym("ptr"), [sym("ptr+"), sym("dp"), 16n]],
-                          [sym("spre"), sym("ptr"), [sym("ptr+"), sym("sp"), 16n]],
-                          [sym("end"), sym("i64"), [sym("-"), sym("pre_b"), 16n]],
-                          [sym("off"), sym("i64"), 0n]
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("cd"),
+                          0n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                         ],
                         [
                           sym("vstore"),
                           [sym("vec"), sym("i8"), 16n],
-                          sym("dpre"),
-                          sym("end"),
-                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("spre"), sym("end")]
+                          sym("cd"),
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                        ],
+                        [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                        [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym(">="), sym("pre_b"), 16n],
+                      [
+                        sym("progn"),
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("dp"),
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 16n]
                         ],
                         [
-                          sym("while"),
-                          [sym("<"), sym("off"), sym("end")],
-                          [
-                            sym("vstore"),
-                            [sym("vec"), sym("i8"), 16n],
-                            sym("dpre"),
-                            sym("off"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("spre"), sym("off")]
-                          ],
-                          [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("dp"),
+                          sym("pre_b"),
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("pre_b")]
                         ]
                       ],
                       [sym("store"), sym("i64"), sym("dp"), 16n, [sym("load"), sym("i64"), sym("sp"), 16n]]
@@ -3809,12 +3887,48 @@ function xaAirRtW1dMapRoutines() {
                     [sym(">"), sym("tail_b"), 0n],
                     [
                       sym("if"),
-                      [sym("u>="), sym("tail_b"), 64n],
+                      [sym(">"), sym("tail_b"), 32n],
                       [
-                        sym("memcpy"),
-                        [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]],
-                        [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]],
-                        sym("tail_b")
+                        sym("let"),
+                        [
+                          [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
+                          [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]],
+                          [sym("end32"), sym("i64"), [sym("-"), sym("nxt"), 32n]]
+                        ],
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          [sym("i64->ptr"), sym("end32")],
+                          0n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 32n]]
+                        ],
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          [sym("i64->ptr"), sym("end32")],
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 16n]]
+                        ],
+                        [
+                          sym("while"),
+                          [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
+                          [
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            0n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
+                          ],
+                          [
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            16n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                          ],
+                          [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                          [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
+                        ]
                       ],
                       [
                         sym("if"),
@@ -3822,29 +3936,22 @@ function xaAirRtW1dMapRoutines() {
                         [
                           sym("let"),
                           [
-                            [sym("dtail"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
-                            [sym("stail"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]],
-                            [sym("end"), sym("i64"), [sym("-"), sym("tail_b"), 16n]],
-                            [sym("off"), sym("i64"), 0n]
+                            [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
+                            [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]]
                           ],
                           [
                             sym("vstore"),
                             [sym("vec"), sym("i8"), 16n],
-                            sym("dtail"),
-                            sym("end"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("stail"), sym("end")]
+                            sym("cd"),
+                            0n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                           ],
                           [
-                            sym("while"),
-                            [sym("<"), sym("off"), sym("end")],
-                            [
-                              sym("vstore"),
-                              [sym("vec"), sym("i8"), 16n],
-                              sym("dtail"),
-                              sym("off"),
-                              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("stail"), sym("off")]
-                            ],
-                            [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            [sym("-"), sym("tail_b"), 16n],
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 16n]]
                           ]
                         ],
                         [
@@ -3944,37 +4051,67 @@ function xaAirRtW1dMapRoutines() {
                   [sym(">"), sym("pre_b"), 0n],
                   [
                     sym("if"),
-                    [sym("u>="), sym("pre_b"), 64n],
-                    [sym("memcpy"), [sym("ptr+"), sym("dp"), 16n], [sym("ptr+"), sym("sp"), 16n], sym("pre_b")],
+                    [sym(">"), sym("pre_b"), 32n],
                     [
-                      sym("if"),
-                      [sym(">="), sym("pre_b"), 16n],
+                      sym("let"),
                       [
-                        sym("let"),
+                        [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), 16n]],
+                        [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), 16n]],
+                        [sym("end32"), sym("i64"), [sym("+"), sym("hn_p"), [sym("-"), sym("pre_b"), 16n]]]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("i64->ptr"), sym("end32")],
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("pre_b"), 32n]]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("i64->ptr"), sym("end32")],
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("pre_b"), 16n]]
+                      ],
+                      [
+                        sym("while"),
+                        [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
                         [
-                          [sym("dpre"), sym("ptr"), [sym("ptr+"), sym("dp"), 16n]],
-                          [sym("spre"), sym("ptr"), [sym("ptr+"), sym("sp"), 16n]],
-                          [sym("end"), sym("i64"), [sym("-"), sym("pre_b"), 16n]],
-                          [sym("off"), sym("i64"), 0n]
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("cd"),
+                          0n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                         ],
                         [
                           sym("vstore"),
                           [sym("vec"), sym("i8"), 16n],
-                          sym("dpre"),
-                          sym("end"),
-                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("spre"), sym("end")]
+                          sym("cd"),
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                        ],
+                        [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                        [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym(">="), sym("pre_b"), 16n],
+                      [
+                        sym("progn"),
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("dp"),
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 16n]
                         ],
                         [
-                          sym("while"),
-                          [sym("<"), sym("off"), sym("end")],
-                          [
-                            sym("vstore"),
-                            [sym("vec"), sym("i8"), 16n],
-                            sym("dpre"),
-                            sym("off"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("spre"), sym("off")]
-                          ],
-                          [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("dp"),
+                          sym("pre_b"),
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("pre_b")]
                         ]
                       ],
                       [sym("store"), sym("i64"), sym("dp"), 16n, [sym("load"), sym("i64"), sym("sp"), 16n]]
@@ -3989,12 +4126,48 @@ function xaAirRtW1dMapRoutines() {
                     [sym(">"), sym("tail_b"), 0n],
                     [
                       sym("if"),
-                      [sym("u>="), sym("tail_b"), 64n],
+                      [sym(">"), sym("tail_b"), 32n],
                       [
-                        sym("memcpy"),
-                        [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]],
-                        [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]],
-                        sym("tail_b")
+                        sym("let"),
+                        [
+                          [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
+                          [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]],
+                          [sym("end32"), sym("i64"), [sym("-"), sym("nxt"), 32n]]
+                        ],
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          [sym("i64->ptr"), sym("end32")],
+                          0n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 32n]]
+                        ],
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          [sym("i64->ptr"), sym("end32")],
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 16n]]
+                        ],
+                        [
+                          sym("while"),
+                          [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
+                          [
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            0n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
+                          ],
+                          [
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            16n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                          ],
+                          [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                          [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
+                        ]
                       ],
                       [
                         sym("if"),
@@ -4002,29 +4175,22 @@ function xaAirRtW1dMapRoutines() {
                         [
                           sym("let"),
                           [
-                            [sym("dtail"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
-                            [sym("stail"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]],
-                            [sym("end"), sym("i64"), [sym("-"), sym("tail_b"), 16n]],
-                            [sym("off"), sym("i64"), 0n]
+                            [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
+                            [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]]
                           ],
                           [
                             sym("vstore"),
                             [sym("vec"), sym("i8"), 16n],
-                            sym("dtail"),
-                            sym("end"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("stail"), sym("end")]
+                            sym("cd"),
+                            0n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                           ],
                           [
-                            sym("while"),
-                            [sym("<"), sym("off"), sym("end")],
-                            [
-                              sym("vstore"),
-                              [sym("vec"), sym("i8"), 16n],
-                              sym("dtail"),
-                              sym("off"),
-                              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("stail"), sym("off")]
-                            ],
-                            [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            [sym("-"), sym("tail_b"), 16n],
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 16n]]
                           ]
                         ],
                         [
@@ -4883,21 +5049,53 @@ function xaAirRtW1dMapRoutines() {
               [sym(">="), sym("slen"), 8n],
               [
                 sym("if"),
+                [sym("<="), sym("slen"), 16n],
                 [
-                  sym("and"),
+                  sym("if"),
                   [
-                    sym("=="),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    sym("and"),
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
+                    ]
                   ],
-                  [
-                    sym("=="),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
-                  ]
+                  [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]],
+                  [sym("ret"), [null]]
                 ],
-                [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]],
-                [sym("ret"), [null]]
+                [
+                  sym("if"),
+                  [
+                    sym("and"),
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 22n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 22n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], -2n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], -2n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
+                    ]
+                  ],
+                  [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]],
+                  [sym("ret"), [null]]
+                ]
               ]
             ],
             [
@@ -5010,21 +5208,53 @@ function xaAirRtW1dMapRoutines() {
               [sym(">="), sym("slen"), 8n],
               [
                 sym("if"),
+                [sym("<="), sym("slen"), 16n],
                 [
-                  sym("and"),
+                  sym("if"),
                   [
-                    sym("=="),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    sym("and"),
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
+                    ]
                   ],
-                  [
-                    sym("=="),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
-                  ]
+                  [sym("ret"), [sym("true")]],
+                  [sym("ret"), [null]]
                 ],
-                [sym("ret"), [sym("true")]],
-                [sym("ret"), [null]]
+                [
+                  sym("if"),
+                  [
+                    sym("and"),
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 22n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 22n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], -2n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], -2n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
+                    ]
+                  ],
+                  [sym("ret"), [sym("true")]],
+                  [sym("ret"), [null]]
+                ]
               ]
             ],
             [
@@ -5133,21 +5363,53 @@ function xaAirRtW1dMapRoutines() {
               [sym(">="), sym("slen"), 8n],
               [
                 sym("if"),
+                [sym("<="), sym("slen"), 16n],
                 [
-                  sym("and"),
+                  sym("if"),
                   [
-                    sym("=="),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    sym("and"),
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
+                    ]
                   ],
-                  [
-                    sym("=="),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
-                  ]
+                  [sym("ret"), [sym("i64->val"), sym("ew")]],
+                  [sym("ret"), [sym("i64->val"), 0n]]
                 ],
-                [sym("ret"), [sym("i64->val"), sym("ew")]],
-                [sym("ret"), [sym("i64->val"), 0n]]
+                [
+                  sym("if"),
+                  [
+                    sym("and"),
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 14n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pkw")], 22n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 22n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], -2n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], -2n]
+                    ],
+                    [
+                      sym("=="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pkw"), sym("slen")]], 6n],
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n]
+                    ]
+                  ],
+                  [sym("ret"), [sym("i64->val"), sym("ew")]],
+                  [sym("ret"), [sym("i64->val"), 0n]]
+                ]
               ]
             ],
             [
@@ -5398,7 +5660,7 @@ function xaAirRtW1dMapRoutines() {
           ],
           [
             sym("if"),
-            [sym("u>"), sym("slen"), 16n],
+            [sym("u>"), sym("slen"), 32n],
             [
               sym("tailcall"),
               "rt_w1d_map_str_long",
@@ -5422,27 +5684,74 @@ function xaAirRtW1dMapRoutines() {
               sym("if"),
               [sym(">="), sym("slen"), 8n],
               [
-                sym("let*"),
+                sym("if"),
+                [sym("<="), sym("slen"), 16n],
                 [
+                  sym("let*"),
                   [
-                    sym("a"),
-                    sym("i64"),
-                    [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    [
+                      sym("a"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    ],
+                    [
+                      sym("b"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
+                        sym("sn")
+                      ]
+                    ]
                   ],
                   [
-                    sym("b"),
-                    sym("i64"),
-                    [
-                      sym("xor"),
-                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
-                      sym("sn")
-                    ]
+                    sym("set!"),
+                    sym("h"),
+                    [sym("xor"), [sym("*"), sym("a"), sym("b")], [sym("umulh"), sym("a"), sym("b")]]
                   ]
                 ],
                 [
-                  sym("set!"),
-                  sym("h"),
-                  [sym("xor"), [sym("*"), sym("a"), sym("b")], [sym("umulh"), sym("a"), sym("b")]]
+                  sym("let*"),
+                  [
+                    [
+                      sym("a0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    ],
+                    [
+                      sym("b0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 22n], sym("sn")]
+                    ],
+                    [
+                      sym("h0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("*"), sym("a0"), sym("b0")], [sym("umulh"), sym("a0"), sym("b0")]]
+                    ],
+                    [
+                      sym("a1"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], -2n],
+                        sym("h0")
+                      ]
+                    ],
+                    [
+                      sym("b1"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
+                        sym("sn")
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("set!"),
+                    sym("h"),
+                    [sym("xor"), [sym("*"), sym("a1"), sym("b1")], [sym("umulh"), sym("a1"), sym("b1")]]
+                  ]
                 ]
               ],
               [
@@ -5784,7 +6093,7 @@ function xaAirRtW1dMapRoutines() {
           ],
           [
             sym("if"),
-            [sym("u>"), sym("slen"), 16n],
+            [sym("u>"), sym("slen"), 32n],
             [
               sym("tailcall"),
               "rt_w1d_map_str_long",
@@ -5808,27 +6117,74 @@ function xaAirRtW1dMapRoutines() {
               sym("if"),
               [sym(">="), sym("slen"), 8n],
               [
-                sym("let*"),
+                sym("if"),
+                [sym("<="), sym("slen"), 16n],
                 [
+                  sym("let*"),
                   [
-                    sym("a"),
-                    sym("i64"),
-                    [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    [
+                      sym("a"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    ],
+                    [
+                      sym("b"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
+                        sym("sn")
+                      ]
+                    ]
                   ],
                   [
-                    sym("b"),
-                    sym("i64"),
-                    [
-                      sym("xor"),
-                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
-                      sym("sn")
-                    ]
+                    sym("set!"),
+                    sym("h"),
+                    [sym("xor"), [sym("*"), sym("a"), sym("b")], [sym("umulh"), sym("a"), sym("b")]]
                   ]
                 ],
                 [
-                  sym("set!"),
-                  sym("h"),
-                  [sym("xor"), [sym("*"), sym("a"), sym("b")], [sym("umulh"), sym("a"), sym("b")]]
+                  sym("let*"),
+                  [
+                    [
+                      sym("a0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    ],
+                    [
+                      sym("b0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 22n], sym("sn")]
+                    ],
+                    [
+                      sym("h0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("*"), sym("a0"), sym("b0")], [sym("umulh"), sym("a0"), sym("b0")]]
+                    ],
+                    [
+                      sym("a1"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], -2n],
+                        sym("h0")
+                      ]
+                    ],
+                    [
+                      sym("b1"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
+                        sym("sn")
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("set!"),
+                    sym("h"),
+                    [sym("xor"), [sym("*"), sym("a1"), sym("b1")], [sym("umulh"), sym("a1"), sym("b1")]]
+                  ]
                 ]
               ],
               [
@@ -6170,7 +6526,7 @@ function xaAirRtW1dMapRoutines() {
           ],
           [
             sym("if"),
-            [sym("u>"), sym("slen"), 16n],
+            [sym("u>"), sym("slen"), 32n],
             [
               sym("tailcall"),
               "rt_w1d_map_str_long",
@@ -6194,27 +6550,74 @@ function xaAirRtW1dMapRoutines() {
               sym("if"),
               [sym(">="), sym("slen"), 8n],
               [
-                sym("let*"),
+                sym("if"),
+                [sym("<="), sym("slen"), 16n],
                 [
+                  sym("let*"),
                   [
-                    sym("a"),
-                    sym("i64"),
-                    [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    [
+                      sym("a"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    ],
+                    [
+                      sym("b"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
+                        sym("sn")
+                      ]
+                    ]
                   ],
                   [
-                    sym("b"),
-                    sym("i64"),
-                    [
-                      sym("xor"),
-                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
-                      sym("sn")
-                    ]
+                    sym("set!"),
+                    sym("h"),
+                    [sym("xor"), [sym("*"), sym("a"), sym("b")], [sym("umulh"), sym("a"), sym("b")]]
                   ]
                 ],
                 [
-                  sym("set!"),
-                  sym("h"),
-                  [sym("xor"), [sym("*"), sym("a"), sym("b")], [sym("umulh"), sym("a"), sym("b")]]
+                  sym("let*"),
+                  [
+                    [
+                      sym("a0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    ],
+                    [
+                      sym("b0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 22n], sym("sn")]
+                    ],
+                    [
+                      sym("h0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("*"), sym("a0"), sym("b0")], [sym("umulh"), sym("a0"), sym("b0")]]
+                    ],
+                    [
+                      sym("a1"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], -2n],
+                        sym("h0")
+                      ]
+                    ],
+                    [
+                      sym("b1"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
+                        sym("sn")
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("set!"),
+                    sym("h"),
+                    [sym("xor"), [sym("*"), sym("a1"), sym("b1")], [sym("umulh"), sym("a1"), sym("b1")]]
+                  ]
                 ]
               ],
               [
@@ -7109,33 +7512,33 @@ function xaAirRtW1dMapRoutines() {
                 [sym("set!"), sym("h"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 13n]],
                 [
                   sym("if"),
-                  [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 7n]],
-                  [
-                    sym("let*"),
-                    [
-                      [
-                        sym("seed"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0n]
-                      ],
-                      [sym("x"), sym("i64"), [sym("xor"), sym("kw"), sym("seed")]],
-                      [
-                        sym("y"),
-                        sym("i64"),
-                        [sym("*"), [sym("xor"), sym("x"), [sym("shr"), sym("x"), 30n]], -4658895280553007687n]
-                      ],
-                      [
-                        sym("z"),
-                        sym("i64"),
-                        [sym("*"), [sym("xor"), sym("y"), [sym("shr"), sym("y"), 27n]], -7723592293110705685n]
-                      ]
-                    ],
-                    [sym("set!"), sym("h"), [sym("xor"), sym("z"), [sym("shr"), sym("z"), 31n]]]
-                  ],
+                  [sym("=="), sym("tg"), 2n],
+                  [sym("tailcall"), "rt_w1d_map_get_str", [sym("i64->val"), sym("cur_w")], sym("k")],
                   [
                     sym("if"),
-                    [sym("=="), sym("tg"), 2n],
-                    [sym("tailcall"), "rt_w1d_map_get_str", [sym("i64->val"), sym("cur_w")], sym("k")],
+                    [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 7n]],
+                    [
+                      sym("let*"),
+                      [
+                        [
+                          sym("seed"),
+                          sym("i64"),
+                          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0n]
+                        ],
+                        [sym("x"), sym("i64"), [sym("xor"), sym("kw"), sym("seed")]],
+                        [
+                          sym("y"),
+                          sym("i64"),
+                          [sym("*"), [sym("xor"), sym("x"), [sym("shr"), sym("x"), 30n]], -4658895280553007687n]
+                        ],
+                        [
+                          sym("z"),
+                          sym("i64"),
+                          [sym("*"), [sym("xor"), sym("y"), [sym("shr"), sym("y"), 27n]], -7723592293110705685n]
+                        ]
+                      ],
+                      [sym("set!"), sym("h"), [sym("xor"), sym("z"), [sym("shr"), sym("z"), 31n]]]
+                    ],
                     [sym("tailcall"), "rt_w1d_map_find_slow", [sym("i64->val"), sym("cur_w")], sym("k"), 1n]
                   ]
                 ]
@@ -7376,94 +7779,132 @@ function xaAirRtW1dMapRoutines() {
                 [sym("set!"), sym("h"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 13n]],
                 [
                   sym("if"),
-                  [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 7n]],
-                  [
-                    sym("let*"),
-                    [
-                      [
-                        sym("seed"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0n]
-                      ],
-                      [sym("x"), sym("i64"), [sym("xor"), sym("kw"), sym("seed")]],
-                      [
-                        sym("y"),
-                        sym("i64"),
-                        [sym("*"), [sym("xor"), sym("x"), [sym("shr"), sym("x"), 30n]], -4658895280553007687n]
-                      ],
-                      [
-                        sym("z"),
-                        sym("i64"),
-                        [sym("*"), [sym("xor"), sym("y"), [sym("shr"), sym("y"), 27n]], -7723592293110705685n]
-                      ]
-                    ],
-                    [sym("set!"), sym("h"), [sym("xor"), sym("z"), [sym("shr"), sym("z"), 31n]]]
-                  ],
+                  [sym("=="), sym("tg"), 2n],
+                  [sym("tailcall"), "rt_w1d_map_has_str", [sym("i64->val"), sym("cur_w")], sym("k")],
                   [
                     sym("if"),
-                    [sym("=="), sym("tg"), 2n],
-                    [sym("tailcall"), "rt_w1d_map_has_str", [sym("i64->val"), sym("cur_w")], sym("k")],
+                    [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 7n]],
+                    [
+                      sym("let*"),
+                      [
+                        [
+                          sym("seed"),
+                          sym("i64"),
+                          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0n]
+                        ],
+                        [sym("x"), sym("i64"), [sym("xor"), sym("kw"), sym("seed")]],
+                        [
+                          sym("y"),
+                          sym("i64"),
+                          [sym("*"), [sym("xor"), sym("x"), [sym("shr"), sym("x"), 30n]], -4658895280553007687n]
+                        ],
+                        [
+                          sym("z"),
+                          sym("i64"),
+                          [sym("*"), [sym("xor"), sym("y"), [sym("shr"), sym("y"), 27n]], -7723592293110705685n]
+                        ]
+                      ],
+                      [sym("set!"), sym("h"), [sym("xor"), sym("z"), [sym("shr"), sym("z"), 31n]]]
+                    ],
                     [sym("tailcall"), "rt_w1d_map_find_slow", [sym("i64->val"), sym("cur_w")], sym("k"), 2n]
                   ]
                 ]
               ],
               [
                 sym("let"),
-                [[sym("bt"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_bit32"]]]]],
+                [[sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3n]]],
                 [
                   sym("while"),
-                  [sym("=="), 1n, 1n],
+                  [sym("=="), sym("bm"), 4294967295n],
                   [
-                    sym("let*"),
+                    sym("let"),
                     [
-                      [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cur_w")]],
-                      [sym("bm"), sym("i64"), [sym("load"), sym("i64"), sym("cp"), 3n]],
                       [
-                        sym("bit"),
+                        sym("ew"),
                         sym("i64"),
                         [
-                          sym("zext"),
-                          sym("i64"),
-                          [sym("loadx"), sym("i32"), sym("bt"), [sym("and"), sym("h"), 31n], 4n, 0n]
+                          sym("val->i64"),
+                          [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("cur_w")], [sym("and"), sym("h"), 31n], 8n, 11n]
                         ]
                       ]
                     ],
                     [
                       sym("if"),
-                      [sym("=="), [sym("and"), sym("bm"), sym("bit")], 0n],
+                      [sym("=="), [sym("and"), sym("ew"), 4n], 0n],
                       [
                         sym("if"),
-                        [sym("!="), [sym("shr"), sym("bm"), 32n], 0n],
-                        [sym("tailcall"), "rt_w1d_map_id_coll", [sym("i64->val"), sym("cur_w")], sym("kw"), 2n],
+                        [
+                          sym("=="),
+                          [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
+                          sym("kw")
+                        ],
+                        [sym("ret"), [sym("true")]],
                         [sym("ret"), [null]]
                       ]
                     ],
+                    [sym("set!"), sym("cur_w"), sym("ew")],
+                    [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5n]],
+                    [sym("set!"), sym("bm"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3n]]
+                  ]
+                ],
+                [
+                  sym("let"),
+                  [[sym("bt"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_bit32"]]]]],
+                  [
+                    sym("while"),
+                    [sym("=="), 1n, 1n],
                     [
                       sym("let*"),
                       [
-                        [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("and"), sym("bm"), [sym("-"), sym("bit"), 1n]]]],
+                        [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cur_w")]],
                         [
-                          sym("ew"),
+                          sym("bit"),
                           sym("i64"),
-                          [sym("val->i64"), [sym("loadx"), sym("val"), sym("cp"), sym("slot_idx"), 8n, 11n]]
+                          [
+                            sym("zext"),
+                            sym("i64"),
+                            [sym("loadx"), sym("i32"), sym("bt"), [sym("and"), sym("h"), 31n], 4n, 0n]
+                          ]
                         ]
                       ],
                       [
                         sym("if"),
-                        [sym("=="), [sym("and"), sym("ew"), 4n], 0n],
+                        [sym("=="), [sym("and"), sym("bm"), sym("bit")], 0n],
                         [
                           sym("if"),
-                          [
-                            sym("=="),
-                            [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
-                            sym("kw")
-                          ],
-                          [sym("ret"), [sym("true")]],
+                          [sym("!="), [sym("shr"), sym("bm"), 32n], 0n],
+                          [sym("tailcall"), "rt_w1d_map_id_coll", [sym("i64->val"), sym("cur_w")], sym("kw"), 2n],
                           [sym("ret"), [null]]
                         ]
                       ],
-                      [sym("set!"), sym("cur_w"), sym("ew")],
-                      [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5n]]
+                      [
+                        sym("let*"),
+                        [
+                          [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("and"), sym("bm"), [sym("-"), sym("bit"), 1n]]]],
+                          [
+                            sym("ew"),
+                            sym("i64"),
+                            [sym("val->i64"), [sym("loadx"), sym("val"), sym("cp"), sym("slot_idx"), 8n, 11n]]
+                          ]
+                        ],
+                        [
+                          sym("if"),
+                          [sym("=="), [sym("and"), sym("ew"), 4n], 0n],
+                          [
+                            sym("if"),
+                            [
+                              sym("=="),
+                              [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
+                              sym("kw")
+                            ],
+                            [sym("ret"), [sym("true")]],
+                            [sym("ret"), [null]]
+                          ]
+                        ],
+                        [sym("set!"), sym("cur_w"), sym("ew")],
+                        [sym("set!"), sym("h"), [sym("shr"), sym("h"), 5n]],
+                        [sym("set!"), sym("bm"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3n]]
+                      ]
                     ]
                   ]
                 ]
@@ -8478,37 +8919,67 @@ function xaAirRtW1dMapRoutines() {
                   [sym(">"), sym("pre_b"), 0n],
                   [
                     sym("if"),
-                    [sym("u>="), sym("pre_b"), 64n],
-                    [sym("memcpy"), [sym("ptr+"), sym("dp"), 16n], [sym("ptr+"), sym("sp"), 16n], sym("pre_b")],
+                    [sym(">"), sym("pre_b"), 32n],
                     [
-                      sym("if"),
-                      [sym(">="), sym("pre_b"), 16n],
+                      sym("let"),
                       [
-                        sym("let"),
+                        [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), 16n]],
+                        [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), 16n]],
+                        [sym("end32"), sym("i64"), [sym("+"), sym("hn_p"), [sym("-"), sym("pre_b"), 16n]]]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("i64->ptr"), sym("end32")],
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("pre_b"), 32n]]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("i64->ptr"), sym("end32")],
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("pre_b"), 16n]]
+                      ],
+                      [
+                        sym("while"),
+                        [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
                         [
-                          [sym("dpre"), sym("ptr"), [sym("ptr+"), sym("dp"), 16n]],
-                          [sym("spre"), sym("ptr"), [sym("ptr+"), sym("sp"), 16n]],
-                          [sym("end"), sym("i64"), [sym("-"), sym("pre_b"), 16n]],
-                          [sym("off"), sym("i64"), 0n]
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("cd"),
+                          0n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                         ],
                         [
                           sym("vstore"),
                           [sym("vec"), sym("i8"), 16n],
-                          sym("dpre"),
-                          sym("end"),
-                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("spre"), sym("end")]
+                          sym("cd"),
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                        ],
+                        [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                        [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym(">="), sym("pre_b"), 16n],
+                      [
+                        sym("progn"),
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("dp"),
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 16n]
                         ],
                         [
-                          sym("while"),
-                          [sym("<"), sym("off"), sym("end")],
-                          [
-                            sym("vstore"),
-                            [sym("vec"), sym("i8"), 16n],
-                            sym("dpre"),
-                            sym("off"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("spre"), sym("off")]
-                          ],
-                          [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("dp"),
+                          sym("pre_b"),
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("pre_b")]
                         ]
                       ],
                       [sym("store"), sym("i64"), sym("dp"), 16n, [sym("load"), sym("i64"), sym("sp"), 16n]]
@@ -8523,12 +8994,48 @@ function xaAirRtW1dMapRoutines() {
                     [sym(">"), sym("tail_b"), 0n],
                     [
                       sym("if"),
-                      [sym("u>="), sym("tail_b"), 64n],
+                      [sym(">"), sym("tail_b"), 32n],
                       [
-                        sym("memcpy"),
-                        [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]],
-                        [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]],
-                        sym("tail_b")
+                        sym("let"),
+                        [
+                          [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
+                          [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]],
+                          [sym("end32"), sym("i64"), [sym("-"), sym("mp_new"), 32n]]
+                        ],
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          [sym("i64->ptr"), sym("end32")],
+                          0n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 32n]]
+                        ],
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          [sym("i64->ptr"), sym("end32")],
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 16n]]
+                        ],
+                        [
+                          sym("while"),
+                          [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
+                          [
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            0n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
+                          ],
+                          [
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            16n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                          ],
+                          [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                          [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
+                        ]
                       ],
                       [
                         sym("if"),
@@ -8536,29 +9043,22 @@ function xaAirRtW1dMapRoutines() {
                         [
                           sym("let"),
                           [
-                            [sym("dtail"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
-                            [sym("stail"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]],
-                            [sym("end"), sym("i64"), [sym("-"), sym("tail_b"), 16n]],
-                            [sym("off"), sym("i64"), 0n]
+                            [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
+                            [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]]
                           ],
                           [
                             sym("vstore"),
                             [sym("vec"), sym("i8"), 16n],
-                            sym("dtail"),
-                            sym("end"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("stail"), sym("end")]
+                            sym("cd"),
+                            0n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                           ],
                           [
-                            sym("while"),
-                            [sym("<"), sym("off"), sym("end")],
-                            [
-                              sym("vstore"),
-                              [sym("vec"), sym("i8"), 16n],
-                              sym("dtail"),
-                              sym("off"),
-                              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("stail"), sym("off")]
-                            ],
-                            [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            [sym("-"), sym("tail_b"), 16n],
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 16n]]
                           ]
                         ],
                         [
@@ -8626,8 +9126,8 @@ function xaAirRtW1dMapRoutines() {
                 sym("let*"),
                 [
                   [sym("hn_p"), sym("i64"), [sym("+"), sym("cur"), 24n]],
-                  [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("hn_p")]],
-                  [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("rp")]],
+                  [sym("cd"), sym("ptr"), [sym("i64->ptr"), sym("hn_p")]],
+                  [sym("cs"), sym("ptr"), [sym("i64->ptr"), sym("rp")]],
                   [sym("mp_new"), sym("i64"), [sym("+"), sym("hn_p"), sym("totb")]],
                   [sym("np"), sym("ptr"), [sym("i64->ptr"), sym("mp_new")]]
                 ],
@@ -8642,43 +9142,67 @@ function xaAirRtW1dMapRoutines() {
                 [sym("store"), sym("val"), sym("np"), 16n, [sym("i64->val"), [sym("or"), sym("hn_p"), 5n]]],
                 [
                   sym("if"),
-                  [sym("u<"), sym("totb"), 64n],
+                  [sym(">"), sym("totb"), 32n],
                   [
                     sym("let"),
-                    [[sym("end"), sym("i64"), [sym("-"), sym("totb"), 16n]], [sym("off"), sym("i64"), 16n]],
+                    [[sym("end32"), sym("i64"), [sym("-"), sym("mp_new"), 32n]]],
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
-                      sym("dp"),
+                      [sym("i64->ptr"), sym("end32")],
                       0n,
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 0n]
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("totb"), 32n]]
                     ],
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
-                      sym("dp"),
-                      sym("end"),
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("end")]
+                      [sym("i64->ptr"), sym("end32")],
+                      16n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("totb"), 16n]]
                     ],
                     [
                       sym("while"),
-                      [sym("<"), sym("off"), sym("end")],
+                      [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
                       [
                         sym("vstore"),
                         [sym("vec"), sym("i8"), 16n],
-                        sym("dp"),
-                        sym("off"),
-                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("off")]
+                        sym("cd"),
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                       ],
-                      [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        sym("cd"),
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                      ],
+                      [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                      [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
                     ]
                   ],
-                  [sym("memcpy"), sym("dp"), sym("sp"), sym("totb")]
+                  [
+                    sym("progn"),
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      sym("cd"),
+                      0n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
+                    ],
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      sym("cd"),
+                      [sym("-"), sym("totb"), 16n],
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("totb"), 16n]]
+                    ]
+                  ]
                 ],
                 [
                   sym("storex"),
                   sym("val"),
-                  sym("dp"),
+                  [sym("i64->ptr"), sym("hn_p")],
                   sym("slot_idx"),
                   8n,
                   16n,
@@ -8826,48 +9350,72 @@ function xaAirRtW1dMapRoutines() {
                 sym("let*"),
                 [
                   [sym("ch_p"), sym("i64"), [sym("+"), sym("cur"), 24n]],
-                  [sym("cdp"), sym("ptr"), [sym("i64->ptr"), sym("ch_p")]],
-                  [sym("csp"), sym("ptr"), [sym("i64->ptr"), sym("c_src")]]
+                  [sym("cd"), sym("ptr"), [sym("i64->ptr"), sym("ch_p")]],
+                  [sym("cs"), sym("ptr"), [sym("i64->ptr"), sym("c_src")]]
                 ],
                 [
                   sym("if"),
-                  [sym("u<"), sym("c_totb"), 64n],
+                  [sym(">"), sym("c_totb"), 32n],
                   [
                     sym("let"),
-                    [[sym("cend"), sym("i64"), [sym("-"), sym("c_totb"), 16n]], [sym("coff"), sym("i64"), 16n]],
+                    [[sym("end32"), sym("i64"), [sym("+"), sym("ch_p"), [sym("-"), sym("c_totb"), 32n]]]],
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
-                      sym("cdp"),
+                      [sym("i64->ptr"), sym("end32")],
                       0n,
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("csp"), 0n]
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("c_totb"), 32n]]
                     ],
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
-                      sym("cdp"),
-                      sym("cend"),
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("csp"), sym("cend")]
+                      [sym("i64->ptr"), sym("end32")],
+                      16n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("c_totb"), 16n]]
                     ],
                     [
                       sym("while"),
-                      [sym("<"), sym("coff"), sym("cend")],
+                      [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
                       [
                         sym("vstore"),
                         [sym("vec"), sym("i8"), 16n],
-                        sym("cdp"),
-                        sym("coff"),
-                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("csp"), sym("coff")]
+                        sym("cd"),
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                       ],
-                      [sym("set!"), sym("coff"), [sym("+"), sym("coff"), 16n]]
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        sym("cd"),
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                      ],
+                      [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                      [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
                     ]
                   ],
-                  [sym("memcpy"), sym("cdp"), sym("csp"), sym("c_totb")]
+                  [
+                    sym("progn"),
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      sym("cd"),
+                      0n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
+                    ],
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      sym("cd"),
+                      [sym("-"), sym("c_totb"), 16n],
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("c_totb"), 16n]]
+                    ]
+                  ]
                 ],
                 [
                   sym("storex"),
                   sym("val"),
-                  sym("cdp"),
+                  [sym("i64->ptr"), sym("ch_p")],
                   [sym("shr"), sym("slots"), 8n],
                   8n,
                   16n,
@@ -8879,20 +9427,9 @@ function xaAirRtW1dMapRoutines() {
                 [
                   [sym("ch_p"), sym("i64"), [sym("+"), sym("cur"), 24n]],
                   [sym("rt_p"), sym("i64"), [sym("+"), sym("ch_p"), sym("c_totb")]],
-                  [sym("mp2"), sym("i64"), [sym("-"), [sym("val->i64"), sym("m")], 5n]],
-                  [
-                    sym("r_src2"),
-                    sym("i64"),
-                    [sym("-"), [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("mp2")], 16n]], 5n]
-                  ],
-                  [
-                    sym("r_totb2"),
-                    sym("i64"),
-                    [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r_src2")], 0n], 8n]
-                  ],
-                  [sym("rdp"), sym("ptr"), [sym("i64->ptr"), sym("rt_p")]],
-                  [sym("rsp"), sym("ptr"), [sym("i64->ptr"), sym("r_src2")]],
-                  [sym("mp_new"), sym("i64"), [sym("+"), sym("rt_p"), sym("r_totb2")]],
+                  [sym("cd"), sym("ptr"), [sym("i64->ptr"), sym("rt_p")]],
+                  [sym("cs"), sym("ptr"), [sym("i64->ptr"), sym("r_src")]],
+                  [sym("mp_new"), sym("i64"), [sym("+"), sym("rt_p"), sym("r_totb")]],
                   [sym("np"), sym("ptr"), [sym("i64->ptr"), sym("mp_new")]]
                 ],
                 [sym("store"), sym("i64"), sym("np"), 0n, 6312n],
@@ -8901,48 +9438,72 @@ function xaAirRtW1dMapRoutines() {
                   sym("i64"),
                   sym("np"),
                   8n,
-                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mp2")], 8n]
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mp_old")], 8n]
                 ],
                 [sym("store"), sym("val"), sym("np"), 16n, [sym("i64->val"), [sym("or"), sym("rt_p"), 5n]]],
                 [
                   sym("if"),
-                  [sym("u<"), sym("r_totb2"), 64n],
+                  [sym(">"), sym("r_totb"), 32n],
                   [
                     sym("let"),
-                    [[sym("rend"), sym("i64"), [sym("-"), sym("r_totb2"), 16n]], [sym("roff"), sym("i64"), 16n]],
+                    [[sym("end32"), sym("i64"), [sym("-"), sym("mp_new"), 32n]]],
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
-                      sym("rdp"),
+                      [sym("i64->ptr"), sym("end32")],
                       0n,
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("rsp"), 0n]
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("r_totb"), 32n]]
                     ],
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
-                      sym("rdp"),
-                      sym("rend"),
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("rsp"), sym("rend")]
+                      [sym("i64->ptr"), sym("end32")],
+                      16n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("r_totb"), 16n]]
                     ],
                     [
                       sym("while"),
-                      [sym("<"), sym("roff"), sym("rend")],
+                      [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
                       [
                         sym("vstore"),
                         [sym("vec"), sym("i8"), 16n],
-                        sym("rdp"),
-                        sym("roff"),
-                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("rsp"), sym("roff")]
+                        sym("cd"),
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                       ],
-                      [sym("set!"), sym("roff"), [sym("+"), sym("roff"), 16n]]
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        sym("cd"),
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                      ],
+                      [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                      [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
                     ]
                   ],
-                  [sym("memcpy"), sym("rdp"), sym("rsp"), sym("r_totb2")]
+                  [
+                    sym("progn"),
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      sym("cd"),
+                      0n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
+                    ],
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      sym("cd"),
+                      [sym("-"), sym("r_totb"), 16n],
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("r_totb"), 16n]]
+                    ]
+                  ]
                 ],
                 [
                   sym("storex"),
                   sym("val"),
-                  sym("rdp"),
+                  [sym("i64->ptr"), sym("rt_p")],
                   [sym("and"), sym("slots"), 255n],
                   8n,
                   16n,
@@ -9052,37 +9613,67 @@ function xaAirRtW1dMapRoutines() {
                   [sym(">"), sym("pre_b"), 0n],
                   [
                     sym("if"),
-                    [sym("u>="), sym("pre_b"), 64n],
-                    [sym("memcpy"), [sym("ptr+"), sym("dp"), 16n], [sym("ptr+"), sym("sp"), 16n], sym("pre_b")],
+                    [sym(">"), sym("pre_b"), 32n],
                     [
-                      sym("if"),
-                      [sym(">="), sym("pre_b"), 16n],
+                      sym("let"),
                       [
-                        sym("let"),
+                        [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), 16n]],
+                        [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), 16n]],
+                        [sym("end32"), sym("i64"), [sym("+"), sym("ch_p"), [sym("-"), sym("pre_b"), 16n]]]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("i64->ptr"), sym("end32")],
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("pre_b"), 32n]]
+                      ],
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("i64->ptr"), sym("end32")],
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("pre_b"), 16n]]
+                      ],
+                      [
+                        sym("while"),
+                        [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
                         [
-                          [sym("dpre"), sym("ptr"), [sym("ptr+"), sym("dp"), 16n]],
-                          [sym("spre"), sym("ptr"), [sym("ptr+"), sym("sp"), 16n]],
-                          [sym("end"), sym("i64"), [sym("-"), sym("pre_b"), 16n]],
-                          [sym("off"), sym("i64"), 0n]
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("cd"),
+                          0n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                         ],
                         [
                           sym("vstore"),
                           [sym("vec"), sym("i8"), 16n],
-                          sym("dpre"),
-                          sym("end"),
-                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("spre"), sym("end")]
+                          sym("cd"),
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                        ],
+                        [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                        [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym(">="), sym("pre_b"), 16n],
+                      [
+                        sym("progn"),
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("dp"),
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 16n]
                         ],
                         [
-                          sym("while"),
-                          [sym("<"), sym("off"), sym("end")],
-                          [
-                            sym("vstore"),
-                            [sym("vec"), sym("i8"), 16n],
-                            sym("dpre"),
-                            sym("off"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("spre"), sym("off")]
-                          ],
-                          [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          sym("dp"),
+                          sym("pre_b"),
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("pre_b")]
                         ]
                       ],
                       [sym("store"), sym("i64"), sym("dp"), 16n, [sym("load"), sym("i64"), sym("sp"), 16n]]
@@ -9097,12 +9688,48 @@ function xaAirRtW1dMapRoutines() {
                     [sym(">"), sym("tail_b"), 0n],
                     [
                       sym("if"),
-                      [sym("u>="), sym("tail_b"), 64n],
+                      [sym(">"), sym("tail_b"), 32n],
                       [
-                        sym("memcpy"),
-                        [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]],
-                        [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]],
-                        sym("tail_b")
+                        sym("let"),
+                        [
+                          [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
+                          [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]],
+                          [sym("end32"), sym("i64"), [sym("+"), sym("ch_p"), [sym("-"), sym("c_new"), 32n]]]
+                        ],
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          [sym("i64->ptr"), sym("end32")],
+                          0n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 32n]]
+                        ],
+                        [
+                          sym("vstore"),
+                          [sym("vec"), sym("i8"), 16n],
+                          [sym("i64->ptr"), sym("end32")],
+                          16n,
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 16n]]
+                        ],
+                        [
+                          sym("while"),
+                          [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
+                          [
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            0n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
+                          ],
+                          [
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            16n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                          ],
+                          [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                          [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
+                        ]
                       ],
                       [
                         sym("if"),
@@ -9110,29 +9737,22 @@ function xaAirRtW1dMapRoutines() {
                         [
                           sym("let"),
                           [
-                            [sym("dtail"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
-                            [sym("stail"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]],
-                            [sym("end"), sym("i64"), [sym("-"), sym("tail_b"), 16n]],
-                            [sym("off"), sym("i64"), 0n]
+                            [sym("cd"), sym("ptr"), [sym("ptr+"), sym("dp"), [sym("+"), 24n, sym("pre_b")]]],
+                            [sym("cs"), sym("ptr"), [sym("ptr+"), sym("sp"), [sym("+"), 16n, sym("pre_b")]]]
                           ],
                           [
                             sym("vstore"),
                             [sym("vec"), sym("i8"), 16n],
-                            sym("dtail"),
-                            sym("end"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("stail"), sym("end")]
+                            sym("cd"),
+                            0n,
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                           ],
                           [
-                            sym("while"),
-                            [sym("<"), sym("off"), sym("end")],
-                            [
-                              sym("vstore"),
-                              [sym("vec"), sym("i8"), 16n],
-                              sym("dtail"),
-                              sym("off"),
-                              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("stail"), sym("off")]
-                            ],
-                            [sym("set!"), sym("off"), [sym("+"), sym("off"), 16n]]
+                            sym("vstore"),
+                            [sym("vec"), sym("i8"), 16n],
+                            sym("cd"),
+                            [sym("-"), sym("tail_b"), 16n],
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("tail_b"), 16n]]
                           ]
                         ],
                         [
@@ -9152,20 +9772,9 @@ function xaAirRtW1dMapRoutines() {
                 [
                   [sym("ch_p"), sym("i64"), [sym("+"), sym("cur"), 24n]],
                   [sym("rt_p"), sym("i64"), [sym("+"), sym("ch_p"), sym("c_new")]],
-                  [sym("mp2"), sym("i64"), [sym("-"), [sym("val->i64"), sym("m")], 5n]],
-                  [
-                    sym("r_src2"),
-                    sym("i64"),
-                    [sym("-"), [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("mp2")], 16n]], 5n]
-                  ],
-                  [
-                    sym("r_totb2"),
-                    sym("i64"),
-                    [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r_src2")], 0n], 8n]
-                  ],
-                  [sym("rdp"), sym("ptr"), [sym("i64->ptr"), sym("rt_p")]],
-                  [sym("rsp"), sym("ptr"), [sym("i64->ptr"), sym("r_src2")]],
-                  [sym("mp_new"), sym("i64"), [sym("+"), sym("rt_p"), sym("r_totb2")]],
+                  [sym("cd"), sym("ptr"), [sym("i64->ptr"), sym("rt_p")]],
+                  [sym("cs"), sym("ptr"), [sym("i64->ptr"), sym("r_src")]],
+                  [sym("mp_new"), sym("i64"), [sym("+"), sym("rt_p"), sym("r_totb")]],
                   [sym("np"), sym("ptr"), [sym("i64->ptr"), sym("mp_new")]]
                 ],
                 [sym("store"), sym("i64"), sym("np"), 0n, 6312n],
@@ -9174,48 +9783,72 @@ function xaAirRtW1dMapRoutines() {
                   sym("i64"),
                   sym("np"),
                   8n,
-                  [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mp2")], 8n], 1n]
+                  [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mp_old")], 8n], 1n]
                 ],
                 [sym("store"), sym("val"), sym("np"), 16n, [sym("i64->val"), [sym("or"), sym("rt_p"), 5n]]],
                 [
                   sym("if"),
-                  [sym("u<"), sym("r_totb2"), 64n],
+                  [sym(">"), sym("r_totb"), 32n],
                   [
                     sym("let"),
-                    [[sym("rend"), sym("i64"), [sym("-"), sym("r_totb2"), 16n]], [sym("roff"), sym("i64"), 16n]],
+                    [[sym("end32"), sym("i64"), [sym("-"), sym("mp_new"), 32n]]],
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
-                      sym("rdp"),
+                      [sym("i64->ptr"), sym("end32")],
                       0n,
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("rsp"), 0n]
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("r_totb"), 32n]]
                     ],
                     [
                       sym("vstore"),
                       [sym("vec"), sym("i8"), 16n],
-                      sym("rdp"),
-                      sym("rend"),
-                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("rsp"), sym("rend")]
+                      [sym("i64->ptr"), sym("end32")],
+                      16n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("r_totb"), 16n]]
                     ],
                     [
                       sym("while"),
-                      [sym("<"), sym("roff"), sym("rend")],
+                      [sym("u<"), [sym("ptr->i64"), sym("cd")], sym("end32")],
                       [
                         sym("vstore"),
                         [sym("vec"), sym("i8"), 16n],
-                        sym("rdp"),
-                        sym("roff"),
-                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("rsp"), sym("roff")]
+                        sym("cd"),
+                        0n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
                       ],
-                      [sym("set!"), sym("roff"), [sym("+"), sym("roff"), 16n]]
+                      [
+                        sym("vstore"),
+                        [sym("vec"), sym("i8"), 16n],
+                        sym("cd"),
+                        16n,
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 16n]
+                      ],
+                      [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+                      [sym("set!"), sym("cs"), [sym("ptr+"), sym("cs"), 32n]]
                     ]
                   ],
-                  [sym("memcpy"), sym("rdp"), sym("rsp"), sym("r_totb2")]
+                  [
+                    sym("progn"),
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      sym("cd"),
+                      0n,
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), 0n]
+                    ],
+                    [
+                      sym("vstore"),
+                      [sym("vec"), sym("i8"), 16n],
+                      sym("cd"),
+                      [sym("-"), sym("r_totb"), 16n],
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("cs"), [sym("-"), sym("r_totb"), 16n]]
+                    ]
+                  ]
                 ],
                 [
                   sym("storex"),
                   sym("val"),
-                  sym("rdp"),
+                  [sym("i64->ptr"), sym("rt_p")],
                   [sym("and"), sym("slots"), 255n],
                   8n,
                   16n,
@@ -9915,7 +10548,7 @@ function xaAirRtW1dMapRoutines() {
           ],
           [
             sym("if"),
-            [sym("u>"), sym("slen"), 16n],
+            [sym("u>"), sym("slen"), 32n],
             [sym("tailcall"), "rt_w1d_map_put_str_long", sym("m"), sym("k"), sym("v")]
           ],
           [
@@ -9933,27 +10566,74 @@ function xaAirRtW1dMapRoutines() {
               sym("if"),
               [sym(">="), sym("slen"), 8n],
               [
-                sym("let*"),
+                sym("if"),
+                [sym("<="), sym("slen"), 16n],
                 [
+                  sym("let*"),
                   [
-                    sym("a"),
-                    sym("i64"),
-                    [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    [
+                      sym("a"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    ],
+                    [
+                      sym("b"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
+                        sym("sn")
+                      ]
+                    ]
                   ],
                   [
-                    sym("b"),
-                    sym("i64"),
-                    [
-                      sym("xor"),
-                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
-                      sym("sn")
-                    ]
+                    sym("set!"),
+                    sym("h"),
+                    [sym("xor"), [sym("*"), sym("a"), sym("b")], [sym("umulh"), sym("a"), sym("b")]]
                   ]
                 ],
                 [
-                  sym("set!"),
-                  sym("h"),
-                  [sym("xor"), [sym("*"), sym("a"), sym("b")], [sym("umulh"), sym("a"), sym("b")]]
+                  sym("let*"),
+                  [
+                    [
+                      sym("a0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 14n], sym("seed")]
+                    ],
+                    [
+                      sym("b0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 22n], sym("sn")]
+                    ],
+                    [
+                      sym("h0"),
+                      sym("i64"),
+                      [sym("xor"), [sym("*"), sym("a0"), sym("b0")], [sym("umulh"), sym("a0"), sym("b0")]]
+                    ],
+                    [
+                      sym("a1"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], -2n],
+                        sym("h0")
+                      ]
+                    ],
+                    [
+                      sym("b1"),
+                      sym("i64"),
+                      [
+                        sym("xor"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("kw"), sym("slen")]], 6n],
+                        sym("sn")
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("set!"),
+                    sym("h"),
+                    [sym("xor"), [sym("*"), sym("a1"), sym("b1")], [sym("umulh"), sym("a1"), sym("b1")]]
+                  ]
                 ]
               ],
               [
@@ -10053,6 +10733,193 @@ function xaAirRtW1dMapRoutines() {
       ],
       [
         sym("routine"),
+        "rt_w1d_map_put_unchecked",
+        [[sym("m"), sym("val")], [sym("k"), sym("val")], [sym("v"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs"), sym("noguard")],
+        [
+          sym("let*"),
+          [
+            [sym("mp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("m")], 5n]]],
+            [sym("kw"), sym("i64"), [sym("val->i64"), sym("k")]],
+            [sym("tg"), sym("i64"), [sym("and"), sym("kw"), 7n]],
+            [sym("h"), sym("i64"), 0n]
+          ],
+          [
+            sym("if"),
+            [sym("=="), sym("tg"), 3n],
+            [sym("set!"), sym("h"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 13n]],
+            [
+              sym("if"),
+              [sym("=="), sym("tg"), 2n],
+              [sym("tailcall"), "rt_w1d_map_put_str", sym("m"), sym("k"), sym("v")],
+              [
+                sym("if"),
+                [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 7n]],
+                [
+                  sym("let*"),
+                  [
+                    [
+                      sym("seed"),
+                      sym("i64"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0n]
+                    ],
+                    [sym("x"), sym("i64"), [sym("xor"), sym("kw"), sym("seed")]],
+                    [
+                      sym("y"),
+                      sym("i64"),
+                      [sym("*"), [sym("xor"), sym("x"), [sym("shr"), sym("x"), 30n]], -4658895280553007687n]
+                    ],
+                    [
+                      sym("z"),
+                      sym("i64"),
+                      [sym("*"), [sym("xor"), sym("y"), [sym("shr"), sym("y"), 27n]], -7723592293110705685n]
+                    ]
+                  ],
+                  [sym("set!"), sym("h"), [sym("xor"), sym("z"), [sym("shr"), sym("z"), 31n]]]
+                ],
+                [sym("tailcall"), "rt_w1d_map_put_slow", sym("m"), sym("k"), sym("v")]
+              ]
+            ]
+          ],
+          [
+            sym("let"),
+            [
+              [sym("root"), sym("val"), [sym("load"), sym("val"), sym("mp"), 16n]],
+              [sym("bt"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_bit32"]]]]
+            ],
+            [
+              sym("if"),
+              [sym("=="), [sym("val->i64"), sym("root")], 7n],
+              [
+                sym("let*"),
+                [[sym("cur"), sym("i64"), [sym("hp-get")]], [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), 72n]]],
+                [
+                  sym("if"),
+                  [sym("u<="), sym("nxt"), [sym("hl-get")]],
+                  [
+                    sym("progn"),
+                    [sym("hp-set"), sym("nxt")],
+                    [
+                      sym("let"),
+                      [[sym("p0"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]],
+                      [sym("store"), sym("i64"), sym("p0"), 0n, 6152n],
+                      [sym("store"), sym("val"), sym("p0"), 8n, sym("k")],
+                      [sym("store"), sym("val"), sym("p0"), 16n, sym("v")],
+                      [sym("store"), sym("i64"), sym("p0"), 24n, 6376n],
+                      [
+                        sym("store"),
+                        sym("i64"),
+                        sym("p0"),
+                        32n,
+                        [
+                          sym("zext"),
+                          sym("i64"),
+                          [sym("loadx"), sym("i32"), sym("bt"), [sym("and"), sym("h"), 31n], 4n, 0n]
+                        ]
+                      ],
+                      [sym("store"), sym("val"), sym("p0"), 40n, [sym("i64->val"), [sym("or"), sym("cur"), 1n]]],
+                      [sym("store"), sym("i64"), sym("p0"), 48n, 6312n],
+                      [sym("store"), sym("i64"), sym("p0"), 56n, 1n],
+                      [
+                        sym("store"),
+                        sym("val"),
+                        sym("p0"),
+                        64n,
+                        [sym("i64->val"), [sym("or"), [sym("+"), sym("cur"), 24n], 5n]]
+                      ],
+                      [sym("ret"), [sym("i64->val"), [sym("or"), [sym("+"), sym("cur"), 48n], 5n]]]
+                    ]
+                  ]
+                ],
+                [sym("tailcall"), "rt_w1d_map_put_empty_slow", sym("h"), sym("k"), sym("v")]
+              ]
+            ],
+            [
+              sym("let*"),
+              [
+                [sym("cp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("root")], 5n]]],
+                [sym("bm"), sym("i64"), [sym("load"), sym("i64"), sym("cp"), 8n]]
+              ],
+              [
+                sym("if"),
+                [sym("=="), [sym("shr"), sym("bm"), 32n], 0n],
+                [
+                  sym("let*"),
+                  [
+                    [
+                      sym("bit"),
+                      sym("i64"),
+                      [
+                        sym("zext"),
+                        sym("i64"),
+                        [sym("loadx"), sym("i32"), sym("bt"), [sym("and"), sym("h"), 31n], 4n, 0n]
+                      ]
+                    ],
+                    [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("and"), sym("bm"), [sym("-"), sym("bit"), 1n]]]]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("=="), [sym("and"), sym("bm"), sym("bit")], 0n],
+                    [
+                      sym("tailcall"),
+                      "rt_w1d_map_put_root_ins",
+                      sym("m"),
+                      sym("h"),
+                      sym("slot_idx"),
+                      [sym("or"), sym("bm"), sym("bit")],
+                      sym("k"),
+                      sym("v")
+                    ]
+                  ],
+                  [
+                    sym("let*"),
+                    [
+                      [sym("el"), sym("val"), [sym("loadx"), sym("val"), sym("cp"), sym("slot_idx"), 8n, 16n]],
+                      [sym("ew"), sym("i64"), [sym("val->i64"), sym("el")]]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("!="), [sym("and"), sym("ew"), 7n], 1n],
+                      [sym("tailcall"), "rt_w1d_map_put_lvl2", sym("m"), sym("h"), sym("slot_idx"), sym("k"), sym("v")]
+                    ],
+                    [
+                      sym("let"),
+                      [[sym("ep"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("ew"), 1n]]]],
+                      [
+                        sym("if"),
+                        [sym("=="), [sym("val->i64"), [sym("load"), sym("val"), sym("ep"), 8n]], sym("kw")],
+                        [
+                          sym("if"),
+                          [
+                            sym("=="),
+                            [sym("val->i64"), [sym("load"), sym("val"), sym("ep"), 16n]],
+                            [sym("val->i64"), sym("v")]
+                          ],
+                          [sym("ret"), sym("m")],
+                          [
+                            sym("tailcall"),
+                            "rt_w1d_map_put_root_upd",
+                            sym("m"),
+                            sym("h"),
+                            sym("slot_idx"),
+                            sym("k"),
+                            sym("v")
+                          ]
+                        ]
+                      ]
+                    ]
+                  ]
+                ]
+              ],
+              [sym("tailcall"), "rt_w1d_map_put_h", sym("m"), sym("h"), sym("k"), sym("v")]
+            ]
+          ]
+        ]
+      ],
+      [
+        sym("routine"),
         "rt_b_map_put",
         [[sym("m"), sym("val")], [sym("k"), sym("val")], [sym("v"), sym("val")]],
         sym("->"),
@@ -10087,33 +10954,33 @@ function xaAirRtW1dMapRoutines() {
                 [sym("set!"), sym("h"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kw")], 13n]],
                 [
                   sym("if"),
-                  [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 7n]],
-                  [
-                    sym("let*"),
-                    [
-                      [
-                        sym("seed"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0n]
-                      ],
-                      [sym("x"), sym("i64"), [sym("xor"), sym("kw"), sym("seed")]],
-                      [
-                        sym("y"),
-                        sym("i64"),
-                        [sym("*"), [sym("xor"), sym("x"), [sym("shr"), sym("x"), 30n]], -4658895280553007687n]
-                      ],
-                      [
-                        sym("z"),
-                        sym("i64"),
-                        [sym("*"), [sym("xor"), sym("y"), [sym("shr"), sym("y"), 27n]], -7723592293110705685n]
-                      ]
-                    ],
-                    [sym("set!"), sym("h"), [sym("xor"), sym("z"), [sym("shr"), sym("z"), 31n]]]
-                  ],
+                  [sym("=="), sym("tg"), 2n],
+                  [sym("tailcall"), "rt_w1d_map_put_str", sym("m"), sym("k"), sym("v")],
                   [
                     sym("if"),
-                    [sym("=="), sym("tg"), 2n],
-                    [sym("tailcall"), "rt_w1d_map_put_str", sym("m"), sym("k"), sym("v")],
+                    [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 7n]],
+                    [
+                      sym("let*"),
+                      [
+                        [
+                          sym("seed"),
+                          sym("i64"),
+                          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0n]
+                        ],
+                        [sym("x"), sym("i64"), [sym("xor"), sym("kw"), sym("seed")]],
+                        [
+                          sym("y"),
+                          sym("i64"),
+                          [sym("*"), [sym("xor"), sym("x"), [sym("shr"), sym("x"), 30n]], -4658895280553007687n]
+                        ],
+                        [
+                          sym("z"),
+                          sym("i64"),
+                          [sym("*"), [sym("xor"), sym("y"), [sym("shr"), sym("y"), 27n]], -7723592293110705685n]
+                        ]
+                      ],
+                      [sym("set!"), sym("h"), [sym("xor"), sym("z"), [sym("shr"), sym("z"), 31n]]]
+                    ],
                     [sym("tailcall"), "rt_w1d_map_put_slow", sym("m"), sym("k"), sym("v")]
                   ]
                 ]
@@ -30137,7 +31004,7 @@ function xaAirRtW1dPolyRoutines() {
             [
               sym("if"),
               [sym("=="), sym("sub"), 168n],
-              [sym("tailcall"), "rt_b_map_put", sym("col"), sym("k"), sym("v")]
+              [sym("tailcall"), "rt_w1d_map_put_unchecked", sym("col"), sym("k"), sym("v")]
             ],
             [
               sym("if"),
@@ -34571,6 +35438,7 @@ function xaAirRtW1dPolyRoutines() {
       [[sym("x"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let*"),
         [
@@ -34598,11 +35466,7 @@ function xaAirRtW1dPolyRoutines() {
               ]
             ],
             [sym("if"), [sym("=="), sym("sub"), 200n], [sym("tailcall"), "rt_b_slice_to_string", sym("x")]],
-            [
-              sym("if"),
-              [sym("=="), sym("sub"), 216n],
-              [sym("ret"), [sym("call-rt"), "rt_b_f64_to_str", sym("x")]]
-            ]
+            [sym("if"), [sym("=="), sym("sub"), 216n], [sym("tailcall"), "rt_b_f64_to_str", sym("x")]]
           ]
         ],
         [sym("tailcall"), "rt_b_format_sexp", sym("x")]

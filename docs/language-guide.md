@@ -156,7 +156,7 @@ Key rules for `f64` literals:
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
   1. Inline fast path for `<= 15` significant digits and `|exponent| <= 22` (one exact rounding).
   2. Native Eisel-Lemire parser ([`rt_el_scan`](../src/xa_air_rt_w1_num.aln#L2340), 19 significant digits plus sticky tail, sharing the `5^k` tables) for longer mantissas, larger exponents, and subnormals.
-  3. Exact big-integer fallback [`xa-std-f64-parse`](../src/xa_stdlib.aln#L757) (runtime hook [`xfn___xa_f64_parse`](../src/xa_comp_mod.aln#L2708)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
+  3. Exact big-integer fallback [`xa-std-f64-parse`](../src/xa_stdlib.aln#L757) (runtime hook [`xfn___xa_f64_parse`](../src/xa_comp_mod.aln#L2810)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, values below ~`2^-1021` with an unclear rounding bit, or inputs with no digits).
 - **Malformed signs & negative zero**: A sign with no digits (`"-"`, `"-x"`, `"-.e5"`) is malformed input and parses as `0.0`. `"-0"`, `"-0.0"`, and `"-1e-400"` parse as `-0.0`.
 
 ### Escaped Symbols
@@ -240,6 +240,7 @@ The compiler enforces the following checks statically across every compilation m
   - User `def` names starting with `__xam_*` are rejected (reserved for macro expansion).
   - Macro-generated `__mg_<id>_<name>` symbols are reserved (see [Hygiene & `var#` Auto-Gensym Rules](#hygiene--var-auto-gensym-rules)).
 - **Malformed special forms**: Malformed shapes such as `(if)`, `(if a)`, `(let)`, `(let ((x 1)))`, `(let ((x 1 2)) x)`, `(quote 1 2)`, `(lambda (x))`, `(cond ())`, `(case ...)` with two `else` clauses, `(bind (a b) e)` without a body, `(match)`, and improper argument lists are compile errors on every path.
+- **Malformed parameter, binder and field specs**: `((x))`, `((x i64 . 3))`, `((x i64 pred extra))`, typed `let` binders such as `((x) init)` and field specs with extra elements fail with the same diagnostic whether or not the program uses `module`, `defmacro` or `(type ...)` aliases, in whole-program, XAO (`alien-link`, `--xao-cache`) and `alien-eval` builds: module, macro-prelude and alias expansion keep malformed shapes verbatim for the checks that follow them.
 
 ---
 
@@ -456,7 +457,7 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 
 - **Erased runtime representation with length-`N` guard**: At runtime, `(tuple T1 T2 ...)` is erased to an ordinary flat `vec` and guarded on both compiled targets (x86-64 and AArch64) and in `alien-eval` by a `tup:N` runtime check (`vecp` plus `vec-len == N`), with zero O(N) element scans.
 - **Exact positional construction**: `(vec e1 e2 ...)` and `#(e1 e2 ...)` check each slot against `T1`, `T2`, ... and reject length mismatches or dynamic non-tuple vectors where a concrete `(tuple ...)` is expected.
-- **Constant-index typing & compile-time bounds rejection**: Indexing a `(tuple T1 ... TN)` with an integer constant `k` (including negative indices such as `-1` for the last slot) types `(vec-ref t k)` and `(at t k)` precisely as `Tk`, rejects out-of-bounds constant indices (`k < -N` or `k >= N`) at compile time, types `(vec-get-or t k default)` to `Tk` when in-bounds (or `default`'s type when statically out of bounds), and checks `(vec-set t k val)` / `(put t k val)` against `Tk` while preserving the tuple type.
+- **Constant-index typing & compile-time bounds rejection**: Indexing a `(tuple T1 ... TN)` with an integer constant `k` (including negative indices such as `-1` for the last slot) types `(vec-ref t k)` and `(at t k)` precisely as `Tk`, rejects out-of-bounds constant indices (`k < -N` or `k >= N`) at compile time, types `(vec-get-or t k default)` to exactly `Tk` when in-bounds (or `default`'s type when statically out of bounds), and checks `(vec-set t k val)` / `(put t k val)` against `Tk` while preserving the tuple type. An in-bounds `vec-get-or` never returns its default (the length is exactly `N`), so a `nil` default still types to `Tk` (not `(? Tk)`), but any other default must be compatible with `Tk`: `(vec-get-or t 0 "wrong")` on an `i64` slot is a type error.
 - **Gradual & homogeneous `vec` interop**: A homogeneous `(tuple T T ...)` passes cleanly into `(vec T)`, and any `(tuple ...)` passes into bare `vec` (for example `(vec-len r)`).
 
 ```lisp
@@ -481,7 +482,7 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 - **Flow-sensitive narrowing**: The typechecker narrows local variables across `if`, `cond`, `and`, and `or` branches based on:
   - `(null x)` and `(not (null x))` (narrowing `(? T)` to `nil` in one branch and `T` in the other),
   - bare truthy/falsy tests `x` (such as `(if x ...)` or `(or s "fallback")`, narrowing `(? T)` to `T` when truthy and `nil` when falsy),
-  - unshadowed built-in type predicates: `stringp`, `f64p`, `numberp`, `symbolp`, `vecp`, `pvecp`, `mapp`, `pairp`, `pidp`, `functionp`, `futurep`, `slicep`, packed vector predicates (`i64-vecp`, `f64-vecp`, `f32-vecp`, `i32-vecp`, `u8-vecp`), and unmodified compiler-generated `<struct>-p` / `<data>-p` predicates (redefining a predicate disables narrowing for it).
+  - unshadowed built-in type predicates: `stringp`, `f64p`, `numberp`, `symbolp`, `vecp`, `pvecp`, `mapp`, `pairp`, `pidp`, `functionp`, `futurep`, `slicep`, packed vector predicates (`i64-vecp`, `f64-vecp`, `f32-vecp`, `i32-vecp`, `u8-vecp`), and unmodified compiler-generated `<struct>-p` / `<data>-p` predicates (redefining a predicate disables narrowing for it). `numberp` is `nil` for an `f64` at runtime, so it narrows `(? i64)` but never `(? f64)`; test floats with `f64p`.
 - **Runtime `opt:*` guards**: Compiled parameter and return guards accept `nil` and validate non-`nil` values against `T` consistently on x86-64, on AArch64, and in `alien-eval`.
 
 ```lisp
@@ -510,6 +511,8 @@ Functions returning multiple values can declare `-> (values T1 T2 ...)`, and cal
 
 - **Exact slot-count & element-wise checking**: Every `(values e1 e2 ...)` return path is checked slot-by-slot against `-> (values T1 T2 ...)`, and mismatched arities across `if`/`cond` branches or between a producer and `(bind ((a T1) (b T2)) producer body...)` are static type errors.
 - **Single-value unification & mixed binders**: 1-argument `(values T)` unifies with `T`. `bind` accepts mixed bare and typed binders such as `(bind ((v i64) lbl) (pick-pair t) ...)`.
+- **Zero-argument `(values)`**: `(values)` produces `nil` (typed `nil`), so it cannot satisfy a non-nullable return such as `-> i64`.
+- **No runtime return guard on `def -> (values ...)`**: A `def` declared `-> (values ...)` is checked statically, but unlike a single-value `-> T` it emits no runtime return guard. [`alien-verify`](verification-and-security.md#architecture--checks) therefore rejects returning unvalidated values, such as container elements, in its non-`bool` slots, even in a function with no contracts. A typed `lambda` with an explicit `-> (values ...)` does guard every slot.
 - **No `!` uniqueness on `bind` binders**: Affine unique `!` annotations are rejected in `bind`/`mv-let` binder positions.
 
 ```lisp
@@ -537,6 +540,7 @@ Closures accept optional per-parameter type annotations and an optional `-> RetT
 
 - **Static checking & variance**: Typed lambdas check parameter types contravariantly and return types covariantly against expected `(fn ...)` types, and support `-> (values ...)` multi-value returns.
 - **Shadow-proof runtime guards**: Parameter and return annotations on `lambda` emit inline shadow-proof runtime checks (calling unshadowable `__xa_b_*` internal predicates) on both compiled targets and in `alien-eval`, so even dynamic callers (`(funcall f "bad")`) or local shadowing of `numberp`/`error` cannot bypass a lambda's contract.
+- **Unannotated means unguarded**: An unannotated parameter, or a missing `-> RetType`, emits no runtime check, even when the lambda is passed where an `(fn (A ...) R)` is expected. [`alien-verify`](verification-and-security.md#architecture--checks) therefore treats such a parameter as unvalidated and rejects returning an unvalidated value from a lambda without `-> RetType`; annotate both to make the lambda verifiable.
 - **No `!` uniqueness on `lambda`**: Affine unique `!` annotations are rejected on `lambda` parameters and returns to preserve closure FBIP soundness.
 
 ```lisp
@@ -737,6 +741,7 @@ Defining `(struct Point (x f64) (y f64))` generates:
   - Raw all-`i64` structs accept the full signed 64-bit integer range (`-2^63 .. 2^63 - 1`).
   - Passing a non-integer raises `Type error: expected i64, got <type>`.
   - Passing an integer outside the signed 64-bit range raises `i64 overflow: value is outside the 64-bit raw i64 range (...)` from both the constructor and every `-with-` updater.
+- **Subtag-exact predicates & `match`**: The generated `<struct>-p` predicate and every struct `match` arm check the exact storage layout: a raw struct must carry its raw header subtag (`120` for `RAW_F64_STRUCT`, `152` for `RAW_I64_STRUCT`), and a boxed struct must be a plain vector (subtag `104`) of the right length and tag. A forged `(vec '__struct_point 1.0 2.0)` is therefore not a `point`: `point-p` returns `nil` and `match` falls through to the next arm. Likewise, a raw struct never satisfies a boxed struct's predicate. The checks are identical on x86-64, AArch64, `alien-eval`, and in the Lean 4 model.
 
 ### Algebraic Data Types (`data`) & Exhaustive `match`
 
@@ -788,6 +793,7 @@ pub fn score_result(opt: Option<Result<i64, String>>) -> i64 {
 - **`:when` guards** for conditional arms (guarded arms do not satisfy exhaustiveness on their own, so a fallback arm is required).
 - **Non-duplicating `or`-patterns** such as `(or (cons 'err _) (cons nil _) (vec 'err _))` (capped at `64` `or`-branches in sandboxed compilations).
 - **Static exhaustiveness checking** across nested ADT patterns and **O(1) grouped ADT jump tables** in codegen.
+- **Validated before anything runs**: foreign variants, duplicate arms, constructor field counts, binder and `or`-pattern rules, unreachable arms and exhaustiveness are checked statically in every mode, including functions and branches that never execute; `alien-eval` runs the same checks (for `recv-match` too) before evaluating, with identical diagnostics. A nested ADT field is a closed domain only through its declared field type or a typed, never-rebound scrutinee parameter; a type parameter, an untyped scrutinee, or a data name inside an alias body (which the alias pass wraps as `(struct Name)`) leaves it open, so such a match needs a wildcard arm.
 - **Proper-list patterns only**: a dotted compound pattern such as `(cons a . b)` or `(Some . x)` is a compile error (`match: invalid pattern list`, or `match: invalid or pattern` for a dotted `or`).
 - **Lexically scoped binders**: every variable a pattern binds, at any nesting depth (for example `n` in `((Some (cons n _)) ...)`), shadows same-named functions and macros in its `:when` guard and arm body. Only a bare top-level `else` clause head is a catch-all; an `else` nested inside a pattern is an ordinary binder.
 
@@ -1016,7 +1022,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L9483); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L9803); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -1348,6 +1354,6 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L2707)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L2809)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

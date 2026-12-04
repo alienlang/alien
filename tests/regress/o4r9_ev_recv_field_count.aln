@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A recv-match constructor pattern with the wrong field count is rejected before evaluation.
+(data Color (Red) (Green) (Blue))
+(data (Opt q) (Some (v q)) (Non))
+(def unused () !actors (recv-match ((Some x y) 1)))
+(def main () 0)

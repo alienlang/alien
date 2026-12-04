@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 704 fns, 0 structs | 94 effectful]
+// [Alien pure view (rust) | 722 fns, 0 structs | 94 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3224,6 +3224,372 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
     )
 }
 
+/// Extracts variable symbols from a `mv-let`/`bind` binder list (supporting bare `x` and typed `(x T)` binders).
+pub fn xa_xao_mv_bnd_names(bnds: Val, acc: Val) -> Val {
+    if bnds.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(bnds);
+        if (symbolp(b) && (!b.is_none())) {
+            xa_xao_mv_bnd_names(tail(bnds), cons(b, acc))
+        } else if (pairp(b) && symbolp(head(b)) && (!head(b).is_none())) {
+            xa_xao_mv_bnd_names(tail(bnds), cons(head(b), acc))
+        } else {
+            xa_xao_mv_bnd_names(tail(bnds), acc)
+        }
+    }
+}
+
+/// Builds `(list __xa_ep0 ... __xa_ep{n-1})` parameter symbols for XAO effect-poly eta-wrapping.
+pub fn xa_xao_mk_eta_params(idx: Val, n: Val, acc: Val) -> Val {
+    if (idx >= n) {
+        reverse(acc)
+    } else {
+        xa_xao_mk_eta_params((idx + 1), n, cons(string_to_symbol(concat("__xa_ep", idx.to_string())), acc))
+    }
+}
+
+/// Returns a parallel boolean mask marking parameter slots typed as effect-polymorphic `(fn ... !e)`, or `nil` if none.
+pub fn xa_xao_effpoly_param_mask(rawps: Val, anyp: Val, acc: Val) -> Val {
+    if rawps.is_none() {
+        if al_truthy(anyp) {
+            reverse(acc)
+        } else {
+            None
+        }
+    } else {
+        let ef = xa_fncap_rawt_fn_eff(head(rawps));
+        let isep = ((!ef.is_none()) && (!tail(ef).is_none()));
+        xa_xao_effpoly_param_mask(tail(rawps), (if al_truthy(anyp) { anyp } else { isep }), cons(isep, acc))
+    }
+}
+
+/// Looks up a function's capability mask from XAO module `globs` (` ?xf ` local or ` ?xc ` extern).
+pub fn xa_xao_fn_cap_mask(nm: Val, globs: Val) -> Val {
+    let low = string_downcase(nm);
+    let lh = xa_sb_get(concat(" ?xf ", low), globs);
+    if (!lh.is_none()) {
+        tail(lh)
+    } else {
+        let xh = xa_fncap_ext_lookup(nm, globs);
+        if xh.is_none() {
+            0
+        } else {
+            tail(xh)
+        }
+    }
+}
+
+/// Returns the arity (`>= 0`) of an unshadowed effectful user/external function symbol, or `-1` if not eligible.
+pub fn xa_xao_eff_fn_arity(arg: Val, shad: Val, funs: Val, globs: Val) -> Val {
+    if (symbolp(arg).is_none() || arg.is_none() || al_eq(arg, true)) {
+        -1
+    } else {
+        let nm = arg.to_string();
+        if al_truthy(xa_sb_has_p(nm, shad)) {
+            -1
+        } else {
+            let frec = xa_sb_get_val(nm, funs);
+            if (frec.is_none() || (numberp(nth(1, frec))).is_none() || (nth(1, frec) < 0)) {
+                -1
+            } else if (xa_xao_fn_cap_mask(nm, globs) > 0) {
+                nth(1, frec)
+            } else {
+                -1
+            }
+        }
+    }
+}
+
+/// Wraps any direct effectful function symbol in an effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
+pub fn xa_xao_eta_wrap_call_args(args: Val, epmask: Val, shad: Val, funs: Val, globs: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(args);
+        let isep = (if pairp(epmask) { head(epmask) } else { None });
+        let ar = (if al_truthy(isep) { xa_xao_eff_fn_arity(a, shad, funs, globs) } else { -1 });
+        let na = if (ar >= 0) {
+            {
+                let ps = xa_xao_mk_eta_params(0, ar, None);
+                vec![sym("lambda"), ps, cons(a, ps)]
+            }
+        } else {
+            a
+        };
+        xa_xao_eta_wrap_call_args(tail(args), (if pairp(epmask) { tail(epmask) } else { None }), shad, funs, globs, cons(na, acc))
+    }
+}
+
+/// Explicit-stack AST rewriter eta-wrapping direct effectful function args passed to effect-polymorphic callees in XAO units.
+pub fn xa_xao_eta_eval(expr: Val, shad: Val, funs: Val, globs: Val, stypes: Val, kstk: Val) -> Val {
+    if pairp(expr).is_none() {
+        xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+    } else {
+        let hd = head(expr);
+        let args = tail(expr);
+        if symbolp(hd).is_none() {
+            xa_xao_eta_eval(hd, shad, funs, globs, stypes, cons(vec![0, shad, None, args, None], kstk))
+        } else {
+            let hn = hd.to_string();
+            if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+                xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+            } else if ((hn == "let") || (hn == "par-let")) {
+                if (pairp(args).is_none() || pairp(tail(args)).is_none() || xa_proper_list_p(head(args)).is_none()) {
+                    xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                } else {
+                    let bnds = head(args);
+                    let bnames = xa_o2_let_bnd_names(bnds, None);
+                    let nshad = xa_sym_set_add_list(bnames, shad);
+                    if bnds.is_none() {
+                        xa_xao_eta_eval(head(tail(args)), nshad, funs, globs, stypes, cons(vec![2, hd, None, nshad, None, tail(tail(args))], kstk))
+                    } else {
+                        let b0 = head(bnds);
+                        if (pairp(b0) && pairp(tail(b0))) {
+                            xa_xao_eta_eval(nth(1, b0), shad, funs, globs, stypes, cons(vec![1, hd, None, head(b0), tail(bnds), shad, nshad, tail(args), None], kstk))
+                        } else {
+                            xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                        }
+                    }
+                }
+            } else if (hn == "let*") {
+                if (pairp(args).is_none() || pairp(tail(args)).is_none() || xa_proper_list_p(head(args)).is_none()) {
+                    xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                } else {
+                    let bnds = head(args);
+                    if bnds.is_none() {
+                        xa_xao_eta_eval(head(tail(args)), shad, funs, globs, stypes, cons(vec![2, hd, None, shad, None, tail(tail(args))], kstk))
+                    } else {
+                        let b0 = head(bnds);
+                        if (pairp(b0) && pairp(tail(b0))) {
+                            xa_xao_eta_eval(nth(1, b0), shad, funs, globs, stypes, cons(vec![1, hd, None, head(b0), tail(bnds), shad, shad, tail(args), true], kstk))
+                        } else {
+                            xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                        }
+                    }
+                }
+            } else if ((hn == "mv-let") || (hn == "bind")) {
+                if (pairp(args).is_none() || pairp(tail(args)).is_none() || pairp(tail(tail(args))).is_none()) {
+                    xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                } else {
+                    let bvars = head(args);
+                    let bnames = (if al_truthy(xa_proper_list_p(bvars)) { xa_xao_mv_bnd_names(bvars, None) } else { None });
+                    let nshad = xa_sym_set_add_list(bnames, shad);
+                    xa_xao_eta_eval(nth(1, args), shad, funs, globs, stypes, cons(vec![3, hd, bvars, nshad, tail(tail(args))], kstk))
+                }
+            } else if (hn == "lambda") {
+                if (pairp(args).is_none() || pairp(tail(args)).is_none()) {
+                    xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                } else {
+                    let lh = xa_parse_lambda_hdr(args);
+                    let nshad = xa_sym_set_add_list(nth(1, lh), shad);
+                    let body = nth(4, lh);
+                    let pfx = if al_truthy(nth(2, lh)) {
+                        vec![hd, head(args), sym("->"), nth(3, lh)]
+                    } else {
+                        vec![hd, head(args)]
+                    };
+                    if body.is_none() {
+                        xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                    } else {
+                        xa_xao_eta_eval(head(body), nshad, funs, globs, stypes, cons(vec![4, pfx, nshad, None, tail(body)], kstk))
+                    }
+                }
+            } else if (hn == "cond") {
+                if args.is_none() {
+                    xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                } else {
+                    xa_xao_eta_cond_start(args, shad, None, funs, globs, stypes, kstk)
+                }
+            } else if (hn == "case") {
+                if (pairp(args).is_none() || pairp(tail(args)).is_none()) {
+                    xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                } else {
+                    xa_xao_eta_eval(head(args), shad, funs, globs, stypes, cons(vec![6, hd, shad, tail(args)], kstk))
+                }
+            } else {
+                let epmask = if (al_truthy(xa_sb_has_p(hn, shad)) ||
+                        stypes.is_none() ||
+                        (xa_sb_get_val(concat(" ?fneffdecl:", hn), stypes)).is_none()) {
+                    None
+                } else {
+                    {
+                        let gh = xa_sb_get_val(concat(" ?gfn:", hn), stypes);
+                        if ((!gh.is_none()) && (xa_list_len(args) == xa_list_len(head(gh)))) {
+                            xa_xao_effpoly_param_mask(head(gh), None, None)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let args1 = if epmask.is_none() {
+                    args
+                } else {
+                    xa_xao_eta_wrap_call_args(args, epmask, shad, funs, globs, None)
+                };
+                if args1.is_none() {
+                    xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
+                } else {
+                    xa_xao_eta_eval(head(args1), shad, funs, globs, stypes, cons(vec![0, shad, vec![hd], tail(args1), true], kstk))
+                }
+            }
+        }
+    }
+}
+
+/// Starts rewriting the next `cond` clause in `xa-xao-eta-eval`.
+pub fn xa_xao_eta_cond_start(cls: Val, shad: Val, done: Val, funs: Val, globs: Val, stypes: Val, kstk: Val) -> Val {
+    if cls.is_none() {
+        xa_xao_eta_cont(cons(sym("cond"), reverse(done)), funs, globs, stypes, kstk)
+    } else {
+        let cl = head(cls);
+        if (pairp(cl) && al_truthy(xa_proper_list_p(cl))) {
+            xa_xao_eta_eval(head(cl), shad, funs, globs, stypes, cons(vec![5, shad, done, tail(cls), None, tail(cl)], kstk))
+        } else {
+            xa_xao_eta_cond_start(tail(cls), shad, cons(cl, done), funs, globs, stypes, kstk)
+        }
+    }
+}
+
+/// Starts rewriting the next `case` clause body while leaving its datum keys untouched.
+pub fn xa_xao_eta_case_start(hd: Val, scrut: Val, cls: Val, shad: Val, done: Val, funs: Val, globs: Val, stypes: Val, kstk: Val) -> Val {
+    if cls.is_none() {
+        xa_xao_eta_cont(cons(hd, cons(scrut, reverse(done))), funs, globs, stypes, kstk)
+    } else {
+        let cl = head(cls);
+        if (pairp(cl) && pairp(tail(cl))) {
+            xa_xao_eta_eval(nth(1, cl), shad, funs, globs, stypes, cons(vec![7, hd, scrut, shad, done, tail(cls), head(cl), None, tail(tail(cl))], kstk))
+        } else {
+            xa_xao_eta_case_start(hd, scrut, tail(cls), shad, cons(cl, done), funs, globs, stypes, kstk)
+        }
+    }
+}
+
+/// Continuation step for `xa-xao-eta-eval` rebuilding transformed expressions bottom-up.
+pub fn xa_xao_eta_cont(val: Val, funs: Val, globs: Val, stypes: Val, kstk: Val) -> Val {
+    if kstk.is_none() {
+        val
+    } else {
+        let fr = head(kstk);
+        let rem = tail(kstk);
+        let k = head(fr);
+        if (k == 0) {
+            let shad = nth(1, fr);
+            let ndone = cons(val, nth(2, fr));
+            let todo = nth(3, fr);
+            if todo.is_none() {
+                xa_xao_eta_cont(reverse(ndone), funs, globs, stypes, rem)
+            } else {
+                xa_xao_eta_eval(head(todo), shad, funs, globs, stypes, cons(vec![0, shad, ndone, tail(todo), nth(4, fr)], rem))
+            }
+        } else if (k == 1) {
+            let hd = nth(1, fr);
+            let bdone = cons(vec![nth(3, fr), val], nth(2, fr));
+            let btodo = nth(4, fr);
+            let isstar = nth(8, fr);
+            let evalshad = if al_truthy(isstar) {
+                xa_sym_set_add_list(xa_o2_let_bnd_names(vec![vec![nth(3, fr), None]], None), nth(5, fr))
+            } else {
+                nth(5, fr)
+            };
+            let nshad = (if al_truthy(isstar) { evalshad } else { nth(6, fr) });
+            let body = nth(7, fr);
+            if btodo.is_none() {
+                xa_xao_eta_eval(head(body), nshad, funs, globs, stypes, cons(vec![2, hd, reverse(bdone), nshad, None, tail(body)], rem))
+            } else {
+                let b0 = head(btodo);
+                if (pairp(b0) && pairp(tail(b0))) {
+                    xa_xao_eta_eval(nth(1, b0), evalshad, funs, globs, stypes, cons(vec![1, hd, bdone, head(b0), tail(btodo), evalshad, nshad, body, isstar], rem))
+                } else {
+                    xa_xao_eta_cont(cons(hd, cons(reverse(bdone), body)), funs, globs, stypes, rem)
+                }
+            }
+        } else if (k == 2) {
+            let ndone = cons(val, nth(4, fr));
+            let todo = nth(5, fr);
+            if todo.is_none() {
+                xa_xao_eta_cont(cons(nth(1, fr), cons(nth(2, fr), reverse(ndone))), funs, globs, stypes, rem)
+            } else {
+                xa_xao_eta_eval(head(todo), nth(3, fr), funs, globs, stypes, cons(vec![2, nth(1, fr), nth(2, fr), nth(3, fr), ndone, tail(todo)], rem))
+            }
+        } else if (k == 3) {
+            let body = nth(4, fr);
+            xa_xao_eta_eval(head(body), nth(3, fr), funs, globs, stypes, cons(vec![4, vec![nth(1, fr), nth(2, fr), val], nth(3, fr), None, tail(body)], rem))
+        } else if (k == 4) {
+            let ndone = cons(val, nth(3, fr));
+            let todo = nth(4, fr);
+            if todo.is_none() {
+                xa_xao_eta_cont(xa_append_fast(nth(1, fr), reverse(ndone)), funs, globs, stypes, rem)
+            } else {
+                xa_xao_eta_eval(head(todo), nth(2, fr), funs, globs, stypes, cons(vec![4, nth(1, fr), nth(2, fr), ndone, tail(todo)], rem))
+            }
+        } else if (k == 5) {
+            let ndone = cons(val, nth(4, fr));
+            let todo = nth(5, fr);
+            if todo.is_none() {
+                xa_xao_eta_cond_start(nth(3, fr), nth(1, fr), cons(reverse(ndone), nth(2, fr)), funs, globs, stypes, rem)
+            } else {
+                xa_xao_eta_eval(head(todo), nth(1, fr), funs, globs, stypes, cons(vec![5, nth(1, fr), nth(2, fr), nth(3, fr), ndone, tail(todo)], rem))
+            }
+        } else if (k == 6) {
+            xa_xao_eta_case_start(nth(1, fr), val, nth(3, fr), nth(2, fr), None, funs, globs, stypes, rem)
+        } else {
+            let ndone = cons(val, nth(7, fr));
+            let todo = nth(8, fr);
+            if todo.is_none() {
+                xa_xao_eta_case_start(nth(1, fr), nth(2, fr), nth(5, fr), nth(3, fr), cons(cons(nth(6, fr), reverse(ndone)), nth(4, fr)), funs, globs, stypes, rem)
+            } else {
+                xa_xao_eta_eval(head(todo), nth(3, fr), funs, globs, stypes, cons(
+                    vec![7, nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), ndone, tail(todo)],
+                    rem
+                ))
+            }
+        }
+    }
+}
+
+/// Rewrites a list of expressions under lexical shadow set `shad` via `xa-xao-eta-eval`.
+pub fn xa_xao_eta_expr_list(exprs: Val, shad: Val, funs: Val, globs: Val, stypes: Val, acc: Val) -> Val {
+    if exprs.is_none() {
+        reverse(acc)
+    } else {
+        xa_xao_eta_expr_list(tail(exprs), shad, funs, globs, stypes, cons(xa_xao_eta_eval(head(exprs), shad, funs, globs, stypes, None), acc))
+    }
+}
+
+/// Applies `xa-xao-eta-expr-list` across every local function body in `names`.
+pub fn xa_xao_eta_funs_loop(names: Val, funs: Val, globs: Val, stypes: Val, nfuns: Val) -> Val {
+    if names.is_none() {
+        nfuns
+    } else {
+        let fn_ = head(names);
+        let frec = xa_sb_get_val(fn_, funs);
+        if (frec.is_none() || (nth(3, frec)).is_none()) {
+            xa_xao_eta_funs_loop(tail(names), funs, globs, stypes, nfuns)
+        } else {
+            let shad = xa_sym_set_add_list(nth(2, frec), None);
+            let nbody = xa_xao_eta_expr_list(nth(3, frec), shad, funs, globs, stypes, None);
+            let nrec = vec![nth(0, frec), nth(1, frec), nth(2, frec), nbody];
+            xa_xao_eta_funs_loop(tail(names), funs, globs, stypes, xa_sb_put(fn_, nrec, nfuns))
+        }
+    }
+}
+
+/// Eta-wraps direct effectful function arguments passed to effect-polymorphic callees in an XAO module so cross-unit linking emits `xfn:` instead of `xclo:`.
+pub fn xa_xao_eta_wrap_effpoly_mod(mod_: Val) -> Val {
+    let tt = xa_cmod_typtbl(mod_);
+    let stypes = (if tt.is_none() { None } else { head(tail(tt)) });
+    if stypes.is_none() {
+        mod_
+    } else {
+        let funs = xa_cmod_xcmfuns(mod_);
+        let globs = xa_cmod_xcmglobs(mod_);
+        let nfuns = xa_xao_eta_funs_loop(xa_cmod_xcmfunord(mod_), funs, globs, stypes, funs);
+        let ntops = xa_xao_eta_expr_list(xa_cmod_xcmtops(mod_), None, funs, globs, stypes, None);
+        xa_cmod_upd(mod_, _funs, nfuns, _tops, ntops)
+    }
+}
+
 /// Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
 pub fn xa_xao_std_conflict(std: Val, defs: Val) -> Val {
     if std.is_none() {
@@ -3314,6 +3680,40 @@ pub fn xa_xao_chk_extalist(xs: Val) -> Val {
     }
 }
 
+/// Validate a linker `(__xa_data_base "name" base)` pin: a nonempty type name and a fixnum base on the ADT tag grid
+/// (1000 + 64 * h, 0 <= h < 100000) that `xa-data-alloc-base-loop` could have produced.
+pub fn xa_xao_dbase_pin_ok_p(m: Val) -> Val {
+    if pairp(tail(m)) {
+        if pairp(tail(tail(m))) {
+            if tail(tail(tail(m))).is_none() {
+                if stringp(nth(1, m)) {
+                    if ((nth(1, m)).len() > 0) {
+                        if numberp(nth(2, m)) {
+                            if al_truthy(xa_fixnum_fits(nth(2, m))) {
+                                ((nth(2, m) >= 1000) && ((nth(2, m) < 6401000) && (al_mod((nth(2, m) - 1000), 64) == 0)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
 pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
     if xs.is_none() {
@@ -3337,7 +3737,10 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                                     if (mh == "__xa_data_meta") {
                                         true
                                     } else {
-                                        (if (mh == "__xa_type_meta") { xa_ta_valid_meta_p(m) } else { None })
+                                        al_or(
+                                            (if (mh == "__xa_data_base") { xa_xao_dbase_pin_ok_p(m) } else { None }),
+                                            || (if (mh == "__xa_type_meta") { xa_ta_valid_meta_p(m) } else { None })
+                                        )
                                     }
                                 }
                             }
@@ -3469,7 +3872,8 @@ pub fn xa_xao_format_a64(objid: Val, initsym: Val, tres: Val, gres: Val, mres: V
     xa_join_rev(__th_8)
 }
 
-/// Extract non-scalar return counts from sibling `xif-sig` interface stubs so AArch64 AIR lowering knows extern MV arities.
+/// Extract the declared return counts (including single-value `-> T`) from sibling `xif-sig` interface stubs so AIR
+/// lowering knows extern arities; a stub without `->` records nothing (its count stays unknown).
 pub fn xa_xao_a64_mv_ret_map(items: Val, acc: Val) -> Val {
     if items.is_none() {
         acc
@@ -3486,8 +3890,8 @@ pub fn xa_xao_a64_mv_ret_map(items: Val, acc: Val) -> Val {
             } else {
                 nm
             };
-            let acc1 = (if (!(rc == 1)) { xa_sb_put(nm, rc, acc) } else { acc });
-            let acc2 = (if ((!(rc == 1)) && (!(sname == nm))) { xa_sb_put(sname, rc, acc1) } else { acc1 });
+            let acc1 = (if al_truthy(head(sig)) { xa_sb_put(nm, rc, acc) } else { acc });
+            let acc2 = (if (al_truthy(head(sig)) && (!(sname == nm))) { xa_sb_put(sname, rc, acc1) } else { acc1 });
             xa_xao_a64_mv_ret_map(tail(items), acc2)
         } else {
             xa_xao_a64_mv_ret_map(tail(items), acc)
@@ -3495,7 +3899,9 @@ pub fn xa_xao_a64_mv_ret_map(items: Val, acc: Val) -> Val {
     }
 }
 
-/// Build the extern `(arity retcnt capmask)` signature table consumed by AArch64 AIR lowering.
+/// Build the extern `(arity retcnt capmask)` signature table consumed by AIR lowering. An extern without a declared
+/// return count (an untyped sibling whose inferred `values` arity is not exported) is dynamic (-1): its callers receive
+/// through the MV marker exactly as for `funcall`, so a cross-unit `bind` sees every value a whole-program build does.
 pub fn xa_xao_a64_ext_sigs_loop(extlist: Val, local_set: Val, mv_ret_map: Val, acc: Val) -> Val {
     if extlist.is_none() {
         acc
@@ -3512,7 +3918,7 @@ pub fn xa_xao_a64_ext_sigs_loop(extlist: Val, local_set: Val, mv_ret_map: Val, a
             xa_xao_a64_ext_sigs_loop(tail(extlist), local_set, mv_ret_map, acc)
         } else {
             let mvh = xa_sb_get(nm, mv_ret_map);
-            let rc = (if mvh.is_none() { 1 } else { tail(mvh) });
+            let rc = (if mvh.is_none() { -1 } else { tail(mvh) });
             xa_xao_a64_ext_sigs_loop(tail(extlist), local_set, mv_ret_map, xa_sb_put(nm, vec![ar, rc, cmask], acc))
         }
     }
@@ -3597,7 +4003,7 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
         xa_check_fn_caps_mod(mod1s0, None)
     };
     let mod1f = xa_infer_fixparams(mod1s);
-    let mod1ty = xa_infer_types_mod(mod1f);
+    let mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f));
     let local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None);
     let extalist1 = if (!(xa_sb_get("xa-std-proper-list-p", local_set)).is_none()) {
         extalist
@@ -3987,7 +4393,7 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
         xa_check_fn_caps_mod(mod1s0, None)
     };
     let mod1f = xa_infer_fixparams(mod1s);
-    let mod1ty = xa_infer_types_mod(mod1f);
+    let mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f));
     let local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None);
     let extalist1 = if (!(xa_sb_get("xa-std-proper-list-p", local_set)).is_none()) {
         extalist
@@ -4375,10 +4781,13 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     }
 }
 
-/// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator.
+/// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator; a malformed
+/// (dotted or too-short) definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
 pub fn xa_xif_sig_lines(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: Val) -> Val {
     if defs.is_none() {
         cons(acc, seen)
+    } else if xa_xif_def_shape_ok_p(head(defs)).is_none() {
+        xa_xif_sig_lines(tail(defs), stypes, isgen, seen, acc)
     } else {
         let f = head(defs);
         let nm = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
@@ -4392,6 +4801,20 @@ pub fn xa_xif_sig_lines(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: Val)
                 xa_xif_sig_lines(tail(defs), stypes, isgen, xa_sb_put(nm, true, seen), cons(ln, acc))
             }
         }
+    }
+}
+
+/// Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
+/// tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
+pub fn xa_xif_def_shape_ok_p(f: Val) -> Val {
+    if al_truthy(xa_proper_list_p(f)) {
+        if pairp(tail(f)) {
+            (if pairp(tail(tail(f))) { xa_proper_list_p(nth(2, f)) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
@@ -4484,10 +4907,13 @@ pub fn xa_xif_join_names(ns: XaCompStrList, acc: XaCompStrList) -> XaCompStrList
     }
 }
 
-/// Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction.
+/// Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
+/// a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
 pub fn xa_xif_strip_forms(forms: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
+    } else if pairp(forms).is_none() {
+        xa_rev_prepend(acc, forms)
     } else {
         xa_xif_strip_forms(tail(forms), cons(xa_xif_strip_def(head(forms)), acc))
     }
@@ -4526,11 +4952,12 @@ pub fn xa_xif_strip_def(f: Val) -> Val {
 /// Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 // !caps: !jit
 pub fn xa_xao_iface(forms0: Val) -> Val {
-    xa_xao_iface_core(forms0, None, true)
+    xa_xao_iface_core(forms0, None, None, true)
 }
 
 /// Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
-/// unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
+/// unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
+/// tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
 // !caps: !jit
 pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
     let _shape = if (extforms.is_none() || (pairp(extforms) && tail(extforms).is_none())) {
@@ -4540,22 +4967,32 @@ pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
     };
     let items = (if pairp(extforms) { head(extforms) } else { None });
     let _ok = xa_xao_chk_ifitems(items);
-    xa_xao_iface_core(forms0, xa_xif_pick_item_metas(items, None), None)
+    let ifm = xa_xif_pick_item_metas(items, None);
+    xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), ifm.is_none())
 }
 
-/// Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
+/// Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
+/// (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
+/// diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
+pub fn xa_xif_expand_mod_forms(forms0: Val, ifm: Val, partial: Val) -> Val {
+    let _fe = xa_fe_scan_forms_opts(forms0, None);
+    xa_expand_modules_if_opt(xa_xif_strip_forms(forms0, None), ifm, partial)
+}
+
+/// Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
+/// and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: !jit
-pub fn xa_xao_iface_core(forms0: Val, ifm: Val, partial: Val) -> Val {
+pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val) -> Val {
     let has_mac = xa_umac_has_defmacro_p(forms0);
     let has_mod = (if al_truthy(has_mac) { None } else { xa_mod_has_forms_p(forms0) });
-    let mforms0 = (if al_truthy(has_mac) { xa_expand_program_if(forms0, ifm) } else { (if al_truthy(has_mod) { xa_expand_modules_if_opt(xa_xif_strip_forms(forms0, None), ifm, partial) } else { forms0 }) });
+    let mforms0 = (if al_truthy(has_mac) { xa_expand_program_if(forms0, ifm) } else { (if al_truthy(has_mod) { xa_xif_expand_mod_forms(forms0, ifm, partial) } else { forms0 }) });
     let tares = xa_ta_xif_expand_if(mforms0, ifm);
     let mforms = head(tares);
     let tmetas = tail(tares);
     let sd0 = xa_xif_pick(mforms, vec!["struct", "defstruct", "data"], None);
     let sd = (if al_truthy(has_mac) { sd0 } else { xa_norm_vec_lits(sd0) });
     let init = (if al_truthy(partial) { xa_avl_put("__xif_partial_fields", true, None) } else { None });
-    let seed = xa_mac_seed_metas(ifm, init, None);
+    let seed = xa_mac_seed_metas(xa_append_fast(ifm, pins), init, None);
     let alltp = tail(xa_avl_get("__all_tparams", seed));
     let stbl = xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, alltp));
     let exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None);
@@ -4583,13 +5020,39 @@ pub fn xa_xif_item_kind_p(it: Val, kind: Val) -> Val {
     (pairp(it) && (symbolp(head(it)) && (string_downcase(head(it).to_string()) == kind)))
 }
 
-/// Extract the list of raw `__xa_struct_meta`/`__xa_data_meta` forms from XIF interface items.
+/// Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
+/// linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`).
 pub fn xa_xif_pick_item_metas(items: Val, acc: Val) -> Val {
     if items.is_none() {
         reverse(acc)
     } else {
         let it = head(items);
-        xa_xif_pick_item_metas(tail(items), (if al_truthy(xa_xif_item_kind_p(it, "xif-meta")) { cons(nth(1, it), acc) } else { acc }))
+        xa_xif_pick_item_metas(tail(items), if (al_truthy(xa_xif_item_kind_p(it, "xif-meta")) && (!al_truthy(xa_xif_dbase_pin_item_p(it)))) {
+            cons(nth(1, it), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Check whether an interface item is a linker `(xif-meta (__xa_data_base ...))` ADT tag-base pin.
+pub fn xa_xif_dbase_pin_item_p(it: Val) -> Val {
+    let m = nth(1, it);
+    (pairp(m) && (symbolp(head(m)) && (string_downcase(head(m).to_string()) == "__xa_data_base")))
+}
+
+/// Extract the `(__xa_data_base "name" base)` pins the linker computed so this unit's own `data` declarations take the
+/// same tag bases as in a whole-program build of the manifest.
+pub fn xa_xif_pick_dbase_pins(items: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        xa_xif_pick_dbase_pins(tail(items), if (al_truthy(xa_xif_item_kind_p(it, "xif-meta")) && al_truthy(xa_xif_dbase_pin_item_p(it))) {
+            cons(nth(1, it), acc)
+        } else {
+            acc
+        })
     }
 }
 
@@ -4902,13 +5365,14 @@ pub fn xa_xif_pre_mark_gen(items: Val, ifm: Val, mod_: Val) -> Val {
     }
 }
 
-/// Expand built-in macros (`struct`/`data`/type aliases) against sibling metas, enforce reserved stdlib names on
-/// expanded defs (unless compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+/// Expand built-in macros (`struct`/`data`/type aliases) against sibling metas and the linker's ADT tag-base pins,
+/// enforce reserved stdlib names on expanded defs (unless compiling `std_`), resolve caller and sibling aliases for
+/// Wave-2 pre-marking, and scan.
 pub fn xa_xif_scan_unit(forms: Val, objid: Val, items: Val, ifm: Val, mod_: Val) -> Val {
     let _pchk = xa_check_pure_syntax(forms);
     let _nchk = xa_mod_chk_nested_modimp(forms);
     let mforms = (if al_truthy(xa_mod_has_forms_p(forms)) { xa_expand_modules_if(forms, ifm) } else { forms });
-    let xforms = xa_expand_macros_seeded(mforms, ifm);
+    let xforms = xa_expand_macros_seeded(mforms, xa_append_fast(ifm, xa_xif_pick_dbase_pins(items, None)));
     let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(xforms) });
     let alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
     let __th_1 = mod_;
@@ -6478,9 +6942,10 @@ pub fn xa_umac_mg_ids_loop(stk: Val, acc: Val) -> Val {
     }
 }
 
-/// Index generated `<struct>-<field>` and `<struct>-with-<field>` helper names back to their defining `struct` form.
+/// Index generated `<struct>-<field>` and `<struct>-with-<field>` helper names back to their defining `struct` form (a
+/// dotted field list stops the walk; `xa-mac-validate-fields` reports it after expansion).
 pub fn xa_umac_add_struct_ops(sname: Val, fields: Val, f: Val, hmap: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         hmap
     } else {
         let fl = head(fields);

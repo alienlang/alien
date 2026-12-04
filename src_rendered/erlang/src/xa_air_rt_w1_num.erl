@@ -2165,6 +2165,7 @@ xa_air_rt_w1n_routines() ->
         [[n, val]],
         '->',
         [val],
+        [attrs, noguard],
         [
             'let',
             [[w, i64, ['val->i64', n]]],
@@ -2205,12 +2206,131 @@ xa_air_rt_w1n_routines() ->
     ],
     [
         routine,
+        "rt_w1n_fmt_u64_d8",
+        [[u, i64]],
+        '->',
+        [val],
+        [attrs, noguard],
+        [
+            'let*',
+            [
+                [tbl, ptr, ['i64->ptr', ['+', ['val->i64', [data, "rt_d_digits100"]], 14]]],
+                [q, i64, [shr, [umulh, u, 3777893186295716171], 11]],
+                [r, i64, ['-', u, ['*', q, 10000]]],
+                [rhi, i64, [shr, ['*', r, 5243], 19]],
+                [rlo, i64, ['-', r, ['*', rhi, 100]]],
+                [
+                    lo4,
+                    i64,
+                    [
+                        'or',
+                        [zext, i64, [loadx, i16, tbl, rhi, 2, 0]],
+                        [shl, [zext, i64, [loadx, i16, tbl, rlo, 2, 0]], 16]
+                    ]
+                ],
+                [digits, i64, 0],
+                [slen, i64, 0]
+            ],
+            [
+                'if',
+                ['u<', q, 10],
+                [progn, ['set!', digits, ['or', ['+', q, 48], [shl, lo4, 8]]], ['set!', slen, 5]],
+                [
+                    'let*',
+                    [
+                        [qhi, i64, [shr, ['*', q, 5243], 19]],
+                        [qlo, i64, ['-', q, ['*', qhi, 100]]],
+                        [ql2, i64, [zext, i64, [loadx, i16, tbl, qlo, 2, 0]]]
+                    ],
+                    [
+                        'if',
+                        ['==', qhi, 0],
+                        [progn, ['set!', digits, ['or', ql2, [shl, lo4, 16]]], ['set!', slen, 6]],
+                        [
+                            'if',
+                            ['u<', qhi, 10],
+                            [
+                                progn,
+                                ['set!', digits, ['or', ['or', ['+', qhi, 48], [shl, ql2, 8]], [shl, lo4, 24]]],
+                                ['set!', slen, 7]
+                            ],
+                            [
+                                progn,
+                                [
+                                    'set!',
+                                    digits,
+                                    ['or', ['or', [zext, i64, [loadx, i16, tbl, qhi, 2, 0]], [shl, ql2, 16]], [shl, lo4, 32]]
+                                ],
+                                ['set!', slen, 8]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                'let',
+                [[hp, i64, ['hp-get']]],
+                [
+                    'if',
+                    ['==', slen, 8],
+                    [
+                        'let',
+                        [['end', i64, ['+', hp, 32]]],
+                        [
+                            'if',
+                            ['or', ['u<', 'end', hp], ['u>', 'end', ['hl-get']]],
+                            [tailcall, "rt_w1n_fmt_u64_long", u, 0]
+                        ],
+                        ['hp-set', 'end'],
+                        [
+                            'let',
+                            [[p, ptr, ['i64->ptr', hp]]],
+                            [store, i64, p, 0, 8208],
+                            [store, i64, p, 8, 8],
+                            [store, i64, p, 16, digits],
+                            [store, i64, p, 24, 0],
+                            [ret, ['i64->val', ['or', hp, 2]]]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [['end', i64, ['+', hp, 24]]],
+                        [
+                            'if',
+                            ['or', ['u<', 'end', hp], ['u>', 'end', ['hl-get']]],
+                            [tailcall, "rt_w1n_fmt_u64_long", u, 0]
+                        ],
+                        ['hp-set', 'end'],
+                        [
+                            'let',
+                            [[p, ptr, ['i64->ptr', hp]]],
+                            [store, i64, p, 0, 6160],
+                            [store, i64, p, 8, slen],
+                            [store, i64, p, 16, digits],
+                            [ret, ['i64->val', ['or', hp, 2]]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ],
+    [
+        routine,
         "rt_w1n_fmt_u64",
         [[u, i64], [neg, i64]],
         '->',
         [val],
         [attrs, noguard],
-        ['if', ['u>=', u, 10000], [tailcall, "rt_w1n_fmt_u64_long", u, neg]],
+        [
+            'if',
+            ['u>=', u, 10000],
+            [
+                'if',
+                ['and', ['==', neg, 0], ['u<', u, 100000000]],
+                [tailcall, "rt_w1n_fmt_u64_d8", u],
+                [tailcall, "rt_w1n_fmt_u64_long", u, neg]
+            ]
+        ],
         [
             'let*',
             [
