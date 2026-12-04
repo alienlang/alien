@@ -3,6 +3,25 @@
 #include "rt_cuda_kernels.h"
 #include "rt_ops.h"
 #include "rt_dist.h"
+#include "rt_cuda_graph.h"
+#include "rt_cuda_recsys.h"
+
+/* Forward decl for 64-bit async stream fill */
+static bool rt_cuda_fill_u64_async(RtState *st, CUdeviceptr dst, uint64_t val, uint64_t numel,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
+    if (numel == 0) return true;
+    void *params[3] = { &dst, &val, &numel };
+    unsigned int gx = (unsigned int)((numel + 255ULL) / 256ULL);
+    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_fill_u64, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "alien_fill_u64 failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -799,8 +818,37 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         return true;
     }
 
-    /* Nonzero 64-bit patterns have no driver memset. A blocking-stream
-     * session orders the legacy default-stream HtoD fallback with kernels. */
+    /* Nonzero 64-bit patterns: fast stream-ordered PTX fill on real CUDA (100% CUDA-Graph-capturable!). */
+    if (es == 8 && !st->cu.is_mock) {
+        uint64_t u64 = 0;
+        memcpy(&u64, elem, 8);
+        if (!rt_cuda_fill_u64_async(st, out->dev_ptr, u64, (uint64_t)numel, errcode, errbuf, errsz)) {
+            rt_free_slot_idx(st, slot);
+            *out_h = 0;
+            return false;
+        }
+        return true;
+    }
+    /* Nonzero 64-bit patterns have no driver memset. During capture, use stream-ordered
+     * 32-bit async memsets for small tensors; otherwise HtoD fallback. */
+    if (st->cu.is_capturing && es == 8 && (size_t)numel <= 64 && st->cu.cuMemsetD32Async) {
+        uint32_t lo = 0, hi = 0;
+        memcpy(&lo, elem, 4);
+        memcpy(&hi, elem + 4, 4);
+        for (int64_t i = 0; i < numel; ++i) {
+            CUdeviceptr p = out->dev_ptr + (CUdeviceptr)((size_t)i * 8);
+            CUresult r0 = st->cu.cuMemsetD32Async(p, lo, 1, st->cu.stream);
+            CUresult r1 = (r0 == CUDA_SUCCESS) ? st->cu.cuMemsetD32Async(p + 4, hi, 1, st->cu.stream) : r0;
+            if (r1 != CUDA_SUCCESS) {
+                rt_free_slot_idx(st, slot);
+                *out_h = 0;
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "CUDA capture 64-bit fill failed: %d", r1);
+                return false;
+            }
+        }
+        return true;
+    }
     uint8_t chunk[8192];
     size_t chunk_elems = sizeof(chunk) / es;
     size_t fill_elems = ((size_t)numel < chunk_elems) ? (size_t)numel : chunk_elems;
@@ -833,6 +881,20 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                             const uint64_t *reg_h, int cur_op,
                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     const char *verb = toks[0];
+    if (strcmp(verb, "ALLOC") == 0) {
+        if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ALLOC expects 2 args"); return false; }
+        RtDtype dt;
+        int64_t numel = 0;
+        if (!rt_parse_dtype(toks[1], &dt) || !rt_parse_i64(toks[2], &numel) || numel < 0) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad ALLOC args"); return false;
+        }
+        int slot = rt_alloc_slot_ex(st, dt, numel, false, out_h, errbuf, errsz);
+        if (slot < 0) {
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+            return false;
+        }
+        return true;
+    }
     if (strcmp(verb, "FILL") == 0) {
         if (ntoks != 4) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "FILL expects 3 args"); return false; }
         RtDtype dt;
@@ -899,7 +961,13 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         uint64_t h = 0;
         if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
         RtSlot *s = rt_lookup_handle(st, h);
-        if (st->is_cuda || (s && s->is_cuda)) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CAST is CPU-only"); return false; }
+        if (st->is_cuda || (s && s->is_cuda)) {
+            if (st->is_cuda && s && s->is_cuda &&
+                (dt == DT_BF16 || dt == DT_F16 || s->dtype == DT_BF16 || s->dtype == DT_F16)) {
+                return rt_cuda_half_cast(st, dt, s, out_h, errcode, errbuf, errsz);
+            }
+            strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CAST is CPU-only"); return false;
+        }
         return rt_op_cast(st, dt, s, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "COPY_STRIDED") == 0) {
@@ -907,7 +975,11 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         uint64_t h = 0;
         if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &h, errcode, errbuf, errsz)) return false;
         RtSlot *s = rt_lookup_handle(st, h);
-        if (st->is_cuda || (s && s->is_cuda)) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "COPY_STRIDED is CPU-only"); return false; }
+        bool cuda_half_copy = (st->is_cuda && s && s->is_cuda &&
+                               (s->dtype == DT_BF16 || s->dtype == DT_F16));
+        if ((st->is_cuda || (s && s->is_cuda)) && !cuda_half_copy) {
+            strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "COPY_STRIDED is CPU-only"); return false;
+        }
         int64_t rank = 0, in_off = 0, out_numel = 0, out_off = 0;
         if (!rt_parse_i64(toks[2], &rank) || rank < 1 || rank > 8 ||
             !rt_parse_i64(toks[3], &in_off) || !rt_parse_i64(toks[6], &out_numel) || !rt_parse_i64(toks[7], &out_off)) {
@@ -918,6 +990,10 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !parse_i64_csv(toks[5], (int)rank, in_st) ||
             !parse_i64_csv(toks[8], (int)rank, out_st)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad COPY_STRIDED shape/strides"); return false;
+        }
+        if (cuda_half_copy) {
+            return rt_cuda_half_copy_strided(st, s, (int)rank, in_off, shape, in_st,
+                                             out_numel, out_off, out_st, out_h, errcode, errbuf, errsz);
         }
         return rt_op_copy_strided(st, s, (int)rank, in_off, shape, in_st,
                                   out_numel, out_off, out_st, out_h, errcode, errbuf, errsz);
@@ -1165,7 +1241,7 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
 }
 
 static bool is_compute_verb(const char *v) {
-    return strcmp(v, "FILL") == 0 || strcmp(v, "ARANGE") == 0 ||
+    return strcmp(v, "ALLOC") == 0 || strcmp(v, "FILL") == 0 || strcmp(v, "ARANGE") == 0 ||
            strcmp(v, "EW_UNARY") == 0 || strcmp(v, "EW_BINARY") == 0 ||
            strcmp(v, "EW_TERNARY") == 0 || strcmp(v, "CAST") == 0 ||
            strcmp(v, "COPY_STRIDED") == 0 || strcmp(v, "CONCAT2") == 0 ||
@@ -1362,18 +1438,10 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
     int failed_at = 0;
     bool did_commit_sync = false;
 
-    CUevent ev_start = NULL;
-    CUevent ev_stop = NULL;
     bool use_cuda_events = false;
-    if (st->is_cuda && st->cu.loaded &&
-        st->cu.cuEventCreate && st->cu.cuEventRecord && st->cu.cuEventDestroy_v2) {
-        if (st->cu.cuEventCreate(&ev_start, 0) == CUDA_SUCCESS &&
-            st->cu.cuEventCreate(&ev_stop, 0) == CUDA_SUCCESS &&
-            st->cu.cuEventRecord(ev_start, st->cu.stream) == CUDA_SUCCESS) {
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && st->cu.has_batch_events && st->cu.cuEventRecord) {
+        if (st->cu.cuEventRecord(st->cu.ev_start, st->cu.stream) == CUDA_SUCCESS) {
             use_cuda_events = true;
-        } else {
-            if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
-            if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
         }
     }
 
@@ -1446,7 +1514,7 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                                                    false, (int)nargs, kargs, kslots, &eflag, &submitted,
                                                    errcode, errbuf, sizeof(errbuf));
                         if (submitted && writes_ext) mutated_external = true;
-                        if (step_ok) {
+                        if (step_ok && (reg_is_out[i] || last_use[i] != (int)i)) {
                             int eslot = rt_alloc_slot(st, DT_U32, 1, &out_h, errbuf, sizeof(errbuf));
                             if (eslot < 0) {
                                 strcpy(errcode, "ERR_OOM");
@@ -1478,17 +1546,19 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
         if (st->poisoned) goto batch_failed;
 
         for (int j = expire_head[i]; j >= 0; j = expire_next[j]) {
-            rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
-            reg_h[j] = 0;
+            if (reg_h[j]) {
+                rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
+                reg_h[j] = 0;
+            }
         }
         if (st->poisoned) goto batch_failed;
     }
 
-    /* Synchronize CUDA stream ONCE at batch commit and record batch elapsed ms */
-    if (st->is_cuda && st->cu.loaded) {
+    /* Synchronize CUDA stream ONCE at batch commit and record batch elapsed ms (skipped during graph capture) */
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
         CUresult er = CUDA_SUCCESS;
         if (use_cuda_events) {
-            er = st->cu.cuEventRecord(ev_stop, st->cu.stream);
+            er = st->cu.cuEventRecord(st->cu.ev_stop, st->cu.stream);
         }
         did_commit_sync = true;
         if (rt_cuda_sync(st) != CUDA_SUCCESS) {
@@ -1499,13 +1569,11 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
         }
         if (use_cuda_events && er == CUDA_SUCCESS && st->cu.cuEventElapsedTime) {
             float ms = 0.0f;
-            if (st->cu.cuEventElapsedTime(&ms, ev_start, ev_stop) == CUDA_SUCCESS) {
+            if (st->cu.cuEventElapsedTime(&ms, st->cu.ev_start, st->cu.ev_stop) == CUDA_SUCCESS) {
                 st->last_batch_ms = (double)ms;
             }
         }
     }
-    if (ev_start) { st->cu.cuEventDestroy_v2(ev_start); ev_start = NULL; }
-    if (ev_stop) { st->cu.cuEventDestroy_v2(ev_stop); ev_stop = NULL; }
 
     /* Invalidate all donated handles (bumps gen++) */
     for (uint64_t d = 0; d < nd; ++d) {
@@ -1539,9 +1607,7 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
     return;
 
 batch_failed:
-    if (st->is_cuda && !did_commit_sync && !st->poisoned) (void)rt_cuda_sync(st);
-    if (ev_start) st->cu.cuEventDestroy_v2(ev_start);
-    if (ev_stop) st->cu.cuEventDestroy_v2(ev_stop);
+    if (st->is_cuda && !did_commit_sync && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
     for (uint64_t j = 0; j < k; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
@@ -1875,7 +1941,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         RtSlot *s = &st->slots[slot];
         if (expected > 0) {
             if (s->is_cuda) {
-                CUresult r = st->cu.cuMemcpyHtoD_v2(s->dev_ptr, tmp, expected);
+                CUresult r = rt_cuda_upload_bytes_cap_safe(st, s->dev_ptr, tmp, expected);
                 if (r != CUDA_SUCCESS) {
                     rt_free_slot_idx(st, slot);
                     send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA",
@@ -2010,7 +2076,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         RtSlot *s = &st->slots[slot];
         if (len > 0) {
             if (s->is_cuda) {
-                CUresult r = st->cu.cuMemcpyHtoD_v2(s->dev_ptr, data, len);
+                CUresult r = rt_cuda_upload_bytes_cap_safe(st, s->dev_ptr, data, len);
                 if (r != CUDA_SUCCESS) {
                     free(data);
                     rt_free_slot_idx(st, slot);
@@ -2097,6 +2163,24 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         rt_blob_unlink(st, b);
         send_ok(fd, req_id, NULL);
+        return true;
+    }
+    if (strcmp(verb, "KERNEL_LIST") == 0) {
+        if (ntoks != 3) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "KERNEL_LIST takes no args");
+            return true;
+        }
+        static char klist_buf[RT_MAX_KERNELS * 144 + 16];
+        size_t pos = 0;
+        klist_buf[0] = '\0';
+        for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+            if (st->kernels[i].in_use && st->kernels[i].is_ptx && st->kernels[i].name[0] != '\0') {
+                int w = snprintf(klist_buf + pos, sizeof(klist_buf) - pos,
+                                 "%s%s=%d", pos == 0 ? "" : " ", st->kernels[i].name, i);
+                if (w > 0 && pos + (size_t)w < sizeof(klist_buf)) pos += (size_t)w;
+            }
+        }
+        send_ok(fd, req_id, klist_buf);
         return true;
     }
     if (strcmp(verb, "KERNEL_LOAD") == 0) {
@@ -2206,7 +2290,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         uint32_t eflag = 0;
         if (!rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
                               (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
-                              true, (int)nargs, kargs, kslots, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
+                              !st->cu.is_capturing, (int)nargs, kargs, kslots, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
             return true;
         }
@@ -2394,6 +2478,20 @@ static bool handle_line(RtState *st, int fd, char *line) {
         snprintf(payload, sizeof(payload), "%" PRIu64, out_h);
         send_ok(fd, req_id, payload);
         return true;
+    }
+    {
+        char ext_payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
+        int dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                          errcode, errbuf, sizeof(errbuf));
+        if (dr != 0) {
+            if (dr > 0) {
+                send_ok(fd, req_id, ext_payload[0] ? ext_payload : NULL);
+            } else {
+                const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL");
+                send_err(fd, req_id, 0, code, errbuf);
+            }
+            return true;
+        }
     }
 
     send_err(fd, req_id, 0, "ERR_PARSE", "unknown verb");

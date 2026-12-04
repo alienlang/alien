@@ -27,7 +27,7 @@
           rt-upload-i32 rt-download-i32
           rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
-          rt-kernel-load rt-kernel-load-arch rt-kernel-launch rt-batch-run
+          rt-kernel-load rt-kernel-load-arch rt-kernel-list rt-kernel-launch rt-batch-run
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
           rt-reduce-axis rt-gather rt-scatter-add
@@ -42,7 +42,10 @@
     (proc i64)
     (sock i64)
     (backend str)
-    (dir str))
+    (dir str)
+    (arch sym)
+    (has-cublas bool)
+    (has-cublas-gemm-ex bool))
 
   ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
   (def- next-req-id () -> i64 !io
@@ -447,6 +450,44 @@
            (_wt (xa-try (lambda () (proc-wait ph)))))
       nil))
 
+  ;; Counts leading ASCII decimal digits starting at index i in string s.
+  (def- leading-digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (leading-digits-end s (fx+ i 1) n)
+          i))))
+
+  ;; Maps a daemon sm_arch string (e.g. sm_80, sm_90, sm_100) to PTX target symbol ('sm_90 or 'sm_80).
+  (def- parse-sm-arch ((arch-str str)) -> sym
+    (if (not (s/starts-with arch-str "sm_"))
+      'sm_80
+      (let* ((rest (sub arch-str 3 (len arch-str)))
+             (end (leading-digits-end rest 0 (len rest)))
+             (digits (sub rest 0 end))
+             (v (s/parse-int-strict digits)))
+        (if (and (not (null v)) (or (fx>= v 90) (fx= v 9)))
+          'sm_90
+          'sm_80))))
+
+  ;; Queries immutable CUDA INFO fields once during rt-start over the connected AF_UNIX fd.
+  (def- probe-cuda-session-caps ((fd i64)) -> (list any) (!net !try)
+    (let ((wr (xa-try (lambda () (unix-write-bounded fd "V1 1 INFO\n" 30000)))))
+      (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
+        (list 'sm_80 nil nil)
+        (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
+          (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
+            (list 'sm_80 nil nil)
+            (let ((resp (s/rstrip-nl (at rd 1))))
+              (if (not (s/starts-with resp "OK 1 "))
+                (list 'sm_80 nil nil)
+                (let* ((payload (sub resp 5 (len resp)))
+                       (kv (parse-kv-loop (s/split-ws payload) (map))))
+                  (list (parse-sm-arch (map-get-or kv "sm_arch" "sm_80"))
+                        (equal (map-get-or kv "cublas" "0") "1")
+                        (equal (map-get-or kv "cublas_gemm_ex" "0") "1"))))))))))
+
   ;; Spawns alien-ml-rt for backend with optional device-id, reads READY handshake, and connects AF_UNIX.
   (def- rt-start-args ((rt-bin str) (backend str) (device-id (? i64))) -> (pair sym any) (!net !exec !try)
     (let* ((argv (if (null device-id)
@@ -478,7 +519,12 @@
                     (let ((_reap (cleanup-failed-proc ph)))
                       (cons 'err (cat "rt-start: unix-connect failed on " sock-path ": "
                                       (if (eq (at conn 0) 'ok) "nil" (str (at conn 1))))))
-                    (cons 'ok (make-rtsession ph (at conn 1) actual-be sess-dir)))))))))))
+                    (let* ((fd (at conn 1))
+                           (caps (if (equal actual-be "cuda")
+                                   (probe-cuda-session-caps fd)
+                                   (list 'sm_80 nil nil))))
+                      (cons 'ok (make-rtsession ph fd actual-be sess-dir
+                                                (nth 0 caps) (nth 1 caps) (nth 2 caps)))))))))))))
 
   ;; Spawns alien-ml-rt for backend and explicit CUDA device-id, returning (ok . RtSession).
   (def rt-start-device ((rt-bin str) (backend str) (device-id i64)) -> (pair sym any) (!net !exec !try)
@@ -569,47 +615,17 @@
         r
         (cons 'ok (parse-kv-loop (s/split-ws (cdr r)) (map))))))
 
-  ;; Counts leading ASCII decimal digits starting at index i in string s.
-  (def- leading-digits-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((c (byte s i)))
-        (if (and (fx>= c 48) (fx<= c 57))
-          (leading-digits-end s (fx+ i 1) n)
-          i))))
+  ;; Returns the cached PTX target arch ('sm_90 for sm_90+ / major >= 9, else 'sm_80) with zero RPCs.
+  (def rt-session-arch ((sess RtSession)) -> sym
+    (rtsession-arch sess))
 
-  ;; Maps a daemon sm_arch string (e.g. sm_80, sm_90, sm_100) to PTX target symbol ('sm_90 or 'sm_80).
-  (def- parse-sm-arch ((arch-str str)) -> sym
-    (if (not (s/starts-with arch-str "sm_"))
-      'sm_80
-      (let* ((rest (sub arch-str 3 (len arch-str)))
-             (end (leading-digits-end rest 0 (len rest)))
-             (digits (sub rest 0 end))
-             (v (s/parse-int-strict digits)))
-        (if (and (not (null v)) (or (fx>= v 90) (fx= v 9)))
-          'sm_90
-          'sm_80))))
+  ;; Returns t iff cuBLAS is active (cublas=1), cached from rt-start with zero RPCs.
+  (def rt-session-has-cublas ((sess RtSession)) -> bool
+    (rtsession-has-cublas sess))
 
-  ;; Queries daemon INFO and returns the PTX target arch ('sm_90 for sm_90+ / major >= 9, else 'sm_80).
-  (def rt-session-arch ((sess RtSession)) -> sym (!io !net !try)
-    (let ((ri (rt-info sess)))
-      (if (eq (car ri) 'err)
-        'sm_80
-        (parse-sm-arch (map-get-or (cdr ri) "sm_arch" "sm_80")))))
-
-  ;; Queries daemon INFO and returns t iff cuBLAS is active (cublas=1), else nil.
-  (def rt-session-has-cublas ((sess RtSession)) -> bool (!io !net !try)
-    (let ((ri (rt-info sess)))
-      (if (eq (car ri) 'err)
-        nil
-        (equal (map-get-or (cdr ri) "cublas" "0") "1"))))
-
-  ;; Queries daemon INFO and returns t iff cublasGemmEx is active (cublas_gemm_ex=1), else nil.
-  (def rt-session-has-cublas-gemm-ex ((sess RtSession)) -> bool (!io !net !try)
-    (let ((ri (rt-info sess)))
-      (if (eq (car ri) 'err)
-        nil
-        (equal (map-get-or (cdr ri) "cublas_gemm_ex" "0") "1"))))
+  ;; Returns t iff cublasGemmEx is active (cublas_gemm_ex=1), cached from rt-start with zero RPCs.
+  (def rt-session-has-cublas-gemm-ex ((sess RtSession)) -> bool
+    (rtsession-has-cublas-gemm-ex sess))
 
   ;; Resets peak_bytes to current active_bytes in the daemon.
   (def rt-reset-peak ((sess RtSession)) -> (pair sym any) (!io !net !try)
@@ -960,6 +976,31 @@
                         (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
                           rk)
                         rk)))))))))))
+
+  ;; Parses space-separated "name=kid" tokens from KERNEL_LIST into a (map str i64).
+  (def- parse-kernel-list-loop ((toks (list str)) (m (map str i64))) -> (map str i64)
+    (if (null toks)
+      m
+      (let* ((tok (car toks))
+             (eqi (s/index-of tok "=")))
+        (if (fx<= eqi 0)
+          (parse-kernel-list-loop (cdr toks) m)
+          (let* ((kname (sub tok 0 eqi))
+                 (vstr (sub tok (fx+ eqi 1) (len tok)))
+                 (kid (s/parse-int-strict vstr)))
+            (if (null kid)
+              (parse-kernel-list-loop (cdr toks) m)
+              (parse-kernel-list-loop (cdr toks) (put m kname kid))))))))
+
+  ;; Queries loaded PTX kernel names -> kid map via a single KERNEL_LIST RPC.
+  (def rt-kernel-list ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess "KERNEL_LIST")))
+      (if (eq (car r) 'err)
+        r
+        (let ((payload (s/trim (cdr r))))
+          (if (equal payload "")
+            (cons 'ok (map))
+            (cons 'ok (parse-kernel-list-loop (s/split-ws payload) (map))))))))
 
   ;; Lowers GirKernel to C11 or PTX (auto-selecting sm_80/sm_90 from session INFO) and loads it.
   (def rt-kernel-load ((sess RtSession) (k ir/GirKernel)) -> (pair sym any) (!io !fs !net !try)

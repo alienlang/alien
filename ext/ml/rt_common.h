@@ -168,7 +168,72 @@ typedef struct {
     CUresult (*cuMemcpyDtoD_v2)(CUdeviceptr, CUdeviceptr, size_t);
     CUresult (*cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void *, size_t, CUstream);
     CUresult (*cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);
+    CUresult (*cuMemcpyDtoDAsync_v2)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
+    /* Optional CUDA Graph driver symbols */
+    CUresult (*cuStreamBeginCapture_v2)(CUstream, CUstreamCaptureMode);
+    CUresult (*cuStreamEndCapture)(CUstream, CUgraph *);
+    CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec *, CUgraph, unsigned long long);
+    CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
+    CUresult (*cuGraphExecDestroy)(CUgraphExec);
+    CUresult (*cuGraphDestroy)(CUgraph);
+    /* Reusable per-session batch timing events */
+    CUevent ev_start;
+    CUevent ev_stop;
+    bool has_batch_events;
+    bool is_capturing;
+    bool is_mock;
+    int capturing_gid;
+    /* Built-in PTX 7.0 half-precision (bf16/f16) cast & strided-copy kernels */
+    CUmodule half_mod;
+    CUfunction fn_f32_to_bf16;
+    CUfunction fn_bf16_to_f32;
+    CUfunction fn_f32_to_f16;
+    CUfunction fn_f16_to_f32;
+    CUfunction fn_f64_to_bf16;
+    CUfunction fn_bf16_to_f64;
+    CUfunction fn_f64_to_f16;
+    CUfunction fn_f16_to_f64;
+    CUfunction fn_bf16_to_f16;
+    CUfunction fn_f16_to_bf16;
+    CUfunction fn_copy_u16;
+    CUfunction fn_copy_strided_u16;
+    /* Built-in PTX 7.0 fused RecSys + Optimizer kernels */
+    CUmodule recsys_mod;
+    CUfunction fn_tbe_fwd;
+    CUfunction fn_tbe_ht_clear;
+    CUfunction fn_tbe_dedup_insert;
+    CUfunction fn_tbe_dedup_lookup;
+    CUfunction fn_tbe_zero_grads;
+    CUfunction fn_tbe_bwd_accum;
+    CUfunction fn_tbe_adagrad_apply;
+    CUfunction fn_interact_fwd;
+    CUfunction fn_interact_bwd;
+    CUfunction fn_bias_relu_fwd;
+    CUfunction fn_relu_bias_bwd;
+    CUfunction fn_bce_fwd_bwd;
+    CUfunction fn_hinge_fwd_bwd;
+    CUfunction fn_adam_advance;
+    CUfunction fn_adam_step;
+    CUfunction fn_copy_2d_to_3d;
+    CUfunction fn_copy_3d_to_2d;
+    CUfunction fn_copy_2d_slice;
+    CUfunction fn_fill_u64;
 } CudaApi;
+
+typedef struct {
+    size_t alloc_bytes;
+    CUdeviceptr dev_ptr;
+} CudaPoolEntry;
+
+#define RT_MAX_CGRAPHS 64
+
+typedef struct {
+    bool in_use;
+    CUgraphExec exec;
+    /* Scratch VRAM buffers owned by this graph while live, returned to cu_pool on CGRAPH_FREE */
+    int n_pinned_pool;
+    CudaPoolEntry *pinned_pool;
+} RtCudaGraph;
 
 typedef struct {
     void *dl_handle;
@@ -290,11 +355,6 @@ typedef struct {
 
 typedef struct {
     size_t alloc_bytes;
-    CUdeviceptr dev_ptr;
-} CudaPoolEntry;
-
-typedef struct {
-    size_t alloc_bytes;
     void *ptr;
 } HostPoolEntry;
 
@@ -338,6 +398,7 @@ typedef struct {
     RtSlot slots[RT_MAX_SLOTS];
     RtBlob blobs[RT_MAX_BLOBS];
     RtKernel kernels[RT_MAX_KERNELS];
+    RtCudaGraph cgraphs[RT_MAX_CGRAPHS];
 } RtState;
 
 static inline size_t rt_dtype_size(RtDtype dt) {
