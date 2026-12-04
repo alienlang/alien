@@ -65,7 +65,7 @@ These **12** 1-token defaults are statically specialized when operand types are 
 | [`sym`](../src/xa_air_rt.aln#L5296) | `(sym x)` | `pure` | Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding). |
 | [`int`](../src/xa_air_rt.aln#L5362) | `(int x)` | `pure` | Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer. |
 | [`cat`](../src/xa_air_rt.aln#L4727) | `(cat s ...)` | `pure` | Concatenate 0 or more strings (unbounded via `apply`). |
-| [`sub`](../src/xa_air_rt.aln#L3950) | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s`. |
+| [`sub`](../src/xa_air_rt.aln#L5021) | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s`. |
 | [`byte`](../src/xa_air_rt.aln#L4584) | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` without allocating a 1-char string. |
 | [`get`](../src/xa_air_rt_w1_data.aln#L1931) | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
 | [`has`](../src/xa_air_rt_w1_data.aln#L1972) | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
@@ -275,15 +275,15 @@ All packed SIMD vectors support `len`, `at`, and `put` (with zero-branch [`rt_fb
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f64`](../src/xa_air_rt_w1_num.aln#L1452) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via inline fast path / Eisel-Lemire / [`xa-std-f64-parse`](../src/xa_stdlib.aln#L759). |
-| [`f64->int`](../src/xa_air_rt_w1_num.aln#L1424) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
-| [`f64->str`](../src/xa_air_rt_w1_num.aln#L2127) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1604)). |
-| [`f64p`](../src/xa_air_rt_w1_num.aln#L1411) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
+| [`f64`](../src/xa_air_rt_w1_num.aln#L1462) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via inline fast path / Eisel-Lemire / [`xa-std-f64-parse`](../src/xa_stdlib.aln#L759). |
+| [`f64->int`](../src/xa_air_rt_w1_num.aln#L1434) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
+| [`f64->str`](../src/xa_air_rt_w1_num.aln#L2159) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1614)). |
+| [`f64p`](../src/xa_air_rt_w1_num.aln#L1421) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
 | [`f64+`](../src/xa_rt_num.aln#L2114) | `(f64+ a b)` | `pure` | IEEE-754 addition. |
 | [`f64-`](../src/xa_rt_num.aln#L2118) | `(f64- a b)` | `pure` | IEEE-754 subtraction. |
 | [`f64*`](../src/xa_rt_num.aln#L2122) | `(f64* a b)` | `pure` | IEEE-754 multiplication. |
 | [`f64/`](../src/xa_rt_num.aln#L2126) | `(f64/ a b)` | `pure` | IEEE-754 division. |
-| [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L1419) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
+| [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L1429) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
 | [`f64<`](../src/xa_rt_num.aln#L2134) | `(f64< a b)` | `pure` | IEEE-754 less-than (`nil` if either operand is `NaN`). |
 | [`f64>`](../src/xa_rt_num.aln#L2139) | `(f64> a b)` | `pure` | IEEE-754 greater-than (`nil` if either operand is `NaN`). |
 | [`f64=`](../src/xa_rt_num.aln#L2144) | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
@@ -335,22 +335,22 @@ All packed SIMD vectors support `len`, `at`, and `put` (with zero-branch [`rt_fb
 | [`i32-vec-len`](../src/xa_air_rt_w1_data.aln#L5806) | `(i32-vec-len v)` | `pure` | Number of `i32` lanes in `v`. |
 | [`i32-vec-ref`](../src/xa_air_rt_w1_data.aln#L5902) | `(i32-vec-ref v i)` | `pure` | Read lane `i` as a signed integer. |
 | [`i32-vec-set`](../src/xa_air_rt_w1_data.aln#L5929) | `(i32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!i32-vec`). |
-| [`i32-vec-add`](../src/xa_air_rt_w1_data.aln#L6061) | `(i32-vec-add a b)` | `pure` | Element-wise addition **wrapping 32-bit lanes modulo `2^32`**. |
-| [`i32-vec-dot`](../src/xa_air_rt_w1_data.aln#L6132) | `(i32-vec-dot a b)` | `pure` | Dot product returning an **exact arbitrary-precision integer**. |
-| [`i32-vec-sum`](../src/xa_air_rt_w1_data.aln#L6029) | `(i32-vec-sum v)` | `pure` | Sum of all lanes returning an **exact arbitrary-precision integer**. |
+| [`i32-vec-add`](../src/xa_air_rt_w1_data.aln#L6062) | `(i32-vec-add a b)` | `pure` | Element-wise addition **wrapping 32-bit lanes modulo `2^32`**. |
+| [`i32-vec-dot`](../src/xa_air_rt_w1_data.aln#L6133) | `(i32-vec-dot a b)` | `pure` | Dot product returning an **exact arbitrary-precision integer**. |
+| [`i32-vec-sum`](../src/xa_air_rt_w1_data.aln#L6030) | `(i32-vec-sum v)` | `pure` | Sum of all lanes returning an **exact arbitrary-precision integer**. |
 
 ### Packed 32-Wide AVX2 `u8-vec` (`8`)
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`u8-vec-make`](../src/xa_air_rt_w1_data.aln#L6178) | `(u8-vec-make n fill)` | `pure` | Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`). |
-| [`u8-vec-from-list`](../src/xa_air_rt_w1_data.aln#L6227) | `(u8-vec-from-list xs)` | `pure` | Build a `u8-vec` from a list of byte integers. |
-| [`u8-vecp`](../src/xa_air_rt_w1_data.aln#L6149) | `(u8-vecp x)` | `pure` | `t` iff `x` is a `u8-vec`. |
-| [`u8-vec-len`](../src/xa_air_rt_w1_data.aln#L6155) | `(u8-vec-len v)` | `pure` | Number of bytes in `v`. |
-| [`u8-vec-ref`](../src/xa_air_rt_w1_data.aln#L6254) | `(u8-vec-ref v i)` | `pure` | Read unsigned byte (`0..255`) at index `i`. |
-| [`u8-vec-set`](../src/xa_air_rt_w1_data.aln#L6281) | `(u8-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!u8-vec`). |
-| [`u8-vec-find`](../src/xa_air_rt_w1_data.aln#L6383) | `(u8-vec-find v byte start)` | `pure` | 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent. |
-| [`u8-vec-sum`](../src/xa_air_rt_w1_data.aln#L6370) | `(u8-vec-sum v)` | `pure` | Exact sum of all bytes in `v`. |
+| [`u8-vec-make`](../src/xa_air_rt_w1_data.aln#L6179) | `(u8-vec-make n fill)` | `pure` | Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`). |
+| [`u8-vec-from-list`](../src/xa_air_rt_w1_data.aln#L6228) | `(u8-vec-from-list xs)` | `pure` | Build a `u8-vec` from a list of byte integers. |
+| [`u8-vecp`](../src/xa_air_rt_w1_data.aln#L6150) | `(u8-vecp x)` | `pure` | `t` iff `x` is a `u8-vec`. |
+| [`u8-vec-len`](../src/xa_air_rt_w1_data.aln#L6156) | `(u8-vec-len v)` | `pure` | Number of bytes in `v`. |
+| [`u8-vec-ref`](../src/xa_air_rt_w1_data.aln#L6255) | `(u8-vec-ref v i)` | `pure` | Read unsigned byte (`0..255`) at index `i`. |
+| [`u8-vec-set`](../src/xa_air_rt_w1_data.aln#L6282) | `(u8-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!u8-vec`). |
+| [`u8-vec-find`](../src/xa_air_rt_w1_data.aln#L6385) | `(u8-vec-find v byte start)` | `pure` | 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent. |
+| [`u8-vec-sum`](../src/xa_air_rt_w1_data.aln#L6372) | `(u8-vec-sum v)` | `pure` | Exact sum of all bytes in `v`. |
 
 ---
 
@@ -360,18 +360,18 @@ Strings in Alien are arbitrary immutable byte sequences; `bytes-*` provides SSE2
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`bytes-skip-ws`](../src/xa_air_rt_w1_data.aln#L6709) | `(bytes-skip-ws s idx)` | `pure` | Advance `idx` past ASCII whitespace (inline fast path in `-O2`). |
-| [`bytes-scan-atom`](../src/xa_air_rt_w1_data.aln#L6773) | `(bytes-scan-atom s idx)` | `pure` | Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT. |
-| [`bytes-find-byte`](../src/xa_air_rt_w1_data.aln#L6693) | `(bytes-find-byte s idx byte)` | `pure` | Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`. |
-| [`bytes-byte`](../src/xa_air_rt_w1_data.aln#L6434) | `(bytes-byte n)` | `pure` | Encode the low 8 bits of an exact integer as a 1-byte string. |
-| [`bytes-u32`](../src/xa_air_rt_w1_data.aln#L6452) | `(bytes-u32 n)` | `pure` | Encode the low 32 bits of an exact integer as a 4-byte little-endian string. |
-| [`bytes-u64`](../src/xa_air_rt_w1_data.aln#L6478) | `(bytes-u64 n)` | `pure` | Encode the low 64 bits of an exact integer as an 8-byte little-endian string. |
-| [`bytes-u32-at`](../src/xa_air_rt_w1_data.aln#L6500) | `(bytes-u32-at s idx)` | `pure` | Decode unsigned 32-bit little-endian integer at byte offset `idx`. |
-| [`bytes-u64-at`](../src/xa_air_rt_w1_data.aln#L6511) | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx`. |
-| [`bytes-i64-at`](../src/xa_air_rt_w1_data.aln#L6524) | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx`. |
-| [`bytes-concat`](../src/xa_air_rt_w1_data.aln#L6494) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
-| [`bytes-patch-u32`](../src/xa_air_rt_w1_data.aln#L6575) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
-| [`bytes-write-file`](../src/xa_air_rt_w1_data.aln#L7010) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
+| [`bytes-skip-ws`](../src/xa_air_rt_w1_data.aln#L6711) | `(bytes-skip-ws s idx)` | `pure` | Advance `idx` past ASCII whitespace (inline fast path in `-O2`). |
+| [`bytes-scan-atom`](../src/xa_air_rt_w1_data.aln#L6775) | `(bytes-scan-atom s idx)` | `pure` | Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT. |
+| [`bytes-find-byte`](../src/xa_air_rt_w1_data.aln#L6695) | `(bytes-find-byte s idx byte)` | `pure` | Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`. |
+| [`bytes-byte`](../src/xa_air_rt_w1_data.aln#L6436) | `(bytes-byte n)` | `pure` | Encode the low 8 bits of an exact integer as a 1-byte string. |
+| [`bytes-u32`](../src/xa_air_rt_w1_data.aln#L6454) | `(bytes-u32 n)` | `pure` | Encode the low 32 bits of an exact integer as a 4-byte little-endian string. |
+| [`bytes-u64`](../src/xa_air_rt_w1_data.aln#L6480) | `(bytes-u64 n)` | `pure` | Encode the low 64 bits of an exact integer as an 8-byte little-endian string. |
+| [`bytes-u32-at`](../src/xa_air_rt_w1_data.aln#L6502) | `(bytes-u32-at s idx)` | `pure` | Decode unsigned 32-bit little-endian integer at byte offset `idx`. |
+| [`bytes-u64-at`](../src/xa_air_rt_w1_data.aln#L6513) | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx`. |
+| [`bytes-i64-at`](../src/xa_air_rt_w1_data.aln#L6526) | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx`. |
+| [`bytes-concat`](../src/xa_air_rt_w1_data.aln#L6496) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
+| [`bytes-patch-u32`](../src/xa_air_rt_w1_data.aln#L6577) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
+| [`bytes-write-file`](../src/xa_air_rt_w1_data.aln#L7012) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
 
 ---
 
@@ -381,8 +381,8 @@ Both primitives are implemented in Alien-S runtime IR, verified in `make test` a
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`sha256`](../src/xa_air_rt_w1_data.aln#L7210) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
-| [`hmac-sha256`](../src/xa_air_rt_w1_data.aln#L7412) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
+| [`sha256`](../src/xa_air_rt_w1_data.aln#L7212) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
+| [`hmac-sha256`](../src/xa_air_rt_w1_data.aln#L7414) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
 
 ---
 
@@ -418,29 +418,29 @@ See [Language Guide: Pure Concurrency & Erlang-Style Actors](language-guide.md#p
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`par-let`](../src/xa_comp_analysis.aln#L4528) *(form)* | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
-| [`pmap-vec`](../src/xa_air_rt_w2_par.aln#L3613) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
-| [`pfold`](../src/xa_air_rt_w2_par.aln#L3724) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
-| [`future`](../src/xa_comp_analysis.aln#L4543) *(form)* | `(future expr)` | `pure` | Spawn lazy/async pure computation on worker pool (inline fallback inside sandboxes). |
-| [`force`](../src/xa_air_rt_w2_par.aln#L4164) | `(force fut)` | `pure` | Wait for and return the result of a `future`. |
-| [`futurep`](../src/xa_air_rt_w2_par.aln#L4114) | `(futurep x)` | `pure` | `t` iff `x` is a `future`. |
+| [`par-let`](../src/xa_comp_analysis.aln#L4778) *(form)* | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
+| [`pmap-vec`](../src/xa_air_rt_w2_par.aln#L4398) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
+| [`pfold`](../src/xa_air_rt_w2_par.aln#L4509) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
+| [`future`](../src/xa_comp_analysis.aln#L4779) *(form)* | `(future expr)` | `pure` | Spawn lazy/async pure computation on worker pool (inline fallback inside sandboxes). |
+| [`force`](../src/xa_air_rt_w2_par.aln#L4949) | `(force fut)` | `pure` | Wait for and return the result of a `future`. |
+| [`futurep`](../src/xa_air_rt_w2_par.aln#L4899) | `(futurep x)` | `pure` | `t` iff `x` is a `future`. |
 
 ### OS-Thread Actors & Distributed TCP Nodes
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`pmap`](../src/xa_air_rt_w2_par.aln#L3525) | `(pmap f xs)` | `!actors` | Zero-copy borrowed parallel map of pure function `f` over list `xs` (`<= 126` items zero `mmap`/`munmap`, lowest-index trap capture). |
-| [`spawn`](../src/xa_air_rt_w2_par.aln#L4678) | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with `256 KB` private TLS heap running `(apply fn args-list)`; returns its `pid`. |
-| [`self`](../src/xa_air_rt_w2_par.aln#L4531) | `(self)` | `!actors` | Return the calling actor's own `pid`. |
-| [`pidp`](../src/xa_air_rt_w2_par.aln#L4523) | `(pidp x)` | `pure` | `t` iff `x` is a `pid`. |
-| [`send`](../src/xa_air_rt_w2_par.aln#L4798) | `(send pid msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` (binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected on legacy runtime and all TCP pids). |
-| [`recv`](../src/xa_air_rt_w2_par.aln#L4927) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
-| [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L4939) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `nil` on timeout. |
-| [`recv-match`](../src/xa_comp_analysis.aln#L4414) *(form)* | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
-| [`monitor`](../src/xa_air_rt_w2_par.aln#L5024) | `(monitor pid)` | `!actors` | Monitor actor `pid` and receive a DOWN notification in the caller's mailbox when it exits. |
-| [`make-pid`](../src/xa_air_rt_w2_par.aln#L4507) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
-| [`node-listen`](../src/xa_air_rt_w2_par.aln#L5745) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
-| [`node-connect`](../src/xa_air_rt_w2_par.aln#L5803) | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
+| [`pmap`](../src/xa_air_rt_w2_par.aln#L4310) | `(pmap f xs)` | `!actors` | Zero-copy borrowed parallel map of pure function `f` over list `xs` (`<= 126` items zero `mmap`/`munmap`, lowest-index trap capture). |
+| [`spawn`](../src/xa_air_rt_w2_par.aln#L5463) | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with `256 KB` private TLS heap running `(apply fn args-list)`; returns its `pid`. |
+| [`self`](../src/xa_air_rt_w2_par.aln#L5316) | `(self)` | `!actors` | Return the calling actor's own `pid`. |
+| [`pidp`](../src/xa_air_rt_w2_par.aln#L5308) | `(pidp x)` | `pure` | `t` iff `x` is a `pid`. |
+| [`send`](../src/xa_air_rt_w2_par.aln#L5639) | `(send pid msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` (binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected on legacy runtime and all TCP pids). |
+| [`recv`](../src/xa_air_rt_w2_par.aln#L5747) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
+| [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L5760) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `nil` on timeout. |
+| [`recv-match`](../src/xa_comp_analysis.aln#L4794) *(form)* | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
+| [`monitor`](../src/xa_air_rt_w2_par.aln#L5850) | `(monitor pid)` | `!actors` | Monitor actor `pid` and receive a DOWN notification in the caller's mailbox when it exits. |
+| [`make-pid`](../src/xa_air_rt_w2_par.aln#L5292) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
+| [`node-listen`](../src/xa_air_rt_w2_par.aln#L6574) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
+| [`node-connect`](../src/xa_air_rt_w2_par.aln#L6632) | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
 
 ---
 
@@ -515,22 +515,22 @@ build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
 
 | Macro | Syntax | Semantics |
 |---|---|---|
-| [`when`](../lib/macros.aln#L322) | `(when cond body...)` | If `cond` is non-`nil`, evaluates `body...` in a `progn` and returns the last value; otherwise returns `nil`. |
-| [`unless`](../lib/macros.aln#L326) | `(unless cond body...)` | If `cond` is `nil`, evaluates `body...` in a `progn`; otherwise returns `nil`. |
-| [`if-let`](../lib/macros.aln#L331) | `(if-let (var expr) then [else])` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `then`, otherwise evaluates `else` (or `nil`). |
-| [`when-let`](../lib/macros.aln#L342) | `(when-let (var expr) body...)` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `body...`, otherwise returns `nil`. |
-| [`->`](../lib/macros.aln#L349) | `(-> x step1 step2 ...)` | Thread-first pipeline: inserts the running value as the **first** argument of each step (`step` may be a symbol `f` -> `(f acc)` or a call `(f a ...)` -> `(f acc a ...)`). |
-| [`doto`](../lib/macros.aln#L353) | `(doto expr step1 step2 ...)` | Evaluates `expr` once, threads its value as the first argument through each step for side effects/checks, and returns the original value of `expr`. |
-| [`let-ok`](../lib/macros.aln#L361) | `(let-ok ((v1 e1) (v2 e2) ...) body...)` | Short-circuiting result-unwrapping `let*`: accepts `(cons 'ok val)`, `(cons t val)`, or `(vec 'ok val)` and binds `val`; immediately returns `(cons 'err ...)`, `(cons nil ...)`, or `(vec 'err ...)` on error; raises an error on any other shape. |
-| [`cond-let`](../lib/macros.aln#L368) | `(cond-let (var expr body...) ... (else body...))` | Tries clauses in order; the first clause whose `expr` is non-`nil` binds `var` and evaluates `body...` (or returns the value if `body...` is empty). Optional `(else ...)` must be last. |
-| [`some->`](../lib/macros.aln#L372) | `(some-> x step1 step2 ...)` | Nil-short-circuiting thread-first pipeline: stops and returns `nil` as soon as `x` or any step evaluates to `nil`. |
-| [`as->`](../lib/macros.aln#L378) | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
-| [`cond->`](../lib/macros.aln#L390) | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
-| [`and-let*`](../lib/macros.aln#L407) | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
-| [`let-result`](../lib/macros.aln#L417) | `(let-result [(OkCtor ErrCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Result` ADTs. Defaults to `result/Ok` and `result/Err` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(OkCtor ErrCtor)` pair for custom/module-local `Result` types. Short-circuits and returns the matched `Err` value directly without re-invoking `ErrCtor`; requires a non-empty `body`. |
-| [`let-some`](../lib/macros.aln#L423) | `(let-some [(SomeCtor NoneCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Option` ADTs. Defaults to `result/Some` and `result/None` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(SomeCtor NoneCtor)` pair for custom/module-local `Option` types. Short-circuits and returns the matched `None` value directly without re-invoking `NoneCtor`; requires a non-empty `body`. |
-| [`newtype`](../lib/macros.aln#L429) | `(newtype Name BaseType [field])` or `(newtype (Name tp...) BaseType [field])` | Top-level macro expanding to a single-field nominal `(struct ... ((field BaseType)))` (default field `val`; unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` for `i64`/`f64`). Rejects field name `p` (collision with `<name>-p`), `_`, and invalid/duplicate type params. Inside `(module ...)`, write `(struct ...)` directly. |
-| [`do-with`](../lib/macros.aln#L450) | `(do-with bind-fn ((v1 e1) ...) body...)` | Haskell-style generic `do`-notation over any binary `bind-fn` (`option-and-then`, `result-and-then`, custom monads). Right-folds bindings into `(bind-fn e (lambda (v) ...))`, maps `_` discards to fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including on empty bindings). Requires a non-empty `body`. |
+| [`when`](../lib/macros.aln#L315) | `(when cond body...)` | If `cond` is non-`nil`, evaluates `body...` in a `progn` and returns the last value; otherwise returns `nil`. |
+| [`unless`](../lib/macros.aln#L319) | `(unless cond body...)` | If `cond` is `nil`, evaluates `body...` in a `progn`; otherwise returns `nil`. |
+| [`if-let`](../lib/macros.aln#L324) | `(if-let (var expr) then [else])` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `then`, otherwise evaluates `else` (or `nil`). |
+| [`when-let`](../lib/macros.aln#L335) | `(when-let (var expr) body...)` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `body...`, otherwise returns `nil`. |
+| [`->`](../lib/macros.aln#L342) | `(-> x step1 step2 ...)` | Thread-first pipeline: inserts the running value as the **first** argument of each step (`step` may be a symbol `f` -> `(f acc)` or a call `(f a ...)` -> `(f acc a ...)`). |
+| [`doto`](../lib/macros.aln#L346) | `(doto expr step1 step2 ...)` | Evaluates `expr` once, threads its value as the first argument through each step for side effects/checks, and returns the original value of `expr`. |
+| [`let-ok`](../lib/macros.aln#L354) | `(let-ok ((v1 e1) (v2 e2) ...) body...)` | Short-circuiting result-unwrapping `let*`: accepts `(cons 'ok val)`, `(cons t val)`, or `(vec 'ok val)` and binds `val`; immediately returns `(cons 'err ...)`, `(cons nil ...)`, or `(vec 'err ...)` on error; raises an error on any other shape. |
+| [`cond-let`](../lib/macros.aln#L361) | `(cond-let (var expr body...) ... (else body...))` | Tries clauses in order; the first clause whose `expr` is non-`nil` binds `var` and evaluates `body...` (or returns the value if `body...` is empty). Optional `(else ...)` must be last. |
+| [`some->`](../lib/macros.aln#L365) | `(some-> x step1 step2 ...)` | Nil-short-circuiting thread-first pipeline: stops and returns `nil` as soon as `x` or any step evaluates to `nil`. |
+| [`as->`](../lib/macros.aln#L371) | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
+| [`cond->`](../lib/macros.aln#L383) | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
+| [`and-let*`](../lib/macros.aln#L400) | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
+| [`let-result`](../lib/macros.aln#L410) | `(let-result [(OkCtor ErrCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Result` ADTs. Defaults to `result/Ok` and `result/Err` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(OkCtor ErrCtor)` pair for custom/module-local `Result` types. Short-circuits and returns the matched `Err` value directly without re-invoking `ErrCtor`; requires a non-empty `body`. |
+| [`let-some`](../lib/macros.aln#L416) | `(let-some [(SomeCtor NoneCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Option` ADTs. Defaults to `result/Some` and `result/None` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(SomeCtor NoneCtor)` pair for custom/module-local `Option` types. Short-circuits and returns the matched `None` value directly without re-invoking `NoneCtor`; requires a non-empty `body`. |
+| [`newtype`](../lib/macros.aln#L422) | `(newtype Name BaseType [field])` or `(newtype (Name tp...) BaseType [field])` | Top-level macro expanding to a single-field nominal `(struct ... ((field BaseType)))` (default field `val`; unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` for `i64`/`f64`). Rejects field name `p` (collision with `<name>-p`), `_`, and invalid/duplicate type params. Inside `(module ...)`, write `(struct ...)` directly. |
+| [`do-with`](../lib/macros.aln#L443) | `(do-with bind-fn ((v1 e1) ...) body...)` | Haskell-style generic `do`-notation over any binary `bind-fn` (`option-and-then`, `result-and-then`, custom monads). Right-folds bindings into `(bind-fn e (lambda (v) ...))`, maps `_` discards to fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including on empty bindings). Requires a non-empty `body`. |
 
 ---
 
@@ -607,21 +607,21 @@ Hardened, pure RFC 8259 compliant JSON parser and serializer (`--caps none` comp
 
 | Function / Form | Signature | Cap | Description |
 |---|---|---|---|
-| [`parse`](../lib/exp/json.aln#L343) | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
-| [`stringify`](../lib/exp/json.aln#L527) | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). |
-| [`get-str`](../lib/exp/json.aln#L539) | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
-| [`get-int`](../lib/exp/json.aln#L550) | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |
-| [`get-bool`](../lib/exp/json.aln#L565) | `(get-bool m key fallback)` | `pure` | Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`). |
-| [`quote-str`](../lib/exp/json.aln#L389) | `(quote-str s)` | `pure` | Escape and quote raw string `s` as a JSON string literal. |
-| [`json-null`](../lib/exp/json.aln#L578) | `(json-null)` | `pure` | Returns canonical JSON null sentinel `'json-null`. |
-| [`json-true`](../lib/exp/json.aln#L580) | `(json-true)` | `pure` | Returns canonical JSON true sentinel `'json-true`. |
-| [`json-false`](../lib/exp/json.aln#L582) | `(json-false)` | `pure` | Returns canonical JSON false sentinel `'json-false`. |
-| [`json-null-p`](../lib/exp/json.aln#L584) | `(json-null-p v)` | `pure` | Predicate testing if `v` equals `'json-null`. |
-| [`json-true-p`](../lib/exp/json.aln#L586) | `(json-true-p v)` | `pure` | Predicate testing if `v` equals `'json-true`. |
-| [`json-false-p`](../lib/exp/json.aln#L588) | `(json-false-p v)` | `pure` | Predicate testing if `v` equals `'json-false`. |
-| [`json-bool-p`](../lib/exp/json.aln#L590) | `(json-bool-p v)` | `pure` | Predicate testing if `v` is `'json-true` or `'json-false`. |
+| [`parse`](../lib/exp/json.aln#L365) | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
+| [`stringify`](../lib/exp/json.aln#L565) | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). |
+| [`get-str`](../lib/exp/json.aln#L577) | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
+| [`get-int`](../lib/exp/json.aln#L588) | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |
+| [`get-bool`](../lib/exp/json.aln#L603) | `(get-bool m key fallback)` | `pure` | Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`). |
+| [`quote-str`](../lib/exp/json.aln#L406) | `(quote-str s)` | `pure` | Escape and quote raw string `s` as a JSON string literal. |
+| [`json-null`](../lib/exp/json.aln#L616) | `(json-null)` | `pure` | Returns canonical JSON null sentinel `'json-null`. |
+| [`json-true`](../lib/exp/json.aln#L618) | `(json-true)` | `pure` | Returns canonical JSON true sentinel `'json-true`. |
+| [`json-false`](../lib/exp/json.aln#L620) | `(json-false)` | `pure` | Returns canonical JSON false sentinel `'json-false`. |
+| [`json-null-p`](../lib/exp/json.aln#L622) | `(json-null-p v)` | `pure` | Predicate testing if `v` equals `'json-null`. |
+| [`json-true-p`](../lib/exp/json.aln#L624) | `(json-true-p v)` | `pure` | Predicate testing if `v` equals `'json-true`. |
+| [`json-false-p`](../lib/exp/json.aln#L626) | `(json-false-p v)` | `pure` | Predicate testing if `v` equals `'json-false`. |
+| [`json-bool-p`](../lib/exp/json.aln#L628) | `(json-bool-p v)` | `pure` | Predicate testing if `v` is `'json-true` or `'json-false`. |
 
-*Aliases*: [`json-parse`](../lib/exp/json.aln#L354), [`json-stringify`](../lib/exp/json.aln#L531), [`json-get-str`](../lib/exp/json.aln#L546), [`json-get-int`](../lib/exp/json.aln#L561), [`json-get-bool`](../lib/exp/json.aln#L575), and [`json-quote-str`](../lib/exp/json.aln#L397) are exported aliases.
+*Aliases*: [`json-parse`](../lib/exp/json.aln#L371), [`json-stringify`](../lib/exp/json.aln#L569), [`json-get-str`](../lib/exp/json.aln#L584), [`json-get-int`](../lib/exp/json.aln#L599), [`json-get-bool`](../lib/exp/json.aln#L613), and [`json-quote-str`](../lib/exp/json.aln#L414) are exported aliases.
 
 ### `exp.path` ([`lib/exp/path.aln`](../lib/exp/path.aln))
 
@@ -655,10 +655,10 @@ Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro
 
 | Function | Signature | Cap | Description |
 |---|---|---|---|
-| [`symlink-p`](../lib/exp/fs_safe.aln#L273) | `(symlink-p p)` | `!fs-ro !try` | Query file metadata via `sys-lstat` and check `S_IFLNK` bitmask (`40960`) to test if path `p` is a symlink. |
-| [`realpath-m`](../lib/exp/fs_safe.aln#L284) | `(realpath-m p)` | `!fs-ro !try` | Canonicalize path `p` (relative or absolute), resolving all intermediate symlinks to root (bounded to 40 hops to detect cycles; rejects non-directory targets ending with `/`), returning `(cons t canonical-path)` or `(cons nil err-msg)`. |
-| [`resolve-canonical`](../lib/exp/fs_safe.aln#L293) | `(resolve-canonical workspace raw-path)` | `!fs-ro !try` | Validate path confinement against `workspace` root, resolving all symlinks to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`. |
-| [`walk-files-safe`](../lib/exp/fs_safe.aln#L392) | `(walk-files-safe dir workspace)` | `!fs-ro !try` | Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops. |
+| [`symlink-p`](../lib/exp/fs_safe.aln#L277) | `(symlink-p p)` | `!fs-ro !try` | Query file metadata via `sys-lstat` and check `S_IFLNK` bitmask (`40960`) to test if path `p` is a symlink. |
+| [`realpath-m`](../lib/exp/fs_safe.aln#L288) | `(realpath-m p)` | `!fs-ro !try` | Canonicalize path `p` (relative or absolute), resolving all intermediate symlinks to root (bounded to 40 hops to detect cycles; rejects non-directory targets ending with `/`), returning `(cons t canonical-path)` or `(cons nil err-msg)`. |
+| [`resolve-canonical`](../lib/exp/fs_safe.aln#L297) | `(resolve-canonical workspace raw-path)` | `!fs-ro !try` | Validate path confinement against `workspace` root, resolving all symlinks to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`. |
+| [`walk-files-safe`](../lib/exp/fs_safe.aln#L396) | `(walk-files-safe dir workspace)` | `!fs-ro !try` | Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops. |
 
 ### `exp.sse` ([`lib/exp/sse.aln`](../lib/exp/sse.aln))
 
@@ -666,25 +666,25 @@ Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streamin
 
 | Function | Signature | Cap | Description |
 |---|---|---|---|
-| [`parse-chunk-line`](../lib/exp/sse.aln#L338) | `(parse-chunk-line line)` | `pure` | Classify one SSE line into `(cons kind val)` (`'blank`, `'comment`, `'data`, `'event`, `'id`, or `'other`), stripping trailing `\r`/`\n` and one optional space after `:`. |
-| [`sse-state-init`](../lib/exp/sse.aln#L342) | `(sse-state-init)` | `pure` | Create an empty incremental SSE parser state map. |
-| [`sse-state-retry`](../lib/exp/sse.aln#L350) | `(sse-state-retry st)` | `pure` | Return the last valid WHATWG `retry:` interval in milliseconds from an SSE line or chunk state, or `nil`. |
-| [`sse-feed-line`](../lib/exp/sse.aln#L460) | `(sse-feed-line st line)` | `pure` | Feed one raw SSE line into `st`, returning `(cons next-st event-or-nil)` (emits an event map on blank line when data is buffered; ignores comments and NUL `id:` values). |
-| [`sse-feed-lf-line`](../lib/exp/sse.aln#L475) | `(sse-feed-lf-line st line)` | `pure` | Feed one pre-chomped line from an LF-based reader (e.g. `proc-read-line` or `read-line`), splitting any embedded CR terminators and returning `(cons next-st events-list)`. |
-| [`sse-flush`](../lib/exp/sse.aln#L374) | `(sse-flush st)` | `pure` | Flush any buffered `data:` lines at EOF, returning `(cons next-st event-or-nil)`. |
-| [`sse-chunk-state-init`](../lib/exp/sse.aln#L533) | `(sse-chunk-state-init)` | `pure` | Create an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF. |
-| [`sse-feed-chunk`](../lib/exp/sse.aln#L582) | `(sse-feed-chunk st chunk)` | `pure` | Feed one raw wire byte chunk into a chunk state, handling arbitrary UTF-8, BOM, and CRLF splits in O(1) retained event memory. |
-| [`sse-chunk-events`](../lib/exp/sse.aln#L542) | `(sse-chunk-events st)` | `pure` | Return the list of SSE event maps emitted by the most recent `sse-feed-chunk` or `sse-flush` call in stream order. |
-| [`parse-events`](../lib/exp/sse.aln#L519) | `(parse-events raw-text)` | `pure` | Parse full WHATWG SSE text (CRLF/LF/CR, optional UTF-8 BOM, multi-line `data:`, `event:`, persistent `id:`, comments) into a list of event maps, dispatching on blank lines and discarding incomplete events at EOF. |
-| [`openai-state-init`](../lib/exp/sse.aln#L622) | `(openai-state-init)` | `pure` | Create an empty OpenAI Chat Completions stream accumulator state map. |
-| [`openai-state-content`](../lib/exp/sse.aln#L636) | `(openai-state-content state)` | `pure` | Join all accumulated `choices[0].delta.content` chunks into the complete text string. |
-| [`openai-state-tool-calls`](../lib/exp/sse.aln#L664) | `(openai-state-tool-calls state)` | `pure` | Return merged tool-call maps sorted in ascending numeric `index` order (carrying `"index"`, `"id"`, `"type"`, `"name"`, `"arguments"`, and nested `"function"`). |
-| [`openai-state-choice`](../lib/exp/sse.aln#L678) | `(openai-state-choice state index)` | `pure` | Return the finalized choice map (`content`, `tool-calls`, `finish-reason`) for a given integer choice `index`. |
-| [`openai-state-choices`](../lib/exp/sse.aln#L694) | `(openai-state-choices state)` | `pure` | Return all observed OpenAI choices sorted by ascending integer index as `(cons idx choice-map)` pairs. |
-| [`openai-done-p`](../lib/exp/sse.aln#L640) | `(openai-done-p state)` | `pure` | Return `t` once the `[DONE]` sentinel has been processed. |
-| [`openai-finish-reason`](../lib/exp/sse.aln#L644) | `(openai-finish-reason state)` | `pure` | Return the last non-empty `choices[0].finish_reason` string, or `""`. |
-| [`accumulate-openai-event`](../lib/exp/sse.aln#L864) | `(accumulate-openai-event state data-str)` | `pure` | Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`. |
-| [`parse-openai-stream`](../lib/exp/sse.aln#L897) | `(parse-openai-stream raw-sse)` | `pure` | Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`. |
+| [`parse-chunk-line`](../lib/exp/sse.aln#L328) | `(parse-chunk-line line)` | `pure` | Classify one SSE line into `(cons kind val)` (`'blank`, `'comment`, `'data`, `'event`, `'id`, or `'other`), stripping trailing `\r`/`\n` and one optional space after `:`. |
+| [`sse-state-init`](../lib/exp/sse.aln#L332) | `(sse-state-init)` | `pure` | Create an empty incremental SSE parser state map. |
+| [`sse-state-retry`](../lib/exp/sse.aln#L340) | `(sse-state-retry st)` | `pure` | Return the last valid WHATWG `retry:` interval in milliseconds from an SSE line or chunk state, or `nil`. |
+| [`sse-feed-line`](../lib/exp/sse.aln#L448) | `(sse-feed-line st line)` | `pure` | Feed one raw SSE line into `st`, returning `(cons next-st event-or-nil)` (emits an event map on blank line when data is buffered; ignores comments and NUL `id:` values). |
+| [`sse-feed-lf-line`](../lib/exp/sse.aln#L463) | `(sse-feed-lf-line st line)` | `pure` | Feed one pre-chomped line from an LF-based reader (e.g. `proc-read-line` or `read-line`), splitting any embedded CR terminators and returning `(cons next-st events-list)`. |
+| [`sse-flush`](../lib/exp/sse.aln#L362) | `(sse-flush st)` | `pure` | Flush any buffered `data:` lines at EOF, returning `(cons next-st event-or-nil)`. |
+| [`sse-chunk-state-init`](../lib/exp/sse.aln#L521) | `(sse-chunk-state-init)` | `pure` | Create an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF. |
+| [`sse-feed-chunk`](../lib/exp/sse.aln#L570) | `(sse-feed-chunk st chunk)` | `pure` | Feed one raw wire byte chunk into a chunk state, handling arbitrary UTF-8, BOM, and CRLF splits in O(1) retained event memory. |
+| [`sse-chunk-events`](../lib/exp/sse.aln#L530) | `(sse-chunk-events st)` | `pure` | Return the list of SSE event maps emitted by the most recent `sse-feed-chunk` or `sse-flush` call in stream order. |
+| [`parse-events`](../lib/exp/sse.aln#L507) | `(parse-events raw-text)` | `pure` | Parse full WHATWG SSE text (CRLF/LF/CR, optional UTF-8 BOM, multi-line `data:`, `event:`, persistent `id:`, comments) into a list of event maps, dispatching on blank lines and discarding incomplete events at EOF. |
+| [`openai-state-init`](../lib/exp/sse.aln#L610) | `(openai-state-init)` | `pure` | Create an empty OpenAI Chat Completions stream accumulator state map. |
+| [`openai-state-content`](../lib/exp/sse.aln#L624) | `(openai-state-content state)` | `pure` | Join all accumulated `choices[0].delta.content` chunks into the complete text string. |
+| [`openai-state-tool-calls`](../lib/exp/sse.aln#L652) | `(openai-state-tool-calls state)` | `pure` | Return merged tool-call maps sorted in ascending numeric `index` order (carrying `"index"`, `"id"`, `"type"`, `"name"`, `"arguments"`, and nested `"function"`). |
+| [`openai-state-choice`](../lib/exp/sse.aln#L666) | `(openai-state-choice state index)` | `pure` | Return the finalized choice map (`content`, `tool-calls`, `finish-reason`) for a given integer choice `index`. |
+| [`openai-state-choices`](../lib/exp/sse.aln#L682) | `(openai-state-choices state)` | `pure` | Return all observed OpenAI choices sorted by ascending integer index as `(cons idx choice-map)` pairs. |
+| [`openai-done-p`](../lib/exp/sse.aln#L628) | `(openai-done-p state)` | `pure` | Return `t` once the `[DONE]` sentinel has been processed. |
+| [`openai-finish-reason`](../lib/exp/sse.aln#L632) | `(openai-finish-reason state)` | `pure` | Return the last non-empty `choices[0].finish_reason` string, or `""`. |
+| [`accumulate-openai-event`](../lib/exp/sse.aln#L852) | `(accumulate-openai-event state data-str)` | `pure` | Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`. |
+| [`parse-openai-stream`](../lib/exp/sse.aln#L885) | `(parse-openai-stream raw-sse)` | `pure` | Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`. |
 
 ### `exp.jsonrpc` ([`lib/exp/jsonrpc.aln`](../lib/exp/jsonrpc.aln))
 
@@ -700,15 +700,15 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/b
 | [`valid-id-p`](../lib/exp/jsonrpc.aln#L159) | `(valid-id-p v)` | `pure` | Predicate accepting `nil`, `'json-null`, strings, exact integers within 4,300 digits, and finite `f64` (rejects >4,300-digit BigInts, non-finite floats, booleans, arrays, lists, maps, and other symbols). |
 | [`valid-error-code-p`](../lib/exp/jsonrpc.aln#L167) | `(valid-error-code-p v)` | `pure` | Predicate accepting exact integers within 4,300 digits for JSON-RPC error codes (rejects floats, huge BigInts, and non-numbers). |
 | [`valid-params-p`](../lib/exp/jsonrpc.aln#L172) | `(valid-params-p v)` | `pure` | Predicate accepting valid JSON-RPC `params` containers (maps, vectors, `nil`, `'json-null`) and rejecting scalars, booleans, lists, and other symbols. |
-| [`parse-single-frame`](../lib/exp/jsonrpc.aln#L284) | `(parse-single-frame line)` | `pure` | Parse and strictly validate one single-object JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil error-map)` (`-32700` / `-32600`). |
-| [`parse-frame`](../lib/exp/jsonrpc.aln#L292) | `(parse-frame line)` | `pure` | Parse and strictly validate one JSON-RPC 2.0 wire frame (single object or non-empty batch array) into `(cons t frame-map)` (`'request`, `'notification`, `'response`, or `'batch`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`). |
-| [`dispatch-frame`](../lib/exp/jsonrpc.aln#L492) | `(dispatch-frame line handler)` | `pure` | Parse and dispatch a single or batch JSON-RPC 2.0 wire frame through `handler`, returning an encoded response string or `nil` when all items are notifications/responses. |
-| [`encode-request`](../lib/exp/jsonrpc.aln#L433) / [`try-encode-request`](../lib/exp/jsonrpc.aln#L315) | `(encode-request id method params)` | `pure` | Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`; `try-encode-*` validates container depth `<= 127` and BigInt width, returning `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-notification`](../lib/exp/jsonrpc.aln#L439) / [`try-encode-notification`](../lib/exp/jsonrpc.aln#L335) | `(encode-notification method params)` | `pure` | Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-result`](../lib/exp/jsonrpc.aln#L445) / [`try-encode-result`](../lib/exp/jsonrpc.aln#L351) | `(encode-result id result)` | `pure` | Encode a single-line JSON-RPC 2.0 success response frame (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-error`](../lib/exp/jsonrpc.aln#L451) / [`try-encode-error`](../lib/exp/jsonrpc.aln#L362) | `(encode-error id code message)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null` (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-error-data`](../lib/exp/jsonrpc.aln#L457) / [`try-encode-error-data`](../lib/exp/jsonrpc.aln#L375) | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-batch`](../lib/exp/jsonrpc.aln#L463) / [`try-encode-batch`](../lib/exp/jsonrpc.aln#L417) | `(encode-batch frames)` | `pure` | Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`). |
+| [`parse-single-frame`](../lib/exp/jsonrpc.aln#L283) | `(parse-single-frame line)` | `pure` | Parse and strictly validate one single-object JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil error-map)` (`-32700` / `-32600`). |
+| [`parse-frame`](../lib/exp/jsonrpc.aln#L291) | `(parse-frame line)` | `pure` | Parse and strictly validate one JSON-RPC 2.0 wire frame (single object or non-empty batch array) into `(cons t frame-map)` (`'request`, `'notification`, `'response`, or `'batch`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`). |
+| [`dispatch-frame`](../lib/exp/jsonrpc.aln#L489) | `(dispatch-frame line handler)` | `pure` | Parse and dispatch a single or batch JSON-RPC 2.0 wire frame through `handler`, returning an encoded response string or `nil` when all items are notifications/responses. |
+| [`encode-request`](../lib/exp/jsonrpc.aln#L430) / [`try-encode-request`](../lib/exp/jsonrpc.aln#L314) | `(encode-request id method params)` | `pure` | Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`; `try-encode-*` validates container depth `<= 127` and BigInt width, returning `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-notification`](../lib/exp/jsonrpc.aln#L436) / [`try-encode-notification`](../lib/exp/jsonrpc.aln#L334) | `(encode-notification method params)` | `pure` | Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-result`](../lib/exp/jsonrpc.aln#L442) / [`try-encode-result`](../lib/exp/jsonrpc.aln#L350) | `(encode-result id result)` | `pure` | Encode a single-line JSON-RPC 2.0 success response frame (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-error`](../lib/exp/jsonrpc.aln#L448) / [`try-encode-error`](../lib/exp/jsonrpc.aln#L361) | `(encode-error id code message)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null` (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-error-data`](../lib/exp/jsonrpc.aln#L454) / [`try-encode-error-data`](../lib/exp/jsonrpc.aln#L374) | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-batch`](../lib/exp/jsonrpc.aln#L460) / [`try-encode-batch`](../lib/exp/jsonrpc.aln#L414) | `(encode-batch frames)` | `pure` | Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`). |
 
 ### Scripting Extensions (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`)
 

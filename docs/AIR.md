@@ -103,7 +103,7 @@ end, optimizer, runtime logic, GC and proofs are shared.
   and [`xa_verify`](../tools/xa_verify.aln) are about **source** semantics; the
   caps/uniqueness checkers already work on the AST.
 - Phase 1 keeps the AST `-O2` rewriter
-  ([`xa-o2-transform-mod`](../src/xa_comp_analysis.aln#L26090)) in front of AIR.
+  ([`xa-o2-transform-mod`](../src/xa_comp_analysis.aln#L26322)) in front of AIR.
 - `--trace <fn|*>` and `--profile`/`--profile-json` run
   as an H-level instrumentation pass before lowering
   (`--trace` disables leaf frames, exact-MV and inlining;
@@ -466,7 +466,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   borrow is the backend's job).
 - Division: distinguish the three layers cleanly:
   - `h.div` (generic): promotes `-2^60 / -1` (`2^60`,
-    exceeds 61-bit fixnum) to BigInt ([`rt_div2`](../src/xa_air_rt_w1_num.aln#L831));
+    exceeds 61-bit fixnum) to BigInt ([`rt_div2`](../src/xa_air_rt_w1_num.aln#L834));
   - `h.fx.div`: floored 61-bit fixnum division, wraps at
     61 bits (`-2^60 / -1` wraps to `-2^60`);
   - `l.sdiv` (raw `i64`): `MIN / -1 -> MIN` (`srem 0`).
@@ -475,7 +475,7 @@ Terminators: `jump B args`, `br c B1 B2`,
     facts remove the guards.
 - f64→i64 `MIN` matches x86 `cvttsd2si`, which returns
   `INT64_MIN` for `NaN`, `±Inf`, `>= 2^63` and `< -2^63`.
-  [`rt_b_int`](../src/xa_air_rt_w1_num.aln#L1325) ([`src/xa_rt_num.aln`](../src/xa_rt_num.aln)) relies on `INT64_MIN`
+  [`rt_b_int`](../src/xa_air_rt_w1_num.aln#L1335) ([`src/xa_rt_num.aln`](../src/xa_rt_num.aln)) relies on `INT64_MIN`
   as the overflow sentinel to promote large floats to
   BigInt, so A64 (`fcvtzs` gives `0` on `NaN` and
   `INT64_MAX` on `>= 2^63`) MUST remap both `NaN` and
@@ -493,7 +493,7 @@ Terminators: `jump B args`, `br c B1 B2`,
 - Loads/stores to `val` bases must stay within the
   object (the verifier checks constant offsets against
   known kinds).
-- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L2931) returns 0 for `b = 0`, while
+- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L2940) returns 0 for `b = 0`, while
   AIR traps. This is consistent with Lean's partial-
   correctness policy (a trap produces no result), and is
   documented as intentional.
@@ -559,7 +559,7 @@ Terminators: `jump B args`, `br c B1 B2`,
 
 - Caps: `io fs-ro fs-rw net exec actors jit try dyn`,
   using today's lattice (`fs` = `fs-ro|fs-rw`, and
-  `fs-rw` grants `fs-ro`; [`xa-cap-allowed-p`](../src/xa_comp_analysis.aln#L11836)), not a
+  `fs-rw` grants `fs-ro`; [`xa-cap-allowed-p`](../src/xa_comp_analysis.aln#L12068)), not a
   plain bit subset. `dyn` attaches to effectful indirect
   calls.
 - Caps stay attached to `call.rt`/`l.sys` even after a
@@ -567,7 +567,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   explicitly privileged module.
 - The AIR verifier re-checks caps containment after
   optimization **in addition to** the source checkers
-  ([`xa-check-fn-caps-mod`](../src/xa_comp_analysis.aln#L28467), [`xa-check-caps-mod`](../src/xa_comp_analysis.aln#L12039)) and the
+  ([`xa-check-fn-caps-mod`](../src/xa_comp_analysis.aln#L28699), [`xa-check-caps-mod`](../src/xa_comp_analysis.aln#L12271)) and the
   runtime mask at TC `caps-mask`. A violation reports
   the `(src ID)` location as a normal compile error.
 - [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return)/[`return-val`](language-guide.md#conditionals-branching--non-local-return-catch-return): dynamically scoped across
@@ -1018,7 +1018,7 @@ relaxed, but with no tearing of aligned words).
      lock-free → `store.rel` publish and `load.acq`
      (`ldar`) reads (never `load.vol`, which does not
      guarantee optimizer dependency preservation)
-  9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L256),
+  9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L259),
      [`rt_freeze_val`](../src/xa_rt_gc_io.aln#L1760) for [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) published to other
      threads → release/acquire
   10. JIT code handed to another thread: the consumer
@@ -1487,7 +1487,7 @@ Round 4 (independent review of v0.3), resolved in v0.4:
 - M4a→M5a early ARM64 validation milestone; variadic
   closures/[`apply`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) + `MV_REG_COUNT`; `--trace`/`--profile`
   H-level pass; drop `jcc` entry kind; `h.div`/`h.fx.div`/
-  `l.sdiv` and [`rt_b_int`](../src/xa_air_rt_w1_num.aln#L1325) `INT64_MIN` sentinel → §2,
+  `l.sdiv` and [`rt_b_int`](../src/xa_air_rt_w1_num.aln#L1335) `INT64_MIN` sentinel → §2,
   §5.3, §7.1, §7.4, §10, §13
 - resolved §14 open questions (`x28` pinned, [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes)
   tail-recursive loop) → §1, §3.3, §6.5, §14

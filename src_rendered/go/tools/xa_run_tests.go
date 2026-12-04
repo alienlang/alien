@@ -2218,7 +2218,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/verify/audit_verif.aln",
 		"bench/verify/run_verify.aln",
 	}
-	scriptFs := []any{"scripts/render-src.aln", "scripts/update-bench-docs.aln"}
+	scriptFs := []any{"scripts/render-src.aln", "scripts/update-bench-docs.aln", "scripts/sync-doc-links.aln"}
 	testFs := []any{
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
@@ -2632,6 +2632,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"alien-fmt --check",
 			"",
 			alCons("build/alien-fmt", alCons("--check", fmtFiles)),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"sync-doc-links --check",
+			"",
+			xrtAlnScript(repo, "scripts/sync-doc-links.aln", []any{"--check"}),
 			envS,
 			wd,
 			nil,
