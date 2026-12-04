@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 96 fns, 14 structs | 37 effectful]
+// [Alien pure view (go) | 97 fns, 17 structs | 37 effectful]
 // effects: spawn=4
 package acr_ws
 
@@ -195,13 +195,13 @@ type WsConn struct {
 	IsClient bool
 	MaxFrameBytes int64
 	TimeoutMs int64
-	Writer AlPid[any]
-	Reader AlPid[any]
+	Writer AlPid[WsWriterCmd]
+	Reader AlPid[WsReaderCmd]
 	Path string
 	Headers map[string]string
 }
 
-func makeWsconn(fd int64, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[any], reader AlPid[any], path string, headers map[string]string) WsConn {
+func makeWsconn(fd int64, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[WsWriterCmd], reader AlPid[WsReaderCmd], path string, headers map[string]string) WsConn {
 	return WsConn{Fd: fd, IsClient: isClient, MaxFrameBytes: maxFrameBytes, TimeoutMs: timeoutMs, Writer: writer, Reader: reader, Path: path, Headers: headers}
 }
 
@@ -221,13 +221,33 @@ func makeWsmessage(kind AlSym, data string, code int64) WsMessage {
 type WsServer struct {
 	Lfd int64
 	Port int64
-	Sup AlPid[any]
-	Reaper AlPid[any]
+	Sup AlPid[WsSupCmd]
+	Reaper AlPid[WsReaperMsg]
 }
 
-func makeWsserver(lfd int64, port int64, sup AlPid[any], reaper AlPid[any]) WsServer {
+func makeWsserver(lfd int64, port int64, sup AlPid[WsSupCmd], reaper AlPid[WsReaperMsg]) WsServer {
 	return WsServer{Lfd: lfd, Port: port, Sup: sup, Reaper: reaper}
 }
+
+// Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
+// (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
+type WsSupCmd = []any /* AlSym | AlPid[WsSupNotice] */
+
+// Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
+type WsSupNotice = []any /* AlSym | AlPid[WsSupOpaque] */
+
+// Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
+// here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
+type WsSupOpaque interface {
+	isWsSupOpaque()
+}
+
+type WsSupUnmodelled struct{}
+
+func (WsSupUnmodelled) isWsSupOpaque() {}
+
+// Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
+type WsConnReply = any /* WsWriterReply | WsReaderReply */
 
 // Messages sent to a connection's dedicated writer actor.
 type WsWriterCmd interface {
@@ -235,7 +255,7 @@ type WsWriterCmd interface {
 }
 
 type WsWriteFrame struct {
-	ReplyTo AlPid[any]
+	ReplyTo AlPid[WsWriterReply]
 	Opcode int64
 	Fin bool
 	Payload string
@@ -244,7 +264,7 @@ type WsWriteFrame struct {
 func (WsWriteFrame) isWsWriterCmd() {}
 
 type WsWriteClose struct {
-	ReplyTo AlPid[any]
+	ReplyTo AlPid[WsWriterReply]
 	Code int64
 	Reason string
 	ShutdownFd bool
@@ -253,7 +273,7 @@ type WsWriteClose struct {
 func (WsWriteClose) isWsWriterCmd() {}
 
 type WsWriterStop struct {
-	ReplyTo AlPid[any]
+	ReplyTo AlPid[WsWriterReply]
 }
 
 func (WsWriterStop) isWsWriterCmd() {}
@@ -264,7 +284,7 @@ type WsWriterReply interface {
 }
 
 type WsWriteAck struct {
-	From AlPid[any]
+	From AlPid[WsWriterCmd]
 	Ok bool
 	AlreadyClosed bool
 }
@@ -277,21 +297,21 @@ type WsReaderCmd interface {
 }
 
 type WsReadMsg struct {
-	ReplyTo AlPid[any]
+	ReplyTo AlPid[WsReaderReply]
 	TimeoutMs int64
 }
 
 func (WsReadMsg) isWsReaderCmd() {}
 
 type WsReaderDrainClose struct {
-	ReplyTo AlPid[any]
+	ReplyTo AlPid[WsReaderReply]
 	TimeoutMs int64
 }
 
 func (WsReaderDrainClose) isWsReaderCmd() {}
 
 type WsReaderStop struct {
-	ReplyTo AlPid[any]
+	ReplyTo AlPid[WsReaderReply]
 }
 
 func (WsReaderStop) isWsReaderCmd() {}
@@ -302,7 +322,7 @@ type WsReaderReply interface {
 }
 
 type WsReadAns struct {
-	From AlPid[any]
+	From AlPid[WsReaderCmd]
 	Msg *WsMessage
 }
 
@@ -320,34 +340,57 @@ type WsReaperAccept struct {
 func (WsReaperAccept) isWsReaperMsg() {}
 
 type WsReaperTrack struct {
-	Cpid AlPid[any]
-	Writer AlPid[any]
-	Reader AlPid[any]
+	Cpid AlPid[WsConnReply]
+	Writer AlPid[WsWriterCmd]
+	Reader AlPid[WsReaderCmd]
 }
 
 func (WsReaperTrack) isWsReaperMsg() {}
 
 type WsReaperClosed struct {
-	Cpid AlPid[any]
+	Cpid AlPid[WsConnReply]
 }
 
 func (WsReaperClosed) isWsReaperMsg() {}
 
 type WsReaperStop struct {
-	ReplyTo AlPid[any]
+	ReplyTo AlPid[WsReaperReply]
 }
 
 func (WsReaperStop) isWsReaperMsg() {}
 
+// Reply from the reaper actor confirming shutdown, tagged with the reaper pid.
+type WsReaperReply interface {
+	isWsReaperReply()
+}
+
+type WsReaperStopped struct {
+	From AlPid[WsReaperMsg]
+}
+
+func (WsReaperStopped) isWsReaperReply() {}
+
 // Tracked resource record for one active server connection actor.
 type WsConnTrack struct {
 	Cfd int64
-	Writer *AlPid[any]
-	Reader *AlPid[any]
+	Writer *AlPid[WsWriterCmd]
+	Reader *AlPid[WsReaderCmd]
 }
 
-func makeWsconntrack(cfd int64, writer *AlPid[any], reader *AlPid[any]) WsConnTrack {
+func makeWsconntrack(cfd int64, writer *AlPid[WsWriterCmd], reader *AlPid[WsReaderCmd]) WsConnTrack {
 	return WsConnTrack{Cfd: cfd, Writer: writer, Reader: reader}
+}
+
+// Actors the reaper killed and still owes a 'down notice, kept one map per protocol so every
+// tracked handle keeps its own invariant message type.
+type WsPendingDowns struct {
+	Conns map[AlPid[WsConnReply]]bool
+	Writers map[AlPid[WsWriterCmd]]bool
+	Readers map[AlPid[WsReaderCmd]]bool
+}
+
+func makeWspendingdowns(conns map[AlPid[WsConnReply]]bool, writers map[AlPid[WsWriterCmd]]bool, readers map[AlPid[WsReaderCmd]]bool) WsPendingDowns {
+	return WsPendingDowns{Conns: conns, Writers: writers, Readers: readers}
 }
 
 // Result of reading one raw WebSocket frame from the buffered TCP stream.
@@ -1433,7 +1476,7 @@ func readOneFrame(fd int64, buf string, isClient bool, maxFrameBytes int64, time
 // Synchronously request writer actor to transmit one frame, returning t on success.
 // local
 // !caps: !actors
-func writerSendFrame(writer AlPid[any], opcode int64, fin bool, payload string) bool {
+func writerSendFrame(writer AlPid[WsWriterCmd], opcode int64, fin bool, payload string) bool {
 	me := self()
 	send(writer, WsWriteFrame{ReplyTo: me, Opcode: opcode, Fin: fin, Payload: payload})
 	__xar_msg := alRecvTimeout(30000) // recv-match
@@ -1457,7 +1500,7 @@ func writerSendFrame(writer AlPid[any], opcode int64, fin bool, payload string) 
 // Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
 // local
 // !caps: !actors
-func writerSendCloseAck(writer AlPid[any], code int64, reason string, shutdownFd bool) WsWriterReply {
+func writerSendCloseAck(writer AlPid[WsWriterCmd], code int64, reason string, shutdownFd bool) WsWriterReply {
 	me := self()
 	send(writer, WsWriteClose{ReplyTo: me, Code: code, Reason: reason, ShutdownFd: shutdownFd})
 	__xar_msg := alRecvTimeout(15000) // recv-match
@@ -1483,7 +1526,7 @@ func writerSendCloseAck(writer AlPid[any], code int64, reason string, shutdownFd
 // Synchronously request writer actor to send a Close frame (at most once), returning t on success.
 // local
 // !caps: !actors
-func writerSendClose(writer AlPid[any], code int64, reason string, shutdownFd bool) bool {
+func writerSendClose(writer AlPid[WsWriterCmd], code int64, reason string, shutdownFd bool) bool {
 	__xar_m := writerSendCloseAck(writer, code, reason, shutdownFd)
 	if __xar_v, ok := __xar_m.(WsWriteAck); ok {
 		ok := __xar_v.Ok
@@ -1496,7 +1539,7 @@ func writerSendClose(writer AlPid[any], code int64, reason string, shutdownFd bo
 // Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
 // local
 // !caps: (!io !fs-ro !actors)
-func wsWriterLoop(fd int64, isClient bool, writeTmo int64, closeSent bool, fdClosed bool, owner *AlPid[any]) AlSym {
+func wsWriterLoop(fd int64, isClient bool, writeTmo int64, closeSent bool, fdClosed bool, owner *AlPid[WsConnReply]) AlSym {
 	wself := self()
 	__xar_msg := alRecv() // recv-match
 	if (alIsPair(__xar_msg) &&
@@ -1574,7 +1617,7 @@ func wsWriterLoop(fd int64, isClient bool, writeTmo int64, closeSent bool, fdClo
 // Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
 // local
 // !caps: (!io !actors)
-func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[any], fragOp int64, fragLen int64, fragParts []string) WsReadStep {
+func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[WsWriterCmd], fragOp int64, fragLen int64, fragParts []string) WsReadStep {
 	__xar_m := readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs)
 	if _, ok := __xar_m.(WsFrameTimeout); ok {
 		if (fragOp == 0) {
@@ -1731,9 +1774,10 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 }
 
 // Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
+// Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
 // local
 // !caps: (!io !actors)
-func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid[any], closed bool, owner *AlPid[any]) AlSym {
+func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], closed bool, owner *AlPid[WsConnReply]) AlSym {
 	rself := self()
 	__xar_msg := alRecv() // recv-match
 	if (alIsPair(__xar_msg) &&
@@ -1797,7 +1841,7 @@ func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writ
 // Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
 // local
 // !caps: (!io !fs-ro !actors)
-func wsMakeConn(fd int64, isClient bool, opts WsOpts, leftover string, path string, headers map[string]string, owner *AlPid[any]) WsConn {
+func wsMakeConn(fd int64, isClient bool, opts WsOpts, leftover string, path string, headers map[string]string, owner *AlPid[WsConnReply]) WsConn {
 	maxFb := wsoptsMaxFrameBytes(opts)
 	rdTmo := wsoptsReadTimeoutMs(opts)
 	wrTmo := wsoptsWriteTimeoutMs(opts)
@@ -1873,7 +1917,7 @@ func wsValidHostP(host string) bool {
 // Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
 // local
 // !caps: (!io !fs-ro !actors)
-func wsUpgradeImpl(fd int64, opts WsOpts, owner *AlPid[any]) *WsConn {
+func wsUpgradeImpl(fd int64, opts WsOpts, owner *AlPid[WsConnReply]) *WsConn {
 	rdTmo := wsoptsReadTimeoutMs(opts)
 	wrTmo := wsoptsWriteTimeoutMs(opts)
 	__xar_m := readHttpHdrBlock(fd, "", 16384, rdTmo, 0)
@@ -2250,7 +2294,7 @@ func acrWsClose(conn WsConn, code int64, reason string) bool {
 // Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func wsConnActor[R any](cfd int64, handler func(WsConn) R, opts WsOpts, reaper AlPid[any]) AlSym {
+func wsConnActor[R any](cfd int64, handler func(WsConn) R, opts WsOpts, reaper AlPid[WsReaperMsg]) AlSym {
 	conn := wsUpgradeImpl(cfd, opts, self())
 	if (conn == nil) {
 		net.acrTcpClose(cfd)
@@ -2284,10 +2328,11 @@ func wsReaperCleanup(tr WsConnTrack) bool {
 	return true
 }
 
-// Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids.
+// Close every active connection socket, monitor helper actors, kill all active actors, and return the
+// grouped set of handles still owing a 'down notice.
 // local
 // !caps: (!io !actors)
-func wsReaperKillAll(active map[AlPid[any]]WsConnTrack, pids []AlPid[any], pending map[AlPid[any]]bool) map[AlPid[any]]bool {
+func wsReaperKillAll(active map[AlPid[WsConnReply]]WsConnTrack, pids []AlPid[WsConnReply], pending WsPendingDowns) WsPendingDowns {
 	if (pids == nil) {
 		return pending
 	} else {
@@ -2295,11 +2340,19 @@ func wsReaperKillAll(active map[AlPid[any]]WsConnTrack, pids []AlPid[any], pendi
 		tr := alGet(active, cpid)
 		w := wsconntrackWriter(tr)
 		r := wsconntrackReader(tr)
-		p1 := alPut(pending, cpid, true)
+		p1 := makeWspendingdowns(
+			alPut(wspendingdownsConns(pending), cpid, true),
+			wspendingdownsWriters(pending),
+			wspendingdownsReaders(pending),
+		)
 		p2 := func() any {
 			if (!(r == nil)) {
 				monitor(r)
-				return alPut(p1, r, true)
+				return makeWspendingdowns(
+					wspendingdownsConns(p1),
+					wspendingdownsWriters(p1),
+					alPut(wspendingdownsReaders(p1), r, true),
+				)
 			} else {
 				return p1
 			}
@@ -2307,7 +2360,11 @@ func wsReaperKillAll(active map[AlPid[any]]WsConnTrack, pids []AlPid[any], pendi
 		p3 := func() any {
 			if (!(w == nil)) {
 				monitor(w)
-				return alPut(p2, w, true)
+				return makeWspendingdowns(
+					wspendingdownsConns(p2),
+					alPut(wspendingdownsWriters(p2), w, true),
+					wspendingdownsReaders(p2),
+				)
 			} else {
 				return p2
 			}
@@ -2324,11 +2381,17 @@ func wsReaperKillAll(active map[AlPid[any]]WsConnTrack, pids []AlPid[any], pendi
 	}
 }
 
+// Count of killed actors still owing a 'down notice across all three protocol maps.
+// local
+func wsPendingDownsCount(pending WsPendingDowns) int64 {
+	return alWrap((alLen(wspendingdownsConns(pending)) + alWrap((alLen(wspendingdownsWriters(pending)) + alLen(wspendingdownsReaders(pending))))))
+}
+
 // Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals.
 // local
 // !caps: (!io !actors)
-func wsReaperAwaitDowns(pending map[AlPid[any]]bool, deadlineNs int64) bool {
-	if (alLen(pending) == 0) {
+func wsReaperAwaitDowns(pending WsPendingDowns, deadlineNs int64) bool {
+	if (wsPendingDownsCount(pending) == 0) {
 		return true
 	} else {
 		remMs := alDiv((deadlineNs - sysTimeNs()), 1000000)
@@ -2347,7 +2410,20 @@ func wsReaperAwaitDowns(pending map[AlPid[any]]bool, deadlineNs int64) bool {
 					p := alHead(alTail(__xar_m))
 					_ = p
 					return wsReaperAwaitDowns(
-						func() any { if (alTruthy(pidp(p)) && alHas(pending, p)) { return alDel(pending, p) }; return pending }(),
+						func() any {
+							if alTruthy(pidp(p)) {
+								cm := wspendingdownsConns(pending)
+								wm := wspendingdownsWriters(pending)
+								rm := wspendingdownsReaders(pending)
+								return makeWspendingdowns(
+									func() any { if alHas(cm, p) { return alDel(cm, p) }; return cm }(),
+									func() any { if alHas(wm, p) { return alDel(wm, p) }; return wm }(),
+									func() any { if alHas(rm, p) { return alDel(rm, p) }; return rm }(),
+								)
+							} else {
+								return pending
+							}
+						}(),
 						deadlineNs,
 					)
 				}
@@ -2360,7 +2436,14 @@ func wsReaperAwaitDowns(pending map[AlPid[any]]bool, deadlineNs int64) bool {
 					monitor(writer)
 					sup.exitActor(reader, alSym("kill"))
 					sup.exitActor(writer, alSym("kill"))
-					return wsReaperAwaitDowns(alPut(alPut(pending, reader, true), writer, true), deadlineNs)
+					return wsReaperAwaitDowns(
+						makeWspendingdowns(
+							wspendingdownsConns(pending),
+							alPut(wspendingdownsWriters(pending), writer, true),
+							alPut(wspendingdownsReaders(pending), reader, true),
+						),
+						deadlineNs,
+					)
 				}
 				if __xar_v, ok := __xar_m.(WsReaperAccept); ok {
 					cfd := __xar_v.Cfd
@@ -2377,7 +2460,7 @@ func wsReaperAwaitDowns(pending map[AlPid[any]]bool, deadlineNs int64) bool {
 // Connection spawner & crash-cleanup reaper for supervised WebSocket servers.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func wsReaperLoop[R any](handler func(WsConn) R, opts WsOpts, reaperSelf AlPid[any], active map[AlPid[any]]WsConnTrack) AlSym {
+func wsReaperLoop[R any](handler func(WsConn) R, opts WsOpts, reaperSelf AlPid[WsReaperMsg], active map[AlPid[WsConnReply]]WsConnTrack) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if (alIsPair(__xar_msg) &&
 		(alHead(__xar_msg) == alSym("down")) &&
@@ -2441,10 +2524,14 @@ func wsReaperLoop[R any](handler func(WsConn) R, opts WsOpts, reaperSelf AlPid[a
 		replyTo := __xar_v.ReplyTo
 		_ = replyTo
 		{
-			pending := wsReaperKillAll(active, mapKeys(active), map[any]any{})
+			pending := wsReaperKillAll(
+				active,
+				mapKeys(active),
+				makeWspendingdowns(map[any]any{}, map[any]any{}, map[any]any{}),
+			)
 			wsReaperAwaitDowns(pending, (sysTimeNs() + 2000000000))
 		}
-		send(replyTo, []any{alSym("ws-reaper-stopped"), reaperSelf})
+		send(replyTo, WsReaperStopped{From: reaperSelf})
 		return alSym("stopped")
 	}
 	return wsReaperLoop(handler, opts, reaperSelf, active)
@@ -2453,7 +2540,7 @@ func wsReaperLoop[R any](handler func(WsConn) R, opts WsOpts, reaperSelf AlPid[a
 // Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper.
 // local
 // !caps: (!io !actors)
-func wsAcceptLoop(lfd int64, reaper AlPid[any], pollMs int64) AlSym {
+func wsAcceptLoop(lfd int64, reaper AlPid[WsReaperMsg], pollMs int64) AlSym {
 	cfd := net.acrTcpAcceptOpt(lfd, pollMs)
 	if (!(cfd == nil)) {
 		send(reaper, WsReaperAccept{Cfd: cfd})
@@ -2520,7 +2607,7 @@ func acrWsStop(srv WsServer) bool {
 	lfd := wsserverLfd(srv)
 	reaper := wsserverReaper(srv)
 	me := self()
-	send(supPid, []any{alSym("stop"), me})
+	send(supPid, alCons(alSym("stop"), alCons(me, nil)))
 	net.acrTcpClose(lfd)
 	{
 		__xar_msg := alRecvTimeout(5000) // recv-match
@@ -2545,11 +2632,9 @@ func acrWsStop(srv WsServer) bool {
 			alSym("timeout")
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
-			if ((alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("ws-reaper-stopped")) &&
-					(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) &&
-				func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, reaper) }()) {
-				p := alHead(alTail(__xar_m))
+			if (func() bool { _, ok := __xar_m.(WsReaperStopped); return ok }() &&
+				func() bool { p := __xar_m.(WsReaperStopped).From; _ = p; return alEqual(p, reaper) }()) {
+				p := __xar_m.(WsReaperStopped).From
 				_ = p
 				alSym("ok")
 			}
