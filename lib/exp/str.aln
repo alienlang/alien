@@ -80,16 +80,9 @@
         ((fx> nn ns) -1)
         (t (last-index-of-loop s needle (fx- ns nn))))))
 
-  ;; Scans forward to check whether all bytes in s[i..n) are ASCII whitespace.
-  (def- blank-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((ws-byte-p (byte s i)) (blank-loop s (fx+ i 1) n))
-      (t nil)))
-
   ;; Returns t iff s is empty or contains only ASCII whitespace bytes.
   (def blank-p ((s str)) -> bool
-    (blank-loop s 0 (len s)))
+    (fx= (trim-left-idx s 0 (len s)) (len s)))
 
   ;; Scans forward to check whether all bytes in s[i..n) are ASCII decimal digits.
   (def- digits-loop ((s str) (i i64) (n i64)) -> bool
@@ -186,7 +179,7 @@
                 (if (fx= (len ch) 1)
                   (byte ch 0)
                   (error "exp.str/split-char: expected 1-byte string or byte int")))
-               ((and (numberp ch) (>= ch 0) (<= ch 255)) ch)
+               ((and (numberp ch) (not (f64p ch)) (>= ch 0) (<= ch 255)) ch)
                (t (error "exp.str/split-char: expected 1-byte string or byte int")))))
       (split-char-loop s 0 (len s) b nil)))
 
@@ -220,28 +213,30 @@
   ;; (O(n*m) worst case, like string-find).
   (def split-str ((s str) (sep str)) -> StrList
     (let ((nsep (len sep)))
-      (if (fx= nsep 0)
-        (error "exp.str/split-str: separator must be non-empty")
-        (split-str-loop s 0 (len s) sep nsep nil))))
+      (cond
+        ((fx= nsep 0)
+         (error "exp.str/split-str: separator must be non-empty"))
+        ((fx= nsep 1) (split-char-loop s 0 (len s) (byte sep 0) nil))
+        (t (split-str-loop s 0 (len s) sep nsep nil)))))
 
   ;; Accumulates unchanged slices and replacement strings for replace-all (linear copying; searches retain
   ;; string-find's O(n*m) worst case). A first miss can return the original input without copying.
-  (def- replace-all-loop ((s str) (pos i64) (n i64) (old str) (nold i64) (new str) (keep-new bool) (acc StrList)) -> str
-    (let ((hit (string-find s old pos)))
+  (def- replace-all-loop ((s str) (pos i64) (n i64) (old str) (nold i64) (old-byte i64) (new str) (keep-new bool) (acc StrList)) -> str
+    (let ((hit (if (fx>= old-byte 0) (bytes-find-byte s pos old-byte) (string-find s old pos))))
       (if (fx< hit 0)
         (if (fx= pos 0)
           s
           (bytes-concat (reverse (if (fx< pos n) (cons (sub s pos n) acc) acc))))
         (let* ((acc2 (if (fx> hit pos) (cons (sub s pos hit) acc) acc))
                (acc3 (if keep-new (cons new acc2) acc2)))
-          (replace-all-loop s (fx+ hit nold) n old nold new keep-new acc3)))))
+          (replace-all-loop s (fx+ hit nold) n old nold old-byte new keep-new acc3)))))
 
   ;; Replaces all non-overlapping occurrences of old in s with new (returns s unchanged if old is empty).
   (def replace-all ((s str) (old str) (new str)) -> str
     (let ((nold (len old)))
       (if (fx= nold 0)
         s
-        (replace-all-loop s 0 (len s) old nold new (fx> (len new) 0) nil))))
+        (replace-all-loop s 0 (len s) old nold (if (fx= nold 1) (byte old 0) -1) new (fx> (len new) 0) nil))))
 
   ;; Filters out nil and empty strings from xs while preserving order, raising on any other non-string element
   ;; (silently dropping a number or symbol would lose data).

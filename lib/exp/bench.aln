@@ -197,9 +197,24 @@
       (reverse acc)
       (to-f64-list (cdr xs) (cons (f64 (car xs)) acc))))
 
-  ;; Return the last element of a non-empty list in O(n) time and O(1) stack.
-  (def- (list-last a) ((xs (list a))) -> a
-    (if (null (cdr xs)) (car xs) (list-last (cdr xs))))
+  ;; Walks a sorted sample list with slow/fast cursors. The fast cursor reaches the last element,
+  ;; where the sort places any NaN, and the slow cursor reaches the lower middle sample.
+  (def- median-f64-sorted ((slow F64List) (fast F64List)) -> f64
+    (let ((last-pair (cdr fast)))
+      (cond
+        ((null last-pair)
+         (let ((last (car fast))) (if (f64= last last) (car slow) last)))
+        ((null (cdr last-pair))
+         (let ((last (car last-pair))
+               (a (car slow))
+               (b (cadr slow)))
+           (cond
+             ((not (f64= last last)) last)
+             ((and (f64< a 1.0e+300) (f64> a -1.0e+300)
+                   (f64< b 1.0e+300) (f64> b -1.0e+300))
+              (f64/ (f64+ a b) 2.0))
+             (t (f64+ (f64/ a 2.0) (f64/ b 2.0))))))
+        (t (median-f64-sorted (cdr slow) (cdr last-pair))))))
 
   ;; Compute the integer median of a list of integers (middle element for odd length, floor average for even), or nil.
   (def median-i64 ((xs (list any)))
@@ -238,20 +253,8 @@
   (def median-f64 ((xs (list any)))
     (if (null xs)
       nil
-      (let* ((s (sort-f64 (to-f64-list xs nil)))
-             (last-v (list-last s)))
-        (if (not (f64= last-v last-v))
-          last-v
-          (let* ((n (length s))
-                 (mid (/ n 2)))
-            (if (= (mod n 2) 1)
-              (nth mid s)
-              (let ((a (nth (- mid 1) s))
-                    (b (nth mid s)))
-                (if (and (f64< a 1.0e+300) (f64> a -1.0e+300)
-                         (f64< b 1.0e+300) (f64> b -1.0e+300))
-                  (f64/ (f64+ a b) 2.0)
-                  (f64+ (f64/ a 2.0) (f64/ b 2.0))))))))))
+      (let ((s (sort-f64 (to-f64-list xs nil))))
+        (median-f64-sorted s s))))
 
   ;; Tail-recursive accumulator computing the minimum f64 in xs, propagating NaN if encountered.
   (def- min-f64-loop ((xs (list any)) (cur f64)) -> f64

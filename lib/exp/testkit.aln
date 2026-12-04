@@ -361,10 +361,11 @@
       (t (match-tmp-dir-end s (fx+ i 1) n))))
 
   ;; Strip every `/tmp/[^ /]+/` scratch-directory prefix from a `[SKIP]` line for stable deduplication.
+  ;; Return the original line if no prefix was found or copied.
   (def- strip-tmp-prefixes-loop ((s str) (pos i64) (n i64) (acc StrList)) -> str
     (let ((hit (string-find s "/tmp/" pos)))
       (if (fx< hit 0)
-        (bytes-concat (reverse (cons (sub s pos n) acc)))
+        (if (fx= pos 0) s (bytes-concat (reverse (cons (sub s pos n) acc))))
         (let ((seg-start (fx+ hit 5)))
           (if (or (fx>= seg-start n) (fx= (at s seg-start) 47) (fx= (at s seg-start) 32))
             (strip-tmp-prefixes-loop s seg-start n (cons (sub s pos seg-start) acc))
@@ -373,10 +374,10 @@
                 (strip-tmp-prefixes-loop s seg-start n (cons (sub s pos seg-start) acc))
                 (strip-tmp-prefixes-loop s after n (cons (sub s pos hit) acc)))))))))
 
-  ;; Collects only normalized `[SKIP]` lines, scanning past ordinary log lines without copying them.
-  (def- collect-explicit-skips ((text str) (pos i64) (n i64) (acc StrList)) -> StrList
+  ;; Collects unique normalized `[SKIP]` lines; ordinary lines are scanned without copying.
+  (def- collect-explicit-skips ((text str) (pos i64) (n i64) (seen (map str bool)) (acc StrList)) -> StrList
     (if (fx>= pos n)
-      (reverse acc)
+      acc
       (let* ((nl (bytes-find-byte text pos 10))
              (end (if (fx< nl 0) n nl))
              (st (skip-hws text pos end))
@@ -384,8 +385,10 @@
         (if (and (fx<= (fx+ st 6) end) (string-eq-at text st "[SKIP]"))
           (let* ((trimmed (strip-cr (sub text st end)))
                  (norm (strip-tmp-prefixes-loop trimmed 0 (len trimmed) nil)))
-            (collect-explicit-skips text next n (cons norm acc)))
-          (collect-explicit-skips text next n acc)))))
+            (if (has seen norm)
+              (collect-explicit-skips text next n seen acc)
+              (collect-explicit-skips text next n (put seen norm t) (cons norm acc))))
+          (collect-explicit-skips text next n seen acc)))))
 
   ;; Recognizes the explicit encoder skip that the legacy summary repeats, without dropping unrelated skips.
   (def- detailed-gas-skip-p ((reason str) (explicit StrList)) -> bool
@@ -412,7 +415,7 @@
   (def skip-scan (text) -> StrList
     (if (not (stringp text))
       (error "exp.testkit/skip-scan: text must be a string (pass the captured output, not the result vector)")
-      (let ((explicit (collect-explicit-skips text 0 (len text) nil)))
+      (let ((explicit (collect-explicit-skips text 0 (len text) (map) nil)))
         (sort-uniq-strs (collect-gas-skips-loop text 0 explicit explicit)))))
 
   ;; Test whether byte c belongs to the tool-name character class `[A-Za-z0-9_/.-]`.

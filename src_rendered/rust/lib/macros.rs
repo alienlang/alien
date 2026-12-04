@@ -376,31 +376,25 @@ pub mod macros {
         }
     }
 
-    /// Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
-    /// body is empty or t when both bindings and body are empty.
+    /// Expands only the required short-circuit checks. A user binding can be the test itself because nil is
+    /// returned unconditionally on failure. A final body-less initializer is already the result.
     // local
-    fn expand_and_let(bnds: Val, body: Val, vgs: Val, idx: Val, last_vsym: Val) -> Val {
+    fn expand_and_let(bnds: Val, body: Val) -> Val {
         if bnds.is_none() {
-            if (!body.is_none()) {
-                seq_body(body)
-            } else if last_vsym.is_none() {
+            if body.is_none() {
                 vec![sym("quote"), true]
             } else {
-                last_vsym
+                seq_body(body)
             }
         } else {
             let b = head(bnds);
-            let var = head(b);
-            let expr = nth(1, b);
-            let vsym = string_to_symbol(concat(vgs.to_string(), concat("_", idx.to_string())));
             let rem = tail(bnds);
-            let rest = expand_and_let(rem, body, vgs, (idx + 1), vsym);
-            let then_expr = if (rem.is_none() && body.is_none()) {
-                vsym
+            let var = head(b);
+            if (rem.is_none() && body.is_none()) {
+                head(tail(b))
             } else {
-                vec![sym("let"), vec![vec![var, vsym]], rest]
-            };
-            vec![sym("let"), vec![vec![vsym, expr]], vec![sym("if"), vsym, then_expr, None]]
+                vec![sym("let"), vec![b], vec![sym("if"), var, expand_and_let(rem, body), None]]
+            }
         }
     }
 
@@ -652,7 +646,7 @@ pub mod macros {
             panic!("{}", "and-let*: body must be a proper list");
         } else {
             let _ok = check_bnds_for(bindings, "and-let*");
-            expand_and_let(bindings, body, sym("a#"), 0, None)
+            expand_and_let(bindings, body)
         }
     }
 

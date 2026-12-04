@@ -242,25 +242,18 @@
             (list (list none-ctor) osym)
             (list (list some-ctor var) rest))))))
 
-  ;; Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
-  ;; body is empty or t when both bindings and body are empty.
-  (def- expand-and-let (bnds body vgs idx last-vsym)
+  ;; Expands only the required short-circuit checks. A user binding can be the test itself because nil is
+  ;; returned unconditionally on failure. A final body-less initializer is already the result.
+  (def- expand-and-let (bnds body)
     (if (null bnds)
-      (cond
-        ((not (null body)) (seq-body body))
-        ((null last-vsym) (list 'quote t))
-        (t last-vsym))
+      (if (null body) (list 'quote t) (seq-body body))
       (let* ((b (car bnds))
-             (var (car b))
-             (expr (nth 1 b))
-             (vsym (sym (cat (str vgs) (cat "_" (str idx)))))
              (rem (cdr bnds))
-             (rest (expand-and-let rem body vgs (+ idx 1) vsym))
-             (then-expr (if (and (null rem) (null body))
-                          vsym
-                          (list 'let (list (list var vsym)) rest))))
-        (list 'let (list (list vsym expr))
-          (list 'if vsym then-expr nil)))))
+             (var (car b)))
+        (if (and (null rem) (null body))
+          (cadr b)
+          (list 'let (list b)
+            (list 'if var (expand-and-let rem body) nil))))))
 
   ;; Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
   (def- valid-type-ident-p (s)
@@ -410,7 +403,7 @@
       (if (null (proper-list-p body))
         (error "and-let*: body must be a proper list")
         (let ((_ok (check-bnds-for bindings "and-let*")))
-          (expand-and-let bindings body `a# 0 nil)))))
+          (expand-and-let bindings body)))))
 
   ;; Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
   ;; or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.

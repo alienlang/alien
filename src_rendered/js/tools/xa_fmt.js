@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 402 fns, 0 structs | 20 effectful]
+// [Alien pure view (js) | 405 fns, 0 structs | 20 effectful]
 // effects: sys-exec=17, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4874,7 +4874,7 @@ function xafTryFoldLetT1(nd, bound, flags) {
                 : bi
             );
             if (al_truthy(xafPrognUnwrapOkP(thnNd, thnIt, nb, fctx))) {
-              const [pchg, pbody2] = xafXformItems(tail(al_at(thnNd, 1n)), nb, flags, null, null);
+              const [pchg, pbody2] = xafXformItems(tail(al_at(thnNd, 1n)), nb, flags);
               const lead = xafAppend(bodyLead, xafStripBlankTriv(xafItemTriv(thnIt), null));
               const bIts = ((lead === null) ? pbody2 : cons(xafPrependTrivToItem(lead, head(pbody2)), tail(pbody2)));
               const res = xafMkListNode(cons(xafMkSymItem(tgt), cons(bi2, bIts)), al_at(nd, 2n));
@@ -5608,7 +5608,7 @@ function xafXformThreadSteps(items, bound, flags, acc, anyChg) {
     if ((al_eq(al_at(snd, 0n), sym("list")) &&
       pairp(al_at(snd, 1n)) &&
       al_truthy(xafIsSymNode(xafItemNode(head(al_at(snd, 1n))))))) {
-      const [chg, args2] = xafXformItems(tail(al_at(snd, 1n)), bound, flags, null, null);
+      const [chg, args2] = xafXformItems(tail(al_at(snd, 1n)), bound, flags);
       const it2 = (
         al_truthy(chg)
           ? xafItemWithNode(it, xafMkListNode(cons(head(al_at(snd, 1n)), args2), al_at(snd, 2n)))
@@ -5623,16 +5623,62 @@ function xafXformThreadSteps(items, bound, flags, acc, anyChg) {
   }
 }
 
-/** Recursive bottom-up CST transformation respecting lexical scope and quotes! */
-function xafXformItems(items, bound, flags, acc, anyChg) {
+/** Transform siblings bottom-up, then reverse the rebuilt list after the first edit. */
+// local
+/** @param {readonly (readonly unknown[])[]} items @param {ReadonlyMap<unknown, unknown>} bound @param {readonly unknown[]} flags @param {readonly (readonly unknown[])[]} acc */
+function xafXformItemsChanged(items, bound, flags, acc) {
   if ((items === null)) {
-    return [anyChg, reverse(acc)];
+    return [true, reverse(acc)];
   } else {
     const it = head(items);
-    const [chg, nd2] = xafXformNode(xafItemNode(it), bound, flags);
-    const it2 = (al_truthy(chg) ? xafItemWithNode(it, nd2) : it);
-    return xafXformItems(tail(items), bound, flags, cons(it2, acc), (al_truthy(anyChg) ? anyChg : chg));
+    const nd = xafItemNode(it);
+    if (al_eq(al_at(nd, 0n), sym("list"))) {
+      const [chg, nd2] = xafXformNode(nd, bound, flags);
+      return xafXformItemsChanged(tail(items), bound, flags, cons((al_truthy(chg) ? xafItemWithNode(it, nd2) : it), acc));
+    } else {
+      return xafXformItemsChanged(tail(items), bound, flags, cons(it, acc));
+    }
   }
+}
+
+/** Copy only the prefix that precedes an actual rewrite. */
+// local
+/** @param {readonly (readonly unknown[])[]} items @param {bigint} n @param {readonly (readonly unknown[])[]} acc @returns {readonly (readonly unknown[])[]} */
+function xafXformItemsPrefix(items, n, acc) {
+  if ((n === 0n)) {
+    return acc;
+  } else {
+    return xafXformItemsPrefix(tail(items), al_wrap((n - 1n)), cons(head(items), acc));
+  }
+}
+
+/** Scan unchanged siblings without allocating; only list nodes are transformable. */
+// local
+/** @param {readonly (readonly unknown[])[]} items @param {ReadonlyMap<unknown, unknown>} bound @param {readonly unknown[]} flags @param {readonly (readonly unknown[])[]} orig @param {bigint} n */
+function xafXformItemsLoop(items, bound, flags, orig, n) {
+  if ((items === null)) {
+    return [null, orig];
+  } else {
+    const it = head(items);
+    const nd = xafItemNode(it);
+    if (al_eq(al_at(nd, 0n), sym("list"))) {
+      const [chg, nd2] = xafXformNode(nd, bound, flags);
+      if (al_truthy(chg)) {
+        return xafXformItemsChanged(tail(items), bound, flags, cons(xafItemWithNode(it, nd2), xafXformItemsPrefix(orig, n, null)));
+      } else {
+        return xafXformItemsLoop(tail(items), bound, flags, orig, al_wrap((n + 1n)));
+      }
+    } else {
+      return xafXformItemsLoop(tail(items), bound, flags, orig, al_wrap((n + 1n)));
+    }
+  }
+}
+
+/** Transform siblings under one lexical scope, sharing the input list when no node changed. */
+// local
+/** @param {readonly (readonly unknown[])[]} items @param {ReadonlyMap<unknown, unknown>} bound @param {readonly unknown[]} flags */
+function xafXformItems(items, bound, flags) {
+  return xafXformItemsLoop(items, bound, flags, items, 0n);
 }
 
 /** Recognize function definition heads (`def`, `defun`, `def-`, `defun-local`). */
@@ -5719,7 +5765,7 @@ function xafXformCaseCls(cls, bound, flags, acc, anyChg) {
     const ci = head(cls);
     const cnd = xafItemNode(ci);
     if ((al_eq(al_at(cnd, 0n), sym("list")) && pairp(al_at(cnd, 1n)))) {
-      const [chg, b2] = xafXformItems(tail(al_at(cnd, 1n)), bound, flags, null, null);
+      const [chg, b2] = xafXformItems(tail(al_at(cnd, 1n)), bound, flags);
       const ci2 = (
         al_truthy(chg)
           ? xafItemWithNode(ci, xafMkListNode(cons(head(al_at(cnd, 1n)), b2), al_at(cnd, 2n)))
@@ -5759,7 +5805,7 @@ function xafXformMatchCls(cls, bound, flags, acc, anyChg) {
         pairp(tail(rest)) &&
         pairp(tail(tail(rest))))) {
         const [chg1, g2] = xafXformNode(xafItemNode(head(tail(rest))), b2, flags);
-        const [chg2, bd2] = xafXformItems(tail(tail(rest)), b2, flags, null, null);
+        const [chg2, bd2] = xafXformItems(tail(tail(rest)), b2, flags);
         const chg = (al_truthy(chg1) ? chg1 : chg2);
         const ci2 = (
           al_truthy(chg)
@@ -5768,7 +5814,7 @@ function xafXformMatchCls(cls, bound, flags, acc, anyChg) {
         );
         return xafXformMatchCls(tail(cls), bound, flags, cons(ci2, acc), (al_truthy(anyChg) ? anyChg : chg));
       } else {
-        const [chg, bd2] = xafXformItems(rest, b2, flags, null, null);
+        const [chg, bd2] = xafXformItems(rest, b2, flags);
         const ci2 = (
           al_truthy(chg)
             ? xafItemWithNode(ci, xafMkListNode(cons(head(al_at(cnd, 1n)), bd2), al_at(cnd, 2n)))
@@ -5814,7 +5860,7 @@ function xafXformLetForm(nd, hn, bound, flags) {
       const fbody = tail(tail(fitems));
       const fstar = al_equal(fhn, "let*");
       const [bchg, b2, nb] = xafXformLetBnds(al_at(fbndsNd, 1n), bound, bound, fstar, flags, null, null);
-      const [bdchg, bd2] = xafXformItems(fbody, nb, flags, null, null);
+      const [bdchg, bd2] = xafXformItems(fbody, nb, flags);
       const any1 = (al_truthy(flatChg) ? flatChg : (al_truthy(bchg) ? bchg : bdchg));
       const cur = (
         al_truthy(any1)
@@ -5872,7 +5918,7 @@ function xafXformLetForm(nd, hn, bound, flags) {
 /** Orchestrate then-guard `and` folding, else-if `cond` flattening, and Tier 1/Tier 2 folding on `if` forms. */
 function xafXformIfForm(nd, bound, flags) {
   const items = al_at(nd, 1n);
-  const [achg, a2] = xafXformItems(tail(items), bound, flags, null, null);
+  const [achg, a2] = xafXformItems(tail(items), bound, flags);
   const cur = (al_truthy(achg) ? xafMkListNode(cons(head(items), a2), al_at(nd, 2n)) : nd);
   const [gchg, gnd] = (al_truthy(al_at(flags, 3n)) ? xafTryThenGuard(cur, bound) : [null, cur]);
   const cur2 = (al_truthy(gchg) ? gnd : cur);
@@ -6026,7 +6072,7 @@ function xafXformNodeInner(nd, bound, flags) {
         const b2 = xafBindParamsMap(pitems, b1);
         const [hdr, rest1] = xafSkipDefunHeader(tail(tail(tail(items))));
         const [ctrs, body] = xafSkipDefunContracts(rest1, null);
-        const [chg, body2] = xafXformItems(body, b2, flags, null, null);
+        const [chg, body2] = xafXformItems(body, b2, flags);
         return xafRetListIf(chg, cons(
           head(items),
           cons(head(tail(items)), cons(nth(2n, items), xafAppend(hdr, xafAppend(ctrs, body2))))
@@ -6063,13 +6109,13 @@ function xafXformNodeInner(nd, bound, flags) {
         const vitems = al_at(xafItemNode(head(tail(items))), 1n);
         const b2 = xafBindParamsMap(vitems, bound);
         const [chg1, p2] = xafXformNode(xafItemNode(nth(2n, items)), bound, flags);
-        const [chg2, bd2] = xafXformItems(tail(tail(tail(items))), b2, flags, null, null);
+        const [chg2, bd2] = xafXformItems(tail(tail(tail(items))), b2, flags);
         return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(head(items), cons(head(tail(items)), cons(xafItemWithNode(nth(2n, items), p2), bd2))), al_at(nd, 2n), nd, bound, flags);
       } else if ((al_equal(hn, "lambda") &&
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const b2 = xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), bound);
-        const [chg, bd2] = xafXformItems(tail(tail(items)), b2, flags, null, null);
+        const [chg, bd2] = xafXformItems(tail(tail(items)), b2, flags);
         return xafFinishListNode(chg, cons(head(items), cons(head(tail(items)), bd2)), al_at(nd, 2n), nd, bound, flags);
       } else if (al_equal(hn, "if")) {
         return xafXformIfForm(nd, bound, flags);
@@ -6098,11 +6144,11 @@ function xafXformNodeInner(nd, bound, flags) {
         (al_equal(hn, "and") || al_equal(hn, "or")) &&
         (!bound.has(hn)) &&
         pairp(tail(items)))) {
-        const [achg, a2] = xafXformItems(tail(items), bound, flags, null, null);
+        const [achg, a2] = xafXformItems(tail(items), bound, flags);
         const [fchg, flatA, ftrail] = xafFlattenAndorItems(a2, hn, null, null, al_at(nd, 2n), null);
         return xafFinishListNode((al_truthy(achg) ? achg : fchg), cons(head(items), flatA), ftrail, nd, bound, flags);
       } else {
-        const [chg, xs2] = xafXformItems(items, bound, flags, null, null);
+        const [chg, xs2] = xafXformItems(items, bound, flags);
         return xafFinishListNode(chg, xs2, al_at(nd, 2n), nd, bound, flags);
       }
     }
@@ -6145,7 +6191,7 @@ function xafXformCondCls(cls, bound, flags, acc, anyChg) {
     const ci = head(cls);
     const cnd = xafItemNode(ci);
     if (al_eq(al_at(cnd, 0n), sym("list"))) {
-      const [chg, xs2] = xafXformItems(al_at(cnd, 1n), bound, flags, null, null);
+      const [chg, xs2] = xafXformItems(al_at(cnd, 1n), bound, flags);
       const ci2 = (
         al_truthy(chg)
           ? xafMkItem(xafItemTriv(ci), xafMkListNode(xs2, al_at(cnd, 2n)), xafItemEol(ci))
@@ -9393,33 +9439,31 @@ function xafDiscoverFiles(files, dcfg) {
   }
 }
 
-/** Extract every `;` comment outside strings and `|symbol|` literals in exact source order. */
+/** Extract every `;` comment outside literals, skipping whole whitespace and atom runs. */
+// local
 /** @param {string} s @param {bigint} i @param {bigint} n @param {XafStrList} acc @returns {XafStrList} */
-function xafCollectCmtsLoop(s, i, n, m, esc, acc) {
-  if ((i >= n)) {
+function xafCollectCmtsLoop(s, i, n, acc) {
+  const p = bytesSkipWs(s, i);
+  if ((p >= n)) {
     return reverse(acc);
   } else {
-    const c = al_at(s, i);
-    if (al_truthy(xafLitP(m))) {
-      if (al_truthy(esc)) {
-        return xafCollectCmtsLoop(s, al_wrap((i + 1n)), n, m, null, acc);
-      } else if ((c === 92n)) {
-        return xafCollectCmtsLoop(s, al_wrap((i + 1n)), n, m, true, acc);
-      } else if ((c === m)) {
-        return xafCollectCmtsLoop(s, al_wrap((i + 1n)), n, null, null, acc);
-      } else {
-        return xafCollectCmtsLoop(s, al_wrap((i + 1n)), n, m, null, acc);
-      }
-    } else if ((c === 59n)) {
-      const nl = bytesFindByte(s, i, 10n);
+    const c = al_at(s, p);
+    if ((c === 59n)) {
+      const nl = bytesFindByte(s, p, 10n);
       const end = ((nl < 0n) ? n : nl);
-      const txt = xafTrimRight(al_sub(s, i, end));
+      const txt = xafTrimRight(al_sub(s, p, end));
       const nxt = ((nl < 0n) ? n : al_wrap((nl + 1n)));
-      return xafCollectCmtsLoop(s, nxt, n, null, null, cons(txt, acc));
-    } else if ((al_eq(m, 1n) && (c === 124n))) {
-      return xafCollectCmtsLoop(s, al_wrap((i + 1n)), n, 1n, null, acc);
+      return xafCollectCmtsLoop(s, nxt, n, cons(txt, acc));
+    } else if (((c === 34n) || (c === 124n))) {
+      const [ok, end, ls] = xafSkipLitLoop(s, al_wrap((p + 1n)), n, c, 0n);
+      if (al_truthy(ok)) {
+        return xafCollectCmtsLoop(s, end, n, acc);
+      } else {
+        return reverse(acc);
+      }
     } else {
-      return xafCollectCmtsLoop(s, al_wrap((i + 1n)), n, xafStepMode(c), null, acc);
+      const end = bytesScanAtom(s, p);
+      return xafCollectCmtsLoop(s, ((p === end) ? al_wrap((p + 1n)) : end), n, acc);
     }
   }
 }
@@ -9427,11 +9471,17 @@ function xafCollectCmtsLoop(s, i, n, m, esc, acc) {
 /** Verify that formatting neither dropped, altered, nor reordered any shebang line or comment. */
 /** @param {string} before @param {string} after @returns {boolean} */
 function xafCheckCommentsPreserved(before, after) {
-  const sbB = xafShebangEnd(before);
-  const sbA = xafShebangEnd(after);
   return (
-    al_equal(al_sub(before, 0n, sbB), al_sub(after, 0n, sbA)) &&
-    al_equal(xafCollectCmtsLoop(before, sbB, al_len(before), null, null, null), xafCollectCmtsLoop(after, sbA, al_len(after), null, null, null))
+    al_equal(before, after)
+      ? true
+      : (() => {
+        const sbB = xafShebangEnd(before);
+        const sbA = xafShebangEnd(after);
+        return (
+          al_equal(al_sub(before, 0n, sbB), al_sub(after, 0n, sbA)) &&
+          al_equal(xafCollectCmtsLoop(before, sbB, al_len(before), null), xafCollectCmtsLoop(after, sbA, al_len(after), null))
+        );
+      })()
   );
 }
 
@@ -9963,8 +10013,21 @@ function xafRunSelfTest() {
   const ok = xafAllPass(xafStCase("nested-let-to-letstar", "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), xafStCase("buf-chain-to-thread", "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n", "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n", all), xafStCase("linear-renamed-chain-to-thread", "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n", "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n", all), xafStCase("preserve-comments-in-thread", "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n", "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n", all), xafStCase("elseif-to-cond", "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n", "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n", all), xafStCase("then-guard-to-and", "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n", "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n", all), xafStUnchanged("no-corrupt-par-let-shadow", "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n", all), xafStUnchanged("no-cond-when-t-shadowed", "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n", all), xafStCase("no-thread-when-double-use", "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n", "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n", all), xafStUnchanged("skip-quoted-code", "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n", all), xafStCase("no-peel-impure-init-order", "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n", "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n", all), xafStCase("nested-call-unwrap-in-thread", "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n", "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n", all), xafStCase("flatten-nested-and-or", "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n", "(def ao (a b c d)\n  (and a b (or c d nil)))\n", all), xafStUnchanged("no-splice-empty-and", "(def ea (a)\n  (and a (and)))\n", all), xafStUnchanged("quote-delim-after-atom", "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n", all), xafStCmtOk("head-item-comment-preserved", "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n", all), xafStCmtOk("elseif-els-eol-and-trail-order", "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n", all), xafStCmtOk("let-bnds-eol-and-trail-order", "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n", all), xafStCmtOk("thread-bnds-eol-and-trail-preserved", "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n", all), xafStCmtOk("if-and-andor-comments-preserved", "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n", all), xafAllPass(xafStCmtOk("nested-quote-comment", "(def nq ()\n  ' ; q1\n  'a)\n", all), xafStParseErr("reject-dotted-vec", "(def dv () #(1 . 2))\n", all)), xafStCmtOk("cond-test-leading-comment", "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n", all), xafStUnchanged("skip-const-vec-literal", "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n", all), xafStCase("preserve-contracts-no-cond", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n", all), xafStCase("no-peel-unique-producer", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n", all), xafStCase("no-peel-unique-param", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n", all), xafStCase("no-thread-when-shadowed", "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", all), xafStUnchanged("no-letstar-when-shadowed", "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n", all), xafStUnchanged("no-cond-and-thread-in-match-shadow", "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n", all), xafStCase("preserve-quasiquote-unquote-splice", "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n", "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n", all), xafStUnchanged("preserve-defmacro-and-calls", "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n", all), xafStUnchanged("no-thread-user-macro-call", "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n", all), xafStUnchanged("no-thread-mod-qualified-and-aliased-macro", "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n", all), xafStUnchanged("no-thread-external-import-call", "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n", all), xafStCase("mod-private-macro-does-not-leak", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n", all), xafStCase("bar-symbols-with-delimiters-kept-verbatim", "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n", all), xafStCase("bar-symbol-mentions-its-plain-name", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", all), xafStCase("multiline-bar-symbol-never-reindented", "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n", all), (
     al_truthy(xafStCmtOk("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all))
       ? (
-        al_truthy(xafStParseErr("reject-unterminated-bar", "(def f () |abc)\n", all))
-          ? xafStParseErr("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all)
+        al_truthy((() => {
+          const s = " \t\r\npre|mid ; first  \r\n|escaped\\|;inside| ; second\n\"escaped\\\";inside\nnext\" ; third\n";
+          const ok = al_equal(xafCollectCmtsLoop(s, 0n, al_len(s), null), ["; first", "; second", "; third"]);
+          if (al_truthy(ok)) {
+            return true;
+          } else {
+            print("[FAIL] comment scanner token boundaries");
+            return null;
+          }
+        })())
+          ? (
+            al_truthy(xafStParseErr("reject-unterminated-bar", "(def f () |abc)\n", all))
+              ? xafStParseErr("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all)
+              : null
+          )
           : null
       )
       : null

@@ -415,29 +415,30 @@
   ;; Parses optional exponent and finalizes an exact integer or finite f64 for a validated JSON number; integer
   ;; literals over 4300 digits are rejected (the BigInt conversion is quadratic, so this keeps decode linear).
   (def- parse-num-exp ((s str) (start i64) (p3 i64) (n i64) (is-float bool)) -> DecodeResult
-    (if (and (fx< p3 n) (or (fx= (byte s p3) 101) (fx= (byte s p3) 69)))
-      (let* ((pe1 (fx+ p3 1))
-             (pe2 (if (and (fx< pe1 n)
-                           (or (fx= (byte s pe1) 43) (fx= (byte s pe1) 45)))
-                    (fx+ pe1 1)
-                    pe1)))
-        (if (or (fx>= pe2 n) (not (digit-p (byte s pe2))))
-          (cons 'err (cat "sjson: expected digit in exponent at offset " (str pe2)))
-          (let* ((p4 (scan-digits s (fx+ pe2 1) n))
-                 (fv (f64 (sub s start p4))))
-            (if (f64-finite-p fv)
-              (cons 'ok (cons fv p4))
-              (cons 'err (cat "sjson: number overflows f64 range at offset " (str start)))))))
-      (let ((tok (sub s start p3)))
-        (if is-float
-          (let ((fv (f64 tok)))
-            (if (f64-finite-p fv)
-              (cons 'ok (cons fv p3))
-              (cons 'err (cat "sjson: number overflows f64 range at offset " (str start)))))
-          (let ((ndig (if (fx= (byte tok 0) 45) (fx- (len tok) 1) (len tok))))
-            (if (fx> ndig 4300)
-              (cons 'err (cat "sjson: integer literal exceeds 4300 digits at offset " (str start)))
-              (cons 'ok (cons (string-to-number tok) p3))))))))
+    (cond
+      ((and (fx< p3 n) (or (fx= (byte s p3) 101) (fx= (byte s p3) 69)))
+       (let* ((pe1 (fx+ p3 1))
+              (pe2 (if (and (fx< pe1 n)
+                            (or (fx= (byte s pe1) 43) (fx= (byte s pe1) 45)))
+                     (fx+ pe1 1)
+                     pe1)))
+         (if (or (fx>= pe2 n) (not (digit-p (byte s pe2))))
+           (cons 'err (cat "sjson: expected digit in exponent at offset " (str pe2)))
+           (let* ((p4 (scan-digits s (fx+ pe2 1) n))
+                  (fv (f64 (sub s start p4))))
+             (if (f64-finite-p fv)
+               (cons 'ok (cons fv p4))
+               (cons 'err (cat "sjson: number overflows f64 range at offset " (str start))))))))
+      (is-float
+       (let ((fv (f64 (sub s start p3))))
+         (if (f64-finite-p fv)
+           (cons 'ok (cons fv p3))
+           (cons 'err (cat "sjson: number overflows f64 range at offset " (str start))))))
+      (t
+       (let ((ndig (fx- p3 (if (fx= (byte s start) 45) (fx+ start 1) start))))
+         (if (fx> ndig 4300)
+           (cons 'err (cat "sjson: integer literal exceeds 4300 digits at offset " (str start)))
+           (cons 'ok (cons (string-to-number (sub s start p3)) p3)))))))
 
   ;; Parses optional fractional part after the validated integer digits of a JSON number.
   (def- parse-num-frac ((s str) (start i64) (p2 i64) (n i64)) -> DecodeResult
@@ -581,21 +582,21 @@
   ;; Returns string value at key in JSON object map m, or default if m is not a map or value is not a string.
   (def jget-str (m key default)
     (if (mapp m)
-      (let ((v (map-get-or m key nil)))
+      (let ((v (get m key)))
         (if (stringp v) v default))
       default))
 
   ;; Returns exact integer value at key in JSON object map m, or default if absent or not an exact integer.
   (def jget-int (m key default)
     (if (mapp m)
-      (let ((v (map-get-or m key nil)))
+      (let ((v (get m key)))
         (if (numberp v) v default))
       default))
 
   ;; Returns finite f64 value at key in JSON object map m (widening exact ints if finite), or default otherwise.
   (def jget-f64 (m key default)
     (if (mapp m)
-      (let ((v (map-get-or m key nil)))
+      (let ((v (get m key)))
         (cond
           ((f64p v) (if (f64-finite-p v) v default))
           ((numberp v)
@@ -607,7 +608,7 @@
   ;; Returns Alien boolean (t or nil) for JSON boolean at key in map m, or default if absent or not a JSON bool.
   (def jget-bool (m key default)
     (if (mapp m)
-      (let ((v (map-get-or m key nil)))
+      (let ((v (get m key)))
         (cond
           ((or (sjtrue-p v) (eq v t)) t)
           ((sjfalse-p v) nil)
@@ -617,13 +618,13 @@
   ;; Returns nested map value at key in JSON object map m, or default if absent or not a map.
   (def jget-map (m key default)
     (if (mapp m)
-      (let ((v (map-get-or m key nil)))
+      (let ((v (get m key)))
         (if (mapp v) v default))
       default))
 
   ;; Returns flat vector value at key in JSON object map m, or default if absent or not a flat vector.
   (def jget-vec (m key default)
     (if (mapp m)
-      (let ((v (map-get-or m key nil)))
+      (let ((v (get m key)))
         (if (vecp v) v default))
       default)))

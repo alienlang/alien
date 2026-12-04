@@ -476,27 +476,25 @@ func expandLetSome(bnds any, body any, ogs any, idx any, someCtor any, noneCtor 
 	}
 }
 
-// Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
-// body is empty or t when both bindings and body are empty.
+// Expands only the required short-circuit checks. A user binding can be the test itself because nil is
+// returned unconditionally on failure. A final body-less initializer is already the result.
 // local
-func expandAndLet(bnds any, body any, vgs any, idx any, lastVsym any) any {
+func expandAndLet(bnds any, body any) any {
 	if (bnds == nil) {
-		if (!(body == nil)) {
-			return seqBody(body)
-		} else if (lastVsym == nil) {
+		if (body == nil) {
 			return []any{alSym("quote"), true}
 		} else {
-			return lastVsym
+			return seqBody(body)
 		}
 	} else {
 		b := alHead(bnds)
-		var_ := alHead(b)
-		expr := nth(1, b)
-		vsym := alSym(alCat(alStr(vgs), alCat("_", alStr(idx))))
 		rem := alTail(bnds)
-		rest := expandAndLet(rem, body, vgs, (idx + 1), vsym)
-		thenExpr := func() any { if ((rem == nil) && (body == nil)) { return vsym }; return []any{alSym("let"), []any{[]any{var_, vsym}}, rest} }()
-		return []any{alSym("let"), []any{[]any{vsym, expr}}, []any{alSym("if"), vsym, thenExpr, nil}}
+		var_ := alHead(b)
+		if ((rem == nil) && (body == nil)) {
+			return alHead(alTail(b))
+		} else {
+			return []any{alSym("let"), []any{b}, []any{alSym("if"), var_, expandAndLet(rem, body), nil}}
+		}
 	}
 }
 
@@ -741,7 +739,7 @@ func andLetStar(bindings any, body ...any) any {
 		panic("and-let*: body must be a proper list")
 	} else {
 		_ok := checkBndsFor(bindings, "and-let*")
-		return expandAndLet(bindings, body, alQuasiquote(alSym("a#")), 0, nil)
+		return expandAndLet(bindings, body)
 	}
 }
 

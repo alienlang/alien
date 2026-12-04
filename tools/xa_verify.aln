@@ -3364,11 +3364,12 @@
         (xan-lin-scale-coeffs (cdr cs) w acc)
         (xan-lin-scale-coeffs (cdr cs) w (cons (cons (car p) nc) acc))))))
 
-;; Multiply a canonical linear inequality by an exact BigInt scalar.
+;; Multiply a canonical linear inequality by an exact BigInt scalar, sharing it for unit weight.
 (def xan-lin-scale (lin w)
-  (if (= w 0)
-    (cons 0 nil)
-    (cons (* (car lin) w) (xan-lin-scale-coeffs (cdr lin) w nil))))
+  (cond
+    ((= w 0) (cons 0 nil))
+    ((eq w 1) lin)
+    (t (cons (* (car lin) w) (xan-lin-scale-coeffs (cdr lin) w nil)))))
 
 ;; Merge two ascending sparse variable-coefficient lists by exact BigInt addition, cancelling zeroes.
 (def xan-lin-merge-coeffs (a b acc)
@@ -4514,19 +4515,14 @@
          (nbank (put bank bn lin)))
     (vec nbank (fx+ bn 1) (cons step srev) (cons (cons bn lin) act) lim)))
 
-;; Initialize the untrusted CG solver state from linear inequality hypotheses with a 6000-step budget.
-(def xan-s-load-hyps ((hyps (list any)) (idx i64) (bank xan-IntAnyUMap) (act-rev (list any))) -> (vec any)
+;; Load inequalities in bank order, or return the first constant contradiction without building its suffix.
+(def- xan-s-load-hyps ((hyps (list any)) (idx i64) (bank xan-IntAnyUMap) (act-rev (list any)))
   (if (null hyps)
-    (vec bank idx nil (reverse act-rev) 6000)
+    (cons nil (vec bank idx nil (reverse act-rev) 6000))
     (let ((h (car hyps)))
-      (xan-s-load-hyps (cdr hyps) (fx+ idx 1) (put bank idx h) (cons (cons idx h) act-rev)))))
-
-;; Return the bank index of the first constant contradiction (c0 <= 0, c0 > 0) in the active list.
-(def xan-s-find-contra (act)
-  (cond
-    ((null act) nil)
-    ((xan-lin-is-contra-p (cdr (car act))) (car (car act)))
-    (t (xan-s-find-contra (cdr act)))))
+      (if (xan-lin-is-contra-p h)
+        (cons idx nil)
+        (xan-s-load-hyps (cdr hyps) (fx+ idx 1) (put bank idx h) (cons (cons idx h) act-rev))))))
 
 ;; Inject CC int equalities into CG bank
 (def xan-s-inject-cc-eqs (eqs st)
@@ -4622,24 +4618,39 @@
                     (cons (list 'div idx g) srev) (cons (cons bn nlin) out-act)))))
              (xan-s-gcd-norm-loop (cdr act) bank bn srev (cons item out-act)))))))))
 
-;; Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
+;; Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
+;; Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+(def- xan-s-cs-key ((cs (list any))) -> any
+  (if (and (pairp cs) (null (cdr cs)))
+    (let* ((p (car cs))
+           (v (car p))
+           (c (cdr p)))
+      (cond
+        ((= c 1) v)
+        ((= c -1) (fx- -1 v))
+        (t cs)))
+    cs))
+
+;; Look up the opposite direction using the fixnum encoding or exact coefficient negation.
+(def- xan-s-cs-opposite-key (key)
+  (if (numberp key) (fx- -1 key) (xan-lin-neg-coeffs key nil)))
+
 ;; Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
 (def xan-s-dedup-active-loop ((act (list any)) (best-map xan-AnyUMap) (key-order (list any)))
   (if (null act)
     (cons nil (xan-s-dedup-collect key-order best-map nil))
     (let* ((item (car act))
            (lin (cdr item))
-           (cs (cdr lin))
-           (neg-cs (xan-lin-neg-coeffs cs nil))
-           (opp (get best-map neg-cs)))
+           (key (xan-s-cs-key (cdr lin)))
+           (opp (get best-map (xan-s-cs-opposite-key key))))
       (if (and (not (null opp)) (> (+ (car lin) (car (cdr opp))) 0))
         (cons (cons item opp) nil)
-        (let ((prev (get best-map cs)))
+        (let ((prev (get best-map key)))
           (if (not (null prev))
             (if (> (car lin) (car (cdr prev)))
-              (xan-s-dedup-active-loop (cdr act) (put best-map cs item) key-order)
+              (xan-s-dedup-active-loop (cdr act) (put best-map key item) key-order)
               (xan-s-dedup-active-loop (cdr act) best-map key-order))
-            (xan-s-dedup-active-loop (cdr act) (put best-map cs item) (cons cs key-order))))))))
+            (xan-s-dedup-active-loop (cdr act) (put best-map key item) (cons key key-order))))))))
 
 ;; Materialize the deduplicated active inequality list from the best-per-direction map.
 (def xan-s-dedup-collect (keys best-map acc)
@@ -4802,11 +4813,12 @@
     eqs
     (let* ((it (car act))
            (lin (cdr it))
-           (neg-lin (xan-lin-neg lin))
-           (hit (get tbl neg-lin)))
+           (cs-key (xan-s-cs-key (cdr lin)))
+           (opp-key (cons (- 0 (car lin)) (xan-s-cs-opposite-key cs-key)))
+           (hit (get tbl opp-key)))
       (if (not (null hit))
         (xan-s-find-eq-pairs (cdr act) tbl (cons (cons it hit) eqs))
-        (xan-s-find-eq-pairs (cdr act) (put tbl lin it) eqs)))))
+        (xan-s-find-eq-pairs (cdr act) (put tbl (cons (car lin) cs-key) it) eqs)))))
 
 ;; Iteratively extract acyclic lin-def and mul-def polynomial definitions for the polynomial contradiction shortcut.
 (def xan-s-build-poly-defs (eq-pairs mul-tids terms pmap dsteps-rev rounds)
@@ -5299,11 +5311,12 @@
 
 ;; Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 (def xan-s-refute-lia-ex (hyps-le hyps-teq all-tids terms cc-eqs nl-info bb-depth)
-  (let* ((st0 (xan-s-load-hyps hyps-le 0 (map) nil))
-         (c0 (xan-s-find-contra (at st0 3))))
+  (let* ((initial (xan-s-load-hyps hyps-le 0 (map) nil))
+         (c0 (car initial)))
     (if (not (null c0))
       (list 'cg nil c0)
-      (let* ((static-nl (at nl-info 0))
+      (let* ((st0 (cdr initial))
+             (static-nl (at nl-info 0))
              (dyn-nl (at nl-info 1))
              (has-mul (at nl-info 2))
              (nl-vars (at nl-info 3))
@@ -9114,6 +9127,24 @@
         (xan-st-all-rejected (cdr srcs) (fx+ idx 1))
         (cons nil (cat "case #" (str idx) " unexpectedly PASSED: " (car srcs)))))))
 
+;; Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+(def- xan-st-solver-keys () -> bool
+  (let* ((vmax (xan-fx-max))
+         (unit (cdr (xan-lin-var vmax)))
+         (nonunit (list (cons 0 1152921504606846976)))
+         (mixed (list (cons 0 -1) (cons 1 1)))
+         (hyps (list (xan-lin-var 0) (xan-lin-const 7) (xan-lin-const 8)))
+         (first (xan-s-load-hyps hyps 0 (map) nil)))
+    (and (eq (xan-s-cs-key unit) vmax)
+         (eq (xan-s-cs-opposite-key vmax) (xan-fx-min))
+         (eq (xan-s-cs-opposite-key (xan-fx-min)) vmax)
+         (eq (xan-s-cs-key (cdr (xan-lin-var 0))) 0)
+         (eq (xan-s-cs-key (cdr (xan-lin-var-c 0 -1))) -1)
+         (equal (xan-s-cs-opposite-key (xan-s-cs-key nonunit)) (list (cons 0 -1152921504606846976)))
+         (equal (xan-s-cs-opposite-key (xan-s-cs-key mixed)) (list (cons 0 1) (cons 1 -1)))
+         (eq (car first) 1)
+         (xan-k-check-refutation hyps nil nil (map) (list 'cg nil (car first)) 0))))
+
 ;; Test 1: Independent Kernel Forgery Rejection (direct attacks on xan-k-check-*)
 (def xan-st-kernel-forgeries () !io
   (let* ((terms0 (put (put (put (map)
@@ -9204,7 +9235,8 @@
          (all-rej (and (null a1) (null a2) (null a3) (null a4) (null a5) (null a6)
                        (null a7) (null a8) (null a9) (null a10) (null a11) (null a12)
                        (null a13) (null a14) (null a15) (null a16) (null a17) (null a18)
-                       (null a19) (null a20) (null a21) (null a22) (null a23) valid-cg valid-d3)))
+                       (null a19) (null a20) (null a21) (null a22) (null a23) valid-cg valid-d3
+                       (xan-st-solver-keys))))
     (xan-st-report "kernel-forgeries-rejected" all-rej
       (if all-rej "rejected=23/23 valid_cg=t valid_deg3=t" "a forged certificate was accepted or valid proof failed"))))
 

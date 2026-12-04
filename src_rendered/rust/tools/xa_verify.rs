@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 620 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 622 fns, 0 structs | 23 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -5651,10 +5651,12 @@ pub fn xan_lin_scale_coeffs(cs: Val, w: Val, acc: Val) -> Val {
     }
 }
 
-/// Multiply a canonical linear inequality by an exact BigInt scalar.
+/// Multiply a canonical linear inequality by an exact BigInt scalar, sharing it for unit weight.
 pub fn xan_lin_scale(lin: Val, w: Val) -> Val {
     if (w == 0) {
         cons(0, None)
+    } else if al_eq(w, 1) {
+        lin
     } else {
         cons((head(lin) * w), xan_lin_scale_coeffs(tail(lin), w, None))
     }
@@ -7376,24 +7378,18 @@ pub fn xan_s_emit_step(st: Val, step: Val, lin: Val) -> Val {
     vec![nbank, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, lin), act), lim]
 }
 
-/// Initialize the untrusted CG solver state from linear inequality hypotheses with a 6000-step budget.
-pub fn xan_s_load_hyps(hyps: Vec<Val>, idx: i64, bank: XanIntAnyUMap, act_rev: Vec<Val>) -> Vec<Val> {
+/// Load inequalities in bank order, or return the first constant contradiction without building its suffix.
+// local
+fn xan_s_load_hyps(hyps: Vec<Val>, idx: i64, bank: XanIntAnyUMap, act_rev: Vec<Val>) -> Val {
     if hyps.is_none() {
-        vec![bank, idx, None, reverse(act_rev), 6000]
+        cons(None, vec![bank, idx, None, reverse(act_rev), 6000])
     } else {
         let h = head(hyps);
-        xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, h), cons(cons(idx, h), act_rev))
-    }
-}
-
-/// Return the bank index of the first constant contradiction (c0 <= 0, c0 > 0) in the active list.
-pub fn xan_s_find_contra(act: Val) -> Val {
-    if act.is_none() {
-        None
-    } else if al_truthy(xan_lin_is_contra_p(tail(head(act)))) {
-        head(head(act))
-    } else {
-        xan_s_find_contra(tail(act))
+        if al_truthy(xan_lin_is_contra_p(h)) {
+            cons(idx, None)
+        } else {
+            xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, h), cons(cons(idx, h), act_rev))
+        }
     }
 }
 
@@ -7515,7 +7511,36 @@ pub fn xan_s_gcd_norm_loop(act: Val, bank: Val, bn: Val, srev: Val, out_act: Val
     }
 }
 
-/// Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
+/// Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
+/// Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+// local
+fn xan_s_cs_key(cs: Vec<Val>) -> Val {
+    if (pairp(cs) && tail(cs).is_none()) {
+        let p = head(cs);
+        let v = head(p);
+        let c = tail(p);
+        if (c == 1) {
+            v
+        } else if (c == -1) {
+            al_wrap((-1 - v))
+        } else {
+            cs
+        }
+    } else {
+        cs
+    }
+}
+
+/// Look up the opposite direction using the fixnum encoding or exact coefficient negation.
+// local
+fn xan_s_cs_opposite_key(key: Val) -> Val {
+    if numberp(key) {
+        al_wrap((-1 - key))
+    } else {
+        xan_lin_neg_coeffs(key, None)
+    }
+}
+
 /// Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
 pub fn xan_s_dedup_active_loop(act: Vec<Val>, best_map: XanAnyUMap, key_order: Vec<Val>) -> Val {
     if act.is_none() {
@@ -7523,21 +7548,20 @@ pub fn xan_s_dedup_active_loop(act: Vec<Val>, best_map: XanAnyUMap, key_order: V
     } else {
         let item = head(act);
         let lin = tail(item);
-        let cs = tail(lin);
-        let neg_cs = xan_lin_neg_coeffs(cs, None);
-        let opp = best_map.get(neg_cs);
+        let key = xan_s_cs_key(tail(lin));
+        let opp = best_map.get(xan_s_cs_opposite_key(key));
         if ((!opp.is_none()) && ((head(lin) + head(tail(opp))) > 0)) {
             cons(cons(item, opp), None)
         } else {
-            let prev = best_map.get(cs);
+            let prev = best_map.get(key);
             if (!prev.is_none()) {
                 if (head(lin) > head(tail(prev))) {
-                    xan_s_dedup_active_loop(tail(act), map_put(best_map, cs, item), key_order)
+                    xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), key_order)
                 } else {
                     xan_s_dedup_active_loop(tail(act), best_map, key_order)
                 }
             } else {
-                xan_s_dedup_active_loop(tail(act), map_put(best_map, cs, item), cons(cs, key_order))
+                xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), cons(key, key_order))
             }
         }
     }
@@ -7763,12 +7787,13 @@ pub fn xan_s_find_eq_pairs(act: Vec<Val>, tbl: XanAnyUMap, eqs: Vec<Val>) -> Vec
     } else {
         let it = head(act);
         let lin = tail(it);
-        let neg_lin = xan_lin_neg(lin);
-        let hit = tbl.get(neg_lin);
+        let cs_key = xan_s_cs_key(tail(lin));
+        let opp_key = cons((0 - head(lin)), xan_s_cs_opposite_key(cs_key));
+        let hit = tbl.get(opp_key);
         if (!hit.is_none()) {
             xan_s_find_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
         } else {
-            xan_s_find_eq_pairs(tail(act), map_put(tbl, lin, it), eqs)
+            xan_s_find_eq_pairs(tail(act), map_put(tbl, cons(head(lin), cs_key), it), eqs)
         }
     }
 }
@@ -8414,11 +8439,12 @@ pub fn xan_s_prop_bounds_rounds(act: Val, lom: Val, him: Val, st: Val, rounds: V
 
 /// Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Val, cc_eqs: Val, nl_info: Val, bb_depth: Val) -> Val {
-    let st0 = xan_s_load_hyps(hyps_le, 0, HashMap::new(), None);
-    let c0 = xan_s_find_contra(al_at(st0, 3));
+    let initial = xan_s_load_hyps(hyps_le, 0, HashMap::new(), None);
+    let c0 = head(initial);
     if (!c0.is_none()) {
         vec![sym("cg"), None, c0]
     } else {
+        let st0 = tail(initial);
         let static_nl = al_at(nl_info, 0);
         let dyn_nl = al_at(nl_info, 1);
         let has_mul = al_at(nl_info, 2);
@@ -13971,6 +13997,50 @@ pub fn xan_st_all_rejected(srcs: XanStrList, idx: i64) -> XanResPair {
     }
 }
 
+/// Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+// local
+fn xan_st_solver_keys() -> bool {
+    let vmax = xan_fx_max();
+    let unit = tail(xan_lin_var(vmax));
+    let nonunit = vec![cons(0, 1152921504606846976)];
+    let mixed = vec![cons(0, -1), cons(1, 1)];
+    let hyps = vec![xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)];
+    let first = xan_s_load_hyps(hyps, 0, HashMap::new(), None);
+    if al_eq(xan_s_cs_key(unit), vmax) {
+        if al_eq(xan_s_cs_opposite_key(vmax), xan_fx_min()) {
+            if al_eq(xan_s_cs_opposite_key(xan_fx_min()), vmax) {
+                if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0) {
+                    if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1) {
+                        if (xan_s_cs_opposite_key(xan_s_cs_key(nonunit)) == vec![cons(0, -1152921504606846976)]) {
+                            if (xan_s_cs_opposite_key(xan_s_cs_key(mixed)) == vec![cons(0, 1), cons(1, -1)]) {
+                                if al_eq(head(first), 1) {
+                                    xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Test 1: Independent Kernel Forgery Rejection (direct attacks on xan-k-check-*)
 // !caps: !io
 pub fn xan_st_kernel_forgeries() -> Val {
@@ -14050,7 +14120,15 @@ pub fn xan_st_kernel_forgeries() -> Val {
                                                                                 if a20.is_none() {
                                                                                     if a21.is_none() {
                                                                                         if a22.is_none() {
-                                                                                            (if a23.is_none() { (if al_truthy(valid_cg) { valid_d3 } else { None }) } else { None })
+                                                                                            if a23.is_none() {
+                                                                                                if al_truthy(valid_cg) {
+                                                                                                    (if al_truthy(valid_d3) { xan_st_solver_keys() } else { None })
+                                                                                                } else {
+                                                                                                    None
+                                                                                                }
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
                                                                                         } else {
                                                                                             None
                                                                                         }

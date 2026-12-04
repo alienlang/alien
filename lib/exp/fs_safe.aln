@@ -156,10 +156,11 @@
   ;; Memoized classify-raw over one resolution (a symlink farm re-visits the same prefixes), returning
   ;; (values classification updated-memo).
   (def- classify ((full str) (top str) (seg str) (memo MemoMap)) (!fs-ro !try)
-    (if (has memo full)
-      (values (get memo full) memo)
-      (let ((c (classify-raw full top seg)))
-        (values c (put memo full c)))))
+    (let ((cached (get memo full)))
+      (if (null cached)
+        (let ((c (classify-raw full top seg)))
+          (values c (put memo full c)))
+        (values cached memo))))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical resolution
@@ -225,13 +226,16 @@
 
   ;; Makes p absolute against the kernel cwd, failing closed when getcwd is not an absolute path
   ;; (an "(unreachable)/..." cwd outside the process root).
-  (def- absolutize ((p str)) -> PathResult !fs-ro
+  (def- absolutize ((p str)) -> PathResult (!fs-ro !try)
     (if (abs-path-p p)
       (cons t p)
-      (let ((cwd (sys-getcwd)))
-        (if (abs-path-p cwd)
-          (cons t (child-path cwd p))
-          (cons nil (cat "current directory is not reachable: " cwd))))))
+      (let ((r (xa-try (lambda () (sys-getcwd)))))
+        (if (eq (at r 0) 'ok)
+          (let ((cwd (at r 1)))
+            (if (and (stringp cwd) (abs-path-p cwd))
+              (cons t (child-path cwd p))
+              (cons nil "current directory is not reachable")))
+          (cons nil "current directory is not reachable")))))
 
   ;; Canonicalizes p from "/" and returns the raw resolve-loop vector (input errors as (vec nil msg nil)).
   (def- canon-vec ((p str)) -> ResolveVec (!fs-ro !try)
